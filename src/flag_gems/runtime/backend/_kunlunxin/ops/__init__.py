@@ -482,6 +482,7 @@ from .cumprod_backward import cumprod_backward
 from .cumsum import cumsum, cumsum_out, normed_cumsum
 from .cumsum_ import cumsum_
 from .cumsum_backward import cumsum_backward
+from .cumulative_trapezoid import cumulative_trapezoid
 from .deg2rad import deg2rad, deg2rad_, deg2rad_out
 from .dequantize import dequantize
 from .det import det
@@ -1684,6 +1685,7 @@ __all__ = [
     "cumsum_",
     "cumsum_backward",
     "cumsum_out",
+    "cumulative_trapezoid",
     "deg2rad",
     "deg2rad_",
     "deg2rad_out",
