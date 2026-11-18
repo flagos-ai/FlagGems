@@ -1558,6 +1558,7 @@ _FULL_CONFIG = (
     ("exp2", exp2),
     ("exp2_", exp2_),
     ("exp_", exp_),
+    ("exp_backward", exp_backward),
     ("expand_copy", expand_copy),
     ("expm1", expm1),
     ("expm1.out", expm1_out),
