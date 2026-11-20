@@ -583,6 +583,14 @@ BlasBenchmark:
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
 
+addcdiv_backward:
+  # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
+
 addcmul_backward:
   # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
   shapes:
