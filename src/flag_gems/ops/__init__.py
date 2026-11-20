@@ -594,7 +594,7 @@ from flag_gems.ops.as_strided_scatter import (
     as_strided_scatter,
     as_strided_scatter_backward,
 )
-from flag_gems.ops.asin import asin, asin_
+from flag_gems.ops.asin import asin, asin_, asin_backward
 from flag_gems.ops.asinh import asinh, asinh_out
 from flag_gems.ops.asinh_ import asinh_
 from flag_gems.ops.assert_async import _assert_async
@@ -2378,6 +2378,7 @@ __all__ = [
     "as_strided_scatter_backward",
     "asin",
     "asin_",
+    "asin_backward",
     "asinh",
     "asinh_",
     "asinh_out",

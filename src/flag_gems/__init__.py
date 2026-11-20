@@ -1186,7 +1186,12 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("asin", asin),
+    (
+        "asin",
+        asin,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("asin_", asin_),
     ("asinh", asinh),
     ("asinh.out", asinh_out),
