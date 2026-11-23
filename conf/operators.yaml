@@ -15232,6 +15232,19 @@ ops:
   - BLAS
   stages:
   - stable: '2.0'
+- id: mv_backward
+  description: Computes both input gradients of matrix-vector multiplication with
+    one fused Triton kernel.
+  for:
+  - mv
+  labels:
+  - aten
+  - KernelGen
+  - linalg
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5'
 - id: mvlgamma
   description: 'Computes the multivariate log-gamma function element-wise (out-of-place).
 
