@@ -25,7 +25,8 @@ from .test_scatter import INPUT_SHAPES, SOURCE_SHAPES
 
 @pytest.mark.scatter_reduce
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #10192: No specialized impl yet"
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issue #10192: No specialized impl yet",
 )
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
@@ -67,7 +68,8 @@ def test_scatter_reduce_add(src_shape, inp_shape, dim, dtype):
 
 @pytest.mark.scatter_reduce
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #10192: No specialized impl yet"
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issue #10192: No specialized impl yet",
 )
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
@@ -107,7 +109,8 @@ def test_scatter_reduce_multiply(src_shape, inp_shape, dim, dtype):
 
 @pytest.mark.scatter_reduce_
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #10192: No specialized impl yet"
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issue #10192: No specialized impl yet",
 )
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
@@ -150,7 +153,8 @@ def test_scatter_reduce_add_(src_shape, inp_shape, dim, dtype):
 
 @pytest.mark.scatter_reduce_
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #10192: No specialized impl yet"
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issue #10192: No specialized impl yet",
 )
 @pytest.mark.parametrize("src_shape", SOURCE_SHAPES)
 @pytest.mark.parametrize("inp_shape", INPUT_SHAPES)
