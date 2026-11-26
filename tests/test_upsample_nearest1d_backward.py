@@ -14,6 +14,7 @@ DTYPES = (
     if QUICK_MODE
     else utils.FLOAT_DTYPES + [pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
 # Core shapes exercised by SHAPES (mirrors worktree CI branch).
@@ -131,9 +132,14 @@ def test_upsample_nearest1d_backward_uint8():
         0, 256, (2, 3, 17), dtype=torch.uint8, device=flag_gems.device
     )
     expected_abi = (grad_output.device, grad_output.dtype, (2, 3, 5))
-    reference = torch.ops.aten.upsample_nearest1d_backward.default(
-        grad_output, (17,), (2, 3, 5)
-    )
+    if IS_KUNLUNXIN:
+        reference = utils.ref_upsample_nearest1d_backward_uint8(
+            grad_output, (17,), (2, 3, 5)
+        )
+    else:
+        reference = torch.ops.aten.upsample_nearest1d_backward.default(
+            grad_output, (17,), (2, 3, 5)
+        )
     result = flag_gems.upsample_nearest1d_backward(grad_output, (17,), (2, 3, 5))
     _assert_result_abi(result, expected_abi)
     utils.gems_assert_equal(result, reference)
