@@ -93,6 +93,21 @@ def test_sparse_coo_tensor_with_dims_and_tensors(sparse_dim, dense_dim, size, dt
 
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors
+@pytest.mark.parametrize("on_cpu", [True, False])
+def test_sparse_coo_tensor_redispatches_to_payload_device(on_cpu):
+    device = "cpu" if on_cpu else flag_gems.device
+    indices, values = _payload([4, 4], 2, torch.float32, device)
+    result = flag_gems.sparse_coo_tensor_with_dims_and_tensors(
+        2, 0, [4, 4], indices, values, dtype=values.dtype
+    )
+    expected = _native(2, 0, [4, 4], indices, values, values.dtype)
+    assert result.device == values.device
+    torch.testing.assert_close(
+        result.coalesce().to_dense(), expected.coalesce().to_dense()
+    )
+
+
+@pytest.mark.sparse_coo_tensor_with_dims_and_tensors
 @pytest.mark.parametrize("nnz", [0, 1, 5])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_coo_tensor_with_dims_and_tensors_nnz(nnz, dtype):

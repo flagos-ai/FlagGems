@@ -45,13 +45,8 @@ logger = logging.getLogger(__name__)
 # registration.  CompositeExplicitAutograd alone is not enough for this
 # schema: it takes no tensor argument carrying a device, so there is no
 # fallback to land on and the sparse backend key has to be present as well.
-# Both keys together reach the underlying constructor without re-entering
-# this override (the same idiom as index_fill's fallback).
-_FALLBACK_KEYSET = (
-    torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeExplicitAutograd)
-    | torch._C.DispatchKeySet(torch._C.DispatchKey.SparseCUDA)
-    | torch._C.DispatchKeySet(torch._C.DispatchKey.SparsePrivateUse1)
-)
+# Select exactly the sparse key for the destination: putting multiple sparse
+# backends in one keyset can dispatch to an unrelated higher-priority backend.
 _WITH_TENSORS = torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors.default
 _SPARSE_COO = torch.sparse_coo
 
@@ -72,15 +67,21 @@ def _coo_with_tensors(
     # SparseCUDA factory inference, so nothing else reports where the
     # descriptor should live. An unset dtype keeps the native default (the
     # global default dtype), which is why a mismatching payload is rejected.
+    target_device = values.device if device is None else torch.device(device)
+    backend = torch._C._dispatch_key_for_device(target_device.type)
+    sparse_key = getattr(torch._C.DispatchKey, "Sparse" + backend)
+    keyset = torch._C.DispatchKeySet(
+        torch._C.DispatchKey.CompositeExplicitAutograd
+    ) | torch._C.DispatchKeySet(sparse_key)
     return _WITH_TENSORS.redispatch(
-        _FALLBACK_KEYSET,
+        keyset,
         sparse_dim,
         dense_dim,
         list(size),
         indices,
         values,
         dtype=dtype,
-        device=values.device if device is None else device,
+        device=target_device,
         layout=_SPARSE_COO,
         pin_memory=pin_memory,
         is_coalesced=is_coalesced,
