@@ -221,8 +221,8 @@ def test_accuracy_linalg_det_backward(shape, dtype):
     )
     # Forward outputs must keep matching their own contract as well.
     gems_assert_close(res_result, ref_result, dtype, atol=1e-4)
-    gems_assert_equal(res_LU.shape, ref_LU.shape)
-    gems_assert_equal(res_pivots.shape, ref_pivots.shape)
+    assert res_LU.shape == ref_LU.shape
+    assert res_pivots.shape == ref_pivots.shape
 
 
 @pytest.mark.linalg_det_backward
