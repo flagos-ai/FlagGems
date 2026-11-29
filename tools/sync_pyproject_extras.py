@@ -111,6 +111,8 @@ def extract_current_extras(content: str) -> dict[str, list[str]]:
         return extras
 
     section = section_match.group(1)
+    if BEGIN_MARKER in section and END_MARKER in section:
+        section = section.split(BEGIN_MARKER, 1)[1].split(END_MARKER, 1)[0]
     for m in pattern.finditer(section):
         name = m.group(1)
         deps_block = m.group(2)

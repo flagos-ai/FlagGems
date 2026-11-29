@@ -76,6 +76,36 @@ FlagGems 通过对 PyTorch 的后端 ATen 算子进行覆盖重写，实现算�
 - 参考文档[开始使用](https://flagos-ai.github.io/FlagGems/zh-cn/getting-started/)快速安装使用 FlagGems。
 - 参考文档[使用方法](https://flagos-ai.github.io/FlagGems/zh-cn/usage/)了解详细用法。
 
+### OPTest 镜像与基线依赖
+
+OPTest 从 `project.optional-dependencies` 选择 `test` 和 `flagos-gpu-check` 报告的同名厂商 extra。在已准备好的加速卡镜像内进入仓库目录，按厂商安装。例如摩尔线程使用以下命令。
+
+```sh
+uv pip install --python "$(command -v python3)" -e '.[test,mthreads]'
+```
+
+FlagGems 使用镜像的 ATen/torch-npu 作为基线。Grouped GEMM 依平台使用 NVIDIA 或 PPU DeepGEMM、海光 LightOp、沐曦 mctlassEx 或摩尔 MATE/MUBIN。海光 replay 还需厂商配套的 LMSlim 路由包。这些比较也用于 vLLM 0.32.0+empty 环境，FlagGems 本身不依赖 vLLM。
+
+对比依赖对应 H800 CUDA、910B A2 / torch 2.10 + torch-npu post7、BW1000 / DTK 26.04、C550 / MACA 3.9.1.6 + torch 2.10、S5000 / MUSA SDK 5.3 + 厂商 torch 2.11.0.post2、ZW810E / PPU SDK 2.1 + torch 2.10。安装前选择匹配 SDK 和 Torch ABI 的镜像。PPU 的 SDK wheel 文件名与内部版本写法不同，OPTest 已设置 `UV_SKIP_WHEEL_FILENAME_CHECK=1`。CUDA 和海光的源码扩展需要镜像内的编译器和 Torch 头文件。
+
+下表列出 OPTest 调度配置中的镜像标签。标签仍为 0.24.0 或 SDK 不匹配的平台，需切换到兼容镜像后再执行 0.32.0+empty 验收。
+
+| 设备 | 厂商 | OPTest 镜像 |
+|---|---|---|
+| H800 | `nvidia` | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-cuda-dev` |
+| 910B | `ascend` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0:2.2.0-0.3.0` |
+| C550 | `metax` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-metax-maca3.8.1.3:2.2.0-0.3.0` |
+| BW1000 | `hygon` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.3.0-0.3.0` |
+| MTT-S5000 | `mthreads` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-mthreads-musa5.2.0:2.2.0-0.3.0` |
+| BI-V150 | `iluvatar` | `harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117` |
+| PPU-ZW810E | `thead` | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0` |
+| MLU590-M9DE | `cambricon` | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-cambricon-neuware4.7.2:2.3.0` |
+| P800 | `kunlunxin` | `harbor.baai.ac.cn/flaggems/flaggems-test-kunlunxin-p800:20261127` |
+| W7900D | `amd` | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-amd-rocm7.2.4:2.3.0` |
+| S60 | `enflame` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-enflame-tops1.10.6:2.2.0-0.3.0` |
+
+镜像名已按设备配置和仓库覆盖项核对。[OPTest 配置](https://github.com/flagos-ai/optest/tree/4f1407e1b39cca51c6f54356a335c85cb1a97619/.github/configs)
+
 ## 供测试的模型
 
 - Bert-base-uncased

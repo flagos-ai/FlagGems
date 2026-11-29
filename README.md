@@ -62,6 +62,36 @@ Check the [features](https://flagos-ai.github.io/FlagGems/overview/features/) do
 - Refer to the [Getting Started](https://flagos-ai.github.io/FlagGems/getting-started/) for a quick start.
 - Refer to the [usage](https://flagos-ai.github.io/FlagGems/usage/) documentation for some details on using the software.
 
+### OPTest images and benchmark dependencies
+
+OPTest selects `test` and the extra named by `flagos-gpu-check` in `project.optional-dependencies`. In a prepared accelerator image, select one vendor from the checkout, for example:
+
+```sh
+uv pip install --python "$(command -v python3)" -e '.[test,mthreads]'
+```
+
+FlagGems compares against the image's ATen/torch-npu kernels. The grouped GEMM references use NVIDIA or PPU DeepGEMM, Hygon LightOp, MetaX mctlassEx, or MUSA MATE/MUBIN. The Hygon replay additionally needs its matching LMSlim routing package. The comparisons are also used with vLLM 0.32.0+empty; FlagGems itself does not require vLLM.
+
+The comparison profiles target H800 CUDA, 910B A2 / torch 2.10 + torch-npu post7, BW1000 / DTK 26.04, C550 / MACA 3.9.1.6 + torch 2.10, S5000 / MUSA SDK 5.3 + the vendor's torch 2.11.0.post2 build, and ZW810E / PPU SDK 2.1 + torch 2.10. Select an image with the matching SDK and torch ABI before installation. OPTest sets `UV_SKIP_WHEEL_FILENAME_CHECK=1` on PPU because the SDK wheel filenames encode the build differently from their metadata. CUDA and Hygon source extensions require the image compiler and torch build headers.
+
+The table lists the configured OPTest image tags. For 0.32.0+empty acceptance, select a compatible image wherever the table still shows 0.24.0 or a different SDK.
+
+| Device | Vendor | OPTest image |
+|---|---|---|
+| H800 | `nvidia` | `harbor.baai.ac.cn/flagos-dev/vllm-plugin-fl:v0.32.0-cuda-dev` |
+| 910B | `ascend` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-ascend-cann9.0.0:2.2.0-0.3.0` |
+| C550 | `metax` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-metax-maca3.8.1.3:2.2.0-0.3.0` |
+| BW1000 | `hygon` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-hygon-dtk26.04:2.3.0-0.3.0` |
+| MTT-S5000 | `mthreads` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-mthreads-musa5.2.0:2.2.0-0.3.0` |
+| BI-V150 | `iluvatar` | `harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117` |
+| PPU-ZW810E | `thead` | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0` |
+| MLU590-M9DE | `cambricon` | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-cambricon-neuware4.7.2:2.3.0` |
+| P800 | `kunlunxin` | `harbor.baai.ac.cn/flaggems/flaggems-test-kunlunxin-p800:20261127` |
+| W7900D | `amd` | `harbor.baai.ac.cn/flagos-runtime/flagos-runtime-amd-rocm7.2.4:2.3.0` |
+| S60 | `enflame` | `harbor.baai.ac.cn/flagos-app/vllm0.24.0-enflame-tops1.10.6:2.2.0-0.3.0` |
+
+Image references come from the per-backend configuration and repository overrides. [OPTest configuration](https://github.com/flagos-ai/optest/tree/4f1407e1b39cca51c6f54356a335c85cb1a97619/.github/configs)
+
 ## Sample models for testing
 
 - Bert-base-uncased
