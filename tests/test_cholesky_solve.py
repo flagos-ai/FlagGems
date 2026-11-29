@@ -747,11 +747,17 @@ def test_cholesky_solve_backward(shape, dtype, upper):
     ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(True)
 
     ref_out = _reference_cholesky_solve(ref_rhs, ref_L, upper=upper)
-    out_grad = torch.randn(ref_out.shape, dtype=ref_out.dtype, device=ref_out.device)
-    (ref_rhs_grad,) = torch.autograd.grad(ref_out, ref_rhs, out_grad)
+    # The upstream gradient is created on the *device* and handed to both
+    # sides: the kernel needs a device pointer, while the reference can take a
+    # device tensor even under --ref cpu (only ``ref_out`` lives on the CPU
+    # then, so the grad must be transferred explicitly).
+    out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+    (ref_rhs_grad,) = torch.autograd.grad(
+        ref_out, ref_rhs, out_grad.to(ref_out.device)
+    )
 
     res_rhs_grad = flag_gems.cholesky_solve_backward(
-        utils.to_reference(out_grad.detach()), rhs, L, upper
+        out_grad.detach(), rhs, L, upper
     )
 
     utils.gems_assert_close(res_rhs_grad, ref_rhs_grad, dtype)
