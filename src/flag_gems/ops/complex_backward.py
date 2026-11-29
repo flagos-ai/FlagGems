@@ -19,14 +19,13 @@
 ``imag: at::imag(grad)``. FlagGems has no ``complex`` forward operator, so this
 kernel is exposed as a plain function that returns the ``(grad_real, grad_imag)``
 pair, mirroring ``cudnn_convolution_backward``."""
-
 import logging
-
-logger = logging.getLogger(__name__)
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
