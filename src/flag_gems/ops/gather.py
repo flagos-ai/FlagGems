@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -34,7 +20,7 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.newline()
     code.writeline("from flag_gems.utils import libentry")
     code.writeline("from flag_gems import runtime")
-    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
 
     code.newline()
     code.newline()
@@ -65,21 +51,13 @@ def generate_gather_kernel(
         args += [f"inp_stride{i}, " for i in range(rank)]
         args += [f"index_stride{i}, " for i in range(rank)]
         args += [f"out_stride{i}, " for i in range(rank)]
-        args += [
-            "dim, ",
-            "dim_stride, ",
-            "inp_dim_size, ",
-            "N, ",
-            "BLOCK_SIZE_N: tl.constexpr, ",
-        ]
+        args += ["dim, ", "dim_stride, ", "N, ", "BLOCK_SIZE_N: tl.constexpr, "]
         code.writelines(args)
     code.writeline("):")
 
     with code.indent():
-        code.writeline("pid = ext.program_id(0)")
-        code.writeline(
-            "offset = pid * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)"
-        )
+        code.writeline("pid = tle.program_id(0)")
+        code.writeline("offset = pid * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)")
         code.newline()
         code.writeline("cur_offset = offset")
         for i in range(rank - 1, -1, -1):
@@ -90,8 +68,6 @@ def generate_gather_kernel(
         code.writeline(f"index_offset = {' + '.join(comp)}")
         code.writeline("mask = offset < N")
         code.writeline("cur_index = tl.load(index + index_offset, mask=mask, other=0)")
-        code.writeline("# Suppress out-of-bound indices to prevent OOB reads.")
-        code.writeline("mask = mask & (cur_index >= 0) & (cur_index < inp_dim_size)")
         code.newline()
         comp = [f"index_idx{i} * inp_stride{i}" for i in range(rank)]
         code.writeline(f"inp_offset = {' + '.join(comp)}")
@@ -113,9 +89,7 @@ def generate_gather_wrapper(
     kernel_name: str,
     code: IndentedBuffer,
 ) -> IndentedBuffer:
-    code.writeline(
-        f"def {wrapper_name}(inp, dim, index, out, dim_stride, inp_dim_size, N):"
-    )
+    code.writeline(f"def {wrapper_name}(inp, dim, index, out, dim_stride, N):")
     with code.indent():
         code.writeline("inp_shape = inp.shape")
         code.writeline("inp_stride = inp.stride()")
@@ -140,7 +114,6 @@ def generate_gather_wrapper(
             args += [
                 "dim, ",
                 "dim_stride, ",
-                "inp_dim_size, ",
                 "N, ",
             ]
             code.writelines(args)
@@ -217,14 +190,13 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
     if out is None:
         out = torch.empty_like(index, dtype=inp.dtype, device=inp.device)
     dim_stride = inp.stride(dim)
-    inp_dim_size = inp.size(dim)
     inp_strided = restride_dim(inp, dim, index.shape)
     N = index.numel()
-    _gather_func(inp_strided, dim, index, out, dim_stride, inp_dim_size, N)
+    _gather_func(inp_strided, dim, index, out, dim_stride, N)
     return out
 
 
 def gather_backward(grad, self, dim, index, sparse_grad):
-    logger.debug("GEMS GATHER_BACKWARD")
+    logger.debug("GEMS GATHER BACKWARD")
     result = grad.new_zeros(self.shape)
     return scatter_(result, dim, index, grad, reduce="add")

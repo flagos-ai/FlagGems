@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -22,7 +8,7 @@ from flag_gems import runtime
 from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +26,8 @@ def softmax_kernel_non_inner(
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_k = ext.program_id(1)
-    pid_m = ext.program_id(0)
+    pid_k = tle.program_id(1)
+    pid_m = tle.program_id(0)
 
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)
 
@@ -50,13 +36,11 @@ def softmax_kernel_non_inner(
         offset = pid_m * N * K + n_offsets[:, None] * K + k_offsets
         mask = (n_offsets[:, None] < N) & (k_offsets < K)
         input_ptrs = input_ptr + offset
-        # Reduce in fp32: some triton backends (e.g. Cambricon MLU) reject
-        # fp16/bf16 in tl.exp, and fp32 accumulation is more accurate anyway.
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
+        inp = tl.load(input_ptrs, mask=mask, other=-float("inf"))
         m = tl.max(inp, 0)
         e = tl.exp(inp - m[None, :])
         z = tl.sum(e, 0)
-        out = (e / z).to(output_ptr.dtype.element_ty)
+        out = e / z
         output_ptrs = output_ptr + offset
         tl.store(output_ptrs, out, mask=mask)
     else:
@@ -112,19 +96,17 @@ def softmax_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     if ONE_TILE_PER_CTA:
         n_offsets = tl.arange(0, TILE_N)
         offset = pid_m * N + n_offsets
         input_ptrs = input_ptr + offset
         mask = n_offsets < N
-        # Reduce in fp32: some triton backends (e.g. Cambricon MLU) reject
-        # fp16/bf16 in tl.exp, and fp32 accumulation is more accurate anyway.
-        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(tl.float32)
+        inp = tl.load(input_ptrs, mask=mask, other=-float("inf")).to(output_ptr.dtype.element_ty)
         m = tl.max(inp, 0)
         e = tl.exp(inp - m)
         z = tl.sum(e, 0)
-        out = (e / z).to(output_ptr.dtype.element_ty)
+        out = e / z
         output_ptrs = output_ptr + offset
         tl.store(output_ptrs, out, mask=mask)
     else:
@@ -199,8 +181,8 @@ def softmax_backward_kernel_non_inner(
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
     offsets_k = pid_k * TILE_K + tl.arange(0, TILE_K)
 
     if ONE_TILE_PER_CTA:
@@ -256,7 +238,7 @@ def softmax_backward_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     m_offsets = pid_m * TILE_M + tl.arange(0, TILE_M)
     if ONE_TILE_PER_CTA:
         n_offsets = tl.arange(0, TILE_N)
@@ -274,9 +256,7 @@ def softmax_backward_kernel_inner(
         offsets = m_offsets[:, None] * N + n_offsets
         for _ in range(0, N, TILE_N):
             mask = (m_offsets[:, None] < M) & (n_offsets < N)
-            out_tile = tl.load(
-                out_ptr + offsets, mask=mask, eviction_policy="evict_last"
-            ).to(tl.float32)
+            out_tile = tl.load(out_ptr + offsets, mask=mask, eviction_policy="evict_last").to(tl.float32)
             out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
             scale += out_tile * out_grad_tile
             n_offsets += TILE_N
@@ -287,9 +267,7 @@ def softmax_backward_kernel_inner(
         offsets = m_offsets[:, None] * N + n_offsets
         for _ in range(0, N, TILE_N):
             mask = (m_offsets[:, None] < M) & (n_offsets < N)
-            out_tile = tl.load(
-                out_ptr + offsets, mask=mask, eviction_policy="evict_first"
-            ).to(tl.float32)
+            out_tile = tl.load(out_ptr + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
             out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
             in_grad_tile = out_tile * (out_grad_tile - scale[:, None])
             tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
@@ -297,14 +275,16 @@ def softmax_backward_kernel_inner(
             offsets += TILE_N
 
 
-def softmax_out(self, dim, half_to_float=False, *, out):
-    logger.debug("GEMS SOFTMAX_OUT")
+def softmax(self, dim, half_to_float=False):
+    logger.debug("GEMS SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
 
+    # special handling for dim = 0 and empty tensor
     if self.numel() == 0:
-        if tuple(out.shape) != tuple(self.shape):
-            out.resize_(self.shape)
+        # empty tensor, return the same shape with 1's
+        out_shape = list(self.shape)
+        out = torch.empty(out_shape, dtype=self.dtype, device=self.device)
         zero_(out)
         return out
 
@@ -312,14 +292,14 @@ def softmax_out(self, dim, half_to_float=False, *, out):
     M = 1
     N = self.shape[dim]
     for i in range(dim):
-        M *= self.shape[i]
+        M *= self.shape[i]  # pre_dim
     self = self.contiguous()
-    dtype = torch.float32 if half_to_float else self.dtype
-    if tuple(out.shape) != tuple(self.shape):
-        out.resize_(self.shape)
-    if out.dtype != dtype:
-        raise RuntimeError(f"_softmax.out: expected out dtype {dtype}, got {out.dtype}")
-    K = self.numel() // M // N
+    if half_to_float:
+        dtype = torch.float32
+    else:
+        dtype = self.dtype
+    out = torch.empty_like(self, dtype=dtype)
+    K = self.numel() // M // N  # post_dim
 
     with torch_device_fn.device(self.device):
         if K > 1:
@@ -342,24 +322,8 @@ def softmax_out(self, dim, half_to_float=False, *, out):
     return out
 
 
-def softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS SOFTMAX")
-
-    assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
-
-    if self.numel() == 0:
-        out_shape = list(self.shape)
-        out = torch.empty(out_shape, dtype=self.dtype, device=self.device)
-        zero_(out)
-        return out
-
-    dtype = torch.float32 if half_to_float else self.dtype
-    out = torch.empty_like(self, dtype=dtype)
-    return softmax_out(self, dim, half_to_float, out=out)
-
-
-def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
-    logger.debug("GEMS SOFTMAX_BACKWARD_OUT")
+def softmax_backward(grad_output, output, dim, input_dtype):
+    logger.debug("GEMS SOFTMAX VJP")
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
@@ -369,21 +333,16 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
         M *= output.shape[i]
 
     grad_output = grad_output.contiguous()
-    if tuple(grad_input.shape) != tuple(output.shape):
-        grad_input.resize_(output.shape)
-    if grad_input.dtype != input_dtype:
-        raise RuntimeError(
-            f"_softmax_backward_data.out: expected grad_input dtype {input_dtype}, got {grad_input.dtype}"
-        )
+    in_grad = torch.empty_like(output, dtype=input_dtype)
     K = output.numel() // M // N
 
-    with torch_device_fn.device(grad_input.device):
+    with torch_device_fn.device(in_grad.device):
         if K > 1:
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
             softmax_backward_kernel_non_inner[grid](
                 output,
                 grad_output,
-                grad_input,
+                in_grad,
                 M,
                 N,
                 K,
@@ -393,16 +352,8 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
             softmax_backward_kernel_inner[grid](
                 output,
                 grad_output,
-                grad_input,
+                in_grad,
                 M,
                 N,
             )
-    return grad_input
-
-
-def softmax_backward(grad_output, output, dim, input_dtype):
-    logger.debug("GEMS SOFTMAX_BACKWARD")
-    in_grad = torch.empty_like(output, dtype=input_dtype)
-    return softmax_backward_out(
-        grad_output, output, dim, input_dtype, grad_input=in_grad
-    )
+    return in_grad

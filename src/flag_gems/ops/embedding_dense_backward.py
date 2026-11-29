@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -107,7 +93,7 @@ def embedding_dense_backward(
     padding_idx: int,
     scale_grad_by_freq: bool,
 ):
-    logger.debug("GEMS EMBEDDING_DENSE_BACKWARD")
+    logger.debug("GEMS: embedding_dense_backward")
     assert indices.dtype in (
         torch.int32,
         torch.int64,
@@ -117,14 +103,10 @@ def embedding_dense_backward(
         or indices.device.type != flag_gems.device
         or grad_output.device != indices.device
     ):
-        raise ValueError(
-            f"Inputs must be {flag_gems.device} tensors on the same device."
-        )
+        raise ValueError(f"Inputs must be {flag_gems.device} tensors on the same device.")
 
     device = grad_output.device
-    assert (
-        grad_output.dim() >= 2
-    ), "grad_output must have embedding dimension as the last dim."
+    assert grad_output.dim() >= 2, "grad_output must have embedding dimension as the last dim."
 
     D = grad_output.shape[-1]
     go = grad_output.contiguous().view(-1, D)  # (N, D)

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -23,7 +9,7 @@ from flag_gems.ops.all import reduce_all
 from flag_gems.ops.any import reduce_any
 from flag_gems.ops.unique import _unique2
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.libentry import libentry
 
 logger = logging.getLogger(__name__)
@@ -81,8 +67,8 @@ def isin_by_comparation_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -187,8 +173,8 @@ def isin_by_search_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -214,15 +200,11 @@ def isin_by_search(
 ):
     # unique or sort or ravel
     if unique_in0:
-        in0_ravel, unique_order, _ = _unique2(
-            in0, sorted=True, return_inverse=True, return_counts=False
-        )
+        in0_ravel, unique_order, _ = _unique2(in0, sorted=True, return_inverse=True, return_counts=False)
     else:
         in0_ravel = in0.contiguous().ravel()
     if unique_in1:
-        in1_ravel, _, _ = _unique2(
-            in1, sorted=True, return_inverse=False, return_counts=False
-        )
+        in1_ravel, _, _ = _unique2(in1, sorted=True, return_inverse=False, return_counts=False)
     else:
         in1_ravel, _ = torch.sort(in1.ravel())
     # launch kernel func

@@ -1,24 +1,10 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
 import triton
 from triton import language as tl
 
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.shape_utils import c_contiguous_stride
 from flag_gems.utils.tensor_wrapper import StridedBuffer
@@ -55,9 +41,7 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
 
     if output_size is not None and output_size != output_shape[dim]:
         raise RuntimeError(
-            "repeat_interleave: Invalid output_size, expected {} but got {}".format(
-                output_shape[dim], output_size
-            )
+            "repeat_interleave: Invalid output_size, expected {} but got {}".format(output_shape[dim], output_size)
         )
 
     output = torch.empty(output_shape, dtype=inp.dtype, device=inp.device)
@@ -77,10 +61,8 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
 
 
 @triton.jit
-def repeat_interleave_tensor_kernel(
-    repeats_ptr, cumsum_ptr, out_ptr, size, BLOCK_SIZE: tl.constexpr
-):
-    pid = ext.program_id(0)
+def repeat_interleave_tensor_kernel(repeats_ptr, cumsum_ptr, out_ptr, size, BLOCK_SIZE: tl.constexpr):
+    pid = tle.program_id(0)
     mask = pid < size
     cumsum = tl.load(cumsum_ptr + pid, mask, other=0)
     repeats = tl.load(repeats_ptr + pid, mask, other=0)
@@ -99,7 +81,7 @@ def repeat_interleave_tensor(repeats, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_TENSOR")
 
     assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
-    repeats = repeats.contiguous()
+
     cumsum = repeats.cumsum(axis=0)
     result_size = cumsum[-1].item()
 
@@ -139,9 +121,7 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
             )
 
     if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
+        return repeat_interleave_self_int(inp, repeats.item(), dim=dim, output_size=output_size)
     elif repeats.ndim > 1:
         raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
 
@@ -150,12 +130,8 @@ def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
         dim = dim + len(inp_shape)
 
     if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got \
-                repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
+        raise RuntimeError("repeats must have the same size as input along dim, but got \
+                repeats.size(0) = {} and input.size({}) = {}".format(repeats.size(0), dim, inp_shape[dim]))
 
     indices = repeat_interleave_tensor(repeats)
     res = torch.index_select(inp, dim, indices)

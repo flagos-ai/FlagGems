@@ -1,18 +1,5 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
+import os
 
 import torch
 import triton
@@ -21,23 +8,28 @@ import triton.language as tl
 from .. import runtime
 from ..runtime import torch_device_fn
 from ..utils import libentry, libtuner
-from ..utils import triton_lang_extension as ext
+from ..utils import triton_lang_extension as tle
 from .bmm import bmm
-from .copy import copy_
 from .mul import mul
-from .sum import sum_dim
 
 logger = logging.getLogger(__name__)
 
 
 @libentry()
 @libtuner(
-    configs=runtime.get_tuned_config("baddbmm"),
+    configs=(
+        runtime.ops_get_configs("baddbmm", pre_hook=None)
+        if os.environ.get("USE_FLAGTUNE") == "1"
+        else runtime.get_tuned_config("baddbmm")
+    ),
     key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    strategy=(
+        runtime.get_expand_config("baddbmm")["strategy"]
+        if os.environ.get("USE_FLAGTUNE") == "1"
+        else ["align32", "align32", "align32"]
+    ),
     warmup=5,
     rep=10,
-    flagtune_op_name="baddbmm",
 )
 @triton.heuristics(runtime.get_heuristic_config("baddbmm"))
 @triton.jit(do_not_specialize=["alpha", "beta"])
@@ -61,30 +53,27 @@ def baddbmm_kernel(
     bias_batch_stride: tl.constexpr,
     bias_M_stride: tl.constexpr,
     bias_N_stride: tl.constexpr,
-    IS_FP64: tl.constexpr = False,
 ):
     # batch offsets
-    pid_b = ext.program_id(2)
+    pid_b = tle.program_id(2)
     A += pid_b * M * K
     B += pid_b * K * N
     O += pid_b * M * N
     bias += pid_b * bias_batch_stride
 
-    pidx = ext.program_id(0)
-    pidy = ext.program_id(1)
+    pidx = tle.program_id(0)
+    pidy = tle.program_id(1)
 
     if GROUP_M == 1:
         pid_m, pid_n = pidx, pidy
     else:
-        gridx = ext.num_programs(0)
-        gridy = ext.num_programs(1)
+        gridx = tle.num_programs(0)
+        gridy = tle.num_programs(1)
         pid = pidx + pidy * gridx
         num_CTA_per_group = gridy * GROUP_M
         group_id = pid // num_CTA_per_group
         inner_group_id = pid % num_CTA_per_group
-        GROUP_SIZE = tl.where(
-            (group_id * GROUP_M + GROUP_M) > gridx, gridx % GROUP_M, GROUP_M
-        )
+        GROUP_SIZE = tl.where((group_id * GROUP_M + GROUP_M) > gridx, gridx % GROUP_M, GROUP_M)
         pid_m = group_id * GROUP_M + inner_group_id % GROUP_SIZE
         pid_n = inner_group_id // GROUP_SIZE
 
@@ -102,10 +91,7 @@ def baddbmm_kernel(
     o_ptrs = O + offs_m[:, None] * N + offs_n[None, :]
 
     num_iters = tl.cdiv(K, TILE_K)
-    if IS_FP64:
-        accumulator = tl.zeros((TILE_M, TILE_N), dtype=tl.float64)
-    else:
-        accumulator = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
+    accumulator = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
     for _ in range(num_iters):
         if DIVISIBLE_K:
             if DIVISIBLE_M:
@@ -150,60 +136,51 @@ def baddbmm_kernel(
     tl.store(o_ptrs, o, mask=mask_c)
 
 
-def _baddbmm_launch(bias, A, B, beta, alpha, out):
-    batch, M, K = A.shape
-    _, _, N = B.shape
-    A = A.contiguous()
-    B = B.contiguous()
-    bbias = torch.broadcast_to(bias, (batch, M, N)).contiguous()
-    bias_batch_stride = bbias.stride(0)
-    bias_M_stride = bbias.stride(1)
-    bias_N_stride = bbias.stride(-1)
-
-    grid = lambda meta: (
-        triton.cdiv(meta["M"], meta["TILE_M"]),
-        triton.cdiv(meta["N"], meta["TILE_N"]),
-        batch,
-    )
-    with torch_device_fn.device(A.device):
-        baddbmm_kernel[grid](
-            A,
-            B,
-            out,
-            bbias,
-            alpha,
-            beta,
-            M,
-            N,
-            K,
-            bias_batch_stride=bias_batch_stride,
-            bias_M_stride=bias_M_stride,
-            bias_N_stride=bias_N_stride,
-        )
-
-
 class BaddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, bias, A, B, beta, alpha):
-        logger.debug("GEMS BADDBMM_FORWARD")
+        logger.debug("GEMS BADDBMM FORWARD")
 
-        BaddbmmFunction._save_context(ctx, bias, A, B, beta, alpha)
-
-        batch, M, K = A.shape
-        _, _, N = B.shape
-        out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
-        _baddbmm_launch(bias, A, B, beta, alpha, out)
-        return out
-
-    @staticmethod
-    def _save_context(ctx, bias, A, B, beta, alpha):
         ctx.save_for_backward(A, B, bias)
         ctx.alpha = alpha
         ctx.beta = beta
 
+        batch, M, K = A.shape
+        _, _, N = B.shape
+        A = A.contiguous()
+        B = B.contiguous()
+        out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+
+        bbias = torch.broadcast_to(bias, (batch, M, N)).contiguous()
+        bias_batch_stride = bbias.stride(0)
+        bias_M_stride = bbias.stride(1)
+        bias_N_stride = bbias.stride(-1)
+
+        grid = lambda meta: (
+            triton.cdiv(meta["M"], meta["TILE_M"]),
+            triton.cdiv(meta["N"], meta["TILE_N"]),
+            batch,
+        )
+        with torch_device_fn.device(A.device):
+            baddbmm_kernel[grid](
+                A,
+                B,
+                out,
+                bbias,
+                alpha,
+                beta,
+                M,
+                N,
+                K,
+                bias_batch_stride=bias_batch_stride,
+                bias_M_stride=bias_M_stride,
+                bias_N_stride=bias_N_stride,
+            )
+        return out
+
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS BADDBMM_BACKWARD")
+        logger.debug("GEMS BADDBMM BACKWARD")
         A, B, bias = ctx.saved_tensors
 
         grad_A = None
@@ -220,22 +197,6 @@ class BaddbmmFunction(torch.autograd.Function):
 
 
 def compute_bias_grad(d_output, beta, bias):
-    if (
-        d_output.dtype in (torch.float16, torch.bfloat16)
-        and d_output.shape != bias.shape
-    ):
-        bias_shape = (1,) * (d_output.ndim - bias.ndim) + bias.shape
-        dims = [
-            dim
-            for dim, (source, target) in enumerate(zip(d_output.shape, bias_shape))
-            if source != target
-        ]
-        if dims:
-            # Accumulate broadcast axes in FP32 and round only the final bias gradient.
-            grad_bias = sum_dim(d_output, dim=dims, dtype=torch.float32)
-            out = torch.empty(bias.shape, device=bias.device, dtype=bias.dtype)
-            return copy_(out, mul(grad_bias, beta).view(bias.shape))
-
     grad_bias = mul(d_output, beta)
     if grad_bias.shape != bias.shape:
         # Sum over broadcasted dimensions
@@ -273,24 +234,6 @@ def compute_B_grad(A, d_output, alpha):
         mul2 = bmm(A_T, d_output)
         grad_B = mul(mul2, alpha)
     return grad_B
-
-
-def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
-    logger.debug("GEMS BADDBMM_OUT")
-    batch, M, K = A.shape
-    _, _, N = B.shape
-    assert (
-        out.shape == (batch, M, N) and out.dtype == A.dtype
-    ), "Incompatible output shape or dtype for baddbmm.out"
-    _baddbmm_launch(
-        bias.contiguous(),
-        A.contiguous(),
-        B.contiguous(),
-        beta,
-        alpha,
-        out,
-    )
-    return out
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):

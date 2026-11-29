@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -19,10 +5,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
-from flag_gems.utils.random_utils import (
-    philox_backend_seed_offset,
-    uint_to_uniform_float,
-)
+from flag_gems.utils.random_utils import philox_backend_seed_offset, uint_to_uniform_float
 from flag_gems.utils.shape_utils import volume
 
 
@@ -42,9 +25,7 @@ def high_precision_fast_sin_cos(x):
     s_c4 = 2.755731922398589e-6
     s_c5 = -2.505210838544172e-8
 
-    sin_x = x * (
-        s_c0 + x2 * (s_c1 + x2 * (s_c2 + x2 * (s_c3 + x2 * (s_c4 + x2 * s_c5))))
-    )
+    sin_x = x * (s_c0 + x2 * (s_c1 + x2 * (s_c2 + x2 * (s_c3 + x2 * (s_c4 + x2 * s_c5)))))
 
     # --- COS: 6th-order minimax (Q(x²)) ---
     c_c0 = 1.0
@@ -72,13 +53,25 @@ device_ = device
 logger = logging.getLogger(__name__)
 
 
+# @triton.heuristics(runtime.get_heuristic_config("randn"))
+configs = [
+    triton.Config({"BLOCK": 256}, num_warps=8, num_stages=2),
+    triton.Config({"BLOCK": 512}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK": 512}, num_warps=8, num_stages=3),
+    triton.Config({"BLOCK": 1024}, num_warps=4, num_stages=2),
+    triton.Config({"BLOCK": 1024}, num_warps=8, num_stages=3),
+    triton.Config({"BLOCK": 1024}, num_warps=8, num_stages=4),
+]
+
+
+@triton.autotune(configs=configs, key=["N"])
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
 def randn_kernel(
     out_ptr,
     N,
     philox_seed,
     philox_offset,
-    BLOCK: tl.constexpr = 512,
+    BLOCK: tl.constexpr,
 ):
     philox_seed = philox_seed.to(tl.int64)
     philox_offset = philox_offset.to(tl.int64)
@@ -94,12 +87,7 @@ def randn_kernel(
     r3 = uint_to_uniform_float(r3)
     n0, n1 = pair_uniform_to_normal_fast(r0, r1)
     n2, n3 = pair_uniform_to_normal_fast(r2, r3)
-    # `pid * BLOCK * 4` is an int32 product. Above 2**31 elements it wraps to a
-    # negative offset that still satisfies `off < N` for a 64-bit N, so the
-    # store lands 4 GiB before the allocation and the tail is never written.
-    # Compute the store offsets in int64; the philox counter above stays 32-bit
-    # on purpose. See Issue #7269.
-    off_0 = tl.program_id(0).to(tl.int64) * BLOCK * 4 + tl.arange(0, BLOCK)
+    off_0 = tl.program_id(0) * BLOCK * 4 + tl.arange(0, BLOCK)
     off_1 = off_0 + BLOCK
     off_2 = off_1 + BLOCK
     off_3 = off_2 + BLOCK
@@ -119,26 +107,6 @@ def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
         dtype = torch.get_default_dtype()
     if device is None:
         device = torch.device(device_.name)
-
-    # Triton cannot handle complex pointer types on some backends; generate randn
-    # in the underlying real dtype and view as complex.
-    if dtype.is_complex:
-        if dtype == torch.complex32:
-            real_dtype = torch.float16
-        elif dtype == torch.complex64:
-            real_dtype = torch.float32
-        else:  # complex128
-            real_dtype = torch.float64
-        real_size = tuple(size) + (2,)
-        real_out = torch.empty(real_size, device=device, dtype=real_dtype)
-        N = volume(real_size)
-        grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
-        increment = triton.cdiv(N, UNROLL)
-        philox_seed, philox_offset = philox_backend_seed_offset(increment)
-        with torch_device_fn.device(device):
-            randn_kernel[grid_fn](real_out, N, philox_seed, philox_offset)
-        return torch.view_as_complex(real_out.contiguous())
-
     out = torch.empty(size, device=device, dtype=dtype)
     N = volume(size)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)

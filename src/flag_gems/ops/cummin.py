@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from typing import List, Tuple, Union
@@ -22,7 +8,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max
 
 Tensor = torch.Tensor
@@ -32,9 +18,7 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def tl_cummin(input, index, axis=0):
-    return tl.associative_scan(
-        (input, index), axis, ext.minimum_with_index_tie_break_right
-    )
+    return tl.associative_scan((input, index), axis, tle.minimum_with_index_tie_break_right)
 
 
 @triton.jit
@@ -42,7 +26,7 @@ def tl_min_tie_break_right(input, index, axis=None, keep_dims=False):
     return tl.reduce(
         (input, index),
         axis,
-        ext.minimum_with_index_tie_break_right,
+        tle.minimum_with_index_tie_break_right,
         keep_dims=keep_dims,
     )
 
@@ -57,7 +41,7 @@ def add_base_min_kernel(
     n_elements,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
 
@@ -73,9 +57,7 @@ def add_base_min_kernel(
         last_part_min_index_via_min = tl.load(partial_min_indices_ptrs)
 
         final_vals = tl.minimum(out_vals, last_part_min_via_min)
-        final_indices = tl.where(
-            out_vals <= last_part_min_via_min, out_indices, last_part_min_index_via_min
-        )
+        final_indices = tl.where(out_vals <= last_part_min_via_min, out_indices, last_part_min_index_via_min)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 
@@ -94,17 +76,16 @@ def scan_part_min_kernel(
     NEED_PARTIAL: tl.constexpr,
     USE_OUT_INDICES: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
 
     max_value = get_dtype_max(inp.type.element_ty)
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+    if (tl.constexpr(inp_vals.dtype.is_int64()) or tl.constexpr(inp_vals.dtype.is_uint64())) or tl.constexpr(
+        inp_vals.dtype.is_fp64()
+    ):
         inp_vals = inp_vals
     elif tl.constexpr(inp_vals.dtype.is_int()):
         inp_vals = inp_vals.to(tl.int32)
@@ -119,9 +100,7 @@ def scan_part_min_kernel(
 
     if tl.constexpr(NEED_PARTIAL):
         # tl.min do not support min_indices_tie_break_right
-        part_min_via_min, part_min_indices_via_min = tl_min_tie_break_right(
-            inp_vals, in_indices_vals, axis=0
-        )
+        part_min_via_min, part_min_indices_via_min = tl_min_tie_break_right(inp_vals, in_indices_vals, axis=0)
 
     out_ptrs = out + offset
     tl.store(out_ptrs, result, mask=mask)
@@ -146,9 +125,7 @@ def scan_then_fan_col(inp, out, out_indices, n_ele, dtype, use_out_indices=False
     need_partial = True if part_num >= 2 else False
     if need_partial:
         partial_min = torch.empty(part_num, dtype=dtype, device=inp.device)
-        partial_min_indices = torch.empty(
-            part_num, dtype=torch.int64, device=inp.device
-        )
+        partial_min_indices = torch.empty(part_num, dtype=torch.int64, device=inp.device)
     else:
         partial_min = None
         partial_min_indices = None
@@ -178,9 +155,7 @@ def scan_then_fan_col(inp, out, out_indices, n_ele, dtype, use_out_indices=False
             use_out_indices=True,
         )
         with torch_device_fn.device(inp.device):
-            add_base_min_kernel[grid](
-                out, out_indices, partial_min, partial_min_indices, n_ele, BLOCK_SIZE
-            )
+            add_base_min_kernel[grid](out, out_indices, partial_min, partial_min_indices, n_ele, BLOCK_SIZE)
 
 
 @libentry()
@@ -199,9 +174,9 @@ def scan_part_min_abc_kernel(
     NEED_PARTIAL: tl.constexpr,
     USE_OUT_INDICES: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
+    pid_a = tle.program_id(0)
+    pid_b = tle.program_id(1)
+    pid_c = tle.program_id(2)
 
     a_idx = pid_a
     b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -215,10 +190,9 @@ def scan_part_min_abc_kernel(
     inp_ptrs = inp + offset
     max_value = get_dtype_max(inp.type.element_ty)
     inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+    if (tl.constexpr(inp_vals.dtype.is_int64()) or tl.constexpr(inp_vals.dtype.is_uint64())) or tl.constexpr(
+        inp_vals.dtype.is_fp64()
+    ):
         inp_vals = inp_vals
     elif tl.constexpr(inp_vals.dtype.is_int()):
         inp_vals = inp_vals.to(tl.int32)
@@ -233,9 +207,7 @@ def scan_part_min_abc_kernel(
 
     if tl.constexpr(NEED_PARTIAL):
         # tl.min do not support min_indices_tie_break_right
-        part_min_via_min, part_min_indices_via_min = tl_min_tie_break_right(
-            inp_vals, in_indices_vals, axis=0
-        )
+        part_min_via_min, part_min_indices_via_min = tl_min_tie_break_right(inp_vals, in_indices_vals, axis=0)
 
     out_ptrs = out + offset
     tl.store(out_ptrs, result, mask=mask)
@@ -263,9 +235,9 @@ def add_base_min_abc_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
+    pid_a = tle.program_id(0)
+    pid_b = tle.program_id(1)
+    pid_c = tle.program_id(2)
 
     a_idx = pid_a
     b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -289,9 +261,7 @@ def add_base_min_abc_kernel(
         last_part_min_index_via_min = tl.load(partial_min_index_ptrs)
 
         final_vals = tl.minimum(out_vals, last_part_min_via_min)
-        final_indices = tl.where(
-            out_vals <= last_part_min_via_min, out_indices, last_part_min_index_via_min
-        )
+        final_indices = tl.where(out_vals <= last_part_min_via_min, out_indices, last_part_min_index_via_min)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 
@@ -305,9 +275,7 @@ def scan_then_fan(inp, out, out_indices, A, B, C, dtype, use_out_indices=False):
     need_partial = True if part_num >= 2 else False
     if need_partial:
         partial_min = torch.empty(A, part_num, C, dtype=dtype, device=inp.device)
-        partial_min_indices = torch.empty(
-            A, part_num, C, dtype=torch.int64, device=inp.device
-        )
+        partial_min_indices = torch.empty(A, part_num, C, dtype=torch.int64, device=inp.device)
     else:
         partial_min = None
         partial_min_indices = None
@@ -364,8 +332,8 @@ def scan_part_min_abc_loop_kernel(
     loop_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_c = ext.program_id(1)
+    pid_a = tle.program_id(0)
+    pid_c = tle.program_id(1)
 
     a_idx = pid_a
     c_idx = pid_c
@@ -374,13 +342,9 @@ def scan_part_min_abc_loop_kernel(
 
     # init
     max_value = get_dtype_max(inp.type.element_ty)
-    if tl.constexpr(inp.type.element_ty.is_fp16()) or tl.constexpr(
-        inp.type.element_ty.is_bf16()
-    ):
+    if tl.constexpr(inp.type.element_ty.is_fp16()) or tl.constexpr(inp.type.element_ty.is_bf16()):
         compute_dtype = tl.float32
-    elif tl.constexpr(inp.type.element_ty.is_int8()) or tl.constexpr(
-        inp.type.element_ty.is_int16()
-    ):
+    elif tl.constexpr(inp.type.element_ty.is_int8()) or tl.constexpr(inp.type.element_ty.is_int16()):
         compute_dtype = tl.int32
     else:
         compute_dtype = inp.type.element_ty
@@ -459,7 +423,7 @@ def cummin(
     *,
     out: Union[Tensor, Tuple[Tensor, ...], List[Tensor], None] = None,
 ) -> torch.return_types.cummin:
-    logger.debug("GEMS CUMMIN")
+    logger.debug("GEMS cummin")
     assert dim >= -input.ndim and dim < input.ndim, "Invalid dim"
     shape = input.shape
     dim = dim % input.ndim

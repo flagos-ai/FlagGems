@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -90,40 +76,6 @@ def _get_iinfo_val(
 
 @libentry()
 @triton.jit
-def topk_single_stage_kernel(
-    y_ptr,
-    index_ptr,
-    x_ptr,
-    k: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    DESCENDING: tl.constexpr,
-):
-    cur_batch = tle.program_id(0)
-    x_ptr += cur_batch * N
-    y_ptr += cur_batch * k
-    index_ptr += cur_batch * k
-
-    cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
-
-    pad_val = float("-inf") if DESCENDING else float("inf")
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
-
-    x_val = tl.load(x_ptr + cols, mask=mask, other=pad_val).to(tl.float32)
-    idx_val = tl.where(mask, cols, mask_index_val).to(tl.int32)
-
-    sorted_x, sorted_idx = argsort(x_val, idx_val, dim=0, descending=DESCENDING)
-
-    out_mask = cols < k
-    out_val = sorted_x.to(tl.load(x_ptr).dtype)
-
-    tl.store(y_ptr + cols, out_val, mask=out_mask)
-    tl.store(index_ptr + cols, sorted_idx.to(tl.int64), mask=out_mask)
-
-
-@libentry()
-@triton.jit
 def topk_stage1_kernel(
     y_ptr,
     index_ptr,
@@ -146,26 +98,31 @@ def topk_stage1_kernel(
     cols = tl.arange(0, CHUNK_SIZE)
     mask = (chunk_offset + cols) < N
 
-    mask_val = float("-inf") if DESCENDING else float("inf")
+    mask_val = _get_finfo_val(x_ptr.dtype.element_ty, return_max=not DESCENDING)
     x_val = tl.load(x_ptr + cols, mask=mask, other=mask_val).to(tl.float32)
-    available = mask
-
     for k_idx in range(k):
         if DESCENDING:
             chunk_select_val = tl.max(x_val)
+            chunk_select_idx = tl.argmax(x_val, axis=0)
         else:
             chunk_select_val = tl.min(x_val)
-        is_candidate = available & (x_val == chunk_select_val)
-        candidate_indices = tl.where(is_candidate, cols, CHUNK_SIZE)
-        chunk_select_idx = tl.argmin(candidate_indices, axis=0)
+            chunk_select_idx = tl.argmin(x_val, axis=0)
 
         tl.store(y_ptr + k_idx, chunk_select_val)
         tl.store(index_ptr + k_idx, chunk_select_idx + chunk_offset)
+
         if DESCENDING:
-            x_val = tl.where(cols == chunk_select_idx, float("-inf"), x_val)
+            x_val = tl.where(
+                cols == chunk_select_idx,
+                _get_finfo_val(tl.float32, return_max=False),
+                x_val,
+            )
         else:
-            x_val = tl.where(cols == chunk_select_idx, float("inf"), x_val)
-        available = available & (cols != chunk_select_idx)
+            x_val = tl.where(
+                cols == chunk_select_idx,
+                _get_finfo_val(tl.float32, return_max=True),
+                x_val,
+            )
 
 
 """
@@ -187,22 +144,13 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
 
     # slice left/right with 'stride' 2**(n_dims - i - 1)
     mask = core.arange(0, 2)[None, :, None]
-
-    y_left_val = core.where(mask == 0, y, 0.0)
-    y_right_val = core.where(mask == 1, y, 0.0)
-    left = core.broadcast_to(tl.sum(y_left_val, 1)[:, None, :], shape).to(x.dtype)
-    right = core.broadcast_to(tl.sum(y_right_val, 1)[:, None, :], shape).to(x.dtype)
+    left = core.broadcast_to(tl.sum(y * (1 - mask), 1)[:, None, :], shape).to(x.dtype)
+    right = core.broadcast_to(tl.sum(y * mask, 1)[:, None, :], shape).to(x.dtype)
     left = core.reshape(left, x.shape)
     right = core.reshape(right, x.shape)
 
-    idx_left_val = core.where(mask == 0, y_idx, 0)
-    idx_right_val = core.where(mask == 1, y_idx, 0)
-    left_idx = core.broadcast_to(tl.sum(idx_left_val, 1)[:, None, :], shape).to(
-        ids.dtype
-    )
-    right_idx = core.broadcast_to(tl.sum(idx_right_val, 1)[:, None, :], shape).to(
-        ids.dtype
-    )
+    left_idx = core.broadcast_to(tl.sum(y_idx * (1 - mask), 1)[:, None, :], shape).to(ids.dtype)
+    right_idx = core.broadcast_to(tl.sum(y_idx * mask, 1)[:, None, :], shape).to(ids.dtype)
     left_idx = core.reshape(left_idx, ids.shape)
     right_idx = core.reshape(right_idx, ids.shape)
 
@@ -245,9 +193,7 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
 
 
 @triton.jit
-def _bitonic_merge(
-    x, ids, stage: core.constexpr, order: core.constexpr, n_dims: core.constexpr
-):
+def _bitonic_merge(x, ids, stage: core.constexpr, order: core.constexpr, n_dims: core.constexpr):
     """
     order_type 0 == ascending
     order_type 1 == descending
@@ -262,9 +208,7 @@ def _bitonic_merge(
     # a stride of 2) at this stage
     if order == 2:
         shape: core.constexpr = [n_outer * 2 ** (n_dims - 1 - stage), 2, 2**stage]
-        flip = core.reshape(
-            core.broadcast_to(core.arange(0, 2)[None, :, None], shape), x.shape
-        )
+        flip = core.reshape(core.broadcast_to(core.arange(0, 2)[None, :, None], shape), x.shape)
     else:
         flip = order
     # perform `stage` rounds of `compare-and-swap`
@@ -301,37 +245,19 @@ def topk_stage2_kernel(
     chunk_index += cur_batch * N
     y_ptr += cur_batch * k
     index_ptr += cur_batch * k
+
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
 
-    pad_val = float("-inf") if DESCENDING else float("inf")
+    mask_val = _get_finfo_val(chunk_x.dtype.element_ty, return_max=not DESCENDING)
     mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
 
-    chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=pad_val).to(tl.float32)
-    chunk_index_val = tl.load(chunk_index + cols, mask=mask, other=mask_index_val).to(
-        tl.int32
-    )
+    chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=mask_val).to(tl.float32)
+    chunk_index_val = tl.load(chunk_index + cols, mask=mask, other=mask_index_val).to(tl.int32)
 
-    # Use iterative selection instead of argsort to avoid NaN from -inf * 0
-    # in the bitonic sort's compare-and-swap (y * mask where mask has 0).
-    available = mask
-    for k_idx in range(k):
-        if DESCENDING:
-            select_val = tl.max(chunk_x_val)
-        else:
-            select_val = tl.min(chunk_x_val)
-        is_candidate = available & (chunk_x_val == select_val)
-        candidate_indices = tl.where(is_candidate, cols, BLOCK_SIZE)
-        select_idx = tl.argmin(candidate_indices, axis=0)
-
-        tl.store(y_ptr + k_idx, select_val)
-        select_global_idx = tl.sum(tl.where(cols == select_idx, chunk_index_val, 0))
-        tl.store(index_ptr + k_idx, select_global_idx)
-        if DESCENDING:
-            chunk_x_val = tl.where(cols == select_idx, float("-inf"), chunk_x_val)
-        else:
-            chunk_x_val = tl.where(cols == select_idx, float("inf"), chunk_x_val)
-        available = available & (cols != select_idx)
+    sorted_chunk_x, sorted_chunk_index = argsort(chunk_x_val, chunk_index_val, 0, descending=DESCENDING)
+    tl.store(y_ptr + cols, sorted_chunk_x, mask=cols < k)
+    tl.store(index_ptr + cols, sorted_chunk_index, mask=cols < k)
 
 
 if HAS_TLE:
@@ -441,9 +367,7 @@ if HAS_TLE:
 
             selected_u = selected_scalar.to(x_utype)
             desired = desired | (selected_u << digit_pos)
-            desired_mask = desired_mask | (
-                tl.full((), RADIX_MASK, dtype=x_utype) << digit_pos
-            )
+            desired_mask = desired_mask | (tl.full((), RADIX_MASK, dtype=x_utype) << digit_pos)
             k_to_find = k_to_find - counts_gt_scalar
 
         thr_key = desired
@@ -472,9 +396,7 @@ if HAS_TLE:
             nv_mma_shared_layout=False,
         )
         tl.store(tle_gpu.gpu.local_ptr(smem_write_count, (0,)), 0)
-        write_count_ptrs = tle_gpu.gpu.local_ptr(
-            smem_write_count, (tl.zeros([BLOCK_N], dtype=tl.int32),)
-        )
+        write_count_ptrs = tle_gpu.gpu.local_ptr(smem_write_count, (tl.zeros([BLOCK_N], dtype=tl.int32),))
 
         for t in tl.range(0, n_tiles):
             offs_n = t * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -486,9 +408,7 @@ if HAS_TLE:
             idx_key = (n_cols - offs_n).to(x_ultype)
             packed = (x_key.to(x_ultype) << 16) | idx_key
             take_gt = mask_n & (x_key > thr_key)
-            pos = tl.atomic_add(
-                write_count_ptrs, one, mask=take_gt, sem="relaxed", scope="cta"
-            )
+            pos = tl.atomic_add(write_count_ptrs, one, mask=take_gt, sem="relaxed", scope="cta")
             write_mask = take_gt & (pos < K_PAD)
             dst_ptrs = tle_gpu.gpu.local_ptr(smem_selected, (pos.to(tl.int32),))
             tl.store(dst_ptrs, packed, mask=write_mask)
@@ -503,9 +423,7 @@ if HAS_TLE:
             idx_key = (n_cols - offs_n).to(x_ultype)
             packed = (x_key.to(x_ultype) << 16) | idx_key
             take_eq = mask_n & (x_key == thr_key)
-            pos = tl.atomic_add(
-                write_count_ptrs, one, mask=take_eq, sem="relaxed", scope="cta"
-            )
+            pos = tl.atomic_add(write_count_ptrs, one, mask=take_eq, sem="relaxed", scope="cta")
             write_mask = take_eq & (pos < K_PAD)
             dst_ptrs = tle_gpu.gpu.local_ptr(smem_selected, (pos.to(tl.int32),))
             tl.store(dst_ptrs, packed, mask=write_mask)
@@ -515,7 +433,7 @@ if HAS_TLE:
         topk = tl.sort(selected_packed, dim=0, descending=True)
         idx_mask = tl.full(topk.shape, (1 << 16) - 1, dtype=topk.dtype)
         idx_raw = (topk & idx_mask).to(tl.uint32)
-        y_indices = (n_cols - idx_raw.to(tl.int32)).to(tl.int64)
+        y_indices = (n_cols - idx_raw.to(tl.int32)).to(tl.int32)
         y_values_raw = (topk >> 16).to(x_utype)
         y_values = _key_to_fpval(y_values_raw).to(x_dtype, bitcast=True)
 
@@ -524,36 +442,6 @@ if HAS_TLE:
         yi_ptrs = Yi + pid * stride_ym + offs_k
         tl.store(yv_ptrs, y_values, mask=mask_k)
         tl.store(yi_ptrs, y_indices, mask=mask_k)
-
-
-# Measured launch overrides for the radix TLE top-k path, kept as data so they
-# are easy to inspect and extend as more shapes are tuned. Keyed by (dtype, k);
-# each value lists (min_topk_elem_cnt, (BLOCK_N, RADIX_BITS, num_warps)) rows,
-# and the row with the largest matching min_topk_elem_cnt is used, so row order
-# does not matter. The base heuristic applies when no row matches. These values
-# were tuned on A100; other architectures fall back to the heuristic until they
-# are tuned and given their own rows.
-_TOPK_RADIX_TLE_TUNED_CONFIGS = {
-    # A100: fp32 k=256 rows with >= 32768 elements are faster with a wider 8-bit
-    # radix pass over 1024-column tiles.
-    (torch.float32, 256): ((32768, (1024, 8, 8)),),
-}
-
-
-def _get_topk_radix_tle_config(x_dtype, topk_elem_cnt, k, k_pad):
-    # Base heuristic, used when no measured override applies.
-    block_n_radix = max(k_pad, min(512, triton.next_power_of_2(topk_elem_cnt)))
-    block_n_radix = min(block_n_radix, 1024)
-    radix_bits = 4
-    num_warps = 4
-
-    best_min = -1
-    for min_elem, config in _TOPK_RADIX_TLE_TUNED_CONFIGS.get((x_dtype, k), ()):
-        if min_elem <= topk_elem_cnt and min_elem > best_min:
-            best_min = min_elem
-            block_n_radix, radix_bits, num_warps = config
-
-    return block_n_radix, radix_bits, num_warps
 
 
 def topk(x, k, dim=-1, largest=True, sorted=True):
@@ -589,17 +477,15 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
         and x.is_cuda
         and x.dtype in (torch.float16, torch.float32, torch.bfloat16)
         and k >= 8
-        and topk_elem_cnt > 128
         and topk_elem_cnt <= 65535
         and triton.next_power_of_2(k) <= 1024
     ):
         k_pad = triton.next_power_of_2(k)
         out_shape = x.shape[:-1] + (k,)
         y_vals = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        y_idx = torch.empty(out_shape, device=x.device, dtype=torch.int64)
-        block_n_radix, radix_bits, num_warps = _get_topk_radix_tle_config(
-            x.dtype, topk_elem_cnt, k, k_pad
-        )
+        y_idx = torch.empty(out_shape, device=x.device, dtype=torch.int32)
+        block_n_radix = max(k_pad, min(512, triton.next_power_of_2(topk_elem_cnt)))
+        block_n_radix = min(block_n_radix, 1024)
 
         x_2d = x.reshape(batch_size, topk_elem_cnt)
         y_vals_2d = y_vals.reshape(batch_size, k)
@@ -615,31 +501,11 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
                 K=k,
                 K_PAD=k_pad,
                 BLOCK_N=block_n_radix,
-                RADIX_BITS=radix_bits,
-                num_warps=num_warps,
+                RADIX_BITS=4,
+                num_warps=4,
                 num_stages=1,
             )
-        return (y_vals, y_idx)
-
-    if topk_elem_cnt < 4096:
-        out_shape = x.shape[:-1] + (k,)
-
-        y_vals = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        y_idx = torch.empty(out_shape, device=x.device, dtype=torch.int64)
-
-        BLOCK_SIZE = triton.next_power_of_2(topk_elem_cnt)
-
-        with torch_device_fn.device(x.device):
-            topk_single_stage_kernel[(batch_size,)](
-                y_vals,
-                y_idx,
-                x,
-                k,
-                topk_elem_cnt,
-                BLOCK_SIZE,
-                descending,
-            )
-        return (y_vals, y_idx)
+        return (y_vals, y_idx.to(torch.int64))
 
     # Note(Zhengzekang): Maybe we should add a heuristic search in selecting a proper chunk size.
     if topk_elem_cnt < 1024:
@@ -654,9 +520,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     chunk_num = triton.cdiv(topk_elem_cnt, chunk_size)
 
     stage1_out = torch.empty(batch_size * chunk_num * k, device=x.device, dtype=x.dtype)
-    stage1_out_idx = torch.empty(
-        batch_size * chunk_num * k, device=x.device, dtype=torch.int64
-    )
+    stage1_out_idx = torch.empty(batch_size * chunk_num * k, device=x.device, dtype=torch.int64)
 
     out_shape = x.shape[:-1] + (k,)
     stage2_out = torch.empty(out_shape, device=x.device, dtype=x.dtype)

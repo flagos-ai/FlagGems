@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -19,13 +5,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry, libtuner
-from flag_gems.utils.device_info import get_device_capability, get_sm_count
 
 logger = logging.getLogger(__name__)
 
 
 def supports_tma():
-    return get_device_capability()[0] >= 9
+    return torch.cuda.get_device_capability()[0] >= 9
 
 
 if hasattr(tl, "make_tensor_descriptor"):
@@ -44,9 +29,7 @@ except ImportError:
 
 
 @triton.jit
-def grouped_launch(
-    pid, m, n, block_m: tl.constexpr, block_n: tl.constexpr, group_m: tl.constexpr
-):
+def grouped_launch(pid, m, n, block_m: tl.constexpr, block_n: tl.constexpr, group_m: tl.constexpr):
     grid_m = tl.cdiv(m, block_m)
     grid_n = tl.cdiv(n, block_n)
 
@@ -188,9 +171,7 @@ def grouped_gemm_tma_kernel(
             loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
             for _ in tl.range(loop_count):
                 tile_idx_in_gemm = tile_idx - last_problem_end
-                tile_m_idx, tile_n_idx = grouped_launch(
-                    tile_idx_in_gemm, gm, gn, BLOCK_M, BLOCK_N, GROUP_M
-                )
+                tile_m_idx, tile_n_idx = grouped_launch(tile_idx_in_gemm, gm, gn, BLOCK_M, BLOCK_N, GROUP_M)
 
                 offs_am = tile_m_idx * BLOCK_M
                 offs_bn = tile_n_idx * BLOCK_N
@@ -260,9 +241,7 @@ def grouped_gemm_kernel(
             loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
             for _ in tl.range(loop_count):
                 tile_idx_in_gemm = tile_idx - last_problem_end
-                tile_m_idx, tile_n_idx = grouped_launch(
-                    tile_idx_in_gemm, gm, gn, BLOCK_M, BLOCK_N, GROUP_M
-                )
+                tile_m_idx, tile_n_idx = grouped_launch(tile_idx_in_gemm, gm, gn, BLOCK_M, BLOCK_N, GROUP_M)
 
                 offs_am = tile_m_idx * BLOCK_M
                 offs_bn = tile_n_idx * BLOCK_N
@@ -324,9 +303,7 @@ def grouped_gemm_kernel(
 
 
 @libentry()
-@libtuner(
-    configs=get_autotune_config(matmul_tma_set_block_size_hook), key=["M", "N", "K"]
-)
+@libtuner(configs=get_autotune_config(matmul_tma_set_block_size_hook), key=["M", "N", "K"])
 @triton.jit
 def grouped_mm_tma_kernel(
     a_desc,
@@ -363,9 +340,7 @@ def grouped_mm_tma_kernel(
             loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
             for _ in tl.range(loop_count):
                 tile_idx_in_gemm = tile_idx - last_problem_end
-                tile_m_idx, tile_n_idx = grouped_launch(
-                    tile_idx_in_gemm, m, N, BLOCK_M, BLOCK_N, GROUP_M
-                )
+                tile_m_idx, tile_n_idx = grouped_launch(tile_idx_in_gemm, m, N, BLOCK_M, BLOCK_N, GROUP_M)
 
                 offs_am = group_start + tile_m_idx * BLOCK_M
                 offs_bn = tile_n_idx * BLOCK_N
@@ -385,9 +360,7 @@ def grouped_mm_tma_kernel(
                 else:
                     offs_cm = offs_am + tl.arange(0, BLOCK_M)
                     offs_cn = offs_bn + tl.arange(0, BLOCK_N)
-                    c_ptrs = (
-                        C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-                    )
+                    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
                     c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
                     tl.store(c_ptrs, c, mask=c_mask)
 
@@ -438,9 +411,7 @@ def grouped_mm_kernel(
             loop_count = (current_problem_end - tile_idx + total_grid - 1) // total_grid
             for _ in tl.range(loop_count):
                 tile_idx_in_gemm = tile_idx - last_problem_end
-                tile_m_idx, tile_n_idx = grouped_launch(
-                    tile_idx_in_gemm, m, N, BLOCK_M, BLOCK_N, GROUP_M
-                )
+                tile_m_idx, tile_n_idx = grouped_launch(tile_idx_in_gemm, m, N, BLOCK_M, BLOCK_N, GROUP_M)
 
                 offs_am = group_start + tile_m_idx * BLOCK_M
                 offs_bn = tile_n_idx * BLOCK_N
@@ -490,9 +461,7 @@ def grouped_mm_kernel(
                 else:
                     offs_cm = offs_am + tl.arange(0, BLOCK_M)
                     offs_cn = offs_bn + tl.arange(0, BLOCK_N)
-                    c_ptrs = (
-                        C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
-                    )
+                    c_ptrs = C + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
                     c_mask = (offs_cm[:, None] < group_end) & (offs_cn[None, :] < N)
                     tl.store(c_ptrs, c, mask=c_mask)
 
@@ -503,7 +472,6 @@ def grouped_mm_kernel(
 
 
 def group_gemm(group_A, group_B, group_C, offs_table, alpha=1, beta=0):
-    logger.debug("GEMS GROUP_GEMM")
     A_addrs = []
     B_addrs = []
     C_addrs = []
@@ -535,7 +503,7 @@ def group_gemm(group_A, group_B, group_C, offs_table, alpha=1, beta=0):
     d_output_ptrs = torch.tensor(out_addrs, device=group_A.device)
     d_g_sizes = torch.tensor(group_sizes, dtype=torch.int32, device=group_A.device)
     d_g_lds = torch.tensor(group_lds, dtype=torch.int32, device=group_A.device)
-    NUM_SMS = get_sm_count()
+    NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
 
     if _support_device_tensor_descriptor and supports_tma():
 
@@ -577,7 +545,6 @@ def group_gemm(group_A, group_B, group_C, offs_table, alpha=1, beta=0):
 
 
 def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS GROUP_MM")
     assert A.dim() == 2
     assert B.dim() == 3
     M, K = A.shape
@@ -586,15 +553,13 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
     strideBK, strideBN = B.stride(1), B.stride(2)
 
     assert num_groups == offs.numel()
-    NUM_SMS = get_sm_count()
+    NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
     C = A.new_empty(M, N)
     if _support_host_tensor_descriptor and supports_tma():
         dummy_block = [1, 1]
 
         a_desc = TensorDescriptor(A, A.shape, A.stride(), dummy_block)
-        b_desc = TensorDescriptor(
-            B, [num_groups * K, N], [strideBK, strideBN], dummy_block
-        )
+        b_desc = TensorDescriptor(B, [num_groups * K, N], [strideBK, strideBN], dummy_block)
         c_desc = TensorDescriptor(C, C.shape, C.stride(), dummy_block)
 
         grouped_mm_tma_kernel[(NUM_SMS,)](

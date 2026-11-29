@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -21,11 +7,7 @@ import torch
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
-from flag_gems.utils.shape_utils import (
-    MemOverlap,
-    has_internal_overlapping,
-    restride_dim,
-)
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping, restride_dim
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +20,7 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("from flag_gems.utils import libentry")
     code.writeline("from flag_gems import runtime")
     code.writeline("import flag_gems")
-    # code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+    # code.writeline("from flag_gems.utils import triton_lang_extension as tle")
     code.newline()
     code.newline()
     return code
@@ -158,29 +140,19 @@ def generate_scatter_kernel(
                     code.writeline(f"cur_idx = cur_idx // shape_{i}")
 
             #   2. Use offsets to scatter
-            code.writeline(
-                "cur_src = tl.load(src_strided + src_offsets, mask=mask, other=0)"
-            )
-            code.writeline(
-                "cur_index = tl.load(index + idx_offsets, mask=mask, other=0)"
-            )
+            code.writeline("cur_src = tl.load(src_strided + src_offsets, mask=mask, other=0)")
+            code.writeline("cur_index = tl.load(index + idx_offsets, mask=mask, other=0)")
             code.writeline("if INT32_OFFSET:")
             with code.indent():
                 code.writeline("cur_index = cur_index.to(tl.int32)")
                 code.writeline("stride_dim = stride_dim.to(tl.int32)")
 
-            code.writeline("# Suppress out-of-bound indices to prevent OOB writes.")
-            code.writeline(
-                "mask = mask & (cur_index >= 0) & (cur_index < inp_size_dim)"
-            )
             code.writeline("dim_offsets = cur_index * stride_dim")
             code.writeline("inp_offsets += dim_offsets")
             code.newline()
             code.writeline("if IS_ADD: ")
             with code.indent():
-                code.writeline(
-                    "tl.atomic_add(out + inp_offsets, cur_src, mask=mask, sem='relaxed')"
-                )
+                code.writeline("tl.atomic_add(out + inp_offsets, cur_src, mask=mask, sem='relaxed')")
             code.writeline("elif IS_MUL: ")
             with code.indent():
                 code.writeline("stop = tl.where(mask, 0, 1).to(tl.int1)")
@@ -188,13 +160,9 @@ def generate_scatter_kernel(
                 code.writeline("while not block_stop:")
                 with code.indent():
                     code.writeline
-                    code.writeline(
-                        "cur_inp = tl.load(out + inp_offsets, mask=mask, other=0)"
-                    )
+                    code.writeline("cur_inp = tl.load(out + inp_offsets, mask=mask, other=0)")
                     code.writeline("res = tl.where(stop, cur_inp, cur_inp * cur_src)")
-                    code.writeline(
-                        "cas_res = tl.atomic_cas(out + inp_offsets, cur_inp, res, sem='relaxed')"
-                    )
+                    code.writeline("cas_res = tl.atomic_cas(out + inp_offsets, cur_inp, res, sem='relaxed')")
                     code.writeline("stop |= cur_inp == cas_res")
                     code.writeline("block_stop = tl.sum(stop.to(tl.int32)) == BLOCK")
 
@@ -345,12 +313,16 @@ class ScatterFunction:
 _scatter_func = ScatterFunction()
 
 
-def _scatter_launch(inp, dim, index, src, reduce, out):
-    """Launch the generated scatter kernel.
+def scatter(inp, dim, index, src, reduce=None):
+    logger.debug("GEMS SCATTER")
+    out = inp.clone()
 
-    ``out`` must have the same shape and layout as ``inp``; it is the buffer the
-    kernel writes (and, for reduce, reads) while ``inp`` only provides strides.
-    """
+    if reduce is not None:
+        assert inp.dtype not in (torch.bfloat16,), "Unsupported operation: reduce scatter bfloat tensors."
+
+    if has_internal_overlapping(out) == MemOverlap.Yes:
+        out = out.contiguous()
+
     src_strided = src.as_strided(index.shape, src.stride())
     inp_restrided = restride_dim(inp, dim, index.shape)
     dim_size = inp.size(dim)
@@ -374,42 +346,35 @@ def _scatter_launch(inp, dim, index, src, reduce, out):
     return out
 
 
-def _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace):
-    """Run a reduce scatter on bfloat16 input through a float32 workspace.
-
-    bfloat16 atomics are not available on every backend, so the reduction is
-    accumulated in float32 (same strategy as ``scatter_add``) and the result is
-    cast back to bfloat16. Numerical kernels are left untouched.
-    See Issue #7828.
-    """
-    work = inp.to(torch.float32)
-    src = src.to(torch.float32)
-    _scatter_launch(work, dim, index, src, reduce, work)
-    if inplace:
-        inp.copy_(work)
-        return inp
-    return work.to(torch.bfloat16)
-
-
-def scatter(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS SCATTER")
-    if reduce is not None and inp.dtype == torch.bfloat16:
-        return _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace=False)
-
-    out = inp.clone()
-    if has_internal_overlapping(out) == MemOverlap.Yes:
-        out = out.contiguous()
-
-    return _scatter_launch(inp, dim, index, src, reduce, out)
-
-
 def scatter_(inp, dim, index, src, reduce=None):
     logger.debug("GEMS SCATTER_")
+    out = inp
+
+    if reduce is not None:
+        assert inp.dtype not in (torch.bfloat16,), "Unsupported operation: reduce scatter bfloat tensors."
+
     assert (
-        has_internal_overlapping(inp) != MemOverlap.Yes
+        has_internal_overlapping(out) != MemOverlap.Yes
     ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
 
-    if reduce is not None and inp.dtype == torch.bfloat16:
-        return _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace=True)
+    src_restrided = src.as_strided(index.shape, src.stride())
+    inp_restrided = restride_dim(inp, dim, index.shape)
+    dim_size = inp.size(dim)
+    dim_stride = inp.stride(dim)
+    N = index.numel()
 
-    return _scatter_launch(inp, dim, index, src, reduce, inp)
+    int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
+    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
+    _scatter_func(
+        src_restrided,
+        index,
+        inp_restrided,
+        out,
+        dim_size,
+        dim_stride,
+        N,
+        reduce,
+        int32_offset=use_int32_offset,
+    )
+
+    return inp

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -20,7 +6,6 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable, libentry
-from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
 logger = logging.getLogger(__name__)
@@ -28,9 +13,7 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.jit
-def masked_select_single_pass_kernel(
-    inp_ptr, mask_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr
-):
+def masked_select_single_pass_kernel(inp_ptr, mask_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp = tl.load(inp_ptr + offsets, mask=offsets < N)
@@ -43,16 +26,13 @@ def masked_select_single_pass_kernel(
 
 def masked_select_single_pass(inp, mask, out, N):
     BLOCK_SIZE = triton.next_power_of_2(N)
-    max_warps = get_codegen_config().max_num_warps_per_cta
     if BLOCK_SIZE <= 512:
         num_warps = 4
     elif BLOCK_SIZE <= 2048:
         num_warps = 8
     else:
-        num_warps = min(16, max_warps)
-    masked_select_single_pass_kernel[(1,)](
-        inp, mask, out, N, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps
-    )
+        num_warps = 16
+    masked_select_single_pass_kernel[(1,)](inp, mask, out, N, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps)
     return out
 
 
@@ -96,9 +76,7 @@ def mask_part_sum_kernel(
         part_sums = tl.load(part_sums_ptr + tl.arange(0, NP_BLOCK), mask=mask)
         final_sum = tl.sum(part_sums, axis=0)
         pre_sums = tl.cumsum(part_sums, axis=0)
-        tl.store(
-            part_sums_ptr + tl.arange(0, NP_BLOCK), pre_sums - part_sums, mask=mask
-        )
+        tl.store(part_sums_ptr + tl.arange(0, NP_BLOCK), pre_sums - part_sums, mask=mask)
         tl.store(part_sums_ptr + np, final_sum)
 
 
@@ -142,14 +120,12 @@ def write_back_kernel(
 
 
 def masked_select(inp, mask):
-    logger.debug("GEMS MASKED_SELECT")
+    logger.debug("GEMS MASKED SELECT")
 
     inp_shape = tuple(inp.shape)
     mask_shape = tuple(mask.shape)
 
-    assert broadcastable(
-        inp_shape, mask_shape
-    ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
+    assert broadcastable(inp_shape, mask_shape), "The shapes of the `mask` and the `input` tensor must be broadcastable"
     inp, mask = torch.broadcast_tensors(inp, mask)
 
     inp = inp.contiguous()
@@ -163,8 +139,7 @@ def masked_select(inp, mask):
     # return mask_select(inp, mask)
 
     BLOCK_SIZE = bracket_next_power_of_2(N, 128, 4096)
-    max_warps = get_codegen_config().max_num_warps_per_cta
-    num_warps = min(16, max_warps, BLOCK_SIZE // 32)
+    num_warps = min(16, BLOCK_SIZE // 32)
 
     # max degree of parallelism
     np = torch_device_fn.get_device_properties(mask.device).multi_processor_count

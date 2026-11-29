@@ -1,24 +1,6 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-import logging
-
 import torch
 import triton
 import triton.language as tl
-
-logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -38,9 +20,7 @@ def _paged_mqa_logits_metadata_kernel(
     mask = offsets < batch_size
 
     # 2. Load effective context lengths from global memory to SRAM
-    ctx_lens = tl.load(
-        context_lens_ptr + offsets * context_lens_stride, mask=mask, other=0
-    )
+    ctx_lens = tl.load(context_lens_ptr + offsets * context_lens_stride, mask=mask, other=0)
 
     # 3. Compute num_segs and mask out-of-bounds
     num_segs = (ctx_lens + split_kv - 1) // split_kv
@@ -73,15 +53,8 @@ def _paged_mqa_logits_metadata_kernel(
     tl.store(schedule_metadata_ptr + out_idx + 1, kv_split_idx)
 
 
-def get_paged_mqa_logits_metadata(
-    context_lens: torch.Tensor, block_size: int, num_sms: int
-) -> torch.Tensor:
-    logger.debug("GEMS GET_PAGED_MQA_LOGITS_METADATA")
-    # DeepGEMM's schedule splits each sequence into KV blocks of `block_size`
-    # (its `block_kv`); the caller passes the paged-cache block size, e.g. 64.
-    # Using a fixed 256 here produced a different partitioning than the
-    # reference for every caller that does not happen to use 256.
-    split_kv = block_size
+def get_paged_mqa_logits_metadata(context_lens: torch.Tensor, block_size: int, num_sms: int) -> torch.Tensor:
+    SPLIT_KV = 256
     device = context_lens.device
 
     # 1. Handle 1D / 2D input
@@ -110,7 +83,7 @@ def get_paged_mqa_logits_metadata(
         effective_context_lens.stride(0),
         schedule_metadata,
         batch_size,
-        split_kv,
+        SPLIT_KV,
         num_sms,
         BLOCK_SIZE=BLOCK_SIZE,
     )

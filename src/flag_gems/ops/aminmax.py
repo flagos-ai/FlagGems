@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -20,41 +6,12 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
 
 logger = logging.getLogger(__name__)
-
-
-@triton.jit
-def _minimum_with_nan(a, b):
-    return tl.minimum(a, b, propagate_nan=tl.PropagateNan.ALL)
-
-
-@triton.jit
-def _maximum_with_nan(a, b):
-    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
-
-
-@triton.jit
-def _reduce_min_with_nan(x):
-    if x.dtype.is_floating():
-        if x.dtype.primitive_bitwidth < 32:
-            x = x.to(tl.float32)
-        return tl.reduce(x, 0, _minimum_with_nan)
-    return tl.min(x, 0)
-
-
-@triton.jit
-def _reduce_max_with_nan(x):
-    if x.dtype.is_floating():
-        if x.dtype.primitive_bitwidth < 32:
-            x = x.to(tl.float32)
-        return tl.reduce(x, 0, _maximum_with_nan)
-    return tl.max(x, 0)
 
 
 @libentry()
@@ -66,7 +23,7 @@ def aminmax_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
 
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
@@ -76,8 +33,8 @@ def aminmax_kernel_1(
     min_val = tl.load(inp_ptrs, mask=mask, other=min_fill)
     max_val = tl.load(inp_ptrs, mask=mask, other=max_fill)
 
-    min_val = _reduce_min_with_nan(min_val)
-    max_val = _reduce_max_with_nan(max_val)
+    min_val = tl.min(min_val)
+    max_val = tl.max(max_val)
 
     min_ptr = min_out + pid
     max_ptr = max_out + pid
@@ -87,9 +44,7 @@ def aminmax_kernel_1(
 
 @libentry()
 @triton.jit
-def aminmax_kernel_2(
-    min_inp, max_inp, min_out, max_out, mid_size, BLOCK_MID: tl.constexpr
-):
+def aminmax_kernel_2(min_inp, max_inp, min_out, max_out, mid_size, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
     min_ptrs = min_inp + offset
     max_ptrs = max_inp + offset
@@ -99,8 +54,8 @@ def aminmax_kernel_2(
     min_val = tl.load(min_ptrs, mask=mask, other=min_fill)
     max_val = tl.load(max_ptrs, mask=mask, other=max_fill)
 
-    min_val = _reduce_min_with_nan(min_val)
-    max_val = _reduce_max_with_nan(max_val)
+    min_val = tl.min(min_val)
+    max_val = tl.max(max_val)
 
     tl.store(min_out, min_val)
     tl.store(max_out, max_val)
@@ -126,7 +81,7 @@ def aminmax_kernel(
     max_value = get_dtype_max(dtype)
 
     # Map the program id to the row of inp it should compute.
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     inp = inp + rows * N
     min_out = min_out + rows
@@ -154,13 +109,6 @@ def aminmax(inp, dim=None, keepdim=False, *, out=None):
 
     if dim is None:
         M = inp.numel()
-        if M == 0:
-            raise RuntimeError(
-                "aminmax(): cannot compute aminmax over an empty dimension "
-                "as the operation has no identity."
-            )
-        # The whole-tensor kernels use flat offsets, so materialize strided views.
-        inp = contiguous(inp)
         block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
         mid_size = triton.cdiv(M, block_size)
         block_mid = triton.next_power_of_2(mid_size)
@@ -191,9 +139,7 @@ def aminmax(inp, dim=None, keepdim=False, *, out=None):
                 M,
                 block_size,
             )
-            aminmax_kernel_2[(1, 1)](
-                min_mid, max_mid, min_out, max_out, mid_size, block_mid
-            )
+            aminmax_kernel_2[(1, 1)](min_mid, max_mid, min_out, max_out, mid_size, block_mid)
         return min_out, max_out
     else:
         if isinstance(dim, int):

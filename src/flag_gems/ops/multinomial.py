@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -27,9 +13,7 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.jit(do_not_specialize=["K", "N", "philox_seed", "philox_offset"])
-def multinomial_with_replacement(
-    cdf_ptr, out_ptr, K, N, philox_seed, philox_offset, NBLOCK: tl.constexpr = 128
-):
+def multinomial_with_replacement(cdf_ptr, out_ptr, K, N, philox_seed, philox_offset, NBLOCK: tl.constexpr = 128):
     # The computation is arranged in a 2d grid of blocks, each producing
     # a batch of samples for a particular distribution.
     #            <------------------- grid.x --------------------->
@@ -40,15 +24,15 @@ def multinomial_with_replacement(
     n = tl.program_id(0) * NBLOCK + tl.arange(0, NBLOCK)
     rv, _, _, _ = uniform(philox_seed, philox_offset, y_off + n)
 
-    # Do a binary search for each random number on the cumulative
-    # probabilities, selecting the leftmost index whose cumulative probability
-    # is strictly greater than the random value (the textbook inverse-CDF
-    # sample). The strict comparison makes zero-probability categories --
-    # including a zero-probability leading category, even when the tossed
-    # random value is zero -- impossible to select, so no perturbation of the
-    # random value is needed. Perturbing it (e.g. rv += eps) would bias
-    # sampling against small-probability categories whose cumulative mass falls
-    # below the perturbation.
+    # Do a binary search for each random number on the cumulative probabilities.
+    # Each random number always selects the leftmost index of the data greater
+    # than or equal to itself. However, this is likely to give a wrong result
+    # in case the first probability is zero which is not expected to selected.
+    # This error happens when the tossed random number is also zero. To avoid
+    # this mistake, we simply perturb random variable with a small number.
+    rv += 0.0001
+    rv = tl.where(rv > 0.9999, 0.9999, rv)
+
     cdf_ptr += tl.program_id(1) * K
     start = tl.zeros((NBLOCK,), dtype=tl.int32)
     end = tl.zeros((NBLOCK,), dtype=tl.int32) + K - 1
@@ -56,8 +40,8 @@ def multinomial_with_replacement(
     for _ in range(steps):
         mid = start + (end - start) // 2
         x = tl.load(cdf_ptr + mid, mask=n < N)
-        start = tl.where(x <= rv, mid + 1, start)
-        end = tl.where(x <= rv, end, mid)
+        start = tl.where(x < rv, mid + 1, start)
+        end = tl.where(x < rv, end, mid)
 
     # Returns the last index in case of an overflow
     start = tl.where(start >= K, K - 1, start)
@@ -77,30 +61,16 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
 
     # Sampling without replacement
     if (not with_replacement) or n_samples == 1:
-        # Gumbel-max trick: s = argmax( p / q ) where q ~ Exp(1)
-        # IMPORTANT: Both prob and q must be computed in float32 to avoid:
-        #   1. fp16/bf16 overflow when small q values cause prob/q -> inf
-        #   2. Multiple inf values making topk return duplicate indices
-        prob_f32 = prob.float()
-        if prob_f32 is prob:
-            # Tensor.float() returns the input itself for float32 inputs, so
-            # the in-place clamp below would mutate caller-owned storage.
-            # Clone first to keep multinomial a non-mutating API.
-            prob_f32 = prob_f32.clone()
-        prob_f32.clamp_(min=1e-12)  # avoid 0/q=0 ties for zero-prob categories
-        q = torch.empty(
-            prob.shape, dtype=torch.float32, device=prob.device
-        ).exponential_(1.0)
-        q.clamp_(min=1e-20)  # prevent division overflow
-        s = prob_f32 / q
+        # In case of with_replacement, sampling is approximated by selecing
+        # the top k indices over sorted probabilities with an exponential pertubation
+        # s = argmax( p / q ) where q ~ Exp(1)
+        q = torch.empty_like(prob).exponential_(1.0)
+        s = torch.div(prob, q, out=q)
         if n_samples == 1:
             return torch.argmax(s, dim=-1, keepdim=True).to(torch.int64)
         else:
-            # Use sort instead of topk to avoid potential duplicates from
-            # FlagGems' topk kernel (which uses approximate sorting that can
-            # produce duplicate indices for very close float32 values).
-            _, indices = torch.sort(s, dim=-1, descending=True, stable=True)
-            return indices[..., :n_samples].to(torch.int64)
+            vals, indices = torch.topk(s, n_samples, dim=-1)
+            return indices.to(torch.int64)
 
     cum_prob = normed_cumsum(prob, dim=-1)
 
@@ -115,7 +85,5 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
     increment = n_dist * n_samples
     philox_seed, philox_offset = philox_backend_seed_offset(increment, generator=gen)
     grid = lambda META: (triton.cdiv(n_samples, META["NBLOCK"]), n_dist)
-    multinomial_with_replacement[grid](
-        cum_prob, out, n_categories, n_samples, philox_seed, philox_offset
-    )
+    multinomial_with_replacement[grid](cum_prob, out, n_categories, n_samples, philox_seed, philox_offset)
     return out

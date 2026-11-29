@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 from typing import List, Tuple, Union
 
@@ -61,32 +47,22 @@ def stack_copy_func_kernel_4(
         dim_offset = dim_offset_d
         total_elements = total_elements_d
 
-    block_start = pid_x.to(tl.int64) * BLOCK_X
-    offsets = tl.arange(0, BLOCK_X).to(tl.int64)
+    block_start = pid_x * BLOCK_X
+    offsets = tl.arange(0, BLOCK_X)
+    mask = block_start + offsets < total_elements
+
     idx = block_start + offsets
-    scalar_zero = offsets * 0
-
-    dim_size_out = dim_size_out + scalar_zero
-    dim_prod_post = dim_prod_post + scalar_zero
-    dim_offset = dim_offset + scalar_zero
-    total_elements = total_elements + scalar_zero
-
-    mask = idx < total_elements
 
     pre_idx = idx // dim_prod_post
     post_idx = idx % dim_prod_post
 
-    out_idx = (
-        pre_idx * dim_size_out * dim_prod_post + dim_offset * dim_prod_post + post_idx
-    )
+    out_idx = pre_idx * dim_size_out * dim_prod_post + dim_offset * dim_prod_post + post_idx
 
     data = tl.load(in_ptr + idx, mask=mask)
     tl.store(out_ptr + out_idx, data, mask=mask)
 
 
-def stack(
-    tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
-) -> torch.Tensor:
+def stack(tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0) -> torch.Tensor:
     logger.debug("GEMS STACK")
 
     if len(tensors) == 0:

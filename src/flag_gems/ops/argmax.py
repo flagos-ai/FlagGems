@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -22,7 +8,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_min
 
 logger = logging.getLogger(__name__)
@@ -37,7 +23,7 @@ def argmax_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
@@ -78,13 +64,11 @@ def argmax_kernel_non_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
     k_offset = pid_k * TILE_K + tl.arange(0, TILE_K)
 
-    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(
-        inp.dtype.element_ty == tl.bfloat16
-    ):
+    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(inp.dtype.element_ty == tl.bfloat16):
         cdtype = tl.float32
     else:
         cdtype = inp.dtype.element_ty
@@ -97,9 +81,7 @@ def argmax_kernel_non_inner(
         mask = k_offset < K and n_offset[:, None] < N
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-        local_max, local_argmax = tl.max(
-            inp_vals, 0, return_indices=True, return_indices_tie_break_left=True
-        )
+        local_max, local_argmax = tl.max(inp_vals, 0, return_indices=True, return_indices_tie_break_left=True)
         offset_index = pid_m * K + k_offset
         out_index_ptrs = out_index + offset_index
         mask1 = k_offset < K
@@ -114,9 +96,7 @@ def argmax_kernel_non_inner(
             mask = k_offset < K and n_offset[:, None] < N
             inp_ptrs = inp + offset
             inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-            local_max, local_argmax = tl.max(
-                inp_vals, 0, return_indices=True, return_indices_tie_break_left=True
-            )
+            local_max, local_argmax = tl.max(inp_vals, 0, return_indices=True, return_indices_tie_break_left=True)
             update = local_max > max_values
             max_values = tl.where(update, local_max, max_values)
             argmax_values = tl.where(update, start_n + local_argmax, argmax_values)
@@ -137,7 +117,7 @@ def argmax_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
 
     dtype = inp.type.element_ty
     min_value = get_dtype_min(dtype)
@@ -148,9 +128,7 @@ def argmax_kernel_inner(
         mask = n_offset < N
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-        local_max, local_argmax = tl.max(
-            inp_vals, 0, return_indices=True, return_indices_tie_break_left=True
-        )
+        local_max, local_argmax = tl.max(inp_vals, 0, return_indices=True, return_indices_tie_break_left=True)
         out_index_ptrs = out_index + pid_m
         tl.store(out_index_ptrs, local_argmax)
     else:
@@ -164,14 +142,10 @@ def argmax_kernel_inner(
             offset = pid_m * N + n_offset
             inp_ptrs = inp + offset
             inp_vals = tl.load(inp_ptrs)
-            local_max, local_argmax = tl.max(
-                inp_vals, 0, return_indices=True, return_indices_tie_break_left=True
-            )
+            local_max, local_argmax = tl.max(inp_vals, 0, return_indices=True, return_indices_tie_break_left=True)
             update = local_max > max_values
             max_values = tl.where(update, local_max, max_values)
-            argmax_values = tl.where(
-                update, start_n * TILE_N + local_argmax, argmax_values
-            )
+            argmax_values = tl.where(update, start_n * TILE_N + local_argmax, argmax_values)
 
         if remainder:
             n_offset = loop_time * TILE_N + tl.arange(0, TILE_N)
@@ -179,14 +153,10 @@ def argmax_kernel_inner(
             mask = n_offset < N
             inp_ptrs = inp + offset
             inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-            local_max, local_argmax = tl.max(
-                inp_vals, 0, return_indices=True, return_indices_tie_break_left=True
-            )
+            local_max, local_argmax = tl.max(inp_vals, 0, return_indices=True, return_indices_tie_break_left=True)
             update = local_max > max_values
             max_values = tl.where(update, local_max, max_values)
-            argmax_values = tl.where(
-                update, loop_time * TILE_N + local_argmax, argmax_values
-            )
+            argmax_values = tl.where(update, loop_time * TILE_N + local_argmax, argmax_values)
 
         out_index_ptrs = out_index + pid_m
         tl.store(out_index_ptrs, argmax_values)
