@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import copy
+import hashlib
 import importlib
+import math
 import os
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -85,6 +87,88 @@ def _balanced_grid_partition(num_tiles: int, max_grid_size: int) -> Tuple[int, i
     tiles_per_cta = (num_tiles + initial_ctas - 1) // initial_ctas
     num_ctas = (num_tiles + tiles_per_cta - 1) // tiles_per_cta
     return num_ctas, tiles_per_cta
+
+
+def _pw_fast_tile_size(max_tile_size: int, shape: Sequence[int]) -> Tuple[int, ...]:
+    """Pure-Python equivalent of heuristics_for_tile_size avoiding @triton.jit next_power_of_2."""
+    ndim = len(shape)
+    if ndim == 1:
+        s0 = shape[0]
+        t0 = 1 if s0 <= 1 else (1 << (s0 - 1).bit_length())
+        return (max_tile_size if t0 > max_tile_size else t0,)
+    if ndim == 2:
+        s1 = shape[1]
+        t1 = 1 if s1 <= 1 else (1 << (s1 - 1).bit_length())
+        if t1 > max_tile_size:
+            t1 = max_tile_size
+        rem = max_tile_size // t1
+        if rem <= 1:
+            return (1, t1)
+        s0 = shape[0]
+        t0 = 1 if s0 <= 1 else (1 << (s0 - 1).bit_length())
+        return (rem if t0 > rem else t0, t1)
+    if ndim == 3:
+        s2 = shape[2]
+        t2 = 1 if s2 <= 1 else (1 << (s2 - 1).bit_length())
+        if t2 > max_tile_size:
+            t2 = max_tile_size
+        rem = max_tile_size // t2
+        if rem <= 1:
+            return (1, 1, t2)
+        s1 = shape[1]
+        t1 = 1 if s1 <= 1 else (1 << (s1 - 1).bit_length())
+        if t1 > rem:
+            t1 = rem
+        rem //= t1
+        if rem <= 1:
+            return (1, t1, t2)
+        s0 = shape[0]
+        t0 = 1 if s0 <= 1 else (1 << (s0 - 1).bit_length())
+        return (rem if t0 > rem else t0, t1, t2)
+    tile_sizes = [0] * ndim
+    for i in range(ndim - 1, -1, -1):
+        s = shape[i]
+        t = 1 if s <= 1 else (1 << (s - 1).bit_length())
+        if t > max_tile_size:
+            t = max_tile_size
+        tile_sizes[i] = t
+        max_tile_size //= t
+        if max_tile_size < 1:
+            max_tile_size = 1
+    return tuple(tile_sizes)
+
+
+def _pw_fast_stride_order(strides: Sequence[int]) -> Tuple[int, ...]:
+    """Pure-Python equivalent of stride_order specialized for rank 1/2/3 without lambda/sorted."""
+    n = len(strides)
+    if n == 1:
+        return (0,)
+    if n == 2:
+        a0 = strides[0]
+        if a0 < 0:
+            a0 = -a0
+        a1 = strides[1]
+        if a1 < 0:
+            a1 = -a1
+        return (0, 1) if a0 <= a1 else (1, 0)
+    if n == 3:
+        a0 = strides[0]
+        if a0 < 0:
+            a0 = -a0
+        a1 = strides[1]
+        if a1 < 0:
+            a1 = -a1
+        a2 = strides[2]
+        if a2 < 0:
+            a2 = -a2
+        if a0 <= a1:
+            if a1 <= a2:
+                return (0, 1, 2)
+            return (0, 2, 1) if a0 <= a2 else (2, 0, 1)
+        if a0 <= a2:
+            return (1, 0, 2)
+        return (1, 2, 0) if a1 <= a2 else (2, 1, 0)
+    return tuple(sorted(range(n), key=lambda i: abs(strides[i])))
 
 
 def _broadcast_vec(i, ndim):
@@ -926,7 +1010,11 @@ class WrapperGenerator:
         # ensure Dynamo (used by Trident) can correctly capture scalar args into
         # kernel_side_table. Without it, positional-only args like val0 are not
         # exported and cause "missing runtime argument" errors during import.
-        params.append("*")  # output params must be passed by keyword
+        # For the internal Trident launch helper (include_launch_metadata=True),
+        # keep all arguments positional-or-keyword (no "*") so Trident's
+        # arity-specialized _fast_call path is enabled.
+        if not include_launch_metadata:
+            params.append("*")  # output params must be passed by keyword
 
         out_tensor_type = (
             "torch.Tensor"
@@ -978,64 +1066,69 @@ class WrapperGenerator:
                     ("out", schema.num_output_tensors()),
                 ):
                     for i in range(count):
-                        code.writeline(f"{kind}{i}_strides = {kind}{i}.stride()")
+                        var = f"{kind}{i}"
+                        code.writeline(f"if type({var}) is torch.Tensor:")
+                        with code.indent():
+                            code.writeline(f"{var}_strides = {var}.stride()")
+                            code.writeline(f"{var}_offset = 0")
+                            code.writeline(f"{var}_base = {var}")
+                        code.writeline(f"elif type({var}) is StridedBuffer:")
+                        with code.indent():
+                            code.writeline(f"{var}_strides = {var}._strides")
+                            code.writeline(f"{var}_offset = {var}.offset")
+                            code.writeline(f"{var}_base = {var}._base")
+                        code.writeline("else:")
+                        with code.indent():
+                            code.writeline(f"{var}_strides = {var}.stride()")
+                            code.writeline(
+                                f"{var}_offset = {var}.offset "
+                                f"if isinstance({var}, StridedBuffer) else 0"
+                            )
+                            code.writeline(
+                                f"{var}_base = {var}.unwrap() "
+                                f"if isinstance({var}, StridedBuffer) else {var}"
+                            )
                         if self.config.prefer_block_pointer:
                             code.writeline(
-                                f"{kind}{i}_stride_order = stride_order({kind}{i}_strides)"
+                                f"{var}_stride_order = _pw_fast_stride_order({var}_strides)"
                             )
-                        code.writeline(
-                            f"{kind}{i}_offset = {kind}{i}.offset "
-                            f"if isinstance({kind}{i}, StridedBuffer) else 0"
-                        )
-                        code.writeline(
-                            f"{kind}{i}_base = {kind}{i}.unwrap() "
-                            f"if isinstance({kind}{i}, StridedBuffer) else {kind}{i}"
-                        )
 
-            positional = [
+            call_args = [
                 f"{self.input_name(i)}_base"
                 if (self._use_trident_explicit_layout and schema.is_tensor(i))
                 else self.input_name(i)
                 for i in range(schema.num_inputs())
             ]
-            code.writeline(f"{inner_name}({_cs(positional)},")
-            with code.indent():
-                for i in range(schema.num_output_tensors()):
-                    out_arg = (
-                        f"out{i}_base"
-                        if self._use_trident_explicit_layout
-                        else f"out{i}"
-                    )
-                    code.writeline(f"out{i}={out_arg},")
-                if self._use_trident_explicit_layout:
-                    for kind, count in (
-                        ("in", schema.num_input_tensors()),
-                        ("out", schema.num_output_tensors()),
-                    ):
-                        for i in range(count):
-                            code.writeline(f"{kind}{i}_offset={kind}{i}_offset,")
-                            for j in range(self.ndim):
-                                code.writeline(
-                                    f"{kind}{i}_stride{j}={kind}{i}_strides[{j}],"
-                                )
-                    for j in range(self.ndim):
-                        code.writeline(f"shape{j}=shape[{j}],")
-                if self.config.prefer_block_pointer:
-                    for kind, count in (
-                        ("in", schema.num_input_tensors()),
-                        ("out", schema.num_output_tensors()),
-                    ):
-                        for i in range(count):
-                            for j in range(self.ndim):
-                                value = (
-                                    "0"
-                                    if self.specialize_contiguous_strides
-                                    else f"{kind}{i}_stride_order[{j}]"
-                                )
-                                code.writeline(f"{kind}{i}_stride_order{j}={value},")
+            for i in range(schema.num_output_tensors()):
+                call_args.append(
+                    f"out{i}_base" if self._use_trident_explicit_layout else f"out{i}"
+                )
+            if self._use_trident_explicit_layout:
+                for kind, count in (
+                    ("in", schema.num_input_tensors()),
+                    ("out", schema.num_output_tensors()),
+                ):
+                    for i in range(count):
+                        call_args.append(f"{kind}{i}_offset")
+                        for j in range(self.ndim):
+                            call_args.append(f"{kind}{i}_strides[{j}]")
                 for j in range(self.ndim):
-                    code.writeline(f"tile_size{j}=tile_sizes[{j}],")
-            code.writeline(")")
+                    call_args.append(f"shape[{j}]")
+            if self.config.prefer_block_pointer:
+                for kind, count in (
+                    ("in", schema.num_input_tensors()),
+                    ("out", schema.num_output_tensors()),
+                ):
+                    for i in range(count):
+                        for j in range(self.ndim):
+                            call_args.append(
+                                "0"
+                                if self.specialize_contiguous_strides
+                                else f"{kind}{i}_stride_order[{j}]"
+                            )
+            for j in range(self.ndim):
+                call_args.append(f"tile_sizes[{j}]")
+            code.writeline(f"{inner_name}({_cs(call_args)})")
             self.gen_return(code)
         code.newline()
 
@@ -1079,7 +1172,7 @@ class WrapperGenerator:
             code.writeline(f"tile_sizes = tuple([1] * {self.ndim - 1} + [64])")
         else:
             code.writeline(
-                f"tile_sizes = heuristics_for_tile_size({max_tile_size}, *shape)"
+                f"tile_sizes = _pw_fast_tile_size({max_tile_size}, shape)"
             )
 
     def gen_task_partition(self, code: IndentedBuffer):
@@ -1213,7 +1306,9 @@ class WrapperGenerator:
                 if not with_block_pointer or precomputed_launch_metadata:
                     continue
                 if ndim >= 2:
-                    code.writeline(f"in{i}_stride_order = stride_order(in{i}_strides)")
+                    code.writeline(
+                        f"in{i}_stride_order = _pw_fast_stride_order(in{i}_strides)"
+                    )
                 else:
                     code.writeline(f"in{i}_stride_order = (0,)")
             for i in range(schema.num_output_tensors()):
@@ -1222,7 +1317,7 @@ class WrapperGenerator:
                     continue
                 if ndim >= 2:
                     code.writeline(
-                        f"out{i}_stride_order = stride_order(out{i}_strides)"
+                        f"out{i}_stride_order = _pw_fast_stride_order(out{i}_strides)"
                     )
                 else:
                     code.writeline(f"out{i}_stride_order = (0,)")
@@ -1508,10 +1603,19 @@ class ModuleGenerator:
         extra_imports = {}
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
-                if node.module in ALREADY_IMPORTED:
+                target_module = node.module
+                if node.level > 0:
+                    pkg_parts = module_name.split(".")
+                    if len(pkg_parts) > node.level:
+                        target_module = ".".join(
+                            pkg_parts[: -node.level] + [node.module]
+                        )
+                    else:
+                        continue
+                if target_module in ALREADY_IMPORTED:
                     continue
                 names = {alias.name for alias in node.names}
-                extra_imports.setdefault(node.module, set()).update(names)
+                extra_imports.setdefault(target_module, set()).update(names)
 
         # Collect local @triton.jit functions (without @pointwise_dynamic)
         def _has_decorator(func_node, name):
@@ -1557,6 +1661,10 @@ class ModuleGenerator:
         code.writeline("from flag_gems.utils.tensor_wrapper import StridedBuffer")
         code.writeline("from flag_gems.utils.libentry import libentry")
         code.writeline("from flag_gems.runtime import torch_device_fn")
+        code.writeline(
+            "from flag_gems.utils.pointwise_dynamic import ("
+            "_pw_fast_tile_size, _pw_fast_stride_order)"
+        )
         if self.config.balance_grid:
             code.writeline(
                 "from flag_gems.utils.pointwise_dynamic import _balanced_grid_partition"
@@ -1735,9 +1843,12 @@ class PointwiseDynamicFunction:
         self._promo_cache: dict = {}
         self._trident_contiguous_alloc_overloads: dict = {}
         self._trident_contiguous_out_overloads: dict = {}
+        self._trident_nd_alloc_overloads: dict = {}
         self._unary_alloc_cache: dict = {}
         self._binary_alloc_cache: dict = {}
         self._unary_out_cache: dict = {}
+        self._unary_nd_cache: dict = {}
+        self._binary_nd_cache: dict = {}
         self._skip_trident_alloc_fast_path: bool = (
             not self._tensor_input_indices
             or self._scalar_fn.__name__.find("fill_scalar") != -1
@@ -2212,6 +2323,407 @@ class PointwiseDynamicFunction:
             fast_fn(*args, out0)
         return out0
 
+    def _instantiate_trident_nd_alloc(
+        self,
+        in_dtypes: Tuple[torch.dtype, ...],
+        out_dtypes: Tuple[torch.dtype, ...],
+        scalar_types: Tuple[type, ...],
+        in_ndims: Tuple[int, ...],
+        in_dim_maps: Tuple[Tuple[int, ...], ...],
+        size_sources: Tuple[Tuple[int, int], ...],
+        alloc_mode: Tuple[str, Optional[int]],
+        in_stride_orders: Tuple[Tuple[int, ...], ...],
+        out_stride_order: Tuple[int, ...],
+        tile_sizes: Tuple[int, ...],
+        one_tile: bool,
+        prefer_block_pointer: bool,
+    ):
+        """Generate a single @trident.jit ND entry owning output allocation,
+        dynamic shape/stride extraction, task partitioning, and launch for
+        non-contiguous and broadcast native torch.Tensor inputs."""
+        cache_key = (
+            in_dtypes,
+            out_dtypes,
+            scalar_types,
+            in_ndims,
+            in_dim_maps,
+            size_sources,
+            alloc_mode,
+            in_stride_orders,
+            out_stride_order,
+            tile_sizes,
+            one_tile,
+            prefer_block_pointer,
+        )
+        cached = self._trident_nd_alloc_overloads.get(cache_key)
+        if cached is not None:
+            return cached
+
+        ndim = len(tile_sizes)
+        mat = self.materialize(ndim)
+        jit_fn_name = mat.kernel_info.kernel_name
+        schema = self.fx
+        sig_hash = hashlib.sha1(repr(cache_key).encode()).hexdigest()[:12]
+        wrapper_name = (
+            f"{self._scalar_fn.__name__}_trident_nd{ndim}_alloc_{sig_hash}"
+        )
+        file_name = (
+            f"pointwise_dynamic_{self._scalar_fn_cache_key}_{wrapper_name}"
+            f"{'_bptr' if prefer_block_pointer else '_nobptr'}"
+            f"{'_balanced' if self.config.balance_grid else ''}"
+            f"{'_static' if not self.config.trident_dynamic else ''}"
+            ".py"
+        )
+        file_path = str(code_cache_dir() / file_name)
+
+        code = IndentedBuffer()
+        code.writeline("import torch")
+        code.writeline("import triton")
+        code.writeline("import trident")
+        code.writeline("from flag_gems.runtime import torch_device_fn")
+        if self.config.balance_grid:
+            code.writeline(
+                "from flag_gems.utils.pointwise_dynamic import _balanced_grid_partition"
+            )
+        code.newline()
+
+        decorator = (
+            "@trident.jit"
+            if self.config.trident_dynamic
+            else "@trident.jit(dynamic=False)"
+        )
+        code.writeline(decorator)
+        in_params = [
+            f"{'in' if schema.is_tensor(i) else 'val'}{schema.input_index(i)}"
+            for i in range(schema.num_inputs())
+        ]
+        code.writeline(f"def {wrapper_name}({_cs(in_params)}):")
+        with code.indent():
+            for j, (src_t, src_d) in enumerate(size_sources):
+                code.writeline(f"s{j} = in{src_t}.size({src_d})")
+
+            shape_expr = f"({_tuple_content([f's{j}' for j in range(ndim)])})"
+            alloc_kind, like_t = alloc_mode
+            for out_i, dt in enumerate(out_dtypes):
+                dt_expr = f"torch.{str(dt).removeprefix('torch.')}"
+                if alloc_kind == "like":
+                    code.writeline(
+                        f"out{out_i} = torch.empty_like(in{like_t}, dtype={dt_expr})"
+                    )
+                else:
+                    code.writeline(
+                        f"out{out_i} = torch.empty({shape_expr}, dtype={dt_expr}, device=in0.device)"
+                    )
+
+            num_tasks_expr = " * ".join(f"s{j}" for j in range(ndim))
+            num_tiles_expr = " * ".join(
+                f"triton.cdiv(s{j}, {tile_sizes[j]})" for j in range(ndim)
+            )
+            tile_size_prod = math.prod(tile_sizes)
+            num_warps = heuristics_for_num_warps(tile_size_prod)
+            max_grid_size0 = self.config.max_grid_size[0]
+            code.writeline(f"num_tasks = {num_tasks_expr}")
+            code.writeline(f"num_tiles = {num_tiles_expr}")
+            if one_tile:
+                code.writeline("num_ctas = num_tiles")
+                tiles_per_cta_expr = "1"
+                one_tile_expr = "True"
+            elif self.config.balance_grid:
+                code.writeline(
+                    f"num_ctas, tiles_per_cta = _balanced_grid_partition(num_tiles, {max_grid_size0})"
+                )
+                code.writeline("one_tile_per_cta = tiles_per_cta == 1")
+                tiles_per_cta_expr = "tiles_per_cta"
+                one_tile_expr = "one_tile_per_cta"
+            else:
+                code.writeline(f"num_ctas = {max_grid_size0}")
+                code.writeline(
+                    f"tiles_per_cta = triton.cdiv(num_tiles, {max_grid_size0})"
+                )
+                tiles_per_cta_expr = "tiles_per_cta"
+                one_tile_expr = "False"
+            code.writeline("grid = (num_ctas, 1, 1)")
+
+            out_names = [f"out{i}" for i in range(schema.num_output_tensors())]
+            all_args = list(in_params) + out_names
+            total_tensors = schema.num_input_tensors() + schema.num_output_tensors()
+            zeros = ", ".join(["0"] * total_tensors)
+
+            code.writeline("with torch_device_fn.device(in0.device.index):")
+            with code.indent():
+                code.writeline(f"{jit_fn_name}[grid](")
+                with code.indent():
+                    code.writeline(f"{_cs(all_args)},")
+                    code.writeline(f"{zeros},")
+                    for t_pos in range(schema.num_input_tensors()):
+                        dim_map = in_dim_maps[t_pos]
+                        stride_exprs = ", ".join(
+                            "0" if m < 0 else f"in{t_pos}.stride({m})" for m in dim_map
+                        )
+                        code.writeline(f"{stride_exprs},")
+                        if prefer_block_pointer:
+                            order_exprs = ", ".join(
+                                str(o) for o in in_stride_orders[t_pos]
+                            )
+                            code.writeline(f"{order_exprs},")
+                    for o_pos in range(schema.num_output_tensors()):
+                        stride_exprs = ", ".join(
+                            f"out{o_pos}.stride({j})" for j in range(ndim)
+                        )
+                        code.writeline(f"{stride_exprs},")
+                        if prefer_block_pointer:
+                            order_exprs = ", ".join(str(o) for o in out_stride_order)
+                            code.writeline(f"{order_exprs},")
+                    shape_args = ", ".join(f"s{j}" for j in range(ndim))
+                    code.writeline(f"{shape_args},")
+                    code.writeline("num_tasks,")
+                    code.writeline(f"tiles_per_cta={tiles_per_cta_expr},")
+                    for j in range(ndim):
+                        code.writeline(f"tile_size{j}={tile_sizes[j]},")
+                    code.writeline(f"one_tile_per_cta={one_tile_expr},")
+                    code.writeline(f"num_warps={num_warps},")
+                code.writeline(")")
+            code.writeline(f"return {_cs(out_names)}")
+
+        write_atomic(file_path, code.getvalue())
+        spec = importlib.util.spec_from_file_location(
+            f"_gen_trident_nd{ndim}_{self._scalar_fn_cache_key}_{sig_hash}",
+            file_path,
+        )
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        m.__dict__[jit_fn_name] = mat.entry
+        overload = getattr(m, wrapper_name)
+        self._trident_nd_alloc_overloads[cache_key] = overload
+        return overload
+
+    def _try_trident_nd_fast_path(self, args):
+        """Fast path for non-contiguous and broadcast native torch.Tensor calls
+        when enable_trident_jit is active and no out= is passed."""
+        if (
+            self._skip_trident_alloc_fast_path
+            or self.config.prefer_1d_tile
+            or len(args) != self._num_inputs
+            or (self._capture_output_pool and self._is_capturing())
+        ):
+            return None
+
+        t_indices = self._tensor_input_indices
+        n_tensors = len(t_indices)
+        t0 = args[t_indices[0]]
+        if (
+            type(t0) is not torch.Tensor
+            or t0.is_complex()
+            or t0.device.type == "cpu"
+        ):
+            return None
+        device0 = t0.device
+
+        # Validate remaining tensor inputs & collect shapes/dtypes
+        if n_tensors == 1:
+            ndim = t0.ndim
+            if ndim == 0 or ndim > 4:
+                return None
+            task_shape = t0.shape
+            task_numel = t0.numel()
+            if task_numel == 0 or task_numel > self._int32_max:
+                return None
+            in_ndims = (ndim,)
+            in_dim_maps = (tuple(range(ndim)),)
+            size_sources = tuple((0, j) for j in range(ndim))
+            in_dtypes = (t0.dtype,)
+            t_list = (t0,)
+            like_t = 0
+        else:
+            t_list_mut = [t0]
+            in_dtypes_mut = [t0.dtype]
+            in_ndims_mut = [t0.ndim]
+            max_ndim = t0.ndim
+            for idx in t_indices[1:]:
+                ti = args[idx]
+                if (
+                    type(ti) is not torch.Tensor
+                    or ti.device != device0
+                    or ti.is_complex()
+                ):
+                    return None
+                t_list_mut.append(ti)
+                in_dtypes_mut.append(ti.dtype)
+                d = ti.ndim
+                in_ndims_mut.append(d)
+                if d > max_ndim:
+                    max_ndim = d
+            ndim = max_ndim
+            if ndim == 0 or ndim > 4:
+                return None
+
+            # Compute right-aligned broadcast task_shape & dim_maps
+            task_shape_list = [1] * ndim
+            size_sources_list = [None] * ndim
+            for t_pos, ti in enumerate(t_list_mut):
+                ti_shape = ti.shape
+                offset = ndim - in_ndims_mut[t_pos]
+                for src_d, sz in enumerate(ti_shape):
+                    j = offset + src_d
+                    cur = task_shape_list[j]
+                    if cur == 1:
+                        task_shape_list[j] = sz
+                        size_sources_list[j] = (t_pos, src_d)
+                    elif sz != 1 and sz != cur:
+                        return None
+            task_shape = tuple(task_shape_list)
+            task_numel = 1
+            for sz in task_shape:
+                task_numel *= sz
+            if task_numel == 0 or task_numel > self._int32_max:
+                return None
+
+            like_t = None
+            for t_pos, ti in enumerate(t_list_mut):
+                if ti.shape == task_shape:
+                    like_t = t_pos
+                    break
+            if like_t is not None:
+                size_sources = tuple((like_t, j) for j in range(ndim))
+            else:
+                size_sources = tuple(size_sources_list)
+
+            in_dim_maps_mut = []
+            for t_pos, ti in enumerate(t_list_mut):
+                ti_shape = ti.shape
+                ti_ndim = in_ndims_mut[t_pos]
+                offset = ndim - ti_ndim
+                dm = []
+                for j in range(ndim):
+                    src_d = j - offset
+                    if src_d < 0 or (ti_shape[src_d] == 1 and task_shape[j] > 1):
+                        dm.append(-1)
+                    else:
+                        dm.append(src_d)
+                in_dim_maps_mut.append(tuple(dm))
+            in_dim_maps = tuple(in_dim_maps_mut)
+            in_ndims = tuple(in_ndims_mut)
+            in_dtypes = tuple(in_dtypes_mut)
+            t_list = tuple(t_list_mut)
+
+        # Validate scalar inputs
+        if self._scalar_input_indices:
+            scalar_types_list = []
+            for i in self._scalar_input_indices:
+                v = args[i]
+                tv = type(v)
+                if isinstance(v, (torch.Tensor, complex)):
+                    return None
+                if tv is int and not (
+                    -9223372036854775808 <= v <= 9223372036854775807
+                ):
+                    return None
+                scalar_types_list.append(tv)
+            for i, expected_dt in self._expected_scalar_dtypes:
+                if not isinstance(args[i], expected_dt):
+                    return None
+            scalar_types = tuple(scalar_types_list)
+            promo_key = tuple(
+                args[i].dtype if self.fx.is_tensor(i) else type(args[i])
+                for i in range(self._num_inputs)
+            )
+        else:
+            scalar_types = ()
+            promo_key = in_dtypes[0] if n_tensors == 1 else in_dtypes
+
+        out_dtypes = self._promo_cache.get(promo_key)
+        if out_dtypes is None:
+            computed = []
+            for i in range(self._num_outputs):
+                *arg_indices, method = self.fx._promotion_methods[i]
+                _, dtype = type_promotion(
+                    *(args[j] for j in arg_indices), type_promotion=method
+                )
+                computed.append(dtype)
+            out_dtypes = tuple(computed)
+            self._promo_cache[promo_key] = out_dtypes
+        if any(dt.is_complex for dt in out_dtypes):
+            return None
+
+        tile_sizes = _pw_fast_tile_size(self._max_tile_size, task_shape)
+        num_tiles = 1
+        for j in range(ndim):
+            s = task_shape[j]
+            t = tile_sizes[j]
+            num_tiles *= (s + t - 1) // t
+        one_tile = (not self.config.balance_grid) and (
+            num_tiles <= self.config.max_grid_size[0]
+        )
+
+        # Determine output allocation mode and guaranteed stride order
+        c_order = tuple(range(ndim - 1, -1, -1))
+        if like_t is not None:
+            lt = t_list[like_t]
+            if lt.is_contiguous():
+                alloc_mode = ("like", like_t)
+                out_order = c_order
+            else:
+                lt_strides = lt.stride()
+                if (
+                    all(s > 0 for s in lt_strides)
+                    and all(sz > 1 for sz in task_shape)
+                    and len(set(lt_strides)) == ndim
+                ):
+                    alloc_mode = ("like", like_t)
+                    out_order = _pw_fast_stride_order(lt_strides)
+                else:
+                    alloc_mode = ("empty", None)
+                    out_order = c_order
+        else:
+            alloc_mode = ("empty", None)
+            out_order = c_order
+
+        prefer_block_pointer = self.config.prefer_block_pointer
+        if prefer_block_pointer:
+            in_orders_mut = []
+            for t_pos, ti in enumerate(t_list):
+                dm = in_dim_maps[t_pos]
+                ti_strides = ti.stride()
+                eff_strides = tuple(0 if m < 0 else ti_strides[m] for m in dm)
+                in_orders_mut.append(_pw_fast_stride_order(eff_strides))
+            in_stride_orders = tuple(in_orders_mut)
+            out_stride_order = out_order
+        else:
+            in_stride_orders = ()
+            out_stride_order = ()
+
+        cache_key = (
+            in_dtypes,
+            out_dtypes,
+            scalar_types,
+            in_ndims,
+            in_dim_maps,
+            size_sources,
+            alloc_mode,
+            in_stride_orders,
+            out_stride_order,
+            tile_sizes,
+            one_tile,
+            prefer_block_pointer,
+        )
+        fast_fn = self._trident_nd_alloc_overloads.get(cache_key)
+        if fast_fn is None:
+            fast_fn = self._instantiate_trident_nd_alloc(
+                in_dtypes,
+                out_dtypes,
+                scalar_types,
+                in_ndims,
+                in_dim_maps,
+                size_sources,
+                alloc_mode,
+                in_stride_orders,
+                out_stride_order,
+                tile_sizes,
+                one_tile,
+                prefer_block_pointer,
+            )
+        return fast_fn, fast_fn(*args)
+
     def _call_real_impl(self, *args, **kwargs):
         """Single entry point for real kernel invocation."""
         if self.config.enable_trident_jit:
@@ -2271,6 +2783,23 @@ class PointwiseDynamicFunction:
                             fast_out = self._try_trident_contiguous_fast_path(args)
                             if fast_out is not None:
                                 return fast_out
+                    elif type(t0) is torch.Tensor and t0.device.type != "cpu":
+                        und_key = (
+                            t0.dtype,
+                            t0.shape,
+                            t0.stride(),
+                            self.config.prefer_block_pointer,
+                        )
+                        fast_fn = self._unary_nd_cache.get(und_key)
+                        if fast_fn is not None:
+                            return fast_fn(t0)
+                        nd_res = self._try_trident_nd_fast_path(args)
+                        if nd_res is not None:
+                            fn, fast_out = nd_res
+                            if len(self._unary_nd_cache) >= 512:
+                                self._unary_nd_cache.clear()
+                            self._unary_nd_cache[und_key] = fn
+                            return fast_out
                 elif (
                     (self._is_binary_two_tensors or self._is_binary_tensor_plus_scalar)
                     and not self._skip_trident_alloc_fast_path
@@ -2351,14 +2880,51 @@ class PointwiseDynamicFunction:
                             fast_out = self._try_trident_contiguous_fast_path(args)
                             if fast_out is not None:
                                 return fast_out
-                    else:
-                        fast_out = self._try_trident_contiguous_fast_path(args)
-                        if fast_out is not None:
-                            return fast_out
+                    elif (
+                        type(t0) is torch.Tensor
+                        and type(t1) is torch.Tensor
+                        and t0.device == t1.device
+                        and t0.device.type != "cpu"
+                    ):
+                        s_ok = True
+                        s_type = None
+                        if self._is_binary_tensor_plus_scalar:
+                            s = args[2]
+                            s_type = type(s)
+                            if s_type is int:
+                                s_ok = (
+                                    -9223372036854775808 <= s <= 9223372036854775807
+                                )
+                            elif s_type is not float and s_type is not bool:
+                                s_ok = False
+                        if s_ok:
+                            bnd_key = (
+                                t0.dtype,
+                                t1.dtype,
+                                s_type,
+                                t0.shape,
+                                t0.stride(),
+                                t1.shape,
+                                t1.stride(),
+                                self.config.prefer_block_pointer,
+                            )
+                            fast_fn = self._binary_nd_cache.get(bnd_key)
+                            if fast_fn is not None:
+                                return fast_fn(*args)
+                            nd_res = self._try_trident_nd_fast_path(args)
+                            if nd_res is not None:
+                                fn, fast_out = nd_res
+                                if len(self._binary_nd_cache) >= 512:
+                                    self._binary_nd_cache.clear()
+                                self._binary_nd_cache[bnd_key] = fn
+                                return fast_out
                 else:
                     fast_out = self._try_trident_contiguous_fast_path(args)
                     if fast_out is not None:
                         return fast_out
+                    nd_res = self._try_trident_nd_fast_path(args)
+                    if nd_res is not None:
+                        return nd_res[1]
             elif len(kwargs) == 1:
                 out0 = kwargs.get("out0")
                 if out0 is not None:
@@ -2712,13 +3278,40 @@ class PointwiseDynamicFunction:
                 )
         in_tensors = [item for i, item in enumerate(args) if schema.is_tensor(i)]
 
-        # output dtype promotions
-        outputs_dtypes_for_allocation = []
-        for i in outputs_that_need_allocation:
-            *arg_indices, method = schema._promotion_methods[i]
-            promote_args = (args[j] for j in arg_indices)
-            _, dtype = type_promotion(*promote_args, type_promotion=method)
-            outputs_dtypes_for_allocation.append(dtype)
+        # output dtype promotions (reuse _promo_cache for standard tensor/scalar calls)
+        if len(outputs_that_need_allocation) == self._num_outputs and all(
+            (type(a) is torch.Tensor)
+            if schema.is_tensor(idx)
+            else (type(a) in (int, float, bool))
+            for idx, a in enumerate(args)
+        ):
+            if self._is_unary_single_tensor:
+                promo_key = args[0].dtype
+            elif self._is_binary_two_tensors:
+                promo_key = (args[0].dtype, args[1].dtype)
+            else:
+                promo_key = tuple(
+                    args[idx].dtype if schema.is_tensor(idx) else type(args[idx])
+                    for idx in range(len(args))
+                )
+            cached_dtypes = self._promo_cache.get(promo_key)
+            if cached_dtypes is not None:
+                outputs_dtypes_for_allocation = list(cached_dtypes)
+            else:
+                outputs_dtypes_for_allocation = []
+                for i in outputs_that_need_allocation:
+                    *arg_indices, method = schema._promotion_methods[i]
+                    promote_args = (args[j] for j in arg_indices)
+                    _, dtype = type_promotion(*promote_args, type_promotion=method)
+                    outputs_dtypes_for_allocation.append(dtype)
+                self._promo_cache[promo_key] = tuple(outputs_dtypes_for_allocation)
+        else:
+            outputs_dtypes_for_allocation = []
+            for i in outputs_that_need_allocation:
+                *arg_indices, method = schema._promotion_methods[i]
+                promote_args = (args[j] for j in arg_indices)
+                _, dtype = type_promotion(*promote_args, type_promotion=method)
+                outputs_dtypes_for_allocation.append(dtype)
 
         tensors = out_tensors + in_tensors
         specialize_contiguous_strides = False

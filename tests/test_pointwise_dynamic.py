@@ -88,12 +88,12 @@ def test_pointwise_stride_codegen(enabled, dynamic, use_block_pointer):
         assert "def wrapper_launch(" not in source
     elif use_block_pointer:
         outer, inner = source.split("@trident.jit", 1)
-        assert "stride_order(" in outer
-        assert "heuristics_for_tile_size(" in outer
-        assert "stride_order(" not in inner
-        assert "heuristics_for_tile_size(" not in inner
-        assert "shape = out0.shape" in inner
-        assert "in0_strides = in0.stride()" in inner
+        assert "_pw_fast_stride_order(" in outer
+        assert "_pw_fast_tile_size(" in outer
+        assert "_pw_fast_stride_order(" not in inner
+        assert "_pw_fast_tile_size(" not in inner
+        assert "in0_offset: int" in inner
+        assert "shape = (shape0, shape1,)" in inner
         decorator = "@trident.jit\n" if dynamic else "@trident.jit(dynamic=False)"
         assert decorator in source
 
