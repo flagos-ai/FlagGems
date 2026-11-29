@@ -287,6 +287,11 @@ class KernelGenerator:
         self.name = name
         self.config = config
         self.specialize_contiguous_strides = specialize_contiguous_strides
+        self._use_trident_explicit_layout = (
+            self.config.enable_trident_jit
+            and not self.specialize_contiguous_strides
+            and self.ndim > 0
+        )
 
         self.fn_name = scalar_fn.__name__
         self.fn_module = scalar_fn.__module__
@@ -347,6 +352,20 @@ class KernelGenerator:
                     f"out{output_tensor_index}_ptr: tl.tensor, # of tl.pointer_type"
                 )
                 output_tensor_index += 1
+
+            # Explicit element offsets for general ND Trident kernels so
+            # StridedBuffer views (including negative-stride flip) pass their
+            # real base torch.Tensor and an integer offset instead of a custom
+            # Python wrapper object.
+            if self._use_trident_explicit_layout:
+                offset_args = _cs(
+                    [f"in{i}_offset: int" for i in range(schema.num_input_tensors())]
+                    + [
+                        f"out{i}_offset: int"
+                        for i in range(schema.num_output_tensors())
+                    ]
+                )
+                code.writeline(f"{offset_args}, # element offsets")
 
             # signature: strides, for each tensor arguments
             ndim = self.ndim
@@ -685,6 +704,11 @@ class KernelGenerator:
             return code
 
         with code.indent():
+            if self._use_trident_explicit_layout:
+                for i in range(self.fx.num_input_tensors()):
+                    code.writeline(f"in{i}_ptr = in{i}_ptr + in{i}_offset")
+                for i in range(self.fx.num_output_tensors()):
+                    code.writeline(f"out{i}_ptr = out{i}_ptr + out{i}_offset")
             code.writeline("pid = tl.program_id(0).to(tl.int64)")
             self.gen_num_tiles(code)
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
@@ -711,6 +735,11 @@ class KernelGenerator:
             return code
 
         with code.indent():
+            if self._use_trident_explicit_layout:
+                for i in range(self.fx.num_input_tensors()):
+                    code.writeline(f"in{i}_ptr = in{i}_ptr + in{i}_offset")
+                for i in range(self.fx.num_output_tensors()):
+                    code.writeline(f"out{i}_ptr = out{i}_ptr + out{i}_offset")
             code.writeline("pid = tl.program_id(0).to(tl.int64)")
             self.gen_num_tiles(code)
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
@@ -835,6 +864,11 @@ class WrapperGenerator:
         self.name = name
         self.config = config
         self.specialize_contiguous_strides = specialize_contiguous_strides
+        self._use_trident_explicit_layout = (
+            self.config.enable_trident_jit
+            and not self.specialize_contiguous_strides
+            and self.ndim > 0
+        )
 
     def input_name(self, i):
         is_tensor = self.fx.is_tensor(i)
@@ -863,9 +897,12 @@ class WrapperGenerator:
         params: List[str] = []
         for i in range(schema.num_inputs()):
             if schema.is_tensor(i):
-                params.append(
-                    f"{self.input_name(i)}: Union[torch.Tensor, StridedBuffer]"
+                tensor_type = (
+                    "torch.Tensor"
+                    if include_launch_metadata
+                    else "Union[torch.Tensor, StridedBuffer]"
                 )
+                params.append(f"{self.input_name(i)}: {tensor_type}")
             else:
                 arg_type = schema.input_type(i)
                 if arg_type is not None:
@@ -891,22 +928,40 @@ class WrapperGenerator:
         # exported and cause "missing runtime argument" errors during import.
         params.append("*")  # output params must be passed by keyword
 
+        out_tensor_type = (
+            "torch.Tensor"
+            if include_launch_metadata
+            else "Union[torch.Tensor, StridedBuffer]"
+        )
         for i in range(schema.num_output_tensors()):
-            params.append(f"{self.output_name(i)}: Union[torch.Tensor, StridedBuffer]")
+            params.append(f"{self.output_name(i)}: {out_tensor_type}")
         if include_launch_metadata:
-            for kind, count in (
-                ("in", schema.num_input_tensors()),
-                ("out", schema.num_output_tensors()),
-            ):
-                for i in range(count):
-                    params.extend(
-                        f"{kind}{i}_stride_order{j}: int" for j in range(self.ndim)
-                    )
+            if self._use_trident_explicit_layout:
+                for kind, count in (
+                    ("in", schema.num_input_tensors()),
+                    ("out", schema.num_output_tensors()),
+                ):
+                    for i in range(count):
+                        params.append(f"{kind}{i}_offset: int")
+                        params.extend(
+                            f"{kind}{i}_stride{j}: int" for j in range(self.ndim)
+                        )
+                params.extend(f"shape{j}: int" for j in range(self.ndim))
+            if self.config.prefer_block_pointer:
+                for kind, count in (
+                    ("in", schema.num_input_tensors()),
+                    ("out", schema.num_output_tensors()),
+                ):
+                    for i in range(count):
+                        params.extend(
+                            f"{kind}{i}_stride_order{j}: int" for j in range(self.ndim)
+                        )
             params.extend(f"tile_size{j}: int" for j in range(self.ndim))
         code.writeline(f"def {name or self.name}({_cs(params)}): ")
 
     def gen_launch_metadata_wrapper(self, code: IndentedBuffer, inner_name: str):
-        """Prepare concrete launch metadata outside the captured graph."""
+        """Prepare concrete launch metadata outside the captured graph and
+        decompose any StridedBuffer into pure torch.Tensor + explicit layout ints."""
         self.gen_signature(code)
         with code.indent():
             schema = self.fx
@@ -917,37 +972,71 @@ class WrapperGenerator:
             with code.indent():
                 self.gen_return(code)
             self.gen_tile_sizes(code)
-            if not self.specialize_contiguous_strides:
+            if self._use_trident_explicit_layout:
                 for kind, count in (
                     ("in", schema.num_input_tensors()),
                     ("out", schema.num_output_tensors()),
                 ):
                     for i in range(count):
                         code.writeline(f"{kind}{i}_strides = {kind}{i}.stride()")
+                        if self.config.prefer_block_pointer:
+                            code.writeline(
+                                f"{kind}{i}_stride_order = stride_order({kind}{i}_strides)"
+                            )
                         code.writeline(
-                            f"{kind}{i}_stride_order = stride_order({kind}{i}_strides)"
+                            f"{kind}{i}_offset = {kind}{i}.offset "
+                            f"if isinstance({kind}{i}, StridedBuffer) else 0"
+                        )
+                        code.writeline(
+                            f"{kind}{i}_base = {kind}{i}.unwrap() "
+                            f"if isinstance({kind}{i}, StridedBuffer) else {kind}{i}"
                         )
 
-            positional = [self.input_name(i) for i in range(schema.num_inputs())]
-            code.writeline(f"return {inner_name}({_cs(positional)},")
+            positional = [
+                f"{self.input_name(i)}_base"
+                if (self._use_trident_explicit_layout and schema.is_tensor(i))
+                else self.input_name(i)
+                for i in range(schema.num_inputs())
+            ]
+            code.writeline(f"{inner_name}({_cs(positional)},")
             with code.indent():
                 for i in range(schema.num_output_tensors()):
-                    code.writeline(f"out{i}=out{i},")
-                for kind, count in (
-                    ("in", schema.num_input_tensors()),
-                    ("out", schema.num_output_tensors()),
-                ):
-                    for i in range(count):
-                        for j in range(self.ndim):
-                            value = (
-                                "0"
-                                if self.specialize_contiguous_strides
-                                else f"{kind}{i}_stride_order[{j}]"
-                            )
-                            code.writeline(f"{kind}{i}_stride_order{j}={value},")
+                    out_arg = (
+                        f"out{i}_base"
+                        if self._use_trident_explicit_layout
+                        else f"out{i}"
+                    )
+                    code.writeline(f"out{i}={out_arg},")
+                if self._use_trident_explicit_layout:
+                    for kind, count in (
+                        ("in", schema.num_input_tensors()),
+                        ("out", schema.num_output_tensors()),
+                    ):
+                        for i in range(count):
+                            code.writeline(f"{kind}{i}_offset={kind}{i}_offset,")
+                            for j in range(self.ndim):
+                                code.writeline(
+                                    f"{kind}{i}_stride{j}={kind}{i}_strides[{j}],"
+                                )
+                    for j in range(self.ndim):
+                        code.writeline(f"shape{j}=shape[{j}],")
+                if self.config.prefer_block_pointer:
+                    for kind, count in (
+                        ("in", schema.num_input_tensors()),
+                        ("out", schema.num_output_tensors()),
+                    ):
+                        for i in range(count):
+                            for j in range(self.ndim):
+                                value = (
+                                    "0"
+                                    if self.specialize_contiguous_strides
+                                    else f"{kind}{i}_stride_order[{j}]"
+                                )
+                                code.writeline(f"{kind}{i}_stride_order{j}={value},")
                 for j in range(self.ndim):
                     code.writeline(f"tile_size{j}=tile_sizes[{j}],")
             code.writeline(")")
+            self.gen_return(code)
         code.newline()
 
     def gen_docstring(self, code: IndentedBuffer):
@@ -1031,8 +1120,13 @@ class WrapperGenerator:
     def gen_dynamic_task_partition(self, code: IndentedBuffer):
         """Derive exact launch sizes inside Trident from symbolic tensor shapes."""
         code.writeline("# dynamic task partitioning")
-        self.gen_shape(code)
-        code.writeline("num_tasks = out0.numel()")
+        if self._use_trident_explicit_layout:
+            shape_elems = _cs(f"shape{i}" for i in range(self.ndim))
+            code.writeline(f"shape = ({shape_elems},)")
+            code.writeline("num_tasks = math.prod(shape)")
+        else:
+            self.gen_shape(code)
+            code.writeline("num_tasks = out0.numel()")
         code.writeline("if num_tasks == 0:")
         with code.indent():
             self.gen_return(code)
@@ -1110,24 +1204,28 @@ class WrapperGenerator:
         ndim = self.ndim
 
         with_block_pointer = self.config.prefer_block_pointer
+        explicit_layout = precomputed_launch_metadata and self._use_trident_explicit_layout
 
         code.writeline("# kernel launch")
-        for i in range(schema.num_input_tensors()):
-            code.writeline(f"in{i}_strides = in{i}.stride()")
-            if not with_block_pointer or precomputed_launch_metadata:
-                continue
-            if ndim >= 2:
-                code.writeline(f"in{i}_stride_order = stride_order(in{i}_strides)")
-            else:
-                code.writeline(f"in{i}_stride_order = (0,)")
-        for i in range(schema.num_output_tensors()):
-            code.writeline(f"out{i}_strides = out{i}.stride()")
-            if not with_block_pointer or precomputed_launch_metadata:
-                continue
-            if ndim >= 2:
-                code.writeline(f"out{i}_stride_order = stride_order(out{i}_strides)")
-            else:
-                code.writeline(f"out{i}_stride_order = (0,)")
+        if not explicit_layout:
+            for i in range(schema.num_input_tensors()):
+                code.writeline(f"in{i}_strides = in{i}.stride()")
+                if not with_block_pointer or precomputed_launch_metadata:
+                    continue
+                if ndim >= 2:
+                    code.writeline(f"in{i}_stride_order = stride_order(in{i}_strides)")
+                else:
+                    code.writeline(f"in{i}_stride_order = (0,)")
+            for i in range(schema.num_output_tensors()):
+                code.writeline(f"out{i}_strides = out{i}.stride()")
+                if not with_block_pointer or precomputed_launch_metadata:
+                    continue
+                if ndim >= 2:
+                    code.writeline(
+                        f"out{i}_stride_order = stride_order(out{i}_strides)"
+                    )
+                else:
+                    code.writeline(f"out{i}_stride_order = (0,)")
 
         code.writeline("with torch_device_fn.device(in0.device.index):")
         with code.indent():
@@ -1145,13 +1243,27 @@ class WrapperGenerator:
 
                 code.writeline(f"{_cs(params)},")
 
+                if explicit_layout:
+                    offset_args = _cs(
+                        [f"in{i}_offset" for i in range(schema.num_input_tensors())]
+                        + [
+                            f"out{i}_offset"
+                            for i in range(schema.num_output_tensors())
+                        ]
+                    )
+                    code.writeline(f"{offset_args}, # element offsets")
+
                 if ndim > 0:
                     for i in range(schema.num_input_tensors()):
                         s = ", ".join(
                             (
                                 "1"
                                 if self.specialize_contiguous_strides
-                                else f"in{i}_strides[{j}]"
+                                else (
+                                    f"in{i}_stride{j}"
+                                    if explicit_layout
+                                    else f"in{i}_strides[{j}]"
+                                )
                             )
                             for j in range(ndim)
                         )
@@ -1173,7 +1285,11 @@ class WrapperGenerator:
                             (
                                 "1"
                                 if self.specialize_contiguous_strides
-                                else f"out{i}_strides[{j}]"
+                                else (
+                                    f"out{i}_stride{j}"
+                                    if explicit_layout
+                                    else f"out{i}_strides[{j}]"
+                                )
                             )
                             for j in range(ndim)
                         )
@@ -1270,9 +1386,9 @@ class WrapperGenerator:
         code.writeline(f"return {return_exprs}")
 
     def codegen_nd_tile(self, code):
-        split_stride_order = (
+        split_stride_order = self._use_trident_explicit_layout or (
             self.config.enable_trident_jit
-            and (self.config.prefer_block_pointer or self.specialize_contiguous_strides)
+            and self.specialize_contiguous_strides
             and self.ndim >= 1
         )
         if split_stride_order:
@@ -1288,7 +1404,8 @@ class WrapperGenerator:
         with code.indent():
             if split_stride_order:
                 self.gen_docstring(code)
-                self.gen_same_shape_check(code)
+                if not self._use_trident_explicit_layout:
+                    self.gen_same_shape_check(code)
                 self.gen_dynamic_task_partition(code)
             else:
                 self.gen_docstring(code)
