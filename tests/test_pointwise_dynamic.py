@@ -14,6 +14,7 @@
 
 import concurrent.futures
 import multiprocessing
+from pathlib import Path
 
 import pytest
 import torch
@@ -51,6 +52,49 @@ if flag_gems.vendor_name == "kunlunxin":
     pytestmark = pytest.mark.skip("Issue #2836: not working")
 
 
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA codegen")
+@pytest.mark.parametrize("runtime_strides", [False, True])
+@pytest.mark.parametrize("explicit_offsets", [False, True])
+@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+def test_pointwise_stride_codegen(runtime_strides, explicit_offsets, use_block_pointer):
+    """Check KernelABI-driven code generation independently of the Trident runtime."""
+    from flag_gems.utils.code_utils import IndentedBuffer
+    from flag_gems.utils.pointwise_dynamic import KernelABI, ModuleGenerator
+
+    config = CodeGenConfig(
+        max_tile_size=1024,
+        max_grid_size=MAX_GRID_SIZES,
+        max_num_warps_per_cta=32,
+        prefer_block_pointer=use_block_pointer,
+        prefer_1d_tile=False,
+    )
+    abi = KernelABI(
+        emit_libentry=not runtime_strides,
+        runtime_strides=runtime_strides,
+        explicit_offsets=explicit_offsets,
+        prefer_block_pointer=use_block_pointer,
+    )
+
+    @triton.jit
+    def scalar_add(x, y):
+        return x + y
+
+    schema = FunctionSchema(num_inputs=2, promotion_methods=[(0, 1, "DEFAULT")])
+    code = IndentedBuffer()
+    ModuleGenerator(
+        schema, scalar_add, 2, "kernel", "wrapper", config, abi=abi
+    ).codegen(code)
+    source = code.getvalue()
+    stride_type = "int" if runtime_strides else "tl.constexpr"
+    for name in ("in0", "in1", "out0"):
+        for dim in range(2):
+            assert f"{name}_stride{dim}: {stride_type}" in source
+    assert ("@libentry()" in source) == (not runtime_strides)
+    assert ("in0_offset: int" in source) == explicit_offsets
+    assert ("in0_ptr = in0_ptr + in0_offset" in source) == explicit_offsets
+    assert "@trident.jit" not in source
+
+
 def test_function_schema_with_non_tensor_input():
     schema = FunctionSchema(
         is_tensor=[True, False, True],
@@ -64,6 +108,59 @@ def test_function_schema_with_non_tensor_input():
     assert schema.input_index(0) == 0  # the first input is the first input tensor
     assert schema.input_index(1) == 0  # the second input is the first non tensor input
     assert schema.input_index(2) == 1  # the third input is the second input tensor
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA Trident runtime")
+def test_trident_contiguous_fast_path_flattens_and_preserves_out():
+    pytest.importorskip("trident", reason="Trident runtime is not installed")
+
+    config = CodeGenConfig(
+        max_tile_size=1024,
+        max_grid_size=MAX_GRID_SIZES,
+        max_num_warps_per_cta=32,
+        prefer_block_pointer=False,
+        prefer_1d_tile=False,
+        enable_trident_jit=True,
+        trident_dynamic=False,
+    )
+
+    @pointwise_dynamic(
+        num_inputs=1,
+        promotion_methods=[(0, "DEFAULT")],
+        config=config,
+        enable_trident=True,
+        dynamic=False,
+    )
+    @triton.jit
+    def negate(x):
+        return -x
+
+    x = torch.randn((2, 3, 4), device=flag_gems.device)
+    allocated = negate(x)
+    out = torch.empty_like(x)
+    result = negate(x, out0=out)
+
+    torch.testing.assert_close(allocated, -x)
+    assert allocated.shape == x.shape
+    torch.testing.assert_close(result, -x)
+    assert result is out
+    from flag_gems.utils.pointwise_dynamic import KernelABI
+
+    info = negate.materialize_kernel(
+        1,
+        KernelABI(
+            emit_libentry=False,
+            runtime_strides=False,
+            explicit_offsets=False,
+            specialize_contiguous=True,
+            prefer_block_pointer=False,
+        ),
+    ).kernel_info
+    assert info.ndim == 1
+    source = Path(info.file_path).read_text()
+    assert "in0_stride0: tl.constexpr" in source
+    assert "out0_stride0: tl.constexpr" in source
+    assert "stride_order(" not in source
 
 
 def test_function_schema_mismatch_input_num1():
@@ -1259,3 +1356,59 @@ def test_complex_real_inputs_bypass(dtype):
     alpha = 1.0
     out = add_func(a, b, alpha)
     torch.testing.assert_close(out, a + b * alpha)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA Trident runtime")
+def test_trident_integrated_contiguous_fast_path_semantics():
+    pytest.importorskip("trident", reason="Trident runtime is not installed")
+
+    @pointwise_dynamic(
+        num_inputs=1,
+        promotion_methods=[(0, "DEFAULT")],
+        enable_trident=True,
+        dynamic=True,
+    )
+    @triton.jit
+    def neg_unary(x):
+        return -x
+
+    @pointwise_dynamic(
+        is_tensor=[True, False],
+        promotion_methods=[(0, 1, "DEFAULT")],
+        enable_trident=True,
+        dynamic=True,
+    )
+    @triton.jit
+    def add_scalar(x, alpha):
+        return x + alpha
+
+    for shape in [(44,), (134,), (2048,), (4, 8)]:
+        x = torch.randn(shape, device=flag_gems.device, dtype=torch.float32)
+        y = neg_unary(x)
+        torch.testing.assert_close(y, -x)
+        assert y.shape == x.shape and y.is_contiguous()
+
+        out = torch.empty_like(x)
+        y_out = neg_unary(x, out0=out)
+        assert y_out is out
+        torch.testing.assert_close(y_out, -x)
+
+        x_ip = x.clone()
+        y_ip = neg_unary(x_ip, out0=x_ip)
+        assert y_ip is x_ip
+        torch.testing.assert_close(y_ip, -x)
+
+        out2 = torch.empty_like(x)
+        y_out2 = neg_unary(x, out0=out2)
+        assert y_out2 is out2
+        torch.testing.assert_close(y_out2, -x)
+
+    x0 = torch.empty((0,), device=flag_gems.device, dtype=torch.float32)
+    assert neg_unary(x0).shape == (0,)
+
+    x_nc = torch.randn((8, 16), device=flag_gems.device, dtype=torch.float32).t()
+    torch.testing.assert_close(neg_unary(x_nc), -x_nc)
+
+    xs = torch.randn((128,), device=flag_gems.device, dtype=torch.float32)
+    torch.testing.assert_close(add_scalar(xs, 2), xs + 2)
+    torch.testing.assert_close(add_scalar(xs, 2.5), xs + 2.5)
