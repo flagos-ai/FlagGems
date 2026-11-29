@@ -18,14 +18,13 @@
 There is no ``aten::cholesky_solve_backward`` schema, so this kernel is not
 registered with the dispatcher. It is reached through the ``autograd.Function``
 in ``flag_gems.ops.cholesky_solve``."""
-
 import logging
-
-logger = logging.getLogger(__name__)
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # BK x num_warps grid, the round-7 winner set, extended downwards to BK=1,2 so
 # the low-parallelism shapes (batch=1, k=16) can raise their program count to
