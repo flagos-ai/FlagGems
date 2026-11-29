@@ -77,6 +77,9 @@ def test_conv_depthwise3d_backward(
 
     # Reference in float64 so the result is compared against a high-precision
     # ATen autograd gradient.
+    # aten::conv_depthwise3d has no CPU implementation, so the reference must
+    # stay on the device even under --ref cpu; gems_assert_close moves both
+    # tensors to the CPU before comparing.
     ref_inp = inp.detach().to(dtype=torch.float64).requires_grad_(True)
     ref_weight = weight.detach().to(dtype=torch.float64)
     ref_out = torch.ops.aten.conv_depthwise3d(
@@ -105,7 +108,7 @@ def test_conv_depthwise3d_backward(
     assert res_in_grad.dtype == dtype
     utils.gems_assert_close(
         res_in_grad,
-        ref_in_grad,
+        ref_in_grad.cpu(),
         dtype,
         reduce_dim=_kernel_volume(weight_shape),
     )
@@ -148,6 +151,9 @@ def test_conv_depthwise3d_backward_noncontiguous_grad(dtype):
     out_grad = base_grad.expand(out_shape)
     assert not out_grad.is_contiguous()
 
+    # aten::conv_depthwise3d has no CPU implementation, so the reference must
+    # stay on the device even under --ref cpu; gems_assert_close moves both
+    # tensors to the CPU before comparing.
     ref_inp = inp.detach().to(dtype=torch.float64).requires_grad_(True)
     ref_weight = weight.detach().to(dtype=torch.float64)
     ref_out = torch.ops.aten.conv_depthwise3d(
@@ -160,7 +166,7 @@ def test_conv_depthwise3d_backward_noncontiguous_grad(dtype):
     )
     utils.gems_assert_close(
         res_in_grad,
-        ref_in_grad,
+        ref_in_grad.cpu(),
         dtype,
         reduce_dim=_kernel_volume(weight.shape),
     )
