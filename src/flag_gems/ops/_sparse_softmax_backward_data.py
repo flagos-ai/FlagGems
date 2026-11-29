@@ -267,7 +267,8 @@ def _ssbd_coalesce(tensor, shared_meta=None):
     for extent in size[:sd]:
         domain *= int(extent)
     if (
-        tensor.is_coalesced()
+        tensor.dtype not in (torch.float32, torch.float64)
+        or tensor.is_coalesced()
         or nnz == 0
         or sd == 0
         or dnumel == 0

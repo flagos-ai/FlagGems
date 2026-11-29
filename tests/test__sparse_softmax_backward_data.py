@@ -694,3 +694,19 @@ def test_sparse_softmax_backward_dense_tail_tiled(dtype, width):
     ).coalesce()
     assert torch.equal(res.indices(), ref.indices())
     torch.testing.assert_close(res.values(), ref.values(), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.bool])
+def test_sparse_softmax_backward_coalesce_fallback_dtypes(dtype):
+    """Non-FP32/FP64 payloads retain the generic coalescing path."""
+    device = flag_gems.device
+    indices = torch.tensor([[2, 2, 5, 8], [4, 4, 6, 9]], device=device)
+    values = torch.tensor([1, 1, 0, 1], dtype=dtype, device=device)
+    src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
+    impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    result_i, result_v, result_n = impl._ssbd_coalesce(src)
+    ref = src.coalesce()
+    assert result_n == ref._nnz()
+    assert torch.equal(result_i, ref.indices())
+    torch.testing.assert_close(result_v, ref.values(), rtol=0, atol=0)
