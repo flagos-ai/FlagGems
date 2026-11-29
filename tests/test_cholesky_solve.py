@@ -752,12 +752,8 @@ def test_cholesky_solve_backward(shape, dtype, upper):
     # device tensor even under --ref cpu (only ``ref_out`` lives on the CPU
     # then, so the grad must be transferred explicitly).
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
-    (ref_rhs_grad,) = torch.autograd.grad(
-        ref_out, ref_rhs, out_grad.to(ref_out.device)
-    )
+    (ref_rhs_grad,) = torch.autograd.grad(ref_out, ref_rhs, out_grad.to(ref_out.device))
 
-    res_rhs_grad = flag_gems.cholesky_solve_backward(
-        out_grad.detach(), rhs, L, upper
-    )
+    res_rhs_grad = flag_gems.cholesky_solve_backward(out_grad.detach(), rhs, L, upper)
 
     utils.gems_assert_close(res_rhs_grad, ref_rhs_grad, dtype)
