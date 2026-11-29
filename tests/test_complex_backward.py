@@ -79,8 +79,8 @@ def test_complex_backward(shape, dtype):
     assert res_real_grad.dtype == dtype_part
     assert res_imag_grad.shape == imag.shape
     assert res_imag_grad.dtype == dtype_part
-    utils.gems_assert_close(res_real_grad, ref_real_grad, dtype_part)
-    utils.gems_assert_close(res_imag_grad, ref_imag_grad, dtype_part)
+    utils.gems_assert_close(res_real_grad, ref_real_grad.cpu(), dtype_part)
+    utils.gems_assert_close(res_imag_grad, ref_imag_grad.cpu(), dtype_part)
 
 
 @pytest.mark.complex_backward
@@ -94,8 +94,10 @@ def test_complex_backward_matches_parts(dtype):
     out_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     res_real_grad, res_imag_grad = flag_gems.complex_backward(out_grad, real, imag)
-    utils.gems_assert_close(res_real_grad, out_grad.real, dtype_part)
-    utils.gems_assert_close(res_imag_grad, out_grad.imag, dtype_part)
+    # ``to_reference`` above may put the expectation on the CPU under --ref cpu,
+    # so move the device-side halves down to compare.
+    utils.gems_assert_close(res_real_grad, out_grad.real.cpu(), dtype_part)
+    utils.gems_assert_close(res_imag_grad, out_grad.imag.cpu(), dtype_part)
 
 
 @pytest.mark.complex_backward
@@ -117,5 +119,5 @@ def test_complex_backward_noncontiguous_grad(dtype):
     )
 
     res_real_grad, res_imag_grad = flag_gems.complex_backward(out_grad, real, imag)
-    utils.gems_assert_close(res_real_grad, ref_real_grad, dtype_part)
-    utils.gems_assert_close(res_imag_grad, ref_imag_grad, dtype_part)
+    utils.gems_assert_close(res_real_grad, ref_real_grad.cpu(), dtype_part)
+    utils.gems_assert_close(res_imag_grad, ref_imag_grad.cpu(), dtype_part)
