@@ -3116,10 +3116,9 @@ def _needs_fused_launch(dtype, m, n, k):
     return m * n * k < limit
 
 
-def _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b):
-    m, k = a.shape
-    n = b.shape[1]
-    dtype = a.dtype
+@functools.lru_cache(maxsize=256)
+def _fused_backward_launch_config(m, n, k, dtype, need_a, need_b):
+    """Cache scalar launch geometry without retaining any tensors or devices."""
     # grad_a's tile grid is (M, K) and grad_b's is (K, N); both branches share
     # one compile-time configuration, chosen from the wider of the two grids.
     rows = max(m if need_a else 0, k if need_b else 0)
@@ -3129,10 +3128,28 @@ def _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b):
     block_m, block_n, block_k, warps, stages = _tile_shape(dtype, rows, cols)
     tiles_a = triton.cdiv(m, block_m) * triton.cdiv(k, block_n) if need_a else 0
     tiles_b = triton.cdiv(k, block_m) * triton.cdiv(n, block_n) if need_b else 0
-    if tiles_a + tiles_b == 0:  # pragma: no cover - guarded by mm_backward
+    return (
+        (tiles_a + tiles_b,),
+        tiles_a,
+        block_m,
+        block_n,
+        block_k,
+        warps,
+        stages,
+        dtype == torch.float32,
+    )
+
+
+def _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b):
+    m, k = a.shape
+    n = b.shape[1]
+    grid, tiles_a, block_m, block_n, block_k, warps, stages, tf32x3 = (
+        _fused_backward_launch_config(m, n, k, a.dtype, need_a, need_b)
+    )
+    if grid[0] == 0:  # pragma: no cover - guarded by mm_backward
         return
     with torch_device_fn.device(a.device):
-        _mm_backward_kernel[(tiles_a + tiles_b,)](
+        _mm_backward_kernel[grid](
             grad_output,
             a,
             b,
@@ -3148,13 +3165,13 @@ def _fused_mm_backward(grad_output, a, b, grad_a, grad_b, need_a, need_b):
             b.stride(0),
             b.stride(1),
             tiles_a,
-            NEED_A=need_a,
-            NEED_B=need_b,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            GROUP_M=_GROUP_M,
-            TF32X3=dtype == torch.float32,
+            need_a,
+            need_b,
+            block_m,
+            block_n,
+            block_k,
+            _GROUP_M,
+            tf32x3,
             num_warps=warps,
             num_stages=stages,
         )

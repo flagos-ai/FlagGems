@@ -754,6 +754,43 @@ def test_mm_backward_selectable_path(monkeypatch, M, N, K, dtype, path):
 
 @pytest.mark.mm_backward
 @requires_hopper_mm_backward
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+@pytest.mark.parametrize("needs", [(True, True), (True, False), (False, True)])
+def test_mm_backward_cached_geometry_uses_current_strides(dtype, needs):
+    """The same cached shape must work for changed strides and pointer offsets."""
+    module = importlib.import_module(flag_gems.mm.__module__)
+    module._fused_backward_launch_config.cache_clear()
+    m, n, k = 31, 29, 27
+    for noncontiguous in (False, True):
+        if noncontiguous:
+            a = torch.randn((k, m + 1), dtype=dtype, device=flag_gems.device)[:, 1:].t()
+            b = torch.randn((n, k + 1), dtype=dtype, device=flag_gems.device)[:, 1:].t()
+            g = torch.randn((n, m + 1), dtype=dtype, device=flag_gems.device)[:, 1:].t()
+        else:
+            a = torch.randn((m, k), dtype=dtype, device=flag_gems.device)
+            b = torch.randn((k, n), dtype=dtype, device=flag_gems.device)
+            g = torch.randn((m, n), dtype=dtype, device=flag_gems.device)
+        ga, gb = mm_backward(g, a, b, needs)
+        ref_a = utils.to_reference(a, True)
+        ref_b = utils.to_reference(b, True)
+        ref_g = utils.to_reference(g, True)
+        if needs[0]:
+            utils.gems_assert_close(
+                ga, ref_g @ ref_b.t(), dtype, reduce_dim=n, atol=_mm_atol_base()
+            )
+        else:
+            assert ga is None
+        if needs[1]:
+            utils.gems_assert_close(
+                gb, ref_a.t() @ ref_g, dtype, reduce_dim=m, atol=_mm_atol_base()
+            )
+        else:
+            assert gb is None
+    assert module._fused_backward_launch_config.cache_info().hits >= 1
+
+
+@pytest.mark.mm_backward
+@requires_hopper_mm_backward
 @pytest.mark.skipif(
     not torch.cuda.is_available() or flag_gems.device != "cuda",
     reason="CUDA profiler activity is required to attribute the backward kernels.",
