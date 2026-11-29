@@ -330,6 +330,28 @@ cpp-npu = ["flag-gems-cpp-npu"]
 cpp-gcu = ["flag-gems-cpp-gcu"]
 cpp-ix = ["flag-gems-cpp-ix"]
 
+# Benchmark providers in an existing vendor runtime. Install one group with
+# python -m pip install --group baseline-<backend> using its SDK wheel index.
+# TopK, LayerNorm and RMSNorm use the image's PyTorch. MM/BMM use ATen or
+# torch_npu. The additional GEMM libraries serve the grouped W8A8 references.
+[dependency-groups]
+baseline-ascend = ["torch-npu==2.10.0.post7"]
+baseline-metax-maca3916 = ["mctlassEx==0.1.1+metax3.9.0.8torch2.10"]
+baseline-metax-maca310 = ["mctlassEx==0.1.1+metax3.10.1.3torch2.13"]
+baseline-mthreads-musa53 = [
+    "mate==0.2.8.post2",
+    "mate-mubin==0.2.8.post2",
+    "tilelang-musa==0.1.12+musa.5",
+    "apache-tvm-ffi==0.1.11.post1+musa.1",
+]
+# Build the standalone module imported by the benchmark against the image's
+# CUDA torch. The revision is the one used by vLLM v0.32.0.
+baseline-nvidia = [
+    "deep-gemm @ git+https://github.com/vllm-project/DeepGEMM.git@1e1842a833699298f7afc02eefb2ed168fff6938",
+]
+# SDK 2.2.0, torch 2.13. Use the DeepGEMM wheel supplied with the PPU image.
+baseline-thead = ["deep-gemm==1.1.0+v1.0.0.ppu2.2.0"]
+
 [project.urls]
 
 Repository = "https://github.com/flagos-ai/FlagGems"
