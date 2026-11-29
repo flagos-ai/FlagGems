@@ -18,14 +18,13 @@
 There is no ``aten::conv_depthwise3d_backward`` schema, so this kernel is not
 registered with the dispatcher. It is reached through the ``autograd.Function``
 in ``flag_gems.ops.conv_depthwise3d`` and returns only the input gradient."""
-
 import logging
-
-logger = logging.getLogger(__name__)
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _CONFIGS = [
     triton.Config({"ROWS": r}, num_warps=w) for r in (1, 2, 4, 8) for w in (1, 2, 4)
