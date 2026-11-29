@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 from typing import NamedTuple
 
 import pytest
@@ -526,3 +527,91 @@ def test__sparse_softmax_backward_data_negative_dim_differs_from_pooled(dim, dty
         res._values().cpu(), ref._values().cpu(), rtol=1e-5, atol=1e-5
     )
     assert not torch.allclose(res._values().cpu(), pooled.cpu(), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize(
+    "shape,sparse_dim,dim,nnz",
+    [
+        ((128, 128), 2, 0, 4000),
+        ((256, 256), 2, -1, 1000),
+        ((5000, 4, 8), 1, 2, 300),
+        ((64, 128, 16), 2, 2, 2000),
+    ],
+)
+def test_sparse_softmax_backward_parallel_paths(dtype, shape, sparse_dim, dim, nnz):
+    """Cross-check duplicate and mismatched sparse supports across scan paths."""
+    generator = torch.Generator(device="cpu").manual_seed(9573)
+    device = flag_gems.device
+
+    def make_sparse():
+        indices = torch.stack(
+            [
+                torch.randint(extent, (nnz,), generator=generator)
+                for extent in shape[:sparse_dim]
+            ]
+        ).to(device)
+        values = (
+            torch.randn((nnz,) + shape[sparse_dim:], generator=generator, dtype=dtype)
+            * 0.1
+        ).to(device)
+        return torch.sparse_coo_tensor(indices, values, shape, device=device)
+
+    grad = make_sparse()
+    out = make_sparse()
+    ref = torch.ops.aten._sparse_softmax_backward_data(
+        grad, out, dim, torch.empty(1, dtype=dtype, device=device)
+    ).coalesce()
+    res = flag_gems._sparse_softmax_backward_data(
+        grad, out, dim, torch.empty(1, dtype=dtype, device=device)
+    ).coalesce()
+    assert torch.equal(res.indices(), ref.indices())
+    torch.testing.assert_close(res.values(), ref.values(), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize("dim", [0, 1, -1, -2])
+def test_sparse_softmax_backward_small_duplicate_and_mismatched_support(dtype, dim):
+    """Check small coalescing and grouping with duplicates and missing rows."""
+    device = flag_gems.device
+    out_indices = torch.tensor([[0, 0, 0, 1, 1, 1], [1, 1, 3, 1, 3, 7]], device=device)
+    grad_indices = torch.tensor(
+        [[0, 0, 0, 1, 1, 1, 2], [1, 1, 7, 1, 3, 7, 0]], device=device
+    )
+    out_values = torch.tensor(
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6], dtype=dtype, device=device
+    )
+    grad_values = torch.tensor(
+        [0.2, 0.1, -0.3, 0.4, -0.5, 0.6, 0.7], dtype=dtype, device=device
+    )
+    out = torch.sparse_coo_tensor(out_indices, out_values, (256, 256), device=device)
+    grad = torch.sparse_coo_tensor(grad_indices, grad_values, (256, 256), device=device)
+    placeholder = torch.empty(1, dtype=dtype, device=device)
+    ref = torch.ops.aten._sparse_softmax_backward_data(
+        grad, out, dim, placeholder
+    ).coalesce()
+    res = flag_gems._sparse_softmax_backward_data(
+        grad, out, dim, placeholder
+    ).coalesce()
+    assert torch.equal(res.indices(), ref.indices())
+    torch.testing.assert_close(res.values(), ref.values(), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize("nnz", [1, 2, 3, 7, 16, 31, 32])
+def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
+    """Validate compact COO construction across the small-path block sizes."""
+    device = flag_gems.device
+    generator = torch.Generator(device="cpu").manual_seed(9573 + nnz)
+    indices = torch.randint(0, 4, (2, nnz), generator=generator).to(device)
+    values = (torch.arange(nnz, dtype=dtype, device=device) % 8) / 8
+    src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
+    impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    result_i, result_v, result_n = impl._ssbd_coalesce(src)
+    ref = src.coalesce()
+    assert result_n == ref._nnz()
+    assert torch.equal(result_i, ref.indices())
+    torch.testing.assert_close(result_v, ref.values(), rtol=0, atol=0)

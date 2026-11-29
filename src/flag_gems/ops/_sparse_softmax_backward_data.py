@@ -49,13 +49,327 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._sparse_log_softmax import _seg_boundaries, triton_coalesce
+from flag_gems.ops._sparse_log_softmax import (
+    _coalesce_idx,
+    _hist,
+    _key_all,
+    _scatter_val,
+    _seg_boundaries,
+    _sparse_meta,
+    _strides,
+    triton_coalesce,
+)
 from flag_gems.ops.sort import sort
 
 logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _MAX_COORD_MAP = 1 << 24
+
+
+# Chunked scans avoid traversing the coordinate domain or the sorted output
+# with a single GPU program. The original implementation remains the fallback
+# for empty/small or unusually large cases.
+_SCAN_BLOCK = 4096
+_SCAN_MAX_BLOCKS = 4096
+
+
+@triton.jit
+def _ssbd_scan_counts(
+    DATA, COUNTS, N: tl.constexpr, IS_KEYS: tl.constexpr, BLOCK: tl.constexpr
+):
+    p = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = p < N
+    value = tl.load(DATA + p, mask=mask, other=0)
+    if IS_KEYS:
+        prev = tl.load(DATA + p - 1, mask=mask & (p > 0), other=0)
+        hit = mask & ((p == 0) | (value != prev))
+    else:
+        hit = mask & (value > 0)
+    tl.store(COUNTS + tl.program_id(0), tl.sum(hit.to(tl.int32), 0))
+
+
+@triton.jit
+def _ssbd_scan_prefix(COUNTS, PREFIX, TOTAL, N: tl.constexpr, BLOCK: tl.constexpr):
+    p = tl.arange(0, BLOCK)
+    values = tl.load(COUNTS + p, mask=p < N, other=0)
+    inclusive = tl.cumsum(values, 0)
+    tl.store(PREFIX + p, inclusive - values, mask=p < N)
+    tl.store(TOTAL, tl.sum(values, 0))
+
+
+@triton.jit
+def _ssbd_scan_output(
+    DATA,
+    PREFIX,
+    START,
+    SLOTS,
+    TOTAL,
+    N: tl.constexpr,
+    IS_KEYS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    p = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = p < N
+    value = tl.load(DATA + p, mask=mask, other=0)
+    if IS_KEYS:
+        prev = tl.load(DATA + p - 1, mask=mask & (p > 0), other=0)
+        hit = mask & ((p == 0) | (value != prev))
+    else:
+        hit = mask & (value > 0)
+    flags = hit.to(tl.int32)
+    before = tl.load(PREFIX + pid) + tl.cumsum(flags, 0) - flags
+    if IS_KEYS:
+        tl.store(SLOTS + p, before + flags - 1, mask=mask)
+        tl.store(START + before, p, mask=hit)
+    else:
+        tl.store(START + p, before, mask=mask)
+        if pid == 0:
+            total = tl.load(TOTAL)
+            tl.store(START + N, total)
+
+
+def _ssbd_parallel_scan(data, is_keys):
+    n = data.numel()
+    blocks = triton.cdiv(n, _SCAN_BLOCK)
+    counts = torch.empty(blocks, dtype=torch.int32, device=data.device)
+    prefix = torch.empty_like(counts)
+    total = torch.empty(1, dtype=torch.int32, device=data.device)
+    start = torch.empty(
+        n + (0 if is_keys else 1),
+        dtype=torch.int64 if is_keys else torch.int32,
+        device=data.device,
+    )
+    slots = torch.empty(n, dtype=torch.int64, device=data.device) if is_keys else start
+    _ssbd_scan_counts[(blocks,)](data, counts, n, is_keys, _SCAN_BLOCK)
+    _ssbd_scan_prefix[(1,)](
+        counts, prefix, total, blocks, triton.next_power_of_2(blocks)
+    )
+    _ssbd_scan_output[(blocks,)](
+        data, prefix, start, slots, total, n, is_keys, _SCAN_BLOCK
+    )
+    return slots, start, int(total.item())
+
+
+@triton.jit
+def _ssbd_small_coalesce_keys(
+    KEYS,
+    WEIGHTS,
+    SIZES,
+    IDX,
+    SLOTS,
+    TOTAL,
+    N: tl.constexpr,
+    SD: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STEPS: tl.constexpr,
+):
+    p = tl.arange(0, BLOCK)
+    keys = tl.load(KEYS + p, mask=p < N, other=9223372036854775807)
+    ordered = tl.sort(keys, descending=False)
+    previous = tl.gather(ordered, tl.maximum(p - 1, 0), axis=0)
+    first = (p < N) & ((p == 0) | (ordered != previous))
+    ranks = tl.cumsum(first.to(tl.int32), 0) - 1
+    tl.store(TOTAL, tl.sum(first.to(tl.int32), 0))
+    for axis in range(SD):
+        w = tl.load(WEIGHTS + axis)
+        size = tl.load(SIZES + axis)
+        coord = (ordered // w) % size
+        tl.store(IDX + axis * N + ranks, coord, mask=first)
+    lo = tl.full((BLOCK,), 0, tl.int32)
+    hi = tl.full((BLOCK,), N, tl.int32)
+    for _ in range(STEPS):
+        mid = (lo + hi) // 2
+        probe = tl.gather(ordered, tl.minimum(mid, BLOCK - 1), axis=0)
+        less = probe < keys
+        active = lo < hi
+        lo = tl.where(active & less, mid + 1, lo)
+        hi = tl.where(active & ~less, mid, hi)
+    rank = tl.gather(ranks, tl.minimum(lo, BLOCK - 1), axis=0)
+    tl.store(SLOTS + p, rank, mask=p < N)
+
+
+@triton.jit
+def _ssbd_small_coalesce_values(SRC, SLOTS, OUT, D: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    p = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(SLOTS + row)
+    val = tl.load(SRC + row * D + p, mask=p < D, other=0)
+    tl.atomic_add(OUT + slot * D + p, val, mask=p < D)
+
+
+def _ssbd_coalesce_small(src, vals, sizes, weights, keys, nnz, sd, dense_shape, dnumel):
+    idx = torch.empty((sd, nnz), dtype=torch.int64, device=keys.device)
+    slots = torch.empty(nnz, dtype=torch.int32, device=keys.device)
+    total_buf = torch.empty(1, dtype=torch.int32, device=keys.device)
+    block = triton.next_power_of_2(nnz)
+    _ssbd_small_coalesce_keys[(1,)](
+        keys, weights, sizes, idx, slots, total_buf, nnz, sd, block, block.bit_length()
+    )
+    total = int(total_buf.item())
+    values = torch.zeros((total, dnumel), dtype=vals.dtype, device=keys.device)
+    _ssbd_small_coalesce_values[(nnz, triton.cdiv(dnumel, 128))](
+        vals, slots, values, dnumel, 128
+    )
+    return idx[:, :total].contiguous(), values.reshape((total,) + dense_shape), total
+
+
+def _ssbd_coalesce(tensor):
+    size, sd, dense_shape, dnumel = _sparse_meta(tensor)
+    nnz = tensor._nnz()
+    domain = 1
+    for extent in size[:sd]:
+        domain *= int(extent)
+    if (
+        tensor.is_coalesced()
+        or nnz == 0
+        or sd == 0
+        or dnumel == 0
+        or domain < _SCAN_BLOCK
+        or triton.cdiv(domain, _SCAN_BLOCK) > _SCAN_MAX_BLOCKS
+    ):
+        return triton_coalesce(tensor)
+    device = tensor.device
+    src = tensor._indices().contiguous()
+    vals = tensor._values().reshape(nnz, dnumel)
+    sizes = torch.tensor(list(size[:sd]), dtype=torch.int64, device=device)
+    weights = torch.tensor(_strides(list(size[:sd])), dtype=torch.int64, device=device)
+    keys = torch.empty(nnz, dtype=torch.int64, device=device)
+    _key_all[(triton.cdiv(nnz, 256),)](src, weights, keys, nnz, sd, BLOCK=256)
+    if nnz <= 32 and domain >= 65536:
+        return _ssbd_coalesce_small(
+            src, vals, sizes, weights, keys, nnz, sd, dense_shape, dnumel
+        )
+    hist = torch.zeros(domain, dtype=torch.int32, device=device)
+    _hist[(triton.cdiv(nnz, 256),)](keys, hist, nnz, BLOCK=256)
+    _, start, total = _ssbd_parallel_scan(hist, False)
+    idx = torch.empty((sd, max(total, 1)), dtype=torch.int64, device=device)
+    if total:
+        _coalesce_idx[(triton.cdiv(domain, 256),)](
+            weights, sizes, start, idx, idx.stride(0), domain, sd, BLOCK=256
+        )
+    values = torch.zeros((max(total, 1), dnumel), dtype=vals.dtype, device=device)
+    _scatter_val[(nnz, triton.cdiv(dnumel, 128))](
+        vals, keys, start, values, dnumel, nnz, 128
+    )
+    return (
+        idx[:, :total].contiguous(),
+        values[:total].reshape((total,) + dense_shape),
+        total,
+    )
+
+
+def _ssbd_boundaries(sorted_keys):
+    n = sorted_keys.numel()
+    if n < _SCAN_BLOCK or triton.cdiv(n, _SCAN_BLOCK) > _SCAN_MAX_BLOCKS:
+        return _seg_boundaries(sorted_keys)
+    slots, starts, total = _ssbd_parallel_scan(sorted_keys, True)
+    return slots, starts, total
+
+
+@triton.jit
+def _ssbd_sparse_small(
+    OIDX,
+    GIDX,
+    Y,
+    G,
+    OUT,
+    STRIDES,
+    N: tl.constexpr,
+    NG: tl.constexpr,
+    SD: tl.constexpr,
+    LOCAL: tl.constexpr,
+    BLOCK: tl.constexpr,
+    STEPS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    p = tl.arange(0, BLOCK)
+    valid = p < N
+    coords = tl.full((BLOCK,), 0, tl.int64)
+    target = tl.full((), 0, tl.int64)
+    for axis in range(SD):
+        w = tl.load(STRIDES + axis)
+        coords += tl.load(OIDX + axis * N + p, mask=valid, other=0).to(tl.int64) * w
+        target += tl.load(OIDX + axis * N + row).to(tl.int64) * w
+    lo = tl.full((BLOCK,), 0, tl.int64)
+    hi = tl.full((BLOCK,), NG, tl.int64)
+    for _ in range(STEPS):
+        mid = (lo + hi) // 2
+        key = tl.full((BLOCK,), 0, tl.int64)
+        for axis in range(SD):
+            key += tl.load(GIDX + axis * NG + mid, mask=mid < NG, other=0).to(
+                tl.int64
+            ) * tl.load(STRIDES + axis)
+        less = (mid < NG) & (key < coords)
+        active = lo < hi
+        lo = tl.where(active & less, mid + 1, lo)
+        hi = tl.where(active & ~less, mid, hi)
+    found_key = tl.full((BLOCK,), 0, tl.int64)
+    for axis in range(SD):
+        found_key += tl.load(GIDX + axis * NG + lo, mask=lo < NG, other=0).to(
+            tl.int64
+        ) * tl.load(STRIDES + axis)
+    found = valid & (lo < NG) & (found_key == coords)
+    g = tl.load(G + lo, mask=found, other=0)
+    y = tl.load(Y + p, mask=valid, other=0)
+    stride = tl.load(STRIDES + SD)
+    width = tl.load(STRIDES + SD + 1)
+    keys = (coords // (stride * width)) * stride + coords % stride
+    target_key = (target // (stride * width)) * stride + target % stride
+    same = (coords == target) if LOCAL else (keys == target_key)
+    total = tl.sum(tl.where(valid & same, g * y, 0), 0)
+    target_g = tl.sum(tl.where(valid & (p == row), g, 0), 0)
+    y_row = tl.load(Y + row)
+    tl.store(OUT + row, y_row * (target_g - total))
+
+
+@triton.jit
+def _ssbd_dense_last(
+    OIDX,
+    GIDX,
+    Y,
+    G,
+    OUT,
+    STRIDES,
+    NNZ: tl.constexpr,
+    NG: tl.constexpr,
+    SD: tl.constexpr,
+    D: tl.constexpr,
+    WIDTH: tl.constexpr,
+    GROUPS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    group = tl.program_id(0)
+    row = group // GROUPS
+    inner = group % GROUPS
+    key = tl.full((), 0, tl.int64)
+    for axis in range(SD):
+        key += tl.load(OIDX + axis * NNZ + row).to(tl.int64) * tl.load(STRIDES + axis)
+    lo = tl.full((), 0, tl.int64)
+    hi = tl.full((), NG, tl.int64)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        other = tl.full((), 0, tl.int64)
+        for axis in range(SD):
+            other += tl.load(GIDX + axis * NG + mid).to(tl.int64) * tl.load(
+                STRIDES + axis
+            )
+        less = other < key
+        lo = tl.where(less, mid + 1, lo)
+        hi = tl.where(less, hi, mid)
+    gkey = tl.full((), 0, tl.int64)
+    for axis in range(SD):
+        gkey += tl.load(GIDX + axis * NG + lo, mask=lo < NG, other=0).to(
+            tl.int64
+        ) * tl.load(STRIDES + axis)
+    found = (lo < NG) & (gkey == key)
+    j = tl.arange(0, BLOCK)
+    valid = j < WIDTH
+    y = tl.load(Y + row * D + inner * WIDTH + j, mask=valid, other=0)
+    grad = tl.load(G + lo * D + inner * WIDTH + j, mask=valid & found, other=0)
+    accum = tl.sum(y * grad, 0)
+    tl.store(OUT + row * D + inner * WIDTH + j, y * (grad - accum), mask=valid)
 
 
 @triton.jit
@@ -301,8 +615,8 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
     k = _wrap_dim(int(dim), rank)
 
     # Triton coalesce: duplicate coordinates are summed without a native call
-    g_idx, g_val, _ = triton_coalesce(grad_output)
-    o_idx, o_val, _ = triton_coalesce(output)
+    g_idx, g_val, _ = _ssbd_coalesce(grad_output)
+    o_idx, o_val, _ = _ssbd_coalesce(output)
     g_idx = g_idx.contiguous()
     g_val = g_val.contiguous()
     o_idx = o_idx.contiguous()
@@ -332,54 +646,118 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
         )
         grid_out = (triton.cdiv(nnz * D, _BLOCK),)
 
-        # All scratch buffers are O(nnz): the per-element pool keys are
-        # compacted into group slots with the Triton boundary scan (sort +
-        # cumsum), and the grad join is a binary search over the sorted grad
-        # coordinates instead of the coordinate-space cmap.
-        y_keys = torch.empty(nnz * D, dtype=torch.int64, device=device)
-        _ssbd_pool_key[grid_out](
-            o_idx, stride_pack, y_keys, nnz, D, sparse_dim, BLOCK=_BLOCK
-        )
-        if int(dim) < 0 and k != sparse_dim - 1:
-            # Probed on this build: the native kernel applies the entry-local
-            # form dv = y * (d - d*y) for every negative dim argument on every
-            # rank and sparse_dim (CPU and CUDA agree, and the standalone op
-            # equals the autograd gradient); a negative dim is never wrapped
-            # onto a pooled axis.  The ``local`` fast path below already covers
-            # the dim == -(sparse_dim) sub-case; re-keying every remaining
-            # negative-dim element to its own full row-major coordinate makes
-            # each pooled group a singleton, and the pooled path then
-            # degenerates to exactly that entry-local form.
-            _ssbd_entry_coords[grid_out](
+        if (
+            D == 1
+            and sparse_dim == rank
+            and nnz <= 32
+            and nnz_g <= 32
+            and output.dtype == dtype
+        ):
+            _ssbd_sparse_small[(nnz,)](
+                o_idx,
+                g_idx,
+                o_flat,
+                g_flat,
+                result_flat,
+                stride_pack,
+                nnz,
+                nnz_g,
+                sparse_dim,
+                int(dim) < 0,
+                triton.next_power_of_2(nnz),
+                max(1, nnz_g.bit_length()),
+            )
+        elif (
+            dim >= 0
+            and k == rank - 1
+            and k >= sparse_dim
+            and size_k <= 1024
+            and output.dtype == dtype
+        ):
+            _ssbd_dense_last[(nnz * (D // size_k),)](
+                o_idx,
+                g_idx,
+                o_flat,
+                g_flat,
+                result_flat,
+                stride_pack,
+                nnz,
+                nnz_g,
+                sparse_dim,
+                D,
+                size_k,
+                D // size_k,
+                triton.next_power_of_2(size_k),
+            )
+        else:
+            # All scratch buffers are O(nnz): the per-element pool keys are
+            # compacted into group slots with the Triton boundary scan (sort +
+            # cumsum), and the grad join is a binary search over the sorted grad
+            # coordinates instead of the coordinate-space cmap.
+            y_keys = torch.empty(nnz * D, dtype=torch.int64, device=device)
+            _ssbd_pool_key[grid_out](
                 o_idx, stride_pack, y_keys, nnz, D, sparse_dim, BLOCK=_BLOCK
             )
-        sorted_y_keys, perm_y = sort(y_keys)
-        slot_sorted, _, ngroups = _seg_boundaries(sorted_y_keys)
-        s_buf = torch.zeros(ngroups, dtype=result_flat.dtype, device=device)
-        slots = torch.empty(nnz * D, dtype=torch.int64, device=device)
-        _ssbd_slot_scatter[grid_out](perm_y, slot_sorted, slots, nnz * D, BLOCK=_BLOCK)
-        # A negative dim keeps every stored coordinate in the reduction key, so
-        # the only grouping left is by the entry itself; a non-negative dim
-        # drops its own digit and entries sharing a key are summed together.
-        # ``local`` is the entry-local fast path; negative dims other than
-        # dim == -(sparse_dim) are routed to it by the re-keying above.
-        local = int(dim) < 0 and k == sparse_dim - 1
-        steps = max(1, min(62, (max(nnz_g * D, 1) - 1).bit_length() + 1))
-        g_coords = torch.zeros(max(nnz_g * D, 1), dtype=torch.int64, device=device)
-        g_perm = torch.arange(max(nnz_g * D, 1), dtype=torch.int64, device=device)
-        if True:
-            _ssbd_entry_coords[grid_out](
-                g_idx, stride_pack, g_coords, nnz_g, D, sparse_dim, BLOCK=_BLOCK
+            if int(dim) < 0 and k != sparse_dim - 1:
+                # Probed on this build: the native kernel applies the entry-local
+                # form dv = y * (d - d*y) for every negative dim argument on every
+                # rank and sparse_dim (CPU and CUDA agree, and the standalone op
+                # equals the autograd gradient); a negative dim is never wrapped
+                # onto a pooled axis.  The ``local`` fast path below already covers
+                # the dim == -(sparse_dim) sub-case; re-keying every remaining
+                # negative-dim element to its own full row-major coordinate makes
+                # each pooled group a singleton, and the pooled path then
+                # degenerates to exactly that entry-local form.
+                _ssbd_entry_coords[grid_out](
+                    o_idx, stride_pack, y_keys, nnz, D, sparse_dim, BLOCK=_BLOCK
+                )
+            sorted_y_keys, perm_y = sort(y_keys)
+            slot_sorted, _, ngroups = _ssbd_boundaries(sorted_y_keys)
+            s_buf = torch.zeros(ngroups, dtype=result_flat.dtype, device=device)
+            slots = torch.empty(nnz * D, dtype=torch.int64, device=device)
+            _ssbd_slot_scatter[grid_out](
+                perm_y, slot_sorted, slots, nnz * D, BLOCK=_BLOCK
             )
-            g_coords, g_perm = sort(g_coords)
-        if not local:
-            _ssbd_accumulate[grid_out](
+            # A negative dim keeps every stored coordinate in the reduction key, so
+            # the only grouping left is by the entry itself; a non-negative dim
+            # drops its own digit and entries sharing a key are summed together.
+            # ``local`` is the entry-local fast path; negative dims other than
+            # dim == -(sparse_dim) are routed to it by the re-keying above.
+            local = int(dim) < 0 and k == sparse_dim - 1
+            steps = max(1, min(62, (max(nnz_g * D, 1) - 1).bit_length() + 1))
+            g_coords = torch.zeros(max(nnz_g * D, 1), dtype=torch.int64, device=device)
+            g_perm = torch.arange(max(nnz_g * D, 1), dtype=torch.int64, device=device)
+            if True:
+                _ssbd_entry_coords[grid_out](
+                    g_idx, stride_pack, g_coords, nnz_g, D, sparse_dim, BLOCK=_BLOCK
+                )
+                g_coords, g_perm = sort(g_coords)
+            if not local:
+                _ssbd_accumulate[grid_out](
+                    o_idx,
+                    g_flat,
+                    g_coords,
+                    g_perm,
+                    o_flat,
+                    s_buf,
+                    slots,
+                    stride_pack,
+                    nnz_g,
+                    nnz,
+                    D,
+                    sparse_dim,
+                    False,
+                    STEPS=steps,
+                    BLOCK=_BLOCK,
+                )
+            _ssbd_apply[grid_out](
                 o_idx,
                 g_flat,
                 g_coords,
                 g_perm,
                 o_flat,
                 s_buf,
+                result_flat,
                 slots,
                 stride_pack,
                 nnz_g,
@@ -387,28 +765,10 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
                 D,
                 sparse_dim,
                 False,
+                local,
                 STEPS=steps,
                 BLOCK=_BLOCK,
             )
-        _ssbd_apply[grid_out](
-            o_idx,
-            g_flat,
-            g_coords,
-            g_perm,
-            o_flat,
-            s_buf,
-            result_flat,
-            slots,
-            stride_pack,
-            nnz_g,
-            nnz,
-            D,
-            sparse_dim,
-            False,
-            local,
-            STEPS=steps,
-            BLOCK=_BLOCK,
-        )
 
     # An empty dense block leaves the result with no stored values at all.
     if D == 0:
