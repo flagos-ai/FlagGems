@@ -615,3 +615,82 @@ def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
     assert result_n == ref._nnz()
     assert torch.equal(result_i, ref.indices())
     torch.testing.assert_close(result_v, ref.values(), rtol=0, atol=0)
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize("dim", [0, 1, -1, -2])
+def test_sparse_softmax_backward_gradient_support_larger_than_output(dtype, dim):
+    """Grad coordinates beyond the output-sized launch must also be joined."""
+    device = flag_gems.device
+    flat = torch.arange(3000, dtype=torch.int64, device=device)
+    out_flat = torch.tensor([0, 1023, 2048, 2999], dtype=torch.int64, device=device)
+    grad_idx = torch.stack((flat // 64, flat % 64))
+    out_idx = torch.stack((out_flat // 64, out_flat % 64))
+    grad_values = ((flat % 17).to(dtype) - 8) / 16
+    out_values = torch.tensor([0.25, 0.5, 0.75, 1.0], dtype=dtype, device=device)
+    grad = torch.sparse_coo_tensor(
+        grad_idx, grad_values, (64, 64), device=device, is_coalesced=True
+    )
+    output = torch.sparse_coo_tensor(
+        out_idx, out_values, (64, 64), device=device, is_coalesced=True
+    )
+    placeholder = torch.empty(1, dtype=dtype, device=device)
+    ref = torch.ops.aten._sparse_softmax_backward_data(
+        grad, output, dim, placeholder
+    ).coalesce()
+    res = flag_gems._sparse_softmax_backward_data(
+        grad, output, dim, placeholder
+    ).coalesce()
+    assert torch.equal(res.indices(), ref.indices())
+    torch.testing.assert_close(res.values(), ref.values(), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize("nnz", [33, 127, 1000])
+def test_sparse_softmax_backward_sparse_domain_duplicate_coalesce(dtype, nnz):
+    """Only the first input occurrence writes each distinct output coordinate."""
+    device = flag_gems.device
+    generator = torch.Generator(device="cpu").manual_seed(9574 + nnz)
+    indices = torch.randint(0, 4, (2, nnz), generator=generator).to(device)
+    values = (torch.arange(nnz, dtype=dtype, device=device) % 8) / 8
+    src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
+    impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    result_i, result_v, result_n = impl._ssbd_coalesce(src)
+    ref = src.coalesce()
+    assert result_n == ref._nnz()
+    assert torch.equal(result_i, ref.indices())
+    torch.testing.assert_close(result_v, ref.values(), rtol=0, atol=0)
+
+
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+@pytest.mark.parametrize("width", [1, 63, 128, 257, 1024])
+def test_sparse_softmax_backward_dense_tail_tiled(dtype, width):
+    """Exercise tiled dense reductions with partially overlapping supports."""
+    device = flag_gems.device
+    generator = torch.Generator(device="cpu").manual_seed(9575 + width)
+    grad_idx = torch.arange(16, 64, dtype=torch.int64, device=device).unsqueeze(0)
+    out_idx = torch.arange(0, 32, dtype=torch.int64, device=device).unsqueeze(0)
+    grad_val = (torch.randn((48, width), generator=generator, dtype=dtype) * 0.1).to(
+        device
+    )
+    out_val = (torch.randn((32, width), generator=generator, dtype=dtype) * 0.1).to(
+        device
+    )
+    grad = torch.sparse_coo_tensor(
+        grad_idx, grad_val, (80, width), device=device, is_coalesced=True
+    )
+    output = torch.sparse_coo_tensor(
+        out_idx, out_val, (80, width), device=device, is_coalesced=True
+    )
+    placeholder = torch.empty(1, dtype=dtype, device=device)
+    ref = torch.ops.aten._sparse_softmax_backward_data(
+        grad, output, 1, placeholder
+    ).coalesce()
+    res = flag_gems._sparse_softmax_backward_data(
+        grad, output, 1, placeholder
+    ).coalesce()
+    assert torch.equal(res.indices(), ref.indices())
+    torch.testing.assert_close(res.values(), ref.values(), rtol=1e-5, atol=1e-6)
