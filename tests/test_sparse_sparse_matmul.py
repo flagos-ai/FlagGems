@@ -454,11 +454,13 @@ def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
     # kernels (not Torch's), so spy on the module-level projection entry the
     # backward calls.  The product has more stored entries than the saved
     # operands here, which selects ATen's ``sparse_mask`` branch, so spy on both.
-    calls = {"project": 0, "mask": 0}
+    calls = {"project": 0, "mask": 0, "fast": 0}
     proj_module = importlib.import_module("flag_gems.ops._sparse_mask_projection")
     mask_module = importlib.import_module("flag_gems.ops.sparse_mask")
+    op_module = importlib.import_module("flag_gems.ops._sparse_sparse_matmul")
     real_project = proj_module._sparse_mask_projection
     real_mask = mask_module.sparse_mask
+    real_fast = op_module._mask_coalesced_fast
 
     def project_spy(*args, **kwargs):
         calls["project"] += 1
@@ -468,15 +470,41 @@ def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
         calls["mask"] += 1
         return real_mask(*args, **kwargs)
 
+    def fast_spy(*args, **kwargs):
+        calls["fast"] += 1
+        return real_fast(*args, **kwargs)
+
     with (
+        unittest.mock.patch.object(op_module, "_mask_coalesced_fast", fast_spy),
         unittest.mock.patch.object(proj_module, "_sparse_mask_projection", project_spy),
         unittest.mock.patch.object(mask_module, "sparse_mask", mask_spy),
     ):
         grad = _make_sparse(8, 7, dtype, device, 0.5, seed=3)
         torch.autograd.grad(out, (a, b), grad.detach().coalesce())
     assert (
-        calls["project"] + calls["mask"] > 0
+        calls["project"] + calls["mask"] + calls["fast"] > 0
     ), "the Gems support-projection kernels were never invoked from backward"
+
+
+@pytest.mark.sparse_sparse_matmul_backward
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_coalesced_backward_mask_with_strided_storage(dtype):
+    """The fast projection preserves missing entries and strided COO storage."""
+    op = importlib.import_module("flag_gems.ops._sparse_sparse_matmul")
+    device = flag_gems.device
+    xi = torch.tensor([[0, 0, 2, 0, 4, 0], [1, 0, 3, 0, 5, 0]], device=device)[:, ::2]
+    gi = torch.tensor(
+        [[0, 0, 1, 0, 2, 0, 3, 0, 4, 0], [1, 0, 1, 0, 2, 0, 4, 0, 5, 0]], device=device
+    )[:, ::2]
+    xv = torch.ones(6, dtype=dtype, device=device)[::2]
+    gv = torch.arange(10, dtype=dtype, device=device)[::2]
+    x = torch.sparse_coo_tensor(xi, xv, (5, 6), is_coalesced=True)
+    g = torch.sparse_coo_tensor(gi, gv, (5, 6), is_coalesced=True)
+    result = op._mask_like_grad(x, g)
+    expected = g.sparse_mask(x)
+    assert result.is_coalesced()
+    assert torch.equal(result.indices(), expected.indices())
+    torch.testing.assert_close(result.values(), expected.values(), rtol=0, atol=0)
 
 
 @pytest.mark.sparse_sparse_matmul_backward

@@ -54,6 +54,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -344,6 +345,66 @@ def _sparse_sparse_matmul_out(self, other, *, out):
 # of duplicating the intersection logic.
 
 
+@libentry()
+@triton.jit
+def _mask_coalesced_2d(
+    X,
+    G,
+    V,
+    OUT,
+    NX: tl.constexpr,
+    NG: tl.constexpr,
+    XS0: tl.constexpr,
+    XS1: tl.constexpr,
+    GS0: tl.constexpr,
+    GS1: tl.constexpr,
+    VS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < NX
+    row = tl.load(X + i * XS1, mask=valid, other=0)
+    col = tl.load(X + XS0 + i * XS1, mask=valid, other=0)
+    lo = tl.full((BLOCK,), 0, tl.int64)
+    hi = tl.full((BLOCK,), NG, tl.int64)
+    while tl.sum(tl.cast(valid & (lo < hi), tl.int32), 0) > 0:
+        active = valid & (lo < hi)
+        mid = (lo + hi) // 2
+        r = tl.load(G + mid * GS1, mask=active, other=0)
+        c = tl.load(G + GS0 + mid * GS1, mask=active, other=0)
+        less = (r < row) | ((r == row) & (c < col))
+        lo = tl.where(active & less, mid + 1, lo)
+        hi = tl.where(active & ~less, mid, hi)
+    match = valid & (lo < NG)
+    r = tl.load(G + lo * GS1, mask=match, other=-1)
+    c = tl.load(G + GS0 + lo * GS1, mask=match, other=-1)
+    value = tl.load(V + lo * VS, mask=match & (r == row) & (c == col), other=0)
+    tl.store(OUT + i, value, mask=valid)
+
+
+def _mask_coalesced_fast(x, gx):
+    nnz = x._nnz()
+    values = torch.empty(nnz, dtype=gx.dtype, device=gx.device)
+    if nnz:
+        xi, gi, gv = x._indices(), gx._indices(), gx._values()
+        with torch_device_fn.device(x.device):
+            _mask_coalesced_2d[(triton.cdiv(nnz, 128),)](
+                xi,
+                gi,
+                gv,
+                values,
+                nnz,
+                gx._nnz(),
+                *xi.stride(),
+                *gi.stride(),
+                gv.stride(0),
+                128,
+            )
+    return torch.sparse_coo_tensor(
+        x._indices(), values, x.shape, device=x.device, is_coalesced=True
+    )
+
+
 def _mask_like_grad(x, gx):
     """Mirror ATen ``sparse_mask_like_grad(x, gx, accumulate_matches=False)``."""
     from flag_gems.ops._sparse_mask_projection import _sparse_mask_projection
@@ -352,6 +413,8 @@ def _mask_like_grad(x, gx):
     if x.is_coalesced() and gx.is_coalesced():
         if x._nnz() >= gx._nnz():
             return _sparse_mask_projection(gx, x, False)
+        if x.device.type == "cuda" and x.sparse_dim() == 2 and x.dense_dim() == 0:
+            return _mask_coalesced_fast(x, gx)
         return sparse_mask(gx, x)
     if x.is_coalesced():
         return sparse_mask(gx, x)
