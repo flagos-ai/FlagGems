@@ -400,7 +400,9 @@ def _mask_coalesced_fast(x, gx):
                 gv.stride(0),
                 128,
             )
-    return torch.sparse_coo_tensor(
+    # COO construction only attaches the existing index and value buffers;
+    # all numerical work above is performed by the Triton kernel.
+    return torch.sparse_coo_tensor(  # allow-torch-compute
         x._indices(), values, x.shape, device=x.device, is_coalesced=True
     )
 
