@@ -265,11 +265,11 @@ tsingmicro-tsm260610 = [
 # --- END auto-generated from backends.yaml ---
 
 # OPTest selects test and the detected vendor extra.
-nvidia = ["deep-gemm==2.8.0"]
+nvidia = ["deep-gemm==2.8.2+5081f85"]
 
 ascend = [
     "torch==2.10.0+cpu",
-    "torch-npu==2.10.0.post7",
+    "torch-npu==2.10.0",
     "decorator==5.2.1",  # used for gru operator test
     "numpy>=1.26.4,<2.0",
     "scikit-learn>=1.4,<2.0",
@@ -278,28 +278,28 @@ ascend = [
 ]
 
 hygon = [
-    "lightop",
+    "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 
 metax = [
-    "torch==2.10.0+metax3.9.0.8",
-    "mctlassEx==0.1.1+metax3.9.0.8torch2.10",
+    "torch==2.10.0+metax3.8.1.0",
+    "mctlassEx==0.1.1+metax3.8.1.0torch2.10",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 
 mthreads = [
-    "torch==2.11.0.post2+musa5.2.0",
-    "mate==0.2.7",
-    "mate-mubin==0.2.7",
-    "tilelang-musa==0.1.12+musa.2",
+    "torch==2.13.0.post1+musa20261110",
+    "mate==0.2.8.post2",
+    "mate-mubin==0.2.8.post2",
+    "tilelang-musa==0.1.12+musa.5",
     "apache-tvm-ffi==0.1.11.post1+musa.1",
     "scikit-learn>=1.4,<2.0",
-    "torchada==0.1.95",
+    "torchada==0.1.111",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
@@ -382,20 +382,15 @@ version_scheme = "only-version"
 # in other words, don't treat the first index with a matching package
 # as the best one.
 index-strategy = "unsafe-best-match"
-no-build-isolation-package = ["deep-gemm", "lightop"]
 
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cpu", extra = "ascend" },
     { index = "metax", extra = "metax" },
-    { index = "mthreads", extra = "mthreads" },
 ]
-lightop = { git = "https://github.com/HYGON-AI/lightop.git", rev = "fbd7ffcb8be2737bc29fd179ef8ee3bc0444b464", extra = "hygon" }
+lightop = { index = "hygon-dtk2610", extra = "hygon" }
 mctlassex = { index = "metax", extra = "metax" }
-deep-gemm = [
-    { git = "https://github.com/vllm-project/DeepGEMM.git", rev = "1e1842a833699298f7afc02eefb2ed168fff6938", extra = "nvidia" },
-    { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.0.0+v0.3.0.ppu2.1.1/deep_gemm-1.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" },
-]
+deep-gemm = { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.0.0+v0.3.0.ppu2.1.1/deep_gemm-1.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" }
 mate = { index = "mthreads", extra = "mthreads" }
 mate-mubin = { index = "mthreads", extra = "mthreads" }
 tilelang-musa = { index = "mthreads", extra = "mthreads" }
@@ -414,4 +409,9 @@ explicit = true
 [[tool.uv.index]]
 name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "hygon-dtk2610"
+url = "https://pypi.sourcefind.cn/nightly/dtk2610/+simple/"
 explicit = true
