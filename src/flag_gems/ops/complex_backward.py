@@ -19,6 +19,7 @@
 ``imag: at::imag(grad)``. FlagGems has no ``complex`` forward operator, so this
 kernel is exposed as a plain function that returns the ``(grad_real, grad_imag)``
 pair, mirroring ``cudnn_convolution_backward``."""
+
 import logging
 
 import torch
@@ -40,13 +41,13 @@ def _cb_copy(g_ptr, o_ptr, n2, BLOCK: tl.constexpr, EVEN: tl.constexpr):
         tl.store(o_ptr + offs, tl.load(g_ptr + offs))
     else:
         mask = offs < n2
-        tl.store(o_ptr + offs, tl.load(g_ptr + offs, mask=mask, other=0.0),
-                 mask=mask)
+        tl.store(o_ptr + offs, tl.load(g_ptr + offs, mask=mask, other=0.0), mask=mask)
 
 
 @triton.jit
-def _cb_copy_strided(g_ptr, o_ptr, n2, inner, inner_stride, o_stride,
-                     BLOCK: tl.constexpr):
+def _cb_copy_strided(
+    g_ptr, o_ptr, n2, inner, inner_stride, o_stride, BLOCK: tl.constexpr
+):
     """Non-contiguous upstream grad: gather the 2n floats in source order."""
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -99,7 +100,11 @@ def complex_backward(grad_output, real, imag):
             block = 1024
             warps = 4
         _cb_copy[(triton.cdiv(n2, block),)](
-            src_view, dst_view, n2, BLOCK=block, EVEN=(n2 % block == 0),
+            src_view,
+            dst_view,
+            n2,
+            BLOCK=block,
+            EVEN=(n2 % block == 0),
             num_warps=warps,
         )
     else:
@@ -108,7 +113,13 @@ def complex_backward(grad_output, real, imag):
         )
         BLOCK = 1024
         _cb_copy_strided[(triton.cdiv(n2, BLOCK),)](
-            src_view, dst_view, n2, inner, inner_stride, o_stride,
-            BLOCK=BLOCK, num_warps=4,
+            src_view,
+            dst_view,
+            n2,
+            inner,
+            inner_stride,
+            o_stride,
+            BLOCK=BLOCK,
+            num_warps=4,
         )
     return out.real, out.imag
