@@ -51,7 +51,7 @@ def _special_round_assert_unchanged(tensor, snapshot, *, values=True):
     metadata, payload = _special_round_snapshot(tensor)
     assert metadata == snapshot[0]
     if values:
-        assert torch.equal(payload, snapshot[1])
+        utils.gems_assert_equal(payload, snapshot[1])
 
 
 def _call_special_round_checked(inp, **kwargs):
