@@ -63,24 +63,24 @@ ATEN_NAME_PATTERN = re.compile(
 # metadata without dispatching a compute kernel.
 TENSOR_METADATA_APIS: frozenset[str] = frozenset(
     {
-        "tensor.layout",          # sparse layout enum
-        "tensor.is_sparse",       # True if COO sparse
-        "tensor.is_sparse_csr",   # True if CSR sparse
-        "tensor.is_coalesced",    # COO coalesced flag query
-        "tensor.sparse_dim",      # number of sparse dimensions
-        "tensor.dense_dim",       # number of dense dimensions
-        "tensor._nnz",            # number of non-zero elements
-        "tensor.shape",           # size tuple
-        "tensor.ndim",            # number of dimensions
-        "tensor.dtype",           # element dtype
-        "tensor.device",          # device descriptor
-        "tensor.indices",         # COO indices tensor (view, no compute)
-        "tensor.values",          # COO values tensor (view, no compute)
-        "tensor.crow_indices",    # CSR/BSR row-pointer tensor (view)
-        "tensor.col_indices",     # CSR column-index tensor (view)
-        "tensor.ccol_indices",    # CSC column-pointer tensor (view)
-        "tensor.row_indices",     # CSC row-index tensor (view)
-        "tensor._values",         # values without coalesced restriction (view)
+        "tensor.layout",  # sparse layout enum
+        "tensor.is_sparse",  # True if COO sparse
+        "tensor.is_sparse_csr",  # True if CSR sparse
+        "tensor.is_coalesced",  # COO coalesced flag query
+        "tensor.sparse_dim",  # number of sparse dimensions
+        "tensor.dense_dim",  # number of dense dimensions
+        "tensor._nnz",  # number of non-zero elements
+        "tensor.shape",  # size tuple
+        "tensor.ndim",  # number of dimensions
+        "tensor.dtype",  # element dtype
+        "tensor.device",  # device descriptor
+        "tensor.indices",  # COO indices tensor (view, no compute)
+        "tensor.values",  # COO values tensor (view, no compute)
+        "tensor.crow_indices",  # CSR/BSR row-pointer tensor (view)
+        "tensor.col_indices",  # CSR column-index tensor (view)
+        "tensor.ccol_indices",  # CSC column-pointer tensor (view)
+        "tensor.row_indices",  # CSC row-index tensor (view)
+        "tensor._values",  # values without coalesced restriction (view)
     }
 )
 
@@ -89,14 +89,14 @@ TENSOR_METADATA_APIS: frozenset[str] = frozenset(
 # a compute kernel over the data.
 SPARSE_CONSTRUCTION_APIS: frozenset[str] = frozenset(
     {
-        "torch.sparse_coo_tensor",          # construct COO tensor
-        "torch.sparse_csr_tensor",          # construct CSR tensor
-        "torch.sparse_csc_tensor",          # construct CSC tensor
-        "torch.sparse_bsr_tensor",          # construct BSR tensor
-        "torch.sparse_bsc_tensor",          # construct BSC tensor
-        "torch.sparse_compressed_tensor",   # generic compressed format
-        "tensor.detach",                    # shared-storage detached view
-        "tensor.sparse_resize_",            # metadata-only resize (in-place)
+        "torch.sparse_coo_tensor",  # construct COO tensor
+        "torch.sparse_csr_tensor",  # construct CSR tensor
+        "torch.sparse_csc_tensor",  # construct CSC tensor
+        "torch.sparse_bsr_tensor",  # construct BSR tensor
+        "torch.sparse_bsc_tensor",  # construct BSC tensor
+        "torch.sparse_compressed_tensor",  # generic compressed format
+        "tensor.detach",  # shared-storage detached view
+        "tensor.sparse_resize_",  # metadata-only resize (in-place)
         "tensor.sparse_resize_and_clear_",  # clear + metadata resize (in-place)
     }
 )
