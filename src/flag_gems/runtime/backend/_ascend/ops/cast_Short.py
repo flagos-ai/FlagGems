@@ -25,8 +25,6 @@ All non-complex inputs are forwarded to the generic Triton kernel.
 
 import torch
 
-import flag_gems
-
 
 def cast_Short(self, non_blocking=False):
     if not isinstance(self, torch.Tensor):
