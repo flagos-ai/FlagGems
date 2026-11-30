@@ -40,6 +40,10 @@ REDUCE_BLOCK_SIZE_32 = 4096
 REDUCE_BLOCK_SIZE_16 = 16384
 REDUCE_NUM_WARPS = 4
 FINALIZE_BLOCK = 64
+# The backward launch flattens one program per element block onto grid.x, which
+# this backend caps at CU_DEVICE_MAX_GRID_SIZE.
+BACKWARD_BLOCK = 512
+GRID_X_LIMIT = 65535
 
 
 def _reduce_block_size(input_tensor):
@@ -285,7 +289,7 @@ def _strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
 
 
 @triton.jit
-def _bce_logits_backward_kernel(
+def _bce_logits_backward_block(
     X,
     T,
     W,
@@ -293,6 +297,7 @@ def _bce_logits_backward_kernel(
     G,
     DX,
     DT,
+    i,
     N,
     SHAPE: tl.constexpr,
     XS: tl.constexpr,
@@ -305,18 +310,8 @@ def _bce_logits_backward_kernel(
     REDUCTION: tl.constexpr,
     NEED_X: tl.constexpr,
     NEED_T: tl.constexpr,
-    BLOCK: tl.constexpr,
 ):
-    """BCEWithLogits backward that reproduces ATen's dtype-by-dtype rounding.
-
-    Every intermediate is rounded to the input dtype and back, exactly like the
-    sequence of separate ATen half/bfloat16 kernels. Two primitive differences
-    with the shared kernel are load bearing on GCU: the sigmoid uses the plain
-    fp32 division (``div_rn`` does not match the vendor's sigmoid here, the
-    plain divide does) and the softplus term uses ``log(1 + t)`` (the vendor's
-    ``log_sigmoid`` does not use ``log1p``).
-    """
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    """Gradients of one element block ``i``; inlined into the launch kernel."""
     x0 = tl.load(X + _strided_offset(i, SHAPE, XS), i < N, other=0)
     t0 = tl.load(T + _strided_offset(i, SHAPE, TS), i < N, other=0)
     dtype: tl.constexpr = x0.dtype
@@ -366,6 +361,70 @@ def _bce_logits_backward_kernel(
         tl.store(DT + i, dt, i < N)
 
 
+@triton.jit
+def _bce_logits_backward_kernel(
+    X,
+    T,
+    W,
+    P,
+    G,
+    DX,
+    DT,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    TS: tl.constexpr,
+    WS: tl.constexpr,
+    PS: tl.constexpr,
+    GS: tl.constexpr,
+    HAS_W: tl.constexpr,
+    HAS_P: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    NEED_X: tl.constexpr,
+    NEED_T: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """BCEWithLogits backward that reproduces ATen's dtype-by-dtype rounding.
+
+    Every intermediate is rounded to the input dtype and back, exactly like the
+    sequence of separate ATen half/bfloat16 kernels. Two primitive differences
+    with the shared kernel are load bearing on GCU: the sigmoid uses the plain
+    fp32 division (``div_rn`` does not match the vendor's sigmoid here, the
+    plain divide does) and the softplus term uses ``log(1 + t)`` (the vendor's
+    ``log_sigmoid`` does not use ``log1p``).
+
+    Element blocks are walked with a stride loop instead of one program per
+    block: this backend caps grid.x at 65535, so a flat launch aborted with
+    "OutOfResources: grid.x" once numel passed 65535 * BLOCK (40M elements
+    needs 81920 programs). Each program keeps exactly the block it owned
+    before, so every size that used to fit stays bit-identical.
+    """
+    for block_id in tl.range(tl.program_id(0), tl.cdiv(N, BLOCK), tl.num_programs(0)):
+        i = block_id * BLOCK + tl.arange(0, BLOCK)
+        _bce_logits_backward_block(
+            X,
+            T,
+            W,
+            P,
+            G,
+            DX,
+            DT,
+            i,
+            N,
+            SHAPE,
+            XS,
+            TS,
+            WS,
+            PS,
+            GS,
+            HAS_W,
+            HAS_P,
+            REDUCTION,
+            NEED_X,
+            NEED_T,
+        )
+
+
 class _BCEWithLogitsFunction(torch.autograd.Function):
     """Differentiable BCEWithLogits with the tuned GCU400 kernels on both legs."""
 
@@ -398,16 +457,32 @@ class _BCEWithLogitsFunction(torch.autograd.Function):
             return tuple(0 if n == 1 else st for n, st in zip(shape, raw))
 
         if x.numel():
+            # Triton's launcher resolves .data_ptr() on every tensor argument
+            # before dispatching, so passing None for an absent weight /
+            # pos_weight or for an unused gradient buffer dies with
+            # AttributeError before the kernel is ever reached. Point those
+            # slots at x, which is on the device and non-empty here: HAS_W /
+            # HAS_P / NEED_X / NEED_T are constexpr, so every load and store
+            # through them is statically eliminated and the placeholder
+            # pointers are never dereferenced.
+            weight_ptr = x if weight is None else weight
+            pos_weight_ptr = x if pos_weight is None else pos_weight
+            dx_ptr = x if dx is None else dx
+            dt_ptr = x if dt is None else dt
             with torch_device_fn.device(x.device):
-                _bce_logits_backward_kernel[(triton.cdiv(x.numel(), 512),)](
+                num_elements = x.numel()
+                # One program per element block, but never more than grid.x
+                # allows; the kernel loops over the rest.
+                grid = (min(triton.cdiv(num_elements, BACKWARD_BLOCK), GRID_X_LIMIT),)
+                _bce_logits_backward_kernel[grid](
                     x,
                     target,
-                    weight,
-                    pos_weight,
+                    weight_ptr,
+                    pos_weight_ptr,
                     grad,
-                    dx,
-                    dt,
-                    x.numel(),
+                    dx_ptr,
+                    dt_ptr,
+                    num_elements,
                     tuple(x.shape),
                     tuple(x.stride()),
                     tuple(target.stride()),
@@ -419,7 +494,7 @@ class _BCEWithLogitsFunction(torch.autograd.Function):
                     ctx.reduction,
                     dx is not None,
                     dt is not None,
-                    512,
+                    BACKWARD_BLOCK,
                     enable_fp_fusion=False,
                 )
         return dx, dt, None, None, None
