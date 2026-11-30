@@ -675,3 +675,35 @@ def test_scaled_dot_product_attention_ascend_d256_cached_gradients(dtype):
             atol=tolerance,
             rtol=tolerance,
         )
+
+
+@pytest.mark.scaled_dot_product_attention_forward
+@pytest.mark.scaled_dot_product_attention_backward
+@pytest.mark.skipif(
+    flag_gems.scaled_dot_product_attention.__module__ != "flag_gems.ops.attention",
+    reason="Exercises generic FlagGems Triton SDPA",
+)
+@pytest.mark.parametrize("is_causal", CAUSAL_CHOICES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_scaled_dot_product_attention_small_head_dim(is_causal, dtype):
+    current_device = torch_device_fn.current_device()
+    q, k, v = make_input(2, 4, 4, 64, 64, 8, dtype, current_device, requires_grad=True)
+    ref_q = utils.to_reference(q, False).detach().requires_grad_(True)
+    ref_k = utils.to_reference(k, False).detach().requires_grad_(True)
+    ref_v = utils.to_reference(v, False).detach().requires_grad_(True)
+    scale = float(1.0 / np.sqrt(8))
+
+    torch_result = torch_sdpa(ref_q, ref_k, ref_v, scale, is_causal)
+    gems_result = flag_gems.scaled_dot_product_attention(
+        q, k, v, attn_mask=None, scale=scale, is_causal=is_causal
+    )
+    utils.gems_assert_close(gems_result, torch_result, dtype)
+
+    ref_dout = torch.randn_like(ref_q)
+    torch_result.backward(ref_dout)
+    gems_result.backward(ref_dout.to(gems_result.device))
+
+    utils.gems_assert_close(q.grad, ref_q.grad, dtype)
+    utils.gems_assert_close(k.grad, ref_k.grad, dtype)
+    v_atol = 5e-2 if dtype == torch.bfloat16 else 2e-2
+    utils.gems_assert_close(v.grad, ref_v.grad, dtype, atol=v_atol)
