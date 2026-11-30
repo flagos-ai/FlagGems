@@ -151,30 +151,31 @@ backends:
       - "torch-mlu==1.33.1+torch2.11.0"
       - "torch-mlu-ops==1.12.1+torch2.11.0"
 
-  enflame-tops1910:
+  enflame-tops1929:
     python: "3.12"
     cmake_backend: GCU
     triton: triton==3.6.0
-    flagtree: flagtree==0.6.0+enflame3.6
+    flagtree: flagtree==0.7.0+enflame3.6
     triton_post_install:
-      - triton-gcu==3.6.0+1.0.20260521.cc.1.9.10
+      - triton-gcu==3.6.0+1.0.20261116
     env:
       LD_LIBRARY_PATH: /opt/OpenCloudOS/gcc-toolset-14/root/usr/lib64:$LD_LIBRARY_PATH
       TORCH_GCU_ENABLE_INT64_AND_UINT64: "1"
       ENABLE_I64_CHECK: "0"
     deps:
-      - pyefml==1.9.10
-      - torch==2.10.0+cpu
-      - torchaudio==2.10.0+cpu
-      - torchvision==0.25.0+cpu
-      - torch-gcu==2.10.0+3.7.20260408
-      - flash-attn==2.7.2+torch.2.10.0.gcu.3.4.20260506
+      - flagcx==0.14.1+tops1.9.29
+      - numpy==1.26.4
+      - pyefml==1.9.29
+      - torch==2.13.0+cpu
+      - torchaudio==2.11.0+cpu
+      - torchvision==0.28.0+cpu
+      - torch-gcu==2.13.0+3.8.20261020
 
   enflame-tops1106:
     python: "3.12"
     cmake_backend: GCU
     triton: triton==3.6.0
-    flagtree: flagtree==0.7.0+enflame3.6
+    flagtree: flagtree==0.7.1+enflame3.6
     triton_post_install:
       - triton-gcu==3.6.0+1.0.20260722
     # This version of flagtree doesn't work yet
@@ -186,7 +187,8 @@ backends:
       TORCHGCU_INDUCTOR_ENABLE: "1"
     deps:
       - enflame-modelopt==3.6.20260615+torch.2.11.0
-      - numpy==2.3.5
+      - flagcx==0.14.0+tops1.10.6
+      - numpy==1.26.4
       - pyefml==1.10.6
       - torch==2.11.0+cpu
       - torchaudio==2.11.0+cpu
