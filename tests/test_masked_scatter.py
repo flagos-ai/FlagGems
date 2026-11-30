@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import random
 import time
 
@@ -68,3 +69,87 @@ def test_accuracy_masked_scatter_(shape, dtype, threshold):
     flag_gems.masked_scatter_(inp, mask, src)
 
     utils.gems_assert_equal(inp, ref_inp)
+
+
+def _empty_inputs(shape, dtype, scalar_mask, source_size):
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    mask = torch.ones(
+        () if scalar_mask else shape, dtype=torch.bool, device=flag_gems.device
+    )
+    src = torch.arange(source_size, dtype=dtype, device=flag_gems.device)
+    return inp, mask, src
+
+
+EMPTY_SHAPES = [(0,), (0, 8), (2, 0, 3), (3, 0)]
+EMPTY_DTYPES = [torch.float16, torch.bfloat16, torch.float32]
+if flag_gems.runtime.device.support_int64:
+    EMPTY_DTYPES.append(torch.int64)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.parametrize("shape", EMPTY_SHAPES)
+@pytest.mark.parametrize("dtype", EMPTY_DTYPES)
+@pytest.mark.parametrize("scalar_mask", [False, True], ids=["same_mask", "scalar_mask"])
+@pytest.mark.parametrize("source_size", [0, 5], ids=["empty_source", "nonempty_source"])
+def test_masked_scatter_empty(shape, dtype, scalar_mask, source_size, caplog):
+    inp, mask, src = _empty_inputs(shape, dtype, scalar_mask, source_size)
+    expected = torch.masked_scatter(inp.cpu(), mask.cpu(), src.cpu())
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.masked_scatter)
+    ):
+        actual = flag_gems.masked_scatter(inp, mask, src)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.masked_scatter)} MASKED_SCATTER"
+        in caplog.text
+    )
+    assert actual.shape == expected.shape
+    assert actual.dtype == inp.dtype and actual.device == inp.device
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("shape", EMPTY_SHAPES)
+@pytest.mark.parametrize("dtype", EMPTY_DTYPES)
+@pytest.mark.parametrize("scalar_mask", [False, True], ids=["same_mask", "scalar_mask"])
+@pytest.mark.parametrize("source_size", [0, 5], ids=["empty_source", "nonempty_source"])
+def test_masked_scatter_inplace_empty(shape, dtype, scalar_mask, source_size, caplog):
+    inp, mask, src = _empty_inputs(shape, dtype, scalar_mask, source_size)
+    expected = inp.cpu().masked_scatter_(mask.cpu(), src.cpu())
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.masked_scatter_)
+    ):
+        actual = flag_gems.masked_scatter_(inp, mask, src)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.masked_scatter_)} MASKED_SCATTER_"
+        in caplog.text
+    )
+    assert actual is inp
+    assert actual.shape == expected.shape
+    assert actual.dtype == inp.dtype and actual.device == inp.device
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("inplace", [False, True])
+def test_masked_scatter_empty_no_launch(monkeypatch, inplace):
+    op = flag_gems.masked_scatter_ if inplace else flag_gems.masked_scatter
+    if op.__module__ != "flag_gems.ops.masked_scatter":
+        pytest.skip("launch sentinel checks the generic implementation only")
+    module = importlib.import_module(op.__module__)
+
+    class UnexpectedLaunch:
+        def __getitem__(self, grid):
+            pytest.fail("empty masked_scatter must not launch a kernel")
+
+    for name in (
+        "masked_scatter_single_pass_kernel",
+        "mask_part_sum_kernel",
+        "masked_scatter_kernel",
+    ):
+        monkeypatch.setattr(module, name, UnexpectedLaunch())
+    inp, mask, src = _empty_inputs((0, 8), torch.float32, False, 0)
+    actual = op(inp, mask, src)
+    assert actual.numel() == 0
+    if inplace:
+        assert actual is inp
