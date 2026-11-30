@@ -80,7 +80,7 @@ def test_bitwise_right_shift_(shapes, dtype):
         res_b.stride(),
         res_b.data_ptr(),
     ) == other_before
-    assert torch.equal(
+    utils.gems_assert_equal(
         res_b.cpu().contiguous().reshape(-1).view(torch.uint8), other_bytes
     )
 
