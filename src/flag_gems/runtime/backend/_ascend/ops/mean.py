@@ -21,12 +21,10 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import dim_compress, libentry
 
 logger = logging.getLogger(__name__)
-
-# CANN rejects a launch whose flattened grid (coreDim) exceeds this value.
-_ASCEND_MAX_CORE_DIM = 65535
 
 
 @libentry()
@@ -38,8 +36,10 @@ def mean_kernel_1(
     BLOCK_SIZE: tl.constexpr,
 ):
     lanes = tl.arange(0, BLOCK_SIZE)
-    # Grid-stride loop: the launch grid is capped at the coreDim limit and each
-    # program walks the remaining tiles, so huge reductions no longer fail.
+    # Grid-stride loop: the launch grid is capped at the device's vector-core
+    # count (CORE_NUM) and each program walks the remaining tiles, so huge
+    # reductions are spread over the physical cores and the flattened grid
+    # stays far below CANN's 65535 coreDim limit.
     for block in range(tl.program_id(0), tl.cdiv(M, BLOCK_SIZE), tl.num_programs(0)):
         off = block * BLOCK_SIZE + lanes
         mask = off < M
@@ -79,7 +79,7 @@ def mean(inp, *, dtype=None):
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     block_size = min(block_size, 2048)
     num_ctas = triton.cdiv(M, block_size)
-    grid_size = min(num_ctas, _ASCEND_MAX_CORE_DIM)
+    grid_size = min(num_ctas, CORE_NUM)
     mid = torch.empty((num_ctas,), dtype=torch.float32, device=inp.device)
 
     with torch_device_fn.device(inp.device):
@@ -96,7 +96,8 @@ def mean(inp, *, dtype=None):
 @triton.jit
 def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     lanes_m = tl.arange(0, BLOCK_M)[:, None]
-    # Grid-stride loop over row blocks (coreDim limit; see mean_kernel_1).
+    # Grid-stride loop over row blocks (grid capped at the vector-core count;
+    # see mean_kernel_1).
     for block in range(tl.program_id(0), tl.cdiv(M, BLOCK_M), tl.num_programs(0)):
         pid = block * BLOCK_M + lanes_m
         x_ptr = X + pid * N
@@ -149,7 +150,7 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
         return out if keepdim else out.squeeze(dim)
 
     x = dim_compress(x, dim)
-    grid = lambda META: (min(triton.cdiv(M, META["BLOCK_M"]), _ASCEND_MAX_CORE_DIM),)
+    grid = lambda META: (min(triton.cdiv(M, META["BLOCK_M"]), CORE_NUM),)
 
     with torch_device_fn.device(x.device):
         mean_dim_kernel[grid](x, out, M, N)

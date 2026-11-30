@@ -86,8 +86,12 @@ ascend-cann850 = [
 
 ascend-cann900 = [
     "cann-shmem==1.6.0",
+    "flagcx==0.14.1+cann9.0.0",
+    "numpy==1.26.4",
     "torch==2.10.0+cpu",
     "torch-npu==2.10.0",
+    "torchaudio==2.10.0+cpu",
+    "torchvision==0.25.0+cpu",
     "decorator==5.2.1",
     "attrs==25.3.0",
     "psutil==7.0.0",
@@ -130,7 +134,7 @@ enflame-tops1106 = [
     "flash-attn==2.7.2+torch.2.11.0.gcu.3.8.20260706",
     "tops-extension==3.6.20260529+torch.2.11.0",
     "topstx==1.10.6",
-    "flagtree==0.7.0+enflame3.6",
+    "flagtree==0.7.1+enflame3.6",
 ]
 
 enflame-tops1910 = [
