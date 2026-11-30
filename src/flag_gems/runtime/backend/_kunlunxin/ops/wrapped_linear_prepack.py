@@ -248,14 +248,3 @@ def _wrapped_linear_prepack(weight, weight_scale, weight_zero_point, bias):
                 BLOCK_SIZE=block_size,
             )
     return packed
-
-
-# ``tests/test_wrapped_linear_prepack.py`` imports the generic implementation
-# module directly, so the backend fix is rebound on that module as well.
-import sys  # noqa: E402
-
-import flag_gems.ops._wrapped_linear_prepack  # noqa: E402,F401
-
-sys.modules["flag_gems.ops._wrapped_linear_prepack"]._wrapped_linear_prepack = (
-    _wrapped_linear_prepack
-)
