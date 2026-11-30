@@ -450,7 +450,7 @@ def _supports_c550_flagtree_pipeline(device):
     return (
         target.backend == "maca"
         and "C550" in torch.cuda.get_device_name(device)
-        and hasattr(make_backend(target).parse_options({}), "pipeline_merge_loads")
+        and hasattr(make_backend(target).parse_options({"pipeline": "flagtree"}), "pipeline_merge_loads")
     )
 
 
