@@ -143,9 +143,13 @@ def _cdist_backward_serial_kernel(
             contribution = tl.where(absolute == cj, gj * sign, 0.0)
         else:
             safe_abs = tl.where(zero, 1.0, absolute)
-            contribution = gj * sign * tl.exp((P - 1.0) * tl.log(safe_abs)) / tl.exp((P - 1.0) * tl.log(safe_c))
+            contribution = (
+                gj
+                * sign
+                * tl.exp((P - 1.0) * tl.log(safe_abs))
+                / tl.exp((P - 1.0) * tl.log(safe_c))
+            )
         grad_x1_acc += tl.where(zero, 0.0, contribution)
-
 
     tl.store(grad_x1_ptr + x1_offset, grad_x1_acc, mask=mask_dim)
 

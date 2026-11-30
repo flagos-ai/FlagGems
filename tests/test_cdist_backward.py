@@ -26,6 +26,21 @@ CDIST_BACKWARD_SHAPES = [(2, 16, 32), (4, 32, 64), (8, 64, 128)]
 CDIST_BACKWARD_P = [1.0, 1.5, 2.0, 3.0, 5.0, float("inf")]
 
 
+def _to_reference(t):
+    """Build an oracle input tensor for the cdist backward comparison.
+
+    XPyTorch's device-side ``torch.cdist`` only supports ``p == 1``, so the
+    cdist oracle below cannot be evaluated on kunlunxin for any other ``p``
+    in the parametrization (the native CPU implementation supports them
+    all). Keep the oracle on CPU for that backend only; every other backend
+    keeps the usual ``--ref cpu`` behaviour unchanged.
+    """
+    ref = utils.to_reference(t)
+    if flag_gems.vendor_name == "kunlunxin":
+        ref = ref.cpu()
+    return ref
+
+
 def _assert_cdist_backward_close(res_out, ref_out, dtype, p):
     # The p-norm backward for p < 1 has an extremely large dynamic range in
     # fp32 (|diff|^(p-1) amplifies small differences), so even ATen CUDA vs
@@ -51,9 +66,9 @@ def test_cdist_backward(shape, dtype, p):
     res_x2 = torch.randn(batch, n2, dim, dtype=dtype, device=flag_gems.device)
     res_grad = torch.randn(batch, n1, n2, dtype=dtype, device=flag_gems.device)
 
-    ref_x1 = utils.to_reference(res_x1)
-    ref_x2 = utils.to_reference(res_x2)
-    ref_grad = utils.to_reference(res_grad)
+    ref_x1 = _to_reference(res_x1)
+    ref_x2 = _to_reference(res_x2)
+    ref_grad = _to_reference(res_grad)
 
     # Compute cdist first
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=p)
@@ -80,9 +95,9 @@ def test_cdist_backward_zero_distance(p, dtype=torch.float32):
     res_x2[:, 1] = res_x1[:, 2]
     res_grad = torch.randn(batch, n1, n2, dtype=dtype, device=flag_gems.device)
 
-    ref_x1 = utils.to_reference(res_x1)
-    ref_x2 = utils.to_reference(res_x2)
-    ref_grad = utils.to_reference(res_grad)
+    ref_x1 = _to_reference(res_x1)
+    ref_x2 = _to_reference(res_x2)
+    ref_grad = _to_reference(res_grad)
 
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=p)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
@@ -106,9 +121,9 @@ def test_cdist_backward_padded_lanes_no_nan(dtype=torch.float32):
     res_x2 = torch.full((batch, n2, dim), big, dtype=dtype, device=flag_gems.device)
     res_grad = torch.ones(batch, n1, n2, dtype=dtype, device=flag_gems.device)
 
-    ref_x1 = utils.to_reference(res_x1)
-    ref_x2 = utils.to_reference(res_x2)
-    ref_grad = utils.to_reference(res_grad)
+    ref_x1 = _to_reference(res_x1)
+    ref_x2 = _to_reference(res_x2)
+    ref_grad = _to_reference(res_grad)
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=5.0)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 5.0, ref_cdist)
@@ -126,9 +141,9 @@ def test_cdist_backward_p_zero(dtype=torch.float32):
     res_x2 = torch.randn(batch, n2, dim, dtype=dtype, device=flag_gems.device)
     res_grad = torch.randn(batch, n1, n2, dtype=dtype, device=flag_gems.device)
 
-    ref_x1 = utils.to_reference(res_x1)
-    ref_x2 = utils.to_reference(res_x2)
-    ref_grad = utils.to_reference(res_grad)
+    ref_x1 = _to_reference(res_x1)
+    ref_x2 = _to_reference(res_x2)
+    ref_grad = _to_reference(res_grad)
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=0.0)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, 0.0, ref_cdist)
@@ -156,9 +171,9 @@ def test_cdist_backward_partial_zero_diff(p, dtype=torch.float32):
     )
     res_grad = torch.randn(batch, n1, n2, dtype=dtype, device=flag_gems.device)
 
-    ref_x1 = utils.to_reference(res_x1)
-    ref_x2 = utils.to_reference(res_x2)
-    ref_grad = utils.to_reference(res_grad)
+    ref_x1 = _to_reference(res_x1)
+    ref_x2 = _to_reference(res_x2)
+    ref_grad = _to_reference(res_grad)
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=p)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
