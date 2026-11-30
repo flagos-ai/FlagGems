@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <random>
 #include <algorithm>
+#include <cstring>
+#include <map>
 
 #ifndef FLAGGEMS_PERF_TRACE_ENABLE
 #  define FLAGGEMS_PERF_TRACE_ENABLE 0
@@ -39,6 +41,11 @@ struct PerfStats {
   float p99_us{0.0f};
 };
 
+struct KernelGroupStats {
+  char kernel_name[128];
+  PerfStats stats;
+};
+
 class CudaTimer {
 public:
   CudaTimer() {
@@ -58,7 +65,6 @@ public:
     if (start_) cudaEventRecord(start_, stream_);
   }
 
-  // sync=true: cudaEventSynchronize，阻塞拿到真实耗时；sync=false：仅记录事件，适合后续prof
   float ElapsedUs(bool sync = true) {
     if (!start_ || !end_) return 0.0f;
     cudaEventRecord(end_, stream_);
@@ -84,23 +90,27 @@ public:
   }
 
   ~PerfRingBuffer() {
-    // 进程退出自动落盘兜底
     if (!auto_dump_path_.empty()) {
-      DumpPerfToCsv(auto_dump_path_, true);
+      DumpPerfToCsv(auto_dump_path_, true, true);
     }
   }
 
-  void Configure(size_t capacity, float sample_rate = 1.0f, float threshold_us = 0.0f,
-                 std::string auto_dump_path = "") {
+  void Configure(size_t capacity,
+                 float sample_rate = 1.0f,
+                 float threshold_us = 0.0f,
+                 std::string auto_dump_path = "",
+                 bool warn_on_drop = true) {
     std::lock_guard<std::mutex> lock(mtx_);
     capacity_ = capacity;
     sample_rate_ = sample_rate;
     threshold_us_ = threshold_us;
     auto_dump_path_ = std::move(auto_dump_path);
+    warn_on_drop_ = warn_on_drop;
     buffer_.resize(capacity_);
     head_ = 0;
     tail_ = 0;
     count_ = 0;
+    drop_count_ = 0;
   }
 
   bool Push(const PerfMeta& meta) {
@@ -115,6 +125,11 @@ public:
     std::lock_guard<std::mutex> lock(mtx_);
     size_t next_head = (head_ + 1) % capacity_;
     if (next_head == tail_) {
+      drop_count_++;
+      if (warn_on_drop_) {
+        fprintf(stderr, "[PerfTrace WARN] ring buffer full, drop record, total drop: %lu\n",
+                (unsigned long)drop_count_);
+      }
       return false;
     }
     buffer_[head_] = meta;
@@ -139,9 +154,11 @@ public:
     head_ = 0;
     tail_ = 0;
     count_ = 0;
+    drop_count_ = 0;
   }
 
   uint64_t TotalCount() const { return count_; }
+  uint64_t DropCount() const { return drop_count_; }
 
   static PerfStats ComputeStats(const std::vector<PerfMeta>& records) {
     PerfStats st{};
@@ -168,15 +185,56 @@ public:
     return st;
   }
 
-  void DumpPerfToCsv(const std::string& path, bool with_stats = false) {
+  static std::vector<KernelGroupStats> ComputeGroupStats(const std::vector<PerfMeta>& records) {
+    std::vector<KernelGroupStats> ret;
+    std::map<std::string, std::vector<float>> groups;
+    for (auto& r : records) {
+      if (!r.kernel_name) continue;
+      groups[r.kernel_name].push_back(r.duration_us);
+    }
+    for (auto& kv : groups) {
+      KernelGroupStats g;
+      memset(g.kernel_name, 0, sizeof(g.kernel_name));
+      strncpy(g.kernel_name, kv.first.c_str(), sizeof(g.kernel_name)-1);
+      auto& xs = kv.second;
+      PerfStats st{};
+      st.count = xs.size();
+      float sum = 0.0f;
+      for (auto v : xs) sum += v;
+      st.mean_us = sum / st.count;
+      std::sort(xs.begin(), xs.end());
+      st.min_us = xs.front();
+      st.max_us = xs.back();
+      auto pct = [&](float p) -> float {
+        size_t idx = static_cast<size_t>(p * (xs.size() - 1));
+        return xs[idx];
+      };
+      st.p50_us = pct(0.50f);
+      st.p90_us = pct(0.90f);
+      st.p99_us = pct(0.99f);
+      g.stats = st;
+      ret.push_back(g);
+    }
+    return ret;
+  }
+
+  void DumpPerfToCsv(const std::string& path, bool with_stats = true, bool with_group_stats = true) {
     std::vector<PerfMeta> records;
     Drain(records);
     FILE* fp = fopen(path.c_str(), "w");
     if (!fp) return;
     if (with_stats) {
       auto st = ComputeStats(records);
-      fprintf(fp, "# stats: count=%zu, mean=%.3f us, min=%.3f, max=%.3f, p50=%.3f, p90=%.3f, p99=%.3f\n",
-              st.count, st.mean_us, st.min_us, st.max_us, st.p50_us, st.p90_us, st.p99_us);
+      fprintf(fp, "# global stats: count=%zu, drop=%lu, mean=%.3f us, min=%.3f, max=%.3f, p50=%.3f, p90=%.3f, p99=%.3f\n",
+              st.count, (unsigned long)drop_count_, st.mean_us, st.min_us, st.max_us, st.p50_us, st.p90_us, st.p99_us);
+    }
+    if (with_group_stats) {
+      auto gstats = ComputeGroupStats(records);
+      for (auto& g : gstats) {
+        fprintf(fp, "# group: %s | count=%zu, mean=%.3f, min=%.3f, max=%.3f, p50=%.3f, p90=%.3f, p99=%.3f\n",
+                g.kernel_name, g.stats.count, g.stats.mean_us, g.stats.min_us, g.stats.max_us,
+                g.stats.p50_us, g.stats.p90_us, g.stats.p99_us);
+      }
     }
     fprintf(fp, "seq_id,kernel_name,batch,seq_q,seq_kv,duration_us,stream_ptr\n");
     for (auto& m : records) {
@@ -192,6 +250,23 @@ public:
     fclose(fp);
   }
 
+  void PrintStatsToStdout() {
+    std::vector<PerfMeta> records;
+    Drain(records);
+    auto st = ComputeStats(records);
+    printf("\n===== FlagGems PerfTrace Global Stats =====\n");
+    printf("Total records: %zu | Dropped: %lu\n", st.count, (unsigned long)drop_count_);
+    printf("mean: %.3f us | min: %.3f us | max: %.3f us\n", st.mean_us, st.min_us, st.max_us);
+    printf("p50: %.3f us | p90: %.3f us | p99: %.3f us\n", st.p50_us, st.p90_us, st.p99_us);
+    auto gstats = ComputeGroupStats(records);
+    printf("\n----- Per Kernel Group Stats -----\n");
+    for (auto& g : gstats) {
+      printf("%-32s cnt:%-6zu mean:%8.3f p50:%8.3f p90:%8.3f p99:%8.3f\n",
+             g.kernel_name, g.stats.count, g.stats.mean_us, g.stats.p50_us, g.stats.p90_us, g.stats.p99_us);
+    }
+    printf("===========================================\n\n");
+  }
+
 private:
   PerfRingBuffer() = default;
   PerfRingBuffer(const PerfRingBuffer&) = delete;
@@ -203,9 +278,11 @@ private:
   size_t head_{0};
   size_t tail_{0};
   uint64_t count_{0};
+  uint64_t drop_count_{0};
   float sample_rate_{1.0f};
   float threshold_us_{0.0f};
   std::string auto_dump_path_;
+  bool warn_on_drop_{true};
 };
 
 class PerfTraceRange {
@@ -253,16 +330,21 @@ private:
 inline void PerfTraceInit(size_t capacity = 4096,
                           float sample_rate = 1.0f,
                           float threshold_us = 0.0f,
-                          const std::string& auto_dump_path = "") {
-  PerfRingBuffer::Instance().Configure(capacity, sample_rate, threshold_us, auto_dump_path);
+                          const std::string& auto_dump_path = "",
+                          bool warn_on_drop = true) {
+  PerfRingBuffer::Instance().Configure(capacity, sample_rate, threshold_us, auto_dump_path, warn_on_drop);
 }
 
 inline void PerfTraceClear() {
   PerfRingBuffer::Instance().Clear();
 }
 
-inline void DumpPerfToCsv(const std::string& path, bool with_stats = true) {
-  PerfRingBuffer::Instance().DumpPerfToCsv(path, with_stats);
+inline void DumpPerfToCsv(const std::string& path, bool with_stats = true, bool with_group_stats = true) {
+  PerfRingBuffer::Instance().DumpPerfToCsv(path, with_stats, with_group_stats);
+}
+
+inline void PrintPerfStats() {
+  PerfRingBuffer::Instance().PrintStatsToStdout();
 }
 
 inline PerfStats PerfTraceGetStats() {
@@ -271,32 +353,48 @@ inline PerfStats PerfTraceGetStats() {
   return PerfRingBuffer::ComputeStats(rec);
 }
 
+inline std::vector<KernelGroupStats> PerfTraceGetGroupStats() {
+  std::vector<PerfMeta> rec;
+  PerfRingBuffer::Instance().Drain(rec);
+  return PerfRingBuffer::ComputeGroupStats(rec);
+}
+
 } // namespace perf
 } // namespace flag_gems
 
 #if FLAGGEMS_PERF_TRACE_ENABLE
 
-#  define PERF_TRACE_INIT(cap, rate) ::flag_gems::perf::PerfTraceInit(cap, rate, 0.0f, "")
-#  define PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path)
+#  define PERF_TRACE_INIT(cap, rate) ::flag_gems::perf::PerfTraceInit(cap, rate, 0.0f, "", true)
+#  define PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path, true)
+#  define PERF_TRACE_INIT_FULL(cap, rate, thresh_us, autodump_path, warn_drop) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path, warn_drop)
+
 #  define PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) \
     ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, 0, true)
 #  define PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) \
     ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, seqid, true)
 #  define PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) \
     ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, 0, false)
-#  define PERF_TRACE_DUMP_CSV(path) ::flag_gems::perf::DumpPerfToCsv(path, true)
+
+#  define PERF_TRACE_DUMP_CSV(path) ::flag_gems::perf::DumpPerfToCsv(path, true, true)
+#  define PERF_TRACE_PRINT_STATS() ::flag_gems::perf::PrintPerfStats()
 #  define PERF_TRACE_CLEAR() ::flag_gems::perf::PerfTraceClear()
 #  define PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfTraceGetStats()
+#  define PERF_TRACE_GET_GROUP_STATS() ::flag_gems::perf::PerfTraceGetGroupStats()
 
 #else
 
 #  define PERF_TRACE_INIT(cap, rate) do {} while(0)
 #  define PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) do {} while(0)
+#  define PERF_TRACE_INIT_FULL(cap, rate, thresh_us, autodump_path, warn_drop) do {} while(0)
+
 #  define PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) do {} while(0)
 #  define PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) do {} while(0)
 #  define PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) do {} while(0)
+
 #  define PERF_TRACE_DUMP_CSV(path) do {} while(0)
+#  define PERF_TRACE_PRINT_STATS() do {} while(0)
 #  define PERF_TRACE_CLEAR() do {} while(0)
 #  define PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfStats{}
+#  define PERF_TRACE_GET_GROUP_STATS() std::vector<::flag_gems::perf::KernelGroupStats>{}
 
 #endif
