@@ -134,7 +134,7 @@ enflame-tops1106 = [
     "flash-attn==2.7.2+torch.2.11.0.gcu.3.8.20260706",
     "tops-extension==3.6.20260529+torch.2.11.0",
     "topstx==1.10.6",
-    "flagtree==0.7.0+enflame3.6",
+    "flagtree==0.7.1+enflame3.6",
 ]
 
 enflame-tops1910 = [
