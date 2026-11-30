@@ -7,12 +7,9 @@
 #include <mutex>
 #include <atomic>
 #include <cstdio>
-#include <nlohmann/json.hpp>
+#include <random>
+#include <algorithm>
 
-// ==============================================
-// 编译开关：开启性能追踪；默认关闭，空实现零开销
-// 编译时添加 -DFLAGGEMS_PERF_TRACE_ENABLE=ON 打开
-// ==============================================
 #ifndef FLAGGEMS_PERF_TRACE_ENABLE
 #  define FLAGGEMS_PERF_TRACE_ENABLE 0
 #endif
@@ -20,7 +17,6 @@
 namespace flag_gems {
 namespace perf {
 
-// 性能记录元数据：flash attention、mm-conv-glu 等算子共用
 struct PerfMeta {
   uint64_t seq_id{0};
   const char* kernel_name{nullptr};
@@ -33,26 +29,42 @@ struct PerfMeta {
   uint64_t ts_end_ns{0};
 };
 
-// CUDA Event 计时器 RAII 封装
+struct PerfStats {
+  size_t count{0};
+  float mean_us{0.0f};
+  float min_us{0.0f};
+  float max_us{0.0f};
+  float p50_us{0.0f};
+  float p90_us{0.0f};
+  float p99_us{0.0f};
+};
+
 class CudaTimer {
 public:
   CudaTimer() {
-    cudaEventCreate(&start_);
-    cudaEventCreate(&end_);
+    auto ret = cudaEventCreate(&start_);
+    if (ret != cudaSuccess) start_ = nullptr;
+    ret = cudaEventCreate(&end_);
+    if (ret != cudaSuccess) end_ = nullptr;
   }
+
   ~CudaTimer() {
-    cudaEventDestroy(start_);
-    cudaEventDestroy(end_);
+    if (start_) cudaEventDestroy(start_);
+    if (end_) cudaEventDestroy(end_);
   }
 
   void Start(cudaStream_t stream = nullptr) {
     stream_ = stream;
-    cudaEventRecord(start_, stream_);
+    if (start_) cudaEventRecord(start_, stream_);
   }
 
-  float ElapsedUs() {
+  // sync=true: cudaEventSynchronize，阻塞拿到真实耗时；sync=false：仅记录事件，适合后续prof
+  float ElapsedUs(bool sync = true) {
+    if (!start_ || !end_) return 0.0f;
     cudaEventRecord(end_, stream_);
-    cudaEventSynchronize(end_);
+    if (sync) {
+      cudaEventSynchronize(end_);
+    }
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, start_, end_);
     return ms * 1000.0f;
@@ -64,7 +76,6 @@ private:
   cudaStream_t stream_{nullptr};
 };
 
-// 环形缓冲区：全局单例，存放性能记录
 class PerfRingBuffer {
 public:
   static PerfRingBuffer& Instance() {
@@ -72,25 +83,38 @@ public:
     return inst;
   }
 
-  // 配置：容量上限、采样概率 [0.0,1.0]，1.0=全部采样
-  void Configure(size_t capacity, float sample_rate = 1.0f) {
+  ~PerfRingBuffer() {
+    // 进程退出自动落盘兜底
+    if (!auto_dump_path_.empty()) {
+      DumpPerfToCsv(auto_dump_path_, true);
+    }
+  }
+
+  void Configure(size_t capacity, float sample_rate = 1.0f, float threshold_us = 0.0f,
+                 std::string auto_dump_path = "") {
     std::lock_guard<std::mutex> lock(mtx_);
     capacity_ = capacity;
     sample_rate_ = sample_rate;
+    threshold_us_ = threshold_us;
+    auto_dump_path_ = std::move(auto_dump_path);
     buffer_.resize(capacity_);
     head_ = 0;
     tail_ = 0;
+    count_ = 0;
   }
 
   bool Push(const PerfMeta& meta) {
-    float r = static_cast<float>(rand()) / static_cast<float>(RAND_MAX);
-    if (r > sample_rate_) {
+    thread_local static std::mt19937 rng(std::random_device{}());
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    if (dist(rng) > sample_rate_) {
+      return false;
+    }
+    if (meta.duration_us < threshold_us_) {
       return false;
     }
     std::lock_guard<std::mutex> lock(mtx_);
     size_t next_head = (head_ + 1) % capacity_;
     if (next_head == tail_) {
-      // 缓冲区满，丢弃本条
       return false;
     }
     buffer_[head_] = meta;
@@ -117,47 +141,101 @@ public:
     count_ = 0;
   }
 
-  uint64_t TotalCount() const { return count_.load(); }
+  uint64_t TotalCount() const { return count_; }
+
+  static PerfStats ComputeStats(const std::vector<PerfMeta>& records) {
+    PerfStats st{};
+    st.count = records.size();
+    if (st.count == 0) return st;
+    std::vector<float> xs;
+    xs.reserve(st.count);
+    float sum = 0.0f;
+    for (auto& r : records) {
+      xs.push_back(r.duration_us);
+      sum += r.duration_us;
+    }
+    st.mean_us = sum / st.count;
+    std::sort(xs.begin(), xs.end());
+    st.min_us = xs.front();
+    st.max_us = xs.back();
+    auto pct = [&](float p) -> float {
+      size_t idx = static_cast<size_t>(p * (xs.size() - 1));
+      return xs[idx];
+    };
+    st.p50_us = pct(0.50f);
+    st.p90_us = pct(0.90f);
+    st.p99_us = pct(0.99f);
+    return st;
+  }
+
+  void DumpPerfToCsv(const std::string& path, bool with_stats = false) {
+    std::vector<PerfMeta> records;
+    Drain(records);
+    FILE* fp = fopen(path.c_str(), "w");
+    if (!fp) return;
+    if (with_stats) {
+      auto st = ComputeStats(records);
+      fprintf(fp, "# stats: count=%zu, mean=%.3f us, min=%.3f, max=%.3f, p50=%.3f, p90=%.3f, p99=%.3f\n",
+              st.count, st.mean_us, st.min_us, st.max_us, st.p50_us, st.p90_us, st.p99_us);
+    }
+    fprintf(fp, "seq_id,kernel_name,batch,seq_q,seq_kv,duration_us,stream_ptr\n");
+    for (auto& m : records) {
+      fprintf(fp, "%lu,%s,%lld,%lld,%lld,%.3f,%p\n",
+              (unsigned long)m.seq_id,
+              m.kernel_name,
+              (long long)m.batch_size,
+              (long long)m.seq_len_q,
+              (long long)m.seq_len_kv,
+              m.duration_us,
+              m.stream);
+    }
+    fclose(fp);
+  }
 
 private:
   PerfRingBuffer() = default;
-  ~PerfRingBuffer() = default;
   PerfRingBuffer(const PerfRingBuffer&) = delete;
   PerfRingBuffer& operator=(const PerfRingBuffer&) = delete;
 
   std::mutex mtx_;
   std::vector<PerfMeta> buffer_;
   size_t capacity_{1024};
-  std::atomic<size_t> head_{0};
-  std::atomic<size_t> tail_{0};
-  std::atomic<uint64_t> count_{0};
+  size_t head_{0};
+  size_t tail_{0};
+  uint64_t count_{0};
   float sample_rate_{1.0f};
+  float threshold_us_{0.0f};
+  std::string auto_dump_path_;
 };
 
-// RAII 打点域：进入自动start，离开作用域自动计时+入队
 class PerfTraceRange {
 public:
   PerfTraceRange(const char* kernel_name,
                  cudaStream_t stream,
                  int64_t batch_size = 0,
                  int64_t seq_len_q = 0,
-                 int64_t seq_len_kv = 0)
+                 int64_t seq_len_kv = 0,
+                 uint64_t seq_id = 0,
+                 bool sync = true)
       : kernel_name_(kernel_name),
         stream_(stream),
         batch_size_(batch_size),
         seq_len_q_(seq_len_q),
-        seq_len_kv_(seq_len_kv) {
+        seq_len_kv_(seq_len_kv),
+        seq_id_(seq_id),
+        sync_(sync) {
     timer_.Start(stream_);
   }
 
   ~PerfTraceRange() {
     PerfMeta meta;
+    meta.seq_id = seq_id_;
     meta.kernel_name = kernel_name_;
     meta.stream = stream_;
     meta.batch_size = batch_size_;
     meta.seq_len_q = seq_len_q_;
     meta.seq_len_kv = seq_len_kv_;
-    meta.duration_us = timer_.ElapsedUs();
+    meta.duration_us = timer_.ElapsedUs(sync_);
     PerfRingBuffer::Instance().Push(meta);
   }
 
@@ -168,76 +246,57 @@ private:
   int64_t batch_size_{0};
   int64_t seq_len_q_{0};
   int64_t seq_len_kv_{0};
+  uint64_t seq_id_{0};
+  bool sync_{true};
 };
 
-// 导出接口
-inline void DumpPerfToJson(const std::string& path) {
-  std::vector<PerfMeta> records;
-  PerfRingBuffer::Instance().Drain(records);
-  nlohmann::json j = nlohmann::json::array();
-  for (auto& m : records) {
-    j.push_back({
-        {"kernel_name", m.kernel_name},
-        {"batch_size", m.batch_size},
-        {"seq_len_q", m.seq_len_q},
-        {"seq_len_kv", m.seq_len_kv},
-        {"duration_us", m.duration_us},
-        {"stream", (void*)m.stream}
-    });
-  }
-  std::ofstream f(path);
-  f << j.dump(2);
-}
-
-inline void DumpPerfToCsv(const std::string& path) {
-  std::vector<PerfMeta> records;
-  PerfRingBuffer::Instance().Drain(records);
-  FILE* fp = fopen(path.c_str(), "w");
-  if (!fp) return;
-  fprintf(fp, "kernel_name,batch,seq_q,seq_kv,duration_us,stream\n");
-  for (auto& m : records) {
-    fprintf(fp, "%s,%lld,%lld,%lld,%.3f,%p\n",
-            m.kernel_name,
-            (long long)m.batch_size,
-            (long long)m.seq_len_q,
-            (long long)m.seq_len_kv,
-            m.duration_us,
-            m.stream);
-  }
-  fclose(fp);
-}
-
-// 全局初始化：设置缓冲区大小、采样率
-inline void PerfTraceInit(size_t capacity = 4096, float sample_rate = 1.0f) {
-  PerfRingBuffer::Instance().Configure(capacity, sample_rate);
+inline void PerfTraceInit(size_t capacity = 4096,
+                          float sample_rate = 1.0f,
+                          float threshold_us = 0.0f,
+                          const std::string& auto_dump_path = "") {
+  PerfRingBuffer::Instance().Configure(capacity, sample_rate, threshold_us, auto_dump_path);
 }
 
 inline void PerfTraceClear() {
   PerfRingBuffer::Instance().Clear();
 }
 
+inline void DumpPerfToCsv(const std::string& path, bool with_stats = true) {
+  PerfRingBuffer::Instance().DumpPerfToCsv(path, with_stats);
+}
+
+inline PerfStats PerfTraceGetStats() {
+  std::vector<PerfMeta> rec;
+  PerfRingBuffer::Instance().Drain(rec);
+  return PerfRingBuffer::ComputeStats(rec);
+}
+
 } // namespace perf
 } // namespace flag_gems
 
-// ==============================================
-// 对外埋点宏，开关控制
-// ==============================================
 #if FLAGGEMS_PERF_TRACE_ENABLE
 
-#  define PERF_TRACE_INIT(cap, rate) ::flag_gems::perf::PerfTraceInit(cap, rate)
+#  define PERF_TRACE_INIT(cap, rate) ::flag_gems::perf::PerfTraceInit(cap, rate, 0.0f, "")
+#  define PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path)
 #  define PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) \
-    ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen)
-#  define PERF_TRACE_DUMP_JSON(path) ::flag_gems::perf::DumpPerfToJson(path)
-#  define PERF_TRACE_DUMP_CSV(path) ::flag_gems::perf::DumpPerfToCsv(path)
+    ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, 0, true)
+#  define PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) \
+    ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, seqid, true)
+#  define PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) \
+    ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, 0, false)
+#  define PERF_TRACE_DUMP_CSV(path) ::flag_gems::perf::DumpPerfToCsv(path, true)
 #  define PERF_TRACE_CLEAR() ::flag_gems::perf::PerfTraceClear()
+#  define PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfTraceGetStats()
 
 #else
 
-// 关闭时全部空实现，零开销
 #  define PERF_TRACE_INIT(cap, rate) do {} while(0)
+#  define PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) do {} while(0)
 #  define PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) do {} while(0)
-#  define PERF_TRACE_DUMP_JSON(path) do {} while(0)
+#  define PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) do {} while(0)
+#  define PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) do {} while(0)
 #  define PERF_TRACE_DUMP_CSV(path) do {} while(0)
 #  define PERF_TRACE_CLEAR() do {} while(0)
+#  define PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfStats{}
 
 #endif
