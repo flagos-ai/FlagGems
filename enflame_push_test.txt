@@ -1,0 +1,2 @@
+This file is created to verify pushing from the internal mirror clone to GitHub.
+Safe to delete.
