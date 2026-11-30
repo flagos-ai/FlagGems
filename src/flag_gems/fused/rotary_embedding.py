@@ -1,16 +1,5 @@
 # Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
 import logging
 from typing import Optional
@@ -20,307 +9,166 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.fast_launcher import int_spec, launch_compiled_kernel
+from flag_gems.utils.tile_solver import get_device_topology
 
 logger = logging.getLogger(__name__)
+_GET_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
+_ROPE_META = {(w, 1): {"num_warps": w, "num_stages": 1} for w in (1, 2, 4, 8)}
 
 
-@libentry()
+# Why paired-element 2D head-grouped RoPE (`1 CTA per token` over `(c0, c1)` pairs):
+#   1. Race-Free In-Place Execution (`inplace=True`): On Wave64 / multi-warp GPUs, splitting
+#      a rotary pair `(x[d], x[d + D/2])` across distinct threads or warps that read and
+#      write the same buffer causes read-after-write hazards. Loading `(q0, q1)` and `(k0, k1)`
+#      together in the same thread and writing both rotated outputs eliminates data races.
+#   2. L1/Register `cos`/`sin` Reuse: Loads `[1, PADDED_HALF_DIM]` `(cos, sin)` once per token
+#      and broadcasts across `[BLOCK_H, PADDED_HALF_DIM]` Q and K head tiles in registers.
 @triton.jit
 def apply_rotary_pos_emb_kernel(
-    oq_ptr,
-    ok_ptr,
-    q_ptr,  # (n_tokens, q_heads, head_dim)
-    k_ptr,  # (n_tokens, k_heads, head_dim)
-    cos_ptr,  # (max_seq_len, dim // 2)
-    sin_ptr,  # (max_seq_len, dim // 2)
-    pos_ptr,  # (n_tokens, )
-    q_stride_s,
-    q_stride_h,
-    q_stride_d,
-    k_stride_s,
-    k_stride_h,
-    k_stride_d,
-    oq_stride_s,
-    oq_stride_h,
-    oq_stride_d,
-    ok_stride_s,
-    ok_stride_h,
-    ok_stride_d,
-    p_stride_s,
-    cos_stride_s,
-    sin_stride_s,
-    seq_len,
-    NUM_Q_HEADS: tl.constexpr,
-    NUM_K_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    PADDED_HEAD_DIM: tl.constexpr,
-    ROTARY_INTERLEAVED: tl.constexpr,
-    MAX_POSITION_EMBEDDINGS: tl.constexpr,
+    oq_ptr, ok_ptr, q_ptr, k_ptr, cos_ptr, sin_ptr, pos_ptr,
+    q_stride_s, q_stride_h, q_stride_d, k_stride_s, k_stride_h, k_stride_d,
+    oq_stride_s, oq_stride_h, oq_stride_d, ok_stride_s, ok_stride_h, ok_stride_d,
+    p_stride_s, cos_stride_s, sin_stride_s, seq_len,
+    NUM_Q_HEADS: tl.constexpr, NUM_K_HEADS: tl.constexpr,
+    HALF_HEAD_DIM: tl.constexpr, PADDED_HALF_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr, ROTARY_INTERLEAVED: tl.constexpr,
+    HAS_POS_IDS: tl.constexpr, EVEN_D: tl.constexpr,
 ):
-    s_id = ext.program_id(0)
+    """Race-free paired-element rotary embedding with 2D head-grouped cos/sin broadcast."""
+    s_id = tl.program_id(0).to(tl.int64)
+    pos_id = tl.load(pos_ptr + s_id * p_stride_s).to(tl.int64) if HAS_POS_IDS else (s_id % seq_len)
 
-    if pos_ptr is None:
-        pos_id = s_id % seq_len
+    d_offs = tl.arange(0, PADDED_HALF_DIM)
+    d_mask = d_offs < HALF_HEAD_DIM
+    cos_row, sin_row = cos_ptr + pos_id * cos_stride_s, sin_ptr + pos_id * sin_stride_s
+    if EVEN_D:
+        cos = tl.load(cos_row + d_offs).to(tl.float32)[None, :]
+        sin = tl.load(sin_row + d_offs).to(tl.float32)[None, :]
     else:
-        pos_ptr += s_id * p_stride_s
-        pos_id = tl.load(pos_ptr)
-    cos_ptr += pos_id * cos_stride_s
-    sin_ptr += pos_id * sin_stride_s
+        cos = tl.load(cos_row + d_offs, mask=d_mask, other=0.0).to(tl.float32)[None, :]
+        sin = tl.load(sin_row + d_offs, mask=d_mask, other=0.0).to(tl.float32)[None, :]
 
-    # note: set TRITON_DEBUG=1 to enable this check
-    tl.device_assert(pos_id < MAX_POSITION_EMBEDDINGS, "position id out of bound")
+    h_arange, d_row = tl.arange(0, BLOCK_H)[:, None], d_offs[None, :]
+    # Pair indices: adjacent (2d, 2d+1) for interleaved RoPE, split halves (d, d+D/2) for NeoX.
+    c0 = (2 * d_row) if ROTARY_INTERLEAVED else d_row
+    c1 = (2 * d_row + 1) if ROTARY_INTERLEAVED else (d_row + HALF_HEAD_DIM)
 
-    ordered_block = tl.arange(0, PADDED_HEAD_DIM)
-    mask = ordered_block < HEAD_DIM
-    if ROTARY_INTERLEAVED:
-        odd_mask = ordered_block % 2 == 0
-        rotated_block = tl.where(odd_mask, ordered_block + 1, ordered_block - 1)
-        sin_cos_block = ordered_block // 2
-        cos = tl.load(cos_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.where(odd_mask, -sin, sin)
-    else:
-        rotated_block = (ordered_block + HEAD_DIM // 2) % HEAD_DIM
-        sin_cos_block = ordered_block % (HEAD_DIM // 2)
-        cos = tl.load(cos_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.where(rotated_block < HEAD_DIM // 2, sin, -sin)
+    q_base, oq_base = q_ptr + s_id * q_stride_s, oq_ptr + s_id * oq_stride_s
+    for h_base in range(0, NUM_Q_HEADS, BLOCK_H):
+        h_offs = h_base + h_arange
+        mask = (h_offs < NUM_Q_HEADS) if EVEN_D else ((h_offs < NUM_Q_HEADS) & d_mask[None, :])
+        q0 = tl.load(q_base + h_offs * q_stride_h + c0 * q_stride_d, mask=mask, other=0.0).to(tl.float32)
+        q1 = tl.load(q_base + h_offs * q_stride_h + c1 * q_stride_d, mask=mask, other=0.0).to(tl.float32)
+        tl.store(oq_base + h_offs * oq_stride_h + c0 * oq_stride_d, (q0 * cos - q1 * sin).to(oq_ptr.dtype.element_ty), mask=mask)
+        tl.store(oq_base + h_offs * oq_stride_h + c1 * oq_stride_d, (q1 * cos + q0 * sin).to(oq_ptr.dtype.element_ty), mask=mask)
 
-    oq_ptr += s_id * oq_stride_s
-    q_ptr += s_id * q_stride_s
-
-    for off_h in range(0, NUM_Q_HEADS):
-        ordered_cols = off_h * q_stride_h + (ordered_block * q_stride_d)
-        rotated_cols = off_h * q_stride_h + (rotated_block * q_stride_d)
-        output_offs = off_h * oq_stride_h + (ordered_block * oq_stride_d)
-
-        q = tl.load(q_ptr + ordered_cols, mask=mask, other=0.0)
-        rotated_q = tl.load(q_ptr + rotated_cols, mask=mask, other=0.0)
-        y = q * cos + rotated_q * sin
-        tl.store(oq_ptr + output_offs, y, mask=mask)
-
-    ok_ptr += s_id * ok_stride_s
-    k_ptr += s_id * k_stride_s
-
-    for off_h in range(0, NUM_K_HEADS):
-        ordered_cols = off_h * k_stride_h + (ordered_block * k_stride_d)
-        rotated_cols = off_h * k_stride_h + (rotated_block * k_stride_d)
-        output_offs = off_h * ok_stride_h + (ordered_block * ok_stride_d)
-
-        k = tl.load(k_ptr + ordered_cols, mask=mask, other=0.0)
-        rotated_k = tl.load(k_ptr + rotated_cols, mask=mask, other=0.0)
-        y = k * cos + rotated_k * sin
-        tl.store(ok_ptr + output_offs, y, mask=mask)
+    k_base, ok_base = k_ptr + s_id * k_stride_s, ok_ptr + s_id * ok_stride_s
+    for h_base in range(0, NUM_K_HEADS, BLOCK_H):
+        h_offs = h_base + h_arange
+        mask = (h_offs < NUM_K_HEADS) if EVEN_D else ((h_offs < NUM_K_HEADS) & d_mask[None, :])
+        k0 = tl.load(k_base + h_offs * k_stride_h + c0 * k_stride_d, mask=mask, other=0.0).to(tl.float32)
+        k1 = tl.load(k_base + h_offs * k_stride_h + c1 * k_stride_d, mask=mask, other=0.0).to(tl.float32)
+        tl.store(ok_base + h_offs * ok_stride_h + c0 * ok_stride_d, (k0 * cos - k1 * sin).to(ok_ptr.dtype.element_ty), mask=mask)
+        tl.store(ok_base + h_offs * ok_stride_h + c1 * ok_stride_d, (k1 * cos + k0 * sin).to(ok_ptr.dtype.element_ty), mask=mask)
 
 
-@libentry()
 @triton.jit
 def apply_rotary_pos_emb_inplace_kernel(
-    q_ptr,  # (n_tokens, q_heads, head_dim)
-    k_ptr,  # (n_tokens, k_heads, head_dim)
-    cos_ptr,  # (max_seq_len, dim // 2)
-    sin_ptr,  # (max_seq_len, dim // 2)
-    pos_ptr,  # (n_tokens, )
-    q_stride_s,
-    q_stride_h,
-    q_stride_d,
-    k_stride_s,
-    k_stride_h,
-    k_stride_d,
-    p_stride_s,
-    cos_stride_s,
-    sin_stride_s,
-    seq_len,
-    NUM_Q_HEADS: tl.constexpr,
-    NUM_K_HEADS: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    PADDED_HEAD_DIM: tl.constexpr,
-    ROTARY_INTERLEAVED: tl.constexpr,
-    MAX_POSITION_EMBEDDINGS: tl.constexpr,
+    q_ptr, k_ptr, cos_ptr, sin_ptr, pos_ptr,
+    q_stride_s, q_stride_h, q_stride_d, k_stride_s, k_stride_h, k_stride_d,
+    p_stride_s, cos_stride_s, sin_stride_s, seq_len,
+    NUM_Q_HEADS: tl.constexpr, NUM_K_HEADS: tl.constexpr,
+    HALF_HEAD_DIM: tl.constexpr, PADDED_HALF_DIM: tl.constexpr,
+    BLOCK_H: tl.constexpr, ROTARY_INTERLEAVED: tl.constexpr,
+    HAS_POS_IDS: tl.constexpr, EVEN_D: tl.constexpr,
 ):
-    s_id = ext.program_id(0)
-
-    if pos_ptr is None:
-        pos_id = s_id % seq_len
-    else:
-        pos_ptr += s_id * p_stride_s
-        pos_id = tl.load(pos_ptr)
-    cos_ptr += pos_id * cos_stride_s
-    sin_ptr += pos_id * sin_stride_s
-
-    # note: set TRITON_DEBUG=1 to enable this check
-    tl.device_assert(pos_id < MAX_POSITION_EMBEDDINGS, "position id out of bound")
-
-    ordered_block = tl.arange(0, PADDED_HEAD_DIM)
-    mask = ordered_block < HEAD_DIM
-    if ROTARY_INTERLEAVED:
-        odd_mask = ordered_block % 2 == 0
-        rotated_block = tl.where(odd_mask, ordered_block + 1, ordered_block - 1)
-        sin_cos_block = ordered_block // 2
-        cos = tl.load(cos_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.where(odd_mask, -sin, sin)
-    else:
-        rotated_block = (ordered_block + HEAD_DIM // 2) % HEAD_DIM
-        sin_cos_block = ordered_block % (HEAD_DIM // 2)
-        cos = tl.load(cos_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.load(sin_ptr + sin_cos_block, mask=mask, other=0.0).to(tl.float32)
-        sin = tl.where(rotated_block < HEAD_DIM // 2, sin, -sin)
-
-    q_ptr += s_id * q_stride_s
-
-    for off_h in range(0, NUM_Q_HEADS):
-        ordered_cols = off_h * q_stride_h + (ordered_block * q_stride_d)
-        rotated_cols = off_h * q_stride_h + (rotated_block * q_stride_d)
-
-        q = tl.load(q_ptr + ordered_cols, mask=mask, other=0.0)
-        rotated_q = tl.load(q_ptr + rotated_cols, mask=mask, other=0.0)
-        y = q * cos + rotated_q * sin
-        tl.store(q_ptr + ordered_cols, y, mask=mask)  # In-place update
-
-    k_ptr += s_id * k_stride_s
-
-    for off_h in range(0, NUM_K_HEADS):
-        ordered_cols = off_h * k_stride_h + (ordered_block * k_stride_d)
-        rotated_cols = off_h * k_stride_h + (rotated_block * k_stride_d)
-
-        k = tl.load(k_ptr + ordered_cols, mask=mask, other=0.0)
-        rotated_k = tl.load(k_ptr + rotated_cols, mask=mask, other=0.0)
-        y = k * cos + rotated_k * sin
-        tl.store(k_ptr + ordered_cols, y, mask=mask)  # In-place update
+    """In-place rotary embedding wrapper forwarding `q_ptr`/`k_ptr` as both inputs and outputs."""
+    apply_rotary_pos_emb_kernel(
+        q_ptr, k_ptr, q_ptr, k_ptr, cos_ptr, sin_ptr, pos_ptr,
+        q_stride_s, q_stride_h, q_stride_d, k_stride_s, k_stride_h, k_stride_d,
+        q_stride_s, q_stride_h, q_stride_d, k_stride_s, k_stride_h, k_stride_d,
+        p_stride_s, cos_stride_s, sin_stride_s, seq_len,
+        NUM_Q_HEADS, NUM_K_HEADS,
+        HALF_HEAD_DIM, PADDED_HALF_DIM,
+        BLOCK_H, ROTARY_INTERLEAVED,
+        HAS_POS_IDS, EVEN_D,
+    )
 
 
 def apply_rotary_pos_emb(
-    q,
-    k,
-    cos,
-    sin,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
     position_ids: Optional[torch.IntTensor] = None,
     rotary_interleaved: bool = False,
     inplace: bool = False,
 ):
-    """
-    Apply rotary position embedding to q and k
-
-    Args:
-        q: (*, q_heads, head_dim)
-        k: (*, k_heads, head_dim)
-        cos: (max_seq_len, head_dim // 2)
-        sin: (max_seq_len, head_dim // 2)
-        position_ids: (*, ), optional, position ids for each token
-        rotary_interleaved: whether the head_dim is rotated in an interleaved way
-
-    Returns:
-        q_embed: (*, q_heads, head_dim)
-        k_embed: (*, k_heads, head_dim)
-    """
+    """Apply rotary position embedding to `q` and `k` using a race-free paired-element kernel."""
     logger.debug("GEMS ROTARY_POS_EMBEDDING")
-    assert (
-        k.shape[-1] == q.shape[-1]
-    ), f"q and k must have the same last dimension, got {q.shape} and {k.shape}"
-    assert (
-        cos.shape[-1] == sin.shape[-1]
-    ), f"cos and sin must have the same last dimension, got {cos.shape} and {sin.shape}"
-    assert (
-        cos.shape[-1] * 2 == q.shape[-1]
-    ), f"cos/sin dim must be half of q/k dim, got {cos.shape} and {q.shape}"
-    assert cos.stride(-1) == 1, "cos must be contiguous at the last dimension"
-    assert sin.stride(-1) == 1, "sin must be contiguous at the last dimension"
+    assert k.shape[-1] == q.shape[-1] and cos.shape[-1] == sin.shape[-1] and cos.shape[-1] * 2 == q.shape[-1]
+    assert cos.stride(-1) == 1 and sin.stride(-1) == 1 and q.shape[:-2] == k.shape[:-2]
 
-    q_shape = q.shape
-    k_shape = k.shape
-
-    assert (
-        q.shape[:-2] == k.shape[:-2]
-    ), f"q and k must have the same length, got {q.shape[:-2]} and {k.shape[:-2]}"
-    if position_ids is None:
-        assert (
-            len(q.shape) == 4
-        ), f"q must have 4 dimensions if position_ids is not provided, got {q.shape}"
-        seq_len = q.shape[-3]
+    q_shape, k_shape = q.shape, k.shape
+    has_pos = position_ids is not None
+    if not has_pos:
+        assert len(q_shape) == 4, f"q must have 4 dimensions if position_ids is not provided, got {q_shape}"
+        seq_len, pos_1d, p_stride = int(q_shape[-3]), cos, 0
     else:
-        assert (
-            position_ids.shape == q.shape[:-2]
-        ), f"position_ids must have the same length as q, got {position_ids.shape} and {q.shape[:-2]}"
+        assert position_ids.shape == q_shape[:-2]
+        pos_1d = position_ids.view(-1) if position_ids.is_contiguous() else position_ids.reshape(-1)
+        seq_len, p_stride = 1, int(pos_1d.stride(0))
 
-        position_ids = position_ids.view(-1)
-        seq_len = None
+    q_3d, k_3d = q.reshape(-1, q_shape[-2], q_shape[-1]), k.reshape(-1, k_shape[-2], k_shape[-1])
+    # If reshape materialized a copy on non-contiguous views, write into temporaries and copy back.
+    if inplace and (q_3d.data_ptr() != q.data_ptr() or k_3d.data_ptr() != k.data_ptr()):
+        oq_3d, ok_3d, copy_back = torch.empty_like(q_3d), torch.empty_like(k_3d), True
+    elif inplace:
+        oq_3d, ok_3d, copy_back = q_3d, k_3d, False
+    else:
+        oq_3d, ok_3d, copy_back = torch.empty_like(q_3d), torch.empty_like(k_3d), False
 
-    q = q.view(-1, q.shape[-2], q.shape[-1])
-    k = k.view(-1, k.shape[-2], k.shape[-1])
+    n_tokens, q_heads, head_dim = q_3d.shape
+    k_heads = k_3d.shape[1]
+    if n_tokens == 0:
+        return (q, k) if inplace else (oq_3d.view(q_shape), ok_3d.view(k_shape))
 
-    n_tokens, q_heads, head_dim = q.shape
+    half_head_dim = head_dim // 2
+    padded_half_dim = max(triton.next_power_of_2(half_head_dim), 16)
+    even_d = half_head_dim == padded_half_dim
+    # Size head tile and warp count to hardware warp width so each CTA processes multiple heads.
+    max_heads = max(q_heads, k_heads)
+    block_h = 8 if max_heads >= 8 else (4 if max_heads >= 4 else max(triton.next_power_of_2(max_heads), 1))
+    num_warps = min(max((block_h * padded_half_dim) // get_device_topology().warp_size, 1), 8)
 
-    # The block size must be the next power of two, sometimes we need to pad it.
-    padded_head_dim = max(triton.next_power_of_2(head_dim), 16)
+    qs0, qs1, qs2 = int(q_3d.stride(0)), int(q_3d.stride(1)), int(q_3d.stride(2))
+    ks0, ks1, ks2 = int(k_3d.stride(0)), int(k_3d.stride(1)), int(k_3d.stride(2))
+    oqs0, oqs1, oqs2 = int(oq_3d.stride(0)), int(oq_3d.stride(1)), int(oq_3d.stride(2))
+    oks0, oks1, oks2 = int(ok_3d.stride(0)), int(ok_3d.stride(1)), int(ok_3d.stride(2))
+    cs0, ss0, interleaved = int(cos.stride(0)), int(sin.stride(0)), bool(rotary_interleaved)
 
-    if inplace:
-        grid = (n_tokens,)
+    dev_idx = q.device.index if q.device.index is not None else _GET_DEVICE()
+    ptr_mask = oq_3d.data_ptr() | ok_3d.data_ptr() | q_3d.data_ptr() | k_3d.data_ptr() | cos.data_ptr() | sin.data_ptr() | pos_1d.data_ptr()
+    spec_key = (
+        "rope_paired_2d", dev_idx, q.dtype, cos.dtype, pos_1d.dtype,
+        int_spec(qs0), int_spec(qs1), int_spec(qs2), int_spec(ks0), int_spec(ks1), int_spec(ks2),
+        int_spec(oqs0), int_spec(oqs1), int_spec(oqs2), int_spec(oks0), int_spec(oks1), int_spec(oks2),
+        int_spec(p_stride), int_spec(cs0), int_spec(ss0), int_spec(seq_len),
+        q_heads, k_heads, half_head_dim, padded_half_dim, block_h, interleaved, has_pos, even_d, num_warps,
+    )
+    rt_args = (oq_3d, ok_3d, q_3d, k_3d, cos, sin, pos_1d, qs0, qs1, qs2, ks0, ks1, ks2, oqs0, oqs1, oqs2, oks0, oks1, oks2, p_stride, cs0, ss0, seq_len)
+    full_args = (*rt_args, q_heads, k_heads, half_head_dim, padded_half_dim, block_h, interleaved, has_pos, even_d)
+    if not launch_compiled_kernel(spec_key, n_tokens, dev_idx, (ptr_mask & 15) == 0, apply_rotary_pos_emb_kernel, rt_args, full_args, _ROPE_META[(num_warps, 1)], disallow_when_profiling=True):
         with torch_device_fn.device(q.device):
-            apply_rotary_pos_emb_inplace_kernel[grid](
-                q,
-                k,
-                cos,
-                sin,
-                position_ids,
-                q.stride(0),
-                q.stride(1),
-                q.stride(2),
-                k.stride(0),
-                k.stride(1),
-                k.stride(2),
-                position_ids.stride(0) if position_ids is not None else 0,
-                cos.stride(0),
-                sin.stride(0),
-                seq_len,
-                q.shape[-2],
-                k.shape[-2],
-                head_dim,
-                padded_head_dim,
-                rotary_interleaved,
-                MAX_POSITION_EMBEDDINGS=cos.shape[0],
+            apply_rotary_pos_emb_kernel[(n_tokens,)](
+                *rt_args, NUM_Q_HEADS=q_heads, NUM_K_HEADS=k_heads, HALF_HEAD_DIM=half_head_dim,
+                PADDED_HALF_DIM=padded_half_dim, BLOCK_H=block_h, ROTARY_INTERLEAVED=interleaved,
+                HAS_POS_IDS=has_pos, EVEN_D=even_d, num_warps=num_warps, num_stages=1,
             )
-        return q.view(q_shape), k.view(k_shape)
-    # If not inplace, we need to create new tensors for q_embed and k_embed
-    else:
-        q_embed = torch.empty_like(q)
-        k_embed = torch.empty_like(k)
 
-        grid = (n_tokens,)
-        with torch_device_fn.device(q_embed.device):
-            apply_rotary_pos_emb_kernel[grid](
-                q_embed,
-                k_embed,
-                q,
-                k,
-                cos,
-                sin,
-                position_ids,
-                q.stride(0),
-                q.stride(1),
-                q.stride(2),
-                k.stride(0),
-                k.stride(1),
-                k.stride(2),
-                q_embed.stride(0),
-                q_embed.stride(1),
-                q_embed.stride(2),
-                k_embed.stride(0),
-                k_embed.stride(1),
-                k_embed.stride(2),
-                position_ids.stride(0) if position_ids is not None else 0,
-                cos.stride(0),
-                sin.stride(0),
-                seq_len,
-                q.shape[-2],
-                k.shape[-2],
-                head_dim,
-                padded_head_dim,
-                rotary_interleaved,
-                MAX_POSITION_EMBEDDINGS=cos.shape[0],
-            )
-        q_embed = q_embed.view(q_shape)
-        k_embed = k_embed.view(k_shape)
-        return q_embed, k_embed
+    if copy_back:
+        q.copy_(oq_3d.view(q_shape))
+        k.copy_(ok_3d.view(k_shape))
+        return q, k
+    return (q, k) if inplace else (oq_3d.view(q_shape), ok_3d.view(k_shape))

@@ -13,11 +13,31 @@
 # limitations under the License.
 
 from .flash_mla import flash_mla
+from .qk_rope_cache_kv import (
+    _fused_qk_rope_and_cache_kv_kernel,
+    fused_qk_rope_and_cache_kv_kernel,
+)
 from .sparse_attention import sparse_attn_triton
 from .top_k_per_row_prefill import top_k_per_row_prefill
+from .topk_topp_sampling import (
+    apply_top_k_top_p_metax,
+    fl_fast_topp_gumbel_sample,
+    fused_topp_gumbel_sample_metax,
+    prewarm_topk_topp_metax,
+    prewarm_topp_sampler,
+    topk_topp_forward_metax,
+)
 
 __all__ = [
+    "_fused_qk_rope_and_cache_kv_kernel",
+    "apply_top_k_top_p_metax",
+    "fl_fast_topp_gumbel_sample",
     "flash_mla",
+    "fused_qk_rope_and_cache_kv_kernel",
+    "fused_topp_gumbel_sample_metax",
+    "prewarm_topk_topp_metax",
+    "prewarm_topp_sampler",
     "sparse_attn_triton",
     "top_k_per_row_prefill",
+    "topk_topp_forward_metax",
 ]

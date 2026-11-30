@@ -1,17 +1,8 @@
 # Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0
 
+# fmt: off
+from . import quant_gemm as _quant_gemm  # noqa: F401
 from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functional
 from .adaptive_max_pool3d_backward import run
 from .addmm import addmm, addmm_out
@@ -31,7 +22,6 @@ from .histc import histc
 from .index_select_backward import index_select_backward
 from .linalg_cholesky import linalg_cholesky
 from .linalg_matrix_norm import linalg_matrix_norm
-from .linear import linear
 from .log_normal_ import log_normal_
 from .matmul_bf16 import matmul_bf16
 from .matmul_int8 import matmul_int8
@@ -45,74 +35,42 @@ from .resolve_neg import resolve_neg
 from .scatter_add import scatter_add_
 from .softplus import softplus_backward
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
-from .special_chebyshev_polynomial_w import (
-    special_chebyshev_polynomial_w,
-    special_chebyshev_polynomial_w_out,
-)
+from .special_chebyshev_polynomial_w import special_chebyshev_polynomial_w, special_chebyshev_polynomial_w_out
 from .special_gammainc import special_gammainc
-from .special_hermite_polynomial_h import (
-    special_hermite_polynomial_h,
-    special_hermite_polynomial_h_tensor_tensor,
-)
-from .special_modified_bessel_k1 import (
-    special_modified_bessel_k1,
-    special_modified_bessel_k1_out,
-)
-from .special_shifted_chebyshev_polynomial_w import (
-    special_shifted_chebyshev_polynomial_w,
-)
+from .special_hermite_polynomial_h import special_hermite_polynomial_h, special_hermite_polynomial_h_tensor_tensor
+from .special_modified_bessel_k1 import special_modified_bessel_k1, special_modified_bessel_k1_out
+from .special_shifted_chebyshev_polynomial_w import special_shifted_chebyshev_polynomial_w
 from .tile import tile
 from .var import var, var_correction, var_dim
+from .weight_int8pack_mm import weight_int8pack_mm
 
 __all__ = [
-    "_conv_depthwise2d",
-    "_native_batch_norm_legit_functional",
-    "addmm",
-    "addmm_",
-    "addmm_out",
-    "arccosh_",
-    "avg_pool3d_backward",
-    "broadcast_tensors",
-    "broadcast_to",
-    "cholesky_solve",
-    "cholesky_solve_out",
-    "conv_transpose1d",
-    "diagonal_scatter",
-    "div_mode",
-    "div_mode_",
-    "gcd_",
-    "hadamard_transform",
-    "histc",
-    "index_select_backward",
-    "linalg_cholesky",
-    "linalg_matrix_norm",
-    "linear",
-    "log_normal_",
-    "matmul_bf16",
-    "matmul_int8",
-    "mm",
-    "mm_out",
-    "narrow_copy",
-    "nonzero_numpy",
+    "_conv_depthwise2d", "_native_batch_norm_legit_functional",
+    "addmm", "addmm_", "addmm_out", "arccosh_", "avg_pool3d_backward",
+    "broadcast_tensors", "broadcast_to", "cholesky_solve", "cholesky_solve_out",
+    "conv_transpose1d", "diagonal_scatter", "div_mode", "div_mode_", "gcd_",
+    "hadamard_transform", "histc", "index_select_backward",
+    "linalg_cholesky", "linalg_matrix_norm", "log_normal_",
+    "matmul_bf16", "matmul_int8", "mm", "mm_out", "narrow_copy", "nonzero_numpy",
     "permute_copy",
-    "renorm_",
-    "repeat",
-    "resolve_neg",
-    "run",
-    "scatter_add_",
-    "softplus_backward",
-    "sparse_sampled_addmm",
-    "sparse_sampled_addmm_out",
-    "special_chebyshev_polynomial_w",
-    "special_chebyshev_polynomial_w_out",
-    "special_gammainc",
-    "special_hermite_polynomial_h",
-    "special_hermite_polynomial_h_tensor_tensor",
-    "special_modified_bessel_k1",
-    "special_modified_bessel_k1_out",
-    "special_shifted_chebyshev_polynomial_w",
-    "tile",
-    "var",
-    "var_correction",
-    "var_dim",
+    "renorm_", "repeat", "resolve_neg", "run",
+    "scatter_add_", "softplus_backward", "sparse_sampled_addmm", "sparse_sampled_addmm_out",
+    "special_chebyshev_polynomial_w", "special_chebyshev_polynomial_w_out", "special_gammainc",
+    "special_hermite_polynomial_h", "special_hermite_polynomial_h_tensor_tensor",
+    "special_modified_bessel_k1", "special_modified_bessel_k1_out",
+    "special_shifted_chebyshev_polynomial_w", "tile", "var", "var_correction", "var_dim",
+    "weight_int8pack_mm",
 ]
+import sys as _sys
+
+# Alias `_iluvatar.*` <-> `flag_gems.runtime.backend._iluvatar.*` in `sys.modules`:
+# FlagGems' dynamic `SpecOpRegistrar` imports backend modules via `sys.path` as `_iluvatar.*`,
+# whereas explicit package imports use `flag_gems.runtime.backend._iluvatar.*`. Sharing the
+# module object under both keys prevents duplicate module execution and double registration
+# of `torch.library.custom_op`s or singleton caches.
+for _k, _m in list(_sys.modules.items()):
+    if _k == "_iluvatar" or _k.startswith("_iluvatar."):
+        _sys.modules.setdefault(f"flag_gems.runtime.backend.{_k}", _m)
+    elif _k.startswith("flag_gems.runtime.backend._iluvatar"):
+        _sys.modules.setdefault(_k.removeprefix("flag_gems.runtime.backend."), _m)
+# fmt: on

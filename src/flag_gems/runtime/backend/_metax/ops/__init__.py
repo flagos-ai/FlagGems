@@ -1,3 +1,9 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# fmt: off
+# Side-effect import: registers MetaX W8A8 quantized GEMM/linear backends on startup.
+from . import quant_gemm as _quant_gemm  # noqa: F401
 from ._make_dep_token import _make_dep_token
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
@@ -20,7 +26,6 @@ from .full_like import full_like
 from .greater_equal import greater_equal_
 from .groupnorm import group_norm
 from .hadamard_transform import hadamard_transform
-from .index import index
 from .index_put import index_put, index_put_
 from .index_select import index_select
 from .isin import isin
@@ -75,97 +80,37 @@ from .zeros import zeros
 from .zeros_like import zeros_like
 
 __all__ = [
-    "_conv_depthwise2d",
-    "_make_dep_token",
-    "_nested_view_from_buffer_copy",
-    "_thnn_fused_lstm_cell_backward_impl",
-    "_unique2",
-    "adaptive_max_pool3d_backward",
-    "addmm",
-    "alpha_dropout",
-    "amax",
-    "arange",
-    "arange_start",
-    "avg_pool3d_backward",
-    "baddbmm",
-    "baddbmm_out",
-    "bmm",
-    "broadcast_to",
-    "cholesky_solve",
-    "cholesky_solve_out",
-    "conv_transpose1d",
-    "conv_transpose1d_output_size",
-    "dist",
-    "exponential_",
-    "full",
-    "full_like",
-    "greater_equal_",
-    "group_norm",
-    "hadamard_transform",
-    "index",
-    "index_put",
-    "index_put_",
-    "index_select",
-    "isin",
-    "kthvalue",
-    "layer_norm",
-    "layer_norm_backward",
-    "lgamma",
-    "lgamma_",
-    "linalg_svdvals",
-    "log_sigmoid_forward",
-    "log_softmax",
-    "log_softmax_backward",
-    "logical_or",
-    "logical_or_",
-    "lt_",
-    "lt_scalar_",
-    "masked_scatter",
-    "masked_scatter_",
-    "masked_scatter_impl",
-    "matmul_bf16",
-    "matmul_int8",
-    "masked_fill",
-    "masked_fill_",
-    "masked_scatter_backward",
-    "min_dim",
-    "min",
-    "mm",
-    "mm_out",
-    "mvlgamma_",
-    "nansum",
-    "nansum_out",
-    "new_ones",
-    "nonzero",
-    "nonzero_numpy",
-    "ones",
-    "ones_like",
-    "outer",
-    "polar",
-    "prod",
-    "prod_dim",
-    "renorm",
-    "renorm_",
-    "repeat",
-    "repeat_interleave_self_tensor",
-    "resolve_conj",
-    "rsqrt",
-    "rsqrt_",
-    "sigmoid",
-    "special_bessel_j0",
-    "special_bessel_j0_out",
-    "special_chebyshev_polynomial_u",
-    "special_chebyshev_polynomial_w",
-    "special_chebyshev_polynomial_w_out",
-    "special_gammainc",
-    "special_shifted_chebyshev_polynomial_w",
-    "tanh",
-    "to_copy",
-    "upsample_linear1d",
-    "upsample_nearest2d",
-    "zero",
-    "zero_",
-    "zero_out",
-    "zeros",
-    "zeros_like",
+    "_conv_depthwise2d", "_make_dep_token", "_nested_view_from_buffer_copy",
+    "_thnn_fused_lstm_cell_backward_impl", "_unique2",
+    "adaptive_max_pool3d_backward", "addmm", "alpha_dropout", "amax",
+    "arange", "arange_start", "avg_pool3d_backward", "baddbmm", "baddbmm_out",
+    "bmm", "broadcast_to", "cholesky_solve", "cholesky_solve_out",
+    "conv_transpose1d", "conv_transpose1d_output_size", "dist", "exponential_",
+    "full", "full_like", "greater_equal_", "group_norm", "hadamard_transform",
+    "index_put", "index_put_", "index_select", "isin", "kthvalue",
+    "layer_norm", "layer_norm_backward", "lgamma", "lgamma_", "linalg_svdvals",
+    "log_sigmoid_forward", "log_softmax", "log_softmax_backward",
+    "logical_or", "logical_or_", "lt_", "lt_scalar_",
+    "masked_fill", "masked_fill_", "masked_scatter", "masked_scatter_",
+    "masked_scatter_backward", "masked_scatter_impl", "matmul_bf16", "matmul_int8",
+    "min", "min_dim", "mm", "mm_out", "mvlgamma_", "nansum", "nansum_out",
+    "new_ones", "nonzero", "nonzero_numpy", "ones", "ones_like", "outer", "polar",
+    "prod", "prod_dim",
+    "renorm", "renorm_", "repeat", "repeat_interleave_self_tensor", "resolve_conj",
+    "rsqrt", "rsqrt_", "sigmoid", "special_bessel_j0", "special_bessel_j0_out",
+    "special_chebyshev_polynomial_u", "special_chebyshev_polynomial_w",
+    "special_chebyshev_polynomial_w_out", "special_gammainc",
+    "special_shifted_chebyshev_polynomial_w", "tanh", "to_copy",
+    "upsample_linear1d", "upsample_nearest2d", "zero", "zero_", "zero_out",
+    "zeros", "zeros_like",
 ]
+import sys as _sys
+
+# Alias `_metax.*` and `flag_gems.runtime.backend._metax.*` in sys.modules so
+# module-level caches/registries are shared across FlagGems' dynamic loader and direct imports.
+for _k, _m in list(_sys.modules.items()):
+    if _k == "_metax" or _k.startswith("_metax."):
+        _sys.modules.setdefault(f"flag_gems.runtime.backend.{_k}", _m)
+    elif _k.startswith("flag_gems.runtime.backend._metax"):
+        _sys.modules.setdefault(_k.removeprefix("flag_gems.runtime.backend."), _m)
+# fmt: on

@@ -23,6 +23,7 @@ import multiprocessing
 import os
 import time
 import warnings
+import weakref
 from abc import abstractmethod
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -884,20 +885,27 @@ class LibTuner(triton.runtime.Autotuner):
         if not quantiles or any(value < 0 or value > 1 for value in quantiles):
             raise ValueError("quantiles must contain values between 0 and 1")
         benchmark_quantiles = tuple(quantiles)
-        benchmark_args = (
+        raw_benchmark_args = (
             tuple(args)
             if args is not None
             else getattr(self, "_last_benchmark_args", None)
         )
-        benchmark_meta = (
+        raw_benchmark_meta = (
             dict(meta)
             if meta is not None
             else getattr(self, "_last_benchmark_meta", None)
         )
-        if benchmark_args is None or benchmark_meta is None:
+        if raw_benchmark_args is None or raw_benchmark_meta is None:
             raise RuntimeError(
                 "benchmark_config requires explicit args/meta or a prior LibTuner.run"
             )
+        # Materialize weak tensor descriptors back into live or geometry-matched tensors.
+        benchmark_args = tuple(
+            _restore_benchmark_arg(a) for a in raw_benchmark_args
+        )
+        benchmark_meta = {
+            k: _restore_benchmark_arg(v) for k, v in raw_benchmark_meta.items()
+        }
 
         original_nargs = getattr(self, "nargs", None)
         current_protocol = self.benchmark_protocol
@@ -972,8 +980,13 @@ class LibTuner(triton.runtime.Autotuner):
         exhaustive_collection = run_mode is LibTunerRunMode.EXHAUSTIVE_COLLECTION
         if hasattr(self, "seen_tuned_metas"):
             self.seen_tuned_metas = {}  # flagtree aabs: deduplicate tuned meta
-        self._last_benchmark_args = tuple(args)
-        self._last_benchmark_meta = dict(kwargs)
+        # Store weak tensor descriptors rather than strong PyTorch Tensor references so
+        # global `@libtuner` singletons never pin transient multi-GiB weight/activation
+        # buffers in GPU VRAM after autotuning or online weight quantization completes.
+        self._last_benchmark_args = tuple(_capture_benchmark_arg(a) for a in args)
+        self._last_benchmark_meta = {
+            k: _capture_benchmark_arg(v) for k, v in kwargs.items()
+        }
         # `arg_names` corresponds to the arguments of the `JITFunction`'s signature,
         # so please make sure the orders of `arg_names` and `args` match.
         self.nargs = dict(zip(self.arg_names, args))
@@ -1076,6 +1089,83 @@ class LibTuner(triton.runtime.Autotuner):
 
 
 # ---- FlagTune Proposer Integration ----
+
+
+class _WeakBenchmarkTensor:
+    """Weak tensor reference with geometry fallback so LibTuner never leaks VRAM.
+
+    `LibTuner` instances are module-level singletons that outlive individual model
+    forward passes and weight-loading phases. Retaining strong `torch.Tensor`
+    references in `_last_benchmark_args` would permanently pin transient BF16/FP32
+    weight or large prefill activation tensors (often several GiB) in device memory.
+
+    `_WeakBenchmarkTensor` holds only a `weakref.ref` to the original tensor plus its
+    lightweight `(shape, stride, dtype, device)` layout metadata:
+      - If `benchmark_config()` runs while the caller's tensor is still alive,
+        `resolve()` returns the exact live tensor.
+      - Once garbage-collected, `resolve()` allocates a fresh `torch.empty_strided`
+        buffer with identical memory geometry so offline config re-benchmarking
+        still reproduces exact coalescing and stride behavior without leaking VRAM.
+    """
+
+    __slots__ = ("ref", "shape", "stride", "dtype", "device")
+
+    def __init__(self, tensor: Any) -> None:
+        """Record a weak reference and memory geometry metadata for `tensor`."""
+        self.ref = weakref.ref(tensor)
+        self.shape = tuple(tensor.shape)
+        self.stride = tuple(tensor.stride())
+        self.dtype = tensor.dtype
+        self.device = tensor.device
+
+    def resolve(self) -> Any:
+        """Return the live tensor if still resident, or allocate a geometry-matched scratch tensor."""
+        live = self.ref()
+        if live is not None:
+            return live
+        import torch
+
+        return torch.empty_strided(
+            self.shape, self.stride, dtype=self.dtype, device=self.device
+        )
+
+
+def _capture_benchmark_arg(arg: Any) -> Any:
+    """Convert `torch.Tensor` or `StridedBuffer`-like wrappers into weak descriptors."""
+    if hasattr(arg, "data_ptr") and hasattr(arg, "stride") and hasattr(arg, "device"):
+        if type(arg).__module__.startswith("torch"):
+            try:
+                return _WeakBenchmarkTensor(arg)
+            except TypeError:
+                return arg
+        # Handle FlagGems `StridedBuffer` / view wrappers backed by a `torch.Tensor` `_base`.
+        base = getattr(arg, "_base", None)
+        if base is not None and type(base).__module__.startswith("torch"):
+            return (
+                type(arg),
+                _WeakBenchmarkTensor(base),
+                getattr(arg, "shape", None),
+                getattr(arg, "_strides", None),
+                getattr(arg, "dtype", None),
+                getattr(arg, "offset", 0),
+            )
+    return arg
+
+
+def _restore_benchmark_arg(arg: Any) -> Any:
+    """Materialize a captured weak tensor/wrapper descriptor back into a runnable argument."""
+    if isinstance(arg, _WeakBenchmarkTensor):
+        return arg.resolve()
+    # Reconstruct `StridedBuffer`-like wrapper objects around their resolved base tensor.
+    if (
+        isinstance(arg, tuple)
+        and len(arg) == 6
+        and isinstance(arg[0], type)
+        and isinstance(arg[1], _WeakBenchmarkTensor)
+    ):
+        cls, base_spec, shape, strides, dtype, offset = arg
+        return cls(base_spec.resolve(), shape=shape, strides=strides, dtype=dtype, offset=offset)
+    return arg
 
 _FLAGTUNE_PROPOSER_POOL: Dict[Any, Any] = {}
 _FLAGTUNE_VARIANT_INFO_POOL: Dict[Any, Any] = {}
@@ -1742,7 +1832,7 @@ class LibEntry(triton.KernelInterface):
         ) = cache[entry_key]
 
         if callable(grid):
-            # collect all arguments to the grid fn，ie:
+            # collect all arguments to the grid fn, ie:
             # 1. args,
             # 2. kwargs,
             # 3. all all other captured arguments in CompiledKernel from Autotunner & Heuristics

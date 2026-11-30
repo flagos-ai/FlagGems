@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.quant_config import QuantWeightTensor, dispatch_quant_linear
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,39 @@ def linear(input, weight, bias=None):
         Output tensor of shape (*, out_features)
     """
     logger.debug("GEMS LINEAR")
+
+    requires_grad = torch.is_grad_enabled() and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    )
+    # Fast path 1: QuantWeightTensor bypasses ATen transpose/view dispatch and routes
+    # directly to the active vendor's W8A8 / W8A16 quantized GEMM implementation.
+    if isinstance(weight, QuantWeightTensor) and not requires_grad:
+        return dispatch_quant_linear(input, weight, bias)
+    # Fast path 2: Unquantized inference delegates to `flag_gems.mm` / `flag_gems.addmm`
+    # so vendor-tuned GEMM fast paths (e.g., skinny-M direct kernels and 2D matrix-engine tiles)
+    # are reused instead of falling into the generic `@libtuner` `linear_kernel`.
+    if not requires_grad:
+        import flag_gems
+
+        single_1d = input.ndim == 1
+        if single_1d:
+            x_2d = input.unsqueeze(0)
+        elif input.ndim == 2:
+            x_2d = input
+        else:
+            x_2d = input.reshape(-1, input.shape[-1])
+        out_2d = (
+            flag_gems.mm(x_2d, weight.t())
+            if bias is None
+            else flag_gems.addmm(bias, x_2d, weight.t())
+        )
+        if single_1d:
+            return out_2d.squeeze(0)
+        if input.ndim == 2:
+            return out_2d
+        return out_2d.reshape(*input.shape[:-1], weight.shape[0])
 
     input_dim = input.dim()
     if input_dim == 1:

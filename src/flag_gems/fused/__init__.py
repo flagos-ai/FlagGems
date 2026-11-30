@@ -113,6 +113,14 @@ from flag_gems.fused.topk_softmax import topk_softmax
 from flag_gems.fused.topk_softplus_sqrt import topk_softplus_sqrt
 from flag_gems.fused.unpack_seq import unpack_seq_triton
 from flag_gems.fused.weight_norm import weight_norm
+# Universal cross-backend single-pass fused activation + optional FWHT-64 + INT8 quantizers
+# registered as `torch.library.custom_op`s (`flag_gems::*`) for graph-level W8A8 fusion.
+from flag_gems.utils.quant_precondition import (
+    fused_add_rmsnorm_quant,
+    quant_input,
+    rmsnorm_quant,
+    silu_mul_quant,
+)
 
 __all__ = [
     "add_rms_norm",
@@ -195,4 +203,8 @@ __all__ = [
     "triton_sparse_mla_fwd_interface",
     "unpack_seq_triton",
     "weight_norm",
+    "fused_add_rmsnorm_quant",
+    "quant_input",
+    "rmsnorm_quant",
+    "silu_mul_quant",
 ]

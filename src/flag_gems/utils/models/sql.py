@@ -235,7 +235,7 @@ class SQLPersistantModel(PersistantModel):
                     # DuplicateObject (42710): e.g. type "xxx" already exists
                     if 'type "' not in err_msg or '" already exists' not in err_msg:
                         raise
-            self.sql_model_pool[name] = ModelCls
+            self.sql_model_pool[short_name] = ModelCls
             return ModelCls
 
     @override

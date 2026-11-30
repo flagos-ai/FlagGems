@@ -377,6 +377,22 @@ mm_nt:
     scenario: ""
   num_stages: 2
   num_warps: 8
+- META:
+    BLOCK_M: 128
+    BLOCK_N: 256
+    BLOCK_K: 32
+    pipeline: "basic"
+    scenario: ""
+  num_stages: 3
+  num_warps: 8
+- META:
+    BLOCK_M: 256
+    BLOCK_N: 256
+    BLOCK_K: 32
+    pipeline: "basic"
+    scenario: ""
+  num_stages: 2
+  num_warps: 8
 mm_splitk:
 - META:
     BLOCK_M: 16
