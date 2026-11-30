@@ -237,7 +237,8 @@ def test_masked_fill_hygon_invalid_fallback(kind, monkeypatch):
             flag_gems.masked_fill(inp, mask, value)
     else:
         actual = flag_gems.masked_fill(inp, mask, value)
-        utils.gems_assert_equal(actual, expected, equal_nan=True)
+        assert actual.device == expected.device
+        utils.gems_assert_equal(actual.cpu(), expected.cpu(), equal_nan=True)
 
 
 @pytest.mark.parametrize("tensor_value", [False, True])
