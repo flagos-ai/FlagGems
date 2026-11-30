@@ -335,6 +335,11 @@ def _amin_impl(inp, dim=None, keepdim=False):
     DTYPE = _TORCH_TO_TL[out_dtype]
     if out_dtype in (torch.float16, torch.bfloat16):
         CDTYPE = tl.float32
+    elif out_dtype in (torch.int8, torch.uint8, torch.int16):
+        # NPU BiShengIR does not support sub-32-bit integer accumulation;
+        # widen to int32 so the reduction is computed correctly, then narrow
+        # back to the output dtype on store via .to(DTYPE).
+        CDTYPE = tl.int32
     else:
         CDTYPE = DTYPE
 
