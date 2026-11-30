@@ -165,7 +165,7 @@ void PerfRingBuffer::DumpCsv(const std::string& path, bool with_stats, bool with
   if( ! f) return;
   fprintf(f,"seq_id,kernel_name,batch,seq_q,seq_kv,bytes_in,bytes_out,lat_us,ts_us\n");
   for(auto &r : rec) {
-    fprintf(f,"%lu,%s,%lld,%lld,%lld,%lu,%lu,%.3f,%.3f\n",
+    fprintf(f,"%lu,%s,%ld,%ld,%ld,%lu,%lu,%.3f,%.3f\n",
       r.seq_id, r.kernel_name, r.batch_size, r.seq_len_q, r.seq_len_kv,
       r.bytes_in, r.bytes_out, r.latency_us, r.timestamp_us);
   }

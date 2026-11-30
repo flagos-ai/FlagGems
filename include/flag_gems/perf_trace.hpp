@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <mutex>
 
 #if defined(__CUDACC__)
 #  include <cuda_runtime.h>
