@@ -71,6 +71,18 @@ def test_accuracy_fractional_max_pool3d_backward(
         _random_samples=random_samples,
     )
 
+    # When alpha is not an integer (e.g. the overlapping k=3 case: alpha =
+    # 5/3), fp16/bf16 window-start rounding can legitimately select a
+    # different argmax than the fp64 CPU reference, so compare grads on the
+    # SAME index set (the forward's own index correctness is covered by
+    # tests/test_fractional_max_pool3d.py).
+    k_sizes = kernel_size if isinstance(kernel_size, tuple) else (kernel_size,) * 3
+    o_sizes = output_size if isinstance(output_size, tuple) else (output_size,) * 3
+    exact_alpha = all(
+        s - k == k * (o - 1) or o == 1
+        for s, k, o in zip(inp.shape[2:], k_sizes, o_sizes)
+    )
+
     # Create grad_output
     grad_output = torch.randn_like(res_out)
     ref_grad_output = grad_output.to(device=ref_inp.device, dtype=ref_inp.dtype)
@@ -81,7 +93,7 @@ def test_accuracy_fractional_max_pool3d_backward(
         ref_inp,
         kernel_size,
         output_size,
-        ref_indices,
+        ref_indices if exact_alpha else res_indices.to(device=ref_inp.device),
     )
 
     res_grad_input = flag_gems.fractional_max_pool3d_backward(
