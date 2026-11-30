@@ -305,7 +305,7 @@ class KernelGenerator:
         self.fn_module = scalar_fn.__module__
 
     @property
-    def _use_block_pointer(self) -> bool:
+    def use_block_pointer(self) -> bool:
         if self.abi.prefer_block_pointer is not None:
             return self.abi.prefer_block_pointer
         return self.config.prefer_block_pointer
@@ -747,7 +747,7 @@ class KernelGenerator:
         return code
 
     def codegen_nd_tile(self, code):
-        if self._use_block_pointer:
+        if self.use_block_pointer:
             self.codegen_nd_tile_with_bptr(code)
         else:
             self.codegen_nd_tile_without_bptr(code)
@@ -854,7 +854,7 @@ class WrapperGenerator:
         self.ndim = ndim
         self.name = name
         self.config = config
-        self._use_block_pointer = (
+        self.use_block_pointer = (
             self.config.prefer_block_pointer
             if prefer_block_pointer is None
             else prefer_block_pointer
@@ -1023,7 +1023,7 @@ class WrapperGenerator:
         schema = self.fx
         ndim = self.ndim
 
-        with_block_pointer = self._use_block_pointer
+        with_block_pointer = self.use_block_pointer
 
         code.writeline("# kernel launch")
         for i in range(schema.num_input_tensors()):
@@ -1446,7 +1446,7 @@ class PointwiseDynamicFunction:
             self._entry = self._trident_backend.dispatch
         else:
             self._trident_backend = None
-            self._entry = self._call_native
+            self._entry = self.call_native
 
     # -------------------- operand index inference --------------------
 
@@ -1486,7 +1486,7 @@ class PointwiseDynamicFunction:
     def __call__(self, *args, **kwargs):
         return self._entry(*args, **kwargs)
 
-    def _call_native(self, *args, **kwargs):
+    def call_native(self, *args, **kwargs):
         if self._should_use_complex_path(args):
             return self._call_complex_dispatch(*args, **kwargs)
         return self._call_real_impl(*args, **kwargs)
@@ -1919,7 +1919,7 @@ class PointwiseDynamicFunction:
             return item.unwrap()
         return tuple(item.unwrap() for item in tensors)
 
-    def _compute_kernel_names(
+    def compute_kernel_names(
         self, ndim: int, *, prefer_block_pointer: Optional[bool] = None
     ) -> Tuple[str, str, str]:
         """Compute kernel name, wrapper name, and file path for a given ndim.
@@ -1951,7 +1951,7 @@ class PointwiseDynamicFunction:
 
         return kernel_name, wrapper_name, file_path
 
-    def _build_materialization(
+    def build_materialization(
         self, cache_key: str, ndim: int, overload: Optional[Callable],
         entry: Any, kernel_info: KernelInfo, effective_bptr: bool,
     ) -> PointwiseKernelMaterialization:
@@ -1979,7 +1979,7 @@ class PointwiseDynamicFunction:
             prefer_block_pointer=effective_bptr, prefer_1d_tile=self.config.prefer_1d_tile,
         )
 
-    def _codegen_and_load_module(
+    def codegen_and_load_module(
         self, ndim: int, kernel_name: str, wrapper_name: str,
         file_path: str, module_name: str, abi: KernelABI, *, emit_wrapper: bool = True,
     ):
@@ -2019,13 +2019,13 @@ class PointwiseDynamicFunction:
             code_cache_dir()
             / f"pointwise_kernel_{self._scalar_fn_cache_key}_{kernel_name}_{abi_hash}.py"
         )
-        m = self._codegen_and_load_module(
+        m = self.codegen_and_load_module(
             ndim, kernel_name, wrapper_name, file_path,
             f"_gen_kernel_{self._scalar_fn_cache_key}_r{ndim}_{abi_hash}",
             abi, emit_wrapper=False,
         )
         kernel_info = KernelInfo(file_path, kernel_name, wrapper_name, ndim)
-        mat = self._build_materialization(
+        mat = self.build_materialization(
             f"{ndim}_{abi_hash}", ndim, None, getattr(m, kernel_name), kernel_info, effective_bptr,
         )
         self._kernel_materializations[cache_key] = mat
@@ -2049,10 +2049,10 @@ class PointwiseDynamicFunction:
         if key in self.overloads:
             return self.overloads[key]
 
-        kernel_name, wrapper_name, file_path = self._compute_kernel_names(
+        kernel_name, wrapper_name, file_path = self.compute_kernel_names(
             ndim, prefer_block_pointer=effective_bptr
         )
-        m = self._codegen_and_load_module(
+        m = self.codegen_and_load_module(
             ndim, kernel_name, wrapper_name, file_path,
             f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}",
             KernelABI(prefer_block_pointer=effective_bptr),
@@ -2061,7 +2061,7 @@ class PointwiseDynamicFunction:
         self.overloads[key] = overload
         kernel_info = KernelInfo(file_path, kernel_name, wrapper_name, ndim)
         self._kernel_info_cache[key] = kernel_info
-        self._materialization_cache[key] = self._build_materialization(
+        self._materialization_cache[key] = self.build_materialization(
             key, ndim, overload, entry, kernel_info, effective_bptr
         )
         return overload
