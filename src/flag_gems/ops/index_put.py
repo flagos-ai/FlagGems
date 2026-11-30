@@ -235,11 +235,15 @@ def generate_index_put_kernel(
     code.writeline("):")
 
     with code.indent():
+        # Flatten the 2-D tile space into one grid axis. Several backends cap
+        # grid.x at 65535; each program walks the remaining tiles in strides.
         code.writeline("tiles0 = tl.cdiv(M, BLOCK_SIZE0)")
         code.writeline("tiles1 = tl.cdiv(N, BLOCK_SIZE1)")
         code.writeline("num_tiles = tiles0.to(tl.int64) * tiles1")
         code.writeline("first_tile = ext.program_id(axis=0).to(tl.int64)")
-        code.writeline("for tile in range(first_tile, num_tiles, tl.num_programs(0)):")
+        code.writeline(
+            "for tile in range(first_tile, num_tiles, ext.num_programs(axis=0)):"
+        )
         with code.indent():
             code.writeline("pid0 = tile // tiles1")
             code.writeline("pid1 = tile % tiles1")
@@ -348,11 +352,13 @@ def generate_index_put_wrapper(
         code.writeline(f"N = volume(input_shape[{indices_len}: ])")
         code.writeline("block_size1 = min(triton.next_power_of_2(N), 2048)")
         code.newline()
-        code.writeline("def grid(meta):")
+        code.writeline("grid = lambda meta: (")
         with code.indent():
-            code.writeline("tiles0 = triton.cdiv(M, meta['BLOCK_SIZE0'])")
-            code.writeline("tiles1 = triton.cdiv(N, meta['BLOCK_SIZE1'])")
-            code.writeline("return (min(tiles0 * tiles1, 65535),)")
+            code.writeline(
+                "min(triton.cdiv(M, meta['BLOCK_SIZE0']) * "
+                "triton.cdiv(N, meta['BLOCK_SIZE1']), 65535),"
+            )
+        code.writeline(")")
         code.newline()
         code.writeline(f"{kernel_name}[grid](")
         with code.indent():
@@ -526,9 +532,8 @@ def index_put_(inp, indices, values, accumulate=False):
 
     tensor_indices = [indices[i] for i in tensor_pos]
     if len(tensor_indices) > 1:
-        broadcasted = torch.broadcast_tensors(*tensor_indices)
-        for i, pos in enumerate(tensor_pos):
-            indices[pos] = broadcasted[i]
+        broadcast_shape = torch.broadcast_shapes(*(idx.shape for idx in tensor_indices))
+        broadcast_indices(indices, broadcast_shape)
 
     # Step 3: Transpose
     is_contiguous = (tensor_pos[-1] - tensor_pos[0] + 1) == len(tensor_pos)
