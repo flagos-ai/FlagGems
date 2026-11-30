@@ -255,6 +255,136 @@ def sweep(
             tl.store(associate_out_ptr + pid_m * N + pos, associate_arr, mask=matches)
 
 
+# The decoupled-lookback `sweep` above makes every tile spin on (and repeatedly
+# re-read) the flags of all preceding tiles.  For a long row that is both an
+# O(grid_n ** 2) volatile-read storm per bin and a cross-CTA scheduling
+# dependency: a resident tile can wait for an earlier tile that has not been
+# scheduled yet.  Long rows therefore use three ordered launches with no
+# cross-CTA dependency: per-tile histogram, exclusive scan over tiles, scatter.
+
+
+@triton.jit
+def compute_tile_hist(
+    arr_ptr,
+    tile_prefix_ptr,
+    bit_offset,
+    m,
+    N,
+    OUT_N,
+    TILE_N: tl.constexpr,
+    TILE_R: tl.constexpr,
+    k_bits: tl.constexpr,
+    descending: tl.constexpr,
+):
+    """Count this tile's elements per radix bin (digits of one pass)."""
+    pid = tl.program_id(0)
+    pid_m = pid % m
+    pid_n = pid // m
+    pid_r = tl.program_id(1)
+
+    r: tl.constexpr = 2**k_bits
+    bfe_mask: tl.constexpr = (1 << k_bits) - 1
+    cta_r_start = pid_r * TILE_R
+    cta_r_end = tl.minimum(cta_r_start + TILE_R, r)
+
+    n_offsets = pid_n * TILE_N + tl.arange(0, TILE_N)
+    mask = n_offsets < N
+    arr = tl.load(arr_ptr + pid_m * N + n_offsets, mask=mask)
+    arr_u = convert_to_uint_preverse_order(arr, descending)
+    key = (arr_u >> bit_offset) & bfe_mask
+
+    for bin_index in range(cta_r_start, cta_r_end):
+        matches = tl.where(mask, key == bin_index, False)
+        local_sum = tl.sum(matches.to(tl.uint32), axis=0)
+        status_offset = pid_m * (r * OUT_N) + bin_index * OUT_N + pid_n
+        tl.store(tile_prefix_ptr + status_offset, local_sum)
+
+
+@triton.jit
+def exclusive_scan_tile_hist(
+    tile_prefix_ptr,
+    m,
+    OUT_N,
+    num_bins,
+    BLOCK_N: tl.constexpr,
+):
+    """Turn per-tile counts into (bin, tile) exclusive prefixes in place."""
+    # One program per (row, bin); the tile axis is scanned in BLOCK_N chunks so
+    # the kernel stays vectorized and has no cross-CTA dependency.
+    pid = tl.program_id(0)
+    pid_m = pid // num_bins
+    bin_index = pid % num_bins
+    base = pid_m * (num_bins * OUT_N) + bin_index * OUT_N
+
+    running = tl.zeros((), dtype=tl.uint32)
+    for start in range(0, OUT_N, BLOCK_N):
+        offs = start + tl.arange(0, BLOCK_N)
+        mask = offs < OUT_N
+        vals = tl.load(tile_prefix_ptr + base + offs, mask=mask, other=0).to(tl.uint32)
+        inclusive = tl.cumsum(vals, axis=0) + running
+        tl.store(tile_prefix_ptr + base + offs, inclusive - vals, mask=mask)
+        running = tl.max(inclusive)
+
+
+@triton.jit
+def scatter_with_tile_prefix(
+    arr_ptr,
+    associate_arr_ptr,
+    out_ptr,
+    associate_out_ptr,
+    excumsum_bins_ptr,
+    tile_prefix_ptr,
+    n_passes,
+    pass_id,
+    bit_offset,
+    m,
+    N,
+    OUT_N,
+    TILE_N: tl.constexpr,
+    TILE_R: tl.constexpr,
+    k_bits: tl.constexpr,
+    descending: tl.constexpr,
+):
+    """Stable scatter using the precomputed (bin, tile) exclusive prefixes."""
+    pid = tl.program_id(0)
+    pid_m = pid % m
+    pid_n = pid // m
+    pid_r = tl.program_id(1)
+
+    r: tl.constexpr = 2**k_bits
+    bfe_mask: tl.constexpr = (1 << k_bits) - 1
+    cta_r_start = pid_r * TILE_R
+    cta_r_end = tl.minimum(cta_r_start + TILE_R, r)
+
+    n_offsets = pid_n * TILE_N + tl.arange(0, TILE_N)
+    mask = n_offsets < N
+    arr = tl.load(arr_ptr + pid_m * N + n_offsets, mask=mask)
+    arr_u = convert_to_uint_preverse_order(arr, descending)
+    key = (arr_u >> bit_offset) & bfe_mask
+    if associate_arr_ptr is not None:
+        associate_arr = tl.load(associate_arr_ptr + pid_m * N + n_offsets, mask=mask)
+
+    for bin_index in range(cta_r_start, cta_r_end):
+        matches = tl.where(mask, key == bin_index, False)
+        local_ex_cumsum = (
+            tl.cumsum(matches.to(tl.uint32), axis=0) - matches
+        )  # (TILE_N, )
+        status_offset = pid_m * (r * OUT_N) + bin_index * OUT_N + pid_n
+        exclusive_prefix = tl.load(tile_prefix_ptr + status_offset).to(tl.uint32)
+        ex_cumsum_bins = tl.load(
+            excumsum_bins_ptr + pid_m * (n_passes * r) + pass_id * r + bin_index
+        )
+        pos = ex_cumsum_bins + exclusive_prefix + local_ex_cumsum
+
+        tl.store(out_ptr + pid_m * N + pos, arr, mask=matches)
+        if associate_arr_ptr is not None:
+            tl.store(
+                associate_out_ptr + pid_m * N + pos,
+                associate_arr,
+                mask=matches,
+            )
+
+
 def radix_sort(arr, k_bits=8, descending=False):
     n = arr.shape[-1]
     m = arr.numel() // n
@@ -308,31 +438,76 @@ def radix_sort(arr, k_bits=8, descending=False):
         grid_n = triton.cdiv(n, TILE_N)
         grid_for_sweep = (m * grid_n, grid_r)
 
+        # Long rows have many tiles: the decoupled-lookback sweep then spends
+        # most of its time spinning on predecessor flags (and can deadlock when
+        # CTAs are not scheduled in order).  Use the dependency-free phased
+        # histogram -> scan -> scatter pipeline instead.
+        use_phased_sweep = grid_n > 32
+        scan_block = min(triton.next_power_of_2(grid_n), 256)
         status = torch.empty(
             (m, num_bins, grid_n), device=arr.device, dtype=torch.uint32
         )
 
         for i in range(0, n_passes):
             bit_offset = i * k_bits
-            status.zero_()
-            sweep[grid_for_sweep](
-                arr_in,
-                indices_in,
-                arr_out,
-                indices_out,
-                ex_cumsum_bins,
-                status,
-                n_passes,
-                i,
-                bit_offset,
-                m,
-                n,
-                grid_n,
-                TILE_N,
-                TILE_R,
-                k_bits,
-                descending,
-            )
+            if use_phased_sweep:
+                compute_tile_hist[grid_for_sweep](
+                    arr_in,
+                    status,
+                    bit_offset,
+                    m,
+                    n,
+                    grid_n,
+                    TILE_N,
+                    TILE_R,
+                    k_bits,
+                    descending,
+                )
+                exclusive_scan_tile_hist[(m * num_bins,)](
+                    status,
+                    m,
+                    grid_n,
+                    num_bins,
+                    BLOCK_N=scan_block,
+                )
+                scatter_with_tile_prefix[grid_for_sweep](
+                    arr_in,
+                    indices_in,
+                    arr_out,
+                    indices_out,
+                    ex_cumsum_bins,
+                    status,
+                    n_passes,
+                    i,
+                    bit_offset,
+                    m,
+                    n,
+                    grid_n,
+                    TILE_N,
+                    TILE_R,
+                    k_bits,
+                    descending,
+                )
+            else:
+                status.zero_()
+                sweep[grid_for_sweep](
+                    arr_in,
+                    indices_in,
+                    arr_out,
+                    indices_out,
+                    ex_cumsum_bins,
+                    status,
+                    n_passes,
+                    i,
+                    bit_offset,
+                    m,
+                    n,
+                    grid_n,
+                    TILE_N,
+                    TILE_R,
+                    k_bits,
+                    descending,
+                )
             # print(f"< sorted last {bit_offset + k_bits:>2d} bits: {arr_out}")
             arr_in, arr_out = arr_out, arr_in
             indices_in, indices_out = indices_out, indices_in
