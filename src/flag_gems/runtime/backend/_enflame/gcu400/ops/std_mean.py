@@ -1394,8 +1394,18 @@ def _real_dtype(dtype):
     return dtype
 
 
+# Probe the named-tensor Python API once at import time. Builds that expose it
+# (torch 2.11 and earlier) execute exactly the original code path; builds that
+# removed it (torch 2.13 drops Tensor.names / rename / rename_ / refine_names
+# and the aten::rename* schemas) fall back to the unnamed-tensor path instead of
+# raising AttributeError from every reduction call.
+_NAMED_TENSOR_API = all(
+    hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+
+
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    return _NAMED_TENSOR_API and any(name is not None for name in inp.names)
 
 
 def _canonical_dim(ndim, dim):
@@ -1429,6 +1439,14 @@ def _normalize_dims(dim, ndim):
 
 
 def _normalize_named_dims(inp, dim):
+    if not _NAMED_TENSOR_API:
+        # Without the named-tensor API a tensor can never carry names, so a
+        # name-based reduction request cannot be honoured. Fail loudly instead
+        # of surfacing an AttributeError from the attribute probe below.
+        raise RuntimeError(
+            "std_mean named-dimension reduction requires the named-tensor API, "
+            "which this torch build does not provide"
+        )
     raw_dims = [dim] if isinstance(dim, str) else list(dim)
     if not raw_dims:
         return list(range(inp.ndim))
