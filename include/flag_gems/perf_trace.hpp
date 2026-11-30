@@ -1,19 +1,26 @@
 #pragma once
 
-#include <cuda_runtime.h>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <mutex>
-#include <atomic>
 #include <cstdio>
 #include <random>
 #include <algorithm>
 #include <cstring>
 #include <map>
+#include <ctime>
+
+#ifdef __CUDACC__
+#  include <cuda_runtime.h>
+#endif
 
 #ifndef FLAGGEMS_PERF_TRACE_ENABLE
 #  define FLAGGEMS_PERF_TRACE_ENABLE 0
+#endif
+
+#ifndef FLAGGEMS_PERF_TRACE_WARN
+#  define FLAGGEMS_PERF_TRACE_WARN 1
 #endif
 
 namespace flag_gems {
@@ -22,7 +29,11 @@ namespace perf {
 struct PerfMeta {
   uint64_t seq_id{0};
   const char* kernel_name{nullptr};
+#ifdef __CUDACC__
   cudaStream_t stream{nullptr};
+#else
+  void* stream{nullptr};
+#endif
   int64_t batch_size{0};
   int64_t seq_len_q{0};
   int64_t seq_len_kv{0};
@@ -46,13 +57,24 @@ struct KernelGroupStats {
   PerfStats stats;
 };
 
+#ifdef __CUDACC__
 class CudaTimer {
 public:
   CudaTimer() {
     auto ret = cudaEventCreate(&start_);
-    if (ret != cudaSuccess) start_ = nullptr;
+    if (ret != cudaSuccess) {
+      start_ = nullptr;
+#if FLAGGEMS_PERF_TRACE_WARN
+      fprintf(stderr, "[PerfTrace WARN] cudaEventCreate start failed %d\n", (int)ret);
+#endif
+    }
     ret = cudaEventCreate(&end_);
-    if (ret != cudaSuccess) end_ = nullptr;
+    if (ret != cudaSuccess) {
+      end_ = nullptr;
+#if FLAGGEMS_PERF_TRACE_WARN
+      fprintf(stderr, "[PerfTrace WARN] cudaEventCreate end failed %d\n", (int)ret);
+#endif
+    }
   }
 
   ~CudaTimer() {
@@ -81,6 +103,42 @@ private:
   cudaEvent_t end_{nullptr};
   cudaStream_t stream_{nullptr};
 };
+#else
+// Host fallback timer
+class CudaTimer {
+public:
+  void Start(void* = nullptr) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    start_ns_ = (uint64_t)ts.tv_sec * 1000000000UL + ts.tv_nsec;
+  }
+  float ElapsedUs(bool /*sync*/ = true) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000000000UL + ts.tv_nsec;
+    return (now - start_ns_) / 1000.0f;
+  }
+private:
+  uint64_t start_ns_{0};
+};
+#endif
+
+inline uint64_t GetHostNs() {
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000UL + ts.tv_nsec;
+}
+
+static inline uint64_t GetRngSeed() {
+  std::random_device rd;
+  try {
+    return rd();
+  } catch (...) {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec ^ (uint64_t)ts.tv_nsec;
+  }
+}
 
 class PerfRingBuffer {
 public:
@@ -114,7 +172,7 @@ public:
   }
 
   bool Push(const PerfMeta& meta) {
-    thread_local static std::mt19937 rng(std::random_device{}());
+    thread_local static std::mt19937_64 rng(GetRngSeed());
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
     if (dist(rng) > sample_rate_) {
       return false;
@@ -222,7 +280,12 @@ public:
     std::vector<PerfMeta> records;
     Drain(records);
     FILE* fp = fopen(path.c_str(), "w");
-    if (!fp) return;
+    if (!fp) {
+#if FLAGGEMS_PERF_TRACE_WARN
+      fprintf(stderr, "[PerfTrace WARN] fopen %s failed\n", path.c_str());
+#endif
+      return;
+    }
     if (with_stats) {
       auto st = ComputeStats(records);
       fprintf(fp, "# global stats: count=%zu, drop=%lu, mean=%.3f us, min=%.3f, max=%.3f, p50=%.3f, p90=%.3f, p99=%.3f\n",
@@ -236,16 +299,18 @@ public:
                 g.stats.p50_us, g.stats.p90_us, g.stats.p99_us);
       }
     }
-    fprintf(fp, "seq_id,kernel_name,batch,seq_q,seq_kv,duration_us,stream_ptr\n");
+    fprintf(fp, "seq_id,kernel_name,batch,seq_q,seq_kv,duration_us,stream_ptr,ts_start_ns,ts_end_ns\n");
     for (auto& m : records) {
-      fprintf(fp, "%lu,%s,%lld,%lld,%lld,%.3f,%p\n",
+      fprintf(fp, "%lu,%s,%lld,%lld,%lld,%.3f,%p,%lu,%lu\n",
               (unsigned long)m.seq_id,
               m.kernel_name,
               (long long)m.batch_size,
               (long long)m.seq_len_q,
               (long long)m.seq_len_kv,
               m.duration_us,
-              m.stream);
+              m.stream,
+              (unsigned long)m.ts_start_ns,
+              (unsigned long)m.ts_end_ns);
     }
     fclose(fp);
   }
@@ -287,6 +352,7 @@ private:
 
 class PerfTraceRange {
 public:
+#ifdef __CUDACC__
   PerfTraceRange(const char* kernel_name,
                  cudaStream_t stream,
                  int64_t batch_size = 0,
@@ -294,6 +360,15 @@ public:
                  int64_t seq_len_kv = 0,
                  uint64_t seq_id = 0,
                  bool sync = true)
+#else
+  PerfTraceRange(const char* kernel_name,
+                 void* stream,
+                 int64_t batch_size = 0,
+                 int64_t seq_len_q = 0,
+                 int64_t seq_len_kv = 0,
+                 uint64_t seq_id = 0,
+                 bool sync = true)
+#endif
       : kernel_name_(kernel_name),
         stream_(stream),
         batch_size_(batch_size),
@@ -301,10 +376,13 @@ public:
         seq_len_kv_(seq_len_kv),
         seq_id_(seq_id),
         sync_(sync) {
+    ts_start_ns_ = GetHostNs();
     timer_.Start(stream_);
   }
 
   ~PerfTraceRange() {
+    float dur = timer_.ElapsedUs(sync_);
+    uint64_t ts_end = GetHostNs();
     PerfMeta meta;
     meta.seq_id = seq_id_;
     meta.kernel_name = kernel_name_;
@@ -312,18 +390,25 @@ public:
     meta.batch_size = batch_size_;
     meta.seq_len_q = seq_len_q_;
     meta.seq_len_kv = seq_len_kv_;
-    meta.duration_us = timer_.ElapsedUs(sync_);
+    meta.duration_us = dur;
+    meta.ts_start_ns = ts_start_ns_;
+    meta.ts_end_ns = ts_end;
     PerfRingBuffer::Instance().Push(meta);
   }
 
 private:
   CudaTimer timer_;
   const char* kernel_name_{nullptr};
+#ifdef __CUDACC__
   cudaStream_t stream_{nullptr};
+#else
+  void* stream_{nullptr};
+#endif
   int64_t batch_size_{0};
   int64_t seq_len_q_{0};
   int64_t seq_len_kv_{0};
   uint64_t seq_id_{0};
+  uint64_t ts_start_ns_{0};
   bool sync_{true};
 };
 
@@ -364,37 +449,44 @@ inline std::vector<KernelGroupStats> PerfTraceGetGroupStats() {
 
 #if FLAGGEMS_PERF_TRACE_ENABLE
 
-#  define PERF_TRACE_INIT(cap, rate) ::flag_gems::perf::PerfTraceInit(cap, rate, 0.0f, "", true)
-#  define PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path, true)
-#  define PERF_TRACE_INIT_FULL(cap, rate, thresh_us, autodump_path, warn_drop) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path, warn_drop)
+#  define FLAGGEMS_PERF_TRACE_INIT(cap, rate) ::flag_gems::perf::PerfTraceInit(cap, rate, 0.0f, "", true)
+#  define FLAGGEMS_PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path, true)
+#  define FLAGGEMS_PERF_TRACE_INIT_FULL(cap, rate, thresh_us, autodump_path, warn_drop) ::flag_gems::perf::PerfTraceInit(cap, rate, thresh_us, autodump_path, warn_drop)
 
-#  define PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) \
+#ifdef __CUDACC__
+#  define FLAGGEMS_PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) \
     ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, 0, true)
-#  define PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) \
+#  define FLAGGEMS_PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) \
     ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, seqid, true)
-#  define PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) \
+#  define FLAGGEMS_PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) \
     ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, stream, batch, qlen, kvlen, 0, false)
+#else
+#  define FLAGGEMS_PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) \
+    ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, (void*)stream, batch, qlen, kvlen, 0, true)
+#  define FLAGGEMS_PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) \
+    ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, (void*)stream, batch, qlen, kvlen, seqid, true)
+#  define FLAGGEMS_PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) \
+    ::flag_gems::perf::PerfTraceRange __perf_range_##__LINE__(name, (void*)stream, batch, qlen, kvlen, 0, false)
+#endif
 
-#  define PERF_TRACE_DUMP_CSV(path) ::flag_gems::perf::DumpPerfToCsv(path, true, true)
-#  define PERF_TRACE_PRINT_STATS() ::flag_gems::perf::PrintPerfStats()
-#  define PERF_TRACE_CLEAR() ::flag_gems::perf::PerfTraceClear()
-#  define PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfTraceGetStats()
-#  define PERF_TRACE_GET_GROUP_STATS() ::flag_gems::perf::PerfTraceGetGroupStats()
+#  define FLAGGEMS_PERF_TRACE_DUMP_CSV(path) ::flag_gems::perf::DumpPerfToCsv(path, true, true)
+#  define FLAGGEMS_PERF_TRACE_PRINT_STATS() ::flag_gems::perf::PrintPerfStats()
+#  define FLAGGEMS_PERF_TRACE_CLEAR() ::flag_gems::perf::PerfTraceClear()
+#  define FLAGGEMS_PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfTraceGetStats()
+#  define FLAGGEMS_PERF_TRACE_GET_GROUP_STATS() ::flag_gems::perf::PerfTraceGetGroupStats()
 
 #else
 
-#  define PERF_TRACE_INIT(cap, rate) do {} while(0)
-#  define PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) do {} while(0)
-#  define PERF_TRACE_INIT_FULL(cap, rate, thresh_us, autodump_path, warn_drop) do {} while(0)
-
-#  define PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) do {} while(0)
-#  define PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) do {} while(0)
-#  define PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) do {} while(0)
-
-#  define PERF_TRACE_DUMP_CSV(path) do {} while(0)
-#  define PERF_TRACE_PRINT_STATS() do {} while(0)
-#  define PERF_TRACE_CLEAR() do {} while(0)
-#  define PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfStats{}
-#  define PERF_TRACE_GET_GROUP_STATS() std::vector<::flag_gems::perf::KernelGroupStats>{}
+#  define FLAGGEMS_PERF_TRACE_INIT(cap, rate) do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_INIT_THRESHOLD(cap, rate, thresh_us, autodump_path) do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_INIT_FULL(cap, rate, thresh_us, autodump_path, warn_drop) do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_RANGE(name, stream, batch, qlen, kvlen) do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_RANGE_SEQ(name, stream, batch, qlen, kvlen, seqid) do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_RANGE_NOSYNC(name, stream, batch, qlen, kvlen) do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_DUMP_CSV(path) do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_PRINT_STATS() do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_CLEAR() do {} while(0)
+#  define FLAGGEMS_PERF_TRACE_GET_STATS() ::flag_gems::perf::PerfStats{}
+#  define FLAGGEMS_PERF_TRACE_GET_GROUP_STATS() std::vector<::flag_gems::perf::KernelGroupStats>{}
 
 #endif
