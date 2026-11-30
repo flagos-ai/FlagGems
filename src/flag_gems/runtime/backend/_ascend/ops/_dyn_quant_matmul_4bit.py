@@ -6,7 +6,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -118,16 +117,26 @@ def _w4a8_matmul(
                     0,
                 ).to(tl.int32)
                 centered = tl.where(valid_k[None, :], q + offset[:, None], 0)
+                # Load contiguous packed bytes per output channel. A transposed
+                # load emits an implicit-transpose marker that BiShengIR 2.0
+                # cannot read from FlagTree's MLIR bytecode.
+                pair = chunk * (BK // 2) + tl.arange(0, BK // 2)
+                valid_pair = pair < GROUP // 2
                 packed = tl.load(
-                    Packed + ns[None, :] * (K // 2) + (k[:, None] // 2),
-                    (ns[None, :] < N) & valid_k[:, None],
+                    Packed
+                    + ns[:, None] * (K // 2)
+                    + group * (GROUP // 2)
+                    + pair[None, :],
+                    (ns[:, None] < N) & valid_pair[None, :],
                     0,
                 ).to(tl.int32)
-                w = ((packed >> ((k[:, None] % 2) * 4)) & 15) - 8
-                w = tl.where(valid_k[:, None], w, 0)
+                low = packed & 15
+                high = (packed >> 4) & 15
+                w = tl.interleave(low, high) - 8
+                w = tl.where(valid_k[None, :], w, 0)
                 # These integers are exactly representable in BF16. Each short dot
                 # is exact in FP32; accumulate chunks in INT32, including long K.
-                partial = tl.dot(centered.to(tl.bfloat16), w.to(tl.bfloat16))
+                partial = tl.dot(centered.to(tl.bfloat16), w.to(tl.bfloat16).T)
                 acc += partial.to(tl.int32)
             ws = tl.load(Packed + weight_count + ns * groups + group, ns < N, 0)
             total += acc.to(tl.float32) * ws[None, :]
