@@ -522,16 +522,23 @@ def div_mode_(A, B, rounding_mode=None):
 
 @triton.jit
 def _remainder(x, y):
-    r = x % y
     if x.dtype.is_floating() or y.dtype.is_floating():
-        # Recover fmod(x, +/-inf) before applying the divisor-sign correction.
-        finite_x_infinite_y = (tl.abs(y) == float("inf")) & (tl.abs(x) != float("inf"))
-        r = tl.where(finite_x_infinite_y, x, r)
-        # fmod carries the dividend sign when its result is zero.
-        r = tl.where(r == 0, x * 0.0, r)
+        # Device fmod avoids the inexact quotient-based modulo lowering.
+        if x.dtype == tl.float64 or y.dtype == tl.float64:
+            x, y = x.to(tl.float64), y.to(tl.float64)
+        else:
+            x, y = x.to(tl.float32), y.to(tl.float32)
+        r = fmod(x, y)
+        r = tl.where(tl.abs(y) == float("inf"), x, r)
+    else:
+        r = x % y
     c1 = r != 0
     c2 = (x < 0) ^ (y < 0)
-    return tl.where(c1 & c2, r + y, r)
+    result = tl.where(c1 & c2, r + y, r)
+    if x.dtype.is_floating() or y.dtype.is_floating():
+        invalid = (x != x) | (y != y) | (tl.abs(x) == float("inf")) | (y == 0)
+        result = tl.where(invalid, float("nan"), result)
+    return result
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
