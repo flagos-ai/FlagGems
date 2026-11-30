@@ -21,6 +21,11 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 from .accuracy_utils import _SKIP_FP64
 
+_SKIP_FP64_KUNLUNXIN = pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="kunlunxin does not support FP64 for nanquantile",
+)
+
 DTYPES = [torch.float32]
 if not cfg.QUICK_MODE:
     DTYPES.append(
@@ -28,6 +33,7 @@ if not cfg.QUICK_MODE:
             torch.float64,
             marks=[
                 _SKIP_FP64,
+                _SKIP_FP64_KUNLUNXIN,
                 pytest.mark.skipif(
                     flag_gems.vendor_name == "enflame",
                     reason="Enflame Float64 storage does not preserve double values",
@@ -35,6 +41,7 @@ if not cfg.QUICK_MODE:
             ],
         )
     )
+
 INTERPOLATIONS = (
     ["linear"]
     if cfg.QUICK_MODE
@@ -56,7 +63,12 @@ def _input(shape, dtype):
 
 
 def _reference_input(inp, upcast=False):
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name == "kunlunxin":
+        # KunlunXin eager ``aten.nanquantile`` returns wrong values as soon as
+        # the input holds a NaN (every dim and every interpolation), so the
+        # reference has to be computed on the CPU there.
+        inp = inp.cpu()
+    elif flag_gems.vendor_name == "enflame":
         # Native GCU nanquantile requires Long indices that can be invalid.
         ref = inp.cpu()
         return ref.double() if upcast else ref
