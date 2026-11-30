@@ -22,6 +22,9 @@ USE_FLAGTUNE_ENV = "USE_FLAGTUNE"
 USE_FLAGTUNE_COST_MODEL_ENV = "USE_FLAGTUNE_COST_MODEL"
 FLAGTUNE_INCLUDE_ENV = "FLAGTUNE_INCLUDE"
 
+# MetaX also exposes its MV kernel selectors individually.
+_MV_KERNEL_SELECTORS = frozenset({"mv_row", "mv_column", "mv_reduce"})
+
 _flagtune_op_registry = {}
 _include_ops = None
 _registry_revision = 0
@@ -174,7 +177,9 @@ def flagtune(include=None):
     Passing include=None enables the registry's default operators. Passing a
     string or iterable selects registered operators for capability-appropriate
     tuning: Expanded for an unadapted operator and Cost Model for an adapted
-    operator. This API only updates the explicit include list; setting
+    operator. Selecting ``mv`` includes the row, column (including split-K),
+    and reduction tuners on MetaX. Each kernel selector also works individually.
+    This API only updates the explicit include list; setting
     ``USE_FLAGTUNE=1`` enables every registered FlagTune operator.
     """
     global _include_ops
@@ -225,7 +230,10 @@ def resolve_tuning_mode(op_name, *, supports_cost_model=False):
         if intent is CostModelIntent.DISABLED:
             return TuningMode.EXPANDED
         return TuningMode.COST_MODEL
-    if use_flagtune_setting is True or name in get_flagtune_include():
+    if use_flagtune_setting is True:
+        return TuningMode.EXPANDED
+    include = get_flagtune_include()
+    if name in include or (name in _MV_KERNEL_SELECTORS and "mv" in include):
         return TuningMode.EXPANDED
     return TuningMode.DEFAULT
 
@@ -243,6 +251,7 @@ register_flagtune_op(
     "mm_w8a8_fp8", default=False, description="FP8 W8A8 matrix multiplication"
 )
 register_flagtune_op("bmm", default=False, description="batched matrix multiplication")
+register_flagtune_op("router_gemm", default=False, description="MoE router GEMM")
 register_flagtune_op(
     "mv_row",
     default=False,

@@ -210,6 +210,34 @@ def test_tuning_mode_defers_missing_package_handling_to_policy(
     assert mode.value == expected
 
 
+@pytest.mark.parametrize("source", ["api", "env"])
+@pytest.mark.parametrize(
+    ("include", "selected"),
+    [
+        ("router_gemm", {"router_gemm"}),
+        ("mv", {"mv", "mv_row", "mv_column", "mv_reduce"}),
+        ("mv_column", {"mv_column"}),
+    ],
+)
+def test_flagtune_public_operator_selection(monkeypatch, source, include, selected):
+    monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
+    if source == "api":
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+        flag_gems.flagtune(include=[include])
+        assert os.environ["FLAGTUNE_INCLUDE"] == include
+    else:
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", include)
+
+    # Check the unadapted path as well: this selects the reduce kernel's space
+    # and the fallback space when an adapted kernel cannot use its model.
+    names = ("router_gemm", "mv", "mv_row", "mv_column", "mv_reduce", "mm")
+    assert {
+        name for name in names if flagtune_runtime_mod.flagtune_enabled(name)
+    } == selected
+
+
 def test_legacy_fallback_honors_operator_include(monkeypatch):
     """Select Expanded for an explicitly included op after Cost Model fallback."""
     monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
