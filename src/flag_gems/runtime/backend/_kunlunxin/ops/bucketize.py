@@ -201,7 +201,7 @@ def bucketize(input, boundaries, *, out_int32=False, right=False):
             isCloseVectorization=True,
         )
 
-    output = output.reshape(input.shape)
+    output = output_flat.reshape(input.shape)
     if out_int32:
         output = output.to(torch.int32)
     return output
