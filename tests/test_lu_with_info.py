@@ -114,8 +114,13 @@ def _make_input(shape, pivot, device, dtype):
     L = (torch.randn(*batch, m, k, dtype=dtype, device=device) * scaling).tril()
     L.diagonal(dim1=-2, dim2=-1).fill_(1.0)
     U = torch.randn(*batch, k, n, dtype=dtype, device=device).triu()
-    # Make U's diagonal large for numerical stability
-    U.diagonal(dim1=-2, dim2=-1).abs_().add_(1.0)
+    # Keep A = L @ U well conditioned for the no-pivot comparison. With a
+    # boost of 1 the 1024x1024 float32 matrix reaches cond(A) ~ 1e10, and the
+    # reconstructed candidate/reference factorizations lose 0.1-7 absolute
+    # accuracy on ~13% of random draws (4/30 measured on H20), exceeding the
+    # test tolerance. A boost of 10 bounds cond(A) at ~6e3 and the
+    # reconstruction error at ~1e-5 for every test shape (0/30 failures).
+    U.diagonal(dim1=-2, dim2=-1).abs_().add_(10.0)
     return L @ U
 
 
