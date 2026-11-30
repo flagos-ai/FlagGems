@@ -22,9 +22,10 @@ from .accuracy_utils import _SKIP_FP64
 # On enflame the device-side aten reference leg aborts the whole process on
 # complex input (gcu_utils.cpp Check failed), in both `--ref=cpu` and
 # device-reference mode: the reference tensor itself is always produced by aten
-# on the device, so the complex dtype cases cannot use it there.  Other vendors
-# keep their previous behaviour.
-_DEVICE_ATEN_COMPLEX_ABORTS = ("enflame",)
+# on the device, so the complex dtype cases cannot use it there.
+# On Ascend, torch.randn(..., dtype=complex64, device=npu) raises because
+# aclnnInplaceNormal does not support DT_COMPLEX64.
+_DEVICE_ATEN_COMPLEX_ABORTS = ("enflame", "ascend")
 
 
 DTYPES = [
