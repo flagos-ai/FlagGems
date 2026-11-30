@@ -61,6 +61,7 @@ def _assert_result(result, reference):
         )
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_tensor
 @pytest.mark.parametrize("shapes", TENSOR_TENSOR_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -76,6 +77,7 @@ def test_float_power_tensor_tensor(shapes, dtype):
     _assert_result(result, ref)
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_tensor
 def test_float_power_tensor_tensor_noncontiguous_and_special_values():
     base = torch.tensor(
@@ -97,6 +99,7 @@ def test_float_power_tensor_tensor_noncontiguous_and_special_values():
     _assert_result(result, ref)
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_scalar
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -110,6 +113,7 @@ def test_float_power_tensor_scalar(shape, dtype, exponent):
     _assert_result(result, ref)
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_scalar_tensor
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -271,6 +275,7 @@ def _call_out_and_assert(operator, args, out, reference):
     return result
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_tensor_out
 @pytest.mark.parametrize("shapes", TENSOR_TENSOR_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -285,6 +290,7 @@ def test_float_power_tensor_tensor_out(shapes, dtype):
     _call_out_and_assert(operator, (base, exponent), out, ref)
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_scalar_out
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -297,6 +303,7 @@ def test_float_power_tensor_scalar_out(shape, dtype):
     _call_out_and_assert(operator, (base, -0.5), out, ref)
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_scalar_tensor_out
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -309,6 +316,7 @@ def test_float_power_scalar_tensor_out(shape, dtype):
     _call_out_and_assert(operator, (2.0, exponent), out, ref)
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_tensor_out
 def test_float_power_tensor_tensor_out_noncontiguous():
     base = torch.rand((3, 4), device=flag_gems.device)
@@ -322,6 +330,7 @@ def test_float_power_tensor_tensor_out_noncontiguous():
     assert not result.is_contiguous()
 
 
+@pytest.mark.float_power
 @pytest.mark.float_power_tensor_scalar_out
 def test_float_power_out_rejects_non_double_output():
     base = torch.rand(8, device=flag_gems.device)
