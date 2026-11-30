@@ -380,3 +380,78 @@ def test_trident_nd_5d_and_non_contiguous_out_fast_path():
     r_ip = neg_op(x5_ip, out0=x5_ip)
     assert r_ip is x5_ip
     torch.testing.assert_close(r_ip, ref5)
+
+
+def test_trident_canonical_layout_and_tier1_dispatch():
+    """Canonical layout collapses NHWC, strided views, and ND broadcasts to R1/R2
+    without hitting Tier 2 TridentFallbackExecutor."""
+    pytest.importorskip("trident", reason="Trident runtime is not installed")
+    from flag_gems.utils.pointwise_trident import canonicalize_pointwise_layout
+
+    # Pure layout canonicalization checks
+    assert canonicalize_pointwise_layout((2, 3, 4, 5), ((60, 20, 5, 1), (60, 20, 5, 1))) == (
+        (120,),
+        ((1,), (1,)),
+    )
+    # 4D NHWC (N=2, C=4, H=8, W=16) same-layout -> Rank 1 stride=1
+    assert canonicalize_pointwise_layout((2, 4, 8, 16), ((512, 1, 64, 4), (512, 1, 64, 4))) == (
+        (1024,),
+        ((1,), (1,)),
+    )
+    # 4D Transformer (B, H, S, D) + (1, 1, 1, D) -> Rank 2
+    assert canonicalize_pointwise_layout(
+        (2, 4, 8, 16), ((512, 128, 16, 1), (0, 0, 0, 1), (512, 128, 16, 1))
+    ) == ((64, 16), ((16, 1), (0, 1), (16, 1)))
+
+    @pointwise_dynamic(
+        is_tensor=[True, True],
+        promotion_methods=[(0, 1, "DEFAULT")],
+        enable_trident=True,
+        dynamic=True,
+    )
+    @triton.jit
+    def add_op(x, y):
+        return x + y
+
+    fb = add_op._trident_backend._fallback
+    orig_exec = fb.execute
+    fb_calls = 0
+
+    def _counting_exec(args, kwargs):
+        nonlocal fb_calls
+        fb_calls += 1
+        return orig_exec(args, kwargs)
+
+    fb.execute = _counting_exec
+    try:
+        # 4D NHWC contiguous -> Tier 1 Rank 1
+        a_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
+            memory_format=torch.channels_last
+        )
+        b_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
+            memory_format=torch.channels_last
+        )
+        torch.testing.assert_close(add_op(a_nhwc, b_nhwc), a_nhwc + b_nhwc)
+
+        # 4D Transformer tail broadcast -> Tier 1 Rank 2
+        q = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16)
+        bias = torch.randn((1, 1, 1, 16), device=flag_gems.device, dtype=torch.float16)
+        torch.testing.assert_close(add_op(q, bias), q + bias)
+
+        # 2D row-major + col-major -> Tier 1 Rank 2
+        m = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float16)
+        n = torch.randn((32, 16), device=flag_gems.device, dtype=torch.float16).t()
+        torch.testing.assert_close(add_op(m, n), m + n)
+
+        # In-place broadcast out0=q -> Tier 1 Rank 2 (allow_sort=False)
+        ref_ip = q + bias
+        res_ip = add_op(q, bias, out0=q)
+        assert res_ip is q
+        torch.testing.assert_close(res_ip, ref_ip)
+
+        assert fb_calls == 0
+        # 4D NHWC (rank-1 stride=1) routed back to _c1d; 4D tail bcast & 2D row+col hit _canon rank-2
+        assert ("alloc_like", None, 4, ()) in add_op._trident_backend._c1d
+        assert any(k[0] == 2 for k in add_op._trident_backend._canon)
+    finally:
+        fb.execute = orig_exec

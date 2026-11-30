@@ -36,6 +36,12 @@ import torch
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.shape_utils import (
+    MemOverlap,
+    broadcast_shapes,
+    broadcasted_stride,
+    has_internal_overlapping,
+)
 
 if TYPE_CHECKING:
     from flag_gems.utils.pointwise_dynamic import PointwiseDynamicFunction
@@ -61,6 +67,38 @@ def _is_storage_aliased(a: torch.Tensor, b: torch.Tensor) -> bool:
         a.data_ptr() == b.data_ptr()
         or a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
     )
+
+
+def canonicalize_pointwise_layout(
+    broadcast_shape: Tuple[int, ...],
+    aligned_strides: Tuple[Tuple[int, ...], ...],
+    ref_index: int = -1,
+    allow_sort: bool = True,
+) -> Tuple[Tuple[int, ...], Tuple[Tuple[int, ...], ...]]:
+    """Collapse arbitrary ND broadcast/strided tensors to minimal irreducible rank."""
+    dims = [i for i, s in enumerate(broadcast_shape) if s != 1]
+    if not dims:
+        return (1,), tuple((0,) for _ in aligned_strides)
+
+    if allow_sort and len(dims) > 1:
+        ref = aligned_strides[ref_index]
+        dims.sort(key=lambda i: ref[i], reverse=True)
+
+    c_shape: List[int] = [broadcast_shape[dims[0]]]
+    c_strides: List[List[int]] = [[st[dims[0]]] for st in aligned_strides]
+
+    for i in dims[1:]:
+        si = broadcast_shape[i]
+        if all(cs[-1] == si * st[i] for cs, st in zip(c_strides, aligned_strides)):
+            c_shape[-1] *= si
+            for cs, st in zip(c_strides, aligned_strides):
+                cs[-1] = st[i]
+        else:
+            c_shape.append(si)
+            for cs, st in zip(c_strides, aligned_strides):
+                cs.append(st[i])
+
+    return tuple(c_shape), tuple(tuple(cs) for cs in c_strides)
 
 
 def _emit_trident_imports(code: IndentedBuffer, *, need_tensor_helpers: bool = False) -> None:
@@ -234,6 +272,111 @@ def _build_contiguous_1d_wrapper(
     )
 
 
+def _fast_tile_2d(max_tile: int, m: int, n: int) -> Tuple[int, int]:
+    """Fast equivalent of heuristics_for_tile_size(max_tile, m, n) without loop overhead."""
+    bn = max_tile if n > (max_tile >> 1) else (1 if n <= 1 else (1 << (n - 1).bit_length()))
+    rem = max_tile // bn
+    bm = rem if m > (rem >> 1) else (1 if m <= 1 else (1 << (m - 1).bit_length()))
+    return bm, bn
+
+
+def _build_canonical_jit(
+    owner: PointwiseDynamicFunction,
+    rank: int,
+    *,
+    like_idx: Optional[int] = None,
+    always_bool: bool = False,
+) -> Callable:
+    """Compile a Tier-1 canonical Rank-1 or Rank-2 ``@trident.jit`` entrypoint directly.
+
+    When ``like_idx is not None``, ``out0 = torch.empty_like(...)`` is sunk inside
+    ``@trident.jit`` so allocation is traced/fused by Trident with zero Python dispatch.
+    """
+    from flag_gems.utils.pointwise_dynamic import KernelABI
+
+    assert rank in (1, 2)
+    schema, config = owner.fx, owner.config
+    num_inputs = schema.num_inputs()
+    in_names = [f"in{i}" for i in range(num_inputs)]
+    t_indices = [i for i in range(num_inputs) if schema.is_tensor(i)]
+    t_names = [f"in{i}" for i in t_indices]
+    alloc_inside = like_idx is not None
+    tensor_vars = t_names + ["out0"]
+    max_grid0 = config.max_grid_size[0]
+    mode = "balanced" if config.balance_grid else "dynamic"
+    fill_fixed = "fill_scalar" in owner._scalar_fn.__name__
+
+    abi = KernelABI(
+        emit_libentry=False,
+        runtime_strides=True,
+        explicit_offsets=False,
+        prefer_block_pointer=False,
+    )
+    mat = owner.materialize_kernel(rank, abi)
+    jit_fn_name = mat.kernel_info.kernel_name
+    tag = f"alloc{like_idx}{'_bool' if always_bool else ''}" if alloc_inside else "ext"
+    entry_name = f"_trident_canon_{rank}d_{tag}"
+
+    stride_params = [f"{v}_s{j}" for v in tensor_vars for j in range(rank)]
+    shape_params = [f"shape{j}" for j in range(rank)]
+    tile_params = [f"tile_size{j}" for j in range(rank)]
+    params = (
+        in_names
+        + ([] if alloc_inside else ["out0"])
+        + stride_params
+        + shape_params
+        + tile_params
+    )
+
+    code = IndentedBuffer()
+    _emit_trident_imports(code)
+    code.writeline("@trident.jit" if config.trident_dynamic else "@trident.jit(dynamic=False)")
+    code.writeline(f"def {entry_name}({_cs(params)}):")
+    with code.indent():
+        if alloc_inside:
+            like_name = t_names[like_idx]
+            if always_bool:
+                code.writeline(f"out0 = torch.empty_like({like_name}, dtype=torch.bool)")
+            else:
+                code.writeline(f"out0 = torch.empty_like({like_name})")
+
+        if rank == 1:
+            code.writemultiline(
+                "num_tasks = shape0\n"
+                "tile_size = tile_size0\n"
+                "num_tiles = triton.cdiv(shape0, tile_size0)\n"
+                "num_warps = heuristics_for_num_warps(tile_size)"
+            )
+            t_kw = "tile_size0=tile_size0"
+        else:
+            code.writemultiline(
+                "num_tasks = shape0 * shape1\n"
+                "tile_size = tile_size0 * tile_size1\n"
+                "num_tiles = triton.cdiv(shape0, tile_size0) * triton.cdiv(shape1, tile_size1)\n"
+                "num_warps = heuristics_for_num_warps(tile_size)"
+            )
+            t_kw = "tile_size0=tile_size0, tile_size1=tile_size1"
+
+        _emit_grid_partition(code, mode=mode, max_grid0=max_grid0, fill_scalar_fixed=fill_fixed)
+        launch_lines = [
+            f"{_cs(in_names + ['out0'])},",
+            f"{_cs(stride_params)},",
+            f"{_cs(shape_params)}, num_tasks,",
+            f"tiles_per_cta=tiles_per_cta, {t_kw}, one_tile_per_cta=one_tile_per_cta,",
+            "num_warps=num_warps,",
+        ]
+        _emit_kernel_launch(code, jit_fn_name, launch_lines, "out0" if alloc_inside else None)
+
+    return _compile_and_bind(
+        owner,
+        code_str=code.getvalue(),
+        entry_name=entry_name,
+        jit_fn_name=jit_fn_name,
+        jit_fn=mat.jit_function,
+        cache_tag=entry_name,
+    )
+
+
 class TridentFallbackExecutor:
     """Fallback Trident wrapper generator (``instantiate(ndim)`` & general path)."""
 
@@ -332,7 +475,23 @@ class TridentFallbackExecutor:
                     call_args.append(f"tile_sizes[{j}]")
 
         ret_e = "out0" if num_outputs == 1 else f"({_cs(out_names)})"
+        s_in_names = [f"in{i}" for i in range(num_inputs) if not schema.is_tensor(i)]
+        bkey_parts = [f"{v}_base.dtype" for v in tensor_vars]
+        bkey_parts += [f"{v}_base.ndim" for v in tensor_vars]
+        bkey_parts += [f"type({s})" for s in s_in_names]
+        if ndim > 0:
+            bkey_parts.append("tile_size" if config.prefer_1d_tile else "tile_sizes")
+            if use_bptr:
+                bkey_parts += [f"{v}_stride_order" for v in tensor_vars]
+        bkey_expr = f"({_tuple_content(bkey_parts)})"
+        jit_call = (
+            f"trident.jit({inner_name})"
+            if config.trident_dynamic
+            else f"trident.jit(dynamic=False)({inner_name})"
+        )
 
+        code.writeline("_inner_buckets = {}")
+        code.newline()
         code.writeline(f"def {wrapper_name}({_cs(in_names + out_names)}):")
         with code.indent():
             if ndim > 0:
@@ -361,10 +520,17 @@ class TridentFallbackExecutor:
                         f"{v}_base = {v} if type({v}) is torch.Tensor else "
                         f"({v}._base if type({v}) is StridedBuffer else ({v}.unwrap() if isinstance({v}, StridedBuffer) else {v}))"
                     )
-            code.writemultiline(f"{inner_name}({_cs(call_args)})\nreturn {ret_e}")
+            code.writemultiline(
+                f"_bkey = {bkey_expr}\n"
+                "_fn = _inner_buckets.get(_bkey)\n"
+                "if _fn is None:\n"
+                f"    _fn = {jit_call}\n"
+                "    _inner_buckets[_bkey] = _fn\n"
+                f"_fn({_cs(call_args)})\n"
+                f"return {ret_e}"
+            )
         code.newline()
 
-        code.writeline("@trident.jit" if config.trident_dynamic else "@trident.jit(dynamic=False)")
         code.writeline(f"def {inner_name}({_cs(inner_params)}):")
         with code.indent():
             if ndim == 0:
@@ -447,6 +613,9 @@ class TridentPointwiseBackend:
         # Per-ndim contiguous @trident.jit entrypoints (aligning with overloads[ndim];
         # no dtype/shape/stride/tile L1/L2 cache).
         self._c1d: Dict[Tuple[str, Optional[int], int, Tuple[type, ...]], Callable] = {}
+        self._canon: Dict[Tuple[Any, ...], Callable] = {}
+        self._max_tile = config.max_tile_size
+        self._half_tile = self._max_tile >> 1
         self._fallback = TridentFallbackExecutor(owner)
         self.dispatch: Callable = self._dispatch
 
@@ -493,7 +662,10 @@ class TridentPointwiseBackend:
             type(t0) is not torch.Tensor
             or not t0.is_contiguous()
             or t0.ndim == 0
-            or t0.device.type == "cpu"
+            or t0.device.type in ("cpu", "meta")
+            or t0.is_complex()
+            or t0.is_neg()
+            or t0.is_conj()
         ):
             return None
         numel = t0.numel()
@@ -507,9 +679,174 @@ class TridentPointwiseBackend:
                 or not ti.is_contiguous()
                 or ti.shape != shape0
                 or ti.device != device0
+                or ti.is_complex()
+                or ti.is_neg()
+                or ti.is_conj()
             ):
                 return None
         return t0
+
+    def _try_canonical(
+        self, args: Tuple[Any, ...], out0: Optional[torch.Tensor] = None
+    ) -> Optional[torch.Tensor]:
+        """Tier-1 canonical Rank-1/Rank-2 path for broadcast & non-contiguous tensors."""
+        t_list = [args[i] for i in self._tensor_indices]
+        t0 = t_list[0]
+        dev0 = t0.device
+        if dev0.type in ("cpu", "meta"):
+            return None
+        for ti in t_list:
+            if (
+                type(ti) is not torch.Tensor
+                or ti.device != dev0
+                or ti.ndim == 0
+                or ti.numel() == 0
+                or ti.is_complex()
+                or ti.is_neg()
+                or ti.is_conj()
+            ):
+                return None
+
+        stypes = self._validate_scalars(args)
+        if stypes is None:
+            return None
+
+        try:
+            bcast_shape = broadcast_shapes([ti.shape for ti in t_list])
+        except Exception:
+            return None
+        if not bcast_shape:
+            return None
+        bcast_numel = 1
+        for s in bcast_shape:
+            bcast_numel *= s
+        if bcast_numel == 0 or bcast_numel > _INT32_MAX:
+            return None
+
+        alias_index: Optional[int] = None
+        like_pos: Optional[int] = None
+        if out0 is not None:
+            if (
+                type(out0) is not torch.Tensor
+                or out0.device != dev0
+                or out0.shape != bcast_shape
+                or out0.is_complex()
+                or out0.is_neg()
+                or out0.is_conj()
+                or has_internal_overlapping(out0) == MemOverlap.Yes
+            ):
+                return None
+            ok, alias_index = self._resolve_alias(args, out0)
+            if not ok:
+                return None
+            out_dtype = out0.dtype
+            out_stride = out0.stride()
+        else:
+            out_dtype = self.owner.promote_dtypes(args)[0]
+            for tp, ti in enumerate(t_list):
+                if ti.shape == bcast_shape and has_internal_overlapping(ti) == MemOverlap.No:
+                    like_pos = tp
+                    out_stride = ti.stride()
+                    break
+            else:
+                # C-contiguous stride for newly allocated bcast_shape
+                acc = 1
+                rev = []
+                for s in reversed(bcast_shape):
+                    rev.append(acc)
+                    acc *= s
+                out_stride = tuple(reversed(rev))
+
+        aligned_strides = tuple(
+            broadcasted_stride(ti.shape, ti.stride(), bcast_shape) for ti in t_list
+        ) + (out_stride,)
+        c_shape, c_strides = canonicalize_pointwise_layout(
+            bcast_shape, aligned_strides, ref_index=-1, allow_sort=(alias_index is None)
+        )
+        rank = len(c_shape)
+        if rank not in (1, 2):
+            return None
+
+        if (
+            rank == 1
+            and all(st[0] == 1 for st in c_strides)
+            and all(ti.ndim == t0.ndim for ti in t_list)
+        ):
+            ndim = t0.ndim
+            if out0 is None:
+                if self._is_always_bool or (
+                    self._is_default_promo
+                    and not stypes
+                    and all(ti.dtype == t0.dtype for ti in t_list[1:])
+                ):
+                    return self._get_c1d("alloc_like", ndim, stypes)(*args)
+                if out_dtype == t0.dtype:
+                    return self._get_c1d("alloc_like", ndim, stypes)(*args)
+                out0 = torch.empty_like(t0, dtype=out_dtype)
+                self._get_c1d("external_out", ndim, stypes)(*args, out0)
+                return out0
+            if alias_index is not None:
+                self._get_c1d("inplace_alias", ndim, stypes, alias_index)(*args)
+            else:
+                self._get_c1d("external_out", ndim, stypes)(*args, out0)
+            return out0
+
+        for st in c_strides:
+            max_off = 0
+            for s, d in zip(c_shape, st):
+                if d < 0 or max_off > _INT32_MAX:
+                    return None
+                max_off += (s - 1) * d
+            if max_off > _INT32_MAX:
+                return None
+
+        if rank == 1:
+            n0 = c_shape[0]
+            t0_sz = self._max_tile if n0 > self._half_tile else (1 if n0 <= 1 else (1 << (n0 - 1).bit_length()))
+            tile_sizes: Tuple[int, ...] = (t0_sz,)
+        else:
+            tile_sizes = _fast_tile_2d(self._max_tile, c_shape[0], c_shape[1])
+
+        in_dtypes = tuple(ti.dtype for ti in t_list)
+        in_ndims = tuple(ti.ndim for ti in t_list)
+        alloc_inside = (
+            out0 is None
+            and like_pos is not None
+            and (out_dtype == t_list[like_pos].dtype or self._is_always_bool)
+        )
+        if out0 is None and not alloc_inside:
+            out0 = (
+                torch.empty_like(t_list[like_pos], dtype=out_dtype)
+                if like_pos is not None
+                else torch.empty(bcast_shape, dtype=out_dtype, device=dev0)
+            )
+
+        bkey = (
+            rank,
+            alloc_inside,
+            like_pos if alloc_inside else None,
+            self._is_always_bool if alloc_inside else False,
+            in_dtypes,
+            out_dtype,
+            in_ndims,
+            stypes,
+            tile_sizes,
+        )
+        fn = self._canon.get(bkey)
+        if fn is None:
+            fn = _build_canonical_jit(
+                self.owner,
+                rank,
+                like_idx=like_pos if alloc_inside else None,
+                always_bool=self._is_always_bool if alloc_inside else False,
+            )
+            self._canon[bkey] = fn
+
+        flat_strides = [d for st in c_strides for d in st]
+        if alloc_inside:
+            return fn(*args, *flat_strides, *c_shape, *tile_sizes)
+        fn(*args, out0, *flat_strides, *c_shape, *tile_sizes)
+        return out0
 
     def _resolve_alias(self, args: Tuple[Any, ...], out0: torch.Tensor) -> Tuple[bool, Optional[int]]:
         alias_index: Optional[int] = None
@@ -562,6 +899,10 @@ class TridentPointwiseBackend:
                                 else:
                                     self._get_c1d("external_out", ndim, stypes)(*args, out0)
                                 return out0
+            if not kwargs or (len(kwargs) == 1 and kwargs.get("out0") is not None):
+                res = self._try_canonical(args, kwargs.get("out0") if kwargs else None)
+                if res is not None:
+                    return res
         return self._fallback.execute(args, kwargs)
 
     def instantiate_fallback(
