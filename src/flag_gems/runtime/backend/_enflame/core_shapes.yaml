@@ -439,6 +439,21 @@ multilabel_margin_loss_forward:
     - [1, 4096]
   shape_desc: "N, C"
 
+# The fused forward+backward pair costs the same O(N*C^2) as the forward, but
+# the "_forward_backward" op name does not inherit the entry above, so it would
+# fall back to GenericBenchmark2DOnly (4096x4096 -> 6.7e10 class pairs, hours
+# per iteration). Give it the same short list, capped at C=2048: the backward
+# kernel tiles the class axis on grid.y, and GCU limits grid.y to 255 blocks
+# (C=4096 with a 16-wide tile asks for 256 blocks and raises OutOfResources).
+multilabel_margin_loss_forward_backward:
+  shapes:
+    - [8, 128]
+    - [32, 256]
+    - [16, 512]
+    - [8, 1024]
+    - [2, 2048]
+  shape_desc: "N, C"
+
 # default 4d-only shapes
 GenericBenchmark4DOnly:
   shapes:

@@ -280,6 +280,12 @@ def _result_dtype(self, other):
 def _result_device(self, other):
     if self.device == other.device:
         return self.device
+    # A 0-dim CPU operand is a host scalar, and ATen folds it into the device
+    # tensor regardless of dtype: ldexp(cuda_f32, int64_cpu_scalar) runs on the
+    # device.  It must be accepted before the integer-exponent device check
+    # below, which only exists for real device-to-device mismatches.
+    if other.ndim == 0 and other.device.type == "cpu":
+        return self.device
     if (
         _WRAP_INTEGER_EXPONENT
         and self.is_floating_point()
@@ -289,8 +295,6 @@ def _result_device(self, other):
         raise RuntimeError("Expected all tensors to be on the same device")
     if self.ndim == 0 and self.device.type == "cpu":
         return other.device
-    if other.ndim == 0 and other.device.type == "cpu":
-        return self.device
     raise RuntimeError(
         f"Expected all tensors to be on the same device, but found {self.device} "
         f"and {other.device}"

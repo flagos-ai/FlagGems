@@ -165,7 +165,8 @@ def _detach_copy_strided(
         idx = idx // d
         in_off += c * s
     val = tl.load(x_ptr + in_off, mask=mask)
-    # Output offsets are linear, so their parity still identifies the lane.
+    # Output offsets are linear, so their word position still identifies the
+    # lane.
     val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
     tl.store(out_ptr + offsets, val, mask=mask)
 
@@ -186,10 +187,12 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
 
     Complex inputs stay on the device path: complex64 is reinterpreted as its
     interleaved (real, imag) fp32 words, copied by the same kernels, and
-    reassembled with ``torch.view_as_complex`` (Triton has no complex dtype
-    mapping, so the kernels themselves stay real-valued). Lazy
-    conjugate/negative bits fold into the kernels as lane-negation flags; the
-    other complex dtypes go through ``torch.view_as_real``.
+    reassembled by rebinding the freshly allocated complex output's storage
+    (Triton has no complex dtype mapping, so the kernels themselves stay
+    real-valued). Lazy conjugate/negative bits fold into the kernels as
+    lane-negation flags. Other complex dtypes are rejected with
+    ``NotImplementedError``: this device keeps a complex128 as complex64 words
+    behind a 16-byte itemsize, so it cannot be reinterpreted consistently.
     """
     logger.debug("GEMS_ENFLAME DETACH_COPY")
     # Lazy conjugate/negative bits must be materialized before the kernels read
@@ -203,33 +206,36 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
     if is_complex:
         is_neg_bit = bool(getattr(self, "is_neg", lambda: False)())
         conj_bit = bool(self.is_conj())
-        if self.dtype == torch.complex64:
-            # For logical value conj_A(neg_N(storage)) the real word is negated
-            # iff N and the imaginary word iff N xor A.
-            negate_real = is_neg_bit
-            negate_imag = is_neg_bit != conj_bit
-            self = _interleaved_words(self)
-        else:
-            # Other complex dtypes keep the aten path (unsupported on the
-            # fp64-less devices this backend targets).
-            if conj_bit:
-                self = self.resolve_conj()
-            if is_neg_bit:
-                self = self.resolve_neg()
-            self = torch.view_as_real(self)
+        if self.dtype != torch.complex64:
+            # complex128 (and complex32) have no datapath here: the device
+            # stores a complex128 as complex64 words while its declared itemsize
+            # stays 16 bytes, so no element-wise reinterpretation can read it
+            # consistently, and a float64 Triton kernel aborts in the compiler.
+            raise NotImplementedError(
+                f"detach_copy does not support {self.dtype} on this device"
+            )
+        # For logical value conj_A(neg_N(storage)) the real word is negated
+        # iff N and the imaginary word iff N xor A.
+        negate_real = is_neg_bit
+        negate_imag = is_neg_bit != conj_bit
+        # Fresh contiguous storage, exactly like native detach_copy.
+        # ``empty_like`` would preserve a non-contiguous input's strides, which
+        # both the kernels' linear stores and the native layout contract rule
+        # out.
+        result = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        self = _interleaved_words(self)
+        out = _interleaved_words(result)
     else:
         is_neg = getattr(self, "is_neg", None)
         if is_neg is not None and is_neg():
             self = self.resolve_neg()
+        result = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        out = result
     n = self.numel()
-    # Fresh contiguous storage, exactly like native detach_copy. ``empty_like``
-    # would preserve a non-contiguous input's strides, which both the kernels'
-    # linear stores and the native layout contract rule out.
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
     if n == 0:
         # No elements to read: the freshly allocated (dense) output is already
         # the required result, and a grid of (0,) must not be launched.
-        return torch.view_as_complex(out) if is_complex else out
+        return result
     if self.is_contiguous():
         # Memory-op latency is amortized once each lane covers >=64B, i.e.
         # BLOCK 8192 for itemsize >= 2 and 16384 for 1-byte dtypes; small
@@ -280,4 +286,4 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
                 NEGATE_IMAG=negate_imag,
                 num_warps=4,
             )
-    return torch.view_as_complex(out) if is_complex else out
+    return result

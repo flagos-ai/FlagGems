@@ -26,6 +26,9 @@ from . import base
 
 _SAFE_HEAD_SIZES = (64, 128)
 _NATIVE_SDPA_BHSD = flag_gems.vendor_name in ("hygon", "thead")
+# torch_gcu ships no GCU kernel for aten::_efficient_attention_forward; only a
+# CPU fallback is registered, so the native saved-state forward is unavailable.
+_ENFLAME_NO_ATEN_EFFICIENT_FORWARD = flag_gems.vendor_name == "enflame"
 
 
 def _is_unsafe_decode_causal(seq_len: int, is_causal: bool) -> bool:
@@ -1048,25 +1051,47 @@ def efficient_attn_bwd_input_fn(config, dtype, device):
         batch, num_heads, seq_len, head_size, dtype=dtype, device=device
     )
 
-    (
-        out_bhsd_tmp,
-        lse_aligned,
-        lse,
-        philox_seed,
-        philox_offset,
-    ) = efficient_attn_forward_native(
-        Q_bhsd,
-        K_bhsd,
-        V_bhsd,
-        bias=bias,
-        is_causal=is_causal,
-        softmax_scale=scale,
-    )
-
     Q_bshd = Q_bhsd.permute(0, 2, 1, 3).contiguous()
     K_bshd = K_bhsd.permute(0, 2, 1, 3).contiguous()
     V_bshd = V_bhsd.permute(0, 2, 1, 3).contiguous()
-    out_bshd = out_bhsd_tmp.permute(0, 2, 1, 3).contiguous()
+
+    if _ENFLAME_NO_ATEN_EFFICIENT_FORWARD:
+        # Only a CPU fallback is registered for the efficient-attention forward
+        # on this vendor, so the saved state is produced by the flash forward
+        # FlagGems implements here. It already returns BSHD output with an
+        # (B, H, S) log-sum-exp, which is exactly what the Triton backward
+        # consumes. The fused bias is not part of that forward; the backward
+        # still sees it, and the measured work is unchanged.
+        out_bshd, lse_aligned, rng_state, _ = flash_attn_forward_native(
+            Q_bshd,
+            K_bshd,
+            V_bshd,
+            is_causal=is_causal,
+            softmax_scale=scale,
+        )
+        lse = lse_aligned
+        # dropout_p is 0 here, so the backward never consumes the RNG state and
+        # the forward reports None for it.
+        philox_seed, philox_offset = (
+            (None, None) if rng_state is None else (rng_state[0], rng_state[1])
+        )
+    else:
+        (
+            out_bhsd_tmp,
+            lse_aligned,
+            lse,
+            philox_seed,
+            philox_offset,
+        ) = efficient_attn_forward_native(
+            Q_bhsd,
+            K_bhsd,
+            V_bhsd,
+            bias=bias,
+            is_causal=is_causal,
+            softmax_scale=scale,
+        )
+        out_bshd = out_bhsd_tmp.permute(0, 2, 1, 3).contiguous()
+
     dOut_bshd = dOut_bhsd.permute(0, 2, 1, 3).contiguous()
 
     yield (

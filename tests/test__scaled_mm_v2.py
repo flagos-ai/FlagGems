@@ -207,6 +207,15 @@ def test_scaled_mm_v2_bias(dtype, out_dtype):
 
 
 @pytest.mark.scaled_mm_v2
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and utils.TO_CPU,
+    reason=(
+        "aten reference is device only: torch._scaled_mm_v2 has no CPU kernel, so with "
+        "--ref cpu the reference leg still returns a device tensor while the harness moves "
+        "only the result to CPU (values match, torch.testing.assert_close rejects the device "
+        "mismatch)"
+    ),
+)
 @pytest.mark.parametrize("scale_mode,recipe", [("tensorwise", 0), ("rowwise", 1)])
 @pytest.mark.parametrize("M, N, K", ALIGNED_SHAPES)
 @pytest.mark.parametrize("dtype", _dtype_cases())

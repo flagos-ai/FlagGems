@@ -255,19 +255,24 @@ def _apply_layout(inp, layout):
     return inp
 
 
-def _skip_expanded_zero_stride(layout):
-    """Skip zero-stride ``expand`` inputs that this backend cannot build.
+# enflame cannot build two of the quantized views below, so the device
+# int_repr kernel can never be exercised on them:
+#   * ``transpose`` drops the quantizer (torch_gcu returns a view whose dtype is
+#     still quint8/qint8/qint32 but whose ``is_quantized`` is False), so neither
+#     the reference nor the candidate can read the stored codes back;
+#   * a zero-stride ``expand`` has no quantized ``aten::as_strided`` kernel and
+#     is materialised on the cpu, so the device kernel is never reached.
+# Only these rows are skipped, and only for enflame; every other vendor keeps
+# the original, unmodified rows.
+_ENFLAME_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded"})
 
-    ``torch_gcu`` registers no ``aten::as_strided`` kernel for quantized
-    tensors, so ``expand()`` silently falls back to the CPU and returns a cpu
-    tensor (view operators cannot share storage across devices). The device
-    kernel is therefore never reached, and comparing a cpu fallback against the
-    cpu reference would not verify the FlagGems implementation at all.
-    """
-    if layout == "expanded" and flag_gems.vendor_name == "enflame":
+
+def _skip_unbuildable_layout(layout):
+    """Skip the enflame-only quantized views that this backend cannot build."""
+    if layout in _ENFLAME_UNBUILDABLE_LAYOUTS and flag_gems.vendor_name == "enflame":
         pytest.skip(
-            "enflame backend lacks aten::as_strided for quantized tensors: "
-            "expand() falls back to the cpu and yields a cpu tensor, so the "
+            "enflame backend cannot build this quantized view: transpose "
+            "drops the quantizer and expand falls back to the cpu, so the "
             "device int_repr kernel cannot be exercised"
         )
 
@@ -387,6 +392,7 @@ def test_int_repr(shape, value_range, qdtype):
 @pytest.mark.int_repr
 @pytest.mark.parametrize("qdtype,layout", INDEPENDENT_ROWS)
 def test_int_repr_result_is_independent_of_input_storage(qdtype, layout):
+    _skip_unbuildable_layout(layout)
     inp = _apply_layout(_quantized_input((2, 19, 7), qdtype, ["-1", "1"]), layout)
     ref_inp = to_reference(inp)
     expected = torch.ops.aten.int_repr(ref_inp)
@@ -465,13 +471,10 @@ def test_int_repr_out_writes_through_strided_buffer(qdtype):
     utils.gems_assert_equal(torch.ops.aten.int_repr(inp), before, equal_nan=True)
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="quantized tensor creation not supported on this device",
-)
 @pytest.mark.int_repr
 @pytest.mark.parametrize("layout,shape,qdtype", LAYOUT_ROWS)
 def test_int_repr_reads_layout(layout, shape, qdtype):
+    _skip_unbuildable_layout(layout)
     inp = _apply_layout(_quantized_input(shape, qdtype, ["-1", "1"]), layout)
     ref_inp = to_reference(inp)
 

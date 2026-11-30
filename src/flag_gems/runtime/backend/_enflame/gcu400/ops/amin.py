@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.amin import amin_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -587,7 +588,7 @@ def _amin_classify(inp, dim):
     return "dim", reduced, out_shape, ("fallback", None, None)
 
 
-def amin(inp, dim=None, keepdim=False):
+def _amin_forward(inp, dim=None, keepdim=False):
     logger.debug("GEMS_ENFLAMEAMIN")
     assert inp.dtype in AMIN_SUPPORTED_DTYPES, "amin supports float and int dtypes"
     kind, reduced, out_shape, plan = _amin_classify(inp, dim)
@@ -620,6 +621,40 @@ def amin(inp, dim=None, keepdim=False):
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out
+
+
+class AminFunction(torch.autograd.Function):
+    """Autograd wrapper for ``torch.amin`` on GCU400.
+
+    The backend reduction in :func:`_amin_forward` has no autograd formula of
+    its own, so an input that requires grad is routed through this Function:
+    ``forward`` runs the specialized reduction, ``backward`` the tie-aware
+    ``amin_backward`` kernel shared with the generic implementation.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        output = _amin_forward(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(inp, output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        inp, output = ctx.saved_tensors
+        return (
+            amin_backward(grad_output, inp, output, ctx.dim, ctx.keepdim),
+            None,
+            None,
+        )
+
+
+def amin(inp, dim=None, keepdim=False):
+    logger.debug("GEMS_ENFLAMEAMIN")
+    if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
+        return AminFunction.apply(inp, dim, keepdim)
+    return _amin_forward(inp, dim=dim, keepdim=keepdim)
 
 
 def amin_(inp, dim=None, keepdim=False):
@@ -658,6 +693,6 @@ def amin_(inp, dim=None, keepdim=False):
 
     # Fallback (non-contiguous / non-adjacent dims): reduce on a compressed
     # copy, then broadcast back into the original strided inp via copy_.
-    result = amin(inp, dim=dim, keepdim=True)
+    result = _amin_forward(inp, dim=dim, keepdim=True)
     inp.copy_(result)
     return inp

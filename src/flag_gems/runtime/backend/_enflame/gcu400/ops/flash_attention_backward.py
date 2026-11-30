@@ -408,13 +408,24 @@ def _flash_attn_bwd_dq_fused(
             p = tl.where(drop_mask, p * drop_scale, 0.0)
 
         ds = p * (dp - Di[:, None]) * sm_scale
-        # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
-        # moves dQ by more than the fp16 tolerance wherever the key sum
-        # cancels. Feed the tensor cores the fp16 high part plus its fp16
-        # residual instead.
-        ds_hi = ds.to(q.dtype)
-        ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
-        dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_lo, k)
+        if DO_BIAS_GRAD:
+            # The high/low split below lowers to extf(fp16) of the truncated
+            # ds, and the GCU cast-folding pass rewrites that pair into an
+            # extf whose operand and result are both fp32 once the dBias store
+            # keeps ds alive, which aborts the pipeline with "arith.extf ...
+            # are cast incompatible". This specialization therefore uses the
+            # plain cast shared by the other backends; the dBias gradient is
+            # accumulated in fp32 from the unrounded ds below, so only dQ loses
+            # the extra half-precision bit here.
+            dq = dq + tl.dot(ds.to(q.dtype), k)
+        else:
+            # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
+            # moves dQ by more than the fp16 tolerance wherever the key sum
+            # cancels. Feed the tensor cores the fp16 high part plus its fp16
+            # residual instead.
+            ds_hi = ds.to(q.dtype)
+            ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
+            dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_lo, k)
 
         if DO_BIAS_GRAD:
             ds_bias = p * (dp - Di[:, None])

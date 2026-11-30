@@ -255,7 +255,19 @@ if _HAS_COMPLEX:
         res_out = flag_gems.detach_copy(neg_conj)
 
         utils.gems_assert_equal(res_out, ref_out)
-        assert torch.allclose(res_out, (-inp).conj())
+        if flag_gems.vendor_name == "enflame":
+            # Neither aten::neg nor aten::allclose is implemented for complex64
+            # on this device (both abort the process), so the same reference is
+            # assembled from the real view -- negation and conjugation commute,
+            # hence (-x).conj() negates the real part only -- and compared on
+            # host.
+            real_view = torch.view_as_real(inp)
+            expected = torch.view_as_complex(
+                torch.stack([-real_view[..., 0], real_view[..., 1]], dim=-1)
+            )
+            assert torch.allclose(res_out.cpu(), expected.cpu())
+        else:
+            assert torch.allclose(res_out, (-inp).conj())
         assert res_out.data_ptr() != inp.data_ptr()
         assert not res_out.is_neg() and not res_out.is_conj()
 
@@ -280,6 +292,8 @@ if _HAS_COMPLEX:
         # Complex inputs must stay on the device path (view_as_real -> copy
         # kernels -> view_as_complex) with the same layout contract as native:
         # dense contiguous output, even for a non-contiguous complex input.
+        if flag_gems.vendor_name == "enflame" and dtype == torch.complex128:
+            pytest.skip("complex128 requires an fp64 datapath; this device has none")
         inp = make_inp((4, 6), dtype)
         ref_inp = utils.to_reference(inp)
 

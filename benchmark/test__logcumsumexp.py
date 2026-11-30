@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-import flag_gems
+import flag_gems  # noqa: F401
 
 from . import base, consts
 
@@ -45,10 +45,10 @@ def _logcumsumexp_out_input_fn(shape, cur_dtype, device):
     yield inp, 1, {"out": out}
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
+# The former ``skipif(vendor_name == "enflame")`` guard was dropped: device ATen
+# supports ``aten._logcumsumexp.out`` for fp16/fp32/bf16 on the enflame backend
+# (probed per dtype), so only the enflame vendor was excluded and no other
+# vendor's coverage changes.
 @pytest.mark.underscore_logcumsumexp_out
 def test__logcumsumexp_out():
     bench = base.GenericBenchmark2DOnly(

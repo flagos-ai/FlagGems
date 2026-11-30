@@ -66,6 +66,22 @@ _FLAT_DTYPES = (
 )
 
 
+@triton.jit
+def _rshift_saturating(value, shift, BITS: tl.constexpr):
+    """Element-wise ATen right shift, including out-of-range counts.
+
+    ATen saturates a count >= the element bit width to a full arithmetic
+    shift: -1 for a negative signed value and 0 otherwise. The backend masks
+    the count to the element width instead (count 8 on int8 behaves like
+    count 0), so the out-of-range lane needs an explicit select.
+    """
+    if value.dtype.is_int_signed():
+        fill = tl.where(value < 0, -1, 0).to(value.dtype)
+    else:
+        fill = tl.zeros_like(value)
+    return tl.where(shift < BITS, value >> shift, fill)
+
+
 @libentry()
 @triton.jit(do_not_specialize=["n_elements", "shift"])
 def _bitwise_right_shift_scalar_kernel_jit(
@@ -77,6 +93,7 @@ def _bitwise_right_shift_scalar_kernel_jit(
     GRID_SIZE: tl.constexpr,
     EVEN: tl.constexpr,
 ):
+    bits: tl.constexpr = x_ptr.dtype.element_ty.primitive_bitwidth
     # Capped grid with a grid-stride loop: one CTA per tile overflows grid.x
     # (65535) past ~268M elements.
     num_tiles = tl.cdiv(n_elements, BLOCK)
@@ -86,11 +103,18 @@ def _bitwise_right_shift_scalar_kernel_jit(
             value = tl.load(x_ptr + offsets)
             # `shift` arrives as an int64 kernel argument; bring it to the
             # element width so the backend never needs a mixed-width shift.
-            tl.store(out_ptr + offsets, value >> shift.to(value.dtype))
+            tl.store(
+                out_ptr + offsets,
+                _rshift_saturating(value, shift.to(value.dtype), bits),
+            )
         else:
             mask = offsets < n_elements
             value = tl.load(x_ptr + offsets, mask=mask)
-            tl.store(out_ptr + offsets, value >> shift.to(value.dtype), mask=mask)
+            tl.store(
+                out_ptr + offsets,
+                _rshift_saturating(value, shift.to(value.dtype), bits),
+                mask=mask,
+            )
 
 
 @libentry()
@@ -104,37 +128,45 @@ def _bitwise_right_shift_tensor_kernel_jit(
     GRID_SIZE: tl.constexpr,
     EVEN: tl.constexpr,
 ):
+    bits: tl.constexpr = x_ptr.dtype.element_ty.primitive_bitwidth
     num_tiles = tl.cdiv(n_elements, BLOCK)
     for tile_id in tl.range(tl.program_id(0), num_tiles, GRID_SIZE):
         offsets = tile_id * BLOCK + tl.arange(0, BLOCK)
         if EVEN:
             value = tl.load(x_ptr + offsets)
             shift = tl.load(y_ptr + offsets)
-            tl.store(out_ptr + offsets, value >> shift)
+            tl.store(out_ptr + offsets, _rshift_saturating(value, shift, bits))
         else:
             mask = offsets < n_elements
             value = tl.load(x_ptr + offsets, mask=mask)
             shift = tl.load(y_ptr + offsets, mask=mask)
-            tl.store(out_ptr + offsets, value >> shift, mask=mask)
+            tl.store(
+                out_ptr + offsets,
+                _rshift_saturating(value, shift, bits),
+                mask=mask,
+            )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_right_shift_func(x, y):
-    return x >> y
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    return _rshift_saturating(x, y, bits)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_right_shift_func_scalar(x, y):
-    return x >> y
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    return _rshift_saturating(x, y, bits)
 
 
 # ATen's Scalar_Tensor overload treats the scalar as the shift amount, so the tensor-scalar kernel cannot be reused.
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_right_shift_func_scalar_tensor(x, y):
-    return x >> y
+    bits: tl.constexpr = y.dtype.primitive_bitwidth
+    return _rshift_saturating(x, y, bits)
 
 
 def _use_flat(value, other, out):

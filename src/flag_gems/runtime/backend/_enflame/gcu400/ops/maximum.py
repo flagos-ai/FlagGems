@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.maximum import maximum_backward
 from flag_gems.runtime import device
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -50,7 +51,7 @@ def _maximum_persist_kernel(X, Y, OUT, N, BLOCK: tl.constexpr, UPCAST: tl.conste
         if UPCAST:
             x = x.to(tl.float32)
             y = y.to(tl.float32)
-        r = tl.maximum(x, y)
+        r = tl.maximum(x, y, propagate_nan=tl.PropagateNan.ALL)
         tl.store(OUT + off, r.to(OUT.dtype.element_ty), mask=m)
 
 
@@ -61,7 +62,29 @@ def maximum_kernel(X, Y):
         X = X.to(tl.float32)
         Y = Y.to(tl.float32)
 
-    return tl.maximum(X, Y)
+    # ATen's maximum propagates NaN (maximum(nan, v) == nan); tl.maximum's
+    # default PropagateNan.NONE returns the non-NaN operand instead.
+    return tl.maximum(X, Y, propagate_nan=tl.PropagateNan.ALL)
+
+
+class MaximumFunction(torch.autograd.Function):
+    """Autograd wrapper for ``torch.maximum`` on GCU400.
+
+    The backend kernels have no autograd formula, so an input that requires
+    grad is routed through this Function: ``forward`` runs the backend
+    implementation and ``backward`` the shared ``maximum_backward`` kernels
+    (which also reduce the broadcast operands and restore their dtype).
+    """
+
+    @staticmethod
+    def forward(ctx, X, Y):
+        ctx.save_for_backward(X, Y)
+        return _maximum_forward(X, Y)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        X, Y = ctx.saved_tensors
+        return maximum_backward(grad_output, X, Y, ctx.needs_input_grad)
 
 
 def maximum(X, Y):
@@ -74,6 +97,17 @@ def maximum(X, Y):
         from flag_gems.ops.maximum import maximum as _generic_maximum
 
         return _generic_maximum(X, Y)
+    if (
+        torch.is_grad_enabled()
+        and (X.requires_grad or Y.requires_grad)
+        and X.is_floating_point()
+        and Y.is_floating_point()
+    ):
+        return MaximumFunction.apply(X, Y)
+    return _maximum_forward(X, Y)
+
+
+def _maximum_forward(X, Y):
     assert X.device.type == device and Y.device.type == device
     # Fast path: same-shape contiguous float inputs. fp32 n >= 2**28 stays on
     # the generated wrapper (measured even-or-better there, interleaved A/B),

@@ -612,8 +612,8 @@
   "cudnn_grid_sampler_backward": {},
   "cudnn_grid_sampler_backward_out": {},
   "cudnn_rnn": {
-    "skip": "yes",
-    "skip_reason": "There is no matching aten kernel on GCU400 (NotImplementedError) and the tests still fail under fallback_cpu, so the whole module is skipped for enflame."
+    "skip": "no",
+    "skip_reason": "accuracy runs with the native nn.{RNN,LSTM} bf16 reference; only the 12 bf16 GRU cases skip because that reference needs aten::_thnn_fused_gru_cell (CUDA-only). Benchmark runs gems-only (skip_native on enflame). No env beyond the global recipe."
   },
   "cudnn_rnn_backward": {
     "skip": "yes",
@@ -2890,12 +2890,12 @@
     "skip_reason": "need analysis"
   },
   "thnn_fused_gru_cell_backward": {
-    "skip": "yes",
-    "skip_reason": "accuracy tests skip module-wide on enflame (aten::_thnn_fused_gru_cell_backward is CUDA-only, no PrivateUse1/CPU kernel); benchmark is the verification gate (core+comprehensive all PASS, 2026-11-19 row-streaming rewrite); no env beyond the global recipe needed"
+    "skip": "no",
+    "skip_reason": "accuracy runs with --ref cpu; the 5-plane workspace is rebuilt with plain tensor math because aten::_thnn_fused_gru_cell is CUDA-only, and the reference is the CPU manual gradient. Benchmark runs gems-only (skip_native on enflame). No env beyond the global recipe."
   },
   "thnn_fused_gru_cell_backward_out": {
-    "skip": "yes",
-    "skip_reason": "accuracy tests skip module-wide on enflame (aten::_thnn_fused_gru_cell_backward is CUDA-only, no PrivateUse1/CPU kernel); benchmark is the verification gate (core+comprehensive all PASS, 2026-11-19 row-streaming rewrite); no env beyond the global recipe needed"
+    "skip": "no",
+    "skip_reason": "accuracy runs with --ref cpu; the 5-plane workspace is rebuilt with plain tensor math because aten::_thnn_fused_gru_cell is CUDA-only, and the reference is the CPU manual gradient. Benchmark runs gems-only (skip_native on enflame). No env beyond the global recipe."
   },
   "thnn_fused_gru_cell_out": {
     "env_config": "ENFLAME_PT_OP_DEBUG_CONFIG='fallback_cpu=all_ops'",

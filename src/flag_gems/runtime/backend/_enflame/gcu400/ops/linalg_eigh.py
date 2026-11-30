@@ -40,6 +40,7 @@ gaps, see the enflame fix log for details):
   fake-f64 slice advances by the claimed element size.
 """
 
+import importlib
 import logging
 
 import torch
@@ -728,6 +729,97 @@ def _jacobi_eigh_core(work, v_sweep, n, compute_v, out_dtype, device, batch):
         return W_out, None
 
 
+def _f64_as_f32_view(t):
+    """Reinterpret a fake-f64 tensor over the same storage as float32.
+
+    A real float64 operand has no fp64 datapath here: Triton cannot even load
+    one, and the runtime keeps the value as a single fp32 word per element
+    behind an 8-byte itemsize. An fp32 view with the same shape and strides
+    therefore reads (and writes) exactly the values the f64 tensor holds, which
+    lets the fp32 kernels carry the whole computation.
+    """
+    view = torch.empty(0, dtype=torch.float32, device=t.device)
+    view.set_(
+        t.untyped_storage(),
+        t.storage_offset(),
+        tuple(t.shape),
+        tuple(t.stride()),
+    )
+    return view
+
+
+def _to_f64(t):
+    """Present an fp32 result with the float64 dtype the caller expects."""
+    if t is None or t.dtype == torch.float64:
+        return t
+    out = torch.empty(t.shape, dtype=torch.float64, device=t.device)
+    if t.numel():
+        _f64_as_f32_view(out).copy_(t)
+    return out
+
+
+def _eigh_backward_launch(grad_w, grad_v, w, v):
+    """Run the shared backward kernels on ``(w, v)``, honouring fake f64.
+
+    The generic module owns the backward arithmetic (and the tunables the
+    accuracy tests patch), so it is always the one launched; an f64 operand set
+    is handed over as its fp32 payload and the gradient is widened back.
+    """
+    # Resolved through the module object rather than imported by name: the
+    # accuracy tests count launches by patching ``_eigh_backward_launch`` on
+    # ``flag_gems.ops.linalg_eigh``.
+    eigh_ops = importlib.import_module("flag_gems.ops.linalg_eigh")
+    if v.dtype != torch.float64:
+        return eigh_ops._eigh_backward_launch(grad_w, grad_v, w, v)
+    grad_a = eigh_ops._eigh_backward_launch(
+        None if grad_w is None else _f64_as_f32_view(grad_w),
+        None if grad_v is None else _f64_as_f32_view(grad_v),
+        _f64_as_f32_view(w),
+        _f64_as_f32_view(v),
+    )
+    return _to_f64(grad_a)
+
+
+class _EighBackward(torch.autograd.Function):
+    """Autograd entry that gives ``linalg_eigh`` its first-order gradient.
+
+    ``forward`` is this backend's registered forward itself. Re-entering
+    ``linalg_eigh`` from here is safe: ``autograd.Function.forward`` runs with
+    grad mode disabled, so the guard in ``linalg_eigh`` falls through to the
+    kernels.
+    """
+
+    @staticmethod
+    def forward(ctx, A, UPLO, compute_v):
+        eigenvalues, eigenvectors = linalg_eigh(A, UPLO=UPLO, compute_v=compute_v)
+        ctx.save_for_backward(eigenvalues, eigenvectors)
+        ctx.compute_v = compute_v
+        return eigenvalues, eigenvectors
+
+    @staticmethod
+    def backward(ctx, grad_w, grad_v):
+        w, v = ctx.saved_tensors
+        if not ctx.compute_v:
+            # Without eigenvectors there is no basis in which to express
+            # V diag(grad_w) V^H; native ATen fails on this path too.
+            raise NotImplementedError(
+                "linalg_eigh backward requires compute_v=True: the eigenvalue "
+                "gradient is V diag(grad_w) V^H and the forward returned no V."
+            )
+        if w.is_complex() or v.is_complex():
+            raise NotImplementedError(
+                "linalg_eigh backward for complex input is not implemented: the "
+                "eigenvectors are defined only up to a complex phase, so a "
+                "general eigenvector gradient is ill-defined (native ATen raises "
+                "the same contract error)."
+            )
+        if grad_v is not None and grad_v.numel() == 0:
+            grad_v = None
+        if grad_w is None and grad_v is None:
+            return None, None, None
+        return (_eigh_backward_launch(grad_w, grad_v, w, v), None, None)
+
+
 def linalg_eigh(A, UPLO="L", compute_v=True):
     """Eigenvalue decomposition of symmetric/Hermitian matrices on device.
 
@@ -749,6 +841,32 @@ def linalg_eigh(A, UPLO="L", compute_v=True):
     are returned as an empty tensor.
     """
     logger.debug("GEMS_ENFLAME LINALG_EIGH")
+
+    # First-order autograd: wrap this forward so the engine can reach the shared
+    # backward kernels.  autograd.Function.forward runs with grad mode off, so
+    # the recursive call inside _EighBackward.forward does not re-enter here.
+    # Complex inputs keep the plain forward: their eigenvector gradient is only
+    # defined up to a phase, which is reported while the caller can still see
+    # which input caused it (native ATen raises the same error at backward).
+    if (
+        torch.is_grad_enabled()
+        and A.requires_grad
+        and (A.is_floating_point() or A.is_complex())
+    ):
+        if A.is_complex():
+            raise NotImplementedError(
+                "linalg_eigh backward for complex input is not implemented: the "
+                "eigenvectors are defined only up to a complex phase, so a "
+                "general eigenvector gradient is ill-defined (native ATen raises "
+                "the same contract error at backward time)."
+            )
+        return _EighBackward.apply(A, UPLO, compute_v)
+
+    if A.dtype == torch.float64:
+        # No fp64 datapath on this device: factor the fp32 payload of the
+        # fake-f64 storage and present the eigenpairs with the input dtype.
+        w, v = linalg_eigh(_f64_as_f32_view(A), UPLO=UPLO, compute_v=compute_v)
+        return _to_f64(w), _to_f64(v)
 
     if A.ndim < 2 or A.shape[-1] != A.shape[-2]:
         raise ValueError(f"Input matrix must be square, got shape {A.shape}")

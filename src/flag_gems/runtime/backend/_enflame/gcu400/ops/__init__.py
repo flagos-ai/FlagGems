@@ -387,7 +387,9 @@ from .masked_fill import masked_fill, masked_fill_
 from .masked_select import masked_select
 from .masked_select_backward import masked_select_backward
 from .max import (
+    evenly_distribute_backward,
     max,
+    max_backward,
     max_dim,
 )
 from .max_pool2d_with_indices import (
@@ -908,6 +910,13 @@ from ._sparse_softmax_backward_data import (
     _sparse_softmax_backward_data_out,
 )
 from ._sparse_addmm import _sparse_addmm, _sparse_addmm_out
+from ._sparse_sum import (
+    _sparse_sum,
+    _sparse_sum_dim,
+    _sparse_sum_dim_dtype,
+    _sparse_sum_dim_out,
+    _sparse_sum_dtype,
+)
 from ._sparse_sum_backward import _sparse_sum_backward, _sparse_sum_backward_out
 from ._sparse_sparse_matmul import _sparse_sparse_matmul, _sparse_sparse_matmul_out
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl
@@ -973,7 +982,7 @@ from .adaptive_avg_pool3d_backward import (
 from .adaptive_max_pool1d import adaptive_max_pool1d
 from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
-from .addbmm import addbmm, addbmm_
+from .addbmm import addbmm, addbmm_, addbmm_backward
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
 from .addcmul__common import addcmul_
 from .addmm_ import addmm_
@@ -2038,8 +2047,13 @@ __all__ = [
     "_sparse_softmax_out",
     "_sparse_sparse_matmul",
     "_sparse_sparse_matmul_out",
+    "_sparse_sum",
     "_sparse_sum_backward",
     "_sparse_sum_backward_out",
+    "_sparse_sum_dim",
+    "_sparse_sum_dim_dtype",
+    "_sparse_sum_dim_out",
+    "_sparse_sum_dtype",
     "_stack",
     "_thnn_differentiable_gru_cell_backward",
     "_thnn_differentiable_lstm_cell_backward",
@@ -2118,6 +2132,7 @@ __all__ = [
     "add_rms_norm",
     "addbmm",
     "addbmm_",
+    "addbmm_backward",
     "addcdiv",
     "addcdiv_",
     "addcdiv_out",
@@ -2449,6 +2464,7 @@ __all__ = [
     "erfc_",
     "erfinv",
     "erfinv_",
+    "evenly_distribute_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2848,6 +2864,7 @@ __all__ = [
     "matrix_power",
     "matrix_power_out",
     "max",
+    "max_backward",
     "max_dim",
     "max_pool1d",
     "max_pool1d_with_indices",

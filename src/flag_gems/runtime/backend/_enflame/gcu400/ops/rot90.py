@@ -41,6 +41,7 @@ def rot90_kernel_2d(
     n_elements,
     M,
     N,
+    R,
     k_norm,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -50,6 +51,13 @@ def rot90_kernel_2d(
     Input shape: [M, N, D2, D3, ...]
     Output shape for k=1,3: [N, M, D2, D3, ...]
     Output shape for k=0,2: [M, N, D2, D3, ...]
+
+    dims [0, 1] are the two leading axes of a contiguous tensor, so the flat
+    index splits as ``plane * R + rest``: ``plane`` enumerates the [M, N]
+    plane in row-major order and ``rest`` (R = numel / (M * N), the product of
+    the trailing dims) is a contiguous run that both sides walk in the same
+    order. The rotation therefore permutes only ``plane`` while ``rest`` is
+    copied verbatim, which keeps the kernel correct for any rank >= 2.
 
     Formulas (verified):
     - k=0 (identity): out[i,j] = in[i,j] -> in_dim0=out_dim0, in_dim1=out_dim1
@@ -65,65 +73,38 @@ def rot90_kernel_2d(
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
+    # Trailing-dim run and its position inside the output plane.
+    rest = offsets % R
+    plane = offsets // R
+
     m_minus_1 = M - 1
     n_minus_1 = N - 1
 
-    if k_norm == 0:
-        # Identity case - output same shape as input [M, N, ...]
-        stride_0 = n_elements // M
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % N
-
-        in_dim0 = out_dim0
-        in_dim1 = out_dim1
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
-
-    elif k_norm == 1:
-        # 90° clockwise - output shape [N, M, ...]
-        stride_0 = n_elements // N
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % M
-
+    if k_norm == 1:
+        # 90 deg clockwise - output plane is [N, M]
+        out_dim0 = plane // M
+        out_dim1 = plane % M
         # out[i,j] = in[j, N-1-i] where i=out_dim0, j=out_dim1
-        in_dim0 = out_dim1
-        in_dim1 = n_minus_1 - out_dim0
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+        in_plane = out_dim1 * N + (n_minus_1 - out_dim0)
 
     elif k_norm == 2:
-        # 180° - output same shape as input [M, N, ...]
-        stride_0 = n_elements // M
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % N
-
+        # 180 deg - output plane is [M, N]
+        out_dim0 = plane // N
+        out_dim1 = plane % N
         # out[i,j] = in[M-1-i, N-1-j]
-        in_dim0 = m_minus_1 - out_dim0
-        in_dim1 = n_minus_1 - out_dim1
+        in_plane = (m_minus_1 - out_dim0) * N + (n_minus_1 - out_dim1)
 
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
-
-    else:  # k_norm == 3
-        # 270° clockwise - output shape [N, M, ...]
-        stride_0 = n_elements // N
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder % M
-
+    elif k_norm == 3:
+        # 270 deg clockwise - output plane is [N, M]
+        out_dim0 = plane // M
+        out_dim1 = plane % M
         # out[i,j] = in[M-1-j, i]
-        in_dim0 = m_minus_1 - out_dim1
-        in_dim1 = out_dim0
+        in_plane = (m_minus_1 - out_dim1) * N + out_dim0
 
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * (stride_0_in // N)
+    else:  # k_norm == 0, identity (normally served by the flat-copy kernel)
+        in_plane = plane
 
-    x = tl.load(in_ptr + in_offset, mask=mask)
+    x = tl.load(in_ptr + in_plane * R + rest, mask=mask)
     tl.store(out_ptr + offsets, x, mask=mask)
 
 
@@ -361,6 +342,9 @@ def rot90_2d(inp, k, dims, out):
     if n_elements == 0:
         return
 
+    # Trailing dims after the rotated plane form one contiguous run of R
+    # elements that the permutation copies verbatim (see rot90_kernel_2d).
+    R = n_elements // (M * N)
     # Normalize k to 0, 1, 2, 3
     k_norm = ((k % 4) + 4) % 4
 
@@ -377,10 +361,13 @@ def rot90_2d(inp, k, dims, out):
             )
         return
 
-    if n_elements <= _SMALL_NUMEL:
+    # The tiled kernels tile a single [M, N] plane with unit-stride rows, so
+    # they only cover the rank-2 layout; a rank-n input with trailing dims
+    # keeps the flat kernel, which handles the R run natively.
+    if n_elements <= _SMALL_NUMEL or R > 1:
         grid = lambda META: (triton.cdiv(n_elements, META["BLOCK_SIZE"]),)
         with torch_device_fn.device(inp.device):
-            rot90_kernel_2d[grid](inp, out, n_elements, M, N, k_norm)
+            rot90_kernel_2d[grid](inp, out, n_elements, M, N, R, k_norm)
     else:
         _launch_tiled(inp, out, k_norm, M, N)
 
