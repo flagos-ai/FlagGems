@@ -46,8 +46,9 @@ def _assert_result(inp, mask, value):
     expected = torch.masked_fill(inp.cpu(), mask.cpu(), ref_value)
     before = inp.clone()
     actual = flag_gems.masked_fill(inp, mask, value)
-    utils.gems_assert_equal(actual, expected, equal_nan=True)
-    utils.gems_assert_equal(inp, before, equal_nan=True)
+    actual_cpu = actual.cpu()
+    utils.gems_assert_equal(actual_cpu, expected, equal_nan=True)
+    utils.gems_assert_equal(inp.cpu(), before.cpu(), equal_nan=True)
     assert actual.shape == expected.shape
     assert actual.dtype == inp.dtype
     assert actual.device == inp.device
@@ -57,7 +58,7 @@ def _assert_result(inp, mask, value):
     if actual.is_floating_point():
         zeros = expected == 0
         assert torch.equal(
-            torch.signbit(actual.cpu())[zeros], torch.signbit(expected)[zeros]
+            torch.signbit(actual_cpu)[zeros], torch.signbit(expected)[zeros]
         )
     return actual
 
@@ -248,10 +249,12 @@ def test_masked_fill_hygon_dispatch_and_inplace(tensor_value):
     expected = torch.masked_fill(
         inp.cpu(), mask.cpu(), value.cpu() if tensor_value else value
     )
-    flag_gems.enable()
-    actual = torch.masked_fill(inp, mask, value)
     target = inp.clone()
-    returned = target.masked_fill_(mask, value)
-    utils.gems_assert_equal(actual, expected)
-    utils.gems_assert_equal(target, expected)
+    with flag_gems.use_gems(include=["masked_fill", "masked_fill_"]):
+        actual = torch.masked_fill(inp, mask, value)
+        returned = target.masked_fill_(mask, value)
+    assert actual.device == inp.device
+    assert target.device == inp.device
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(target.cpu(), expected)
     assert returned is target
