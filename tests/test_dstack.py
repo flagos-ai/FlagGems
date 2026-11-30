@@ -77,7 +77,9 @@ DSTACK_MIXED_SHAPES = [
 ]
 
 DSTACK_COMPLEX_DTYPES = (
-    [torch.complex64, torch.complex128] if utils.complex_is_supported else []
+    [torch.complex64, torch.complex128]
+    if utils.complex_is_supported and utils.fp64_is_supported
+    else ([torch.complex64] if utils.complex_is_supported else [])
 )
 
 
