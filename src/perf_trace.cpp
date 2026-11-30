@@ -8,6 +8,10 @@
 #include <ctime>
 #include <filesystem>
 
+#if defined(FLAG_GEMS_ILUVATAR)
+#  include <bilu.h>
+#endif
+
 #if FLAGGEMS_PERF_TRACE_JSON_SUPPORT
 #include <nlohmann/json.hpp>
 using json = nlohmann::json;
@@ -264,7 +268,7 @@ float CudaTimer::ElapsedUs(bool allow_sync) {
   cudaEventElapsedTime(&ms, start_, end_);
   return ms * 1000.0f;
 }
-#elif FLAG_GEMS_ILUVATAR
+#elif defined(FLAG_GEMS_ILUVATAR)
 CudaTimer::CudaTimer(bool graph_mode) : graph_mode_(graph_mode) {
   biStatus_t ret = biEventCreate(&start_);
   if(ret != BI_STATUS_SUCCESS) start_ = nullptr;
@@ -310,7 +314,7 @@ PerfTraceRange::PerfTraceRange(const char* kernel_name, cudaStream_t stream,
   meta_.timestamp_us = static_cast<double>(GetHostNs()) / 1000.0;
   timer_.Start(stream);
 }
-#elif FLAG_GEMS_ILUVATAR
+#elif defined(FLAG_GEMS_ILUVATAR)
 PerfTraceRange::PerfTraceRange(const char* kernel_name, biStream_t stream,
     int64_t batch_size, int64_t seq_q, int64_t seq_kv, uint64_t bin, uint64_t bout) {
   meta_.kernel_name = kernel_name;

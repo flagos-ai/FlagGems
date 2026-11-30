@@ -8,9 +8,6 @@
 #if defined(__CUDACC__)
 #  include <cuda_runtime.h>
 #  define FLAG_GEMS_CUDA 1
-#elif defined(FLAG_GEMS_ILUVATAR)
-#  include <bilu.h>
-#  define FLAG_GEMS_ILUVATAR 1
 #endif
 
 #ifndef FLAGGEMS_PERF_TRACE_ENABLE
@@ -23,6 +20,12 @@
 
 #ifndef FLAGGEMS_PERF_TRACE_JSON_SUPPORT
 # define FLAGGEMS_PERF_TRACE_JSON_SUPPORT 0
+#endif
+
+// Iluvatar 前向声明，头文件不引入 bilu.h
+#if defined(FLAG_GEMS_ILUVATAR)
+typedef struct biStream_st* biStream_t;
+typedef struct biEvent_st* biEvent_t;
 #endif
 
 namespace flag_gems {
@@ -46,7 +49,7 @@ struct PerfMeta {
   const char* kernel_name{nullptr};
 #if FLAG_GEMS_CUDA
   cudaStream_t stream{nullptr};
-#elif FLAG_GEMS_ILUVATAR
+#elif defined(FLAG_GEMS_ILUVATAR)
   biStream_t stream{nullptr};
 #else
   void* stream{nullptr};
@@ -124,7 +127,7 @@ private:
   cudaStream_t stream_{nullptr};
   bool graph_mode_{false};
 };
-#elif FLAG_GEMS_ILUVATAR
+#elif defined(FLAG_GEMS_ILUVATAR)
 class CudaTimer {
 public:
   CudaTimer(bool graph_mode = false);
@@ -163,7 +166,7 @@ private:
   CudaTimer timer_;
   PerfMeta meta_;
 };
-#elif FLAG_GEMS_ILUVATAR
+#elif defined(FLAG_GEMS_ILUVATAR)
 class PerfTraceRange {
 public:
   PerfTraceRange(const char* kernel_name,
