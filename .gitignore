@@ -47,3 +47,15 @@ docs/benchmark/
 # Packaging build outputs (packaging/{debian,rpm} helpers)
 debian-packages/
 rpm-packages/
+attention/
+fa_demo/
+fa_ops_demo/
+host_demo/
+*.csv
+*.diff
+perf_trace_*.cu
+include/flag_gems/cuda_utils.hpp
+debug_torch.cmake.append
+experimental_tests/perf_flash_attn.py
+src/CMakeLists.txt
+src/ops/CMakeLists.txt
