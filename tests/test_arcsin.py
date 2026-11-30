@@ -104,3 +104,20 @@ def test_arcsin_empty_and_scalar(dtype):
 
     utils.gems_assert_close(res_empty, torch.arcsin(ref_empty), dtype, True)
     utils.gems_assert_close(res_scalar, torch.arcsin(ref_scalar), dtype, True)
+
+
+@pytest.mark.arcsin
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arcsin_byte_promote(shape, dtype):
+    # Integer inputs are promoted to float32 by ATen; the domain is [-1, 1],
+    # so map byte values into it before the reference call.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device).float()
+    inp = (inp / inp.abs().max().clamp(min=1.0)).to(dtype)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.arcsin(ref_inp)
+    res_out = flag_gems.arcsin(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32, True)

@@ -560,6 +560,7 @@ from flag_gems.ops.adjoint import adjoint
 from flag_gems.ops.affine_grid_generator import affine_grid_generator
 from flag_gems.ops.affine_grid_generator_backward import affine_grid_generator_backward
 from flag_gems.ops.alias_copy import alias_copy, alias_copy_out
+from flag_gems.ops.alias import alias
 from flag_gems.ops.all import all, all_dim, all_dims
 from flag_gems.ops.alpha_dropout import alpha_dropout
 from flag_gems.ops.alpha_dropout_ import alpha_dropout_
@@ -1758,6 +1759,7 @@ from flag_gems.ops.triu import triu, triu_
 from flag_gems.ops.true_divide import true_divide, true_divide_tensor
 from flag_gems.ops.true_divide_ import true_divide_, true_divide_tensor_
 from flag_gems.ops.trunc_ import trunc, trunc_
+from flag_gems.ops.unbind import unbind
 from flag_gems.ops.unbind_copy import unbind_copy
 from flag_gems.ops.underscore_sobol_engine_draw import underscore_sobol_engine_draw
 from flag_gems.ops.unflatten_dense_tensors import unflatten_dense_tensors
@@ -2307,6 +2309,7 @@ __all__ = [
     "adjoint",
     "affine_grid_generator",
     "affine_grid_generator_backward",
+    "alias",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -3564,6 +3567,7 @@ __all__ = [
     "true_divide_tensor_",
     "trunc",
     "trunc_",
+    "unbind",
     "unbind_copy",
     "underscore_sobol_engine_draw",
     "unflatten_dense_tensors",

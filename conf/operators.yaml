@@ -1344,6 +1344,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: alias
+  description: Returns a zero-copy aliasing view of the input that shares its storage,
+    shape and strides; writes through the alias are visible in the original tensor.
+  for:
+  - alias
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: alias_copy
   description: 'Creates a new tensor that shares the same storage data as the original
     tensor,
@@ -23207,6 +23218,17 @@ ops:
   - Math
   stages:
   - stable: '2.1'
+- id: unbind
+  description: Removes a tensor dimension and returns a tuple of all slices along
+    a given dimension as views sharing the input storage.
+  for:
+  - unbind.int
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: unbind_copy
   description: Removes a tensor dimension and returns a tuple of all slices along
     a given dimension as copies.

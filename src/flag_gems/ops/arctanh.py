@@ -260,6 +260,11 @@ def _launch_arctanh(x: torch.Tensor, out: torch.Tensor):
 
 def arctanh(x: torch.Tensor):
     logger.debug("GEMS ARCTANH")
+    # Match ATen's INT_TO_FLOAT promotion: integer/bool inputs compute in and
+    # return the default float dtype (the kernel itself only accepts fp16,
+    # bf16 and fp32).
+    if not x.dtype.is_floating_point:
+        return arctanh(x.to(torch.get_default_dtype()))
     out = torch.empty_like(x)
     _launch_arctanh(x, out)
     return out
@@ -267,5 +272,14 @@ def arctanh(x: torch.Tensor):
 
 def arctanh_out(x: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS ARCTANH_OUT")
+    if not x.dtype.is_floating_point:
+        # ATen rejects an integer/bool out buffer for float results, exactly
+        # like arcsin.out; mirror that instead of silently truncating.
+        if not out.dtype.is_floating_point:
+            raise RuntimeError(
+                "result type Float can't be cast to the desired output type "
+                f"{out.dtype}"
+            )
+        return arctanh_out(x.to(out.dtype), out)
     _launch_arctanh(x, out)
     return out

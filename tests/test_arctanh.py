@@ -59,3 +59,20 @@ def test_arctanh_out(shape, dtype):
     flag_gems.arctanh_out(inp, out=out)
 
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.arctanh
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arctanh_byte_promote(shape, dtype):
+    # ATen promotes integer inputs to float32 (INT_TO_FLOAT); arctanh's domain
+    # is (-1, 1), so byte values must first be mapped into it.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device).float()
+    inp = (inp / inp.abs().max().clamp(min=1.0) * 0.99).to(dtype)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.arctanh(ref_inp)
+    res_out = flag_gems.arctanh(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
