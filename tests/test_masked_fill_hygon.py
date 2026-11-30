@@ -242,7 +242,7 @@ def test_masked_fill_hygon_invalid_fallback(kind, monkeypatch):
 
 
 @pytest.mark.parametrize("tensor_value", [False, True])
-def test_masked_fill_hygon_dispatch_and_inplace(tensor_value):
+def test_masked_fill_hygon_dispatch_and_inplace(tensor_value, monkeypatch):
     generic = importlib.import_module("flag_gems.ops.masked_fill")
     assert flag_gems.masked_fill_ is generic.masked_fill_
     inp, mask = _inputs((1024,), flag_gems.device)
@@ -251,9 +251,15 @@ def test_masked_fill_hygon_dispatch_and_inplace(tensor_value):
         inp.cpu(), mask.cpu(), value.cpu() if tensor_value else value
     )
     target = inp.clone()
-    with flag_gems.use_gems(include=["masked_fill", "masked_fill_"]):
-        actual = torch.masked_fill(inp, mask, value)
-        returned = target.masked_fill_(mask, value)
+    with monkeypatch.context() as registration:
+        registration.setattr(flag_gems, "current_work_registrar", None)
+        library = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=library, include=["masked_fill", "masked_fill_"])
+            actual = torch.masked_fill(inp, mask, value)
+            returned = target.masked_fill_(mask, value)
+        finally:
+            library._destroy()
     assert actual.device == inp.device
     assert target.device == inp.device
     utils.gems_assert_equal(actual.cpu(), expected)
