@@ -1046,6 +1046,8 @@ def batch_norm_backward(
     else:
         bias_grad = None
 
+    # The kernel skips the input-gradient stores when the output is masked.
+    input_grad_arg = input_grad if input_grad is not None else input_3d
     # Launches 1D grid where each program operates over one feature.
     with torch_device_fn.device(input.device):
         batch_norm_backward_kernel[(feat_dim,)](
@@ -1054,21 +1056,21 @@ def batch_norm_backward(
             save_mean,
             save_invstd,
             weight,
-            input_grad,
+            input_grad_arg,
             weight_grad,
             bias_grad,
             batch_dim,
             spatial_dim,
             *output_grad_3d.stride(),
             *input_3d.stride(),
-            *input_grad.stride(),
+            *input_grad_arg.stride(),
             *output_mask,
         )
 
     # Pads output with None because a gradient is necessary for
     # all input arguments.
     return (
-        input_grad.view_as(input),
+        input_grad.view_as(input) if input_grad is not None else None,
         weight_grad,
         bias_grad,
     )
