@@ -19,6 +19,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cann import extension as _al
 
 from flag_gems.ops.scatter_reduce import (
     _scatter_reduce_high_rank,
@@ -63,6 +64,235 @@ def _segment_min(left_key, left, right_key, right):
 def _segment_max(left_key, left, right_key, right):
     value = tl.maximum(left, right, propagate_nan=tl.PropagateNan.ALL)
     return right_key, tl.where(left_key == right_key, value, right)
+
+
+@triton.jit
+def _bucket_ends(keys, target, LOG: tl.constexpr):
+    # Find the exclusive end of each destination in the sorted on-chip keys.
+    pos = tl.full(target.shape, -1, tl.int32)
+    for step in tl.static_range(LOG, -1, -1):
+        mid = pos + (1 << step)
+        probe = tl.gather(keys.to(tl.float32), tl.minimum(mid, (1 << LOG) - 1), 0)
+        pos = tl.where((mid < (1 << LOG)) & (probe <= target), mid, pos)
+    return pos + 1
+
+
+@triton.jit
+def _bucket_starts(ends, bucket):
+    # Ascend's on-chip gather accepts floating-point payloads.
+    previous = tl.gather(ends.to(tl.float32), tl.maximum(bucket - 1, 0), 0)
+    return tl.where(bucket == 0, 0, previous.to(tl.int32))
+
+
+@triton.jit
+def _combine_updates(left, right, REDUCE: tl.constexpr):
+    if REDUCE == "prod":
+        return left * right
+    elif REDUCE == "amin":
+        return tl.minimum(left, right, propagate_nan=tl.PropagateNan.ALL)
+    elif REDUCE == "amax":
+        return tl.maximum(left, right, propagate_nan=tl.PropagateNan.ALL)
+    else:
+        return left + right
+
+
+@triton.jit
+def _reduce_bucket_runs(
+    code, values, ends, starts, REDUCE: tl.constexpr, SIZE: tl.constexpr
+):
+    sorted_values = tl.gather(values, code & (SIZE - 1), 0)
+    count = ends - starts
+    # Direct gathers are faster for short runs. A segmented scan bounds the
+    # work when many updates select the same destination.
+    longest = tl.max(count, 0)
+    if longest <= 16:
+        result = tl.gather(sorted_values, tl.minimum(starts, SIZE - 1), 0)
+        for i in range(1, longest):
+            next_value = tl.gather(sorted_values, tl.minimum(starts + i, SIZE - 1), 0)
+            result = tl.where(
+                i < count, _combine_updates(result, next_value, REDUCE), result
+            )
+    else:
+        keys = code // SIZE
+        if REDUCE == "prod":
+            _, reduced = tl.associative_scan((keys, sorted_values), 0, _segment_prod)
+        elif REDUCE == "amin":
+            _, reduced = tl.associative_scan((keys, sorted_values), 0, _segment_min)
+        elif REDUCE == "amax":
+            _, reduced = tl.associative_scan((keys, sorted_values), 0, _segment_max)
+        else:
+            _, reduced = tl.associative_scan((keys, sorted_values), 0, _segment_sum)
+        result = tl.gather(reduced, tl.maximum(ends - 1, 0), 0)
+    return result
+
+
+@triton.jit
+def _finish_bucket(
+    value, count, initial, REDUCE: tl.constexpr, INCLUDE_SELF: tl.constexpr
+):
+    if INCLUDE_SELF:
+        value = _combine_updates(value, initial, REDUCE)
+    if REDUCE == "mean":
+        value = value / tl.maximum(count + INCLUDE_SELF, 1).to(tl.float32)
+    return tl.where(count > 0, value, initial)
+
+
+@libentry()
+@triton.jit
+def _scatter_bucket_kernel(
+    index,
+    src,
+    local_index,
+    local_src,
+    bounds,
+    blocks,
+    CHUNK: tl.constexpr,
+    BUCKETS: tl.constexpr,
+    BUCKET_SIZE: tl.constexpr,
+    LOG: tl.constexpr,
+):
+    lane = tl.arange(0, CHUNK)
+    bucket = tl.arange(0, BUCKETS)
+    # Pack the source lane into the low bits to permute keys and values together.
+    # Both this sort and the bucket-local sort stay within 24 integer bits.
+    for block in range(tl.program_id(0), blocks, tl.num_programs(0)):
+        pos = block.to(tl.int64) * CHUNK + lane
+        key = tl.load(index + pos).to(tl.int32)
+        values = tl.load(src + pos).to(tl.float32)
+        code = _al.sort(
+            ((key // BUCKET_SIZE) * CHUNK + lane).to(tl.float32), dim=-1
+        ).to(tl.int32)
+        order = code & (CHUNK - 1)
+        tl.store(
+            local_index + pos,
+            tl.gather(key.to(tl.float32), order, 0).to(tl.int32) & (BUCKET_SIZE - 1),
+        )
+        tl.store(local_src + pos, tl.gather(values, order, 0))
+        ends = _bucket_ends(code // CHUNK, bucket, LOG)
+        starts = _bucket_starts(ends, bucket)
+        tl.store(bounds + block.to(tl.int64) * BUCKETS + bucket, starts | (ends << 16))
+
+
+@libentry()
+@triton.jit
+def _scatter_bucket_reduce_kernel(
+    inp,
+    local_index,
+    local_src,
+    bounds,
+    out,
+    groups,
+    WIDTH: tl.constexpr,
+    CHUNK: tl.constexpr,
+    BUCKET_SIZE: tl.constexpr,
+    SLOTS: tl.constexpr,
+    LOG: tl.constexpr,
+    REDUCE: tl.constexpr,
+    INCLUDE_SELF: tl.constexpr,
+):
+    CHUNKS: tl.constexpr = WIDTH // CHUNK
+    BUCKETS: tl.constexpr = WIDTH // BUCKET_SIZE
+    SIZE: tl.constexpr = CHUNKS * SLOTS
+    destination = tl.arange(0, BUCKET_SIZE)
+    chunk = tl.arange(0, CHUNKS)
+    slot = tl.arange(0, SLOTS)
+    for group in range(tl.program_id(0), groups, tl.num_programs(0)):
+        row = group // BUCKETS
+        bucket = group % BUCKETS
+        packed_bounds = tl.load(
+            bounds + (row.to(tl.int64) * CHUNKS + chunk) * BUCKETS + bucket
+        )
+        start = packed_bounds & 65535
+        length = (packed_bounds >> 16) - start
+        count = tl.full((BUCKET_SIZE,), 0, tl.int32)
+        accumulated = tl.full((BUCKET_SIZE,), 0.0, tl.float32)
+        # One program owns the output bucket. Each round takes up to SLOTS
+        # updates from every source chunk, including arbitrarily skewed runs.
+        nrounds = tl.cdiv(tl.max(length, 0), SLOTS)
+        for step in range(nrounds):
+            col = step * SLOTS + slot
+            valid = col[None, :] < length[:, None]
+            pos = (row.to(tl.int64) * WIDTH + chunk * CHUNK + start)[:, None] + col[
+                None, :
+            ]
+            key = tl.load(local_index + pos, mask=valid, other=BUCKET_SIZE).to(tl.int32)
+            values = tl.load(local_src + pos, mask=valid, other=0).to(tl.float32)
+            lane = tl.arange(0, SIZE)
+            code = _al.sort(
+                (tl.reshape(key, (SIZE,)) * SIZE + lane).to(tl.float32), dim=-1
+            ).to(tl.int32)
+            sorted_key = code // SIZE
+            ends = _bucket_ends(sorted_key, destination, LOG)
+            starts = _bucket_starts(ends, destination)
+            value = _reduce_bucket_runs(
+                code, tl.reshape(values, (SIZE,)), ends, starts, REDUCE, SIZE
+            )
+            hits = ends - starts
+            merged = tl.where(
+                count == 0, value, _combine_updates(accumulated, value, REDUCE)
+            )
+            accumulated = tl.where(hits > 0, merged, accumulated)
+            count += hits
+        out_pos = group.to(tl.int64) * BUCKET_SIZE + destination
+        initial = tl.load(inp + out_pos).to(tl.float32)
+        tl.store(
+            out + out_pos,
+            _finish_bucket(accumulated, count, initial, REDUCE, INCLUDE_SELF),
+        )
+
+
+def _scatter_reduce_bucketed(inp, index, src, mode, include_self):
+    """Partition each source row by destination, then reduce each bucket on chip."""
+    rows, width = inp.shape
+    out = torch.empty_like(inp)
+    with torch_device_fn.device(inp.device):
+        # Use two chunks while each sort fits on chip. The wide layout gathers
+        # from sixteen chunks with a uniform tile shape in the reduction kernel.
+        chunks = 2 if width <= 8192 else 16
+        chunk = width // chunks
+        # Size the destination tile by row bytes; the FP32 and half-precision
+        # loads require different tiling at a width of 2048 on FlagTree 3.5.
+        bucket_size = 512 if width * src.element_size() <= 4096 else 1024
+        buckets = width // bucket_size
+        # Reserve twice the uniform occupancy per chunk. Overflow is handled
+        # in subsequent rounds of the same program.
+        slots = 2 * bucket_size // chunks
+        tile_size = 2 * bucket_size
+        blocks = inp.numel() // chunk
+        # The stored indices are bucket-relative (at most 1023). Narrow loads
+        # also avoid dropped chunks in FlagTree 3.5's masked FP32 reduction.
+        local_index = torch.empty_like(index, dtype=torch.int16)
+        local_src = torch.empty_like(src)
+        bounds = torch.empty((blocks, buckets), device=inp.device, dtype=torch.int32)
+        _scatter_bucket_kernel[(min(blocks, _MAX_SEGMENT_PROGRAMS),)](
+            index,
+            src,
+            local_index,
+            local_src,
+            bounds,
+            blocks,
+            chunk,
+            buckets,
+            bucket_size,
+            chunk.bit_length() - 1,
+        )
+        groups = rows * buckets
+        _scatter_bucket_reduce_kernel[(min(groups, _MAX_SEGMENT_PROGRAMS),)](
+            inp,
+            local_index,
+            local_src,
+            bounds,
+            out,
+            groups,
+            width,
+            chunk,
+            bucket_size,
+            slots,
+            tile_size.bit_length() - 1,
+            mode,
+            include_self,
+        )
+    return out
 
 
 @libentry()
@@ -470,7 +700,24 @@ def _scatter_reduce_prod(inp, dim, index, src, include_self):
 
 
 def _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self):
-    """Group sum and mean updates by destination on both Ascend runtimes."""
+    """Select an on-device reduction for the current layout and runtime."""
+    if (
+        _USE_SEGMENT_SCAN
+        and inp.ndim == 2
+        and dim in (-1, 1)
+        and inp.shape == index.shape == src.shape
+        and inp.is_contiguous()
+        and src.is_contiguous()
+        and index.is_contiguous()
+        and inp.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and inp.dtype == src.dtype
+        and index.dtype in (torch.int32, torch.int64)
+        and reduce in ("sum", "mean", "prod", "amin", "amax")
+        and 1024 <= inp.size(1) <= 65536
+        and (inp.size(1) & (inp.size(1) - 1)) == 0
+        and inp.numel() >= 1 << 20
+    ):
+        return _scatter_reduce_bucketed(inp, index, src, reduce, include_self)
     if index.numel() == 0:
         return _generic_scatter_reduce(
             inp,
