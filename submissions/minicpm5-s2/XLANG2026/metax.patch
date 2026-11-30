@@ -1,0 +1,1593 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index f0f7220a5a2522797f7342627a10184e3378d652..1e38a3d574d35dc98857745243ba8a9f77abced1 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -275,6 +275,7 @@ flaggems-flagtune-compare = "flag_gems.flagtune.cli.compare:main"
+ "flag_gems.flagtune.contracts" = ["configs/*.yaml"]
+ 
+ [tool.setuptools_scm]
++fallback_version = "5.3.5"
+ write_to = "src/flag_gems/_version.py"
+ version_scheme = "no-guess-dev"
+ 
+diff --git a/pytest.ini b/pytest.ini
+index 4e945ff717704ad97d6c367b67b291792c5964fb..7f8a5ddddb0b89ea4027d7d21ba97f5da9d041e7 100644
+--- a/pytest.ini
++++ b/pytest.ini
+@@ -21,3 +21,4 @@ filterwarnings =
+     ignore:Warning only once for all operators,  other operators may also be .*:UserWarning
+ markers =
+     median: Median operator tests
++    paged_decode_attention: Paged decode attention operator tests
+diff --git a/src/flag_gems/fused/__init__.py b/src/flag_gems/fused/__init__.py
+index 764aea781747f49c1b11919da72cf0dd7d222eae..f749c7095f775b369e9947f415b921b0ea9e1382 100644
+--- a/src/flag_gems/fused/__init__.py
++++ b/src/flag_gems/fused/__init__.py
+@@ -69,6 +69,7 @@ from flag_gems.fused.fused_moe import (
+ from flag_gems.fused.geglu import dgeglu, geglu
+ from flag_gems.fused.gelu_and_mul import gelu_and_mul
+ from flag_gems.fused.grouped_topk import grouped_topk
++from flag_gems.fused.gumbel_max_sample import gumbel_max_sample
+ from flag_gems.fused.indexer_k_quant_and_cache import indexer_k_quant_and_cache
+ from flag_gems.fused.instance_norm import instance_norm
+ from flag_gems.fused.matmul_bias_activation import matmul_bias_activation
+@@ -109,6 +110,7 @@ from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
+ from flag_gems.fused.swiglu import dswiglu, swiglu
+ from flag_gems.fused.top_k_per_row_decode import top_k_per_row_decode
+ from flag_gems.fused.top_k_per_row_prefill import top_k_per_row_prefill
++from flag_gems.fused.top_k_top_p import apply_top_k_top_p
+ from flag_gems.fused.topk_softmax import topk_softmax
+ from flag_gems.fused.topk_softplus_sqrt import topk_softplus_sqrt
+ from flag_gems.fused.unpack_seq import unpack_seq_triton
+@@ -155,6 +157,7 @@ __all__ = [
+     "geglu",
+     "gelu_and_mul",
+     "grouped_topk",
++    "gumbel_max_sample",
+     "hc_head_fused_kernel",
+     "hc_head_fused_kernel_ref",
+     "indexer_k_quant_and_cache",
+@@ -190,9 +193,11 @@ __all__ = [
+     "swiglu",
+     "top_k_per_row_decode",
+     "top_k_per_row_prefill",
++    "apply_top_k_top_p",
+     "topk_softmax",
+     "topk_softplus_sqrt",
+     "triton_sparse_mla_fwd_interface",
+     "unpack_seq_triton",
+     "weight_norm",
+ ]
++from flag_gems.fused.paged_decode_attention import paged_decode_attention
+diff --git a/src/flag_gems/fused/gumbel_max_sample.py b/src/flag_gems/fused/gumbel_max_sample.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..258f58d485aa08718150f1794efb976537a007b4
+--- /dev/null
++++ b/src/flag_gems/fused/gumbel_max_sample.py
+@@ -0,0 +1,108 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Fused Gumbel-Max sampling: single-pass categorical sampling from logits.
++
++After top-k / top-p filtering (e.g. ``flag_gems.fused.top_k_top_p``), vLLM's
++native sampler tail materializes softmax probs, exponential noise, a division
++and an argmax — four full-vocab passes plus four kernel launches per decode
++step.  This kernel replaces that tail with a single pass using the Gumbel-Max
++identity:
++
++    argmax_i(x_i + g_i),  g_i ~ Gumbel(0, 1)   ≡   sample ~ softmax(x)
++
++- ``-inf`` logits (masked by top-k/top-p) are excluded automatically.
++- Randomness comes from Triton's Philox generator; ``seed``/``step`` are plain
++  scalars because this kernel is intended for the non-captured (outside
++  cudagraph) sampler tail.  Do NOT capture it in a CUDA graph — the scalar
++  seed would freeze; for graph use, load seed/offset from device pointers
++  instead.
++- Returned token ids are int64 to match torch.argmax semantics.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _gumbel_argmax_kernel(
++    LOGITS,
++    OUT,
++    stride_row,
++    vocab_size,
++    vocab_padded,
++    seed,
++    step,
++    num_tiles,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++    row_seed = seed + row
++
++    best = float("-inf")
++    best_idx = 0
++    for t in range(num_tiles):
++        idx = t * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        u = tl.rand(row_seed, step * vocab_padded + idx.to(tl.int32))
++        # clamp away from 0/1 so log(-log(u)) stays finite
++        u = tl.minimum(tl.maximum(u, 1e-20), 1.0 - 1e-7)
++        g = -tl.log(-tl.log(u))
++        score = x + g
++        tile_best = tl.max(score, axis=0)
++        tile_arg = tl.argmax(score, axis=0)
++        take = tile_best > best
++        best_idx = tl.where(take, t * BLOCK + tile_arg, best_idx)
++        best = tl.maximum(best, tile_best)
++
++    tl.store(OUT + row, best_idx.to(tl.int64))
++
++
++_STEP_COUNTER = {"value": 0}
++
++
++def gumbel_max_sample(logits: torch.Tensor, seed: int = 0) -> torch.Tensor:
++    """Sample one token per row from softmax(logits) via the Gumbel-Max trick.
++
++    Args:
++        logits: [batch, vocab] float32 (or castable) tensor, already
++            temperature-scaled and top-k/top-p masked.
++        seed: base seed for the Philox generator.
++
++    Returns:
++        [batch] int64 tensor of sampled token ids.
++    """
++    batch, vocab = logits.shape
++    BLOCK = 4096
++    vocab_padded = triton.cdiv(vocab, BLOCK) * BLOCK
++    out = torch.empty(batch, device=logits.device, dtype=torch.int64)
++    step = _STEP_COUNTER["value"]
++    _STEP_COUNTER["value"] += 1
++    _gumbel_argmax_kernel[(batch,)](
++        logits,
++        out,
++        logits.stride(0),
++        vocab,
++        vocab_padded,
++        seed,
++        step,
++        triton.cdiv(vocab, BLOCK),
++        BLOCK=BLOCK,
++        num_warps=8,
++    )
++    return out
+diff --git a/src/flag_gems/fused/matmuladd.py b/src/flag_gems/fused/matmuladd.py
+index 3efa50ba8b8c17c353519fbd75ede3b578b2e7a7..2ce1463d36dbd5a70b8faed5bdbb6e05aa042505 100644
+--- a/src/flag_gems/fused/matmuladd.py
++++ b/src/flag_gems/fused/matmuladd.py
+@@ -28,6 +28,16 @@ from flag_gems.utils import triton_lang_extension as tle
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _flagtune_strategy(op_name, default):
++    try:
++        cfg = runtime.get_expand_config(op_name)
++        if isinstance(cfg, dict) and "strategy" in cfg:
++            return cfg["strategy"]
++    except Exception:
++        pass
++    return default
++
++
+ @libentry()
+ @libtuner(
+     configs=(
+@@ -37,7 +47,7 @@ logger = logging.getLogger(__name__)
+     ),
+     key=["M", "N", "K"],
+     strategy=(
+-        runtime.get_expand_config("addmm")["strategy"]
++        _flagtune_strategy("addmm", ["align32", "align32", "align32"])
+         if os.environ.get("USE_FLAGTUNE") == "1"
+         else ["align32", "align32", "align32"]
+     ),
+diff --git a/src/flag_gems/fused/sampler_fused.py b/src/flag_gems/fused/sampler_fused.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5995b6f9ab5fe7710736a1be1ab5d50d72a348d
+--- /dev/null
++++ b/src/flag_gems/fused/sampler_fused.py
+@@ -0,0 +1,200 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Fused sampler tail: bf16 logits -> (temperature fold) -> token id.
++
++vLLM's eager sampler tail runs three full-vocab passes per decode step:
++  1. ``logits.to(torch.float32)``   (bf16 -> fp32 cast, 2x bytes out)
++  2. ``logits.div_(temperature)``   (fp32 read + write)
++  3. Gumbel-Max / argmax            (fp32 read)
++
++This kernel fuses all three into a single read of the *bf16* lm_head output:
++
++- SAMPLING=True: Gumbel-Max with temperature folded in.  For a row with
++  temperature T > 0,
++
++      argmax_i(x_i / T + g_i)  ==  argmax_i(x_i + T * g_i),  g_i ~ Gumbel(0,1)
++
++  because dividing every score by the same positive T never changes the
++  argmax.  Rows with T < 1e-5 (greedy requests in a mixed batch) get T := 0,
++  which cancels the noise term and degenerates to a plain argmax -- exactly
++  the semantics of vLLM's ``torch.where(temp < eps, greedy, random)`` tail.
++
++- SAMPLING=False: pure argmax (no RNG at all), deterministic, left-most index
++  wins on ties, matching ``torch.argmax``.
++
++Parallelism: a one-program-per-row grid (batch = 64) starves the C500, so the
++vocab dimension is split across programs.  Pass 1 writes per-split
++(score, index) partials; pass 2 (one program per row, SPLITS lanes) reduces
++them with the same left-most tie-break.
++
++Traffic per step for [64, 130560] bf16: 16.5 MB read once, vs ~264 MB across
++the eager cast + div + sample passes.
++
++The Philox seed/step are plain scalars: this kernel is for the non-captured
++(outside cudagraph) sampler tail.  Do NOT capture it in a CUDA graph.
++
++Returned token ids are int32 to match ``SamplerOutput.sampled_token_ids``.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _fused_sample_partial(
++    LOGITS,
++    TEMP,
++    PVAL,
++    PIDX,
++    stride_row,
++    vocab_size,
++    vocab_padded,
++    seed,
++    step,
++    tiles_per_split,
++    num_splits,
++    BLOCK: tl.constexpr,
++    SAMPLING: tl.constexpr,
++):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++
++    if SAMPLING:
++        t = tl.load(TEMP + row).to(tl.float32)
++        # Greedy rows (temperature < eps): zero temperature cancels the noise,
++        # score == logits, i.e. a plain argmax for that row.
++        t = tl.where(t < 1e-5, 0.0, t)
++        row_seed = seed + row
++
++    start = split * tiles_per_split * BLOCK
++    best = float("-inf")
++    best_idx = 0
++    for tile in range(tiles_per_split):
++        idx = start + tile * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        if SAMPLING:
++            u = tl.rand(row_seed, step * vocab_padded + idx.to(tl.int32))
++            # clamp away from 0/1 so log(-log(u)) stays finite
++            u = tl.minimum(tl.maximum(u, 1e-20), 1.0 - 1e-7)
++            g = -tl.log(-tl.log(u))
++            score = x + t * g
++        else:
++            score = x
++        tile_best = tl.max(score, axis=0)
++        tile_arg = tl.argmax(score, axis=0)
++        take = tile_best > best
++        best_idx = tl.where(take, start + tile * BLOCK + tile_arg, best_idx)
++        best = tl.maximum(best, tile_best)
++
++    tl.store(PVAL + row * num_splits + split, best)
++    tl.store(PIDX + row * num_splits + split, best_idx.to(tl.int32))
++
++
++@triton.jit
++def _fused_sample_reduce(
++    PVAL,
++    PIDX,
++    OUT,
++    num_splits,
++    MAX_SPLITS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, MAX_SPLITS)
++    mask = offs < num_splits
++    vals = tl.load(PVAL + row * num_splits + offs, mask=mask, other=float("-inf"))
++    idxs = tl.load(PIDX + row * num_splits + offs, mask=mask, other=0)
++    # left-most split wins ties, matching the within-split tie-break
++    first = tl.argmax(vals, axis=0)
++    tok = tl.sum(tl.where(offs == first, idxs, 0))
++    tl.store(OUT + row, tok)
++
++
++_STEP_COUNTER = {"value": 0}
++
++_MAX_SPLITS = 32
++_BUF_CACHE = {}
++
++
++def fused_sample(
++    logits: torch.Tensor,
++    temperature: torch.Tensor | None = None,
++    seed: int = 0,
++) -> torch.Tensor:
++    """Sample (or argmax) one token per row straight from low-precision logits.
++
++    Args:
++        logits: [batch, vocab] tensor, bf16 / fp16 / fp32.  NOT required to be
++            temperature-scaled -- pass ``temperature`` instead.
++        temperature: None for pure argmax, else a [batch] float tensor.
++            Rows with temperature < 1e-5 are sampled greedily (argmax).
++        seed: base seed for the Philox generator (sampling mode only).
++
++    Returns:
++        [batch] int32 tensor of token ids.  NOTE: the buffer is reused across
++        calls with the same shape -- consume it before the next call.
++    """
++    batch, vocab = logits.shape
++    key = (batch, vocab, logits.device)
++    bufs = _BUF_CACHE.get(key)
++    if bufs is None:
++        BLOCK = 4096
++        tiles_total = triton.cdiv(vocab, BLOCK)
++        # aim for ~2048 programs in pass 1 without exceeding the tile count
++        # (swept on C500 [64, 130560]: 32 splits / 4 warps is the sweet spot)
++        num_splits = min(_MAX_SPLITS, max(1, 2048 // max(batch, 1)), tiles_total)
++        tiles_per_split = triton.cdiv(tiles_total, num_splits)
++        bufs = dict(
++            num_splits=num_splits,
++            tiles_per_split=tiles_per_split,
++            vocab_padded=num_splits * tiles_per_split * BLOCK,
++            pval=torch.empty(batch, num_splits, device=logits.device, dtype=torch.float32),
++            pidx=torch.empty(batch, num_splits, device=logits.device, dtype=torch.int32),
++            out=torch.empty(batch, device=logits.device, dtype=torch.int32),
++        )
++        _BUF_CACHE[key] = bufs
++
++    sampling = temperature is not None
++    step = _STEP_COUNTER["value"]
++    _STEP_COUNTER["value"] += 1
++    grid = (batch, bufs["num_splits"])
++    _fused_sample_partial[grid](
++        logits,
++        temperature if sampling else logits,  # TEMP unused when not sampling
++        bufs["pval"],
++        bufs["pidx"],
++        logits.stride(0),
++        vocab,
++        bufs["vocab_padded"],
++        seed,
++        step,
++        bufs["tiles_per_split"],
++        bufs["num_splits"],
++        BLOCK=4096,
++        SAMPLING=sampling,
++        num_warps=4,
++    )
++    _fused_sample_reduce[(batch,)](
++        bufs["pval"],
++        bufs["pidx"],
++        bufs["out"],
++        bufs["num_splits"],
++        MAX_SPLITS=_MAX_SPLITS,
++        num_warps=1,
++    )
++    return bufs["out"]
+diff --git a/src/flag_gems/fused/top_k_top_p.py b/src/flag_gems/fused/top_k_top_p.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad842aaeec0088b78fde896cf7b0764f28522a66
+--- /dev/null
++++ b/src/flag_gems/fused/top_k_top_p.py
+@@ -0,0 +1,171 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Sort-free fused top-k / top-p (nucleus) logits filtering.
++
++vLLM's Qrita top-k/top-p Triton kernel fails to compile on MetaX
++(PassManager::run failed in ttgir stage), so serving falls back to the eager
++PyTorch path which fully sorts the vocab per row per decode step.  For a
++130k-token vocab at batch 64 that costs ~25 ms per step — over a third of
++decode time.
++
++This kernel produces the same masked logits as
++``vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p_pytorch``
++(logits kept where they pass the filters, ``-inf`` elsewhere) without any
++sort:
++
++1. one online pass computes the row max ``m`` and partition sum
++   ``Z = sum(exp(x - m))``;
++2. bisection over the logit range finds the largest threshold ``tau`` such
++   that the set ``{x >= tau}`` contains at most ``k`` elements and carries at
++   least ``p * Z`` softmax mass;
++3. a final pass masks everything below ``tau`` with ``-inf``.
++
++Each bisection round re-reads the row (from L2 after the first pass), so the
++whole filter costs ~23 row-passes regardless of vocab size, instead of an
++O(V log V) sort.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _top_k_top_p_kernel(
++    LOGITS,
++    K,
++    P,
++    stride_row,
++    vocab_size,
++    num_tiles,
++    k_enabled: tl.constexpr,
++    p_enabled: tl.constexpr,
++    BISECT_ITERS: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++
++    # ---- pass 1: online max + partition sum -------------------------------
++    m = float("-inf")
++    Z = 0.0
++    for t in range(num_tiles):
++        idx = t * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        tile_max = tl.max(x, axis=0)
++        new_m = tl.maximum(m, tile_max)
++        # rescale accumulator when the running max moves
++        Z = Z * tl.exp(m - new_m) + tl.sum(tl.exp(x - new_m), axis=0)
++        m = new_m
++
++    # load per-row k / p; disabled filters use neutral values
++    k_limit = vocab_size
++    if k_enabled:
++        k_limit = tl.load(K + row).to(tl.int32)
++
++    # ---- top-k: threshold = k-th largest value ----------------------------
++    # largest tau with count{x >= tau} >= k  (keeps ties, like the reference)
++    tau_k = m - 60.0  # exp(-60) is far below fp32 softmax resolution
++    if k_enabled:
++        lo_k = m - 60.0
++        hi_k = m
++        for _ in range(BISECT_ITERS):
++            mid = (lo_k + hi_k) / 2.0
++            cnt = 0
++            for t in range(num_tiles):
++                idx = t * BLOCK + offs
++                mask = idx < vocab_size
++                x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++                cnt += tl.sum((x >= mid).to(tl.int32), axis=0)
++            if cnt >= k_limit:
++                lo_k = mid
++            else:
++                hi_k = mid
++        tau_k = lo_k
++
++    # ---- top-p: threshold on softmax mass within the k-kept set -----------
++    tau = tau_k
++    if p_enabled:
++        # reference renormalizes over the top-k-kept set first
++        zkept = 0.0
++        for t in range(num_tiles):
++            idx = t * BLOCK + offs
++            mask = idx < vocab_size
++            x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++            zkept += tl.sum(tl.where(x >= tau_k, tl.exp(x - m), 0.0), axis=0)
++        target = tl.load(P + row) * zkept
++        # largest tau in [tau_k, m] with mass{x >= tau} >= target
++        lo_p = tau_k
++        hi_p = m
++        for _ in range(BISECT_ITERS):
++            mid = (lo_p + hi_p) / 2.0
++            mass = 0.0
++            for t in range(num_tiles):
++                idx = t * BLOCK + offs
++                mask = idx < vocab_size
++                x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++                mass += tl.sum(tl.where(x >= mid, tl.exp(x - m), 0.0), axis=0)
++            if mass >= target:
++                lo_p = mid
++            else:
++                hi_p = mid
++        tau = lo_p
++
++    # ---- pass 3: apply the mask -------------------------------------------
++    for t in range(num_tiles):
++        idx = t * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        x = tl.where(x >= tau, x, float("-inf"))
++        tl.store(base + idx, x.to(LOGITS.dtype.element_ty), mask=mask)
++
++
++def apply_top_k_top_p(
++    logits: torch.Tensor,
++    k: torch.Tensor | None,
++    p: torch.Tensor | None,
++    bisect_iters: int = 20,
++) -> torch.Tensor:
++    """Apply top-k / top-p filtering to ``logits`` in-place (same semantics
++    and return convention as vLLM's ``apply_top_k_top_p_pytorch``).
++
++    Args:
++        logits: [batch, vocab] tensor, modified in place and returned.
++        k: optional int32/int64 [batch] tensor of per-row top-k limits.
++        p: optional float [batch] tensor of per-row nucleus thresholds.
++        bisect_iters: bisection rounds; 20 gives ~1e-4 relative threshold
++            precision over a 60-wide logit range.
++    """
++    if k is None and p is None:
++        return logits
++    batch, vocab = logits.shape
++    BLOCK = 4096
++    num_tiles = triton.cdiv(vocab, BLOCK)
++    _top_k_top_p_kernel[(batch,)](
++        logits,
++        k if k is not None else logits,  # dummy ptr when disabled
++        p if p is not None else logits,
++        logits.stride(0),
++        vocab,
++        num_tiles,
++        k_enabled=k is not None,
++        p_enabled=p is not None,
++        BISECT_ITERS=bisect_iters,
++        BLOCK=BLOCK,
++        num_warps=8,
++    )
++    return logits
+diff --git a/src/flag_gems/fused/top_p_sample.py b/src/flag_gems/fused/top_p_sample.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..90aa70d1288174033400216b49f20830e33dd6d5
+--- /dev/null
++++ b/src/flag_gems/fused/top_p_sample.py
+@@ -0,0 +1,377 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Fused top-p + temperature + Gumbel-Max sampler tail.
++
++The eager vLLM sampler tail on MetaX costs ~2.0 ms per decode step at
++[64, 130560]:
++    cast bf16->fp32        (~38 us)
++    div_ by temperature    (~139 us)
++    top-p filter           (~1613 us; one program per row, 23 row passes:
++                            stats + 20-iteration bisection + mask)
++    gumbel argmax          (~218 us)
++
++This module replaces the whole chain with a split-parallel pipeline that
++reads the bf16 lm_head output directly and never materializes fp32 logits:
++
++    1. row stats:   split-parallel online max + partition sum of x/T
++                    (partial kernel + tiny reduce kernel)
++    2. top-p zoom:  mass-histogram threshold search over the logit range.
++                    Default: a single 1024-bin round (tau precision
++                    ~0.06 logits; statistically identical to the 2x256
++                    two-round variant at 2.6x lower kernel time).
++                    tau is taken as the crossing bin's LOWER edge, so the
++                    kept set always carries >= p * Z mass (never over-trims).
++    3. fused sample: split-parallel pass computing
++                        score = (x/T >= tau) ? x + T*g : -inf
++                    i.e. mask + temperature-folded Gumbel-Max in one read;
++                    rows with T < 1e-5 get T := 0 and degenerate to a plain
++                    argmax (vLLM's greedy-row semantics).
++
++Numerics: bf16 -> fp32 conversion is exact, and the division x/T happens in
++fp32 exactly like the eager path, so the only behavioral delta vs the eager
++tail is the top-p threshold granularity above.
++
++Randomness uses Triton Philox with scalar seed/step: for the non-captured
++sampler tail only -- do NOT capture in a CUDA graph.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++_SAMPLING_EPS = 1e-5
++_NBINS = 256
++_RANGE = 60.0  # exp(-60) is far below fp32 softmax resolution
++_MAX_SPLITS = 32
++
++
++# ---------------------------------------------------------------------------
++# 1. row stats: per-row max m and partition sum Z of x/T
++# ---------------------------------------------------------------------------
++@triton.jit
++def _row_stats_partial(
++    LOGITS,
++    TEMP,
++    M_PART,
++    Z_PART,
++    stride_row,
++    vocab_size,
++    tiles_per_split,
++    num_splits,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++    t = tl.load(TEMP + row).to(tl.float32)
++    t = tl.where(t < 1e-5, 1.0, t)  # greedy rows: /1.0, same as stock
++
++    m = float("-inf")
++    Z = 0.0
++    start = split * tiles_per_split * BLOCK
++    for tile in range(tiles_per_split):
++        idx = start + tile * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32) / t
++        tile_max = tl.max(x, axis=0)
++        new_m = tl.maximum(m, tile_max)
++        # an empty split (start >= vocab) yields new_m = -inf; -inf - -inf is NaN,
++        # so rescale only when the running max is finite and skip non-finite lanes.
++        keep = x > float("-inf")
++        add = tl.sum(tl.where(keep, tl.exp(x - new_m), 0.0), axis=0)
++        Z = tl.where(m > float("-inf"), Z * tl.exp(m - new_m), 0.0) + add
++        m = new_m
++    tl.store(M_PART + row * num_splits + split, m)
++    tl.store(Z_PART + row * num_splits + split, Z)
++
++
++@triton.jit
++def _row_stats_reduce(
++    M_PART,
++    Z_PART,
++    M_OUT,
++    Z_OUT,
++    LO,
++    HI,
++    num_splits,
++    RANGE: tl.constexpr,
++    MAX_SPLITS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, MAX_SPLITS)
++    mask = offs < num_splits
++    ms = tl.load(M_PART + row * num_splits + offs, mask=mask, other=float("-inf"))
++    zs = tl.load(Z_PART + row * num_splits + offs, mask=mask, other=0.0)
++    m = tl.max(ms, axis=0)
++    diff = tl.where(ms > float("-inf"), ms - m, 0.0)
++    Z = tl.sum(zs * tl.exp(diff), axis=0)
++    tl.store(M_OUT + row, m)
++    tl.store(Z_OUT + row, Z)
++    # initial zoom range: [m - RANGE, m]; exp(-RANGE) ~ 0 in fp32 softmax
++    tl.store(LO + row, m - RANGE)
++    tl.store(HI + row, m)
++
++
++# ---------------------------------------------------------------------------
++# 2. top-p threshold via histogram zoom
++# ---------------------------------------------------------------------------
++@triton.jit
++def _hist_zoom(
++    LOGITS,
++    TEMP,
++    M_ROW,
++    LO,
++    HI,
++    HIST,
++    stride_row,
++    vocab_size,
++    tiles_per_split,
++    num_splits,
++    NBINS: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++    t = tl.load(TEMP + row).to(tl.float32)
++    t = tl.where(t < 1e-5, 1.0, t)
++    m = tl.load(M_ROW + row)
++    lo = tl.load(LO + row)
++    hi = tl.load(HI + row)
++    scale = NBINS / (hi - lo)
++
++    start = split * tiles_per_split * BLOCK
++    for tile in range(tiles_per_split):
++        idx = start + tile * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32) / t
++        b = ((x - lo) * scale).to(tl.int32)
++        b = tl.minimum(tl.maximum(b, 0), NBINS - 1)
++        w = tl.exp(x - m)
++        # elements below the range carry ~zero mass; skip them
++        in_range = (x >= lo) & mask
++        tl.atomic_add(HIST + row * NBINS + b, tl.where(in_range, w, 0.0))
++
++
++@triton.jit
++def _hist_walk(
++    HIST,
++    Z_ROW,
++    P,
++    LO,
++    HI,
++    TAU,
++    NBINS: tl.constexpr,
++    FINAL: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, NBINS)
++    # load bins in reversed (top-first) order; cumsum then gives, at reversed
++    # position r, the mass of bins >= NBINS-1-r
++    mass_rev = tl.load(HIST + row * NBINS + (NBINS - 1 - offs))
++    cum = tl.cumsum(mass_rev, axis=0)
++    z = tl.load(Z_ROW + row)
++    p = tl.load(P + row).to(tl.float32)
++    lo = tl.load(LO + row)
++    hi = tl.load(HI + row)
++    w = (hi - lo) / NBINS
++
++    target = p * z
++    reach = cum >= target
++    # crossing bin b*: cum-from-top first reaches target there;
++    # sum(reach) == b* + 1 (reversed positions r*..NBINS-1 all reach)
++    b = tl.sum(reach.to(tl.int32), axis=0) - 1
++    b = tl.minimum(tl.maximum(b, 0), NBINS - 1)
++    # conservative: tau = lower edge of crossing bin => mass{x>=tau} >= target
++    new_lo = lo + b * w
++    new_hi = new_lo + w
++    if FINAL:
++        tl.store(TAU + row, new_lo)
++    else:
++        tl.store(LO + row, new_lo)
++        tl.store(HI + row, new_hi)
++
++
++# ---------------------------------------------------------------------------
++# 3. mask + temperature-folded Gumbel-Max in one pass
++# ---------------------------------------------------------------------------
++@triton.jit
++def _masked_sample_partial(
++    LOGITS,
++    TEMP,
++    TAU,
++    PVAL,
++    PIDX,
++    stride_row,
++    vocab_size,
++    vocab_padded,
++    seed,
++    step,
++    tiles_per_split,
++    num_splits,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    split = tl.program_id(1)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++    t = tl.load(TEMP + row).to(tl.float32)
++    t_eff = tl.where(t < 1e-5, 1.0, t)
++    noise = tl.where(t < 1e-5, 0.0, t)  # greedy rows: pure argmax
++    tau = tl.load(TAU + row)
++    row_seed = seed + row
++
++    start = split * tiles_per_split * BLOCK
++    best = float("-inf")
++    best_idx = 0
++    for tile in range(tiles_per_split):
++        idx = start + tile * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        xs = x / t_eff
++        keep = xs >= tau
++        u = tl.rand(row_seed, step * vocab_padded + idx.to(tl.int32))
++        u = tl.minimum(tl.maximum(u, 1e-20), 1.0 - 1e-7)
++        g = -tl.log(-tl.log(u))
++        score = tl.where(keep, x + noise * g, float("-inf"))
++        tile_best = tl.max(score, axis=0)
++        tile_arg = tl.argmax(score, axis=0)
++        take = tile_best > best
++        best_idx = tl.where(take, start + tile * BLOCK + tile_arg, best_idx)
++        best = tl.maximum(best, tile_best)
++    tl.store(PVAL + row * num_splits + split, best)
++    tl.store(PIDX + row * num_splits + split, best_idx.to(tl.int32))
++
++
++@triton.jit
++def _sample_reduce(
++    PVAL,
++    PIDX,
++    OUT,
++    num_splits,
++    MAX_SPLITS: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offs = tl.arange(0, MAX_SPLITS)
++    mask = offs < num_splits
++    vals = tl.load(PVAL + row * num_splits + offs, mask=mask, other=float("-inf"))
++    idxs = tl.load(PIDX + row * num_splits + offs, mask=mask, other=0)
++    first = tl.argmax(vals, axis=0)  # left-most split wins ties
++    tok = tl.sum(tl.where(offs == first, idxs, 0))
++    tl.store(OUT + row, tok)
++
++
++_STEP_COUNTER = {"value": 0}
++_BUF_CACHE = {}
++
++
++def _get_buffers(batch, vocab, dev, nbins=_NBINS):
++    key = (batch, vocab, dev, nbins)
++    bufs = _BUF_CACHE.get(key)
++    if bufs is None:
++        BLOCK = 4096
++        tiles_total = triton.cdiv(vocab, BLOCK)
++        num_splits = min(_MAX_SPLITS, max(1, 2048 // max(batch, 1)), tiles_total)
++        tiles_per_split = triton.cdiv(tiles_total, num_splits)
++        f32 = dict(device=dev, dtype=torch.float32)
++        bufs = dict(
++            num_splits=num_splits,
++            tiles_per_split=tiles_per_split,
++            vocab_padded=num_splits * tiles_per_split * BLOCK,
++            m_part=torch.empty(batch, num_splits, **f32),
++            z_part=torch.empty(batch, num_splits, **f32),
++            m_row=torch.empty(batch, **f32),
++            z_row=torch.empty(batch, **f32),
++            lo=torch.empty(batch, **f32),
++            hi=torch.empty(batch, **f32),
++            tau=torch.empty(batch, **f32),
++            hist=torch.empty(batch, nbins, **f32),
++            pval=torch.empty(batch, num_splits, **f32),
++            pidx=torch.empty(batch, num_splits, device=dev, dtype=torch.int32),
++            out=torch.empty(batch, device=dev, dtype=torch.int32),
++        )
++        _BUF_CACHE[key] = bufs
++    return bufs
++
++
++def fused_top_p_sample(
++    logits: torch.Tensor,
++    temperature: torch.Tensor,
++    top_p: torch.Tensor,
++    seed: int = 0,
++    zoom_rounds: int = 1,
++    nbins: int = 0,
++) -> torch.Tensor:
++    """Sample one token per row: top-p filter + temperature + Gumbel-Max.
++
++    Args:
++        logits: [batch, vocab] bf16/fp16/fp32 raw lm_head output.
++        temperature: [batch] float tensor; rows < 1e-5 are greedy (argmax).
++        top_p: [batch] float tensor of nucleus thresholds.
++        seed: Philox base seed.
++        zoom_rounds: histogram zoom rounds.  1 (default) with 1024 bins is
++            fastest and statistically identical to 2x256 on TV/boundary
++            tests (test_zoom_variants.py); tau is always the crossing bin's
++            LOWER edge so the kept set never under-covers p*Z.
++        nbins: histogram bins per round; 0 => 1024 (1 round) or 256
++            (2+ rounds).
++
++    Returns:
++        [batch] int32 tensor of token ids.
++    """
++    if nbins == 0:
++        nbins = 1024 if zoom_rounds == 1 else _NBINS
++    batch, vocab = logits.shape
++    dev = logits.device
++    b = _get_buffers(batch, vocab, dev, nbins)
++    ns = b["num_splits"]
++    grid2d = (batch, ns)
++
++    _row_stats_partial[grid2d](
++        logits, temperature, b["m_part"], b["z_part"],
++        logits.stride(0), vocab, b["tiles_per_split"], ns,
++        BLOCK=4096, num_warps=2,
++    )
++    _row_stats_reduce[(batch,)](
++        b["m_part"], b["z_part"], b["m_row"], b["z_row"], b["lo"], b["hi"],
++        ns, RANGE=_RANGE, MAX_SPLITS=_MAX_SPLITS, num_warps=1,
++    )
++
++    for round_no in range(zoom_rounds, 0, -1):
++        b["hist"].zero_()
++        _hist_zoom[grid2d](
++            logits, temperature, b["m_row"], b["lo"], b["hi"], b["hist"],
++            logits.stride(0), vocab, b["tiles_per_split"], ns,
++            NBINS=nbins, BLOCK=4096, num_warps=4,
++        )
++        _hist_walk[(batch,)](
++            b["hist"], b["z_row"], top_p, b["lo"], b["hi"], b["tau"],
++            NBINS=nbins, FINAL=(round_no == 1), num_warps=1,
++        )
++
++    step = _STEP_COUNTER["value"]
++    _STEP_COUNTER["value"] += 1
++    _masked_sample_partial[grid2d](
++        logits, temperature, b["tau"], b["pval"], b["pidx"],
++        logits.stride(0), vocab, b["vocab_padded"], seed, step,
++        b["tiles_per_split"], ns,
++        BLOCK=4096, num_warps=4,
++    )
++    _sample_reduce[(batch,)](
++        b["pval"], b["pidx"], b["out"], ns, MAX_SPLITS=_MAX_SPLITS, num_warps=1
++    )
++    return b["out"]
+diff --git a/src/flag_gems/runtime/backend/_metax/ops/mm.py b/src/flag_gems/runtime/backend/_metax/ops/mm.py
+index cd19518e5c87806599a2d597aa605f3b1c7a86ce..1d448568ac417df5ef51afe60aef640a0c7078d5 100644
+--- a/src/flag_gems/runtime/backend/_metax/ops/mm.py
++++ b/src/flag_gems/runtime/backend/_metax/ops/mm.py
+@@ -26,8 +26,23 @@ from flag_gems.runtime import torch_device_fn
+ from flag_gems.utils import libentry, libtuner
+ from flag_gems.utils import triton_lang_extension as ext
+ from flag_gems.utils.device_info import get_l2_cache_size, get_sm_count
++from flag_gems.utils.libentry import LibTuner
+ 
+ logger = logging.getLogger(__name__)
++
++# Runtime-autotune stall guard: bucket the autotune key for M coarsely so a new
++# batch composition does not trigger a multi-second compile+bench storm inside
++# execute_model (observed: single 23.8 s engine stall on a fresh key).
++
++
++@LibTuner.register_strategy("align128")
++def _align128_strategy(key):
++    if key == 0:
++        return 0
++    if key < 128:
++        return 2 ** math.ceil(math.log2(key))
++    return math.ceil(key / 128) * 128
++
+ EXPAND_CONFIG_FILENAME = os.path.normpath(
+     os.path.join(os.path.dirname(__file__), "..", "mm_metax_expand.yaml")
+ )
+@@ -249,6 +264,7 @@ def mm_kernel(
+ @libtuner(
+     configs=runtime.get_tuned_config("mm_nn"),
+     key=["M", "N", "K"],
++    strategy=["align128", "align32", "align32"],
+     prune_configs_by={"early_config_prune": _prune_mm_dense_configs},
+     flagtune_op_name="mm",
+     flagtune_expand_op_name="mm_nn",
+@@ -330,6 +346,7 @@ def mm_kernel_nn(
+ @libtuner(
+     configs=runtime.get_tuned_config("mm_nt"),
+     key=["M", "N", "K"],
++    strategy=["align128", "align32", "align32"],
+     prune_configs_by={"early_config_prune": _prune_mm_dense_configs_nt},
+     flagtune_op_name="mm",
+     flagtune_expand_op_name="mm_nt",
+@@ -967,6 +984,413 @@ def get_higher_dtype(a, b):
+             return a
+ 
+ 
++# ---------------------------------------------------------------------------
++# Skinny-M decode specialization (token-batch GEMMs with M <= 128 in LLM
++# decode).  mm_kernel_nt relies on the Triton software pipeliner to overlap
++# the K-loop, which does not happen on this backend: every tl.dot waits for
++# its global-memory tiles (~3.5 us per iteration), so a decode layer GEMM
++# costs a flat ~110 us regardless of shape.  The kernels below pipeline the
++# K-loop manually (double buffering: prefetch the next tiles before issuing
++# the current dot), cutting skinny-M GEMM latency 2-3x; long-K shapes add a
++# split-K factor so all SMs stay busy.
++# ---------------------------------------------------------------------------
++
++_NT_DB_MAX_M = 128
++_NT_DB_MIN_K = 1024
++_NT_DB_MAX_N = 16384  # huge-N GEMMs (e.g. lm_head) are served better elsewhere
++_NT_DB_SPLITK_MIN_K = 4096
++
++
++@libentry()
++@libtuner(
++    configs=[
++        triton.Config(
++            {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_M": 8},
++            num_stages=ns,
++            num_warps=nw,
++        )
++        for bm, bn, bk, ns, nw in [
++            (64, 64, 128, 2, 4),  # measured best at decode shapes; single config
++                                  # => libtuner never autotunes at runtime
++        ]
++    ],
++    key=["M", "N", "K"],
++    strategy=["align128", "align32", "align32"],
++)
++@triton.jit
++def mm_kernel_nt_db(
++    A,
++    B,
++    C,
++    M,
++    N,
++    K,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    GROUP_M: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    grid_m = tl.cdiv(M, BLOCK_M)
++    grid_n = tl.cdiv(N, BLOCK_N)
++
++    # grouped rasterization (same as mm_kernel_nt) so CTAs in one M-group
++    # share B tiles in L2
++    width = GROUP_M * grid_n
++    group_id = pid // width
++    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
++    pid_m = group_id * GROUP_M + pid % group_size
++    pid_n = pid % width // group_size
++
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    rk = tl.arange(0, BLOCK_K)
++    a_ptrs = A + rm[:, None] * K + rk[None, :]
++    b_ptrs = B + rk[:, None] + rn[None, :] * K  # B is [N, K] row-major
++
++    a = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++    b = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(tl.cdiv(K, BLOCK_K) - 1):
++        a_ptrs += BLOCK_K
++        b_ptrs += BLOCK_K
++        a_next = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++        b_next = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++        a = a_next
++        b = b_next
++    acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++    c_ptrs = C + rm[:, None] * N + rn[None, :]
++    mask = (rm < M)[:, None] & (rn < N)[None, :]
++    tl.store(c_ptrs, acc.to(C.dtype.element_ty), mask=mask)
++
++
++@libentry()
++@libtuner(
++    configs=[
++        triton.Config(
++            {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 128},
++            num_stages=2,
++            num_warps=4,
++        ),
++    ],
++    key=["M", "N", "K"],
++    strategy=["align128", "align32", "align32"],
++)
++@triton.jit
++def mm_kernel_nt_db_splitk_partial(
++    A,
++    B,
++    P,
++    M,
++    N,
++    K,
++    SPLIT_K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    grid_n = tl.cdiv(N, BLOCK_N)
++    pid_m = pid // grid_n
++    pid_n = pid % grid_n
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    rk = tl.arange(0, BLOCK_K)
++
++    total_iters = tl.cdiv(K, BLOCK_K)
++    per_split = tl.cdiv(total_iters, SPLIT_K)
++    it_lo = pid_k * per_split
++    it_hi = min((pid_k + 1) * per_split, total_iters)
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    if it_lo < it_hi:
++        a_ptrs = A + rm[:, None] * K + it_lo * BLOCK_K + rk[None, :]
++        b_ptrs = B + it_lo * BLOCK_K + rk[:, None] + rn[None, :] * K
++        a = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++        b = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++        for _ in range(it_hi - it_lo - 1):
++            a_ptrs += BLOCK_K
++            b_ptrs += BLOCK_K
++            a_next = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++            b_next = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++            acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++            a = a_next
++            b = b_next
++        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++
++    p_ptrs = P + pid_k * M * N + rm[:, None] * N + rn[None, :]
++    mask = (rm < M)[:, None] & (rn < N)[None, :]
++    tl.store(p_ptrs, acc, mask=mask)
++
++
++def nt_db_mm(a, b, c, M, N, K):
++    grid = lambda META: (
++        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
++    )
++    with torch_device_fn.device(a.device):
++        mm_kernel_nt_db[grid](a, b, c, M, N, K)
++    return c
++
++
++def nt_db_splitk_mm(a, b, c, M, N, K):
++    split_k = 4 if K < 8192 else 8
++    partials = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
++    partial_grid = lambda META: (
++        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
++        split_k,
++    )
++    reduce_block_size = 256
++    reduce_grid = (triton.cdiv(M * N, reduce_block_size),)
++    with torch_device_fn.device(a.device):
++        mm_kernel_nt_db_splitk_partial[partial_grid](
++            a, b, partials, M, N, K, SPLIT_K=split_k
++        )
++        mm_kernel_splitk_reduce[reduce_grid](
++            partials,
++            c,
++            M,
++            N,
++            c.stride(0),
++            c.stride(1),
++            SPLIT_K=split_k,
++            BLOCK_SIZE=reduce_block_size,
++            num_warps=4,
++        )
++    return c
++
++
++def _nt_db_scenario(a, b, c, M, N, K):
++    return (
++        0 < M <= _NT_DB_MAX_M
++        and 512 <= N <= _NT_DB_MAX_N
++        and K >= _NT_DB_MIN_K
++        and K % 128 == 0
++        and a.dtype == b.dtype == c.dtype
++        and a.dtype in (torch.float16, torch.bfloat16)
++        and a.stride(0) == K
++        and a.stride(1) == 1
++        and b.stride(0) == 1
++        and b.stride(1) == K
++        and c.stride(0) == N
++        and c.stride(1) == 1
++    )
++
++
++def _select_nt_db(a, b, c, M, N, K):
++    if not _nt_db_scenario(a, b, c, M, N, K):
++        return None
++    if K >= _NT_DB_SPLITK_MIN_K:
++        return nt_db_splitk_mm
++    return nt_db_mm
++
++
++# ---------------------------------------------------------------------------
++# nn-layout variants of the double-buffered skinny-M kernels above, for
++# deployments that repack weights to [K,N] once and want a single layout for
++# both prefill and decode.  Measured on C500 at M=64 (swept configs):
++# qkv 57.6us / o_proj 55.9us / gate_up 90.0us vs nt_db 58/58/72us — on par.
++# NOTE: the config matters enormously on this backend; num_warps=4 variants
++# were 6-10x slower.  Do not pin num_warps=4 here.
++# ---------------------------------------------------------------------------
++
++
++@libentry()
++@libtuner(
++    configs=[
++        triton.Config(
++            {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_M": 8},
++            num_stages=ns,
++            num_warps=nw,
++        )
++        for bm, bn, bk, ns, nw in [
++            (64, 32, 128, 2, 8),   # swept best for qkv/o_proj (more CTAs on 104 SMs)
++            (64, 32, 128, 3, 8),   # swept best for qkv (deeper pipeline)
++            (64, 128, 128, 2, 8),
++            (64, 64, 64, 2, 8),    # swept best for gate_up (N=12288)
++        ]
++    ],
++    key=["M", "N", "K"],
++    strategy=["align128", "align32", "align32"],
++)
++@triton.jit
++def mm_kernel_nn_db(
++    A,
++    B,
++    C,
++    M,
++    N,
++    K,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    GROUP_M: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    grid_m = tl.cdiv(M, BLOCK_M)
++    grid_n = tl.cdiv(N, BLOCK_N)
++
++    width = GROUP_M * grid_n
++    group_id = pid // width
++    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
++    pid_m = group_id * GROUP_M + pid % group_size
++    pid_n = pid % width // group_size
++
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    rk = tl.arange(0, BLOCK_K)
++    a_ptrs = A + rm[:, None] * K + rk[None, :]
++    b_ptrs = B + rk[:, None] * N + rn[None, :]  # B is [K, N] row-major
++
++    a = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++    b = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(tl.cdiv(K, BLOCK_K) - 1):
++        a_ptrs += BLOCK_K
++        b_ptrs += BLOCK_K * N
++        a_next = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++        b_next = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++        a = a_next
++        b = b_next
++    acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++    c_ptrs = C + rm[:, None] * N + rn[None, :]
++    mask = (rm < M)[:, None] & (rn < N)[None, :]
++    tl.store(c_ptrs, acc.to(C.dtype.element_ty), mask=mask)
++
++
++@libentry()
++@libtuner(
++    configs=[
++        triton.Config(
++            {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 128},
++            num_stages=2,
++            num_warps=8,
++        ),
++        triton.Config(
++            {"BLOCK_M": 64, "BLOCK_N": 32, "BLOCK_K": 128},
++            num_stages=2,
++            num_warps=8,
++        ),
++        triton.Config(
++            {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 128},
++            num_stages=2,
++            num_warps=8,
++        ),
++    ],
++    key=["M", "N", "K"],
++    strategy=["align128", "align32", "align32"],
++)
++@triton.jit
++def mm_kernel_nn_db_splitk_partial(
++    A,
++    B,
++    P,
++    M,
++    N,
++    K,
++    SPLIT_K: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    pid_k = tl.program_id(1)
++    grid_n = tl.cdiv(N, BLOCK_N)
++    pid_m = pid // grid_n
++    pid_n = pid % grid_n
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    rk = tl.arange(0, BLOCK_K)
++
++    total_iters = tl.cdiv(K, BLOCK_K)
++    per_split = tl.cdiv(total_iters, SPLIT_K)
++    it_lo = pid_k * per_split
++    it_hi = min((pid_k + 1) * per_split, total_iters)
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    if it_lo < it_hi:
++        a_ptrs = A + rm[:, None] * K + it_lo * BLOCK_K + rk[None, :]
++        b_ptrs = B + (it_lo * BLOCK_K + rk[:, None]) * N + rn[None, :]
++        a = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++        b = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++        for _ in range(it_hi - it_lo - 1):
++            a_ptrs += BLOCK_K
++            b_ptrs += BLOCK_K * N
++            a_next = tl.load(a_ptrs, mask=rm[:, None] < M, other=0.0)
++            b_next = tl.load(b_ptrs, mask=rn[None, :] < N, other=0.0)
++            acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++            a = a_next
++            b = b_next
++        acc = tl.dot(a, b, acc, out_dtype=tl.float32)
++
++    p_ptrs = P + pid_k * M * N + rm[:, None] * N + rn[None, :]
++    mask = (rm < M)[:, None] & (rn < N)[None, :]
++    tl.store(p_ptrs, acc, mask=mask)
++
++
++def nn_db_mm(a, b, c, M, N, K):
++    grid = lambda META: (
++        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
++    )
++    with torch_device_fn.device(a.device):
++        mm_kernel_nn_db[grid](a, b, c, M, N, K)
++    return c
++
++
++def nn_db_splitk_mm(a, b, c, M, N, K):
++    split_k = 4 if K < 8192 else 8
++    partials = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
++    partial_grid = lambda META: (
++        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
++        split_k,
++    )
++    reduce_block_size = 256
++    reduce_grid = (triton.cdiv(M * N, reduce_block_size),)
++    with torch_device_fn.device(a.device):
++        mm_kernel_nn_db_splitk_partial[partial_grid](
++            a, b, partials, M, N, K, SPLIT_K=split_k
++        )
++        mm_kernel_splitk_reduce[reduce_grid](
++            partials,
++            c,
++            M,
++            N,
++            c.stride(0),
++            c.stride(1),
++            SPLIT_K=split_k,
++            BLOCK_SIZE=reduce_block_size,
++            num_warps=4,
++        )
++    return c
++
++
++def _nn_db_scenario(a, b, c, M, N, K):
++    return (
++        0 < M <= _NT_DB_MAX_M
++        and 512 <= N <= _NT_DB_MAX_N
++        and K >= _NT_DB_MIN_K
++        and K % 128 == 0
++        and a.dtype == b.dtype == c.dtype
++        and a.dtype in (torch.float16, torch.bfloat16)
++        and a.stride(0) == K
++        and a.stride(1) == 1
++        and b.stride(0) == N
++        and b.stride(1) == 1
++        and c.stride(0) == N
++        and c.stride(1) == 1
++    )
++
++
++def _select_nn_db(a, b, c, M, N, K):
++    if not _nn_db_scenario(a, b, c, M, N, K):
++        return None
++    if K >= _NT_DB_SPLITK_MIN_K:
++        return nn_db_splitk_mm
++    return nn_db_mm
++
++
+ def general_mm(a, b, c, M, N, K):
+     dot_out_dtype = tl.float32
+     grid = lambda META: (
+@@ -1181,6 +1605,14 @@ def mm(a, b):
+         if _gemv_k_parallel_scenario(M, K):
+             return gemv_mm_k_parallel(a, b, c, M, K)
+         return gemv_mm(a, b, c, M, K)
++    # double-buffered skinny-M kernels must run before the generic split-K
++    # scenarios: they cover the same shapes but are 2-6x faster on this backend.
++    nt_db = _select_nt_db(a, b, c, M, N, K)
++    if nt_db is not None:
++        return nt_db(a, b, c, M, N, K)
++    nn_db = _select_nn_db(a, b, c, M, N, K)
++    if nn_db is not None:
++        return nn_db(a, b, c, M, N, K)
+     two_step_split_k = _select_two_step_split_k(M, N, K)
+     if two_step_split_k is not None:
+         return splitk_mm_two_step(a, b, c, M, N, K, two_step_split_k)
+@@ -1211,6 +1643,12 @@ def mm_out(a, b, *, out):
+         if _gemv_k_parallel_scenario(M, K):
+             return gemv_mm_k_parallel(a, b, c, M, K)
+         return gemv_mm(a, b, c, M, K)
++    nt_db = _select_nt_db(a, b, c, M, N, K)
++    if nt_db is not None:
++        return nt_db(a, b, c, M, N, K)
++    nn_db = _select_nn_db(a, b, c, M, N, K)
++    if nn_db is not None:
++        return nn_db(a, b, c, M, N, K)
+     two_step_split_k = _select_two_step_split_k(M, N, K)
+     if two_step_split_k is not None:
+         return splitk_mm_two_step(a, b, out, M, N, K, two_step_split_k)
+diff --git a/src/flag_gems/utils/libentry.py b/src/flag_gems/utils/libentry.py
+old mode 100755
+new mode 100644
+index 42777fc453552aa05bad99547b9b5b4cc51a1f19..5fe02c57dcaee7ac4c7abcf15e6f218638768002
+--- a/src/flag_gems/utils/libentry.py
++++ b/src/flag_gems/utils/libentry.py
+@@ -209,6 +209,8 @@ class ConfigCache(Cache):
+         self, table_name: str, model: PersistantModel, *args, **kwargs
+     ) -> ConfigCache:
+         super().__init__(table_name, model, *args, **kwargs)
++        self._local_cache: Dict[Tuple[Union[int, float, str], ...], Any] = {}
++        self._local_missing = object()
+ 
+     def __contains__(self, key: Tuple[Union[int, float, str], ...]) -> bool:
+         return self.get(key) is not None
+@@ -225,12 +227,20 @@ class ConfigCache(Cache):
+         self.set(key, config)
+ 
+     def get(self, key: Tuple[Union[int, float, str], ...]) -> Optional[triton.Config]:
+-        return self.model.get_config(self.table_name, key)
++        if os.environ.get("FLAGGEMS_CONFIG_CACHE_LOCAL", "1") == "0":
++            return self.model.get_config(self.table_name, key)
++        if key not in self._local_cache:
++            result = self.model.get_config(self.table_name, key)
++            self._local_cache[key] = self._local_missing if result is None else result
++        result = self._local_cache[key]
++        return None if result is self._local_missing else result
+ 
+     def set(
+         self, key: Tuple[Union[int, float, str], ...], config: triton.Config
+     ) -> None:
+-        return self.model.put_config(self.table_name, key, config)
++        result = self.model.put_config(self.table_name, key, config)
++        self._local_cache[key] = config
++        return result
+ 
+ 
+ class BenchmarkCache(Cache):
+diff --git a/src/flag_gems/utils/models/sql.py b/src/flag_gems/utils/models/sql.py
+index c06adbe661a404a496f3d2303b0bf50ef2780b89..284d2a11c1f14e7859bc0fd6b9efca0a59faf7e9 100644
+--- a/src/flag_gems/utils/models/sql.py
++++ b/src/flag_gems/utils/models/sql.py
+@@ -145,7 +145,11 @@ class SQLPersistantModel(PersistantModel):
+         AutoBase: sqlalchemy.ext.automap.AutomapBase = (
+             sqlalchemy.ext.automap.automap_base()
+         )
+-        AutoBase.prepare(engine)
++        try:
++            sqlalchemy.Table(name, AutoBase.metadata, autoload_with=engine)
++        except sqlalchemy.exc.NoSuchTableError:
++            return None
++        AutoBase.prepare()
+         ModelCls: Optional[Type[Base]] = AutoBase.classes.get(name)
+         return ModelCls
+ 
+@@ -235,7 +239,7 @@ class SQLPersistantModel(PersistantModel):
+                     # DuplicateObject (42710): e.g. type "xxx" already exists
+                     if 'type "' not in err_msg or '" already exists' not in err_msg:
+                         raise
+-            self.sql_model_pool[name] = ModelCls
++            self.sql_model_pool[short_name] = ModelCls
+             return ModelCls
+ 
+     @override
+diff --git a/tests/test_libentry.py b/tests/test_libentry.py
+index d6d7f23a13b3e025524eca1ca2ff9dd16df81d63..246e249f056f544e7a41df9ace875587f49d0a58 100644
+--- a/tests/test_libentry.py
++++ b/tests/test_libentry.py
+@@ -1830,3 +1830,67 @@ def test_libcache_concurrent_write_on_signal():
+                 cache_path.unlink()
+             except sqlite3.Error:
+                 pass
++
++
++class _ConfigModel:
++    def __init__(self):
++        self.values = {}
++        self.calls = 0
++
++    def get_config(self, name, key):
++        self.calls += 1
++        return self.values.get((name, key))
++
++    def put_config(self, name, key, config):
++        self.values[(name, key)] = config
++
++
++def test_config_cache_local_hits_missing_and_set(monkeypatch):
++    monkeypatch.delenv("FLAGGEMS_CONFIG_CACHE_LOCAL", raising=False)
++    model = _ConfigModel()
++    cache = libentry_mod.ConfigCache("ops", model)
++    key = (64, 2048)
++    config = triton.Config({}, num_warps=1)
++    model.put_config("ops", key, config)
++
++    assert cache.get(key) is config
++    assert cache.get(key) is config
++    assert model.calls == 1
++
++    missing = (128, 2048)
++    assert cache.get(missing) is None
++    assert cache.get(missing) is None
++    assert model.calls == 2
++
++    updated = triton.Config({}, num_warps=2)
++    cache[key] = updated
++    assert cache.get(key) is updated
++    assert model.calls == 2
++
++    monkeypatch.setenv("FLAGGEMS_CONFIG_CACHE_LOCAL", "0")
++    assert cache.get(key) is updated
++    assert model.calls == 3
++
++
++def test_sql_model_loads_requested_table(tmp_path):
++    import sqlalchemy
++    from flag_gems.utils.models.sql import SQLPersistantModel
++
++    engine = sqlalchemy.create_engine(f"sqlite:///{tmp_path / 'configs.db'}")
++    with engine.begin() as conn:
++        conn.execute(sqlalchemy.text(
++            "CREATE TABLE wanted (key_0 INTEGER PRIMARY KEY, num_warps INTEGER)"
++        ))
++        conn.execute(sqlalchemy.text(
++            "INSERT INTO wanted (key_0, num_warps) VALUES (64, 4)"
++        ))
++        conn.execute(sqlalchemy.text(
++            "CREATE TABLE unrelated (key_0 INTEGER PRIMARY KEY)"
++        ))
++
++    model = SQLPersistantModel.build_sql_model_by_db("wanted", engine)
++    assert model is not None
++    assert model.__table__.name == "wanted"
++    with sqlalchemy.orm.Session(engine) as session:
++        assert session.get(model, {"key_0": 64}).num_warps == 4
++    assert SQLPersistantModel.build_sql_model_by_db("missing", engine) is None

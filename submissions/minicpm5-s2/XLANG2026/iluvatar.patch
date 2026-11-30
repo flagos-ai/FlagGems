@@ -1,0 +1,1263 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index f0f7220a5a2522797f7342627a10184e3378d652..1e38a3d574d35dc98857745243ba8a9f77abced1 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -275,6 +275,7 @@ flaggems-flagtune-compare = "flag_gems.flagtune.cli.compare:main"
+ "flag_gems.flagtune.contracts" = ["configs/*.yaml"]
+ 
+ [tool.setuptools_scm]
++fallback_version = "5.3.5"
+ write_to = "src/flag_gems/_version.py"
+ version_scheme = "no-guess-dev"
+ 
+diff --git a/pytest.ini b/pytest.ini
+index 4e945ff717704ad97d6c367b67b291792c5964fb..7f8a5ddddb0b89ea4027d7d21ba97f5da9d041e7 100644
+--- a/pytest.ini
++++ b/pytest.ini
+@@ -21,3 +21,4 @@ filterwarnings =
+     ignore:Warning only once for all operators,  other operators may also be .*:UserWarning
+ markers =
+     median: Median operator tests
++    paged_decode_attention: Paged decode attention operator tests
+diff --git a/src/flag_gems/fused/__init__.py b/src/flag_gems/fused/__init__.py
+index 764aea781747f49c1b11919da72cf0dd7d222eae..f749c7095f775b369e9947f415b921b0ea9e1382 100644
+--- a/src/flag_gems/fused/__init__.py
++++ b/src/flag_gems/fused/__init__.py
+@@ -69,6 +69,7 @@ from flag_gems.fused.fused_moe import (
+ from flag_gems.fused.geglu import dgeglu, geglu
+ from flag_gems.fused.gelu_and_mul import gelu_and_mul
+ from flag_gems.fused.grouped_topk import grouped_topk
++from flag_gems.fused.gumbel_max_sample import gumbel_max_sample
+ from flag_gems.fused.indexer_k_quant_and_cache import indexer_k_quant_and_cache
+ from flag_gems.fused.instance_norm import instance_norm
+ from flag_gems.fused.matmul_bias_activation import matmul_bias_activation
+@@ -109,6 +110,7 @@ from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
+ from flag_gems.fused.swiglu import dswiglu, swiglu
+ from flag_gems.fused.top_k_per_row_decode import top_k_per_row_decode
+ from flag_gems.fused.top_k_per_row_prefill import top_k_per_row_prefill
++from flag_gems.fused.top_k_top_p import apply_top_k_top_p
+ from flag_gems.fused.topk_softmax import topk_softmax
+ from flag_gems.fused.topk_softplus_sqrt import topk_softplus_sqrt
+ from flag_gems.fused.unpack_seq import unpack_seq_triton
+@@ -155,6 +157,7 @@ __all__ = [
+     "geglu",
+     "gelu_and_mul",
+     "grouped_topk",
++    "gumbel_max_sample",
+     "hc_head_fused_kernel",
+     "hc_head_fused_kernel_ref",
+     "indexer_k_quant_and_cache",
+@@ -190,9 +193,11 @@ __all__ = [
+     "swiglu",
+     "top_k_per_row_decode",
+     "top_k_per_row_prefill",
++    "apply_top_k_top_p",
+     "topk_softmax",
+     "topk_softplus_sqrt",
+     "triton_sparse_mla_fwd_interface",
+     "unpack_seq_triton",
+     "weight_norm",
+ ]
++from flag_gems.fused.paged_decode_attention import paged_decode_attention
+diff --git a/src/flag_gems/fused/gumbel_max_sample.py b/src/flag_gems/fused/gumbel_max_sample.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..258f58d485aa08718150f1794efb976537a007b4
+--- /dev/null
++++ b/src/flag_gems/fused/gumbel_max_sample.py
+@@ -0,0 +1,108 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Fused Gumbel-Max sampling: single-pass categorical sampling from logits.
++
++After top-k / top-p filtering (e.g. ``flag_gems.fused.top_k_top_p``), vLLM's
++native sampler tail materializes softmax probs, exponential noise, a division
++and an argmax — four full-vocab passes plus four kernel launches per decode
++step.  This kernel replaces that tail with a single pass using the Gumbel-Max
++identity:
++
++    argmax_i(x_i + g_i),  g_i ~ Gumbel(0, 1)   ≡   sample ~ softmax(x)
++
++- ``-inf`` logits (masked by top-k/top-p) are excluded automatically.
++- Randomness comes from Triton's Philox generator; ``seed``/``step`` are plain
++  scalars because this kernel is intended for the non-captured (outside
++  cudagraph) sampler tail.  Do NOT capture it in a CUDA graph — the scalar
++  seed would freeze; for graph use, load seed/offset from device pointers
++  instead.
++- Returned token ids are int64 to match torch.argmax semantics.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _gumbel_argmax_kernel(
++    LOGITS,
++    OUT,
++    stride_row,
++    vocab_size,
++    vocab_padded,
++    seed,
++    step,
++    num_tiles,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++    row_seed = seed + row
++
++    best = float("-inf")
++    best_idx = 0
++    for t in range(num_tiles):
++        idx = t * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        u = tl.rand(row_seed, step * vocab_padded + idx.to(tl.int32))
++        # clamp away from 0/1 so log(-log(u)) stays finite
++        u = tl.minimum(tl.maximum(u, 1e-20), 1.0 - 1e-7)
++        g = -tl.log(-tl.log(u))
++        score = x + g
++        tile_best = tl.max(score, axis=0)
++        tile_arg = tl.argmax(score, axis=0)
++        take = tile_best > best
++        best_idx = tl.where(take, t * BLOCK + tile_arg, best_idx)
++        best = tl.maximum(best, tile_best)
++
++    tl.store(OUT + row, best_idx.to(tl.int64))
++
++
++_STEP_COUNTER = {"value": 0}
++
++
++def gumbel_max_sample(logits: torch.Tensor, seed: int = 0) -> torch.Tensor:
++    """Sample one token per row from softmax(logits) via the Gumbel-Max trick.
++
++    Args:
++        logits: [batch, vocab] float32 (or castable) tensor, already
++            temperature-scaled and top-k/top-p masked.
++        seed: base seed for the Philox generator.
++
++    Returns:
++        [batch] int64 tensor of sampled token ids.
++    """
++    batch, vocab = logits.shape
++    BLOCK = 4096
++    vocab_padded = triton.cdiv(vocab, BLOCK) * BLOCK
++    out = torch.empty(batch, device=logits.device, dtype=torch.int64)
++    step = _STEP_COUNTER["value"]
++    _STEP_COUNTER["value"] += 1
++    _gumbel_argmax_kernel[(batch,)](
++        logits,
++        out,
++        logits.stride(0),
++        vocab,
++        vocab_padded,
++        seed,
++        step,
++        triton.cdiv(vocab, BLOCK),
++        BLOCK=BLOCK,
++        num_warps=8,
++    )
++    return out
+diff --git a/src/flag_gems/fused/matmuladd.py b/src/flag_gems/fused/matmuladd.py
+index 3efa50ba8b8c17c353519fbd75ede3b578b2e7a7..2ce1463d36dbd5a70b8faed5bdbb6e05aa042505 100644
+--- a/src/flag_gems/fused/matmuladd.py
++++ b/src/flag_gems/fused/matmuladd.py
+@@ -28,6 +28,16 @@ from flag_gems.utils import triton_lang_extension as tle
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _flagtune_strategy(op_name, default):
++    try:
++        cfg = runtime.get_expand_config(op_name)
++        if isinstance(cfg, dict) and "strategy" in cfg:
++            return cfg["strategy"]
++    except Exception:
++        pass
++    return default
++
++
+ @libentry()
+ @libtuner(
+     configs=(
+@@ -37,7 +47,7 @@ logger = logging.getLogger(__name__)
+     ),
+     key=["M", "N", "K"],
+     strategy=(
+-        runtime.get_expand_config("addmm")["strategy"]
++        _flagtune_strategy("addmm", ["align32", "align32", "align32"])
+         if os.environ.get("USE_FLAGTUNE") == "1"
+         else ["align32", "align32", "align32"]
+     ),
+diff --git a/src/flag_gems/fused/paged_decode_attention.py b/src/flag_gems/fused/paged_decode_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..21c41bc3244e84b8256c547f49746f5b25a53872
+--- /dev/null
++++ b/src/flag_gems/fused/paged_decode_attention.py
+@@ -0,0 +1,295 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Paged decode attention (GQA, single query row per sequence).
++
++Meant for the decode step of paged-KV inference: ``q`` has one row per
++sequence, ``k_cache``/``v_cache`` are ``[num_blocks, block_size, kv_heads,
++head_dim]`` and ``block_table`` maps logical pages to physical ones.
++
++Design (tuned on Iluvatar BI-V150, also validated on generic Triton):
++
++* one CTA = one warp = one ``(seq, kv_head, segment)``.  With ``num_warps=1``
++  the ``p`` tile never crosses a warp, so the MMA accumulator -> operand
++  layout conversion needs no shared-memory round trip (``num_warps=2`` was
++  16% slower, 4/8 worse still);
++* ``BLOCK_N=16`` keeps the ``p`` tile inside one MMA shape (32/64 lost
++  12-30%);
++* base-2 online softmax: the caller's ``scale`` is folded with ``log2(e)`` so
++  the loop only uses ``exp2``/``max`` (``exp`` was 10% slower);
++* the main loop is mask-free; only the ragged tail block is masked (masking
++  every block cost +0.25 ms/layer);
++* when ``block_n == block_size`` the segment boundaries are rounded up to
++  whole pages, so one loop iteration is exactly one page: ``page`` becomes a
++  scalar load and ``pos`` a constant arange, which removes the per-token
++  div/mod and the vector page gather from the hot loop (measured 7-10%
++  faster per layer with bit-identical output);
++* the segment count is a compile-time constant and the segment length is
++  derived from ``seq_lens`` on the device, so the launch grid never depends on
++  host-side kv length -- that is what makes the op capturable into a CUDA
++  graph (the caller must pass preallocated ``seg_buffers`` in that case).
++
++Measured on BI-V150 (B=64, kv=4096, 16 q / 2 kv heads, d=128, block=16, bf16):
++0.72 ms/layer vs 1.04 ms/layer for vLLM's Triton unified attention (372 vs
++258 GB/s), max|diff| 2.4e-4; at kv=16384: 2.41 vs 3.50 ms/layer.  The
++remaining gap to the load-only ceiling (0.53 ms/layer) is the PV ``tl.dot``
++layout conversion -- BI-V150 reports compute capability 7.1, i.e. no bf16
++tensor cores, so every bf16 dot has to go through fp16 HMMA plus layout
++shuffles.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++LOG2E = 1.4426950408889634
++DEFAULT_NUM_SEGMENTS = 32
++DEFAULT_BLOCK_N = 16
++
++
++@triton.jit
++def _segment_kernel(
++    Q, K, V, SEG_ACC, SEG_MAX, SEG_SUM, BT, SEQ_LEN,
++    stride_qb, stride_qh, stride_qd,
++    stride_kb, stride_ks, stride_kh, stride_kd,
++    stride_vb, stride_vs, stride_vh, stride_vd,
++    stride_btb, stride_btp,
++    HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr, BS: tl.constexpr,
++    GQA: tl.constexpr, BLOCK_N: tl.constexpr,
++    NSEG: tl.constexpr, scale,
++):
++    pid_g = tl.program_id(0)
++    pid_h = tl.program_id(1)
++    pid_s = tl.program_id(2)
++
++    offs_d = tl.arange(0, D)
++    offs_g = tl.arange(0, GQA)
++    kvlen = tl.load(SEQ_LEN + pid_s)
++    seg_len = (kvlen + NSEG - 1) // NSEG
++    start = pid_g * seg_len
++    end = tl.minimum(start + seg_len, kvlen)
++
++    m_i = tl.full((GQA,), float("-inf"), dtype=tl.float32)
++    l_i = tl.zeros((GQA,), dtype=tl.float32)
++    acc = tl.zeros((GQA, D), dtype=tl.float32)
++
++    qv = tl.load(Q + pid_s * stride_qb + (pid_h * GQA + offs_g)[:, None] * stride_qh
++                 + offs_d[None, :] * stride_qd)
++
++    n_full = (end - start) // BLOCK_N * BLOCK_N
++    main_end = start + n_full
++
++    for tok0 in range(start, main_end, BLOCK_N):
++        offs_t = tok0 + tl.arange(0, BLOCK_N)
++        page = tl.load(BT + pid_s * stride_btb + (offs_t // BS) * stride_btp)
++        pos = offs_t % BS
++        k_ptrs = (K + page[None, :] * stride_kb + pos[None, :] * stride_ks
++                  + pid_h * stride_kh + offs_d[:, None] * stride_kd)
++        vt_ptrs = (V + page[:, None] * stride_vb + pos[:, None] * stride_vs
++                   + pid_h * stride_vh + offs_d[None, :] * stride_vd)
++        s = tl.dot(qv, tl.load(k_ptrs)) * scale
++        vt = tl.load(vt_ptrs)
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        alpha = tl.exp2(m_i - m_new)
++        p = tl.exp2(s - m_new[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(vt.dtype), vt)
++        m_i = m_new
++
++    if main_end < end:
++        offs_t = main_end + tl.arange(0, BLOCK_N)
++        mask_t = offs_t < end
++        page = tl.load(BT + pid_s * stride_btb + (offs_t // BS) * stride_btp,
++                       mask=mask_t, other=0)
++        pos = offs_t % BS
++        k_ptrs = (K + page[None, :] * stride_kb + pos[None, :] * stride_ks
++                  + pid_h * stride_kh + offs_d[:, None] * stride_kd)
++        vt_ptrs = (V + page[:, None] * stride_vb + pos[:, None] * stride_vs
++                   + pid_h * stride_vh + offs_d[None, :] * stride_vd)
++        s = tl.dot(qv, tl.load(k_ptrs, mask=mask_t[None, :], other=0.0)) * scale
++        s = tl.where(mask_t[None, :], s, float("-inf"))
++        vt = tl.load(vt_ptrs, mask=mask_t[:, None], other=0.0)
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        alpha = tl.exp2(m_i - m_new)
++        p = tl.exp2(s - m_new[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(vt.dtype), vt)
++        m_i = m_new
++
++    base = (pid_s * HKV + pid_h) * NSEG + pid_g
++    tl.store(SEG_MAX + base * GQA + offs_g, m_i)
++    tl.store(SEG_SUM + base * GQA + offs_g, l_i)
++    tl.store(SEG_ACC + (base * GQA + offs_g)[:, None] * D + offs_d[None, :], acc)
++
++
++@triton.jit
++def _segment_kernel_paged(
++    Q, K, V, SEG_ACC, SEG_MAX, SEG_SUM, BT, SEQ_LEN,
++    stride_qb, stride_qh, stride_qd,
++    stride_kb, stride_ks, stride_kh, stride_kd,
++    stride_vb, stride_vs, stride_vh, stride_vd,
++    stride_btb, stride_btp,
++    HQ: tl.constexpr, HKV: tl.constexpr, D: tl.constexpr, BS: tl.constexpr,
++    GQA: tl.constexpr, NSEG: tl.constexpr, scale,
++):
++    """Same math as ``_segment_kernel`` with BLOCK_N == BS (one page/iter)."""
++    pid_g = tl.program_id(0)
++    pid_h = tl.program_id(1)
++    pid_s = tl.program_id(2)
++
++    offs_d = tl.arange(0, D)
++    offs_g = tl.arange(0, GQA)
++    kvlen = tl.load(SEQ_LEN + pid_s)
++    units = (kvlen + NSEG * BS - 1) // (NSEG * BS)
++    start = pid_g * units * BS
++    end0 = start + units * BS
++    # clamp: a segment entirely past kvlen must not iterate, otherwise m stays
++    # -inf and exp2(-inf - (-inf)) would turn the partial into NaN
++    end = tl.minimum(end0, kvlen)
++
++    m_i = tl.full((GQA,), float("-inf"), dtype=tl.float32)
++    l_i = tl.zeros((GQA,), dtype=tl.float32)
++    acc = tl.zeros((GQA, D), dtype=tl.float32)
++
++    qv = tl.load(Q + pid_s * stride_qb + (pid_h * GQA + offs_g)[:, None] * stride_qh
++                 + offs_d[None, :] * stride_qd)
++    pos = tl.arange(0, BS)
++
++    for t0 in range(start, end, BS):
++        page = tl.load(BT + pid_s * stride_btb + (t0 // BS) * stride_btp)
++        if t0 + BS <= kvlen:
++            kt = tl.load(K + page * stride_kb + pos[None, :] * stride_ks
++                         + pid_h * stride_kh + offs_d[:, None] * stride_kd)
++            vt = tl.load(V + page * stride_vb + pos[:, None] * stride_vs
++                         + pid_h * stride_vh + offs_d[None, :] * stride_vd)
++            s = tl.dot(qv, kt) * scale
++        else:
++            mask_t = t0 + pos < kvlen
++            kt = tl.load(K + page * stride_kb + pos[None, :] * stride_ks
++                         + pid_h * stride_kh + offs_d[:, None] * stride_kd,
++                         mask=mask_t[None, :], other=0.0)
++            vt = tl.load(V + page * stride_vb + pos[:, None] * stride_vs
++                         + pid_h * stride_vh + offs_d[None, :] * stride_vd,
++                         mask=mask_t[:, None], other=0.0)
++            s = tl.where(mask_t[None, :], tl.dot(qv, kt) * scale,
++                         float("-inf"))
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        alpha = tl.exp2(m_i - m_new)
++        p = tl.exp2(s - m_new[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(vt.dtype), vt)
++        m_i = m_new
++
++    base = (pid_s * HKV + pid_h) * NSEG + pid_g
++    tl.store(SEG_MAX + base * GQA + offs_g, m_i)
++    tl.store(SEG_SUM + base * GQA + offs_g, l_i)
++    tl.store(SEG_ACC + (base * GQA + offs_g)[:, None] * D + offs_d[None, :], acc)
++
++
++@triton.jit
++def _combine_kernel(
++    SEG_ACC, SEG_MAX, SEG_SUM, OUT,
++    stride_ob, stride_oh, stride_od,
++    HQ: tl.constexpr, HKV: tl.constexpr, GQA: tl.constexpr, D: tl.constexpr,
++    NSEG: tl.constexpr,
++):
++    pid_s = tl.program_id(0)
++    pid_h = tl.program_id(1)
++    offs_g = tl.arange(0, GQA)
++    offs_d = tl.arange(0, D)
++    offs_n = tl.arange(0, NSEG)
++
++    base = (pid_s * HKV + pid_h) * NSEG
++    mx = tl.load(SEG_MAX + (base + offs_n)[None, :] * GQA + offs_g[:, None])
++    sm = tl.load(SEG_SUM + (base + offs_n)[None, :] * GQA + offs_g[:, None])
++    m = tl.max(mx, 1)
++    w = tl.exp2(mx - m[:, None])
++    denom = tl.sum(w * sm, 1)
++    accs = tl.load(SEG_ACC + ((base + offs_n)[None, :, None] * GQA + offs_g[:, None, None]) * D
++                   + offs_d[None, None, :])
++    out = tl.sum(accs * w[:, :, None], 1) / denom[:, None]
++    tl.store(OUT + pid_s * stride_ob + (pid_h * GQA + offs_g)[:, None] * stride_oh
++             + offs_d[None, :] * stride_od, out.to(OUT.dtype.element_ty))
++
++
++def paged_decode_attention(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    out: torch.Tensor,
++    block_table: torch.Tensor,
++    seq_lens: torch.Tensor,
++    scale: float,
++    num_segments: int = DEFAULT_NUM_SEGMENTS,
++    block_n: int = DEFAULT_BLOCK_N,
++    num_warps: int = 1,
++    num_stages: int = 1,
++    seg_buffers=None,
++):
++    """Decode-step attention over a paged KV cache.
++
++    Args:
++        q: ``[num_seqs, num_q_heads, head_dim]`` (one row per sequence).
++        k_cache: ``[num_blocks, block_size, num_kv_heads, head_dim]``.
++        v_cache: same shape as ``k_cache``.
++        out: ``[num_seqs, num_q_heads, head_dim]`` destination.
++        block_table: ``[num_seqs, max_blocks]`` int32 logical -> physical page.
++        seq_lens: ``[num_seqs]`` int32 number of visible KV tokens.
++        scale: softmax scale (``head_dim ** -0.5``).
++        num_segments: per-sequence KV split; must be a power of two.  Fixed at
++            compile time so the grid is shape-static (CUDA-graph friendly).
++        seg_buffers: ``(acc, max, sum)`` scratch.  Pass preallocated tensors when
++            calling from inside a CUDA graph; ``None`` allocates per call.
++
++    Returns:
++        The scratch buffers, so callers can reuse them across launches.
++    """
++    num_seqs, num_q_heads, head_dim = q.shape
++    num_kv_heads = k_cache.shape[2]
++    block_size = k_cache.shape[1]
++    gqa = num_q_heads // num_kv_heads
++    rows = num_seqs * num_kv_heads * num_segments
++    if seg_buffers is None:
++        dev = q.device
++        seg_buffers = (
++            torch.empty((rows, gqa, head_dim), dtype=torch.float32, device=dev),
++            torch.empty((rows, gqa), dtype=torch.float32, device=dev),
++            torch.empty((rows, gqa), dtype=torch.float32, device=dev),
++        )
++    seg_acc, seg_max, seg_sum = seg_buffers
++    common = dict(
++        stride_qb=q.stride(0), stride_qh=q.stride(1), stride_qd=q.stride(2),
++        stride_kb=k_cache.stride(0), stride_ks=k_cache.stride(1),
++        stride_kh=k_cache.stride(2), stride_kd=k_cache.stride(3),
++        stride_vb=v_cache.stride(0), stride_vs=v_cache.stride(1),
++        stride_vh=v_cache.stride(2), stride_vd=v_cache.stride(3),
++        stride_btb=block_table.stride(0), stride_btp=block_table.stride(1),
++        HQ=num_q_heads, HKV=num_kv_heads, D=head_dim, BS=block_size, GQA=gqa,
++        scale=scale * LOG2E, num_warps=num_warps, num_stages=num_stages,
++    )
++    if block_n == block_size:
++        _segment_kernel_paged[(num_segments, num_kv_heads, num_seqs)](
++            q, k_cache, v_cache, seg_acc, seg_max, seg_sum, block_table,
++            seq_lens, NSEG=num_segments, **common)
++    else:
++        _segment_kernel[(num_segments, num_kv_heads, num_seqs)](
++            q, k_cache, v_cache, seg_acc, seg_max, seg_sum, block_table,
++            seq_lens, BLOCK_N=block_n, NSEG=num_segments, **common)
++    _combine_kernel[(num_seqs, num_kv_heads)](
++        seg_acc, seg_max, seg_sum, out,
++        out.stride(0), out.stride(1), out.stride(2),
++        HQ=num_q_heads, HKV=num_kv_heads, GQA=gqa, D=head_dim,
++        NSEG=num_segments, num_warps=4,
++    )
++    return seg_buffers
+diff --git a/src/flag_gems/fused/top_k_top_p.py b/src/flag_gems/fused/top_k_top_p.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad842aaeec0088b78fde896cf7b0764f28522a66
+--- /dev/null
++++ b/src/flag_gems/fused/top_k_top_p.py
+@@ -0,0 +1,171 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Sort-free fused top-k / top-p (nucleus) logits filtering.
++
++vLLM's Qrita top-k/top-p Triton kernel fails to compile on MetaX
++(PassManager::run failed in ttgir stage), so serving falls back to the eager
++PyTorch path which fully sorts the vocab per row per decode step.  For a
++130k-token vocab at batch 64 that costs ~25 ms per step — over a third of
++decode time.
++
++This kernel produces the same masked logits as
++``vllm.v1.sample.ops.topk_topp_sampler.apply_top_k_top_p_pytorch``
++(logits kept where they pass the filters, ``-inf`` elsewhere) without any
++sort:
++
++1. one online pass computes the row max ``m`` and partition sum
++   ``Z = sum(exp(x - m))``;
++2. bisection over the logit range finds the largest threshold ``tau`` such
++   that the set ``{x >= tau}`` contains at most ``k`` elements and carries at
++   least ``p * Z`` softmax mass;
++3. a final pass masks everything below ``tau`` with ``-inf``.
++
++Each bisection round re-reads the row (from L2 after the first pass), so the
++whole filter costs ~23 row-passes regardless of vocab size, instead of an
++O(V log V) sort.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def _top_k_top_p_kernel(
++    LOGITS,
++    K,
++    P,
++    stride_row,
++    vocab_size,
++    num_tiles,
++    k_enabled: tl.constexpr,
++    p_enabled: tl.constexpr,
++    BISECT_ITERS: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0)
++    base = LOGITS + row * stride_row
++    offs = tl.arange(0, BLOCK)
++
++    # ---- pass 1: online max + partition sum -------------------------------
++    m = float("-inf")
++    Z = 0.0
++    for t in range(num_tiles):
++        idx = t * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        tile_max = tl.max(x, axis=0)
++        new_m = tl.maximum(m, tile_max)
++        # rescale accumulator when the running max moves
++        Z = Z * tl.exp(m - new_m) + tl.sum(tl.exp(x - new_m), axis=0)
++        m = new_m
++
++    # load per-row k / p; disabled filters use neutral values
++    k_limit = vocab_size
++    if k_enabled:
++        k_limit = tl.load(K + row).to(tl.int32)
++
++    # ---- top-k: threshold = k-th largest value ----------------------------
++    # largest tau with count{x >= tau} >= k  (keeps ties, like the reference)
++    tau_k = m - 60.0  # exp(-60) is far below fp32 softmax resolution
++    if k_enabled:
++        lo_k = m - 60.0
++        hi_k = m
++        for _ in range(BISECT_ITERS):
++            mid = (lo_k + hi_k) / 2.0
++            cnt = 0
++            for t in range(num_tiles):
++                idx = t * BLOCK + offs
++                mask = idx < vocab_size
++                x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++                cnt += tl.sum((x >= mid).to(tl.int32), axis=0)
++            if cnt >= k_limit:
++                lo_k = mid
++            else:
++                hi_k = mid
++        tau_k = lo_k
++
++    # ---- top-p: threshold on softmax mass within the k-kept set -----------
++    tau = tau_k
++    if p_enabled:
++        # reference renormalizes over the top-k-kept set first
++        zkept = 0.0
++        for t in range(num_tiles):
++            idx = t * BLOCK + offs
++            mask = idx < vocab_size
++            x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++            zkept += tl.sum(tl.where(x >= tau_k, tl.exp(x - m), 0.0), axis=0)
++        target = tl.load(P + row) * zkept
++        # largest tau in [tau_k, m] with mass{x >= tau} >= target
++        lo_p = tau_k
++        hi_p = m
++        for _ in range(BISECT_ITERS):
++            mid = (lo_p + hi_p) / 2.0
++            mass = 0.0
++            for t in range(num_tiles):
++                idx = t * BLOCK + offs
++                mask = idx < vocab_size
++                x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++                mass += tl.sum(tl.where(x >= mid, tl.exp(x - m), 0.0), axis=0)
++            if mass >= target:
++                lo_p = mid
++            else:
++                hi_p = mid
++        tau = lo_p
++
++    # ---- pass 3: apply the mask -------------------------------------------
++    for t in range(num_tiles):
++        idx = t * BLOCK + offs
++        mask = idx < vocab_size
++        x = tl.load(base + idx, mask=mask, other=float("-inf")).to(tl.float32)
++        x = tl.where(x >= tau, x, float("-inf"))
++        tl.store(base + idx, x.to(LOGITS.dtype.element_ty), mask=mask)
++
++
++def apply_top_k_top_p(
++    logits: torch.Tensor,
++    k: torch.Tensor | None,
++    p: torch.Tensor | None,
++    bisect_iters: int = 20,
++) -> torch.Tensor:
++    """Apply top-k / top-p filtering to ``logits`` in-place (same semantics
++    and return convention as vLLM's ``apply_top_k_top_p_pytorch``).
++
++    Args:
++        logits: [batch, vocab] tensor, modified in place and returned.
++        k: optional int32/int64 [batch] tensor of per-row top-k limits.
++        p: optional float [batch] tensor of per-row nucleus thresholds.
++        bisect_iters: bisection rounds; 20 gives ~1e-4 relative threshold
++            precision over a 60-wide logit range.
++    """
++    if k is None and p is None:
++        return logits
++    batch, vocab = logits.shape
++    BLOCK = 4096
++    num_tiles = triton.cdiv(vocab, BLOCK)
++    _top_k_top_p_kernel[(batch,)](
++        logits,
++        k if k is not None else logits,  # dummy ptr when disabled
++        p if p is not None else logits,
++        logits.stride(0),
++        vocab,
++        num_tiles,
++        k_enabled=k is not None,
++        p_enabled=p is not None,
++        BISECT_ITERS=bisect_iters,
++        BLOCK=BLOCK,
++        num_warps=8,
++    )
++    return logits
+diff --git a/src/flag_gems/runtime/backend/_iluvatar/fused/__init__.py b/src/flag_gems/runtime/backend/_iluvatar/fused/__init__.py
+index 4542c6ee81fc7a9597817d676f9cd54bb3aedd68..839b728ad9e787b07b027dcf6b1e3092fe04d464 100644
+--- a/src/flag_gems/runtime/backend/_iluvatar/fused/__init__.py
++++ b/src/flag_gems/runtime/backend/_iluvatar/fused/__init__.py
+@@ -12,10 +12,12 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++from .mm_silu_mul import mm_silu_mul
+ from .sparse_attention import sparse_attn_triton
+ from .top_k_per_row_prefill import top_k_per_row_prefill
+ 
+ __all__ = [
++    "mm_silu_mul",
+     "sparse_attn_triton",
+     "top_k_per_row_prefill",
+ ]
+diff --git a/src/flag_gems/runtime/backend/_iluvatar/fused/mm_silu_mul.py b/src/flag_gems/runtime/backend/_iluvatar/fused/mm_silu_mul.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..389787ab9e60b8e3a87344ee8d0902b5eaf1abe8
+--- /dev/null
++++ b/src/flag_gems/runtime/backend/_iluvatar/fused/mm_silu_mul.py
+@@ -0,0 +1,144 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import torch
++import triton
++import triton.language as tl
++
++from flag_gems.runtime import torch_device_fn
++from flag_gems.utils import libentry
++
++
++@libentry()
++@triton.jit
++def _mm_silu_mul_kernel(
++    A, B, C, M, N, K,
++    stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
++    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    grid_n = tl.cdiv(N, BLOCK_N)
++    pid_m = pid // grid_n
++    pid_n = pid % grid_n
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
++    rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
++    rk = tl.arange(0, BLOCK_K)
++    a_ptrs = A + ram[:, None] * stride_am + rk[None, :] * stride_ak
++    gate_ptrs = B + rk[:, None] * stride_bk + rbn[None, :] * stride_bn
++    up_ptrs = gate_ptrs + N * stride_bn
++    gate_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    up_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(0, tl.cdiv(K, BLOCK_K)):
++        a = tl.load(a_ptrs)
++        gate = tl.load(gate_ptrs)
++        up = tl.load(up_ptrs)
++        gate_acc = tl.dot(a, gate, gate_acc, out_dtype=tl.float32)
++        up_acc = tl.dot(a, up, up_acc, out_dtype=tl.float32)
++        a_ptrs += BLOCK_K * stride_ak
++        gate_ptrs += BLOCK_K * stride_bk
++        up_ptrs += BLOCK_K * stride_bk
++    result = gate_acc * tl.sigmoid(gate_acc) * up_acc
++    c_ptrs = C + rm[:, None] * stride_cm + rn[None, :] * stride_cn
++    mask = (rm < M)[:, None] & (rn < N)[None, :]
++    tl.store(c_ptrs, result.to(C.dtype.element_ty), mask=mask)
++
++
++@libentry()
++@triton.jit
++def _tile_packed_silu_mul_kernel(
++    A, GATE, UP, C, M, N, K,
++    stride_am, stride_ak, stride_cm, stride_cn,
++    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    grid_n = tl.cdiv(N, BLOCK_N)
++    pid_m = pid // grid_n
++    pid_n = pid % grid_n
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++    ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
++    rk = tl.arange(0, BLOCK_K)
++    rn_local = tl.arange(0, BLOCK_N)
++    tile_offsets = rk[:, None] + rn_local[None, :] * BLOCK_K
++    a_ptrs = A + ram[:, None] * stride_am + rk[None, :] * stride_ak
++    gate_ptrs = GATE + pid_n * BLOCK_K * BLOCK_N + tile_offsets
++    up_ptrs = UP + pid_n * BLOCK_K * BLOCK_N + tile_offsets
++    gate_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    up_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for _ in range(0, tl.cdiv(K, BLOCK_K)):
++        a = tl.load(a_ptrs)
++        gate = tl.load(gate_ptrs)
++        up = tl.load(up_ptrs)
++        gate_acc = tl.dot(a, gate, gate_acc, out_dtype=tl.float32)
++        up_acc = tl.dot(a, up, up_acc, out_dtype=tl.float32)
++        a_ptrs += BLOCK_K * stride_ak
++        gate_ptrs += grid_n * BLOCK_K * BLOCK_N
++        up_ptrs += grid_n * BLOCK_K * BLOCK_N
++    result = gate_acc * tl.sigmoid(gate_acc) * up_acc
++    c_ptrs = C + rm[:, None] * stride_cm + rn[None, :] * stride_cn
++    mask = (rm < M)[:, None] & (rn < N)[None, :]
++    tl.store(c_ptrs, result.to(C.dtype.element_ty), mask=mask)
++
++
++_TILE_PACKED = {}
++
++
++def _tile_pack_slice(x):
++    k, n = x.shape
++    return x.contiguous().view(k // 32, 32, n // 128, 128).permute(
++        0, 2, 3, 1
++    ).contiguous()
++
++
++def _tile_packed_weights(b):
++    key = (b.data_ptr(), b.device, b.dtype, b.shape, b.stride())
++    if key not in _TILE_PACKED:
++        n = b.shape[1] // 2
++        gate = _tile_pack_slice(b[:, :n])
++        up = _tile_pack_slice(b[:, n:])
++        _TILE_PACKED[key] = (b, gate, up)
++    return _TILE_PACKED[key][1:]
++
++
++def mm_silu_mul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
++    assert a.ndim == 2 and b.ndim == 2
++    M, K = a.shape
++    assert b.shape[0] == K and b.shape[1] % 2 == 0
++    N = b.shape[1] // 2
++    out = torch.empty((M, N), dtype=a.dtype, device=a.device)
++    if M <= 128:
++        block_m, warps, stages = 64, 8, 2
++    else:
++        block_m, warps, stages = 256, 8, 2
++    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, 128),)
++    with torch_device_fn.device(a.device):
++        if K % 32 == 0 and N % 128 == 0:
++            gate, up = _tile_packed_weights(b)
++            _tile_packed_silu_mul_kernel[grid](
++                a, gate, up, out, M, N, K,
++                a.stride(0), a.stride(1), out.stride(0), out.stride(1),
++                BLOCK_M=block_m, BLOCK_N=128, BLOCK_K=32,
++                num_warps=warps, num_stages=stages,
++            )
++        else:
++            _mm_silu_mul_kernel[grid](
++                a, b, out, M, N, K,
++                a.stride(0), a.stride(1), b.stride(0), b.stride(1),
++                out.stride(0), out.stride(1),
++                BLOCK_M=block_m, BLOCK_N=128, BLOCK_K=32,
++                num_warps=warps, num_stages=stages,
++            )
++    return out
+diff --git a/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py b/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py
+index 5fefae2d956042ffd2482a0d5cbd181499e98c67..a7cfab4bab009fe3ed9f2209f7e97c3d0d835054 100644
+--- a/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py
++++ b/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py
+@@ -237,6 +237,73 @@ def _launch_mm(a, b, c, M, N, K):
+     return c
+ 
+ 
++# Pinned configs for MiniCPM5-2B serve shapes on BI-V150, from a full offline
++# sweep of the config space (libtuner's runtime autotune falls back to noisy
++# event timing on this stack and mis-picks, e.g. 303us vs the 265us optimum
++# for the qkv prefill shape).  (K, N) -> (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K,
++# num_warps, num_stages).
++_PINNED_DECODE = {  # M <= 128 (cudagraph decode batches)
++    (2048, 2560): (64, 128, 64, 4, 8, 1),
++    (2048, 2048): (64, 128, 64, 2, 8, 2),
++    (2048, 12288): (64, 256, 64, 1, 8, 1),
++    (6144, 2048): (64, 64, 32, 4, 4, 2),
++}
++_PINNED_PREFILL = {  # M >= 1024 (2048-token chunks, plus decode rows)
++    (2048, 2560): (128, 128, 32, 1, 8, 2),
++    (2048, 2048): (256, 256, 32, 1, 16, 2),
++    (2048, 12288): (256, 256, 32, 1, 8, 2),
++    (6144, 2048): (256, 256, 32, 1, 16, 2),
++}
++
++# LibEntry -> LibTuner -> Heuristics: launching at this level keeps the
++# EVEN_K/UPGRADE* heuristics while accepting explicit BLOCK_*/SPLIT_K.
++_raw_mm_kernel = mm_kernel.fn.fn
++
++
++def _pinned_cfg(M, K, N):
++    if M <= 128:
++        return _PINNED_DECODE.get((K, N))
++    if M >= 1024:
++        return _PINNED_PREFILL.get((K, N))
++    return None
++
++
++def _launch_pinned(a, b, c, M, N, K, cfg):
++    BM, BN, BK, SK, warps, stages = cfg
++    if SK > 1:
++        # SPLIT_K accumulates into C via tl.atomic_add
++        c.zero_()
++    ab_dtype = get_higher_dtype(a.dtype, b.dtype)
++    grid = (triton.cdiv(M, BM) * triton.cdiv(N, BN), SK)
++    with torch_device_fn.device(a.device):
++        _raw_mm_kernel[grid](
++            a,
++            b,
++            c,
++            M,
++            N,
++            K,
++            a.stride(0),
++            a.stride(1),
++            b.stride(0),
++            b.stride(1),
++            c.stride(0),
++            c.stride(1),
++            acc_dtype=tl.float32,
++            input_precision=None,
++            fp8_fast_accum=True,
++            GROUP_M=8,
++            AB_DTYPE=_to_tl_type(ab_dtype),
++            BLOCK_M=BM,
++            BLOCK_N=BN,
++            BLOCK_K=BK,
++            SPLIT_K=SK,
++            num_warps=warps,
++            num_stages=stages,
++        )
++    return c
++
++
+ def mm(a, b):
+     logger.debug("GEMS_ILUVATAR MM")
+     device = a.device
+@@ -249,6 +316,9 @@ def mm(a, b):
+     _, N = b.shape
+     c_dtype = get_higher_dtype(a.dtype, b.dtype)
+     c = torch.empty((M, N), device=device, dtype=c_dtype)
++    cfg = _pinned_cfg(M, K, N)
++    if cfg is not None:
++        return _launch_pinned(a, b, c, M, N, K, cfg)
+     return _launch_mm(a, b, c, M, N, K)
+ 
+ 
+diff --git a/src/flag_gems/utils/libentry.py b/src/flag_gems/utils/libentry.py
+old mode 100755
+new mode 100644
+index 42777fc453552aa05bad99547b9b5b4cc51a1f19..5fe02c57dcaee7ac4c7abcf15e6f218638768002
+--- a/src/flag_gems/utils/libentry.py
++++ b/src/flag_gems/utils/libentry.py
+@@ -209,6 +209,8 @@ class ConfigCache(Cache):
+         self, table_name: str, model: PersistantModel, *args, **kwargs
+     ) -> ConfigCache:
+         super().__init__(table_name, model, *args, **kwargs)
++        self._local_cache: Dict[Tuple[Union[int, float, str], ...], Any] = {}
++        self._local_missing = object()
+ 
+     def __contains__(self, key: Tuple[Union[int, float, str], ...]) -> bool:
+         return self.get(key) is not None
+@@ -225,12 +227,20 @@ class ConfigCache(Cache):
+         self.set(key, config)
+ 
+     def get(self, key: Tuple[Union[int, float, str], ...]) -> Optional[triton.Config]:
+-        return self.model.get_config(self.table_name, key)
++        if os.environ.get("FLAGGEMS_CONFIG_CACHE_LOCAL", "1") == "0":
++            return self.model.get_config(self.table_name, key)
++        if key not in self._local_cache:
++            result = self.model.get_config(self.table_name, key)
++            self._local_cache[key] = self._local_missing if result is None else result
++        result = self._local_cache[key]
++        return None if result is self._local_missing else result
+ 
+     def set(
+         self, key: Tuple[Union[int, float, str], ...], config: triton.Config
+     ) -> None:
+-        return self.model.put_config(self.table_name, key, config)
++        result = self.model.put_config(self.table_name, key, config)
++        self._local_cache[key] = config
++        return result
+ 
+ 
+ class BenchmarkCache(Cache):
+diff --git a/src/flag_gems/utils/models/sql.py b/src/flag_gems/utils/models/sql.py
+index c06adbe661a404a496f3d2303b0bf50ef2780b89..284d2a11c1f14e7859bc0fd6b9efca0a59faf7e9 100644
+--- a/src/flag_gems/utils/models/sql.py
++++ b/src/flag_gems/utils/models/sql.py
+@@ -145,7 +145,11 @@ class SQLPersistantModel(PersistantModel):
+         AutoBase: sqlalchemy.ext.automap.AutomapBase = (
+             sqlalchemy.ext.automap.automap_base()
+         )
+-        AutoBase.prepare(engine)
++        try:
++            sqlalchemy.Table(name, AutoBase.metadata, autoload_with=engine)
++        except sqlalchemy.exc.NoSuchTableError:
++            return None
++        AutoBase.prepare()
+         ModelCls: Optional[Type[Base]] = AutoBase.classes.get(name)
+         return ModelCls
+ 
+@@ -235,7 +239,7 @@ class SQLPersistantModel(PersistantModel):
+                     # DuplicateObject (42710): e.g. type "xxx" already exists
+                     if 'type "' not in err_msg or '" already exists' not in err_msg:
+                         raise
+-            self.sql_model_pool[name] = ModelCls
++            self.sql_model_pool[short_name] = ModelCls
+             return ModelCls
+ 
+     @override
+diff --git a/tests/test_iluvatar_mm_silu_mul.py b/tests/test_iluvatar_mm_silu_mul.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1c81f6d642a104e7e071f49d07e8c93aeb6581f
+--- /dev/null
++++ b/tests/test_iluvatar_mm_silu_mul.py
+@@ -0,0 +1,55 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import pytest
++import torch
++import torch.nn.functional as F
++
++import flag_gems
++from flag_gems.runtime.backend._iluvatar.fused.mm_silu_mul import (
++    _TILE_PACKED,
++    _tile_packed_weights,
++    mm_silu_mul,
++)
++
++
++@pytest.mark.skipif(flag_gems.vendor_name != "iluvatar", reason="Iluvatar only")
++@pytest.mark.parametrize("M", [64, 2111])
++def test_mm_silu_mul_matches_unfused_reference(M):
++    K, N = 2048, 6144
++    torch.manual_seed(20261103 + M)
++    a = torch.randn(M, K, dtype=torch.bfloat16, device=flag_gems.device) * (K ** -0.5)
++    b = torch.randn(2 * N, K, dtype=torch.bfloat16, device=flag_gems.device).t() * (K ** -0.5)
++    reference = F.silu(torch.mm(a, b[:, :N])) * torch.mm(a, b[:, N:])
++
++    result = mm_silu_mul(a, b)
++
++    assert result.shape == (M, N)
++    assert torch.isfinite(result).all()
++    torch.testing.assert_close(result, reference, rtol=0.05, atol=0.05)
++
++
++def test_tile_packed_weights_are_cached_once():
++    _TILE_PACKED.clear()
++    b = torch.randn(32, 512, dtype=torch.bfloat16)
++
++    gate_first, up_first = _tile_packed_weights(b)
++    gate_second, up_second = _tile_packed_weights(b)
++
++    assert gate_first is gate_second
++    assert up_first is up_second
++    assert gate_first.shape == (1, 2, 128, 32)
++    assert torch.equal(gate_first[0, 0], b[:, :128].t())
++    assert torch.equal(up_first[0, 0], b[:, 256:384].t())
++    assert len(_TILE_PACKED) == 1
+diff --git a/tests/test_libentry.py b/tests/test_libentry.py
+index d6d7f23a13b3e025524eca1ca2ff9dd16df81d63..246e249f056f544e7a41df9ace875587f49d0a58 100644
+--- a/tests/test_libentry.py
++++ b/tests/test_libentry.py
+@@ -1830,3 +1830,67 @@ def test_libcache_concurrent_write_on_signal():
+                 cache_path.unlink()
+             except sqlite3.Error:
+                 pass
++
++
++class _ConfigModel:
++    def __init__(self):
++        self.values = {}
++        self.calls = 0
++
++    def get_config(self, name, key):
++        self.calls += 1
++        return self.values.get((name, key))
++
++    def put_config(self, name, key, config):
++        self.values[(name, key)] = config
++
++
++def test_config_cache_local_hits_missing_and_set(monkeypatch):
++    monkeypatch.delenv("FLAGGEMS_CONFIG_CACHE_LOCAL", raising=False)
++    model = _ConfigModel()
++    cache = libentry_mod.ConfigCache("ops", model)
++    key = (64, 2048)
++    config = triton.Config({}, num_warps=1)
++    model.put_config("ops", key, config)
++
++    assert cache.get(key) is config
++    assert cache.get(key) is config
++    assert model.calls == 1
++
++    missing = (128, 2048)
++    assert cache.get(missing) is None
++    assert cache.get(missing) is None
++    assert model.calls == 2
++
++    updated = triton.Config({}, num_warps=2)
++    cache[key] = updated
++    assert cache.get(key) is updated
++    assert model.calls == 2
++
++    monkeypatch.setenv("FLAGGEMS_CONFIG_CACHE_LOCAL", "0")
++    assert cache.get(key) is updated
++    assert model.calls == 3
++
++
++def test_sql_model_loads_requested_table(tmp_path):
++    import sqlalchemy
++    from flag_gems.utils.models.sql import SQLPersistantModel
++
++    engine = sqlalchemy.create_engine(f"sqlite:///{tmp_path / 'configs.db'}")
++    with engine.begin() as conn:
++        conn.execute(sqlalchemy.text(
++            "CREATE TABLE wanted (key_0 INTEGER PRIMARY KEY, num_warps INTEGER)"
++        ))
++        conn.execute(sqlalchemy.text(
++            "INSERT INTO wanted (key_0, num_warps) VALUES (64, 4)"
++        ))
++        conn.execute(sqlalchemy.text(
++            "CREATE TABLE unrelated (key_0 INTEGER PRIMARY KEY)"
++        ))
++
++    model = SQLPersistantModel.build_sql_model_by_db("wanted", engine)
++    assert model is not None
++    assert model.__table__.name == "wanted"
++    with sqlalchemy.orm.Session(engine) as session:
++        assert session.get(model, {"key_0": 64}).num_warps == 4
++    assert SQLPersistantModel.build_sql_model_by_db("missing", engine) is None
+diff --git a/tests/test_paged_decode_attention.py b/tests/test_paged_decode_attention.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbafc73b3956bff383a4e338dfdb97092cf11db7
+--- /dev/null
++++ b/tests/test_paged_decode_attention.py
+@@ -0,0 +1,122 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Accuracy and batch-invariance tests for fused.paged_decode_attention.
++
++Batch invariance: every (seq, kv_head, segment) is processed independently and
++the segment length only depends on that sequence's ``seq_lens``, so a sequence
++must produce the *same bits* no matter which other sequences share the batch.
++That property is what makes the operator reproducible in serving and keeps A/B
++comparisons clean; it is asserted here bitwise.
++"""
++
++import pytest
++import torch
++
++import flag_gems
++from flag_gems.fused import paged_decode_attention
++
++from . import accuracy_utils as utils
++
++HQ, HKV, D, BS = 16, 2, 128, 16
++
++
++def _make_cache(num_pages, dtype, device):
++    k = torch.randn(num_pages, BS, HKV, D, dtype=dtype, device=device) * 0.1
++    v = torch.randn(num_pages, BS, HKV, D, dtype=dtype, device=device) * 0.1
++    return k, v
++
++
++def _ref(q, k_cache, v_cache, block_table, seq_lens, scale):
++    """fp32 reference: gather pages per sequence, GQA softmax, weighted sum."""
++    B, _, _ = q.shape
++    gqa = HQ // HKV
++    outs = []
++    for b in range(B):
++        n = int(seq_lens[b])
++        nblk = (n + BS - 1) // BS
++        pages = block_table[b, :nblk].long()
++        kk = k_cache[pages].reshape(-1, HKV, D)[:n].float()
++        vv = v_cache[pages].reshape(-1, HKV, D)[:n].float()
++        qg = q[b].float().view(HKV, gqa, D)
++        s = torch.einsum("hgd,khd->hgk", qg, kk) * scale
++        p = torch.softmax(s, dim=-1)
++        outs.append(torch.einsum("hgk,khd->hgd", p, vv).reshape(HQ, D))
++    return torch.stack(outs)
++
++
++@pytest.mark.paged_decode_attention
++@pytest.mark.parametrize("kv_len", [1024, 4096])
++@pytest.mark.parametrize("ragged", [False, True])
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_paged_decode_attention_accuracy(kv_len, ragged, dtype):
++    device = flag_gems.device
++    B = 8
++    torch.manual_seed(0)
++    nblk = kv_len // BS
++    k_cache, v_cache = _make_cache(B * nblk, dtype, device)
++    block_table = torch.arange(B * nblk, dtype=torch.int32,
++                               device=device).view(B, nblk).contiguous()
++    lens = torch.full((B,), kv_len, dtype=torch.int32, device=device)
++    if ragged:
++        lens = (lens - torch.randint(0, 64, (B,), device=device).to(torch.int32))
++    q = torch.randn(B, HQ, D, dtype=dtype, device=device)
++    scale = D ** -0.5
++    out = torch.empty_like(q)
++
++    paged_decode_attention(q, k_cache, v_cache, out, block_table, lens, scale,
++                           num_segments=32, block_n=BS, num_warps=1)
++    torch.cuda.synchronize()
++
++    ref = _ref(q, k_cache, v_cache, block_table, lens, scale)
++    utils.gems_assert_close(out, ref, dtype, atol=2e-2)
++
++
++@pytest.mark.paged_decode_attention
++def test_paged_decode_attention_batch_invariant():
++    """Same sequences, different batch compositions -> bitwise identical rows."""
++    device = flag_gems.device
++    dtype = torch.bfloat16
++    B, max_kv = 12, 2048
++    torch.manual_seed(1)
++    nblk = max_kv // BS
++    k_cache, v_cache = _make_cache(B * nblk, dtype, device)
++    block_table = torch.arange(B * nblk, dtype=torch.int32,
++                               device=device).view(B, nblk).contiguous()
++    # ragged lengths so segment boundaries differ per sequence
++    lens = torch.tensor([max_kv - 137 * i for i in range(B)],
++                        dtype=torch.int32, device=device)
++    q = torch.randn(B, HQ, D, dtype=dtype, device=device)
++    scale = D ** -0.5
++
++    def run(idx):
++        idx_t = torch.tensor(idx, dtype=torch.long, device=device)
++        qs = q.index_select(0, idx_t)
++        bt = block_table.index_select(0, idx_t)
++        sl = lens.index_select(0, idx_t)
++        out = torch.empty_like(qs)
++        paged_decode_attention(qs, k_cache, v_cache, out, bt, sl, scale,
++                               num_segments=32, block_n=BS, num_warps=1)
++        torch.cuda.synchronize()
++        return out
++
++    full = run(list(range(B)))
++    # batch of one, two mid-size batches, and a permuted full batch
++    for idx in ([0], [B - 1], [3, 7, 11], list(range(B // 2)),
++                list(reversed(range(B)))):
++        out = run(idx)
++        back = run(idx)  # same composition twice: must be deterministic too
++        for row, seq in enumerate(idx):
++            utils.gems_assert_equal(out[row], full[seq])
++            utils.gems_assert_equal(back[row], out[row])

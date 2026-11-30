@@ -1,0 +1,342 @@
+{
+  "j2026113": {
+    "sources": {
+      "plugin": {
+        "pr": 797,
+        "head": "35d5255da74a4222a37ad307782f9c8196fa821e",
+        "author": "RA1ha2"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/j2026113/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "25956e2e2a47b0eefd53dc230f1ed9f40b2b8a4e0712b08a8d71c98a0601a68b"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/j2026113/runtime-overlays.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "17843a3db012b599da190283712459710fbba2ecdc75ecf6b88b7fe749ec1d1c"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/j2026113/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "25956e2e2a47b0eefd53dc230f1ed9f40b2b8a4e0712b08a8d71c98a0601a68b"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/j2026113/runtime-overlays.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "17843a3db012b599da190283712459710fbba2ecdc75ecf6b88b7fe749ec1d1c"
+        }
+      }
+    }
+  },
+  "xioshark": {
+    "sources": {
+      "plugin": {
+        "pr": 821,
+        "head": "2907e357e776694db6f718ceeaba98c96e3d3cf1",
+        "author": "Xio-Shark"
+      },
+      "flaggems": {
+        "embedded_path": "patches/flagos-2026-s2/FlagGems-xioshark-s2.patch"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/xioshark/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "e7ff8e83e271b40373c47d41b22722d5663a464734117ae2669102f664b6dd3b"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/xioshark/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "f814e190facfd25bc6fb534f35ef1ed00ccfe942f6e8dfed5c53b094f7f9f311"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/xioshark/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "e7ff8e83e271b40373c47d41b22722d5663a464734117ae2669102f664b6dd3b"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/xioshark/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "f814e190facfd25bc6fb534f35ef1ed00ccfe942f6e8dfed5c53b094f7f9f311"
+        }
+      }
+    }
+  },
+  "XLANG2026": {
+    "sources": {
+      "plugin": {
+        "pr": 822,
+        "head": "300bf58e4983b25446d9a468c6ae913dde348c0e",
+        "author": "xy200303"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/XLANG2026/iluvatar.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "4befb83090c388d169b996b54eb2b11270ee1eaaa99af11fa890f9d217598cc0"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/XLANG2026/iluvatar.patch",
+          "base": "4df52d9168ac55c1c1061cefb4638c570292d896",
+          "sha256": "afd44f1ac5acf61f62ad0da9c1b64fda3e6cc0322da55d83d7877666a22bd4fd"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/XLANG2026/metax.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "5c9d40a236014dba71e619cced306a40e45b4e9ea4cf8692b1551fd44d4ae4a5"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/XLANG2026/metax.patch",
+          "base": "4df52d9168ac55c1c1061cefb4638c570292d896",
+          "sha256": "c8650561527e46321137bfeb5772eca729dd164a5c142a0191ac352c8b66430a"
+        }
+      }
+    }
+  },
+  "DPXFLY": {
+    "sources": {
+      "plugin": {
+        "pr": 823,
+        "head": "81861cd6255fc8ffbb0a101a77ec9a5c1c61e51e",
+        "author": "flycalm"
+      },
+      "flaggems": {
+        "pr": 10557,
+        "head": "d9acaeea4faa24e2a5153fa359e3bb6b0167cde6",
+        "merge_base": "584954cf036cb87dd03f42c2efffe51ebc243e22"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/DPXFLY/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "3cae5c8a70328c85a7a044185cea2b3a12fd09cb0e8332b416cea19bb321193e"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/DPXFLY/flaggems.patch",
+          "base": "584954cf036cb87dd03f42c2efffe51ebc243e22",
+          "sha256": "ab19b4ee2e82fe8fdaa3ba08085dec7613c0c4fa7130d7990f80e3a91856f7b8"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/DPXFLY/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "3cae5c8a70328c85a7a044185cea2b3a12fd09cb0e8332b416cea19bb321193e"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/DPXFLY/flaggems.patch",
+          "base": "584954cf036cb87dd03f42c2efffe51ebc243e22",
+          "sha256": "ab19b4ee2e82fe8fdaa3ba08085dec7613c0c4fa7130d7990f80e3a91856f7b8"
+        }
+      }
+    }
+  },
+  "platinum": {
+    "sources": {
+      "plugin": {
+        "pr": 824,
+        "head": "efc3d4b7a78c654f8e481a53289794ba2c7ed325",
+        "author": "typing233"
+      },
+      "flaggems": {
+        "embedded_path": "patches/flaggems_v5.3.5_platinum.patch"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/platinum/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "399d165439483d663a8c39846d6a416eea76876abebd40876a14aeedb7589971"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/platinum/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "5e5ac7cc124a5ddaa515465bbe7bf1979a477fd5a1ecd80dacc872d7810d92c4"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/platinum/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "399d165439483d663a8c39846d6a416eea76876abebd40876a14aeedb7589971"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/platinum/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "5e5ac7cc124a5ddaa515465bbe7bf1979a477fd5a1ecd80dacc872d7810d92c4"
+        }
+      }
+    }
+  },
+  "lxyIsVibing": {
+    "sources": {
+      "plugin": {
+        "pr": 825,
+        "head": "ca321202d0aae801796e46090b9ec5522191408f",
+        "author": "LPLS1zhang"
+      },
+      "flaggems": {
+        "embedded_path": "patches/flaggems_s2_lxyIsVibing.patch"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/lxyIsVibing/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "85550d1b932db4487242ccd8c5a8690c01b5011559fbd9320ccf2890ce73148b"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/lxyIsVibing/flaggems.patch",
+          "base": "4df52d9168ac55c1c1061cefb4638c570292d896",
+          "sha256": "3bd6ecd93fddf7e13bd102c435301c074914851d6d7d503f24c969e18bffaeeb"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/lxyIsVibing/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "85550d1b932db4487242ccd8c5a8690c01b5011559fbd9320ccf2890ce73148b"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/lxyIsVibing/flaggems.patch",
+          "base": "4df52d9168ac55c1c1061cefb4638c570292d896",
+          "sha256": "3bd6ecd93fddf7e13bd102c435301c074914851d6d7d503f24c969e18bffaeeb"
+        }
+      }
+    }
+  },
+  "heyewuyue": {
+    "sources": {
+      "plugin": {
+        "pr": 827,
+        "head": "d7bf9cb6f3ff95f2557720aa9663bae57ec0234e",
+        "author": "heyew"
+      },
+      "flaggems": {
+        "embedded_path": "patches/flaggems_s2_heyewuyue.patch"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/heyewuyue/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "dbb9235dd460d87742615f18598e4fa809235b07ff91aff64791116a13f48274"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/heyewuyue/flaggems.patch",
+          "base": "4df52d9168ac55c1c1061cefb4638c570292d896",
+          "sha256": "a87f453a1f226bd33a838dd16a6b7b6ef55583ba7bc7a83b801602e3d51fed67"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/heyewuyue/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "dbb9235dd460d87742615f18598e4fa809235b07ff91aff64791116a13f48274"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/heyewuyue/flaggems.patch",
+          "base": "4df52d9168ac55c1c1061cefb4638c570292d896",
+          "sha256": "a87f453a1f226bd33a838dd16a6b7b6ef55583ba7bc7a83b801602e3d51fed67"
+        }
+      }
+    }
+  },
+  "EchoStone": {
+    "sources": {
+      "plugin": {
+        "pr": 828,
+        "head": "cb3b479b8e4e42b32c9828b3f869d6ee45bfb4da",
+        "author": "Ke-Wng"
+      },
+      "flaggems": {
+        "pr": 10577,
+        "head": "902ca81cf94bba213803b06d0e4bb96c08b3eae2",
+        "merge_base": "a7620cc191a0b42e040194622c5758b22a7a25dc"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/EchoStone/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "c8b49941a4cafcb0bbd06c7f44ef29a616233b6d800996670f71210590ea3d5a"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/EchoStone/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "2b4481e98013d598ea0ca9f7f6779d9e8749a9721583b87e7c335cc3aa73f7ea"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/EchoStone/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "c8b49941a4cafcb0bbd06c7f44ef29a616233b6d800996670f71210590ea3d5a"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/EchoStone/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "2b4481e98013d598ea0ca9f7f6779d9e8749a9721583b87e7c335cc3aa73f7ea"
+        }
+      }
+    }
+  },
+  "starwing": {
+    "sources": {
+      "plugin": {
+        "pr": 831,
+        "head": "45e6247c1e0639f3c49130ac2f883a365a9eff26",
+        "author": "seuclkzsd"
+      },
+      "flaggems": {
+        "embedded_path": "patches/flaggems_v5.3.5_starwing.patch"
+      }
+    },
+    "variants": {
+      "iluvatar": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/starwing/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "8271f9c8e461bc1c9c9e6bb0e66a5b7d53f68571f91412958da511a6e8acecc1"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/starwing/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "4ff670d3f0f52eb9aff06620639ac395483996132e1fbda89229b9bf858c0ae3"
+        }
+      },
+      "metax": {
+        "plugin": {
+          "path": "submissions/minicpm5-s2/starwing/plugin.patch",
+          "base": "13eb9be69ecc5b5ca4f79c44e9ee40081eaa1bf0",
+          "sha256": "8271f9c8e461bc1c9c9e6bb0e66a5b7d53f68571f91412958da511a6e8acecc1"
+        },
+        "flaggems": {
+          "path": "submissions/minicpm5-s2/starwing/flaggems.patch",
+          "base": "a7620cc191a0b42e040194622c5758b22a7a25dc",
+          "sha256": "4ff670d3f0f52eb9aff06620639ac395483996132e1fbda89229b9bf858c0ae3"
+        }
+      }
+    }
+  }
+}

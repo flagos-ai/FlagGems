@@ -1,0 +1,2 @@
+*.patch -text -whitespace
+sources.json text eol=lf

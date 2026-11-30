@@ -1,0 +1,872 @@
+diff --git a/src/flag_gems/ops/exponential_.py b/src/flag_gems/ops/exponential_.py
+index dd1397b191fd61f091db1fd1214a809743f4c230..4cab8ebbdf7c1179255d2c30bbb0e56739a662b2 100644
+--- a/src/flag_gems/ops/exponential_.py
++++ b/src/flag_gems/ops/exponential_.py
+@@ -111,19 +111,26 @@ def fused_exponential_kernel_f32_unroll8(
+ ):
+     philox_seed = philox_seed.to(tl.int64)
+     philox_offset = philox_offset.to(tl.int64)
+-    c0 = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
+-    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+-
+     pid = tl.program_id(0)
+-    block_start = pid * BLOCK
+-    offsets = block_start + tl.arange(0, BLOCK)
+-
+-    c0_first = c0 + offsets * 4
+-    c0_second = c0_first + BLOCK * 4
+-    z = c0_first * 0
+-
+-    r0_0, r1_0, r2_0, r3_0 = tl.philox(philox_seed, c0_first, c1, z, z)
+-    r0_1, r1_1, r2_1, r3_1 = tl.philox(philox_seed, c0_second, c1, z, z)
++    lanes = tl.arange(0, BLOCK).to(tl.int64)
++    # Each Philox counter supplies four outputs. The two BLOCK-sized groups
++    # use adjacent ranges across CTAs. Keep arithmetic wide until after adding
++    # the offset so carry crosses from c0 into c1.
++    full_counter = philox_offset + pid.to(tl.int64) * (BLOCK * 2) + lanes
++    second_counter = full_counter + BLOCK
++    c0_first = (full_counter & 0xFFFFFFFF).to(tl.uint32)
++    c1_first = (full_counter >> 32).to(tl.uint32)
++    c0_second = (second_counter & 0xFFFFFFFF).to(tl.uint32)
++    c1_second = (second_counter >> 32).to(tl.uint32)
++    z_first = c0_first * 0
++    z_second = c0_second * 0
++
++    r0_0, r1_0, r2_0, r3_0 = tl.philox(
++        philox_seed, c0_first, c1_first, z_first, z_first
++    )
++    r0_1, r1_1, r2_1, r3_1 = tl.philox(
++        philox_seed, c0_second, c1_second, z_second, z_second
++    )
+ 
+     y0_0 = transform_exponential_f32(uint_to_uniform_float(r0_0), inv_lambd, eps_minus)
+     y1_0 = transform_exponential_f32(uint_to_uniform_float(r1_0), inv_lambd, eps_minus)
+@@ -327,7 +334,9 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
+     else:
+         UNROLL = 8
+         grid = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
+-        increment = triton.cdiv(N, UNROLL)
++        # Reserve the full output length in counter space; the unroll8 kernel
++        # uses a non-overlapping 64-bit counter range across CTAs.
++        increment = N
+         philox_seed, philox_offset = philox_backend_seed_offset(
+             increment, generator=generator
+         )
+diff --git a/src/flag_gems/ops/index.py b/src/flag_gems/ops/index.py
+index 807bd38b4c4f3a48093e2800b2570af6d4b1811f..885035ac91d3b1fc2af0caac24d0eb5e9c8577c0 100644
+--- a/src/flag_gems/ops/index.py
++++ b/src/flag_gems/ops/index.py
+@@ -196,6 +196,19 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
+     return code
+ 
+ 
++def _index_config_pool_key(configs):
++    """Include emitted tile configurations in the generated-kernel cache key."""
++    return "_".join(
++        f"m{config.kwargs['BLOCK_SIZE0']}n{config.kwargs['BLOCK_SIZE1']}"
++        f"w{config.num_warps}s{config.num_stages}"
++        for config in configs
++    )
++
++
++def _uses_runtime_row_count(inp, start_dim, indices_len):
++    return inp.ndim == 2 and start_dim == 0 and indices_len == 1
++
++
+ def generate_index_kernel(
+     inp_rank, indices_len, index_rank, kernel_name: str, code: IndentedBuffer
+ ):
+@@ -416,6 +429,7 @@ def generate_index_linearized_kernel(
+     configs,
+     kernel_name: str,
+     code: IndentedBuffer,
++    runtime_row_count=False,
+ ):
+     """Generate a kernel for contiguous input with adjacent tensor indices."""
+ 
+@@ -425,6 +439,12 @@ def generate_index_linearized_kernel(
+         _volume(indexed_dims[pos + 1 :]) for pos in range(len(indexed_dims))
+     ]
+     suffix_size = _volume(inp_shape[start_dim + indices_len :])
++    if runtime_row_count:
++        # The optimized x[idx, :] path should reuse one kernel across changing
++        # batch/token row counts. Preserve the exact bounds/negative-index
++        # semantics while keeping the row count out of generated source.
++        indexed_dims[0] = "row_count"
++        indexed_volume = "row_count"
+ 
+     code.writeline("@libentry()")
+     code.writeline("@libtuner(")
+@@ -435,7 +455,10 @@ def generate_index_linearized_kernel(
+         code.writeline("warmup=5,")
+         code.writeline("rep=10,")
+     code.writeline(")")
+-    code.writeline("@triton.jit")
++    if runtime_row_count:
++        code.writeline('@triton.jit(do_not_specialize=["row_count"])')
++    else:
++        code.writeline("@triton.jit")
+     code.writeline(f"def {kernel_name}(")
+     with code.indent():
+         args = ["input_ptr,"]
+@@ -444,6 +467,10 @@ def generate_index_linearized_kernel(
+             "out_ptr,",
+             "M,",
+             "N,",
++        ]
++        if runtime_row_count:
++            args += ["row_count,"]
++        args += [
+             "BLOCK_SIZE0: tl.constexpr,",
+             "BLOCK_SIZE1: tl.constexpr,",
+         ]
+@@ -513,6 +540,7 @@ def generate_index_linearized_wrapper(
+     wrapper_name: str,
+     kernel_name: str,
+     code: IndentedBuffer,
++    runtime_row_count=False,
+ ):
+     prefix_size = _volume(inp_shape[:start_dim])
+     suffix_size = _volume(inp_shape[start_dim + indices_len :])
+@@ -522,6 +550,8 @@ def generate_index_linearized_wrapper(
+         code.writeline("M = indices[0].numel()")
+         code.writeline(f"P = {prefix_size}")
+         code.writeline(f"N = {suffix_size}")
++        if runtime_row_count:
++            code.writeline("row_count = input.shape[0]")
+         code.newline()
+         # Match the kernel axes: prefix, flattened index elements, suffix.
+         code.writeline("grid = lambda meta: (")
+@@ -536,6 +566,8 @@ def generate_index_linearized_wrapper(
+             args = ["input,"]
+             args += [f"indices[{i}]," for i in range(indices_len)]
+             args += ["out,", "M,", "N,"]
++            if runtime_row_count:
++                args += ["row_count,"]
+             code.writelines(args)
+         code.writeline(")")
+         code.writeline("return input")
+@@ -549,6 +581,7 @@ def generate_linearized_code(
+     wrapper_name: str,
+     kernel_name: str,
+     code: IndentedBuffer,
++    configs=None,
+ ):
+     inp = inputs[0]
+     start_dim = int(inputs[1])
+@@ -556,7 +589,9 @@ def generate_linearized_code(
+     indices_len = len(tensor_indices)
+     if indices_len == 0:
+         raise ValueError("At least one non-None index tensor is required")
+-    configs = _index_candidate_configs(inp, start_dim, indices_len, tensor_indices)
++    if configs is None:
++        configs = _index_candidate_configs(inp, start_dim, indices_len, tensor_indices)
++    runtime_row_count = _uses_runtime_row_count(inp, start_dim, indices_len)
+     code = generate_imports(code)
+     generate_index_linearized_kernel(
+         tuple(inp.shape),
+@@ -565,6 +600,7 @@ def generate_linearized_code(
+         configs,
+         kernel_name,
+         code,
++        runtime_row_count=runtime_row_count,
+     )
+     generate_index_linearized_wrapper(
+         tuple(inp.shape),
+@@ -573,6 +609,7 @@ def generate_linearized_code(
+         wrapper_name,
+         kernel_name,
+         code,
++        runtime_row_count=runtime_row_count,
+     )
+     return code
+ 
+@@ -584,11 +621,10 @@ class LinearizedAdjacentIndexFunction:
+         self.pid = os.getpid()
+         self.overloads: Mapping[str, Callable] = {}
+ 
+-    def __call__(self, *args, **kwargs):
+-        inp, start_dim, tensor_indices, out = args
++    def __call__(self, inp, start_dim, tensor_indices, out, configs=None, **kwargs):
+         full_args = (inp, start_dim, tensor_indices)
+ 
+-        key = self.arg_key(*full_args)
++        key = self.arg_key(*full_args, configs=configs)
+         if key in self.overloads:
+             overload = self.overloads[key]
+         else:
+@@ -598,6 +634,7 @@ class LinearizedAdjacentIndexFunction:
+                 "_index_linearized_wrapper",
+                 "_index_linearized_jit_function",
+                 code,
++                configs=configs,
+             )
+ 
+             file_name = f"index_linearized_{key}.py"
+@@ -614,15 +651,28 @@ class LinearizedAdjacentIndexFunction:
+             overload = getattr(m, "_index_linearized_wrapper")
+             self.overloads[key] = overload
+ 
+-        return overload(*args)
++        return overload(inp, start_dim, tensor_indices, out)
+ 
+-    def arg_key(self, *args, **kwargs):
++    def arg_key(self, *args, configs=None, **kwargs):
+         inp, start_dim, tensor_indices = args[0], int(args[1]), args[2]
+-        inp_shape = "_".join(str(int(dim)) for dim in inp.shape)
+         indices_len = len(tensor_indices)
+         index_len = int(tensor_indices[0].numel()) if tensor_indices else 0
+         suffix_size = _volume(inp.shape[start_dim + indices_len :])
+         index_bucket, suffix_bucket = _shape_bucket(index_len, suffix_size)
++        if _uses_runtime_row_count(inp, start_dim, indices_len):
++            if configs is None:
++                configs = _index_candidate_configs(
++                    inp, start_dim, indices_len, tensor_indices
++                )
++            config_pool_key = _index_config_pool_key(configs)
++            return (
++                f"inp_rows_runtime_cols_{int(inp.shape[1])}_start_dim_{start_dim}_"
++                f"indices_len_{indices_len}_"
++                f"dtype_{str(inp.dtype).replace('.', '_')}_"
++                f"m_{index_bucket}_n_{suffix_bucket}_configs_{config_pool_key}"
++            )
++
++        inp_shape = "_".join(str(int(dim)) for dim in inp.shape)
+         return (
+             f"inp_shape_{inp_shape}_start_dim_{start_dim}_"
+             f"indices_len_{indices_len}_"
+@@ -666,7 +716,7 @@ def _linearized_adjacent_index_configs(inp, indices):
+     return _index_candidate_configs(inp, start_dim, len(tensor_indices), tensor_indices)
+ 
+ 
+-def _run_linearized_adjacent_index(inp, indices):
++def _run_linearized_adjacent_index(inp, indices, configs):
+     tensor_index_dims = _tensor_index_dims(indices)
+     start_dim = tensor_index_dims[0]
+     tensor_indices = [indices[dim] for dim in tensor_index_dims]
+@@ -683,7 +733,7 @@ def _run_linearized_adjacent_index(inp, indices):
+ 
+     # The generated kernel assumes contiguous index tensors and contiguous input.
+     tensor_indices = [idx.contiguous() for idx in tensor_indices]
+-    _linearized_adjacent_index_func(inp, start_dim, tensor_indices, out)
++    _linearized_adjacent_index_func(inp, start_dim, tensor_indices, out, configs)
+     return out.contiguous()
+ 
+ 
+@@ -793,7 +843,7 @@ def index(inp, indices):
+         else []
+     )
+     if adjacent_index_configs:
+-        return _run_linearized_adjacent_index(inp, indices)
++        return _run_linearized_adjacent_index(inp, indices, adjacent_index_configs)
+ 
+     # Transpose if not contiguous OR starts with None (and has tensor indices)
+     need_post_process = False
+diff --git a/src/flag_gems/ops/mul.py b/src/flag_gems/ops/mul.py
+index 1b1457e67d81c8fcc82e4a2ea94bb33d2d1ba015..41534e74b333bc0282928ea786c3ec3781a50f37 100644
+--- a/src/flag_gems/ops/mul.py
++++ b/src/flag_gems/ops/mul.py
+@@ -52,11 +52,13 @@ def mul_broadcast_get_configs():
+     ]
+ 
+ 
++# Restore outputs during tuning: mul_ and out= can alias the inputs.
+ @libentry()
+ @libtuner(
+     configs=mul_get_configs(),
+     key=["n_elements", "dtype"],
+     strategy=["align32", "default"],
++    restore_value=["output_ptr"],
+     warmup=5,
+     rep=5,
+     flagtune_op_name="mul",
+@@ -85,6 +87,7 @@ def mul_kernel(
+     configs=mul_get_configs(),
+     key=["n_elements", "dtype"],
+     strategy=["align32", "default"],
++    restore_value=["output_ptr"],
+     warmup=5,
+     rep=5,
+     flagtune_op_name="mul",
+@@ -112,6 +115,7 @@ def mul_scalar_kernel(
+     configs=mul_broadcast_get_configs(),
+     key=["n_elements", "n_cols", "dtype"],
+     strategy=["align32", "default", "default"],
++    restore_value=["out_ptr"],
+     warmup=5,
+     rep=5,
+     flagtune_op_name="mul",
+@@ -149,6 +153,7 @@ def mul_broadcast_2d_kernel(
+     configs=mul_broadcast_get_configs(),
+     key=["n_elements", "dtype"],
+     strategy=["align32", "default"],
++    restore_value=["out_ptr"],
+     warmup=5,
+     rep=5,
+     flagtune_op_name="mul",
+@@ -194,6 +199,7 @@ def mul_generic_nd_kernel(
+     configs=mul_broadcast_get_configs(),
+     key=["n_elements", "dtype"],
+     strategy=["align32", "default"],
++    restore_value=["out_ptr"],
+     warmup=5,
+     rep=5,
+     flagtune_op_name="mul",
+@@ -240,6 +246,7 @@ def mul_generic_nd_runtime_meta_kernel(
+     configs=mul_broadcast_get_configs(),
+     key=["n_elements", "dtype"],
+     strategy=["align32", "default"],
++    restore_value=["out_r_ptr", "out_i_ptr"],
+     warmup=5,
+     rep=5,
+     flagtune_op_name="mul",
+@@ -301,6 +308,7 @@ def mul_complex_generic_nd_kernel(
+     configs=mul_broadcast_get_configs(),
+     key=["n_elements", "dtype"],
+     strategy=["align32", "default"],
++    restore_value=["out_r_ptr", "out_i_ptr"],
+     warmup=5,
+     rep=5,
+     flagtune_op_name="mul",
+diff --git a/src/flag_gems/ops/sort.py b/src/flag_gems/ops/sort.py
+index c0b440f8baa5cd5feaf67c6efbbf888dc5a5bf1b..9baca3d889fcc7253558198741086e07edd50b0a 100644
+--- a/src/flag_gems/ops/sort.py
++++ b/src/flag_gems/ops/sort.py
+@@ -24,6 +24,18 @@ from flag_gems.utils import libentry
+ 
+ logger = logging.getLogger(__name__)
+ 
++_USE_HISTOGRAM_INTRINSIC = False
++
++
++def set_histogram_intrinsic(enabled: bool) -> None:
++    """Set the default histogram implementation used by :func:`radix_sort`.
++
++    The default deliberately remains disabled. Device-specific callers should
++    enable it only after checking exact sort results and full-sort latency.
++    """
++    global _USE_HISTOGRAM_INTRINSIC
++    _USE_HISTOGRAM_INTRINSIC = bool(enabled)
++
+ 
+ def unwrap_if_constexpr(o):
+     return o.value if isinstance(o, tl.constexpr) else o
+@@ -155,6 +167,57 @@ def compute_global_hist_kernel(
+             )
+ 
+ 
++@triton.jit
++def _radix_histogram_intrinsic(
++    arr_ptr,
++    out_ptr,
++    num_passes,
++    m,
++    n,
++    tiles_n_per_cta,
++    TILE_N: tl.constexpr,
++    num_bits_per_pass: tl.constexpr,
++    descending: tl.constexpr,
++):
++    """Count one radix pass per CTA using Triton's local histogram primitive.
++
++    Out-of-range lanes map to bin ``r``. The intrinsic has ``2 * r`` bins so
++    the sentinel is valid on Triton versions that do not support a histogram
++    mask argument; only the real ``r`` bins are atomically accumulated.
++    """
++    pid = tl.program_id(0)
++    pid_n = pid // m
++    pid_m = pid % m
++    pass_id = tl.program_id(1)
++
++    r: tl.constexpr = 1 << num_bits_per_pass
++    bfe_mask: tl.constexpr = r - 1
++    histogram_bins: tl.constexpr = 2 * r
++    cta_tile_n: tl.constexpr = TILE_N * tiles_n_per_cta
++    cta_n_start = cta_tile_n * pid_n
++    cta_n_end = tl.minimum(cta_n_start + cta_tile_n, n)
++    bit_offset = pass_id * num_bits_per_pass
++
++    acc = tl.zeros((histogram_bins,), dtype=tl.int32)
++    for n_start in range(cta_n_start, cta_n_end, TILE_N):
++        n_offsets = n_start + tl.arange(0, TILE_N)
++        mask = n_offsets < cta_n_end
++        arr = tl.load(arr_ptr + pid_m * n + n_offsets, mask=mask, other=0)
++        arr = convert_to_uint_preverse_order(arr, descending)
++        key = ((arr >> bit_offset) & bfe_mask).to(tl.int32)
++        key = tl.where(mask, key, r)
++        acc += tl.histogram(key, histogram_bins).to(tl.int32)
++
++    bin_indices = tl.arange(0, histogram_bins)
++    out_offset = pid_m * num_passes * r + pass_id * r + bin_indices
++    tl.atomic_add(
++        out_ptr + out_offset,
++        acc,
++        mask=bin_indices < r,
++        sem="relaxed",
++    )
++
++
+ @triton.jit
+ def sweep(
+     arr_ptr,
+@@ -255,7 +318,7 @@ def sweep(
+             tl.store(associate_out_ptr + pid_m * N + pos, associate_arr, mask=matches)
+ 
+ 
+-def radix_sort(arr, k_bits=8, descending=False):
++def radix_sort(arr, k_bits=8, descending=False, *, use_histogram_intrinsic=None):
+     n = arr.shape[-1]
+     m = arr.numel() // n
+     assert n < (1 << 30), "we have not implemented 2**30 per launch"
+@@ -272,23 +335,48 @@ def radix_sort(arr, k_bits=8, descending=False):
+ 
+     grid_n = triton.cdiv(n, CTA_TILE_N)
+     grid_for_global_hist = (m * grid_n, 1, 1)
++    use_histogram_intrinsic = (
++        _USE_HISTOGRAM_INTRINSIC
++        if use_histogram_intrinsic is None
++        else bool(use_histogram_intrinsic)
++    )
++    # The optimized path is initially contracted only for the FP32, four-bit
++    # large-vocabulary sampler case. All other callers keep the old kernel.
++    use_histogram_intrinsic = (
++        use_histogram_intrinsic and dtype == torch.float32 and k_bits == 4 and n >= 1024
++    )
+ 
+     with torch_device_fn.device(arr.device):
+         global_hist = torch.zeros(
+             (m, n_passes, num_bins), device=arr.device, dtype=torch.int32
+         )
+-        compute_global_hist_kernel[grid_for_global_hist](
+-            arr,
+-            global_hist,
+-            n_passes,
+-            m,
+-            n,
+-            tiles_n_per_cta,
+-            TILE_N,
+-            TILE_R,
+-            k_bits,
+-            descending,
+-        )
++        if use_histogram_intrinsic:
++            _radix_histogram_intrinsic[(m * grid_n, n_passes)](
++                arr,
++                global_hist,
++                n_passes,
++                m,
++                n,
++                tiles_n_per_cta,
++                TILE_N,
++                k_bits,
++                descending,
++                num_warps=4,
++                num_stages=1,
++            )
++        else:
++            compute_global_hist_kernel[grid_for_global_hist](
++                arr,
++                global_hist,
++                n_passes,
++                m,
++                n,
++                tiles_n_per_cta,
++                TILE_N,
++                TILE_R,
++                k_bits,
++                descending,
++            )
+         ex_cumsum_bins = torch.cumsum(global_hist, -1) - global_hist
+         ex_cumsum_bins = ex_cumsum_bins.to(torch.uint32)
+ 
+diff --git a/src/flag_gems/runtime/backend/_iluvatar/heuristics_config_utils.py b/src/flag_gems/runtime/backend/_iluvatar/heuristics_config_utils.py
+index eeb2272a612ef9004aa9dadbad52e704c319e7eb..582b4d62f8544314c4ef8abfee1b52cccf7ffd99 100644
+--- a/src/flag_gems/runtime/backend/_iluvatar/heuristics_config_utils.py
++++ b/src/flag_gems/runtime/backend/_iluvatar/heuristics_config_utils.py
+@@ -94,6 +94,11 @@ def linear_heur_even_k(args):
+     return mm_heur_even_k(args)
+ 
+ 
++def linear_heur_num_stages(args):
++    # BF16 async staging produced unstable results; retain synchronous loads.
++    return 1 if args["input_ptr"].dtype == torch.bfloat16 else args["num_stages"]
++
++
+ def rand_heur_block(args):
+     if args["N"] <= 512:
+         return 512
+@@ -267,6 +272,7 @@ HEURISTICS_CONFIGS = {
+     },
+     "linear": {
+         "EVEN_K": linear_heur_even_k,
++        "num_stages": linear_heur_num_stages,
+     },
+     "rand": {
+         "BLOCK": rand_heur_block,
+diff --git a/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py b/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py
+index 5fefae2d956042ffd2482a0d5cbd181499e98c67..d16a56ae7a1b95b04e68370f056f1f9eb2aa7794 100644
+--- a/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py
++++ b/src/flag_gems/runtime/backend/_iluvatar/ops/mm.py
+@@ -62,16 +62,25 @@ def _to_tl_type(ty):
+ @triton.heuristics(
+     {
+         "EVEN_K": lambda args: args["K"] % (args["BLOCK_K"] * args["SPLIT_K"]) == 0,
+-        "UPGRADE": lambda args: math.ceil(
+-            (args["M"] * args["N"]) / (args["BLOCK_M"] * args["BLOCK_N"])
+-        ).bit_length()
+-        > 31,
+-        "UPGRADE_A_OFFS": lambda args: math.ceil(args["M"] * args["K"]).bit_length()
+-        > 31,
+-        "UPGRADE_B_OFFS": lambda args: math.ceil(args["K"] * args["N"]).bit_length()
+-        > 31,
+-        "UPGRADE_C_OFFS": lambda args: math.ceil(args["M"] * args["N"]).bit_length()
+-        > 31,
++        # BF16 async staging produced unstable tiles in compiled mm.out calls.
++        "num_stages": lambda args: (
++            1 if args["A"].dtype == torch.bfloat16 else args["num_stages"]
++        ),
++        "UPGRADE": lambda args: (
++            math.ceil(
++                (args["M"] * args["N"]) / (args["BLOCK_M"] * args["BLOCK_N"])
++            ).bit_length()
++            > 31
++        ),
++        "UPGRADE_A_OFFS": lambda args: (
++            math.ceil(args["M"] * args["K"]).bit_length() > 31
++        ),
++        "UPGRADE_B_OFFS": lambda args: (
++            math.ceil(args["K"] * args["N"]).bit_length() > 31
++        ),
++        "UPGRADE_C_OFFS": lambda args: (
++            math.ceil(args["M"] * args["N"]).bit_length() > 31
++        ),
+     }
+ )
+ @triton.jit
+diff --git a/src/flag_gems/runtime/backend/_metax/ops/mm.py b/src/flag_gems/runtime/backend/_metax/ops/mm.py
+index cd19518e5c87806599a2d597aa605f3b1c7a86ce..a2c038c08736d766840d025e1d33eb62136ae5e0 100644
+--- a/src/flag_gems/runtime/backend/_metax/ops/mm.py
++++ b/src/flag_gems/runtime/backend/_metax/ops/mm.py
+@@ -28,19 +28,124 @@ from flag_gems.utils import triton_lang_extension as ext
+ from flag_gems.utils.device_info import get_l2_cache_size, get_sm_count
+ 
+ logger = logging.getLogger(__name__)
++_MM_TUNING_BUCKETS = False
++_MM_LARGE_TILES_ENABLED = False
++_MM_NT_BASE_CONFIGS = None
++_MM_LARGE_TILE_CONFIGS = (
++    triton.Config(
++        {
++            "BLOCK_M": 128,
++            "BLOCK_N": 128,
++            "BLOCK_K": 64,
++            "pipeline": "basic",
++            "scenario": "",
++        },
++        num_warps=8,
++        num_stages=2,
++    ),
++    triton.Config(
++        {
++            "BLOCK_M": 256,
++            "BLOCK_N": 128,
++            "BLOCK_K": 32,
++            "pipeline": "basic",
++            "scenario": "",
++        },
++        num_warps=8,
++        num_stages=2,
++    ),
++)
+ EXPAND_CONFIG_FILENAME = os.path.normpath(
+     os.path.join(os.path.dirname(__file__), "..", "mm_metax_expand.yaml")
+ )
+ 
+ 
++def set_mm_tuning_buckets(enabled):
++    global _MM_TUNING_BUCKETS
++    _MM_TUNING_BUCKETS = bool(enabled)
++
++
++def _mm_large_tile_signature(config):
++    kwargs = config.kwargs
++    return (
++        kwargs.get("BLOCK_M"),
++        kwargs.get("BLOCK_N"),
++        kwargs.get("BLOCK_K"),
++        kwargs.get("pipeline"),
++        config.num_warps,
++        config.num_stages,
++    )
++
++
++_MM_LARGE_TILE_SIGNATURES = frozenset(
++    _mm_large_tile_signature(config) for config in _MM_LARGE_TILE_CONFIGS
++)
++
++
++def set_mm_large_tiles(enabled):
++    """Set large-M NT candidates during worker startup, before model loading."""
++    global _MM_LARGE_TILES_ENABLED, _MM_NT_BASE_CONFIGS
++
++    tuner = mm_kernel_nt.fn
++    visited = set()
++    while not (hasattr(tuner, "keys") and hasattr(tuner, "cache")):
++        if tuner is None or id(tuner) in visited:
++            raise TypeError("mm_kernel_nt.fn chain has no config tuner")
++        visited.add(id(tuner))
++        tuner = getattr(tuner, "fn", None)
++    if _MM_NT_BASE_CONFIGS is None:
++        _MM_NT_BASE_CONFIGS = tuple(tuner.configs)
++
++    configs = list(_MM_NT_BASE_CONFIGS)
++    if enabled:
++        existing = {_mm_large_tile_signature(config) for config in configs}
++        configs.extend(
++            config
++            for config in _MM_LARGE_TILE_CONFIGS
++            if _mm_large_tile_signature(config) not in existing
++        )
++    tuner._set_configs_and_strategy(configs, tuner.strategy)
++    _MM_LARGE_TILES_ENABLED = bool(enabled)
++
++    # LibEntry caches the selected wrapper per device. A changed tuner config
++    # hash must not reuse a wrapper created before this startup-only switch.
++    for cache in mm_kernel_nt.kernel_cache:
++        cache.clear()
++
++
++def _mm_tuning_m_key(m):
++    """Reuse power-of-two tuning buckets, with M=512..1023 sharing one key."""
++    m = int(m)
++    if not _MM_TUNING_BUCKETS or m < 128:
++        return m
++    if m < 1024:
++        m = min(m, 512)
++    return 1 << (m - 1).bit_length()
++
++
+ def _prune_mm_dense_configs(configs, named_args, transposed_b=False, **kwargs):
+     configs = list(configs)
+     M = named_args["M"]
+     N = named_args["N"]
+     K = named_args["K"]
++    large_tiles_allowed = (
++        _MM_LARGE_TILES_ENABLED
++        and transposed_b
++        and M >= 1024
++        and N >= 128
++        and getattr(named_args.get("A"), "dtype", None) == torch.bfloat16
++        and getattr(named_args.get("B"), "dtype", None) == torch.bfloat16
++        and getattr(named_args.get("C"), "dtype", None) == torch.bfloat16
++    )
++    eligible_configs = [
++        config
++        for config in configs
++        if large_tiles_allowed
++        or _mm_large_tile_signature(config) not in _MM_LARGE_TILE_SIGNATURES
++    ]
+     pruned_configs = []
+ 
+-    for config in configs:
++    for config in eligible_configs:
+         block_m = config.kwargs["BLOCK_M"]
+         block_n = config.kwargs["BLOCK_N"]
+         block_k = config.kwargs["BLOCK_K"]
+@@ -82,7 +187,7 @@ def _prune_mm_dense_configs(configs, named_args, transposed_b=False, **kwargs):
+ 
+         pruned_configs.append(config)
+ 
+-    return pruned_configs or configs
++    return pruned_configs or eligible_configs
+ 
+ 
+ _prune_mm_dense_configs_nt = functools.partial(
+@@ -330,6 +435,7 @@ def mm_kernel_nn(
+ @libtuner(
+     configs=runtime.get_tuned_config("mm_nt"),
+     key=["M", "N", "K"],
++    strategy=[_mm_tuning_m_key, "default", "default"],
+     prune_configs_by={"early_config_prune": _prune_mm_dense_configs_nt},
+     flagtune_op_name="mm",
+     flagtune_expand_op_name="mm_nt",
+diff --git a/tests/test_exponential_.py b/tests/test_exponential_.py
+index b22e50bd3acc3c425535ac5dca4e4d58b33938fd..90a00ef86447f67ecf388165962ee5cddad2e4a1 100644
+--- a/tests/test_exponential_.py
++++ b/tests/test_exponential_.py
+@@ -16,6 +16,11 @@ import pytest
+ import torch
+ 
+ import flag_gems
++from flag_gems.runtime import torch_device_fn
++from flag_gems.utils.random_utils import (
++    philox_backend_seed_offset,
++    set_philox_state,
++)
+ 
+ from . import accuracy_utils as utils
+ 
+@@ -50,3 +55,82 @@ def test_exponential_fast(shape, dtype):
+ 
+     assert torch.abs(mean_res - mean_ref) < mean_tol
+     assert torch.abs(var_res - var_ref) < var_tol
++
++
++def _assert_no_repeated_unroll8_boundaries(x):
++    blocks = (64, 128, 256, 512)
++    n = x.numel()
++    for block in blocks:
++        full_ctas = n // (8 * block)
++        if full_ctas < 2:
++            continue
++        tiles = x[: full_ctas * 8 * block].view(full_ctas, 8, block)
++        assert not torch.equal(tiles[:-1, 4:, :], tiles[1:, :4, :])
++
++
++@pytest.mark.exponential_
++def test_exponential_f32_unroll8_philox_ranges():
++    n = 32768
++    seed = 123
++    device = torch_device_fn.current_device()
++    generator = torch_device_fn.default_generators[device]
++    original_state = generator.get_state()
++
++    def sample(size=n):
++        x = torch.empty((size,), dtype=torch.float32, device=flag_gems.device)
++        flag_gems.exponential_(x)
++        torch_device_fn.synchronize()
++        return x
++
++    def current_offset():
++        return philox_backend_seed_offset(0)[1]
++
++    try:
++        set_philox_state(seed, 0, device)
++        start_offset = current_offset()
++        first = sample()
++        first_end_offset = current_offset()
++        second = sample()
++        second_end_offset = current_offset()
++        assert first_end_offset - start_offset == n
++        assert second_end_offset - first_end_offset == n
++
++        set_philox_state(seed, 0, device)
++        replay = sample()
++        assert torch.equal(first, replay)
++
++        _assert_no_repeated_unroll8_boundaries(first)
++
++        # Before the fix, the next call advanced by rounded ceil(N / 8),
++        # which reused the first group of one earlier CTA.
++        old_increment = ((n // 8 + 3) // 4) * 4
++        for block in (64, 128, 256, 512):
++            cta = old_increment // (4 * block)
++            assert old_increment % (4 * block) == 0
++            tiles = first.view(n // (8 * block), 8, block)
++            next_tiles = second.view(n // (8 * block), 8, block)
++            assert not torch.equal(tiles[cta, :4, :], next_tiles[0, :4, :])
++
++        set_philox_state(seed, (1 << 32) - 4, device)
++        near_wrap = sample()
++        set_philox_state(seed, 1 << 32, device)
++        at_wrap = sample()
++        carry_blocks = []
++        for block in (64, 128, 256, 512):
++            if all(
++                torch.equal(
++                    near_wrap[part * block + 4 : (part + 1) * block],
++                    at_wrap[part * block : (part + 1) * block - 4],
++                )
++                for part in range(4)
++            ):
++                carry_blocks.append(block)
++        assert carry_blocks
++
++        set_philox_state(seed, 0, device)
++        tail = sample(n + 1)
++        assert torch.isfinite(tail).all()
++        assert tail.min() > 0
++        _assert_no_repeated_unroll8_boundaries(tail)
++    finally:
++        generator.set_state(original_state)
+diff --git a/tests/test_index.py b/tests/test_index.py
+index 358810e71b124fa24915bff7ff7350f9d849e303..f2ead5aad014e7b3c3f6cb90bd3ebd13dfb7e8ba 100644
+--- a/tests/test_index.py
++++ b/tests/test_index.py
+@@ -143,6 +143,21 @@ def test_index_nonleading_adjacent_tensor_indices(input_shape, indices_shape, dt
+     utils.gems_assert_close(out, ref_out, dtype)
+ 
+ 
++@pytest.mark.index
++def test_index_leading_2d_dynamic_rows_preserve_negative_boundaries():
++    for rows in (31, 32, 33):
++        inp = torch.arange(
++            rows * 8, dtype=torch.float32, device=flag_gems.device
++        ).reshape(rows, 8)
++        indices = torch.tensor(
++            [-rows, -1, 0, rows - 1], dtype=torch.long, device=flag_gems.device
++        )
++        index_list = [indices, None]
++        expected = torch.ops.aten.index(inp, index_list)
++        actual = flag_gems.index(inp, index_list)
++        torch.testing.assert_close(actual, expected)
++
++
+ # Additional test cases to improve coverage for index operator
+ @pytest.mark.index
+ @pytest.mark.parametrize(
+diff --git a/tests/test_mul_autotune_alias.py b/tests/test_mul_autotune_alias.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e18c8741b1bc4b8eaf52b761f390fbf6ef8ec496
+--- /dev/null
++++ b/tests/test_mul_autotune_alias.py
+@@ -0,0 +1,49 @@
++# Copyright 2026 FlagOS Contributors
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Cold autotuning must preserve aliased inputs until the real launch."""
++
++import os
++import subprocess
++import sys
++
++
++def test_cold_mul_alias(tmp_path):
++    code = r"""
++import torch
++import flag_gems
++from flag_gems.ops.mul import mul, mul_
++for shape in [(17, 16, 128), (19, 129), (23, 16, 128)]:
++    host = torch.full((shape[0] * 2, *shape[1:]), .125, dtype=torch.bfloat16)
++    for warm in range(2):
++        x = host.to(flag_gems.device)
++        view = x[::2]
++        if shape[0] == 23:
++            mul(view, torch.full_like(view, 16), out=view)
++        elif len(shape) == 2:
++            mul_(view, torch.full((1, shape[1]), 16., device=flag_gems.device, dtype=view.dtype))
++        else:
++            mul_(view, 16)
++        actual = x.cpu()
++        assert torch.equal(actual[::2], torch.full_like(host[::2], 2)), (shape, warm)
++        assert torch.equal(actual[1::2], host[1::2]), (shape, warm, 'holes')
++for warm in range(2):
++    x = torch.full((10, 7), .125 + 0j, dtype=torch.complex64, device=flag_gems.device)
++    mul_(x[::2], 16)
++    actual = x.cpu()
++    assert torch.equal(actual[::2], torch.full_like(actual[::2], 2))
++    assert torch.equal(actual[1::2], torch.full_like(actual[1::2], .125))
++"""
++    env = dict(os.environ, FLAGGEMS_CACHE_DIR=str(tmp_path / "gems"))
++    subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=180)
