@@ -29,6 +29,9 @@ FRACTIONAL_MAXPOOL3D_BACKWARD_CONFIGS = [
     ((1, 64, 8, 56, 56), 2, (4, 28, 28)),
     ((2, 8, 4, 16, 16), 2, (2, 8, 8)),
     ((2, 8, 8, 16, 20), 2, (4, 8, 10)),
+    # Overlapping-window case: alpha = 5/3 < kernel (3) in every dim, which
+    # forces the gather backward path (scatter requires alpha >= k).
+    ((2, 4, 8, 8, 8), 3, (4, 4, 4)),
 ]
 
 

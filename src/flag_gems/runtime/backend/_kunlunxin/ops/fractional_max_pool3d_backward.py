@@ -57,11 +57,11 @@ def _fractional_max_pool3d_backward_scatter_kernel(
     # ``n_out`` is not always a multiple of ``BLOCK``, so tail lanes would read
     # past ``grad_output``/``indices``; out-of-bounds accesses are a
     # device-wedge hazard on this backend, hence predicate the loads too.
-    idx = tl.load(indices_ptr + offsets, mask=mask, other=0).to(tl.int32)
+    idx = tl.load(indices_ptr + offsets, mask=mask, other=0)
     val = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     nc = offsets // out_per_nc
     tl.store(
-        grad_input_ptr + nc * in_dhw + idx,
+        grad_input_ptr + nc.to(tl.int64) * in_dhw.to(tl.int64) + idx,
         val.to(grad_input_ptr.dtype.element_ty),
         mask=mask,
     )
@@ -130,7 +130,14 @@ def _fractional_max_pool3d_backward_gather_kernel(
     rem2 = rem % in_hw
     h = rem2 // in_w
     w = rem2 % in_w
-    my_flat = d * in_hw + h * in_w + w
+    # Keep the plane-local flat index in int64: the forward kernel guards
+    # ``use_int32_idx`` by plane size (``in_d*h_in*h_w < 2**31``), so a large
+    # plane index does not fit int32 and must not be truncated here.
+    my_flat = (
+        d.to(tl.int64) * in_hw.to(tl.int64)
+        + h.to(tl.int64) * in_w.to(tl.int64)
+        + w.to(tl.int64)
+    )
 
     od_lo = tl.maximum(
         0, (tl.maximum(d - k_d, 0).to(tl.float32) * inv_alpha_d).to(tl.int32) - 2
@@ -170,7 +177,7 @@ def _fractional_max_pool3d_backward_gather_kernel(
                 w_ok = (o_w <= ow_hi) & (o_w < out_w)
                 c_w = tl.minimum(o_w, out_w - 1)
                 o_off = c_d * out_hw + c_h * out_w + c_w
-                idx = tl.load(iop + o_off).to(tl.int32)
+                idx = tl.load(iop + o_off)
                 val = tl.load(gop + o_off).to(tl.float32)
                 active = mask & d_ok & h_ok & w_ok
                 acc += tl.where(active & (idx == my_flat), val, 0.0)

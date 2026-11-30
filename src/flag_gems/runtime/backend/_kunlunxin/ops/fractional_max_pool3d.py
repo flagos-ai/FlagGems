@@ -97,10 +97,11 @@ def _fractional_max_pool3d_forward_kernel(
     w_start = tl.where(w_out == out_w - 1, in_w - kernel_w, w_start)
 
     # Accumulate the running max in fp32 (same recipe as the proven backend
-    # fractional_max_pool2d): the scf.for produced by a rolled range() loop
-    # that carries a bf16 value breaks the XPU ``tritonxpu-dtype-convert``
-    # pass ('scf.for' 0-th init/iter_arg type mismatch), so also unroll the
-    # small kernel window with tl.static_range.
+    # fractional_max_pool2d): keeping the loop-carried value in fp32 avoids the
+    # XPU ``tritonxpu-dtype-convert`` pass failure on a rolled scf.for that
+    # carries a bf16 value ('scf.for' 0-th init/iter_arg type mismatch).  The
+    # window loops stay rolled: ``tl.static_range`` up to kernel=3 (27
+    # iterations) blows up the ``tritonxpu-unroll-control`` pass compile time.
     max_val = tl.full((BLOCK_SIZE,), -float("inf"), dtype=tl.float32)
     if USE_INT32_IDX:
         max_idx = tl.full((BLOCK_SIZE,), -1, dtype=tl.int32)
@@ -111,10 +112,10 @@ def _fractional_max_pool3d_forward_kernel(
     in_dhw = in_d * in_hw
     plane_base = input_ptr + nc * in_dhw
 
-    for kd in tl.static_range(0, kernel_d):
+    for kd in range(kernel_d):
         d_in = d_start + kd
-        for kh in tl.static_range(0, kernel_h):
-            for kw in tl.static_range(0, kernel_w):
+        for kh in range(kernel_h):
+            for kw in range(kernel_w):
                 h_in = h_start + kh
                 w_in = w_start + kw
                 val = tl.load(plane_base + d_in * in_hw + h_in * in_w + w_in).to(
@@ -199,15 +200,17 @@ def fractional_max_pool3d(
     # Generate or validate random samples
     if _random_samples is None:
         _random_samples = torch.rand(  # allow-torch-compute: RNG init
-            in_n, in_c, 3, device=input.device
+            in_n, in_c, 3, device=input.device, dtype=input.dtype
         )
     else:
         assert _random_samples.shape == (in_n, in_c, 3), (
             f"_random_samples must have shape ({in_n}, {in_c}, 3), "
             f"got {_random_samples.shape}"
         )
+        _random_samples = _random_samples.to(dtype=input.dtype)
 
-    # Reshape to [N*C, 3] contiguous for kernel access
+    # Reshape to [N*C, 3] contiguous for kernel access (samples follow the
+    # input dtype, same as the backend fractional_max_pool2d)
     random_samples_flat = _random_samples.reshape(in_n * in_c, 3).contiguous()
 
     # Precompute alpha values for interval generation
