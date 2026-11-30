@@ -22,9 +22,6 @@ USE_FLAGTUNE_ENV = "USE_FLAGTUNE"
 USE_FLAGTUNE_COST_MODEL_ENV = "USE_FLAGTUNE_COST_MODEL"
 FLAGTUNE_INCLUDE_ENV = "FLAGTUNE_INCLUDE"
 
-# MetaX also exposes its MV kernel selectors individually.
-_MV_KERNEL_SELECTORS = frozenset({"mv_row", "mv_column", "mv_reduce"})
-
 _flagtune_op_registry = {}
 _include_ops = None
 _registry_revision = 0
@@ -74,6 +71,7 @@ class FlagTuneOpSpec:
     name: str
     default_enabled: bool = False
     description: str = ""
+    include_group: str | None = None
 
 
 def _normalize_op_name(op_name):
@@ -90,15 +88,24 @@ def register_flagtune_op(
     *,
     default=False,
     description="",
+    include_group=None,
     replace=False,
 ):
-    """Register an operator name that can be selected by flag_gems.flagtune."""
+    """Register a selector, optionally enabled by explicitly including its group.
+
+    Register the group first. Each member can also be selected individually.
+    """
     global _registry_revision
     name = _normalize_op_name(op_name)
+    if include_group is not None:
+        include_group = _normalize_op_name(include_group)
+        if include_group not in _flagtune_op_registry:
+            raise ValueError(f"Unknown FlagTune include group {include_group!r}")
     spec = FlagTuneOpSpec(
         name=name,
         default_enabled=bool(default),
         description=str(description or ""),
+        include_group=include_group,
     )
 
     existing = _flagtune_op_registry.get(name)
@@ -177,8 +184,7 @@ def flagtune(include=None):
     Passing include=None enables the registry's default operators. Passing a
     string or iterable selects registered operators for capability-appropriate
     tuning: Expanded for an unadapted operator and Cost Model for an adapted
-    operator. Selecting ``mv`` includes the row, column (including split-K),
-    and reduction tuners on MetaX. Each kernel selector also works individually.
+    operator. Including a group also selects its registered kernel selectors.
     This API only updates the explicit include list; setting
     ``USE_FLAGTUNE=1`` enables every registered FlagTune operator.
     """
@@ -233,7 +239,8 @@ def resolve_tuning_mode(op_name, *, supports_cost_model=False):
     if use_flagtune_setting is True:
         return TuningMode.EXPANDED
     include = get_flagtune_include()
-    if name in include or (name in _MV_KERNEL_SELECTORS and "mv" in include):
+    spec = _flagtune_op_registry.get(name)
+    if name in include or (spec is not None and spec.include_group in include):
         return TuningMode.EXPANDED
     return TuningMode.DEFAULT
 
@@ -252,19 +259,23 @@ register_flagtune_op(
 )
 register_flagtune_op("bmm", default=False, description="batched matrix multiplication")
 register_flagtune_op("router_gemm", default=False, description="MoE router GEMM")
+register_flagtune_op("mv", default=False, description="matrix-vector multiplication")
 register_flagtune_op(
     "mv_row",
     default=False,
+    include_group="mv",
     description="matrix-vector multiplication over a row-major matrix",
 )
 register_flagtune_op(
     "mv_column",
     default=False,
+    include_group="mv",
     description="matrix-vector multiplication over a column-major matrix",
 )
 register_flagtune_op(
     "mv_reduce",
     default=False,
+    include_group="mv",
     description="split-K partial reduction for matrix-vector multiplication",
 )
 register_flagtune_op(
@@ -276,11 +287,6 @@ register_flagtune_op(
     "baddbmm",
     default=False,
     description="batched matrix multiplication with bias",
-)
-register_flagtune_op(
-    "mv",
-    default=False,
-    description="matrix-vector multiplication",
 )
 register_flagtune_op(
     "fused_marlin_moe_w4a16_int4",

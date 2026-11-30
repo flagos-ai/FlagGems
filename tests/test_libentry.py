@@ -238,6 +238,28 @@ def test_flagtune_public_operator_selection(monkeypatch, source, include, select
     } == selected
 
 
+def test_flagtune_registered_include_group(monkeypatch):
+    settings = flagtune_runtime_mod
+    monkeypatch.setattr(settings, "_flagtune_op_registry", {})
+    monkeypatch.setattr(settings, "_registry_revision", 0)
+    monkeypatch.setattr(settings, "_include_ops", None)
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+
+    settings.register_flagtune_op("projection")
+    settings.register_flagtune_op("projection_bias")
+    flag_gems.flagtune(include=["projection"])
+    settings.register_flagtune_op("reduce_partials", include_group="projection")
+    assert settings.flagtune_enabled("reduce_partials")
+    assert not settings.flagtune_enabled("projection_bias")
+
+    flag_gems.flagtune(include=["reduce_partials"])
+    assert settings.flagtune_enabled("reduce_partials")
+    assert not settings.flagtune_enabled("projection")
+    with pytest.raises(ValueError, match="Unknown FlagTune include group"):
+        settings.register_flagtune_op("other", include_group="typo")
+
+
 def test_legacy_fallback_honors_operator_include(monkeypatch):
     """Select Expanded for an explicitly included op after Cost Model fallback."""
     monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
