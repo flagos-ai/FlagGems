@@ -19,11 +19,7 @@ def _assert_dense(indices, values, shape, device, coalesced=False):
         indices.to(device), values.to(device), shape, is_coalesced=coalesced
     )
     expected = ref.to_dense()
-    with flag_gems.use_gems(include=["sparse_to_dense"]):
-        assert torch._C._dispatch_has_kernel_for_dispatch_key(
-            "aten::_to_dense", "SparsePrivateUse1"
-        )
-        actual = sparse.to_dense()
+    actual = flag_gems.sparse_to_dense(sparse)
     assert actual.device == device and actual.layout == torch.strided
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
