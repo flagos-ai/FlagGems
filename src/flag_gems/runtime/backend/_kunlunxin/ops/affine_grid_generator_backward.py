@@ -154,9 +154,9 @@ def _affine_grid_bwd_2d_partial_kernel(
         else:
             y_val = (2.0 * h_f + 1.0) * inv_h - 1.0
         if align_corners:
-            x2 = tl.where(W > 1, (2.0 * (e0 + wx_f) - (W - 1)) * inv_wm1, 0.0)
+            x2 = tl.where(W > 1, (2.0 * (e0 // 2 + wx_f) - (W - 1)) * inv_wm1, 0.0)
         else:
-            x2 = (2.0 * (e0 + wx_f) + 1.0) * inv_w - 1.0
+            x2 = (2.0 * (e0 // 2 + wx_f) + 1.0) * inv_w - 1.0
 
         row_base = batch_base + h * (W * 2) + e0
         if EXACT_W:
@@ -495,8 +495,7 @@ def affine_grid_generator_backward(grad_output, size, align_corners):
         return grad_theta
 
     block_w = _block_w(W, _BLOCK_W_CAP_3D)
-    num_w_tiles = triton.cdiv(W, block_w)
-    rows = D * H * num_w_tiles
+    rows = D * H
     if N >= 8 and N * rows <= _SINGLE_PASS_WORK:
         hb = 1
     else:
@@ -551,3 +550,6 @@ def affine_grid_generator_backward(grad_output, size, align_corners):
             VALS_PAD=_VALS_3D_PAD,
         )
     return grad_theta
+
+
+__all__ = ["affine_grid_generator_backward"]

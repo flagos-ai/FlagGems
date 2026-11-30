@@ -206,6 +206,7 @@ def _vendor_depthwise(input, weight, bias, stride, padding, dilation, groups):
 # weight once per tensor instead of per call. The cache is validated by a
 # weakref to the exact weight tensor and capped to bound memory.
 _WF32_CACHE = {}
+_WF32_CACHE_LOCK = threading.Lock()
 
 
 def _weight_f32(weight):
@@ -216,15 +217,17 @@ def _weight_f32(weight):
         weight.dtype,
         str(weight.device),
     )
-    entry = _WF32_CACHE.get(key)
-    if entry is not None:
-        ref, t = entry
-        if ref() is weight:
-            return t
+    with _WF32_CACHE_LOCK:
+        entry = _WF32_CACHE.get(key)
+        if entry is not None:
+            ref, t = entry
+            if ref() is weight:
+                return t
     t = weight.float()
-    if len(_WF32_CACHE) >= 64:
-        _WF32_CACHE.clear()
-    _WF32_CACHE[key] = (weakref.ref(weight), t)
+    with _WF32_CACHE_LOCK:
+        if len(_WF32_CACHE) >= 64:
+            _WF32_CACHE.clear()
+        _WF32_CACHE[key] = (weakref.ref(weight), t)
     return t
 
 
