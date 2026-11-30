@@ -738,6 +738,8 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "int_mm",
+    "int_mm_out",
     "inner",
     "inverse",
     "isfinite",
