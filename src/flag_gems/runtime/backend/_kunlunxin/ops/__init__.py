@@ -1076,7 +1076,6 @@ from .weight_norm import _weight_norm
 from .weightnorm import weight_norm_interface, weight_norm_interface_backward
 from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
 from .wrapped_linear_prepack import _wrapped_linear_prepack
-from .wrapped_quantized_linear_prepacked import _wrapped_quantized_linear_prepacked
 from .xlogy import (
     xlogy,
     xlogy_,
