@@ -1,11 +1,11 @@
 #pragma once
+
 #include <cstdint>
 
-namespace flag_gems::ops {
+namespace flag_gems {
+namespace ops {
 
-// 轻量Stream占位，不依赖外部头文件
 struct Stream {
-    void* raw_handle() const { return ptr; }
     void* ptr = nullptr;
 };
 
@@ -23,7 +23,8 @@ void flash_attention_fwd(
     int64_t num_heads_kv,
     float softmax_scale,
     bool is_causal,
-    Stream stream);
+    Stream stream
+);
 
 void flash_attention_bwd(
     const void* dout,
@@ -43,6 +44,8 @@ void flash_attention_bwd(
     int64_t num_heads_kv,
     float softmax_scale,
     bool is_causal,
-    Stream stream);
+    Stream stream
+);
 
-} // namespace flag_gems::ops
+} // namespace ops
+} // namespace flag_gems

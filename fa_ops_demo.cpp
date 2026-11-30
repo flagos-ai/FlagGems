@@ -2,6 +2,7 @@
 #include "flag_gems/perf_trace.hpp"
 #include <cstdio>
 #include <cmath>
+#include <chrono>
 
 int main() {
     flag_gems::perf::TraceConfig cfg;
@@ -20,9 +21,9 @@ int main() {
     int64_t B = 2;
     int64_t Sq = 1024;
     int64_t Skv = 1024;
+    int64_t D = 128;
     int64_t Hq = 12;
     int64_t Hkv = 12;
-    int64_t D = 128;
     float scale = 1.0f / sqrtf((float)D);
     bool causal = true;
 
@@ -36,14 +37,30 @@ int main() {
     void* dk = nullptr;
     void* dv = nullptr;
 
-    for(int i=0;i<8;i++) {
+    using clock = std::chrono::high_resolution_clock;
+    for (int i = 0; i < 8; ++i) {
+        auto t0 = clock::now();
         flag_gems::ops::flash_attention_fwd(
             out, q, k, v, lse,
-            B, Sq, Skv, D, Hq, Hkv, scale, causal, stream);
+            B, Sq, Skv, D, Hq, Hkv,
+            scale, causal, stream
+        );
+        auto t1 = clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        printf("fwd iter %d: %.3f us\n", i, us);
+    }
 
+    for (int i = 0; i < 8; ++i) {
+        auto t0 = clock::now();
         flag_gems::ops::flash_attention_bwd(
-            dout, q, k, v, out, lse, dq, dk, dv,
-            B, Sq, Skv, D, Hq, Hkv, scale, causal, stream);
+            dout, q, k, v, out, lse,
+            dq, dk, dv,
+            B, Sq, Skv, D, Hq, Hkv,
+            scale, causal, stream
+        );
+        auto t1 = clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+        printf("bwd iter %d: %.3f us\n", i, us);
     }
 
     FLAGGEMS_PERF_TRACE_PRINT();

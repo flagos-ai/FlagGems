@@ -3,10 +3,8 @@
 #include <cstdint>
 
 #if defined(FLAG_GEMS_ILUVATAR)
-// 真实SDK环境才引入bilu
 #include <bilu.h>
 #else
-// host stub 占位类型，不依赖SDK头文件
 using biStream_t = void*;
 #endif
 
