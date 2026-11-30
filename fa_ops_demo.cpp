@@ -1,5 +1,4 @@
 #include "flag_gems/ops/flash_attention.h"
-#include "flag_gems/common/stream.h"
 #include "flag_gems/perf_trace.hpp"
 #include <cstdio>
 #include <cmath>
@@ -16,7 +15,7 @@ int main() {
     cfg.auto_dump_path = "fa_ops_perf.csv";
     FLAGGEMS_PERF_TRACE_INIT(cfg);
 
-    flag_gems::Stream stream;
+    flag_gems::ops::Stream stream;
 
     int64_t B = 2;
     int64_t Sq = 1024;

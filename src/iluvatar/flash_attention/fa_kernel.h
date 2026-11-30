@@ -1,14 +1,18 @@
 #pragma once
 
 #include <cstdint>
+
 #if defined(FLAG_GEMS_ILUVATAR)
+// 真实SDK环境才引入bilu
 #include <bilu.h>
+#else
+// host stub 占位类型，不依赖SDK头文件
+using biStream_t = void*;
 #endif
 
 namespace flag_gems {
 namespace iluvatar {
 
-// 对齐 flag_gems/cuda flash attention 入参
 void flash_attention_fwd(
     void* out,
     const void* q,
@@ -23,11 +27,7 @@ void flash_attention_fwd(
     int64_t num_heads_kv,
     float softmax_scale,
     bool is_causal,
-#if defined(FLAG_GEMS_ILUVATAR)
     biStream_t stream
-#else
-    void* stream
-#endif
 );
 
 void flash_attention_bwd(
@@ -48,11 +48,7 @@ void flash_attention_bwd(
     int64_t num_heads_kv,
     float softmax_scale,
     bool is_causal,
-#if defined(FLAG_GEMS_ILUVATAR)
     biStream_t stream
-#else
-    void* stream
-#endif
 );
 
 } // namespace iluvatar

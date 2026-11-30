@@ -1,8 +1,13 @@
 #pragma once
 #include <cstdint>
-#include <flag_gems/common/stream.h>
 
 namespace flag_gems::ops {
+
+// 轻量Stream占位，不依赖外部头文件
+struct Stream {
+    void* raw_handle() const { return ptr; }
+    void* ptr = nullptr;
+};
 
 void flash_attention_fwd(
     void* out,
