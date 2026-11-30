@@ -775,7 +775,7 @@ def mm_sqmma_ws_kernel(
 
     a_smem = tle.gpu.alloc(
         (pipeline_stages, block_m, block_k),
-        dtype=c_ptr.dtype.element_ty,
+        dtype=a_desc.dtype,
         scope=tle.gpu.smem,
         nv_mma_shared_layout=True,
     )
@@ -786,7 +786,7 @@ def mm_sqmma_ws_kernel(
     )
     b_smem = tle.gpu.alloc(
         b_shape,
-        dtype=c_ptr.dtype.element_ty,
+        dtype=b_desc.dtype,
         scope=tle.gpu.smem,
         nv_mma_shared_layout=True,
     )
