@@ -266,6 +266,7 @@ def _router_split_k(
     SK: tl.constexpr,
     GROUP_M: tl.constexpr = 1,
     FULL_TILES: tl.constexpr = False,
+    TRANSPOSED_W: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -285,7 +286,9 @@ def _router_split_k(
     steps: tl.constexpr = (K + SK * BK - 1) // (SK * BK)
     first_k = split * (steps * BK) + tl.arange(0, BK)
     a_ptrs = X + rows[:, None] * K + first_k[None, :]
-    b_ptrs = W + cols[None, :] * K + first_k[:, None]
+    wn: tl.constexpr = 1 if TRANSPOSED_W else K
+    wk: tl.constexpr = N if TRANSPOSED_W else 1
+    b_ptrs = W + cols[None, :] * wn + first_k[:, None] * wk
     acc = tl.zeros((BM, BN), tl.float32)
     for block in range(steps):
         if FULL_TILES:
@@ -298,7 +301,7 @@ def _router_split_k(
             b = tl.load(b_ptrs, (cols[None, :] < N) & valid_k[:, None], 0)
         acc = tl.dot(a, b, acc, input_precision="ieee")
         a_ptrs += BK
-        b_ptrs += BK
+        b_ptrs += BK * wk
     mask = valid_rows if FULL_TILES else valid_rows & (cols[None, :] < N)
     tl.store(P + (split * M + rows[:, None]) * N + cols[None, :], acc, mask)
 
@@ -486,12 +489,25 @@ def _narrow_router_matrix(
     BK: tl.constexpr,
     SK: tl.constexpr,
     GROUP: tl.constexpr,
+    TRANSPOSED_W: tl.constexpr = False,
 ):
     x = tl.multiple_of(X.to(tl.pointer_type(INPUT_TYPE)), 16)
     w = tl.multiple_of(W.to(tl.pointer_type(INPUT_TYPE)), 16)
     p = tl.multiple_of(P.to(tl.pointer_type(tl.float32)), 16)
     _router_split_k(
-        x, w, p, M, N, K, BM, BN, BK, SK, GROUP, N % BN == 0 and K % (SK * BK) == 0
+        x,
+        w,
+        p,
+        M,
+        N,
+        K,
+        BM,
+        BN,
+        BK,
+        SK,
+        GROUP,
+        N % BN == 0 and K % (SK * BK) == 0,
+        TRANSPOSED_W,
     )
 
 
@@ -533,8 +549,31 @@ def _narrow_matrix_config(m, n):
     return None
 
 
-def _launch_narrow_router(x, weight, out, m, n, k):
-    if n <= 16 and m <= 128:
+def _packed_matrix_config(m, n, k, transposed):
+    # BM, BN, BK, split count, group size, warps, stages, instruction size, kpack.
+    if m >= 8192:
+        if n <= 64:
+            return 64, 64, 256, 1, 4, 4, 1, 16, 2
+        if 128 < n <= 512 and k <= 3072:
+            return 128, 256, 64, 1, 8, 8, 1, 0, 1
+    if transposed and 8 <= m <= 128 and n <= 64:
+        return 16, triton.next_power_of_2(max(n, 16)), 128, 16, 1, 4, 2, 16, 2
+    if 128 < n <= 512:
+        # Short reductions and uneven K slices benefit from the masked tiled
+        # kernel. Packed transposed weights use their own coalesced loads.
+        if 8 <= m <= 128 and (transposed or k <= 3072 or k % 2048 != 0):
+            if transposed or k <= 3072:
+                return 16, 32, 128, 8, 1, 2, 2, 16, 2
+            if m <= 32:
+                return 16, 16, 128, 16, 1, 2, 2, 16, 2
+            return 32, 32, 128, 8, 1, 4, 2, 16, 2
+        if 256 <= m <= 2048 and k <= 3072:
+            return 64, 64, 128, 4, 2, 4, 2, 16, 2
+    return None
+
+
+def _launch_narrow_router(x, weight, out, m, n, k, transposed):
+    if not transposed and n <= 16 and m <= 128:
         tile = 1 if m <= 32 else 2
         grid = (triton.cdiv(m, tile) * triton.cdiv(n, tile),)
         _narrow_router_vector[grid](
@@ -542,14 +581,20 @@ def _launch_narrow_router(x, weight, out, m, n, k):
         )
         return True
 
-    config = _narrow_matrix_config(m, n)
-    if config is None:
-        return False
+    packed_config = _packed_matrix_config(m, n, k, transposed)
+    if packed_config is not None:
+        bm, bn, bk, splits, group, warps, stages, instr, pack = packed_config
+    else:
+        if transposed or n > 128 or m > 8192:
+            return False
+        config = _narrow_matrix_config(m, n)
+        if config is None:
+            return False
+        bm, bn, bk, splits, group, warps, stages = config
+        instr, pack = 16, 2
     x_ptr, w_ptr = x.data_ptr(), weight.data_ptr()
     if (x_ptr | w_ptr) % 16:
         return False
-
-    bm, bn, bk, splits, group, warps, stages = config
     partials = (
         torch.empty((splits, m, n), device=x.device, dtype=torch.float32)
         if splits > 1
@@ -559,7 +604,10 @@ def _launch_narrow_router(x, weight, out, m, n, k):
     # Storage is contiguous, bounded and aligned. Passing the live addresses
     # avoids HCU tensor specialization on both launches.
     args = (x_ptr, w_ptr, partials.data_ptr(), m, n, k, input_type)
-    if runtime.resolve_tuning_mode("router_gemm") is runtime.TuningMode.EXPANDED:
+    if (
+        packed_config is None
+        and runtime.resolve_tuning_mode("router_gemm") is runtime.TuningMode.EXPANDED
+    ):
         # Preserve the split count selected for the end-to-end path. The
         # producer-only tuner does not measure the cost of a different reduce.
         grid = lambda a: (triton.cdiv(m, a["BM"]) * triton.cdiv(n, a["BN"]), splits)
@@ -575,10 +623,11 @@ def _launch_narrow_router(x, weight, out, m, n, k):
             bk,
             splits,
             group,
+            TRANSPOSED_W=transposed,
             num_warps=warps,
             num_stages=stages,
-            matrix_instr_nonkdim=16,
-            kpack=2,
+            matrix_instr_nonkdim=instr,
+            kpack=pack,
         )
     if splits > 1:
         _narrow_router_reduce[(triton.cdiv(m * n, 256),)](
@@ -591,16 +640,20 @@ def _router_fast(x, weight):
     m, k = x.shape
     n = weight.shape[0]
     out = torch.empty((m, n), device=x.device, dtype=torch.float32)
-    contiguous = x.is_contiguous() and weight.is_contiguous()
+    x_contiguous = x.is_contiguous()
+    contiguous = x_contiguous and weight.is_contiguous()
     if (
-        contiguous
+        x_contiguous
         and x.dtype != torch.float32
-        and n <= 128
-        and m <= 8192
+        and n <= 512
+        and m <= 32768
         and 1024 <= k <= 8192
-        and _launch_narrow_router(x, weight, out, m, n, k)
     ):
-        return out
+        packed_transpose = not contiguous and weight.stride() == (1, n)
+        if (contiguous or packed_transpose) and _launch_narrow_router(
+            x, weight, out, m, n, k, packed_transpose
+        ):
+            return out
     if (
         contiguous
         and x.dtype == torch.bfloat16
