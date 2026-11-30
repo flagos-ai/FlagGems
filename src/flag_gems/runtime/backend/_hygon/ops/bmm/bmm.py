@@ -309,6 +309,14 @@ def _bmm_regular_kernel(
 
 
 def _launch_generic(A, B, out, batch, M, N, K):
+    if A.dtype == torch.float64 and K >= 8192 and B.stride() == (0, 0, 0):
+        # The DTK 26.04 gfx938 optimizer can crash on the long FP64 loop
+        # with a constant B address (FlagTree #1760). Materialize only the
+        # reduction axis, not batch * K * N: the loop sees a nonzero K stride
+        # and B is still broadcast across the other dimensions.
+        from flag_gems.ops.contiguous import contiguous
+
+        B = contiguous(B[:1, :, :1]).expand(batch, K, N)
     tile_m = 16 if M <= 16 else 32 if M <= 32 else 64
     tile_n = 16 if N <= 16 else 32 if N <= 32 else 64
     tile_k = 32
