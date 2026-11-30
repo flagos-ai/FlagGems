@@ -52,7 +52,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from _kunlunxin.utils.tle_copy import tle_copy, tle_dma_available
+from ..utils.tle_copy import tle_copy, tle_dma_available
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +284,7 @@ def _dstack_forward(tensors, out=None, **kwargs):
                 num_warps=_FLAT_WARPS if block >= _FLAT_BLOCK else 4,
             )
             nd = len(first)
-            view_shape = [len(items)] + list(first)
+            view_shape = [len(items), first[0], first[1], *first[3:]]
             perm = [1, 2, 0] + list(range(3, nd))
             res = slab.reshape(view_shape).permute(tuple(perm))
             if out is None:
