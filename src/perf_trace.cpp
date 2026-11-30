@@ -6,6 +6,12 @@
 #include <cstring>
 #include <map>
 #include <ctime>
+#include <filesystem>
+
+#if FLAGGEMS_PERF_TRACE_JSON_SUPPORT
+#include <nlohmann/json.hpp>
+using json = nlohmann::json;
+#endif
 
 namespace flag_gems {
 namespace perf {
@@ -13,7 +19,7 @@ namespace perf {
 uint64_t GetHostNs() {
   struct timespec ts{};
   clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (uint64_t)ts.tv_sec * 1000000000UL + ts.tv_nsec;
+  return static_cast<uint64_t>(ts.tv_sec)*1000000000UL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
 static uint64_t GetRngSeed() {
@@ -21,10 +27,12 @@ static uint64_t GetRngSeed() {
   try {
     return rd();
   } catch (...) {
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec ^ (uint64_t)ts.tv_nsec;
+    return GetHostNs();
   }
+}
+
+namespace {
+std::mutex mtx_global;
 }
 
 PerfRingBuffer& PerfRingBuffer::Instance() {
@@ -33,311 +41,309 @@ PerfRingBuffer& PerfRingBuffer::Instance() {
 }
 
 PerfRingBuffer::PerfRingBuffer() = default;
-
 PerfRingBuffer::~PerfRingBuffer() {
-  if (!auto_dump_path_.empty()) {
-    DumpPerfToCsv(auto_dump_path_, true, true);
+  if ( ! cfg_.auto_dump_path.empty()) {
+    DumpCsv(cfg_.auto_dump_path);
   }
 }
 
-void PerfRingBuffer::Configure(size_t capacity,
-                               float sample_rate,
-                               float threshold_us,
-                               std::string auto_dump_path,
-                               bool warn_on_drop) {
-  std::lock_guard<std::mutex> lock(mtx_);
-  capacity_ = capacity;
-  sample_rate_ = sample_rate;
-  threshold_us_ = threshold_us;
-  auto_dump_path_ = std::move(auto_dump_path);
-  warn_on_drop_ = warn_on_drop;
-  buffer_.resize(capacity_);
+void PerfRingBuffer::Configure(const TraceConfig& cfg) {
+  std::lock_guard<std::mutex> lk(mtx_);
+  cfg_ = cfg;
+  ring_.resize(cfg.capacity);
   head_ = 0;
   tail_ = 0;
-  count_ = 0;
-  drop_count_ = 0;
+}
+
+bool PerfRingBuffer::IsCudaGraphMode() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return cfg_.cuda_graph_mode;
 }
 
 bool PerfRingBuffer::Push(const PerfMeta& meta) {
-  thread_local static std::mt19937_64 rng(GetRngSeed());
-  std::uniform_real_distribution<float> dist(0.0f,1.0f);
-  if (dist(rng) > sample_rate_) {
-    return false;
-  }
-  if (meta.duration_us < threshold_us_) {
-    return false;
-  }
-  std::lock_guard<std::mutex> lock(mtx_);
-  size_t next_head = (head_ + 1) % capacity_;
-  if (next_head == tail_) {
-    drop_count_++;
-    if (warn_on_drop_) {
-#if FLAGGEMS_PERF_TRACE_WARN
-      fprintf(stderr, "[PerfTrace WARN] ring buffer full, drop record, total drop: %lu\n", (unsigned long)drop_count_);
-#endif
+  std::lock_guard<std::mutex> lk(mtx_);
+  total_push_++;
+  if (cfg_.sample_rate < 1.0f) {
+    static std::mt19937 rng(GetRngSeed());
+    std::uniform_real_distribution<float> dist(0.0f,1.0f);
+    if (dist(rng) > cfg_.sample_rate) {
+      return true;
     }
+  }
+  size_t cap = ring_.size();
+  if (cap == 0) return false;
+  size_t next = (tail_ + 1) % cap;
+  if (next == head_) {
+    drop_cnt_++;
     return false;
   }
-  buffer_[head_] = meta;
-  head_ = next_head;
-  count_ +=1;
+  ring_[tail_] = meta;
+  tail_ = next;
+  if (cfg_.alert_threshold_us > 0 && meta.latency_us > cfg_.alert_threshold_us && cfg_.alert_cb) {
+    cfg_.alert_cb(meta, cfg_.alert_threshold_us);
+  }
   return true;
 }
 
 size_t PerfRingBuffer::Drain(std::vector<PerfMeta>& out) {
-  std::lock_guard<std::mutex> lock(mtx_);
+  std::lock_guard<std::mutex> lk(mtx_);
   out.clear();
-  if (head_ == tail_) return 0;
-  while (tail_ != head_) {
-    out.push_back(buffer_[tail_]);
-    tail_ = (tail_ +1) % capacity_;
+  while (head_ != tail_) {
+    out.push_back(ring_[head_]);
+    head_ = (head_ + 1) % ring_.size();
   }
   return out.size();
 }
 
 void PerfRingBuffer::Clear() {
-  std::lock_guard<std::mutex> lock(mtx_);
+  std::lock_guard<std::mutex> lk(mtx_);
   head_ = 0;
   tail_ = 0;
-  count_ = 0;
-  drop_count_ =0;
+  drop_cnt_ = 0;
 }
 
-uint64_t PerfRingBuffer::TotalCount() const { return count_; }
-uint64_t PerfRingBuffer::DropCount() const { return drop_count_; }
+uint64_t PerfRingBuffer::TotalCount() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return total_push_;
+}
+uint64_t PerfRingBuffer::DropCount() const {
+  std::lock_guard<std::mutex> lk(mtx_);
+  return drop_cnt_;
+}
 
 PerfStats PerfRingBuffer::ComputeStats(const std::vector<PerfMeta>& records) {
   PerfStats st{};
   st.count = records.size();
-  if (st.count ==0) return st;
-  std::vector<float> dur_list, bw_list;
-  float sum_dur = 0.0f;
-  float sum_bw = 0.0f;
+  if (st.count == 0) return st;
+  std::vector<double> lat;
+  double total_bytes = 0;
   for(auto &r : records) {
-    dur_list.push_back(r.duration_us);
-    sum_dur += r.duration_us;
-    uint64_t total_bytes = r.bytes_in + r.bytes_out;
-    float bw = 0.0f;
-    if(r.duration_us > 1e-6f) {
-      bw = (static_cast<double>(total_bytes) / 1e9) / (static_cast<double>(r.duration_us)/1e6);
-    }
-    bw_list.push_back(bw);
-    sum_bw += bw;
+    lat.push_back(r.latency_us);
+    total_bytes += r.bytes_in + r.bytes_out;
   }
-  st.mean_us = sum_dur / st.count;
-  st.mean_gb_s = sum_bw / st.count;
-  std::sort(dur_list.begin(), dur_list.end());
-  std::sort(bw_list.begin(), bw_list.end());
-  st.min_us = dur_list.front();
-  st.max_us = dur_list.back();
-  st.min_gb_s = bw_list.front();
-  st.max_gb_s = bw_list.back();
-  auto pct = [&](float p, const std::vector<float>& xs) -> float {
-    size_t idx = static_cast<size_t>(p * (xs.size()-1));
-    return xs[idx];
+  std::sort(lat.begin(), lat.end());
+  st.min_us = lat.front();
+  st.max_us = lat.back();
+  st.avg_us = [&](){double s=0;for(auto x:lat)s+=x;return s/lat.size();}();
+  auto pct = [&](double p) {
+    int idx = static_cast<int>(p*(lat.size()-1));
+    return lat[idx];
   };
-  st.p50_us = pct(0.50f, dur_list);
-  st.p90_us = pct(0.90f, dur_list);
-  st.p99_us = pct(0.99f, dur_list);
-  st.p50_gb_s = pct(0.50f, bw_list);
-  st.p90_gb_s = pct(0.90f, bw_list);
-  st.p99_gb_s = pct(0.99f, bw_list);
+  st.p50_us = pct(0.50);
+  st.p90_us = pct(0.90);
+  st.p99_us = pct(0.99);
+  st.total_bytes = total_bytes;
+  if(st.avg_us > 1e-9) {
+    st.bw_gbps = (total_bytes * 8.0) / (st.avg_us / 1e6) / 1e9;
+  }
   return st;
 }
 
 std::vector<KernelGroupStats> PerfRingBuffer::ComputeGroupStats(const std::vector<PerfMeta>& records) {
-  std::vector<KernelGroupStats> ret;
   std::map<std::string, std::vector<PerfMeta>> groups;
   for(auto &r : records) {
-    if(!r.kernel_name) continue;
     groups[r.kernel_name].push_back(r);
   }
+  std::vector<KernelGroupStats> res;
   for(auto &kv : groups) {
     KernelGroupStats g;
-    memset(g.kernel_name, 0, sizeof(g.kernel_name));
-    strncpy(g.kernel_name, kv.first.c_str(), sizeof(g.kernel_name)-1);
+    g.name = kv.first;
     g.stats = ComputeStats(kv.second);
-    ret.push_back(g);
+    res.push_back(g);
   }
-  return ret;
+  return res;
 }
 
-void PerfRingBuffer::DumpPerfToCsv(const std::string& path, bool with_stats, bool with_group_stats) {
-  std::vector<PerfMeta> records;
-  Drain(records);
-  FILE* fp = fopen(path.c_str(), "w");
-  if(!fp) {
-#if FLAGGEMS_PERF_TRACE_WARN
-    fprintf(stderr, "[PerfTrace WARN] fopen %s failed\n", path.c_str());
-#endif
-    return;
+void PerfRingBuffer::DumpCsv(const std::string& path, bool with_stats, bool with_group) {
+  std::vector<PerfMeta> rec;
+  Drain(rec);
+  FILE* f = fopen(path.c_str(), "w");
+  if( ! f) return;
+  fprintf(f,"seq_id,kernel_name,batch,seq_q,seq_kv,bytes_in,bytes_out,lat_us,ts_us\n");
+  for(auto &r : rec) {
+    fprintf(f,"%lu,%s,%lld,%lld,%lld,%lu,%lu,%.3f,%.3f\n",
+      r.seq_id, r.kernel_name, r.batch_size, r.seq_len_q, r.seq_len_kv,
+      r.bytes_in, r.bytes_out, r.latency_us, r.timestamp_us);
   }
   if(with_stats) {
-    auto st = ComputeStats(records);
-    fprintf(fp, "# global stats: count=%zu, drop=%lu, mean_dur=%.3f us, mean_bw=%.3f GB/s, p50_dur=%.3f, p50_bw=%.3f\n",
-            st.count, (unsigned long)drop_count_, st.mean_us, st.mean_gb_s, st.p50_us, st.p50_gb_s);
+    auto st = ComputeStats(rec);
+    fprintf(f,"\n[Summary],count,min,max,avg,p50,p90,p99,total_bytes,bw_gbps\n");
+    fprintf(f,",%zu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.0f,%.3f\n",
+      st.count, st.min_us, st.max_us, st.avg_us, st.p50_us, st.p90_us, st.p99_us, st.total_bytes, st.bw_gbps);
   }
-  if(with_group_stats) {
-    auto gstats = ComputeGroupStats(records);
-    for(auto &g : gstats) {
-      fprintf(fp, "# group: %s | cnt=%zu, dur(us): mean=%.3f p50=%.3f p90=%.3f p99=%.3f | bw(GB/s): mean=%.3f p50=%.3f p90=%.3f p99=%.3f\n",
-              g.kernel_name, g.stats.count,
-              g.stats.mean_us, g.stats.p50_us, g.stats.p90_us, g.stats.p99_us,
-              g.stats.mean_gb_s, g.stats.p50_gb_s, g.stats.p90_gb_s, g.stats.p99_gb_s);
+  if(with_group) {
+    auto gs = ComputeGroupStats(rec);
+    fprintf(f,"\n[Group],name,count,min,max,avg,p50,p90,p99,total_bytes,bw_gbps\n");
+    for(auto &g : gs) {
+      fprintf(f,",%s,%zu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.0f,%.3f\n",
+        g.name.c_str(), g.stats.count, g.stats.min_us, g.stats.max_us, g.stats.avg_us,
+        g.stats.p50_us, g.stats.p90_us, g.stats.p99_us, g.stats.total_bytes, g.stats.bw_gbps);
     }
   }
-  fprintf(fp, "seq_id,kernel_name,batch,seq_q,seq_kv,bytes_in,bytes_out,duration_us,bandwidth_gb_s,stream_ptr,ts_start_ns,ts_end_ns\n");
-  for(auto &m : records) {
-    float bw = 0.0f;
-    uint64_t total_bytes = m.bytes_in + m.bytes_out;
-    if(m.duration_us > 1e-6f) {
-      bw = (static_cast<double>(total_bytes)/1e9)/(static_cast<double>(m.duration_us)/1e6);
+  fclose(f);
+}
+
+#if FLAGGEMS_PERF_TRACE_JSON_SUPPORT
+void PerfRingBuffer::DumpJson(const std::string& path, bool with_stats, bool with_group) {
+  std::vector<PerfMeta> rec;
+  Drain(rec);
+  json j;
+  json j_rec = json::array();
+  for(auto &r : rec) {
+    j_rec.push_back({
+      {"seq_id", r.seq_id},
+      {"kernel", r.kernel_name},
+      {"batch", r.batch_size},
+      {"seq_q", r.seq_len_q},
+      {"seq_kv", r.seq_len_kv},
+      {"bytes_in", r.bytes_in},
+      {"bytes_out", r.bytes_out},
+      {"lat_us", r.latency_us},
+      {"ts_us", r.timestamp_us}
+    });
+  }
+  j["records"] = j_rec;
+  if(with_stats) {
+    auto st = ComputeStats(rec);
+    j["summary"] = {
+      {"count", st.count}, {"min", st.min_us}, {"max", st.max_us}, {"avg", st.avg_us},
+      {"p50", st.p50_us}, {"p90", st.p90_us}, {"p99", st.p99_us},
+      {"total_bytes", st.total_bytes}, {"bw_gbps", st.bw_gbps}
+    };
+  }
+  if(with_group) {
+    auto gs = ComputeGroupStats(rec);
+    json jg = json::array();
+    for(auto &g : gs) {
+      jg.push_back({
+        {"name", g.name},
+        {"count", g.stats.count}, {"min", g.stats.min_us}, {"max", g.stats.max_us}, {"avg", g.stats.avg_us},
+        {"p50", g.stats.p50_us}, {"p90", g.stats.p90_us}, {"p99", g.stats.p99_us},
+        {"total_bytes", g.stats.total_bytes}, {"bw_gbps", g.stats.bw_gbps}
+      });
     }
-    fprintf(fp, "%lu,%s,%lld,%lld,%lld,%lu,%lu,%.3f,%.3f,%p,%lu,%lu\n",
-            (unsigned long)m.seq_id,
-            m.kernel_name,
-            (long long)m.batch_size,
-            (long long)m.seq_len_q,
-            (long long)m.seq_len_kv,
-            (unsigned long)m.bytes_in,
-            (unsigned long)m.bytes_out,
-            m.duration_us,
-            bw,
-            m.stream,
-            (unsigned long)m.ts_start_ns,
-            (unsigned long)m.ts_end_ns);
+    j["groups"] = jg;
   }
-  fclose(fp);
+  std::ofstream(path) << j.dump(2);
+}
+#endif
+
+void PerfRingBuffer::PrintStdout() {
+  std::vector<PerfMeta> rec;
+  Drain(rec);
+  auto st = ComputeStats(rec);
+  auto gs = ComputeGroupStats(rec);
+  printf("==== PerfTrace Summary ====\n");
+  printf("count:%zu min:%.2f us max:%.2f us avg:%.2f us p50:%.2f p90:%.2f p99:%.2f bw:%.2f GB/s\n",
+    st.count, st.min_us, st.max_us, st.avg_us, st.p50_us, st.p90_us, st.p99_us, st.bw_gbps);
+  for(auto &g : gs) {
+    printf("  [%s] cnt:%zu avg:%.2f p99:%.2f\n", g.name.c_str(), g.stats.count, g.stats.avg_us, g.stats.p99_us);
+  }
 }
 
-void PerfRingBuffer::PrintStatsToStdout() {
-  std::vector<PerfMeta> records;
-  Drain(records);
-  auto st = ComputeStats(records);
-  printf("\n===== FlagGems PerfTrace Global Stats =====\n");
-  printf("Total records: %zu | Dropped: %lu\n", st.count, (unsigned long)drop_count_);
-  printf("Duration(us): mean %.3f | min %.3f | max %.3f | p50 %.3f | p90 %.3f | p99 %.3f\n",
-         st.mean_us, st.min_us, st.max_us, st.p50_us, st.p90_us, st.p99_us);
-  printf("Bandwidth(GB/s): mean %.3f | min %.3f | max %.3f | p50 %.3f | p90 %.3f | p99 %.3f\n",
-         st.mean_gb_s, st.min_gb_s, st.max_gb_s, st.p50_gb_s, st.p90_gb_s, st.p99_gb_s);
-  auto gstats = ComputeGroupStats(records);
-  printf("\n----- Per Kernel Group Stats -----\n");
-  for(auto &g : gstats) {
-    printf("%-32s cnt:%-6zu dur_mean:%8.3f us bw_mean:%8.3f GB/s p99_dur:%8.3f p99_bw:%8.3f\n",
-           g.kernel_name, g.stats.count, g.stats.mean_us, g.stats.mean_gb_s, g.stats.p99_us, g.stats.p99_gb_s);
-  }
-  printf("===========================================\n\n");
-}
-
-#ifdef __CUDACC__
-CudaTimer::CudaTimer() {
+#if FLAG_GEMS_CUDA
+CudaTimer::CudaTimer(bool graph_mode) : graph_mode_(graph_mode) {
   auto ret = cudaEventCreate(&start_);
-  if(ret != cudaSuccess) {
-    start_ = nullptr;
-#if FLAGGEMS_PERF_TRACE_WARN
-    fprintf(stderr, "[PerfTrace WARN] cudaEventCreate start failed %d\n", (int)ret);
-#endif
-  }
+  if(ret != cudaSuccess) start_ = nullptr;
   ret = cudaEventCreate(&end_);
-  if(ret != cudaSuccess) {
-    end_ = nullptr;
-#if FLAGGEMS_PERF_TRACE_WARN
-    fprintf(stderr, "[PerfTrace WARN] cudaEventCreate end failed %d\n", (int)ret);
-#endif
-  }
+  if(ret != cudaSuccess) end_ = nullptr;
 }
 CudaTimer::~CudaTimer() {
-  if(start_) cudaEventDestroy(start_);
-  if(end_) cudaEventDestroy(end_);
+  if (start_) cudaEventDestroy(start_);
+  if (end_) cudaEventDestroy(end_);
 }
 void CudaTimer::Start(cudaStream_t stream) {
   stream_ = stream;
-  if(start_) cudaEventRecord(start_, stream_);
+  if (start_) cudaEventRecord(start_, stream_);
 }
-float CudaTimer::ElapsedUs(bool sync) {
-  if(!start_ || !end_) return 0.0f;
+float CudaTimer::ElapsedUs(bool allow_sync) {
+  if ( ! start_ || ! end_) return 0.0f;
   cudaEventRecord(end_, stream_);
-  if(sync) cudaEventSynchronize(end_);
+  if (allow_sync && ! graph_mode_) cudaEventSynchronize(end_);
   float ms = 0.0f;
   cudaEventElapsedTime(&ms, start_, end_);
   return ms * 1000.0f;
 }
+#elif FLAG_GEMS_ILUVATAR
+CudaTimer::CudaTimer(bool graph_mode) : graph_mode_(graph_mode) {
+  biStatus_t ret = biEventCreate(&start_);
+  if(ret != BI_STATUS_SUCCESS) start_ = nullptr;
+  ret = biEventCreate(&end_);
+  if(ret != BI_STATUS_SUCCESS) end_ = nullptr;
+}
+CudaTimer::~CudaTimer() {
+  if (start_) biEventDestroy(start_);
+  if (end_) biEventDestroy(end_);
+}
+void CudaTimer::Start(biStream_t stream) {
+  stream_ = stream;
+  if (start_) biEventRecord(start_, stream_);
+}
+float CudaTimer::ElapsedUs(bool allow_sync) {
+  if ( ! start_ || ! end_) return 0.0f;
+  biEventRecord(end_, stream_);
+  if (allow_sync && ! graph_mode_) biEventSynchronize(end_);
+  float ms = 0.0f;
+  biEventElapsedTime(&ms, start_, end_);
+  return ms * 1000.0f;
+}
 #else
 void CudaTimer::Start(void*) {
-  struct timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  start_ns_ = (uint64_t)ts.tv_sec * 1000000000UL + ts.tv_nsec;
+  start_ns_ = GetHostNs();
 }
 float CudaTimer::ElapsedUs(bool) {
-  struct timespec ts{};
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  uint64_t now = (uint64_t)ts.tv_sec * 1000000000UL + ts.tv_nsec;
-  return (now - start_ns_) / 1000.0f;
+  uint64_t now = GetHostNs();
+  return static_cast<float>((now - start_ns_) / 1000.0);
 }
 #endif
 
-#ifdef __CUDACC__
-PerfTraceRange::PerfTraceRange(const char* kernel_name,
-                               cudaStream_t stream,
-                               int64_t batch_size,
-                               int64_t seq_len_q,
-                               int64_t seq_len_kv,
-                               uint64_t bytes_in,
-                               uint64_t bytes_out,
-                               uint64_t seq_id,
-                               bool sync)
-    : kernel_name_(kernel_name),
-      stream_(stream),
-      batch_size_(batch_size),
-      seq_len_q_(seq_len_q),
-      seq_len_kv_(seq_len_kv),
-      bytes_in_(bytes_in),
-      bytes_out_(bytes_out),
-      seq_id_(seq_id),
-      sync_(sync) {
-  ts_start_ns_ = GetHostNs();
-  timer_.Start(stream_);
+#if FLAG_GEMS_CUDA
+PerfTraceRange::PerfTraceRange(const char* kernel_name, cudaStream_t stream,
+    int64_t batch_size, int64_t seq_q, int64_t seq_kv, uint64_t bin, uint64_t bout) {
+  meta_.kernel_name = kernel_name;
+  meta_.stream = stream;
+  meta_.batch_size = batch_size;
+  meta_.seq_len_q = seq_q;
+  meta_.seq_len_kv = seq_kv;
+  meta_.bytes_in = bin;
+  meta_.bytes_out = bout;
+  meta_.timestamp_us = static_cast<double>(GetHostNs()) / 1000.0;
+  timer_.Start(stream);
+}
+#elif FLAG_GEMS_ILUVATAR
+PerfTraceRange::PerfTraceRange(const char* kernel_name, biStream_t stream,
+    int64_t batch_size, int64_t seq_q, int64_t seq_kv, uint64_t bin, uint64_t bout) {
+  meta_.kernel_name = kernel_name;
+  meta_.stream = stream;
+  meta_.batch_size = batch_size;
+  meta_.seq_len_q = seq_q;
+  meta_.seq_len_kv = seq_kv;
+  meta_.bytes_in = bin;
+  meta_.bytes_out = bout;
+  meta_.timestamp_us = static_cast<double>(GetHostNs()) / 1000.0;
+  timer_.Start(stream);
 }
 #else
-PerfTraceRange::PerfTraceRange(const char* kernel_name,
-                               void* stream,
-                               int64_t batch_size,
-                               int64_t seq_len_q,
-                               int64_t seq_len_kv,
-                               uint64_t bytes_in,
-                               uint64_t bytes_out,
-                               uint64_t seq_id,
-                               bool sync)
-    : kernel_name_(kernel_name),
-      stream_(stream),
-      batch_size_(batch_size),
-      seq_len_q_(seq_len_q),
-      seq_len_kv_(seq_len_kv),
-      bytes_in_(bytes_in),
-      bytes_out_(bytes_out),
-      seq_id_(seq_id),
-      sync_(sync) {
-  ts_start_ns_ = GetHostNs();
-  timer_.Start(stream_);
+PerfTraceRange::PerfTraceRange(const char* kernel_name, void* stream,
+    int64_t batch_size, int64_t seq_q, int64_t seq_kv, uint64_t bin, uint64_t bout) {
+  meta_.kernel_name = kernel_name;
+  meta_.stream = stream;
+  meta_.batch_size = batch_size;
+  meta_.seq_len_q = seq_q;
+  meta_.seq_len_kv = seq_kv;
+  meta_.bytes_in = bin;
+  meta_.bytes_out = bout;
+  meta_.timestamp_us = static_cast<double>(GetHostNs()) / 1000.0;
+  timer_.Start(stream);
 }
 #endif
 
 PerfTraceRange::~PerfTraceRange() {
-  float dur = timer_.ElapsedUs(sync_);
-  uint64_t ts_end = GetHostNs();
-  PerfMeta meta{};
-  meta.seq_id = seq_id_;
-  meta.kernel_name = kernel_name_;
-  meta.stream = stream_;
-  meta.batch_size = batch_size_;
-  meta.seq_len_q = seq_len_q_;
-  meta.seq_len_kv = seq_len_kv_;
-  meta.bytes_in = bytes_in_;
-  meta.bytes_out = bytes_out_;
-  meta.duration_us = dur;
-  meta.ts_start_ns = ts_start_ns_;
-  meta.ts_end_ns = ts_end;
-  PerfRingBuffer::Instance().Push(meta);
+  float dur_us = timer_.ElapsedUs( ! PerfRingBuffer::Instance().IsCudaGraphMode());
+  meta_.latency_us = dur_us;
+  static uint64_t seq = 0;
+  meta_.seq_id = ++seq;
+  PerfRingBuffer::Instance().Push(meta_);
 }
 
 } // namespace perf
