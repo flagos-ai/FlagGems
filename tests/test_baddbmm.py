@@ -200,6 +200,34 @@ def test_baddbmm_backward_broadcast(dtype):
     )
 
 
+@pytest.mark.baddbmm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MThreads broadcast gradient reduction"
+)
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+@pytest.mark.parametrize("M,bias_shape", [(4, (16,)), (259, (16,)), (259, ())])
+def test_baddbmm_backward_broadcast_cancellation(dtype, M, bias_shape):
+    batch, N, K = 2, 16, 128
+    bias = torch.zeros(
+        bias_shape, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    mat1 = torch.zeros((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.zeros((batch, K, N), dtype=dtype, device=flag_gems.device)
+
+    # The first reduction axis can round away half an ULP before 1 and -1 cancel.
+    delta = torch.finfo(dtype).eps / 2
+    grad_rows = torch.zeros((batch, M), dtype=dtype, device=flag_gems.device)
+    grad_rows[0, 0] = 1.0
+    grad_rows[0, 1] = -1.0
+    grad_rows[1, 0] = delta
+    grad_output = grad_rows[:, :, None].expand(batch, M, N)
+    output = flag_gems.baddbmm(bias, mat1, mat2, alpha=0.25, beta=0.5)
+    (grad_bias,) = torch.autograd.grad(output, (bias,), grad_output)
+
+    expected = torch.full_like(bias, delta * 0.5 * (1 if bias_shape else N))
+    torch.testing.assert_close(grad_bias, expected, rtol=0, atol=0)
+
+
 def _assert_baddbmm_gradients(res_out, ref_out, inputs, ref_inputs, bias_reduce_dim):
     out_grad = torch.randn_like(res_out)
     ref_grad = to_reference(out_grad, True)

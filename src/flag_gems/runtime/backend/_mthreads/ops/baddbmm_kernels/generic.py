@@ -248,6 +248,7 @@ def _bias_grad_broadcast_kernel(
     REDUCE_SIZE: tl.constexpr,
     BLOCK_OUT: tl.constexpr,
     BLOCK_REDUCE: tl.constexpr,
+    SPLITS: tl.constexpr,
 ):
     """Reduce a right-aligned broadcast bias entirely in Triton."""
     output_offsets = ext.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
@@ -257,8 +258,12 @@ def _bias_grad_broadcast_kernel(
     input_m = within_input_b // INPUT_N
     input_n = within_input_b % INPUT_N
     accumulator = tl.zeros((BLOCK_REDUCE, BLOCK_OUT), dtype=tl.float32)
-    for reduction_block in range(tl.cdiv(REDUCE_SIZE, BLOCK_REDUCE)):
-        reduction_offsets = reduction_block * BLOCK_REDUCE + tl.arange(0, BLOCK_REDUCE)
+    blocks_per_split: tl.constexpr = tl.cdiv(REDUCE_SIZE, BLOCK_REDUCE * SPLITS)
+    first_block = ext.program_id(1) * blocks_per_split if SPLITS > 1 else 0
+    for block in range(blocks_per_split):
+        reduction_offsets = (first_block + block) * BLOCK_REDUCE + tl.arange(
+            0, BLOCK_REDUCE
+        )
         reduce_b = reduction_offsets // (REDUCE_M * REDUCE_N)
         within_reduce_b = reduction_offsets % (REDUCE_M * REDUCE_N)
         reduce_m = within_reduce_b // REDUCE_N
@@ -294,11 +299,34 @@ def _bias_grad_broadcast_kernel(
         ).to(tl.float32)
         accumulator += values
     totals = tl.sum(accumulator, axis=0)
-    tl.store(
-        grad_input_ptr + output_offsets,
-        (beta * totals).to(grad_input_ptr.dtype.element_ty),
-        mask=valid_output,
+    if SPLITS > 1:
+        tl.store(
+            grad_input_ptr + ext.program_id(1) * INPUT_NUMEL + output_offsets,
+            totals,
+            mask=valid_output,
+        )
+    else:
+        tl.store(grad_input_ptr + output_offsets, beta * totals, mask=valid_output)
+
+
+@triton.jit(do_not_specialize=["beta"])
+def _bias_grad_combine(
+    partials,
+    grad_input,
+    beta,
+    NUMEL: tl.constexpr,
+    SPLITS: tl.constexpr,
+    BLOCK_SPLITS: tl.constexpr,
+    BLOCK_OUT: tl.constexpr,
+):
+    outputs = ext.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
+    splits = tl.arange(0, BLOCK_SPLITS)
+    values = tl.load(
+        partials + splits[:, None] * NUMEL + outputs[None, :],
+        (splits[:, None] < SPLITS) & (outputs[None, :] < NUMEL),
+        other=0.0,
     )
+    tl.store(grad_input + outputs, beta * tl.sum(values, axis=0), outputs < NUMEL)
 
 
 def bias_gradient(
@@ -346,13 +374,26 @@ def bias_gradient(
             reduce_m = m if input_m == 1 else 1
             reduce_n = n if input_n == 1 else 1
             reduce_size = reduce_b * reduce_m * reduce_n
-            # Common vector and matrix broadcasts need at most B*M elements.
-            # Keep each program bounded while accumulating additional chunks.
-            block_out = 32
-            block_reduce = min(32, triton.next_power_of_2(reduce_size))
-            _bias_grad_broadcast_kernel[(triton.cdiv(input.numel(), block_out),)](
+            output_size = input.numel()
+            block_out = min(32, triton.next_power_of_2(output_size))
+            block_reduce = min(1024 // block_out, triton.next_power_of_2(reduce_size))
+            # Expose parallelism for long reductions, especially scalar bias.
+            # Keep both the partial buffer and the final reduction tile bounded.
+            splits = min(
+                1024,
+                max(1, 32768 // output_size),
+                max(1, triton.cdiv(reduce_size, max(128, block_reduce))),
+            )
+            destination = grad_input
+            if splits > 1:
+                destination = torch.empty(
+                    (splits, output_size),
+                    dtype=torch.float32,
+                    device=grad_output.device,
+                )
+            _bias_grad_broadcast_kernel[(triton.cdiv(output_size, block_out), splits)](
                 grad_output,
-                grad_input,
+                destination,
                 beta_value,
                 grad_output.stride(0),
                 grad_output.stride(1),
@@ -366,12 +407,26 @@ def bias_gradient(
                 REDUCE_B=reduce_b,
                 REDUCE_M=reduce_m,
                 REDUCE_N=reduce_n,
-                INPUT_NUMEL=input.numel(),
+                INPUT_NUMEL=output_size,
                 REDUCE_SIZE=reduce_size,
                 BLOCK_OUT=block_out,
                 BLOCK_REDUCE=block_reduce,
+                SPLITS=splits,
                 num_warps=4,
             )
+            if splits > 1:
+                block_splits = triton.next_power_of_2(splits)
+                combine_block = min(block_out, 1024 // block_splits)
+                _bias_grad_combine[(triton.cdiv(output_size, combine_block),)](
+                    destination,
+                    grad_input,
+                    beta_value,
+                    output_size,
+                    splits,
+                    block_splits,
+                    combine_block,
+                    num_warps=4,
+                )
     return grad_input
 
 

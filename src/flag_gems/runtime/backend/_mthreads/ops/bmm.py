@@ -856,7 +856,9 @@ def _try_bmm_fast_path(a, b, out=None):
 def bmm(a, b):
     a_dtype = a.dtype
     batch, M, K = a.shape
-    _, _, N = b.shape
+    batch_b, K_b, N = b.shape
+    assert batch == batch_b, "Batch dim mismatch"
+    assert K == K_b, "K dim mismatch"
     fast_out = _try_bmm_fast_path(a, b)
     if fast_out is not None:
         return fast_out
@@ -871,7 +873,9 @@ def bmm(a, b):
 def bmm_out(a, b, *, out):
     logger.debug("GEMS_MTHREADS BMM_OUT")
     batch, M, K = a.shape
-    _, _, N = b.shape
+    batch_b, K_b, N = b.shape
+    assert batch == batch_b, "Batch dim mismatch"
+    assert K == K_b, "K dim mismatch"
     assert (
         out.shape == (batch, M, N) and out.dtype == a.dtype
     ), "Incompatible output shape or dtype for bmm.out"

@@ -28,6 +28,7 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
 from . import baddbmm_kernels as _baddbmm_kernels
+from .baddbmm_kernels.generic import bias_gradient
 
 # Reuse the warp-specialized bmm pipeline: baddbmm is a batched GEMM whose
 # consumer only gains the extra beta * bias term before the store, so it shares
@@ -566,6 +567,14 @@ class BaddbmmFunction(torch.autograd.Function):
 
 
 def compute_bias_grad(d_output, beta, bias):
+    if d_output.numel() == 0:
+        return torch.zeros_like(bias)
+    if (
+        d_output.dtype in (torch.float16, torch.bfloat16)
+        and d_output.shape != bias.shape
+    ):
+        return bias_gradient(d_output, bias, beta=beta)
+
     grad_bias = mul(d_output, beta)
     if grad_bias.shape != bias.shape:
         # Sum over broadcasted dimensions
