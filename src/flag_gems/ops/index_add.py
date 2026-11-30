@@ -22,6 +22,7 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.ops.neg import neg
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
@@ -293,7 +294,8 @@ def _validate_index_add_args(inp, dim, index, src):
 def _resolve_kernel_tensor(tensor):
     # Pointer kernels access physical storage, not the lazy-negative value.
     if tensor.is_neg():
-        tensor = torch.neg(torch._neg_view(tensor))
+        # Apply the sign once without re-entering the registered resolve_neg.
+        tensor = neg(torch._neg_view(tensor))
     return tensor.contiguous()
 
 
@@ -311,7 +313,7 @@ def _normalize_index_add_alpha(inp, alpha):
     # BF16 already accumulates in FP32. Do not round its multiplier to BF16
     # before the existing FP32 multiply (e.g. -256 + 2560 * 0.1 == 0).
     conversion_dtype = torch.float32 if inp.dtype == torch.bfloat16 else inp.dtype
-    converted = torch.ops.aten.scalar_tensor.default.redispatch(
+    converted = torch.ops.aten.scalar_tensor.default.redispatch(  # allow-torch-compute (CPU scalar conversion)
         _SCALAR_KEYSET, alpha, dtype=conversion_dtype, device=torch.device("cpu")
     ).item()
     # Tensor construction can silently round a finite Half overflow to its
@@ -349,16 +351,21 @@ def _assert_no_overlap(inp, other):
     # Dense views occupy a single byte interval. Sharing storage alone is not
     # overlap: disjoint slices are legal. For non-dense views ATen likewise
     # permits indeterminate overlap; materialization below prevents read races.
-    if torch.ops.aten.is_non_overlapping_and_dense(
+    if not torch.ops.aten.is_non_overlapping_and_dense(  # allow-torch-compute (layout query)
         inp
-    ) and torch.ops.aten.is_non_overlapping_and_dense(other):
-        start = inp.data_ptr()
-        other_start = other.data_ptr()
-        if (
-            start < other_start + other.numel() * other.element_size()
-            and other_start < start + inp.numel() * inp.element_size()
-        ):
-            raise RuntimeError("input overlaps with source or index; clone it first")
+    ):
+        return
+    if not torch.ops.aten.is_non_overlapping_and_dense(  # allow-torch-compute (layout query)
+        other
+    ):
+        return
+    start = inp.data_ptr()
+    other_start = other.data_ptr()
+    if (
+        start < other_start + other.numel() * other.element_size()
+        and other_start < start + inp.numel() * inp.element_size()
+    ):
+        raise RuntimeError("input overlaps with source or index; clone it first")
 
 
 def _launch_index_add(out, dim, index, src, alpha):
