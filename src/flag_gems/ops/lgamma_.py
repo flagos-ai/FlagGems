@@ -27,7 +27,19 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def lgamma_func(x):
-    return tl_extra_shim.lgamma(x.to(tl.float32))
+    xf = x.to(tl.float32)
+    y = tl_extra_shim.lgamma(xf)
+    # libdevice's __nv_lgammaf runs with FTZ semantics: an fp32 subnormal input
+    # (or a bf16 subnormal, which stays subnormal after the fp32 cast) is
+    # flushed to zero and lgamma comes back as +inf, while ATen returns
+    # log(1/|x|) (~92 for 1e-40).  For |x| < 1e-8 the two-term expansion
+    # lgamma(x) = -log|x| - gamma*x + O(x^2) is accurate to well below fp32
+    # resolution (relative error < 1e-9), so it replaces the flushed result
+    # there.  x == 0 keeps the +inf pole on both sides.  Same remedy as the
+    # subnormal handling in _foreach_unary._approx_lgamma_func.
+    tiny = (tl.abs(xf) < 1e-8) & (xf != 0.0)
+    approx = -tl.log(tl.abs(xf)) - 0.5772156649015329 * xf
+    return tl.where(tiny, approx, y)
 
 
 def lgamma(A):
