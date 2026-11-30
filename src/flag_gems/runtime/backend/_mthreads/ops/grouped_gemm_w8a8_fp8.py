@@ -70,15 +70,17 @@ def grouped_fp8_gemv(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
+    if N * K >= 2**31:
+        cols = cols.to(tl.int64)
     group = tl.load(Groups + row)
     kk = tl.arange(0, BK)
     scale_k = tl.arange(0, BK // 128)
     acc = tl.zeros((BN,), tl.float32)
     for base in range(tl.cdiv(K, BK)):
         offsets = base * BK + kk
-        a = tl.load(A + row.to(tl.int64) * K + offsets, offsets < K, 0.0).to(tl.float32)
+        a = tl.load(A + row * K + offsets, offsets < K, 0.0).to(tl.float32)
         b = tl.load(
             B + group.to(tl.int64) * N * K + cols[:, None] * K + offsets[None, :],
             (cols[:, None] < N) & (offsets[None, :] < K),
@@ -532,7 +534,8 @@ def grouped_fp8_multicast_consumer(
         )
         sa = tl.load(SA + rows * SAM, rows < M, 0)
         if GROUP_M != 1:
-            sb = tl.load(SB + expert * SBE + ((pn * 4 + ROLE) * BN // 128) * SBN)
+            col = (pn * 4 + ROLE) * BN
+            sb = tl.load(SB + expert * SBE + (col // 128) * SBN, col < N, 0)
         else:
             sb = tl.load(SB + expert * SBE + (cols // 128) * SBN, cols < N, 0)
         partial = tle.gpu.wgmma_wait(0, partial)
@@ -736,7 +739,11 @@ def grouped_gemm_w8a8_fp8(
         bm, bn = (64, 64) if k == 128 else (64, 256)
     k_blocks = 2 if MULTICAST_ON and is_dense and m >= bm and k % 256 == 0 else 1
     with torch_device_fn.device(a.device):
-        if m <= min(experts, 128 if k > 128 else 256):
+        if (
+            m <= min(experts, 128 if k > 128 else 256)
+            or a.data_ptr() % 16
+            or b.data_ptr() % 16
+        ):
             grouped_fp8_gemv[(m, triton.cdiv(n, 8 if k > 128 else 32))](
                 a,
                 b,

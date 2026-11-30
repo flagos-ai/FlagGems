@@ -50,7 +50,6 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-import yaml
 
 import flag_gems
 from tests.test_grouped_gemm_w8a8 import (
@@ -329,6 +328,7 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
 
 
 class GroupedGemmBenchmark(Benchmark):
+    DEFAULT_SHAPE_FILES = Path(__file__).resolve().with_name("core_shapes.yaml")
     DEFAULT_SHAPES = [(45, 512, 6144, 257), (45, 6144, 256, 257)]
     DEFAULT_SHAPE_DESC = "M,N,K,E"
 
@@ -401,17 +401,6 @@ def mate_grouped_fp8(a, sa, b, sb, out, m_indices, m_rows):
 
 
 class GroupedGemmMThreadsFp8Benchmark(GroupedGemmBenchmark):
-    DEFAULT_SHAPE_FILES = Path(__file__).resolve().with_name("core_shapes.yaml")
-
-    def set_shapes(self, shape_file_path):
-        if Path(shape_file_path).resolve() != self.DEFAULT_SHAPE_FILES:
-            return super().set_shapes(shape_file_path)
-
-        with self.DEFAULT_SHAPE_FILES.open() as source:
-            entry = yaml.safe_load(source)["grouped_gemm_w8a8"]
-        self.shapes = [tuple(shape) for shape in entry["shapes"]]
-        self.shape_desc = entry["shape_desc"]
-
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
             m, n, k, e = shape[:4]
@@ -472,7 +461,6 @@ def aten_int8_grouped_gemm_baseline(A, As, B, Bs, C, m_indices, m_rows):
         )
 
 
-@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
     not (
         flag_gems.vendor_name in ("ascend", "enflame", "metax", "thead")
@@ -515,7 +503,7 @@ def test_grouped_gemm_w8a8():
         else:
             torch_op = get_grouped_gemm_int8_reference()
         bench = GroupedGemmBenchmark(
-            op_name="grouped_gemm_w8a8",
+            op_name=GROUPED_GEMM_OP_NAME,
             torch_op=torch_op,
             gems_op=(
                 flag_gems.grouped_gemm_w8a8_fp8
