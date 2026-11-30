@@ -19,6 +19,44 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+@pytest.mark.linear
+def test_quantized_linear_dispatch():
+    if flag_gems.vendor_name not in ("iluvatar", "metax"):
+        pytest.skip("MiniCPM5 quantized linear requires Iluvatar or MetaX")
+
+    from flag_gems.utils.quant_config import QuantLayerConfig, QuantWeightTensor
+
+    # Match a MiniCPM5 projection and exercise the MetaX large-batch BF16 guard.
+    rows, in_features, out_features = 128, 2048, 2560
+    device = flag_gems.device
+    input_tensor = torch.ones((rows, in_features), device=device, dtype=torch.bfloat16)
+    int8_weight = torch.ones(
+        (out_features, in_features), device=device, dtype=torch.int8
+    )
+    scales = torch.full((out_features,), 0.5, device=device, dtype=torch.float32)
+    bias = torch.full((out_features,), 8.0, device=device, dtype=torch.bfloat16)
+    weight = QuantWeightTensor(
+        int8_weight, scales, QuantLayerConfig(out_features, in_features)
+    )
+    linear = torch.nn.functional.linear
+
+    with torch.inference_mode():
+        actual = linear(input_tensor, weight)
+        torch.testing.assert_close(actual, torch.full_like(actual, 1024.0))
+        biased = linear(input=input_tensor, weight=weight, bias=bias)
+        torch.testing.assert_close(biased, actual + bias)
+
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    mode = FakeTensorMode()
+    with mode, torch.inference_mode():
+        fake_input = mode.from_tensor(input_tensor)
+        fake_weight = mode.from_tensor(weight)
+        fake_output = linear(fake_input, fake_weight)
+    assert fake_output.shape == actual.shape
+    assert fake_output.dtype == actual.dtype
+
+
 FWD_SHAPES = [
     (16, 128, 64),
     (1, 128, 64),

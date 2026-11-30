@@ -245,16 +245,19 @@ class QuantWeightTensor(torch.Tensor):
 
     @classmethod
     def __torch_function__(cls, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
-        """Short-circuit `F.linear` directly to `flag_gems.linear` and disable subclass overhead elsewhere.
+        """Dispatch quantized `F.linear` and disable subclass overhead elsewhere.
 
         Using `DisableTorchFunctionSubclass()` for all non-`F.linear` calls prevents PyTorch's
         Python-level `__torch_function__` protocol from wrapping intermediate results or slowing
         down view/attribute operations before C++ `__torch_dispatch__` runs.
         """
-        if func is F.linear and len(args) >= 2 and isinstance(args[1], cls) and args[1]._is_canonical_nk():
-            import flag_gems
-
-            return flag_gems.linear(args[0], args[1], args[2] if len(args) > 2 else (kwargs or {}).get("bias", None))
+        kwargs = kwargs or {}
+        if func is F.linear:
+            weight = args[1] if len(args) > 1 else kwargs.get("weight")
+            if isinstance(weight, cls) and weight._is_canonical_nk():
+                input = args[0] if args else kwargs["input"]
+                bias = args[2] if len(args) > 2 else kwargs.get("bias")
+                return dispatch_quant_linear(input, weight, bias)
         with torch._C.DisableTorchFunctionSubclass():
             return func(*args, **(kwargs or {}))
 
