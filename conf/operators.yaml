@@ -20700,6 +20700,16 @@ ops:
   - Reduction
   stages:
   - alpha: '5.5'
+- id: sparse_to_dense
+  description: Convert sparse COO tensors to strided tensors, summing duplicate indices.
+  for:
+  - _to_dense
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: spdiags
   description: Triton kernel implementation for _spdiags that builds a sparse matrix
     from diagonals.

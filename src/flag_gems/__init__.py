@@ -941,6 +941,13 @@ _FULL_CONFIG = (
         to_copy,
         lambda: _parse_version(torch.__version__) >= _parse_version("2.4"),
     ),
+    (
+        "_to_dense",
+        sparse_to_dense,
+        lambda: vendor_name == "hygon"
+        and torch._C._get_privateuse1_backend_name() == "flagos",
+        ("SparsePrivateUse1",),
+    ),
     ("_to_sparse_semi_structured", to_sparse_semi_structured),
     ("_transform_bias_rescale_qkv", _transform_bias_rescale_qkv),
     ("_transformer_encoder_layer_fwd", _transformer_encoder_layer_fwd),
