@@ -195,13 +195,13 @@ def rows_of(s, b, e):
     return out
 
 
-def run_fused(comm, x, s, dump=False, quant=False):
+def run_fused(comm, x, s, dump=False):
     """Returns the kernel outputs: y [T, H] and this rank's res / post / comb (/ mix, sq)."""
     T = x.shape[0]
     b, e = comm.row_range(T)
     loc = rows_of(s, b, e)
     dbuf = torch.zeros(e - b, 25, device=x.device) if dump else None
-    y = comm(x, loc["res"], loc["post"], loc["comb"], s["fn"], s["scale"], s["base"], s["w"], *ARGS, dump=dbuf, quant=quant)
+    y = comm(x, loc["res"], loc["post"], loc["comb"], s["fn"], s["scale"], s["base"], s["w"], *ARGS, dump=dbuf)
     out = dict(y=y, res=loc["res"], post=loc["post"], comb=loc["comb"])
     if dump:
         out["mix"], out["sq"] = dbuf[:, :24], dbuf[:, 24]
@@ -423,21 +423,6 @@ def bench(comm, rank, W, device, T=MAX_TOKENS, iters=20, warmup=5):
 # ---------------------------------------------------------------- main
 
 
-def check_quant(comm, rep, rank, W, device):
-    from sglang.srt.layers.quantization.int8_kernel import per_token_quant_int8
-
-    for T in (1, W * 128 + 1, W * 512 + 1):
-        if rank == 0:
-            print(f"quant test T={T}, channels/grid={comm.launch_shape(T)}", flush=True)
-        x = make_x(123, rank, T, device)
-        s = make_state(456, T, device)
-        y = run_fused(comm, x, s)["y"]
-        q, scale = run_fused(comm, x, s, quant=True)["y"]
-        ref, ref_scale = per_token_quant_int8(y)
-        rep.add(f"quant T={T}", "q", q, ref, (0., 0.))
-        rep.add(f"quant T={T}", "scale", scale, ref_scale, (0., 0.))
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bench", action="store_true")
@@ -468,7 +453,7 @@ def main():
         block_m=args.block_m, block_k=args.block_k, max_groups=args.max_groups,
     )
     rep = Report(device)
-    checks = [("6.1", check_d), ("6.2", check_layout), ("6.3", check_fixed_d), ("6.4", check_e2e), ("quant", check_quant)]
+    checks = [("6.1", check_d), ("6.2", check_layout), ("6.3", check_fixed_d), ("6.4", check_e2e)]
     only = {c for c in args.only.split(",") if c}
     ok = True
     for name, fn in checks:

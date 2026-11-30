@@ -18,7 +18,9 @@ the layer RMSNorm) + bulk AG, for pure TP.
 Replaces ``x = all_reduce(x); res = mhc_post(x, res, post, comb);
 post, comb, y = mhc_pre(res, fn, ..., norm_weight=w)``. Rank r owns rows
 [r * chunk, min(T, (r + 1) * chunk)), chunk = ceil(T / W): the four residual streams and
-post / comb of those rows stay on it (updated in place), only y [T, H] is gathered.
+post / comb of those rows stay on it (updated in place), only BF16 y [T, H] is gathered.
+DeepSeek-V4 attention indexer/compressors and the MoE router consume the original BF16 y.
+W8A8 consumers quantize their inputs downstream.
 
 Ring protocol, slots and flags are the ones of ``fused_rs_norm_ag``; only the row mapping
 and the owner step differ. RS/AG use BM-row stripes. SPLITS neighboring pids exchange
@@ -40,7 +42,6 @@ import torch
 import torch.distributed as dist
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from flag_gems.fused.fused_rs_norm_ag import (
     _bulk_st,
@@ -134,21 +135,6 @@ def _group_ready(flags, tile, split, target, SPLITS: tl.constexpr):
     tl.debug_barrier()
 
 
-@triton.jit
-def _quant_row(yrow, out, ag, scales, lr, gr, scale_offset, lane, H: tl.constexpr):
-    # Use ordinary column order for quantization. Re-load packed q via the bulk
-    # instruction before its first remote store (peer slots use bulk layout).
-    h = tl.arange(0, H)
-    y = tl.load(yrow.to(tl.pointer_type(tl.bfloat16)) + h, cache_modifier=".cg").to(tl.float32)
-    a = tl.maximum(tl.max(tl.abs(y), 0), 1e-10)
-    qrow = out + gr.to(tl.int64) * H
-    tl.store(qrow.to(tl.pointer_type(tl.int8)) + h, libdevice.round(y * (127.0 / a)).to(tl.int8))
-    tl.store(scales + gr, a / 127.0)
-    tl.store((ag + scale_offset).to(tl.pointer_type(tl.float32)) + lr, a / 127.0, cache_modifier=".wt")
-    tl.debug_barrier()
-    _rbulk_st(ag + lr.to(tl.int64) * H + lane, _ld_lo(qrow + lane), _ld_hi(qrow + lane))
-
-
 @triton.jit(
     do_not_specialize=[
         "x_addr", "res_addr", "w_addr", "out_addr", "num_tokens", "chunk", "slot_bytes",
@@ -168,7 +154,7 @@ def rs_mhc_ag_ring_bulk_kernel(
     scale_ptr,  # [3] fp32
     base_ptr,  # [24] fp32
     dump_ptr,  # [Tl, 25] fp32: raw mix (24) and sq, when DUMP
-    partial, post_ready, mix_ready, out_scale,
+    partial, post_ready, mix_ready,
     data_addrs,  # int64 [W], every rank's IPC data buffer
     flag_ptrs,  # int64 [W], every rank's IPC flag buffer (one int32 per program)
     order_ptr,  # int32 [C, W], ring of every channel
@@ -196,7 +182,6 @@ def rs_mhc_ag_ring_bulk_kernel(
     D_ONLY: tl.constexpr,
     DUMP: tl.constexpr,
     SPLITS: tl.constexpr,
-    QUANT: tl.constexpr,
 ):
     pid = tl.program_id(0)
     G = tl.num_programs(0)
@@ -330,17 +315,8 @@ def rs_mhc_ag_ring_bulk_kernel(
                 p3 = tl.sum(tl.sum(tl.where(i4[None, :] == 3, pr, 0.0), 1), 0)
                 rp = res_addr + lr.to(tl.int64) * 4 * rb
                 lo, hi = _y_row(rp, w_addr, rb, lane, p0, p1, p2, p3, H, norm_eps)
-                if QUANT:
-                    # This pid has consumed its last RS slot; reuse its own row
-                    # to convert from bulk register order to logical H order.
-                    yrow = last + lr.to(tl.int64) * rb
-                    _bulk_st(yrow + lane, lo, hi)
-                    tl.debug_barrier()
-                    qlane = ((tl.arange(0, H // 16) // 32) * 512).to(tl.int64)
-                    _quant_row(yrow, out_addr, ag, out_scale, lr, mb + lr, sb // 2, qlane, H)
-                else:
-                    _bulk_st(out_addr + (mb + lr).to(tl.int64) * rb + lane, lo, hi)
-                    _rbulk_st(ag + lr.to(tl.int64) * rb + lane, lo, hi)
+                _bulk_st(out_addr + (mb + lr).to(tl.int64) * rb + lane, lo, hi)
+                _rbulk_st(ag + lr.to(tl.int64) * rb + lane, lo, hi)
     _signal(succ_flag, fbase + WORLD)
 
     # AG steps: chunk order[p - t] arrives in slot W - 2 + t; keep it, pass it on
@@ -351,19 +327,8 @@ def rs_mhc_ag_ring_bulk_kernel(
         n = tl.minimum((k + 1) * chunk, num_tokens) - b
         for tt in range(pid, tl.cdiv(n, BM), G):
             for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
-                if QUANT:
-                    width: tl.constexpr = H
-                    qlane = ((tl.arange(0, H // 16) // 32) * 512).to(tl.int64)
-                    soff = sb // 2 + lr.to(tl.int64) * 4
-                    scale = tl.load((mine + (WORLD - 2 + t) * sb + soff).to(tl.pointer_type(tl.float32)), volatile=True)
-                    tl.store(out_scale + b + lr, scale)
-                    if t < WORLD - 1:
-                        tl.store((nxt + (WORLD - 1 + t) * sb + soff).to(tl.pointer_type(tl.float32)), scale, cache_modifier=".wt")
-                    o = lr.to(tl.int64) * width + qlane
-                    dst = out_addr + (b + lr).to(tl.int64) * width + qlane
-                else:
-                    o = lr.to(tl.int64) * rb + lane
-                    dst = out_addr + (b + lr).to(tl.int64) * rb + lane
+                o = lr.to(tl.int64) * rb + lane
+                dst = out_addr + (b + lr).to(tl.int64) * rb + lane
                 src = mine + (WORLD - 2 + t) * sb + o
                 lo = _ldv_lo(src)
                 hi = _ldv_hi(src)
@@ -487,7 +452,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             self._fn_cache = {key: pad_fn(fn)}
         return self._fn_cache[key]
 
-    def _launch(self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, d_only, out_scale=None):
+    def _launch(self, x, out, res, post, comb, fn, scale, base, w, dump, eps, repeat, d_only):
         T, H = x.shape
         W = self.world_size
         parity, fbase = self._next_call(2 * W - 2)
@@ -501,29 +466,28 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             self.last_kernel = rs_mhc_ag_ring_bulk_kernel[(grid,)](
                 x.data_ptr(), res.data_ptr(), w.data_ptr(), out.data_ptr(),
                 res, post, comb, fn, scale, base, dump,
-                self.partial, self.post_ready, self.mix_ready, out_scale if out_scale is not None else self.partial,
+                self.partial, self.post_ready, self.mix_ready,
                 self.data_addrs, self.flag_ptrs, self.order, self.pos, self.err,
                 T, (T + W - 1) // W, slot_bytes, parity * (2 * W - 2) * slot_bytes,
                 self.rank, nchan, *eps, fbase, self.max_spin,
                 WORLD=W, H=H, V=V, BM=self.block_m, BK=self.block_k, REPEAT=repeat,
                 D_ONLY=d_only, DUMP=dump.numel() > 1,
-                SPLITS=self.splits, QUANT=out_scale is not None,
+                SPLITS=self.splits,
                 num_warps=SPLIT_WARPS if self.splits > 1 else V // 32,
                 launch_cooperative_grid=self.splits > 1, extern_libs={"ppubulk": self.bulk_lib},
             )
         return out
 
-    def _check(self, x, out, quant=False):
+    def _check(self, x, out):
         assert not self.closed
         T, H = x.shape
         if H != self.hidden_size or x.dtype != torch.bfloat16 or not x.is_contiguous():
             raise ValueError(f"x must be contiguous [T, {self.hidden_size}] bf16")
         if T > self.max_tokens:
             raise ValueError(f"{T} tokens > max_tokens {self.max_tokens}")
-        dtype = torch.int8 if quant else torch.bfloat16
         if out is None:
-            out = torch.empty_like(x, dtype=dtype)
-        elif out.shape != x.shape or out.dtype != dtype or out.device != x.device or not out.is_contiguous():
+            out = torch.empty_like(x)
+        elif out.shape != x.shape or out.dtype != torch.bfloat16 or out.device != x.device or not out.is_contiguous():
             raise ValueError(f"bad out {tuple(out.shape)}")
         return out
 
@@ -553,17 +517,12 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         norm_eps: float,
         out: Optional[torch.Tensor] = None,
         dump: Optional[torch.Tensor] = None,
-        *, quant: bool = False,
-    ):
+    ) -> torch.Tensor:
         """x: [T, H] partial sums. residual [Tl, 4, H] bf16, post [Tl, 4] / comb [Tl, 4, 4]
-        fp32 are this rank's rows and get the new values in place. Returns y [T, H].
-        quant=True returns (q[T,H] int8, scale[T,1] fp32) on every rank.
+        fp32 are this rank's rows and get the new values in place. Returns BF16 y [T, H].
         dump: optional [Tl, 25] fp32 receiving the raw GEMM mix (24) and sq."""
-        if quant and self.hidden_size % 512:
-            raise ValueError("INT8 bulk AG needs a 512-byte aligned row")
-        out = self._check(x, out, quant)
+        out = self._check(x, out)
         T, H = x.shape
-        out_scale = torch.empty((T, 1), dtype=torch.float32, device=x.device) if quant else None
         b, e = self.row_range(T)
         Tl = e - b
         if tuple(residual.shape) != (Tl, HC, H) or residual.dtype != torch.bfloat16:
@@ -576,14 +535,13 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         if post.dtype != torch.float32 or comb.dtype != torch.float32:
             raise ValueError("post / comb must be fp32")
         if T == 0:
-            return (out, out_scale) if quant else out
+            return out
         if dump is None:
             dump = torch.zeros(1, device=x.device, dtype=torch.float32)
         if Tl == 0:  # zero-row owner: any valid addresses, never touched
             residual, post, comb = x, dump, dump
         eps = (rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, norm_eps)
-        self._launch(
+        return self._launch(
             x, out, residual, post, comb, self._fn(fn), hc_scale.float(), hc_base.float(),
-            norm_weight.bfloat16(), dump, eps, sinkhorn_repeat, False, out_scale,
+            norm_weight.bfloat16(), dump, eps, sinkhorn_repeat, False,
         )
-        return (out, out_scale) if quant else out
