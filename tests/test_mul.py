@@ -221,6 +221,7 @@ def test_mul_tensor_scalar_inplace_tuning(dtype, scalar, monkeypatch):
         ((10, 1), (1, 5)),
         ((1, 5), (10, 1)),
         ((1048576, 1), (1, 32)),
+        ((4096, 32, 128), (1, 1, 128)),
         ((3, 1, 5), (1, 4, 1)),
     ],
 )
