@@ -367,16 +367,3 @@ def _upsample_nearest_exact3d_backward(
         scales_w,
         None,
     )
-
-
-# The shared module also exposes this entry point; keep both namespaces on the
-# same implementation.
-import sys as _sys  # noqa: E402
-
-_generic_module = _sys.modules.get("flag_gems.ops._upsample_nearest_exact3d_backward")
-if _generic_module is not None:
-    setattr(
-        _generic_module,
-        "_upsample_nearest_exact3d_backward",
-        _upsample_nearest_exact3d_backward,
-    )
