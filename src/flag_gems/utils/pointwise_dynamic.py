@@ -15,7 +15,6 @@
 import copy
 import hashlib
 import importlib
-import math
 import os
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -95,7 +94,6 @@ class KernelABI:
     emit_libentry: bool = True
     runtime_strides: bool = False
     explicit_offsets: bool = False
-    specialize_contiguous: bool = False
     prefer_block_pointer: Optional[bool] = None
 
 
@@ -308,8 +306,6 @@ class KernelGenerator:
 
     @property
     def _use_block_pointer(self) -> bool:
-        if self.abi.specialize_contiguous:
-            return False
         if self.abi.prefer_block_pointer is not None:
             return self.abi.prefer_block_pointer
         return self.config.prefer_block_pointer
@@ -376,20 +372,13 @@ class KernelGenerator:
             if self.abi.explicit_offsets and ndim > 0:
                 offset_args = _cs(
                     [f"in{i}_offset: int" for i in range(schema.num_input_tensors())]
-                    + [
-                        f"out{i}_offset: int"
-                        for i in range(schema.num_output_tensors())
-                    ]
+                    + [f"out{i}_offset: int" for i in range(schema.num_output_tensors())]
                 )
                 code.writeline(f"{offset_args}, # element offsets")
 
             # signature: strides, for each tensor arguments
             if ndim > 0:
-                stride_type = (
-                    "int"
-                    if (self.abi.runtime_strides and not self.abi.specialize_contiguous)
-                    else "tl.constexpr"
-                )
+                stride_type = "int" if self.abi.runtime_strides else "tl.constexpr"
                 # strides for inputs
                 for i in range(schema.num_input_tensors()):
                     stride_args = _cs(
@@ -1193,11 +1182,7 @@ class ModuleGenerator:
         self.abi = abi or KernelABI()
         self.emit_wrapper = emit_wrapper
         self.wrapper_gen = WrapperGenerator(
-            function_schema,
-            jit_fn_name,
-            ndim,
-            wrapper_name,
-            config,
+            function_schema, jit_fn_name, ndim, wrapper_name, config,
             prefer_block_pointer=self.abi.prefer_block_pointer,
         )
         self.kernel_gen = KernelGenerator(
@@ -1713,10 +1698,7 @@ class PointwiseDynamicFunction:
         real_tensors = {i: t.to(common_dtype) for i, t in real_tensors.items()}
 
         new_args = self._merge_args(real_tensors, others)
-        if self._trident_backend is not None:
-            out_real = self._trident_backend.dispatch_real(*new_args, **kwargs)
-        else:
-            out_real = self._call_real_impl(*new_args, **kwargs)
+        out_real = self._call_real_impl(*new_args, **kwargs)
         return torch.view_as_complex(out_real.contiguous()).to(result_dtype)
 
     def _call_complex_cross(self, operands, result_dtype):
@@ -1751,50 +1733,40 @@ class PointwiseDynamicFunction:
         self, args: Sequence[Any], output_indices: Optional[Sequence[int]] = None
     ) -> Tuple[torch.dtype, ...]:
         """Compute promoted output dtypes with caching for standard tensor/scalar args."""
-        schema = self.fx
-        full = output_indices is None or len(output_indices) == schema.num_output_tensors()
+        schema, n_out = self.fx, self.fx.num_output_tensors()
+        full = output_indices is None or (
+            len(output_indices) == n_out
+            and all(idx == i for i, idx in enumerate(output_indices))
+        )
+        promo_key = None
         if full and len(args) == schema.num_inputs():
-            cacheable = True
             key_parts = []
             for idx, a in enumerate(args):
                 if schema.is_tensor(idx):
                     if type(a) is not torch.Tensor:
-                        cacheable = False
                         break
                     key_parts.append(a.dtype)
+                elif type(a) in (int, float, bool):
+                    key_parts.append(type(a))
                 else:
-                    ta = type(a)
-                    if ta not in (int, float, bool):
-                        cacheable = False
-                        break
-                    key_parts.append(ta)
-            if cacheable:
+                    break
+            else:
                 promo_key = key_parts[0] if len(key_parts) == 1 else tuple(key_parts)
                 cached = self._promo_cache.get(promo_key)
                 if cached is not None:
                     return cached
-                computed = tuple(
-                    type_promotion(
-                        *(args[j] for j in schema._promotion_methods[i][:-1]),
-                        type_promotion=schema._promotion_methods[i][-1],
-                    )[1]
-                    for i in range(schema.num_output_tensors())
-                )
-                self._promo_cache[promo_key] = computed
-                return computed
 
-        indices = (
-            range(schema.num_output_tensors())
-            if output_indices is None
-            else output_indices
-        )
-        return tuple(
+        indices = range(n_out) if output_indices is None else output_indices
+        computed = tuple(
             type_promotion(
                 *(args[j] for j in schema._promotion_methods[i][:-1]),
                 type_promotion=schema._promotion_methods[i][-1],
             )[1]
             for i in indices
         )
+        if promo_key is not None:
+            self._promo_cache[promo_key] = computed
+        return computed
 
     def prepare_args(self, *args, _skip_tensor_check=False, **kwargs):
         # output allocation(when needed)
@@ -1980,27 +1952,18 @@ class PointwiseDynamicFunction:
         return kernel_name, wrapper_name, file_path
 
     def _build_materialization(
-        self,
-        cache_key: str,
-        ndim: int,
-        overload: Optional[Callable],
-        entry: Any,
-        kernel_info: KernelInfo,
-        effective_bptr: bool,
+        self, cache_key: str, ndim: int, overload: Optional[Callable],
+        entry: Any, kernel_info: KernelInfo, effective_bptr: bool,
     ) -> PointwiseKernelMaterialization:
         jit_function = (
-            entry
-            if isinstance(entry, JITFunction)
-            else getattr(entry, "jit_function", None)
+            entry if isinstance(entry, JITFunction) else getattr(entry, "jit_function", None)
         )
         if not isinstance(jit_function, JITFunction):
             raise RuntimeError(
                 f"Generated pointwise entry {kernel_info.kernel_name!r} did not expose a "
                 "Triton JITFunction"
             )
-        runtime_chain = []
-        runtime_fn = entry
-        seen = set()
+        runtime_chain, runtime_fn, seen = [], entry, set()
         while runtime_fn is not None and id(runtime_fn) not in seen:
             seen.add(id(runtime_fn))
             runtime_chain.append(type(runtime_fn).__name__)
@@ -2008,19 +1971,31 @@ class PointwiseDynamicFunction:
                 break
             runtime_fn = getattr(runtime_fn, "fn", None)
         return PointwiseKernelMaterialization(
-            cache_key=cache_key,
-            ndim=ndim,
-            wrapper=overload,
-            entry=entry,
-            jit_function=jit_function,
-            kernel_info=kernel_info,
-            runtime_chain=tuple(runtime_chain),
-            max_tile_size=self.config.max_tile_size,
+            cache_key=cache_key, ndim=ndim, wrapper=overload, entry=entry,
+            jit_function=jit_function, kernel_info=kernel_info,
+            runtime_chain=tuple(runtime_chain), max_tile_size=self.config.max_tile_size,
             max_grid_size=tuple(self.config.max_grid_size),
             max_num_warps_per_cta=self.config.max_num_warps_per_cta,
-            prefer_block_pointer=effective_bptr,
-            prefer_1d_tile=self.config.prefer_1d_tile,
+            prefer_block_pointer=effective_bptr, prefer_1d_tile=self.config.prefer_1d_tile,
         )
+
+    def _codegen_and_load_module(
+        self, ndim: int, kernel_name: str, wrapper_name: str,
+        file_path: str, module_name: str, abi: KernelABI, *, emit_wrapper: bool = True,
+    ):
+        code = IndentedBuffer()
+        ModuleGenerator(
+            self.fx, self._scalar_fn, ndim, kernel_name, wrapper_name,
+            self.config, abi=abi, emit_wrapper=emit_wrapper,
+        ).codegen(code)
+        write_atomic(file_path, code.getvalue())
+
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        m.__dict__.update(self._scalar_fn.__globals__)
+        m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
+        return m
 
     def materialize_kernel(
         self, ndim: int, abi: KernelABI
@@ -2032,13 +2007,9 @@ class PointwiseDynamicFunction:
             return cached
 
         effective_bptr = (
-            False
-            if abi.specialize_contiguous
-            else (
-                abi.prefer_block_pointer
-                if abi.prefer_block_pointer is not None
-                else self.config.prefer_block_pointer
-            )
+            self.config.prefer_block_pointer
+            if abi.prefer_block_pointer is None
+            else abi.prefer_block_pointer
         )
         scalar_fn_name = self._scalar_fn.__name__
         kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
@@ -2048,36 +2019,14 @@ class PointwiseDynamicFunction:
             code_cache_dir()
             / f"pointwise_kernel_{self._scalar_fn_cache_key}_{kernel_name}_{abi_hash}.py"
         )
-
-        code = IndentedBuffer()
-        ModuleGenerator(
-            self.fx,
-            self._scalar_fn,
-            ndim,
-            kernel_name,
-            wrapper_name,
-            self.config,
-            abi=abi,
-            emit_wrapper=False,
-        ).codegen(code)
-        write_atomic(file_path, code.getvalue())
-
-        spec = importlib.util.spec_from_file_location(
-            f"_gen_kernel_{self._scalar_fn_cache_key}_r{ndim}_{abi_hash}", file_path
+        m = self._codegen_and_load_module(
+            ndim, kernel_name, wrapper_name, file_path,
+            f"_gen_kernel_{self._scalar_fn_cache_key}_r{ndim}_{abi_hash}",
+            abi, emit_wrapper=False,
         )
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        m.__dict__.update(self._scalar_fn.__globals__)
-        m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
-
-        kernel_info = KernelInfo(
-            file_path=file_path,
-            kernel_name=kernel_name,
-            wrapper_name=wrapper_name,
-            ndim=ndim,
-        )
+        kernel_info = KernelInfo(file_path, kernel_name, wrapper_name, ndim)
         mat = self._build_materialization(
-            f"{ndim}_{abi_hash}", ndim, None, getattr(m, kernel_name), kernel_info, effective_bptr
+            f"{ndim}_{abi_hash}", ndim, None, getattr(m, kernel_name), kernel_info, effective_bptr,
         )
         self._kernel_materializations[cache_key] = mat
         return mat
@@ -2100,39 +2049,17 @@ class PointwiseDynamicFunction:
         if key in self.overloads:
             return self.overloads[key]
 
-        code = IndentedBuffer()
         kernel_name, wrapper_name, file_path = self._compute_kernel_names(
             ndim, prefer_block_pointer=effective_bptr
         )
-        ModuleGenerator(
-            self.fx,
-            self._scalar_fn,
-            ndim,
-            kernel_name,
-            wrapper_name,
-            self.config,
-            abi=KernelABI(prefer_block_pointer=effective_bptr),
-        ).codegen(code)
-        write_atomic(file_path, code.getvalue())
-
-        spec = importlib.util.spec_from_file_location(
-            f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}", file_path
+        m = self._codegen_and_load_module(
+            ndim, kernel_name, wrapper_name, file_path,
+            f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}",
+            KernelABI(prefer_block_pointer=effective_bptr),
         )
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        m.__dict__.update(self._scalar_fn.__globals__)
-        m.__dict__[self._scalar_fn.__name__] = self._scalar_fn
-
-        overload = getattr(m, wrapper_name)
-        entry = getattr(m, kernel_name)
+        overload, entry = getattr(m, wrapper_name), getattr(m, kernel_name)
         self.overloads[key] = overload
-
-        kernel_info = KernelInfo(
-            file_path=file_path,
-            kernel_name=kernel_name,
-            wrapper_name=wrapper_name,
-            ndim=ndim,
-        )
+        kernel_info = KernelInfo(file_path, kernel_name, wrapper_name, ndim)
         self._kernel_info_cache[key] = kernel_info
         self._materialization_cache[key] = self._build_materialization(
             key, ndim, overload, entry, kernel_info, effective_bptr

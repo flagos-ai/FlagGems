@@ -21,7 +21,7 @@ import triton
 
 import flag_gems
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
-from flag_gems.utils.pointwise_dynamic import ComplexMode, pointwise_dynamic
+from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 pytestmark = pytest.mark.skipif(
@@ -94,8 +94,8 @@ def test_trident_basic_semantics_and_dynamic_shapes():
         torch.testing.assert_close(o0, x + y)
         torch.testing.assert_close(o1, x - y)
 
-    # Dynamic shapes above tile_size=1024 share a single compiled entry in L2
-    assert len(neg_op._trident_backend._generator._compiled) == 1
+    # Contiguous 1D fast path reuses a single per-ndim @trident.jit entrypoint
+    assert ("alloc_like", None, 1, ()) in neg_op._trident_backend._c1d
 
 
 def test_trident_out_inplace_and_view_alias():
@@ -172,28 +172,78 @@ def test_trident_non_contiguous_broadcast_and_5d_fallback():
     torch.testing.assert_close(add_op(x5, y5), x5 + y5)
 
 
-def test_trident_bug1_complex_tensor_dispatch():
-    """Bug #1 regression: complex tensors must route to complex dispatch even when Trident is enabled."""
+def test_trident_contiguous_slice_with_independent_out_hits_fast_path():
+    """Contiguous slices with independent out0 must hit _l1_out_cache; shared-storage
+    slices and detach() views must safely fall back and produce exact results."""
     pytest.importorskip("trident", reason="Trident runtime is not installed")
 
     @pointwise_dynamic(
-        is_tensor=[True, True],
-        promotion_methods=[(0, 1, "DEFAULT")],
+        num_inputs=1,
+        promotion_methods=[(0, "DEFAULT")],
         enable_trident=True,
         dynamic=True,
     )
     @triton.jit
-    def add_real(x, y):
-        return x + y
+    def neg_op(x):
+        return -x
 
-    add_real.register_complex(ComplexMode.ELEMENTWISE)
+    big = torch.randn((64, 32), device=flag_gems.device, dtype=torch.float32)
+    s0 = big[:16]
+    s1 = big[16:32]
+    assert s0._base is not None and s1._base is not None
+    assert s0.storage_offset() == 0 and s1.storage_offset() > 0
 
-    for dtype in (torch.complex64, torch.complex128):
-        a = torch.randn((16, 32), dtype=dtype, device=flag_gems.device)
-        b = torch.randn((16, 32), dtype=dtype, device=flag_gems.device)
-        out = add_real(a, b)
-        assert out.dtype == dtype
-        torch.testing.assert_close(out, a + b)
+    out0 = torch.empty_like(s0)
+    out1 = torch.empty_like(s1)
+
+    # First call compiles & binds per-ndim external_out @trident.jit entrypoint
+    r0 = neg_op(s0, out0=out0)
+    assert r0 is out0
+    torch.testing.assert_close(r0, -s0)
+    assert ("external_out", None, 2, ()) in neg_op._trident_backend._c1d
+
+    # Spy on fallback path to verify contiguous out0 fast-path hits vs safe fallbacks
+    fb = neg_op._trident_backend._fallback
+    orig_exec = fb.execute
+    slow_calls = 0
+
+    def _counting_exec(args, kwargs):
+        nonlocal slow_calls
+        slow_calls += 1
+        return orig_exec(args, kwargs)
+
+    fb.execute = _counting_exec
+    try:
+        # Both offset==0 slice and offset>0 slice with independent out0 must hit _out_1d directly
+        r0_hit = neg_op(s0, out0=out0)
+        assert r0_hit is out0
+        torch.testing.assert_close(r0_hit, -s0)
+        r1_hit = neg_op(s1, out0=out1)
+        assert r1_hit is out1
+        torch.testing.assert_close(r1_hit, -s1)
+        assert slow_calls == 0
+
+        # Non-overlapping slice sharing the same storage must safely fall back
+        buf = torch.randn((64, 32), device=flag_gems.device, dtype=torch.float32)
+        ref_slice = -buf[:16].clone()
+        out_shared = buf[16:32]
+        r_shared = neg_op(buf[:16], out0=out_shared)
+        assert r_shared is out_shared
+        torch.testing.assert_close(r_shared, ref_slice)
+        assert slow_calls == 1
+
+        # detach() view sharing data_ptr at offset 0 must safely fall back
+        x_base = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float32)
+        ref_detach = -x_base.clone()
+        out_detach = x_base.detach()
+        assert out_detach is not x_base
+        r_detach = neg_op(x_base, out0=out_detach)
+        assert r_detach is out_detach
+        torch.testing.assert_close(r_detach, ref_detach)
+        torch.testing.assert_close(x_base, ref_detach)
+        assert slow_calls == 2
+    finally:
+        fb.execute = orig_exec
 
 
 def test_trident_bug2_non_dense_strided_slice_with_block_pointer():
@@ -301,17 +351,32 @@ def test_trident_boundary_inputs_and_strided_buffer():
     torch.testing.assert_close(out, torch.flip(a, (0, 1)))
 
 
-def test_trident_lru_cache_bounded_and_preserves_hot_keys():
-    """LRU cache must stay bounded at maxsize=512 without full-clear thrashing."""
-    from flag_gems.utils.pointwise_trident import LRUDict
+def test_trident_nd_5d_and_non_contiguous_out_fast_path():
+    """5D non-contiguous, non-contiguous external out0=, and non-contiguous in-place
+    must produce exact results via TridentFallbackExecutor (no L1/L2 ND cache)."""
+    pytest.importorskip("trident", reason="Trident runtime is not installed")
 
-    cache = LRUDict(maxsize=512)
-    cache.put_lru("hot", "hot_val")
-    for i in range(600):
-        # Touch hot key periodically so it stays MRU
-        if i % 100 == 0:
-            assert cache.get_lru("hot") == "hot_val"
-        cache.put_lru(f"k{i}", i)
-    assert len(cache) == 512
-    assert cache.get_lru("hot") == "hot_val"
-    assert cache.get_lru("k0") is None
+    @pointwise_dynamic(
+        num_inputs=1,
+        promotion_methods=[(0, "DEFAULT")],
+        enable_trident=True,
+        dynamic=True,
+    )
+    @triton.jit
+    def neg_op(x):
+        return -x
+
+    x5 = torch.randn((2, 4, 4, 8, 8), device=flag_gems.device, dtype=torch.float16).transpose(0, 1)
+    torch.testing.assert_close(neg_op(x5), -x5)
+
+    x2t = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float16).t()
+    out2t = torch.empty_like(x2t)
+    r_out = neg_op(x2t, out0=out2t)
+    assert r_out is out2t
+    torch.testing.assert_close(r_out, -x2t)
+
+    x5_ip = x5.clone()
+    ref5 = -x5_ip.clone()
+    r_ip = neg_op(x5_ip, out0=x5_ip)
+    assert r_ip is x5_ip
+    torch.testing.assert_close(r_ip, ref5)

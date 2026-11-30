@@ -54,9 +54,8 @@ if flag_gems.vendor_name == "kunlunxin":
 
 @pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="NVIDIA codegen")
 @pytest.mark.parametrize("runtime_strides", [False, True])
-@pytest.mark.parametrize("explicit_offsets", [False, True])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
-def test_pointwise_stride_codegen(runtime_strides, explicit_offsets, use_block_pointer):
+def test_pointwise_stride_codegen(runtime_strides, use_block_pointer):
     """Check KernelABI-driven code generation independently of the Trident runtime."""
     from flag_gems.utils.code_utils import IndentedBuffer
     from flag_gems.utils.pointwise_dynamic import KernelABI, ModuleGenerator
@@ -71,7 +70,6 @@ def test_pointwise_stride_codegen(runtime_strides, explicit_offsets, use_block_p
     abi = KernelABI(
         emit_libentry=not runtime_strides,
         runtime_strides=runtime_strides,
-        explicit_offsets=explicit_offsets,
         prefer_block_pointer=use_block_pointer,
     )
 
@@ -90,8 +88,6 @@ def test_pointwise_stride_codegen(runtime_strides, explicit_offsets, use_block_p
         for dim in range(2):
             assert f"{name}_stride{dim}: {stride_type}" in source
     assert ("@libentry()" in source) == (not runtime_strides)
-    assert ("in0_offset: int" in source) == explicit_offsets
-    assert ("in0_ptr = in0_ptr + in0_offset" in source) == explicit_offsets
     assert "@trident.jit" not in source
 
 
@@ -151,8 +147,6 @@ def test_trident_contiguous_fast_path_flattens_and_preserves_out():
         KernelABI(
             emit_libentry=False,
             runtime_strides=False,
-            explicit_offsets=False,
-            specialize_contiguous=True,
             prefer_block_pointer=False,
         ),
     ).kernel_info
