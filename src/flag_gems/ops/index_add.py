@@ -14,16 +14,22 @@
 
 import importlib
 import logging
+import math
+import operator
 import os
+from numbers import Number, Real
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.ops.neg import neg
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
+_SCALAR_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeExplicitAutograd)
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -39,99 +45,113 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
 
 def generate_index_add_kernel(
     rank: int,
-    dim: int,
     kernel_name: str,
     code: IndentedBuffer,
 ) -> IndentedBuffer:
+    # the decorators
     code.writeline("@libentry()")
     code.writeline("@triton.jit")
 
+    # signature
     code.writeline(f"def {kernel_name}(")
     with code.indent():
-        code.writeline("index,")
-        code.writeline("src,")
-        code.writeline("out,")
-        code.writeline("N,")
-        code.writeline("inp_shape_dim,")
-        code.writeline("alpha,")
-        code.writeline("index_stride_0: int,")
+        if rank > 0:
+            code.writeline("index,")
+            code.writeline("src,")
+            code.writeline("out,")
+            code.writeline("N,")
+            code.writeline("inp_numel,")
+            code.writeline("inp_stride_dim,")
+            code.writeline("inp_shape_dim,")
+            code.writeline("src_shape_dim,")
+            code.writeline("delta,")
+            code.writeline("alpha,")
 
-        src_stride_args = ", ".join(f"src_stride_{i}: int" for i in range(rank))
-        code.writeline(f"{src_stride_args},")
+            stride_args = ", ".join(f"src_stride_{i}: int" for i in range(rank))
+            code.writeline(f"{stride_args}, # stride for src")
 
-        src_shape_args = ", ".join(f"src_shape_{i}: int" for i in range(rank))
-        code.writeline(f"{src_shape_args},")
+            shape_args = ", ".join(f"src_shape_{i}: int" for i in range(rank))
+            code.writeline(f"{shape_args}, # shape for src")
 
-        out_stride_args = ", ".join(f"out_stride_{i}: int" for i in range(rank))
-        code.writeline(f"{out_stride_args},")
+            code.writeline("BLOCK_SIZE: tl.constexpr,")
+            code.writeline("USE_INT64_SOURCE: tl.constexpr,")
 
-        code.writeline("BLOCK_SIZE: tl.constexpr,")
-        code.writeline("INDEX_64: tl.constexpr,")
+        code.writeline("):")
 
-    code.writeline("):")
-
-    with code.indent():
-        code.writeline("pid = tl.program_id(axis=0)")
-        code.writeline("if INDEX_64:")
+        # Kernel Code
         with code.indent():
-            code.writeline(
-                "offsets = pid.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)"
-            )
-        code.writeline("else:")
-        with code.indent():
+            code.writeline("pid = tl.program_id(axis=0)")
+            code.writeline("if USE_INT64_SOURCE:")
+            with code.indent():
+                code.writeline("pid = pid.to(tl.int64)")
             code.writeline("offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)")
-        code.writeline("mask = offsets < N")
+            code.writeline("mask = offsets < N")
 
-        code.writeline("rem = offsets")
-        for i in range(rank - 1, -1, -1):
-            code.writeline(f"src_offset{i} = rem % src_shape_{i}")
-            if i > 0:
-                code.writeline(f"rem = rem // src_shape_{i}")
-        code.newline()
+            for i in range(rank - 1, -1, -1):
+                code.writeline(f"src_offset{i} = offsets % src_shape_{i}")
+                code.writeline(f"offsets = offsets // src_shape_{i}")
+            code.newline()
+            comp = [f"src_offset{i} * src_stride_{i}" for i in range(rank)]
+            code.writeline(f"src_offset = {' + '.join(comp)}")
 
-        src_comp = [f"src_offset{i}.to(tl.int64) * src_stride_{i}" for i in range(rank)]
-        code.writeline(f"src_offset = {' + '.join(src_comp)}")
+            code.writeline("if USE_INT64_SOURCE:")
+            with code.indent():
+                code.writeline(
+                    "pre_cal = tl.cast(inp_stride_dim, tl.int64) * src_shape_dim"
+                )
+            code.writeline("else:")
+            with code.indent():
+                code.writeline("pre_cal = inp_stride_dim * src_shape_dim")
 
-        code.writeline(
-            f"src_dim_idx = tl.load(index + src_offset{dim}.to(tl.int64) * index_stride_0, "
-            "mask=mask, other=0).to(tl.int64)"
-        )
-        code.writeline(
-            "valid = mask & (src_dim_idx >= 0) & (src_dim_idx < inp_shape_dim)"
-        )
-
-        out_comp = [
-            (
-                f"src_dim_idx * out_stride_{i}"
-                if i == dim
-                else f"src_offset{i}.to(tl.int64) * out_stride_{i}"
+            # index add
+            code.writeline("pre_idx = (src_offset // pre_cal).to(tl.int64)")
+            code.writeline(
+                "dim_idx = (src_offset % pre_cal // inp_stride_dim).to(tl.int64)"
             )
-            for i in range(rank)
-        ]
-        code.writeline(f"out_offset = {' + '.join(out_comp)}")
+            code.writeline(
+                "src_dim_idx = (tl.load(index + dim_idx, mask=mask, other=0)).to(tl.int64)"
+            )
+            code.writeline(
+                "tl.device_assert((~mask) | ((src_dim_idx >= 0) & "
+                '(src_dim_idx < inp_shape_dim)), "0 <= index < self.size(dim)")'
+            )
+            code.writeline(
+                "input_idx = (src_offset + (delta * pre_idx + src_dim_idx - dim_idx) * inp_stride_dim).to(tl.int64)"
+            )
 
-        code.writeline(
-            "add_on = (tl.load(src + src_offset, mask=mask, other=0) * alpha).to(out.dtype.element_ty)"
-        )
-        code.writeline(
-            "tl.atomic_add(out + out_offset, add_on, mask=valid, sem='relaxed')"
-        )
+            code.writeline(
+                "input_mask = mask & (input_idx >= 0) & (input_idx < inp_numel)"
+            )
+            code.writeline(
+                "add_on = tl.load(src + src_offset, mask=mask, other=0) * alpha"
+            )
+            code.writeline(
+                "tl.atomic_add(out + input_idx, add_on, mask=input_mask, sem='relaxed')"
+            )
+            # TODO: tl.atomic_add doesn't support bfloat16! The following method may be unsafe.
+            # code.writeline("cur_out = tl.load(out + input_idx, mask=input_mask)")
+            # code.writeline("tl.store(out + input_idx, cur_out + add_on, mask=input_mask)")
 
-    code.newline()
-    code.newline()
-    return code
+        code.newline()
+        code.newline()
+        return code
 
 
 def parameter_for_wrapper() -> str:
-    parameters: List[str] = [
-        "out",
-        "index",
-        "src",
-        "dim",
-        "inp_shape_dim",
-        "N",
-        "alpha",
-    ]
+    # out, index, src, dim, inp_stride_dim, src_shape_dim, delta, N, inp.numel(), alpha
+    parameters: List[str] = []
+    parameters.append("out")
+    parameters.append("index")
+    parameters.append("src")
+    parameters.append("dim")
+    parameters.append("inp_stride_dim")
+    parameters.append("inp_shape_dim")
+    parameters.append("src_shape_dim")
+    parameters.append("delta")
+    parameters.append("N")
+    parameters.append("inp_numel")
+    parameters.append("alpha")
+
     return ", ".join(parameters)
 
 
@@ -142,27 +162,34 @@ def generate_destination_passing_wrapper(
     code: IndentedBuffer,
 ) -> IndentedBuffer:
     parameters: str = parameter_for_wrapper()
-    code.writeline(f"def {wrapper_name}({parameters}):")
+    wrapper_signature: str = f"def {wrapper_name} ({parameters}):"
+    code.writeline(wrapper_signature)
 
     with code.indent():
         code.writeline("src_strides = list(src.stride())")
         code.writeline("src_shapes = list(src.shape)")
-        code.writeline("out_strides = list(out.stride())")
-        code.writeline("index_stride_0 = index.stride(0) if index.ndim > 0 else 1")
 
-        code.writeline("BLOCK_SIZE = 128")
+        # kernel launch
+        code.writeline("BLOCK_SIZE = 128")  # BLOCK_SIZE setting
         code.writeline("grid = (triton.cdiv(N, BLOCK_SIZE),)")
-        code.writeline(f"{kernel_name}[grid](")
+        kernel_launch: str = f"{kernel_name}[grid]("
+        code.writeline(kernel_launch)
         with code.indent():
-            code.writeline("index, src, out, N, inp_shape_dim, alpha, index_stride_0,")
-            s = ", ".join(f"src_strides[{i}]" for i in range(rank))
-            code.writeline(f"{s},")
-            s = ", ".join(f"src_shapes[{i}]" for i in range(rank))
-            code.writeline(f"{s},")
-            s = ", ".join(f"out_strides[{i}]" for i in range(rank))
-            code.writeline(f"{s},")
+            code.writeline(
+                "index, src, out, N, inp_numel, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, alpha, "
+            )
+            if rank > 0:
+                s = ", ".join(f"src_strides[{i}]" for i in range(rank))
+                code.writeline(f"{s},")
+
+                s = ", ".join(f"src_shapes[{i}]" for i in range(rank))
+                code.writeline(f"{s},")
             code.writeline("BLOCK_SIZE=BLOCK_SIZE,")
-            code.writeline("INDEX_64=(N >= (1 << 31)),")
+            # Pointer lowering on some backends scales byte offsets in the
+            # source index type. Preserve cheap int32 division where it fits.
+            code.writeline(
+                "USE_INT64_SOURCE=src.numel() * src.element_size() > 2147483647"
+            )
         code.writeline(")")
         code.writeline("return out")
 
@@ -170,17 +197,17 @@ def generate_destination_passing_wrapper(
 
 
 def generate_code(
-    inputs: Tuple[Any, ...],
+    inputs: Tuple[Any],
     wrapper_name: str,
     kernel_name: str,
     code: IndentedBuffer,
 ) -> IndentedBuffer:
-    # inputs: (out, index, src, dim, inp_shape_dim, N, alpha)
-    rank = len(inputs[2].shape)
-    dim = int(inputs[3])
+    # inputs: [out, index, src, dim, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, N, inp.numel(), alpha]
+    shape = inputs[2].shape
+    rank = len(shape)
 
     code = generate_imports(code)
-    code = generate_index_add_kernel(rank, dim, kernel_name, code)
+    code = generate_index_add_kernel(rank, kernel_name, code)
     code = generate_destination_passing_wrapper(rank, wrapper_name, kernel_name, code)
     return code
 
@@ -208,6 +235,7 @@ class IndexAddFunction:
             with open(code_cache_dir() / file_name, "wt", encoding="utf-8") as f:
                 f.write(code.getvalue())
 
+            # load
             spec = importlib.util.spec_from_file_location(
                 f"_gen_module_rank_{key}_pid_{self.pid}",
                 f.name,
@@ -221,74 +249,144 @@ class IndexAddFunction:
         return overload(*args, **kwargs)
 
     def arg_key(self, *args):
-        rank = args[2].ndim
-        dim = int(args[3])
-        return f"{rank}_{dim}"
+        tensors = [item for item in args if torch.is_tensor(item)]
+        max_rank = max(item.ndim for item in tensors)
+        return max_rank
 
 
 _index_add_func = IndexAddFunction()
 
 
-def _resolve_lazy_view(tensor: torch.Tensor) -> torch.Tensor:
-    if tensor.is_neg():
-        tensor = tensor.resolve_neg()
-    if tensor.is_conj():
-        tensor = tensor.resolve_conj()
-    return tensor
-
-
-def _validate_index_add_args(inp, dim, index, src, inplace: bool = False) -> int:
+def _normalize_dim(inp, dim):
+    dim = operator.index(dim)
     rank = max(inp.ndim, 1)
-    assert -rank <= dim < rank, "Invalid dim"
-    dim %= rank
-    assert index.ndim <= 1, "Index is supposed to be a vector"
-    assert (
-        inp.ndim == src.ndim
-    ), "Self and source should have the same number of dimensions"
-    assert all(
-        (inp.size(i) == src.size(i)) or i == dim for i in range(inp.ndim)
-    ), "src.size(d) == self.size(d) for all dimensions d != dim"
-    src_dim_size = src.size(dim) if src.ndim > 0 else 1
-    assert (
-        index.numel() == src_dim_size
-    ), "The dimth dimension of source must have the same size as the length of index"
+    if not -rank <= dim < rank:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-rank}, {rank - 1}], but got {dim})"
+        )
+    return dim % rank
 
-    if inplace:
-        if inp is src or inp is index:
-            raise RuntimeError(
-                "unsupported operation: some elements of the input tensor and "
-                "the written-to tensor refer to a single memory location. "
-                "Please clone() the tensor before performing the operation."
-            )
-        if any(s > 1 and st == 0 for s, st in zip(inp.shape, inp.stride())):
-            raise RuntimeError(
-                "unsupported operation: more than one element of the written-to "
-                "tensor refers to a single memory location. Please clone() the "
-                "tensor before performing the operation."
-            )
+
+def _validate_index_add_args(inp, dim, index, src):
+    dim = _normalize_dim(inp, dim)
+    if index.ndim > 1:
+        raise IndexError("Index is supposed to be a vector")
+    if index.dtype not in (torch.int32, torch.int64):
+        raise RuntimeError("Expected dtype int32/int64 for index")
+    if inp.dtype != src.dtype:
+        raise RuntimeError("Self and source must have the same scalar type")
+    if inp.device != src.device or index.device != inp.device:
+        raise RuntimeError("Expected all tensors to be on the same device")
+    if inp.ndim != src.ndim or any(
+        inp.size(i) != src.size(i) for i in range(inp.ndim) if i != dim
+    ):
+        raise RuntimeError(
+            "source tensor shape must match self tensor shape, "
+            "excluding the specified dimension"
+        )
+    src_size = src.size(dim) if src.ndim else 1
+    if index.numel() != src_size:
+        raise RuntimeError("Number of indices should be equal to source.size(dim)")
     return dim
 
 
-def _assert_index_in_bounds(index_1d: torch.Tensor, upper_bound: int) -> None:
-    if index_1d.numel() == 0:
+def _resolve_kernel_tensor(tensor):
+    # Pointer kernels access physical storage, not the lazy-negative value.
+    if tensor.is_neg():
+        # Apply the sign once without re-entering the registered resolve_neg.
+        tensor = neg(torch._neg_view(tensor))
+    return tensor.contiguous()
+
+
+def _normalize_index_add_alpha(inp, alpha):
+    # The usual identity scale needs no allocation. Other scales must pass
+    # ATen's scalar conversion even when there is no source work to launch.
+    if type(alpha) in (int, float) and alpha in (-1, 0, 1):
+        return alpha
+    if isinstance(alpha, torch.Tensor):
+        if alpha.ndim:
+            raise TypeError("alpha must be a number or a scalar tensor")
+        alpha = alpha.item()
+    if not isinstance(alpha, Number):
+        raise TypeError("alpha must be a number")
+    # BF16 already accumulates in FP32. Do not round its multiplier to BF16
+    # before the existing FP32 multiply (e.g. -256 + 2560 * 0.1 == 0).
+    conversion_dtype = torch.float32 if inp.dtype == torch.bfloat16 else inp.dtype
+    converted = torch.ops.aten.scalar_tensor.default.redispatch(  # allow-torch-compute (CPU scalar conversion)
+        _SCALAR_KEYSET, alpha, dtype=conversion_dtype, device=torch.device("cpu")
+    ).item()
+    # Tensor construction can silently round a finite Half overflow to its
+    # largest value or infinity; Native index_add uses checked conversion.
+    # Explicit infinity/NaN remain legal floating scales.
+    real_alpha = alpha.real
+    if (
+        inp.is_floating_point()
+        and isinstance(real_alpha, Real)
+        and math.isfinite(real_alpha)
+        and abs(real_alpha) > torch.finfo(inp.dtype).max
+    ):
+        raise RuntimeError(f"value cannot be converted to {inp.dtype} without overflow")
+    return converted
+
+
+def _assert_index_in_bounds(index, upper_bound):
+    if not index.numel():
         return
-    assert bool(
-        ((0 <= index_1d) & (index_1d < upper_bound)).all().item()
-    ), "0 <= index < self.size(dim)"
+    valid = index >= 0
+    # Above the largest int32 value, all nonnegative int32 indices fit.
+    # Comparing against that Python integer would narrow it to int32.
+    if index.dtype != torch.int32 or upper_bound <= torch.iinfo(torch.int32).max:
+        valid = valid & (index < upper_bound)
+    if not bool(valid.all().item()):
+        raise AssertionError("0 <= index < self.size(dim)")
 
 
-def _launch_index_add(out, index_1d, src, dim: int, inp_shape_dim: int, alpha):
+def _assert_no_overlap(inp, other):
+    # ATen rejects identical views, including an identical empty tensor.
+    if inp is other:
+        raise RuntimeError("input overlaps with source or index; clone it first")
+    if not inp.numel() or not other.numel() or not torch._C._is_alias_of(inp, other):
+        return
+    # Dense views occupy a single byte interval. Sharing storage alone is not
+    # overlap: disjoint slices are legal. For non-dense views ATen likewise
+    # permits indeterminate overlap; materialization below prevents read races.
+    if not torch.ops.aten.is_non_overlapping_and_dense(  # allow-torch-compute (layout query)
+        inp
+    ):
+        return
+    if not torch.ops.aten.is_non_overlapping_and_dense(  # allow-torch-compute (layout query)
+        other
+    ):
+        return
+    start = inp.data_ptr()
+    other_start = other.data_ptr()
+    if (
+        start < other_start + other.numel() * other.element_size()
+        and other_start < start + inp.numel() * inp.element_size()
+    ):
+        raise RuntimeError("input overlaps with source or index; clone it first")
+
+
+def _launch_index_add(out, dim, index, src, alpha):
+    # The existing address decomposition assumes contiguous source/output.
+    # Scalars use the same rank-one kernel without changing the public shape.
     work_out = out.reshape(1) if out.ndim == 0 else out
-    work_src = src.reshape(1) if src.ndim == 0 else src
-    work_dim = 0 if out.ndim == 0 else dim
+    src = src.reshape(1) if src.ndim == 0 else src
     with torch_device_fn.device(out.device):
         _index_add_func(
             work_out,
-            index_1d,
-            work_src,
-            work_dim,
-            inp_shape_dim,
-            work_src.numel(),
+            index,
+            src,
+            dim,
+            # Singleton dimensions can retain arbitrary strides even after
+            # contiguous(); addressing needs the logical trailing width.
+            math.prod(work_out.shape[dim + 1 :]),
+            work_out.size(dim),
+            src.size(dim),
+            work_out.size(dim) - src.size(dim),
+            src.numel(),
+            work_out.numel(),
             alpha,
         )
     return out
@@ -296,79 +394,47 @@ def _launch_index_add(out, index_1d, src, dim: int, inp_shape_dim: int, alpha):
 
 def index_add(inp, dim, index, src, alpha=1):
     logger.debug("GEMS INDEX_ADD")
-    dim = _validate_index_add_args(inp, dim, index, src, inplace=False)
-    inp_resolved = _resolve_lazy_view(inp)
-    index_1d = _resolve_lazy_view(index).reshape(-1).contiguous()
-    src_resolved = _resolve_lazy_view(src)
-    inp_shape_dim = inp.size(dim) if inp.ndim > 0 else 1
+    dim = _validate_index_add_args(inp, dim, index, src)
+    alpha = _normalize_index_add_alpha(inp, alpha)
+    if src.numel() == 0:
+        return inp.clone(memory_format=torch.contiguous_format)
 
-    _assert_index_in_bounds(index_1d, inp_shape_dim)
-    if src_resolved.numel() == 0:
-        return inp_resolved.clone(memory_format=torch.contiguous_format)
-
-    # MetaX workaround: tl.atomic_add does not support bf16 in MLIR backend.
-    # Cast to float32, perform the operation, and cast back.
-    orig_dtype = inp.dtype
-    needs_cast = orig_dtype == torch.bfloat16
+    index = _resolve_kernel_tensor(index).reshape(-1)
+    _assert_index_in_bounds(index, inp.size(dim) if inp.ndim else 1)
+    work_inp = _resolve_kernel_tensor(inp)
+    work_src = _resolve_kernel_tensor(src)
+    needs_cast = inp.dtype == torch.bfloat16
+    out = work_inp.float() if needs_cast else work_inp.clone()
     if needs_cast:
-        out = inp_resolved.to(
-            dtype=torch.float32, memory_format=torch.contiguous_format, copy=True
-        )
-        work_src = src_resolved.to(torch.float32)
-    else:
-        out = inp_resolved.clone(memory_format=torch.contiguous_format)
-        work_src = src_resolved
-
-    _launch_index_add(out, index_1d, work_src, dim, inp_shape_dim, alpha)
-    if needs_cast:
-        return out.to(orig_dtype)
-    return out
+        work_src = work_src.float()
+    _launch_index_add(out, dim, index, work_src, alpha)
+    return out.to(inp.dtype) if needs_cast else out
 
 
 def index_add_(inp, dim, index, src, alpha=1):
     logger.debug("GEMS INDEX_ADD_")
-    dim = _validate_index_add_args(inp, dim, index, src, inplace=True)
-    index_1d = _resolve_lazy_view(index).reshape(-1).contiguous()
-    src_resolved = _resolve_lazy_view(src)
-    inp_shape_dim = inp.size(dim) if inp.ndim > 0 else 1
-
-    _assert_index_in_bounds(index_1d, inp_shape_dim)
-    if src_resolved.numel() == 0:
+    dim = _validate_index_add_args(inp, dim, index, src)
+    alpha = _normalize_index_add_alpha(inp, alpha)
+    if has_internal_overlapping(inp) == MemOverlap.Yes:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
+    _assert_no_overlap(inp, src)
+    _assert_no_overlap(inp, index)
+    if src.numel() == 0:
         return inp
 
-    if (
-        inp.numel() > 0
-        and index_1d.numel() > 0
-        and inp.untyped_storage().data_ptr() == index_1d.untyped_storage().data_ptr()
-    ):
-        index_1d = index_1d.clone()
-    if (
-        inp.numel() > 0
-        and src_resolved.numel() > 0
-        and inp.untyped_storage().data_ptr()
-        == src_resolved.untyped_storage().data_ptr()
-    ):
-        src_resolved = src_resolved.clone()
-
-    target_inp = inp
-    if inp.is_neg():
-        target_inp = torch._neg_view(inp)
-        alpha = -alpha
-    if target_inp.is_conj():
-        target_inp = target_inp.resolve_conj()
-
-    # MetaX workaround: tl.atomic_add does not support bf16 in MLIR backend.
-    # Cast to float32, perform the operation, and cast back in-place.
-    orig_dtype = target_inp.dtype
-    needs_cast = orig_dtype == torch.bfloat16
+    index = _resolve_kernel_tensor(index).reshape(-1)
+    _assert_index_in_bounds(index, inp.size(dim) if inp.ndim else 1)
+    work_inp = _resolve_kernel_tensor(inp)
+    work_src = _resolve_kernel_tensor(src)
+    needs_cast = inp.dtype == torch.bfloat16
+    out = work_inp.float() if needs_cast else work_inp
     if needs_cast:
-        out = target_inp.to(dtype=torch.float32, memory_format=torch.contiguous_format)
-        work_src = src_resolved.to(torch.float32)
-    else:
-        out = target_inp
-        work_src = src_resolved
-
-    _launch_index_add(out, index_1d, work_src, dim, inp_shape_dim, alpha)
-    if needs_cast or out is not target_inp:
-        target_inp.copy_(out.to(orig_dtype) if needs_cast else out)
+        work_src = work_src.float()
+    _launch_index_add(out, dim, index, work_src, alpha)
+    if out is not inp:
+        inp.copy_(out.to(inp.dtype) if needs_cast else out)
     return inp
