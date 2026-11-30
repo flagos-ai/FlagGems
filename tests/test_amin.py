@@ -113,10 +113,6 @@ def test_amin_backward_ties(dtype):
 
 
 @pytest.mark.amin_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia",
-    reason="AminFunction grad_fn name is a CUDA-specific implementation detail",
-)
 def test_amin_backward_registered_dispatch():
     dtype = utils.FLOAT_DTYPES[0]
     inp = torch.randn(

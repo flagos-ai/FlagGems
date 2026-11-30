@@ -309,7 +309,7 @@ def _consecutive(sorted_axes):
     return True
 
 
-def amin(inp, dim=None, keepdim=False):
+def _amin_impl(inp, dim=None, keepdim=False):
     device = inp.device
     ndim = inp.dim()
     shape = list(inp.shape)
@@ -516,3 +516,34 @@ def amin(inp, dim=None, keepdim=False):
         CDTYPE=CDTYPE,
     )
     return out_flat.reshape(out_shape)
+
+
+# ---------------------------------------------------------------------------
+# Autograd wrapper — ensures out.grad_fn is set when inputs require grad,
+# matching the behaviour of the generic flag_gems.ops.amin implementation.
+# ---------------------------------------------------------------------------
+
+
+class AminFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        output = _amin_impl(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(inp, output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.amin import amin_backward
+
+        inp, output = ctx.saved_tensors
+        return (
+            amin_backward(grad_output, inp, output, ctx.dim, ctx.keepdim),
+            None,
+            None,
+        )
+
+
+def amin(inp, dim=None, keepdim=False):
+    return AminFunction.apply(inp, dim, keepdim)
