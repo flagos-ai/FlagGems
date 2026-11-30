@@ -34,7 +34,7 @@ mode "d" stops after d (owner writes d instead of y): the ring alone, for tests 
 """
 
 import logging
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -374,6 +374,30 @@ def rs_mhc_ag_ring_bulk_kernel(
             _signal(succ_flag, fbase + WORLD + t)
 
 
+# Front 8 PPUs (0..7) on 810E decompose into two edge-disjoint Hamiltonian rings:
+#   fast (106 GB/s bidirectional): 0-1-2-6-5-4-7-3-0  (F+, F-)
+#   slow ( 53 GB/s bidirectional): 0-2-3-1-5-7-6-4-0  (S+, S-)
+# Interleaving [F+, F-, S+, F+, F-, S-] matches the 2:2:1:1 bandwidth ratio and keeps
+# remainder channels balanced when grid is not a multiple of 6 (e.g. grid=32/64).
+PPU810E_8GPU_RINGS = [
+    [0, 1, 2, 6, 5, 4, 7, 3],  # F+ (106 GB/s)
+    [0, 3, 7, 4, 5, 6, 2, 1],  # F- (106 GB/s)
+    [0, 2, 3, 1, 5, 7, 6, 4],  # S+ ( 53 GB/s)
+    [0, 1, 2, 6, 5, 4, 7, 3],  # F+ (106 GB/s)
+    [0, 3, 7, 4, 5, 6, 2, 1],  # F- (106 GB/s)
+    [0, 4, 6, 7, 5, 1, 3, 2],  # S- ( 53 GB/s)
+]
+
+
+def ppu810e_8gpu_rings(phys_ids: Sequence[int]) -> List[List[int]]:
+    """Interleaved 6-ring schedule for the front 8 PPUs (0..7), mapped to rank space."""
+    phys = list(phys_ids)
+    if set(phys) != set(range(8)):
+        raise ValueError(f"ppu810e_8gpu_rings expects physical PPUs 0..7, got {phys}")
+    where = {d: i for i, d in enumerate(phys)}
+    return [[where[d] for d in r] for r in PPU810E_8GPU_RINGS]
+
+
 def pad_fn(fn: torch.Tensor) -> torch.Tensor:
     """[24, 4H] fp32 -> [32, 4H] in the kernel's row order (comb, pre, post, zeros)."""
     out = torch.zeros(MIX_PAD, fn.shape[1], dtype=torch.float32, device=fn.device)
@@ -397,7 +421,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         hc_mult: int = 4,
         cpu_group: Optional[dist.ProcessGroup] = None,
         rings: Optional[Sequence[Sequence[int]]] = None,
-        nchannels: int = 28,
+        nchannels: Optional[int] = None,
         max_spin: int = 1 << 22,
         block_m: Optional[int] = None,
         block_k: int = 64,
@@ -428,6 +452,9 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         install_bulk_ir_fix()
         self.slot_elems = (max_tokens + W - 1) // W * H
         data_bytes = 2 * (2 * W - 2) * self.slot_elems * 2
+        if nchannels is None:
+            nr = len(rings) if rings else 1
+            nchannels = max(nr, (28 // nr) * nr)
         self._setup(group, device, data_bytes, cpu_group, rings, nchannels, max_spin)
         tiles = triton.cdiv(self.slot_elems // H, self.block_m * self.splits)
         slots = tiles * self.splits if self.splits > 1 else 1
