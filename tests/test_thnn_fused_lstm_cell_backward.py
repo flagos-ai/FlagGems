@@ -185,11 +185,14 @@ def _backward_ref(args, *, exact_dtype=False):
     ],
 )
 def test_thnn_fused_lstm_cell_backward_rejects_unsupported_dtype(dtype):
+    if flag_gems.vendor_name == "kunlunxin" and dtype == torch.complex128:
+        pytest.skip("Kunlunxin target storage converts complex128 to complex64")
     state = torch.empty((2, 3), dtype=dtype, device=flag_gems.device)
     workspace = torch.empty((2, 12), dtype=dtype, device=flag_gems.device)
     args = (state, state, state, state, workspace, True)
     with torch.no_grad():
-        if not _use_cpu_reference(state):
+        # Kunlunxin native ATen does not have the same invalid-dtype contract.
+        if flag_gems.vendor_name != "kunlunxin" and not _use_cpu_reference(state):
             with pytest.raises(RuntimeError):
                 torch.ops.aten._thnn_fused_lstm_cell_backward(*_reference_args(args))
         with pytest.raises(RuntimeError, match="only supports"):
