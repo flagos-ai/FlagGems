@@ -56,7 +56,7 @@ def test_iand(shape, dtype):
         inp2.stride(),
         inp2.data_ptr(),
     ) == other_before
-    assert torch.equal(
+    utils.gems_assert_equal(
         inp2.cpu().contiguous().reshape(-1).view(torch.uint8), other_bytes
     )
 
