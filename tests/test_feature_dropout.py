@@ -38,8 +38,7 @@ FEATURE_DROPOUT_SHAPES = (
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_feature_dropout(shape, p, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    with flag_gems.use_gems():
-        res_out = torch.feature_dropout(inp, p, True)
+    res_out = flag_gems.feature_dropout(inp, p, True)
     assert res_out.shape == inp.shape
     batch_size, num_channels = shape[0], shape[1]
     scale = 1.0 / (1.0 - p)
@@ -50,9 +49,16 @@ def test_feature_dropout(shape, p, dtype):
             channel_out = out_reshaped[b, c]
             channel_inp = inp_reshaped[b, c]
             if not torch.all(channel_out == 0).item():
-                assert torch.allclose(
+                matches = torch.allclose(
                     channel_out, channel_inp * scale, rtol=1e-4, atol=1e-5
                 )
+                if not matches and flag_gems.vendor_name == "mthreads":
+                    # MUSA can round the gain to the input dtype before the multiply.
+                    rounded_gain = channel_inp.new_tensor(scale)
+                    matches = torch.allclose(
+                        channel_out, channel_inp * rounded_gain, rtol=1e-4, atol=1e-5
+                    )
+                assert matches
     out_by_channel = res_out.view(batch_size, num_channels, -1)
     dropped = sum(
         1
@@ -72,8 +78,7 @@ def test_feature_dropout_no_train(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp)
     ref = torch.feature_dropout(ref_inp, 0.5, False)
-    with flag_gems.use_gems():
-        res_out = torch.feature_dropout(inp, 0.5, False)
+    res_out = flag_gems.feature_dropout(inp, 0.5, False)
     gems_assert_close(res_out, ref, dtype)
 
 
@@ -84,8 +89,7 @@ def test_feature_dropout_p_zero(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp)
     ref = torch.feature_dropout(ref_inp, 0.0, True)
-    with flag_gems.use_gems():
-        res_out = torch.feature_dropout(inp, 0.0, True)
+    res_out = flag_gems.feature_dropout(inp, 0.0, True)
     gems_assert_close(res_out, ref, dtype)
 
 
@@ -95,8 +99,7 @@ def test_feature_dropout_p_zero(shape, dtype):
 def test_feature_dropout_p_one(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref = to_reference(torch.zeros_like(inp))
-    with flag_gems.use_gems():
-        res_out = torch.feature_dropout(inp, 1.0, True)
+    res_out = flag_gems.feature_dropout(inp, 1.0, True)
     gems_assert_equal(res_out, ref)
 
 
@@ -107,8 +110,7 @@ def test_feature_dropout_p_one(shape, dtype):
 def test_feature_dropout_inplace(shape, p, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp_clone = inp.clone()
-    with flag_gems.use_gems():
-        res_out = torch.feature_dropout_(inp, p, True)
+    res_out = flag_gems.feature_dropout_(inp, p, True)
     assert res_out.data_ptr() == inp.data_ptr()
     batch_size, num_channels = shape[0], shape[1]
     scale = 1.0 / (1.0 - p)

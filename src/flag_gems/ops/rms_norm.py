@@ -22,11 +22,8 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.fast_launcher import int_spec, launch_compiled_kernel
 
 logger = logging.getLogger(__name__)
-_GET_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
-_RMS_META = {(w, 1): {"num_warps": w, "num_stages": 1} for w in (1, 2, 4, 8)}
 
 
 @triton.jit
@@ -48,10 +45,7 @@ def rms_norm_kernel(
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
-    EVEN_N: tl.constexpr = False,
-    WRITE_INV_RMS: tl.constexpr = True,
 ):
-    """Single-pass per-row RMSNorm kernel with optional `EVEN_N` mask elision and `inv_rms` skip."""
     if tl.constexpr(in_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
         in_ptr.dtype.element_ty == tl.bfloat16
     ):
@@ -59,28 +53,24 @@ def rms_norm_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
+    mask = tl.arange(0, BLOCK_SIZE) < N
     cols = tl.arange(0, BLOCK_SIZE)
-    if EVEN_N:
-        # Unmasked fast path when `N == BLOCK_SIZE` and inner strides are unit.
-        x = tl.load(in_ptr + cols * x_stride_c).to(cdtype)
-        rrms = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / N + eps)
-        w = tl.load(w_ptr + cols)
-        y = (x * rrms).to(in_ptr.dtype.element_ty) * w
-        tl.store(out_ptr + cols * y_stride_c, y)
-    else:
-        mask = cols < N
-        x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
-        rrms = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / N + eps)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0)
-        y = (x * rrms).to(in_ptr.dtype.element_ty) * w
-        tl.store(out_ptr + cols * y_stride_c, y, mask=mask)
-    # Skip global `inv_rms` store during inference when backward pass is not needed.
-    if WRITE_INV_RMS:
-        tl.store(INV_RMS + pid, rrms)
+    x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
+
+    var = tl.sum(x * x, axis=0) / N
+    rrms = 1 / tl.sqrt(var + eps)
+
+    w = tl.load(w_ptr + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
+    # Cast x_normed back to input dtype before multiplying with weight
+    # to align with vLLM native: x.to(weight.dtype) * weight
+    x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
+    y = x_normed * w
+    tl.store(out_ptr + cols * y_stride_c, y, mask=mask)
+    tl.store(INV_RMS + pid, rrms)
 
 
 @libentry()
@@ -309,101 +299,35 @@ def rms_norm_grad_dw_kernel(
     )
 
 
-def _run_rms_norm(x, normalized_shape, weight, eps=1e-5, write_inv_rms: bool = True):
-    """Execute forward RMSNorm, taking a single-pass C-launched fast path for `N <= 8192`.
-
-    For standard LLM hidden sizes (`N <= 8192`), fits each row inside a single CTA's
-    registers (`BLOCK_SIZE = next_power_of_2(N)`), elides load/store predicates when
-    `EVEN_N` holds, skips `inv_rms` global memory allocation/writes during inference
-    (`write_inv_rms=False`), and dispatches via `launch_compiled_kernel`.
-    """
-    dim = x.ndim - len(normalized_shape)
-    M = math.prod(x.shape[:dim])
-    N = math.prod(normalized_shape)
-
-    if x.stride(-1) != 1 or (M > 1 and not x.is_contiguous()):
-        x = x.contiguous()
-    x_2d = x.view(M, N) if x.is_contiguous() else x.reshape(M, N)
-    if weight.stride(-1) != 1:
-        weight = weight.contiguous()
-    y = torch.empty_like(x_2d)
-    # Pass `y` as a dummy pointer when `write_inv_rms=False` (never written under `WRITE_INV_RMS=False`).
-    inv_rms = (
-        torch.empty((M,), device=x.device, dtype=torch.float32) if write_inv_rms else y
-    )
-    if M == 0 or N == 0:
-        return y.view_as(x), inv_rms
-
-    if N <= 8192 and x.is_cuda:
-        block_size = max(64, triton.next_power_of_2(N))
-        even_n = (N == block_size) and (x_2d.stride(1) == 1) and (y.stride(1) == 1)
-        num_warps = min(max(block_size // 256, 1), 8)
-        y_sr, x_sr, eps_f = int(y.stride(0)), int(x_2d.stride(0)), float(eps)
-        dev_idx = x.device.index if x.device.index is not None else _GET_DEVICE()
-        ptr_mask = y.data_ptr() | inv_rms.data_ptr() | x_2d.data_ptr() | weight.data_ptr()
-        spec_key = (
-            "rms_norm",
-            dev_idx,
-            x.dtype,
-            int_spec(y_sr),
-            int_spec(x_sr),
-            int_spec(N),
-            block_size,
-            even_n,
-            write_inv_rms,
-            num_warps,
-        )
-        rt_args = (y, inv_rms, x_2d, weight, y_sr, 1, x_sr, 1, N, eps_f)
-        full_args = (*rt_args, block_size, even_n, write_inv_rms)
-        if not launch_compiled_kernel(
-            spec_key,
-            M,
-            dev_idx,
-            (ptr_mask & 15) == 0,
-            rms_norm_kernel,
-            rt_args,
-            full_args,
-            _RMS_META[(num_warps, 1)],
-            disallow_when_profiling=True,
-        ):
-            with torch_device_fn.device(x.device):
-                rms_norm_kernel[(M,)](
-                    *rt_args,
-                    BLOCK_SIZE=block_size,
-                    EVEN_N=even_n,
-                    WRITE_INV_RMS=write_inv_rms,
-                    num_warps=num_warps,
-                    num_stages=1,
-                )
-        return y.view_as(x), inv_rms
-
-    inv_buf = (
-        inv_rms
-        if write_inv_rms
-        else torch.empty((M,), device=x.device, dtype=torch.float32)
-    )
-    with torch_device_fn.device(x.device):
-        rms_norm_loop_kernel[(M,)](
-            y, inv_buf, x_2d.contiguous(), weight, N, float(eps)
-        )
-    return y.view_as(x), inv_buf
-
-
 def rms_norm_out(result, x, normalized_shape, weight, eps=1e-5):
-    """Compute RMSNorm into `result`, skipping `inv_rms` allocation and writes."""
-    y, _ = _run_rms_norm(x, normalized_shape, weight, eps=eps, write_inv_rms=False)
+    y, _ = rms_norm_forward(x, normalized_shape, weight, eps=eps)
     result.copy_(y)
     return result
 
 
 def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
-    """Forward RMSNorm returning `(y, inv_rms)` for autograd backward."""
-    logger.debug("GEMS RMS_NORM FORWARD")
-    return _run_rms_norm(x, normalized_shape, weight, eps=eps, write_inv_rms=True)
+    logger.debug("GEMS RMS_NORM_FORWARD")
+    dim = x.ndim - len(normalized_shape)
+    M = math.prod(x.shape[:dim])
+    N = math.prod(normalized_shape)
+
+    x = x.contiguous()
+    weight = weight.contiguous()
+    y = torch.empty_like(x)
+    inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+
+    with torch_device_fn.device(x.device):
+        if N <= 4096:
+            BLOCK_SIZE = triton.next_power_of_2(N)
+            rms_norm_kernel[M,](y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE)
+        else:
+            rms_norm_loop_kernel[M,](y, inv_rms, x, weight, N, eps)
+
+    return y, inv_rms
 
 
 def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
-    logger.debug("GEMS RMS_NORM BACKWARD")
+    logger.debug("GEMS RMS_NORM_BACKWARD")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
@@ -478,9 +402,4 @@ class RmsNorm(torch.autograd.Function):
 
 
 def rms_norm(x, normalized_shape, weight, eps=1e-5):
-    """Apply RMSNorm, bypassing autograd and `inv_rms` storage when gradients are not required."""
-    if torch.is_grad_enabled() and (
-        x.requires_grad or (weight is not None and weight.requires_grad)
-    ):
-        return RmsNorm.apply(x, normalized_shape, weight, eps)
-    return _run_rms_norm(x, normalized_shape, weight, eps=eps, write_inv_rms=False)[0]
+    return RmsNorm.apply(x, normalized_shape, weight, eps)

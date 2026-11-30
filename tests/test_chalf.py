@@ -14,8 +14,7 @@ def test_chalf_real(shape, dtype):
     ref_inp = utils.to_reference(res_inp)
 
     ref_out = ref_inp.chalf()
-    with flag_gems.use_gems():
-        res_out = res_inp.chalf()
+    res_out = flag_gems.chalf(res_inp)
 
     assert res_out.dtype == torch.complex32
     # Compare via view_as_real (complex32 -> float16 pairs). Leave ref_out on the
@@ -32,14 +31,19 @@ def test_chalf_real(shape, dtype):
 @pytest.mark.parametrize("shape", [(256,), (32, 64), (2, 3, 4), (1024, 1024)])
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_chalf_complex(shape, dtype):
+    if dtype == torch.complex32 and flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: torch.Tensor.to(complex32) aborts the process on this "
+            "backend, so a complex32 input cannot be constructed"
+        )
+
     real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     res_inp = torch.complex(real, imag).to(dtype)
     ref_inp = utils.to_reference(res_inp)
 
     ref_out = ref_inp.chalf()
-    with flag_gems.use_gems():
-        res_out = res_inp.chalf()
+    res_out = flag_gems.chalf(res_inp)
 
     assert res_out.dtype == torch.complex32
     utils.gems_assert_close(

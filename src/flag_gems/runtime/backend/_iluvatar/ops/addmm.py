@@ -30,29 +30,9 @@ from .mm import _to_tl_type, get_higher_dtype
 logger = logging.getLogger(__name__)
 
 
-def _zero_c_pre_hook(nargs):
-    """Zero-initialize output buffer `C` before Split-K atomic accumulation."""
-    if nargs.get("SPLIT_K", 1) > 1:
-        nargs["C"].zero_()
-
-
-def _get_addmm_configs():
-    """Clone `mm` autotune configs and attach `_zero_c_pre_hook` to Split-K entries."""
-    return [
-        triton.Config(
-            dict(cfg.kwargs),
-            num_warps=cfg.num_warps,
-            num_stages=cfg.num_stages,
-            num_ctas=cfg.num_ctas,
-            pre_hook=_zero_c_pre_hook if cfg.kwargs.get("SPLIT_K", 1) > 1 else cfg.pre_hook,
-        )
-        for cfg in runtime.get_tuned_config("mm")
-    ]
-
-
 @libentry()
 @libtuner(
-    configs=_get_addmm_configs(),
+    configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K"],
     prune_configs_by={
         "early_config_prune": early_config_prune,
@@ -61,7 +41,6 @@ def _get_addmm_configs():
     },
     warmup=5,
     rep=10,
-    flagtune_pre_hook=_zero_c_pre_hook,
 )
 @triton.heuristics(
     {

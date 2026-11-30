@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import random
 import time
 
@@ -26,6 +27,19 @@ from . import conftest as cfg
 random.seed(time.time() // 100)
 
 device = flag_gems.device
+
+
+def _gcu_int64_runtime_enabled():
+    """True when the GCU 64-bit switch keeps int64 tensors on device.
+
+    ``flag_gems.runtime.device.support_int64`` only reports a static per-arch
+    capability (true for every GCU400 build), while the runtime behaviour is
+    driven by ``TORCH_GCU_ENABLE_INT64_AND_UINT64``: with the switch off, GCU
+    silently narrows int64 tensors to int32 before the reference runs, so the
+    native embedding backward reference accepts the int64 index tensors these
+    tests build. With the switch on only the int32 index cases stay runnable.
+    """
+    return os.environ.get("TORCH_GCU_ENABLE_INT64_AND_UINT64") == "1"
 
 
 @pytest.mark.embedding
@@ -57,17 +71,27 @@ def test_embedding(EmbeddingSize, Batch, M, N, padding_idx, scale_grad_by_freq, 
     ref_out = torch.nn.functional.embedding(
         ref_indices, ref_embedding, padding_idx, scale_grad_by_freq=scale_grad_by_freq
     )
-    with flag_gems.use_gems():
-        res_out = torch.nn.functional.embedding(
-            res_indices,
-            res_embedding,
-            padding_idx,
-            scale_grad_by_freq=scale_grad_by_freq,
-        )
+    res_out = flag_gems.embedding(
+        res_embedding,
+        res_indices,
+        padding_idx,
+        scale_grad_by_freq=scale_grad_by_freq,
+    )
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.embedding_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame"
+    and _gcu_int64_runtime_enabled()
+    and not cfg.TO_CPU,
+    reason="native reference aten::embedding_backward (topsatenEmbeddingBackward) "
+    "only accepts int32 index tensors and aborts the process with "
+    "TOPSATEN_STATUS_BAD_PARAM for the int64 index tensor built by this test when "
+    "the TORCH_GCU_ENABLE_INT64_AND_UINT64 switch is on; with the switch off GCU "
+    "narrows the index to int32 before dispatch and with --ref cpu the reference "
+    "runs on CPU, so only the int64-enabled device-reference run is skipped",
+)
 @pytest.mark.parametrize(
     "EmbeddingSize", [1024] if cfg.TO_CPU or cfg.QUICK_MODE else [4096]
 )
@@ -97,10 +121,9 @@ def test_embedding_backward(
     ref_in_grad = torch.ops.aten.embedding_backward(
         ref_grad, ref_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
     )
-    with flag_gems.use_gems():
-        res_in_grad = torch.ops.aten.embedding_backward(
-            res_grad, res_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
-        )
+    res_in_grad = flag_gems.embedding_backward(
+        res_grad, res_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
+    )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
@@ -137,6 +160,11 @@ def test_embedding_dense_backward(
     num_weights = embeddingsize
     ref_grad_output = utils.to_reference(grad_output)
     ref_indices = utils.to_reference(indices)
+    if flag_gems.vendor_name == "enflame":
+        # torch_gcu routes this op to topsaten, whose kernel contract requires
+        # int32 indices and aborts the process on int64. The result is
+        # index-dtype independent, so only the reference input is downcast.
+        ref_indices = ref_indices.to(torch.int32)
     ref_out = torch.ops.aten.embedding_dense_backward(
         ref_grad_output,
         ref_indices,
@@ -145,10 +173,9 @@ def test_embedding_dense_backward(
         scale_grad_by_freq,
     )
 
-    with flag_gems.use_gems():
-        res_out = torch.ops.aten.embedding_dense_backward(
-            grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
-        )
+    res_out = flag_gems.embedding_dense_backward(
+        grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
+    )
     # res_out = torch.ops.aten.embedding_dense_backward(
     # grad_output, indices, num_weights, padding_idx, scale_grad_by_freq)
 

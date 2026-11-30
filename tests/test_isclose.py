@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from . import conftest as cfg
 
 
 @pytest.mark.isclose
@@ -92,14 +93,20 @@ def test_isclose(shape, dtype, zero_tol, equal_nan, gen_nan):
 
     ref_inp1 = utils.to_reference(inp1, False)
     ref_inp2 = utils.to_reference(inp2, False)
-    with flag_gems.use_gems():
-        res_out = torch.isclose(inp1, inp2, rtol, atol, equal_nan=equal_nan)
+    res_out = flag_gems.isclose(inp1, inp2, rtol, atol, equal_nan=equal_nan)
 
     ref_out = torch.isclose(ref_inp1, ref_inp2, rtol, atol, equal_nan=equal_nan)
 
     ref_flat = ref_out.view(-1)
     res_flat = res_out.view(-1)
     if inp1.numel() > 2 and dtype in [torch.int64, torch.int32]:
+        if flag_gems.vendor_name == "enflame" and cfg.TO_CPU:
+            pytest.skip(
+                "torch_gcu gap: aten::eq between a gcu scalar and a cpu scalar "
+                "(the --ref cpu reference result) throws an uncatchable "
+                "std::runtime_error and aborts the process, so the int32/int64 "
+                "boundary-value assert cannot run with --ref cpu"
+            )
         assert (
             res_flat[1] == ref_flat[1] and res_flat[2] == ref_flat[2]
         ), "res vs ref: {} vs {}, {} vs {}".format(
