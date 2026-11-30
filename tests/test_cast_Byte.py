@@ -88,7 +88,7 @@ def _assert_cast(actual, expected, inp):
     assert actual.dtype == expected.dtype == torch.uint8
     assert actual.shape == expected.shape == inp.shape
     assert actual.stride() == expected.stride()
-    torch.testing.assert_close(utils.to_cpu(actual, expected), expected, rtol=0, atol=0)
+    utils.gems_assert_close(actual, expected, torch.uint8)
 
 
 @pytest.fixture(autouse=True)
