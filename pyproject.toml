@@ -278,6 +278,7 @@ ascend = [
 ]
 
 hygon = [
+    "lmslim==0.3.1+dtk2610.torch2130.2611131431.gf9a687",
     "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
@@ -388,6 +389,7 @@ torch = [
     { index = "pytorch-cpu", extra = "ascend" },
     { index = "metax", extra = "metax" },
 ]
+lmslim = { index = "hygon-dtk2610", extra = "hygon" }
 lightop = { index = "hygon-dtk2610", extra = "hygon" }
 mctlassex = { index = "metax", extra = "metax" }
 deep-gemm = { url = "https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.0.0+v0.3.0.ppu2.1.1/deep_gemm-1.0.0+cu130torch2.10.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl", extra = "thead" }
