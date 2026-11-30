@@ -273,14 +273,17 @@ def test_index_empty_tensor(dtype):
 
 @pytest.mark.index
 @pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
-def test_index_1d_special_case(dtype):
+def test_index_1d_special_case(dtype, strided):
     """Test 1D input special case (uses gather)"""
 
     inp = torch.randn((128,), dtype=dtype, device=flag_gems.device)
-    idx = torch.randint(0, 128, (16,), device=flag_gems.device)
+    idx = (torch.arange(260, device=flag_gems.device) % 128) - 64
+    if strided:
+        idx = idx[::2]
     indices = [idx]
 
     ref_inp = utils.to_reference(inp)

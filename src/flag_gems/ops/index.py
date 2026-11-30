@@ -742,6 +742,27 @@ _ROW_GATHER_META = {(w, 1): {"num_warps": w, "num_stages": 1} for w in (1, 2, 4)
 _GET_INDEX_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
 
 
+@triton.jit(debug=True, do_not_specialize=["num_rows", "num_indices"])
+def _leading_vector_gather_kernel(
+    input_ptr,
+    index_ptr,
+    output_ptr,
+    num_rows,
+    num_indices,
+    index_stride,
+    BLOCK_SIZE: tl.constexpr,
+):
+    positions = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    present = positions < num_indices
+    indices = tl.load(index_ptr + positions * index_stride, mask=present, other=0)
+    indices = indices.to(tl.int64)
+    indices = tl.where(indices < 0, indices + num_rows, indices)
+    valid = (indices >= 0) & (indices < num_rows)
+    tl.device_assert(~present | valid, "index out of bounds")
+    values = tl.load(input_ptr + indices, mask=present & valid, other=0)
+    tl.store(output_ptr + positions, values, mask=present)
+
+
 # Direct 1D leading-row gather kernel (`out[r] = inp[idx[r]]`):
 # Handles Python negative-index wraparound (`raw_idx + dim0`) and optional non-unit
 # 1D index strides (`STRIDED_IDX`) with zero host-device synchronization or dynamic
@@ -796,6 +817,13 @@ def _try_leading_row_gather(inp, indices):
         idx_1d, stride_idx, strided_idx = idx, int(idx.stride(0)), int(idx.stride(0)) != 1
     else:
         idx_1d, stride_idx, strided_idx = (idx.view(-1) if idx.is_contiguous() else idx.contiguous().view(-1)), 1, False
+    if row_elems == 1:
+        output = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+        with torch_device_fn.device(inp.device):
+            _leading_vector_gather_kernel[(triton.cdiv(num_idx, 128),)](
+                inp, idx_1d, output, dim0, num_idx, stride_idx, 128, num_warps=2,
+            )
+        return output
     inp_2d, out_2d = inp.view(dim0, row_elems), torch.empty((num_idx, row_elems), dtype=inp.dtype, device=inp.device)
     block_n, warps = (1024, 4) if row_elems >= 512 else ((512, 2) if row_elems > 128 else (128, 1))
     dev_idx = inp.device.index if inp.device.index is not None else _GET_INDEX_DEVICE()

@@ -138,6 +138,7 @@ def transform_exponential_f64(u, inv_lambd, eps_minus):
         triton.Config({"BLOCK": 512}, num_warps=8, num_stages=3),
     ],
     key=["N"],
+    strategy=["align32"] if device.vendor_name == "iluvatar" else ["default"],
 )
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N"])
 def fused_exponential_kernel_f32_unroll8(
@@ -205,6 +206,7 @@ def fused_exponential_kernel_f32_unroll8(
         triton.Config({"BLOCK": 512}, num_warps=8, num_stages=3),
     ],
     key=["N"],
+    strategy=["align32"] if device.vendor_name == "iluvatar" else ["default"],
 )
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N"])
 def fused_exponential_kernel_f32(
@@ -247,6 +249,7 @@ def fused_exponential_kernel_f32(
         triton.Config({"BLOCK": 512}, num_warps=8, num_stages=3),
     ],
     key=["N"],
+    strategy=["align32"] if device.vendor_name == "iluvatar" else ["default"],
 )
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N"])
 def fused_exponential_kernel_f32_small(
@@ -289,6 +292,7 @@ def fused_exponential_kernel_f32_small(
         triton.Config({"BLOCK": 512}, num_warps=8, num_stages=3),
     ],
     key=["N"],
+    strategy=["align32"] if device.vendor_name == "iluvatar" else ["default"],
 )
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N"])
 def fused_exponential_kernel_f64(

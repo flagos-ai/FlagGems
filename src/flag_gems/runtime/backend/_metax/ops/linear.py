@@ -29,6 +29,8 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
+from .mm import mm
+
 logger = logging.getLogger(__name__)
 
 
@@ -261,6 +263,20 @@ def linear(input, weight, bias=None):
 
     # Flatten input: (*, K) -> (M, K)
     input_flat = input.view(M, K)
+
+    if (
+        not single_1d
+        and bias is None
+        and M >= 128
+        and (K, N) in ((2048, 2560), (2048, 12288), (6144, 2048))
+        and input.dtype == weight.dtype == torch.bfloat16
+        and input.is_cuda
+        and input.device == weight.device
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and not (torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad))
+    ):
+        return mm(input_flat, weight.t()).view(*batch_dims, N)
 
     entry = (
         _small_fp32_entry()
