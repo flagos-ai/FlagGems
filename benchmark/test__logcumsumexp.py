@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems  # noqa: F401
+
 from . import base, consts
 
 
