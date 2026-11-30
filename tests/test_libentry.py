@@ -694,7 +694,7 @@ def test_threadsafety():
             run_two_threads()
 
 
-DESCRIPTOR_KEY = ("TensorDescriptor", (2, 3), (3, 1), (1, 3), "zero")
+DESCRIPTOR_KEY = ("TensorDescriptor", torch.float16, (2, 3), (3, 1), (1, 3), "zero")
 
 
 class ResolvedDescriptor:
@@ -705,6 +705,9 @@ class ResolvedDescriptor:
     strides = (3, 1)
     block_shape = (1, 3)
     padding = "zero"
+
+    def __init__(self, dtype=torch.float16):
+        self.base = SimpleNamespace(dtype=dtype)
 
 
 @pytest.fixture
@@ -813,8 +816,9 @@ def test_libentry_key_normalizes_descriptor_arguments(descriptor_module):
 
 @pytest.mark.parametrize("keyword_first", [False, True])
 @pytest.mark.parametrize("cache_binding", [False, True])
+@pytest.mark.parametrize("has_flagtune_tuner", [False, True])
 def test_libentry_run_normalizes_keyword_descriptors(
-    monkeypatch, descriptor_module, keyword_first, cache_binding
+    monkeypatch, descriptor_module, keyword_first, cache_binding, has_flagtune_tuner
 ):
     """Both calling styles share a cache key and pass real descriptors on launch."""
 
@@ -823,7 +827,7 @@ def test_libentry_run_normalizes_keyword_descriptors(
         pass
 
     entry = libentry_mod.LibEntry(kernel, cache_binding=cache_binding)
-    entry._has_flagtune_tuner = True
+    entry._has_flagtune_tuner = has_flagtune_tuner
     monkeypatch.setattr(entry, "_apply_flagtune", lambda device=None, *args: None)
     monkeypatch.setattr(libentry_mod.torch_device_fn, "current_device", lambda: "cpu")
     launches = []
@@ -850,16 +854,17 @@ def test_libentry_run_normalizes_keyword_descriptors(
     assert len(compiled_calls) == 1
     assert launches == [((1, 1, 1), (descriptor,))]
     assert len(entry._cpu_cache) == 1
-    assert next(iter(entry._cpu_cache))[-1] == (
-        "flagtune_dtypes",
-        "torch.bfloat16",
-    )
+    if has_flagtune_tuner:
+        assert next(iter(entry._cpu_cache))[-1] == (
+            "flagtune_dtypes",
+            "torch.bfloat16",
+        )
 
     # Equal descriptor layouts with different input dtypes must not reuse the
     # compiled kernel, including when the descriptor is passed by keyword.
-    descriptor_fp32 = ResolvedDescriptor()
-    descriptor_fp32.base = torch.empty(1, dtype=torch.float32, device="cpu")
-    entry.run(a_desc=descriptor_fp32, grid=(1,))
+    descriptor_fp16 = ResolvedDescriptor()
+    descriptor_fp16.base = torch.empty(1, dtype=torch.float16, device="cpu")
+    entry.run(a_desc=descriptor_fp16, grid=(1,))
     assert len(compiled_calls) == 2
     assert len(entry._cpu_cache) == 2
 
