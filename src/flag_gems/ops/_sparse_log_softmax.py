@@ -1181,6 +1181,17 @@ def _bwd_join(
 
 
 @triton.jit
+def _bwd_contiguous_long(dy, y_vals, o_vals, R: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    mask = col < R
+    grad = tl.load(dy + row * R + col, mask=mask, other=0.0)
+    value = tl.load(y_vals + row * R + col, mask=mask, other=0.0)
+    total = tl.sum(grad, axis=0)
+    tl.store(o_vals + row * R + col, grad - _ld.exp(value) * total, mask=mask)
+
+
+@triton.jit
 def _bwd_fast_dense(
     dy,
     y_vals,
@@ -1433,6 +1444,11 @@ def _bwd_fast_backward(
         for s in tail[:a]:
             outer *= s
         oi = max(outer, 1) * max(inner, 1)
+        if oi == 1 and 32 <= dsize <= 4096:
+            _bwd_contiguous_long[(y_nnz,)](
+                dy, y_vals, o_flat, dsize, BLOCK=triton.next_power_of_2(dsize)
+            )
+            return o_vals
         # Lane budget: every lane walks the reduce axis in ascending chunks.
         # BLOCK_CI covers the dense positions of one (row, outer) pair, then
         # rows fill the remaining lanes of a 128-wide tile.

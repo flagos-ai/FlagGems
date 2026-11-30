@@ -194,7 +194,15 @@ SPECIAL_CONVERSION_CASES = tu.selected_cases(
 SPECIAL_ROWS = tu.selected_cases([((256,), 1, 0), ((20, 320, 15), 2, 2)], quick=[])
 SPECIAL_CASES = tu.selected_cases(tu.special_value_cases(SUPPORTED_DTYPES), quick=[])
 BACKWARD_ROWS = tu.selected_cases(
-    [((256,), 1, 0), ((20, 320, 15), 2, 2), ((16, 128, 64, 60), 3, 1)], quick=[]
+    [
+        ((256,), 1, 0),
+        ((20, 320, 15), 2, 2),
+        ((16, 128, 64, 60), 3, 1),
+        ((16, 128, 64, 60), 3, 3),
+        ((16, 7, 57, 32, 29), 4, 4),
+        ((1024, 1024), 1, 1),
+    ],
+    quick=[],
 )
 EMPTY_ROWS = tu.selected_cases(
     [
