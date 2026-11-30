@@ -260,6 +260,29 @@ def sum_dim_kernel(
 
 
 def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
+    if inp.ndim == 0:
+        if dim is not None:
+            for d in dim:
+                if d not in (0, -1):
+                    raise IndexError(
+                        "Dimension out of range (expected to be in range of "
+                        f"[-1, 0], but got {d})"
+                    )
+            if len(dim) > 1:
+                raise RuntimeError("dim 0 appears multiple times in the list of dims")
+        if dtype is None:
+            if out is not None:
+                dtype = out.dtype
+            elif not inp.is_floating_point() and not inp.is_complex():
+                dtype = torch.int64
+        if out is not None and dtype is not None and dtype != out.dtype:
+            raise RuntimeError("dtype must match out.dtype")
+        # Treat a scalar as a length-one reduction, but keep the result scalar
+        # even when keepdim=True. This also avoids normalizing dims modulo zero.
+        inp = inp.view(1)
+        dim = [0]
+        keepdim = False
+
     if dtype is None:
         dtype = inp.dtype
         if dtype is torch.bool:
