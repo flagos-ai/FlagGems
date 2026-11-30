@@ -359,6 +359,9 @@ def _run_cluster_remote(
 
 
 def cluster_remote_mm_scenario(a, b, c, M, N, K):
+    # HIP tensors also report is_cuda, but block-cluster TLE is NVIDIA-only.
+    if runtime.device.vendor_name != "nvidia":
+        return False
     capability = get_device_capability()
     return (
         HAS_TLE
