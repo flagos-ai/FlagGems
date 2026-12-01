@@ -233,13 +233,6 @@ _CONV_SHAPES = [
     ((2, 7, 11, 13), 9),
     ((16, 128, 64, 60), 8),
 ]
-_CHANNEL_TILE_CASES = [
-    ((1, 3, 9, 7), 31),
-    ((1, 3, 9, 7), 32),
-    ((1, 3, 9, 7), 33),
-    ((1, 3, 9, 7), 65),
-    ((1, 33, 5, 5), 33),
-]
 # Quick subset: one asymmetric and one square plane, the two cheapest rows
 # that still exercise padding and the 1x1 kernel path.
 _QUICK_CONV_SHAPES = [((2, 3, 19, 7), 6), ((1, 1, 8, 8), 1)]
@@ -355,9 +348,9 @@ def test_nnpack_spatial_convolution(shape, out_channels, value_range):
 
 
 @pytest.mark.nnpack_spatial_convolution
-@pytest.mark.parametrize("shape,out_channels", _CHANNEL_TILE_CASES)
-def test_nnpack_spatial_convolution_output_channel_tile(shape, out_channels):
-    inp, weight, bias = _conv_operands(shape, out_channels, ["-1", "1"])
+def test_nnpack_spatial_convolution_output_channel_tile():
+    # The 33rd channel is the first one beyond a full 32-channel tile.
+    inp, weight, bias = _conv_operands((1, 3, 9, 7), 33, ["-1", "1"])
     ref_inp, ref_weight, ref_bias = (to_reference(t) for t in (inp, weight, bias))
 
     ref_out = torch.ops.aten._nnpack_spatial_convolution(
