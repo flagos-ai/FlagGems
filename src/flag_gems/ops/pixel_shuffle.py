@@ -15,6 +15,7 @@
 
 import logging
 import math
+import operator
 
 import torch
 import triton
@@ -169,13 +170,33 @@ def pixel_shuffle_kernel(
 
 def pixel_shuffle(input, upscale_factor):
     logger.debug("GEMS PIXEL_SHUFFLE")
-    return PixelShuffleFunction.apply(input, int(upscale_factor))
+    return PixelShuffleFunction.apply(input, operator.index(upscale_factor))
 
 
 def _launch_shuffle(input, output, r):
     C_out, H_out, W_out = output.shape[-3], output.shape[-2], output.shape[-1]
     n_elements = output.numel()
     if n_elements == 0:
+        return output
+    if input.ndim > 4:
+        with torch_device_fn.device(input.device):
+            _permute[triton.cdiv(n_elements, 1024),](
+                input,
+                output,
+                n_elements,
+                C_out,
+                H_out,
+                W_out,
+                r,
+                tuple(input.shape),
+                input.stride(),
+                tuple(output.shape),
+                output.stride(),
+                True,
+                1024,
+                input.is_contiguous(),
+                True,
+            )
         return output
     s_q = input.stride(-4) if input.dim() >= 4 else 0
     s_c, s_h, s_w = input.stride(-3), input.stride(-2), input.stride(-1)
@@ -199,7 +220,15 @@ def _launch_shuffle(input, output, r):
 
 
 def _output_shape(input, r):
+    if input.ndim < 3:
+        raise RuntimeError("pixel_shuffle expects input to have at least 3 dimensions")
+    if r <= 0:
+        raise RuntimeError("pixel_shuffle expects a positive upscale_factor")
     C = input.size(-3)
+    if C % (r * r):
+        raise RuntimeError(
+            "pixel_shuffle expects the channel dimension to be divisible by upscale_factor squared"
+        )
     return (
         *input.shape[:-3],
         C // (r * r),
@@ -216,10 +245,9 @@ class PixelShuffleFunction(torch.autograd.Function):
         r = int(upscale_factor)
         ctx.upscale_factor = r
         ctx.input_shape = input.shape
+        output_shape = _output_shape(input, r)
         ctx.pixel_plan = make_pixel_plan(input, r, False)
-        output = torch.empty(
-            _output_shape(input, r), device=input.device, dtype=input.dtype
-        )
+        output = torch.empty(output_shape, device=input.device, dtype=input.dtype)
         return _launch_shuffle(input, output, r)
 
     @staticmethod

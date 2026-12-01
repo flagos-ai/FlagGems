@@ -393,3 +393,38 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.pixel_shuffle
+@pytest.mark.pixel_shuffle_backward
+@pytest.mark.parametrize(
+    "shape,factor",
+    [((2, 5, 2, 3), 2), ((2, 4, 2, 3), 0), ((2, 4, 2, 3), -1), ((2, 4), 2)],
+)
+@pytest.mark.parametrize("needs_grad", [False, True])
+def test_invalid_pixel_shuffle_parameters(shape, factor, needs_grad):
+    x = torch.ones(shape, device=flag_gems.device, requires_grad=needs_grad)
+    with pytest.raises(RuntimeError):
+        torch.pixel_shuffle(x, factor)
+    with pytest.raises(RuntimeError):
+        flag_gems.pixel_shuffle(x, factor)
+
+
+@pytest.mark.pixel_shuffle
+@pytest.mark.pixel_shuffle_backward
+@pytest.mark.parametrize("factor", [1, 3])
+@pytest.mark.parametrize("strided_leading", [False, True])
+def test_pixel_shuffle_factors_and_leading_strides(factor, strided_leading):
+    shape = (2, 3, 2 * factor * factor, 2, 3)
+    x = torch.randn(shape, device=flag_gems.device)
+    if strided_leading:
+        x = x.transpose(0, 1)
+    x = x.detach().requires_grad_()
+    ref = x.detach().clone().requires_grad_()
+    expected = torch.pixel_shuffle(ref, factor)
+    actual = flag_gems.pixel_shuffle(x, factor)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    grad = torch.randn_like(expected)
+    expected_grad = torch.autograd.grad(expected, ref, grad)[0]
+    actual_grad = torch.autograd.grad(actual, x, grad)[0]
+    utils.gems_assert_equal(actual_grad, utils.to_reference(expected_grad))
