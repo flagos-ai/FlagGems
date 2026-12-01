@@ -83,15 +83,6 @@ def gather_heur_block_n(args):
     return min(2048, triton.next_power_of_2(args["N"]))
 
 
-def index_select_heur_block_m(args):
-    return min(4, triton.next_power_of_2(triton.cdiv(256, args["N"])))
-
-
-def index_select_heur_block_n(args):
-    m = min(triton.next_power_of_2(triton.cdiv(args["N"], 16)), 512)
-    return max(m, 16)
-
-
 def mm_heur_even_k(args):
     return args["K"] % args["BLOCK_SIZE_K"] == 0
 
@@ -214,6 +205,10 @@ def upsample_nearest2d_SAME_W(args):
     return args["OW"] == args["IW"]
 
 
+def upsample_nearest2d_USE_INT32_IDX(args):
+    return args["N"] * args["C"] * args["OH"] * args["OW"] <= (2**31 - 1)
+
+
 def batch_norm_heur_block_m(args):
     return min(2048, triton.next_power_of_2(args["batch_dim"]))
 
@@ -257,10 +252,6 @@ HEURISTICS_CONFIGS = {
         "BLOCK_M": gather_heur_block_m,
         "BLOCK_N": gather_heur_block_n,
     },
-    "index_select": {
-        "BLOCK_M": index_select_heur_block_m,
-        "BLOCK_N": index_select_heur_block_n,
-    },
     "mm": {
         "EVEN_K": mm_heur_even_k,
     },
@@ -293,6 +284,7 @@ HEURISTICS_CONFIGS = {
     "upsample_nearest2d": {
         "SAME_H": upsample_nearest2d_SAME_H,
         "SAME_W": upsample_nearest2d_SAME_W,
+        "USE_INT32_IDX": upsample_nearest2d_USE_INT32_IDX,
     },
     "var_mean": {
         "BLOCK_N": var_mean_heur_block_n,
