@@ -189,9 +189,18 @@ def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
         if isinstance(value, torch.Tensor)
     )
     with torch.no_grad():
-        reference = torch.ops.aten._thnn_fused_lstm_cell_backward(
-            *_reference_args(args)
-        )
+        if flag_gems.vendor_name == "kunlunxin":
+            contig_args = tuple(
+                value.contiguous() if isinstance(value, torch.Tensor) else value
+                for value in args
+            )
+            reference = torch.ops.aten._thnn_fused_lstm_cell_backward(
+                *_reference_args(contig_args)
+            )
+        else:
+            reference = torch.ops.aten._thnn_fused_lstm_cell_backward(
+                *_reference_args(args)
+            )
         result = flag_gems._thnn_fused_lstm_cell_backward(*args)
     _assert_outputs(result, reference, dtype, 5)
 
