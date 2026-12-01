@@ -19,11 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# aten::_thnn_fused_lstm_cell_backward_impl ships no CPU kernel, so the shared
-# "--ref cpu" reference cannot be produced for it.  torch_gcu does provide a
-# working GCU implementation of both the forward cell and this backward op, so
-# the reference leg runs on the device itself -- the same device-aten oracle the
-# other vendors use for this test.
+# aten::_thnn_fused_lstm_cell_backward_impl ships no CPU kernel, but torch_gcu
+# provides a GCU kernel, so the reference leg runs on the device.
 
 # LSTM cell backward test shapes
 LSTM_SHAPES = [

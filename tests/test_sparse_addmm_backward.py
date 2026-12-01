@@ -33,11 +33,8 @@ from .conftest import QUICK_MODE
 # are not implemented for Half/BFloat16), so those cases compare against the
 # same mathematical reference in float64 instead of native autograd.
 #
-# The enflame GCU400 backend demotes Double to Float at the tensor level and its
-# compiler rejects float64 arithmetic (``failed to legalize operation
-# 'arith.mulf'``), so the float64 parameter combinations cannot execute there.
-# Only those combinations are dropped, for this vendor only; every other vendor
-# keeps the full float64 coverage.
+# The enflame backend demotes Double to Float and rejects float64 arithmetic,
+# so only the float64 combinations are dropped there.
 if flag_gems.vendor_name == "enflame":
     DTYPES = utils.FLOAT_DTYPES
 else:
@@ -60,11 +57,8 @@ _NATIVE_SPARSE_GRAD = {
     (torch.float64, "csr"),
 }
 
-# The enflame GCU400 backend has no native autograd authority for sparse
-# gradients: the engine-generated ``SparseAddmmBackward0`` node dispatches to
-# ``aten::addmm.out``, which is not registered for the ``SparseCsr<gcu>`` key.
-# The native-authority check is therefore skipped on this vendor only; the
-# float64-reference cases still cover the same mathematics.
+# The enflame backend has no native gradient authority for `SparseCsr<gcu>`, so
+# only the float64-reference case covers the mathematics there.
 _NATIVE_SPARSE_GRAD_SUPPORTED = (
     set() if flag_gems.vendor_name == "enflame" else _NATIVE_SPARSE_GRAD
 )

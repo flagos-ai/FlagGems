@@ -115,7 +115,7 @@ class CoalesceOutBenchmark(CoalesceBenchmark):
             yield inp, {"out": out}
 
 
-@pytest.mark.coalesce_out
+@pytest.mark.underscore_coalesce_out
 def test__coalesce_out():
     bench = CoalesceOutBenchmark(
         op_name="_coalesce_out",

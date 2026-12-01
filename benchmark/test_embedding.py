@@ -49,10 +49,8 @@ def embedding_backward_input_fn(shape, dtype, device):
         weight = forward_args[0]["weight"]
 
         if flag_gems.vendor_name == "enflame":
-            # The aten baseline (topsatenEmbeddingBackward) only accepts int32
-            # indices and aborts the process on int64, so the benchmark feeds
-            # both the baseline and the candidate int32 indices. The gathered
-            # gradient does not depend on the index dtype.
+            # The aten baseline only accepts int32 indices; the gathered gradient
+            # does not depend on the index dtype.
             input = input.to(torch.int32)
         weight.requires_grad_(True)
         # import pudb; pudb.set_trace()

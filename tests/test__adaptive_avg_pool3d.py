@@ -64,14 +64,9 @@ ADAPTIVE_AVG_POOL3D_DISPATCH_CASES = [
 def _public_aten_dtypes():
     """Dtypes for the public aten overload cases.
 
-    The enflame backend installs device-key kernels for both public overloads
-    (``adaptive_avg_pool3d`` and ``adaptive_avg_pool3d.out``) and supplies the
-    matching backward formula, so these cases exercise the fused Triton kernel
-    with its float32 accumulator instead of an ATen CPU fallback that would
-    round the partial sums in the input dtype. Every dtype therefore stays
-    enabled: measured against the float64 reference the half dtypes stay at
-    0.00-0.02 of the shared gate (atol 1e-4 * reduce_dim, rtol 1e-3 / 0.016),
-    and the fp32 cases stay around 0.001 of it.
+    All dtypes are exercised: the enflame backend installs device kernels for
+    both public overloads, so the half dtypes no longer measure an ATen CPU
+    fallback.
     """
     return list(utils.FLOAT_DTYPES)
 

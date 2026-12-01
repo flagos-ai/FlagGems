@@ -420,7 +420,7 @@ def test__coalesce_nan_inf(case, dtype, scenario):
     assert not inp.is_coalesced()
 
 
-@pytest.mark.coalesce_out
+@pytest.mark.underscore_coalesce_out
 @pytest.mark.parametrize("case", _COALESCE_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test__coalesce_out(case, dtype):
@@ -495,7 +495,7 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
     assert not inp.is_coalesced()
 
 
-@pytest.mark.coalesce_out
+@pytest.mark.underscore_coalesce_out
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
@@ -519,7 +519,7 @@ def test__coalesce_rejects_coalesced_input():
         flag_gems._coalesce(inp)
 
 
-@pytest.mark.coalesce_out
+@pytest.mark.underscore_coalesce_out
 def test__coalesce_out_rejects_wrong_dtype_and_shape():
     inp = _make_sparse_input((8, 8), 40, torch.float32)
     out_bad_dtype = _make_empty_out((8, 8), torch.float64, flag_gems.device)

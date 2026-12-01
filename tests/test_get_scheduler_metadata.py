@@ -31,13 +31,8 @@ from . import conftest as cfg
 
 device = flag_gems.device
 
-# The only upstream oracle is the CUDA FA3 op
-# ``torch.ops._vllm_fa3_C.get_scheduler_metadata``, which exists solely in vLLM
-# builds with a Hopper (SM90) extension, so it is unavailable on GCU. The
-# Enflame gcu400 backend ships a host-side integer reference that recomputes the
-# per-sequence metadata independently of its Triton kernels; it is used as the
-# oracle on Enflame only, so every other vendor keeps the FA3 comparison
-# unchanged.
+# The upstream oracle is the CUDA-only vLLM FA3 op, so enflame uses the
+# backend's host-side reference instead.
 ENFLAME_HOST_REFERENCE = None
 if flag_gems.vendor_name == "enflame":
     try:
@@ -108,6 +103,8 @@ def test_scheduler_metadata_correctness(
     )
 
     if HAS_VLLM:
+        from vllm.vllm_flash_attn import flash_attn_interface as vllm_ops  # noqa: F401
+
         ref_metadata = torch.ops._vllm_fa3_C.get_scheduler_metadata(**metadata_kwargs)
     else:
         # Enflame only (the FA3 op above does not exist off CUDA).

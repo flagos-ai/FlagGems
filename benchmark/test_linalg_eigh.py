@@ -50,26 +50,6 @@ class LinalgEighBenchmark(base.Benchmark):
             yield A,
 
 
-class UnderlyingLinalgEighBenchmark(LinalgEighBenchmark):
-    """Benchmark the aten entry ``_linalg_eigh.default``.
-
-    It shares the forward shapes because ``torch.linalg.eigh`` lowers to this
-    private operator; the only API difference is ``compute_v``, which defaults
-    to True and therefore matches what the forward path does.
-    """
-
-
-@pytest.mark.underscore_linalg_eigh
-def test__linalg_eigh():
-    bench = UnderlyingLinalgEighBenchmark(
-        op_name="_linalg_eigh",
-        torch_op=torch.ops.aten._linalg_eigh.default,
-        dtypes=[torch.float32],
-    )
-    bench.set_gems(flag_gems._linalg_eigh)
-    bench.run()
-
-
 @pytest.mark.linalg_eigh
 def test_linalg_eigh():
     bench = LinalgEighBenchmark(

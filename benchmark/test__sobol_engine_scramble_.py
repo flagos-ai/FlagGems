@@ -70,7 +70,7 @@ def test_sobol_engine_scramble_perf():
     # its input in place, so the FlagGems implementation is used as the baseline
     # (same approach as the sibling sobol draw benchmark).
     bench = SobolScrambleBenchmark(
-        op_name="underscore_sobol_engine_scramble_",
+        op_name="sobol_engine_scramble_",
         torch_op=flag_gems._sobol_engine_scramble_,
         dtypes=[torch.int64],
     )

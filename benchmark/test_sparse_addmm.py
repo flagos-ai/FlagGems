@@ -228,7 +228,7 @@ class SparseAddmmBackwardBenchmark(SparseAddmmBenchmark):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason=(
-        "GEMS_ENFLAME the baseline of this backward benchmark is ATen's "
+        "the baseline of this backward benchmark is ATen's "
         "SparseAddmmBackward0, which dispatches to aten::addmm.out and is not "
         "implemented for the SparseCsr<gcu> key, so no native baseline can be "
         "measured on this backend"

@@ -93,10 +93,8 @@ def test_embedding_backward(
     ref_grad = utils.to_reference(res_grad)
     ref_indices = utils.to_reference(res_indices)
     if flag_gems.vendor_name == "enflame":
-        # torch_gcu routes this reference to topsaten, whose kernel contract
-        # requires int32 indices and aborts the process on int64. The gathered
-        # gradient does not depend on the index dtype, so only the reference
-        # input is downcast and the candidate keeps the int64 indices.
+        # topsaten embedding_backward only accepts int32 indices; the gathered
+        # gradient does not depend on the index dtype.
         ref_indices = ref_indices.to(torch.int32)
 
     ref_in_grad = torch.ops.aten.embedding_backward(

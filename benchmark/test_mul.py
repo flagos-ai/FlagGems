@@ -85,12 +85,8 @@ def test_mul_inplace():
 
 @pytest.mark.mul_backward
 @pytest.mark.skipif(
-    not (
-        (flag_gems.vendor_name == "nvidia" and flag_gems.device == "cuda")
-        # The enflame GCU backend ships its own fused Triton implementation of
-        # the fused mul backward, so the case is benchmarked there as well.
-        or flag_gems.vendor_name == "enflame"
-    ),
+    (flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda")
+    and flag_gems.vendor_name != "enflame",
     reason="mul_backward is an NVIDIA general-operator implementation",
 )
 def test_mul_backward():

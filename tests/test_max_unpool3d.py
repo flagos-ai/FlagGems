@@ -21,10 +21,8 @@ except ImportError as missing_op_error:
 
 from . import accuracy_utils as utils
 
-# The enflame backend ships its own Triton backward (registered as
-# flag_gems.max_unpool3d_backward, the ABI torch.autograd actually dispatches);
-# the public helper's staged kernel does not compile on this backend. Other
-# vendors keep the public helper unchanged.
+# The enflame backend registers its own backward; the public helper's staged
+# kernel does not compile there. Other vendors keep the public helper.
 max_unpool3d_backward = (
     flag_gems.max_unpool3d_backward
     if flag_gems.vendor_name == "enflame"

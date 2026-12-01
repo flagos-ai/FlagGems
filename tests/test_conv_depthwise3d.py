@@ -11,16 +11,9 @@ SHAPE_DEPTHWISE = [
     ((2, 8, 5, 7, 9), (8, 1, 3, 3, 3), (3, 3, 3)),
 ]
 
-# torch_gcu provides no PrivateUse1 kernel for aten::conv_depthwise3d and the
-# operator has no CPU implementation at all, so the aten golden cannot be built
-# on that backend (the PrivateUse1 fallback lands on a missing CPU kernel and
-# raises).  A depth-wise 3-D convolution is exactly a grouped conv3d with
-# ``groups == in_channels``, and the CPU grouped conv3d is supported there, so
-# on enflame the golden is built with that equivalent CPU operator.  The
-# reference stays a pure CPU aten computation (never the implementation under
-# test) and is accumulated in float64 so the golden rounding error stays far
-# below the tolerance of every tested dtype.  Other vendors keep the aten
-# operator untouched.
+# torch_gcu has no aten::conv_depthwise3d kernel and the op has no CPU
+# implementation, so on enflame the golden is the equivalent CPU grouped conv3d
+# (groups == in_channels) accumulated in float64. Other vendors keep the aten op.
 ATEN_REFERENCE_UNSUPPORTED = flag_gems.vendor_name == "enflame"
 
 
@@ -61,10 +54,6 @@ def test_conv_depthwise3d(
         bias_tensor = None
 
     torch.backends.cudnn.allow_tf32 = False
-    # aten::conv_depthwise3d has no CPU implementation, so on backends that
-    # provide the aten operator the reference runs on the device; the enflame
-    # path builds the golden on the CPU with the equivalent grouped conv3d.
-    # gems_assert_close compares on the CPU in both cases.
     ref_out = _reference_out(
         inp, weight, kernel, bias_tensor, stride, padding, dilation
     )

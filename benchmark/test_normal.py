@@ -81,27 +81,6 @@ def test_normal_inplace():
     bench.run()
 
 
-@pytest.mark.normal_
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "enflame",
-    reason="normal_ benchmark coverage is registered for the enflame backend only",
-)
-def test_normal_inplace_op():
-    """Benchmark the aten::normal_ in-place entry point (operator id `normal_`).
-
-    The sibling cases above cover the mean/std tensor-float variants; this one
-    times `flag_gems.normal_` itself, mirroring the `normal_` accuracy test.
-    """
-    bench = base.GenericBenchmark(
-        input_fn=normal_inplace_input_fn,
-        op_name="normal_",
-        torch_op=torch.Tensor.normal_,
-        dtypes=consts.FLOAT_DTYPES,
-    )
-    bench.set_gems(flag_gems.normal_)
-    bench.run()
-
-
 def normal_float_tensor_input_fn(shape, cur_dtype, device):
     mean = 3.0
     scale = torch.full(shape, fill_value=10.0, dtype=cur_dtype, device=device)

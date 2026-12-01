@@ -316,12 +316,7 @@ def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dty
 def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
     inp = _make_input((5, 7, 11), dtype)
     if _ENFLAME_NAMED_API_MISSING:
-        # This torch build dropped the named-tensor API together with the
-        # aten::std_mean.names_dim schema, so a Dimname can only be supplied in
-        # its positional-int form (aten resolves an int Dimname to that
-        # position) and no tensor can carry names. Every parameterisation still
-        # drives the same GCU kernel and is compared numerically against the
-        # plain aten reduction; only the name bookkeeping cannot be exercised.
+        # No Dimname API on this build: pass the dimension positionally as an int.
         reference = torch.std_mean(
             _reference_input(inp), dim=numeric_dim, unbiased=unbiased, keepdim=keepdim
         )
@@ -378,9 +373,7 @@ def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
 def test_std_mean_correction_names(dtype, named_dim, numeric_dim, correction, keepdim):
     inp = _make_input((5, 7, 11), dtype)
     if _ENFLAME_NAMED_API_MISSING:
-        # Same degraded mode as test_std_mean_names_dim: no named-tensor API, so
-        # the Dimname arguments are supplied positionally as ints and the result
-        # is checked numerically against the plain aten correction reduction.
+        # Same degraded mode: the dimension is passed positionally as an int.
         reference = torch.std_mean(
             _reference_input(inp),
             dim=numeric_dim,
