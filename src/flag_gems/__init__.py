@@ -465,14 +465,14 @@ _FULL_CONFIG = (
         "_int_mm",
         int_mm,
         lambda: vendor_name
-        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia"}
+        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia", "thead"}
         and hasattr(torch, "_int_mm"),
     ),
     (
         "_int_mm.out",
         int_mm_out,
         lambda: vendor_name
-        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia"}
+        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia", "thead"}
         and hasattr(torch, "_int_mm")
         and hasattr(torch.ops.aten._int_mm, "out"),
     ),
