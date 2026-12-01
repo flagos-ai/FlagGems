@@ -234,6 +234,9 @@ from ._upsample_nearest_exact1d_backward import (  # noqa: F401
 )
 from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from ._upsample_nearest_exact3d import _upsample_nearest_exact3d
+from ._upsample_nearest_exact3d_backward import (  # noqa: F401
+    _upsample_nearest_exact3d_backward,
+)
 from ._weight_norm_differentiable_backward import (  # noqa: F401
     weight_norm_differentiable_backward,
 )
@@ -801,6 +804,7 @@ from .pairwise_distance import pairwise_distance
 from .pdist_forward import pdist_forward
 from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .permute_copy import permute_copy
+from .pinverse import pinverse  # noqa: F401
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from .polar import polar
 from .polygamma import polygamma, polygamma_, polygamma_out
@@ -1081,6 +1085,7 @@ from .weight_int8pack_mm import weight_int8pack_mm
 from .weight_norm import _weight_norm
 from .weightnorm import weight_norm_interface, weight_norm_interface_backward
 from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
+from .wrapped_linear_prepack import _wrapped_linear_prepack
 from .xlogy import (
     xlogy,
     xlogy_,
@@ -1317,8 +1322,10 @@ __all__ = [
     "_upsample_nearest_exact2d_backward",
     "_upsample_nearest_exact2d_out",
     "_upsample_nearest_exact3d",
+    "_upsample_nearest_exact3d_backward",
     "_upsample_nearest_exact3d_backward_grad_input",
     "_weight_norm",
+    "_wrapped_linear_prepack",
     "_wrapped_quantized_linear_prepacked",
     "abs",
     "abs_",
@@ -1913,6 +1920,7 @@ __all__ = [
     "pdist_forward",
     "per_token_group_quant_fp8",
     "permute_copy",
+    "pinverse",
     "pixel_unshuffle",
     "pixel_unshuffle_out",
     "polar",
