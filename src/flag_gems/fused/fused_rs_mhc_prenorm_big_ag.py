@@ -334,6 +334,7 @@ def rs_mhc_ag_ring_bulk_kernel(
     D_ONLY: tl.constexpr,
     DUMP: tl.constexpr,
     SPLITS: tl.constexpr,
+    GEMM_STAGES: tl.constexpr,
 ):
     pid = tl.program_id(0)
     G = tl.num_programs(0)
@@ -427,7 +428,7 @@ def rs_mhc_ag_ring_bulk_kernel(
             grows = tile * GM + tl.arange(0, GM)
             part_mix = tl.full((GM, 32), 0, tl.float32)
             part_sq = tl.full((GM,), 0, tl.float32)
-            for k0 in tl.range(0, 4 * H // SPLITS, BK, num_stages=2):
+            for k0 in tl.range(0, 4 * H // SPLITS, BK, num_stages=GEMM_STAGES):
                 ks = split * (4 * H // SPLITS) + k0 + tl.arange(0, BK)
                 a = tl.load(
                     res_ptr + grows[:, None].to(tl.int64) * (4 * H) + ks[None, :],
@@ -561,7 +562,8 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         nchannels: Optional[int] = None,
         max_spin: int = 1 << 22,
         block_m: Optional[int] = None,
-        block_k: int = 64,
+        block_k: int = 32,
+        gemm_stages: int = 4,
         max_groups: Optional[int] = None,
         num_warps: Optional[int] = None,
         splits: Optional[int] = None,
@@ -573,6 +575,9 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         self.hidden_size = H
         self.max_tokens = max_tokens
         self.block_k = block_k
+        self.gemm_stages = gemm_stages
+        if self.gemm_stages < 1:
+            raise ValueError("gemm_stages must be positive")
         # Auto mode selects a per-chunk (splits, block_m, num_warps) tier when no explicit
         # tile override is given and H == 4096. Explicit args pin one fixed config for A/B tests.
         self._auto_tile = (
@@ -719,7 +724,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
                 self.rank, nchan, *eps, fbase, self.max_spin,
                 WORLD=W, H=H, V=V, NT=nt, BM=block_m, BK=self.block_k, REPEAT=repeat,
                 D_ONLY=d_only, DUMP=dump.numel() > 1,
-                SPLITS=splits,
+                SPLITS=splits, GEMM_STAGES=self.gemm_stages,
                 num_warps=num_warps,
                 launch_cooperative_grid=splits > 1, extern_libs={"ppubulk": self.bulk_lib},
             )
