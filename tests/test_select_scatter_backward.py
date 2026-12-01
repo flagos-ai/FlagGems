@@ -334,3 +334,28 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.select_scatter
+@pytest.mark.select_scatter_backward
+@pytest.mark.parametrize("layout", ["transpose", "offset", "expanded"])
+@pytest.mark.parametrize("needs_grad", [False, True])
+def test_select_scatter_preserves_native_layout(layout, needs_grad):
+    if layout == "transpose":
+        x = torch.randn((4, 3), device=flag_gems.device).t()
+    elif layout == "offset":
+        x = torch.randn((3, 4, 2), device=flag_gems.device)[..., 1]
+    else:
+        x = torch.randn((1, 4), device=flag_gems.device).expand(3, 4)
+    x = x.detach().requires_grad_(needs_grad)
+    src = torch.randn(3, device=x.device, requires_grad=needs_grad)
+    expected = torch.select_scatter(x, src, 1, -1)
+    actual = flag_gems.select_scatter(x, src, 1, -1)
+    assert actual.stride() == expected.stride()
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    if needs_grad:
+        grad = torch.randn_like(expected)
+        expected_grad = torch.autograd.grad(expected, (x, src), grad)
+        actual_grad = torch.autograd.grad(actual, (x, src), grad)
+        for got, want in zip(actual_grad, expected_grad):
+            utils.gems_assert_equal(got, utils.to_reference(want))

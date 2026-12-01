@@ -15,13 +15,10 @@
 
 import logging
 import math
-import weakref
 
 import torch
 import triton
 import triton.language as tl
-from triton import knobs
-from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
@@ -147,7 +144,25 @@ def assign_kernel(
 
 def stripe_forward(self, src, dim, start, stop, step, select=False):
     dim %= self.ndim
-    out = copy_tensor(self)
+    if src.device != self.device:
+        raise RuntimeError("select_scatter expects self and src on the same device")
+    if has_internal_overlapping(self) == MemOverlap.Yes:
+        out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    else:
+        out = torch.empty_strided(
+            self.shape, self.stride(), dtype=self.dtype, device=self.device
+        )
+    if self.numel():
+        with torch_device_fn.device(self.device):
+            assign_kernel[triton.cdiv(self.numel(), 256),](
+                self,
+                out,
+                self.numel(),
+                tuple(self.shape),
+                self.stride(),
+                out.stride(),
+                256,
+            )
     strides = list(out.stride())
     if select:
         strides.pop(dim)
@@ -183,86 +198,14 @@ def select_scatter_backward(grad_output, self, src, dim, index):
 _CODE = {}
 
 
-class Launch:
-
-    def __init__(self, kernel, grid, constants, key, options=()):
-        self.kernel, self.grid, self.constants = (kernel, grid, constants)
-        self.key = (kernel, grid, constants, key, options)
-        self.options = dict(options)
-        self.run = _CODE.get(self.key)
-        self.device = (
-            key[0][0]
-            if isinstance(key[0], tuple)
-            else key[0] if isinstance(key[0], torch.device) else key[1]
-        )
-
-    def __call__(self, *pointers):
-        if self.run is None:
-            compiled = self.kernel[self.grid,](
-                *pointers, *self.constants, num_warps=4, **self.options
-            )
-            grid = (self.grid, 1, 1)
-            launch, function, metadata = (
-                compiled.run,
-                compiled.function,
-                compiled.packed_metadata,
-            )
-            device = self.device.index
-            constants = self.constants
-
-            def run(*current):
-                stream = driver.active.get_current_stream(device)
-                info = compiled.launch_metadata(grid, stream, *current, *constants)
-                launch(
-                    *grid,
-                    stream,
-                    function,
-                    metadata,
-                    info,
-                    knobs.runtime.launch_enter_hook,
-                    knobs.runtime.launch_exit_hook,
-                    *current,
-                    *constants,
-                )
-
-            self.run = run
-            _CODE[self.key] = run
-        else:
-            self.run(*pointers)
-
-
-def prepare_index(op, inputs, p, tensors, result):
-    """Return a guarded fast plan or keep the existing general implementation."""
-    x = inputs[0]
+def _make_select_backward(x, src, dim, index):
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    slots = {id(t): i for (i, t) in enumerate(tensors)}
-    base = (device, dtype, shape)
-    protected = [
-        p[k] for k in ("index", "mask") if k in p and isinstance(p[k], torch.Tensor)
-    ]
-    protected += [t for t in p.get("indices", []) if t is not None]
-    protected = [
-        (
-            slots[id(t)],
-            weakref.ref(t),
-            (tuple(t.shape), t.stride(), t.dtype, t.device, t.data_ptr() & 15),
-        )
-        for t in protected
-    ]
-    dim = p["dim"] % x.ndim
-    select = "select_scatter" == "select_scatter"
-    if select:
-        start = p["index"] % shape[dim]
-        stop, step = (start + 1, 1)
-    else:
-        start, stop, step = slice(p["start"], p["end"], p["step"]).indices(shape[dim])
+    dim %= x.ndim
+    start = index % shape[dim]
     strides = list(contiguous_strides(shape))
     view_offset = start * strides[dim]
-    if select:
-        strides.pop(dim)
-    else:
-        strides[dim] *= step
-    srcshape, view_strides = (tuple(inputs[1].shape), tuple(strides))
+    strides.pop(dim)
+    srcshape, view_strides = tuple(src.shape), tuple(strides)
     constants = (
         n,
         shape,
@@ -270,179 +213,84 @@ def prepare_index(op, inputs, p, tensors, result):
         dim,
         math.prod(shape[dim + 1 :]),
         start,
-        stop,
-        step,
+        start + 1,
+        1,
         256,
     )
-    launch = Launch(stripe_kernel, triton.cdiv(n, 256), constants, base)
+    grid = (triton.cdiv(n, 256), 1, 1)
+    key = (device, dtype, constants)
+    launch = _CODE.get(key)
 
-    def backward(saved, grad):
+    def compute(grad, out):
+        nonlocal launch
+        if launch is None:
+            compiled = stripe_kernel[grid](grad, out, *constants)
+            launch = compiled[grid]
+            _CODE[key] = launch
+        else:
+            launch(grad, out, *constants)
+
+    def backward(grad):
         if not grad.is_contiguous() or grad.data_ptr() & 15:
             with torch_device_fn.device(device):
-                return stripe(grad, srcshape, dim, start, stop, step, select)
-        out = torch.empty(shape, dtype=dtype, device=device)
+                return stripe(grad, srcshape, dim, start, start + 1, 1, True)
+        out = torch.empty_like(grad, memory_format=torch.contiguous_format)
         if n:
             if torch_device_fn.current_device() == device.index:
-                launch(grad, out)
+                compute(grad, out)
             else:
                 with torch_device_fn.device(device):
-                    launch(grad, out)
+                    compute(grad, out)
         selected = torch.as_strided(
             grad, srcshape, view_strides, grad.storage_offset() + view_offset
         )
-        return (out, selected)
+        return out, selected
 
     return backward
 
 
-def _pack(obj, tensors):
-    if isinstance(obj, torch.Tensor):
-        tensors.append(obj)
-        return ("__saved_tensor__", len(tensors) - 1)
-    if isinstance(obj, dict):
-        return {k: _pack(v, tensors) for (k, v) in obj.items()}
-    if isinstance(obj, list):
-        return [_pack(v, tensors) for v in obj]
-    return obj
-
-
-def _unpack(obj, tensors):
-    if isinstance(obj, tuple) and len(obj) == 2 and (obj[0] == "__saved_tensor__"):
-        return tensors[obj[1]]
-    if isinstance(obj, dict):
-        return {k: _unpack(v, tensors) for (k, v) in obj.items()}
-    if isinstance(obj, list):
-        return [_unpack(v, tensors) for v in obj]
-    return obj
-
-
-def _invoke(op, raw, inputs, p):
-    x = inputs[0]
-    if not -x.ndim <= p["dim"] < x.ndim:
+def _select_forward(inp, src, dim, index):
+    if not -inp.ndim <= dim < inp.ndim:
         raise IndexError("dimension out of range")
-    dim = p["dim"] % x.ndim
-    if not -x.shape[dim] <= p["index"] < x.shape[dim]:
+    dim %= inp.ndim
+    if not -inp.shape[dim] <= index < inp.shape[dim]:
         raise IndexError("select index out of range")
-    index = p["index"] % x.shape[dim]
-    expected = list(x.shape)
+    index %= inp.shape[dim]
+    expected = list(inp.shape)
     expected.pop(dim)
-    if tuple(inputs[1].shape) != tuple(expected):
+    if tuple(src.shape) != tuple(expected):
         raise RuntimeError("source shape does not match selection")
-    return stripe_forward(x, inputs[1], dim, index, index + 1, 1, True)
+    return stripe_forward(inp, src, dim, index, index + 1, 1, True)
 
 
 class IndexBackwardFunction(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, op, raw, p, *inputs):
-        result = _invoke("select_scatter", raw, inputs, p)
-        tensors = list(inputs)
-        ctx.op = "select_scatter"
-        ctx.ninputs = len(inputs)
-        extras = dict(p)
-        ctx.packed = _pack(extras, tensors)
-        ctx.prepared = prepare_index("select_scatter", inputs, p, tensors, result)
-        ctx.save_for_backward(*())
+    def forward(ctx, inp, src, dim, index):
+        result = _select_forward(inp, src, dim, index)
+        ctx.prepared = _make_select_backward(inp, src, dim, index)
         return result
 
     @staticmethod
-    def backward(ctx, grad, *unused):
+    def backward(ctx, grad):
         if torch.is_grad_enabled():
-            return _once_backward(ctx, grad, *unused)
-        return (None, None, None, *ctx.prepared((), grad))
-
-
-def index_autograd(op, raw, inputs, p):
-    if torch.is_grad_enabled() and any((t.requires_grad for t in inputs)):
-        return IndexBackwardFunction.apply("select_scatter", raw, p, *inputs)
-    return _invoke("select_scatter", raw, inputs, p)
+            return _once_backward(ctx, grad)
+        dx, ds = ctx.prepared(grad)
+        return dx, ds, None, None
 
 
 @torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad, *unused):
-    return IndexBackwardFunction.backward(ctx, grad, *unused)
+def _once_backward(ctx, grad):
+    return IndexBackwardFunction.backward(ctx, grad)
 
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def select_scatter_kernel(
-    out_ptr,
-    inp_ptr,
-    src_ptr,
-    total_elements,
-    dim_size,
-    dim_prod_post,
-    index,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    block_start = pid * BLOCK_SIZE
-    offsets = tl.arange(0, BLOCK_SIZE)
-    mask = block_start + offsets < total_elements
-    idx = block_start + offsets
-
-    pre_idx = idx // (dim_size * dim_prod_post)
-    dim_idx = (idx // dim_prod_post) % dim_size
-    post_idx = idx % dim_prod_post
-
-    select_mask = dim_idx == index
-
-    inp_data = tl.load(inp_ptr + idx, mask=mask)
-
-    src_idx = pre_idx * dim_prod_post + post_idx
-    src_data = tl.load(src_ptr + src_idx, mask=mask & select_mask)
-    result = tl.where(select_mask, src_data, inp_data)
-    tl.store(out_ptr + idx, result, mask=mask)
-
-
 def select_scatter(inp, src, dim, index):
-    return index_autograd(
-        "select_scatter",
-        _select_scatter_forward_impl,
-        [inp, src],
-        {"dim": dim, "index": index},
-    )
-
-
-def _select_scatter_forward_impl(inp, src, dim, index):
-    logger.debug("GEMS SELECT_SCATTER")
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    assert index >= -inp.size(dim) and index < inp.size(dim), "Invalid index"
-    dim = dim % inp.ndim
-    index = index % inp.size(dim)
-    valid_shape = list(inp.shape)
-    del valid_shape[dim]
-    assert (
-        list(src.shape) == valid_shape
-    ), "Expected src to have a size equal to the slice of self"
-    if has_internal_overlapping(inp) == MemOverlap.Yes:
-        out = torch.empty(inp.size(), dtype=inp.dtype, device=inp.device)
-    else:
-        out = torch.empty_strided(
-            inp.size(), inp.stride(), dtype=inp.dtype, device=inp.device
-        )
-    inp = inp.contiguous()
-    src = src.contiguous()
-    total_elements = inp.numel()
-    dim_size = inp.size(dim)
-    dim_prod_post = 1
-    for d in range(dim + 1, inp.ndim):
-        dim_prod_post *= inp.size(d)
-    BLOCK_SIZE = 1024
-    grid = (triton.cdiv(total_elements, BLOCK_SIZE),)
-    select_scatter_kernel[grid](
-        out,
-        inp,
-        src,
-        total_elements,
-        dim_size,
-        dim_prod_post,
-        index,
-        BLOCK_SIZE=BLOCK_SIZE,
-    )
-    return out
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return IndexBackwardFunction.apply(inp, src, dim, index)
+    return _select_forward(inp, src, dim, index)
 
 
 __all__ = ["select_scatter", "select_scatter_backward"]
