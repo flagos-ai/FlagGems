@@ -19,7 +19,6 @@ import importlib
 import inspect
 import logging
 import math
-import multiprocessing
 import os
 import sys
 import threading
@@ -1564,13 +1563,11 @@ class LibEntry(triton.KernelInterface):
             for p in self.jit_function.params
             if not p.is_constexpr and p.do_not_specialize
         ]
-        if sys.platform == "darwin":
-            # A process-shared semaphore consumes one file descriptor per
-            # decorated kernel and can exhaust macOS's low default limit. The
-            # cache is process-local, so only threads need serialization here.
-            self.lock = threading.Lock()
-        else:
-            self.lock = multiprocessing.Lock()
+        # Kernel caches are process-local Python dicts, so only intra-process
+        # thread serialization is needed. Using multiprocessing.Lock() allocates
+        # one POSIX semaphore (/dev/shm entry + file descriptor) per decorated
+        # kernel and can exhaust /dev/shm or FD limits under multi-process runs.
+        self.lock = threading.Lock()
         self.signature = fn.signature
         self._tensor_spec_fn = self._resolve_tensor_spec_fn()
         self._kernel_params = frozenset(p.name for p in self.jit_function.params)

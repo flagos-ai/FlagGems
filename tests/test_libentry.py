@@ -76,11 +76,7 @@ def isolate_cost_model_state(monkeypatch):
 
 
 def test_libentry_uses_platform_appropriate_lock():
-    if sys.platform == "darwin":
-        expected_lock_type = type(threading.Lock())
-    else:
-        expected_lock_type = type(multiprocessing.Lock())
-    assert type(softmax_kernel_inner.lock) is expected_lock_type
+    assert type(softmax_kernel_inner.lock) is type(threading.Lock())
 
 
 # not_raises is copied from https://gist.github.com/oisinmulvihill/45c14271fad7794a4a52516ecb784e69
@@ -2624,3 +2620,36 @@ def test_libcache_concurrent_write_on_signal():
                 cache_path.unlink()
             except sqlite3.Error:
                 pass
+
+
+def test_libentry_uses_process_local_thread_lock():
+    import multiprocessing.synchronize
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import triton
+    import triton.language as tl
+
+    from flag_gems.utils.libentry import LibEntry
+
+    @triton.jit
+    def _dummy_lock_kernel(x_ptr, n: tl.constexpr):
+        pid = tl.program_id(0)
+        if pid < n:
+            tl.store(x_ptr + pid, 0)
+
+    entry = LibEntry(_dummy_lock_kernel)
+    assert isinstance(entry.lock, type(threading.Lock()))
+    assert not isinstance(entry.lock, multiprocessing.synchronize.Lock)
+
+    counter = 0
+
+    def _worker():
+        nonlocal counter
+        for _ in range(100):
+            with entry.lock:
+                counter += 1
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda _: _worker(), range(4)))
+    assert counter == 400
