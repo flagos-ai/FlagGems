@@ -84,6 +84,7 @@ from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .router_gemm import router_gemm
 from .scatter_reduce_ import scatter_reduce, scatter_reduce_, scatter_reduce_out
+from .searchsorted import searchsorted
 from .softplus_backward import softplus_backward
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
@@ -206,6 +207,7 @@ __all__ = [
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
+    "searchsorted",
     "softplus_backward",
     "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_u",
