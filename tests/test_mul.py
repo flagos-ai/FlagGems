@@ -792,3 +792,70 @@ def test_mul_backward_fused_kernel_count(dtype):
     backward = [(name, count) for name, count in launches if "mul_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.mul
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.int64, torch.bool]
+)
+@pytest.mark.parametrize("index64", [False, True])
+def test_mul_scalar_kernel_index64_parity(dtype, index64):
+    import triton
+
+    from flag_gems.ops.mul import _dtype_name, _is_bool_dtype, mul_scalar_kernel
+
+    if dtype == torch.bool:
+        inp = torch.randint(0, 2, (4099,), dtype=dtype, device=flag_gems.device)
+        scalar = True
+    elif dtype == torch.int64:
+        inp = torch.randint(-100, 100, (4099,), dtype=dtype, device=flag_gems.device)
+        scalar = 3
+    else:
+        inp = torch.randn((4099,), dtype=dtype, device=flag_gems.device)
+        scalar = 2.5
+
+    out = torch.empty_like(inp)
+    n_elements = out.numel()
+    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    with flag_gems.runtime.torch_device_fn.device(out.device):
+        mul_scalar_kernel[grid](
+            inp,
+            out,
+            scalar,
+            n_elements,
+            dtype=_dtype_name(dtype),
+            IS_BOOL=_is_bool_dtype(dtype),
+            INDEX64=index64,
+        )
+
+    ref = torch.mul(utils.to_reference(inp), scalar)
+    utils.gems_assert_close(out, ref, dtype)
+
+
+@pytest.mark.mul
+def test_mul_scalar_launch_sets_index64_flag(monkeypatch):
+    import importlib
+
+    mul_mod = importlib.import_module("flag_gems.ops.mul")
+
+    recorded = []
+
+    class _SpyKernel:
+        def __getitem__(self, grid):
+            def _call(*args, **kwargs):
+                recorded.append(kwargs.get("INDEX64"))
+
+            return _call
+
+    class _FakeOutput:
+        def __init__(self, n):
+            self._n = n
+            self.device = torch.device(flag_gems.device)
+
+        def numel(self):
+            return self._n
+
+    monkeypatch.setattr(mul_mod, "mul_scalar_kernel", _SpyKernel())
+    mul_mod._launch_scalar(None, 2.0, _FakeOutput(2**31 - 1), torch.float32)
+    mul_mod._launch_scalar(None, 2.0, _FakeOutput(2**31), torch.float32)
+    assert recorded == [False, True]
