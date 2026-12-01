@@ -3557,7 +3557,7 @@ ops:
   kind:
   - Math
   stages:
-  - beta: '5.4'
+  - beta: '5.5.0'
 - id: clamp_max
   description: 'Clamps all elements in `input` to be smaller or equal `max`.
 
