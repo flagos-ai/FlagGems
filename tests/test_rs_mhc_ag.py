@@ -106,6 +106,7 @@ def ref_ring_d(xs, comm, T):
     a bf16 rounding after every add, the owner adds last. Rows follow the kernel's tiles."""
     W = len(xs)
     chunk = (T + W - 1) // W
+    _, bm, _, _ = comm.tile_config(T)
     nchan, G = comm.launch_shape(T)
     order = comm.order.tolist()
     d = torch.empty(T, H, dtype=torch.bfloat16, device=xs[0].device)
@@ -114,7 +115,7 @@ def ref_ring_d(xs, comm, T):
         if e <= b:
             continue
         lr = torch.arange(e - b, device=d.device)
-        chan = (lr // comm.block_m % G) % nchan
+        chan = (lr // bm % G) % nchan
         for c in range(nchan):
             rows = (lr[chan == c] + b).tolist()
             if not rows:
@@ -425,9 +426,11 @@ def bench(comm, rank, W, device, T=MAX_TOKENS, iters=20, warmup=5):
     res["D fused kernel"] = _time(run_d, reset, iters, warmup, device)
     errs = comm.errors()
     if rank == 0:
+        sp, bm, wp, _ = comm.tile_config(T)
+        nt = (H // 8) // (wp * 32)
         nchan, G = comm.launch_shape(T)
-        print(f"\nbench T={T} H={H} W={W} BM={comm.block_m} BK={comm.block_k} "
-              f"warps={comm.num_warps} NT={comm.nt} "
+        print(f"\nbench T={T} H={H} W={W} SPLITS={sp} BM={bm} BK={comm.block_k} "
+              f"warps={wp} NT={nt} "
               f"grid={G} channels={nchan} rings={len(comm.rings)} timeouts={errs}")
         print(f"{'path':<32} {'median us':>10} {'p10':>9} {'p90':>9}")
         for k, (med, lo, hi) in res.items():
@@ -443,10 +446,12 @@ def main():
     ap.add_argument("--torch-ref-only", action="store_true", help="run without SGLang model/server setup")
     ap.add_argument("--ring810e", action="store_true", help="pccl's 810E rings instead of identity")
     ap.add_argument("--only", default="", help="comma list of 6.1,6.2,6.3,6.4")
-    ap.add_argument("--block-m", type=int, default=None, help="override to benchmark the non-split owner")
+    ap.add_argument("--block-m", type=int, default=None, help="override owner block_m")
     ap.add_argument("--block-k", type=int, default=64)
-    ap.add_argument("--max-groups", type=int, default=4)
+    ap.add_argument("--splits", type=int, default=None, help="override owner split-K count")
+    ap.add_argument("--max-groups", type=int, default=None)
     ap.add_argument("--num-warps", type=int, default=None)
+    ap.add_argument("--bench-t", type=int, default=MAX_TOKENS, help="token count for --bench")
     args = ap.parse_args()
     if args.torch_ref_only:
         global _SGL
@@ -466,7 +471,7 @@ def main():
     comm = fused_rs_mhc_prenorm_big_ag(
         dist.group.WORLD, device, MAX_TOKENS, H, cpu_group=cpu, rings=rings,
         block_m=args.block_m, block_k=args.block_k, max_groups=args.max_groups,
-        num_warps=args.num_warps,
+        num_warps=args.num_warps, splits=args.splits,
     )
     rep = Report(device)
     checks = [("6.1", check_d), ("6.2", check_layout), ("6.3", check_fixed_d), ("6.4", check_e2e)]
@@ -483,7 +488,7 @@ def main():
     if rank == 0:
         print(f"timeouts {timeouts}; {'PASS' if ok else 'FAIL'}")
     if args.bench:
-        bench(comm, rank, W, device)
+        bench(comm, rank, W, device, T=args.bench_t)
     comm.close()
     dist.destroy_process_group()
     return ok

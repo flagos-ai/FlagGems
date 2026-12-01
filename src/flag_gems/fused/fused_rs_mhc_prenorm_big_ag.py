@@ -562,8 +562,9 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         max_spin: int = 1 << 22,
         block_m: Optional[int] = None,
         block_k: int = 64,
-        max_groups: int = 4,
+        max_groups: Optional[int] = None,
         num_warps: Optional[int] = None,
+        splits: Optional[int] = None,
     ):
         H, W = hidden_size, dist.get_world_size(group)
         nv = H // 8
@@ -571,22 +572,25 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             raise ValueError(f"needs hc_mult 4 and H % 256 == 0 (bulk rows), got {hc_mult} {H}")
         self.hidden_size = H
         self.max_tokens = max_tokens
-        # An explicit BM retains the independent-tile configuration for A/B tests.
-        self.splits = 16 if block_m is None and H == 4096 else 1
-        self.block_m = block_m or (8 if self.splits > 1 else 16)
         self.block_k = block_k
+        # Auto mode selects a per-chunk (splits, block_m, num_warps) tier when no explicit
+        # tile override is given and H == 4096. Explicit args pin one fixed config for A/B tests.
+        self._auto_tile = (
+            H == 4096 and block_m is None and splits is None
+            and num_warps is None and max_groups is None
+        )
+        if splits is None:
+            self.splits = 16 if block_m is None and H == 4096 else 1
+        else:
+            self.splits = splits
+        self.block_m = block_m or (8 if self.splits > 1 else 16)
         default_warps = SPLIT_WARPS if self.splits > 1 else min(1024, nv & -nv) // 32
         self.num_warps = default_warps if num_warps is None else num_warps
-        v = self.num_warps * 32
-        if self.num_warps < 1 or self.num_warps & (self.num_warps - 1) or v > 1024 or nv % v:
-            raise ValueError(f"num_warps={self.num_warps} does not tile H={H} into whole bulk warps")
-        self.nt = nv // v
-        if max_groups < 1:
+        self.max_groups = 4 if max_groups is None else max_groups
+        if self.max_groups < 1:
             raise ValueError("max_groups must be positive")
-        self.max_groups = max_groups
-        if (self.block_m < 1 or self.block_m & (self.block_m - 1) or block_k < 16
-                or block_k & (block_k - 1) or 4 * H % (self.splits * block_k)):
-            raise ValueError("invalid owner tile or split-K width")
+        self._validate_tile(self.splits, self.block_m, self.num_warps)
+        self.nt = nv // (self.num_warps * 32)
         cpu = cpu_group or group
         rank = dist.get_rank(group)
         for turn in (0, 1):  # rank 0 compiles the wrappers, the others read the cache
@@ -600,30 +604,88 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             nr = len(rings) if rings else 1
             nchannels = max(nr, (28 // nr) * nr)
         self._setup(group, device, data_bytes, cpu_group, rings, nchannels, max_spin)
-        tiles = triton.cdiv(self.slot_elems // H, self.block_m * self.splits)
-        slots = tiles * self.splits if self.splits > 1 else 1
-        self.pre_buf = torch.empty(
-            (self.slot_elems // H, HC), dtype=torch.float32, device=self.device
-        )
-        self.partial = torch.empty(slots * self.block_m * self.splits * MIX_PAD if self.splits > 1 else 1,
-                                   dtype=torch.float32, device=self.device)
-        self.post_ready = torch.zeros(max(1, tiles), dtype=torch.int32, device=self.device)
-        self.mix_ready = torch.zeros_like(self.post_ready)
+        max_chunk = self.slot_elems // H
+        self.pre_buf = torch.empty((max_chunk, HC), dtype=torch.float32, device=self.device)
+        # Allocate scratch and per-tier barrier counters sized for all active tile configs.
+        if self._auto_tile:
+            # Auto tiers: (splits, bm, warps) in {(16,2,8), (16,4,8), (16,8,8), (16,8,4), (8,16,4)}.
+            # Worst-case partial footprint: cdiv(max_chunk, GM) * splits * GM * MIX_PAD.
+            max_part = max(
+                triton.cdiv(max_chunk, sp * bm) * sp * (sp * bm) * MIX_PAD
+                for sp, bm in ((16, 2), (16, 4), (16, 8), (8, 16))
+            )
+            self.partial = torch.empty(max_part, dtype=torch.float32, device=self.device)
+            self._ready_by_splits = {}
+            for sp, min_gm in ((16, 32), (8, 128)):
+                ntiles = max(1, triton.cdiv(max_chunk, min_gm))
+                self._ready_by_splits[sp] = (
+                    torch.zeros(ntiles, dtype=torch.int32, device=self.device),
+                    torch.zeros(ntiles, dtype=torch.int32, device=self.device),
+                )
+            self.post_ready, self.mix_ready = self._ready_by_splits[16]
+        else:
+            tiles = triton.cdiv(max_chunk, self.block_m * self.splits)
+            slots = tiles * self.splits if self.splits > 1 else 1
+            self.partial = torch.empty(
+                slots * self.block_m * self.splits * MIX_PAD if self.splits > 1 else 1,
+                dtype=torch.float32, device=self.device,
+            )
+            self.post_ready = torch.zeros(max(1, tiles), dtype=torch.int32, device=self.device)
+            self.mix_ready = torch.zeros_like(self.post_ready)
+            self._ready_by_splits = {self.splits: (self.post_ready, self.mix_ready)}
         self._fn_cache = {}
+
+    def _validate_tile(self, splits: int, block_m: int, num_warps: int):
+        H = self.hidden_size
+        nv = H // 8
+        v = num_warps * 32
+        if num_warps < 1 or num_warps & (num_warps - 1) or v > 1024 or nv % v:
+            raise ValueError(f"num_warps={num_warps} does not tile H={H} into whole bulk warps")
+        if (splits < 1 or splits & (splits - 1) or block_m < 1 or block_m & (block_m - 1)
+                or self.block_k < 16 or self.block_k & (self.block_k - 1)
+                or 4 * H % (splits * self.block_k) or splits * block_m < 16):
+            raise ValueError(f"invalid owner tile splits={splits} bm={block_m} bk={self.block_k}")
+
+    def tile_config(self, num_tokens: int) -> Tuple[int, int, int, int]:
+        """(splits, block_m, num_warps, max_groups) selected for ``num_tokens``.
+
+        In auto mode (H=4096, no explicit tile overrides), chooses among 5 measured tiers:
+          chunk <=  64 : (16,  2, 8, 2)  GM= 32, grid<=32 (8-warp low-latency small-T)
+          chunk <= 128 : (16,  4, 8, 2)  GM= 64, grid<=32
+          chunk <= 256 : (16,  8, 8, 2)  GM=128, grid<=32
+          chunk <= 896 : (16,  8, 4, 4)  GM=128, grid<=64 (4-warp full-SM mid/large-T)
+          chunk >  896 : ( 8, 16, 4, 8)  GM=128, grid<=64 (half split-K barriers & partial traffic)
+        """
+        if not self._auto_tile or self.max_programs < 16:
+            return self.splits, self.block_m, self.num_warps, self.max_groups
+        chunk = (num_tokens + self.world_size - 1) // self.world_size
+        if chunk <= 64:
+            return 16, 2, 8, 2
+        if chunk <= 128:
+            return 16, 4, 8, 2
+        if chunk <= 256:
+            return 16, 8, 8, 2
+        if chunk <= 896:
+            return 16, 8, 4, 4
+        return 8, 16, 4, 8
 
     def launch_shape(self, num_tokens: int) -> Tuple[int, int]:
         """(channels, programs) of a call; the same on every rank."""
         chunk = (num_tokens + self.world_size - 1) // self.world_size
-        if self.splits > 1:
+        splits, block_m, _, max_groups = self.tile_config(num_tokens)
+        if splits > 1:
             # The cooperative launch limit on 810E is far below the occupancy API once the
-            # kernel uses MMA: measured 80 CTAs at 4 warps, 40 at 8, 20 at 16 (SPLITS=16,
-            # 256 vregs). 4 warps therefore allows 4 groups = 64 CTAs, one per SM.
-            groups = min(self.max_groups, self.max_programs // self.splits, max(1, triton.cdiv(chunk, self.block_m * self.splits)))
+            # kernel uses MMA: measured 80 CTAs at 4 warps, 40 at 8, 20 at 16 (256 vregs).
+            # 4 warps allows up to 64 CTAs (one per SM); 8 warps allows up to 32 CTAs.
+            groups = min(
+                max_groups, self.max_programs // splits,
+                max(1, triton.cdiv(chunk, block_m * splits)),
+            )
             if not groups:
-                raise RuntimeError("split-K needs at least 16 resident blocks")
-            grid = groups * self.splits
+                raise RuntimeError(f"split-K needs at least {splits} resident blocks")
+            grid = groups * splits
             return min(grid, self.nchannels), grid
-        tiles = triton.cdiv(chunk, self.block_m)
+        tiles = triton.cdiv(chunk, block_m)
         nchan = max(1, min(self.nchannels, tiles))
         per_chan = max(1, min(self.max_programs // nchan, triton.cdiv(tiles, nchan)))
         return nchan, nchan * per_chan
@@ -638,25 +700,28 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         T, H = x.shape
         W = self.world_size
         parity, fbase = self._next_call(2 * W - 2)
+        splits, block_m, num_warps, _ = self.tile_config(T)
         nchan, grid = self.launch_shape(T)
         for t in (x, out, res, w):
             if t.numel() and t.data_ptr() % 512:
                 raise ValueError("bulk tensors must be 512B aligned")
         slot_bytes = self.slot_elems * 2
-        V = self.num_warps * 32
+        V = num_warps * 32
+        nt = (H // 8) // V
+        post_ready, mix_ready = self._ready_by_splits[splits]
         with torch.cuda.device(x.device):
             self.last_kernel = rs_mhc_ag_ring_bulk_kernel[(grid,)](
                 x.data_ptr(), res.data_ptr(), w.data_ptr(), out.data_ptr(),
                 res, post, comb, fn, scale, base, dump, self.pre_buf,
-                self.partial, self.post_ready, self.mix_ready,
+                self.partial, post_ready, mix_ready,
                 self.data_addrs, self.flag_ptrs, self.order, self.pos, self.err,
                 T, (T + W - 1) // W, slot_bytes, parity * (2 * W - 2) * slot_bytes,
                 self.rank, nchan, *eps, fbase, self.max_spin,
-                WORLD=W, H=H, V=V, NT=self.nt, BM=self.block_m, BK=self.block_k, REPEAT=repeat,
+                WORLD=W, H=H, V=V, NT=nt, BM=block_m, BK=self.block_k, REPEAT=repeat,
                 D_ONLY=d_only, DUMP=dump.numel() > 1,
-                SPLITS=self.splits,
-                num_warps=self.num_warps,
-                launch_cooperative_grid=self.splits > 1, extern_libs={"ppubulk": self.bulk_lib},
+                SPLITS=splits,
+                num_warps=num_warps,
+                launch_cooperative_grid=splits > 1, extern_libs={"ppubulk": self.bulk_lib},
             )
         return out
 
