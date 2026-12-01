@@ -82,6 +82,13 @@ def _fused_rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
 
     BLOCK_SIZE = builtins.min(64 * 128, triton.next_power_of_2(N))
 
+    # XPU flagtree intermittently miscompiles the unmasked 32-wide per-row
+    # kernel (reproduced on (2, 32): 2/10 runs return a wrong row even with a
+    # reused compile cache, so it is a codegen/race issue, not a source bug);
+    # route sub-64 N through a masked 64-wide block instead (verified 10/10).
+    if BLOCK_SIZE < 64:
+        BLOCK_SIZE = 64
+
     x = x.contiguous()
     weight = weight.contiguous()
     # Native empty_strided: gems `empty` is intercepted and JIT-recompiles per
@@ -347,6 +354,12 @@ def _fused_rms_norm_backward(
         # of BLOCK_SIZE (unmasked = block DMA).
         BLOCK_SIZE = builtins.min(BACKWARD_ROW_BLOCK, triton.next_power_of_2(N))
         need_mask = (N % BLOCK_SIZE) != 0
+        # Same XPU codegen workaround as the forward: the unmasked 32-wide
+        # block miscompiles (deterministically wrong for the fused backward),
+        # so sub-64 N runs masked with a 64-wide block.
+        if BLOCK_SIZE < 64:
+            BLOCK_SIZE = 64
+            need_mask = True
         single_phase = N <= BACKWARD_ROW_BLOCK
         # Gate the buffers on output_mask (mirrors the generic implementation):
         # the (M, N) fp32 dw partial is only needed for the weight gradient and
