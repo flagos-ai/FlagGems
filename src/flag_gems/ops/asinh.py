@@ -139,6 +139,59 @@ def unary_backward(x, grad, op, alpha=1.0):
     return out
 
 
+_BACKWARD_CODE = {}
+
+
+def _make_unary_plan(x, op, alpha=1.0):
+    shape, strides, dtype, device, n = (
+        tuple(x.shape),
+        tuple(x.stride()),
+        x.dtype,
+        x.device,
+        x.numel(),
+    )
+    grid = (triton.cdiv(n, 512), 1, 1)
+    constants = (n, shape, strides, strides, True, True, op, alpha, 512)
+    key = (device, dtype, constants)
+    launch = _BACKWARD_CODE.get(key)
+
+    def compute(saved, grad, out):
+        nonlocal launch
+        if launch is None:
+            compiled = _unary_backward_kernel[grid](saved, grad, out, *constants)
+            launch = compiled[grid]
+            _BACKWARD_CODE[key] = launch
+        else:
+            launch(saved, grad, out, *constants)
+
+    def backward(saved, grad):
+        # Hooks can unpack a tensor with another layout. Consume the current
+        # saved tensor and incoming gradient, never a cached pointer or value.
+        if (
+            not saved.is_contiguous()
+            or not grad.is_contiguous()
+            or saved.data_ptr() & 15
+            or grad.data_ptr() & 15
+            or tuple(saved.shape) != shape
+            or tuple(grad.shape) != shape
+            or saved.dtype != dtype
+            or grad.dtype != dtype
+            or saved.device != device
+            or grad.device != device
+        ):
+            return unary_backward(saved, grad, op, alpha)
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if n:
+            if torch_device_fn.current_device() == device.index:
+                compute(saved, grad, out)
+            else:
+                with torch_device_fn.device(device):
+                    compute(saved, grad, out)
+        return out
+
+    return backward
+
+
 def check_inplace(x):
     if torch.is_grad_enabled() and x.requires_grad:
         if x.is_leaf:
@@ -159,23 +212,27 @@ class UnaryAutograd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, op, forward, alpha, inplace):
-        ctx.op, ctx.alpha = (op, alpha)
         saved = copy_tensor(x) if inplace else x
+        ctx.prepared = _make_unary_plan(saved, op, alpha)
         result = forward(x)
-        (
-            ctx.save_for_backward(saved, result)
-            if inplace
-            else ctx.save_for_backward(saved)
-        )
         if inplace:
+            ctx.save_for_backward(saved, result)
             ctx.mark_dirty(x)
+        else:
+            ctx.save_for_backward(saved)
         return result
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, grad):
-        x = ctx.saved_tensors[0]
-        return (unary_backward(x, grad, ctx.op, ctx.alpha), None, None, None, None)
+        if torch.is_grad_enabled():
+            return _unary_once_backward(ctx, grad)
+        saved = ctx.saved_tensors[0]
+        return ctx.prepared(saved, grad), None, None, None, None
+
+
+@once_differentiable
+def _unary_once_backward(ctx, grad):
+    return UnaryAutograd.backward(ctx, grad)
 
 
 def unary_autograd(x, op, forward, alpha=1.0, inplace=False):
@@ -206,7 +263,9 @@ def asinh_func(x):
     return tl.where(x_fp32 < 0.0, -y, y)
 
 
-def asinh_backward_func(x, grad_output):
+def asinh_backward_func(x, grad_output, prepared=None):
+    if prepared is not None:
+        return prepared(x, grad_output)
     return unary_backward(x, grad_output, "asinh")
 
 
@@ -214,14 +273,20 @@ class AsinhFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
         ctx.save_for_backward(A)
+        ctx.prepared = _make_unary_plan(A, "asinh")
         return asinh_func(A)
 
     @staticmethod
-    @once_differentiable
     def backward(ctx, grad_output):
-        logger.debug("GEMS ASINH BACKWARD")
-        (A,) = ctx.saved_tensors
-        return asinh_backward_func(A, grad_output)
+        if torch.is_grad_enabled():
+            return _asinh_once_backward(ctx, grad_output)
+        (saved,) = ctx.saved_tensors
+        return asinh_backward_func(saved, grad_output, ctx.prepared)
+
+
+@once_differentiable
+def _asinh_once_backward(ctx, grad_output):
+    return AsinhFunction.backward(ctx, grad_output)
 
 
 def asinh(A):

@@ -435,3 +435,59 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.parametrize("name", [marker("asinh"), marker("asinh_")])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["dense", "offset", "strided"])
+@pytest.mark.parametrize("hook_layout", [False, True])
+def test_unary_plan_consumes_fresh_gradients_and_saved_hook_layout(
+    name, dtype, layout, hook_layout
+):
+    x = (
+        torch.empty((3, 7), dtype=dtype, device=flag_gems.device)
+        .uniform_(-0.5, 0.5)
+        .requires_grad_()
+    )
+    ref = x.detach().clone().requires_grad_()
+
+    def pack(tensor):
+        return tensor.detach().t().contiguous().t() if hook_layout else tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        actual = getattr(flag_gems, name)(x.clone() if name.endswith("_") else x)
+    expected = getattr(torch, name.rstrip("_"))(ref)
+    for _ in range(3):
+        if layout == "offset":
+            grad = torch.randn((x.numel() + 1,), dtype=dtype, device=x.device)[1:].view(
+                x.shape
+            )
+        elif layout == "strided":
+            grad = torch.randn((*x.shape, 3), dtype=dtype, device=x.device)[..., 1]
+        else:
+            grad = torch.randn_like(x)
+        got = torch.autograd.grad(actual, x, grad, retain_graph=True)[0]
+        want = torch.autograd.grad(expected, ref, grad, retain_graph=True)[0]
+        utils.gems_assert_close(got, utils.to_reference(want), dtype)
+
+
+@pytest.mark.parametrize("name", [marker("asinh"), marker("asinh_")])
+def test_unary_plan_uses_current_stream_after_warmup(name):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream check requires NVIDIA CUDA")
+    x = (
+        torch.empty((257,), device=flag_gems.device)
+        .uniform_(-0.5, 0.5)
+        .requires_grad_()
+    )
+    actual = getattr(flag_gems, name)(x.clone() if name.endswith("_") else x)
+    expected = getattr(torch, name.rstrip("_"))(x)
+    torch.autograd.grad(actual, x, torch.ones_like(actual), retain_graph=True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        grad = torch.randn_like(actual)
+        got = torch.autograd.grad(actual, x, grad)[0]
+        want = torch.autograd.grad(expected, x, grad)[0]
+    stream.synchronize()
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
