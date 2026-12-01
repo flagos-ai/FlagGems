@@ -143,6 +143,6 @@ def test_sparse_compressed_tensor_with_dims_fill_matches_validated():
     shell.col_indices().copy_(col)
     shell.values().copy_(values)
 
-    assert torch.equal(shell.crow_indices(), ref.crow_indices())
-    assert torch.equal(shell.col_indices(), ref.col_indices())
-    assert torch.equal(shell.values(), ref.values())
+    utils.gems_assert_equal(shell.crow_indices(), ref.crow_indices())
+    utils.gems_assert_equal(shell.col_indices(), ref.col_indices())
+    utils.gems_assert_equal(shell.values(), ref.values())
