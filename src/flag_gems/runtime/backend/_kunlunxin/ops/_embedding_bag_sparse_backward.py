@@ -37,9 +37,9 @@
 # values[s, :] = grad[offset2bag[s], :] * scale, with scale = 1/bag_size for
 # mode 1 and per_sample_weights[s] when present; padding_idx filtering and the
 # exotic mode-2 / empty-mapping paths are delegated to the generic
-# implementation.  Sparse (COO) output is assembled with the same
-# torch.sparse_coo_tensor(...) call the generic uses (which routes through the
-# vendor sparse factory override on this backend).
+# implementation.  The Sparse (COO) output is assembled through this tree's
+# sparse_coo_tensor_with_dims_and_tensors factory (same descriptor as the
+# generic torch.sparse_coo_tensor call, vendor-native assembly path).
 import logging
 
 import torch
@@ -47,6 +47,10 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+
+from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: E402
+    sparse_coo_tensor_with_dims_and_tensors,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -223,9 +227,14 @@ def _embedding_bag_sparse_backward(
         num_warps=4,
     )
 
-    return torch.sparse_coo_tensor(
+    # Assemble the COO descriptor through the in-tree vendor factory instead of
+    # the torch.sparse_coo_tensor composite; the payload stays XPU-resident.
+    return sparse_coo_tensor_with_dims_and_tensors(
+        1,
+        1,
+        (int(num_weights), dim),
         valid_indices.unsqueeze(0),
         values,
-        (int(num_weights), dim),
+        dtype=grad_dtype,
         device=device,
     )
