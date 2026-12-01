@@ -237,6 +237,11 @@ def _dstack_forward(tensors, out=None, **kwargs):
                 f"Expected size {first[0]} and {first[1]} but got size {shape[0]} "
                 f"and {shape[1]}"
             )
+        if len(shape) != len(first):
+            raise RuntimeError(
+                "Number of dimensions must match except in dimension 2. "
+                f"Expected {len(first)} dimensions but got {len(shape)}"
+            )
 
     depth = [shape[2] for shape in promoted]
     total = sum(depth)
@@ -244,6 +249,17 @@ def _dstack_forward(tensors, out=None, **kwargs):
     dtype = items[0].dtype
     for item in items[1:]:
         dtype = torch.promote_types(dtype, item.dtype)
+    if out is not None:
+        if tuple(out.shape) != tuple(result_shape):
+            raise RuntimeError(
+                f"Expected an output tensor of shape {result_shape}, "
+                f"but got {tuple(out.shape)}"
+            )
+        if out.dtype != dtype:
+            raise RuntimeError(
+                f"Expected an output tensor of dtype {dtype}, but got {out.dtype}"
+            )
+        out = out.contiguous()
     result = (
         torch.empty(result_shape, dtype=dtype, device=items[0].device)
         if out is None
@@ -266,24 +282,43 @@ def _dstack_forward(tensors, out=None, **kwargs):
     # every copy is a contiguous block DMA with no per-lane interleave selects.
     if inner == 1 and len(set(depth)) == 1 and depth[0] == 1:
         if unit == 1:
-            sources = [items[i] if i < len(items) else items[0] for i in range(4)]
+            # The 4-pointer kernel selects its input per program; with more
+            # than 4 inputs that is not expressible, so launch one copy per
+            # input (each writes its own row of the slab).
             slab = torch.empty((len(items), outer), dtype=dtype, device=items[0].device)
             block = _FLAT_BLOCK
             while block > 1024 and block // 2 >= outer:
                 block //= 2
-            grid = (triton.cdiv(outer, block), len(items))
-            _dstack_flat_kernel[grid](
-                sources[0],
-                sources[1],
-                sources[2],
-                sources[3],
-                slab,
-                outer,
-                0,
-                BLOCK=block,
-                NEED_MASK=outer % block != 0,
-                num_warps=_FLAT_WARPS if block >= _FLAT_BLOCK else 4,
-            )
+            if len(items) <= 4:
+                sources = [items[i] if i < len(items) else items[0] for i in range(4)]
+                grid = (triton.cdiv(outer, block), len(items))
+                _dstack_flat_kernel[grid](
+                    sources[0],
+                    sources[1],
+                    sources[2],
+                    sources[3],
+                    slab,
+                    outer,
+                    0,
+                    BLOCK=block,
+                    NEED_MASK=outer % block != 0,
+                    num_warps=_FLAT_WARPS if block >= _FLAT_BLOCK else 4,
+                )
+            else:
+                grid = (triton.cdiv(outer, block), 1)
+                for i, item in enumerate(items):
+                    _dstack_flat_kernel[grid](
+                        item,
+                        item,
+                        item,
+                        item,
+                        slab,
+                        outer,
+                        i,
+                        BLOCK=block,
+                        NEED_MASK=outer % block != 0,
+                        num_warps=_FLAT_WARPS if block >= _FLAT_BLOCK else 4,
+                    )
             nd = len(first)
             view_shape = [len(items), first[0], first[1], *first[3:]]
             perm = [1, 2, 0] + list(range(3, nd))
