@@ -12,6 +12,7 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 _ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
+_HYGON = tl.constexpr(runtime_device.vendor_name == "hygon")
 _LEGACY_ASCEND = (
     runtime_device.vendor_name == "ascend" and triton.__version__.startswith("3.2.")
 )
@@ -871,9 +872,15 @@ def _input_gradient_vector(
         ):
             go_offset = tl.where(valid, go_offset, 0)
             weight_offset = tl.where(valid, weight_offset, 0)
-        go = tl.load(GO + go_offset, valid, 0).to(ACC)
-        w = tl.load(W + weight_offset, valid, 0).to(ACC)
-        acc += go * w
+        if _HYGON and TRANSPOSED and ACC == tl.float64:
+            # Keep FP64 gathers in bounds and discard padded products explicitly.
+            go = tl.load(GO + tl.where(valid, go_offset, 0))
+            w = tl.load(W + tl.where(valid, weight_offset, 0))
+            acc += tl.where(valid, go * w, 0)
+        else:
+            go = tl.load(GO + go_offset, valid, 0).to(ACC)
+            w = tl.load(W + weight_offset, valid, 0).to(ACC)
+            acc += go * w
     tl.store(DX + dest, acc, m < N * CI * IS)
 
 
