@@ -271,16 +271,17 @@ def _sinkhorn(cm, eps, REPEAT: tl.constexpr):
 
 
 @triton.jit
-def _group_ready(flags, tile, split, target, SPLITS: tl.constexpr):
-    # One slot per (tile, producer), never recycled within a launch. Release all
-    # threads' writes before advertising completion; acquire every producer.
-    flags += tile * SPLITS
+def _group_ready(flags, tile, SPLITS: tl.constexpr):
+    # Single arrival counter per tile (monotonic, wraps cleanly for power-of-2 SPLITS).
+    # Release all threads' writes before counting arrival; spin on one counter instead of
+    # polling SPLITS separate slots (which triggers SPLITS full L1 wbinv on 810E).
+    f = flags + tile
     tl.debug_barrier()
-    tl.atomic_xchg(flags + split, target, sem="release", scope="gpu")
-    for i in range(SPLITS):
-        seen = tl.atomic_cas(flags + i, -1, -1, sem="acquire", scope="gpu")
-        while seen != target:
-            seen = tl.atomic_cas(flags + i, -1, -1, sem="acquire", scope="gpu")
+    old = tl.atomic_add(f, 1, sem="acq_rel", scope="gpu")
+    goal = (old & (-SPLITS)) + SPLITS
+    seen = old + 1
+    while (seen - goal) < 0:
+        seen = tl.atomic_cas(f, -1, -1, sem="acquire", scope="gpu")
     tl.debug_barrier()
 
 
@@ -303,6 +304,7 @@ def rs_mhc_ag_ring_bulk_kernel(
     scale_ptr,  # [3] fp32
     base_ptr,  # [24] fp32
     dump_ptr,  # [Tl, 25] fp32: raw mix (24) and sq, when DUMP
+    pre_ptr,  # [max_chunk, 4] fp32 scratch for Step B -> Step C scalar loads
     partial, post_ready, mix_ready,
     data_addrs,  # int64 [W], every rank's IPC data buffer
     flag_ptrs,  # int64 [W], every rank's IPC flag buffer (one int32 per program)
@@ -415,7 +417,7 @@ def rs_mhc_ag_ring_bulk_kernel(
                 xp = x_addr + (mb + lr).to(tl.int64) * rb
                 _post_row(last + lr.to(tl.int64) * rb, xp, rp, post_ptr, comb_ptr, lr, rb, lane, V, NT)
             if SPLITS > 1:
-                _group_ready(post_ready, tile, split, fbase + 1, SPLITS)
+                _group_ready(post_ready, tile, SPLITS)
             else:
                 tl.debug_barrier()
 
@@ -431,21 +433,20 @@ def rs_mhc_ag_ring_bulk_kernel(
                     res_ptr + grows[:, None].to(tl.int64) * (4 * H) + ks[None, :],
                     mask=grows[:, None] < mn, other=0.0, cache_modifier=".cg",
                 ).to(tl.float32)
-                w = tl.load(fn_ptr + col[None, :].to(tl.int64) * (4 * H) + ks[:, None])
+                w = tl.load(fn_ptr + col[None, :] * (4 * H) + ks[:, None])
                 part_mix += tl.dot(a, w, input_precision="tf32")
                 part_sq += tl.sum(a * a, 1)
             if SPLITS > 1:
-                storage = partial + tile.to(tl.int64) * SPLITS * GM * 25
-                dst = storage + split * GM * 25 + tl.arange(0, GM) * 25
-                tl.store(dst[:, None] + col[None, :], part_mix, mask=col[None, :] < 24)
-                tl.store(dst + 24, part_sq)
-                _group_ready(mix_ready, tile, split, fbase + 1, SPLITS)
+                storage = partial + tile.to(tl.int64) * SPLITS * GM * 32
+                dst = storage + split * GM * 32 + tl.arange(0, GM) * 32
+                packed = tl.where(col[None, :] == 24, part_sq[:, None], part_mix)
+                tl.store(dst[:, None] + col[None, :], packed)
+                _group_ready(mix_ready, tile, SPLITS)
                 acc = tl.full((BM, 32), 0, tl.float32)
-                sq = tl.full((BM,), 0, tl.float32)
                 for j in range(SPLITS):
-                    src = storage + j * GM * 25 + (split * BM + rr) * 25
-                    acc += tl.load(src[:, None] + col[None, :], mask=col[None, :] < 24, other=0., cache_modifier=".cg")
-                    sq += tl.load(src + 24, cache_modifier=".cg")
+                    src = storage + j * GM * 32 + (split * BM + rr) * 32
+                    acc += tl.load(src[:, None] + col[None, :], cache_modifier=".cg")
+                sq = tl.sum(tl.where(col[None, :] == 24, acc, 0.0), 1)
             else:
                 acc = part_mix
                 sq = part_sq
@@ -470,14 +471,16 @@ def rs_mhc_ag_ring_bulk_kernel(
             tl.store(post_ptr + rows[:, None] * 4 + i4[None, :], post, mask=rmask[:, None])
             cidx = rows[:, None, None] * 16 + i4[None, :, None] * 4 + i4[None, None, :]
             tl.store(comb_ptr + cidx, cm, mask=rmask[:, None, None])
+            tl.store(pre_ptr + rows[:, None] * 4 + i4[None, :], pre, mask=rmask[:, None])
+            tl.debug_barrier()
 
             # C: weighted sum + RMSNorm, y -> my out rows and the successor's AG slot
             for lr in range(r0, r1):
-                pr = tl.where(rr[:, None] == lr - r0, pre, 0.0)
-                p0 = tl.sum(tl.sum(tl.where(i4[None, :] == 0, pr, 0.0), 1), 0)
-                p1 = tl.sum(tl.sum(tl.where(i4[None, :] == 1, pr, 0.0), 1), 0)
-                p2 = tl.sum(tl.sum(tl.where(i4[None, :] == 2, pr, 0.0), 1), 0)
-                p3 = tl.sum(tl.sum(tl.where(i4[None, :] == 3, pr, 0.0), 1), 0)
+                pb = pre_ptr + lr * 4
+                p0 = tl.load(pb)
+                p1 = tl.load(pb + 1)
+                p2 = tl.load(pb + 2)
+                p3 = tl.load(pb + 3)
                 row = lr.to(tl.int64) * rb
                 rp = res_addr + row * 4
                 out_row = out_addr + (mb + lr).to(tl.int64) * rb
@@ -599,9 +602,12 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         self._setup(group, device, data_bytes, cpu_group, rings, nchannels, max_spin)
         tiles = triton.cdiv(self.slot_elems // H, self.block_m * self.splits)
         slots = tiles * self.splits if self.splits > 1 else 1
-        self.partial = torch.empty(slots * self.block_m * self.splits * 25 if self.splits > 1 else 1,
+        self.pre_buf = torch.empty(
+            (self.slot_elems // H, HC), dtype=torch.float32, device=self.device
+        )
+        self.partial = torch.empty(slots * self.block_m * self.splits * MIX_PAD if self.splits > 1 else 1,
                                    dtype=torch.float32, device=self.device)
-        self.post_ready = torch.zeros(slots, dtype=torch.int32, device=self.device)
+        self.post_ready = torch.zeros(max(1, tiles), dtype=torch.int32, device=self.device)
         self.mix_ready = torch.zeros_like(self.post_ready)
         self._fn_cache = {}
 
@@ -641,7 +647,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         with torch.cuda.device(x.device):
             self.last_kernel = rs_mhc_ag_ring_bulk_kernel[(grid,)](
                 x.data_ptr(), res.data_ptr(), w.data_ptr(), out.data_ptr(),
-                res, post, comb, fn, scale, base, dump,
+                res, post, comb, fn, scale, base, dump, self.pre_buf,
                 self.partial, self.post_ready, self.mix_ready,
                 self.data_addrs, self.flag_ptrs, self.order, self.pos, self.err,
                 T, (T + W - 1) // W, slot_bytes, parity * (2 * W - 2) * slot_bytes,
