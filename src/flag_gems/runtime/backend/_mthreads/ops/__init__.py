@@ -262,6 +262,7 @@ from .permute_copy import permute_copy
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantized_max_pool1d_out import quantized_max_pool1d_out
 from .rad2deg_ import rad2deg_
 from .rand import rand
 from .rand_like import rand_like
@@ -600,6 +601,7 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantized_max_pool1d_out",
     "rad2deg_",
     "rand",
     "rand_like",
