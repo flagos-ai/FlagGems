@@ -15,8 +15,7 @@
 """Hygon Triton/FlagTree implementation of the MoE router GEMM.
 
 Compute ``x @ weight.T`` for FP16/BF16/FP32 inputs with FP32 output.
-Weights remain in their native [N, K] layout. GEMM and reduction use Triton;
-PyTorch only allocates buffers; all nonempty computation uses Triton.
+Weights remain in their native [N, K] layout. GEMM and reduction use Triton.
 The host dispatch selects GEMV, shared-row GEMV, two-stage Split-K, or GEMM.
 FlagTune searches a bounded candidate set within the selected kernel family.
 """
@@ -444,7 +443,11 @@ def _split_grid(meta):
     # a cached launch allocates only the selected number of FP32 planes.
     m, n = meta["OUT"].shape
     splits = meta["SK"]
-    meta["P"].resize_((splits, m, n))
+    partials = meta["P"]
+    if partials.numel():
+        # A previous tuning candidate can allocate this storage on another stream.
+        partials.record_stream(torch_device_fn.current_stream())
+    partials.resize_((splits, m, n))
     return triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), splits
 
 
