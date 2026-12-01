@@ -27,13 +27,8 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("addmm"),
-    key=["M", "N", "K"],
-)
 @triton.jit(do_not_specialize=["alpha", "beta"])
-def addbmm_kernel(
+def _addbmm_kernel(
     bias_ptr,
     batch1_ptr,
     batch2_ptr,
@@ -116,6 +111,25 @@ def addbmm_kernel(
     # Store output
     out_ptrs = out_ptr + offs_m[:, None] * stride_out_m + offs_n[None, :] * stride_out_n
     tl.store(out_ptrs, out.to(bias_tile.dtype), mask=out_mask)
+
+
+# Out-of-place variant: no restore needed, bias is only read.
+addbmm_kernel = libentry()(
+    triton.autotune(
+        configs=runtime.get_tuned_config("addmm"),
+        key=["M", "N", "K"],
+    )(_addbmm_kernel)
+)
+
+# In-place variant (addbmm_): the kernel may write to the same memory it reads
+# as bias_ptr, so autotune trial runs must restore bias_ptr between runs.
+addbmm_inplace_kernel = libentry()(
+    triton.autotune(
+        configs=runtime.get_tuned_config("addmm"),
+        key=["M", "N", "K"],
+        restore_value=["bias_ptr"],
+    )(_addbmm_kernel)
+)
 
 
 @libentry()
@@ -458,7 +472,7 @@ def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
     )
 
     with torch_device_fn.device(bias.device):
-        addbmm_kernel[grid](
+        addbmm_inplace_kernel[grid](
             bias_contig,
             batch1,
             batch2,
