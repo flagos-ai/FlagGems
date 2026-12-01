@@ -21,6 +21,26 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 from .accuracy_utils import _SKIP_FP64
 
+if flag_gems.vendor_name == "kunlunxin":
+
+    def _thnn_fused_lstm_cell_reference(
+        input_gates, hidden_gates, cx, input_bias, hidden_bias
+    ):
+        gates = input_gates.cpu().double() + hidden_gates.cpu().double()
+        if input_bias is not None:
+            gates = gates + input_bias.cpu().double()
+        if hidden_bias is not None:
+            gates = gates + hidden_bias.cpu().double()
+        hidden_size = cx.shape[1]
+        in_gate = torch.sigmoid(gates[:, :hidden_size])
+        forget_gate = torch.sigmoid(gates[:, hidden_size : 2 * hidden_size])
+        cell_gate = torch.tanh(gates[:, 2 * hidden_size : 3 * hidden_size])
+        out_gate = torch.sigmoid(gates[:, 3 * hidden_size :])
+        cy = forget_gate * cx.cpu().double() + in_gate * cell_gate
+        hy = out_gate * torch.tanh(cy)
+        return hy.to(cx.dtype), cy.to(cx.dtype)
+
+
 DTYPES = utils.ALL_FLOAT_DTYPES
 SHAPES = [(1, 4), (2, 17), (8, 64), (33, 129), (513, 129)]
 if cfg.QUICK_MODE:
@@ -230,9 +250,14 @@ def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
     )
 
     with torch.no_grad():
-        ref_hy, ref_cy, _ = torch.ops.aten._thnn_fused_lstm_cell(
-            input_gates, hidden_gates, cx, bias, bias
-        )
+        if flag_gems.vendor_name == "kunlunxin":
+            ref_hy, ref_cy = _thnn_fused_lstm_cell_reference(
+                input_gates, hidden_gates, cx, bias, bias
+            )
+        else:
+            ref_hy, ref_cy, _ = torch.ops.aten._thnn_fused_lstm_cell(
+                input_gates, hidden_gates, cx, bias, bias
+            )
         hy, cy, workspace = flag_gems._thnn_fused_lstm_cell(
             input_gates, hidden_gates, cx, bias, bias
         )
