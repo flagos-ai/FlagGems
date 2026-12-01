@@ -432,3 +432,60 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.nllloss
+@pytest.mark.nll_loss2d_forward_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_nll_loss2d_forward_preserves_weight_version_check(dtype):
+    x = torch.randn(
+        (2, 3, 2, 2), device=flag_gems.device, dtype=dtype, requires_grad=True
+    )
+    ref = x.detach().clone().requires_grad_()
+    target = torch.zeros((2, 2, 2), device=x.device, dtype=torch.int64)
+    weight = torch.ones((3,), device=x.device, dtype=dtype)
+    ref_weight = weight.clone()
+    actual = flag_gems.nll_loss2d_forward(x, target, weight, 1, -100)[0]
+    expected = torch.nn.functional.nll_loss(ref, target, ref_weight)
+    with torch.no_grad():
+        weight.add_(1)
+        ref_weight.add_(1)
+    for output, inp in ((actual, x), (expected, ref)):
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            torch.autograd.grad(output, inp)
+
+
+@pytest.mark.nllloss
+@pytest.mark.nll_loss2d_forward_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_nll_loss2d_forward_zero_weight_mean_nan_contract(dtype):
+    x = torch.randn(
+        (2, 3, 2, 2), device=flag_gems.device, dtype=dtype, requires_grad=True
+    )
+    ref = x.detach().clone().requires_grad_()
+    target = torch.zeros((2, 2, 2), device=x.device, dtype=torch.int64)
+    weight = torch.zeros((3,), device=x.device, dtype=dtype)
+    actual = flag_gems.nll_loss2d_forward(x, target, weight, 1, -100)[0]
+    expected = torch.nn.functional.nll_loss(ref, target, weight)
+    got = torch.autograd.grad(actual, x)[0]
+    want = torch.autograd.grad(expected, ref)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.nllloss
+@pytest.mark.nll_loss2d_forward_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("ignore_index", [-3, 3])
+def test_nll_loss2d_forward_all_ignored_index_contract(dtype, ignore_index):
+    x = torch.randn(
+        (2, 3, 2, 2), device=flag_gems.device, dtype=dtype, requires_grad=True
+    )
+    ref = x.detach().clone().requires_grad_()
+    target = torch.full((2, 2, 2), ignore_index, device=x.device, dtype=torch.int64)
+    actual = flag_gems.nll_loss2d_forward(x, target, None, 1, ignore_index)[0]
+    expected = torch.nn.functional.nll_loss(ref, target, ignore_index=ignore_index)
+    got = torch.autograd.grad(actual, x)[0]
+    want = torch.autograd.grad(expected, ref)[0]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
