@@ -108,6 +108,7 @@ from ._foreach_mul_ScalarList import _foreach_mul_ScalarList
 from ._foreach_mul_Tensor import _foreach_mul_Tensor
 from ._foreach_neg import _foreach_neg
 from ._foreach_neg_ import _foreach_neg_
+from ._foreach_norm import _foreach_norm
 from ._foreach_pow__List import _foreach_pow__List
 from ._foreach_pow__Scalar import _foreach_pow__Scalar
 from ._foreach_pow__ScalarList import _foreach_pow__ScalarList
@@ -419,6 +420,7 @@ __all__ = [
     "_foreach_mul_Tensor",
     "_foreach_neg",
     "_foreach_neg_",
+    "_foreach_norm",
     "_foreach_pow__List",
     "_foreach_pow__Scalar",
     "_foreach_pow__ScalarList",
