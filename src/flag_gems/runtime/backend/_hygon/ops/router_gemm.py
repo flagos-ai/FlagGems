@@ -164,6 +164,56 @@ def router_gemm_kernel(
     tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
 
 
+@triton.jit(do_not_specialize=["X", "W", "OUT", "M"])
+def _router_vector_tile(
+    X,
+    W,
+    OUT,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    XM: tl.constexpr,
+    XK: tl.constexpr,
+    WN: tl.constexpr,
+    WK: tl.constexpr,
+    M_FASTEST: tl.constexpr = False,
+):
+    pid = tl.program_id(0)
+    if M_FASTEST:
+        num_m = tl.cdiv(M, BM)
+        pid_m = pid % num_m
+        pid_n = pid // num_m
+    else:
+        num_n: tl.constexpr = (N + BN - 1) // BN
+        pid_m = pid // num_n
+        pid_n = pid % num_n
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN, BK), tl.float32)
+    for block in range(tl.cdiv(K, BK)):
+        k = block * BK + offs_k
+        x = tl.load(
+            X + rows[:, None] * XM + k[None, :] * XK,
+            (rows[:, None] < M) & (k[None, :] < K),
+            0,
+        ).to(tl.float32)
+        w = tl.load(
+            W + cols[:, None] * WN + k[None, :] * WK,
+            (cols[:, None] < N) & (k[None, :] < K),
+            0,
+        ).to(tl.float32)
+        acc = tl.fma(x[:, None, :], w[None, :, :], acc)
+    tl.store(
+        OUT + rows[:, None] * N + cols[None, :],
+        tl.sum(acc, 2),
+        (rows[:, None] < M) & (cols[None, :] < N),
+    )
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("router_gemm_hygon_vector"),
@@ -186,23 +236,7 @@ def router_gemm_vector_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    # Keep K partial sums in registers and reduce once after the K loop.
-    p = tl.program_id(0)
-    m = p // tl.cdiv(N, BN)
-    n = p % tl.cdiv(N, BN) * BN + tl.arange(0, BN)
-    k = tl.arange(0, BK)
-    acc = tl.zeros((BN, BK), tl.float32)
-    for b in range(tl.cdiv(K, BK)):
-        kk = b * BK + k
-        x = tl.load(X + m * XM + kk * XK, kk < K, 0).to(tl.float32)
-        w = tl.load(
-            W + n[:, None] * WN + kk[None, :] * WK,
-            (n[:, None] < N) & (kk[None, :] < K),
-            0,
-        ).to(tl.float32)
-        acc = tl.fma(w, x[None, :], acc)
-    val = tl.sum(acc, 1)
-    tl.store(OUT + m * N + n, val, n < N)
+    _router_vector_tile(X, W, OUT, M, N, K, 1, BN, BK, XM, XK, WN, WK)
 
 
 @libentry()
@@ -224,32 +258,7 @@ def router_gemm_shared_vector_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    p = tl.program_id(0)
-    nm = tl.cdiv(M, BM)
-    m = p % nm * BM
-    ns = p // nm * BN + tl.arange(0, BN)
-    ks = tl.arange(0, BK)
-    if BM > 0:
-        acc0 = tl.zeros((BN, BK), tl.float32)
-    if BM > 1:
-        acc1 = tl.zeros((BN, BK), tl.float32)
-    for block in range(tl.cdiv(K, BK)):
-        kk = block * BK + ks
-        w = tl.load(
-            W + ns[:, None] * K + kk[None, :],
-            (ns[:, None] < N) & (kk[None, :] < K),
-            0,
-        ).to(tl.float32)
-        if BM > 0:
-            x0 = tl.load(X + (m + 0) * K + kk, (m + 0 < M) & (kk < K), 0).to(tl.float32)
-            acc0 = tl.fma(w, x0[None, :], acc0)
-        if BM > 1:
-            x1 = tl.load(X + (m + 1) * K + kk, (m + 1 < M) & (kk < K), 0).to(tl.float32)
-            acc1 = tl.fma(w, x1[None, :], acc1)
-    if BM > 0:
-        tl.store(OUT + (m + 0) * N + ns, tl.sum(acc0, 1), (m + 0 < M) & (ns < N))
-    if BM > 1:
-        tl.store(OUT + (m + 1) * N + ns, tl.sum(acc1, 1), (m + 1 < M) & (ns < N))
+    _router_vector_tile(X, W, OUT, M, N, K, BM, BN, BK, K, 1, K, 1, M_FASTEST=True)
 
 
 @triton.jit
@@ -395,7 +404,7 @@ def _launch_split_reduction(partials, out, splits):
     prune_configs_by={"early_config_prune": _prune_aligned_configs},
     **_SPLIT_TUNE_OPTIONS,
 )
-@triton.jit(do_not_specialize=["m", "OUT"])
+@triton.jit(do_not_specialize=["m", "P", "OUT"])
 def _bf16_split_kernel(
     X,
     W,
@@ -429,50 +438,21 @@ def _use_aligned_split(m, n, k):
     )
 
 
+def _split_grid(meta):
+    # The tuner and LibEntry both evaluate this grid with the actual config
+    # before launching. A cold search can grow the buffer across candidates;
+    # a cached launch allocates only the selected number of FP32 planes.
+    m, n = meta["OUT"].shape
+    splits = meta["SK"]
+    meta["P"].resize_((splits, m, n))
+    return triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), splits
+
+
 def _launch_bf16_split(x, weight, out, m, n, k):
-    partials = torch.empty((16, m, n), device=x.device, dtype=torch.float32)
-    grid = lambda a: (triton.cdiv(m, a["BM"]) * (n // a["BN"]), a["SK"])
-    _, meta = _bf16_split_kernel[grid](x, weight, partials, m, n, k, OUT=out)
+    partials = torch.empty(0, device=x.device, dtype=torch.float32)
+    _, meta = _bf16_split_kernel[_split_grid](x, weight, partials, m, n, k, OUT=out)
     _launch_split_reduction(partials, out, meta["SK"])
     return out
-
-
-@triton.jit(do_not_specialize=["X", "W", "OUT", "M"])
-def _narrow_router_vector(
-    X,
-    W,
-    OUT,
-    M,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    num_n: tl.constexpr = (N + BN - 1) // BN
-    rows = (pid // num_n) * BM + tl.arange(0, BM)
-    cols = (pid % num_n) * BN + tl.arange(0, BN)
-    offs_k = tl.arange(0, BK)
-    acc = tl.zeros((BM, BN, BK), tl.float32)
-    for block in range(tl.cdiv(K, BK)):
-        k = block * BK + offs_k
-        x = tl.load(
-            X + rows[:, None] * K + k[None, :],
-            (rows[:, None] < M) & (k[None, :] < K),
-            0,
-        ).to(tl.float32)
-        w = tl.load(
-            W + cols[:, None] * K + k[None, :],
-            (cols[:, None] < N) & (k[None, :] < K),
-            0,
-        ).to(tl.float32)
-        acc = tl.fma(x[:, None, :], w[None, :, :], acc)
-    tl.store(
-        OUT + rows[:, None] * N + cols[None, :],
-        tl.sum(acc, 2),
-        (rows[:, None] < M) & (cols[None, :] < N),
-    )
 
 
 @triton.jit(do_not_specialize=["X", "W", "P", "M"])
@@ -576,8 +556,8 @@ def _launch_narrow_router(x, weight, out, m, n, k, transposed):
     if not transposed and n <= 16 and m <= 128:
         tile = 1 if m <= 32 else 2
         grid = (triton.cdiv(m, tile) * triton.cdiv(n, tile),)
-        _narrow_router_vector[grid](
-            x, weight, out, m, n, k, tile, tile, 512, num_warps=4
+        _router_vector_tile[grid](
+            x, weight, out, m, n, k, tile, tile, 512, k, 1, k, 1, num_warps=4
         )
         return True
 
@@ -667,17 +647,16 @@ def _router_fast(x, weight):
     if contiguous and (
         (8 < m <= 274) or (4 < m <= 8 and n > 512) or (274 < m <= 2048 and n <= 512)
     ):
-        partials = torch.empty((16, m, n), device=x.device, dtype=torch.float32)
-        grid = lambda a: (triton.cdiv(m, a["BM"]) * triton.cdiv(n, a["BN"]), a["SK"])
+        partials = torch.empty(0, device=x.device, dtype=torch.float32)
         if (x.dtype != torch.float32 and m <= 128 and m * n <= 65536) or (
             x.dtype == torch.float32 and m <= 64 and n <= 512
         ):
-            aligned = all(t.data_ptr() % 16 == 0 for t in (x, weight, partials))
-            _, meta = router_gemm_partial_generic_kernel[grid](
+            aligned = x.data_ptr() % 16 == weight.data_ptr() % 16 == 0
+            _, meta = router_gemm_partial_generic_kernel[_split_grid](
                 x, weight, partials, m, n, k, aligned, OUT=out
             )
         else:
-            _, meta = router_gemm_partial_kernel[grid](
+            _, meta = router_gemm_partial_kernel[_split_grid](
                 x, weight, partials, m, n, k, OUT=out
             )
         _launch_split_reduction(partials, out, meta["SK"])
@@ -724,6 +703,8 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     # Empty dimensions require no GEMM; K=0 produces a zero output.
     if m == 0 or n == 0 or k == 0:
         return torch.zeros((m, n), dtype=torch.float32, device=x.device)
+    x = x.resolve_neg()
+    weight = weight.resolve_neg()
     if torch_device_fn.current_device() == x.device.index:
         return _router_fast(x, weight)
     with torch_device_fn.device(x.device):
