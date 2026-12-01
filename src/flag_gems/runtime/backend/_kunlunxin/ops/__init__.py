@@ -400,11 +400,11 @@ from .conv_tbc import conv_tbc, conv_tbc_out  # noqa: F401
 from .conv_transpose1d import conv_transpose1d
 from .conv_transpose2d import conv_transpose2d
 from .conv_transpose3d import conv_transpose3d
-from .convolution import convolution
 from .convert_indices_from_csr_to_coo import (  # noqa: F401
     _convert_indices_from_csr_to_coo,
     _convert_indices_from_csr_to_coo_out,
 )
+from .convolution import convolution
 from .copy import copy, copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from .copysign import copysign, copysign_out

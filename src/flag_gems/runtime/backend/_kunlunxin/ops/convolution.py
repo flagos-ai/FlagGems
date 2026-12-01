@@ -40,6 +40,7 @@ def _im2col_forward_kernel(
     x_ptr,
     col_ptr,
     KDIM,
+    TOTAL,
     OUT0,
     OUT1,
     OUT2,
@@ -66,8 +67,14 @@ def _im2col_forward_kernel(
     BLOCK: tl.constexpr,
 ):
     off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = off // KDIM
-    k = off % KDIM
+    # The last block can overshoot M*KDIM; clamp the lane index so every load
+    # address stays in range, and mask the store so the tail never writes past
+    # the (M, KDIM) buffer (that OOB write corrupted neighbouring allocations,
+    # e.g. the reference tensor in test_convolution[case5]).
+    in_range = off < TOTAL
+    offc = tl.minimum(off, TOTAL - 1)
+    m = offc // KDIM
+    k = offc % KDIM
     o2 = m % OUT2
     t1 = m // OUT2
     o1 = t1 % OUT1
@@ -94,7 +101,7 @@ def _im2col_forward_kernel(
     aoff = bidx * x_ns + ci * x_cs + i0c * x_0s + i1c * x_1s + i2c * x_2s
     val = tl.load(x_ptr + aoff)
     val = tl.where(valid, val, 0.0)
-    tl.store(col_ptr + off, val)
+    tl.store(col_ptr + off, val, mask=in_range)
 
 
 @libentry()
@@ -103,6 +110,7 @@ def _im2col_transposed_kernel(
     x_ptr,
     col_ptr,
     KDIM,
+    TOTAL,
     OUT0,
     OUT1,
     OUT2,
@@ -129,8 +137,14 @@ def _im2col_transposed_kernel(
     BLOCK: tl.constexpr,
 ):
     off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = off // KDIM
-    k = off % KDIM
+    # The last block can overshoot M*KDIM; clamp the lane index so every load
+    # address stays in range, and mask the store so the tail never writes past
+    # the (M, KDIM) buffer (that OOB write corrupted neighbouring allocations,
+    # e.g. the reference tensor in test_convolution[case5]).
+    in_range = off < TOTAL
+    offc = tl.minimum(off, TOTAL - 1)
+    m = offc // KDIM
+    k = offc % KDIM
     o2 = m % OUT2
     t1 = m // OUT2
     o1 = t1 % OUT1
@@ -167,7 +181,7 @@ def _im2col_transposed_kernel(
     aoff = bidx * x_ns + ci * x_cs + i0c * x_0s + i1c * x_1s + i2c * x_2s
     val = tl.load(x_ptr + aoff)
     val = tl.where(valid, val, 0.0)
-    tl.store(col_ptr + off, val)
+    tl.store(col_ptr + off, val, mask=in_range)
 
 
 @libentry()
@@ -177,6 +191,7 @@ def _mm_kernel(
     B,
     C,
     K,
+    NPAD,
     USE_FP16: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -188,7 +203,10 @@ def _mm_kernel(
     for k in range(0, K, BK):
         ks = k + tl.arange(0, BK)
         a = tl.load(A + om[:, None] * K + ks[None, :])
-        b = tl.load(B + ks[:, None] * BN + on[None, :])
+        # B and C are (Kpad, Npad) and (Mpad, Npad); their row stride is the
+        # padded N, not the tile width BN (they differ when C_out is not a
+        # multiple of BN, which silently mixed output channels before).
+        b = tl.load(B + ks[:, None] * NPAD + on[None, :])
         if USE_FP16:
             # fp16 tensor-core (FMA) path: faster, and fp16 has enough mantissa
             # to match the fp16 reference in the convolution accuracy tests.
@@ -197,7 +215,7 @@ def _mm_kernel(
             acc = tl.dot(
                 a.to(tl.float32), b.to(tl.float32), acc, input_precision="ieee"
             )
-    tl.store(C + om[:, None] * BN + on[None, :], acc)
+    tl.store(C + om[:, None] * NPAD + on[None, :], acc)
 
 
 def _gv(v, i, d):
@@ -343,6 +361,7 @@ def convolution(
                 xc,
                 col,
                 KDIM,
+                M * KDIM,
                 OUT[0],
                 OUT[1],
                 OUT[2],
@@ -373,6 +392,7 @@ def convolution(
                 xc,
                 col,
                 KDIM,
+                M * KDIM,
                 OUT[0],
                 OUT[1],
                 OUT[2],
@@ -441,6 +461,7 @@ def convolution(
             w_p,
             out_p,
             Kpad,
+            Npad,
             USE_FP16=(x.dtype == torch.float16),
             BM=BM,
             BN=BN,
