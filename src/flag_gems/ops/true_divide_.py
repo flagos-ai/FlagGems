@@ -368,6 +368,10 @@ def run(self, other):
     if n == 0:
         return self
 
+    # Linear kernels ignore strides and can overwrite elements outside a view.
+    if not self.is_contiguous():
+        return _div_true_divide_(self, other)
+
     if isinstance(other, torch.Tensor):
         if other.shape == self.shape and self.is_contiguous() and other.is_contiguous():
             if n > _INT32_LIMIT:

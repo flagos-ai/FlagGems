@@ -23,6 +23,86 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _strided_division_view(buffer, layout):
+    if layout == "step":
+        return buffer[:, ::2]
+    if layout == "column":
+        return buffer[:, 3:4]
+    if layout == "transpose":
+        return buffer.t()
+    if layout == "permute":
+        return buffer.permute(2, 0, 1)
+    return buffer[1:4, 3:19:2]
+
+
+STRIDED_DIVISION_SHAPES = [
+    ("step", (3, 16)),
+    ("column", (3, 8)),
+    ("transpose", (3, 8)),
+    ("permute", (2, 3, 8)),
+    ("offset", (4, 20)),
+]
+STRIDED_DIVISION_DTYPES = list(utils.FLOAT_DTYPES)
+if flag_gems.runtime.device.support_fp64:
+    STRIDED_DIVISION_DTYPES.append(torch.float64)
+
+
+@pytest.mark.true_divide_
+@pytest.mark.div_tensor_
+@pytest.mark.div_scalar_
+@pytest.mark.parametrize("api", ["true_divide_", "true_divide_tensor_"])
+@pytest.mark.parametrize("layout,shape", STRIDED_DIVISION_SHAPES)
+@pytest.mark.parametrize("dtype", STRIDED_DIVISION_DTYPES)
+@pytest.mark.parametrize("divisor", [0.7, -2.5])
+@pytest.mark.parametrize(
+    "other_kind", ["python", "scalar_tensor", "singleton", "same_shape", "broadcast"]
+)
+def test_true_divide_inplace_strided_storage(
+    api, layout, shape, dtype, divisor, other_kind, caplog
+):
+    original = torch.arange(1, int(np.prod(shape)) + 1, dtype=torch.float64)
+    original = original.reshape(shape).to(dtype)
+    expected = original.clone()
+    actual = original.to(flag_gems.device)
+    ref_view = _strided_division_view(expected, layout)
+    view = _strided_division_view(actual, layout)
+    assert not view.is_contiguous()
+    metadata = (view.shape, view.stride(), view.storage_offset(), view.data_ptr())
+
+    if other_kind == "python":
+        ref_other = divisor
+        other = divisor
+    else:
+        other_shape = {
+            "scalar_tensor": (),
+            "singleton": (1,) * view.ndim,
+            "same_shape": tuple(view.shape),
+            "broadcast": (1,) * (view.ndim - 1) + (view.shape[-1],),
+        }[other_kind]
+        ref_other = torch.full(other_shape, divisor, dtype=dtype)
+        other = ref_other.to(view.device)
+    ref_view.div_(ref_other)
+    operator = getattr(flag_gems, api)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(operator)):
+        result = operator(view, other)
+    assert f"{utils.gems_log_prefix(operator)} TRUE_DIVIDE_" in caplog.text
+    assert result is view
+    assert (
+        view.shape,
+        view.stride(),
+        view.storage_offset(),
+        view.data_ptr(),
+    ) == metadata
+    assert result.dtype == dtype and result.device == actual.device
+    utils.gems_assert_close(actual.cpu(), expected, dtype)
+
+    selected = torch.zeros(shape, dtype=torch.bool)
+    _strided_division_view(selected, layout).fill_(True)
+    torch.testing.assert_close(
+        actual.cpu()[~selected], original[~selected], rtol=0, atol=0
+    )
+
+
 # div.Tensor with true_divide
 @pytest.mark.div_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
