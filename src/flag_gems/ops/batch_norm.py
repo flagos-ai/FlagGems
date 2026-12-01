@@ -1510,18 +1510,102 @@ def batch_norm(
     return output.view_as(input), mean, inv_std
 
 
-def batch_norm_backward(grad_out, input, weight=None, running_mean=None, running_var=None, save_mean=None, save_invstd=None, train=False, eps=1e-05, output_mask=None):
-    logger.debug('GEMS BATCHNORM_BACKWARD')
+def batch_norm_backward(
+    grad_out,
+    input,
+    weight=None,
+    running_mean=None,
+    running_var=None,
+    save_mean=None,
+    save_invstd=None,
+    train=False,
+    eps=1e-05,
+    output_mask=None,
+):
+    logger.debug("GEMS BATCHNORM_BACKWARD")
     if output_mask is None:
         output_mask = (True, True, True)
     if not train:
-        input_3d = make_3d_for_bn(input)
-        output_grad_3d = make_3d_for_bn(grad_out)
-        use_saved_mean = save_mean is not None and save_mean.numel() != 0
-        use_saved_invstd = save_invstd is not None and save_invstd.numel() != 0
-        mean_source = save_mean if use_saved_mean else running_mean
-        inv_std_source = save_invstd if use_saved_invstd else running_var
-        if mean_source is None or inv_std_source is None:
-            raise RuntimeError('batch_norm_backward with train=False requires either weight or both running_mean and running_var')
-        return _batch_norm_backward_eval(input, input_3d, output_grad_3d, weight, mean_source, inv_std_source, use_saved_invstd, output_mask, eps)
-    return native_batch_norm_backward(grad_out, input, weight=weight, running_mean=running_mean, running_var=running_var, save_mean=save_mean, save_invstd=save_invstd, train=train, eps=eps, output_mask=output_mask)
+        # Preserve native fused/split saved-statistics semantics.
+        channels_last = (
+            input.is_contiguous()
+            and input.stride(1) == 1
+            or (
+                input.ndim == 4
+                and input.is_contiguous(memory_format=torch.channels_last)
+            )
+            or (
+                input.ndim == 5
+                and input.is_contiguous(memory_format=torch.channels_last_3d)
+            )
+        )
+        # Native fused launches require 32-bit operand indexing.
+        index_limit = 2**31 - 1
+        indexable = all(
+            (
+                tensor.numel() < index_limit
+                and sum(
+                    (
+                        (size - 1) * stride
+                        for (size, stride) in zip(tensor.shape, tensor.stride())
+                    )
+                )
+                < index_limit
+                for tensor in (input, grad_out)
+            )
+        )
+        native_fused = (
+            output_mask[0]
+            and (output_mask[1] or output_mask[2])
+            and (not channels_last)
+            and indexable
+        )
+        if native_fused:
+            save_mean = save_invstd = None
+        # Gapped parameter vectors use the existing stride-aware precision kernels.
+        contiguous_parameters = all(
+            (
+                tensor is None or tensor.is_contiguous()
+                for tensor in (
+                    weight,
+                    running_mean,
+                    running_var,
+                    save_mean,
+                    save_invstd,
+                )
+            )
+        )
+        if input.dtype not in (torch.float16, torch.bfloat16) and contiguous_parameters:
+            input_3d = make_3d_for_bn(input)
+            output_grad_3d = make_3d_for_bn(grad_out)
+            use_saved_mean = save_mean is not None and save_mean.numel() != 0
+            use_saved_invstd = save_invstd is not None and save_invstd.numel() != 0
+            mean_source = save_mean if use_saved_mean else running_mean
+            inv_std_source = save_invstd if use_saved_invstd else running_var
+            if mean_source is None or inv_std_source is None:
+                raise RuntimeError(
+                    "batch_norm_backward with train=False requires either weight or both running_mean and running_var"
+                )
+            return _batch_norm_backward_eval(
+                input,
+                input_3d,
+                output_grad_3d,
+                weight,
+                mean_source,
+                inv_std_source,
+                use_saved_invstd,
+                output_mask,
+                eps,
+            )
+    return native_batch_norm_backward(
+        grad_out,
+        input,
+        weight=weight,
+        running_mean=running_mean,
+        running_var=running_var,
+        save_mean=save_mean,
+        save_invstd=save_invstd,
+        train=train,
+        eps=eps,
+        output_mask=output_mask,
+    )

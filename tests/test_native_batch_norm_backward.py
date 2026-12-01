@@ -547,3 +547,121 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.batch_norm
+@pytest.mark.batch_norm_backward
+@pytest.mark.native_batch_norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(1, 3), (1, 3, 1), (1, 3, 1, 1)])
+def test_native_batch_norm_backward_single_sample(dtype, shape):
+    x = torch.full(shape, 0.25, device=flag_gems.device, dtype=dtype)
+    grad = torch.randn_like(x)
+    weight = torch.ones((3,), device=x.device, dtype=dtype)
+    # Native CUDA saves floating accumulation statistics for half inputs.
+    stats_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    mean = torch.full((3,), 0.25, device=x.device, dtype=stats_dtype)
+    invstd = torch.full((3,), 2, device=x.device, dtype=stats_dtype)
+    args = (grad, x, weight, None, None, mean, invstd, True, 1e-5, (True, True, True))
+    expected = torch.ops.aten.native_batch_norm_backward(*args)
+    actual = flag_gems.batch_norm_backward(*args)
+    for got, want in zip(actual, expected):
+        if want is None:
+            assert got is None
+        else:
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.batch_norm
+@pytest.mark.batch_norm_backward
+@pytest.mark.native_batch_norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("saved_mode", ["none", "empty", "saved"])
+@pytest.mark.parametrize("strided", [False, True])
+def test_native_batch_norm_backward_preserves_eval_statistics(
+    dtype, saved_mode, strided
+):
+    x = torch.randn((2, 3, 4), device=flag_gems.device, dtype=dtype)
+    grad = torch.randn_like(x)
+    if strided:
+        storage = torch.empty((*x.shape, 2), device=x.device, dtype=dtype)
+        storage[..., 1] = x
+        x = storage[..., 1]
+        storage_grad = torch.empty((*grad.shape, 2), device=grad.device, dtype=dtype)
+        storage_grad[..., 1] = grad
+        grad = storage_grad[..., 1]
+    weight = torch.randn((3,), device=x.device, dtype=dtype)
+    running_mean = torch.randn_like(weight)
+    running_var = torch.rand_like(weight) + 1
+    # Empty and nonempty saved tensors use the native accumulation dtype.
+    stats_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    if saved_mode == "none":
+        mean = invstd = None
+    elif saved_mode == "empty":
+        mean = torch.empty((0,), device=x.device, dtype=stats_dtype)
+        invstd = torch.empty_like(mean)
+    else:
+        mean = torch.randn((3,), device=x.device, dtype=stats_dtype)
+        invstd = torch.rand((3,), device=x.device, dtype=stats_dtype) + 1
+    args = (
+        grad,
+        x,
+        weight,
+        running_mean,
+        running_var,
+        mean,
+        invstd,
+        False,
+        1e-5,
+        (True, True, True),
+    )
+    expected = torch.ops.aten.native_batch_norm_backward(*args)
+    actual = flag_gems.batch_norm_backward(*args)
+    for got, want in zip(actual, expected):
+        if want is None:
+            assert got is None
+        else:
+            utils.gems_assert_close(got, utils.to_reference(want), dtype, reduce_dim=8)
+
+
+@pytest.mark.batch_norm
+@pytest.mark.batch_norm_backward
+@pytest.mark.native_batch_norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["dense", "channels_last"])
+@pytest.mark.parametrize(
+    "output_mask", [(True, True, True), (True, False, False), (False, True, True)]
+)
+def test_native_batch_norm_backward_saved_statistics_follow_native_dispatch(
+    dtype, layout, output_mask
+):
+    x = torch.randn((2, 3, 2, 2), device=flag_gems.device, dtype=dtype)
+    if layout == "channels_last":
+        x = x.to(memory_format=torch.channels_last)
+    grad = torch.randn_like(x)
+    weight = torch.randn((3,), device=x.device, dtype=dtype)
+    running_mean = torch.randn_like(weight)
+    running_var = torch.rand_like(weight) + 1
+    # CUDA saved statistics use the accumulation dtype for half inputs.
+    stats_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    mean = torch.randn((3,), device=x.device, dtype=stats_dtype)
+    invstd = torch.rand((3,), device=x.device, dtype=stats_dtype) + 1
+    args = (
+        grad,
+        x,
+        weight,
+        running_mean,
+        running_var,
+        mean,
+        invstd,
+        False,
+        1e-5,
+        output_mask,
+    )
+    expected = torch.ops.aten.native_batch_norm_backward(*args)
+    actual = flag_gems.batch_norm_backward(*args)
+    for got, want in zip(actual, expected):
+        if want is None:
+            assert got is None
+        else:
+            utils.gems_assert_close(got, utils.to_reference(want), dtype, reduce_dim=8)
