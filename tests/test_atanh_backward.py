@@ -120,10 +120,12 @@ def marker(name):
     op = name[:-1] + "_backward_" if name.endswith("_") else name + "_backward"
     marks = [getattr(pytest.mark, name), getattr(pytest.mark, op)]
     if name == "atanh":
-        marks.append(pytest.mark.skipif(
-            flag_gems.vendor_name == "enflame",
-            reason="enflame keeps ATen autograd for out-of-place atanh",
-        ))
+        marks.append(
+            pytest.mark.skipif(
+                flag_gems.vendor_name == "enflame",
+                reason="enflame keeps ATen autograd for out-of-place atanh",
+            )
+        )
     return pytest.param(name, marks=marks)
 
 
