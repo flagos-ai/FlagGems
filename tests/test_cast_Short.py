@@ -22,9 +22,10 @@ from .accuracy_utils import _SKIP_FP64
 # On enflame the device-side aten reference leg aborts the whole process on
 # complex input (gcu_utils.cpp Check failed), in both `--ref=cpu` and
 # device-reference mode: the reference tensor itself is always produced by aten
-# on the device, so the complex dtype cases cannot use it there.  Other vendors
-# keep their previous behaviour.
-_DEVICE_ATEN_COMPLEX_ABORTS = ("enflame",)
+# on the device, so the complex dtype cases cannot use it there.
+# On Ascend, torch.randn(..., dtype=complex64, device=npu) raises because
+# aclnnInplaceNormal does not support DT_COMPLEX64.
+_DEVICE_ATEN_COMPLEX_ABORTS = ("enflame", "ascend")
 
 
 DTYPES = [
@@ -85,6 +86,8 @@ def test_cast_Short(shape, dtype, non_blocking):
 def test_cast_Short_strided(dtype, layout):
     if dtype.is_complex and flag_gems.vendor_name in _DEVICE_ATEN_COMPLEX_ABORTS:
         pytest.skip("device aten _cast_Short aborts on complex input")
+    if layout == "channels_last" and flag_gems.vendor_name == "ascend":
+        pytest.skip("NPU contiguous operator only supports contiguous memory format")
     x = make_input((4, 5, 6, 7), dtype)
     if layout == "transpose":
         x = x.transpose(0, 3)
