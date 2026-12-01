@@ -483,16 +483,32 @@ def _rms_norm_tile_m(N, M):
     return None
 
 
+def _row_block_size(N):
+    """BLOCK_SIZE shared by the per-row rms_norm kernels.
+
+    XPU flagtree intermittently miscompiles the unmasked 32-wide per-row
+    block ((2, 32): ~2-4/10 runs return a wrong row even with a reused
+    compile cache; see ``_fused_rms_norm.py``), so sub-64 N always runs
+    masked with a 64-wide block.  Kept here so the fused and standalone
+    rms_norm forward paths (and the fused backward) cannot drift.  The
+    N > 8192 ``rms_norm_kerne_tile`` route and the N == 1 flat route do not
+    use this block size and are unaffected.
+    """
+    block_size = builtins.min(8192, triton.next_power_of_2(N))
+    if block_size < 64:
+        block_size = 64
+    return block_size
+
+
 def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     logger.debug("GEMS_KUNLUNXIN RMS_NORM")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    # BLOCK_SIZE = triton.next_power_of_2(N)
-    BLOCK_SIZE = builtins.min(
-        64 * 128, triton.next_power_of_2(N)
-    )  # core_num * buffer_size_limit
+    # core_num * buffer_size_limit, with the sub-64 masked floor from
+    # _row_block_size.
+    BLOCK_SIZE = _row_block_size(N)
 
     x = x.contiguous()
     weight = weight.contiguous()

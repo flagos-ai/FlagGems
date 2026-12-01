@@ -78,7 +78,8 @@ def test_accuracy_fractional_max_pool3d(shape, kernel_size, output_size, dtype):
     # for non-integer alpha (overlapping k=3, alpha = 5/3) the generic fp16
     # forward computes window starts with fp16 rounding and can select a
     # different-but-valid argmax than the fp64 reference (kunlunxin vendor
-    # computes in fp32 and matches exactly).
+    # computes in fp32 and matches exactly; generic start rounding tracked
+    # upstream, same class as the backward atol note).
     k_sizes = kernel_size if isinstance(kernel_size, tuple) else (kernel_size,) * 3
     o_sizes = output_size if isinstance(output_size, tuple) else (output_size,) * 3
     exact_alpha = all(
