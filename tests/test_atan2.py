@@ -146,3 +146,67 @@ def test_atan2_out_integer_inputs(dtype):
     res_out = flag_gems.atan2_out(x, y, out=res_out_buf)
 
     utils.gems_assert_close(res_out, ref_out, out_dtype)
+
+
+@pytest.mark.atan2_
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific in-place broadcast fallback"
+)
+def test_atan2__broadcast():
+    # In-place broadcasting is valid when the broadcast result keeps the input
+    # shape; atan2_ must not read `other` linearly past its storage.
+    x = torch.randn((3, 4), dtype=torch.float32, device=flag_gems.device)
+    y = torch.randn((1, 4), dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.atan2(utils.to_reference(x.clone()), utils.to_reference(y))
+
+    res_out = flag_gems.atan2_(x, y)
+
+    assert res_out is x
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.atan2_
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific in-place broadcast guard"
+)
+@pytest.mark.parametrize("shape_x,shape_y", [((1, 4), (3, 4)), ((2, 3), (3, 2))])
+def test_atan2__rejects_invalid_broadcast(shape_x, shape_y):
+    x = torch.randn(shape_x, dtype=torch.float32, device=flag_gems.device)
+    y = torch.randn(shape_y, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.atan2_(x, y)
+
+
+@pytest.mark.atan2_out
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific out= resize before broadcast"
+)
+def test_atan2_out_resizes_broadcast():
+    # A wrongly shaped out is resized to the broadcast result shape before the
+    # generic fallback runs.
+    x = torch.randn((3, 1), dtype=torch.float32, device=flag_gems.device)
+    y = torch.randn((1, 4), dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.atan2(utils.to_reference(x.clone()), utils.to_reference(y))
+
+    out = torch.empty(1, dtype=torch.float32, device=flag_gems.device)
+    res_out = flag_gems.atan2_out(x, y, out=out)
+
+    assert res_out.shape == (3, 4)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.atan2_out
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason="Kunlunxin-specific out= resize before mixed-dtype fallback",
+)
+def test_atan2_out_resizes_mixed_dtypes():
+    x = torch.randn(8, dtype=torch.float16, device=flag_gems.device)
+    y = torch.randn(8, dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.atan2(utils.to_reference(x, True), utils.to_reference(y, True))
+
+    out = torch.empty(1, dtype=torch.float32, device=flag_gems.device)
+    res_out = flag_gems.atan2_out(x, y, out=out)
+
+    assert res_out.shape == (8,)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)

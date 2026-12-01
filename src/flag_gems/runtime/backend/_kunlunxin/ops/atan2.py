@@ -231,6 +231,21 @@ def atan2_(input, other):
             "result type Float can't be cast to the desired output type "
             f"{input.dtype}"
         )
+    if input.shape != other.shape:
+        # ATen allows in-place broadcasting only when the broadcast result keeps
+        # the input's shape (the result must fit back into the input buffer).
+        # The linear fast kernel would read `other` past its storage otherwise,
+        # so route this case through the generic broadcasting kernel.
+        broadcast_shape = torch.broadcast_shapes(input.shape, other.shape)
+        if broadcast_shape != input.shape:
+            raise RuntimeError(
+                f"output with shape {list(input.shape)} doesn't match the "
+                f"broadcast shape {list(broadcast_shape)}"
+            )
+        from .arctan2 import _arctan2_kernel
+
+        _arctan2_kernel(input, other, out0=input)
+        return input
     xc = input.contiguous()
     yc = other.contiguous()
     _launch(xc, yc, xc)
@@ -245,6 +260,16 @@ def atan2_out(input, other, out):
         raise RuntimeError("atan2 requires a floating-point output tensor")
     if out.device != input.device or other.device != input.device:
         raise RuntimeError("inputs and output must be on the same device")
+    # ATen resizes the out buffer to the broadcast result shape before running,
+    # so do it before the generic fallback (a wrongly shaped out combined with
+    # broadcast/mixed-dtype inputs must not be handed to the kernel as-is).
+    target_shape = (
+        input.shape
+        if input.shape == other.shape
+        else torch.broadcast_shapes(input.shape, other.shape)
+    )
+    if out.shape != target_shape:
+        out.resize_(target_shape)
     if (
         input.shape != other.shape
         or input.dtype != other.dtype
@@ -254,8 +279,6 @@ def atan2_out(input, other, out):
 
         _arctan2_kernel(input, other, out0=out)
         return out
-    if out.shape != input.shape:
-        out.resize_(input.shape)
     input = input.contiguous()
     other = other.contiguous()
     if out.is_contiguous() and out.dtype == input.dtype and out.shape == input.shape:
