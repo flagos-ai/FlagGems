@@ -12,10 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.shape_utils import restride_dim
+
+# Dtypes served by the accelerated gather path. Other dtypes (int/bool) keep the
+# pure-Triton kernel below.
+_GATHER_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+# Below this output size the per-call setup of the accelerated path costs more
+# than a plain Triton gather, so keep the small-shape kernel.
+_SMALL_NUMEL = 1 << 16
 
 
 @triton.jit
@@ -50,9 +60,43 @@ def take_along_dim_kernel(
     tl.store(out_ptr + offs, vals, mask=mask)
 
 
-def _launch(inp2d, idx2d, out2d):
-    R, D_in = inp2d.shape
-    _, D_out = idx2d.shape
+# Accelerated last-dimension gather carrier for the 2-D (R, D_in) view. When the
+# device can service this kernel shape with a vendor gather it bypasses the
+# per-lane Triton body; otherwise the body below is the correct fallback.
+# Signature order is fixed (inp, out, index, inp strides, index strides, index
+# shape, dim, stride_dim, inp_dim_size, M, N, block sizes).
+@triton.jit
+def take_along_dim_gather_jit_function(
+    inp,
+    out,
+    index,
+    inp_stride_0: tl.constexpr,
+    inp_stride_1: tl.constexpr,
+    index_stride_0: tl.constexpr,
+    index_stride_1: tl.constexpr,
+    index_shape_0: tl.constexpr,
+    index_shape_1: tl.constexpr,
+    dim: tl.constexpr,
+    stride_dim: tl.constexpr,
+    inp_dim_size: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < N
+    row64 = row.to(tl.int64)
+    col64 = cols.to(tl.int64)
+    idx = tl.load(
+        index + row64 * index_stride_0 + col64 * index_stride_1, mask=mask, other=0
+    )
+    vals = tl.load(inp + row64 * inp_stride_0 + idx * stride_dim, mask=mask, other=0)
+    tl.store(out + row64 * N + col64, vals, mask=mask)
+
+
+def _launch_triton(inp2d, idx2d, out2d):
     N = out2d.numel()
     if N == 0:
         return
@@ -62,8 +106,53 @@ def _launch(inp2d, idx2d, out2d):
     grid = (triton.cdiv(N, 1024),)
     with torch_device_fn.device(inp2d.device):
         take_along_dim_kernel[grid](
-            inp2d, idx2d, out2d, R, D_in, D_out, N, BLOCK_SIZE=1024
+            inp2d,
+            idx2d,
+            out2d,
+            inp2d.shape[0],
+            inp2d.shape[1],
+            idx2d.shape[1],
+            N,
+            BLOCK_SIZE=1024,
         )
+
+
+def _launch_gather(inp2d, idx2d, out2d):
+    R, D_in = inp2d.shape
+    D_out = idx2d.shape[1]
+    # stride[dim] = 0 view so the carrier pointer encodes the real row base.
+    inp_strided = restride_dim(inp2d, 1, idx2d.shape)
+    block_n = min(triton.next_power_of_2(D_out), 4096)
+    grid = (R, triton.cdiv(D_out, block_n))
+    with torch_device_fn.device(inp2d.device):
+        take_along_dim_gather_jit_function[grid](
+            inp_strided,
+            out2d,
+            idx2d,
+            inp_strided.stride(0),
+            inp_strided.stride(1),
+            idx2d.stride(0),
+            idx2d.stride(1),
+            idx2d.shape[0],
+            idx2d.shape[1],
+            1,
+            inp2d.stride(1),
+            D_in,
+            R,
+            D_out,
+            BLOCK_M=1,
+            BLOCK_N=block_n,
+        )
+
+
+def _launch(inp2d, idx2d, out2d):
+    N = out2d.numel()
+    if N == 0:
+        return
+    if inp2d.dtype in _GATHER_DTYPES and N > _SMALL_NUMEL:
+        _launch_gather(inp2d, idx2d, out2d)
+    else:
+        _launch_triton(inp2d, idx2d, out2d)
 
 
 def _patch_generic_wrapper():
@@ -88,4 +177,8 @@ def _patch_generic_wrapper():
 _patch_generic_wrapper()
 
 
-__all__ = ["take_along_dim_kernel", "_launch"]
+__all__ = [
+    "take_along_dim_kernel",
+    "take_along_dim_gather_jit_function",
+    "_launch",
+]
