@@ -350,6 +350,8 @@ def check_saved_hooks_and_fresh_data(op, hooks):
 
 
 def check_stream(op):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     shape, _, _ = next(accuracy_specs(op))
     launcher = triton.runtime.driver.active.launcher_cls
     original = launcher.__call__
@@ -471,3 +473,17 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.ormqr
+@pytest.mark.ormqr_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("needs_grad", [False, True])
+def test_ormqr_rejects_unsupported_dtype(dtype, needs_grad):
+    a = torch.ones(
+        (3, 2), device=flag_gems.device, dtype=dtype, requires_grad=needs_grad
+    )
+    tau = torch.ones(2, device=a.device, dtype=dtype)
+    other = torch.ones((3, 2), device=a.device, dtype=dtype)
+    with pytest.raises(RuntimeError):
+        flag_gems.ormqr(a, tau, other)

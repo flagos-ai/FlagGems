@@ -521,6 +521,10 @@ def _householder_apply_right_kernel(
 # Python wrapper — unified 2D/3D dispatch via stride
 # =============================================================================
 def ormqr(input, tau, other, left=True, transpose=False):
+    if input.dtype not in (torch.float32, torch.float64):
+        raise RuntimeError("ormqr supports only float32 and float64 inputs")
+    if tau.dtype != input.dtype or other.dtype != input.dtype:
+        raise RuntimeError("ormqr expects input, tau and other to have the same dtype")
     if torch.is_grad_enabled() and any(t.requires_grad for t in (input, tau, other)):
         return _OrmqrFunction.apply(input, tau, other, left, transpose)
     return _ormqr_raw(input, tau, other, left=left, transpose=transpose)
