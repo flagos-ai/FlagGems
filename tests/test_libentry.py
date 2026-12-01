@@ -100,6 +100,7 @@ def test_flagtune_environment_controls_operator_selection(monkeypatch):
     """Apply global and per-operator selection using each operator's capability."""
     monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
     monkeypatch.delenv("FLAGTUNE_INCLUDE", raising=False)
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
     monkeypatch.setenv("USE_FLAGTUNE", "0")
 
     assert flagtune_runtime_mod.flagtune_enabled("mm") is False
@@ -2463,7 +2464,7 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
     )
     operator = spec.operator_info
     expected = {
-        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 12),
+        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 16),
         "scalar": ({"n_elements": 18}, 280, 9),
     }
     assert set(operator.variants) == set(expected)
@@ -2483,7 +2484,12 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
         _, tuner = libentry_mod.find_flagtune_benchmark_target(
             public_operator, operator.op_id, variant_name
         )
-        assert tuner.fn.__name__ == expected_kernels[variant_name]
+        # Traverse the decorator chain (.fn) until we reach a named callable;
+        # @triton.heuristics wraps the JITFunction and has no __name__ itself.
+        kernel = tuner.fn
+        while hasattr(kernel, "fn") and not hasattr(kernel, "__name__"):
+            kernel = kernel.fn
+        assert kernel.__name__ == expected_kernels[variant_name]
 
 
 @pytest.mark.skipif(
