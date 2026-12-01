@@ -115,6 +115,7 @@ from ._foreach_pow_ScalarAndTensor import _foreach_pow_ScalarAndTensor
 from ._foreach_reciprocal import _foreach_reciprocal
 from ._foreach_reciprocal_ import _foreach_reciprocal_
 from ._foreach_rsqrt import _foreach_rsqrt
+from ._foreach_rsqrt_ import _foreach_rsqrt_
 from ._foreach_sigmoid import _foreach_sigmoid
 from ._foreach_sigmoid_ import _foreach_sigmoid_
 from ._foreach_sign_ import _foreach_sign_
@@ -423,6 +424,7 @@ __all__ = [
     "_foreach_reciprocal",
     "_foreach_reciprocal_",
     "_foreach_rsqrt",
+    "_foreach_rsqrt_",
     "_foreach_sigmoid",
     "_foreach_sigmoid_",
     "_foreach_sign_",
