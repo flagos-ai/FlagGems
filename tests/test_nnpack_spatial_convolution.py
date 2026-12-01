@@ -233,6 +233,9 @@ _CONV_SHAPES = [
     ((2, 7, 11, 13), 9),
     ((16, 128, 64, 60), 8),
 ]
+_CHANNEL_TILE_CASES = [
+    ((1, 3, 9, 7), 33),
+]
 # Quick subset: one asymmetric and one square plane, the two cheapest rows
 # that still exercise padding and the 1x1 kernel path.
 _QUICK_CONV_SHAPES = [((2, 3, 19, 7), 6), ((1, 1, 8, 8), 1)]
@@ -336,6 +339,20 @@ def _conv_operands(shape, out_channels, value_range, kernel=3):
 @pytest.mark.parametrize("value_range", selected_ranges())
 def test_nnpack_spatial_convolution(shape, out_channels, value_range):
     inp, weight, bias = _conv_operands(shape, out_channels, value_range)
+    ref_inp, ref_weight, ref_bias = (to_reference(t) for t in (inp, weight, bias))
+
+    ref_out = torch.ops.aten._nnpack_spatial_convolution(
+        ref_inp, ref_weight, ref_bias, [1, 1], [1, 1]
+    )
+    res_out = flag_gems.nnpack_spatial_convolution(inp, weight, bias, [1, 1], [1, 1])
+
+    assert_result_close(res_out, ref_out)
+
+
+@pytest.mark.nnpack_spatial_convolution
+@pytest.mark.parametrize("shape,out_channels", _CHANNEL_TILE_CASES)
+def test_nnpack_spatial_convolution_output_channel_tile(shape, out_channels):
+    inp, weight, bias = _conv_operands(shape, out_channels, ["-1", "1"])
     ref_inp, ref_weight, ref_bias = (to_reference(t) for t in (inp, weight, bias))
 
     ref_out = torch.ops.aten._nnpack_spatial_convolution(
@@ -520,6 +537,16 @@ def test_nnpack_spatial_convolution_unsupported_dtype(dtype):
 def test_nnpack_spatial_convolution_invalid_input_shape(shape):
     inp = _cpu_input(shape, ["-1", "1"])
     weight = _cpu_input((4, 3, 3, 3), ["-1", "1"])
+    bias = _cpu_input((4,), ["-1", "1"])
+
+    with pytest.raises((RuntimeError, TypeError)):
+        flag_gems.nnpack_spatial_convolution(inp, weight, bias, [1, 1], [1, 1])
+
+
+@pytest.mark.nnpack_spatial_convolution
+def test_nnpack_spatial_convolution_zero_input_channels():
+    inp = _cpu_input((1, 0, 3, 3), ["-1", "1"])
+    weight = _cpu_input((4, 0, 3, 3), ["-1", "1"])
     bias = _cpu_input((4,), ["-1", "1"])
 
     with pytest.raises((RuntimeError, TypeError)):
