@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
+from ..utils.pointwise_dynamic import pointwise_dynamic
+
 _fma = tl_extra_shim.fma
 
 logger = logging.getLogger(__name__)
@@ -78,6 +80,23 @@ def _choose_block(N, is_fp32):
     return 32768
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _fmod_broadcast_func(x, y):
+    # Strided/broadcast fallback: the flat kernel walks every operand with the
+    # same linear index, so a shape-mismatched operand must go through the
+    # broadcast-aware codegen path instead (identical math, fp32 evaluation).
+    dtype = x.dtype
+    return tl_extra_shim.fmod(x.to(tl.float32), y.to(tl.float32)).to(dtype)
+
+
+def _fmod_broadcast(A, B, out=None):
+    if out is None:
+        return _fmod_broadcast_func(A, B)
+    _fmod_broadcast_func(A, B, out0=out)
+    return out
+
+
 def _launch(inp, other, out, has_y):
     N = inp.numel()
     is_fp32 = inp.dtype == torch.float32
@@ -125,6 +144,13 @@ def fmod_scalar_(A, B):
 
 def fmod_tensor(A, B):
     logger.debug("GEMS_ENFLAME FMOD_TENSOR")
+    if B.dim() == 0:
+        # ATen treats a zero-dimensional operand as a scalar. The flat kernel
+        # would walk it as a same-shape tensor and read past its storage, so
+        # route it through the scalar kernel instead.
+        return fmod_scalar(A, float(B))
+    if A.shape != B.shape:
+        return _fmod_broadcast(A, B)
     inp = A if A.is_contiguous() else A.contiguous()
     y = B if B.is_contiguous() else B.contiguous()
     return _launch(inp, y, _new_like(inp), True)
@@ -132,6 +158,11 @@ def fmod_tensor(A, B):
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS_ENFLAME FMOD_TENSOR_")
+    if B.dim() == 0:
+        return fmod_scalar_(A, float(B))
+    if A.shape != B.shape:
+        A.copy_(fmod_tensor(A, B))
+        return A
     y = B if B.is_contiguous() else B.contiguous()
     if not A.is_contiguous():
         A.copy_(fmod_tensor(A, y))

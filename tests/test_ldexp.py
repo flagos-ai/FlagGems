@@ -26,8 +26,9 @@ from .accuracy_utils import _SKIP_FP64
 # never construct their own reference.  Gate them on that backend only; other
 # vendors keep their previous behaviour.
 _skip_if_kunlunxin_no_fp64 = pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin" and not flag_gems.runtime.device.support_fp64,
-    reason="Kunlunxin does not support FP64",
+    flag_gems.vendor_name in ("kunlunxin", "enflame")
+    and not flag_gems.runtime.device.support_fp64,
+    reason="Kunlunxin and Enflame does not support FP64",
 )
 
 # Kunlunxin's eager ldexp is the implementation this backend override
@@ -35,7 +36,7 @@ _skip_if_kunlunxin_no_fp64 = pytest.mark.skipif(
 # extreme integral exponents, and its real->complex / fp16 ``out=`` overloads
 # are missing or write garbage.  Compute the reference on CPU there (the same
 # path ``--ref cpu`` takes); other vendors keep their on-device reference.
-_cpu_reference = flag_gems.vendor_name == "kunlunxin"
+_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "enflame")
 
 
 def _to_reference(inp, upcast=False):
@@ -159,6 +160,15 @@ def test_ldexp(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+def _promotion_reference(inp, exponent):
+    if flag_gems.vendor_name == "iluvatar" and exponent.dtype in (
+        torch.float64,
+        torch.complex128,
+    ):
+        return torch.ops.aten.ldexp.Tensor(inp.cpu(), exponent.cpu())
+    return torch.ops.aten.ldexp.Tensor(_to_reference(inp), _to_reference(exponent))
+
+
 @pytest.mark.ldexp
 @pytest.mark.parametrize(
     "self_dtype,other_dtype,expected_dtype",
@@ -194,15 +204,15 @@ def test_ldexp_dtype_promotion(self_dtype, other_dtype, expected_dtype):
     else:
         other = torch.randint(-8, 9, shape, dtype=other_dtype, device=flag_gems.device)
 
-    ref_self = _to_reference(self)
-    ref_other = _to_reference(other)
-    ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
+    ref_out = _promotion_reference(self, other)
 
     res_out = flag_gems.ldexp(self, other)
 
     assert ref_out.dtype == expected_dtype
     assert res_out.dtype == ref_out.dtype
-    utils.gems_assert_close(res_out, ref_out, expected_dtype)
+    assert res_out.device == self.device
+    compared = res_out.cpu() if ref_out.device.type == "cpu" else res_out
+    utils.gems_assert_close(compared, ref_out, expected_dtype)
 
 
 @pytest.mark.ldexp
@@ -224,15 +234,15 @@ def test_ldexp_zero_dim_promotion(self_dtype, other_dtype, expected_dtype):
         pytest.skip("The backend does not support complex tensors")
     self = torch.randn((17,), dtype=self_dtype, device=flag_gems.device)
     other = torch.randn((), dtype=other_dtype, device=flag_gems.device)
-    ref_self = _to_reference(self)
-    ref_other = _to_reference(other)
 
-    ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
+    ref_out = _promotion_reference(self, other)
     res_out = flag_gems.ldexp(self, other)
 
     assert ref_out.dtype == expected_dtype
     assert res_out.dtype == ref_out.dtype
-    utils.gems_assert_close(res_out, ref_out, expected_dtype)
+    assert res_out.device == self.device
+    compared = res_out.cpu() if ref_out.device.type == "cpu" else res_out
+    utils.gems_assert_close(compared, ref_out, expected_dtype)
 
 
 @pytest.mark.ldexp
@@ -266,13 +276,20 @@ def test_ldexp_special_values(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
-    ref_self = _to_reference(self, True)
-    ref_other = _to_reference(other, True)
-    ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
+    if flag_gems.vendor_name == "iluvatar" and dtype == torch.float32:
+        # The device exp2 path stays finite at the FP32 overflow boundary.
+        ref_out = torch.ops.aten.ldexp.Tensor(
+            self.cpu().double(), other.cpu().double()
+        ).to(dtype)
+    else:
+        ref_self = _to_reference(self, True)
+        ref_other = _to_reference(other, True)
+        ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
 
     res_out = flag_gems.ldexp(self, other)
-
-    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    assert res_out.device == self.device
+    compared = res_out.cpu() if ref_out.device.type == "cpu" else res_out
+    utils.gems_assert_close(compared, ref_out, dtype, equal_nan=True)
     res_cpu = res_out.cpu()
     ref_cpu = ref_out.cpu()
     valid = ~(torch.isnan(res_cpu) | torch.isnan(ref_cpu))
