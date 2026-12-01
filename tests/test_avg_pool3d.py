@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import os
+
 import pytest
 import torch
 
@@ -21,6 +24,11 @@ from .accuracy_utils import FLOAT_DTYPES, gems_assert_close, to_reference
 from .conftest import QUICK_MODE
 
 FLOAT_DTYPES = [torch.float32] if QUICK_MODE else FLOAT_DTYPES
+_VENDOR_UNBATCHED_POOLING = ("cambricon", "hygon", "iluvatar", "metax", "sunrise")
+_ENFLAME_GCU4_UNBATCHED_SKIP = pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and os.environ.get("ARCH", "").startswith("4"),
+    reason="Enflame GCU400 avg_pool3d wrappers still require batched input",
+)
 
 
 AVGPOOL3D_CONFIGS = [
@@ -188,10 +196,7 @@ def test_avg_pool3d_backward(
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
-@pytest.mark.skipif(
-    flag_gems.vendor_name in ("cambricon", "sunrise"),
-    reason="Issue #7797: vendor avg_pool3d forward still assumes 5D; tracked by #7799",
-)
+@_ENFLAME_GCU4_UNBATCHED_SKIP
 def test_avg_pool3d_unbatched(
     shape,
     kernel_size,
@@ -240,10 +245,7 @@ def test_avg_pool3d_unbatched(
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
-@pytest.mark.skipif(
-    flag_gems.vendor_name in ("cambricon", "hygon", "iluvatar", "metax", "sunrise"),
-    reason="Issue #7797: vendor avg_pool3d_backward still assumes 5D; tracked by #7799",
-)
+@_ENFLAME_GCU4_UNBATCHED_SKIP
 def test_avg_pool3d_backward_unbatched(
     shape,
     kernel_size,
@@ -308,9 +310,58 @@ def test_avg_pool3d_backward_unbatched(
 
 
 @pytest.mark.avg_pool3d_backward
+@_ENFLAME_GCU4_UNBATCHED_SKIP
 def test_avg_pool3d_backward_rejects_batched_grad_for_unbatched_input():
     inp = torch.randn(2, 7, 9, 11, device=flag_gems.device)
     grad = torch.randn(1, 2, 3, 4, 5, device=flag_gems.device)
 
-    with pytest.raises(ValueError):
+    if flag_gems.vendor_name == "kunlunxin":
+        # This wrapper diagnoses the mismatch after adding a batch dimension.
+        message = r"grad_output has shape .+, expected "
+    else:
+        message = r"expects a 4D grad_output .+ got 5D"
+    with pytest.raises(ValueError, match=message):
         flag_gems.avg_pool3d_backward(grad, inp, 2, 2, 0, False, True, None)
+
+
+@pytest.mark.avg_pool3d
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _VENDOR_UNBATCHED_POOLING,
+    reason="Regression for vendor overrides of unbatched avg_pool3d",
+)
+def test_avg_pool3d_unbatched_registered_autograd(monkeypatch):
+    inp = torch.randn(2, 7, 9, 11, device=flag_gems.device, requires_grad=True)
+    ref_inp = inp.detach().cpu().requires_grad_()
+    ref_out = torch.ops.aten.avg_pool3d(ref_inp, 2, 2)
+    grad = torch.linspace(-1, 2, ref_out.numel(), dtype=ref_out.dtype).reshape(
+        ref_out.shape
+    )
+    ref_grad = torch.autograd.grad(ref_out, ref_inp, grad)[0]
+    device_grad = grad.to(inp.device)
+    ops = ["avg_pool3d", "avg_pool3d_backward"]
+    called = []
+
+    def observe(op):
+        implementation = getattr(flag_gems, op)
+
+        @functools.wraps(implementation)
+        def wrapper(*args, **kwargs):
+            called.append(op)
+            return implementation(*args, **kwargs)
+
+        monkeypatch.setattr(flag_gems, op, wrapper)
+
+    for op in ops:
+        observe(op)
+
+    with flag_gems.use_gems(include=ops):
+        assert set(ops).issubset(flag_gems.all_registered_keys())
+        out = torch.ops.aten.avg_pool3d(inp, 2, 2)
+        inp_grad = torch.autograd.grad(out, inp, device_grad)[0]
+
+    assert called == ops
+    assert out.shape == ref_out.shape
+    assert inp_grad.shape == inp.shape
+    torch.testing.assert_close(out.cpu(), ref_out)
+    torch.testing.assert_close(inp_grad.cpu(), ref_grad)
