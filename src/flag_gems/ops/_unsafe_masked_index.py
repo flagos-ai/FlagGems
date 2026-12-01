@@ -316,7 +316,8 @@ def _unpack(obj, tensors):
 
 def _invoke(op, raw, inputs, p):
     x = inputs[0]
-    return indexed(x, x, p["indices"], 0, p["mask"], clamp=0, fill=p["fill"])
+    fill = p["fill"].item() if isinstance(p["fill"], torch.Tensor) else p["fill"]
+    return indexed(x, x, p["indices"], 0, p["mask"], clamp=1, fill=fill)
 
 
 class IndexBackwardFunction(torch.autograd.Function):

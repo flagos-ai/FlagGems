@@ -264,3 +264,28 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.unsafe_masked_index
+@pytest.mark.unsafe_masked_index_backward
+@pytest.mark.parametrize("fill_tensor", [False, True])
+@pytest.mark.parametrize("needs_grad", [False, True])
+def test_negative_indices_forward_parity(fill_tensor, needs_grad):
+    x = torch.tensor(
+        [10.0, 20.0, 30.0, 40.0], device=flag_gems.device, requires_grad=needs_grad
+    )
+    mask = torch.tensor([True, True, True, True, False], device=x.device)
+    indices = [torch.tensor([-1, -2, -9, 99, 1], device=x.device)]
+    fill = torch.tensor(7.0) if fill_tensor else 7.0
+    # The legacy direct FlagGems entry accepts a scalar tensor; ATen's Scalar
+    # schema in Torch 2.10 needs its numerical value explicitly.
+    expected = torch.ops.aten._unsafe_masked_index(
+        x, mask, indices, fill.item() if fill_tensor else fill
+    )
+    actual = flag_gems._unsafe_masked_index(x, mask, indices, fill)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    if needs_grad:
+        g = torch.arange(1.0, 6.0, device=x.device)
+        expected_grad = torch.autograd.grad(expected, x, g)[0]
+        actual_grad = torch.autograd.grad(actual, x, g)[0]
+        utils.gems_assert_equal(actual_grad, utils.to_reference(expected_grad))
