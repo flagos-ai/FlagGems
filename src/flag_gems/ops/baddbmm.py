@@ -29,6 +29,10 @@ from ..utils import libentry, libtuner
 from ..utils import triton_lang_extension as ext
 from .mul import mul
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 @triton.jit
 def _gradient_product(
     X,
@@ -78,6 +82,10 @@ def _gradient_product(
         (rows[:, None] < M) & (cols[None, :] < N),
     )
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 @triton.jit
 def _matrix_gradients_kernel(
     A,
@@ -185,8 +193,15 @@ def _matrix_gradients_kernel(
                 acc += tl.sum(values.to(acc_dtype), 0)
         tl.store(GC + cols, acc, cols < N)
 
+<<<<<<< HEAD
 _MATRIX_LAUNCHERS = {}
 
+=======
+
+_MATRIX_LAUNCHERS = {}
+
+
+>>>>>>> upstream/master
 @triton.jit
 def _scalar_bias_partials(
     G,
@@ -211,6 +226,10 @@ def _scalar_bias_partials(
     values = tl.where(offsets < COUNT, values, 0)
     tl.store(P + tl.program_id(0), tl.sum(values, 0))
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 @triton.jit
 def _scalar_bias_finish(P, Out, COUNT: tl.constexpr, BLOCK: tl.constexpr):
     offsets = tl.arange(0, BLOCK)
@@ -220,6 +239,10 @@ def _scalar_bias_finish(P, Out, COUNT: tl.constexpr, BLOCK: tl.constexpr):
         acc += tl.sum(values, 0)
     tl.store(Out, acc)
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 def scalar_bias_gradient(grad, beta, bias):
     block = 1024
     count = grad.numel()
@@ -245,6 +268,10 @@ def scalar_bias_gradient(grad, beta, bias):
         )
     return out
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 def _bind_matrix_launch(
     kernel, grid, meta, alpha, beta, flags, tile, dtype, device, shapes, c_dtype
 ):
@@ -277,6 +304,10 @@ def _bind_matrix_launch(
 
     return launch
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 def matrix_plan(a, b, needs, alpha=1.0, beta=1.0, bias=None, need_bias=False):
     batch, m, k = a.shape
     n = b.shape[2]
@@ -324,6 +355,10 @@ def matrix_plan(a, b, needs, alpha=1.0, beta=1.0, bias=None, need_bias=False):
     plan["common_launch"] = _MATRIX_LAUNCHERS.get(key)
     return plan
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 def matrix_gradients(plan, a, b, grad):
     common = plan["common_launch"]
     same_inputs = plan["a_ref"]() is a and plan["b_ref"]() is b
@@ -359,6 +394,7 @@ def matrix_gradients(plan, a, b, grad):
             if same_inputs and aligned and contiguous:
                 plan["common_launch"] = launch
             return launch(a, b, grad)
+<<<<<<< HEAD
         ga = (
             torch.empty(plan["a_shape"], dtype=plan["dtype"], device=plan["device"])
             if need_a
@@ -417,6 +453,68 @@ def matrix_gradients(plan, a, b, grad):
 
 _ZERO_FILL_LAUNCHERS = {}
 
+=======
+    ga = (
+        torch.empty(plan["a_shape"], dtype=plan["dtype"], device=plan["device"])
+        if need_a
+        else None
+    )
+    gb = (
+        torch.empty(plan["b_shape"], dtype=plan["dtype"], device=plan["device"])
+        if need_b
+        else None
+    )
+    gc = (
+        torch.empty(plan["c_shape"], dtype=plan["c_dtype"], device=plan["device"])
+        if need_c
+        else None
+    )
+    if plan["grid"]:
+        args = (
+            a,
+            b,
+            grad,
+            ga,
+            gb,
+            gc,
+            meta,
+            plan["alpha"],
+            plan["beta"],
+            need_a,
+            need_b,
+            need_c,
+            tile,
+            tile,
+            32,
+        )
+        kernel = _matrix_gradients_kernel[plan["grid"],](
+            *args, num_warps=4, num_stages=2
+        )
+        launch = _bind_matrix_launch(
+            kernel,
+            plan["grid"],
+            meta,
+            plan["alpha"],
+            plan["beta"],
+            plan["flags"],
+            tile,
+            plan["dtype"],
+            plan["device"],
+            (plan["a_shape"], plan["b_shape"], plan["c_shape"]),
+            plan["c_dtype"],
+        )
+        if len(_MATRIX_LAUNCHERS) >= 256:
+            _MATRIX_LAUNCHERS.pop(next(iter(_MATRIX_LAUNCHERS)))
+        _MATRIX_LAUNCHERS[key] = launch
+        if same_inputs and aligned and contiguous:
+            plan["common_launch"] = launch
+    return (ga, gb, gc)
+
+
+_ZERO_FILL_LAUNCHERS = {}
+
+
+>>>>>>> upstream/master
 @triton.jit
 def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
     offset = tl.full(index.shape, 0, tl.int64)
@@ -425,6 +523,10 @@ def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
         index //= shape[axis]
     return offset
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 @triton.jit
 def _copy_kernel(
     X,
@@ -443,6 +545,10 @@ def _copy_kernel(
     value = tl.load(X + offset, i < N, other=0)
     tl.store(Y + i, value, i < N)
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 def copy_tensor(x, dtype=None):
     out = torch.empty(
         x.shape, dtype=x.dtype if dtype is None else dtype, device=x.device
@@ -460,11 +566,19 @@ def copy_tensor(x, dtype=None):
             )
     return out
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 @triton.jit
 def _zero_fill_kernel(OUT, N, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     tl.store(OUT + i, tl.zeros((BLOCK,), tl.float32), i < N)
 
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 def fresh_zero_gradient(shape, dtype, device):
     if 0 in shape:
         return torch.empty(shape, dtype=dtype, device=device)
@@ -477,6 +591,10 @@ def fresh_zero_gradient(shape, dtype, device):
     else:
         launch(out, 1, 32)
     return out.expand(shape)
+<<<<<<< HEAD
+=======
+
+>>>>>>> upstream/master
 
 logger = logging.getLogger(__name__)
 
@@ -640,7 +758,19 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
     _baddbmm_launch(bias.contiguous(), A.contiguous(), B.contiguous(), beta, alpha, out)
     return out
 
+def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
+    logger.debug("GEMS BADDBMM_OUT")
+    batch, M, _ = A.shape
+    _, _, N = B.shape
+    assert (
+        out.shape == (batch, M, N) and out.dtype == A.dtype
+    ), "Incompatible output shape or dtype for baddbmm.out"
+    _baddbmm_launch(bias.contiguous(), A.contiguous(), B.contiguous(), beta, alpha, out)
+    return out
+
+
 class BaddbmmFunction(torch.autograd.Function):
+
     @staticmethod
     def _save_context(ctx, bias, A, B, beta, alpha):
         ctx.save_for_backward(A, B, bias)
@@ -661,9 +791,19 @@ class BaddbmmFunction(torch.autograd.Function):
         return out
 
     @staticmethod
+<<<<<<< HEAD
     @torch.autograd.function.once_differentiable
     def _backward_once(ctx, grad_output):
         return BaddbmmFunction._backward_impl(ctx, grad_output)
+=======
+    def _save_context(ctx, bias, A, B, beta, alpha):
+        ctx.save_for_backward(A, B, bias)
+        ctx.alpha = alpha
+        ctx.beta = beta
+        ctx.matrix_plan = matrix_plan(
+            A, B, ctx.needs_input_grad[1:3], alpha, beta, bias, ctx.needs_input_grad[0]
+        )
+>>>>>>> upstream/master
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -672,12 +812,46 @@ class BaddbmmFunction(torch.autograd.Function):
         return BaddbmmFunction._backward_impl(ctx, grad_output)
 
     @staticmethod
+<<<<<<< HEAD
+=======
+    @torch.autograd.function.once_differentiable
+    def _backward_once(ctx, grad_output):
+        return BaddbmmFunction._backward_impl(ctx, grad_output)
+
+    @staticmethod
+>>>>>>> upstream/master
     def _backward_impl(ctx, grad_output):
         A, B, bias = ctx.saved_tensors
         grad_A, grad_B, grad_bias = matrix_gradients(ctx.matrix_plan, A, B, grad_output)
         if ctx.needs_input_grad[0] and (not ctx.matrix_plan["flags"][2]):
             grad_bias = compute_bias_grad(grad_output, ctx.beta, bias)
         return (grad_bias, grad_A, grad_B, None, None)
+
+<<<<<<< HEAD
+def compute_bias_grad(grad, beta, bias):
+    # Column-broadcast gradients are fused; this covers all other layouts.
+    if grad.numel() == 0:
+        return fresh_zero_gradient(bias.shape, bias.dtype, bias.device)
+    if bias.numel() == 1:
+        return scalar_bias_gradient(grad, beta, bias)
+    scaled = (
+        mul(grad, beta)
+        if beta != 1
+        else (grad if grad.is_contiguous() else copy_tensor(grad))
+    )
+    return sum_to_size(scaled, bias.shape)
+=======
+>>>>>>> upstream/master
+
+def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    return BaddbmmFunction.apply(
+        bias,
+        A,
+        B,
+        beta,
+        alpha,
+    )
+
 
 def compute_bias_grad(grad, beta, bias):
     # Column-broadcast gradients are fused; this covers all other layouts.
@@ -691,12 +865,3 @@ def compute_bias_grad(grad, beta, bias):
         else (grad if grad.is_contiguous() else copy_tensor(grad))
     )
     return sum_to_size(scaled, bias.shape)
-
-def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
-    return BaddbmmFunction.apply(
-        bias,
-        A,
-        B,
-        beta,
-        alpha,
-    )
