@@ -179,8 +179,15 @@ def rnn_relu(
         # context to redirect torch.mm / torch.relu.
         if need_autograd:
             mm, relu = torch.mm, torch.relu
+            # The vendor ``stack`` is a raw Triton copy kernel with no
+            # autograd, so assembling the per-step outputs with it would
+            # detach the recurrence and drop most of the input gradient
+            # (forward stays exact, backward is ~3x too small). Use the
+            # differentiable torch.stack on this graph-building path only.
+            assemble = torch.stack
         else:
             mm, relu = _gems_mm, _gems_relu
+            assemble = stack
         w_hh_t = w_hh.t().contiguous()
         is_bf16 = x.dtype == torch.bfloat16
         try:
@@ -210,7 +217,7 @@ def rnn_relu(
                 h = relu(hgates + pre[t])
                 outputs.append(h)
             # autograd-safe assembly
-            output = stack(outputs, 0)
+            output = assemble(outputs, 0)
         except ZeroDivisionError:
             # per-step small-shape recurrence, same math
             h = hx2d
@@ -224,7 +231,7 @@ def rnn_relu(
                 hh_t = mm(h, w_hh.t()) + b_hh if b_hh is not None else mm(h, w_hh.t())
                 h = relu(ih_t.to(torch.float32) + hh_t.to(torch.float32)).to(x.dtype)
                 outputs.append(h)
-            output = stack(outputs, 0)
+            output = assemble(outputs, 0)
 
     if batch_first:
         output = output.transpose(0, 1).contiguous()
