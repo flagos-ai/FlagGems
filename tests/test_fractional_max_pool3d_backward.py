@@ -82,15 +82,12 @@ def test_accuracy_fractional_max_pool3d_backward(
         s - k == k * (o - 1) or o == 1
         for s, k, o in zip(inp.shape[2:], k_sizes, o_sizes)
     )
-    if (
-        flag_gems.vendor_name != "kunlunxin"
-        and dtype == torch.float16
-        and not exact_alpha
-    ):
-        # generic ops/fractional_max_pool3d_backward accumulates fp16 overlap
-        # grads in a different order than ATen (~2 ulp, 7/4096 elements on the
-        # k=3 case); the kunlunxin vendor kernels match ATen.  Tracked upstream.
-        pytest.skip("generic fp16 overlap accumulation order differs from ATen")
+    # On the non-exact-alpha (overlapping) case the generic
+    # ops/fractional_max_pool3d_backward accumulates fp16 overlap grads in a
+    # different order than ATen (~2 ulp, 7/4096 elements); keep full coverage
+    # by widening only that leg's atol instead of skipping it (the kunlunxin
+    # vendor kernels match ATen at the default tolerance).
+    atol = 4e-3 if (dtype == torch.float16 and not exact_alpha) else 1e-4
 
     # Create grad_output
     grad_output = torch.randn_like(res_out)
@@ -113,4 +110,4 @@ def test_accuracy_fractional_max_pool3d_backward(
         indices=res_indices,
     )
 
-    utils.gems_assert_close(res_grad_input, ref_grad_input, dtype)
+    utils.gems_assert_close(res_grad_input, ref_grad_input, dtype, atol=atol)

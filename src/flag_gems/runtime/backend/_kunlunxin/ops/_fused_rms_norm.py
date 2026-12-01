@@ -213,6 +213,8 @@ def _fused_rms_norm_grad_row_kernel(
     BLOCK_SIZE: tl.constexpr,
     NEED_MASK: tl.constexpr,
     SINGLE_PHASE: tl.constexpr,
+    WRITE_DX: tl.constexpr,
+    WRITE_PARTIAL: tl.constexpr,
 ):
     pid = ext.program_id(0)
     x_row = X + pid * N
@@ -238,11 +240,15 @@ def _fused_rms_norm_grad_row_kernel(
         row_sum_stats = tl.sum(normalized * g)
         dx = (g - normalized * (1.0 / N) * row_sum_stats) * inv_rms
         if NEED_MASK:
-            tl.store(dx_row + cols, dx.to(DX.dtype.element_ty), mask=mask)
-            tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy, mask=mask)
+            if WRITE_DX:
+                tl.store(dx_row + cols, dx.to(DX.dtype.element_ty), mask=mask)
+            if WRITE_PARTIAL:
+                tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy, mask=mask)
         else:
-            tl.store(dx_row + cols, dx.to(DX.dtype.element_ty))
-            tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy)
+            if WRITE_DX:
+                tl.store(dx_row + cols, dx.to(DX.dtype.element_ty))
+            if WRITE_PARTIAL:
+                tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy)
     else:
         # N spans multiple blocks: pass 1 accumulates the row sum over all
         # blocks, pass 2 emits dx and the dw partial.
@@ -277,11 +283,15 @@ def _fused_rms_norm_grad_row_kernel(
             normalized = x * inv_rms
             dx = (g - normalized * inv_n * row_sum_stats) * inv_rms
             if NEED_MASK:
-                tl.store(dx_row + cols, dx.to(DX.dtype.element_ty), mask=mask)
-                tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy, mask=mask)
+                if WRITE_DX:
+                    tl.store(dx_row + cols, dx.to(DX.dtype.element_ty), mask=mask)
+                if WRITE_PARTIAL:
+                    tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy, mask=mask)
             else:
-                tl.store(dx_row + cols, dx.to(DX.dtype.element_ty))
-                tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy)
+                if WRITE_DX:
+                    tl.store(dx_row + cols, dx.to(DX.dtype.element_ty))
+                if WRITE_PARTIAL:
+                    tl.store(PARTIAL + pid * N + cols, x * inv_rms * dy)
 
 
 def _fused_rms_norm_backward(
@@ -319,7 +329,10 @@ def _fused_rms_norm_backward(
     x = input.contiguous()
     dy = grad_out.contiguous()
     weight = weight.contiguous()
-    dx = torch.empty_like(x)
+    need_dx, need_dw = bool(output_mask[0]), bool(output_mask[1])
+
+    if not need_dx and not need_dw:
+        return None, None
 
     # Tiny shapes (<= 16384 elements) stay on the shared rms_norm_backward path:
     # A/B measurement shows the fused single-pass kernel is 4-8% slower there
@@ -335,7 +348,20 @@ def _fused_rms_norm_backward(
         BLOCK_SIZE = builtins.min(BACKWARD_ROW_BLOCK, triton.next_power_of_2(N))
         need_mask = (N % BLOCK_SIZE) != 0
         single_phase = N <= BACKWARD_ROW_BLOCK
-        partial = torch.empty((M, N), dtype=torch.float32, device=x.device)
+        # Gate the buffers on output_mask (mirrors the generic implementation):
+        # the (M, N) fp32 dw partial is only needed for the weight gradient and
+        # dx only for the input gradient.  Unused pointers are 1-element dummies
+        # that the kernel never dereferences (WRITE_* flags).
+        dx = (
+            torch.empty_like(x)
+            if need_dx
+            else torch.empty(1, dtype=x.dtype, device=x.device)
+        )
+        partial = (
+            torch.empty((M, N), dtype=torch.float32, device=x.device)
+            if need_dw
+            else torch.empty(1, dtype=torch.float32, device=x.device)
+        )
         with torch_device_fn.device(x.device):
             _fused_rms_norm_grad_row_kernel[(M,)](
                 x,
@@ -348,13 +374,22 @@ def _fused_rms_norm_backward(
                 BLOCK_SIZE,
                 need_mask,
                 single_phase,
+                WRITE_DX=need_dx,
+                WRITE_PARTIAL=need_dw,
             )
             # Cross-row reduce of the (M, N) dw partial: dispatches to the
             # vendor-native XPU reduce kernel (profiled as reduce_tn), NOT a
             # CPU/CUDA fallback; same accepted production pattern as
-            # rms_norm_backward.
-            dw = torch.sum(  # allow-torch-compute
-                partial, dim=0, dtype=x.dtype
-            ).reshape(-1)
+            # rms_norm_backward.  Accumulate in fp32 (the generic path does the
+            # same) for thousands of rows, then cast and reshape to
+            # normalized_shape like aten::_fused_rms_norm_backward.
+            if need_dw:
+                dw = (
+                    torch.sum(  # allow-torch-compute
+                        partial, dim=0, dtype=torch.float32
+                    )
+                    .to(x.dtype)
+                    .reshape(normalized_shape)
+                )
 
-    return (dx if output_mask[0] else None), (dw if output_mask[1] else None)
+    return (dx if need_dx else None), (dw if need_dw else None)

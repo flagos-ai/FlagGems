@@ -251,6 +251,13 @@ def fractional_max_pool3d_backward(
             inv_alpha_d = (out_d - 1) / (in_d - kernel_d) if in_d > kernel_d else 0.0
             inv_alpha_h = (out_h - 1) / (in_h - kernel_h) if in_h > kernel_h else 0.0
             inv_alpha_w = (out_w - 1) / (in_w - kernel_w) if in_w > kernel_w else 0.0
+            # inv_alpha = 0 covers two cases: out == 1 (the only reachable one
+            # from a valid forward, which asserts out + k - 1 <= in, so in == k
+            # implies out == 1) and an invalid in == k with out > 1.  For
+            # out == 1 the only candidate is o = 0 and the ``+-2`` slack makes
+            # the scan bound 6 a safe over-approximation; an invalid
+            # in == k/out > 1 call would under-cover, but it cannot be produced
+            # by the forward path.
             max_d = max(
                 1,
                 min(out_d, int(math.ceil((kernel_d + 1) * inv_alpha_d)) + 6),

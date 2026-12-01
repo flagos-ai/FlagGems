@@ -615,7 +615,16 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
             isCloseUnrollControl=True,
             isCloseCoreTiling=True,
         )
-        dw = torch.sum(partial_buffer, dim=0, dtype=x.dtype).reshape(-1)
+        # Accumulate the cross-row dw partial in fp32, then cast and reshape to
+        # normalized_shape (aten::rms_norm_backward semantics), same as the
+        # generic path.
+        dw = (
+            torch.sum(  # allow-torch-compute: vendor-native reduce over partials
+                partial_buffer, dim=0, dtype=torch.float32
+            )
+            .to(x.dtype)
+            .reshape(normalized_shape)
+        )
     return dx, dw
 
 
