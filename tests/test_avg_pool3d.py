@@ -355,10 +355,19 @@ def test_avg_pool3d_unbatched_registered_autograd(monkeypatch):
     for op in ops:
         observe(op)
 
-    with flag_gems.use_gems(include=ops):
+    # Keep the native CPU reference outside this scoped ATen registration.
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(
+            lib=library, include=ops, registrar=flag_gems.GeneralOpRegistrar
+        )
         assert set(ops).issubset(flag_gems.all_registered_keys())
         out = torch.ops.aten.avg_pool3d(inp, 2, 2)
         inp_grad = torch.autograd.grad(out, inp, device_grad)[0]
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
 
     assert called == ops
     assert out.shape == ref_out.shape
