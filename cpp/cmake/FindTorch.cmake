@@ -13,13 +13,12 @@
 # limitations under the License.
 
 # dependencies: torch
-# use the current python interpreter's torch installation
+# Locate the current interpreter's Torch installation without initializing device backends.
 if (NOT DEFINED Torch_ROOT)
-  execute_process(COMMAND ${Python_EXECUTABLE} "-c" "import torch;print(torch.utils.cmake_prefix_path)"
+  execute_process(COMMAND "${Python_EXECUTABLE}" "-c"
+                  "from importlib.util import find_spec; spec = find_spec('torch'); print(spec.submodule_search_locations[0] + '/share/cmake' if spec and spec.submodule_search_locations else '')"
                   OUTPUT_VARIABLE Torch_ROOT
-                  OUTPUT_STRIP_TRAILING_WHITESPACE
-                  COMMAND_ECHO STDOUT
-                  ECHO_OUTPUT_VARIABLE)
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
 endif()
 find_package(Torch CONFIG REQUIRED)
 

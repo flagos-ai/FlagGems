@@ -98,7 +98,8 @@ endif()
 
 # ------------------------------- torch_npu Integration ------------------------
 execute_process(
-    COMMAND ${Python_EXECUTABLE} -c "import torch_npu; print(torch_npu.__path__[0])"
+    COMMAND "${Python_EXECUTABLE}" -c
+        "from importlib.util import find_spec; spec = find_spec('torch_npu'); print(spec.submodule_search_locations[0] if spec and spec.submodule_search_locations else '')"
     OUTPUT_VARIABLE TORCH_NPU_PATH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET
 )
 
@@ -116,7 +117,7 @@ if(TORCH_NPU_PATH)
         message(WARNING "torch_npu package found but libtorch_npu.so not found in ${TORCH_NPU_PATH}/lib")
     endif()
 else()
-    message(WARNING "torch_npu not found via Python import")
+    message(WARNING "torch_npu package not found for ${Python_EXECUTABLE}")
 endif()
 
 # ------------------------------- Helper Function ------------------------------

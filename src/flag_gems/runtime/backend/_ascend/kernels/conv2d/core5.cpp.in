@@ -1,0 +1,151 @@
+// Copyright 2026 FlagOS Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "kernel_operator.h"
+using namespace AscendC;
+using Scalar = @CONV2D_SCALAR@;
+extern "C" __global__ __aicore__ void @CONV2D_SYMBOL@_conv(
+    GM_ADDR xp, GM_ADDR wp, GM_ADDR yt, uint32_t kBegin, uint32_t kTiles) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+  constexpr uint32_t M = 64, N = 16, K = 32, SLOTS = 2;
+  constexpr uint32_t GROUPS = 2, BATCH = 16, PATCHES = 9;
+  constexpr uint32_t XE = 1600, WE = 2304, NT = 1, KT = 9;
+  TPipe pipe;
+  TBuf<TPosition::A1> xb;
+  TBuf<TPosition::B1> wb;
+  TBuf<TPosition::A2> ab;
+  TBuf<TPosition::B2> bb;
+  TBuf<TPosition::CO1> cb;
+  pipe.InitBuffer(xb, XE * sizeof(Scalar));
+  pipe.InitBuffer(wb, WE * sizeof(Scalar));
+  pipe.InitBuffer(ab, SLOTS * M * K * sizeof(Scalar));
+  pipe.InitBuffer(bb, SLOTS * K * N * sizeof(Scalar));
+  pipe.InitBuffer(cb, M * N * sizeof(float));
+  auto x = xb.Get<Scalar>();
+  auto w = wb.Get<Scalar>();
+  auto a = ab.Get<Scalar>();
+  auto b = bb.Get<Scalar>();
+  auto c = cb.Get<float>();
+  const auto ready = pipe.FetchEventID(HardEvent::MTE2_MTE1);
+  const auto xfree = pipe.FetchEventID(HardEvent::MTE1_MTE2);
+  const auto result = pipe.FetchEventID(HardEvent::M_FIX);
+  const auto cfree = pipe.FetchEventID(HardEvent::FIX_M);
+  const auto finish = pipe.FetchEventID(HardEvent::FIX_S);
+  TEventID operands[SLOTS], free[SLOTS];
+  for (uint32_t s = 0; s < SLOTS; ++s) {
+    operands[s] = pipe.AllocEventID<HardEvent::MTE1_M>();
+    free[s] = pipe.AllocEventID<HardEvent::M_MTE1>();
+  }
+  GlobalTensor<Scalar> xg, wg;
+  GlobalTensor<float> yg;
+  xg.SetGlobalBuffer((__gm__ Scalar*)xp, BATCH * GROUPS * 1 * 26 * 26 * 16);
+  wg.SetGlobalBuffer((__gm__ Scalar*)wp, GROUPS * WE);
+  yg.SetGlobalBuffer((__gm__ float*)yt, BATCH * GROUPS * PATCHES * NT * M * N);
+  const uint32_t group = GetBlockIdx() % GROUPS;
+  const uint32_t lane = GetBlockIdx() / GROUPS;
+  const uint32_t lanes = (GetBlockNum() + GROUPS - 1 - group) / GROUPS;
+  DataCopy(w, wg[group * WE], WE);
+  LoadData3DParamsV2<Scalar> p {};
+  p.l1H = 10;
+  p.l1W = 10;
+  p.channelSize = 16;
+  p.mExtension = M;
+  p.mStartPt = 0;
+  p.strideH = 1;
+  p.strideW = 1;
+  p.filterH = 3;
+  p.filterW = 3;
+  p.dilationFilterH = 1;
+  p.dilationFilterW = 1;
+  p.enTranspose = p.enSmallK = false;
+  p.padValue = (Scalar)0;
+  LoadData2DParams bp {};
+  bp.srcStride = 1;
+  bp.dstGap = 0;
+  bp.ifTranspose = true;
+  MmadParams mad {};
+  mad.m = M;
+  mad.n = N;
+  FixpipeParamsV220 fix {};
+  fix.mSize = fix.srcStride = M;
+  fix.nSize = fix.dstStride = N;
+  fix.ndNum = 1;
+  fix.srcNdStride = fix.dstNdStride = 0;
+  fix.quantPre = QuantMode_t::NoQuant;
+  for (uint32_t job = lane; job < BATCH * PATCHES; job += lanes) {
+    const uint32_t image = job / PATCHES, patch = job % PATCHES;
+    const uint32_t globalPatch = (image * GROUPS + group) * PATCHES + patch;
+    const uint32_t top = (patch / 3) * 8 * 1;
+    const uint32_t left = (patch % 3) * 8 * 1;
+    DataCopyParams copy {};
+    copy.blockCount = 10;
+    copy.blockLen = 10;
+    copy.srcStride = 16;
+    copy.dstStride = 0;
+    // One 32B DataBlock is exactly one half/BF16 C0=16 vector.
+    for (uint32_t cb = 0; cb < 1; ++cb) {
+      const uint64_t feature = ((uint64_t)(image * GROUPS + group) * 1 + cb) * 26 * 26 * 16;
+      DataCopy(x[cb * 10 * 10 * 16], xg[feature + ((uint64_t)top * 26 + left) * 16], copy);
+    }
+    SetFlag<HardEvent::MTE2_MTE1>(ready);
+    WaitFlag<HardEvent::MTE2_MTE1>(ready);
+    for (uint32_t co = 0; co < NT; ++co) {
+      for (uint32_t s = 0; s < SLOTS; ++s) SetFlag<HardEvent::M_MTE1>(free[s]);
+      for (uint32_t step = 0, turn = 0; step < kTiles; step += K / 16, ++turn) {
+        const uint32_t slot = turn % SLOTS;
+        const uint32_t tiles = (kTiles - step < K / 16) ? kTiles - step : K / 16;
+        WaitFlag<HardEvent::M_MTE1>(free[slot]);
+        auto at = a[slot * M * K];
+        auto bt = b[slot * K * N];
+        p.kStartPt = (kBegin + step) * 16;
+        p.kExtension = tiles * 16;
+        LoadData(at, x, p);
+        bp.repeatTimes = tiles;
+        LoadData(bt, w[(co * KT + kBegin + step) * 256], bp);
+        SetFlag<HardEvent::MTE1_M>(operands[slot]);
+        WaitFlag<HardEvent::MTE1_M>(operands[slot]);
+        mad.k = tiles * 16;
+        mad.cmatrixInitVal = (step == 0);
+        // Operand free tokens do not protect accumulator RAW.
+        if constexpr (SLOTS == 2) {
+          if (step != 0) PipeBarrier<PIPE_M>();
+        }
+        Mmad(c, at, bt, mad);
+        SetFlag<HardEvent::M_MTE1>(free[slot]);
+      }
+      for (uint32_t s = 0; s < SLOTS; ++s) WaitFlag<HardEvent::M_MTE1>(free[s]);
+      SetFlag<HardEvent::M_FIX>(result);
+      WaitFlag<HardEvent::M_FIX>(result);
+      Fixpipe<float, float, CFG_ROW_MAJOR>(yg[(globalPatch * NT + co) * M * N], c, fix);
+      SetFlag<HardEvent::FIX_M>(cfree);
+      WaitFlag<HardEvent::FIX_M>(cfree);
+    }
+    SetFlag<HardEvent::MTE1_MTE2>(xfree);
+    WaitFlag<HardEvent::MTE1_MTE2>(xfree);
+  }
+  SetFlag<HardEvent::FIX_S>(finish);
+  WaitFlag<HardEvent::FIX_S>(finish);
+  for (uint32_t s = 0; s < SLOTS; ++s) {
+    pipe.ReleaseEventID<HardEvent::MTE1_M>(operands[s]);
+    pipe.ReleaseEventID<HardEvent::M_MTE1>(free[s]);
+  }
+}
+extern "C" __attribute__((visibility("default"))) void @CONV2D_SYMBOL@_launch(
+    uint32_t blocks, void* stream, void* xp, void* wp, void* yt, uint32_t kBegin, uint32_t kTiles) {
+  @CONV2D_SYMBOL@_conv<<<blocks, nullptr, stream>>>((GM_ADDR)xp,
+                                                               (GM_ADDR)wp,
+                                                               (GM_ADDR)yt,
+                                                               kBegin,
+                                                               kTiles);
+}
