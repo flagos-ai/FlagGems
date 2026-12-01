@@ -26,8 +26,6 @@ import torch
 import triton
 import triton.language as tl
 
-HAS_TLE = False
-
 
 def _next_pow2(x: int) -> int:
     p = 1
