@@ -113,6 +113,8 @@ def cat_copy_func_kernel_4(
         pre_idx * dim_size_out * dim_prod_post
         + (dim_idx + dim_offset) * dim_prod_post
         + post_idx
+        + (dim_idx + dim_offset) * dim_prod_post
+        + post_idx
     )
 
     data = tl.load(in_ptr + idx, mask=mask)
