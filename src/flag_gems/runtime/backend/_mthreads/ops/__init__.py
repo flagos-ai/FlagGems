@@ -99,8 +99,12 @@ from ._foreach_minimum_List import _foreach_minimum_List
 from ._foreach_minimum_Scalar import _foreach_minimum_Scalar
 from ._foreach_minimum_ScalarList import _foreach_minimum_ScalarList
 from ._foreach_mul__List import _foreach_mul__List
+from ._foreach_mul__Scalar import _foreach_mul__Scalar
 from ._foreach_mul__ScalarList import _foreach_mul__ScalarList
 from ._foreach_mul__Tensor import _foreach_mul__Tensor
+from ._foreach_mul_List import _foreach_mul_List
+from ._foreach_mul_Scalar import _foreach_mul_Scalar
+from ._foreach_mul_ScalarList import _foreach_mul_ScalarList
 from ._foreach_mul_Tensor import _foreach_mul_Tensor
 from ._foreach_neg import _foreach_neg
 from ._foreach_neg_ import _foreach_neg_
@@ -118,7 +122,10 @@ from ._foreach_sin_ import _foreach_sin_
 from ._foreach_sqrt import _foreach_sqrt
 from ._foreach_sqrt_ import _foreach_sqrt_
 from ._foreach_sub__List import _foreach_sub__List
+from ._foreach_sub__Scalar import _foreach_sub__Scalar
 from ._foreach_sub__ScalarList import _foreach_sub__ScalarList
+from ._foreach_sub_List import _foreach_sub_List
+from ._foreach_sub_Scalar import _foreach_sub_Scalar
 from ._foreach_tanh import _foreach_tanh
 from ._foreach_tanh_ import _foreach_tanh_
 from ._foreach_trunc_ import _foreach_trunc_
@@ -399,8 +406,12 @@ __all__ = [
     "_foreach_minimum_Scalar",
     "_foreach_minimum_ScalarList",
     "_foreach_mul__List",
+    "_foreach_mul__Scalar",
     "_foreach_mul__ScalarList",
     "_foreach_mul__Tensor",
+    "_foreach_mul_List",
+    "_foreach_mul_Scalar",
+    "_foreach_mul_ScalarList",
     "_foreach_mul_Tensor",
     "_foreach_neg",
     "_foreach_neg_",
@@ -418,7 +429,10 @@ __all__ = [
     "_foreach_sqrt",
     "_foreach_sqrt_",
     "_foreach_sub__List",
+    "_foreach_sub__Scalar",
     "_foreach_sub__ScalarList",
+    "_foreach_sub_List",
+    "_foreach_sub_Scalar",
     "_foreach_tanh",
     "_foreach_tanh_",
     "_foreach_trunc_",

@@ -23,11 +23,14 @@ Three GCU facts reshape the generic implementation:
    (compiler_problems/P04, sources/flaggems-enflame_quantize_per_channel.md).
    The device chain here is all-fp32.
 
-2. **The fp32 reciprocal chain *is* the reference semantics.**  A 2e8-sample
-   near-tie experiment (same P04 archive) showed ATen's CPU kernel computes
-   ``clamp(nearbyint(x * rne(1/s)) + zp)`` — a multiply by an IEEE-rounded
-   reciprocal, not a wider division — so the fp32 chain matches the CPU
-   reference where the generic fp64 chain actually diverges from it.  GCU's
+2. **The fp32 reciprocal chain *is* the reference semantics.**  ATen's CPU
+   kernel computes ``clamp(nearbyint(x * rne(1/s) + zp))``, a multiply by an
+   IEEE-rounded reciprocal, with the integer zero-point folded into the value
+   *before* rounding, so the fp32 chain matches the CPU reference where the
+   generic fp64 chain actually diverges from it.  The zero-point position is
+   observable: with ``x/s == k + 0.5`` the tie breaks towards even on
+   ``k + zp``, so adding ``zp`` after the rounding returns a different bin
+   whenever ``zp`` is odd.  GCU's
    ``/`` and ``div_rn`` both lower to the approximate path (24.5% of results
    1 ulp off IEEE), so the RNE reciprocal is rebuilt as ``rcp_rn`` plus one
    fma Newton refinement, and the float-qparams scheme fuses the zero-point
@@ -206,8 +209,8 @@ def quantize_per_channel_kernel(
             q = libdevice.nearbyint(libdevice.fma(x_val, inv_scale, zero_point_f))
         else:
             zero_point_i = tl.load(zero_points_ptr + channel).to(tl.int32)
-            q = _round_half_even(x_val * inv_scale, RNE_F2I) + zero_point_i.to(
-                tl.float32
+            q = _round_half_even(
+                x_val * inv_scale + zero_point_i.to(tl.float32), RNE_F2I
             )
     else:
         if EVEN:
@@ -240,17 +243,20 @@ def quantize_per_channel_kernel(
         else:
             # per_channel_affine: the zero-point is a genuine integer, validated
             # on the host against the target dtype's range (which is
-            # int32-representable), so it loads as int32.  Both the CPU and the
-            # CUDA kernel round the scaled value *first* and then add the
-            # zero-point, so the addition sits outside ``nearbyint``.
+            # int32-representable), so it loads as int32.  ATen's CPU kernel
+            # computes ``nearbyint(x * (1.f / scale) + zp)``, i.e. the
+            # zero-point is part of the value that gets rounded: the tie in
+            # ``x/scale == k + 0.5`` is resolved on ``k + zp``, not on ``k``.
+            # Adding it afterwards lands on the neighbouring bin whenever the
+            # tie breaks to even and ``zp`` is odd.
             if EVEN:
                 zero_point_i = tl.load(zero_points_ptr + axis_coord).to(tl.int32)
             else:
                 zero_point_i = tl.load(
                     zero_points_ptr + axis_coord, mask=mask, other=0
                 ).to(tl.int32)
-            q = _round_half_even(x_val * inv_scale, RNE_F2I) + zero_point_i.to(
-                tl.float32
+            q = _round_half_even(
+                x_val * inv_scale + zero_point_i.to(tl.float32), RNE_F2I
             )
 
     # _round_half_even implements round-half-to-even (PyTorch's default mode).
@@ -345,7 +351,7 @@ def quantize_per_channel_rows_kernel(
         q = libdevice.nearbyint(libdevice.fma(x_val, inv_scale, zero_point_f))
     else:
         zero_point_i = tl.load(zero_points_ptr + col).to(tl.int32)[None, :]
-        q = _round_half_even(x_val * inv_scale, RNE_F2I) + zero_point_i.to(tl.float32)
+        q = _round_half_even(x_val * inv_scale + zero_point_i.to(tl.float32), RNE_F2I)
 
     q = tl.minimum(tl.maximum(q, q_min), q_max)
     q = q.to(out_ptr.dtype.element_ty)

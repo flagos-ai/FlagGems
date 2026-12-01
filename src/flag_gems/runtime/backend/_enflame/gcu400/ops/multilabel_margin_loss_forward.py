@@ -691,6 +691,15 @@ def multilabel_margin_loss_forward(
     input: torch.Tensor, target: torch.Tensor, reduction=1
 ):
     logger.debug("GEMS_ENFLAME MULTILABEL_MARGIN_LOSS_FORWARD")
+    # The tuned forward below returns (loss, is_target) with no autograd node.
+    # Differentiable calls must use the shared MultilabelMarginLossForward
+    # Function so the pair is saved for the Triton backward kernel.
+    if torch.is_grad_enabled() and input.requires_grad:
+        from flag_gems.ops.multilabel_margin_loss_forward import (
+            multilabel_margin_loss_forward as _shared_mlml_forward,
+        )
+
+        return _shared_mlml_forward(input, target, reduction)
     reduction = _normalize_reduction(reduction)
     n_rows, n_classes = _check_inputs(input, target)
 
