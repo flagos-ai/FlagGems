@@ -92,6 +92,10 @@ NO_QUICK_CPU_TESTS=(
 # (vendor-specific or hardware-specific tests)
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  # Host-side sparse COO descriptor assembly: the operator (and its torch
+  # baseline) launch no device kernel, so the kernel-check probe can never
+  # observe one.
+  "benchmark/test_sparse_coo_tensor_with_dims_and_tensors.py"
 )
 
 # Extract test cases from CHANGED_FILES
