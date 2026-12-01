@@ -156,6 +156,10 @@ def test_amin_backward_noncontiguous_and_nan():
 
 
 @pytest.mark.amin_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 def test_amin_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 

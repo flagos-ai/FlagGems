@@ -465,14 +465,14 @@ _FULL_CONFIG = (
         "_int_mm",
         int_mm,
         lambda: vendor_name
-        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia"}
+        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia", "thead"}
         and hasattr(torch, "_int_mm"),
     ),
     (
         "_int_mm.out",
         int_mm_out,
         lambda: vendor_name
-        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia"}
+        in {"ascend", "hygon", "iluvatar", "metax", "mthreads", "nvidia", "thead"}
         and hasattr(torch, "_int_mm")
         and hasattr(torch.ops.aten._int_mm, "out"),
     ),
@@ -646,11 +646,24 @@ _FULL_CONFIG = (
     ("_softmax.out", softmax_out),
     ("_softmax_backward_data", softmax_backward),
     ("_softmax_backward_data.out", softmax_backward_out),
+    # _sparse_addmm has no dedicated Autograd kernel in ATen, so the device
+    # override alone would leave the native SparseAddmmBackward0 in charge.  The
+    # autograd.Function wrapper inside _sparse_addmm supplies the backward and
+    # the Autograd fallthrough lets that wrapper own the differentiable path
+    # (cf. the log1p / adaptive_avg_pool3d precedent).  The fallthrough is a
+    # per-key implementation, so it has to ride in the same entry as the sparse
+    # device keys: a second entry under "_sparse_addmm" re-registers (and
+    # overwrites) the device implementation, and a synthetic key such as
+    # "_sparse_addmm.autograd" does not name a real operator.
     (
         "_sparse_addmm",
         _sparse_addmm,
         None,
-        (SPARSE_DISPATCH_KEY, SPARSE_CSR_DISPATCH_KEY),
+        (
+            (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+            SPARSE_DISPATCH_KEY,
+            SPARSE_CSR_DISPATCH_KEY,
+        ),
     ),
     (
         "_sparse_addmm.out",
@@ -1135,7 +1148,7 @@ _FULL_CONFIG = (
     ("asinh", asinh),
     ("asinh.out", asinh_out),
     ("asinh_", asinh_),
-    ("atan", atan),
+    ("atan", atan, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2", atan2),
     ("atan2.out", atan2_out),
     ("atan2_", atan2_),
@@ -1152,7 +1165,7 @@ _FULL_CONFIG = (
     ("avg_pool2d_backward", avg_pool2d_backward),
     ("avg_pool3d", avg_pool3d),
     ("avg_pool3d_backward", avg_pool3d_backward),
-    ("baddbmm", baddbmm),
+    ("baddbmm", baddbmm, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("baddbmm.out", baddbmm_out),
     ("baddbmm_", baddbmm_),
     ("bartlett_window", bartlett_window),
@@ -1219,7 +1232,7 @@ _FULL_CONFIG = (
     ("bucketize.Tensor", bucketize),
     ("can_cast", can_cast, None, ["CompositeImplicitAutograd"]),
     ("cartesian_prod", cartesian_prod),
-    ("cat", cat),
+    ("cat", cat, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("cat.out", cat_out),
     ("cauchy", cauchy),
     ("cauchy_", cauchy_),
@@ -1237,15 +1250,20 @@ _FULL_CONFIG = (
         (SPARSE_CSR_DISPATCH_KEY,),
     ),
     ("cdist", cdist),
-    ("ceil", ceil),
+    ("ceil", ceil, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("ceil.out", ceil_out),
     ("ceil_", ceil_),
-    ("celu", celu),
-    ("celu_", celu_),
+    ("celu", celu, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("celu_", celu_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("chain_matmul", chain_matmul),
     ("chain_matmul.out", chain_matmul_out),
     ("chalf", chalf),
-    ("channel_shuffle", channel_shuffle),
+    (
+        "channel_shuffle",
+        channel_shuffle,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",),
+    ),
     ("cholesky", cholesky),
     ("cholesky_inverse", cholesky_inverse),
     ("cholesky_solve", cholesky_solve, None, (CONJUGATE_DISPATCH_KEY,)),
@@ -2004,15 +2022,15 @@ _FULL_CONFIG = (
     ("nan_to_num_", nan_to_num_),
     ("nanmean", nanmean),
     ("nanmean.out", nanmean_out),
-    ("nanmedian", nanmedian),
-    ("nanmedian.dim", nanmedian_dim),
+    ("nanmedian", nanmedian, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("nanmedian.dim", nanmedian_dim, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("nanmedian.dim_values", nanmedian_dim_values),
     ("nanmedian.out", nanmedian_out),
     ("nanquantile", nanquantile),
     ("nanquantile.out", nanquantile_out),
     ("nanquantile.scalar", nanquantile_scalar),
     ("nanquantile.scalar_out", nanquantile_scalar_out),
-    ("nansum", nansum),
+    ("nansum", nansum, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("nansum.out", nansum_out),
     ("narrow_copy", narrow_copy, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("native_batch_norm", native_batch_norm),
@@ -2328,9 +2346,10 @@ _FULL_CONFIG = (
     ("soft_margin_loss_backward", soft_margin_loss_backward),
     ("softplus", softplus),
     ("softplus_backward", softplus_backward),
-    ("softshrink", softshrink),
+    ("softshrink", softshrink, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("softshrink.out", softshrink_out),
     ("softshrink_backward", softshrink_backward),
+    ("softshrink_backward.grad_input", softshrink_backward_out),
     ("sort", sort),
     ("sort.stable", sort_stable),
     ("sparse_bsc_tensor.ccol_row_value", sparse_bsc_tensor),
@@ -2848,5 +2867,6 @@ __all__ = [
     "native_batch_norm_legit_no_training_backward",
     "only_enable",
     "slow_conv2d_forward_backward",
+    "sparse_addmm_backward",
     "use_gems",
 ]
