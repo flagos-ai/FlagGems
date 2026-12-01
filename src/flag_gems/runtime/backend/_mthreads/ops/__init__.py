@@ -201,6 +201,7 @@ from .grid_sampler_3d import grid_sampler_3d
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
 from .hardtanh_backward import hardtanh_backward
 from .histc import histc
+from .hspmm import hspmm
 from .igamma import igamma
 from .im2col import im2col
 from .index_add import index_add, index_add_
@@ -522,6 +523,7 @@ __all__ = [
     "grid_sampler_3d_backward",
     "hardtanh_backward",
     "histc",
+    "hspmm",
     "igamma",
     "im2col",
     "index_add",

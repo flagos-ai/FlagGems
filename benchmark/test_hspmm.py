@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
 
 
@@ -80,6 +82,7 @@ def test_hspmm():
         input_fn=hspmm_input_fn,
         torch_op=torch.hspmm,
         # CUDA aten::hspmm only supports float32/float64 (fp16/bf16 not implemented)
-        dtypes=[torch.float32, torch.float64],
+        dtypes=[torch.float32]
+        + ([torch.float64] if flag_gems.runtime.device.support_fp64 else []),
     )
     bench.run()
