@@ -70,6 +70,7 @@ def _conv_fwd_kernel(
     COMPENSATE: tl.constexpr,
     BLOCK_W: tl.constexpr,
     BLOCK_OC: tl.constexpr,
+    OC_OFFSET: tl.constexpr,
     KH: tl.constexpr,
     KW: tl.constexpr,
 ):
@@ -81,7 +82,7 @@ def _conv_fwd_kernel(
 
     ow = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
     ow_valid = ow < OW
-    oc = pid_oc * BLOCK_OC + tl.arange(0, BLOCK_OC)
+    oc = OC_OFFSET + pid_oc * BLOCK_OC + tl.arange(0, BLOCK_OC)
     oc_valid = oc < OC
     oc_c = tl.minimum(oc, OC - 1)
 
@@ -150,48 +151,56 @@ def _forward(shape, input, weight, bias):
         block_w = max(8, min(32, _p2(ow)))
     block_oc = min(32, _p2(oc))
     num_warps = 8 if (ow >= 64 and ic * kh * kw > 1) else 4
-    grid = (triton.cdiv(ow, block_w), triton.cdiv(oc, block_oc), batch * oh)
-    _conv_fwd_kernel[grid](
-        x,
-        wt,
-        bdev if bdev is not None else wt,
-        out,
-        batch,
-        ic,
-        h,
-        w,
-        oc,
-        oh,
-        ow,
-        ph,
-        pw,
-        sh,
-        sw,
-        x.stride(0),
-        x.stride(1),
-        x.stride(2),
-        x.stride(3),
-        wt.stride(0),
-        wt.stride(1),
-        wt.stride(2),
-        wt.stride(3),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        out.stride(3),
-        HAS_BIAS=(bdev is not None),
-        # The compensated path is what makes the wide-channel correctness cases
-        # pass, but its correction term turns a one-tap infinite product and a
-        # stride-2 overflow into NaN where the oracle reports +-inf, so it is
-        # engaged only where the contraction actually has rounding error to
-        # recover (see the generic implementation's module docstring).
-        COMPENSATE=(sh == 1 and sw == 1 and ic * kh * kw > 1),
-        BLOCK_W=block_w,
-        BLOCK_OC=block_oc,
-        KH=kh,
-        KW=kw,
-        num_warps=num_warps,
-    )
+
+    def launch_forward(oc_offset, tile_oc):
+        grid = (
+            triton.cdiv(ow, block_w),
+            triton.cdiv(oc - oc_offset, tile_oc),
+            batch * oh,
+        )
+        _conv_fwd_kernel[grid](
+            x,
+            wt,
+            bdev if bdev is not None else wt,
+            out,
+            batch,
+            ic,
+            h,
+            w,
+            oc,
+            oh,
+            ow,
+            ph,
+            pw,
+            sh,
+            sw,
+            x.stride(0),
+            x.stride(1),
+            x.stride(2),
+            x.stride(3),
+            wt.stride(0),
+            wt.stride(1),
+            wt.stride(2),
+            wt.stride(3),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            HAS_BIAS=(bdev is not None),
+            COMPENSATE=(sh == 1 and sw == 1 and ic * kh * kw > 1),
+            BLOCK_W=block_w,
+            BLOCK_OC=tile_oc,
+            OC_OFFSET=oc_offset,
+            KH=kh,
+            KW=kw,
+            num_warps=num_warps,
+        )
+
+    full_oc = (oc // block_oc) * block_oc
+    if full_oc > 0:
+        launch_forward(0, block_oc)
+    if full_oc < oc:
+        launch_forward(full_oc, 1)
     return out
 
 
