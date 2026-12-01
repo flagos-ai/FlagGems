@@ -50,9 +50,24 @@ def test_accuracy_fake_quantize_per_tensor_affine_cachemask_boundaries(scale):
         dtype=torch.float32,
         device=flag_gems.device,
     )
+    # Kunlunxin XPU native implements fake quantize of non-finite inputs
+    # (NaN / +/-inf) by quantizing them to zero, while the CPU reference clamps
+    # them into [quant_min, quant_max] (NaN lands on quant_min).  The kernel
+    # mirrors the device native (see NONFINITE_FIX in
+    # src/flag_gems/ops/fake_quantize_per_tensor_affine_cachemask.py), so use
+    # the on-device native as the oracle there even under --ref cpu.
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_input = input
+    else:
+        ref_input = utils.to_reference(input)
     ref_output, ref_mask = torch.ops.aten.fake_quantize_per_tensor_affine_cachemask(
-        utils.to_reference(input), scale, 0, -2, 2
+        ref_input, scale, 0, -2, 2
     )
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        # Compare on CPU when --ref cpu is requested (accuracy_utils.to_cpu
+        # follows the reference device); the device-native computation above
+        # stays the oracle, only its location changes.
+        ref_output, ref_mask = ref_output.to("cpu"), ref_mask.to("cpu")
 
     output, cachemask = flag_gems.fake_quantize_per_tensor_affine_cachemask(
         input, scale, 0, -2, 2

@@ -31,6 +31,7 @@ from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
 from ._embedding_bag_per_sample_weights_backward import (  # noqa: F401
     _embedding_bag_per_sample_weights_backward,
 )
+from ._embedding_bag_sparse_backward import _embedding_bag_sparse_backward  # noqa: F401
 from ._euclidean_dist import _euclidean_dist
 from ._fake_quantize_per_tensor_affine_cachemask_tensor_qparams import (  # noqa: F401
     _fake_quantize_per_tensor_affine_cachemask_tensor_qparams,
@@ -491,6 +492,10 @@ from .fake_quantize_per_channel_affine_cachemask_backward import (  # noqa: F401
 from .fake_quantize_per_tensor_affine import (  # noqa: F401
     fake_quantize_per_tensor_affine,
 )
+from .fake_quantize_per_tensor_affine_cachemask import (  # noqa: F401
+    fake_quantize_per_tensor_affine_cachemask,
+    fake_quantize_per_tensor_affine_cachemask_out,
+)
 from .fake_quantize_per_tensor_affine_cachemask_backward import (  # noqa: F401
     fake_quantize_per_tensor_affine_cachemask_backward,
 )
@@ -921,6 +926,10 @@ from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
+from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: F401
+    sparse_coo_tensor_with_dims_and_tensors,
+    sparse_coo_tensor_with_dims_and_tensors_out,
+)
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,
@@ -1165,6 +1174,7 @@ __all__ = [
     "_ctc_loss_out",
     "_dyn_quant_pack_4bit_weight",
     "_embedding_bag_dense_backward",
+    "_embedding_bag_sparse_backward",
     "_euclidean_dist",
     "_fake_quantize_learnable_per_channel_affine",
     "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
@@ -1567,7 +1577,9 @@ __all__ = [
     "fake_quantize_per_channel_affine_cachemask_backward",
     "fake_quantize_per_channel_affine_cachemask_out",
     "fake_quantize_per_tensor_affine",
+    "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_backward",
+    "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_alpha_dropout",
     "feature_alpha_dropout_",
     "feature_dropout",
