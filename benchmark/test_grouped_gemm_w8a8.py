@@ -177,7 +177,11 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         path = Path(shape_file_path or base.Config.shape_file)
         default = Path(__file__).with_name("core_shapes.yaml")
-        if path.resolve() == default.resolve():
+        # A captured export is a JSON file, while the per-backend shape tables
+        # selected through Config.shape_file (for example the enflame one) are
+        # YAML; only JSON exports may be parsed with json.loads.
+        is_yaml = path.suffix.lower() in (".yaml", ".yml")
+        if path.resolve() == default.resolve() or is_yaml:
             if flag_gems.vendor_name == "hygon":
                 pytest.skip(
                     "Hygon LightOp requires the prepared INT8 replay: "
@@ -310,7 +314,7 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
             )
             output = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
             return a, sa[:, None], b, sb[:, :, None], output, indices, lengths
-        if self.use_hygon:
+        if self.use_hygon or flag_gems.vendor_name == "enflame":
             lengths = torch.tensor(row["lengths"], dtype=torch.int32, device=a.device)
             indices = torch.repeat_interleave(
                 torch.arange(g, dtype=torch.int32, device=a.device),
@@ -318,9 +322,10 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
                 output_size=m,
             )
             output = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
-            self.hygon_native = HygonLightOpReference(
-                row["stage"], a, b, sa, sb, output, indices
-            )
+            if self.use_hygon:
+                self.hygon_native = HygonLightOpReference(
+                    row["stage"], a, b, sa, sb, output, indices
+                )
             return a, sa[:, None], b, sb[:, :, None], output, indices, lengths
         self.native_config = {"n_group": g}
         if dtype != torch.int8:
@@ -542,7 +547,7 @@ def test_grouped_gemm_w8a8():
             op_name="grouped_gemm_w8a8",
             torch_op=aten_int8_grouped_gemm_baseline,
             gems_op=flag_gems.grouped_gemm_w8a8,
-            dtypes=[torch.bfloat16],
+            dtypes=[torch.int8],
         )
     else:
         block_scaled = flag_gems.vendor_name == "nvidia"
