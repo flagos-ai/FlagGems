@@ -220,6 +220,7 @@ from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_ten
 from .conj_physical import conj_physical
 from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
+from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
@@ -609,6 +610,7 @@ __all__ = [
     "conj_physical",
     "conv2d",
     "conv_depthwise2d",
+    "conv_tbc",
     "conv_tbc_backward",
     "convolution_overrideable",
     "convolution_overrideable_out",
