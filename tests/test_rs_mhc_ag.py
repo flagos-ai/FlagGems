@@ -164,8 +164,21 @@ def sglang_mhc():
     if _SGL == "unset":
         os.environ.setdefault("SGLANG_PLUGINS", "none")
         try:
+            import types
+
+            from sglang.srt import server_args
             from sglang.srt.layers import mhc
             from sglang.srt.layers.deep_gemm_wrapper.entrypoint import tf32_hc_prenorm_gemm
+
+            try:
+                server_args.get_global_server_args()
+            except ValueError:
+                server_args.set_global_server_args_for_scheduler(
+                    types.SimpleNamespace(
+                        enable_dsa_prefill_context_parallel=False,
+                        dsa_prefill_cp_mode="round-robin-split",
+                    )
+                )
 
             _SGL = (mhc, tf32_hc_prenorm_gemm)
         except Exception as e:  # noqa: BLE001
@@ -414,6 +427,7 @@ def bench(comm, rank, W, device, T=MAX_TOKENS, iters=20, warmup=5):
     if rank == 0:
         nchan, G = comm.launch_shape(T)
         print(f"\nbench T={T} H={H} W={W} BM={comm.block_m} BK={comm.block_k} "
+              f"warps={comm.num_warps} NT={comm.nt} "
               f"grid={G} channels={nchan} rings={len(comm.rings)} timeouts={errs}")
         print(f"{'path':<32} {'median us':>10} {'p10':>9} {'p90':>9}")
         for k, (med, lo, hi) in res.items():
@@ -432,6 +446,7 @@ def main():
     ap.add_argument("--block-m", type=int, default=None, help="override to benchmark the non-split owner")
     ap.add_argument("--block-k", type=int, default=64)
     ap.add_argument("--max-groups", type=int, default=4)
+    ap.add_argument("--num-warps", type=int, default=None)
     args = ap.parse_args()
     if args.torch_ref_only:
         global _SGL
@@ -451,6 +466,7 @@ def main():
     comm = fused_rs_mhc_prenorm_big_ag(
         dist.group.WORLD, device, MAX_TOKENS, H, cpu_group=cpu, rings=rings,
         block_m=args.block_m, block_k=args.block_k, max_groups=args.max_groups,
+        num_warps=args.num_warps,
     )
     rep = Report(device)
     checks = [("6.1", check_d), ("6.2", check_layout), ("6.3", check_fixed_d), ("6.4", check_e2e)]

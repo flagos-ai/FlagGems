@@ -45,17 +45,13 @@ import triton.language as tl
 
 from flag_gems.fused.fused_rs_norm_ag import (
     _bulk_st,
-    _ld,
     _ld_hi,
     _ld_lo,
-    _ldv,
     _ldv_hi,
     _ldv_lo,
-    _pack,
     _rbulk_st,
     _RingComm,
     _signal,
-    _unpack,
     _wait,
     build_bulk_lib,
     install_bulk_ir_fix,
@@ -73,40 +69,193 @@ _FN_ORDER = list(range(2 * HC, MIX)) + list(range(2 * HC))
 
 
 @triton.jit
-def _bf16_round(x):
-    lo, hi = _pack(x)
-    return _unpack(lo, hi)
+def _bf16_round_f32(x):
+    return x.to(tl.bfloat16).to(tl.float32)
 
 
 @triton.jit
-def _post_row(slot, xp, rp, post_ptr, comb_ptr, lr, rb, lane):
+def _unpack_u32(w):
+    # int32 holding 2 bf16 -> (f0, f1) fp32 without tl.join (avoids smem convert_layout)
+    return (w << 16).to(tl.float32, bitcast=True), (w & -65536).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _pack_u32(f0, f1):
+    lo = f0.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF
+    hi = f1.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16
+    return lo | hi
+
+
+@triton.jit
+def _pack_u64(w0, w1):
+    return (w0.to(tl.int64) & 0xFFFFFFFF) | (w1.to(tl.int64) << 32)
+
+
+@triton.jit
+def _add_bf16_u32(a_u32, b_u32):
+    a0, a1 = _unpack_u32(a_u32)
+    b0, b1 = _unpack_u32(b_u32)
+    return _pack_u32(a0 + b0, a1 + b1)
+
+
+@triton.jit
+def _add_bulk_pair(a_lo, a_hi, b_lo, b_hi):
+    c0 = _add_bf16_u32(a_lo.to(tl.int32), b_lo.to(tl.int32))
+    c1 = _add_bf16_u32((a_lo >> 32).to(tl.int32), (b_lo >> 32).to(tl.int32))
+    c2 = _add_bf16_u32(a_hi.to(tl.int32), b_hi.to(tl.int32))
+    c3 = _add_bf16_u32((a_hi >> 32).to(tl.int32), (b_hi >> 32).to(tl.int32))
+    return _pack_u64(c0, c1), _pack_u64(c2, c3)
+
+
+@triton.jit
+def _post_word(dw, w0, w1, w2, w3, pj, c0, c1, c2, c3):
+    d0, d1 = _unpack_u32(dw)
+    r00, r01 = _unpack_u32(w0)
+    r10, r11 = _unpack_u32(w1)
+    r20, r21 = _unpack_u32(w2)
+    r30, r31 = _unpack_u32(w3)
+    n0 = pj * d0 + c0 * r00 + c1 * r10 + c2 * r20 + c3 * r30
+    n1 = pj * d1 + c0 * r01 + c1 * r11 + c2 * r21 + c3 * r31
+    return _pack_u32(n0, n1)
+
+
+@triton.jit
+def _post_row(
+    slot, xp, rp, post_ptr, comb_ptr, lr, rb, lane, V: tl.constexpr, NT: tl.constexpr
+):
     """Step A for one row: returns nothing, writes the 4 new streams over the old ones."""
-    d = _bf16_round(_ldv(slot + lane) + _ld(xp + lane))
-    r0 = _ld(rp + lane)
-    r1 = _ld(rp + rb + lane)
-    r2 = _ld(rp + 2 * rb + lane)
-    r3 = _ld(rp + 3 * rb + lane)
     pb = post_ptr + lr * 4
     cb = comb_ptr + lr * 16
-    for j in tl.static_range(4):
-        nj = tl.load(pb + j) * d
-        nj += tl.load(cb + j) * r0
-        nj += tl.load(cb + 4 + j) * r1
-        nj += tl.load(cb + 8 + j) * r2
-        nj += tl.load(cb + 12 + j) * r3
-        lo, hi = _pack(nj)
-        _bulk_st(rp + j * rb + lane, lo, hi)
+    step: tl.constexpr = V * 16
+    for t in tl.static_range(NT):
+        o = t * step + lane
+        d_lo, d_hi = _add_bulk_pair(_ldv_lo(slot + o), _ldv_hi(slot + o), _ld_lo(xp + o), _ld_hi(xp + o))
+        r0_lo, r0_hi = _ld_lo(rp + o), _ld_hi(rp + o)
+        r1_lo, r1_hi = _ld_lo(rp + rb + o), _ld_hi(rp + rb + o)
+        r2_lo, r2_hi = _ld_lo(rp + 2 * rb + o), _ld_hi(rp + 2 * rb + o)
+        r3_lo, r3_hi = _ld_lo(rp + 3 * rb + o), _ld_hi(rp + 3 * rb + o)
+        d0, d1 = d_lo.to(tl.int32), (d_lo >> 32).to(tl.int32)
+        d2, d3 = d_hi.to(tl.int32), (d_hi >> 32).to(tl.int32)
+        u00, u01 = r0_lo.to(tl.int32), (r0_lo >> 32).to(tl.int32)
+        u02, u03 = r0_hi.to(tl.int32), (r0_hi >> 32).to(tl.int32)
+        u10, u11 = r1_lo.to(tl.int32), (r1_lo >> 32).to(tl.int32)
+        u12, u13 = r1_hi.to(tl.int32), (r1_hi >> 32).to(tl.int32)
+        u20, u21 = r2_lo.to(tl.int32), (r2_lo >> 32).to(tl.int32)
+        u22, u23 = r2_hi.to(tl.int32), (r2_hi >> 32).to(tl.int32)
+        u30, u31 = r3_lo.to(tl.int32), (r3_lo >> 32).to(tl.int32)
+        u32, u33 = r3_hi.to(tl.int32), (r3_hi >> 32).to(tl.int32)
+        for j in tl.static_range(4):
+            pj = tl.load(pb + j)
+            c0 = tl.load(cb + j)
+            c1 = tl.load(cb + 4 + j)
+            c2 = tl.load(cb + 8 + j)
+            c3 = tl.load(cb + 12 + j)
+            w0 = _post_word(d0, u00, u10, u20, u30, pj, c0, c1, c2, c3)
+            w1 = _post_word(d1, u01, u11, u21, u31, pj, c0, c1, c2, c3)
+            w2 = _post_word(d2, u02, u12, u22, u32, pj, c0, c1, c2, c3)
+            w3 = _post_word(d3, u03, u13, u23, u33, pj, c0, c1, c2, c3)
+            _bulk_st(rp + j * rb + o, _pack_u64(w0, w1), _pack_u64(w2, w3))
 
 
 @triton.jit
-def _y_row(rp, w_addr, rb, lane, p0, p1, p2, p3, H: tl.constexpr, norm_eps):
-    """Step C for one row: returns y as (lo, hi) bulk words."""
-    z = p0 * _ld(rp + lane)
-    z += p1 * _ld(rp + rb + lane)
-    z += p2 * _ld(rp + 2 * rb + lane)
-    z += p3 * _ld(rp + 3 * rb + lane)
-    inv = tl.rsqrt(tl.sum(z * z) / H + norm_eps)
-    return _pack(_bf16_round(z) * inv * _ld(w_addr + lane))
+def _y_word(w0, w1, w2, w3, p0, p1, p2, p3):
+    a0, a1 = _unpack_u32(w0)
+    b0, b1 = _unpack_u32(w1)
+    c0, c1 = _unpack_u32(w2)
+    d0, d1 = _unpack_u32(w3)
+    z0 = p0 * a0 + p1 * b0 + p2 * c0 + p3 * d0
+    z1 = p0 * a1 + p1 * b1 + p2 * c1 + p3 * d1
+    return z0 * z0 + z1 * z1, _pack_u32(z0, z1)
+
+
+@triton.jit
+def _y_seg(rp, rb, o, p0, p1, p2, p3):
+    r0_lo, r0_hi = _ld_lo(rp + o), _ld_hi(rp + o)
+    r1_lo, r1_hi = _ld_lo(rp + rb + o), _ld_hi(rp + rb + o)
+    r2_lo, r2_hi = _ld_lo(rp + 2 * rb + o), _ld_hi(rp + 2 * rb + o)
+    r3_lo, r3_hi = _ld_lo(rp + 3 * rb + o), _ld_hi(rp + 3 * rb + o)
+    s0, z0 = _y_word(r0_lo.to(tl.int32), r1_lo.to(tl.int32), r2_lo.to(tl.int32), r3_lo.to(tl.int32), p0, p1, p2, p3)
+    s1, z1 = _y_word((r0_lo >> 32).to(tl.int32), (r1_lo >> 32).to(tl.int32),
+                     (r2_lo >> 32).to(tl.int32), (r3_lo >> 32).to(tl.int32), p0, p1, p2, p3)
+    s2, z2 = _y_word(r0_hi.to(tl.int32), r1_hi.to(tl.int32), r2_hi.to(tl.int32), r3_hi.to(tl.int32), p0, p1, p2, p3)
+    s3, z3 = _y_word((r0_hi >> 32).to(tl.int32), (r1_hi >> 32).to(tl.int32),
+                     (r2_hi >> 32).to(tl.int32), (r3_hi >> 32).to(tl.int32), p0, p1, p2, p3)
+    return (s0 + s1) + (s2 + s3), _pack_u64(z0, z1), _pack_u64(z2, z3)
+
+
+@triton.jit
+def _y_scale_word(zw, ww, inv):
+    z0, z1 = _unpack_u32(zw)
+    w0, w1 = _unpack_u32(ww)
+    return _pack_u32(z0 * inv * w0, z1 * inv * w1)
+
+
+@triton.jit
+def _y_emit(z_lo, z_hi, inv, w_addr, out_row, ag_row, o):
+    w_lo, w_hi = _ld_lo(w_addr + o), _ld_hi(w_addr + o)
+    y0 = _y_scale_word(z_lo.to(tl.int32), w_lo.to(tl.int32), inv)
+    y1 = _y_scale_word((z_lo >> 32).to(tl.int32), (w_lo >> 32).to(tl.int32), inv)
+    y2 = _y_scale_word(z_hi.to(tl.int32), w_hi.to(tl.int32), inv)
+    y3 = _y_scale_word((z_hi >> 32).to(tl.int32), (w_hi >> 32).to(tl.int32), inv)
+    lo, hi = _pack_u64(y0, y1), _pack_u64(y2, y3)
+    _bulk_st(out_row + o, lo, hi)
+    _rbulk_st(ag_row + o, lo, hi)
+
+
+@triton.jit
+def _y_row(
+    rp,
+    w_addr,
+    out_row,
+    ag_row,
+    rb,
+    lane,
+    p0,
+    p1,
+    p2,
+    p3,
+    H: tl.constexpr,
+    V: tl.constexpr,
+    NT: tl.constexpr,
+    norm_eps,
+):
+    """Step C for one row: weighted sum + RMSNorm, written to local out and succ AG slot."""
+    step: tl.constexpr = V * 16
+    if NT == 1:
+        sq_v, lo0, hi0 = _y_seg(rp, rb, lane, p0, p1, p2, p3)
+        inv = tl.rsqrt(tl.sum(sq_v) / H + norm_eps)
+        _y_emit(lo0, hi0, inv, w_addr, out_row, ag_row, lane)
+    elif NT == 2:
+        sq_v, lo0, hi0 = _y_seg(rp, rb, lane, p0, p1, p2, p3)
+        sq1, lo1, hi1 = _y_seg(rp, rb, step + lane, p0, p1, p2, p3)
+        sq_v += sq1
+        inv = tl.rsqrt(tl.sum(sq_v) / H + norm_eps)
+        _y_emit(lo0, hi0, inv, w_addr, out_row, ag_row, lane)
+        _y_emit(lo1, hi1, inv, w_addr, out_row, ag_row, step + lane)
+    elif NT == 4:
+        sq_v, lo0, hi0 = _y_seg(rp, rb, lane, p0, p1, p2, p3)
+        sq1, lo1, hi1 = _y_seg(rp, rb, step + lane, p0, p1, p2, p3)
+        sq_v += sq1
+        sq2, lo2, hi2 = _y_seg(rp, rb, 2 * step + lane, p0, p1, p2, p3)
+        sq_v += sq2
+        sq3, lo3, hi3 = _y_seg(rp, rb, 3 * step + lane, p0, p1, p2, p3)
+        sq_v += sq3
+        inv = tl.rsqrt(tl.sum(sq_v) / H + norm_eps)
+        _y_emit(lo0, hi0, inv, w_addr, out_row, ag_row, lane)
+        _y_emit(lo1, hi1, inv, w_addr, out_row, ag_row, step + lane)
+        _y_emit(lo2, hi2, inv, w_addr, out_row, ag_row, 2 * step + lane)
+        _y_emit(lo3, hi3, inv, w_addr, out_row, ag_row, 3 * step + lane)
+    else:
+        sq_v = tl.zeros((V,), dtype=tl.float32)
+        for t in tl.static_range(NT):
+            o = t * step + lane
+            sq_t, _, _ = _y_seg(rp, rb, o, p0, p1, p2, p3)
+            sq_v += sq_t
+        inv = tl.rsqrt(tl.sum(sq_v) / H + norm_eps)
+        for t in tl.static_range(NT):
+            o = t * step + lane
+            _, z_lo, z_hi = _y_seg(rp, rb, o, p0, p1, p2, p3)
+            _y_emit(z_lo, z_hi, inv, w_addr, out_row, ag_row, o)
 
 
 @triton.jit
@@ -175,7 +324,8 @@ def rs_mhc_ag_ring_bulk_kernel(
     max_spin,
     WORLD: tl.constexpr,
     H: tl.constexpr,
-    V: tl.constexpr,  # threads per program; a row of H bf16 is exactly V * 16B
+    V: tl.constexpr,  # threads per program (one 16B per thread); a row of H bf16 is NT tiles of V * 16B
+    NT: tl.constexpr,
     BM: tl.constexpr,
     BK: tl.constexpr,
     REPEAT: tl.constexpr,
@@ -187,6 +337,7 @@ def rs_mhc_ag_ring_bulk_kernel(
     G = tl.num_programs(0)
     lane = ((tl.arange(0, V) // 32) * 512).to(tl.int64)
     rb: tl.constexpr = H * 2  # bytes of one stream row
+    step: tl.constexpr = V * 16  # bytes of one bulk tile across all warps
     sb = slot_bytes.to(tl.int64)
 
     c = pid % nchan
@@ -204,8 +355,12 @@ def rs_mhc_ag_ring_bulk_kernel(
     n = tl.minimum((k + 1) * chunk, num_tokens) - b
     for t in range(pid, tl.cdiv(n, BM), G):
         for lr in range(t * BM, tl.minimum(t * BM + BM, n)):
-            xp = x_addr + (b + lr).to(tl.int64) * rb + lane
-            _rbulk_st(nxt + lr.to(tl.int64) * rb + lane, _ld_lo(xp), _ld_hi(xp))
+            g = (b + lr).to(tl.int64) * rb
+            row = lr.to(tl.int64) * rb
+            for j in tl.static_range(NT):
+                o = j * step + lane
+                xp = x_addr + g + o
+                _rbulk_st(nxt + row + o, _ld_lo(xp), _ld_hi(xp))
     _signal(succ_flag, fbase + 1)
 
     # RS steps 1 .. W-2: add my partial sums to the received chunk, pass it on
@@ -216,10 +371,15 @@ def rs_mhc_ag_ring_bulk_kernel(
         n = tl.minimum((k + 1) * chunk, num_tokens) - b
         for t in range(pid, tl.cdiv(n, BM), G):
             for lr in range(t * BM, tl.minimum(t * BM + BM, n)):
-                o = lr.to(tl.int64) * rb + lane
-                acc = _ldv(mine + (s - 1) * sb + o) + _ld(x_addr + (b + lr).to(tl.int64) * rb + lane)
-                lo, hi = _pack(acc)
-                _rbulk_st(nxt + s * sb + o, lo, hi)
+                g = (b + lr).to(tl.int64) * rb
+                row = lr.to(tl.int64) * rb
+                for j in tl.static_range(NT):
+                    seg = j * step + lane
+                    o = row + seg
+                    src = mine + (s - 1) * sb + o
+                    xp = x_addr + g + seg
+                    lo, hi = _add_bulk_pair(_ldv_lo(src), _ldv_hi(src), _ld_lo(xp), _ld_hi(xp))
+                    _rbulk_st(nxt + s * sb + o, lo, hi)
         _signal(succ_flag, fbase + s + 1)
 
     # owner: the last hop brings the sum of the other W - 1 ranks of my rows
@@ -239,16 +399,21 @@ def rs_mhc_ag_ring_bulk_kernel(
         r1 = tl.minimum(r0 + BM, mn)
         if D_ONLY:
             for lr in range(r0, r1):
-                o = lr.to(tl.int64) * rb + lane
-                lo, hi = _pack(_ldv(last + o) + _ld(x_addr + (mb + lr).to(tl.int64) * rb + lane))
-                _bulk_st(out_addr + (mb + lr).to(tl.int64) * rb + lane, lo, hi)
-                _rbulk_st(ag + o, lo, hi)
+                g = (mb + lr).to(tl.int64) * rb
+                row = lr.to(tl.int64) * rb
+                for j in tl.static_range(NT):
+                    seg = j * step + lane
+                    o = row + seg
+                    xp = x_addr + g + seg
+                    lo, hi = _add_bulk_pair(_ldv_lo(last + o), _ldv_hi(last + o), _ld_lo(xp), _ld_hi(xp))
+                    _bulk_st(out_addr + g + seg, lo, hi)
+                    _rbulk_st(ag + o, lo, hi)
         else:
             # A: mhc_post, the 4 new streams replace the old ones row by row
             for lr in range(r0, r1):
                 rp = res_addr + lr.to(tl.int64) * 4 * rb
                 xp = x_addr + (mb + lr).to(tl.int64) * rb
-                _post_row(last + lr.to(tl.int64) * rb, xp, rp, post_ptr, comb_ptr, lr, rb, lane)
+                _post_row(last + lr.to(tl.int64) * rb, xp, rp, post_ptr, comb_ptr, lr, rb, lane, V, NT)
             if SPLITS > 1:
                 _group_ready(post_ready, tile, split, fbase + 1, SPLITS)
             else:
@@ -313,10 +478,10 @@ def rs_mhc_ag_ring_bulk_kernel(
                 p1 = tl.sum(tl.sum(tl.where(i4[None, :] == 1, pr, 0.0), 1), 0)
                 p2 = tl.sum(tl.sum(tl.where(i4[None, :] == 2, pr, 0.0), 1), 0)
                 p3 = tl.sum(tl.sum(tl.where(i4[None, :] == 3, pr, 0.0), 1), 0)
-                rp = res_addr + lr.to(tl.int64) * 4 * rb
-                lo, hi = _y_row(rp, w_addr, rb, lane, p0, p1, p2, p3, H, norm_eps)
-                _bulk_st(out_addr + (mb + lr).to(tl.int64) * rb + lane, lo, hi)
-                _rbulk_st(ag + lr.to(tl.int64) * rb + lane, lo, hi)
+                row = lr.to(tl.int64) * rb
+                rp = res_addr + row * 4
+                out_row = out_addr + (mb + lr).to(tl.int64) * rb
+                _y_row(rp, w_addr, out_row, ag + row, rb, lane, p0, p1, p2, p3, H, V, NT, norm_eps)
     _signal(succ_flag, fbase + WORLD)
 
     # AG steps: chunk order[p - t] arrives in slot W - 2 + t; keep it, pass it on
@@ -327,14 +492,18 @@ def rs_mhc_ag_ring_bulk_kernel(
         n = tl.minimum((k + 1) * chunk, num_tokens) - b
         for tt in range(pid, tl.cdiv(n, BM), G):
             for lr in range(tt * BM, tl.minimum(tt * BM + BM, n)):
-                o = lr.to(tl.int64) * rb + lane
-                dst = out_addr + (b + lr).to(tl.int64) * rb + lane
-                src = mine + (WORLD - 2 + t) * sb + o
-                lo = _ldv_lo(src)
-                hi = _ldv_hi(src)
-                _bulk_st(dst, lo, hi)
-                if t < WORLD - 1:
-                    _rbulk_st(nxt + (WORLD - 1 + t) * sb + o, lo, hi)
+                g = (b + lr).to(tl.int64) * rb
+                row = lr.to(tl.int64) * rb
+                for j in tl.static_range(NT):
+                    seg = j * step + lane
+                    o = row + seg
+                    dst = out_addr + g + seg
+                    src = mine + (WORLD - 2 + t) * sb + o
+                    lo = _ldv_lo(src)
+                    hi = _ldv_hi(src)
+                    _bulk_st(dst, lo, hi)
+                    if t < WORLD - 1:
+                        _rbulk_st(nxt + (WORLD - 1 + t) * sb + o, lo, hi)
         if t < WORLD - 1:
             _signal(succ_flag, fbase + WORLD + t)
 
@@ -391,17 +560,24 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
         block_m: Optional[int] = None,
         block_k: int = 64,
         max_groups: int = 4,
+        num_warps: Optional[int] = None,
     ):
         H, W = hidden_size, dist.get_world_size(group)
         nv = H // 8
-        if hc_mult != HC or H % 256 or nv & (nv - 1) or nv > 1024:
-            raise ValueError(f"needs hc_mult 4 and a row of H bf16 = one bulk tile, got {hc_mult} {H}")
+        if hc_mult != HC or H % 256:
+            raise ValueError(f"needs hc_mult 4 and H % 256 == 0 (bulk rows), got {hc_mult} {H}")
         self.hidden_size = H
         self.max_tokens = max_tokens
         # An explicit BM retains the independent-tile configuration for A/B tests.
         self.splits = 16 if block_m is None and H == 4096 else 1
         self.block_m = block_m or (8 if self.splits > 1 else 16)
         self.block_k = block_k
+        default_warps = SPLIT_WARPS if self.splits > 1 else min(1024, nv & -nv) // 32
+        self.num_warps = default_warps if num_warps is None else num_warps
+        v = self.num_warps * 32
+        if self.num_warps < 1 or self.num_warps & (self.num_warps - 1) or v > 1024 or nv % v:
+            raise ValueError(f"num_warps={self.num_warps} does not tile H={H} into whole bulk warps")
+        self.nt = nv // v
         if max_groups < 1:
             raise ValueError("max_groups must be positive")
         self.max_groups = max_groups
@@ -461,7 +637,7 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
             if t.numel() and t.data_ptr() % 512:
                 raise ValueError("bulk tensors must be 512B aligned")
         slot_bytes = self.slot_elems * 2
-        V = H // 8
+        V = self.num_warps * 32
         with torch.cuda.device(x.device):
             self.last_kernel = rs_mhc_ag_ring_bulk_kernel[(grid,)](
                 x.data_ptr(), res.data_ptr(), w.data_ptr(), out.data_ptr(),
@@ -470,10 +646,10 @@ class fused_rs_mhc_prenorm_big_ag(_RingComm):
                 self.data_addrs, self.flag_ptrs, self.order, self.pos, self.err,
                 T, (T + W - 1) // W, slot_bytes, parity * (2 * W - 2) * slot_bytes,
                 self.rank, nchan, *eps, fbase, self.max_spin,
-                WORLD=W, H=H, V=V, BM=self.block_m, BK=self.block_k, REPEAT=repeat,
+                WORLD=W, H=H, V=V, NT=self.nt, BM=self.block_m, BK=self.block_k, REPEAT=repeat,
                 D_ONLY=d_only, DUMP=dump.numel() > 1,
                 SPLITS=self.splits,
-                num_warps=SPLIT_WARPS if self.splits > 1 else V // 32,
+                num_warps=self.num_warps,
                 launch_cooperative_grid=self.splits > 1, extern_libs={"ppubulk": self.bulk_lib},
             )
         return out
