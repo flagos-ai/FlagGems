@@ -134,6 +134,7 @@ from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
 from ._fused_moving_avg_obs_fq_helper import _fused_moving_avg_obs_fq_helper
+from ._fused_rms_norm_backward import _fused_rms_norm_backward
 from ._masked_scale import _masked_scale
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from ._upsample_bilinear2d_aa import _upsample_bilinear2d_aa
@@ -440,6 +441,7 @@ __all__ = [
     "_foreach_trunc_",
     "_functional_sym_constrain_range_for_size",
     "_fused_moving_avg_obs_fq_helper",
+    "_fused_rms_norm_backward",
     "_index_put_impl_",
     "_masked_scale",
     "_thnn_fused_lstm_cell_backward_impl",
