@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import device, torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -38,10 +39,27 @@ _MAX_GRID = 65535
 # Persistent grid: launch cost is ~0.46 us per program, so a few hundred
 # programs already saturate the device while a wider grid only adds dispatch.
 _GRID_CAP = 512
+# The wide tiles below are the GCU300 tune from #8497 ("Widen the GCU300
+# arctanh tiles"), measured on gcu:2. On NVIDIA the same constexprs blow up
+# ptxas: the while-loop body at BLOCK=131072 / num_warps=1 compiles to an
+# 11 MB PTX with ~170k registers and ptxas runs for many minutes per
+# (dtype, EVEN, LONG) variant -- the op-test shard times out on it. Other
+# backends therefore get a tile that compiles in under a second; GCU300
+# keeps its tuned geometry (GCU400 overrides this file entirely).
 _BLOCK_WIDE = 131072  # fp16 / bf16
 _BLOCK_NARROW = 65536  # fp32 / fp64
+_BLOCK_GENERIC = 4096
 _NUM_WARPS = 1
+_NUM_WARPS_GENERIC = 4
 _MIN_BLOCK = 1024
+
+
+def _launch_geometry(element_size):
+    """(BLOCK, num_warps) for a contiguous launch of this element width."""
+    if runtime.device.vendor_name == "enflame":
+        wide = _BLOCK_WIDE if element_size <= 2 else _BLOCK_NARROW
+        return wide, _NUM_WARPS
+    return _BLOCK_GENERIC, _NUM_WARPS_GENERIC
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -245,7 +263,7 @@ def _launch_arctanh(x: torch.Tensor, out: torch.Tensor):
     # The comparison runs in the input element type, so a 2-byte operand needs
     # the widening step while a 4-byte one does not.
     fp32_compute = x.dtype is not torch.float64
-    block = _BLOCK_WIDE if x.element_size() <= 2 else _BLOCK_NARROW
+    block, num_warps = _launch_geometry(x.element_size())
     if n < block:
         block = max(_MIN_BLOCK, triton.next_power_of_2(n))
     grid = (min(triton.cdiv(n, block), _GRID_CAP),)
@@ -253,7 +271,7 @@ def _launch_arctanh(x: torch.Tensor, out: torch.Tensor):
     dt = (x.dtype, out.dtype)
     _plan(
         (_arctanh_kernel, consts, grid, dt),
-        lambda: _launcher(_arctanh_kernel, grid, _NUM_WARPS, consts, dt),
+        lambda: _launcher(_arctanh_kernel, grid, num_warps, consts, dt),
     )(x, out, n)
     return out
 
