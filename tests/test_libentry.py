@@ -97,7 +97,8 @@ def not_raises(ExpectedException):
 def test_flagtune_environment_controls_operator_selection(monkeypatch):
     """Apply global and per-operator selection using each operator's capability."""
     monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
-    monkeypatch.delenv("FLAGTUNE_INCLUDE", raising=False)
+    monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
     monkeypatch.setenv("USE_FLAGTUNE", "0")
 
     assert flagtune_runtime_mod.flagtune_enabled("mm") is False
