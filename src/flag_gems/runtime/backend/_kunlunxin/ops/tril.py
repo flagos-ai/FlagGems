@@ -602,6 +602,82 @@ def _tril_mmask_get(M, N, diag, dtype, device):
 # ---- /v2 ------------------------------------------------------------------------------------
 
 
+# ---- integer bitmask AND path (2026-12-01) --------------------------------------------------
+# Zeroing the strict-upper part in place only needs `x & mask` (keep bits where
+# at/below the diagonal, clear them above). A precomputed all-ones/zero integer
+# mask of the same element width, applied through an integer *view* of the data,
+# is bandwidth-bound (no bf16 multiply, no vselect, no masked load), unlike a
+# float `x * factor` which is ~2.8x slower for bf16 on this backend. Works
+# uniformly for every integer/float dtype. For batched inputs the mask is the
+# small per-matrix buffer, reused across the batch (stays in cache).
+_BITMASK_VIEW = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+_TRIL_BITMASK_CACHE = {}
+_TRIL_BITMASK_CACHE_MAX = 8
+
+
+@triton.jit
+def _tril_bitmask_gen_kernel(
+    m_ptr,
+    n,
+    diag,
+    LOG2N: tl.constexpr,
+    NMASK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    keep = (offs & NMASK) <= ((offs >> LOG2N) + diag)
+    v = tl.where(keep, -1, 0).to(m_ptr.dtype.element_ty)
+    tl.store(m_ptr + offs, v, mask=offs < n)
+
+
+@triton.jit
+def _tril_flat_pow2_kernel_and(
+    in_ptr,
+    out_ptr,
+    m_ptr,
+    active_total,
+    MN,
+    BLOCK_SIZE: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pid_b = tl.program_id(1)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    base = pid_b * MN
+    m = tl.load(m_ptr + offsets)
+    if NEED_MASK:
+        mask = offsets < active_total
+        x = tl.load(in_ptr + base + offsets, mask=mask, other=0)
+        tl.store(out_ptr + base + offsets, x & m, mask=mask)
+    else:
+        x = tl.load(in_ptr + base + offsets)
+        tl.store(out_ptr + base + offsets, x & m)
+
+
+def _tril_bitmask_get(M, N, diag, view_dtype, device):
+    # Shape→mask cache (one-off generation, amortized out of the timing). The
+    # mask is padded to a 32768 multiple so the main kernel can load it unmasked:
+    # offsets stay < cdiv(M*N,BLOCK)*BLOCK <= n_pad, and the extra tail lanes only
+    # take part in masked-out ANDs and are never written back.
+    key = (M, N, diag, view_dtype)
+    buf = _TRIL_BITMASK_CACHE.get(key)
+    if buf is None or buf.device != device:
+        n = M * N
+        n_pad = ((n + 32767) // 32768) * 32768
+        buf = torch.empty(n_pad, dtype=view_dtype, device=device)
+        BLOCK = 16384
+        grid = (triton.cdiv(n, BLOCK),)
+        with torch_device_fn.device(device):
+            _tril_bitmask_gen_kernel[grid](
+                buf, n, diag, N.bit_length() - 1, N - 1, BLOCK, num_warps=4
+            )
+        while len(_TRIL_BITMASK_CACHE) >= _TRIL_BITMASK_CACHE_MAX:
+            _TRIL_BITMASK_CACHE.pop(next(iter(_TRIL_BITMASK_CACHE)))
+        _TRIL_BITMASK_CACHE[key] = buf
+    return buf
+
+
 @triton.jit
 def _tril_flat_pow2_batched_kernel(
     ptr,
@@ -926,13 +1002,23 @@ def _launch_v2_pow2(
     batch = input.numel() // MN
     rows = M if active_rows is None else active_rows
     active_total = rows * N
-    # A 32768-lane unmasked tile halves the tl.where (vselect) cost for fp16 by
-    # cutting register spill (probed 2026-09-05, dev6: fp16 [4096,4096] 0.46ms ->
-    # 0.26ms, [64,512,512] 0.45 -> 0.26, [1024,1024] 0.065 -> 0.046). fp32/bf16
-    # are unchanged and masked shapes (active_total % 32768 != 0) prefer the
-    # smaller tile, so only the fp16 unmasked case switches.
-    if input.dtype == torch.float16 and active_total % 32768 == 0:
+    # A masked load is ~2.5x slower than an unmasked one on this XPU, so when a
+    # band prefix covers most of the matrix we instead run one unmasked pass
+    # over the *whole* matrix (MN). The extra tail rows are entirely at/below
+    # the diagonal, so the mask factor is 1 there and the multiply is a no-op;
+    # the result is identical. Gated on MN being an exact multiple of the block
+    # so the whole launch is unmasked and stays in bounds.
+    if active_rows is not None and active_total * 2 >= MN and MN % _BLOCK_SIZE == 0:
+        active_total = MN
+    # A 32768-lane tile gives the best store bandwidth for 2-byte dtypes
+    # (fp16/bf16); 4-byte dtypes prefer the 16384 tile. Only switch when the
+    # range is an exact multiple so the launch stays unmasked.
+    if input.element_size() <= 2 and active_total % 32768 == 0:
         block_size = 32768
+    # Pick a tile that divides active_total so need_mask is False (unmasked) when
+    # the range is a whole multiple of a supported block.
+    if active_total % block_size != 0 and active_total % _BLOCK_SIZE == 0:
+        block_size = _BLOCK_SIZE
     grid = (triton.cdiv(active_total, block_size), batch)
     need_mask = active_total % block_size != 0
     if (
@@ -940,6 +1026,22 @@ def _launch_v2_pow2(
         and (active_rows is None or allow_mmask_band)
         and (N & (N - 1)) == 0
     ):
+        vd = _BITMASK_VIEW.get(input.element_size())
+        if vd is not None and input.is_contiguous() and out.is_contiguous():
+            msk = _tril_bitmask_get(M, N, int(diagonal), vd, input.device)
+            with torch_device_fn.device(input.device):
+                _tril_flat_pow2_kernel_and[grid](
+                    input.view(vd),
+                    out.view(vd),
+                    msk,
+                    active_total,
+                    MN,
+                    block_size,
+                    need_mask,
+                    num_warps=num_warps,
+                    buffer_size_limit=8192,
+                )
+            return out
         fac = _tril_mmask_get(M, N, int(diagonal), input.dtype, input.device)
         with torch_device_fn.device(input.device):
             _tril_flat_pow2_kernel_mmask[grid](
