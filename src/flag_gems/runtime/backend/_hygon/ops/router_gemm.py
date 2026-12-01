@@ -20,6 +20,8 @@ The host dispatch selects GEMV, shared-row GEMV, two-stage Split-K, or GEMM.
 FlagTune searches a bounded candidate set within the selected kernel family.
 """
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
@@ -37,6 +39,8 @@ _TUNE_OPTIONS = dict(policy="flagtune", flagtune_op_name="router_gemm", warmup=2
 
 def _benchmark_split_reduction(args, exception):
     if exception is None:
+        # Tuning may benchmark a caller-allocated workspace on a side stream.
+        args["P"].record_stream(torch_device_fn.current_stream())
         _launch_split_reduction(args["P"], args["OUT"], args["SK"])
 
 
@@ -189,28 +193,43 @@ def _router_vector_tile(
         num_n: tl.constexpr = (N + BN - 1) // BN
         pid_m = pid // num_n
         pid_n = pid % num_n
-    rows = pid_m * BM + tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
-    acc = tl.zeros((BM, BN, BK), tl.float32)
+    if BM == 1:
+        # Single-row tiles need less shared memory with a 2D accumulator.
+        acc = tl.zeros((BN, BK), tl.float32)
+    else:
+        rows = pid_m * BM + tl.arange(0, BM)
+        acc = tl.zeros((BM, BN, BK), tl.float32)
     for block in range(tl.cdiv(K, BK)):
         k = block * BK + offs_k
-        x = tl.load(
-            X + rows[:, None] * XM + k[None, :] * XK,
-            (rows[:, None] < M) & (k[None, :] < K),
-            0,
-        ).to(tl.float32)
+        if BM == 1:
+            x = tl.load(X + pid_m * XM + k * XK, (pid_m < M) & (k < K), 0).to(
+                tl.float32
+            )
+        else:
+            x = tl.load(
+                X + rows[:, None] * XM + k[None, :] * XK,
+                (rows[:, None] < M) & (k[None, :] < K),
+                0,
+            ).to(tl.float32)
         w = tl.load(
             W + cols[:, None] * WN + k[None, :] * WK,
             (cols[:, None] < N) & (k[None, :] < K),
             0,
         ).to(tl.float32)
-        acc = tl.fma(x[:, None, :], w[None, :, :], acc)
-    tl.store(
-        OUT + rows[:, None] * N + cols[None, :],
-        tl.sum(acc, 2),
-        (rows[:, None] < M) & (cols[None, :] < N),
-    )
+        if BM == 1:
+            acc = tl.fma(w, x[None, :], acc)
+        else:
+            acc = tl.fma(x[:, None, :], w[None, :, :], acc)
+    if BM == 1:
+        tl.store(OUT + pid_m * N + cols, tl.sum(acc, 1), (pid_m < M) & (cols < N))
+    else:
+        tl.store(
+            OUT + rows[:, None] * N + cols[None, :],
+            tl.sum(acc, 2),
+            (rows[:, None] < M) & (cols[None, :] < N),
+        )
 
 
 @libentry()
@@ -314,7 +333,7 @@ def _router_split_k(
     tl.store(P + (split * M + rows[:, None]) * N + cols[None, :], acc, mask)
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("router_gemm_hygon_split"),
     key=["M", "N", "K"],
@@ -340,7 +359,7 @@ def router_gemm_partial_kernel(
     _router_split_k(X, W, P, M, N, K, BM, BN, BK, SK)
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("router_gemm_hygon_split"),
     key=["M", "N", "K"],
@@ -384,7 +403,7 @@ def _reduce_router_slices(P, OUT, MN, SK: tl.constexpr, B: tl.constexpr):
     tl.store(OUT + offsets, total, offsets < MN)
 
 
-@libentry()
+@libentry(cache_binding=True)
 @triton.jit(do_not_specialize=["P", "OUT", "MN"])
 def router_gemm_reduce_kernel(P, OUT, MN, SK: tl.constexpr, B: tl.constexpr):
     _reduce_router_slices(P, OUT, MN, SK, B)
@@ -395,7 +414,7 @@ def _launch_split_reduction(partials, out, splits):
     router_gemm_reduce_kernel[(triton.cdiv(mn, 256),)](partials, out, mn, splits, 256)
 
 
-@libentry()
+@libentry(cache_binding=True)
 @libtuner(
     configs=runtime.get_tuned_config("router_gemm_hygon_aligned_split"),
     key=["m", "N", "K"],
@@ -437,25 +456,36 @@ def _use_aligned_split(m, n, k):
     )
 
 
-def _split_grid(meta):
-    # The tuner and LibEntry both evaluate this grid with the actual config
-    # before launching. A cold search can grow the buffer across candidates;
-    # a cached launch allocates only the selected number of FP32 planes.
-    m, n = meta["OUT"].shape
-    splits = meta["SK"]
-    partials = meta["P"]
-    if partials.numel():
-        # A previous tuning candidate can allocate this storage on another stream.
-        partials.record_stream(torch_device_fn.current_stream())
-    partials.resize_((splits, m, n))
-    return triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), splits
+@lru_cache(maxsize=256)
+def _split_launcher(kernel, device, dtype, m, n, k, *options):
+    # Cache only the last selected split count. Each call owns its workspace,
+    # and the actual config always determines the size before a kernel writes.
+    selected_splits = 0
 
+    def launch(x, weight, out):
+        nonlocal selected_splits
+        first_splits = selected_splits
+        partials = torch.empty((first_splits, m, n), device=device, dtype=torch.float32)
 
-def _launch_bf16_split(x, weight, out, m, n, k):
-    partials = torch.empty(0, device=x.device, dtype=torch.float32)
-    _, meta = _bf16_split_kernel[_split_grid](x, weight, partials, m, n, k, OUT=out)
-    _launch_split_reduction(partials, out, meta["SK"])
-    return out
+        def grid(meta):
+            nonlocal first_splits
+            splits = meta["SK"]
+            if splits != first_splits:
+                # Cold tuning can try several sizes and streams before the
+                # final launch. LibEntry passes the same tensor to each one.
+                workspace = meta["P"]
+                if workspace.numel():
+                    workspace.record_stream(torch_device_fn.current_stream())
+                workspace.resize_((splits, m, n))
+            first_splits = None
+            return triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), splits
+
+        _, meta = kernel[grid](x, weight, partials, m, n, k, *options, OUT=out)
+        selected_splits = meta["SK"]
+        _launch_split_reduction(partials, out, meta["SK"])
+        return out
+
+    return launch
 
 
 @triton.jit(do_not_specialize=["X", "W", "P", "M"])
@@ -643,26 +673,27 @@ def _router_fast(x, weight):
         and _use_aligned_split(m, n, k)
         and x.data_ptr() % 16 == weight.data_ptr() % 16 == 0
     ):
-        return _launch_bf16_split(x, weight, out, m, n, k)
+        return _split_launcher(_bf16_split_kernel, x.device, x.dtype, m, n, k)(
+            x, weight, out
+        )
 
     # Keep dimensions in LibEntry's dispatch key so every shape is tuned
     # independently. The framework also handles dtype, strides and mode changes.
     if contiguous and (
         (8 < m <= 274) or (4 < m <= 8 and n > 512) or (274 < m <= 2048 and n <= 512)
     ):
-        partials = torch.empty(0, device=x.device, dtype=torch.float32)
         if (x.dtype != torch.float32 and m <= 128 and m * n <= 65536) or (
             x.dtype == torch.float32 and m <= 64 and n <= 512
         ):
             aligned = x.data_ptr() % 16 == weight.data_ptr() % 16 == 0
-            _, meta = router_gemm_partial_generic_kernel[_split_grid](
-                x, weight, partials, m, n, k, aligned, OUT=out
+            launch = _split_launcher(
+                router_gemm_partial_generic_kernel, x.device, x.dtype, m, n, k, aligned
             )
         else:
-            _, meta = router_gemm_partial_kernel[_split_grid](
-                x, weight, partials, m, n, k, OUT=out
+            launch = _split_launcher(
+                router_gemm_partial_kernel, x.device, x.dtype, m, n, k
             )
-        _launch_split_reduction(partials, out, meta["SK"])
+        return launch(x, weight, out)
     elif contiguous and 4 < m <= 8 and n <= 512:
         router_gemm_shared_vector_kernel[
             lambda a: (triton.cdiv(m, a["BM"]) * triton.cdiv(n, a["BN"]),)
