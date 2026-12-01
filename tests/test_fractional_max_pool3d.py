@@ -85,5 +85,10 @@ def test_accuracy_fractional_max_pool3d(shape, kernel_size, output_size, dtype):
         s - k == k * (o - 1) or o == 1
         for s, k, o in zip(inp.shape[2:], k_sizes, o_sizes)
     )
-    if not (flag_gems.vendor_name != "kunlunxin" and dtype == torch.float16 and not exact_alpha):
+    skip_index_assert = (
+        flag_gems.vendor_name != "kunlunxin"
+        and dtype == torch.float16
+        and not exact_alpha
+    )
+    if not skip_index_assert:
         torch.testing.assert_close(res_indices.to(ref_indices.device), ref_indices)
