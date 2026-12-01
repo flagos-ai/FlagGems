@@ -123,6 +123,7 @@ from ._foreach_sub__List import _foreach_sub__List
 from ._foreach_sub__Scalar import _foreach_sub__Scalar
 from ._foreach_sub__ScalarList import _foreach_sub__ScalarList
 from ._foreach_sub_List import _foreach_sub_List
+from ._foreach_sub_Scalar import _foreach_sub_Scalar
 from ._foreach_tanh import _foreach_tanh
 from ._foreach_tanh_ import _foreach_tanh_
 from ._foreach_trunc_ import _foreach_trunc_
@@ -427,6 +428,7 @@ __all__ = [
     "_foreach_sub__Scalar",
     "_foreach_sub__ScalarList",
     "_foreach_sub_List",
+    "_foreach_sub_Scalar",
     "_foreach_tanh",
     "_foreach_tanh_",
     "_foreach_trunc_",
