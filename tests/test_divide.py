@@ -35,3 +35,48 @@ def test_divide(shape, dtype, caplog):
 
     assert f"{utils.gems_log_prefix(flag_gems.divide)} DIVIDE" in caplog.text
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.divide
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_divide_low_precision(shape, dtype):
+    # Native divide promotes int8/uint8 operands to float32; fp8 division is
+    # not implemented natively on CUDA ("div_true_cuda"), so the reference
+    # runs through float32 there.
+    if dtype in utils.BYTE_DTYPES:
+        if dtype == torch.uint8:
+            inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
+            inp2 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
+        else:
+            inp1 = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+            inp2 = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+            inp2 = torch.where(inp2 == 0, 1, inp2)
+        ref_inp1 = utils.to_reference(inp1, False)
+        ref_inp2 = utils.to_reference(inp2, False)
+
+        ref_out = torch.ops.aten.divide.Tensor(ref_inp1, ref_inp2)
+        res_out = flag_gems.divide(inp1, inp2)
+
+        assert res_out.dtype == torch.float32
+        utils.gems_assert_close(res_out, ref_out, torch.float32)
+    else:
+        inp1 = (
+            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            .clamp(-4, 4)
+            .to(dtype)
+        )
+        inp2 = (
+            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            .clamp(-4, 4)
+            .to(dtype)
+        )
+        inp2 = torch.where(inp2 == 0, 1, inp2)
+
+        ref_out = torch.div(
+            utils.to_reference(inp1.float()), utils.to_reference(inp2.float())
+        )
+        res_out = flag_gems.divide(inp1, inp2)
+
+        assert res_out.dtype == torch.float32
+        utils.gems_assert_close(res_out, ref_out, torch.float32)

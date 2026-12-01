@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from .accuracy_utils import (
+    BYTE_DTYPES,
     FLOAT_DTYPES,
     INT_DTYPES,
     gems_assert_close,
@@ -37,7 +38,10 @@ if QUICK_MODE:
 
 
 def _make_input(shape, dtype, device):
-    if dtype in INT_DTYPES:
+    if dtype == torch.uint8:
+        # uint8 cannot represent the negative side of the default range.
+        return torch.randint(0, 200, shape, dtype=dtype, device=device)
+    if dtype in INT_DTYPES or dtype in BYTE_DTYPES:
         if flag_gems.vendor_name == "cambricon":
             # Cambricon torch.randint currently does not support int8/int16 generation.
             return torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(device)
@@ -262,3 +266,17 @@ def test_diff_launch_boundaries():
     cpu = cpu.expand(1, 17, 65536).contiguous()
     actual = flag_gems.diff(cpu.to(flag_gems.device), n=3, dim=1)
     gems_assert_equal(actual.cpu(), torch.diff(cpu, n=3, dim=1))
+
+
+@pytest.mark.diff
+@pytest.mark.parametrize("shape", DIFF_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+@pytest.mark.parametrize("n", [1, 2])
+def test_diff_byte(shape, dtype, n):
+    # Native diff accepts int8/uint8 with wrap-around subtraction semantics;
+    # the FlagGems kernel matches it (verified against the native reference).
+    inp = _make_input(shape, dtype, flag_gems.device)
+    ref_inp = to_reference(inp)
+    ref_out = torch.diff(ref_inp, n=n)
+    res_out = flag_gems.diff(inp, n=n)
+    gems_assert_close(res_out, ref_out, dtype)
