@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
 from flag_gems.ops.hspmm import hspmm as default_hspmm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -155,13 +156,12 @@ def _run(mat1, mat2):
         )
 
     out_indices = indices[0].unsqueeze(0)
-    return torch.sparse_coo_tensor(
+    return flag_gems.sparse_coo_tensor(
         out_indices,
         out_values,
         (rows, n_cols),
         dtype=mat2.dtype,
         device=mat2.device,
-        check_invariants=False,
     )
 
 
