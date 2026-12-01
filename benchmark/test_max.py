@@ -70,8 +70,12 @@ def _max_backward_gems(inp, dim=None):
     return flag_gems.max_dim(inp, dim=dim).values
 
 
-@pytest.mark.max_backward
+# benchmark/conftest.py files the pass/fail outcome under the first operator
+# mark it iterates, so max_backward must be the innermost operator marker.
+# Otherwise the outcome lands under "max" while the per-dtype timings stay under
+# "max_backward", and tools/run_tests.py reports the op as NotFound.
 @pytest.mark.max
+@pytest.mark.max_backward
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
