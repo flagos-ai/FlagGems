@@ -118,8 +118,12 @@ def generate_index_copy_kernel(
             with code.indent():
                 code.writeline("j_off = j_start + tl.arange(0, BLOCK_INDEX)")
                 code.writeline("j_mask = j_off < index_numel")
-                code.writeline("j_idx = tl.load(index + j_off, mask=j_mask, other=-1).to(tl.int64)")
-                code.writeline("dup_later = (j_off[None, :] > dim_idx[:, None]) & (j_idx[None, :] == src_dim_idx[:, None]) & j_mask[None, :]")
+                code.writeline(
+                    "j_idx = tl.load(index + j_off, mask=j_mask, other=-1).to(tl.int64)"
+                )
+                code.writeline(
+                    "dup_later = (j_off[None, :] > dim_idx[:, None]) & (j_idx[None, :] == src_dim_idx[:, None]) & j_mask[None, :]"
+                )
                 code.writeline("has_dup = tl.sum(dup_later.to(tl.int32), axis=1) > 0")
                 code.writeline("is_last = is_last & (~has_dup)")
 
