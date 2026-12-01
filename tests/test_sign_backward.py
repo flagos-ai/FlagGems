@@ -304,3 +304,37 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.sign
+@pytest.mark.sign_backward
+@pytest.mark.parametrize("shape", [(), (0,), (3, 5)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_sign_gradient_is_independent_and_writable(shape, strided):
+    x = torch.randn(shape, device=flag_gems.device)
+    if strided and x.ndim == 2:
+        x = x.t()
+    x.requires_grad_()
+    actual = torch.autograd.grad(flag_gems.sign(x), x, torch.ones_like(x))[0]
+    expected = torch.autograd.grad(torch.sign(x), x, torch.ones_like(x))[0]
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    actual.add_(1)
+    expected.add_(1)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+
+
+@pytest.mark.sign
+@pytest.mark.sign_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_sign_backward_does_not_retain_input_values(dtype):
+    x = torch.randn((3, 7), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    ref = x.detach().clone().requires_grad_()
+    actual = flag_gems.sign(x)
+    expected = torch.sign(ref)
+    with torch.no_grad():
+        x.add_(1)
+        ref.add_(1)
+    grad = torch.randn_like(actual)
+    got = torch.autograd.grad(actual, x, grad)[0]
+    want = torch.autograd.grad(expected, ref, grad)[0]
+    utils.gems_assert_equal(got, utils.to_reference(want))

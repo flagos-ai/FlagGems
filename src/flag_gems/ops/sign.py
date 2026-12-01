@@ -18,61 +18,11 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from triton import knobs
-from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 
-_CODE = {}
-
-
-class Launch:
-
-    def __init__(self, kernel, grid, constants, key, options=()):
-        self.kernel, self.grid, self.constants = (kernel, grid, constants)
-        self.key = (kernel, grid, constants, key, options)
-        self.options = dict(options)
-        self.run = _CODE.get(self.key)
-        self.device = (
-            key[0][0]
-            if isinstance(key[0], tuple)
-            else key[0] if isinstance(key[0], torch.device) else key[1]
-        )
-
-    def __call__(self, *pointers):
-        if self.run is None:
-            compiled = self.kernel[self.grid,](
-                *pointers, *self.constants, num_warps=4, **self.options
-            )
-            grid = (self.grid, 1, 1)
-            launch, function, metadata = (
-                compiled.run,
-                compiled.function,
-                compiled.packed_metadata,
-            )
-            device = self.device.index
-            constants = self.constants
-
-            def run(*current):
-                stream = driver.active.get_current_stream(device)
-                info = compiled.launch_metadata(grid, stream, *current, *constants)
-                launch(
-                    *grid,
-                    stream,
-                    function,
-                    metadata,
-                    info,
-                    knobs.runtime.launch_enter_hook,
-                    knobs.runtime.launch_exit_hook,
-                    *current,
-                    *constants,
-                )
-
-            self.run = run
-            _CODE[self.key] = run
-        else:
-            self.run(*pointers)
+_ZERO_CODE = {}
 
 
 @triton.jit
@@ -82,17 +32,30 @@ def _zero(OUT, N: tl.constexpr, B: tl.constexpr):
 
 
 def prepare_sign(x):
-    shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    launch = Launch(_zero, 1, (1, 256), (dtype, device))
+    dtype, device, n = (x.dtype, x.device, x.numel())
+    grid = (triton.cdiv(n, 1024), 1, 1)
+    key = (device, dtype, n)
+    launch = _ZERO_CODE.get(key)
+
+    def fill(out):
+        nonlocal launch
+        if launch is None:
+            compiled = _zero[grid](out, n, 1024)
+            launch = compiled[grid]
+            _ZERO_CODE[key] = launch
+        else:
+            launch(out, n, 1024)
 
     def backward(grad):
-        out = torch.empty_strided(shape, (0,) * len(shape), dtype=dtype, device=device)
+        # Retain executable code and metadata only; every VJP fills fresh,
+        # writable dense storage and the public launcher reads the current stream.
+        out = torch.empty_like(grad, memory_format=torch.contiguous_format)
         if n:
             if torch_device_fn.current_device() == device.index:
-                launch(out)
+                fill(out)
             else:
                 with torch_device_fn.device(device):
-                    launch(out)
+                    fill(out)
         return out
 
     return backward
@@ -161,8 +124,6 @@ class PointwiseBackwardFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, op, raw, params):
-        ctx.save_for_backward(x)
-        ctx.op, ctx.params = ("sign", params)
         ctx.prepared = prepare_sign(x)
         return raw(x, *params)
 
@@ -170,7 +131,6 @@ class PointwiseBackwardFunction(torch.autograd.Function):
     def backward(ctx, grad):
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad)
-        (_,) = ctx.saved_tensors
         return (ctx.prepared(grad), None, None, None)
 
 
@@ -297,4 +257,4 @@ def _sign_forward_impl(x: torch.Tensor):
     return _sign_impl(x, out)
 
 
-__all__ = ["sign", "sign_backward"]
+__all__ = ["sign", "sign_", "sign_backward", "sign_out"]
