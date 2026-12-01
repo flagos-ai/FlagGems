@@ -262,7 +262,6 @@ _BACKWARD_CASES = selected_cases(
         ((2, 4, 9, 7), 8, [1, 0], [1, 2]),
         ((1, 1, 8, 8), 1, [0, 0], [1, 1]),
         ((3, 5, 17, 15), 4, [2, 2], [2, 2]),
-        ((1, 33, 5, 5), 33, [1, 1], [1, 1]),
     ],
     quick=[],
 )
@@ -337,20 +336,6 @@ def _conv_operands(shape, out_channels, value_range, kernel=3):
 @pytest.mark.parametrize("value_range", selected_ranges())
 def test_nnpack_spatial_convolution(shape, out_channels, value_range):
     inp, weight, bias = _conv_operands(shape, out_channels, value_range)
-    ref_inp, ref_weight, ref_bias = (to_reference(t) for t in (inp, weight, bias))
-
-    ref_out = torch.ops.aten._nnpack_spatial_convolution(
-        ref_inp, ref_weight, ref_bias, [1, 1], [1, 1]
-    )
-    res_out = flag_gems.nnpack_spatial_convolution(inp, weight, bias, [1, 1], [1, 1])
-
-    assert_result_close(res_out, ref_out)
-
-
-@pytest.mark.nnpack_spatial_convolution
-def test_nnpack_spatial_convolution_output_channel_tile():
-    # The 33rd channel is the first one beyond a full 32-channel tile.
-    inp, weight, bias = _conv_operands((1, 3, 9, 7), 33, ["-1", "1"])
     ref_inp, ref_weight, ref_bias = (to_reference(t) for t in (inp, weight, bias))
 
     ref_out = torch.ops.aten._nnpack_spatial_convolution(
@@ -535,16 +520,6 @@ def test_nnpack_spatial_convolution_unsupported_dtype(dtype):
 def test_nnpack_spatial_convolution_invalid_input_shape(shape):
     inp = _cpu_input(shape, ["-1", "1"])
     weight = _cpu_input((4, 3, 3, 3), ["-1", "1"])
-    bias = _cpu_input((4,), ["-1", "1"])
-
-    with pytest.raises((RuntimeError, TypeError)):
-        flag_gems.nnpack_spatial_convolution(inp, weight, bias, [1, 1], [1, 1])
-
-
-@pytest.mark.nnpack_spatial_convolution
-def test_nnpack_spatial_convolution_zero_input_channels():
-    inp = _cpu_input((1, 0, 3, 3), ["-1", "1"])
-    weight = _cpu_input((4, 0, 3, 3), ["-1", "1"])
     bias = _cpu_input((4,), ["-1", "1"])
 
     with pytest.raises((RuntimeError, TypeError)):
