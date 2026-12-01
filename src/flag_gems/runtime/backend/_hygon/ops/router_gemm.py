@@ -458,13 +458,13 @@ def _use_aligned_split(m, n, k):
 
 @lru_cache(maxsize=256)
 def _split_launcher(kernel, device, dtype, m, n, k, *options):
-    # Cache only the last selected split count. Each call owns its workspace,
-    # and the actual config always determines the size before a kernel writes.
-    selected_splits = 0
+    # Keep the selected split count per tuning mode. Each call owns its
+    # workspace and verifies its size against the actual launch config.
+    splits_by_mode = {}
 
     def launch(x, weight, out):
-        nonlocal selected_splits
-        first_splits = selected_splits
+        mode = runtime.resolve_tuning_mode("router_gemm")
+        first_splits = splits_by_mode.get(mode, 0)
         partials = torch.empty((first_splits, m, n), device=device, dtype=torch.float32)
 
         def grid(meta):
@@ -476,12 +476,15 @@ def _split_launcher(kernel, device, dtype, m, n, k, *options):
                 workspace = meta["P"]
                 if workspace.numel():
                     workspace.record_stream(torch_device_fn.current_stream())
+                if first_splits is not None and first_splits > splits:
+                    # An invalidated hint must not retain oversized storage.
+                    workspace.set_()
                 workspace.resize_((splits, m, n))
             first_splits = None
             return triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), splits
 
         _, meta = kernel[grid](x, weight, partials, m, n, k, *options, OUT=out)
-        selected_splits = meta["SK"]
+        splits_by_mode[mode] = meta["SK"]
         _launch_split_reduction(partials, out, meta["SK"])
         return out
 
