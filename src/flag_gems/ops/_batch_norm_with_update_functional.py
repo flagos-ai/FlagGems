@@ -335,11 +335,15 @@ def _batch_norm_with_update_functional(
     M = N * L
 
     out = torch.empty(shape, device=x3.device, dtype=x3.dtype)
-    pack = torch.empty((4, C), device=x3.device, dtype=x3.dtype)
-    save_mean = pack[0]
-    save_invstd = pack[1]
-    running_mean_out = pack[2]
-    running_var_out = pack[3]
+    # ATen returns accumulation-dtype saved statistics (FP32 for Half/BFloat16,
+    # otherwise the input dtype); running stats keep the input dtype.
+    stats_dtype = (
+        torch.float32 if x3.dtype in (torch.float16, torch.bfloat16) else x3.dtype
+    )
+    save_mean = torch.empty((C,), device=x3.device, dtype=stats_dtype)
+    save_invstd = torch.empty((C,), device=x3.device, dtype=stats_dtype)
+    running_mean_out = torch.empty((C,), device=x3.device, dtype=x3.dtype)
+    running_var_out = torch.empty((C,), device=x3.device, dtype=x3.dtype)
 
     reserve = torch.empty((0,), dtype=torch.uint8, device=x3.device)
 
