@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">569 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">122<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">447<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">120<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">449<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_af8271e8e08e3b10_triton_version_utils_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:07 +0800
+            created at 2026-12-02 02:25 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -1545,8 +1545,8 @@
     <p class="pln"><span class="n"><a id="t1463" href="#t1463">1463</a></span><span class="t">        <span class="com"># Some CPU libdevice implementations expose rint but omit nearbyint.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1464" href="#t1464">1464</a></span><span class="t">        <span class="com"># FlagGems only needs their shared round-to-nearest-even value semantics.</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1465" href="#t1465">1465</a></span><span class="t">        <span class="key">if</span> <span class="nam">name</span> <span class="op">==</span> <span class="str">"nearbyint"</span> <span class="key">and</span> <span class="nam">hasattr</span><span class="op">(</span><span class="nam">module</span><span class="op">,</span> <span class="str">"rint"</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t1466" href="#t1466">1466</a></span><span class="t">            <span class="nam">setattr</span><span class="op">(</span><span class="nam">module</span><span class="op">,</span> <span class="nam">name</span><span class="op">,</span> <span class="nam">module</span><span class="op">.</span><span class="nam">rint</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t1467" href="#t1467">1467</a></span><span class="t">            <span class="key">continue</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t1466" href="#t1466">1466</a></span><span class="t">            <span class="nam">setattr</span><span class="op">(</span><span class="nam">module</span><span class="op">,</span> <span class="nam">name</span><span class="op">,</span> <span class="nam">module</span><span class="op">.</span><span class="nam">rint</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t1467" href="#t1467">1467</a></span><span class="t">            <span class="key">continue</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1468" href="#t1468">1468</a></span><span class="t">        <span class="com"># The HIP/AMD libdevice is the mirror case: it exposes nearbyint but not</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1469" href="#t1469">1469</a></span><span class="t">        <span class="com"># rint (which otherwise fails to lower). They share round-to-nearest-even.</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1470" href="#t1470">1470</a></span><span class="t">        <span class="key">if</span> <span class="nam">name</span> <span class="op">==</span> <span class="str">"rint"</span> <span class="key">and</span> <span class="nam">hasattr</span><span class="op">(</span><span class="nam">module</span><span class="op">,</span> <span class="str">"nearbyint"</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1800,7 +1800,7 @@
             <a class="nav" href="z_af8271e8e08e3b10_triton_version_utils_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:07 +0800
+            created at 2026-12-02 02:25 +0800
         </p>
     </div>
 </footer>

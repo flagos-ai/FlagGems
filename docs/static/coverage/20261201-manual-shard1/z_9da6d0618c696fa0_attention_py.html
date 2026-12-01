@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/attention.py: 17%</title>
+    <title>Coverage for src/flag_gems/ops/attention.py: 18%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>attention.py</b>:
-            <span class="pc_cov">17%</span>
+            <span class="pc_cov">18%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">446 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">76<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">370<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">80<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">366<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_avg_pool1d_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 15:54 +0800
+            created at 2026-12-02 02:13 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -982,7 +982,7 @@
     <p class="run"><span class="n"><a id="t900" href="#t900">900</a></span><span class="t">    <span class="nam">stage</span> <span class="op">=</span> <span class="num">3</span> <span class="key">if</span> <span class="nam">is_causal</span> <span class="key">else</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t901" href="#t901">901</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t902" href="#t902">902</a></span><span class="t">    <span class="key">if</span> <span class="nam">scale</span> <span class="key">is</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t903" href="#t903">903</a></span><span class="t">        <span class="nam">sm_scale</span> <span class="op">=</span> <span class="num">1.0</span> <span class="op">/</span> <span class="op">(</span><span class="nam">HEAD_DIM_K</span><span class="op">**</span><span class="num">0.5</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t903" href="#t903">903</a></span><span class="t">        <span class="nam">sm_scale</span> <span class="op">=</span> <span class="num">1.0</span> <span class="op">/</span> <span class="op">(</span><span class="nam">HEAD_DIM_K</span><span class="op">**</span><span class="num">0.5</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t904" href="#t904">904</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t905" href="#t905">905</a></span><span class="t">        <span class="nam">sm_scale</span> <span class="op">=</span> <span class="nam">scale</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t906" href="#t906">906</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -1023,11 +1023,11 @@
     <p class="run run2"><span class="n"><a id="t941" href="#t941">941</a></span><span class="t">            <span class="op">(</span><span class="nam">query</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">,</span> <span class="nam">q_head_num</span><span class="op">,</span> <span class="nam">query</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">2</span><span class="op">]</span><span class="op">,</span> <span class="nam">key</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">2</span><span class="op">]</span><span class="op">)</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t942" href="#t942">942</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t943" href="#t943">943</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t944" href="#t944">944</a></span><span class="t">        <span class="nam">HAS_ATTN_MASK</span> <span class="op">=</span> <span class="key">False</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t945" href="#t945">945</a></span><span class="t">        <span class="nam">stride_attn_mask_batch</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t946" href="#t946">946</a></span><span class="t">        <span class="nam">stride_attn_mask_head</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t947" href="#t947">947</a></span><span class="t">        <span class="nam">stride_attn_mask_q_seqlen</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t948" href="#t948">948</a></span><span class="t">        <span class="nam">stride_attn_mask_kv_seqlen</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t944" href="#t944">944</a></span><span class="t">        <span class="nam">HAS_ATTN_MASK</span> <span class="op">=</span> <span class="key">False</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t945" href="#t945">945</a></span><span class="t">        <span class="nam">stride_attn_mask_batch</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t946" href="#t946">946</a></span><span class="t">        <span class="nam">stride_attn_mask_head</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t947" href="#t947">947</a></span><span class="t">        <span class="nam">stride_attn_mask_q_seqlen</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t948" href="#t948">948</a></span><span class="t">        <span class="nam">stride_attn_mask_kv_seqlen</span> <span class="op">=</span> <span class="num">1</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t949" href="#t949">949</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t950" href="#t950">950</a></span><span class="t">    <span class="nam">M</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t951" href="#t951">951</a></span><span class="t">        <span class="op">(</span><span class="nam">query</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">,</span> <span class="nam">query</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">1</span><span class="op">]</span><span class="op">,</span> <span class="nam">query</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">2</span><span class="op">]</span><span class="op">)</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
@@ -1245,23 +1245,23 @@
     <p class="run run2"><span class="n"><a id="t1163" href="#t1163">1163</a></span><span class="t">        <span class="nam">scale</span><span class="op">=</span><span class="key">None</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1164" href="#t1164">1164</a></span><span class="t">        <span class="nam">enable_gqa</span><span class="op">=</span><span class="key">False</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1165" href="#t1165">1165</a></span><span class="t">    <span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1166" href="#t1166">1166</a></span><span class="t">        <span class="nam">sm_scale</span> <span class="op">=</span> <span class="nam">scale</span> <span class="key">if</span> <span class="nam">scale</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">else</span> <span class="num">1.0</span> <span class="op">/</span> <span class="op">(</span><span class="nam">key</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="op">-</span><span class="num">1</span><span class="op">]</span> <span class="op">**</span> <span class="num">0.5</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1167" href="#t1167">1167</a></span><span class="t">        <span class="nam">o</span><span class="op">,</span> <span class="nam">M</span> <span class="op">=</span> <span class="nam">scaled_dot_product_attention_forward</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1168" href="#t1168">1168</a></span><span class="t">            <span class="nam">query</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1169" href="#t1169">1169</a></span><span class="t">            <span class="nam">key</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1170" href="#t1170">1170</a></span><span class="t">            <span class="nam">value</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1171" href="#t1171">1171</a></span><span class="t">            <span class="nam">attn_mask</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1172" href="#t1172">1172</a></span><span class="t">            <span class="nam">dropout_p</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1173" href="#t1173">1173</a></span><span class="t">            <span class="nam">is_causal</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1174" href="#t1174">1174</a></span><span class="t">            <span class="nam">sm_scale</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1175" href="#t1175">1175</a></span><span class="t">            <span class="nam">enable_gqa</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1176" href="#t1176">1176</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1166" href="#t1166">1166</a></span><span class="t">        <span class="nam">sm_scale</span> <span class="op">=</span> <span class="nam">scale</span> <span class="key">if</span> <span class="nam">scale</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">else</span> <span class="num">1.0</span> <span class="op">/</span> <span class="op">(</span><span class="nam">key</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="op">-</span><span class="num">1</span><span class="op">]</span> <span class="op">**</span> <span class="num">0.5</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1167" href="#t1167">1167</a></span><span class="t">        <span class="nam">o</span><span class="op">,</span> <span class="nam">M</span> <span class="op">=</span> <span class="nam">scaled_dot_product_attention_forward</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1168" href="#t1168">1168</a></span><span class="t">            <span class="nam">query</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1169" href="#t1169">1169</a></span><span class="t">            <span class="nam">key</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1170" href="#t1170">1170</a></span><span class="t">            <span class="nam">value</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1171" href="#t1171">1171</a></span><span class="t">            <span class="nam">attn_mask</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1172" href="#t1172">1172</a></span><span class="t">            <span class="nam">dropout_p</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1173" href="#t1173">1173</a></span><span class="t">            <span class="nam">is_causal</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1174" href="#t1174">1174</a></span><span class="t">            <span class="nam">sm_scale</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1175" href="#t1175">1175</a></span><span class="t">            <span class="nam">enable_gqa</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1176" href="#t1176">1176</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1177" href="#t1177">1177</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1178" href="#t1178">1178</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">save_for_backward</span><span class="op">(</span><span class="nam">query</span><span class="op">,</span> <span class="nam">key</span><span class="op">,</span> <span class="nam">value</span><span class="op">,</span> <span class="nam">o</span><span class="op">,</span> <span class="nam">M</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1179" href="#t1179">1179</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">sm_scale</span> <span class="op">=</span> <span class="nam">sm_scale</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1180" href="#t1180">1180</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">causal</span> <span class="op">=</span> <span class="nam">is_causal</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1181" href="#t1181">1181</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">enable_gqa</span> <span class="op">=</span> <span class="nam">enable_gqa</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1182" href="#t1182">1182</a></span><span class="t">        <span class="key">return</span> <span class="nam">o</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1178" href="#t1178">1178</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">save_for_backward</span><span class="op">(</span><span class="nam">query</span><span class="op">,</span> <span class="nam">key</span><span class="op">,</span> <span class="nam">value</span><span class="op">,</span> <span class="nam">o</span><span class="op">,</span> <span class="nam">M</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1179" href="#t1179">1179</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">sm_scale</span> <span class="op">=</span> <span class="nam">sm_scale</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1180" href="#t1180">1180</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">causal</span> <span class="op">=</span> <span class="nam">is_causal</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1181" href="#t1181">1181</a></span><span class="t">        <span class="nam">ctx</span><span class="op">.</span><span class="nam">enable_gqa</span> <span class="op">=</span> <span class="nam">enable_gqa</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1182" href="#t1182">1182</a></span><span class="t">        <span class="key">return</span> <span class="nam">o</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1183" href="#t1183">1183</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1184" href="#t1184">1184</a></span><span class="t">    <span class="op">@</span><span class="nam">staticmethod</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1185" href="#t1185">1185</a></span><span class="t">    <span class="key">def</span> <span class="nam">backward</span><span class="op">(</span><span class="nam">ctx</span><span class="op">,</span> <span class="nam">do</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1295,16 +1295,16 @@
     <p class="run run2"><span class="n"><a id="t1213" href="#t1213">1213</a></span><span class="t">    <span class="nam">scale</span><span class="op">=</span><span class="key">None</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1214" href="#t1214">1214</a></span><span class="t">    <span class="nam">enable_gqa</span><span class="op">=</span><span class="key">False</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1215" href="#t1215">1215</a></span><span class="t"><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1216" href="#t1216">1216</a></span><span class="t">    <span class="key">return</span> <span class="nam">ScaleDotProductAttention</span><span class="op">.</span><span class="nam">apply</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1217" href="#t1217">1217</a></span><span class="t">        <span class="nam">query</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1218" href="#t1218">1218</a></span><span class="t">        <span class="nam">key</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1219" href="#t1219">1219</a></span><span class="t">        <span class="nam">value</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1220" href="#t1220">1220</a></span><span class="t">        <span class="nam">attn_mask</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1221" href="#t1221">1221</a></span><span class="t">        <span class="nam">dropout_p</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1222" href="#t1222">1222</a></span><span class="t">        <span class="nam">is_causal</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1223" href="#t1223">1223</a></span><span class="t">        <span class="nam">scale</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1224" href="#t1224">1224</a></span><span class="t">        <span class="nam">enable_gqa</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1225" href="#t1225">1225</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1216" href="#t1216">1216</a></span><span class="t">    <span class="key">return</span> <span class="nam">ScaleDotProductAttention</span><span class="op">.</span><span class="nam">apply</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1217" href="#t1217">1217</a></span><span class="t">        <span class="nam">query</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1218" href="#t1218">1218</a></span><span class="t">        <span class="nam">key</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1219" href="#t1219">1219</a></span><span class="t">        <span class="nam">value</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1220" href="#t1220">1220</a></span><span class="t">        <span class="nam">attn_mask</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1221" href="#t1221">1221</a></span><span class="t">        <span class="nam">dropout_p</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1222" href="#t1222">1222</a></span><span class="t">        <span class="nam">is_causal</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1223" href="#t1223">1223</a></span><span class="t">        <span class="nam">scale</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1224" href="#t1224">1224</a></span><span class="t">        <span class="nam">enable_gqa</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1225" href="#t1225">1225</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1226" href="#t1226">1226</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1227" href="#t1227">1227</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1228" href="#t1228">1228</a></span><span class="t"><span class="key">def</span> <span class="nam">flash_attention_forward</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
@@ -1786,7 +1786,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_avg_pool1d_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 15:54 +0800
+            created at 2026-12-02 02:13 +0800
         </p>
     </div>
 </footer>

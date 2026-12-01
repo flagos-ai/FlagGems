@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/nllloss.py: 15%</title>
+    <title>Coverage for src/flag_gems/ops/nllloss.py: 18%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>nllloss.py</b>:
-            <span class="pc_cov">15%</span>
+            <span class="pc_cov">18%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">376 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">55<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">321<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">66<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">310<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_nnpack_spatial_convolution_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 15:47 +0800
+            created at 2026-12-02 02:29 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -739,31 +739,31 @@
     <p class="run run2"><span class="n"><a id="t657" href="#t657">657</a></span><span class="t">    <span class="nam">ignore_index</span><span class="op">=</span><span class="op">-</span><span class="num">100</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t658" href="#t658">658</a></span><span class="t">    <span class="nam">total_weight</span><span class="op">=</span><span class="key">None</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t659" href="#t659">659</a></span><span class="t"><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t660" href="#t660">660</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS NLL_LOSS2D_BWD"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t661" href="#t661">661</a></span><span class="t">    <span class="nam">N</span><span class="op">,</span> <span class="nam">C</span><span class="op">,</span> <span class="nam">D1</span><span class="op">,</span> <span class="nam">D2</span> <span class="op">=</span> <span class="nam">self</span><span class="op">.</span><span class="nam">shape</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t662" href="#t662">662</a></span><span class="t">    <span class="nam">D</span> <span class="op">=</span> <span class="nam">D1</span> <span class="op">*</span> <span class="nam">D2</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t663" href="#t663">663</a></span><span class="t">    <span class="nam">grad_output</span> <span class="op">=</span> <span class="nam">grad_output</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t664" href="#t664">664</a></span><span class="t">    <span class="nam">target</span> <span class="op">=</span> <span class="nam">target</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t665" href="#t665">665</a></span><span class="t">    <span class="nam">weight</span> <span class="op">=</span> <span class="key">None</span> <span class="key">if</span> <span class="nam">weight</span> <span class="key">is</span> <span class="key">None</span> <span class="key">else</span> <span class="nam">weight</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t660" href="#t660">660</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS NLL_LOSS2D_BWD"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t661" href="#t661">661</a></span><span class="t">    <span class="nam">N</span><span class="op">,</span> <span class="nam">C</span><span class="op">,</span> <span class="nam">D1</span><span class="op">,</span> <span class="nam">D2</span> <span class="op">=</span> <span class="nam">self</span><span class="op">.</span><span class="nam">shape</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t662" href="#t662">662</a></span><span class="t">    <span class="nam">D</span> <span class="op">=</span> <span class="nam">D1</span> <span class="op">*</span> <span class="nam">D2</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t663" href="#t663">663</a></span><span class="t">    <span class="nam">grad_output</span> <span class="op">=</span> <span class="nam">grad_output</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t664" href="#t664">664</a></span><span class="t">    <span class="nam">target</span> <span class="op">=</span> <span class="nam">target</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t665" href="#t665">665</a></span><span class="t">    <span class="nam">weight</span> <span class="op">=</span> <span class="key">None</span> <span class="key">if</span> <span class="nam">weight</span> <span class="key">is</span> <span class="key">None</span> <span class="key">else</span> <span class="nam">weight</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t666" href="#t666">666</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t667" href="#t667">667</a></span><span class="t">    <span class="nam">grad_input</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">zeros_like</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t667" href="#t667">667</a></span><span class="t">    <span class="nam">grad_input</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">zeros_like</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t668" href="#t668">668</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t669" href="#t669">669</a></span><span class="t">    <span class="nam">grid</span> <span class="op">=</span> <span class="key">lambda</span> <span class="nam">meta</span><span class="op">:</span> <span class="op">(</span><span class="nam">triton</span><span class="op">.</span><span class="nam">cdiv</span><span class="op">(</span><span class="nam">N</span> <span class="op">*</span> <span class="nam">D</span><span class="op">,</span> <span class="nam">meta</span><span class="op">[</span><span class="str">"BLOCK_ND"</span><span class="op">]</span><span class="op">)</span><span class="op">,</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t670" href="#t670">670</a></span><span class="t">    <span class="key">with</span> <span class="nam">torch_device_fn</span><span class="op">.</span><span class="nam">device</span><span class="op">(</span><span class="nam">self</span><span class="op">.</span><span class="nam">device</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t671" href="#t671">671</a></span><span class="t">        <span class="nam">nll_loss2d_backward_kernel</span><span class="op">[</span><span class="nam">grid</span><span class="op">]</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t672" href="#t672">672</a></span><span class="t">            <span class="nam">grad_output</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t673" href="#t673">673</a></span><span class="t">            <span class="nam">target</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t674" href="#t674">674</a></span><span class="t">            <span class="nam">weight</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t675" href="#t675">675</a></span><span class="t">            <span class="nam">grad_input</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t676" href="#t676">676</a></span><span class="t">            <span class="nam">ignore_index</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t677" href="#t677">677</a></span><span class="t">            <span class="nam">total_weight</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t678" href="#t678">678</a></span><span class="t">            <span class="nam">N</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t679" href="#t679">679</a></span><span class="t">            <span class="nam">C</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t680" href="#t680">680</a></span><span class="t">            <span class="nam">D</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t681" href="#t681">681</a></span><span class="t">            <span class="nam">reduction</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t682" href="#t682">682</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t669" href="#t669">669</a></span><span class="t">    <span class="nam">grid</span> <span class="op">=</span> <span class="key">lambda</span> <span class="nam">meta</span><span class="op">:</span> <span class="op">(</span><span class="nam">triton</span><span class="op">.</span><span class="nam">cdiv</span><span class="op">(</span><span class="nam">N</span> <span class="op">*</span> <span class="nam">D</span><span class="op">,</span> <span class="nam">meta</span><span class="op">[</span><span class="str">"BLOCK_ND"</span><span class="op">]</span><span class="op">)</span><span class="op">,</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t670" href="#t670">670</a></span><span class="t">    <span class="key">with</span> <span class="nam">torch_device_fn</span><span class="op">.</span><span class="nam">device</span><span class="op">(</span><span class="nam">self</span><span class="op">.</span><span class="nam">device</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t671" href="#t671">671</a></span><span class="t">        <span class="nam">nll_loss2d_backward_kernel</span><span class="op">[</span><span class="nam">grid</span><span class="op">]</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t672" href="#t672">672</a></span><span class="t">            <span class="nam">grad_output</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t673" href="#t673">673</a></span><span class="t">            <span class="nam">target</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t674" href="#t674">674</a></span><span class="t">            <span class="nam">weight</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t675" href="#t675">675</a></span><span class="t">            <span class="nam">grad_input</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t676" href="#t676">676</a></span><span class="t">            <span class="nam">ignore_index</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t677" href="#t677">677</a></span><span class="t">            <span class="nam">total_weight</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t678" href="#t678">678</a></span><span class="t">            <span class="nam">N</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t679" href="#t679">679</a></span><span class="t">            <span class="nam">C</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t680" href="#t680">680</a></span><span class="t">            <span class="nam">D</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t681" href="#t681">681</a></span><span class="t">            <span class="nam">reduction</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t682" href="#t682">682</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t683" href="#t683">683</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t684" href="#t684">684</a></span><span class="t">    <span class="key">return</span> <span class="nam">grad_input</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t684" href="#t684">684</a></span><span class="t">    <span class="key">return</span> <span class="nam">grad_input</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t685" href="#t685">685</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t686" href="#t686">686</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t687" href="#t687">687</a></span><span class="t"><span class="key">class</span> <span class="nam">NllLossForwardFunction</span><span class="op">(</span><span class="nam">torch</span><span class="op">.</span><span class="nam">autograd</span><span class="op">.</span><span class="nam">Function</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -866,7 +866,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_nnpack_spatial_convolution_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 15:47 +0800
+            created at 2026-12-02 02:29 +0800
         </p>
     </div>
 </footer>

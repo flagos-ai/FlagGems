@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/special_bessel_y1.py: 36%</title>
+    <title>Coverage for src/flag_gems/ops/special_bessel_y1.py: 45%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>special_bessel_y1.py</b>:
-            <span class="pc_cov">36%</span>
+            <span class="pc_cov">45%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">204 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">74<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">130<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">91<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">113<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_special_chebyshev_polynomial_t_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 15:47 +0800
+            created at 2026-12-02 02:29 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -425,21 +425,21 @@
     <p class="pln"><span class="n"><a id="t343" href="#t343">343</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t344" href="#t344">344</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t345" href="#t345">345</a></span><span class="t"><span class="key">def</span> <span class="nam">_launch</span><span class="op">(</span><span class="nam">x</span><span class="op">,</span> <span class="nam">out</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t346" href="#t346">346</a></span><span class="t">    <span class="key">if</span> <span class="nam">n</span> <span class="op">>=</span> <span class="nam">_BIG_TOTAL</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t346" href="#t346">346</a></span><span class="t">    <span class="key">if</span> <span class="nam">n</span> <span class="op">>=</span> <span class="nam">_BIG_TOTAL</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t347" href="#t347">347</a></span><span class="t">        <span class="nam">block</span> <span class="op">=</span> <span class="nam">_BLOCK_BIG</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t348" href="#t348">348</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t349" href="#t349">349</a></span><span class="t">        <span class="nam">block</span> <span class="op">=</span> <span class="nam">min</span><span class="op">(</span><span class="nam">max</span><span class="op">(</span><span class="nam">_BLOCK</span><span class="op">,</span> <span class="nam">triton</span><span class="op">.</span><span class="nam">next_power_of_2</span><span class="op">(</span><span class="nam">n</span><span class="op">)</span><span class="op">)</span><span class="op">,</span> <span class="nam">_BLOCK_BIG</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t350" href="#t350">350</a></span><span class="t">    <span class="nam">nblocks</span> <span class="op">=</span> <span class="nam">triton</span><span class="op">.</span><span class="nam">cdiv</span><span class="op">(</span><span class="nam">n</span><span class="op">,</span> <span class="nam">block</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t351" href="#t351">351</a></span><span class="t">    <span class="key">if</span> <span class="nam">nblocks</span> <span class="op">&lt;=</span> <span class="nam">_TARGET_ITERS</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t352" href="#t352">352</a></span><span class="t">        <span class="nam">grid_n</span> <span class="op">=</span> <span class="nam">nblocks</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t349" href="#t349">349</a></span><span class="t">        <span class="nam">block</span> <span class="op">=</span> <span class="nam">min</span><span class="op">(</span><span class="nam">max</span><span class="op">(</span><span class="nam">_BLOCK</span><span class="op">,</span> <span class="nam">triton</span><span class="op">.</span><span class="nam">next_power_of_2</span><span class="op">(</span><span class="nam">n</span><span class="op">)</span><span class="op">)</span><span class="op">,</span> <span class="nam">_BLOCK_BIG</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t350" href="#t350">350</a></span><span class="t">    <span class="nam">nblocks</span> <span class="op">=</span> <span class="nam">triton</span><span class="op">.</span><span class="nam">cdiv</span><span class="op">(</span><span class="nam">n</span><span class="op">,</span> <span class="nam">block</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t351" href="#t351">351</a></span><span class="t">    <span class="key">if</span> <span class="nam">nblocks</span> <span class="op">&lt;=</span> <span class="nam">_TARGET_ITERS</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t352" href="#t352">352</a></span><span class="t">        <span class="nam">grid_n</span> <span class="op">=</span> <span class="nam">nblocks</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t353" href="#t353">353</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t354" href="#t354">354</a></span><span class="t">        <span class="nam">grid_n</span> <span class="op">=</span> <span class="nam">min</span><span class="op">(</span><span class="nam">max</span><span class="op">(</span><span class="nam">_MIN_PROGRAMS</span><span class="op">,</span> <span class="nam">triton</span><span class="op">.</span><span class="nam">cdiv</span><span class="op">(</span><span class="nam">nblocks</span><span class="op">,</span> <span class="nam">_TARGET_ITERS</span><span class="op">)</span><span class="op">)</span><span class="op">,</span> <span class="nam">_MAX_GRID</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t355" href="#t355">355</a></span><span class="t">    <span class="nam">grid</span> <span class="op">=</span> <span class="op">(</span><span class="nam">grid_n</span><span class="op">,</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t356" href="#t356">356</a></span><span class="t">    <span class="key">if</span> <span class="nam">x</span><span class="op">.</span><span class="nam">is_contiguous</span><span class="op">(</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t357" href="#t357">357</a></span><span class="t">        <span class="nam">_bessel_y1_kernel</span><span class="op">[</span><span class="nam">grid</span><span class="op">]</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t358" href="#t358">358</a></span><span class="t">            <span class="nam">x</span><span class="op">,</span> <span class="nam">out</span><span class="op">,</span> <span class="nam">n</span><span class="op">,</span> <span class="nam">BLOCK</span><span class="op">=</span><span class="nam">block</span><span class="op">,</span> <span class="nam">SPLIT</span><span class="op">=</span><span class="nam">_SPLIT</span><span class="op">,</span> <span class="nam">num_warps</span><span class="op">=</span><span class="nam">_NUM_WARPS</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t359" href="#t359">359</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t360" href="#t360">360</a></span><span class="t">        <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t355" href="#t355">355</a></span><span class="t">    <span class="nam">grid</span> <span class="op">=</span> <span class="op">(</span><span class="nam">grid_n</span><span class="op">,</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t356" href="#t356">356</a></span><span class="t">    <span class="key">if</span> <span class="nam">x</span><span class="op">.</span><span class="nam">is_contiguous</span><span class="op">(</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t357" href="#t357">357</a></span><span class="t">        <span class="nam">_bessel_y1_kernel</span><span class="op">[</span><span class="nam">grid</span><span class="op">]</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t358" href="#t358">358</a></span><span class="t">            <span class="nam">x</span><span class="op">,</span> <span class="nam">out</span><span class="op">,</span> <span class="nam">n</span><span class="op">,</span> <span class="nam">BLOCK</span><span class="op">=</span><span class="nam">block</span><span class="op">,</span> <span class="nam">SPLIT</span><span class="op">=</span><span class="nam">_SPLIT</span><span class="op">,</span> <span class="nam">num_warps</span><span class="op">=</span><span class="nam">_NUM_WARPS</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t359" href="#t359">359</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t360" href="#t360">360</a></span><span class="t">        <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t361" href="#t361">361</a></span><span class="t">    <span class="nam">ndim</span> <span class="op">=</span> <span class="nam">x</span><span class="op">.</span><span class="nam">ndim</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t362" href="#t362">362</a></span><span class="t">    <span class="nam">dims</span> <span class="op">=</span> <span class="nam">list</span><span class="op">(</span><span class="nam">x</span><span class="op">.</span><span class="nam">shape</span><span class="op">)</span> <span class="op">+</span> <span class="op">[</span><span class="num">1</span><span class="op">]</span> <span class="op">*</span> <span class="op">(</span><span class="num">8</span> <span class="op">-</span> <span class="nam">ndim</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t363" href="#t363">363</a></span><span class="t">    <span class="nam">strides</span> <span class="op">=</span> <span class="nam">list</span><span class="op">(</span><span class="nam">x</span><span class="op">.</span><span class="nam">stride</span><span class="op">(</span><span class="op">)</span><span class="op">)</span> <span class="op">+</span> <span class="op">[</span><span class="num">0</span><span class="op">]</span> <span class="op">*</span> <span class="op">(</span><span class="num">8</span> <span class="op">-</span> <span class="nam">ndim</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
@@ -471,18 +471,18 @@
     <p class="pln"><span class="n"><a id="t389" href="#t389">389</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t390" href="#t390">390</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t391" href="#t391">391</a></span><span class="t"><span class="key">def</span> <span class="nam">special_bessel_y1</span><span class="op">(</span><span class="nam">A</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t392" href="#t392">392</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS SPECIAL_BESSEL_Y1"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t393" href="#t393">393</a></span><span class="t">    <span class="key">if</span> <span class="nam">A</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">!=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">float32</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t392" href="#t392">392</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS SPECIAL_BESSEL_Y1"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t393" href="#t393">393</a></span><span class="t">    <span class="key">if</span> <span class="nam">A</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">!=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">float32</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t394" href="#t394">394</a></span><span class="t">        <span class="com"># float64 needs the libdevice path for its tighter tolerance; every</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t395" href="#t395">395</a></span><span class="t">        <span class="com"># other dtype keeps the previous promotion/validation behaviour.</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t396" href="#t396">396</a></span><span class="t">        <span class="key">return</span> <span class="nam">special_bessel_y1_func</span><span class="op">(</span><span class="nam">A</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t397" href="#t397">397</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t398" href="#t398">398</a></span><span class="t">    <span class="nam">x</span> <span class="op">=</span> <span class="nam">A</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t399" href="#t399">399</a></span><span class="t">    <span class="nam">out</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty</span><span class="op">(</span><span class="nam">x</span><span class="op">.</span><span class="nam">shape</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">=</span><span class="nam">x</span><span class="op">.</span><span class="nam">dtype</span><span class="op">,</span> <span class="nam">device</span><span class="op">=</span><span class="nam">x</span><span class="op">.</span><span class="nam">device</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t400" href="#t400">400</a></span><span class="t">    <span class="nam">n</span> <span class="op">=</span> <span class="nam">x</span><span class="op">.</span><span class="nam">numel</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t401" href="#t401">401</a></span><span class="t">    <span class="key">if</span> <span class="nam">n</span> <span class="op">!=</span> <span class="num">0</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t402" href="#t402">402</a></span><span class="t">        <span class="nam">_launch</span><span class="op">(</span><span class="nam">x</span><span class="op">,</span> <span class="nam">out</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t403" href="#t403">403</a></span><span class="t">    <span class="key">return</span> <span class="nam">out</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t398" href="#t398">398</a></span><span class="t">    <span class="nam">x</span> <span class="op">=</span> <span class="nam">A</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t399" href="#t399">399</a></span><span class="t">    <span class="nam">out</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty</span><span class="op">(</span><span class="nam">x</span><span class="op">.</span><span class="nam">shape</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">=</span><span class="nam">x</span><span class="op">.</span><span class="nam">dtype</span><span class="op">,</span> <span class="nam">device</span><span class="op">=</span><span class="nam">x</span><span class="op">.</span><span class="nam">device</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t400" href="#t400">400</a></span><span class="t">    <span class="nam">n</span> <span class="op">=</span> <span class="nam">x</span><span class="op">.</span><span class="nam">numel</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t401" href="#t401">401</a></span><span class="t">    <span class="key">if</span> <span class="nam">n</span> <span class="op">!=</span> <span class="num">0</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t402" href="#t402">402</a></span><span class="t">        <span class="nam">_launch</span><span class="op">(</span><span class="nam">x</span><span class="op">,</span> <span class="nam">out</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t403" href="#t403">403</a></span><span class="t">    <span class="key">return</span> <span class="nam">out</span>&nbsp;</span><span class="r"></span></p>
 </main>
 <footer>
     <div class="content">
@@ -492,7 +492,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_special_chebyshev_polynomial_t_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 15:47 +0800
+            created at 2026-12-02 02:29 +0800
         </p>
     </div>
 </footer>
