@@ -19,16 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# aten::_thnn_fused_lstm_cell_backward_impl only ships a CUDA kernel: GCU
-# (PrivateUse1) has no kernel for it and there is no CPU kernel either, so the
-# reference leg cannot be produced for any reference device. Only that
-# reference-dependent accuracy case is skipped for enflame; the shape/dtype
-# contract case below stays runnable on GCU.
-ATEN_REFERENCE_UNSUPPORTED = flag_gems.vendor_name == "enflame"
-ATEN_REFERENCE_SKIP_REASON = (
-    "torch aten not support due to: aten::_thnn_fused_lstm_cell_backward_impl is "
-    "CUDA-only (no CPU / PrivateUse1 kernel), so the reference leg cannot run"
-)
+# aten::_thnn_fused_lstm_cell_backward_impl ships no CPU kernel, so the shared
+# "--ref cpu" reference cannot be produced for it.  torch_gcu does provide a
+# working GCU implementation of both the forward cell and this backward op, so
+# the reference leg runs on the device itself -- the same device-aten oracle the
+# other vendors use for this test.
 
 # LSTM cell backward test shapes
 LSTM_SHAPES = [
@@ -40,10 +35,6 @@ LSTM_SHAPES = [
 ]
 
 
-@pytest.mark.skipif(
-    ATEN_REFERENCE_UNSUPPORTED,
-    reason=ATEN_REFERENCE_SKIP_REASON,
-)
 @pytest.mark.thnn_fused_lstm_cell_backward_impl
 @pytest.mark.parametrize("shape", LSTM_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

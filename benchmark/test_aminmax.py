@@ -54,9 +54,11 @@ def test_aminmax():
 # ---------------------------------------------------------------------------
 # aten::_aminmax / aten::_aminmax.out
 #
-# Operator ids stay `_aminmax` / `_aminmax_out`; the pytest markers are spelled
-# `underscore_aminmax` / `underscore_aminmax_out` because pytest will not build a
-# marker from an attribute beginning with an underscore.
+# Operator ids stay `_aminmax` / `_aminmax_out`; the pytest markers follow the
+# convention of tools/run_tests.py::op_marker, which is also enforced by
+# tools/ci_checks/check_operator_markers.py: `_aminmax` becomes
+# `underscore_aminmax` (the stripped id `aminmax` is a distinct operator) while
+# `_aminmax_out` becomes `aminmax_out` (the stripped id is free).
 # ---------------------------------------------------------------------------
 
 
@@ -96,7 +98,7 @@ def test__aminmax():
     bench.run()
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 def test__aminmax_out():
     bench = AminmaxOutBenchmark(
         op_name="_aminmax_out",

@@ -121,7 +121,7 @@ def _out_input_fn(shape, dtype, device):
         yield args[0], {"out": torch.empty_like(args[0])}
 
 
-@pytest.mark.underscore_conj_physical_out
+@pytest.mark.conj_physical_out
 def test__conj_physical_out():
     bench = Conj_physicalBenchmark(
         input_fn=_out_input_fn,

@@ -8,7 +8,7 @@ import flag_gems
 # into 1. Skip the module on the enflame backend with the real cause instead of
 # failing collection for every operator of the run.
 try:
-    from flag_gems.ops.max_unpool3d import max_unpool3d_backward
+    from flag_gems.ops.max_unpool3d import max_unpool3d_backward as _public_backward
 except ImportError as missing_op_error:
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
@@ -20,6 +20,16 @@ except ImportError as missing_op_error:
     raise
 
 from . import accuracy_utils as utils
+
+# The enflame backend ships its own Triton backward (registered as
+# flag_gems.max_unpool3d_backward, the ABI torch.autograd actually dispatches);
+# the public helper's staged kernel does not compile on this backend. Other
+# vendors keep the public helper unchanged.
+max_unpool3d_backward = (
+    flag_gems.max_unpool3d_backward
+    if flag_gems.vendor_name == "enflame"
+    else _public_backward
+)
 
 # Test shapes for max_unpool3d (similar to pool3d output shapes)
 MAX_UNPOOL3D_SHAPES = [
@@ -83,10 +93,6 @@ MAX_UNPOOL3D_BACKWARD_CASES = [
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU: the independent max_unpool3d_backward reference is unavailable"
-        )
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     pool = torch.nn.MaxPool3d(
         kernel_size=kernel_size,

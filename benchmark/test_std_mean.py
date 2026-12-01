@@ -39,6 +39,19 @@ pytestmark = pytest.mark.skipif(
 )
 
 _COMPLEX32_UNSUPPORTED_VENDORS = {"tsingmicro"}
+
+# torch builds that dropped the named-tensor Python API also dropped the
+# aten::std_mean.names_dim / correction_names schemas. On such a build a Dimname
+# can only be passed positionally as an int, so the named benchmarks measure the
+# same reductions through their int form instead of being skipped entirely.
+_NAMED_TENSOR_API = all(
+    hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+_ENFLAME_NAMED_API_MISSING = (
+    flag_gems.vendor_name == "enflame" and not _NAMED_TENSOR_API
+)
+_NAMED_VARIANTS = {"std_mean_names_dim", "std_mean_correction_names"}
+
 _STD_MEAN_OVERLOADS = {
     "std_mean": "default",
     "std_mean_dim": "dim",
@@ -211,7 +224,9 @@ class StdMeanBenchmark(base.UnaryReductionBenchmark):
 
     def __init__(self, variant, dtype):
         schema_op = _STD_MEAN_OPS[variant]
-        if schema_op is None:
+        if schema_op is None and not (
+            variant in _NAMED_VARIANTS and _ENFLAME_NAMED_API_MISSING
+        ):
             pytest.skip(
                 f"aten::std_mean.{_STD_MEAN_OVERLOADS[variant]} is not "
                 f"available in torch {torch.__version__}"
@@ -262,34 +277,44 @@ class StdMeanBenchmark(base.UnaryReductionBenchmark):
             elif self.variant == "std_mean_correction":
                 yield inp, [], {"correction": 0.5, "keepdim": False}
             elif self.variant == "std_mean_names_dim":
-                names = tuple(f"dim_{index}" for index in range(inp.ndim))
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore",
-                        message=(
-                            "Named tensors and all their associated APIs are an "
-                            "experimental feature.*"
-                        ),
-                        category=UserWarning,
-                    )
-                    named_inp = inp.refine_names(*names)
-                yield named_inp, [names[-1]], True, False
+                if _ENFLAME_NAMED_API_MISSING:
+                    # Degraded build: Dimname is passed positionally as an int.
+                    yield inp, [-1], True, False
+                else:
+                    names = tuple(f"dim_{index}" for index in range(inp.ndim))
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message=(
+                                "Named tensors and all their associated APIs are an "
+                                "experimental feature.*"
+                            ),
+                            category=UserWarning,
+                        )
+                        named_inp = inp.refine_names(*names)
+                    yield named_inp, [names[-1]], True, False
             elif self.variant == "std_mean_correction_names":
-                names = tuple(f"dim_{index}" for index in range(inp.ndim))
-                with warnings.catch_warnings():
-                    warnings.filterwarnings(
-                        "ignore",
-                        message=(
-                            "Named tensors and all their associated APIs are an "
-                            "experimental feature.*"
-                        ),
-                        category=UserWarning,
-                    )
-                    named_inp = inp.refine_names(*names)
-                yield named_inp, [names[-1]], {
-                    "correction": -0.5,
-                    "keepdim": False,
-                }
+                if _ENFLAME_NAMED_API_MISSING:
+                    yield inp, [-1], {
+                        "correction": -0.5,
+                        "keepdim": False,
+                    }
+                else:
+                    names = tuple(f"dim_{index}" for index in range(inp.ndim))
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings(
+                            "ignore",
+                            message=(
+                                "Named tensors and all their associated APIs are an "
+                                "experimental feature.*"
+                            ),
+                            category=UserWarning,
+                        )
+                        named_inp = inp.refine_names(*names)
+                    yield named_inp, [names[-1]], {
+                        "correction": -0.5,
+                        "keepdim": False,
+                    }
             elif self.variant == "std_mean_correction_out":
                 output_shape = shape[:-1]
                 std_out = torch.empty(

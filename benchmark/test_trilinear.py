@@ -73,10 +73,10 @@ def _input_fn_out(shape, cur_dtype, device):
     yield i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim, out
 
 
-@pytest.mark.underscore_trilinear_out
+@pytest.mark.trilinear_out
 def test_trilinear_out():
     bench = TrilinearBenchmark(
-        op_name="_trilinear_out",
+        op_name="trilinear_out",
         input_fn=_input_fn_out,
         torch_op=lambda i1, i2, i3, e1, e2, e3, sd, ud, out: torch.ops.aten._trilinear.out(
             i1, i2, i3, e1, e2, e3, sd, ud, out=out

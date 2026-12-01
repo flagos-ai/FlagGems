@@ -628,8 +628,13 @@ def test_mul_hopper_broadcast_survives_monkeypatched_next_power_of_2(
     assert hasattr(hopper_mul, "_next_power_of_2")
 
 
-_MUL_BACKWARD_NVIDIA_ONLY = pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda",
+# The fused backward is implemented for the NVIDIA general-operator path and is
+# specialized on the enflame backend as well; every other vendor keeps skipping
+# it exactly as before.
+_MUL_BACKWARD_VENDORS = ("nvidia", "enflame")
+_MUL_BACKWARD_UNSUPPORTED = pytest.mark.skipif(
+    (flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda")
+    and flag_gems.vendor_name not in _MUL_BACKWARD_VENDORS,
     reason="mul_backward is an NVIDIA general-operator implementation",
 )
 
@@ -650,11 +655,11 @@ def _run_mul_backward_case(input, other):
 
 
 @pytest.mark.mul_backward
-@_MUL_BACKWARD_NVIDIA_ONLY
+@_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("shape", [(64,), (8, 16), (2, 3, 4)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_basic(shape, dtype):
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     other = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -668,7 +673,7 @@ def test_mul_backward_basic(shape, dtype):
 
 
 @pytest.mark.mul_backward
-@_MUL_BACKWARD_NVIDIA_ONLY
+@_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
     "input_shape,other_shape",
@@ -681,7 +686,7 @@ def test_mul_backward_basic(shape, dtype):
     ],
 )
 def test_mul_backward_broadcast(input_shape, other_shape, dtype):
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn(input_shape, dtype=dtype, device=flag_gems.device)
     other = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
@@ -691,10 +696,10 @@ def test_mul_backward_broadcast(input_shape, other_shape, dtype):
 
 
 @pytest.mark.mul_backward
-@_MUL_BACKWARD_NVIDIA_ONLY
+@_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_noncontiguous_and_selective(dtype):
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn((8, 16), dtype=dtype, device=flag_gems.device).T
     other = torch.randn((8, 16), dtype=dtype, device=flag_gems.device).T
@@ -710,13 +715,13 @@ def test_mul_backward_noncontiguous_and_selective(dtype):
 
 
 @pytest.mark.mul_backward
-@_MUL_BACKWARD_NVIDIA_ONLY
+@_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize(
     "input_dtype,other_dtype",
     [(torch.float16, torch.float32), (torch.float32, torch.float16)],
 )
 def test_mul_backward_mixed_dtype(input_dtype, other_dtype):
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn((64, 64), dtype=input_dtype, device=flag_gems.device)
     other = torch.randn((64, 64), dtype=other_dtype, device=flag_gems.device)
@@ -726,12 +731,12 @@ def test_mul_backward_mixed_dtype(input_dtype, other_dtype):
 
 
 @pytest.mark.mul_backward
-@_MUL_BACKWARD_NVIDIA_ONLY
+@_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize(
     "input_shape,other_shape", [((32, 32), (32, 32)), ((8, 1), (1, 7))]
 )
 def test_mul_backward_complex(input_shape, other_shape):
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
     input = torch.randn(input_shape, dtype=torch.complex64, device=flag_gems.device)
     other = torch.randn(other_shape, dtype=torch.complex64, device=flag_gems.device)
@@ -741,11 +746,18 @@ def test_mul_backward_complex(input_shape, other_shape):
 
 
 @pytest.mark.mul_backward
-@_MUL_BACKWARD_NVIDIA_ONLY
+@_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_registered_dispatch(dtype):
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "aten mul is registered without an autograd fallthrough key on "
+            "enflame, so torch.mul records the native MulBackward0 node "
+            "instead of MulFunction; the fused kernel is covered by the "
+            "flag_gems.mul / flag_gems.mul_backward cases"
+        )
     input = torch.randn(
         (32, 32), dtype=dtype, device=flag_gems.device, requires_grad=True
     )
@@ -767,10 +779,10 @@ def test_mul_backward_registered_dispatch(dtype):
 
 
 @pytest.mark.mul_backward
-@_MUL_BACKWARD_NVIDIA_ONLY
+@_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_fused_kernel_count(dtype):
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
     from torch.profiler import ProfilerActivity, profile
 

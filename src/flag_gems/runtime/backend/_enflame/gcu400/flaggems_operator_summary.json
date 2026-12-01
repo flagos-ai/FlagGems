@@ -1657,10 +1657,10 @@
   "linalg_matrix_sqrth_out": {
     "op_name": "linalg_matrix_sqrth_out",
     "op_category": "Linear algebra / Hermitian matrix functions",
-    "function": "Compute the principal square root of a Hermitian positive-definite matrix V·sqrt(Lambda)·V^H and write it into out",
+    "function": "Compute the principal square root of a Hermitian positive-definite matrix V*sqrt(Lambda)*V^H and write it into out",
     "inputs": "inp[..., n, n] (float32 takes the fast path); out is provided by the caller",
     "outputs": "out, with the same shape/dtype/device as inp; returns out itself",
-    "implementation": "Triton + vendor combination: eigh is still provided by the vendor; for n<=128 a single Triton reconstruction kernel (one tl.dot plus an upper-triangular projection for V·sqrt(Lambda)·V^H) writes straight into the out buffer; for n>128 the combined eigh + clamp/sqrt + bmm + Hermitian-projection path is kept",
+    "implementation": "Triton + vendor combination: eigh is still provided by the vendor; for n<=128 a single Triton reconstruction kernel (one tl.dot plus an upper-triangular projection for V*sqrt(Lambda)*V^H) writes straight into the out buffer; for n>128 the combined eigh + clamp/sqrt + bmm + Hermitian-projection path is kept",
     "special_cases": "Yes: a mismatched out shape -> warn + resize; a mismatched out dtype/device -> RuntimeError; n=0 returns directly; n>128 or non-float32 falls back to the combined path",
     "test_cases": "\ntests/test_linalg_matrix_sqrth.py (including the _out cases)",
     "results": "Official accuracy 3 passed / 28 skipped (the numerical cases need torch>=2.15 for aten::linalg_matrix_sqrth and this environment runs torch 2.11 without that op), and the benchmark is skipped wholesale by an upstream skipif -> final acceptance FAILED_FINAL_VERIFY(Skipped); the self-built probe passes 9/9 (n=1/4/8/32/64/128/256 plus two batched groups) and the out variant passes 8/9 (n=1 does not hit the resize branch because the out shape already matches the input)",
@@ -2356,7 +2356,7 @@
   "rnn_relu": {},
   "rnn_relu_cell": {},
   "rnn_tanh": {
-    "env_config": "only the CRITICAL-0 global default 64-bit integer switch"
+    "env_config": ""
   },
   "rnn_tanh_cell": {},
   "rnn_tanh_data": {},
@@ -2909,11 +2909,7 @@
     "env_config": "ENFLAME_PT_OP_DEBUG_CONFIG='fallback_cpu=all_ops'",
     "pytest_config": "--ref=cpu"
   },
-  "thnn_fused_lstm_cell_backward_impl": {
-    "env_config": "ENFLAME_PT_OP_DEBUG_CONFIG='fallback_cpu=all_ops'",
-    "skip": "yes",
-    "skip_reason": "need analysis"
-  },
+  "thnn_fused_lstm_cell_backward_impl": {},
   "threshold": {},
   "threshold_": {},
   "threshold_backward": {},
@@ -2982,10 +2978,7 @@
     "skip_reason": "need analysis"
   },
   "underscore_sobol_engine_draw": {},
-  "underscore_sobol_engine_scramble_": {
-    "skip": "yes",
-    "skip_reason": "Input setup calls device-side int64 torch.tril, which aborts the process on GCU400 (TOPSATEN_STATUS_BAD_PARAM); no fallback is usable because run_tests.py strips ENFLAME_PT_OP_DEBUG_CONFIG, so both accuracy and benchmark modules are skipped for enflame."
-  },
+  "underscore_sobol_engine_scramble_": {},
   "unflatten": {},
   "unfold": {},
   "unfold_backward": {},
@@ -3152,9 +3145,9 @@
   "zeros_like": {},
   "float_power": {},
   "_embedding_bag_dense_backward": {
-    "env_config": "only the CRITICAL-0 global default 64-bit integer switch"
+    "env_config": ""
   },
   "_scaled_dot_product_cudnn_attention": {
-    "env_config": "only the CRITICAL-0 global default 64-bit integer switch"
+    "env_config": ""
   }
 }

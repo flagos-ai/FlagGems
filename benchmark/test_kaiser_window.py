@@ -69,3 +69,37 @@ def test_kaiser_window_beta():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+def _periodic_input_fn(shape, dtype, device):
+    # The kaiser_window_periodic operator id is the aten kaiser_window.periodic
+    # overload, so the timing case is always the periodic window.
+    yield {
+        "window_length": math.prod(shape),
+        "periodic": True,
+        "beta": 12.0,
+        "dtype": dtype,
+        "device": device,
+    },
+
+
+@pytest.mark.kaiser_window_periodic
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "enflame torch_gcu has no aten::kaiser_window kernel; the native timing "
+        "leg raises 'DispatchStub: missing kernel for gcu'"
+    ),
+)
+def test_kaiser_window_periodic():
+    # The enflame GCU backend has no aten::kaiser_window kernel, so the native
+    # timing leg raises DispatchStub: missing kernel for gcu. skip_native keeps
+    # the gems latency measurable on enflame, and the skip is scoped to enflame
+    # so every other vendor keeps the full native comparison.
+    bench = base.GenericBenchmark(
+        op_name="kaiser_window_periodic",
+        input_fn=_periodic_input_fn,
+        torch_op=torch.kaiser_window,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()

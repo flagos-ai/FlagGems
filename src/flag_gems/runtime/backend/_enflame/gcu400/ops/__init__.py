@@ -292,6 +292,7 @@ from .fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
 from .gather import gather, gather_backward
 from .gcd import gcd, gcd_out
 from .ge import ge, ge_scalar
+from .geglu import dgeglu, geglu
 from .gelu import gelu, gelu_, gelu_backward
 from .glu import glu, glu_backward
 from .glu_backward_jvp import glu_backward_jvp
@@ -404,7 +405,7 @@ from .minimum import minimum
 from .mm import mm, mm_out, router_gemm
 from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
 from .mse_loss import mse_loss
-from .mul import mul, mul_
+from .mul import mul, mul_, mul_backward
 from .multi_margin_loss_out import multi_margin_loss_out
 from .multinomial import multinomial
 from .multiply_ import multiply_
@@ -476,6 +477,7 @@ from .replication_pad2d_backward import (
 from .replication_pad3d import replication_pad3d
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm
+from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8
 from .round import round, round_, round_out
 from .rrelu_with_noise_backward__opt import rrelu_with_noise_backward
@@ -2413,6 +2415,7 @@ __all__ = [
     "dequantize",
     "det",
     "detach_copy",
+    "dgeglu",
     "diag",
     "diag_embed",
     "diag_embed_backward",
@@ -2555,6 +2558,7 @@ __all__ = [
     "ge_scalar",
     "ge_scalar_",
     "ge_tensor_",
+    "geglu",
     "gelu",
     "gelu_",
     "gelu_backward",
@@ -2912,6 +2916,7 @@ __all__ = [
     "mT",
     "mul",
     "mul_",
+    "mul_backward",
     "multi_margin_loss",
     "multi_margin_loss_backward",
     "multi_margin_loss_backward_out",
@@ -3095,6 +3100,7 @@ __all__ = [
     "resolve_conj",
     "resolve_neg",
     "rms_norm",
+    "rms_norm_w8a16_fp8",
     "rms_norm_w8a16_int8",
     "rnn_relu",
     "rnn_relu_cell",

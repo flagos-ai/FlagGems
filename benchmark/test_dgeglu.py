@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import pytest
+import torch
 
 import flag_gems
 
@@ -32,20 +33,17 @@ except ImportError:
     TE_AVAILABLE = False
     TE_OP = None
     TE_DType = None
-except RuntimeError as te_import_error:
+except RuntimeError:
     # The installed transformer-engine here is only the PyPI metapackage, so
     # transformer_engine.common aborts while importing and turns the module
-    # uncollectable.  There is no GCU baseline for the TE reference op (torch
-    # aten/TE not supported on this backend), so skip on enflame with the real
-    # cause instead of failing collection for every operator of the run.
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU: transformer-engine metapackage has no framework "
-            f"extension ({te_import_error}); the TE reference baseline is not "
-            "available on this backend (torch aten/TE not supported on GCU)",
-            allow_module_level=True,
-        )
-    raise
+    # uncollectable.  enflame has no TE extension, so it measures against the
+    # eager torch composition instead (see `test_dgeglu`); every other vendor
+    # keeps failing loudly because it is expected to ship a TE baseline.
+    if flag_gems.vendor_name != "enflame":
+        raise
+    TE_AVAILABLE = False
+    TE_OP = None
+    TE_DType = None
 
 
 def _te_dgeglu(grad_output, inp, quantizer=None):
@@ -58,16 +56,49 @@ def _te_dgeglu(grad_output, inp, quantizer=None):
     return TE_OP(grad_output, inp, quantizer)
 
 
-@pytest.mark.dgeglu
-@pytest.mark.skipif(not TE_AVAILABLE, reason="TransformerEngine not installed")
-@pytest.mark.skipif(TE_OP is None, reason="'dgeglu' not found in TransformerEngine")
-def test_dgeglu():
-    bench = base.TexGluBackwardBenchmark(
-        op_name="dgeglu",
-        torch_op=_te_dgeglu,
-        gems_op=flag_gems.dgeglu,
-        dtypes=consts.FLOAT_DTYPES,
-        # TODO(Qiming): Is this flag correct?
-        is_backward=False,
+def enflame_dgeglu_golden(grad_output, inp, quantizer=None):
+    """Eager torch dGeGLU: gradients of the tanh-GELU gate half times shift half."""
+    gate, shift = inp.chunk(2, dim=-1)
+    a = gate.to(torch.float32)
+    g = grad_output.to(torch.float32)
+    b = shift.to(torch.float32)
+    inner = 0.79788456 * a * (1.0 + 0.044715 * a * a)
+    t = torch.tanh(inner)
+    gelu_a = 0.5 * a * (1.0 + t)
+    sech2 = 1.0 - t * t
+    d_gelu = 0.5 * (1.0 + t) + 0.5 * a * sech2 * 0.79788456 * (
+        1.0 + 3.0 * 0.044715 * a * a
     )
+    grad_a = g * b * d_gelu
+    grad_b = g * gelu_a
+    return torch.cat([grad_a, grad_b], dim=-1).to(inp.dtype)
+
+
+@pytest.mark.dgeglu
+def test_dgeglu():
+    if TE_AVAILABLE and TE_OP is not None:
+        bench = base.TexGluBackwardBenchmark(
+            op_name="dgeglu",
+            torch_op=_te_dgeglu,
+            gems_op=flag_gems.dgeglu,
+            dtypes=consts.FLOAT_DTYPES,
+            # TODO(Qiming): Is this flag correct?
+            is_backward=False,
+        )
+    elif flag_gems.vendor_name == "enflame":
+        # enflame GCU: no TransformerEngine baseline exists, so the reference
+        # is the eager torch composition of the same math.  This branch only
+        # changes what the enflame benchmark measures and leaves the TE paths
+        # of the other vendors untouched.
+        bench = base.TexGluBackwardBenchmark(
+            op_name="dgeglu",
+            torch_op=enflame_dgeglu_golden,
+            gems_op=flag_gems.dgeglu,
+            dtypes=consts.FLOAT_DTYPES,
+            is_backward=False,
+        )
+    else:
+        pytest.skip(
+            "neither TransformerEngine 'dgeglu' nor a vendor baseline is available"
+        )
     bench.run()

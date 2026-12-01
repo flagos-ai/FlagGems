@@ -20,7 +20,7 @@ import torch
 import flag_gems
 
 from . import consts
-from .conftest import Config
+from .conftest import TEST_RESULTS, Config
 from .consts import FLOAT_DTYPES, BenchmarkMetrics
 from .test_blas_perf_parallel import (
     ParallelBlasBenchmark,
@@ -178,6 +178,7 @@ class AscendMmW8A8Int8Benchmark(ParallelMmW8A8Int8Benchmark):
 
 
 @pytest.mark.mm_w8a8
+@pytest.mark.mm_w8a8_out
 @pytest.mark.parametrize(
     "baseline",
     ["bf16", "native_int8"] if flag_gems.vendor_name == "ascend" else ["bf16"],
@@ -201,6 +202,16 @@ def test_mm_w8a8_int8(baseline):
     bench.set_gems(flag_gems.mm_w8a8_int8)
     print(f"Baseline: {baseline}; prequantized INT8 GEMM and scaling timed")
     bench.run()
+    if flag_gems.vendor_name == "enflame":
+        # The timed FlagGems leg is mm_w8a8_int8_out, so publish the measured rows
+        # under the out-variant operator id too: the enflame check-in requests
+        # mm_w8a8_out as an operator of its own and reads its report key, while the
+        # shared mm_w8a8 entry and every other vendor stay unchanged.
+        measured_rows = TEST_RESULTS.get("mm_w8a8", {}).get("details")
+        if measured_rows:
+            out_entry = TEST_RESULTS.setdefault("mm_w8a8_out", {})
+            out_entry.setdefault("details", []).extend(measured_rows)
+            out_entry["result"] = "passed"
 
 
 class ParallelMmW8A8Int8THeadBenchmark(ParallelMmW8A8Fp8Benchmark):

@@ -11,18 +11,37 @@ SHAPE_DEPTHWISE = [
     ((2, 8, 5, 7, 9), (8, 1, 3, 3, 3), (3, 3, 3)),
 ]
 
-# torch_gcu provides no PrivateUse1 kernel for aten::conv_depthwise3d, and the
-# operator has no CPU implementation at all (see the comment on the reference
-# call below), so on that backend there is no way to build the golden value:
-# the PrivateUse1 fallback lands on a missing CPU kernel and raises. Skip the
-# module there rather than comparing against a different operator.
+# torch_gcu provides no PrivateUse1 kernel for aten::conv_depthwise3d and the
+# operator has no CPU implementation at all, so the aten golden cannot be built
+# on that backend (the PrivateUse1 fallback lands on a missing CPU kernel and
+# raises).  A depth-wise 3-D convolution is exactly a grouped conv3d with
+# ``groups == in_channels``, and the CPU grouped conv3d is supported there, so
+# on enflame the golden is built with that equivalent CPU operator.  The
+# reference stays a pure CPU aten computation (never the implementation under
+# test) and is accumulated in float64 so the golden rounding error stays far
+# below the tolerance of every tested dtype.  Other vendors keep the aten
+# operator untouched.
 ATEN_REFERENCE_UNSUPPORTED = flag_gems.vendor_name == "enflame"
 
 
-@pytest.mark.skipif(
-    ATEN_REFERENCE_UNSUPPORTED,
-    reason="aten::conv_depthwise3d has no PrivateUse1 nor CPU kernel on this backend",
-)
+def _reference_out(inp, weight, kernel, bias, stride, padding, dilation):
+    """Golden value for ``aten::conv_depthwise3d`` on the current backend."""
+    if not ATEN_REFERENCE_UNSUPPORTED:
+        return torch.ops.aten.conv_depthwise3d(
+            inp, weight, kernel, bias, stride, padding, dilation
+        ).cpu()
+    ref_out = torch.nn.functional.conv3d(
+        inp.detach().cpu().double(),
+        weight.detach().cpu().double(),
+        None if bias is None else bias.detach().cpu().double(),
+        stride=list(stride),
+        padding=list(padding),
+        dilation=list(dilation),
+        groups=inp.shape[1],
+    )
+    return ref_out.to(inp.dtype)
+
+
 @pytest.mark.conv_depthwise3d
 @pytest.mark.parametrize("shape_input, shape_weight, kernel", SHAPE_DEPTHWISE)
 @pytest.mark.parametrize("stride", [[1, 1, 1], [2, 2, 2]])
@@ -42,20 +61,15 @@ def test_conv_depthwise3d(
         bias_tensor = None
 
     torch.backends.cudnn.allow_tf32 = False
-    # aten::conv_depthwise3d has no CPU implementation, so the reference has to
-    # run on the device even under --ref cpu; gems_assert_close moves both
-    # tensors to the CPU before comparing.
-    ref_out = torch.ops.aten.conv_depthwise3d(
-        inp,
-        weight,
-        kernel,
-        bias_tensor,
-        stride,
-        padding,
-        dilation,
+    # aten::conv_depthwise3d has no CPU implementation, so on backends that
+    # provide the aten operator the reference runs on the device; the enflame
+    # path builds the golden on the CPU with the equivalent grouped conv3d.
+    # gems_assert_close compares on the CPU in both cases.
+    ref_out = _reference_out(
+        inp, weight, kernel, bias_tensor, stride, padding, dilation
     )
 
     res_out = flag_gems.conv_depthwise3d(
         inp, weight, kernel, bias_tensor, stride, padding, dilation
     )
-    utils.gems_assert_close(res_out, ref_out.cpu(), dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype)

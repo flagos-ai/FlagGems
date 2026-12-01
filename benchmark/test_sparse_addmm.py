@@ -225,6 +225,15 @@ class SparseAddmmBackwardBenchmark(SparseAddmmBenchmark):
 
 
 @pytest.mark.sparse_addmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "GEMS_ENFLAME the baseline of this backward benchmark is ATen's "
+        "SparseAddmmBackward0, which dispatches to aten::addmm.out and is not "
+        "implemented for the SparseCsr<gcu> key, so no native baseline can be "
+        "measured on this backend"
+    ),
+)
 def test_sparse_addmm_backward():
     """Latency of the FlagGems autograd backward for ``_sparse_addmm``.
 

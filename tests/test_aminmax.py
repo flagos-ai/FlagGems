@@ -154,9 +154,13 @@ def test_accuracy_aminmax_no_dim(shape, dtype):
 # aten::_aminmax / aten::_aminmax.out
 #
 # The operator ids stay `_aminmax` / `_aminmax_out`, but pytest refuses to build a
-# marker from an attribute starting with an underscore, so the markers are spelled
-# `underscore_aminmax` / `underscore_aminmax_out`. The earlier approach of
-# registering the names on pytest's private MarkGenerator has been dropped.
+# marker from an attribute starting with an underscore, so both ids use the
+# convention shared by tools/run_tests.py::op_marker and
+# tools/ci_checks/check_operator_markers.py::expected_marker:
+#   * `_aminmax`     -> `underscore_aminmax` (the stripped id `aminmax` already
+#                      names a distinct operator, so the prefix avoids a clash);
+#   * `_aminmax_out` -> `aminmax_out` (no operator with the stripped id exists,
+#                      so the plain stripped name is the expected marker).
 # ---------------------------------------------------------------------------
 
 # Shapes for the whole-tensor _aminmax reduction.
@@ -237,7 +241,7 @@ def test__aminmax_scalar():
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("shape", UNDERSCORE_AMINMAX_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test__aminmax_out(shape, dtype):
@@ -335,7 +339,7 @@ def test_underscore_aminmax_non_contiguous(view):
     utils.gems_assert_equal(res_max.detach(), ref_max.detach())
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 def test_underscore_aminmax_out_resizes_and_aliases():
     """Mis-shaped outputs are resized to scalars and the caller's objects returned."""
     inp = torch.randn(64, dtype=torch.float32, device=flag_gems.device)
@@ -351,7 +355,7 @@ def test_underscore_aminmax_out_resizes_and_aliases():
     utils.gems_assert_equal(out1, ref_max)
 
 
-@pytest.mark.underscore_aminmax_out
+@pytest.mark.aminmax_out
 @pytest.mark.parametrize("bad", ["dtype", "device"])
 def test_underscore_aminmax_out_rejects_mismatch(bad):
     """A dtype or device mismatch on the outputs raises, as in ATen."""
