@@ -19,7 +19,6 @@ import math
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -89,7 +88,7 @@ def _partials(
         elif P == 1:
             v = tl.sum(tl.where(col < N, a, 0), 0)
         else:
-            v = tl.sum(tl.where(col < N, libdevice.pow(a, P), 0), 0)
+            v = tl.sum(tl.where(col < N, tl_extra_shim.pow(a, P), 0), 0)
     tl.store(V + row * CHUNKS + chunk, v)
 
 
@@ -125,7 +124,7 @@ def _finish(
         a = tl.load(V + row * CHUNKS + i, i < CHUNKS, other=0)
         value = tl.sum(a, 0)
         if P != 0 and P != 1:
-            value = libdevice.pow(value, 1.0 / P)
+            value = tl_extra_shim.pow(value, 1.0 / P)
     tl.store(Y + row, value)
 
 
@@ -267,20 +266,20 @@ def _gradient(
             ratio = (x / y).to(dtype).to(tl.float32)
             result = g * tl.where(y == 0, 0, ratio)
         elif P < 1:
-            power = libdevice.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
+            power = tl_extra_shim.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
             power = tl.where(x == 0, 0, power)
             first = (sign * power).to(dtype).to(tl.float32)
             second = (first * g).to(dtype).to(tl.float32)
-            norm_power = libdevice.pow(y, 1.0 - P).to(dtype).to(tl.float32)
+            norm_power = tl_extra_shim.pow(y, 1.0 - P).to(dtype).to(tl.float32)
             result = second * norm_power
         else:
             if P < 2:
-                power = libdevice.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
+                power = tl_extra_shim.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
                 numerator = (sign * power).to(dtype).to(tl.float32)
             else:
-                power = libdevice.pow(tl.abs(x), P - 2.0).to(dtype).to(tl.float32)
+                power = tl_extra_shim.pow(tl.abs(x), P - 2.0).to(dtype).to(tl.float32)
                 numerator = (x * power).to(dtype).to(tl.float32)
-            denom = libdevice.pow(y, P - 1.0).to(dtype).to(tl.float32)
+            denom = tl_extra_shim.pow(y, P - 1.0).to(dtype).to(tl.float32)
             factor = (g / denom).to(dtype).to(tl.float32)
             result = numerator * tl.where(y == 0, 0, factor)
     tl.store(O + i, result, i < COUNT)
@@ -765,6 +764,7 @@ def l1_norm_kernel_2(Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 def norm(x, p=2, dim=None, keepdim=False):
     logger.debug("GEMS NORM")
+    p = 2 if p is None else p
     if x.requires_grad:
         return _NormFunction.apply(x, p, dim, keepdim)
     return _norm_raw(x, p=p, dim=dim, keepdim=keepdim)

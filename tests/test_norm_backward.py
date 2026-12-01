@@ -384,3 +384,23 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.norm
+@pytest.mark.norm_backward
+@pytest.mark.parametrize("p", [None, 0.5])
+@pytest.mark.parametrize("dim", [None, -1])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_optional_and_fractional_norm(p, dim, keepdim, dtype):
+    x = (
+        torch.rand((3, 5), device=flag_gems.device, dtype=dtype) + 0.5
+    ).requires_grad_()
+    ref = x.detach().clone().requires_grad_()
+    expected = torch.norm(ref, p=p, dim=dim, keepdim=keepdim)
+    actual = flag_gems.norm(x, p=p, dim=dim, keepdim=keepdim)
+    utils.gems_assert_close(actual, utils.to_reference(expected), dtype)
+    grad = torch.randn_like(expected)
+    expected_grad = torch.autograd.grad(expected, ref, grad)[0]
+    actual_grad = torch.autograd.grad(actual, x, grad)[0]
+    utils.gems_assert_close(actual_grad, utils.to_reference(expected_grad), dtype)
