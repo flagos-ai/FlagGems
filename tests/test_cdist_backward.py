@@ -74,6 +74,13 @@ def test_cdist_backward(shape, dtype, p):
     ref_cdist = torch.cdist(ref_x1, ref_x2, p=p)
     res_cdist = ref_cdist.clone().to(flag_gems.device)
 
+    if flag_gems.vendor_name == "kunlunxin" and p == 1.0:
+        # The device torch.cdist only supports p == 1 on this backend, so the
+        # CPU oracle above is the only option for the other orders. Keep a
+        # device-vs-CPU cross-check for the one order the vendor supports.
+        dev_cdist = torch.cdist(res_x1, res_x2, p=p)
+        torch.testing.assert_close(dev_cdist.cpu(), ref_cdist, atol=1e-4, rtol=1e-4)
+
     ref_out = torch.ops.aten._cdist_backward(ref_grad, ref_x1, ref_x2, p, ref_cdist)
     # Call the FlagGems kernel directly instead of patching the ATen op with
     # flag_gems.use_gems() so the test stays in the upstream no-context style.

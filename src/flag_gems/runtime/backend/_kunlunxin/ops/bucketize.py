@@ -144,13 +144,14 @@ def bucketize(input, boundaries, *, out_int32=False, right=False):
     if boundaries.numel() == 0:
         return torch.zeros_like(input, dtype=output_dtype)
 
-    output = torch.empty_like(input, dtype=torch.int64)
-
     n_elements = input.numel()
     n_boundaries = boundaries.numel()
 
     input_flat = input.contiguous().flatten()
-    output_flat = output.flatten()
+    # Allocate the flat int64 buffer directly. `empty_like(input)` followed by
+    # flatten() would allocate a second buffer for a non-contiguous input and
+    # return that copy, leaving the first allocation unused.
+    output_flat = torch.empty(n_elements, dtype=torch.int64, device=input.device)
     boundaries = boundaries.contiguous()
 
     # Small n_elements: _host_boundaries does a synchronous D2H (.cpu()) to
