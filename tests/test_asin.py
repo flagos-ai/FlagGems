@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.asin
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -57,3 +59,57 @@ def test_asin_(shape, dtype):
     ref_inp = ref_inp.to(inp.dtype)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
     utils.gems_assert_close(inp, ref_inp, dtype, equal_nan=True)
+
+
+@pytest.mark.asin_
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="Kunlunxin-specific in-place dtype guard")
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.SMALL_INT_DTYPES + utils.BOOL_TYPES)
+def test_asin__integer_rejects(shape, dtype):
+    # ATen raises for in-place asin on integer/bool inputs; FlagGems mirrors
+    # that instead of silently truncating the float result in the store.
+    inp = utils.make_reduction_input(shape, dtype)
+    with pytest.raises(RuntimeError):
+        flag_gems.asin_(inp)
+
+
+@pytest.mark.asin_out
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="Kunlunxin-specific out= dtype guard")
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.SMALL_INT_DTYPES + utils.BOOL_TYPES)
+def test_asin_out_non_float_rejects(shape, dtype):
+    # The out= buffer must be floating-point (ATen raises otherwise).
+    inp = utils.make_reduction_input(shape, dtype)
+    out = torch.empty_like(inp)
+    with pytest.raises(RuntimeError):
+        flag_gems.asin(inp, out=out)
+
+
+@pytest.mark.asin_out
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific out= resize/device behaviour"
+)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_asin_out_resizes(shape, dtype):
+    # A wrongly-shaped out buffer is resized in place to the input shape.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    out = torch.empty(1, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.asin(utils.to_reference(inp))
+
+    res_out = flag_gems.asin(inp, out=out)
+
+    assert res_out.shape == inp.shape
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.asin_out
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="Kunlunxin-specific out= device guard")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_asin_out_rejects_device_mismatch(dtype):
+    if torch.device(flag_gems.device).type == "cpu":
+        pytest.skip("device mismatch requires a non-CPU backend")
+    inp = torch.randn(8, dtype=dtype, device=flag_gems.device)
+    out = torch.empty(8, dtype=dtype, device="cpu")
+    with pytest.raises(RuntimeError):
+        flag_gems.asin(inp, out=out)

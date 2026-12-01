@@ -195,6 +195,11 @@ def _launch_impl(x, y, out):
 
 def atan2(input, other):
     logger.debug("GEMS_KUNLUNXIN ATAN2")
+    # The fast single-pass poly kernel assumes equal-shape, equal-dtype float
+    # operands. Broadcast, mixed-dtype (e.g. fp16/fp32) and integer/bool inputs
+    # fall back to the generic pointwise_dynamic kernel in arctan2.py, which
+    # handles promotion and broadcasting. This deliberately gives up the fast
+    # kernel for those cases (correctness over speed).
     if (
         input.shape != other.shape
         or input.dtype != other.dtype
@@ -217,6 +222,15 @@ def atan2_(input, other):
     # compute into a contiguous copy then write back, preserving in-place
     # semantics (mirror of arcsin_/acos_ wiring).
     logger.debug("GEMS_KUNLUNXIN ATAN2_")
+    # ATen rejects in-place atan2 on integer/bool inputs (the float result
+    # cannot be cast back into the output buffer); mirror that instead of
+    # silently truncating it in the kernel store. Mixed float dtypes are
+    # allowed by ATen (e.g. fp16.atan2_(fp32)) and keep the fast kernel.
+    if not input.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type "
+            f"{input.dtype}"
+        )
     xc = input.contiguous()
     yc = other.contiguous()
     _launch(xc, yc, xc)

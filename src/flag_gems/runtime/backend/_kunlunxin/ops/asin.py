@@ -182,6 +182,13 @@ def asin(x, *, out=None):
 
 def asin_(x):
     logger.debug("GEMS_KUNLUNXIN ASIN_")
+    # ATen rejects in-place asin on integer/bool inputs (the float result
+    # cannot be cast back into the output buffer); mirror that instead of
+    # silently truncating it in the kernel store.
+    if not x.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{x.dtype}"
+        )
     xc = x.contiguous()
     _launch(xc, xc)
     if xc.data_ptr() != x.data_ptr():
