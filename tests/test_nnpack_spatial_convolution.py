@@ -234,7 +234,11 @@ _CONV_SHAPES = [
     ((16, 128, 64, 60), 8),
 ]
 _CHANNEL_TILE_CASES = [
+    ((1, 3, 9, 7), 31),
+    ((1, 3, 9, 7), 32),
     ((1, 3, 9, 7), 33),
+    ((1, 3, 9, 7), 65),
+    ((1, 33, 5, 5), 33),
 ]
 # Quick subset: one asymmetric and one square plane, the two cheapest rows
 # that still exercise padding and the 1x1 kernel path.
@@ -265,6 +269,7 @@ _BACKWARD_CASES = selected_cases(
         ((2, 4, 9, 7), 8, [1, 0], [1, 2]),
         ((1, 1, 8, 8), 1, [0, 0], [1, 1]),
         ((3, 5, 17, 15), 4, [2, 2], [2, 2]),
+        ((1, 33, 5, 5), 33, [1, 1], [1, 1]),
     ],
     quick=[],
 )

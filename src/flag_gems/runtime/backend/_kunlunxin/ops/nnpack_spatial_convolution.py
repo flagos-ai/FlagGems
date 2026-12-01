@@ -133,6 +133,85 @@ def _conv_fwd_kernel(
     tl.store(optr, acc, mask=ow_valid[:, None] & oc_valid[None, :])
 
 
+@triton.jit
+def _conv_fwd_channel_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    o_ptr,
+    N,
+    IC,
+    H,
+    W,
+    OC,
+    OH,
+    OW,
+    PH,
+    PW,
+    SH,
+    SW,
+    sxn,
+    sxc,
+    sxh,
+    sxw,
+    swo,
+    swc,
+    swh,
+    sww,
+    son,
+    soc,
+    soh,
+    sow,
+    HAS_BIAS: tl.constexpr,
+    COMPENSATE: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    KH: tl.constexpr,
+    KW: tl.constexpr,
+):
+    pid_w = tl.program_id(0)
+    oc = tl.program_id(1)
+    pid_nh = tl.program_id(2)
+    pid_n = pid_nh // OH
+    oh = pid_nh - pid_n * OH
+
+    ow = pid_w * BLOCK_W + tl.arange(0, BLOCK_W)
+    ow_valid = ow < OW
+    s = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    c = tl.zeros((BLOCK_W,), dtype=tl.float32)
+
+    x_n = x_ptr + pid_n * sxn
+    w_oc = w_ptr + oc * swo
+    for ic_i in range(0, IC):
+        for kh_i in tl.static_range(0, KH):
+            ih = oh * SH - PH + kh_i
+            ih_c = tl.minimum(tl.maximum(ih, 0), H - 1)
+            for kw_i in tl.static_range(0, KW):
+                iw = ow * SW - PW + kw_i
+                m = ow_valid & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
+                iw_c = tl.minimum(tl.maximum(iw, 0), W - 1)
+                xv = tl.load(x_n + ic_i * sxc + ih_c * sxh + iw_c * sxw)
+                xv = tl.where(m, xv, 0.0)
+                wv = tl.load(w_oc + ic_i * swc + (kh_i * swh + kw_i * sww))
+                v = xv * wv
+                t = s + v
+                if COMPENSATE:
+                    cc = tl.where(tl.abs(s) >= tl.abs(v), (s - t) + v, (v - t) + s)
+                    c += cc
+                s = t
+
+    acc = s + c if COMPENSATE else s
+    if HAS_BIAS:
+        acc += tl.load(b_ptr + oc)
+
+    optr = (
+        o_ptr
+        + pid_n.to(tl.int64) * son
+        + (oh * soh + ow * sow).to(tl.int64)
+        + oc.to(tl.int64) * soc
+    )
+    tl.store(optr, acc, mask=ow_valid)
+
+
 def _forward(shape, input, weight, bias):
     batch, ic, h, w, oc, kh, kw, oh, ow, ph, pw, sh, sw = shape
     x = _to_dev(input)
@@ -151,11 +230,48 @@ def _forward(shape, input, weight, bias):
     block_oc = min(32, _p2(oc))
     num_warps = 8 if (ow >= 64 and ic * kh * kw > 1) else 4
 
-    # The XPU compiler's older channel-tile lowering is unreliable once a
-    # channel tile is partial. Use one valid channel per program for wide
-    # output-channel tensors, which removes the partial prefix mask entirely.
+    # The XPU compiler's older channel-tile lowering is unreliable for wide
+    # output-channel tensors. Use a genuinely one-dimensional kernel for this
+    # path so channel indexing never participates in a broadcast or 2-D store.
     if oc > 32:
-        block_oc = 1
+        grid = (triton.cdiv(ow, block_w), oc, batch * oh)
+        _conv_fwd_channel_kernel[grid](
+            x,
+            wt,
+            bdev if bdev is not None else wt,
+            out,
+            batch,
+            ic,
+            h,
+            w,
+            oc,
+            oh,
+            ow,
+            ph,
+            pw,
+            sh,
+            sw,
+            x.stride(0),
+            x.stride(1),
+            x.stride(2),
+            x.stride(3),
+            wt.stride(0),
+            wt.stride(1),
+            wt.stride(2),
+            wt.stride(3),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            out.stride(3),
+            HAS_BIAS=(bdev is not None),
+            COMPENSATE=(sh == 1 and sw == 1 and ic * kh * kw > 1),
+            BLOCK_W=block_w,
+            KH=kh,
+            KW=kw,
+            num_warps=num_warps,
+        )
+        return out
+
     grid = (triton.cdiv(ow, block_w), triton.cdiv(oc, block_oc), batch * oh)
     _conv_fwd_kernel[grid](
         x,
@@ -237,6 +353,8 @@ def _conv_bwd_w_kernel(
     ic = tl.arange(0, BLOCK_IC)
     oc_valid = oc < OC
     ic_valid = ic < IC
+    oc_c = tl.minimum(oc, OC - 1)
+    ic_c = tl.minimum(ic, IC - 1)
     acc = tl.zeros((BLOCK_OC, BLOCK_IC), dtype=tl.float32)
     # Rank-2 FMA outer-product accumulation over spatial positions (one program
     # per (kh, kw)), matching the forward kernel's rank-2 formulation.
@@ -250,16 +368,10 @@ def _conv_bwd_w_kernel(
         valid = (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
         ih_c = tl.where(valid, ih, 0)
         iw_c = tl.where(valid, iw, 0)
-        gcol = tl.load(
-            g_ptr + n * sgn + oc * sgc + (oh * sgh + ow * sgw),
-            mask=oc_valid,
-            other=0.0,
-        )
-        xcol = tl.load(
-            x_ptr + n * sxn + ic * sxc + (ih_c * sxh + iw_c * sxw),
-            mask=ic_valid,
-            other=0.0,
-        )
+        gcol = tl.load(g_ptr + n * sgn + oc_c * sgc + (oh * sgh + ow * sgw))
+        gcol = tl.where(oc_valid, gcol, 0.0)
+        xcol = tl.load(x_ptr + n * sxn + ic_c * sxc + (ih_c * sxh + iw_c * sxw))
+        xcol = tl.where(ic_valid, xcol, 0.0)
         acc += (gcol[:, None] * xcol[None, :]) * valid.to(tl.float32)
 
     tl.store(
@@ -316,6 +428,7 @@ def _conv_bwd_x_kernel(
     col_valid = col < W
     ic = tl.arange(0, BLOCK_IC)
     ic_valid = ic < IC
+    ic_c = tl.minimum(ic, IC - 1)
     acc = tl.zeros((BLOCK_W, BLOCK_IC), dtype=tl.float32)
     g_n = g_ptr + pid_n * sgn
     # dx[col, ic] = sum_oc g[oc, col] * w[oc, ic] per (kh, kw), accumulated as a
@@ -337,10 +450,9 @@ def _conv_bwd_x_kernel(
                 gvr = tl.load(g_n + oc_i * sgc + (oh_c * sgh + ow_c * sgw))
                 gvr = tl.where(m, gvr, 0.0)
                 wvr = tl.load(
-                    w_ptr + oc_i * swo + ic * swc + (kh_i * swh + kw_i * sww),
-                    mask=ic_valid,
-                    other=0.0,
+                    w_ptr + oc_i * swo + ic_c * swc + (kh_i * swh + kw_i * sww)
                 )
+                wvr = tl.where(ic_valid, wvr, 0.0)
                 acc += gvr[:, None] * wvr[None, :]
     tl.store(
         dx_ptr + pid_n * sdn + ic[None, :] * sdc + (ih * sdh + col * sdw)[:, None],
@@ -370,6 +482,7 @@ def _conv_bwd_b_kernel(
     nspatial = N * OH * OW
     oc = tl.arange(0, BLOCK_OC)
     oc_valid = oc < OC
+    oc_c = tl.minimum(oc, OC - 1)
     offs = tl.arange(0, BLOCK_SP)
     acc = tl.zeros((BLOCK_OC,), dtype=tl.float32)
     s = 0
@@ -384,15 +497,14 @@ def _conv_bwd_b_kernel(
         oh = rem // OW
         ow = rem - oh * OW
         gv = tl.load(
-            g_ptr + n * sgn + oc[:, None] * sgc + (oh * sgh + ow * sgw)[None, :],
-            mask=oc_valid[:, None],
-            other=0.0,
+            g_ptr + n * sgn + oc_c[:, None] * sgc + (oh * sgh + ow * sgw)[None, :]
         )
+        gv = tl.where(oc_valid[:, None], gv, 0.0)
         # Zero masked padding lanes explicitly.
         gv = tl.where(spm[None, :], gv, 0.0)
         acc += tl.sum(gv, axis=1)
         s += BLOCK_SP
-    tl.atomic_add(db_ptr + oc, acc, mask=oc_valid)
+    tl.atomic_add(db_ptr + oc_c, acc, mask=oc_valid)
 
 
 def _backward(shape, input, weight, grad_out):
