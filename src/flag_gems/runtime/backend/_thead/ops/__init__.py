@@ -32,6 +32,7 @@ from .baddbmm import baddbmm, baddbmm_out
 from .baddbmm_ import baddbmm_
 from .bmm import bmm, bmm_out
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
+from .cauchy import cauchy_
 from .cholesky_inverse import cholesky_inverse
 from .compute_linear_combination import _compute_linear_combination
 from .conv2d import conv2d
@@ -137,6 +138,7 @@ __all__ = [
     "bmm",
     "bmm_out",
     "bmm_w8a8",
+    "cauchy_",
     "cholesky_inverse",
     "conv2d",
     "conv_tbc_backward",
