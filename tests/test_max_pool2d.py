@@ -81,6 +81,101 @@ def test_max_pool2d_with_indices(
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+MINIMUM_POOL_CONFIGS = [
+    ((1, 1, 2, 2), 2, 2, 0, 1, False),
+    ((1, 2, 4, 4), 3, 2, 1, 1, False),
+    ((2, 1, 5, 7), 2, 2, 0, 1, True),
+    ((1, 1, 5, 5), 2, 1, 0, 2, False),
+    ((1, 2, 4, 7), (2, 3), (1, 2), (1, 1), 1, False),
+]
+MINIMUM_POOL_DTYPES = list(utils.FLOAT_DTYPES)
+if flag_gems.runtime.device.support_fp64:
+    MINIMUM_POOL_DTYPES.append(torch.float64)
+
+
+@pytest.mark.max_pool2d_with_indices
+@pytest.mark.skipif(
+    flag_gems.max_pool2d_with_indices.__module__
+    != "flag_gems.ops.max_pool2d_with_indices",
+    reason="Regression targets the generic kernel and canonical flat indices",
+)
+@pytest.mark.parametrize(
+    "shape,kernel_size,stride,padding,dilation,ceil_mode", MINIMUM_POOL_CONFIGS
+)
+@pytest.mark.parametrize("dtype", MINIMUM_POOL_DTYPES)
+@pytest.mark.parametrize("values", ["negative_inf", "finite_tie", "ramp", "mixed"])
+def test_max_pool2d_minimum_indices(
+    shape, kernel_size, stride, padding, dilation, ceil_mode, dtype, values, caplog
+):
+    inp_cpu = torch.full(shape, float("-inf"), dtype=dtype)
+    if values == "finite_tie":
+        inp_cpu.fill_(-3.0)
+    elif values == "ramp":
+        inp_cpu = (
+            torch.arange(inp_cpu.numel(), dtype=torch.float64).reshape(shape).to(dtype)
+        )
+    elif values == "mixed":
+        inp_cpu[..., ::2, ::2] = 3.0
+    inp = inp_cpu.to(flag_gems.device)
+    kwargs = dict(
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        ceil_mode=ceil_mode,
+    )
+    expected, expected_indices = torch.nn.functional.max_pool2d_with_indices(
+        inp_cpu, **kwargs
+    )
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.max_pool2d_with_indices)
+    ):
+        result, indices = flag_gems.max_pool2d_with_indices(inp, **kwargs)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.max_pool2d_with_indices)} MAX_POOL2D_WITH_INDICES"
+        in caplog.text
+    )
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(indices.cpu(), expected_indices, rtol=0, atol=0)
+    assert result.dtype == dtype and result.device == inp.device
+    assert indices.dtype == torch.int64 and indices.device == inp.device
+    assert bool((indices >= 0).all())
+    assert bool((indices < shape[-2] * shape[-1]).all())
+
+
+@pytest.mark.max_pool2d_with_indices
+@pytest.mark.max_pool2d_with_indices_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="Native CUDA unpool integration for the generic pooling kernel",
+)
+@pytest.mark.parametrize("shape", [(1, 1, 2, 2), (1, 2, 4, 4)])
+def test_max_pool2d_minimum_indices_consumers(shape):
+    inp_cpu = torch.full(shape, float("-inf"))
+    inp = inp_cpu.to(flag_gems.device)
+    expected, expected_indices = torch.nn.functional.max_pool2d_with_indices(
+        inp_cpu, 2, 2
+    )
+    result, indices = flag_gems.max_pool2d_with_indices(inp, 2, 2)
+    # Validate before calling native CUDA unpool, which asserts on invalid indices.
+    torch.testing.assert_close(indices.cpu(), expected_indices, rtol=0, atol=0)
+    actual_unpool = torch.nn.functional.max_unpool2d(
+        result, indices, 2, 2, output_size=shape
+    )
+    expected_unpool = torch.nn.functional.max_unpool2d(
+        expected, expected_indices, 2, 2, output_size=shape
+    )
+    torch.testing.assert_close(actual_unpool.cpu(), expected_unpool, rtol=0, atol=0)
+    grad = torch.ones_like(result)
+    expected_grad = torch.ops.aten.max_pool2d_with_indices_backward(
+        grad.cpu(), inp_cpu, (2, 2), (2, 2), (0, 0), (1, 1), False, expected_indices
+    )
+    actual_grad = flag_gems.max_pool2d_with_indices_backward(
+        grad, inp, (2, 2), (2, 2), (0, 0), (1, 1), False, indices
+    )
+    torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=0, atol=0)
+
+
 @pytest.mark.max_pool2d_backward
 @pytest.mark.parametrize(
     "shape, kernel_size, stride, padding, dilation, ceil_mode", MAXPOOL2D_CONFIGS
