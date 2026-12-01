@@ -51,8 +51,9 @@ FULL_RUN=false
 
 if [[ "$CHANGED_FILES" == "__ALL__" ]]; then
   FULL_RUN=true
-  # Replace "__ALL__" with all tests
-  CHANGED_FILES=$(find tests -name "test*.py")
+  # Replace "__ALL__" with all tests; skip deprecated/ (those ops have
+  # migrated to FlagGems-vllm and are retained only for backward compatibility).
+  CHANGED_FILES=$(find tests -name "test*.py" -not -path "tests/deprecated/*")
   # add options to generate summary report
   EXTRA_OPTS="--md-report"
   EXTRA_OPTS+=" --md-report-verbose=1"
@@ -101,7 +102,31 @@ TEST_CASES_CPU=()
 # but bring no test file of their own. We still want to exercise them, selected
 # by pytest marker below.
 OPS_IMPL_FILES=()
+declare -A DAILY_PYTHON_OP_BLACKLIST=()
+if $FULL_RUN && [[ "${DAILY_PYTHON_OP:-}" == "1" ]]; then
+  while read -r test_file _reason; do
+    [[ -z "$test_file" || "$test_file" == \#* ]] && continue
+    DAILY_PYTHON_OP_BLACKLIST["$test_file"]=1
+  done < "$(dirname "${BASH_SOURCE[0]}")/daily-python-op-blacklist.txt"
+fi
+declare -A ASCEND_DAILY_OP_BLACKLIST=()
+if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
+  while read -r test_file _reason; do
+    [[ -z "$test_file" || "$test_file" == \#* ]] && continue
+    ASCEND_DAILY_OP_BLACKLIST["$test_file"]=1
+  done < "$(dirname "${BASH_SOURCE[0]}")/ascend-daily-op-blacklist.txt"
+fi
 for item in $CHANGED_FILES; do
+  if [[ -n "${DAILY_PYTHON_OP_BLACKLIST[$item]:-}" ]]; then
+    echo "Skipping daily python-op blacklist: $item"
+    continue
+  fi
+  if [[ -n "${ASCEND_DAILY_OP_BLACKLIST[$item]:-}" ]]; then
+    # skip on Ascend daily run: CANN 9.1.1 / BiShengHIR compiler limitation
+    # TODO: unblock each test once the underlying issue is resolved
+    echo "Skipping Ascend daily-op blacklist: $item"
+    continue
+  fi
   file_name=$(basename "$item")
   case $item in
     tests/test_quant.py)
