@@ -673,6 +673,7 @@ from flag_gems.ops.cast_Char import cast_Char
 from flag_gems.ops.cast_Double import cast_Double
 from flag_gems.ops.cast_Float import cast_Float
 from flag_gems.ops.cast_Half import cast_Half
+from flag_gems.ops.cast_Int import cast_Int
 from flag_gems.ops.cast_Long import cast_Long
 from flag_gems.ops.cast_Short import cast_Short
 from flag_gems.ops.cat import cat, cat_out
@@ -1555,7 +1556,10 @@ from flag_gems.ops.softmax import (
 )
 from flag_gems.ops.softplus import softplus, softplus_backward
 from flag_gems.ops.softshrink import softshrink, softshrink_out
-from flag_gems.ops.softshrink_backward import softshrink_backward
+from flag_gems.ops.softshrink_backward import (
+    softshrink_backward,
+    softshrink_backward_out,
+)
 from flag_gems.ops.sort import sort, sort_stable
 from flag_gems.ops.sparse_broadcast_to import sparse_broadcast_to
 from flag_gems.ops.sparse_broadcast_to_copy import sparse_broadcast_to_copy
@@ -2432,6 +2436,7 @@ __all__ = [
     "cast_Double",
     "cast_Float",
     "cast_Half",
+    "cast_Int",
     "cast_Long",
     "cast_Short",
     "cat",
@@ -3356,6 +3361,7 @@ __all__ = [
     "softplus_backward",
     "softshrink",
     "softshrink_backward",
+    "softshrink_backward_out",
     "softshrink_out",
     "sort",
     "sort_stable",
