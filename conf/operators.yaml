@@ -9732,6 +9732,20 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: geqrf_backward
+  description: 'Backward of the packed Householder QR factorization through
+    autograd (the ATen derivative PyTorch does not implement), via the exact
+    adjoint of the packed Householder recursion.
+
+    '
+  for:
+  - geqrf
+  labels:
+  - aten
+  kind:
+  - LinearAlg
+  stages:
+  - alpha: '5.5'
 - id: ger
   description: 'Outer product of two 1-D tensors: out[i, j] = self[i] * vec2[j].
 

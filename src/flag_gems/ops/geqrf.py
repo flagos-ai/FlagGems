@@ -212,17 +212,8 @@ def _geqrf_small_kernel(
     tl.store(a_ptr + b * sAb + rows * sAm + cols * sAn, A2, mask=lmask)
 
 
-def geqrf(A):
-    """Packed Householder QR factorisation (LAPACK GEQRF).
-
-    Args:
-        A: (..., m, n) float32/float64 tensor.
-
-    Returns:
-        (a, tau): ``a`` is (..., m, n) with R in the upper triangle and the
-        Householder vectors packed below the diagonal of the first
-        k = min(m, n) columns; ``tau`` is (..., k).
-    """
+def _geqrf_forward(A):
+    """Packed Householder QR factorisation core (LAPACK GEQRF)."""
     logger.debug("GEMS GEQRF")
     if A.dim() < 2:
         raise RuntimeError("geqrf: input must have at least 2 dimensions")
@@ -240,7 +231,7 @@ def geqrf(A):
         B *= d
     tau = torch.empty((*shape[:-2], k), dtype=A.dtype, device=A.device)
     if B == 0 or k == 0:
-        return torch.empty_like(A), tau
+        return torch.empty_like(A), tau, None
     sAb = A.stride(-3) if A.dim() > 2 else m * n
     sAm = A.stride(-2)
     sAn = A.stride(-1)
@@ -254,7 +245,7 @@ def geqrf(A):
         _geqrf_small_kernel[(B,)](
             A, a, tau, m, n, k, sAb, sAm, sAn, BM, BN, num_warps=nw
         )
-        return a, tau
+        return a, tau, None
 
     # Large path: factorize in a column-major working buffer W so every
     # column access is contiguous; blocked panel factorization + panel
@@ -281,4 +272,193 @@ def geqrf(A):
         a = w[0].transpose(-1, -2)
     else:
         a = w.transpose(-1, -2)
+    return a, tau, A
+
+
+def _geqrf_bwd_single(A_b, GA_b, Gtau_b):
+    """Exact adjoint of one 2-D packed QR factorisation.
+
+    Walks the Householder recursion in reverse.  Per step ``j`` the block
+    ``B = A_b[j:, j:]`` evolves as (LAPACK dlarfg)::
+
+        x = B[:, 0]; alpha = x[0]; x2 = sum(x[1:]^2)
+        beta  = -sgn(alpha) * ||x||      (or alpha if x2 == 0)
+        tau   = (beta - alpha) / beta    (or 0)
+        v     = [1, x[1:] / (alpha - beta)]
+        B'[:, 1:] = B[:, 1:] - tau * outer(v, v^T B[:, 1:])
+        B'[0, 0] := beta;  B'[1:, 0] := x[1:] / (alpha - beta)   (overwrites)
+
+    Only the region ``[1:, 1:]`` feeds the next step; row ``j`` and the packed
+    column ``j`` are final outputs, so their gradients come straight from
+    ``GA_b`` / ``Gtau_b``.
+    """
+    m, n = A_b.shape
+    k = min(m, n)
+    dtype = A_b.dtype
+    # Replay the forward recursion to snapshot each step's input block B_ev
+    # (the state of the matrix after steps 0..j-1) -- the adjoint needs those,
+    # not the blocks of the original input.
+    B_evs = []
+    work = A_b.clone()
+    for j in range(k):
+        Bj = work[j:, j:].clone()
+        B_evs.append(Bj)
+        x = Bj[:, 0]
+        alpha = x[0]
+        x2 = (x[1:] ** 2).sum()
+        safe = bool(x2 > 0)
+        normx = (alpha * alpha + x2).sqrt()
+        sgn = 1.0 if alpha >= 0 else -1.0
+        beta = (-sgn * normx) if safe else alpha
+        vb0 = (alpha - beta) if safe else torch.ones((), dtype=dtype, device=A_b.device)
+        tauj = (
+            ((beta - alpha) / beta)
+            if safe
+            else torch.zeros((), dtype=dtype, device=A_b.device)
+        )
+        mb = m - j
+        rpack = torch.zeros(mb, dtype=dtype, device=A_b.device)
+        rpack[1:] = x[1:] / vb0
+        v = torch.zeros(mb, dtype=dtype, device=A_b.device)
+        v[0] = 1.0
+        v[1:] = rpack[1:]
+        Bnew = Bj.clone()
+        Bnew[:, 1:] = Bj[:, 1:] - (v * tauj).unsqueeze(-1) * (v @ Bj[:, 1:]).unsqueeze(
+            -2
+        )
+        Bnew[1:, 0] = rpack[1:]
+        Bnew[0, 0] = beta
+        work[j:, j:] = Bnew
+
+    G_blk = None  # grad flowing into the [1:, 1:] region of the next step
+    for j in range(k - 1, -1, -1):
+        B = B_evs[j]
+        mb, nb = m - j, n - j
+        x = B[:, 0]
+        alpha = x[0]
+        x2 = (x[1:] ** 2).sum()
+        safe = bool(x2 > 0)
+        normx = (alpha * alpha + x2).sqrt()
+        sgn = 1.0 if alpha >= 0 else -1.0
+        beta = (-sgn * normx) if safe else alpha
+        vb0 = (alpha - beta) if safe else torch.ones((), dtype=dtype, device=A_b.device)
+        tauj = (
+            ((beta - alpha) / beta)
+            if safe
+            else torch.zeros((), dtype=dtype, device=A_b.device)
+        )
+        rpack = torch.zeros(mb, dtype=dtype, device=A_b.device)
+        rpack[1:] = x[1:] / vb0
+        v = torch.zeros(mb, dtype=dtype, device=A_b.device)
+        v[0] = 1.0
+        v[1:] = rpack[1:]
+
+        # grad wrt the step's output block
+        Gnew = torch.zeros(mb, nb, dtype=dtype, device=A_b.device)
+        Gnew[0, :] = GA_b[j, j:]  # row j: beta + R tail (final outputs)
+        Gnew[1:, 0] = GA_b[j + 1 :, j]  # packed reflector tail
+        if G_blk is not None:
+            Gnew[1:, 1:] = G_blk  # everything flows through the next step
+        else:
+            Gnew[1:, 1:] = GA_b[j + 1 :, j + 1 :]  # last step: direct grads
+
+        # slots rewritten by the storage overwrite get their grads through
+        # rpack / beta instead of the linear update
+        Gup = Gnew.clone()
+        Gup[1:, 0] = 0.0
+        Gup[0, 0] = 0.0
+        # adjoint of B'[:, 1:] = B[:, 1:] - tau * outer(v, v^T B[:, 1:])
+        # (s over the full block is safe: Gup[:, 0] is zeroed, so the col-0
+        # terms cancel)
+        s = v @ B
+        G_B = Gup - tauj * v.unsqueeze(-1) * (v @ Gup).unsqueeze(-2)
+        Gs = -tauj * (v @ Gup)
+        G_tau_H = -(v @ Gup) @ s
+        G_v = -tauj * (Gup @ s) + B @ Gs
+
+        # packed storage path: a[j+1:, j] = rpack[1:] = x[1:] / vb0
+        dL_drpack = torch.zeros(mb, dtype=dtype, device=A_b.device)
+        dL_drpack[1:] += GA_b[j + 1 :, j] + G_v[1:]
+        # drpack / dvb0 = -rpack[1:] / vb0
+        if safe:
+            G_vb0 = -(dL_drpack[1:] * rpack[1:]).sum() / vb0
+        else:
+            G_vb0 = torch.zeros((), dtype=dtype, device=A_b.device)
+        dL_dtau = Gtau_b[j] + G_tau_H
+        # beta = alpha - vb0; tau = (beta - alpha) / beta
+        if safe:
+            G_beta = GA_b[j, j] - G_vb0 + dL_dtau * (alpha / (beta * beta))
+            G_alpha = dL_dtau * (-1.0 / beta) + G_vb0
+        else:
+            G_beta = GA_b[j, j] - G_vb0
+            G_alpha = G_vb0
+        G_x = torch.zeros(mb, dtype=dtype, device=A_b.device)
+        if safe:
+            G_x[1:] += dL_drpack[1:] / vb0
+            # beta = -sgn(alpha) * ||x||
+            G_normx = G_beta * (-sgn)
+            G_alpha += G_normx * alpha / normx
+            G_x[1:] += G_normx * x[1:] / normx
+        else:
+            G_x[1:] += dL_drpack[1:]  # vb0 == 1, rpack == x[1:]
+            G_alpha += G_beta  # beta == alpha
+        G_x[0] += G_alpha
+        G_B[:, 0] += G_x
+        G_blk = G_B
+    return G_blk
+
+
+class _Geqrf(torch.autograd.Function):
+    """Adds the ATen gradient that PyTorch does not implement for geqrf
+    ("the derivative for 'geqrf' is not implemented"), via the exact adjoint
+    of the packed Householder recursion."""
+
+    @staticmethod
+    def forward(ctx, A):
+        a, tau, _ = _geqrf_forward(A)
+        ctx.save_for_backward(A)
+        return a, tau
+
+    @staticmethod
+    def backward(ctx, grad_a, grad_tau):
+        (A,) = ctx.saved_tensors
+        if grad_a is None and grad_tau is None:
+            return None
+        m, n = A.shape[-2], A.shape[-1]
+        k = min(m, n)
+        if grad_tau is None:
+            grad_tau = torch.zeros(A.shape[:-2] + (k,), dtype=A.dtype, device=A.device)
+        if grad_a is None:
+            grad_a = torch.zeros_like(A)
+        if A.dim() == 2:
+            gA = _geqrf_bwd_single(A, grad_a, grad_tau)
+        else:
+            gA = torch.empty_like(A)
+            Ab = A.reshape((-1, m, n))
+            GA_b = grad_a.reshape((-1, m, n))
+            Gtau_b = grad_tau.reshape((-1, k))
+            gA_b = gA.view((-1, m, n))
+            for b in range(Ab.shape[0]):
+                gA_b[b] = _geqrf_bwd_single(Ab[b], GA_b[b], Gtau_b[b])
+        return gA
+
+
+def geqrf(A):
+    """Packed Householder QR factorisation (LAPACK GEQRF).
+
+    Args:
+        A: (..., m, n) float32/float64 tensor.
+
+    Returns:
+        (a, tau): ``a`` is (..., m, n) with R in the upper triangle and the
+        Householder vectors packed below the diagonal of the first
+        k = min(m, n) columns; ``tau`` is (..., k).
+
+        When ``A`` requires grad under an enabled autograd graph, the ATen
+        gradient (not implemented in PyTorch) is provided through the exact
+        adjoint of the packed Householder recursion.
+    """
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Geqrf.apply(A)
+    a, tau, _ = _geqrf_forward(A)
     return a, tau

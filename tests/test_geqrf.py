@@ -185,3 +185,54 @@ def test_geqrf_zero_and_tiny_sizes():
     ref_a, ref_tau = _reference_geqrf(utils.to_reference(A))
     assert tau.item() == ref_tau.item() == 0.0
     utils.gems_assert_close(a, ref_a, torch.float32)
+
+
+# ---------------------------------------------------------------------------
+# geqrf backward: the ATen gradient that PyTorch does not implement
+# ("the derivative for 'geqrf' is not implemented").  FlagGems provides it as
+# the exact adjoint of the packed Householder recursion; here it is checked
+# with gradcheck (central finite differences on float64).
+# ---------------------------------------------------------------------------
+@pytest.mark.geqrf_backward
+@pytest.mark.parametrize(
+    "shape", [(4, 3), (3, 3), (8, 3), (3, 8), (1, 1), (2, 1), (1, 8), (8, 1)]
+)
+def test_geqrf_backward(shape):
+    torch.manual_seed(0)
+    A = _well_conditioned(shape, torch.float64, DEVICE)
+    A = A.detach().requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda x: flag_gems.geqrf(x), (A,), eps=1e-6, atol=1e-5, rtol=1e-4
+    )
+
+
+@pytest.mark.geqrf_backward
+def test_geqrf_backward_batched():
+    torch.manual_seed(0)
+    shape = (3, 4, 5)
+    A = _well_conditioned(shape, torch.float64, DEVICE)
+    A = A.detach().requires_grad_()
+    assert torch.autograd.gradcheck(
+        lambda x: flag_gems.geqrf(x), (A,), eps=1e-6, atol=1e-5, rtol=1e-4
+    )
+
+
+@pytest.mark.geqrf_backward
+def test_geqrf_backward_dtypes_and_tau_only():
+    # fp32 chain against the fp64 adjoint applied to the upcast input
+    torch.manual_seed(0)
+    shape = (6, 4)
+    A32 = _well_conditioned(shape, torch.float32, DEVICE)
+    A32_ = A32.detach().requires_grad_()
+    res_a, res_tau = flag_gems.geqrf(A32_)
+    grad_a = torch.randn(shape, dtype=torch.float32, device=DEVICE)
+    grad_tau = torch.randn((4,), dtype=torch.float32, device=DEVICE)
+    torch.autograd.backward((res_a, res_tau), (grad_a, grad_tau))
+
+    A64 = A32.detach().to(torch.float64).requires_grad_()
+    a64, tau64 = flag_gems.geqrf(A64)
+    torch.autograd.backward(
+        (a64, tau64), (grad_a.to(torch.float64), grad_tau.to(torch.float64))
+    )
+    expected = A64.grad.to(torch.float32)
+    utils.gems_assert_close(A32_.grad, expected, torch.float32, atol=1e-3)
