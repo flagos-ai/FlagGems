@@ -87,10 +87,13 @@ NO_QUICK_CPU_TESTS=(
   "tests/test_cudnn_convolution_transpose.py"
 )
 
-# Benchmark test cases that should not run on generic NVIDIA/CPU environments
-# (vendor-specific or hardware-specific tests)
+# Benchmark test cases that should not run --kernel-check: vendor-specific or
+# hardware-specific tests, and operators whose implementation launches no
+# device kernel on any path (e.g. metadata-only ops returning the input
+# tensor), so no kernel launch can ever be observed
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_lift.py"
 )
 
 # Extract test cases from CHANGED_FILES
