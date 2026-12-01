@@ -83,13 +83,14 @@ def _conv_fwd_kernel(
     ow_valid = ow < OW
     oc = pid_oc * BLOCK_OC + tl.arange(0, BLOCK_OC)
     oc_valid = oc < OC
+    oc_c = tl.minimum(oc, OC - 1)
 
     # s holds the running sum, c the Neumaier correction.
     s = tl.zeros((BLOCK_W, BLOCK_OC), dtype=tl.float32)
     c = tl.zeros((BLOCK_W, BLOCK_OC), dtype=tl.float32)
 
     x_n = x_ptr + pid_n * sxn
-    w_oc = w_ptr + oc * swo
+    w_oc = w_ptr + oc_c * swo
 
     for ic_i in range(0, IC):
         for kh_i in tl.static_range(0, KH):
@@ -105,11 +106,8 @@ def _conv_fwd_kernel(
                 iw_c = tl.minimum(tl.maximum(iw, 0), W - 1)
                 xv = tl.load(x_n + ic_i * sxc + ih_c * sxh + iw_c * sxw)
                 xv = tl.where(m, xv, 0.0)
-                wv = tl.load(
-                    w_oc + ic_i * swc + (kh_i * swh + kw_i * sww),
-                    mask=oc_valid,
-                    other=0.0,
-                )
+                wv = tl.load(w_oc + ic_i * swc + (kh_i * swh + kw_i * sww))
+                wv = tl.where(oc_valid, wv, 0.0)
                 v = xv[:, None] * wv[None, :]
                 t = s + v
                 if COMPENSATE:
@@ -121,7 +119,8 @@ def _conv_fwd_kernel(
 
     acc = s + c if COMPENSATE else s
     if HAS_BIAS:
-        acc += tl.load(b_ptr + oc, mask=oc_valid, other=0.0)[None, :]
+        bv = tl.load(b_ptr + oc_c)
+        acc += tl.where(oc_valid, bv, 0.0)[None, :]
 
     # Element offsets are int64: the 1x1x32768x32768 timed workload exceeds the
     # int32 element index range.
