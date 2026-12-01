@@ -21,6 +21,26 @@ single_dim_shapes: &single_dim_shapes
     - [65536]
   shape_desc: "M"
 
+channel_shuffle_backward:
+  shapes:
+  - - 2
+    - 6
+    - 8
+    - 8
+  - - 8
+    - 32
+    - 32
+    - 32
+  - - 16
+    - 64
+    - 64
+    - 64
+  - - 4
+    - 96
+    - 128
+    - 128
+  shape_desc: backward input shape
+
 mul_backward:
   <<: *single_dim_shapes
 
@@ -74,6 +94,17 @@ _ctc_loss_backward_out:
     - [512, 32, 64, 48]
     - [1024, 32, 128, 96]
   shape_desc: "T, N, C, S"
+
+atan_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 cdist_backward:
   shapes:
