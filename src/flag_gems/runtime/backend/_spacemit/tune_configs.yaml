@@ -333,6 +333,56 @@ mean:
   - 256
   - 512
 
+rsqrt:
+- gen: true
+  param_map:
+    META:
+      BLOCK_SIZE: block_size
+      NUM_CTAS: num_ctas
+  block_size:
+  - 512
+  num_ctas:
+  - 8
+sigmoid_backward:
+- gen: true
+  param_map:
+    META:
+      BLOCK_SIZE: block_size
+      NUM_CTAS: num_ctas
+  block_size:
+  - 512
+  num_ctas:
+  - 8
+sigmoid_forward:
+- gen: true
+  param_map:
+    META:
+      BLOCK_SIZE: block_size
+      NUM_CTAS: num_ctas
+  block_size:
+  - 512
+  num_ctas:
+  - 8
+silu_backward:
+- gen: true
+  param_map:
+    META:
+      BLOCK_SIZE: block_size
+      NUM_CTAS: num_ctas
+  block_size:
+  - 512
+  num_ctas:
+  - 8
+silu_forward:
+- gen: true
+  param_map:
+    META:
+      BLOCK_SIZE: block_size
+      NUM_CTAS: num_ctas
+  block_size:
+  - 512
+  num_ctas:
+  - 8
 instance_norm_loop:
 - gen: true
   param_map:
