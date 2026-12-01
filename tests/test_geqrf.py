@@ -234,5 +234,5 @@ def test_geqrf_backward_dtypes_and_tau_only():
     torch.autograd.backward(
         (a64, tau64), (grad_a.to(torch.float64), grad_tau.to(torch.float64))
     )
-    expected = A64.grad.to(torch.float32)
-    utils.gems_assert_close(A32_.grad, expected, torch.float32, atol=1e-3)
+    expected = A64.grad.to(torch.float32).cpu()
+    utils.gems_assert_close(A32_.grad.cpu(), expected, torch.float32, atol=1e-3)
