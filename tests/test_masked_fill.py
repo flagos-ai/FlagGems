@@ -123,10 +123,10 @@ def test_masked_fill_scalar_(shape, dtype, threshold, value):
 def test_metax_masked_fill_broadcast_expands_input(data, mask_data):
     inp = torch.tensor(data, device=flag_gems.device)
     mask = torch.tensor(mask_data, device=flag_gems.device)
-    original = inp.clone()
-    expected = inp.masked_fill(mask, 0.0)
-    with flag_gems.use_gems(include=["masked_fill"]):
-        actual = inp.masked_fill(mask, 0.0)
+    original = utils.to_reference(inp).clone()
+    expected = original.masked_fill(utils.to_reference(mask), 0.0)
+    actual = flag_gems.masked_fill(inp, mask, 0.0)
+    assert actual.device == inp.device
     utils.gems_assert_equal(actual, expected)
     utils.gems_assert_equal(inp, original)
 
@@ -146,12 +146,12 @@ def test_metax_masked_fill_broadcast_expands_input(data, mask_data):
 def test_metax_masked_fill_preserves_dtype_precision(method, dtype, data, value):
     inp = torch.tensor(data, dtype=dtype, device=flag_gems.device)
     mask = torch.tensor([True, False], device=flag_gems.device)
-    baseline = inp.clone()
-    expected = getattr(baseline, method)(mask, value)
-    with flag_gems.use_gems(include=[method]):
-        actual = getattr(inp, method)(mask, value)
-    assert torch.equal(actual, expected)
-    assert torch.equal(inp, baseline)
+    baseline = utils.to_reference(inp).clone()
+    expected = getattr(baseline, method)(utils.to_reference(mask), value)
+    actual = getattr(flag_gems, method)(inp, mask, value)
+    assert actual.device == inp.device
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(inp, baseline)
 
 
 @pytest.mark.masked_fill
@@ -169,6 +169,5 @@ def test_metax_masked_fill_rejects_invalid_arguments(
 ):
     inp = torch.tensor([2.0, 3.0], dtype=torch.float16, device=flag_gems.device)
     mask = torch.tensor([1, 0], dtype=mask_dtype, device=flag_gems.device)
-    with flag_gems.use_gems(include=[method]):
-        with pytest.raises(RuntimeError, match=message):
-            getattr(inp, method)(mask, value)
+    with pytest.raises(RuntimeError, match=message):
+        getattr(flag_gems, method)(inp, mask, value)
