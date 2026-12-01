@@ -30,6 +30,7 @@ into an elementwise lookup table that aborts the compile.
 """
 
 import logging
+import sys
 
 import torch
 import triton
@@ -365,3 +366,23 @@ def mkldnn_rnn_layer(
 
 
 __all__ = ["mkldnn_rnn_layer"]
+
+
+# ``SpecOpRegistrar`` only replaces the top-level ``flag_gems.mkldnn_rnn_layer``
+# entry.  ``flag_gems.ops.mkldnn_rnn_layer`` (the ops-package attribute the
+# benchmark uses) and ``from flag_gems.ops.mkldnn_rnn_layer import
+# mkldnn_rnn_layer`` keep resolving to the generic implementation, which does
+# not compile on this backend and would make this override invisible to both.
+# Rebind them to this copy, mirroring the enflame gcu400 override.  The generic
+# module is imported before the backend is registered, so it exists by now; when
+# it does not, the rebinding is a no-op.
+_generic_mkldnn_rnn_module = sys.modules.get("flag_gems.ops.mkldnn_rnn_layer")
+if (
+    _generic_mkldnn_rnn_module is not None
+    and _generic_mkldnn_rnn_module is not sys.modules.get(__name__)
+):
+    _generic_mkldnn_rnn_module.mkldnn_rnn_layer = mkldnn_rnn_layer
+
+_generic_ops_package = sys.modules.get("flag_gems.ops")
+if _generic_ops_package is not None:
+    _generic_ops_package.mkldnn_rnn_layer = mkldnn_rnn_layer
