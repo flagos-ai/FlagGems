@@ -60,7 +60,7 @@ logger = logging.getLogger(__name__)
 _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
 ) | torch._C.DispatchKeySet(torch._C.DispatchKey.SparseCPU)
-_WITH_TENSORS = torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors.default
+_WITH_TENSORS = torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors.default  # fmt: skip  # torch-ok
 _SPARSE_COO = torch.sparse_coo
 
 

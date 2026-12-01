@@ -167,17 +167,20 @@ def _embedding_bag_sparse_backward(
     # Sparse (COO) gradient of embedding_bag (kunlunxin fast path).
     logger.debug("GEMS_KUNLUNXIN _EMBEDDING_BAG_SPARSE_BACKWARD")
 
-    if _fast_path_ok(
-        grad,
-        indices,
-        offsets,
-        offset2bag,
-        bag_size,
-        num_weights,
-        mode,
-        per_sample_weights,
-        padding_idx,
-    ) is None:
+    if (
+        _fast_path_ok(
+            grad,
+            indices,
+            offsets,
+            offset2bag,
+            bag_size,
+            num_weights,
+            mode,
+            per_sample_weights,
+            padding_idx,
+        )
+        is None
+    ):
         return _generic_impl(
             grad,
             indices,
@@ -196,9 +199,7 @@ def _embedding_bag_sparse_backward(
     nnz = indices.numel()
     grad_dtype = grad.dtype
 
-    valid_indices = (
-        indices if indices.dtype == torch.int64 else indices.to(torch.int64)
-    )
+    valid_indices = indices if indices.dtype == torch.int64 else indices.to(torch.int64)
     values = torch.empty((nnz, dim), device=device, dtype=grad_dtype)
 
     has_psw = per_sample_weights is not None

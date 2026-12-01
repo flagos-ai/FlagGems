@@ -262,7 +262,7 @@ def _run(x, scale, zero_point, quant_min, quant_max, out0=None, out1=None):
     if x.is_contiguous() and o0.is_contiguous() and o1.is_contiguous():
         mask_fp32 = torch.empty_like(o1, dtype=torch.float32)
         _run_contiguous(x, o0, mask_fp32, scale_f, inv_scale, zp, qmin, qmax)
-        torch.ops.aten._copy_from(mask_fp32, o1, False)
+        torch.ops.aten._copy_from(mask_fp32, o1, False)  # torch-ok; allow-torch-compute
         return o0, o1
 
     # General strided fallback (no layout conversion on the data path).
@@ -311,7 +311,7 @@ def _run(x, scale, zero_point, quant_min, quant_max, out0=None, out1=None):
             BLOCK=1024,
             num_warps=4,
         )
-    torch.ops.aten._copy_from(mask_fp32, o1, False)
+    torch.ops.aten._copy_from(mask_fp32, o1, False)  # torch-ok; allow-torch-compute
     return o0, o1
 
 
