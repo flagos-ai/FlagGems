@@ -165,12 +165,15 @@ def _conv_fwd_channel_kernel(
     HAS_BIAS: tl.constexpr,
     COMPENSATE: tl.constexpr,
     BLOCK_W: tl.constexpr,
+    NUM_W_TILES: tl.constexpr,
     KH: tl.constexpr,
     KW: tl.constexpr,
 ):
-    pid_w = tl.program_id(0)
-    oc = tl.program_id(1)
-    pid_nh = tl.program_id(2)
+    pid_oc_w = tl.program_id(0)
+    pid_nh = tl.program_id(1)
+    pid_oc = pid_oc_w // NUM_W_TILES
+    pid_w = pid_oc_w - pid_oc * NUM_W_TILES
+    oc = pid_oc
     pid_n = pid_nh // OH
     oh = pid_nh - pid_n * OH
 
@@ -234,7 +237,8 @@ def _forward(shape, input, weight, bias):
     # output-channel tensors. Use a genuinely one-dimensional kernel for this
     # path so channel indexing never participates in a broadcast or 2-D store.
     if oc > 32:
-        grid = (triton.cdiv(ow, block_w), oc, batch * oh)
+        num_w_tiles = triton.cdiv(ow, block_w)
+        grid = (num_w_tiles * oc, batch * oh)
         _conv_fwd_channel_kernel[grid](
             x,
             wt,
@@ -266,6 +270,7 @@ def _forward(shape, input, weight, bias):
             HAS_BIAS=(bdev is not None),
             COMPENSATE=(sh == 1 and sw == 1 and ic * kh * kw > 1),
             BLOCK_W=block_w,
+            NUM_W_TILES=num_w_tiles,
             KH=kh,
             KW=kw,
             num_warps=num_warps,
