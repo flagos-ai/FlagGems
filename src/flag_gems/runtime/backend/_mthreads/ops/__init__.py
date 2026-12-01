@@ -743,6 +743,7 @@ if get_device_capability(current_device())[0] >= 3:
         from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
         from .baddbmm import baddbmm, baddbmm_out  # noqa: F401
         from .bmm import bmm, bmm_out  # noqa: F401
+        from .group_mm import group_mm  # noqa: F401
         from .mm import mm, mm_out  # noqa: F401
 
         __all__.extend(
@@ -755,6 +756,7 @@ if get_device_capability(current_device())[0] >= 3:
                 "baddbmm_out",
                 "bmm",
                 "bmm_out",
+                "group_mm",
                 "mm",
                 "mm_out",
             ]
