@@ -76,20 +76,35 @@ from ._foreach_erf_ import _foreach_erf_
 from ._foreach_erfc_ import _foreach_erfc_
 from ._foreach_exp import _foreach_exp
 from ._foreach_exp_ import _foreach_exp_
+from ._foreach_floor import _foreach_floor
+from ._foreach_floor_ import _foreach_floor_
 from ._foreach_frac import _foreach_frac
 from ._foreach_frac_ import _foreach_frac_
+from ._foreach_log import _foreach_log
 from ._foreach_log1p_ import _foreach_log1p_
 from ._foreach_log2 import _foreach_log2
 from ._foreach_log2_ import _foreach_log2_
+from ._foreach_log10 import _foreach_log10
 from ._foreach_log10_ import _foreach_log10_
+from ._foreach_maximum__List import _foreach_maximum__List
 from ._foreach_maximum__Scalar import _foreach_maximum__Scalar
+from ._foreach_maximum__ScalarList import _foreach_maximum__ScalarList
+from ._foreach_maximum_List import _foreach_maximum_List
 from ._foreach_maximum_Scalar import _foreach_maximum_Scalar
+from ._foreach_maximum_ScalarList import _foreach_maximum_ScalarList
+from ._foreach_minimum__List import _foreach_minimum__List
 from ._foreach_minimum__Scalar import _foreach_minimum__Scalar
 from ._foreach_minimum__ScalarList import _foreach_minimum__ScalarList
+from ._foreach_minimum_List import _foreach_minimum_List
 from ._foreach_minimum_Scalar import _foreach_minimum_Scalar
 from ._foreach_minimum_ScalarList import _foreach_minimum_ScalarList
 from ._foreach_mul__List import _foreach_mul__List
+from ._foreach_mul__Scalar import _foreach_mul__Scalar
 from ._foreach_mul__ScalarList import _foreach_mul__ScalarList
+from ._foreach_mul__Tensor import _foreach_mul__Tensor
+from ._foreach_mul_List import _foreach_mul_List
+from ._foreach_mul_Scalar import _foreach_mul_Scalar
+from ._foreach_mul_ScalarList import _foreach_mul_ScalarList
 from ._foreach_mul_Tensor import _foreach_mul_Tensor
 from ._foreach_neg import _foreach_neg
 from ._foreach_neg_ import _foreach_neg_
@@ -107,7 +122,11 @@ from ._foreach_sin_ import _foreach_sin_
 from ._foreach_sqrt import _foreach_sqrt
 from ._foreach_sqrt_ import _foreach_sqrt_
 from ._foreach_sub__List import _foreach_sub__List
+from ._foreach_sub__Scalar import _foreach_sub__Scalar
 from ._foreach_sub__ScalarList import _foreach_sub__ScalarList
+from ._foreach_sub_List import _foreach_sub_List
+from ._foreach_sub_Scalar import _foreach_sub_Scalar
+from ._foreach_sub_ScalarList import _foreach_sub_ScalarList
 from ._foreach_tanh import _foreach_tanh
 from ._foreach_tanh_ import _foreach_tanh_
 from ._foreach_trunc_ import _foreach_trunc_
@@ -365,20 +384,35 @@ __all__ = [
     "_foreach_erfc_",
     "_foreach_exp",
     "_foreach_exp_",
+    "_foreach_floor",
+    "_foreach_floor_",
     "_foreach_frac",
     "_foreach_frac_",
+    "_foreach_log",
+    "_foreach_log10",
     "_foreach_log10_",
     "_foreach_log1p_",
     "_foreach_log2",
     "_foreach_log2_",
+    "_foreach_maximum__List",
     "_foreach_maximum__Scalar",
+    "_foreach_maximum__ScalarList",
+    "_foreach_maximum_List",
     "_foreach_maximum_Scalar",
+    "_foreach_maximum_ScalarList",
+    "_foreach_minimum__List",
     "_foreach_minimum__Scalar",
     "_foreach_minimum__ScalarList",
+    "_foreach_minimum_List",
     "_foreach_minimum_Scalar",
     "_foreach_minimum_ScalarList",
     "_foreach_mul__List",
+    "_foreach_mul__Scalar",
     "_foreach_mul__ScalarList",
+    "_foreach_mul__Tensor",
+    "_foreach_mul_List",
+    "_foreach_mul_Scalar",
+    "_foreach_mul_ScalarList",
     "_foreach_mul_Tensor",
     "_foreach_neg",
     "_foreach_neg_",
@@ -396,7 +430,11 @@ __all__ = [
     "_foreach_sqrt",
     "_foreach_sqrt_",
     "_foreach_sub__List",
+    "_foreach_sub__Scalar",
     "_foreach_sub__ScalarList",
+    "_foreach_sub_List",
+    "_foreach_sub_Scalar",
+    "_foreach_sub_ScalarList",
     "_foreach_tanh",
     "_foreach_tanh_",
     "_foreach_trunc_",
