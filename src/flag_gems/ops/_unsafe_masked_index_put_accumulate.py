@@ -326,7 +326,7 @@ def reduce_values(value, shape):
 def unsafe_masked_index_put_accumulate_backward(
     grad_output, self, mask, indices, values
 ):
-    dv = indexed(grad_output, self, indices, 0, mask, clamp=0)
+    dv = indexed(grad_output, self, indices, 0, mask, clamp=1)
     return (grad_output, reduce_values(dv, values.shape))
 
 
@@ -418,7 +418,7 @@ def prepare_index(op, inputs, p, tensors, result):
         _expanded_strides(mask, q),
         0,
         True,
-        0,
+        1,
         0,
         256,
     )

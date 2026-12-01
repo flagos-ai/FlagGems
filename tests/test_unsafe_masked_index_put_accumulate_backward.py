@@ -390,3 +390,32 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.unsafe_masked_index_put_accumulate
+@pytest.mark.unsafe_masked_index_put_accumulate_backward
+@pytest.mark.parametrize("strided", [False, True])
+def test_negative_indices_value_gradients(strided):
+    x = torch.zeros(4, device=flag_gems.device, requires_grad=True)
+    values = torch.ones(3, device=x.device, requires_grad=True)
+    mask = torch.tensor([True, True, False], device=x.device)
+    indices = [torch.tensor([-1, -2, -9], device=x.device)]
+    grad = torch.tensor([10.0, 20.0, 30.0, 40.0], device=x.device)
+    if strided:
+        storage = torch.empty(8, device=x.device)
+        storage[::2] = grad
+        grad = storage[::2]
+    native = torch.ops.aten._unsafe_masked_index_put_accumulate(
+        x, mask, indices, values
+    )
+    expected = torch.autograd.grad(native, (x, values), grad)
+    direct = flag_gems.unsafe_masked_index_put_accumulate_backward(
+        grad, x, mask, indices, values
+    )
+    for got, want in zip(direct, expected):
+        utils.gems_assert_equal(got, utils.to_reference(want))
+    for _ in range(2):
+        y = flag_gems._unsafe_masked_index_put_accumulate(x, mask, indices, values)
+        actual = torch.autograd.grad(y, (x, values), grad)
+        for got, want in zip(actual, expected):
+            utils.gems_assert_equal(got, utils.to_reference(want))
