@@ -662,7 +662,11 @@ def _probe(case, forward_family=None):
     if (
         case.dropout
         and vendor == "hygon"
-        and torch.version.git_version != "275d08c233b2cf705e4b66d9f98f7590daae5cba"
+        and torch.version.git_version
+        not in (
+            "275d08c233b2cf705e4b66d9f98f7590daae5cba",
+            "28498cd684b22c1f420f7f30c4a5e5771147ca77",
+        )
     ):
         return _Route(False, False, "unverified Hygon dropout ABI")
     mudnn3400 = False
@@ -737,6 +741,17 @@ def _probe(case, forward_family=None):
         and (case.hq, case.hk) == (4, 2)
     ):
         backward = False  # ragged GQA tail can return finite garbage
+    # DTK's 2.10 native D40 kernel writes into its inputs, even on the
+    # zero-QK control. Use the saved forward state with the FP64 oracle.
+    if (
+        vendor == "hygon"
+        and case.op == _FLASH
+        and case.dim == 40
+        and torch.version.git_version == "28498cd684b22c1f420f7f30c4a5e5771147ca77"
+    ):
+        return _Route(
+            forward, False, "DTK D40 native backward mutates inputs", lse_to_ln
+        )
     if not backward:
         return _Route(forward, False, why_f or "no eligible native backward", lse_to_ln)
     if state is None:
@@ -1172,6 +1187,38 @@ def test_flash_attention_backward_saved_state_arithmetic_range(
     got, expected = _reference(case, route, q, k, v, do)
 
     _assert_flash_gradients(got, expected, (q, k, v), dtype)
+
+
+@pytest.mark.flash_attention_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon"
+    or torch.version.git_version
+    not in (
+        "275d08c233b2cf705e4b66d9f98f7590daae5cba",
+        "28498cd684b22c1f420f7f30c4a5e5771147ca77",
+    ),
+    reason="Hygon BF16 MMA rounding regression for the verified DTK ABIs",
+)
+def test_flash_attention_backward_hygon_bf16_p0_mma_ties():
+    # A real forward produces a BF16 probability midpoint. Opposite dOut
+    # signs expose intermediate RTNE versus ties-away without large inputs.
+    dtype = torch.bfloat16
+    q, k, v, do = (
+        torch.zeros((1, 2, 1, 128), dtype=dtype, device=flag_gems.device)
+        for _ in range(4)
+    )
+    q[0, 0, 0, :2] = torch.tensor((1.0, 2**-10), dtype=dtype, device=q.device)
+    k[0, 0, 0, :2] = torch.tensor(
+        (0.08837890625, 0.0078125), dtype=dtype, device=q.device
+    )
+    do[0, 0, 0, 0], do[0, 1, 0, 0] = 1.0, -0.75
+    case = _Case(_FLASH, dtype, (2,), (2,), 1, 1, 128, False)
+    state = _native_forward(case, q, k, v, None)
+    expected = _backward(case, q, k, v, do, None, state, native=True)
+    actual = _backward(case, q, k, v, do, None, state, native=False)
+    _assert_flash_gradients(actual, expected, (q, k, v), dtype)
+    _, _, independent = _math(case, q, k, v, do, state=state)
+    _assert_flash_gradients(actual, independent, (q, k, v), dtype)
 
 
 @_plan_references(_FLASH)

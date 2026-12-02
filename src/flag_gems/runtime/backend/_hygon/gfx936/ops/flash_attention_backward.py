@@ -12,17 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import logging
 import math
 import struct
+import threading
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils import libentry
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["flash_attention_backward"]
+
+# This DTK build changed BF16 conversion and dense dropout counter layouts.
+_DTK_FLASH_V2 = tl.constexpr(
+    torch.version.git_version == "28498cd684b22c1f420f7f30c4a5e5771147ca77"
+)
+
+
+@triton.jit
+def _hygon_bf16_round_away(x):
+    # Native rounds each head's gradient before GQA reduction, with half ties
+    # away from zero. Keep NaNs as NaNs when rounding their payload bits.
+    bits = x.to(tl.float32).to(tl.uint32, bitcast=True)
+    high = (bits + 0x8000) >> 16
+    high = tl.where((bits & 0x7FFFFFFF) > 0x7F800000, (bits >> 16) | 64, high)
+    return high.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _hygon_mma_cast(
+    x,
+    dtype: tl.constexpr,
+    rounding: tl.constexpr,
+    DROPOUT: tl.constexpr,
+    DIM: tl.constexpr = 0,
+    PROBABILITY: tl.constexpr = False,
+):
+    # DTK uses ties-away MMA inputs for D128 and D80 probabilities.
+    # D80 dS and other p0 dimensions retain their validated conversion.
+    if (
+        _DTK_FLASH_V2
+        and dtype == tl.bfloat16
+        and (DROPOUT or DIM == 128 or (PROBABILITY and DIM == 80))
+    ):
+        return _hygon_bf16_round_away(x)
+    return x.to(dtype, fp_downcast_rounding=rounding)
 
 
 @triton.jit
@@ -43,13 +82,15 @@ def _hygon_dropout(
     offset += ((batch * HQ + head) * 32).to(tl.uint64)
     c0 = tl.full((m.shape[0], n.shape[0]), 0, tl.uint32) + offset.to(tl.uint32)
     c1 = tl.full((m.shape[0], n.shape[0]), 0, tl.uint32) + (offset >> 32).to(tl.uint32)
-    if DIM == 128:
+    if DIM == 128 and not _DTK_FLASH_V2:
         c2 = tl.broadcast_to((m[:, None] // 16 * 16).to(tl.uint32), c0.shape)
+    else:
+        c2 = tl.broadcast_to(m[:, None].to(tl.uint32), c0.shape)
+    if DIM == 128 or (DIM == 64 and _DTK_FLASH_V2):
         c3 = tl.broadcast_to(
             (n[None, :] // 64 * 64 + n[None, :] % 16 // 4 * 4).to(tl.uint32), c0.shape
         )
     else:
-        c2 = tl.broadcast_to(m[:, None].to(tl.uint32), c0.shape)
         c3 = tl.broadcast_to(n[None, :].to(tl.uint32), c0.shape)
     k0, k1 = seed.to(tl.uint32), (seed >> 32).to(tl.uint32)
     for _ in tl.static_range(7):
@@ -60,7 +101,7 @@ def _hygon_dropout(
         c0, c1, c2, c3 = hi1 ^ c1 ^ k0, lo1, hi0 ^ c3 ^ k1, lo0
         k0 = (k0 + 0x9E3779B9).to(tl.uint32)
         k1 = (k1 + 0xBB67AE85).to(tl.uint32)
-    if DIM == 128:
+    if DIM == 128 or (DIM == 64 and _DTK_FLASH_V2):
         word = n[None, :] // 16 % 4
         bits = tl.where(
             word == 0, c0, tl.where(word == 1, c1, tl.where(word == 2, c2, c3))
@@ -194,6 +235,56 @@ def _aten_flash_delta(
         acc = tl.fma(ov[15].to(tl.float32), dv[15].to(tl.float32), acc)
         acc = tl.fma(ov[7].to(tl.float32), dv[7].to(tl.float32), acc)
         lane = tl.arange(0, 8)
+        for step in tl.static_range(3):
+            other = tl.broadcast_to((lane ^ (4 >> step))[None, :], (BM, 8))
+            acc += tl.gather(acc, other, 1)
+        return tl.sum(tl.where(lane[None, :] == 0, acc, 0.0), 1)
+    elif _DTK_FLASH_V2 and DIM == 256 and do.dtype == tl.float16 and DROPOUT:
+        # DTK D256 dropout accumulates 32 products in each of eight lanes
+        # before the XOR tree. The order affects FP16 dS after cancellation.
+        lane = tl.arange(0, 8)
+        idx = base[:, None] + lane[None, :] * 8
+        a = tl.load(OUT_PTR + idx + 1, rows[:, None], 0).to(tl.float32)
+        b = tl.load(DO_PTR + idx + 1, rows[:, None], 0).to(tl.float32)
+        acc = a * b
+        OFFSETS: tl.constexpr = (
+            0,
+            3,
+            2,
+            5,
+            4,
+            65,
+            64,
+            67,
+            66,
+            69,
+            68,
+            129,
+            128,
+            131,
+            130,
+            133,
+            193,
+            132,
+            192,
+            195,
+            194,
+            197,
+            196,
+            198,
+            134,
+            199,
+            70,
+            135,
+            6,
+            71,
+            7,
+        )
+        for step in tl.static_range(len(OFFSETS)):
+            off = OFFSETS[step]
+            a = tl.load(OUT_PTR + idx + off, rows[:, None], 0).to(tl.float32)
+            b = tl.load(DO_PTR + idx + off, rows[:, None], 0).to(tl.float32)
+            acc = tl.fma(a, b, acc)
         for step in tl.static_range(3):
             other = tl.broadcast_to((lane ^ (4 >> step))[None, :], (BM, 8))
             acc += tl.gather(acc, other, 1)
@@ -349,6 +440,9 @@ def _aten_flash_bwd_dq(
     ASCEND_LEGACY_COMPILER: tl.constexpr = False,
     FULL_PRECISION: tl.constexpr = False,
 ):
+    operand_round: tl.constexpr = (
+        "rtne" if _DTK_FLASH_V2 and Q.dtype.element_ty == tl.bfloat16 else "rtz"
+    )
     block = tl.program_id(0)
     if WIDE_SEQUENCE_INDICES:
         block = block.to(tl.int64)
@@ -435,13 +529,13 @@ def _aten_flash_bwd_dq(
         if FULL_PRECISION:
             dq += tl.dot(ds, k.to(tl.float32), input_precision="ieee")
         else:
-            dq += tl.dot(ds.to(q.dtype, fp_downcast_rounding="rtz"), k)
+            dq += tl.dot(_hygon_mma_cast(ds, q.dtype, operand_round, DROPOUT, DIM), k)
     tl.store(
         DQ + qi,
         tl.where(sk > 0, dq * (scale * drop_scale), 0.0).to(
             DQ.dtype.element_ty,
             fp_downcast_rounding=(
-                "rtz"
+                operand_round
                 if DQ.dtype.element_ty == tl.bfloat16
                 or DIM <= 32
                 or (DIM == 192 and not DROPOUT)
@@ -499,6 +593,9 @@ def _aten_flash_bwd_dkv(
     ASCEND_LEGACY_COMPILER: tl.constexpr = False,
     FULL_PRECISION: tl.constexpr = False,
 ):
+    operand_round: tl.constexpr = (
+        "rtne" if _DTK_FLASH_V2 and Q.dtype.element_ty == tl.bfloat16 else "rtz"
+    )
     block = tl.program_id(0)
     if WIDE_SEQUENCE_INDICES:
         block = block.to(tl.int64)
@@ -542,11 +639,29 @@ def _aten_flash_bwd_dkv(
         head = head_k * (HQ // HK) + group
         dk_head = tl.full((BN, BD), 0, tl.float32)
         dv_head = tl.full((BN, BD), 0, tl.float32)
-        for tile in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):
+        reverse64: tl.constexpr = (
+            _DTK_FLASH_V2
+            and DROPOUT
+            and Q.dtype.element_ty == tl.float16
+            and (DIM == 96 or DIM == 256)
+            and (BM == 32 or BM == 64)
+        )
+        begin = lo // BM
+        end = tl.cdiv(tl.maximum(hi, 0), BM)
+        if reverse64:
+            begin = (lo // 64) * (64 // BM)
+            end = tl.cdiv(tl.maximum(hi, 0), 64) * (64 // BM)
+        for tile in range(begin, end):
             query_tile = tile
             if DIM == 192 and not DROPOUT and BM == 32:
                 # DTK's D192 kernel accumulates 32-query blocks in reverse.
                 query_tile = lo // BM + tl.cdiv(tl.maximum(hi, 0), BM) - 1 - tile
+            if reverse64:
+                # Reverse 64-query blocks while retaining the two 32-query
+                # subtiles' order. Masked tail subtiles contribute zero.
+                query_tile = (
+                    lo // 64 + tl.cdiv(tl.maximum(hi, 0), 64) - 1 - tile // (64 // BM)
+                ) * (64 // BM) + tile % (64 // BM)
             qm = query_tile * BM + m
             qi = ((q0 + qm[:, None]) * HQ + head) * DIM + d[None, :]
             mask = (qm[:, None] < sq) & (d[None, :] < DIM)
@@ -614,26 +729,44 @@ def _aten_flash_bwd_dkv(
             else:
                 if DIM == 192 and q.dtype == tl.float16 and not DROPOUT and BM != 32:
                     dk_head += tl.trans(
-                        tl.dot(tl.trans(q), ds.to(q.dtype, fp_downcast_rounding="rtz"))
+                        tl.dot(
+                            tl.trans(q),
+                            _hygon_mma_cast(ds, q.dtype, operand_round, DROPOUT, DIM),
+                        )
                     )
                 else:
                     dk_head += tl.dot(
-                        tl.trans(ds.to(q.dtype, fp_downcast_rounding="rtz")), q
+                        tl.trans(
+                            _hygon_mma_cast(ds, q.dtype, operand_round, DROPOUT, DIM)
+                        ),
+                        q,
                     )
-                if (DROPOUT and DIM == 128) or (
+                if (DROPOUT and DIM == 128 and not _DTK_FLASH_V2) or (
                     not DROPOUT and DIM == 80 and q.dtype == tl.float16
                 ):
-                    # Match native D128 dropout and FP16 D80 p0 dV orientation.
+                    # Legacy D128 dropout uses a transposed dV MMA orientation.
+                    # New DTK uses the standard orientation; FP16 D80 p0 is unchanged.
                     dv_head += tl.trans(
                         tl.dot(
-                            tl.trans(do), p_drop.to(q.dtype, fp_downcast_rounding="rtz")
+                            tl.trans(do),
+                            _hygon_mma_cast(
+                                p_drop, q.dtype, operand_round, DROPOUT, DIM, True
+                            ),
                         )
                     )
                 else:
                     dv_head += tl.dot(
-                        tl.trans(p_drop.to(q.dtype, fp_downcast_rounding="rtz")), do
+                        tl.trans(
+                            _hygon_mma_cast(
+                                p_drop, q.dtype, operand_round, DROPOUT, DIM, True
+                            )
+                        ),
+                        do,
                     )
-        if FULL_PRECISION:
+        if _DTK_FLASH_V2 and k.dtype == tl.bfloat16 and not FULL_PRECISION:
+            dk += _hygon_bf16_round_away(dk_head * (scale * drop_scale)).to(tl.float32)
+            dv += _hygon_bf16_round_away(dv_head * drop_scale).to(tl.float32)
+        elif FULL_PRECISION:
             dk += dk_head * (scale * drop_scale)
             dv += dv_head * drop_scale
         else:
@@ -642,7 +775,7 @@ def _aten_flash_bwd_dkv(
                 .to(
                     k.dtype,
                     fp_downcast_rounding=(
-                        "rtz"
+                        operand_round
                         if k.dtype == tl.bfloat16
                         or DIM <= 32
                         or (DIM == 192 and not DROPOUT)
@@ -658,7 +791,7 @@ def _aten_flash_bwd_dkv(
                 .to(
                     v.dtype,
                     fp_downcast_rounding=(
-                        "rtz"
+                        operand_round
                         if v.dtype == tl.bfloat16
                         or DIM <= 32
                         or (DIM == 192 and not DROPOUT)
@@ -738,6 +871,9 @@ def _hygon_bwd_dkv_per_head(
     ASCEND_LEGACY_COMPILER: tl.constexpr = False,
     FULL_PRECISION: tl.constexpr = False,
 ):
+    operand_round: tl.constexpr = (
+        "rtne" if _DTK_FLASH_V2 and Q.dtype.element_ty == tl.bfloat16 else "rtz"
+    )
     block = tl.program_id(0)
     if WIDE_SEQUENCE_INDICES:
         block = block.to(tl.int64)
@@ -782,8 +918,25 @@ def _hygon_bwd_dkv_per_head(
         head = head_q
         dk_head = tl.full((BN, BD), 0, tl.float32)
         dv_head = tl.full((BN, BD), 0, tl.float32)
-        for tile in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):
-            qm = tile * BM + m
+        reverse64: tl.constexpr = (
+            _DTK_FLASH_V2
+            and DROPOUT
+            and Q.dtype.element_ty == tl.float16
+            and (DIM == 96 or DIM == 256)
+            and (BM == 32 or BM == 64)
+        )
+        begin = lo // BM
+        end = tl.cdiv(tl.maximum(hi, 0), BM)
+        if reverse64:
+            begin = (lo // 64) * (64 // BM)
+            end = tl.cdiv(tl.maximum(hi, 0), 64) * (64 // BM)
+        for tile in range(begin, end):
+            query_tile = tile
+            if reverse64:
+                query_tile = (
+                    lo // 64 + tl.cdiv(tl.maximum(hi, 0), 64) - 1 - tile // (64 // BM)
+                ) * (64 // BM) + tile % (64 // BM)
+            qm = query_tile * BM + m
             qi = ((q0 + qm[:, None]) * HQ + head) * DIM + d[None, :]
             mask = (qm[:, None] < sq) & (d[None, :] < DIM)
             q = tl.load(Q + qi, mask, 0)
@@ -850,7 +1003,7 @@ def _hygon_bwd_dkv_per_head(
             else:
                 if DIM == 80 and q.dtype == tl.bfloat16 and DROPOUT:
                     dk_head = _hygon_dk_sequential(
-                        ds.to(q.dtype, fp_downcast_rounding="rtz"),
+                        _hygon_mma_cast(ds, q.dtype, operand_round, DROPOUT, DIM),
                         q,
                         dk_head,
                         BM,
@@ -861,7 +1014,10 @@ def _hygon_bwd_dkv_per_head(
                     if DIM == 192 and q.dtype == tl.float16 and not DROPOUT:
                         dk_head += tl.trans(
                             tl.dot(
-                                tl.trans(q), ds.to(q.dtype, fp_downcast_rounding="rtz")
+                                tl.trans(q),
+                                _hygon_mma_cast(
+                                    ds, q.dtype, operand_round, DROPOUT, DIM
+                                ),
                             )
                         )
                     else:
@@ -869,7 +1025,12 @@ def _hygon_bwd_dkv_per_head(
                             # Native parity needs each query tile's MMA to start at zero.
                             # The identity keeps the FP32 outer add from fusing into MMA.
                             dk_part = tl.dot(
-                                tl.trans(ds.to(q.dtype, fp_downcast_rounding="rtz")), q
+                                tl.trans(
+                                    _hygon_mma_cast(
+                                        ds, q.dtype, operand_round, DROPOUT, DIM
+                                    )
+                                ),
+                                q,
                             )
                             dk_part = tl.inline_asm_elementwise(
                                 "v_mov_b32 $0, $1;",
@@ -882,21 +1043,35 @@ def _hygon_bwd_dkv_per_head(
                             dk_head += dk_part
                         else:
                             dk_head += tl.dot(
-                                tl.trans(ds.to(q.dtype, fp_downcast_rounding="rtz")), q
+                                tl.trans(
+                                    _hygon_mma_cast(
+                                        ds, q.dtype, operand_round, DROPOUT, DIM
+                                    )
+                                ),
+                                q,
                             )
-                if (DROPOUT and DIM == 128) or (
+                if (DROPOUT and DIM == 128 and not _DTK_FLASH_V2) or (
                     not DROPOUT and DIM == 80 and q.dtype == tl.float16
                 ):
-                    # Match native D128 dropout and FP16 D80 p0 dV orientation.
+                    # Legacy D128 dropout uses a transposed dV MMA orientation.
+                    # New DTK uses the standard orientation; FP16 D80 p0 is unchanged.
                     dv_head += tl.trans(
                         tl.dot(
-                            tl.trans(do), p_drop.to(q.dtype, fp_downcast_rounding="rtz")
+                            tl.trans(do),
+                            _hygon_mma_cast(
+                                p_drop, q.dtype, operand_round, DROPOUT, DIM, True
+                            ),
                         )
                     )
                 else:
                     if DIM == 80 and q.dtype == tl.float16 and DROPOUT:
                         dv_part = tl.dot(
-                            tl.trans(p_drop.to(q.dtype, fp_downcast_rounding="rtz")), do
+                            tl.trans(
+                                _hygon_mma_cast(
+                                    p_drop, q.dtype, operand_round, DROPOUT, DIM, True
+                                )
+                            ),
+                            do,
                         )
                         dv_part = tl.inline_asm_elementwise(
                             "v_mov_b32 $0, $1;",
@@ -909,9 +1084,17 @@ def _hygon_bwd_dkv_per_head(
                         dv_head += dv_part
                     else:
                         dv_head += tl.dot(
-                            tl.trans(p_drop.to(q.dtype, fp_downcast_rounding="rtz")), do
+                            tl.trans(
+                                _hygon_mma_cast(
+                                    p_drop, q.dtype, operand_round, DROPOUT, DIM, True
+                                )
+                            ),
+                            do,
                         )
-        if FULL_PRECISION:
+        if _DTK_FLASH_V2 and k.dtype == tl.bfloat16 and not FULL_PRECISION:
+            dk += _hygon_bf16_round_away(dk_head * (scale * drop_scale)).to(tl.float32)
+            dv += _hygon_bf16_round_away(dv_head * drop_scale).to(tl.float32)
+        elif FULL_PRECISION:
             dk += dk_head * (scale * drop_scale)
             dv += dv_head * drop_scale
         else:
@@ -920,7 +1103,7 @@ def _hygon_bwd_dkv_per_head(
                 .to(
                     k.dtype,
                     fp_downcast_rounding=(
-                        "rtz"
+                        operand_round
                         if k.dtype == tl.bfloat16
                         or DIM <= 32
                         or (DIM == 192 and not DROPOUT)
@@ -936,7 +1119,7 @@ def _hygon_bwd_dkv_per_head(
                 .to(
                     v.dtype,
                     fp_downcast_rounding=(
-                        "rtz"
+                        operand_round
                         if v.dtype == tl.bfloat16
                         or DIM <= 32
                         or (DIM == 192 and not DROPOUT)
@@ -1266,7 +1449,10 @@ def _aten_flash_backward(
         else (64 if max(max_q, max_k) >= 256 else 32)
     )
     fused_dropout = dropout_p > 0 and dim in (96, 128) and max(max_q, max_k) <= 256
-    if fused_dropout:
+    fused_gqa = (
+        _DTK_FLASH_V2.value and dim == 80 and hq > hk and max(max_q, max_k) <= 256
+    )
+    if fused_dropout or fused_gqa:
         tile = 32
     num_warps = 4
     if _tile_override is not None:
@@ -1275,7 +1461,7 @@ def _aten_flash_backward(
     if _warps_override is not None:
         num_warps = _warps_override
     # Short dropout workloads also benefit from one disjoint Q/KV launch.
-    if max(max_q, max_k) <= 128 or fused_dropout:
+    if max(max_q, max_k) <= 128 or fused_dropout or fused_gqa:
         if max_q or max_k:
             _aten_flash_bwd_small[
                 (max(triton.cdiv(max_q, bm), triton.cdiv(max_k, bn)), batch, hq + hk)
@@ -1431,6 +1617,526 @@ def _aten_flash_backward(
     return dq, dk, dv
 
 
+@libentry(cache_binding=True)
+@triton.jit
+def _flash_dense_delta(
+    O, DO, DEL, H: tl.constexpr, S: tl.constexpr, D: tl.constexpr, BM: tl.constexpr
+):
+    bh = tl.program_id(1)
+    b = (bh // H).to(tl.int64)
+    h = bh % H
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    d = tl.arange(0, D)
+    row = ((b * S + m) * H + h) * D
+    o = tl.load(O + row[:, None] + d[None, :]).to(tl.float32)
+    do = tl.load(DO + row[:, None] + d[None, :])
+    delta = _aten_flash_delta(o, do, O, DO, row, m < S, D, BM, False)
+    tl.store(DEL + bh * S + m, delta)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _flash_dense_pds(
+    Q,
+    K,
+    V,
+    DO,
+    L,
+    DEL,
+    P,
+    DS,
+    START,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    D: tl.constexpr,
+    LB: tl.constexpr,
+    LH: tl.constexpr,
+    LT: tl.constexpr,
+    SC2,
+    CAUSAL: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    CHUNK: tl.constexpr,
+    PAD: tl.constexpr,
+):
+    if (
+        not CAUSAL
+        or tl.program_id(1) * BN
+        < ((tl.program_id(0) * BM + BM - 1) // CHUNK + 1) * CHUNK
+    ):
+        bh = tl.program_id(2) + START
+        batch = (bh // H).to(tl.int64)
+        h = bh % H
+        m = tl.program_id(0) * BM + tl.arange(0, BM)
+        n = tl.program_id(1) * BN + tl.arange(0, BN)
+        d = tl.arange(0, D)
+        off = (batch * S * H + h) * D
+        q = tl.load(Q + off + m[:, None] * H * D + d[None, :])
+        do = tl.load(DO + off + m[:, None] * H * D + d[None, :])
+        k = tl.load(K + off + n[None, :] * H * D + d[:, None])
+        v = tl.load(V + off + n[None, :] * H * D + d[:, None])
+        lse = tl.load(L + batch * LB + h.to(tl.int64) * LH + m.to(tl.int64) * LT)
+        valid_lse = tl.abs(lse) != float("inf")
+        lse = lse * 1.4426950408889634
+        delta = tl.load(DEL + bh * S + m)
+        if not CAUSAL or tl.program_id(1) * BN <= tl.program_id(0) * BM + BM - 1:
+            p = tl.exp2(tl.fma(tl.dot(q, k), SC2, -lse[:, None]))
+            p = tl.where(valid_lse[:, None], p, 0.0)
+            if CAUSAL:
+                p = tl.where(m[:, None] >= n[None, :], p, 0.0)
+            ds = p * (tl.dot(do, v) - delta[:, None])
+            if CAUSAL:
+                ds = tl.where(m[:, None] >= n[None, :], ds, 0.0)
+        else:
+            p = tl.full((BM, BN), 0, tl.float32)
+            ds = tl.full((BM, BN), 0, tl.float32)
+        rounding: tl.constexpr = "rtne" if q.dtype == tl.bfloat16 else "rtz"
+        off2 = (tl.program_id(2).to(tl.int64) * S + m[:, None]) * (S + PAD) + n[None, :]
+        if q.dtype == tl.bfloat16 and D == 128:
+            pl = _hygon_bf16_round_away(p)
+            dl = _hygon_bf16_round_away(ds)
+        else:
+            pl = p.to(q.dtype, fp_downcast_rounding=rounding)
+            dl = ds.to(q.dtype, fp_downcast_rounding=rounding)
+        tl.store(P + off2, pl)
+        tl.store(DS + off2, dl)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _flash_copy_inputs(
+    Q,
+    K,
+    DO,
+    QH,
+    KH,
+    DOH,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    col = t % D
+    row = (t // D) % S
+    head = (t // (D * S)) % H
+    batch = t // (D * S * H)
+    off = ((batch * S + row) * H + head) * D + col
+    q = tl.load(Q + off, t < N, 0)
+    k = tl.load(K + off, t < N, 0)
+    do = tl.load(DO + off, t < N, 0)
+    tl.store(QH + t, q, t < N)
+    tl.store(KH + t, k, t < N)
+    tl.store(DOH + t, do, t < N)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _flash_band_grad(
+    A,
+    B,
+    O,
+    START,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    D: tl.constexpr,
+    SC,
+    TRANS: tl.constexpr,
+    CAUSAL: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+):
+    head = tl.program_id(1)
+    bh = head + START
+    batch = (bh // H).to(tl.int64)
+    h = bh % H
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    r = tl.arange(0, BK)
+    d = tl.arange(0, D)
+    acc = tl.full((BM, D), 0.0, tl.float32)
+    lo = 0
+    hi = S
+    if CAUSAL:
+        if TRANS:
+            lo = tl.program_id(0) * BM // BK * BK
+        else:
+            hi = tl.cdiv((tl.program_id(0) + 1) * BM, BK) * BK
+    for k in range(lo, hi, BK):
+        if TRANS:
+            offa = (k + r[None, :]) * S + m[:, None]
+        else:
+            offa = m[:, None] * S + k + r[None, :]
+        a = tl.load(A + head.to(tl.int64) * S * S + offa)
+        b = tl.load(B + ((batch * S + k + r[:, None]) * H + h) * D + d[None, :])
+        acc = tl.dot(a, b, acc)
+    acc = acc * SC
+    if TRANS and O.dtype.element_ty == tl.bfloat16:
+        acc = _hygon_bf16_round_away(acc)
+    tl.store(O + ((batch * S + m[:, None]) * H + h) * D + d[None, :], acc)
+
+
+# hipBLAS enum values are fixed by the DTK hipblas.h ABI.
+_HIPBLAS = None
+_HIPBLAS_LOCK = threading.Lock()
+_HIPBLAS_UNAVAILABLE = object()
+_FLASH_WORKSPACE_BYTES = 1 << 30
+
+
+def _flash_blas_context(device):
+    global _HIPBLAS
+    if _HIPBLAS is None:
+        with _HIPBLAS_LOCK:
+            if _HIPBLAS is None:
+                try:
+                    lib = ctypes.CDLL("libhipblas.so")
+                    ptr, integer, stride = (
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_longlong,
+                    )
+                    lib.hipblasGetStream.argtypes = [ptr, ctypes.POINTER(ptr)]
+                    lib.hipblasGetStream.restype = integer
+                    lib.hipblasGetPointerMode.argtypes = [ptr, ctypes.POINTER(integer)]
+                    lib.hipblasGetPointerMode.restype = integer
+                    lib.hipblasGemmStridedBatchedEx.argtypes = [
+                        ptr,
+                        integer,
+                        integer,
+                        integer,
+                        integer,
+                        integer,
+                        ptr,
+                        ptr,
+                        integer,
+                        integer,
+                        stride,
+                        ptr,
+                        integer,
+                        integer,
+                        stride,
+                        ptr,
+                        ptr,
+                        integer,
+                        integer,
+                        stride,
+                        integer,
+                        integer,
+                        integer,
+                    ]
+                    lib.hipblasGemmStridedBatchedEx.restype = integer
+                    _HIPBLAS = lib
+                except (OSError, AttributeError):
+                    _HIPBLAS = _HIPBLAS_UNAVAILABLE
+    if _HIPBLAS is _HIPBLAS_UNAVAILABLE or not hasattr(
+        torch.cuda, "current_blas_handle"
+    ):
+        return None
+    # PyTorch owns the thread-local handle and binds it to the current stream.
+    # Query its configuration; never change pointer mode, stream or math mode.
+    handle = ctypes.c_void_p(torch.cuda.current_blas_handle())
+    stream, mode = ctypes.c_void_p(), ctypes.c_int()
+    if _HIPBLAS.hipblasGetStream(handle, ctypes.byref(stream)):
+        return None
+    if _HIPBLAS.hipblasGetPointerMode(handle, ctypes.byref(mode)):
+        return None
+    if (
+        mode.value != 0
+        or (stream.value or 0) != torch.cuda.current_stream(device).cuda_stream
+    ):
+        return None
+    return _HIPBLAS, handle
+
+
+def _flash_blas_mm(context, a, b, out, scale):
+    # Y = A @ B in row-major storage is Y^T = B^T @ A^T in hipBLAS.
+    lib, handle = context
+    trans_b, leading_b = (111, b.stride(1)) if b.stride(2) == 1 else (112, b.stride(2))
+    trans_a, leading_a = (111, a.stride(1)) if a.stride(2) == 1 else (112, a.stride(2))
+    dtype = 150 if a.dtype == torch.float16 else 168
+    alpha, beta = ctypes.c_float(scale), ctypes.c_float(0.0)
+    status = lib.hipblasGemmStridedBatchedEx(
+        handle,
+        trans_b,
+        trans_a,
+        b.shape[2],
+        a.shape[1],
+        a.shape[2],
+        ctypes.byref(alpha),
+        ctypes.c_void_p(b.data_ptr()),
+        dtype,
+        leading_b,
+        b.stride(0),
+        ctypes.c_void_p(a.data_ptr()),
+        dtype,
+        leading_a,
+        a.stride(0),
+        ctypes.byref(beta),
+        ctypes.c_void_p(out.data_ptr()),
+        dtype,
+        out.stride(1),
+        out.stride(0),
+        a.shape[0],
+        151,
+        160,
+    )
+    # Allocation, unsupported operation and architecture mismatch can use the
+    # original streaming kernels. Execution failures must remain visible.
+    if status in (2, 7, 8):
+        return False
+    if status:
+        raise RuntimeError(f"hipblasGemmStridedBatchedEx failed with status {status}")
+    return True
+
+
+def _flash_dense_fast(
+    grad_out,
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    cum_seq_q,
+    cum_seq_k,
+    max_q,
+    max_k,
+    dropout_p,
+    is_causal,
+    scale,
+    window_size_left,
+    window_size_right,
+):
+    shape = query.shape
+    if not (
+        _DTK_FLASH_V2.value
+        and query.ndim == 4
+        and query.device.type == "cuda"
+        and shape[0] > 0
+        and shape[1] >= 1024
+        and shape[1] % 128 == 0
+        and shape[2] > 0
+        and (
+            shape[3] == 128
+            or (
+                shape[3] == 64
+                and shape[1] in (1024, 2048)
+                and (not is_causal or shape[1] == 1024)
+            )
+        )
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and all(
+            x.shape == shape
+            and x.dtype == query.dtype
+            and x.device == query.device
+            and x.is_contiguous()
+            for x in (query, key, value, out, grad_out)
+        )
+        and logsumexp.shape == (shape[0], shape[2], shape[1])
+        and logsumexp.dtype == torch.float32
+        and logsumexp.device == query.device
+        and all(0 < st < 2**31 for st in logsumexp.stride())
+        and cum_seq_q is None
+        and cum_seq_k is None
+        and max_q == max_k == shape[1]
+        and not dropout_p
+        and not torch._C._get_deterministic_algorithms()
+        and (
+            window_size_left is None
+            or window_size_left < 0
+            or window_size_left >= shape[1]
+        )
+        and (
+            is_causal
+            or window_size_right is None
+            or window_size_right < 0
+            or window_size_right >= shape[1]
+        )
+        and (
+            scale is None
+            or isinstance(scale, (float, int))
+            and math.isfinite(scale)
+            and 0 < scale < 1e30
+        )
+        and query.numel() < 2**31
+        and shape[0] * shape[2] <= 65535
+    ):
+        return None
+    b, s, h, d = shape
+    pad = 64 if d == 128 and not is_causal and s == 2048 else 0
+    group = min(b * h, _FLASH_WORKSPACE_BYTES // (4 * s * (s + pad)))
+    if not group:
+        return None
+    band = is_causal and s == 1024
+    nocopy = not is_causal and s >= 2048
+    if nocopy:
+        group = min(group, h)
+    with torch.cuda.device(query.device):
+        context = None if band else _flash_blas_context(query.device)
+        if not band and context is None:
+            return None
+        try:
+            p = ds = None
+            while group:
+                try:
+                    p = torch.empty(
+                        (group, s, s + pad), dtype=query.dtype, device=query.device
+                    )
+                    ds = torch.empty_like(p)
+                    p = p[:, :, :s]
+                    ds = ds[:, :, :s]
+                    break
+                except torch.OutOfMemoryError:
+                    p = ds = None
+                    group //= 2
+            if not group:
+                return None
+            delta = torch.empty((b * h, s), dtype=torch.float32, device=query.device)
+            if band:
+                dq, dk, dv = (torch.empty_like(query) for _ in range(3))
+            else:
+                dq, dk, dv = (
+                    torch.empty((b * h, s, d), dtype=query.dtype, device=query.device)
+                    for _ in range(3)
+                )
+            if not band and not nocopy:
+                qh, kh, doh = (
+                    torch.empty((b * h, s, d), dtype=query.dtype, device=query.device)
+                    for _ in range(3)
+                )
+        except torch.OutOfMemoryError:
+            return None
+        sc = d**-0.5 if scale is None else scale
+        sc = struct.unpack("f", struct.pack("f", sc))[0]
+        sc2 = struct.unpack("f", struct.pack("f", sc * math.log2(math.e)))[0]
+        opts = dict(
+            num_warps=4,
+            num_stages=1,
+            matrix_instr_nonkdim=16,
+            kpack=2,
+            enable_fp_fusion=False,
+        )
+        _flash_dense_delta[(s // 32, b * h)](
+            out,
+            grad_out,
+            delta,
+            h,
+            s,
+            d,
+            32,
+            num_warps=4,
+            num_stages=1,
+            enable_fp_fusion=False,
+        )
+        if not band and not nocopy:
+            _flash_copy_inputs[(triton.cdiv(query.numel(), 512),)](
+                query,
+                key,
+                grad_out,
+                qh,
+                kh,
+                doh,
+                query.numel(),
+                h,
+                s,
+                d,
+                512,
+                num_warps=4,
+            )
+        tile = 64 if s == 1024 or nocopy else 128
+        chunks = (2 if s == 2048 else 4) if is_causal else 1
+        chunk = 64 if band else s // chunks
+        # A no-copy group is contained within a batch, including a short tail
+        # when H is not divisible by the workspace-limited group size.
+        outer = range(b) if nocopy else range(1)
+        extent = h if nocopy else b * h
+        for batch in outer:
+            for head_start in range(0, extent, group):
+                active = min(group, extent - head_start)
+                start = batch * h + head_start if nocopy else head_start
+                end = start + active
+                _flash_dense_pds[(s // tile, s // tile, active)](
+                    query,
+                    key,
+                    value,
+                    grad_out,
+                    logsumexp,
+                    delta,
+                    p,
+                    ds,
+                    start,
+                    h,
+                    s,
+                    d,
+                    *logsumexp.stride(),
+                    sc2,
+                    is_causal,
+                    tile,
+                    tile,
+                    chunk,
+                    pad,
+                    **opts,
+                )
+                if band:
+                    for a, right, dest, factor, trans in (
+                        (ds, key, dq, sc, False),
+                        (ds, query, dk, sc, True),
+                        (p, grad_out, dv, 1.0, True),
+                    ):
+                        _flash_band_grad[(s // 64, active)](
+                            a,
+                            right,
+                            dest,
+                            start,
+                            h,
+                            s,
+                            d,
+                            factor,
+                            trans,
+                            True,
+                            64,
+                            64,
+                            **opts,
+                        )
+                    continue
+                if nocopy:
+                    qg, kg, dog = (
+                        x[batch].transpose(0, 1)[head_start : head_start + active]
+                        for x in (query, key, grad_out)
+                    )
+                else:
+                    qg, kg, dog = qh[start:end], kh[start:end], doh[start:end]
+                for row in range(0, s, chunk):
+                    stop = row + chunk
+                    qlo, khi = (row, stop) if is_causal else (0, s)
+                    if not _flash_blas_mm(
+                        context,
+                        ds[:active, row:stop, :khi],
+                        kg[:, :khi],
+                        dq[start:end, row:stop],
+                        sc,
+                    ):
+                        return None
+                    if not _flash_blas_mm(
+                        context,
+                        ds[:active, qlo:, row:stop].transpose(1, 2),
+                        qg[:, qlo:],
+                        dk[start:end, row:stop],
+                        sc,
+                    ):
+                        return None
+                    if not _flash_blas_mm(
+                        context,
+                        p[:active, qlo:, row:stop].transpose(1, 2),
+                        dog[:, qlo:],
+                        dv[start:end, row:stop],
+                        1.0,
+                    ):
+                        return None
+        if band:
+            return dq, dk, dv
+        return tuple(x.view(b, h, s, d).transpose(1, 2) for x in (dq, dk, dv))
+
+
 def flash_attention_backward(
     grad_out,
     query,
@@ -1462,9 +2168,32 @@ def flash_attention_backward(
         raise NotImplementedError(
             "Hygon dropout gradient validation is pending for this head dimension"
         )
+    fast = _flash_dense_fast(
+        grad_out,
+        query,
+        key,
+        value,
+        out,
+        logsumexp,
+        cum_seq_q,
+        cum_seq_k,
+        max_q,
+        max_k,
+        dropout_p,
+        is_causal,
+        scale,
+        window_size_left,
+        window_size_right,
+    )
+    if fast is not None:
+        return fast
     implementation = _aten_flash_backward
     extra = {}
-    if query.ndim != 4 or (scale is not None and scale <= 0):
+    if (
+        query.ndim != 4
+        or (scale is not None and scale <= 0)
+        or (_DTK_FLASH_V2.value and not dropout_p and query.shape[-1] == 40)
+    ):
         from flag_gems.ops.flash_attention_backward import (
             _aten_flash_backward as implementation,
         )
