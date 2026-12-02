@@ -19,13 +19,18 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.hardswish_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_hardswish_(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardswish_(ref_inp)
     res_out = flag_gems.hardswish_(inp)
@@ -81,7 +86,10 @@ def test_hardswish_special_values(dtype):
         6.0,
     ]
     inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp, True).cpu()
+    else:
+        ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.nn.functional.hardswish(ref_inp)
     res_out = flag_gems.hardswish(inp)
