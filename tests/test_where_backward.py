@@ -35,8 +35,11 @@ def test_where_backward(shape, dtype):
 
     ref_self = utils.to_reference(self_t, True).requires_grad_(True)
     ref_other = utils.to_reference(other, True).requires_grad_(True)
+    # Reference condition must live on the same device as ref_self/ref_other;
+    # under --ref=cpu those are on CPU while `condition` stays on the device.
+    ref_condition = utils.to_reference(condition)
     ref_grads = torch.autograd.grad(
-        torch.where(condition, ref_self, ref_other),
+        torch.where(ref_condition, ref_self, ref_other),
         (ref_self, ref_other),
         utils.to_reference(grad),
     )
@@ -54,11 +57,15 @@ def test_where_backward_closed_form(dtype):
     self_t = torch.randn((6, 9), dtype=dtype, device=flag_gems.device)
     other = torch.randn((6, 9), dtype=dtype, device=flag_gems.device)
     grad = torch.randn((6, 9), dtype=dtype, device=flag_gems.device)
-    zero = torch.zeros((), dtype=dtype, device=flag_gems.device)
 
     grad_self, grad_other = flag_gems.where_backward(grad, condition, self_t, other)
-    utils.gems_assert_equal(grad_self, torch.where(condition, grad, zero))
-    utils.gems_assert_equal(grad_other, torch.where(condition, zero, grad))
+    # Closed form in reference space so gems_assert_equal sees matching devices
+    # under --ref=cpu.
+    ref_condition = utils.to_reference(condition)
+    ref_grad = utils.to_reference(grad)
+    ref_zero = torch.zeros((), dtype=dtype, device=ref_grad.device)
+    utils.gems_assert_equal(grad_self, torch.where(ref_condition, ref_grad, ref_zero))
+    utils.gems_assert_equal(grad_other, torch.where(ref_condition, ref_zero, ref_grad))
 
 
 @pytest.mark.where_backward
@@ -69,14 +76,15 @@ def test_where_backward_all_true_or_false(dtype):
     self_t = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     other = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    zero = torch.zeros_like(grad)
+    ref_grad = utils.to_reference(grad)
+    zero = torch.zeros_like(ref_grad)
 
     full = torch.ones(shape, dtype=torch.bool, device=flag_gems.device)
     grad_self, grad_other = flag_gems.where_backward(grad, full, self_t, other)
-    utils.gems_assert_equal(grad_self, grad)
+    utils.gems_assert_equal(grad_self, ref_grad)
     utils.gems_assert_equal(grad_other, zero)
 
     empty = torch.zeros(shape, dtype=torch.bool, device=flag_gems.device)
     grad_self, grad_other = flag_gems.where_backward(grad, empty, self_t, other)
     utils.gems_assert_equal(grad_self, zero)
-    utils.gems_assert_equal(grad_other, grad)
+    utils.gems_assert_equal(grad_other, ref_grad)
