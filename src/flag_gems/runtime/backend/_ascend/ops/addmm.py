@@ -37,6 +37,7 @@ from .mm import _blockified, _mm_pack_wide_panels_kernel
 
 logger = logging.getLogger(__name__)
 _MAX_ADDMM_PROGRAMS = 32768
+_WIDE_ADDMM_PACK_BYTES = 64 * 1024 * 1024
 
 
 # Keep addmm's validated fallback independent of the shared mm tuning space.
@@ -355,16 +356,18 @@ def _addmm_wide_panel_kernel(
     Packed,
     Bias,
     Out,
+    panel_start,
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    PANEL_COUNT: tl.constexpr,
 ):
     tile = tl.program_id(0)
-    panel = tile % (N // BN)
-    m = (tile // (N // BN)) * BM + tl.arange(0, BM)
+    panel = tile % PANEL_COUNT
+    m = (tile // PANEL_COUNT) * BM + tl.arange(0, BM)
     n = tl.arange(0, BN)
     k0 = tl.arange(0, BK)
     acc = tl.zeros((BM, BN), tl.float32)
@@ -375,7 +378,7 @@ def _addmm_wide_panel_kernel(
         extension.compile_hint(a, "dot_pad_only_k")
         extension.compile_hint(b, "dot_pad_only_k")
         acc = tl.dot(a, b, acc, allow_tf32=False)
-    offset = m[:, None] * N + panel * BN + n[None, :]
+    offset = m[:, None] * N + (panel_start + panel) * BN + n[None, :]
     acc += tl.load(Bias + offset, m[:, None] < M, 0).to(tl.float32)
     tl.store(Out + offset, acc, m[:, None] < M)
 
@@ -384,27 +387,36 @@ def _launch_wide_addmm(a, b, bias, out):
     m, k = a.shape
     n = b.shape[1]
     bm = 16 if m <= 16 else 128
-    bn = 256
-    packed = torch.empty((n // bn, k, bn), device=b.device, dtype=b.dtype)
+    bn, pack_bk = 256, 64
+    panels = n // bn
+    panels_per_group = min(
+        panels, _WIDE_ADDMM_PACK_BYTES // (k * bn * b.element_size())
+    )
+    packed = torch.empty((panels_per_group, k, bn), device=b.device, dtype=b.dtype)
     with torch_device_fn.device(a.device), _blockified():
-        _mm_pack_wide_panels_kernel[(n // bn * (k // 64),)](
-            b, packed, n, k, bn, 64, multibuffer=False
-        )
-        _addmm_wide_panel_kernel[(triton.cdiv(m, bm) * (n // bn),)](
-            a,
-            packed,
-            bias,
-            out,
-            m,
-            n,
-            k,
-            bm,
-            bn,
-            256,
-            multibuffer=True,
-            unit_flag=True,
-            sync_solver=False,
-        )
+        # Pack and consume each group on the same stream before reusing storage.
+        for panel_start in range(0, panels, panels_per_group):
+            count = min(panels_per_group, panels - panel_start)
+            _mm_pack_wide_panels_kernel[(count * (k // pack_bk),)](
+                b, packed, n, k, bn, pack_bk, panel_start, count, multibuffer=False
+            )
+            _addmm_wide_panel_kernel[(triton.cdiv(m, bm) * count,)](
+                a,
+                packed,
+                bias,
+                out,
+                panel_start,
+                m,
+                n,
+                k,
+                bm,
+                bn,
+                256,
+                count,
+                multibuffer=True,
+                unit_flag=True,
+                sync_solver=False,
+            )
     return out
 
 
