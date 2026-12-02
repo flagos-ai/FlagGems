@@ -2145,6 +2145,18 @@ ops:
   - Math
   stages:
   - stable: '4.0'
+- id: atan_backward
+  description: First-order autograd rule for atan implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - atan
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: atanh
   description: Triton kernel implementation for atanh.
   for:
@@ -2331,6 +2343,18 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: baddbmm_backward
+  description: First-order autograd rule for baddbmm implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - baddbmm
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: baddbmm_out
   description: This is a variant of `baddbmm()`.
   for:
@@ -3161,6 +3185,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: cast_Int
+  description: Casts a tensor to int32, returning the input unchanged when its dtype already matches.
+  for:
+  - _cast_Int
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: cast_Long
   description: Casts a tensor to int64, returning the input unchanged when its dtype
     already matches.
@@ -3197,6 +3232,18 @@ ops:
   stages:
   - stable: '2.2'
   cpp: '4.0'
+- id: cat_backward
+  description: First-order autograd rule for cat implemented with Triton kernels or
+    zero-copy gradient views.
+  for:
+  - cat
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: cat_out
   description: A variant of `cat` that assigns the result to the provided `out` parameter.
   for:
@@ -3340,6 +3387,18 @@ ops:
   - Math
   stages:
   - stable: '5.0'
+- id: ceil_backward
+  description: First-order autograd rule for ceil implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - ceil
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: ceil_out
   description: A variant of `ceil()` with `out` specified.
   for:
@@ -3380,6 +3439,30 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '4.0'
+- id: celu_backward
+  description: First-order autograd rule for celu implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - celu
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
+- id: celu_backward_
+  description: First-order autograd rule for celu_ implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - celu_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: chain_matmul
   description: Computes the product of a chain of 2-D matrices using an optimal (minimum-flop)
     parenthesization.
@@ -3435,6 +3518,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: channel_shuffle_backward
+  description: First-order autograd rule for channel_shuffle implemented with Triton
+    kernels or zero-copy gradient views.
+  for:
+  - channel_shuffle
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: cholesky
   description: Computes the Cholesky decomposition of a symmetric positive-definite
     matrix or for batches of symmetric positive-definite matrices.
@@ -15045,6 +15140,18 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.4'
+- id: nanmedian_backward
+  description: Triton backward implementation and autograd contract for nanmedian.
+  for:
+  - nanmedian
+  - nanmedian.dim
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: nanmedian_dim
   description: 'Returns a namedtuple `(values, indices)` where `values` contains the
     median
@@ -15150,6 +15257,17 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.4'
+- id: nansum_backward
+  description: Triton backward implementation and autograd contract for nansum.
+  for:
+  - nansum
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: nansum_out
   description: 'A variant of `nansum()` with the `out` argument.
 
@@ -15951,6 +16069,7 @@ ops:
   labels:
   - aten
   - IR
+  - KernelGen
   kind:
   - NeuralNetwork
   stages:
@@ -15966,6 +16085,17 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: nll_loss_forward_backward
+  description: Triton backward implementation and autograd contract for nll_loss_forward.
+  for:
+  - nll_loss_forward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: nll_loss_nd_backward
   description: 'Measures the performance of a classification model by penalizing low
     probabilities for correct classe.s
@@ -19954,8 +20084,7 @@ ops:
   - beta: '5.0'
   - stable: '5.3'
 - id: softshrink_backward
-  description: 'Computes the gradient of the `softshrink` activation. Gradients flow
-    through
+  description: 'Computes the gradient of the `softshrink` activation. Gradients flow through
 
     only where the magnitude of the original input exceeds `lambd`; elsewhere
 
@@ -19969,6 +20098,18 @@ ops:
   - nn.functional
   - Activation
   - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
+- id: softshrink_backward_out
+  description: Destination-buffer variant of softshrink backward.
+  for:
+  - softshrink_backward.grad_input
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
   kind:
   - NeuralNetwork
   stages:
