@@ -17,6 +17,25 @@ import logging
 
 import torch
 
+<<<<<<<< HEAD:benchmark/test_alias.py
+import flag_gems
+
+from . import base, consts
+
+
+@pytest.mark.alias_backward
+def test_alias_backward():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="alias_backward",
+        # Native alias backward returns grad_output itself and launches no
+        # kernel. Compare the requested materializing backward kernel against
+        # the equivalent ATen device copy so both paths move the same data.
+        torch_op=torch.clone,
+        gems_op=flag_gems.alias_backward,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+========
 logger = logging.getLogger(__name__)
 
 
@@ -28,3 +47,4 @@ def _unsafe_view(self: torch.Tensor, size):
     """
     logger.debug("GEMS_ENFLAME _UNSAFE_VIEW")
     return self.reshape(size)
+>>>>>>>> f476af4f13 (feat: Support Iluvatar backend for mm-conv-glu fused kernel):src/flag_gems/runtime/backend/_enflame/gcu400/ops/_unsafe_view.py
