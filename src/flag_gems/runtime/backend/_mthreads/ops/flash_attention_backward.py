@@ -1058,6 +1058,8 @@ def _musa_flash_bwd_persistent_delta(
     BM: tl.constexpr,
     LSE=None,
     SCALE: tl.constexpr = 1.0,
+    Q=None,
+    Q_SAFE=None,
 ):
     bh = tl.program_id(1)
     m = tl.program_id(0) * BM + tl.arange(0, BM)
@@ -1075,7 +1077,17 @@ def _musa_flash_bwd_persistent_delta(
     else:
         # The SDK consumes a pair of already scaled row statistics.
         lse = tl.load(LSE + offset, m < S, other=float("inf"))
-        lse = tl.where(tl.abs(lse) < float("inf"), lse, float(1 << 30))
+        valid = tl.abs(lse) < float("inf")
+        # A finite sentinel can be exceeded by valid FP32 scores. D64 also
+        # preserves its generic fallback's mask when QK itself overflows.
+        lse = tl.where(valid, lse, float("inf"))
+        if Q is not None:
+            q = tl.load(Q + (bh * S + m[:, None]) * D + d[None, :], m[:, None] < S, 0)
+            tl.store(
+                Q_SAFE + (bh * S + m[:, None]) * D + d[None, :],
+                tl.where(valid[:, None], q, 0.0),
+                m[:, None] < S,
+            )
         stats = tl.interleave(lse * 1.4426950408889634, delta * SCALE)
         pair = 2 * tl.program_id(0) * BM + tl.arange(0, 2 * BM)
         tl.store(DELTA + 2 * bh * S + pair, stats, pair < 2 * S)
@@ -1490,9 +1502,12 @@ def flash_attention_backward(
     )
     fold_heads = can_fold_heads and (native_default_scale or explicit_aligned_d64)
     if (
-        explicit_aligned_d64 or (can_fold_heads and native_default_scale and dim == 64)
-    ) and (
-        (batch, hq, max_q) == (4, 16, 1024)
+        can_fold_heads
+        and dim == 64
+        and (native_default_scale or scale == default_scale)
+        and max_q >= 1024
+        and max_q % 128 == 0
+        and query.numel() < 2**31
         and (out.is_contiguous() or out.transpose(1, 2).is_contiguous())
         and not torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads a runtime flag
         and "S5000" in torch.musa.get_device_name(query.device)
@@ -1964,9 +1979,20 @@ def _d128_prepare(q, k, v, dout, lse, causal, *, head_dim=128):
         return None
     if q.device.type != "musa" or q.dtype not in (torch.float16, torch.bfloat16):
         return None
-    # The SDK tiles, including their packed row-statistics loads, assume this shape.
+    batch, heads, seq, dim = q.shape
+    # Every CTA owns a full 128-key tile. The generated device ABI uses
+    # signed 32-bit element offsets and the grid uses one Y/Z block per head/batch.
+    if (
+        dim != head_dim
+        or not 0 < batch <= 65535
+        or not 0 < heads <= 65535
+        or seq < 1024
+        or seq % 128
+        or q.numel() >= 2**31
+    ):
+        return None
     if any(
-        t.shape != (4, 16, 1024, head_dim)
+        t.shape != q.shape
         or t.device != q.device
         or t.dtype != q.dtype
         or not t.is_contiguous()
@@ -1974,7 +2000,7 @@ def _d128_prepare(q, k, v, dout, lse, causal, *, head_dim=128):
     ):
         return None
     if (
-        lse.shape != (4, 16, 1024)
+        lse.shape != (batch, heads, seq)
         or lse.device != q.device
         or lse.dtype != torch.float32
         or not lse.is_contiguous()
@@ -2028,7 +2054,7 @@ def _d128_prepare(q, k, v, dout, lse, causal, *, head_dim=128):
                 lib.mp31_launch.argtypes = [
                     ptr,
                     ptr,
-                    ctypes.c_int,
+                    *([ctypes.c_int] * 4),
                     *([ptr] * 8),
                     ctypes.c_float,
                     ctypes.c_float,
@@ -2060,6 +2086,7 @@ def _d128_launch(handle, q, k, v, dout, row_stats, dq_accum, dk, dv, scale, scal
             function,
             stream.musa_stream,
             int(q.dtype == torch.bfloat16),
+            *q.shape[:3],
             *(tensor.data_ptr() for tensor in tensors),
             scale,
             scale_log2,
@@ -3299,12 +3326,7 @@ _D128_HOST_CPP = r"""
 #include <cstdint>
 
 namespace {
-constexpr int kBatch = 4;
-constexpr int kHeads = 16;
-constexpr int kSeq = 1024;
 constexpr int kHeadDim = 128;
-constexpr int kHeadStride = kSeq * kHeadDim;
-constexpr int kBatchStride = kHeads * kHeadStride;
 constexpr int kSharedBytes = 192 * 1024;
 constexpr int kThreads = 640;
 constexpr char kFunction[] = "flashattn_bwd_ws_unsplit_kernel_kernel";
@@ -3320,9 +3342,10 @@ RobustDescriptor make_robust(const void* base, std::uint64_t bytes) {
 }
 
 MUresult encode(void* address, MUtensorDescriptorDataType type,
+                muuint64_t batch, muuint64_t heads, muuint64_t seq,
                 MUtensorDescriptor* result) {
-  const muuint64_t shape[] = {kHeadDim, kHeads, kSeq, kBatch};
-  const muuint64_t strides[] = {2 * kHeadStride, 2 * kHeadDim, 2 * kBatchStride};
+  const muuint64_t shape[] = {kHeadDim, heads, seq, batch};
+  const muuint64_t strides[] = {2 * seq * kHeadDim, 2 * kHeadDim, 2 * heads * seq * kHeadDim};
   return muTensorDescriptorEncode(result, type, 4, address, shape, strides,
                                  MU_TENSOR_DESCRIPTOR_INTERLEAVE_NONE, 0);
 }
@@ -3360,32 +3383,31 @@ extern "C" int mp31_resources(MUfunction function, int* values) {
 }
 
 extern "C" int mp31_launch(MUfunction function, MUstream stream, int bf16,
-                            void* q, void* k, void* v, void* dout,
+                            int batch, int heads, int seq, void* q, void* k, void* v, void* dout,
                             void* row_stats, void* dqa, void* dk, void* dv,
                             float scale, float scale_log2) {
   const MUtensorDescriptorDataType type =
       bf16 ? MU_TENSOR_DESCRIPTOR_DATA_TYPE_BFLOAT16 : MU_TENSOR_DESCRIPTOR_DATA_TYPE_FLOAT16;
-  const auto tensor_bytes = static_cast<std::uint64_t>(kBatch) * kBatchStride * 2;
+  int ss = kHeadDim, hs = seq * ss, bs = heads * hs;
+  const auto tensor_bytes = static_cast<std::uint64_t>(batch) * bs * 2;
   auto k_bounds = make_robust(k, tensor_bytes);
   auto v_bounds = make_robust(v, tensor_bytes);
   alignas(128) MUtensorDescriptor k_desc{}, q_desc{}, dout_desc{};
-  MUresult rc = encode(k, type, &k_desc);
+  MUresult rc = encode(k, type, batch, heads, seq, &k_desc);
   if (rc != MUSA_SUCCESS) return rc;
-  rc = encode(q, type, &q_desc);
+  rc = encode(q, type, batch, heads, seq, &q_desc);
   if (rc != MUSA_SUCCESS) return rc;
-  rc = encode(dout, type, &dout_desc);
+  rc = encode(dout, type, batch, heads, seq, &dout_desc);
   if (rc != MUSA_SUCCESS) return rc;
   // Tensor map tile box/swizzle are instruction operands on this SDK. The
   // two Q uses share equal encoded global descriptors, as do the two dO uses.
-  int batch = kBatch, heads = kHeads, seq = kSeq;
-  int bs = kBatchStride, hs = kHeadStride, ss = kHeadDim;
   void* parameters[] = {
       &row_stats, &k, &k_desc, &k_bounds,
       &q_desc, &q_desc, &v, &v_bounds, &dk, &dout_desc, &dout_desc, &dqa, &dv,
       &batch, &bs, &hs, &ss, &bs, &hs, &ss, &heads, &bs, &hs, &ss, &seq,
       &seq, &scale_log2, &seq, &seq, &scale, &bs, &hs, &ss};
   static_assert(sizeof(parameters) / sizeof(parameters[0]) == 33, "kernel argument count");
-  return muLaunchKernel(function, kSeq / 128, kHeads, kBatch, kThreads, 1, 1,
+  return muLaunchKernel(function, seq / 128, heads, batch, kThreads, 1, 1,
                         kSharedBytes, stream, parameters, nullptr);
 }
 """
@@ -3422,8 +3444,11 @@ def _musa_flash_bwd_d64_sdk(q, k, v, o, dout, lse, scale, scale_log2, causal):
         num_stages=1,
         LSE=lse,
         SCALE=scale,
+        Q=pq,
+        Q_SAFE=dq,
     )
-    _d64_launch(handle, pq, pk, pv, pdo, row_stats, dq_accum, dk, dv, scale, scale_log2)
+    # Q's temporary contents are no longer read when the final cast writes dq.
+    _d64_launch(handle, dq, pk, pv, pdo, row_stats, dq_accum, dk, dv, scale, scale_log2)
     _musa_flash_bwd_persistent_cast[(triton.cdiv(dq.numel(), 256),)](
         dq_accum, dq, dq.numel(), 256, num_warps=4
     )
