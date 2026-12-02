@@ -35,6 +35,7 @@ def _router_vector(
     BK: tl.constexpr,
     SIZE: tl.constexpr,
     GRID: tl.constexpr,
+    NEGATE: tl.constexpr,
 ):
     first = tl.program_id(0)
     k = tl.arange(0, BK)
@@ -52,7 +53,10 @@ def _router_vector(
             acc += x * w
             xp += BK * XK
             wp += BK * WK
-        tl.store(Y + pid, tl.sum(acc, 0))
+        value = tl.sum(acc, 0)
+        if NEGATE:
+            value = -value
+        tl.store(Y + pid, value)
 
 
 @libentry()
@@ -72,6 +76,7 @@ def _router_cube(
     BN: tl.constexpr,
     BK: tl.constexpr,
     SPLIT: tl.constexpr,
+    NEGATE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     z = tl.program_id(1)
@@ -101,6 +106,8 @@ def _router_cube(
             b = tl.trans(w)
         acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
         k += BK
+    if NEGATE:
+        acc = -acc
     tl.store(
         Y + z * M * N + m[:, None] * N + n[None, :],
         acc,
@@ -110,11 +117,20 @@ def _router_cube(
 
 @libentry()
 @triton.jit
-def _router_reduce(P, Y, SIZE: tl.constexpr, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+def _router_reduce(
+    P,
+    Y,
+    SIZE: tl.constexpr,
+    SPLIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    NEGATE: tl.constexpr,
+):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     value = tl.full((BLOCK,), 0, tl.float32)
     for z in range(SPLIT):
         value += tl.load(P + z * SIZE + i, i < SIZE, 0)
+    if NEGATE:
+        value = -value
     tl.store(Y + i, value, i < SIZE)
 
 
@@ -131,6 +147,8 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = torch.empty((M, N), dtype=torch.float32, device=x.device)
     if M == 0 or N == 0:
         return out
+    # Raw loads ignore negative-view metadata. Apply the net sign at final writeback.
+    negate = K != 0 and (x.is_neg() ^ weight.is_neg())
     size = M * N
     weight_strides = weight.stride()
     strides = (*x.stride(), *weight_strides)
@@ -164,7 +182,9 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
                 block_k = min(1024, block_k)
             # Ascend launch dimensions must fit in 16 bits.
             grid = size if size <= 65535 else 4096
-            _router_vector[(grid,)](x, weight, out, N, K, *strides, block_k, size, grid)
+            _router_vector[(grid,)](
+                x, weight, out, N, K, *strides, block_k, size, grid, negate
+            )
             return out
 
         if small_short_k_nt:
@@ -206,8 +226,21 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
             else out
         )
         _router_cube[(tiles, split)](
-            x, weight, partial, M, N, K, *strides, bm, bn, bk, split
+            x,
+            weight,
+            partial,
+            M,
+            N,
+            K,
+            *strides,
+            bm,
+            bn,
+            bk,
+            split,
+            negate and split == 1,
         )
         if split > 1:
-            _router_reduce[(triton.cdiv(size, 1024),)](partial, out, size, split, 1024)
+            _router_reduce[(triton.cdiv(size, 1024),)](
+                partial, out, size, split, 1024, negate
+            )
     return out

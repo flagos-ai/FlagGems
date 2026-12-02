@@ -113,3 +113,49 @@ def test_router_gemm_negative_views(
         torch._neg_view(weight) if negative_weight else weight,
     )
     utils.gems_assert_close(actual, reference, torch.float32, reduce_dim=k)
+
+
+@pytest.mark.router_gemm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend Vector and Cube dispatch"
+)
+@pytest.mark.parametrize(
+    "m,n,k,strided",
+    [
+        pytest.param(3, 7, 129, True, id="vector"),
+        pytest.param(32, 256, 1024, False, id="cube"),
+        pytest.param(16, 256, 4096, False, id="split-k"),
+    ],
+)
+@pytest.mark.parametrize("column_major", [False, True], ids=["NN", "NT"])
+@pytest.mark.parametrize("negative", ["input", "weight", "both"])
+@pytest.mark.parametrize(
+    "dtype", (*GEMM_DTYPES, torch.float32), ids=["fp16", "bf16", "fp32"]
+)
+def test_router_gemm_ascend_negative_views(
+    m, n, k, strided, column_major, negative, dtype
+):
+    device = flag_gems.device
+    x = torch.randn((m, 2 * k if strided else k), device=device, dtype=dtype)
+    if strided:
+        x = x[:, ::2]
+    weight = (
+        torch.randn((n, k), device=device, dtype=dtype)
+        if column_major
+        else torch.randn((k, n), device=device, dtype=dtype).t()
+    )
+    ref_x = utils.to_reference(x, True)
+    ref_weight = utils.to_reference(weight, True)
+    if negative in ("input", "both"):
+        x = torch._neg_view(x)
+        ref_x = -ref_x
+        assert x.is_neg()
+    if negative in ("weight", "both"):
+        weight = torch._neg_view(weight)
+        ref_weight = -ref_weight
+        assert weight.is_neg()
+
+    reference = ref_x @ ref_weight.t()
+    actual = flag_gems.router_gemm(x, weight)
+    assert actual.dtype == torch.float32
+    utils.gems_assert_close(actual, reference, torch.float32, reduce_dim=k)
