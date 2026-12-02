@@ -25,10 +25,10 @@ from flag_gems.utils.random_utils import set_philox_state
 from . import accuracy_utils as utils
 from .conftest import TO_CPU
 
-# torch_gcu registers aten::_scaled_dot_product_cudnn_attention but not the
-# low-level aten::_cudnn_attention_forward, which is CUDA-only. On enflame the
-# registered cudnn SDPA aten entry is used as the independent reference.
-_IS_ENFLAME = flag_gems.vendor_name == "enflame"
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="enflame GCU has no kernel registered for this aten operator",
+)
 
 
 def make_qkv(batch, num_head, q_seq_len, kv_seq_len, head_size, dtype, device):
@@ -77,12 +77,6 @@ def test_cudnn_attention_forward(
         )
     if is_causal and has_attn_bias:
         pytest.skip("causal + attn_bias combination: skip")
-    if _IS_ENFLAME and q_seq_len != kv_seq_len:
-        pytest.skip(
-            "enflame: the registered aten::_scaled_dot_product_cudnn_attention "
-            "reference only supports q_len == kv_len, while the CUDA-only "
-            "aten::_cudnn_attention_forward is unavailable on this backend"
-        )
 
     scale = float(1.0 / math.sqrt(head_size))
 
@@ -118,34 +112,21 @@ def test_cudnn_attention_forward(
     ref_K_bhsd = utils.to_reference(K_bhsd)
     ref_V_bhsd = utils.to_reference(V_bhsd)
 
-    if _IS_ENFLAME:
-        ref_out = torch.ops.aten._scaled_dot_product_cudnn_attention(
-            ref_Q_bhsd,
-            ref_K_bhsd,
-            ref_V_bhsd,
-            attn_bias,
-            True,
-            0.0,
-            is_causal,
-            False,
-            scale=scale,
-        )
-    else:
-        ref_out = torch.ops.aten._cudnn_attention_forward(
-            ref_Q_bhsd,
-            ref_K_bhsd,
-            ref_V_bhsd,
-            attn_bias,
-            None,
-            None,
-            q_seq_len,
-            kv_seq_len,
-            True,
-            0.0,
-            is_causal,
-            False,
-            scale=scale,
-        )
+    ref_out = torch.ops.aten._cudnn_attention_forward(
+        ref_Q_bhsd,
+        ref_K_bhsd,
+        ref_V_bhsd,
+        attn_bias,
+        None,
+        None,
+        q_seq_len,
+        kv_seq_len,
+        True,
+        0.0,
+        is_causal,
+        False,
+        scale=scale,
+    )
     ref_output = ref_out[0]
     ref_lse = ref_out[1]
 
@@ -175,9 +156,5 @@ def test_cudnn_attention_forward(
     # implementation (online rescaling) than cuDNN.
     gems_lse_f = gems_lse.float()
     ref_lse_f = ref_lse.float()
-    if _IS_ENFLAME and gems_lse_f.ndim == ref_lse_f.ndim + 1:
-        # The backend follows the torch >= 2.9 [B, H, S, 1] layout, while the
-        # registered cudnn SDPA reference returns [B, H, S].
-        gems_lse_f = gems_lse_f.squeeze(-1)
     lse_diff = (gems_lse_f - ref_lse_f).abs().max().item()
     assert lse_diff < 0.1, f"LSE max diff {lse_diff:.6f} exceeds tolerance 0.1"

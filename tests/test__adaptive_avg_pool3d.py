@@ -61,14 +61,31 @@ ADAPTIVE_AVG_POOL3D_DISPATCH_CASES = [
 ]
 
 
+_PUBLIC_ATEN_HALF_SKIP = pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame: aten::_adaptive_avg_pool3d has no GCU kernel and runs the CPU "
+        "fallback, which accumulates fp16/bf16 in the input dtype (up to 2 ULP off "
+        "the fp64 reference); the FlagGems kernel is covered by the "
+        "flag_gems._adaptive_avg_pool3d cases"
+    ),
+)
+
+
 def _public_aten_dtypes():
     """Dtypes for the public aten overload cases.
 
-    All dtypes are exercised: the enflame backend installs device kernels for
-    both public overloads, so the half dtypes no longer measure an ATen CPU
-    fallback.
+    fp32 keeps being checked; the half dtypes only re-measure the CPU fallback
+    rather than the FlagGems kernel, so they are skipped on enflame.
     """
-    return list(utils.FLOAT_DTYPES)
+    return [
+        (
+            pytest.param(dtype, marks=_PUBLIC_ATEN_HALF_SKIP)
+            if dtype in (torch.float16, torch.bfloat16)
+            else dtype
+        )
+        for dtype in utils.FLOAT_DTYPES
+    ]
 
 
 # The underscore implementation has its own yaml id (``_adaptive_avg_pool3d`` /

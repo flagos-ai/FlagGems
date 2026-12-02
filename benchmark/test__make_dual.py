@@ -67,11 +67,7 @@ class MakeDualBenchmark(base.Benchmark):
             yield (primal, tangent, 0)
 
 
-# ``make_dual`` is the canonical marker derived by ``tools/run_tests.py``
-# (``op_marker`` strips the leading underscore), so the benchmark carries both
-# names; the underscore form is kept for direct ``-m _make_dual`` selection.
 @pytest.mark._make_dual
-@pytest.mark.make_dual
 def test__make_dual():
     bench = MakeDualBenchmark(
         op_name="_make_dual",
