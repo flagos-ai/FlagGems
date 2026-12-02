@@ -49,6 +49,27 @@ _SPLIT_TUNE_OPTIONS = dict(
 )
 
 
+def _active_splits(k, bk, splits):
+    # Each slice owns ceil(K / (BK * SK)) consecutive K tiles.
+    return triton.cdiv(k, triton.cdiv(k, bk * splits) * bk)
+
+
+def _prune_empty_splits(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    kept = []
+    for config in configs:
+        splits = config.kwargs.get("SK", args.get("SK"))
+        if _active_splits(args["K"], config.kwargs["BK"], splits) == splits:
+            kept.append(config)
+    return kept
+
+
+@lru_cache(maxsize=256)
+def _can_split_k(k):
+    configs = runtime.get_tuned_config("router_gemm_hygon_split")
+    return bool(_prune_empty_splits(configs, {"K": k}))
+
+
 def _prune_aligned_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     m, n, k = args["m"], args["N"], args["K"]
@@ -120,7 +141,12 @@ def router_gemm_kernel(
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
+    k_index_type: tl.constexpr = (
+        tl.int64
+        if K >= 2**31 or BLOCK_K * stride_xk >= 2**31 or BLOCK_K * stride_wk >= 2**31
+        else tl.int32
+    )
+    offs_k = tl.arange(0, BLOCK_K).to(k_index_type)
     mask_m = offs_m < M
     mask_n = offs_n < N
 
@@ -138,22 +164,19 @@ def router_gemm_kernel(
     w_ptrs = weight_ptr + offs_k[:, None] * stride_wk + load_n[None, :] * stride_wn
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    if EVEN_K:
-        loop_end = K
-    else:
-        loop_end = tl.cdiv(K, BLOCK_K) * BLOCK_K - BLOCK_K
-    for _ in range(0, loop_end, BLOCK_K):
+    k_step = tl.full((), BLOCK_K, k_index_type)
+    for _ in range(K // BLOCK_K):
         x = tl.load(x_ptrs, mask=mask_m[:, None], other=0.0)
         if EVEN_N:
             weight = tl.load(w_ptrs)
         else:
             weight = tl.load(w_ptrs, mask=mask_n[None, :], other=0.0)
         acc = tl.dot(x, weight, acc, input_precision="ieee")
-        x_ptrs += BLOCK_K * stride_xk
-        w_ptrs += BLOCK_K * stride_wk
+        x_ptrs += k_step * stride_xk
+        w_ptrs += k_step * stride_wk
 
     if not EVEN_K:
-        rk = loop_end + offs_k
+        rk = (K // BLOCK_K) * BLOCK_K + offs_k
         mask_k = rk < K
         x = tl.load(x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
         weight = tl.load(
@@ -183,6 +206,7 @@ def _router_vector_tile(
     WN: tl.constexpr,
     WK: tl.constexpr,
     M_FASTEST: tl.constexpr = False,
+    WIDE_ROWS: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     if M_FASTEST:
@@ -193,6 +217,10 @@ def _router_vector_tile(
         num_n: tl.constexpr = (N + BN - 1) // BN
         pid_m = pid // num_n
         pid_n = pid % num_n
+    if WIDE_ROWS:
+        pid_m = pid_m.to(tl.int64)
+    if N >= 2**31 or N * WN >= 2**31:
+        pid_n = pid_n.to(tl.int64)
     cols = pid_n * BN + tl.arange(0, BN)
     offs_k = tl.arange(0, BK)
     if BM == 1:
@@ -202,7 +230,10 @@ def _router_vector_tile(
         rows = pid_m * BM + tl.arange(0, BM)
         acc = tl.zeros((BM, BN, BK), tl.float32)
     for block in range(tl.cdiv(K, BK)):
-        k = block * BK + offs_k
+        if K >= 2**31 or K * XK >= 2**31 or K * WK >= 2**31:
+            k = block.to(tl.int64) * BK + offs_k
+        else:
+            k = block * BK + offs_k
         if BM == 1:
             x = tl.load(X + pid_m * XM + k * XK, (pid_m < M) & (k < K), 0).to(
                 tl.float32
@@ -254,7 +285,22 @@ def router_gemm_vector_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    _router_vector_tile(X, W, OUT, M, N, K, 1, BN, BK, XM, XK, WN, WK)
+    _router_vector_tile(
+        X,
+        W,
+        OUT,
+        M,
+        N,
+        K,
+        1,
+        BN,
+        BK,
+        XM,
+        XK,
+        WN,
+        WK,
+        WIDE_ROWS=M * XM >= 2**31 or M * N >= 2**31,
+    )
 
 
 @libentry()
@@ -276,7 +322,23 @@ def router_gemm_shared_vector_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    _router_vector_tile(X, W, OUT, M, N, K, BM, BN, BK, K, 1, K, 1, M_FASTEST=True)
+    _router_vector_tile(
+        X,
+        W,
+        OUT,
+        M,
+        N,
+        K,
+        BM,
+        BN,
+        BK,
+        K,
+        1,
+        K,
+        1,
+        M_FASTEST=True,
+        WIDE_ROWS=M * K >= 2**31 or M * N >= 2**31,
+    )
 
 
 @triton.jit
@@ -307,30 +369,43 @@ def _router_split_k(
     else:
         pid_m = pid // num_n
         pid_n = pid % num_n
-    rows = pid_m * BM + tl.arange(0, BM)
-    cols = pid_n * BN + tl.arange(0, BN)
-    valid_rows = rows[:, None] < M
     steps: tl.constexpr = (K + SK * BK - 1) // (SK * BK)
-    first_k = split * (steps * BK) + tl.arange(0, BK)
-    a_ptrs = X + rows[:, None] * K + first_k[None, :]
     wn: tl.constexpr = 1 if TRANSPOSED_W else K
     wk: tl.constexpr = N if TRANSPOSED_W else 1
+    k_index_type: tl.constexpr = tl.int64 if SK * steps * BK * wk >= 2**31 else tl.int32
+    if N * wn >= 2**31:
+        pid_n = pid_n.to(tl.int64)
+    cols = pid_n * BN + tl.arange(0, BN)
+    # M is dynamic. Widen the scalar tile origin while keeping ordinary
+    # per-lane offsets narrow, including in the reduction loop below.
+    row_start = pid_m.to(tl.int64) * BM
+    row_lane = tl.arange(0, BM)
+    if BM * K >= 2**31 or BM * N >= 2**31:
+        row_lane = row_lane.to(tl.int64)
+    valid_rows = row_start + row_lane[:, None] < M
+    first_k = split.to(k_index_type) * (steps * BK) + tl.arange(0, BK)
+    tile_x = X + row_start * K
+    a_ptrs = tile_x + row_lane[:, None] * K + first_k[None, :]
     b_ptrs = W + cols[None, :] * wn + first_k[:, None] * wk
+    b_step = tl.full((), BK, k_index_type) * wk
+    k = first_k
     acc = tl.zeros((BM, BN), tl.float32)
-    for block in range(steps):
+    for _ in range(steps):
         if FULL_TILES:
             # The BF16 dispatch uses only full tiles along N and K.
             a = tl.load(a_ptrs, valid_rows, 0)
             b = tl.load(b_ptrs)
         else:
-            valid_k = first_k + block * BK < K
+            valid_k = k < K
             a = tl.load(a_ptrs, valid_rows & valid_k[None, :], 0)
             b = tl.load(b_ptrs, (cols[None, :] < N) & valid_k[:, None], 0)
         acc = tl.dot(a, b, acc, input_precision="ieee")
         a_ptrs += BK
-        b_ptrs += BK * wk
+        b_ptrs += b_step
+        k += BK
     mask = valid_rows if FULL_TILES else valid_rows & (cols[None, :] < N)
-    tl.store(P + (split * M + rows[:, None]) * N + cols[None, :], acc, mask)
+    tile_p = P + (split.to(tl.int64) * M + row_start) * N
+    tl.store(tile_p + row_lane[:, None] * N + cols[None, :], acc, mask)
 
 
 @libentry(cache_binding=True)
@@ -338,6 +413,7 @@ def _router_split_k(
     configs=runtime.get_tuned_config("router_gemm_hygon_split"),
     key=["M", "N", "K"],
     flagtune_expand_op_name="router_gemm_hygon_split",
+    prune_configs_by={"early_config_prune": _prune_empty_splits},
     **_SPLIT_TUNE_OPTIONS,
 )
 @triton.jit(do_not_specialize=["P", "OUT"])
@@ -364,6 +440,7 @@ def router_gemm_partial_kernel(
     configs=runtime.get_tuned_config("router_gemm_hygon_split"),
     key=["M", "N", "K"],
     flagtune_expand_op_name="router_gemm_hygon_split",
+    prune_configs_by={"early_config_prune": _prune_empty_splits},
     **_SPLIT_TUNE_OPTIONS,
 )
 @triton.jit(do_not_specialize=["X", "W", "P", "OUT"])
@@ -396,10 +473,12 @@ def _reduce_router_slices(P, OUT, MN, SK: tl.constexpr, B: tl.constexpr):
     # Runtime MN allows the same reduction program to serve different shapes.
     # Each lane owns an output element. Accumulate slices in a fixed order,
     # without inter-CTA synchronization, atomics, or initialized scratch state.
-    offsets = tl.program_id(0) * B + tl.arange(0, B)
+    offsets = ext.program_id(0) * B + tl.arange(0, B)
+    ptrs = P + offsets
     total = tl.zeros((B,), tl.float32)
-    for split in tl.static_range(SK):
-        total += tl.load(P + split * MN + offsets, offsets < MN, 0)
+    for _ in tl.static_range(SK):
+        total += tl.load(ptrs, offsets < MN, 0)
+        ptrs += MN
     tl.store(OUT + offsets, total, offsets < MN)
 
 
@@ -422,7 +501,7 @@ def _launch_split_reduction(partials, out, splits):
     prune_configs_by={"early_config_prune": _prune_aligned_configs},
     **_SPLIT_TUNE_OPTIONS,
 )
-@triton.jit(do_not_specialize=["m", "P", "OUT"])
+@triton.jit(do_not_specialize=["P", "OUT"])
 def _bf16_split_kernel(
     X,
     W,
@@ -474,12 +553,14 @@ def _split_launcher(kernel, device, dtype, m, n, k, *options):
                 # Cold tuning can try several sizes and streams before the
                 # final launch. LibEntry passes the same tensor to each one.
                 workspace = meta["P"]
-                if workspace.numel():
+                current_splits = workspace.size(0)
+                if current_splits:
                     workspace.record_stream(torch_device_fn.current_stream())
-                if first_splits is not None and first_splits > splits:
-                    # An invalidated hint must not retain oversized storage.
-                    workspace.set_()
-                workspace.resize_((splits, m, n))
+                if current_splits != splits:
+                    if first_splits is not None and first_splits > splits:
+                        # An invalidated hint must not retain oversized storage.
+                        workspace.set_()
+                    workspace.resize_((splits, m, n))
             first_splits = None
             return triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), splits
 
@@ -491,7 +572,7 @@ def _split_launcher(kernel, device, dtype, m, n, k, *options):
     return launch
 
 
-@triton.jit(do_not_specialize=["X", "W", "P", "M"])
+@triton.jit(do_not_specialize=["X", "W", "P"])
 def _narrow_router_matrix(
     X,
     W,
@@ -539,6 +620,7 @@ _NARROW_MATRIX_TUNER = libentry()(
         configs=runtime.get_tuned_config("router_gemm_hygon_narrow_matrix"),
         key=["M", "N", "K", "INPUT_TYPE", "SK", "GROUP"],
         flagtune_expand_op_name="router_gemm_hygon_narrow_matrix",
+        prune_configs_by={"early_config_prune": _prune_empty_splits},
         disable_aabs=True,
         **_TUNE_OPTIONS,
     )(_narrow_router_matrix)
@@ -608,6 +690,7 @@ def _launch_narrow_router(x, weight, out, m, n, k, transposed):
             return False
         bm, bn, bk, splits, group, warps, stages = config
         instr, pack = 16, 2
+    splits = _active_splits(k, bk, splits)
     x_ptr, w_ptr = x.data_ptr(), weight.data_ptr()
     if (x_ptr | w_ptr) % 16:
         return False
@@ -682,8 +765,12 @@ def _router_fast(x, weight):
 
     # Keep dimensions in LibEntry's dispatch key so every shape is tuned
     # independently. The framework also handles dtype, strides and mode changes.
-    if contiguous and (
-        (8 < m <= 274) or (4 < m <= 8 and n > 512) or (274 < m <= 2048 and n <= 512)
+    if (
+        contiguous
+        and (
+            (8 < m <= 274) or (4 < m <= 8 and n > 512) or (274 < m <= 2048 and n <= 512)
+        )
+        and _can_split_k(k)
     ):
         if (x.dtype != torch.float32 and m <= 128 and m * n <= 65536) or (
             x.dtype == torch.float32 and m <= 64 and n <= 512
