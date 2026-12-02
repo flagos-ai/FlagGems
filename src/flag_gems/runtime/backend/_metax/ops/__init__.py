@@ -1,6 +1,7 @@
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
+from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmv_ import addmv_
@@ -292,6 +293,7 @@ __all__ = [
     "_unique2",
     "_unsafe_masked_index_put_accumulate",
     "_upsample_nearest_exact2d_backward",
+    "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
     "addmm",
     "addmm_dtype",
