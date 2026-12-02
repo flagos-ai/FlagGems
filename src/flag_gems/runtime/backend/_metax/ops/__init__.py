@@ -1,3 +1,6 @@
+import sys as _sys
+
+from . import quant_gemm as _quant_gemm  # noqa: F401
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -574,3 +577,9 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
+
+for _k, _m in list(_sys.modules.items()):
+    if _k == "_metax" or _k.startswith("_metax."):
+        _sys.modules.setdefault(f"flag_gems.runtime.backend.{_k}", _m)
+    elif _k.startswith("flag_gems.runtime.backend._metax"):
+        _sys.modules.setdefault(_k.removeprefix("flag_gems.runtime.backend."), _m)

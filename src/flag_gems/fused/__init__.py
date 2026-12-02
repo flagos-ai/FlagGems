@@ -40,6 +40,12 @@ from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
 )
 from flag_gems.fused.swiglu import dswiglu, swiglu
 from flag_gems.fused.weight_norm import weight_norm
+from flag_gems.utils.quant_precondition import (
+    fused_add_rmsnorm_quant,
+    quant_input,
+    rmsnorm_quant,
+    silu_mul_quant,
+)
 
 __all__ = [
     "act_quant_triton",
@@ -69,5 +75,9 @@ __all__ = [
     "rwkv_mm_sparsity",
     "stage_deepseek_v4_mega_moe_inputs",
     "swiglu",
+    "fused_add_rmsnorm_quant",
+    "quant_input",
+    "rmsnorm_quant",
+    "silu_mul_quant",
     "weight_norm",
 ]
