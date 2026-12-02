@@ -330,6 +330,7 @@ from .batch_norm_backward_reduce import batch_norm_backward_reduce  # noqa: F401
 from .batch_norm_no_update import batch_norm_no_update
 from .bernoulli import bernoulli
 from .bernoulli_ import bernoulli_
+from .bilinear import bilinear  # noqa: F401
 from .binary_cross_entropy import binary_cross_entropy, binary_cross_entropy_out
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
@@ -1421,6 +1422,7 @@ __all__ = [
     "batch_norm_no_update",
     "bernoulli",
     "bernoulli_",
+    "bilinear",
     "binary_cross_entropy",
     "binary_cross_entropy_backward",
     "binary_cross_entropy_out",
