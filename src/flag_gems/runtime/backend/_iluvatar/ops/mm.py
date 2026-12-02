@@ -51,6 +51,7 @@ def _to_tl_type(ty):
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K"],
+    strategy=["align32", "align32", "align32"],
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
@@ -110,16 +111,13 @@ def mm_kernel(
     else:
         pid = tl.program_id(0)
         pid_z = tl.program_id(1)
-    # grid_m = tl.cdiv(M, BLOCK_M)
+    grid_m = tl.cdiv(M, BLOCK_M)
     grid_n = tl.cdiv(N, BLOCK_N)
-    # # re-order program ID for better L2 performance
-    # width = GROUP_M * grid_n
-    # group_id = pid // width
-    # group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
-    # pid_m = group_id * GROUP_M + (pid % group_size)
-    # pid_n = (pid % width) // (group_size)
-    pid_m = pid // grid_n
-    pid_n = pid % grid_n
+    width = GROUP_M * grid_n
+    group_id = pid // width
+    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+    pid_m = group_id * GROUP_M + (pid % group_size)
+    pid_n = (pid % width) // group_size
     # do matrix multiplication
     if UPGRADE_A_OFFS:
         rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
@@ -203,8 +201,121 @@ def mm_kernel(
         tl.atomic_add(C, acc, mask=mask)
 
 
+_MM_FAST_CACHE = {}
+_TRITON_VER = tuple(int(x) for x in triton.__version__.split(".")[:2])
+_PASS_CONST_TO_COMPILED = _TRITON_VER[0] == 3 and 3 <= _TRITON_VER[1] <= 6
+
+
+def _int_spec(x: int) -> int:
+    return 1 if x == 1 else (16 if (x & 15) == 0 else 0)
+
+
+def _select_iluvatar_mm_config(M: int, N: int, K: int):
+    if M >= 256:
+        return (256, 256, 32, 16, 2)
+    if M > 64:
+        return (128, 256, 32, 8, 2)
+    if M > 32:
+        if N >= 4096:
+            return (64, 256, 64, 16, 1)
+        if K >= 4096:
+            return (64, 64, 128, 16, 2)
+        return (64, 64, 128, 16, 1)
+    if M > 16:
+        if N >= 4096:
+            return (32, 256, 64, 8, 1)
+        if K >= 4096:
+            return (32, 64, 128, 8, 2)
+        return (32, 64, 128, 8, 1)
+    if N >= 4096:
+        return (16, 128, 64, 4, 1)
+    if K >= 4096:
+        return (16, 64, 128, 4, 2)
+    return (16, 64, 128, 4, 1)
+
+
 def _launch_mm(a, b, c, M, N, K):
     """Launch Triton matmul _kernel; c must be pre-allocated."""
+    if (
+        a.dtype is torch.bfloat16
+        and b.dtype is torch.bfloat16
+        and c.dtype is torch.bfloat16
+        and (K & 127) == 0
+        and K > 0
+        and M > 0
+        and N > 0
+        and M * K < (1 << 31)
+        and K * N < (1 << 31)
+        and M * N < (1 << 31)
+        and ((a.data_ptr() | b.data_ptr() | c.data_ptr()) & 15) == 0
+    ):
+        bm, bn, bk, nw, ns = _select_iluvatar_mm_config(M, N, K)
+        grid_3d = (((M + bm - 1) // bm) * ((N + bn - 1) // bn), 1, 1)
+        sa0, sa1 = a.stride(0), a.stride(1)
+        sb0, sb1 = b.stride(0), b.stride(1)
+        sc0, sc1 = c.stride(0), c.stride(1)
+        cache_key = (
+            a.device.index,
+            bm,
+            bn,
+            bk,
+            nw,
+            ns,
+            _int_spec(M),
+            _int_spec(N),
+            _int_spec(K),
+            _int_spec(sa0),
+            _int_spec(sa1),
+            _int_spec(sb0),
+            _int_spec(sb1),
+            _int_spec(sc0),
+            _int_spec(sc1),
+        )
+        cached = _MM_FAST_CACHE.get(cache_key)
+        with torch_device_fn.device(a.device):
+            if cached is not None:
+                kernel, const_tail = cached
+                kernel[grid_3d](
+                    a, b, c, M, N, K, sa0, sa1, sb0, sb1, sc0, sc1, *const_tail
+                )
+                return c
+            const_args = (
+                tl.float32,
+                None,
+                True,
+                bm,
+                bn,
+                bk,
+                8,
+                1,
+                True,
+                tl.bfloat16,
+                False,
+                False,
+                False,
+                False,
+            )
+            const_tail = const_args if _PASS_CONST_TO_COMPILED else ()
+            kernel = mm_kernel.jit_function[grid_3d](
+                a,
+                b,
+                c,
+                M,
+                N,
+                K,
+                sa0,
+                sa1,
+                sb0,
+                sb1,
+                sc0,
+                sc1,
+                *const_args,
+                num_warps=nw,
+                num_stages=ns,
+            )
+            _MM_FAST_CACHE[cache_key] = (kernel, const_tail)
+        return c
+
     ab_dtype = get_higher_dtype(a.dtype, b.dtype)
     acc_dtype_tl = tl.float32
     ab_dtype_tl = _to_tl_type(ab_dtype)
