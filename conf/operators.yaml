@@ -23374,6 +23374,18 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: triangular_solve_backward
+  description: |
+    The backward computation of `triangular_solve()`, producing the gradients with respect to the right-hand side and, masked to its triangle, the coefficient matrix.
+  for:
+  - triangular_solve_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.5.0'
 - id: triangular_solve_out
   description: Writes the triangular solution and coefficient clone to supplied outputs.
   for:
