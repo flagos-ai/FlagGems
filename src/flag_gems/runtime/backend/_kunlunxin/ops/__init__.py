@@ -293,6 +293,7 @@ from .arcsin import arcsin, arcsin_, arcsin_out
 from .arcsinh import arcsinh, arcsinh_, arcsinh_out  # noqa: F401
 from .arctan import arctan, arctan_
 from .arctan2 import arctan2, arctan2_
+from .arctanh import arctanh, arctanh_, arctanh_out  # noqa: F401
 from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort, argsort_stable
