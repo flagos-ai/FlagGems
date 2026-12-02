@@ -10,10 +10,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.mul import (
+    MulFunction,
     _contiguous_configs,
     _dtype_name,
     _mul,
     _mul_contiguous_tile,
+    mul_backward,
     mul_broadcast_get_configs,
     mul_get_configs,
     mul_kernel,
@@ -491,6 +493,33 @@ _REAL_LAUNCHERS = (
 )
 
 
+class _HopperMulFunction(MulFunction):
+    """Hopper-specific MulFunction that uses the Hopper launchers in forward."""
+
+    @staticmethod
+    def forward(ctx, input, other):
+        ctx.save_for_backward(input, other)
+        return _mul(input, other, launchers=_REAL_LAUNCHERS)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, other = ctx.saved_tensors
+        return mul_backward(
+            grad_output,
+            input,
+            other,
+            ctx.needs_input_grad,
+        )
+
+
 def mul(A, B, *, out=None):
     logger.debug("GEMS_NVIDIA_HOPPER MUL")
+    if (
+        out is None
+        and torch.is_grad_enabled()
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return _HopperMulFunction.apply(A, B)
     return _mul(A, B, out=out, launchers=_REAL_LAUNCHERS)
