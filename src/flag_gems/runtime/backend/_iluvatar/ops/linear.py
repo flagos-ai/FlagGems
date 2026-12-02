@@ -115,6 +115,21 @@ def linear_kernel(
 
 
 def linear(input, weight, bias=None):
+    # E050: optimize inside the existing registered FlagGems linear route.
+    # Unsupported shapes retain the original implementation below.
+    if (
+        runtime.device.vendor_name == "iluvatar"
+        and bias is None
+        and weight.dim() == 2
+        and weight.shape[0] >= 8192
+    ):
+        from flag_gems.fused.minicpm.lin_own import linear_small, usable
+
+        flat = input.reshape(-1, input.shape[-1])
+        if usable(flat, weight):
+            return linear_small(flat, weight).reshape(
+                *input.shape[:-1], weight.shape[0]
+            )
     logger.debug("GEMS_ILUVATAR LINEAR")
 
     input_dim = input.dim()
