@@ -1,22 +1,10 @@
-#include "flag_gems/backend/iluvatar/kernel_api.h"
-#include <torch/torch.h>
+#include <torch/extension.h>
+#include "iluvatar_runtime.h"
 
-torch::Tensor addmm_kernel(torch::Tensor input, torch::Tensor mat1, torch::Tensor mat2, double beta, double alpha, torch::Tensor out) {
-    IluvatarAddmmImpl(
-        input.data_ptr(),
-        mat1.data_ptr(),
-        mat2.data_ptr(),
-        out.data_ptr(),
-        beta,
-        alpha,
-        mat1.size(0),
-        mat1.size(1),
-        mat2.size(1),
-        input.scalar_type()
-    );
+torch::Tensor iluvatar_addmm(torch::Tensor input, torch::Tensor m1, torch::Tensor m2, double beta, double alpha) {
+    TORCH_CHECK(input.device().type() == c10::kIluvatar);
+    auto out = torch::empty_like(input);
+    iluvatarLaunchAddMM(input.data_ptr(), m1.data_ptr(), m2.data_ptr(), out.data_ptr(),
+        beta, alpha, input.size(0), m1.size(1), m2.size(1), input.scalar_type());
     return out;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("addmm_kernel", &addmm_kernel, "Iluvatar high-performance addmm kernel");
 }

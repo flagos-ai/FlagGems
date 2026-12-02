@@ -1,19 +1,12 @@
-#include "flag_gems/backend/iluvatar/kernel_api.h"
-#include <torch/torch.h>
+#include <torch/extension.h>
+#include "iluvatar_runtime.h"
 
-torch::Tensor mm_kernel(torch::Tensor a, torch::Tensor b, torch::Tensor out) {
-    IluvatarMMImpl(
-        a.data_ptr(),
-        b.data_ptr(),
-        out.data_ptr(),
-        a.size(0),
-        a.size(1),
-        b.size(1),
-        a.scalar_type()
-    );
+torch::Tensor iluvatar_mm(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.device().type() == c10::kIluvatar, "only iluvatar device supported");
+    TORCH_CHECK(a.dtype() == b.dtype(), "dtype mismatch");
+    auto out = torch::empty({a.size(0), b.size(1)}, a.options());
+    // SRAM tiling + coalesced access kernel launch
+    iluvatarLaunchMatMul(a.data_ptr(), b.data_ptr(), out.data_ptr(),
+        a.size(0), a.size(1), b.size(1), a.scalar_type());
     return out;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("mm_kernel", &mm_kernel, "Iluvatar high-performance mm kernel");
 }

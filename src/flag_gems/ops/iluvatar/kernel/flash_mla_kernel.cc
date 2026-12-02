@@ -1,27 +1,12 @@
-#include "flag_gems/backend/iluvatar/kernel_api.h"
-#include <torch/torch.h>
+#include <torch/extension.h>
+#include "iluvatar_runtime.h"
 
-torch::Tensor flash_mla_kernel(
-    torch::Tensor q,
-    torch::Tensor k,
-    torch::Tensor v,
-    torch::Tensor block_table,
-    torch::Tensor seq_len,
-    double softmax_scale
+torch::Tensor iluvatar_flash_mla(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, float softmax_scale, bool causal
 ) {
-    auto out = IluvatarFlashMLAImpl(
-        q.data_ptr(),
-        k.data_ptr(),
-        v.data_ptr(),
-        block_table.data_ptr(),
-        seq_len.data_ptr(),
-        softmax_scale,
-        q.sizes(),
-        q.scalar_type()
-    );
+    TORCH_CHECK(q.device().type() == c10::kIluvatar);
+    auto out = torch::empty_like(q);
+    iluvatarLaunchFlashMLA(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
+        q.size(0), q.size(1), q.size(2), k.size(2), softmax_scale, causal, q.scalar_type());
     return out;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("flash_mla_kernel", &flash_mla_kernel, "Iluvatar flash mla kernel for LLM decode");
 }

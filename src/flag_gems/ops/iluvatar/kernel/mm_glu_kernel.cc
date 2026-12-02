@@ -1,22 +1,11 @@
-#include "flag_gems/backend/iluvatar/kernel_api.h"
-#include <torch/torch.h>
+#include <torch/extension.h>
+#include "iluvatar_runtime.h"
 
-torch::Tensor mm_glu_kernel(torch::Tensor x, torch::Tensor weight, torch::optional<torch::Tensor> bias_opt) {
-    void* bias_ptr = nullptr;
-    if (bias_opt.has_value()) {
-        bias_ptr = bias_opt.value().data_ptr();
-    }
-    auto out = IluvatarMMGluImpl(
-        x.data_ptr(),
-        weight.data_ptr(),
-        bias_ptr,
-        x.sizes(),
-        weight.sizes(),
-        x.scalar_type()
-    );
+torch::Tensor iluvatar_mm_glu(torch::Tensor a, torch::Tensor b) {
+    TORCH_CHECK(a.device().type() == c10::kIluvatar);
+    auto out = torch::empty({a.size(0), b.size(1)/2}, a.options());
+    // Fused matmul + silu * gate, eliminate intermediate buffer
+    iluvatarLaunchFusedMMGlu(a.data_ptr(), b.data_ptr(), out.data_ptr(),
+        a.size(0), a.size(1), b.size(1), a.scalar_type());
     return out;
-}
-
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("mm_glu_kernel", &mm_glu_kernel, "Iluvatar high-performance mm+SwiGLU fused kernel");
 }

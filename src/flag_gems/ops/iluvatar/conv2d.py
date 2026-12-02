@@ -2,15 +2,17 @@ import torch
 
 def conv2d(
     x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None,
-    stride: list[int],
-    padding: list[int],
-    dilation: list[int],
-    groups: int
+    w: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    stride = (1,1),
+    padding = (1,1),
+    dilation = (1,1),
+    groups: int = 1
 ) -> torch.Tensor:
-    """
-    Iluvatar backend conv2d
-    TODO: replace stub with Iluvatar native high-performance kernel
-    """
-    return torch.nn.functional.conv2d(x, weight, bias, stride, padding, dilation, groups)
+    if x.device.type == "iluvatar":
+        try:
+            from . import _iluvatar_ops
+            return _iluvatar_ops.conv2d(x, w, bias, stride, padding, dilation, groups)
+        except ImportError:
+            pass
+    return torch.nn.functional.conv2d(x, w, bias, stride=stride, padding=padding, dilation=dilation, groups=groups)
