@@ -2432,3 +2432,29 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
+
+# The generated benchmark for ``_batch_norm_impl_index`` imports the function
+# from the generic submodule rather than the ``flag_gems._batch_norm_impl_index``
+# name that ``SpecOpRegistrar`` swaps.  Mirror the swap on that module so the
+# benchmark exercises the same implementation.  ``setattr`` is process-global
+# and idempotent; same pattern as ``_patch_fused_rms_norm_backward_ops_module``.
+_batch_norm_impl_index_ops_patched = False
+
+
+def _patch_batch_norm_impl_index_ops_module():
+    global _batch_norm_impl_index_ops_patched
+    if _batch_norm_impl_index_ops_patched:
+        return
+    _batch_norm_impl_index_ops_patched = True
+
+    import importlib
+
+    import flag_gems
+
+    if getattr(flag_gems, "ops", None) is not None:
+        _g_bni = importlib.import_module("flag_gems.ops._batch_norm_impl_index")
+        _g_bni.batch_norm_impl_index = _batch_norm_impl_index
+
+
+_patch_batch_norm_impl_index_ops_module()
