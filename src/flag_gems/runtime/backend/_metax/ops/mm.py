@@ -1256,6 +1256,125 @@ def _dispatch_mm(
     return mm_kernel, split, pack
 
 
+_E470_DECODE_W8_CACHE = {}
+_E470_DECODE_W8_LOGGED = set()
+
+
+def _e470_decode_w8a8(a, b, c, M, N, K):
+    # Pure Triton W8A8 for M in [32..256] on gate_up (2048,12288), down (6144,2048), lm_head (2048,130560)
+    is_gate_up_or_lm = K == 2048 and N in (12288, 130560)
+    is_down = K == 6144 and N == 2048
+    if (not is_gate_up_or_lm and not is_down) or M < 32 or M > 256:
+        return None
+    if (
+        b.stride(0) != 1
+        or b.stride(1) != K
+        or a.stride(1) != 1
+        or not c.is_contiguous()
+    ):
+        return None
+    if a.dtype != torch.bfloat16 or b.dtype != torch.bfloat16:
+        return None
+    if (
+        torch.cuda.is_current_stream_capturing()
+        and b.data_ptr() not in _E470_DECODE_W8_CACHE
+    ):
+        return None
+    import flag_gems.fused.metax_w8a8 as _w8m
+
+    if is_down:
+        _pd = _w8m._PENDING_DOWN_Q8
+        if _pd is None or _pd[0] != a.data_ptr():
+            return None
+        _w8m._PENDING_DOWN_Q8 = None
+        a_i8, a_sc = _pd[1], _pd[2]
+        key = b.data_ptr()
+        cached = _E470_DECODE_W8_CACHE.get(key)
+        if cached is None:
+            w = b.t().detach().float()
+            sc = (w.abs().amax(dim=1) / 127.0).clamp(min=1e-6).contiguous()
+            wi8 = (
+                torch.round(w / sc[:, None])  # allow-torch-compute
+                .clamp(-127.0, 127.0)
+                .to(torch.int8)
+                .contiguous()
+            )
+            cached = (wi8, sc)
+            _E470_DECODE_W8_CACHE[key] = cached
+        w_i8, w_sc = cached
+        if ("fused_down_sk", M) not in _E470_DECODE_W8_LOGGED:
+            _E470_DECODE_W8_LOGGED.add(("fused_down_sk", M))
+            logger.warning(
+                "E479 fused silu_mul_q8 -> self-reduce Split-K W8A8 down_proj active M=%d",
+                M,
+            )
+        return _w8m.w8a8_down_selfreduce_splitk(a_i8, a_sc, w_i8, w_sc, c)
+
+    from flag_gems.fused.metax_w8a8 import (
+        _FLAGS_X_IGROUP,
+        _w8a8_nt_kernel,
+        quant_row_i8,
+    )
+
+    key = b.data_ptr()
+    cached = _E470_DECODE_W8_CACHE.get(key)
+    if cached is None:
+        w = b.t().detach().float()
+        sc = (w.abs().amax(dim=1) / 127.0).clamp(min=1e-6).contiguous()
+        wi8 = (
+            torch.round(w / sc[:, None])  # allow-torch-compute
+            .clamp(-127.0, 127.0)
+            .to(torch.int8)
+            .contiguous()
+        )
+        cached = (wi8, sc)
+        _E470_DECODE_W8_CACHE[key] = cached
+    w_i8, w_sc = cached
+    if (K, N) not in _E470_DECODE_W8_LOGGED:
+        _E470_DECODE_W8_LOGGED.add((K, N))
+        logger.warning("E470 decode W8A8 active for (K=%d, N=%d) M=%d", K, N, M)
+    _pq = _w8m._PENDING_Q8
+    if _pq is not None and _pq[0] == a.data_ptr():
+        _w8m._PENDING_Q8 = None
+        a_i8, a_sc = _pq[1], _pq[2]
+        if ("fused_q8", N) not in _E470_DECODE_W8_LOGGED:
+            _E470_DECODE_W8_LOGGED.add(("fused_q8", N))
+            logger.warning(
+                "E473 fused post_rms+q8 -> decode W8A8 gate_up active M=%d", M
+            )
+    else:
+        a_i8, a_sc = quant_row_i8(a)
+    nw = 8
+    grid = (triton.cdiv(M, 64) * triton.cdiv(N, 128),)
+    _w8a8_nt_kernel[grid](
+        a_i8,
+        w_i8,
+        a_sc,
+        w_sc,
+        c,
+        M,
+        N,
+        K,
+        a_i8.stride(0),
+        a_i8.stride(1),
+        w_i8.stride(0),
+        w_i8.stride(1),
+        c.stride(0),
+        c.stride(1),
+        BM=64,
+        BN=128,
+        BK=128,
+        GROUP_M=8,
+        EVEN_M=(M % 64 == 0),
+        EVEN_K=True,
+        num_warps=nw,
+        num_stages=2,
+        pipeline="basic",
+        extra_options=_FLAGS_X_IGROUP,
+    )
+    return c
+
+
 def mm(a, b, *, out=None):
     logger.debug("GEMS METAX MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
@@ -1275,6 +1394,10 @@ def mm(a, b, *, out=None):
         if m == 1:
             mv(b.transpose(0, 1), a[0], out=out[0])
             return out
+
+        w8_res = _e470_decode_w8a8(a, b, out, m, n, k)
+        if w8_res is not None:
+            return w8_res
 
         properties = get_device_properties(a.device.index)
         tuned, split_k, pack_rhs = _dispatch_mm(

@@ -388,6 +388,36 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS LINEAR")
 
+    # Vendor-isolated Triton linear fast paths (fallback to stock FlagGems below).
+    if (
+        runtime.device.vendor_name == "iluvatar"
+        and bias is None
+        and weight.dim() == 2
+        and weight.shape[0] >= 8192
+    ):
+        from flag_gems.fused.minicpm.lin_own import linear_small, usable
+
+        flat = input.reshape(-1, input.shape[-1])
+        if usable(flat, weight):
+            return linear_small(flat, weight).reshape(
+                *input.shape[:-1], weight.shape[0]
+            )
+    elif (
+        runtime.device.vendor_name == "metax"
+        and bias is None
+        and input.is_cuda
+        and input.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.dim() == 2
+        and input.dim() >= 2
+    ):
+        from flag_gems.runtime.backend._metax.ops import mm as _metax_mm
+
+        orig_shape = input.shape[:-1]
+        x2d = input.reshape(-1, weight.shape[1])
+        out = _metax_mm(x2d, weight.t())
+        return out.reshape(*orig_shape, weight.shape[0])
+
     if input.dim() == 1:
         input = input.unsqueeze(0)
         single_1d = True

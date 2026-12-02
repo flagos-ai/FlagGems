@@ -18,6 +18,8 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils.code_cache import code_cache_dir
@@ -684,6 +686,141 @@ def _are_adjacent_tensor_indices(tensor_index_dims):
     )
 
 
+# --------------------------------------------------------------------------------------
+# Shape-polymorphic path for contiguous input with adjacent tensor indices (up to 4).
+#
+# The generated kernels above bake every dimension, stride and the suffix size into the
+# source and key the code cache on the full input shape, so each new input shape (for
+# example a batch that shrinks from 59 to 58 rows) regenerates a module, recompiles and
+# re-tunes: seconds on the first call of every shape. Here all sizes are runtime
+# arguments (not specialized), block sizes are fixed, so one compilation serves every
+# shape of the same (number of indices, dtypes).
+# --------------------------------------------------------------------------------------
+
+_POLY_MAX_INDICES = 4
+_POLY_BLOCK_M = 16
+_POLY_BLOCK_N = 128
+
+
+@triton.jit(
+    do_not_specialize=[
+        "M",
+        "SUF",
+        "VOL",
+        "D0",
+        "D1",
+        "D2",
+        "D3",
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+    ]
+)
+def _index_linearized_poly_kernel(
+    input_ptr,
+    idx0_ptr,
+    idx1_ptr,
+    idx2_ptr,
+    idx3_ptr,
+    out_ptr,
+    M,
+    SUF,
+    VOL,
+    D0,
+    D1,
+    D2,
+    D3,
+    S0,
+    S1,
+    S2,
+    S3,
+    NIDX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_p = tl.program_id(axis=0).to(tl.int64)
+    pid_m = tl.program_id(axis=1)
+    pid_n = tl.program_id(axis=2)
+
+    index_offsets = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    suffix_offsets = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    index_mask = index_offsets < M
+
+    raw = tl.load(idx0_ptr + index_offsets, mask=index_mask, other=0).to(tl.int64)
+    i0 = tl.where(raw < 0, raw + D0, raw)
+    valid = (i0 >= 0) & (i0 < D0)
+    linear = i0 * S0
+    if NIDX > 1:
+        raw = tl.load(idx1_ptr + index_offsets, mask=index_mask, other=0).to(tl.int64)
+        i1 = tl.where(raw < 0, raw + D1, raw)
+        valid = valid & (i1 >= 0) & (i1 < D1)
+        linear = linear + i1 * S1
+    if NIDX > 2:
+        raw = tl.load(idx2_ptr + index_offsets, mask=index_mask, other=0).to(tl.int64)
+        i2 = tl.where(raw < 0, raw + D2, raw)
+        valid = valid & (i2 >= 0) & (i2 < D2)
+        linear = linear + i2 * S2
+    if NIDX > 3:
+        raw = tl.load(idx3_ptr + index_offsets, mask=index_mask, other=0).to(tl.int64)
+        i3 = tl.where(raw < 0, raw + D3, raw)
+        valid = valid & (i3 >= 0) & (i3 < D3)
+        linear = linear + i3 * S3
+
+    src_offsets = (pid_p * VOL + linear[:, None]) * SUF + suffix_offsets[None, :]
+    out_offsets = (
+        pid_p * M + index_offsets[:, None].to(tl.int64)
+    ) * SUF + suffix_offsets[None, :]
+    mask = index_mask[:, None] & valid[:, None] & (suffix_offsets[None, :] < SUF)
+    tl.store(
+        out_ptr + out_offsets, tl.load(input_ptr + src_offsets, mask=mask), mask=mask
+    )
+
+
+def _poly_supported(inp, start_dim, tensor_indices):
+    return (
+        runtime.device.vendor_name == "iluvatar"
+        and 1 <= len(tensor_indices) <= _POLY_MAX_INDICES
+        and inp.numel() < 2**62
+    )
+
+
+def _run_poly_index(inp, start_dim, tensor_indices, out):
+    n = len(tensor_indices)
+    dims = [int(d) for d in inp.shape[start_dim : start_dim + n]]
+    strides = [_volume(dims[i + 1 :]) for i in range(n)]
+    dims += [1] * (_POLY_MAX_INDICES - n)
+    strides += [0] * (_POLY_MAX_INDICES - n)
+    outer = _volume(inp.shape[:start_dim])
+    vol = _volume(dims[:n])
+    suffix = _volume(inp.shape[start_dim + n :])
+    m = int(tensor_indices[0].numel())
+    ptrs = list(tensor_indices) + [tensor_indices[0]] * (_POLY_MAX_INDICES - n)
+    grid = (
+        outer,
+        triton.cdiv(m, _POLY_BLOCK_M),
+        triton.cdiv(suffix, _POLY_BLOCK_N),
+    )
+    with torch.cuda.device(inp.device):
+        _index_linearized_poly_kernel[grid](
+            inp,
+            ptrs[0],
+            ptrs[1],
+            ptrs[2],
+            ptrs[3],
+            out,
+            m,
+            suffix,
+            vol,
+            *dims,
+            *strides,
+            NIDX=n,
+            BLOCK_M=_POLY_BLOCK_M,
+            BLOCK_N=_POLY_BLOCK_N,
+            num_warps=4,
+        )
+
+
 def _linearized_adjacent_index_configs(inp, indices):
     """Return configs for the adjacent-index path, or [] when not enabled.
 
@@ -721,7 +858,10 @@ def _run_linearized_adjacent_index(inp, indices):
 
     # The generated kernel assumes contiguous index tensors and contiguous input.
     tensor_indices = [idx.contiguous() for idx in tensor_indices]
-    _linearized_adjacent_index_func(inp, start_dim, tensor_indices, out)
+    if _poly_supported(inp, start_dim, tensor_indices):
+        _run_poly_index(inp, start_dim, tensor_indices, out)
+    else:
+        _linearized_adjacent_index_func(inp, start_dim, tensor_indices, out)
     return out.contiguous()
 
 
