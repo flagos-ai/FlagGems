@@ -33,8 +33,8 @@ NUM_SIPS = 24
 # previous flat kernel ran BLOCK=1024/num_warps=4 on all sizes, which leaves
 # the memory pipeline far under-saturated: the 512M-element core shape took
 # 7.4ms (fp16) vs the 1.5ms the same math body reaches with the swept tile
-# ladder below (copy floor 0.68ms; native 3.46ms).  The body keeps the
-# reference formula log(x + sqrt(x*x - 1)) in fp32; the ablation ladder shows
+# ladder below (copy floor 0.68ms; native 3.46ms).  The body evaluates the
+# factored identity in fp32 (see acosh_flat_kernel); the ablation ladder shows
 # sqrt is free in both widths while tl.log is the dominant ALU cost (fp16
 # ~1.2ns/elem, fp32 ~3.6ns/elem), so the ladder trades tile size per dtype:
 # fp32 peaks at BLOCK=4096/num_warps=4 on every measured bucket (512M: 2853
@@ -54,20 +54,30 @@ def acosh_flat_kernel(X, Y, N_total, BLOCK: tl.constexpr):
         off = block_id * BLOCK + arange
         mask = off < N_total
         x = tl.load(X + off, mask=mask, other=1.0).to(tl.float32)
-        y = tl.log(x + tl.sqrt(x * x - 1.0))
+        # Factored identity keeps the kernel finite at the dtype max, where the
+        # naive log(x + sqrt(x*x - 1)) overflows through x*x; the select restores
+        # ATen's NaN contract outside the [1, inf) domain.
+        inverse_sq = 1.0 / (x * x)
+        sqrt_term = tl.sqrt(1.0 - inverse_sq)
+        in_domain = tl.log(x) + tl.log(1.0 + sqrt_term)
+        y = tl.where(x >= 1.0, in_domain, float("nan"))
         tl.store(Y + off, y.to(Y.dtype.element_ty), mask=mask)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def acosh_func(x):
-    # acosh(x) = log(x + sqrt(x*x - 1))
-    # Domain: [1, inf), returns NaN for x < 1 (except x=1 returns 0)
-    x_f32 = x.to(tl.float32)
-    sqrt_term = tl.sqrt(x_f32 * x_f32 - 1.0)
+    # acosh(x) = log(x + sqrt(x*x - 1)) = log(x) + log(1 + sqrt(1 - 1/x^2))
+    # Domain: [1, inf), returns NaN for x < 1 (except x=1 returns 0).
+    # The factored form has no overflow window inside the domain, while the
+    # naive one returns inf for x near the dtype max (x*x saturates).
     # INT_TO_FLOAT promotes integer/bool inputs to an fp32 *output*, so the
     # result must stay fp32: casting back to x.dtype truncates acosh(2) to 1.
-    return tl.log(x_f32 + sqrt_term)
+    x_f32 = x.to(tl.float32)
+    inverse_sq = 1.0 / (x_f32 * x_f32)
+    sqrt_term = tl.sqrt(1.0 - inverse_sq)
+    in_domain = tl.log(x_f32) + tl.log(1.0 + sqrt_term)
+    return tl.where(x_f32 >= 1.0, in_domain, float("nan"))
 
 
 def _choose_block(N_total, dtype):

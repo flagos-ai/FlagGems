@@ -424,6 +424,14 @@ def test__logcumsumexp_out_rejects_mismatched_dtype():
     # The reference must stay on the input's device: ATen's CUDA kernel rejects
     # a mismatched dtype, while the CPU kernel silently accepts it (measured),
     # so normalizing the reference to CPU would assert the wrong contract.
+    if flag_gems.vendor_name == "enflame":
+        # enflame: torch_gcu's topsaten `_logcumsumexp` entry silently accepts a
+        # float64 `out` (the Double kernel is replaced by a Float one instead of
+        # raising), so the ATen leg cannot assert the CUDA contract here. The
+        # FlagGems contract is still asserted; other vendors keep both checks.
+        with pytest.raises(RuntimeError):
+            flag_gems._logcumsumexp_out(inp, 1, out=out)
+        return
     with pytest.raises(RuntimeError):
         torch.ops.aten._logcumsumexp.out(inp, 1, out=out)
     with pytest.raises(RuntimeError):
