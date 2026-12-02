@@ -168,6 +168,10 @@ class DeviceDetector:
             if key in os.environ:
                 return str(os.environ.get(key).lower())
 
+        if "MACA_PATH" in os.environ or os.path.exists("/opt/maca"):
+            os.environ.setdefault("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
+            return "metax"
+
         return False
 
     def _get_vendor_from_sys(self):
