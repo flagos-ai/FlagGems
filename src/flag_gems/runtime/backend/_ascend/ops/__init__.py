@@ -84,6 +84,7 @@ from .block_diag import block_diag
 from .bmm import bmm
 from .bmm_w8a8_int8 import bmm_w8a8_int8
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
+from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .chunk_cat import chunk_cat
@@ -101,6 +102,7 @@ from .cosh_ import cosh_
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
 from .cross import cross
+from .cross_out import cross_out
 from .cudnn_convolution import cudnn_convolution
 from .cummax import cummax
 from .cummin import cummin
@@ -130,10 +132,15 @@ from .euclidean_dist import euclidean_dist
 from .expand_copy import expand_copy
 from .exponential import exponential
 from .exponential_ import exponential_
+from .fake_quantize_per_tensor_affine_cachemask_out import (
+    fake_quantize_per_tensor_affine_cachemask,
+    fake_quantize_per_tensor_affine_cachemask_out,
+)
 from .feature_dropout import feature_dropout
 from .fft_ifftshift import fft_ifftshift
 from .fill import fill_scalar, fill_scalar_, fill_tensor, fill_tensor_
 from .fill_diagonal_ import fill_diagonal_
+from .fix import fix
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
 from .flash_attention_backward import flash_attention_backward
 from .flip import flip
@@ -239,6 +246,8 @@ from .hamming_window import (
 from .hardshrink import hardshrink
 from .hardshrink_out import hardshrink_out
 from .hardsigmoid_backward import hardsigmoid_backward
+from .hardswish import hardswish
+from .hardswish_out import hardswish_out
 from .hardtanh_backward import hardtanh_backward
 from .hinge_embedding_loss import hinge_embedding_loss
 from .histc import histc
@@ -248,10 +257,12 @@ from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
 from .index_fill import index_fill, index_fill_
+from .index_put import index_put, index_put_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .inner import inner
+from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
 from .isfinite import isfinite
 from .isin import isin
@@ -293,6 +304,7 @@ from .linear import linear
 from .linspace import linspace
 from .log1p import log1p
 from .log2 import log2
+from .log2_ import log2_
 from .log_ import log_
 from .log_normal import log_normal
 from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
@@ -330,6 +342,7 @@ from .multi_margin_loss import (
 )
 from .multinomial import multinomial
 from .mv import mv
+from .nan_to_num_ import nan_to_num_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .nansum import nansum, nansum_out
 from .narrow_copy import narrow_copy
@@ -360,6 +373,7 @@ from .pow import (
     pow_tensor_tensor_,
 )
 from .prod import prod, prod_dim
+from .rad2deg_ import rad2deg_
 from .randperm import randperm
 from .relu6_ import relu6_
 from .renorm import renorm
@@ -373,7 +387,10 @@ from .resize import resize
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
 from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8
+from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
+from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
+from .round_out import round_out
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add, scatter_add_
@@ -399,12 +416,14 @@ from .special_expit import special_expit
 from .special_expm1 import special_expm1
 from .special_log1p_out import special_log1p_out
 from .special_logit_out import special_logit_out
+from .special_round_out import special_round_out
 from .special_xlogy import special_xlogy
 from .special_xlogy_ import special_xlogy_
 from .square_ import square_
 from .squeeze_copy import squeeze_copy
 from .stack import stack
 from .subtract import subtract
+from .subtract_ import subtract_
 from .sum import sum, sum_dim, sum_dim_out, sum_out
 from .swiglu import swiglu
 from .take import take, take_out
@@ -450,6 +469,7 @@ from .vstack import vstack
 from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
 from .xlogy import xlogy, xlogy_out, xlogy_tensor_scalar, xlogy_tensor_scalar_out
 from .xlogy_ import xlogy_
+from .xlogy_scalar_tensor import xlogy_scalar_tensor
 from .zero import zero, zero_out
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
@@ -552,6 +572,7 @@ __all__ = [
     "cosine_embedding_loss",
     "count_nonzero",
     "cross",
+    "cross_out",
     "cudnn_convolution",
     "cummax",
     "cummin",
@@ -579,6 +600,8 @@ __all__ = [
     "expand_copy",
     "exponential",
     "exponential_",
+    "fake_quantize_per_tensor_affine_cachemask",
+    "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_dropout",
     "fft_ifftshift",
     "fill_diagonal_",
@@ -586,6 +609,7 @@ __all__ = [
     "fill_scalar_",
     "fill_tensor",
     "fill_tensor_",
+    "fix",
     "flash_attention_backward",
     "flash_attention_forward",
     "flash_attn_varlen_func",
@@ -695,6 +719,8 @@ __all__ = [
     "hardshrink",
     "hardshrink_out",
     "hardsigmoid_backward",
+    "hardswish",
+    "hardswish_out",
     "hardtanh_backward",
     "hinge_embedding_loss",
     "histc",
@@ -708,12 +734,16 @@ __all__ = [
     "index_copy_",
     "index_fill",
     "index_fill_",
+    "index_put",
+    "index_put_",
     "index_reduce",
     "index_reduce_",
     "index_reduce_out",
     "index_select",
     "index_select_backward",
     "inner",
+    "int_mm",
+    "int_mm_out",
     "inverse",
     "isfinite",
     "isin",
@@ -760,6 +790,7 @@ __all__ = [
     "linspace",
     "log1p",
     "log2",
+    "log2_",
     "log_",
     "log_normal",
     "log_sigmoid_backward",
@@ -810,6 +841,7 @@ __all__ = [
     "multi_margin_loss_backward_out",
     "multinomial",
     "mv",
+    "nan_to_num_",
     "nanmedian",
     "nanmedian_dim",
     "nanmedian_dim_values",
@@ -848,6 +880,7 @@ __all__ = [
     "pow_tensor_tensor_",
     "prod",
     "prod_dim",
+    "rad2deg_",
     "randperm",
     "relu6_",
     "renorm",
@@ -863,6 +896,7 @@ __all__ = [
     "rms_norm_w8a16_int8",
     "rnn_tanh",
     "rnn_tanh_data",
+    "round_out",
     "rrelu_with_noise",
     "rrelu_with_noise_",
     "scaled_dot_product_attention",
@@ -901,12 +935,14 @@ __all__ = [
     "special_expm1",
     "special_log1p_out",
     "special_logit_out",
+    "special_round_out",
     "special_xlogy",
     "special_xlogy_",
     "square_",
     "squeeze_copy",
     "stack",
     "subtract",
+    "subtract_",
     "sum",
     "sum_dim",
     "sum_dim_out",
@@ -954,6 +990,7 @@ __all__ = [
     "xlogy",
     "xlogy_",
     "xlogy_out",
+    "xlogy_scalar_tensor",
     "xlogy_tensor_scalar",
     "xlogy_tensor_scalar_out",
     "zero",
