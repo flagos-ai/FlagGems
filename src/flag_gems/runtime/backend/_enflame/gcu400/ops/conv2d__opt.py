@@ -641,9 +641,12 @@ def _launch_conv2d_implicit_gemm(
     # their innermost tile axis. Repack cost is C_out*C_in*KVOL elements, i.e.
     # negligible next to the N*C_out*OH*OW output.
     w2 = w.permute(2, 3, 0, 1).contiguous()
-    # The tap loop reduces over the input channels, so one K block per tap is
-    # the natural choice: BLOCK_K must cover C_in_pg in a power of two.
-    block_k = _next_pow2(c_in_pg, 8, 128)
+    # The tap loop reduces over the input channels and the channel axis is
+    # further tiled by BLOCK_K inside the kernel (see the cstart loop), so
+    # BLOCK_K only has to be a power of two. fp32 instances with BLOCK_K=128
+    # fail ISA assembly on GCU400 (ld.lld: R_DTU_ADDR16_*_ICALL cannot be used
+    # against the si8 conversion helper), so that path is capped at 64.
+    block_k = _next_pow2(c_in_pg, 8, 64 if x.dtype == torch.float32 else 128)
 
     grid = (triton.cdiv(m, block_m), triton.cdiv(c_out_pg, block_n), groups)
     conv2d_implicit_gemm_kernel_taps[grid](

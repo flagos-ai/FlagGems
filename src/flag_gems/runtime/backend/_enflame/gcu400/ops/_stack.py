@@ -99,6 +99,19 @@ _TILE_EXCLUDED_DTYPES = {
     torch.float8_e8m0fnu,
 }
 
+# Stack only moves bytes, so a 1-byte fp8 input is copied through a uint8 view
+# instead of the dtype-named kernels: on GCU400 the legacy masked-store kernel
+# fails to link for float8_e5m2 with an ld.lld relocation error
+# (R_DTU_ADDR16_LO_ICALL against tops_masked_scatter64_v1_fp8e5m2), while the
+# uint8 path is healthy.
+_BYTE_VIEW_DTYPES = {
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float8_e4m3fnuz,
+    torch.float8_e5m2fnuz,
+    torch.float8_e8m0fnu,
+}
+
 
 @triton.jit
 def stack_copy_func_kernel_4(
@@ -604,6 +617,13 @@ def _stack(
         dtype = torch.view_as_real(torch.empty((), dtype=dtype, device="cpu")).dtype
         tensors = [torch.view_as_real(t.to(complex_dtype)) for t in tensors]
     tensors = [t.to(dtype) if t.dtype != dtype else t for t in tensors]
+    # 1-byte fp8 inputs are staged through a uint8 view (see _BYTE_VIEW_DTYPES);
+    # the dtype is restored on the output right before returning.
+    byte_view_dtype = None
+    if dtype in _BYTE_VIEW_DTYPES:
+        byte_view_dtype = dtype
+        dtype = torch.uint8
+        tensors = [t.contiguous().view(torch.uint8) for t in tensors]
     device = tensors[0].device
     work_shape = list(tensors[0].shape)
     out_shape = work_shape[:dim] + [len(tensors)] + work_shape[dim:]
@@ -619,6 +639,8 @@ def _stack(
 
     # Zero-volume outputs return directly, avoiding an illegal launch with a zero-dimensional grid.
     if out.numel() == 0:
+        if byte_view_dtype is not None:
+            out = out.view(byte_view_dtype)
         return torch.view_as_complex(out) if is_complex else out
 
     outer = _prod(work_shape[:dim])
@@ -640,6 +662,8 @@ def _stack(
     ):
         _launch_legacy(contiguous_tensors, out, len(tensors), seg)
 
+    if byte_view_dtype is not None:
+        out = out.view(byte_view_dtype)
     if is_complex:
         out = torch.view_as_complex(out)
     return out

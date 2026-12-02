@@ -34,11 +34,23 @@ def _cuda_fp8_e4m3fn_available():
         )
     if FP8_DTYPE is None or not torch.cuda.is_available():
         return False
-    # PPU and MetaX can store and cast e4m3fn even though they report sm_80.
-    if flag_gems.vendor_name in ("thead", "metax", "hygon"):
+    # PPU, MetaX and Enflame can store and cast e4m3fn even though they report
+    # an sm_80-class capability (Enflame GCU400 has native E4M3FN storage and
+    # cast support, verified by the operator tests below).
+    if flag_gems.vendor_name in ("thead", "metax", "hygon", "enflame"):
         return True
     major, _ = torch.cuda.get_device_capability()
     return major >= 9
+
+
+def _device_graph_type():
+    """Return the backend specific stream-capture class."""
+    if flag_gems.vendor_name == "mthreads":
+        return torch_device_fn.MUSAGraph
+    if flag_gems.vendor_name == "enflame":
+        # Enflame exposes the same capture API under the GCUGraph name.
+        return torch_device_fn.GCUGraph
+    return torch_device_fn.CUDAGraph
 
 
 def _quantize_fp8_weight(weight, group_size=GROUP_SIZE):
@@ -62,7 +74,7 @@ def _quantize_fp8_weight(weight, group_size=GROUP_SIZE):
 @pytest.mark.parametrize("n", [256, 2048, 4096])
 @pytest.mark.parametrize("capture", [False, True], ids=["eager", "graph"])
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "mthreads", "metax", "hygon")
+    flag_gems.vendor_name not in ("thead", "mthreads", "metax", "hygon", "enflame")
     or not _cuda_fp8_e4m3fn_available(),
     reason="Regression test for backend W8A16 weight dequantization",
 )
@@ -83,12 +95,7 @@ def test_rms_norm_w8a16_fp8_weight_updates(dtype, n, capture):
             for _ in range(3):
                 run()
         torch_device_fn.current_stream().wait_stream(stream)
-        graph_type = (
-            torch_device_fn.MUSAGraph
-            if flag_gems.vendor_name == "mthreads"
-            else torch_device_fn.CUDAGraph
-        )
-        graph = graph_type()
+        graph = _device_graph_type()()
         with torch_device_fn.graph(graph):
             res_out = run()
 
@@ -132,7 +139,7 @@ def test_rms_norm_w8a16_fp8_weight_updates(dtype, n, capture):
     ],
 )
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "mthreads", "metax", "hygon")
+    flag_gems.vendor_name not in ("thead", "mthreads", "metax", "hygon", "enflame")
     or not _cuda_fp8_e4m3fn_available(),
     reason="Backend E4M3FN byte decoding across all kernel paths",
 )
@@ -257,9 +264,9 @@ def test_rms_norm_w8a16_fp8(shape):
     ],
 )
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("mthreads", "metax", "thead")
+    flag_gems.vendor_name not in ("mthreads", "metax", "thead", "enflame")
     or not _cuda_fp8_e4m3fn_available(),
-    reason="MThreads/MetaX/THead W8A16 kernel shape and stride coverage",
+    reason="MThreads/MetaX/THead/Enflame W8A16 kernel shape and stride coverage",
 )
 def test_rms_norm_w8a16_fp8_mthreads_shapes(
     dtype, shape, normalized_shape, group_size, strided

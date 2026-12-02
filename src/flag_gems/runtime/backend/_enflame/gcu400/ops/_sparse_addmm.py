@@ -286,8 +286,47 @@ def _sparse_addmm_impl(self, mat1, mat2, *, beta=1.0, alpha=1.0, out=None):
     return out
 
 
+class _SparseAddmmFunction(torch.autograd.Function):
+    """Autograd bridge for ``_sparse_addmm``'s engine-derived gradient.
+
+    ATen owns the ``SparseAddmmBackward0`` formula and FlagGems only serves the
+    device key, so the native sparse backward would run even when the forward
+    kernel is the enflame one. Pairing this wrapper with the dispatch in
+    ``_sparse_addmm`` routes the differentiable path through the Triton kernels
+    while inference keeps the forward-only entry. The forward stays on the
+    enflame kernel; the backward reuses the shared Triton sparse backward.
+    """
+
+    @staticmethod
+    def forward(ctx, self, mat1, mat2, beta, alpha):
+        ctx.save_for_backward(self, mat1, mat2)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _sparse_addmm_impl(self, mat1, mat2, beta=beta, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self, mat1, mat2 = ctx.saved_tensors
+        from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
+
+        grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
+            grad_output,
+            self,
+            mat1,
+            mat2,
+            beta=ctx.beta,
+            alpha=ctx.alpha,
+            needs_input_grad=ctx.needs_input_grad,
+        )
+        return grad_self, grad_mat1, grad_mat2, None, None
+
+
 def _sparse_addmm(self, mat1, mat2, *, beta=1.0, alpha=1.0):
     logger.debug("GEMS_ENFLAME _SPARSE_ADDMM")
+    if torch.is_grad_enabled() and (
+        self.requires_grad or mat1.requires_grad or mat2.requires_grad
+    ):
+        return _SparseAddmmFunction.apply(self, mat1, mat2, beta, alpha)
     return _sparse_addmm_impl(self, mat1, mat2, beta=beta, alpha=alpha)
 
 
