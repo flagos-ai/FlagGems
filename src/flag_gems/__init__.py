@@ -1374,6 +1374,7 @@ _FULL_CONFIG = (
     ("concat", concat),
     ("concatenate", concatenate),
     ("conj", conj),
+    ("conj_backward", conj_backward),
     ("conj_physical", conj_physical),
     ("conj_physical_", conj_physical_),
     # Autograd fallthrough: the _ConstantPadNdFunction wrapper owns the
