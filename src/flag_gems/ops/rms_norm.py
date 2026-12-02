@@ -53,7 +53,7 @@ def rms_norm_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
@@ -258,8 +258,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE

@@ -297,3 +297,56 @@ def test_rms_norm_ascend_review_weight_gradient(dtype, shape, normalized_shape):
     torch.testing.assert_close(
         x.grad.cpu().float(), x_cpu.grad.float(), rtol=1e-2, atol=3e-5
     )
+
+
+@pytest.mark.rms_norm
+def test_rms_norm_large_tensor_int64_index():
+    if flag_gems.device != "cuda" or not torch.cuda.is_available():
+        pytest.skip("Large-tensor CUDA int64 indexing regression test")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 20 * (1024**3):
+        pytest.skip("Requires >= 20 GiB free GPU memory for > 2^31 element tensor")
+
+    M, N = 1444261, 1536  # M * N = 2,218,384,896 > 2^31
+    eps = 1e-6
+    dtype = torch.bfloat16
+    torch.manual_seed(0)
+
+    x = (
+        torch.empty((M, N), dtype=dtype, device=flag_gems.device)
+        .uniform_(-0.5, 0.5)
+        .requires_grad_(True)
+    )
+    weight = torch.linspace(
+        0.5, 1.5, N, dtype=dtype, device=flag_gems.device
+    ).requires_grad_(True)
+    dy = torch.empty((M, N), dtype=dtype, device=flag_gems.device).uniform_(-0.1, 0.1)
+
+    out = flag_gems.rms_norm(x, [N], weight, eps)
+    res_dx, res_dw = torch.autograd.grad(out, (x, weight), dy)
+    torch.cuda.synchronize()
+
+    # Rows [-64:] sit past row 1,398,102 where row * N > INT32_MAX.
+    ref_y_tail, ref_dx_tail, _ = _reference(
+        x[-64:].detach(), weight.detach(), dy[-64:], eps
+    )
+    utils.gems_assert_close(out[-64:].detach(), ref_y_tail, dtype, reduce_dim=N)
+    utils.gems_assert_close(res_dx[-64:], ref_dx_tail, dtype, reduce_dim=N)
+
+    ref_dw = torch.zeros((N,), dtype=torch.float32, device=flag_gems.device)
+    chunk = 65536
+    with torch.no_grad():
+        xd = x.detach()
+        for s in range(0, M, chunk):
+            xc = xd[s : s + chunk].float()
+            dyc = dy[s : s + chunk].float()
+            rstd = torch.rsqrt(xc.pow(2).mean(-1, keepdim=True) + eps)
+            ref_dw += (dyc * xc * rstd).sum(0)
+
+    assert res_dw.dtype == dtype and torch.isfinite(res_dw).all()
+    torch.testing.assert_close(
+        res_dw.float(),
+        ref_dw,
+        rtol=2e-2,
+        atol=2e-2 * ref_dw.abs().max().item(),
+    )
