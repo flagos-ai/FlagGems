@@ -583,14 +583,6 @@ BlasBenchmark:
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
 
-addcmul_backward:
-  # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
-  shapes:
-    - [4096]
-    - [1048576]
-    - [16777216]
-  shape_desc: "N"
-
 addbmm_backward:
   # Representative backward cases cover skinny, rectangular and non-aligned
   # GEMMs without the multi-gigabyte gradients of the shared forward BLAS set.
@@ -1545,16 +1537,6 @@ swiglu:
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
 
-amax_backward:
-  # Row, tail, square and batched reductions exercise the fused tie-count path.
-  shapes:
-  - [64, 64]
-  - [65, 129]
-  - [256, 512]
-  - [1024, 1024]
-  - [64, 512, 64]
-  shape_desc: M, N
-
 unique2:
   shapes:
     - [1024]
@@ -1655,14 +1637,6 @@ addmm:
   shape_desc: B, M, N, K
   accuracy_shapes: *id002
   quick_shapes: *id003
-alias_backward:
-  shapes:
-  - [4096]
-  - [1048576]
-  - [64, 64]
-  - [1024, 1024]
-  - [4096, 4096]
-  shape_desc: N
 amin_backward:
   # Row, tail, square and batched reductions exercise the fused tie-count path.
   shapes:
@@ -1843,15 +1817,6 @@ atanh_backward_:
   - - 4096
     - 4096
   shape_desc: backward input shape
-
-as_strided_scatter_backward:
-  shapes:
-  - [8192, 32, 64, 256, 2, 3]
-  - [32768, 64, 128, 512, 2, 1]
-  - [65536, 128, 128, 384, 2, 5]
-  - [262144, 256, 256, 768, 2, 7]
-  - [1048576, 512, 512, 1536, 2, 11]
-  shape_desc: STORAGE_SIZE, ROWS, COLS, ROW_STRIDE, COL_STRIDE, OFFSET
 
 narrow_copy_backward:
   shapes:
