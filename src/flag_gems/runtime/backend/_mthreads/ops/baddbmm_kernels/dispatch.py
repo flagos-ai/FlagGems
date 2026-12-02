@@ -279,8 +279,10 @@ def _new_output(A, B):
 
 def _dispatch_specialized_forward(bias, A, B, alpha, beta, out=None):
     """Run a validated specialized path, or return ``None`` for fallback."""
-    if _catalog_shapes.is_eligible(bias, A, B, alpha, beta, out):
+    config = _catalog_shapes.select_config(bias, A, B, alpha, beta, out)
+    if config is not None:
         return _catalog_shapes.launch(
+            config,
             bias,
             A,
             B,

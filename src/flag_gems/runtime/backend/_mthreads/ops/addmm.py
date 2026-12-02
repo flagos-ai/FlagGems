@@ -84,48 +84,6 @@ _ADDMM_TLE_ON = (
     and is_tle_supported(_ADDMM_TLE_PRIMITIVES)
 )
 
-# Direct GEMV configurations for the M=1/2 shapes in the model catalog.  The
-# common NT layout has a physical [N, K] allocation, so one program can reduce
-# a contiguous weight row without materializing the logical KxN view.  The
-# N=4 configuration is also validated for a contiguous NN operand.
-_NT_GEMV_CONFIGS = {
-    (1, 64, 4096): (1, 2048, 4),
-    (2, 64, 4096): (1, 2048, 4),
-    (1, 256, 2048): (1, 1024, 2),
-    (1, 4096, 128): (16, 128, 4),
-    (1, 4, 16384): (1, 16384, 16),
-}
-
-# For these very wide NT matrices, materializing the logical KxN view costs
-# much more than consuming the physical [N, K] allocation directly.  Keep the
-# bypass shape-exact: for smaller outputs the existing SQMMA paths can amortize
-# their copy and are substantially faster than the generic strided kernel.
-_NT_FMA_NO_COPY_SHAPES = {
-    (100, 16160, 7168),
-    (100, 20480, 7168),
-    (100, 248320, 2048),
-}
-
-_SMALL_M_TLE_SHAPES = {
-    (16, 256, 2048),
-    (32, 512, 4096),
-    (48, 2112, 7168),
-    (63, 256, 2048),
-    (64, 16, 4096),
-    (64, 64, 4096),
-    (64, 384, 7168),
-    (64, 2560, 4096),
-    (100, 64, 4096),
-    (512, 256, 2048),
-    (512, 512, 512),
-}
-
-_SMALL_M_TLE_NT_ONLY_SHAPES = {
-    (64, 255, 2048),
-    (144, 4096, 1024),
-}
-
-
 EXPAND_CONFIG_FILENAME = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "addmm_mthreads_expand.yaml")
 )
@@ -253,25 +211,30 @@ def _gemv_config(bias, mat1, mat2, out):
     ):
         return None
 
-    shape = (m, n, k)
-    config = _NT_GEMV_CONFIGS.get(shape)
-    if config is not None and (trans_b or n == 4):
-        return (*config, False)
     # For a narrow output, each row has enough arithmetic to run independently.
     # Use the GEMV batch dimension as the row index and share a single B matrix.
     if row_gemv and 256 <= k <= 16384:
         if m >= 1024:
             return (1, min(2048, triton.next_power_of_2(k)), 4, True)
         return (1, min(4096, triton.next_power_of_2(k)), 8, True)
-    # Use coalesced N groups for contiguous logical K x N weights.
-    if m in (1, 2) and 0 < n <= 4096 and 64 <= k <= 16384:
+    if 1 <= m <= 2 and 0 < n <= 4096 and 64 <= k <= 16384:
+        reduction_tile = triton.next_power_of_2(k)
         if n <= 4:
-            return (1, min(4096, triton.next_power_of_2(k)), 8, False)
+            # A single long row and just a few columns leave at most four
+            # programs. Use more warps to reduce K in one iteration.
+            if m == 1 and k > 8192:
+                return (1, reduction_tile, 16, False)
+            return (1, min(4096, reduction_tile), 8, False)
         if k <= 512:
-            return (16, triton.next_power_of_2(k), 4, False)
+            return (16, reduction_tile, 4, False)
+        if trans_b and n <= 64:
+            return (1, min(2048, reduction_tile), 4, False)
+        if trans_b and m == 1 and n <= 256:
+            return (1, min(1024, reduction_tile), 2, False)
         if n <= 64:
-            return (1, min(4096, triton.next_power_of_2(k)), 8, False)
-        return (4, min(512, triton.next_power_of_2(k)), 4, False)
+            return (1, min(4096, reduction_tile), 8, False)
+        # Group columns for wider row-major B matrices.
+        return (4, min(512, reduction_tile), 4, False)
     return None
 
 
@@ -503,32 +466,42 @@ def _launch_addmm_bm64_bn64_bk64_s2_small_m_ws(
 def _small_m_tle_eligible(bias, mat1, mat2, out):
     m, k = mat1.shape
     n = mat2.shape[1]
-    shape = (m, n, k)
-    trans_b = mat2.stride(0) == 1 and mat2.stride(1) == k
-    shape_supported = shape in _SMALL_M_TLE_SHAPES or (
-        shape in _SMALL_M_TLE_NT_ONLY_SHAPES and trans_b
-    )
     if (
         not _ADDMM_TLE_ON
-        or not shape_supported
+        or mat2.shape[0] != k
+        or not (16 <= m <= 512 and 16 <= n <= 4096 and 512 <= k <= 8192)
         or mat1.dtype not in (torch.float16, torch.bfloat16)
         or mat2.dtype != mat1.dtype
         or bias.dtype != mat1.dtype
         or bias.device != mat1.device
         or mat2.device != mat1.device
-        or not mat1.is_contiguous()
+        or mat1.device.type != "musa"
+        or mat1.stride() != (k, 1)
     ):
         return False
-    mat2_supported = mat2.is_contiguous() or trans_b
-    descriptor_strides_aligned = k % 2 == 0 and (trans_b or n % 2 == 0)
-    out_supported = out is None or (
+
+    trans_b = mat2.stride() == (1, k)
+    if not (trans_b or mat2.stride() == (n, 1)):
+        return False
+    # TME requires 16-byte base addresses and 4-byte leading strides for
+    # half-precision descriptors. A dense view can still have an offset base.
+    if k % 2 or (not trans_b and n % 2) or mat1.data_ptr() % 16 or mat2.data_ptr() % 16:
+        return False
+
+    # A short M grid benefits from the smaller tile. For more M tiles,
+    # bound K and N so larger row-major problems retain the wider pipeline.
+    if m > 128 and (
+        k > 2048 or not (64 < n <= 512 or (trans_b and m <= 256 and n > 512))
+    ):
+        return False
+
+    return out is None or (
         out.dtype == mat1.dtype
         and out.device == mat1.device
         and out.shape == (m, n)
         and out.is_contiguous()
         and _out_is_disjoint(out, bias, mat1, mat2)
     )
-    return mat2_supported and descriptor_strides_aligned and out_supported
 
 
 @libentry()
@@ -2825,17 +2798,9 @@ def _addmm_impl(bias, mat1, mat2, out, beta, alpha):
             beta,
         )
 
-    # A logical KxN tensor obtained from an NxK contiguous allocation has
-    # stride (1, K).  TensorDescriptor-based SQMMA paths currently materialize
-    # that tensor as row-major before launching, which becomes catastrophic for
-    # the wide-N validation shapes (the copy can be much larger than the GEMM).
-    # The generic kernel already consumes this K-contiguous layout directly and
-    # only copies it when a large M provides enough reuse to amortize the copy.
-    if (
-        (M, N, K) in _NT_FMA_NO_COPY_SHAPES
-        and mat2.stride(0) == 1
-        and mat2.stride(1) == K
-    ):
+    # With few M rows and wide NT weights, the descriptor paths spend more
+    # time materializing B than the strided kernel spends reading it directly.
+    if 0 < M <= 128 and N >= 8192 and K >= 512 and mat2.stride() == (1, K):
         return addmm_fma(bias, mat1, mat2, alpha=alpha, beta=beta, out=out)
 
     tle_result = try_addmm_tle(bias, mat1, mat2, out, beta, alpha)

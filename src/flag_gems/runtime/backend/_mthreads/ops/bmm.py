@@ -98,12 +98,6 @@ _PERSISTENT_BM256_BN256_BK64_S3_GROUP4_UNROLL1_SHAPE = (16384, 2112, 7168)
 _EXPLICIT_BARRIER_BM256_BN256_BK64_S2_COOP_M4_SHAPE = (448, 7168, 256)
 _SPLIT_M_BM384_BN256_BK32_S3_COOP_M2_SHAPE = (14429, 7168, 1024)
 _SPMC_BM256_BN320_BK64_S2_COOP_N2_SHAPE = (14429, 2112, 7168)
-_SMALL_M_SHAPES = {
-    (2, 32, 512, 4096),
-    (4, 15, 160, 1024),
-    (4, 32, 512, 4096),
-    (8, 32, 512, 4096),
-}
 _SQUARE_DIRECT_BM64_BN64_BK64_SHAPE = (2, 384, 384, 384)
 _SQUARE_PERSISTENT_BM256_BN256_BK64_S3_SHAPES = {
     (2, 4096, 4096, 4096),
@@ -732,16 +726,29 @@ def _contiguous_bf16_path_eligible(a, b, out, shape):
 
 
 def _small_m_path_eligible(a, b, out):
-    shape = (a.shape[0], a.shape[1], b.shape[2], a.shape[2])
+    batch, m, k = a.shape
+    n = b.shape[2]
     if (
-        shape not in _SMALL_M_SHAPES
+        not (2 <= batch <= 8 and 2 < m <= 32 and 128 <= n <= 512 and 1024 <= k <= 4096)
+        or batch * triton.cdiv(n, 64) < 12
+        or batch != b.shape[0]
+        or k != b.shape[1]
+        # The flattened descriptor must not load K values from the next batch.
+        or k % 64
+        or n % 8
         or a.dtype not in (torch.float16, torch.bfloat16)
         or a.dtype != b.dtype
+        or a.device != b.device
         or not a.is_contiguous()
+        or a.data_ptr() % 16
+        or b.data_ptr() % 16
         or not _fast_output_eligible(a, b, out)
+        or (
+            out is not None
+            and (torch._C._overlaps(out, a) or torch._C._overlaps(out, b))
+        )
     ):
         return False
-    n, k = b.shape[2], a.shape[2]
     return b.is_contiguous() or tuple(b.stride()) == (n * k, 1, k)
 
 
@@ -784,18 +791,18 @@ def _square_small_path_eligible(a, b, out):
 
 def _try_direct_tiled_bmm(a, b, out):
     path = direct_tiled.dispatch_path(a, b)
-    if path is None or not _fast_output_eligible(a, b, out):
+    if path is None or (
+        out is not None and not direct_tiled.output_eligible(out, a, b)
+    ):
         return None
     out = _new_fast_output(a, b, out)
-    if not direct_tiled.output_eligible(out, a, b):
-        return None
     with torch_device_fn.device(a.device):
         direct_tiled.launch(path, a, b, out)
     return out
 
 
 def _try_bmm_fast_path(a, b, out=None):
-    """Run a validated exact-shape path or return ``None`` for vendor BMM."""
+    """Run a specialized path or return ``None`` for vendor BMM."""
 
     direct_tiled_out = _try_direct_tiled_bmm(a, b, out)
     if direct_tiled_out is not None:
