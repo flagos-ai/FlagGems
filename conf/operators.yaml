@@ -4648,7 +4648,7 @@ ops:
   kind:
   - Math
   stages:
-  - beta: '5.4'
+  - alpha: '5.5.0'
 - id: copysign_out
   description: 'A variant of `copysign` that allows the output to be saved into `out`.
 
