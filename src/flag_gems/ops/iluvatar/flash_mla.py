@@ -1,5 +1,4 @@
 import torch
-from flag_gems.runtime import backends
 
 def flash_mla(
     q: torch.Tensor,
@@ -12,4 +11,9 @@ def flash_mla(
     Iluvatar backend FlashMLA
     TODO: Iluvatar adaptation + performance tuning
     """
-    return backends.iluvatar.flash_mla(q, k, v, softmax_scale, causal)
+    attn = torch.matmul(q, k.transpose(-1, -2)) * softmax_scale
+    if causal:
+        mask = torch.triu(torch.ones_like(attn), diagonal=1).bool()
+        attn.masked_fill_(mask, -1e9)
+    attn = torch.softmax(attn, -1)
+    return torch.matmul(attn, v)

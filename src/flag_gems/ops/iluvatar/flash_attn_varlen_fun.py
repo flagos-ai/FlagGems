@@ -1,5 +1,4 @@
 import torch
-from flag_gems.runtime import backends
 
 def flash_attn_varlen_fun(
     q: torch.Tensor,
@@ -16,6 +15,13 @@ def flash_attn_varlen_fun(
     Iluvatar backend varlen flash attention
     TODO: Iluvatar adaptation + performance tuning
     """
-    return backends.iluvatar.flash_attn_varlen_fun(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal
-    )
+    B = cu_seqlens_q.shape[0] - 1
+    q_split = q.reshape(B, max_seqlen_q, *q.shape[1:])
+    k_split = k.reshape(B, max_seqlen_k, *k.shape[1:])
+    v_split = v.reshape(B, max_seqlen_k, *v.shape[1:])
+    return torch.nn.functional.scaled_dot_product_attention(
+        q_split.transpose(1,2),
+        k_split.transpose(1,2),
+        v_split.transpose(1,2),
+        is_causal=causal, scale=softmax_scale
+    ).transpose(1,2).reshape(-1, q.shape[1], q.shape[2])

@@ -1,5 +1,4 @@
 import torch
-from flag_gems.runtime import backends
 
 def conv2d(
     x: torch.Tensor,
@@ -14,4 +13,4 @@ def conv2d(
     Iluvatar backend conv2d
     TODO: replace stub with Iluvatar native high-performance kernel
     """
-    return backends.iluvatar.conv2d(x, weight, bias, stride, padding, dilation, groups)
+    return torch.nn.functional.conv2d(x, weight, bias, stride, padding, dilation, groups)
