@@ -620,7 +620,7 @@ def _narrow_matrix_config(m, n):
         if m <= 2048:
             return 16, 16, 128, 8, 1, 2, 2
         return 16, 16, 256, 1, 1, 2, 2
-    if n <= 64 and m <= 512:
+    if n <= 64 and 4 < m <= 512:
         if m <= 128:
             return 16, 16, 128, 16, 1, 2, 2
         return 16, triton.next_power_of_2(n), 128, 16, 1, 4, 2
