@@ -24,13 +24,11 @@ logger = logging.getLogger(__name__)
 # prefix upper bound = batch * max_ctx / kv_blk, in practice far below 2^20.
 PREFIX_BITS = 20
 
-# Scheduling granularity of the reference implementation (topsop GCU400 kernel
-# get_paged_mqa_logits_metadata_kernel_gcu400): a scheduling segment always covers
-# KV_CHUNK_TOKENS_DEFAULT tokens, except for a 256-token paged-cache block where it covers
-# KV_CHUNK_TOKENS_FOR_BLOCK_256 tokens. The paged block size only selects which constant applies,
-# it is never used as the segment size itself.
-KV_CHUNK_TOKENS_DEFAULT = 512
-KV_CHUNK_TOKENS_FOR_BLOCK_256 = 1024
+# The reference schedules one KV segment per paged-cache block: a sequence of
+# `ctx` tokens yields ceil(ctx / block_kv) segments, where `block_kv` is the
+# paged block size handed in by the caller. A fixed chunk size partitioned the
+# schedule differently from the reference for every caller that does not use
+# that exact block size.
 
 # Number of programs that can run concurrently in one wave on GCU400 (4 DIE × 6 SIP). Measurements show that once grid
 # exceeds 24,
@@ -66,21 +64,18 @@ def _paged_mqa_logits_metadata_kernel(
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < batch_size
 
-    # 1. Effective context per sequence. For a 2D input every decode slot of one sequence sees the
-    #    same context and the reference keeps the row-wise maximum, so the reduction is done here in
-    #    the kernel; for a 1D input NEXT_N == 1 and the loop below is expanded away.
+    # 1. Effective context per sequence. For a 2D input the reference keeps the last decode slot of
+    #    each row (`context_lens[:, next_n - 1]`), so only that column is loaded; for a 1D input
+    #    NEXT_N == 1 and the column stride is 0.
     row_base = offsets * context_lens_row_stride
-    ctx_lens = tl.load(context_lens_ptr + row_base, mask=mask, other=0)
-    for col_idx in tl.static_range(1, NEXT_N):
-        col_ctx_lens = tl.load(
-            context_lens_ptr + row_base + col_idx * context_lens_col_stride,
-            mask=mask,
-            other=0,
-        )
-        ctx_lens = tl.maximum(ctx_lens, col_ctx_lens)
+    ctx_lens = tl.load(
+        context_lens_ptr + row_base + (NEXT_N - 1) * context_lens_col_stride,
+        mask=mask,
+        other=0,
+    )
 
     # 2. Effective context length -> number of KV segments per sequence (out-of-bounds positions
-    #    zeroed). The segment size is the reference chunk size, not the paged-cache block size.
+    #    zeroed). The segment size is the paged block size the caller passes in.
     num_segs = ((ctx_lens + kv_blk - 1) // kv_blk).to(tl.int32)
     num_segs = tl.where(mask, num_segs, 0)
 
@@ -129,17 +124,15 @@ def get_paged_mqa_logits_metadata(
     context_lens: torch.Tensor, block_size: int, num_sms: int
 ) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME GET_PAGED_MQA_LOGITS_METADATA")
-    # The reference cuts the KV cache into chunks of KV_CHUNK_TOKENS_* tokens; `block_size` only
-    # selects which constant applies. Picking that constant is a compile-time choice, so it stays on
-    # the host, while everything that depends on the input data is still computed in the kernel.
-    kv_blk = (
-        KV_CHUNK_TOKENS_FOR_BLOCK_256 if block_size == 256 else KV_CHUNK_TOKENS_DEFAULT
-    )
+    # One scheduling segment per paged-cache block, matching the reference
+    # (ceil(ctx_len / block_size) segments); the block size is a runtime value so
+    # it is forwarded to the kernel as a scalar argument.
+    kv_blk = block_size
     device = context_lens.device
 
-    # 1. Handle 1D / 2D input. All decode slots of one sequence see the same context and the
-    # reference keeps the row-wise maximum over the next_n slots, so the input tensor is forwarded
-    # unchanged (with its strides) and the reduction happens inside the kernel.
+    # 1. Handle 1D / 2D input. The reference reads `context_lens[:, next_n - 1]` for a 2D input, so
+    #    the tensor is forwarded unchanged (with its strides) and the last column is selected in
+    #    the kernel.
     if context_lens.dim() == 2:
         batch_size, next_n = context_lens.shape
         context_lens_row_stride = context_lens.stride(0)
