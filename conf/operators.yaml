@@ -24793,6 +24793,19 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: xlogy_backward
+  description: |
+    The backward computation of `xlogy()`.
+    ATen has no `xlogy_backward` schema, so this is reached through the autograd of the forward operator.
+  for:
+    - xlogy_backward
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.5.0'
 - id: xlogy_out
   description: A variant of `xlogy` that allows the output to be assigned to an `out`
     tensor.

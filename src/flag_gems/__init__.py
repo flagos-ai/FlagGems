@@ -2729,6 +2729,7 @@ _FULL_CONFIG = (
     ("xlogy.Tensor", xlogy),
     ("xlogy_.Scalar_Other", xlogy_tensor_scalar_),
     ("xlogy_.Tensor", xlogy_),
+    ("xlogy_backward", xlogy_backward),
     ("zero", zero),
     ("zero.out", zero_out),
     ("zero_", zero_),
