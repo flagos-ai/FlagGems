@@ -1376,6 +1376,7 @@ _FULL_CONFIG = (
     ("conj", conj),
     ("conj_physical", conj_physical),
     ("conj_physical_", conj_physical_),
+    ("conj_physical_backward", conj_physical_backward),
     # Autograd fallthrough: the _ConstantPadNdFunction wrapper owns the
     # differentiable path. Without it the device-key override drops ATen's
     # autograd formula and torch.constant_pad_nd() takes the native backward.
