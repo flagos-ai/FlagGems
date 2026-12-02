@@ -35,55 +35,43 @@ _cosh_backward:
       BLOCK: 8192
     num_warps: 8
 
-_cudnn_convolution_transpose_backward:
+_constant_pad_nd_backward:
   - META:
-      BLOCK_M: 16
+      BLOCK: 128
+    num_warps: 1
+  - META:
+      BLOCK: 128
     num_warps: 2
-    num_stages: 3
   - META:
-      BLOCK_M: 16
+      BLOCK: 128
     num_warps: 4
-    num_stages: 3
   - META:
-      BLOCK_M: 16
-    num_warps: 8
-    num_stages: 3
+      BLOCK: 256
+    num_warps: 1
   - META:
-      BLOCK_M: 32
+      BLOCK: 256
     num_warps: 2
-    num_stages: 3
   - META:
-      BLOCK_M: 32
+      BLOCK: 256
     num_warps: 4
-    num_stages: 3
   - META:
-      BLOCK_M: 32
-    num_warps: 8
-    num_stages: 3
+      BLOCK: 512
+    num_warps: 1
   - META:
-      BLOCK_M: 64
+      BLOCK: 512
     num_warps: 2
-    num_stages: 3
   - META:
-      BLOCK_M: 64
+      BLOCK: 512
     num_warps: 4
-    num_stages: 3
   - META:
-      BLOCK_M: 64
-    num_warps: 8
-    num_stages: 3
+      BLOCK: 1024
+    num_warps: 1
   - META:
-      BLOCK_M: 128
+      BLOCK: 1024
     num_warps: 2
-    num_stages: 3
   - META:
-      BLOCK_M: 128
+      BLOCK: 1024
     num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 128
-    num_warps: 8
-    num_stages: 3
 
 _conj_copy:
   - META:
@@ -2133,6 +2121,56 @@ conv2d_forward:
       BLOCK_CI: 32
     num_stages: 5
     num_warps: 2
+
+_cudnn_convolution_transpose_backward:
+  - META:
+      BLOCK_M: 16
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 16
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 16
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_M: 32
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 32
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 32
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_M: 64
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 64
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 64
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_M: 128
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_M: 128
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_M: 128
+    num_warps: 8
+    num_stages: 3
 
 conv2d_backward_weight:
   - META:
