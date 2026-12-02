@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -23,7 +9,7 @@ from flag_gems.utils import libentry, tl_extra_shim
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 rsqrt = tl_extra_shim.rsqrt
 
 
@@ -52,16 +38,16 @@ def group_norm_kernel_opt_prune(configs, named_args, **kwargs):
     return pruned_configs
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"SPLIT": s, "BLOCK_HW_SIZE": size}, num_stages=3, num_warps=1)
         for size in [64, 256, 512, 1024, 2048, 4096, 5120]
         for s in [1, 4, 6, 8, 16]
     ],
-    key=["group_size", "C", "HW", "num_groups"],
+    key=["X", "group_size", "C", "HW", "num_groups"],
     prune_configs_by={"early_config_prune": group_norm_kernel_opt_prune},
 )
-@libentry()
 @triton.jit(do_not_specialize=["eps"])
 def group_norm_kernel_opt(
     X,
@@ -105,10 +91,7 @@ def group_norm_kernel_opt(
     Rstd_ptr = Rstd + split_n * num_groups + split_group * SPLIT
 
     xy_offset = (
-        split_n * C * HW
-        + split_group * SPLIT * real_num_elements
-        + group_offset[:, None] * HW
-        + hw_offset[None, :]
+        split_n * C * HW + split_group * SPLIT * real_num_elements + group_offset[:, None] * HW + hw_offset[None, :]
     )
 
     ub = SPLIT
@@ -140,9 +123,7 @@ def group_norm_kernel_opt(
             mean = tl.zeros([BLOCK_GROUP_SIZE, BLOCK_HW_SIZE], tl.float32)
             var = tl.zeros([BLOCK_GROUP_SIZE, BLOCK_HW_SIZE], tl.float32)
             for idy in range(0, hw_iter):
-                xy_mask = (group_offset[:, None] < group_size) & (
-                    (idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
-                )
+                xy_mask = group_offset[:, None] < group_size and (idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
                 tmp = tl.load(
                     X + idy * BLOCK_HW_SIZE + xy_offset,
                     mask=xy_mask,
@@ -167,9 +148,7 @@ def group_norm_kernel_opt(
                 bias = tl.load(B_ptr + group_offset, cache_modifier=".cg")[:, None]
 
             for idy in range(0, hw_iter):
-                xy_mask = (group_offset[:, None] < group_size) & (
-                    (idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
-                )
+                xy_mask = group_offset[:, None] < group_size and (idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
                 tmp = tl.load(
                     X + idy * BLOCK_HW_SIZE + xy_offset,
                     mask=xy_mask,
@@ -207,6 +186,7 @@ def group_norm_backward_kernel_opt_prune(configs, named_args, **kwargs):
     return pruned_configs
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"SPLIT": s, "BLOCK_HW_SIZE": size}, num_stages=3, num_warps=1)
@@ -214,9 +194,8 @@ def group_norm_backward_kernel_opt_prune(configs, named_args, **kwargs):
         for size in [64, 256, 512, 1024, 2048]
     ],
     prune_configs_by={"early_config_prune": group_norm_backward_kernel_opt_prune},
-    key=["group_size", "C", "HW", "num_groups"],
+    key=["X", "group_size", "C", "HW", "num_groups"],
 )
-@libentry()
 @triton.jit()
 def group_norm_backward_kernel_opt(
     grad_y,
@@ -271,9 +250,9 @@ def group_norm_backward_kernel_opt(
         if W_ptr is None:
             weight = 1
         else:
-            weight = tl.load(
-                W_ptr + group_offset, mask=wb_mask, other=0.0, cache_modifier=".cg"
-            ).to(tl.float32)[:, None]
+            weight = tl.load(W_ptr + group_offset, mask=wb_mask, other=0.0, cache_modifier=".cg").to(tl.float32)[
+                :, None
+            ]
         rstd = tl.load(Rstd_ptr + idx).to(tl.float32)
         mean = tl.load(Mean_ptr + idx).to(tl.float32)
 
@@ -287,9 +266,7 @@ def group_norm_backward_kernel_opt(
             grad_dx_hat_sum = tl.sum(dx_hat)
             grad_x_hat_sum = tl.sum(dx_hat * x_hat)
 
-            dx = rstd * (
-                dx_hat - (grad_dx_hat_sum + x_hat * grad_x_hat_sum) / real_num_elements
-            )
+            dx = rstd * (dx_hat - (grad_dx_hat_sum + x_hat * grad_x_hat_sum) / real_num_elements)
 
             tl.store(grad_x + xy_offset, dx)
         else:
@@ -297,9 +274,7 @@ def group_norm_backward_kernel_opt(
             grad_x_hat_accum = tl.zeros([BLOCK_GROUP_SIZE, BLOCK_HW_SIZE], tl.float32)
 
             for idy in range(0, hw_iter):
-                xy_mask = (group_offset[:, None] < C) & (
-                    (idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
-                )
+                xy_mask = (group_offset[:, None] < C) & ((idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW)
                 dY_val = tl.load(
                     grad_y + idy * BLOCK_HW_SIZE + xy_offset,
                     mask=xy_mask,
@@ -322,9 +297,7 @@ def group_norm_backward_kernel_opt(
             grad_x_hat_total = tl.sum(grad_x_hat_accum)
 
             for idy in range(0, hw_iter):
-                xy_mask = (group_offset[:, None] < C) & (
-                    (idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
-                )
+                xy_mask = (group_offset[:, None] < C) & ((idy * BLOCK_HW_SIZE + hw_offset[None, :]) < HW)
                 dY_val = tl.load(
                     grad_y + idy * BLOCK_HW_SIZE + xy_offset,
                     mask=xy_mask,
@@ -340,10 +313,7 @@ def group_norm_backward_kernel_opt(
 
                 x_hat = tl.where(xy_mask, rstd * (X_val - mean), 0.0)
                 dx_hat = weight * dY_val
-                dx = rstd * (
-                    dx_hat
-                    - (grad_dx_hat_total + x_hat * grad_x_hat_total) / real_num_elements
-                )
+                dx = rstd * (dx_hat - (grad_dx_hat_total + x_hat * grad_x_hat_total) / real_num_elements)
 
                 tl.store(grad_x + idy * BLOCK_HW_SIZE + xy_offset, dx, mask=xy_mask)
 
@@ -381,6 +351,7 @@ def weight_bias_backward_kernel_opt_prune(configs, named_args, **kwargs):
     return pruned_configs
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_N": bn, "BLOCK_HW_SIZE": size}, num_stages=3, num_warps=1)
@@ -388,9 +359,8 @@ def weight_bias_backward_kernel_opt_prune(configs, named_args, **kwargs):
         for size in [512, 1024, 2048]
     ],
     prune_configs_by={"early_config_prune": weight_bias_backward_kernel_opt_prune},
-    key=["N", "C", "HW", "num_groups"],
+    key=["X", "N", "C", "HW", "num_groups"],
 )
-@libentry()
 @triton.jit
 def weight_bias_backward_kernel_opt(
     dY,
@@ -441,18 +411,8 @@ def weight_bias_backward_kernel_opt(
             for n_start in range(1, N_SPLIT):
                 new_n_offset = n_start * BLOCK_N + n_offset
 
-                dY_ptr = (
-                    dY
-                    + c_start * HW
-                    + new_n_offset[:, None] * C * HW
-                    + hw_offset[None, :]
-                )
-                x_ptr = (
-                    X
-                    + c_start * HW
-                    + new_n_offset[:, None] * C * HW
-                    + hw_offset[None, :]
-                )
+                dY_ptr = dY + c_start * HW + new_n_offset[:, None] * C * HW + hw_offset[None, :]
+                x_ptr = X + c_start * HW + new_n_offset[:, None] * C * HW + hw_offset[None, :]
                 grad_y = tl.load(dY_ptr, cache_modifier=".cg").to(tl.float32)
 
                 x = tl.load(x_ptr, cache_modifier=".cg")
@@ -491,27 +451,11 @@ def weight_bias_backward_kernel_opt(
             dW_val = tl.sum((x_f32 - mean) * rstd * grad_y)
 
             for idx in range(1, hw_iter):
-                xy_mask = (n_offset[:, None] < N) & (
-                    (idx * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
-                )
-                dY_ptr = (
-                    dY
-                    + c_start * HW
-                    + n_offset[:, None] * C * HW
-                    + hw_offset[None, :]
-                    + idx * BLOCK_HW_SIZE
-                )
-                x_ptr = (
-                    X
-                    + c_start * HW
-                    + n_offset[:, None] * C * HW
-                    + hw_offset[None, :]
-                    + idx * BLOCK_HW_SIZE
-                )
+                xy_mask = (n_offset[:, None] < N) & ((idx * BLOCK_HW_SIZE + hw_offset[None, :]) < HW)
+                dY_ptr = dY + c_start * HW + n_offset[:, None] * C * HW + hw_offset[None, :] + idx * BLOCK_HW_SIZE
+                x_ptr = X + c_start * HW + n_offset[:, None] * C * HW + hw_offset[None, :] + idx * BLOCK_HW_SIZE
 
-                grad_y = tl.load(
-                    dY_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg"
-                ).to(tl.float32)
+                grad_y = tl.load(dY_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg").to(tl.float32)
                 x = tl.load(x_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg")
                 x_f32 = x.to(tl.float32)
                 dB_val += tl.sum(grad_y)
@@ -522,21 +466,9 @@ def weight_bias_backward_kernel_opt(
                 new_n_offset = n_start * BLOCK_N + n_offset
                 xy_mask = (new_n_offset[:, None] < N) & (hw_offset[None, :] < HW)
 
-                dY_ptr = (
-                    dY
-                    + c_start * HW
-                    + new_n_offset[:, None] * C * HW
-                    + hw_offset[None, :]
-                )
-                x_ptr = (
-                    X
-                    + c_start * HW
-                    + new_n_offset[:, None] * C * HW
-                    + hw_offset[None, :]
-                )
-                grad_y = tl.load(
-                    dY_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg"
-                ).to(tl.float32)
+                dY_ptr = dY + c_start * HW + new_n_offset[:, None] * C * HW + hw_offset[None, :]
+                x_ptr = X + c_start * HW + new_n_offset[:, None] * C * HW + hw_offset[None, :]
+                grad_y = tl.load(dY_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg").to(tl.float32)
 
                 x = tl.load(x_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg")
                 x_f32 = x.to(tl.float32)
@@ -551,27 +483,13 @@ def weight_bias_backward_kernel_opt(
                 dW_val += tl.sum((x_f32 - mean) * rstd * grad_y)
 
                 for idx in range(1, hw_iter):
-                    xy_mask = (new_n_offset[:, None] < N) & (
-                        (idx * BLOCK_HW_SIZE + hw_offset[None, :]) < HW
-                    )
+                    xy_mask = (new_n_offset[:, None] < N) & ((idx * BLOCK_HW_SIZE + hw_offset[None, :]) < HW)
                     dY_ptr = (
-                        dY
-                        + c_start * HW
-                        + new_n_offset[:, None] * C * HW
-                        + hw_offset[None, :]
-                        + idx * BLOCK_HW_SIZE
+                        dY + c_start * HW + new_n_offset[:, None] * C * HW + hw_offset[None, :] + idx * BLOCK_HW_SIZE
                     )
-                    x_ptr = (
-                        X
-                        + c_start * HW
-                        + new_n_offset[:, None] * C * HW
-                        + hw_offset[None, :]
-                        + idx * BLOCK_HW_SIZE
-                    )
+                    x_ptr = X + c_start * HW + new_n_offset[:, None] * C * HW + hw_offset[None, :] + idx * BLOCK_HW_SIZE
 
-                    grad_y = tl.load(
-                        dY_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg"
-                    ).to(tl.float32)
+                    grad_y = tl.load(dY_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg").to(tl.float32)
                     x = tl.load(x_ptr, mask=xy_mask, other=0.0, cache_modifier=".cg")
                     x_f32 = x.to(tl.float32)
                     dB_val += tl.sum(grad_y)
@@ -584,7 +502,7 @@ def weight_bias_backward_kernel_opt(
 
 
 def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
-    logger.debug("GEMS_CAMBRICON GROUP_NORM")
+    logger.debug("GEMS_CAMBRICON GROUPNORM FORWARD")
     group_size = C // group
     input = input.contiguous()
     if weight is not None:
@@ -614,10 +532,8 @@ def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
     return y, mean, rstd
 
 
-def group_norm_backward(
-    grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
-):
-    logger.debug("GEMS_CAMBRICON GROUP_NORM_BACKWARD")
+def group_norm_backward(grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask):
+    logger.debug("GEMS_CAMBRICON GROUPNORM BACKWARD")
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()

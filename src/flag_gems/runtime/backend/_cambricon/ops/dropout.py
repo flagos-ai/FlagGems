@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -22,18 +8,16 @@ from triton.language.extra.mlu.libdevice import philox as _philox
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
-from flag_gems.utils.random_utils import (
-    philox_backend_seed_offset,
-    uint_to_uniform_float,
-)
+from flag_gems.utils.random_utils import philox_backend_seed_offset, uint_to_uniform_float
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 UNROLL = 4
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(kwargs={"BLOCK": 1024}, num_stages=3, num_warps=1),
@@ -43,7 +27,6 @@ UNROLL = 4
     ],
     key=["N"],
 )
-@libentry()
 @triton.jit(do_not_specialize=["p", "philox_seed", "philox_offset"])
 def dropout_forward_kernel(
     X,
@@ -86,6 +69,7 @@ def dropout_forward_kernel(
         i4_start += num_jobs * BLOCK
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(kwargs={"BLOCK": 1024}, num_stages=3, num_warps=1),
@@ -95,7 +79,6 @@ def dropout_forward_kernel(
     ],
     key=["N"],
 )
-@libentry()
 @triton.jit(do_not_specialize=["scale"])
 def dropout_backward_kernel(
     DY,
@@ -113,16 +96,14 @@ def dropout_backward_kernel(
     for block_offset in range(block_start, N, step):
         off = block_offset + tl.arange(0, UNROLL * BLOCK)
         valid = off < N
-        mask = tl.load(
-            dropout_mask + off, mask=valid, other=0, eviction_policy="evict_first"
-        )
+        mask = tl.load(dropout_mask + off, mask=valid, other=0, eviction_policy="evict_first")
         dy = tl.load(DY + off, mask=valid, other=0.0, eviction_policy="evict_first")
         dx = dy * mask * scale
         tl.store(DX + off, dx, mask=valid, eviction_policy="evict_first")
 
 
 def dropout(input, p, train=True):
-    logger.debug("GEMS_CAMBRICON NATIVE_DROPOUT_FORWARD")
+    logger.debug("GEMS_CAMBRICON NATIVE DROPOUT FORWARD")
     if not train or p == 0:
         out = input.clone()
         mask = torch.ones_like(input, dtype=torch.bool)
@@ -137,9 +118,7 @@ def dropout(input, p, train=True):
     out = torch.empty_like(input)
     mask = torch.empty_like(input, dtype=torch.bool)
     N = input.numel()
-    grid_fn = lambda meta: (
-        min(triton.cdiv(N, meta["BLOCK"] * UNROLL), TOTAL_CORE_NUM),
-    )
+    grid_fn = lambda meta: (min(triton.cdiv(N, meta["BLOCK"] * UNROLL), TOTAL_CORE_NUM),)
     increment = triton.cdiv(N, UNROLL)
     with torch_device_fn.device(device):
         philox_seed, philox_offset = philox_backend_seed_offset(increment)
@@ -156,13 +135,11 @@ def dropout(input, p, train=True):
 
 
 def dropout_backward(grad_output, mask, scale):
-    logger.debug("GEMS_CAMBRICON DROPOUT_BACKWARD")
+    logger.debug("GEMS_CAMBRICON NATIVE DROPOUT BACKWARD")
     grad_output = grad_output.contiguous()
     grad_input = torch.empty_like(grad_output)
     N = grad_output.numel()
-    grid_fn = lambda meta: (
-        min(triton.cdiv(N, meta["BLOCK"] * UNROLL), TOTAL_CORE_NUM),
-    )
+    grid_fn = lambda meta: (min(triton.cdiv(N, meta["BLOCK"] * UNROLL), TOTAL_CORE_NUM),)
     with torch_device_fn.device(grad_output.device):
         dropout_backward_kernel[grid_fn](
             grad_output,

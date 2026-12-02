@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -22,7 +8,7 @@ import torch
 from flag_gems.utils.code_cache import cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 # --------------------------- padding wrapper genration -----------------------------------
@@ -85,7 +71,7 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.newline()
     code.writeline("from flag_gems.utils.libentry import libentry")
     code.writeline("from flag_gems.runtime import torch_device_fn")
-    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
     code.writeline("from flag_gems.utils.type_utils import type_promotion")
     code.newline()
     code.newline()
@@ -120,16 +106,11 @@ def generate_functional_padding_wrapper(
         with code.indent():
             code.writeline("dst_shape[i] += pad_before[i] + pad_after[i]")
 
-        code.writeline(
-            ("out0 = torch.empty(dst_shape, device=in0.device, dtype=in0.dtype)")
-        )
+        code.writeline(("out0 = torch.empty(dst_shape, device=in0.device, dtype=in0.dtype)"))
 
         # call destination_passing_func
         output_names: str = output_ref_for_wrapper()
-        call_str = (
-            f"{output_names} = {destination_passing_func_name}"
-            f"({parameter_ref_for_wrapper()})"
-        )
+        call_str = f"{output_names} = {destination_passing_func_name}" f"({parameter_ref_for_wrapper()})"
         code.writeline(call_str)
 
         return_str = "return out0"
@@ -153,27 +134,9 @@ def generate_destination_passing_padding_wrapper(
     code.writeline(wrapper_signature)
 
     with code.indent():
-        # Zero-sized output: a negative pad may crop some dimension down to 0
-        # (e.g. pad=(-5, 0) on a size-5 dim).  `next_power_of_2(0)` is 0, so the
-        # grid computation below would divide by a zero tile size.  There is
-        # nothing to launch for an empty output -> return it as-is.
-        code.writeline("if out0.numel() == 0: ")
-        with code.indent():
-            code.writeline("return out0")
-        code.newline()
         # docstring
         code.writeline("num_ctas = 12")
-        code.writeline(
-            "BLOCK_SIZE = triton.next_power_of_2(triton.cdiv(out0.numel(), num_ctas))"
-        )
-        # NOTE (kunlunxin/XPU): cap BLOCK_SIZE so it never becomes a giant
-        # constexpr tile. The original `next_power_of_2(cdiv(numel, 12))` produced
-        # e.g. `tensor<67108864>` (67M-element) tiles for the 655M/1G benchmark
-        # outputs, exploding the IR to ~1.1GB. The kernel already covers the whole
-        # output via `grid = cdiv(numel, BLOCK_SIZE)` + `mask=offset<out_elem_cnt`,
-        # so bounding the tile just uses more (smaller) programs with identical
-        # semantics for every mode.
-        code.writeline("BLOCK_SIZE = min(BLOCK_SIZE, 8192)")
+        code.writeline("BLOCK_SIZE = triton.next_power_of_2(triton.cdiv(out0.numel(), num_ctas))")
         code.writeline("grid = (triton.cdiv(out0.numel(), BLOCK_SIZE), 1, 1)")
         code.newline()
 
@@ -283,21 +246,15 @@ def generate_pad_kernel(
             code.writeline(f"{stride_args}, # stride for x")
 
             # shape for inputs
-            stride_args = ", ".join(
-                f"out_strides{j}: tl.constexpr" for j in range(rank)
-            )
+            stride_args = ", ".join(f"out_strides{j}: tl.constexpr" for j in range(rank))
             code.writeline(f"{stride_args}, # stride for out")
 
             # shape for inputs
-            stride_args = ", ".join(
-                f"valid_dim{j}_start: tl.constexpr" for j in range(rank)
-            )
+            stride_args = ", ".join(f"valid_dim{j}_start: tl.constexpr" for j in range(rank))
             code.writeline(f"{stride_args}, # valid dim start")
 
             # shape for inputs
-            stride_args = ", ".join(
-                f"valid_dim{j}_end: tl.constexpr" for j in range(rank)
-            )
+            stride_args = ", ".join(f"valid_dim{j}_end: tl.constexpr" for j in range(rank))
             code.writeline(f"{stride_args}, # valid dim end")
 
             code.writeline("in_elem_cnt: tl.constexpr, ")
@@ -312,7 +269,7 @@ def generate_pad_kernel(
     code.writeline("):")
 
     with code.indent():
-        code.writeline("pid = ext.program_id(0)")
+        code.writeline("pid = tle.program_id(0)")
         code.writeline("block_offset = pid * BLOCK_SIZE")
         code.writeline("offset = block_offset + tl.arange(0, BLOCK_SIZE)")
         code.newline()
@@ -327,48 +284,34 @@ def generate_pad_kernel(
         code.writeline("if_pad_false_mask = tl.zeros((BLOCK_SIZE, ), dtype=tl.int32)")
         code.writeline("if_pad_true_mask = tl.full((BLOCK_SIZE, ), 1, dtype=tl.int32)")
 
-        code.writeline(
-            "cond = ((dst_index_0 >= valid_dim0_start) & (dst_index_0 < valid_dim0_end))"
-        )
+        code.writeline("cond = ((dst_index_0 >= valid_dim0_start) & (dst_index_0 < valid_dim0_end))")
 
         for i in range(1, rank):
-            code.writeline(
-                f"cond &= ((dst_index_{i} >= valid_dim{i}_start) & (dst_index_{i} < valid_dim{i}_end))"
-            )
+            code.writeline(f"cond &= ((dst_index_{i} >= valid_dim{i}_start) & (dst_index_{i} < valid_dim{i}_end))")
 
-        code.writeline(
-            "if_pad = tl.where(cond, if_pad_false_mask, if_pad_true_mask).to(tl.int1)"
-        )
+        code.writeline("if_pad = tl.where(cond, if_pad_false_mask, if_pad_true_mask).to(tl.int1)")
 
         for i in range(rank):
             code.writeline(f"src_index_{i} = dst_index_{i} - valid_dim{i}_start ")
 
         for i in range(rank):
-            code.writeline(
-                f"src_index_{i} = tl.where(src_index_{i} < 0, 0, src_index_{i})"
-            )
+            code.writeline(f"src_index_{i} = tl.where(src_index_{i} < 0, 0, src_index_{i})")
 
         code.newline()
         code.writeline("if IS_REFLECT: ")
         with code.indent():
             for i in range(rank):
-                code.writeline(
-                    f"""src_index_{i} = tl.where(dst_index_{i} < valid_dim{i}_start,
-                        valid_dim{i}_start - dst_index_{i}, src_index_{i})"""
-                )
+                code.writeline(f"""src_index_{i} = tl.where(dst_index_{i} < valid_dim{i}_start,
+                        valid_dim{i}_start - dst_index_{i}, src_index_{i})""")
             for i in range(rank):
-                code.writeline(
-                    f"""src_index_{i} = tl.where(dst_index_{i} >= valid_dim{i}_end,
-                    (x_shape{i} + valid_dim{i}_start - 1) * 2 - dst_index_{i} - valid_dim{i}_start, src_index_{i})"""
-                )
+                code.writeline(f"""src_index_{i} = tl.where(dst_index_{i} >= valid_dim{i}_end,
+                    (x_shape{i} + valid_dim{i}_start - 1) * 2 - dst_index_{i} - valid_dim{i}_start, src_index_{i})""")
 
         code.newline()
         code.writeline("if IS_REPLICATE: ")
         with code.indent():
             for i in range(rank):
-                code.writeline(
-                    f"src_index_{i} = tl.where(dst_index_{i} < valid_dim{i}_start, 0, src_index_{i})"
-                )
+                code.writeline(f"src_index_{i} = tl.where(dst_index_{i} < valid_dim{i}_start, 0, src_index_{i})")
             for i in range(rank):
                 code.writeline(
                     f"src_index_{i} = tl.where(dst_index_{i} >= valid_dim{i}_end, x_shape{i} - 1, src_index_{i})"
@@ -378,15 +321,11 @@ def generate_pad_kernel(
         code.writeline("if IS_CIRCULAR: ")
         with code.indent():
             for i in range(rank):
-                code.writeline(
-                    f"""src_index_{i} = tl.where(dst_index_{i} < valid_dim{i}_start,
-                        dst_index_{i} + x_shape{i} - valid_dim{i}_start, src_index_{i})"""
-                )
+                code.writeline(f"""src_index_{i} = tl.where(dst_index_{i} < valid_dim{i}_start,
+                        dst_index_{i} + x_shape{i} - valid_dim{i}_start, src_index_{i})""")
             for i in range(rank):
-                code.writeline(
-                    f"""src_index_{i} = tl.where(dst_index_{i} >= valid_dim{i}_end,
-                        dst_index_{i} - valid_dim{i}_end, src_index_{i})"""
-                )
+                code.writeline(f"""src_index_{i} = tl.where(dst_index_{i} >= valid_dim{i}_end,
+                        dst_index_{i} - valid_dim{i}_end, src_index_{i})""")
 
         code.newline()
 
@@ -400,14 +339,10 @@ def generate_pad_kernel(
 
         code.writeline("if IS_CONSTANT: ")
         with code.indent():
-            code.writeline(
-                "x_val = tl.load(in0_ptr + src_offset, mask=((if_pad == 0) & load_cond), other=value)"
-            )
+            code.writeline("x_val = tl.load(in0_ptr + src_offset, mask=((if_pad == 0) & load_cond), other=value)")
         code.writeline("else: ")
         with code.indent():
-            code.writeline(
-                "x_val = tl.load(in0_ptr + src_offset, mask=load_cond, other=0)"
-            )
+            code.writeline("x_val = tl.load(in0_ptr + src_offset, mask=load_cond, other=0)")
         code.writeline("tl.store(out0_ptr + offset, x_val, mask=offset < out_elem_cnt)")
 
     return code
@@ -425,12 +360,8 @@ def generate_code(
 
     # the only runtime determined factor is the rank of the task space
     code = generate_imports(code)
-    code = generate_functional_padding_wrapper(
-        wrapper_name, destination_passing_func_name, code
-    )
-    code = generate_destination_passing_padding_wrapper(
-        rank, destination_passing_func_name, kernel_name, code
-    )
+    code = generate_functional_padding_wrapper(wrapper_name, destination_passing_func_name, code)
+    code = generate_destination_passing_padding_wrapper(rank, destination_passing_func_name, kernel_name, code)
     code = generate_pad_kernel(rank, kernel_name, code)
     return code
 
@@ -489,52 +420,8 @@ class PadFunction:
 _pad_func = PadFunction()
 
 
-def _constant_pad_fast(self, pad, value):
-    """Fast path for `mode == "constant"` with non-negative pads.
-
-    The generated `_pad_func` kernel walks every output element and recovers its
-    multi-dim index with per-element `//` / `%` (divmod) against the output
-    strides, which is both compute-heavy and (with the unbounded tile) IR-heavy.
-    For constant padding the result is simply: an output prefilled with `value`,
-    with the input block copied into the interior. That is two pure-bandwidth
-    passes (fill + interior copy) and no index arithmetic, matching how torch
-    itself implements constant pad.
-
-    The interior is a *strided* narrow view of the output. Writing into it with
-    the gems `copy_` (`interior.copy_(self)`) is catastrophic on kunlunxin: the
-    gems triton `_copy_kernel` degrades to fully discrete access for a strided
-    fp16/bf16 destination (~83x slower than native, e.g. 21.6ms vs 0.26ms for a
-    [64,512,512] pad), and its CompositeExplicitAutograd fallback is just as slow.
-    We instead invoke the ATen `_copy_from` primitive directly: gems overrides
-    only `copy_`/`copy`, never `_copy_from`, so this reaches the vendor's native
-    strided-copy engine (fast for every dtype) even while `use_gems` is active.
-    """
-    ndim = self.ndim
-    pad_pairs = len(pad) // 2
-
-    pad_before = [0 for _ in range(ndim)]
-    pad_after = [0 for _ in range(ndim)]
-    for i in range(pad_pairs):
-        pad_before[ndim - 1 - i] = pad[2 * i]
-        pad_after[ndim - 1 - i] = pad[2 * i + 1]
-
-    dst_shape = [self.shape[i] + pad_before[i] + pad_after[i] for i in range(ndim)]
-
-    out = torch.empty(dst_shape, device=self.device, dtype=self.dtype)
-    out.fill_(value)
-
-    # narrow the output down to the interior region that receives the input
-    interior = out
-    for d in range(ndim):
-        interior = interior.narrow(d, pad_before[d], self.shape[d])
-    # Native strided copy (bypasses the slow gems strided copy_). `_copy_from`
-    # copies `self` into `interior` and handles non-contiguous src correctly.
-    torch.ops.aten._copy_from(self, interior, False)
-    return out
-
-
 def pad(self, pad, mode="constant", value=None):
-    logger.debug("GEMS_KUNLUNXIN CONSTANT_PAD_ND")
+    logger.debug("GEMS CONSTANT PAD ND")
 
     ndim = self.ndim
 
@@ -556,20 +443,7 @@ def pad(self, pad, mode="constant", value=None):
         for i in range(pad_pairs):
             pad_l, pad_r = pad[2 * i], pad[2 * i + 1]
             input_size = self.shape[ndim - 1 - i]
-            assert (
-                pad_l <= input_size and pad_r <= input_size
-            ), "Padding value causes wrapping around more than once."
-
-    # Fast constant path: only for non-negative pads (negative pads crop, which
-    # the narrow/copy shortcut cannot express -> fall back to the general kernel).
-    #
-    # This path fills the output then writes the input into a strided interior
-    # view via the ATen `_copy_from` primitive (native strided copy). Because it
-    # no longer relies on the gems `copy_` (whose triton kernel is both slow and,
-    # for a last-dim-only narrow on ndim >= 5 fp16/bf16, buggy), there is no rank
-    # restriction: `_copy_from` is correct and fast for every rank and dtype.
-    if mode == "constant" and all(p >= 0 for p in pad):
-        return _constant_pad_fast(self, pad, float(value))
+            assert pad_l <= input_size and pad_r <= input_size, "Padding value causes wrapping around more than once."
 
     out = _pad_func(self, pad, mode, float(value))
     return out

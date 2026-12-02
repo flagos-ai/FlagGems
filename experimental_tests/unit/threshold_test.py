@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # THRESHOLD operator test
 
 import os
@@ -22,12 +8,8 @@ import torch  # noqa: E402
 import triton  # noqa: E402, F401
 
 import flag_gems  # noqa: E402
-from flag_gems.experimental_ops.threshold import (  # noqa: E402
-    threshold as gems_threshold,
-)
-from flag_gems.experimental_ops.threshold import (  # noqa: E402
-    threshold_out as gems_threshold_out,
-)
+from flag_gems.experimental_ops.threshold import threshold as gems_threshold  # noqa: E402
+from flag_gems.experimental_ops.threshold import threshold_out as gems_threshold_out  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "../.."))
 

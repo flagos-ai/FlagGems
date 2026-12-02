@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from typing import Sequence
@@ -22,9 +8,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}')
 
 
 def _flatten_dim(shape: Sequence[int], dim: int):
@@ -55,7 +41,7 @@ def any_kernel_dim(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = (pid * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
     row_mask = rows < M
     row_offsets = rows * N
@@ -84,7 +70,7 @@ def any_kernel_dim_strided(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = rows.to(tl.int64)
     row_mask = rows < M
@@ -100,9 +86,7 @@ def any_kernel_dim_strided(
         col_mask = cols < N
         active = acc == 0
         mask = row_mask[:, None] & col_mask[None, :] & active[:, None]
-        vals = tl.load(
-            base_ptr[:, None] + cols[None, :] * STRIDE_REDUCE, mask=mask, other=0.0
-        )
+        vals = tl.load(base_ptr[:, None] + cols[None, :] * STRIDE_REDUCE, mask=mask, other=0.0)
         block_any = tl.max(vals != 0, axis=1).to(tl.int1)
         acc = acc | block_any
     tl.store(out + rows, acc, mask=row_mask)
@@ -117,7 +101,7 @@ def any_kernel_1(
     mid_size,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < n_elements
@@ -174,9 +158,7 @@ def any(inp):
     return out
 
 
-def triton_any_dim_strided(
-    inp: torch.Tensor, dim: int, keepdim: bool = False
-) -> torch.Tensor:
+def triton_any_dim_strided(inp: torch.Tensor, dim: int, keepdim: bool = False) -> torch.Tensor:
     dim = dim % inp.ndim
     shape = list(inp.shape)
     dim, n, inner, outer = _flatten_dim(shape, dim)
@@ -212,7 +194,7 @@ def triton_any_dim_strided(
 
 
 def any_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_MTHREADS ANY_DIM")
+    logger.debug("GEMS_MTHREADS ANY DIM")
     # shape = list(inp.shape)
     if dim is None:
         out = any(inp)
@@ -224,7 +206,7 @@ def any_dim(inp, dim=None, keepdim=False):
 
 
 def any_dims(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_MTHREADS ANY_DIMS")
+    logger.debug("GEMS_MTHREADS ANY DIMS")
 
     if dim is None or isinstance(dim, int):
         return any_dim(inp, dim=dim, keepdim=keepdim)

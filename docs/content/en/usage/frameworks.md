@@ -3,23 +3,6 @@ title: Integration with Frameworks
 weight: 60
 ---
 
-<!--
- Copyright 2026 FlagOS Contributors
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
-     http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
- -->
-
-
 # Integration with Popular Frameworks
 
 To help integrate *FlagGems* into real-world scenarios, we provide examples
@@ -68,12 +51,6 @@ files:
 [vLLM](https://github.com/vllm-project/vllm) is a high-throughput inference engine
 designed for serving large language models efficiently.
 It supports features like paged attention, continuous batching, and optimized memory management.
-
-> [!IMPORTANT]
-> **Repository Migration & Contribution Notice**
->
-> The vLLM-specific fused operators formerly in `src/flag_gems/deprecated/` have migrated to the dedicated [**FlagGems-vllm**](https://github.com/flagos-ai/FlagGems-vllm) repository.
-> Developers looking to optimize vLLM operators, introduce new vLLM custom kernels, or submit fixes are requested to **submit PRs and issues directly to [FlagGems-vllm](https://github.com/flagos-ai/FlagGems-vllm)**. FlagGems core repository focuses on universal ATen operators and standard neural network building blocks.
 
 *FlagGems* can be integrated into vLLM to replace both standard PyTorch (`aten`) operators
 and vLLM's internal custom kernels.
@@ -194,6 +171,6 @@ you may try enabling `flag_gems` globally with `flag_gems.enable()`.
 However, this approach is not thoroughly tested and may require additional validation
 based on your Megatron-LM version.
 
-We encourage community [contributions](../contribution/overview.md) —
+We encourage community [contributions](/FlagGems/contribution/overview/) —
 please consider open an issue or submit a PR to help us achieve a broader
 Megatron-LM integration.

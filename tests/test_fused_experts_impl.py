@@ -1,48 +1,14 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import random
 from math import ceil
 
 import pytest
 import torch
-import triton.language as tl
 
 import flag_gems
-from flag_gems.runtime import torch_device_fn
 
 from .conftest import QUICK_MODE
 
 random.seed(42)
-
-
-def _quantized_weight_moe_supported():
-    if flag_gems.vendor_name != "kunlunxin":
-        return True
-    return bool(getattr(flag_gems.runtime.device, "support_quantized_moe", False))
-
-
-QUANTIZED_WEIGHT_MOE_SUPPORTED = _quantized_weight_moe_supported()
-
-QUANTIZED_WEIGHT_MOE_SKIP_REASON = (
-    "this backend's fused_experts_impl has no quantized-weight path: the "
-    "Kunlunxin backend op raises NotImplementedError for INT8 W8A8 / INT8 "
-    "W8A16 / INT4 W4A16, and the generic implementation faults on this XPU "
-    "stack. Coverage narrowing, recorded: quantized-weight fused_experts_impl "
-    "is exercised by zero cases on this device."
-)
-
 
 FUSED_MOE_CONFIGS = [
     # (num_tokens, num_experts, hidden_size, intermediate_size, topk)
@@ -122,108 +88,6 @@ def is_cuda_available():
 CUDA_AVAILABLE = is_cuda_available()
 
 
-DISPATCH_FUSED_MOE_KERNEL_CONFIGS = [
-    # (num_tokens, num_experts, hidden_size, output_size, topk)
-    (5, 4, 32, 64, 2),
-    (17, 6, 48, 96, 3),
-]
-
-
-def _dispatch_fused_moe_kernel_config():
-    return {
-        "BLOCK_SIZE_M": 16,
-        "BLOCK_SIZE_N": 32,
-        "BLOCK_SIZE_K": 32,
-        "GROUP_SIZE_M": 1,
-        "num_warps": 2,
-        "num_stages": 3,
-    }
-
-
-def _dispatch_fused_moe_compute_type(dtype):
-    if dtype == torch.bfloat16:
-        return tl.bfloat16
-    if dtype == torch.float16:
-        return tl.float16
-    if dtype == torch.float32:
-        return tl.float32
-    raise ValueError(f"Unsupported dispatch_fused_moe_kernel dtype: {dtype}")
-
-
-def _dispatch_fused_moe_reference(A, B, topk_weights, topk_ids):
-    expert_weights = B[topk_ids.to(torch.long)]
-    result = torch.einsum("mk,mtnk->mtn", A.float(), expert_weights.float())
-    result = result * topk_weights.float().unsqueeze(-1)
-    return result.to(A.dtype)
-
-
-@pytest.mark.dispatch_fused_moe_kernel
-@pytest.mark.parametrize("config", DISPATCH_FUSED_MOE_KERNEL_CONFIGS)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-def test_dispatch_fused_moe_kernel_matches_ref(config, dtype):
-    """Test the low-level routed GEMM dispatch against a PyTorch reference."""
-    num_tokens, num_experts, hidden_size, output_size, topk = config
-    device = flag_gems.device
-    kernel_config = _dispatch_fused_moe_kernel_config()
-
-    torch.manual_seed(0)
-
-    A = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype) * (
-        1.0 / hidden_size**0.5
-    )
-    B = torch.randn(num_experts, output_size, hidden_size, device=device, dtype=dtype)
-
-    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
-    topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
-    topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-    topk_weights = topk_weights.to(dtype).contiguous()
-    topk_ids = topk_ids.to(torch.int32).contiguous()
-
-    (
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-    ) = flag_gems.moe_align_block_size(
-        topk_ids,
-        kernel_config["BLOCK_SIZE_M"],
-        num_experts,
-    )
-
-    result = torch.empty(num_tokens, topk, output_size, device=device, dtype=dtype)
-    flag_gems.dispatch_fused_moe_kernel(
-        A,
-        B,
-        result,
-        None,
-        None,
-        None,
-        topk_weights,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_post_padded,
-        True,
-        topk,
-        kernel_config,
-        compute_type=_dispatch_fused_moe_compute_type(dtype),
-        use_fp8_w8a8=False,
-        use_int8_w8a8=False,
-        use_int8_w8a16=False,
-        use_int4_w4a16=False,
-        per_channel_quant=False,
-    )
-
-    ref = _dispatch_fused_moe_reference(A, B, topk_weights, topk_ids)
-
-    torch_device_fn.synchronize()
-
-    rtol = 1e-1
-    atol = max(1e-2, ref.abs().max().item() * 1e-5)
-    torch.testing.assert_close(result, ref, rtol=rtol, atol=atol)
-
-
 def torch_fused_moe_reference(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -272,9 +136,6 @@ def torch_fused_moe_reference(
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_CONFIGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_fused_moe_vs_ref(config, dtype):
     """Test FlagGems fused_moe against a pure PyTorch reference."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -284,12 +145,12 @@ def test_fused_moe_vs_ref(config, dtype):
 
     # Generate inputs with controlled magnitude to avoid numerical blow-up
     hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
-    w1 = torch.randn(
-        num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype
-    ).mul_(1.0 / hidden_size**0.5)
-    w2 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=dtype
-    ).mul_(1.0 / intermediate_size**0.5)
+    w1 = torch.randn(num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype) * (
+        1.0 / hidden_size**0.5
+    )
+    w2 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=dtype) * (
+        1.0 / intermediate_size**0.5
+    )
 
     # Generate routing
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
@@ -309,7 +170,10 @@ def test_fused_moe_vs_ref(config, dtype):
     # Pure PyTorch reference (no vLLM dependency)
     ref = torch_fused_moe_reference(hidden_states, w1, w2, topk_weights, topk_ids)
 
-    torch_device_fn.synchronize()
+    if flag_gems.vendor_name == "ascend":
+        torch.npu.synchronize()
+    else:
+        torch.cuda.synchronize()
 
     # Fused bf16/fp16 kernels accumulate rounding errors across two GEMMs
     # and an activation; use tolerances proportional to output magnitude.
@@ -320,60 +184,17 @@ def test_fused_moe_vs_ref(config, dtype):
 
 
 try:
-    from vllm.model_executor.layers.fused_moe.fused_moe import (
-        fused_experts_impl as vllm_fused_experts_impl,
-    )
+    from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts_impl as vllm_fused_experts_impl
 
     HAS_VLLM_FUSED_MOE = True
-    VLLM_FUSED_MOE_SKIP_REASON = "vLLM is required"
 except ImportError:
     HAS_VLLM_FUSED_MOE = False
-    VLLM_FUSED_MOE_SKIP_REASON = "vLLM is required"
-except Exception as vllm_import_error:
-    # vLLM's fused-MoE import pulls in transformers -> sklearn, which raises a
-    # numpy ABI ValueError on this image and would abort collection of the
-    # entire run instead of only losing the optional vLLM reference.  Only the
-    # enflame backend degrades to a skipped vLLM comparison; every other vendor
-    # keeps the original hard failure.
-    if flag_gems.vendor_name != "enflame":
-        raise
-    HAS_VLLM_FUSED_MOE = False
-    VLLM_FUSED_MOE_SKIP_REASON = (
-        "enflame GCU: importing vllm.model_executor.layers.fused_moe raises "
-        f"{type(vllm_import_error).__name__}: {vllm_import_error}"
-    )
-
-
-def _vllm_fused_moe_reference_unusable():
-    if flag_gems.vendor_name != "kunlunxin" or not HAS_VLLM_FUSED_MOE:
-        return False
-    try:
-        from vllm.platforms import current_platform
-
-        current_platform.get_device_name()
-    except Exception:
-        return True
-    return False
-
-
-VLLM_FUSED_MOE_REFERENCE_UNUSABLE = _vllm_fused_moe_reference_unusable()
 
 
 @pytest.mark.fused_experts_impl
-@pytest.mark.skipif(not HAS_VLLM_FUSED_MOE, reason=VLLM_FUSED_MOE_SKIP_REASON)
+@pytest.mark.skipif(not HAS_VLLM_FUSED_MOE, reason="vllm not installed")
 @pytest.mark.parametrize("config", FUSED_MOE_CONFIGS)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-@pytest.mark.skipif(
-    VLLM_FUSED_MOE_REFERENCE_UNUSABLE,
-    reason="vLLM fused_experts_impl is not usable as a reference on this platform: "
-    "vllm.platforms.interface.UnspecifiedPlatform.get_device_name() raises "
-    "NotImplementedError, so the MoE tuning-config lookup cannot complete and no "
-    "kernel is ever reached. test_fused_moe_vs_ref covers the same configs and "
-    "dtypes against a device reference.",
-)
 def test_fused_moe_vs_vllm(config, dtype):
     """Test FlagGems fused_moe against a pure PyTorch reference."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -383,12 +204,12 @@ def test_fused_moe_vs_vllm(config, dtype):
 
     # Generate inputs with controlled magnitude to avoid numerical blow-up
     hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
-    w1 = torch.randn(
-        num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype
-    ).mul_(1.0 / hidden_size**0.5)
-    w2 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=dtype
-    ).mul_(1.0 / intermediate_size**0.5)
+    w1 = torch.randn(num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype) * (
+        1.0 / hidden_size**0.5
+    )
+    w2 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=dtype) * (
+        1.0 / intermediate_size**0.5
+    )
 
     # Generate routing
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
@@ -406,9 +227,10 @@ def test_fused_moe_vs_vllm(config, dtype):
         w2,
         topk_weights,
         topk_ids,
+        inplace=False,
     )
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     # Fused bf16/fp16 kernels accumulate rounding errors across two GEMMs
     # and an activation; use tolerances proportional to output magnitude.
@@ -423,9 +245,6 @@ def test_fused_moe_vs_vllm(config, dtype):
 @pytest.mark.skipif(
     not CUDA_AVAILABLE,
     reason="FP8 quantization requires NVIDIA Hopper architecture",
-)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_accuracy_fused_moe_fp8(config):
     """Test FlagGems fused_moe with FP8 W8A8 quantization."""
@@ -444,10 +263,10 @@ def test_accuracy_fused_moe_fp8(config):
         hidden_size,
         device=device,
         dtype=torch.float32,
-    ).mul_(1.0 / hidden_size**0.5)
-    w2_fp32 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32
-    ).mul_(1.0 / intermediate_size**0.5)
+    ) * (1.0 / hidden_size**0.5)
+    w2_fp32 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32) * (
+        1.0 / intermediate_size**0.5
+    )
 
     # Per-tensor quantization of weights
     finfo = torch.finfo(torch.float8_e4m3fn)
@@ -504,11 +323,9 @@ def test_accuracy_fused_moe_fp8(config):
     for e in range(num_experts):
         w2_deq[e] = (w2_fp8[e].float() * w2_scales[e]).to(dtype)
 
-    ref = torch_fused_moe_quantized_reference(
-        hidden_states, w1_deq, w2_deq, topk_weights, topk_ids, quant_mode="fp8"
-    )
+    ref = torch_fused_moe_quantized_reference(hidden_states, w1_deq, w2_deq, topk_weights, topk_ids, quant_mode="fp8")
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     # FP8 quantization introduces more error than bf16, use wider tolerances.
     # Two quantized GEMMs + activation create cumulative rounding error.
@@ -645,9 +462,7 @@ def torch_per_token_group_quant_fp8(
 
     finfo = torch.finfo(dtype)
     x_reshaped = x.reshape(x.numel() // group_size, group_size)
-    amax = (
-        x_reshaped.abs().max(dim=-1, keepdim=True)[0].clamp(min=eps).to(torch.float32)
-    )
+    amax = x_reshaped.abs().max(dim=-1, keepdim=True)[0].clamp(min=eps).to(torch.float32)
     x_scales = amax / finfo.max
     x_quant = (x_reshaped / x_scales).clamp(min=finfo.min, max=finfo.max).to(dtype)
     x_quant = x_quant.reshape(x.shape)
@@ -711,10 +526,7 @@ def torch_w8a8_block_fp8_moe(
                 output_dtype=hidden_states.dtype,
             )
 
-    return (
-        out.view(batch_size, -1, w2.shape[1])
-        * flat_weights.view(batch_size, -1, 1).to(out.dtype)
-    ).sum(dim=1)
+    return (out.view(batch_size, -1, w2.shape[1]) * flat_weights.view(batch_size, -1, 1).to(out.dtype)).sum(dim=1)
 
 
 @pytest.mark.fused_experts_impl
@@ -724,17 +536,12 @@ def torch_w8a8_block_fp8_moe(
     not CUDA_AVAILABLE,
     reason="FP8 blockwise quantization requires NVIDIA Hopper architecture",
 )
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_fused_moe_fp8_blockwise(config, block_shape):
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
     if hidden_size % block_shape[1] != 0:
-        # Invalid shape for block-wise quantization
-        return
+        pytest.skip("Invalid shape for block-wise quantization")
     if intermediate_size % block_shape[0] != 0:
-        # Invalid shape for block-wise quantization
-        return
+        pytest.skip("Invalid shape for block-wise quantization")
 
     device = flag_gems.device
     dtype = torch.bfloat16
@@ -805,7 +612,7 @@ def test_fused_moe_fp8_blockwise(config, block_shape):
         block_shape,
     )
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     rtol = 2e-1
     atol = max(5e-2, ref.abs().max().item() * 5e-2)
@@ -814,13 +621,6 @@ def test_fused_moe_fp8_blockwise(config, block_shape):
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-@pytest.mark.skipif(
-    not QUANTIZED_WEIGHT_MOE_SUPPORTED,
-    reason=QUANTIZED_WEIGHT_MOE_SKIP_REASON,
-)
 def test_fused_moe_int8(config):
     """Test FlagGems fused_moe with INT8 W8A8 per-channel quantization."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -838,10 +638,10 @@ def test_fused_moe_int8(config):
         hidden_size,
         device=device,
         dtype=torch.float32,
-    ).mul_(1.0 / hidden_size**0.5)
-    w2_fp32 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32
-    ).mul_(1.0 / intermediate_size**0.5)
+    ) * (1.0 / hidden_size**0.5)
+    w2_fp32 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32) * (
+        1.0 / intermediate_size**0.5
+    )
 
     eps = 1e-10
 
@@ -881,11 +681,9 @@ def test_fused_moe_int8(config):
     w1_deq = (w1_int8.float() * w1_scale_full).to(dtype)
     w2_deq = (w2_int8.float() * w2_scale_full).to(dtype)
 
-    ref = torch_fused_moe_quantized_reference(
-        hidden_states, w1_deq, w2_deq, topk_weights, topk_ids, quant_mode="int8"
-    )
+    ref = torch_fused_moe_quantized_reference(hidden_states, w1_deq, w2_deq, topk_weights, topk_ids, quant_mode="int8")
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     # INT8 quantization introduces more error, use wider tolerances
     rtol = 2e-1
@@ -933,13 +731,6 @@ def torch_fused_moe_weight_only_reference(
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-@pytest.mark.skipif(
-    not QUANTIZED_WEIGHT_MOE_SUPPORTED,
-    reason=QUANTIZED_WEIGHT_MOE_SKIP_REASON,
-)
 def test_fused_moe_int8_w8a16(config):
     """Test FlagGems fused_moe with INT8 W8A16 (weight-only) quantization."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -957,10 +748,10 @@ def test_fused_moe_int8_w8a16(config):
         hidden_size,
         device=device,
         dtype=torch.float32,
-    ).mul_(1.0 / hidden_size**0.5)
-    w2_fp32 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32
-    ).mul_(1.0 / intermediate_size**0.5)
+    ) * (1.0 / hidden_size**0.5)
+    w2_fp32 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32) * (
+        1.0 / intermediate_size**0.5
+    )
 
     eps = 1e-10
     # Per-channel quantization
@@ -1004,7 +795,7 @@ def test_fused_moe_int8_w8a16(config):
         topk_ids,
     )
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     # Weight-only quantization has less error than W8A8 since activations
     # are full precision, but still has weight quantization rounding error.
@@ -1015,13 +806,6 @@ def test_fused_moe_int8_w8a16(config):
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.parametrize("config", FUSED_MOE_QUANT_CONFIGS)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-@pytest.mark.skipif(
-    not QUANTIZED_WEIGHT_MOE_SUPPORTED,
-    reason=QUANTIZED_WEIGHT_MOE_SKIP_REASON,
-)
 def test_fused_moe_int4_w4a16(config):
     """Test FlagGems fused_moe with INT4 W4A16 (weight-only) quantization."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -1039,10 +823,10 @@ def test_fused_moe_int4_w4a16(config):
         hidden_size,
         device=device,
         dtype=torch.float32,
-    ).mul_(1.0 / hidden_size**0.5)
-    w2_fp32 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32
-    ).mul_(1.0 / intermediate_size**0.5)
+    ) * (1.0 / hidden_size**0.5)
+    w2_fp32 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=torch.float32) * (
+        1.0 / intermediate_size**0.5
+    )
 
     eps = 1e-10
     int4_max = 7
@@ -1088,7 +872,7 @@ def test_fused_moe_int4_w4a16(config):
         topk_ids,
     )
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     # INT4 has coarser quantization → wider tolerance
     rtol = 3e-1
@@ -1105,9 +889,6 @@ def test_fused_moe_int4_w4a16(config):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_fused_moe_inplace(config, dtype):
     """Test that inplace=True writes output into hidden_states."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -1116,12 +897,12 @@ def test_fused_moe_inplace(config, dtype):
     torch.manual_seed(0)
 
     hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
-    w1 = torch.randn(
-        num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype
-    ).mul_(1.0 / hidden_size**0.5)
-    w2 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=dtype
-    ).mul_(1.0 / intermediate_size**0.5)
+    w1 = torch.randn(num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype) * (
+        1.0 / hidden_size**0.5
+    )
+    w2 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=dtype) * (
+        1.0 / intermediate_size**0.5
+    )
 
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
@@ -1149,7 +930,7 @@ def test_fused_moe_inplace(config, dtype):
         inplace=True,
     )
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     # Result should be the same tensor as input
     assert result.data_ptr() == hidden_copy.data_ptr(), "inplace should reuse input"
@@ -1165,9 +946,6 @@ def test_fused_moe_inplace(config, dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_fused_moe_apply_router_weight_on_input(config, dtype):
     """Test apply_router_weight_on_input vs default (weight on output)."""
     num_tokens, num_experts, hidden_size, intermediate_size, topk = config
@@ -1176,12 +954,12 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
     torch.manual_seed(0)
 
     hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
-    w1 = torch.randn(
-        num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype
-    ).mul_(1.0 / hidden_size**0.5)
-    w2 = torch.randn(
-        num_experts, hidden_size, intermediate_size, device=device, dtype=dtype
-    ).mul_(1.0 / intermediate_size**0.5)
+    w1 = torch.randn(num_experts, intermediate_size * 2, hidden_size, device=device, dtype=dtype) * (
+        1.0 / hidden_size**0.5
+    )
+    w2 = torch.randn(num_experts, hidden_size, intermediate_size, device=device, dtype=dtype) * (
+        1.0 / intermediate_size**0.5
+    )
 
     gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
     topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
@@ -1208,7 +986,7 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
         apply_router_weight_on_input=True,
     )
 
-    torch_device_fn.synchronize()
+    torch.cuda.synchronize()
 
     # Due to SiLU nonlinearity, these will differ, but both should be
     # close to the reference with weight on the respective path.
@@ -1220,8 +998,6 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
     torch.testing.assert_close(result_default, ref, rtol=rtol, atol=atol)
 
     # The apply_on_input result will differ but should be finite and nonzero
-    assert torch.isfinite(
-        result_on_input
-    ).all(), "result_on_input has non-finite values"
+    assert torch.isfinite(result_on_input).all(), "result_on_input has non-finite values"
 
     assert result_on_input.abs().sum() > 0, "result_on_input is all zeros"

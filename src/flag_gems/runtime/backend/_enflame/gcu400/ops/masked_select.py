@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -67,9 +53,7 @@ def mask_part_sum_kernel(
         part_sums = tl.load(part_sums_ptr + tl.arange(0, NP_BLOCK), mask=mask)
         final_sum = tl.sum(part_sums, axis=0)
         pre_sums = tl.cumsum(part_sums, axis=0)
-        tl.store(
-            part_sums_ptr + tl.arange(0, NP_BLOCK), pre_sums - part_sums, mask=mask
-        )
+        tl.store(part_sums_ptr + tl.arange(0, NP_BLOCK), pre_sums - part_sums, mask=mask)
         tl.store(part_sums_ptr + np, final_sum)
 
 
@@ -109,14 +93,12 @@ def write_back_kernel(
     select_ints = select_mask.to(tl.constexpr(part_sums_ptr.dtype.element_ty))
     out_ptr += advance
     pre_sums = tl.cumsum(select_ints, axis=0) - 1
-    tl.store(out_ptr + pre_sums, inp, mask=(offset < N) & select_mask)
+    tl.store(out_ptr + pre_sums, inp, mask=offset < N and select_mask)
 
 
 @libentry()
 @triton.jit
-def masked_select_single_pass_kernel(
-    inp_ptr, mask_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr
-):
+def masked_select_single_pass_kernel(inp_ptr, mask_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp = tl.load(inp_ptr + offsets, mask=offsets < N)
@@ -124,7 +106,7 @@ def masked_select_single_pass_kernel(
     mask_ints = mask.to(tl.int32)
     out_offsets = tl.cumsum(mask_ints, axis=0) - 1
 
-    tl.store(out_ptr + out_offsets, inp, mask=(offsets < N) & mask)
+    tl.store(out_ptr + out_offsets, inp, mask=offsets < N and mask)
 
 
 @libentry()
@@ -137,14 +119,12 @@ def masked_select_out_size(mask_ptr, out_size_ptr, N: tl.constexpr):
 
 
 def masked_select(inp, mask):
-    logger.debug("GEMS_ENFLAME MASKED_SELECT")
+    logger.debug("GEMS MASKED SELECT")
 
     inp_shape = tuple(inp.shape)
     mask_shape = tuple(mask.shape)
 
-    assert broadcastable(
-        inp_shape, mask_shape
-    ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
+    assert broadcastable(inp_shape, mask_shape), "The shapes of the `mask` and the `input` tensor must be broadcastable"
     inp, mask = torch.broadcast_tensors(inp, mask)
 
     inp = inp.contiguous()
@@ -160,9 +140,7 @@ def masked_select(inp, mask):
             masked_select_out_size[(1,)](mask, out_size, N)
         out = torch.empty(out_size, dtype=inp.dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
-            masked_select_single_pass_kernel[(1,)](
-                inp, mask, out, N, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps
-            )
+            masked_select_single_pass_kernel[(1,)](inp, mask, out, N, BLOCK_SIZE=BLOCK_SIZE, num_warps=num_warps)
         return out
 
     # max degree of parallelism

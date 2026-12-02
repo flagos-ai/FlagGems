@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -20,9 +6,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
 
 rsqrt = tl_extra_shim.rsqrt
 
@@ -43,7 +29,7 @@ def group_norm_backward_kernel(
     BLOCK_GROUP_SIZE: tl.constexpr,
     BLOCK_HW_SIZE: tl.constexpr = 128,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     group = pid % num_groups
     num_elements = group_size * HW
 
@@ -110,7 +96,7 @@ def weight_bias_backward_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_HW: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     group = pid // group_size
     n_offset = tl.arange(0, BLOCK_N)
     mr_mask = n_offset < N
@@ -200,9 +186,7 @@ def group_norm_kernel(
                 channel_offset = group_start_channel + c_idx
                 # 连续访问HW维度的数据
                 base_offset = batch_offset + channel_offset * HW + hw_offsets
-                X_vals = tl.load(X + base_offset, mask=hw_mask, other=0.0).to(
-                    tl.float32
-                )
+                X_vals = tl.load(X + base_offset, mask=hw_mask, other=0.0).to(tl.float32)
                 X_sum += tl.sum(X_vals)
 
     mean = X_sum / num_elements
@@ -217,9 +201,7 @@ def group_norm_kernel(
             if c_idx < group_size and (group_start_channel + c_idx) < C:
                 channel_offset = group_start_channel + c_idx
                 base_offset = batch_offset + channel_offset * HW + hw_offsets
-                X_vals = tl.load(X + base_offset, mask=hw_mask, other=mean).to(
-                    tl.float32
-                )
+                X_vals = tl.load(X + base_offset, mask=hw_mask, other=mean).to(tl.float32)
                 x_centered = X_vals - mean
                 X_var_sum += tl.sum(x_centered * x_centered)
 
@@ -237,9 +219,7 @@ def group_norm_kernel(
                 base_offset = batch_offset + channel_offset * HW + hw_offsets
 
                 # 加载数据
-                X_vals = tl.load(X + base_offset, mask=hw_mask, other=0.0).to(
-                    tl.float32
-                )
+                X_vals = tl.load(X + base_offset, mask=hw_mask, other=0.0).to(tl.float32)
 
                 # 归一化并应用仿射变换
                 x_normalized = (X_vals - mean) * rstd
@@ -260,7 +240,7 @@ def group_norm_kernel(
 
 
 def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
-    logger.debug("GEMS_ASCEND GROUP_NORM")
+    logger.debug("ASCEND GEMS GROUPNORM FORWARD")
     group_size = triton.cdiv(C, group)
     input = input.contiguous()
     weight = None if weight is None else weight.contiguous()
@@ -290,10 +270,8 @@ def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
     return y, mean, rstd
 
 
-def group_norm_backward(
-    grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
-):
-    logger.debug("GEMS_ASCEND GROUP_NORM_BACKWARD")
+def group_norm_backward(grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask):
+    logger.debug("ASCEND GEMS GROUPNORM BACKWARD")
     grad_out = grad_out.contiguous()
     input = input.contiguous()
     mean = mean.contiguous()

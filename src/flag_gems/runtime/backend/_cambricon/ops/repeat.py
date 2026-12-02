@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -27,7 +13,7 @@ from flag_gems.utils.code_utils import IndentedBuffer
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 # --------------------------- repeat wrapper genration -----------------------------------
@@ -79,10 +65,10 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("from flag_gems.runtime import torch_device_fn")
     code.writeline("from flag_gems.utils.shape_utils import volume")
     code.writeline("from flag_gems.utils import libentry")
-    code.writeline("from flag_gems.runtime.backend import _state")
-    code.writeline("MAX_GRID_SIZE_X = _state.vendor_module.MAX_GRID_SIZE_X")
+    code.writeline("from flag_gems.runtime.backend import vendor_module")
+    code.writeline("MAX_GRID_SIZE_X = vendor_module.MAX_GRID_SIZE_X")
     code.writeline("from flag_gems.utils.type_utils import type_promotion")
-    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
     code.newline()
     code.newline()
     return code
@@ -105,10 +91,8 @@ def generate_functional_repeat_wrapper(
         code.writeline("sizes_shape = list(sizes)")
         code.newline()
 
-        code.writeline(
-            "assert(sizes_rank >= in0_rank), \
-                'Number of dimensions of repeat dims can not be smaller than number of dimensions of tensor'"
-        )
+        code.writeline("assert(sizes_rank >= in0_rank), \
+                'Number of dimensions of repeat dims can not be smaller than number of dimensions of tensor'")
         code.writeline("if (sizes_rank > in0_rank): ")
         with code.indent():
             code.writeline("diff = sizes_rank - in0_rank")
@@ -128,19 +112,14 @@ def generate_functional_repeat_wrapper(
                 code.writeline("is_empty = True")
             code.writeline("out_shape.append(in0_shape[i] * sizes_shape[i])")
         code.newline()
-        code.writeline(
-            "out0 = torch.empty(out_shape, device=in0.device, dtype=in0.dtype)"
-        )
+        code.writeline("out0 = torch.empty(out_shape, device=in0.device, dtype=in0.dtype)")
 
         code.writeline("in0 = in0.reshape(in0_shape)")
         code.writeline("if not is_empty: ")
         with code.indent():
             # call destination_passing_func
             output_names: str = output_ref_for_wrapper()
-            call_str = (
-                f"{output_names} = {destination_passing_func_name}"
-                f"({parameter_ref_for_wrapper()})"
-            )
+            call_str = f"{output_names} = {destination_passing_func_name}" f"({parameter_ref_for_wrapper()})"
             code.writeline(call_str)
 
         return_str = "return out0"
@@ -172,12 +151,8 @@ def generate_destination_passing_repeat_wrapper(
         if rank > 0:
             code.writeline("tile_size = min(512, triton.next_power_of_2(num_tasks))")
             code.writeline("num_warps = 4")
-            code.writeline(
-                "num_ctas = min(MAX_GRID_SIZE_X//num_warps, triton.cdiv(num_tasks, tile_size))"
-            )
-            code.writeline(
-                "tiles_per_cta = triton.cdiv(num_tasks, tile_size * num_ctas)"
-            )
+            code.writeline("num_ctas = min(MAX_GRID_SIZE_X//num_warps, triton.cdiv(num_tasks, tile_size))")
+            code.writeline("tiles_per_cta = triton.cdiv(num_tasks, tile_size * num_ctas)")
         else:
             code.writeline("num_warps = 1")
             code.writeline("num_ctas = 1")
@@ -256,28 +231,26 @@ def generate_repeat_kernel(
         # only add this arguments when rank > 0
         if rank > 0:
             # strides for inputs
-            stride_args = ", ".join(f"in0_stride{j}: tl.int64" for j in range(rank))
+            stride_args = ", ".join(f"in0_stride{j}: int" for j in range(rank))
             code.writeline(f"{stride_args}, # strides for in0")
 
             # strides for outputs
-            stride_args = ", ".join(f"out0_stride{j}: tl.int64" for j in range(rank))
+            stride_args = ", ".join(f"out0_stride{j}: int" for j in range(rank))
             code.writeline(f"{stride_args}, # strides for out0")
 
             # task space, used to reconstruct multi index
-            task_space_args = ", ".join(f"s{i}: tl.int64" for i in range(rank))
+            task_space_args = ", ".join(f"s{i}: int" for i in range(rank))
             code.writeline(f"{task_space_args}, # task_space")
 
-            task_space_args2 = ", ".join(f"in_s{i}: tl.int64" for i in range(rank))
-            code.writeline(
-                f"{task_space_args2}, # task_space2 used when input and output tensor has different shape"
-            )
+            task_space_args2 = ", ".join(f"in_s{i}: int" for i in range(rank))
+            code.writeline(f"{task_space_args2}, # task_space2 used when input and output tensor has different shape")
 
             # number of tasks, used to compute mask
-            code.writeline("num_tasks: tl.int64,")
+            code.writeline("num_tasks: int,")
 
         # tile size & tiles_per_cta, gsl style
         if rank > 0:
-            code.writeline("tiles_per_cta: tl.int64,")
+            code.writeline("tiles_per_cta,")
 
             code.writeline("tile_size: tl.constexpr,")
 
@@ -320,9 +293,7 @@ def generate_repeat_kernel(
 
             # loads
             code.writeline("# loads")
-            ptrs_expr: str = " + ".join(
-                f"(i{j} % in_s{j}) * in{i}_stride{j}" for j in range(rank)
-            )
+            ptrs_expr: str = " + ".join(f"(i{j} % in_s{j}) * in{i}_stride{j}" for j in range(rank))
             ptrs_expr: str = f"in0_ptr + {ptrs_expr}"
             load_stmt: str = f"in0 = tl.load({ptrs_expr}, mask=mask)"
             code.writeline(load_stmt)
@@ -340,6 +311,7 @@ def generate_repeat_kernel(
             store_stmt: str = f"tl.store({ptrs_expr}, out0, mask=mask)"
             code.writeline(store_stmt)
 
+        # https://developer.nvidia.com/blog/cuda-pro-tip-write-flexible-kernels-grid-stride-loops/
         code.writeline("else: # grid-stride-loop style kernel")
         with code.indent():
             code.writeline("for j in range(0, tiles_per_cta):")
@@ -365,9 +337,7 @@ def generate_repeat_kernel(
 
                 # loads
                 code.writeline("# loads")
-                ptrs_expr: str = " + ".join(
-                    f"(i{j} % in_s{j}) * in{i}_stride{j}" for j in range(rank)
-                )
+                ptrs_expr: str = " + ".join(f"(i{j} % in_s{j}) * in{i}_stride{j}" for j in range(rank))
                 ptrs_expr: str = f"in0_ptr + {ptrs_expr}"
                 load_stmt: str = f"in0 = tl.load({ptrs_expr}, mask=mask)"
                 code.writeline(load_stmt)
@@ -380,9 +350,7 @@ def generate_repeat_kernel(
 
                 # stores
                 code.writeline("# stores")
-                ptrs_expr: str = " + ".join(
-                    f"i{j} * out0_stride{j}" for j in range(rank)
-                )
+                ptrs_expr: str = " + ".join(f"i{j} * out0_stride{j}" for j in range(rank))
                 ptrs_expr: str = f"out0_ptr + {ptrs_expr}"
                 store_stmt: str = f"tl.store({ptrs_expr}, out0, mask=mask)"
                 code.writeline(store_stmt)
@@ -399,12 +367,8 @@ def generate_code(
 ) -> IndentedBuffer:
     # the only runtime determined factor is the rank of the task space
     code = generate_imports(code)
-    code = generate_functional_repeat_wrapper(
-        wrapper_name, destination_passing_func_name, code
-    )
-    code = generate_destination_passing_repeat_wrapper(
-        rank, destination_passing_func_name, kernel_name, code
-    )
+    code = generate_functional_repeat_wrapper(wrapper_name, destination_passing_func_name, code)
+    code = generate_destination_passing_repeat_wrapper(rank, destination_passing_func_name, kernel_name, code)
     code = generate_repeat_kernel(rank, kernel_name, code)
     return code
 
@@ -459,6 +423,7 @@ class RepeatFunction:
 _repeat_func = RepeatFunction()
 
 
+@libentry()
 @triton.autotune(
     configs=[
         triton.Config({"BLOCK_C": 2**n}, num_stages=s, num_warps=w)
@@ -468,12 +433,11 @@ _repeat_func = RepeatFunction()
     ],
     key=["C"],
 )
-@libentry()
 @triton.jit
 def repeat_2d_kernel(
     inp_ptr,
     out_ptr,
-    N: tl.int64,
+    N,
     C: tl.constexpr,
     repeat_N: tl.constexpr,
     repeat_C: tl.constexpr,
@@ -489,12 +453,7 @@ def repeat_2d_kernel(
             repeat_inp = inp.broadcast_to(repeat_C, C).reshape(repeat_C * C)
             out_offset_c = tl.arange(0, repeat_C * C)
             for n_idx in range(0, repeat_N):
-                out_ptrs = (
-                    out_ptr
-                    + N * n_idx * repeat_C * C
-                    + batch_idx * repeat_C * C
-                    + out_offset_c
-                )
+                out_ptrs = out_ptr + N * n_idx * repeat_C * C + batch_idx * repeat_C * C + out_offset_c
                 tl.store(out_ptrs, repeat_inp)
         else:
             for off in range(0, C, BLOCK_C):
@@ -504,13 +463,7 @@ def repeat_2d_kernel(
                 inp = tl.load(inp_ptrs, mask=inp_mask, other=0)
                 for c_idx in range(0, repeat_C):
                     for n_idx in range(0, repeat_N):
-                        out_ptrs = (
-                            out_ptr
-                            + N * n_idx * repeat_C * C
-                            + batch_idx * repeat_C * C
-                            + c_idx * C
-                            + offset_c
-                        )
+                        out_ptrs = out_ptr + N * n_idx * repeat_C * C + batch_idx * repeat_C * C + c_idx * C + offset_c
                         tl.store(out_ptrs, inp, mask=inp_mask)
 
 
@@ -537,9 +490,7 @@ def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
         out = torch.empty(out_shape, device=inp.device, dtype=inp.dtype)
         if is_empty:
             return out
-        repeat_2d_kernel[(TOTAL_CORE_NUM,)](
-            inp.contiguous(), out, N, C, repeat_N, repeat_C
-        )
+        repeat_2d_kernel[(TOTAL_CORE_NUM,)](inp.contiguous(), out, N, C, repeat_N, repeat_C)
         return out
 
     out = _repeat_func(inp, sizes)

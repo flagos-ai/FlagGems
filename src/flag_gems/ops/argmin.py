@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -22,7 +8,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max
 
 logger = logging.getLogger(__name__)
@@ -37,7 +23,7 @@ def argmin_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
@@ -87,7 +73,7 @@ def argmin_kernel_opt_k1(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     dtype = inp.type.element_ty
@@ -98,12 +84,10 @@ def argmin_kernel_opt_k1(
     argmin_vals = tl.full([BLOCK_M], dtype=tl.int64, value=0)
     for start_n in range(0, N, BLOCK_N):
         n_offset = start_n + tl.arange(0, BLOCK_N)
-        offset = m_offset[:, None].to(tl.int64) * N + n_offset[None, :].to(tl.int64)
+        offset = m_offset[:, None] * N + n_offset[None, :]
         inp_vals = tl.load(inp + offset, mask=True)
 
-        local_min, local_argmin = tl.min(
-            inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
-        )
+        local_min, local_argmin = tl.min(inp_vals, 1, return_indices=True, return_indices_tie_break_left=True)
         update = local_min < min_vals
         min_vals = tl.where(update, local_min, min_vals)
         argmin_vals = tl.where(update, start_n + local_argmin, argmin_vals)
@@ -113,9 +97,7 @@ def argmin_kernel_opt_k1(
 
 
 @libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("argmin_split_k"), key=["M", "N", "K"]
-)
+@triton.autotune(configs=runtime.get_tuned_config("argmin_split_k"), key=["M", "N", "K"])
 @triton.jit
 def argmin_split_K_kernel_merged(
     inp,
@@ -128,8 +110,8 @@ def argmin_split_K_kernel_merged(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
 
     m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]  # (BLOCK_M, 1)
     k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)[None, :]  # (1, BLOCK_K)
@@ -148,9 +130,7 @@ def argmin_split_K_kernel_merged(
         n = start_n + tl.arange(0, BLOCK_N)
         n_mask = n < N
 
-        offset = (
-            m.to(tl.int64) * N * K + n[:, None, None].to(tl.int64) * K + k.to(tl.int64)
-        )
+        offset = m * N * K + n[:, None, None] * K + k[None, :, :]
 
         inp_vals = tl.load(
             inp + offset,
@@ -159,16 +139,14 @@ def argmin_split_K_kernel_merged(
         )
         inp_vals = inp_vals.to(compute_dtype)
 
-        local_min, local_argmin = tl.min(
-            inp_vals, 0, return_indices=True, return_indices_tie_break_left=True
-        )
+        local_min, local_argmin = tl.min(inp_vals, 0, return_indices=True, return_indices_tie_break_left=True)
         local_argmin += start_n
 
         mask = local_min < global_min
         global_min = tl.where(mask, local_min, global_min)
         global_argmin = tl.where(mask, local_argmin, global_argmin)
 
-    out_offset = m.to(tl.int64) * K + k.to(tl.int64)  # (BLOCK_M, BLOCK_K)
+    out_offset = m * K + k  # (BLOCK_M, BLOCK_K)
     tl.store(out_index + out_offset, global_argmin, mask=mk_mask)
 
 
@@ -185,8 +163,8 @@ def argmin_kernel(
     BLOCK_N: tl.constexpr,
 ):
     # set offset
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     dtype = inp.type.element_ty
@@ -196,18 +174,12 @@ def argmin_kernel(
     argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
     for start_n in range(0, N, BLOCK_N):
         n_offset = start_n + tl.arange(0, BLOCK_N)
-        offset = (
-            m_offset[:, None].to(tl.int64) * N * K
-            + n_offset[None, :].to(tl.int64) * K
-            + pid_k
-        )
+        offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
         mask = m_offset[:, None] < M and n_offset[None, :] < N
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
         # tl.bfloat is promoted to tl.float32 by tl.min
-        local_min, local_argmin = tl.min(
-            inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
-        )
+        local_min, local_argmin = tl.min(inp_vals, 1, return_indices=True, return_indices_tie_break_left=True)
         # if return indices is not supported, call a tl.argmin in addition
         # local_argmin = tl.argmin(inp_vals, 1)
         update = local_min < min_values

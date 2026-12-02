@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -23,7 +9,7 @@ from flag_gems.utils.limits import get_dtype_min
 
 from ..utils import MAX_GRID_SIZE_X, MAX_GRID_SIZE_Y
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 def max_pool2d_output_size(
@@ -53,6 +39,7 @@ def limit_grid(grid_0, grid_1):
     return min(grid_0, grid_0_ub), min(grid_1, grid_1_ub)
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config({"BLOCK_H": 16, "BLOCK_W": 16}, num_stages=4, num_warps=4),
@@ -67,7 +54,6 @@ def limit_grid(grid_0, grid_1):
     warmup=5,
     rep=10,
 )
-@libentry()
 @triton.jit
 def max_pool2d_forward_kernel(
     input_ptr,
@@ -124,47 +110,32 @@ def max_pool2d_forward_kernel(
 
             for kh in tl.static_range(0, kernel_h):
                 for kw in tl.static_range(0, kernel_w):
-                    h_in = (
-                        h_out_offsets[:, None] * stride_h - padding_h + kh * dilation_h
-                    )
-                    w_in = (
-                        w_out_offsets[None, :] * stride_w - padding_w + kw * dilation_w
-                    )
+                    h_in = h_out_offsets[:, None] * stride_h - padding_h + kh * dilation_h
+                    w_in = w_out_offsets[None, :] * stride_w - padding_w + kw * dilation_w
                     in_mask = (h_in >= 0) & (h_in < in_h) & (w_in >= 0) & (w_in < in_w)
                     input_offset = h_in * in_stride_h + w_in * in_stride_w
-                    current_val = tl.load(
-                        input_base_ptr + input_offset, mask=in_mask, other=min_val
-                    )
+                    current_val = tl.load(input_base_ptr + input_offset, mask=in_mask, other=min_val)
                     current_idx = h_in * in_w + w_in
 
                     is_new_max = current_val > max_val_acc
                     max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
-                    max_idx_acc = tl.where(
-                        is_new_max & in_mask, current_idx, max_idx_acc
-                    )
+                    max_idx_acc = tl.where(is_new_max & in_mask, current_idx, max_idx_acc)
 
             out_base_ptr = output_ptr + pid_nc * out_h * out_w
             indices_base_ptr = indices_ptr + pid_nc * out_h * out_w
             out_h_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
             out_w_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
-            output_block_ptr = (
-                out_base_ptr + out_h_offsets[:, None] * out_w + out_w_offsets[None, :]
-            )
-            indices_block_ptr = (
-                indices_base_ptr
-                + out_h_offsets[:, None] * out_w
-                + out_w_offsets[None, :]
-            )
+            output_block_ptr = out_base_ptr + out_h_offsets[:, None] * out_w + out_w_offsets[None, :]
+            indices_block_ptr = indices_base_ptr + out_h_offsets[:, None] * out_w + out_w_offsets[None, :]
 
-            out_mask = (out_h_offsets[:, None] < out_h) & (
-                out_w_offsets[None, :] < out_w
-            )
+            out_mask = (out_h_offsets[:, None] < out_h) & (out_w_offsets[None, :] < out_w)
             tl.store(output_block_ptr, max_val_acc, mask=out_mask)
             tl.store(indices_block_ptr, max_idx_acc, mask=out_mask)
             pid_hw += grid_1
         pid_nc += grid_0
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config({"BLOCK_IN_H": 16, "BLOCK_IN_W": 32}, num_warps=1, num_stages=0),
@@ -185,7 +156,6 @@ def max_pool2d_forward_kernel(
     warmup=5,
     rep=10,
 )
-@libentry()
 @triton.jit
 def max_pool2d_backward_kernel(
     grad_output_ptr,
@@ -229,9 +199,7 @@ def max_pool2d_backward_kernel(
             h_in_offsets = h_block_idx * BLOCK_IN_H + tl.arange(0, BLOCK_IN_H)
             w_in_offsets = w_block_idx * BLOCK_IN_W + tl.arange(0, BLOCK_IN_W)
 
-            current_input_flat_idx = (
-                h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
-            )
+            current_input_flat_idx = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
             grad_acc = tl.zeros((BLOCK_IN_H, BLOCK_IN_W), dtype=tl.float32)
 
             indices_base_ptr = indices_ptr + nc_idx * out_stride_nc
@@ -242,36 +210,26 @@ def max_pool2d_backward_kernel(
                     numerator_h = h_in_offsets[:, None] + padding_h - kh * dilation_h
                     numerator_w = w_in_offsets[None, :] + padding_w - kw * dilation_w
 
-                    valid_map_mask = (numerator_h % stride_h == 0) & (
-                        numerator_w % stride_w == 0
-                    )
+                    valid_map_mask = (numerator_h % stride_h == 0) & (numerator_w % stride_w == 0)
                     h_out = numerator_h // stride_h
                     w_out = numerator_w // stride_w
-                    out_bounds_mask = (
-                        (h_out >= 0) & (h_out < out_h) & (w_out >= 0) & (w_out < out_w)
-                    )
+                    out_bounds_mask = (h_out >= 0) & (h_out < out_h) & (w_out >= 0) & (w_out < out_w)
                     load_mask = valid_map_mask & out_bounds_mask
 
                     safe_h_out = tl.where(load_mask, h_out, 0)
                     safe_w_out = tl.where(load_mask, w_out, 0)
                     out_offsets = safe_h_out * out_stride_h + safe_w_out
 
-                    indices_block = tl.load(
-                        indices_base_ptr + out_offsets, mask=load_mask, other=-1
-                    )
+                    indices_block = tl.load(indices_base_ptr + out_offsets, mask=load_mask, other=-1)
                     match_mask = indices_block == current_input_flat_idx
 
-                    grad_block = tl.load(
-                        grad_output_base_ptr + out_offsets, mask=match_mask, other=0.0
-                    )
+                    grad_block = tl.load(grad_output_base_ptr + out_offsets, mask=match_mask, other=0.0)
                     grad_acc += grad_block
 
             grad_input_base_ptr = grad_input_ptr + nc_idx * in_h * in_w
             grad_input_offsets = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
             store_mask = (h_in_offsets[:, None] < in_h) & (w_in_offsets[None, :] < in_w)
-            tl.store(
-                grad_input_base_ptr + grad_input_offsets, grad_acc, mask=store_mask
-            )
+            tl.store(grad_input_base_ptr + grad_input_offsets, grad_acc, mask=store_mask)
             pid_hw += grid_1
         nc_idx += grid_0
 
@@ -292,17 +250,11 @@ def _parse_pool_params(kernel_size, stride, padding, dilation):
     dilation_h, dilation_w = _parse_param(dilation, "dilation", default=(1, 1))
 
     if stride_h <= 0 or stride_w <= 0:
-        raise ValueError(
-            f"stride must be positive, but got stride=({stride_h}, {stride_w})"
-        )
+        raise ValueError(f"stride must be positive, but got stride=({stride_h}, {stride_w})")
     if padding_h < 0 or padding_w < 0:
-        raise ValueError(
-            f"padding must be non-negative, but got padding=({padding_h}, {padding_w})"
-        )
+        raise ValueError(f"padding must be non-negative, but got padding=({padding_h}, {padding_w})")
     if dilation_h <= 0 or dilation_w <= 0:
-        raise ValueError(
-            f"dilation must be positive, but got dilation=({dilation_h}, {dilation_w})"
-        )
+        raise ValueError(f"dilation must be positive, but got dilation=({dilation_h}, {dilation_w})")
 
     return (
         kernel_h,
@@ -324,7 +276,7 @@ def max_pool2d_with_indices(
     dilation=1,
     ceil_mode=False,
 ):
-    logger.debug("GEMS_CAMBRICON MAX_POOL2D_WITH_INDICES")
+    logger.debug("GEMS_CAMBRICON MAX_POOL2D_WITH_INDICES FORWARD")
     input = input.contiguous()
 
     params = _parse_pool_params(kernel_size, stride, padding, dilation)
@@ -340,28 +292,18 @@ def max_pool2d_with_indices(
     ) = params
 
     in_n, in_c, in_h, in_w = input.shape
-    out_h = max_pool2d_output_size(
-        in_h, kernel_h, stride_h, padding_h, dilation_h, ceil_mode
-    )
-    out_w = max_pool2d_output_size(
-        in_w, kernel_w, stride_w, padding_w, dilation_w, ceil_mode
-    )
+    out_h = max_pool2d_output_size(in_h, kernel_h, stride_h, padding_h, dilation_h, ceil_mode)
+    out_w = max_pool2d_output_size(in_w, kernel_w, stride_w, padding_w, dilation_w, ceil_mode)
 
-    output = torch.empty(
-        (in_n, in_c, out_h, out_w), device=input.device, dtype=input.dtype
-    )
-    indices = torch.empty(
-        (in_n, in_c, out_h, out_w), device=input.device, dtype=torch.int64
-    )
+    output = torch.empty((in_n, in_c, out_h, out_w), device=input.device, dtype=input.dtype)
+    indices = torch.empty((in_n, in_c, out_h, out_w), device=input.device, dtype=torch.int64)
 
     if output.numel() == 0:
         return output, indices
 
     def grid(meta):
         grid_0 = in_n * in_c
-        grid_1 = triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(
-            out_w, meta["BLOCK_W"]
-        )
+        grid_1 = triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(out_w, meta["BLOCK_W"])
         return limit_grid(grid_0, grid_1)
 
     task_num_0 = in_n * in_c
@@ -403,7 +345,7 @@ def max_pool2d_backward(
     dilation,
     ceil_mode,
 ):
-    logger.debug("GEMS_CAMBRICON MAX_POOL2D_WITH_INDICES_BACKWARD")
+    logger.debug("GEMS_CAMBRICON MAX_POOL2D_WITH_INDICES BACKWARD")
     grad_output = grad_output.contiguous()
     indices = indices.contiguous()
 
@@ -429,9 +371,7 @@ def max_pool2d_backward(
 
     def grid(meta):
         grid_0 = in_n * in_c
-        grid_1 = triton.cdiv(in_h, meta["BLOCK_IN_H"]) * triton.cdiv(
-            in_w, meta["BLOCK_IN_W"]
-        )
+        grid_1 = triton.cdiv(in_h, meta["BLOCK_IN_H"]) * triton.cdiv(in_w, meta["BLOCK_IN_W"])
         return limit_grid(grid_0, grid_1)
 
     task_num_0 = in_n * in_c

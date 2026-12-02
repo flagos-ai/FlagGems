@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import random
 import time
 
@@ -48,9 +34,6 @@ random.seed(time.time() // 100)
 @pytest.mark.parametrize("end", [64, 128])
 @pytest.mark.parametrize("step", [1, 2])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_slice_backward(shape, dim, start, end, step, dtype):
     device = flag_gems.device
 
@@ -74,11 +57,9 @@ def test_slice_backward(shape, dim, start, end, step, dtype):
     grad_output = torch.randn(valid_shape, dtype=dtype, device=device)
 
     ref_grad_output = utils.to_reference(grad_output)
-    ref_out = torch.ops.aten.slice_backward(
-        ref_grad_output, shape, dim, start, end, step
-    )
+    ref_out = torch.ops.aten.slice_backward(ref_grad_output, shape, dim, start, end, step)
 
-    res_out = flag_gems.slice_backward(grad_output, shape, dim, start, end, step)
+    res_out = flag_gems.ops.slice_backward(grad_output, shape, dim, start, end, step)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -86,9 +67,6 @@ def test_slice_backward(shape, dim, start, end, step, dtype):
 @pytest.mark.slice_backward
 @pytest.mark.parametrize("shape", SLICE_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_slice_backward_oob_end(shape, dtype):
     # Regression test: end > dim_size caused out-of-bounds write in kernel.
     device = flag_gems.device
@@ -104,10 +82,8 @@ def test_slice_backward_oob_end(shape, dtype):
     grad_output = torch.randn(valid_shape, dtype=dtype, device=device)
     ref_grad_output = utils.to_reference(grad_output)
 
-    ref_out = torch.ops.aten.slice_backward(
-        ref_grad_output, shape, dim, start, end, step
-    )
-    res_out = flag_gems.slice_backward(grad_output, shape, dim, start, end, step)
+    ref_out = torch.ops.aten.slice_backward(ref_grad_output, shape, dim, start, end, step)
+    res_out = flag_gems.ops.slice_backward(grad_output, shape, dim, start, end, step)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -115,9 +91,6 @@ def test_slice_backward_oob_end(shape, dtype):
 @pytest.mark.slice_backward
 @pytest.mark.parametrize("shape", SLICE_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_slice_backward_oob_start(shape, dtype):
     # Regression test: start > dim_size caused out-of-bounds write in kernel.
     device = flag_gems.device
@@ -133,9 +106,7 @@ def test_slice_backward_oob_start(shape, dtype):
     grad_output = torch.randn(valid_shape, dtype=dtype, device=device)
     ref_grad_output = utils.to_reference(grad_output)
 
-    ref_out = torch.ops.aten.slice_backward(
-        ref_grad_output, shape, dim, start, end, step
-    )
-    res_out = flag_gems.slice_backward(grad_output, shape, dim, start, end, step)
+    ref_out = torch.ops.aten.slice_backward(ref_grad_output, shape, dim, start, end, step)
+    res_out = flag_gems.ops.slice_backward(grad_output, shape, dim, start, end, step)
 
     utils.gems_assert_equal(res_out, ref_out)

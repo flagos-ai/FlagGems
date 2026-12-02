@@ -1,20 +1,4 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-import functools
 import logging
-import math
 
 import torch
 import triton
@@ -23,10 +7,11 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 from .topk import argsort
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 device_ = device
 
 _MIN_INT8_VAL = tl.constexpr(torch.iinfo(torch.int8).min)
@@ -102,50 +87,28 @@ def bitonic_sortbykey_kernel(
     chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=mask_val)
     chunk_index_val = tl.load(chunk_index + cols, mask=mask)
 
-    sorted_chunk_x, sorted_chunk_index = argsort(
-        chunk_x_val, chunk_index_val, 0, descending=DESCENDING
-    )
+    sorted_chunk_x, sorted_chunk_index = argsort(chunk_x_val, chunk_index_val, 0, descending=DESCENDING)
     tl.store(y_ptr + cols, sorted_chunk_x, mask=cols < N)
     tl.store(index_ptr + cols, sorted_chunk_index, mask=cols < N)
-
-
-@libentry()
-@triton.jit
-def randperm_affine_kernel(
-    output, n_elements, multiplier, offset, BLOCK_SIZE: tl.constexpr
-):
-    indices = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = indices < n_elements
-    permutation = (indices.to(tl.int64) * multiplier + offset) % n_elements
-    tl.store(output + indices, permutation, mask=mask)
-
-
-@libentry()
-@triton.jit
-def randperm_cast_kernel(output, input, n_elements, BLOCK_SIZE: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    values = tl.load(input + offsets, mask=mask)
-    tl.store(output + offsets, values, mask=mask)
 
 
 @triton.jit
 def radix_type_convert(k):
     if tl.constexpr(k.dtype == tl.int8):
         ik = k.to(tl.int8, bitcast=True)
-        mask = ((ik >> 7) & 0x1) != 0
+        mask = (ik >> 7) & 0x1
         o = tl.where(mask, ik & 0x7F, ik | 0x80)
     elif tl.constexpr(k.dtype == tl.int16):
         ik = k.to(tl.int16, bitcast=True)
-        mask = ((ik >> 15) & 0x1) != 0
+        mask = (ik >> 15) & 0x1
         o = tl.where(mask, ik & 0x7FFF, ik | 0x8000)
     elif tl.constexpr(k.dtype == tl.int32):
         ik = k.to(tl.int32, bitcast=True)
-        mask = ((ik >> 31) & 0x1) != 0
+        mask = (ik >> 31) & 0x1
         o = tl.where(mask, ik & 0x7FFFFFFF, ik | 0x80000000)
     elif tl.constexpr(k.dtype == tl.int64):
         ik = k.to(tl.int64, bitcast=True)
-        mask = ((ik >> 63) & 0x1) != 0
+        mask = (ik >> 63) & 0x1
         o = tl.where(mask, ik & 0x7FFFFFFFFFFFFFFF, ik | 0x8000000000000000)
     else:
         o = k
@@ -223,11 +186,7 @@ def radix_sortbykey_scatter_kernel(
     pid0 = tl.program_id(0)
     portion_id_i64 = portion_id
     portion_id_i64 = portion_id_i64.to(tl.int64)
-    key_offset = (
-        portion_id_i64 * portion_size
-        + pid0.to(tl.int64) * BLOCK_SIZE
-        + tl.arange(0, BLOCK_SIZE)
-    )
+    key_offset = portion_id_i64 * portion_size + pid0.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
     key_mask = key_offset < n_elements
     value_data = tl.load(value_in + key_offset, mask=key_mask)
@@ -247,22 +206,16 @@ def radix_sortbykey_scatter_kernel(
         bin_of_bucket = tl.sum(key_elem_mask)
         partial_counter = bin_of_bucket | LOOKBACK_PARTIAL_MASK
         tl.store(
-            d_lookback
-            + ((portion_id * passes + p) * max_tiles_per_portion + pid0) * bins
-            + bin_id,
+            d_lookback + ((portion_id * passes + p) * max_tiles_per_portion + pid0) * bins + bin_id,
             partial_counter,
             cache_modifier=".wt",
         )
         bin_offset = p * (bins + 1) + bin_id
-        prefix_offsets = tl.load(
-            digit_hist + bin_offset + portion_id * passes * (bins + 1)
-        )
+        prefix_offsets = tl.load(digit_hist + bin_offset + portion_id * passes * (bins + 1))
         bk = pid0 - 1
         inc_sum = bin_of_bucket
         while bk >= 0:
-            rd_lbk_offset = (
-                (portion_id * passes + p) * max_tiles_per_portion + bk
-            ) * bins + bin_id
+            rd_lbk_offset = ((portion_id * passes + p) * max_tiles_per_portion + bk) * bins + bin_id
             partial_prefix = tl.load(d_lookback + rd_lbk_offset, volatile=True)
             while partial_prefix == 0:
                 partial_prefix = tl.load(d_lookback + rd_lbk_offset, volatile=True)
@@ -274,9 +227,7 @@ def radix_sortbykey_scatter_kernel(
                 bk -= 1
         global_counter = inc_sum | LOOKBACK_GLOBAL_MASK
         tl.store(
-            d_lookback
-            + ((portion_id * passes + p) * max_tiles_per_portion + pid0) * bins
-            + bin_id,
+            d_lookback + ((portion_id * passes + p) * max_tiles_per_portion + pid0) * bins + bin_id,
             global_counter,
             cache_modifier=".wt",
         )
@@ -286,9 +237,7 @@ def radix_sortbykey_scatter_kernel(
                 digit_hist + bin_offset + (portion_id + 1) * passes * (bins + 1),
                 inc_bucket_offset,
             )
-        global_offsets = (
-            inc_bucket_offset - bin_of_bucket.to(tl.int64) + key_block_rank.to(tl.int64)
-        )
+        global_offsets = inc_bucket_offset - bin_of_bucket.to(tl.int64) + key_block_rank.to(tl.int64)
         tl.store(key_out + global_offsets, key_data, mask=key_digit_mask)
         tl.store(value_out + global_offsets, value_data, mask=key_digit_mask)
 
@@ -296,9 +245,7 @@ def radix_sortbykey_scatter_kernel(
 # for parallelization, randomly shuffle the entire block rather than adjacent equal elements as pytorch GPU backend
 @libentry()
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset"])
-def duplicate_keys_shuffle_kernel(
-    value_in, n_elements, philox_seed, philox_offset, BLOCK_SIZE: tl.constexpr
-):
+def duplicate_keys_shuffle_kernel(value_in, n_elements, philox_seed, philox_offset, BLOCK_SIZE: tl.constexpr):
     pid0 = tl.program_id(0)
     offset_range = tl.arange(0, BLOCK_SIZE)
     value_offset = pid0.to(tl.int64) * BLOCK_SIZE + offset_range
@@ -323,9 +270,9 @@ def duplicate_keys_shuffle_kernel(
     tl.store(value_in + store_offset, value_data, mask=store_offset < n_elements)
 
 
-def sort_by_key(key, value, valid_bits, philox_seed):
+def sort_by_key(key, value, valid_bits, generator=None):
     n_elements = key.numel()
-    if n_elements > 0:
+    if n_elements > 2 * 1024:
         # radix method
         BLOCK_SIZE = 1024
         bits_per_pass = 4
@@ -343,13 +290,9 @@ def sort_by_key(key, value, valid_bits, philox_seed):
         hist_dtype = torch.int64 if num_portions > 1 else torch.int32
         grid_hist = (triton.cdiv(n_elements, BLOCK_SIZE), bins // bins_per_sgement)
 
-        digit_hist_slice = torch.empty(
-            (passes, bins + 1, grid_hist[0]), dtype=hist_dtype, device=key.device
-        )
+        digit_hist_slice = torch.empty((passes, bins + 1, grid_hist[0]), dtype=hist_dtype, device=key.device)
 
-        digit_hist = torch.empty(
-            (num_portions, passes, bins + 1), dtype=hist_dtype, device=key.device
-        )
+        digit_hist = torch.empty((num_portions, passes, bins + 1), dtype=hist_dtype, device=key.device)
         d_lookback = torch.empty(
             num_portions * passes * bins * max_tiles_per_portion,
             dtype=torch.int32,
@@ -389,9 +332,7 @@ def sort_by_key(key, value, valid_bits, philox_seed):
             v_out = value_out_q if p % 2 == 0 else value_out_p
             # step3
             for portion_id in range(num_portions):
-                portion_items = min(
-                    n_elements - portion_id * portion_size, portion_size
-                )
+                portion_items = min(n_elements - portion_id * portion_size, portion_size)
                 tiles_per_portion = triton.cdiv(portion_items, BLOCK_SIZE)
                 grid_scatter = (tiles_per_portion, grid_hist[1])
                 with torch_device_fn.device(key.device):
@@ -420,12 +361,13 @@ def sort_by_key(key, value, valid_bits, philox_seed):
         # last step, shuffle inner-block data
         BLOCK_SIZE_SHUFFLE = 512
         grid_shuffle = (triton.cdiv(n_elements, BLOCK_SIZE_SHUFFLE),)
+        philox_seed, philox_offset = philox_backend_seed_offset(n_elements, generator=generator)
         with torch_device_fn.device(key.device):
             duplicate_keys_shuffle_kernel[grid_shuffle](
                 v_out,
                 n_elements,
                 philox_seed,
-                0,
+                philox_offset,
                 BLOCK_SIZE_SHUFFLE,
                 num_warps=4,
             )
@@ -437,9 +379,7 @@ def sort_by_key(key, value, valid_bits, philox_seed):
         k_out = torch.empty_like(key)
         v_out = torch.empty_like(value)
         with torch_device_fn.device(key.device):
-            bitonic_sortbykey_kernel[grid](
-                k_out, v_out, key, value, n_elements, BLOCK_SIZE, False
-            )
+            bitonic_sortbykey_kernel[grid](k_out, v_out, key, value, n_elements, BLOCK_SIZE, False)
         return v_out
 
 
@@ -454,61 +394,45 @@ def randperm(
     requires_grad=False,
     pin_memory=False,
 ):
-    logger.debug("GEMS_KUNLUNXIN RANDPERM")
+    logger.debug("GEMS RANDPERM")
     assert dtype == torch.int16 or dtype == torch.int32 or dtype == torch.int64
     assert n <= _MAX_INT64_VAL, "n exceeds maximum int64"
 
     if device is None:
         device = torch.device(device_.name)
-    if n == 0:
-        return torch.empty_strided((0,), (1,), dtype=dtype, device=device)
+    in_range = torch.arange(n, dtype=dtype, device=device)
 
-    with torch_device_fn.device(device):
-        if generator is None:
-            generator = torch_device_fn.default_generators[
-                torch_device_fn.current_device()
-            ]
-        seed = generator.initial_seed()
+    u8max = 2**8
+    u16max = 2**16
+    u24max = 2**24
+    u32max = 2**32
 
-        multiplier = seed % n
-        if multiplier == 0:
-            multiplier = 1
-        while math.gcd(multiplier, n) != 1:
-            multiplier = (multiplier + 1) % n or 1
-        offset = (seed >> 32) % n
+    if n <= u8max:
+        valid_bits = 8
+        key_dtype = torch.int8
+        keymin = _MIN_INT8_VAL
+        keymax = _MAX_INT8_VAL
+    elif n <= u16max:
+        valid_bits = 16
+        key_dtype = torch.int16
+        keymin = _MIN_INT16_VAL
+        keymax = _MAX_INT16_VAL
+    elif n <= u24max:
+        valid_bits = 24
+        key_dtype = torch.int32
+        keymin = _MIN_INT24_VAL
+        keymax = _MAX_INT24_VAL
+    elif n <= u32max:
+        valid_bits = 32
+        key_dtype = torch.int32
+        keymin = _MIN_INT32_VAL
+        keymax = _MAX_INT32_VAL
+    else:
+        valid_bits = 64
+        key_dtype = torch.int64
+        keymin = _MIN_INT64_VAL
+        keymax = _MAX_INT64_VAL
 
-        # Allocate via empty_strided instead of torch.empty to keep the
-        # allocation on the native path: flag_gems registers
-        # empty.memory_format, so torch.empty() inside a use_gems() context
-        # dispatches into the gems empty kernel and adds an extra full-size
-        # launch/device write per call for the internal result buffer.
-        result = torch.empty_strided((n,), (1,), dtype=dtype, device=device)
-        # BLOCK_SIZE=256 makes the kernel launch-bound for larger n on XPU
-        # (e.g. n=65536: ~46us vs ~9us with wider tiles). Pick a bounded tile
-        # by size; same-value result for any tile (bijective affine map).
-        if n <= 4096:
-            block_size = 512
-        elif n <= 32768:
-            block_size = 1024
-        elif n <= 524288:
-            block_size = 2048
-        else:
-            block_size = 4096
-        randperm_affine_kernel[(triton.cdiv(n, block_size),)](
-            result, n, multiplier, offset, BLOCK_SIZE=block_size
-        )
-    return result
-
-
-_torch_randperm = torch.randperm
-
-
-@functools.wraps(_torch_randperm)
-def _kunlunxin_randperm_dispatch(*args, **kwargs):
-    device = kwargs.get("device")
-    if device is not None and torch.device(device).type == device_.name:
-        return randperm(*args, **kwargs)
-    return _torch_randperm(*args, **kwargs)
-
-
-torch.randperm = _kunlunxin_randperm_dispatch
+    rand_key = torch.randint(low=keymin, high=keymax, size=[n], dtype=key_dtype, device=device)
+    perm_range = sort_by_key(rand_key, in_range, valid_bits, generator=generator)
+    return perm_range

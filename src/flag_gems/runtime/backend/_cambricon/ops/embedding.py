@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,7 +7,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 @libentry()
@@ -50,34 +36,30 @@ def embedding_backward_kernel(
     indices,  # pointer to the input
     padding_idx,  # padding_idx
     HAS_PADDING_IDX: tl.constexpr,
-    M,  # number of indices
     N: tl.constexpr,  # number of columns in X
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = cols < N
+    grad_out += pid * N
+    indices += pid
 
-    row_idx = tl.load(indices + pid).to(tl.int32)
-    embedding_grad = tl.load(grad_out + pid * N + cols, mask, other=0.0)
-    if tl.constexpr(embedding_grad.dtype.is_bf16()):
-        seen = False
-        for idx in range(0, M):
-            prev_row_idx = tl.load(indices + idx, mask=idx < pid, other=-1).to(tl.int32)
-            seen = seen | (prev_row_idx == row_idx)
+    mask = tl.arange(0, BLOCK_SIZE) < N
+    cols = tl.arange(0, BLOCK_SIZE)
 
-        # Avoid fp32 atomic_add on MLU and preserve aten's bf16 accumulation order.
-        if (not seen) and (not HAS_PADDING_IDX or row_idx != padding_idx):
-            acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-            for idx in range(0, M):
-                cur_row_idx = tl.load(indices + idx).to(tl.int32)
-                cur_mask = mask & (cur_row_idx == row_idx)
-                cur_grad = tl.load(grad_out + idx * N + cols, mask=cur_mask, other=0.0)
-                acc = (acc + cur_grad.to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-            tl.store(grad_in + row_idx * N + cols, acc, mask=mask)
+    row_idx = tl.load(indices).to(tl.int32)
+    if not HAS_PADDING_IDX:
+        grad_in += row_idx * N
+        embedding_grad = tl.load(grad_out + cols, mask, other=0.0)
+        if tl.constexpr(embedding_grad.dtype.is_bf16()):
+            embedding_grad = embedding_grad.to(tl.float32)
+        tl.atomic_add(grad_in + cols, embedding_grad, mask=mask)
     else:
-        if not HAS_PADDING_IDX or row_idx != padding_idx:
-            tl.atomic_add(grad_in + row_idx * N + cols, embedding_grad, mask=mask)
+        if row_idx != padding_idx:
+            grad_in += row_idx * N
+            embedding_grad = tl.load(grad_out + cols, mask, other=0.0)
+            if tl.constexpr(embedding_grad.dtype.is_bf16()):
+                embedding_grad = embedding_grad.to(tl.float32)
+            tl.atomic_add(grad_in + cols, embedding_grad, mask=mask)
 
 
 @libentry()
@@ -106,7 +88,7 @@ def embedding_grad_scale_kernel(
 
 
 def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=False):
-    logger.debug("GEMS_CAMBRICON EMBEDDING")
+    logger.debug("GEMS_CAMBRICON EMBEDDING FORWARD")
     assert not sparse, "Currently do not support sparse format"
 
     indices = indices.contiguous()
@@ -131,22 +113,16 @@ def embedding_backward(
     scale_grad_by_freq=False,
     sparse=False,
 ):
-    logger.debug("GEMS_CAMBRICON EMBEDDING_BACKWARD")
+    logger.debug("GEMS_CAMBRICON EMBEDDING BACKWARD")
     assert not sparse, "Currently do not support sparse format"
 
-    grad_outputs = grad_outputs.contiguous()
-    indices = indices.contiguous()
     M = indices.numel()
     N = grad_outputs.shape[-1]
 
     grad_inputs = torch.zeros(
         (num_weights, grad_outputs.shape[-1]),
         device=grad_outputs.device,
-        dtype=(
-            torch.float32
-            if grad_outputs.dtype is torch.bfloat16
-            else grad_outputs.dtype
-        ),
+        dtype=(torch.float32 if grad_outputs.dtype is torch.bfloat16 else grad_outputs.dtype),
     )
 
     if scale_grad_by_freq:
@@ -169,24 +145,17 @@ def embedding_backward(
     HAS_PADDING_IDX = padding_idx is not None
 
     with torch_device_fn.device(grad_outputs.device):
-        embedding_backward_kernel[(M, triton.cdiv(N, BLOCK_SIZE))](
+        embedding_backward_kernel[M,](
             grad_inputs,
             grad_outputs,
             indices,
             padding_idx,
             HAS_PADDING_IDX,
-            M,
             N,
             BLOCK_SIZE,
         )
 
     if scale_grad_by_freq:
         with torch_device_fn.device(grad_outputs.device):
-            embedding_grad_scale_kernel[M,](
-                grad_inputs, indice_freq, num_weights, N, BLOCK_SIZE
-            )
-    return (
-        grad_inputs.to(torch.bfloat16)
-        if grad_outputs.dtype is torch.bfloat16
-        else grad_inputs
-    )
+            embedding_grad_scale_kernel[M,](grad_inputs, indice_freq, num_weights, N, BLOCK_SIZE)
+    return grad_inputs.to(torch.bfloat16) if grad_outputs.dtype is torch.bfloat16 else grad_inputs

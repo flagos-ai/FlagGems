@@ -1,18 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-import os
 import random
 import time
 
@@ -29,83 +14,46 @@ random.seed(time.time() // 100)
 device = flag_gems.device
 
 
-def _gcu_int64_runtime_enabled():
-    """True when the GCU 64-bit switch keeps int64 tensors on device.
-
-    ``flag_gems.runtime.device.support_int64`` only reports a static per-arch
-    capability (true for every GCU400 build), while the runtime behaviour is
-    driven by ``TORCH_GCU_ENABLE_INT64_AND_UINT64``: with the switch off, GCU
-    silently narrows int64 tensors to int32 before the reference runs, so the
-    native embedding backward reference accepts the int64 index tensors these
-    tests build. With the switch on only the int32 index cases stay runnable.
-    """
-    return os.environ.get("TORCH_GCU_ENABLE_INT64_AND_UINT64") == "1"
-
-
 @pytest.mark.embedding
-@pytest.mark.parametrize(
-    "EmbeddingSize", [1024] if cfg.TO_CPU or cfg.QUICK_MODE else [4096]
-)
-@pytest.mark.parametrize("Batch", [2] if cfg.TO_CPU or cfg.QUICK_MODE else [2, 4])
-@pytest.mark.parametrize("M", [4] if cfg.TO_CPU or cfg.QUICK_MODE else [4, 8])
-@pytest.mark.parametrize("N", [8] if cfg.TO_CPU or cfg.QUICK_MODE else [128, 256, 4096])
-@pytest.mark.parametrize("padding_idx", [None] if cfg.QUICK_MODE else [None, -1, 1, 2])
-@pytest.mark.parametrize(
-    "scale_grad_by_freq", [False] if cfg.QUICK_MODE else [True, False]
-)
+@pytest.mark.parametrize("EmbeddingSize", [1024] if cfg.TO_CPU else [4096])
+@pytest.mark.parametrize("Batch", [2] if cfg.TO_CPU else [2, 4])
+@pytest.mark.parametrize("M", [4] if cfg.TO_CPU else [4, 8])
+@pytest.mark.parametrize("N", [8] if cfg.TO_CPU else [128, 256, 4096])
+@pytest.mark.parametrize("padding_idx", [None, -1, 1, 2])
+@pytest.mark.parametrize("scale_grad_by_freq", [True, False])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_embedding(EmbeddingSize, Batch, M, N, padding_idx, scale_grad_by_freq, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
 
-    res_indices = torch.randint(
-        0, EmbeddingSize, (Batch, M), device=flag_gems.device, requires_grad=False
-    )
-    res_embedding = torch.randn(
-        (EmbeddingSize, N), device=flag_gems.device, dtype=dtype, requires_grad=True
-    )
+    res_indices = torch.randint(0, EmbeddingSize, (Batch, M), device=flag_gems.device, requires_grad=False)
+    res_embedding = torch.randn((EmbeddingSize, N), device=flag_gems.device, dtype=dtype, requires_grad=True)
     ref_embedding = utils.to_reference(res_embedding)
     ref_indices = utils.to_reference(res_indices)
 
     ref_out = torch.nn.functional.embedding(
         ref_indices, ref_embedding, padding_idx, scale_grad_by_freq=scale_grad_by_freq
     )
-    res_out = flag_gems.embedding(
-        res_embedding,
-        res_indices,
-        padding_idx,
-        scale_grad_by_freq=scale_grad_by_freq,
-    )
+    with flag_gems.use_gems():
+        res_out = torch.nn.functional.embedding(
+            res_indices,
+            res_embedding,
+            padding_idx,
+            scale_grad_by_freq=scale_grad_by_freq,
+        )
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.embedding_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame"
-    and _gcu_int64_runtime_enabled()
-    and not cfg.TO_CPU,
-    reason="native reference aten::embedding_backward (topsatenEmbeddingBackward) "
-    "only accepts int32 index tensors and aborts the process with "
-    "TOPSATEN_STATUS_BAD_PARAM for the int64 index tensor built by this test when "
-    "the TORCH_GCU_ENABLE_INT64_AND_UINT64 switch is on; with the switch off GCU "
-    "narrows the index to int32 before dispatch and with --ref cpu the reference "
-    "runs on CPU, so only the int64-enabled device-reference run is skipped",
-)
-@pytest.mark.parametrize(
-    "EmbeddingSize", [1024] if cfg.TO_CPU or cfg.QUICK_MODE else [4096]
-)
-@pytest.mark.parametrize("Batch", [2] if cfg.TO_CPU or cfg.QUICK_MODE else [2, 4])
-@pytest.mark.parametrize("M", [4] if cfg.TO_CPU or cfg.QUICK_MODE else [4, 8])
-@pytest.mark.parametrize("N", [8] if cfg.TO_CPU or cfg.QUICK_MODE else [128, 256, 4096])
-@pytest.mark.parametrize("padding_idx", [-1] if cfg.QUICK_MODE else [-1, 1, 2])
-@pytest.mark.parametrize(
-    "scale_grad_by_freq", [False] if cfg.QUICK_MODE else [True, False]
-)
+@pytest.mark.parametrize("EmbeddingSize", [1024] if cfg.TO_CPU else [4096])
+@pytest.mark.parametrize("Batch", [2] if cfg.TO_CPU else [2, 4])
+@pytest.mark.parametrize("M", [4] if cfg.TO_CPU else [4, 8])
+@pytest.mark.parametrize("N", [8] if cfg.TO_CPU else [128, 256, 4096])
+@pytest.mark.parametrize("padding_idx", [-1, 1, 2])
+@pytest.mark.parametrize("scale_grad_by_freq", [True, False])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_embedding_backward(
-    EmbeddingSize, Batch, M, N, padding_idx, scale_grad_by_freq, dtype
-):
+def test_embedding_backward(EmbeddingSize, Batch, M, N, padding_idx, scale_grad_by_freq, dtype):
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
         torch.cuda.manual_seed_all(0)
@@ -121,15 +69,16 @@ def test_embedding_backward(
     ref_in_grad = torch.ops.aten.embedding_backward(
         ref_grad, ref_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
     )
-    res_in_grad = flag_gems.embedding_backward(
-        res_grad, res_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
-    )
+    with flag_gems.use_gems():
+        res_in_grad = torch.ops.aten.embedding_backward(
+            res_grad, res_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
+        )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 
 @pytest.mark.embedding_dense_backward
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.parametrize(
     "Batch, M, N, embeddingsize",
@@ -139,20 +88,14 @@ def test_embedding_backward(
         (1, 3, 64, 128),
     ],
 )
-@pytest.mark.parametrize(
-    "padding_idx, scale_grad_by_freq", [(-1, False), (0, True), (5, False)]
-)
+@pytest.mark.parametrize("padding_idx, scale_grad_by_freq", [(-1, False), (0, True), (5, False)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("seed", [42])
-def test_embedding_dense_backward(
-    Batch, M, N, embeddingsize, padding_idx, scale_grad_by_freq, dtype, seed
-):
+def test_embedding_dense_backward(Batch, M, N, embeddingsize, padding_idx, scale_grad_by_freq, dtype, seed):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     grad_output = torch.randn((Batch, M, N), device=flag_gems.device, dtype=dtype)
-    indices = torch.randint(
-        0, embeddingsize, (Batch, M), device=flag_gems.device, dtype=torch.long
-    )
+    indices = torch.randint(0, embeddingsize, (Batch, M), device=flag_gems.device, dtype=torch.long)
 
     if padding_idx >= 0 and embeddingsize > 0:
         mask = torch.rand((Batch, M), device=flag_gems.device) < 0.25
@@ -160,11 +103,6 @@ def test_embedding_dense_backward(
     num_weights = embeddingsize
     ref_grad_output = utils.to_reference(grad_output)
     ref_indices = utils.to_reference(indices)
-    if flag_gems.vendor_name == "enflame":
-        # torch_gcu routes this op to topsaten, whose kernel contract requires
-        # int32 indices and aborts the process on int64. The result is
-        # index-dtype independent, so only the reference input is downcast.
-        ref_indices = ref_indices.to(torch.int32)
     ref_out = torch.ops.aten.embedding_dense_backward(
         ref_grad_output,
         ref_indices,
@@ -173,9 +111,10 @@ def test_embedding_dense_backward(
         scale_grad_by_freq,
     )
 
-    res_out = flag_gems.embedding_dense_backward(
-        grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
-    )
+    with flag_gems.use_gems():
+        res_out = torch.ops.aten.embedding_dense_backward(
+            grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
+        )
     # res_out = torch.ops.aten.embedding_dense_backward(
     # grad_output, indices, num_weights, padding_idx, scale_grad_by_freq)
 

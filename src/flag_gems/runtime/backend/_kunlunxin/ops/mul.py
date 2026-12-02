@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -19,7 +5,7 @@ import triton
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -47,7 +33,7 @@ def mul_complex_kernel(ar, ai, br, bi):
 
 
 def mul(A, B):
-    logger.debug("GEMS_KUNLUNXIN MUL")
+    logger.debug("GEMS MUL")
     A_is_complex = isinstance(A, torch.Tensor) and A.is_complex()
     B_is_complex = isinstance(B, torch.Tensor) and B.is_complex()
 
@@ -73,11 +59,6 @@ def mul(A, B):
             Ar = torch.view_as_real(A.resolve_conj())
             if isinstance(B, torch.Tensor):
                 Br = B.unsqueeze(-1)
-                # 0-dim A: a (2,) x (1,) 1-D tile broadcast hits an XPU LLVM
-                # translation bug (unrealized_conversion_cast). Materialize the
-                # scalar side so both operands have the same shape.
-                if A.dim() == 0:
-                    Br = Br.expand(Ar.shape).contiguous()
                 out_real = mul_func(Ar, Br)
             else:
                 out_real = mul_func_scalar(Ar, B)
@@ -86,8 +67,6 @@ def mul(A, B):
             Br = torch.view_as_real(B.resolve_conj())
             if isinstance(A, torch.Tensor):
                 Ar = A.unsqueeze(-1)
-                if B.dim() == 0:
-                    Ar = Ar.expand(Br.shape).contiguous()
                 out_real = mul_func(Ar, Br)
             else:
                 out_real = mul_func_scalar(Br, A)
@@ -105,7 +84,7 @@ def mul(A, B):
 
 
 def mul_(A, B):
-    logger.debug("GEMS_KUNLUNXIN MUL_")
+    logger.debug("GEMS MUL_")
     if isinstance(B, torch.Tensor):
         return mul_func(A, B, out0=A)
     else:

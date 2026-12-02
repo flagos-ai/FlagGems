@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -20,7 +6,7 @@ import triton.language as tl
 
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 @triton.jit
@@ -46,18 +32,12 @@ def slice_scatter_kernel(
     dim_idx = (idx // dim_prod_post) % dim_size
     post_idx = idx % dim_prod_post
 
-    slice_mask = (
-        (dim_idx >= start)
-        & (dim_idx < start + src_dim_size * step)
-        & ((dim_idx - start) % step == 0)
-    )
+    slice_mask = (dim_idx >= start) & (dim_idx < start + src_dim_size * step) & ((dim_idx - start) % step == 0)
 
     inp_data = tl.load(inp_ptr + idx, mask=mask)
 
     src_dim_idx = (dim_idx - start) // step
-    src_idx = (
-        pre_idx * src_dim_size * dim_prod_post + src_dim_idx * dim_prod_post + post_idx
-    )
+    src_idx = pre_idx * src_dim_size * dim_prod_post + src_dim_idx * dim_prod_post + post_idx
     src_data = tl.load(src_ptr + src_idx, mask=mask & slice_mask)
     result = tl.where(slice_mask, src_data, inp_data)
     tl.store(out_ptr + idx, result, mask=mask)
@@ -77,16 +57,12 @@ def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
 
     valid_shape = list(inp.shape)
     valid_shape[dim] = triton.cdiv(end - start, step)
-    assert (
-        list(src.shape) == valid_shape
-    ), "Expected src to have a size equal to the slice of self"
+    assert list(src.shape) == valid_shape, "Expected src to have a size equal to the slice of self"
 
     if has_internal_overlapping(inp) == MemOverlap.Yes:
         out = torch.empty(inp.size(), dtype=inp.dtype, device=inp.device)
     else:
-        out = torch.empty_strided(
-            inp.size(), inp.stride(), dtype=inp.dtype, device=inp.device
-        )
+        out = torch.empty_strided(inp.size(), inp.stride(), dtype=inp.dtype, device=inp.device)
 
     inp = inp.contiguous()
     src = src.contiguous()

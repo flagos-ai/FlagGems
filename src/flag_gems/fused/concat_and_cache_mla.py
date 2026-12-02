@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -152,9 +138,7 @@ class ConcatAndCacheMla(torch.autograd.Function):
         BLOCK_SIZE = min(kv_lora_rank, 512)
 
         assert kv_cache.dim() == 3, "kv_cache must be a 3D tensor"
-        assert (
-            kv_cache.size(2) == kv_lora_rank + pe_dim
-        ), "kv_cache's last dimension must match kv_lora_rank + pe_dim"
+        assert kv_cache.size(2) == kv_lora_rank + pe_dim, "kv_cache's last dimension must match kv_lora_rank + pe_dim"
         with torch_device_fn.device(device):
             concat_and_cache_mla_kernel[grid](
                 kv_c,
@@ -184,6 +168,4 @@ def concat_and_cache_mla(
     scale: torch.Tensor,
 ) -> None:
     logger.debug("GEMS CONCAT_AND_CACHE_MLA")
-    return ConcatAndCacheMla.apply(
-        kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale
-    )
+    return ConcatAndCacheMla.apply(kv_c, k_pe, kv_cache, slot_mapping, kv_cache_dtype, scale)

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 from numbers import Number
 
 import torch
@@ -96,13 +82,9 @@ def _multiply_impl(a, b, out=None):
             if not isinstance(out, torch.Tensor) or not out.is_cuda:
                 raise TypeError("out must be a CUDA torch.Tensor")
             if out.shape != out_shape:
-                raise ValueError(
-                    f"out shape {out.shape} does not match broadcasted shape {out_shape}"
-                )
+                raise ValueError(f"out shape {out.shape} does not match broadcasted shape {out_shape}")
             if out.dtype != res_dtype:
-                raise TypeError(
-                    f"out dtype {out.dtype} does not match result dtype {res_dtype}"
-                )
+                raise TypeError(f"out dtype {out.dtype} does not match result dtype {res_dtype}")
             if out.device != device:
                 raise ValueError("out must be on the same CUDA device as inputs")
             out_t = out
@@ -118,13 +100,9 @@ def _multiply_impl(a, b, out=None):
             if not isinstance(out, torch.Tensor) or not out.is_cuda:
                 raise TypeError("out must be a CUDA torch.Tensor")
             if out.shape != out_shape:
-                raise ValueError(
-                    f"out shape {out.shape} does not match input tensor shape {out_shape}"
-                )
+                raise ValueError(f"out shape {out.shape} does not match input tensor shape {out_shape}")
             if out.dtype != res_dtype:
-                raise TypeError(
-                    f"out dtype {out.dtype} does not match result dtype {res_dtype}"
-                )
+                raise TypeError(f"out dtype {out.dtype} does not match result dtype {res_dtype}")
             if out.device != device:
                 raise ValueError("out must be on the same CUDA device as inputs")
             out_t = out

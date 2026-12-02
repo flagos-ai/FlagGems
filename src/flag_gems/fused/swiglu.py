@@ -1,208 +1,105 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-import logging
-from typing import Any, Optional
-
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import tl_extra_shim
 
-sigmoid = tl.sigmoid
-exp = tl_extra_shim.exp
-pow = tl_extra_shim.pow
+@triton.jit
+def swiglu_fwd_kernel(x_ptr, out_ptr, rows, D, BLOCK_ROW: tl.constexpr, BLOCK_COL: tl.constexpr):
+    pid_row = tl.program_id(0)
+    pid_col = tl.program_id(1)
 
-logger = logging.getLogger(__name__)
+    offs_row = pid_row * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    offs_col = pid_col * BLOCK_COL + tl.arange(0, BLOCK_COL)
+
+    row_mask = offs_row < rows
+    col_mask = offs_col < D
+
+    a = tl.load(
+        x_ptr + offs_row[:, None] * (2 * D) + offs_col[None, :],
+        mask=row_mask[:, None] & col_mask[None, :],
+        other=0.0,
+    )
+    b = tl.load(
+        x_ptr + offs_row[:, None] * (2 * D) + offs_col[None, :] + D,
+        mask=row_mask[:, None] & col_mask[None, :],
+        other=0.0,
+    )
+    out_val = a * tl.sigmoid(b)
+    tl.store(
+        out_ptr + offs_row[:, None] * D + offs_col[None, :],
+        out_val,
+        mask=row_mask[:, None] & col_mask[None, :],
+    )
 
 
 @triton.jit
-def swiglu_kernel(
-    input_ptr,
-    output_ptr,
-    M,
-    H,
-    stride_in_m,
-    stride_in_h,
-    stride_out_m,
-    stride_out_h,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_H: tl.constexpr,
-):
-    pid_m = tl.program_id(0)
-    pid_h = tl.program_id(1)
+def swiglu_bwd_kernel(dout_ptr, x_ptr, dx_ptr, rows, D, BLOCK_ROW: tl.constexpr, BLOCK_COL: tl.constexpr):
+    pid_row = tl.program_id(0)
+    pid_col = tl.program_id(1)
 
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)
+    offs_row = pid_row * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    offs_col = pid_col * BLOCK_COL + tl.arange(0, BLOCK_COL)
 
-    mask = (offs_m[:, None] < M) & (offs_h[None, :] < H)
+    row_mask = offs_row < rows
+    col_mask = offs_col < D
 
-    input_a_ptr = (
-        input_ptr + offs_m[:, None] * stride_in_m + offs_h[None, :] * stride_in_h
+    dout = tl.load(
+        dout_ptr + offs_row[:, None] * D + offs_col[None, :],
+        mask=row_mask[:, None] & col_mask[None, :],
+        other=0.0,
     )
-    input_b_ptr = (
-        input_ptr + offs_m[:, None] * stride_in_m + (offs_h[None, :] + H) * stride_in_h
+    a = tl.load(
+        x_ptr + offs_row[:, None] * (2 * D) + offs_col[None, :],
+        mask=row_mask[:, None] & col_mask[None, :],
+        other=0.0,
     )
-    output_ptr = (
-        output_ptr + offs_m[:, None] * stride_out_m + offs_h[None, :] * stride_out_h
+    b = tl.load(
+        x_ptr + offs_row[:, None] * (2 * D) + offs_col[None, :] + D,
+        mask=row_mask[:, None] & col_mask[None, :],
+        other=0.0,
     )
+    sig = tl.sigmoid(b)
+    da = dout * sig
+    db = dout * a * sig * (1 - sig)
 
-    x_a = tl.load(input_a_ptr, mask=mask, other=0.0).to(tl.float32)
-    x_b = tl.load(input_b_ptr, mask=mask, other=0.0).to(tl.float32)
-
-    silu_x_a = x_a * sigmoid(x_a)
-    out = silu_x_a * x_b
-
-    tl.store(output_ptr, out.to(x_a.dtype), mask=mask)
-
-
-@triton.jit
-def dswiglu_kernel(
-    grad_out_ptr,
-    input_ptr,
-    grad_in_ptr,
-    M,
-    H,
-    stride_grad_out_m,
-    stride_grad_out_h,
-    stride_in_m,
-    stride_in_h,
-    stride_grad_in_m,
-    stride_grad_in_h,
-    BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_H: tl.constexpr,
-):
-    pid_m = tl.program_id(0)
-    pid_h = tl.program_id(1)
-
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)
-
-    mask = (offs_m[:, None] < M) & (offs_h[None, :] < H)
-
-    grad_out_ptr = (
-        grad_out_ptr
-        + offs_m[:, None] * stride_grad_out_m
-        + offs_h[None, :] * stride_grad_out_h
+    tl.store(
+        dx_ptr + offs_row[:, None] * (2 * D) + offs_col[None, :],
+        da,
+        mask=row_mask[:, None] & col_mask[None, :],
     )
-    input_a_ptr = (
-        input_ptr + offs_m[:, None] * stride_in_m + offs_h[None, :] * stride_in_h
-    )
-    input_b_ptr = (
-        input_ptr + offs_m[:, None] * stride_in_m + (offs_h[None, :] + H) * stride_in_h
-    )
-    grad_a_ptr = (
-        grad_in_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + offs_h[None, :] * stride_grad_in_h
-    )
-    grad_b_ptr = (
-        grad_in_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + (offs_h[None, :] + H) * stride_grad_in_h
+    tl.store(
+        dx_ptr + offs_row[:, None] * (2 * D) + offs_col[None, :] + D,
+        db,
+        mask=row_mask[:, None] & col_mask[None, :],
     )
 
-    grad_out = tl.load(grad_out_ptr, mask=mask, other=0.0).to(tl.float32)
-    x_a = tl.load(input_a_ptr, mask=mask, other=0.0).to(tl.float32)
-    x_b = tl.load(input_b_ptr, mask=mask, other=0.0).to(tl.float32)
 
-    sig = sigmoid(x_a)
-    silu = x_a * sig
-    d_silu = sig + x_a * sig * (1 - sig)
+def swiglu(x: torch.Tensor):
+    assert x.shape[-1] % 2 == 0
+    D = x.shape[-1] // 2
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, 2 * D)
+    rows = x_2d.shape[0]
+    out_2d = torch.empty((rows, D), device=x.device, dtype=x.dtype)
 
-    grad_a = grad_out * x_b * d_silu
-    grad_b = grad_out * silu
-
-    tl.store(grad_a_ptr, grad_a.to(x_a.dtype), mask=mask)
-    tl.store(grad_b_ptr, grad_b.to(x_a.dtype), mask=mask)
-
-
-def swiglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch.Tensor:
-    logger.debug("GEMS SWIGLU")
-    if input_tensor.shape[-1] % 2 != 0:
-        raise ValueError(
-            f"The last dimension of must be even number, got {input_tensor.shape[-1]}"
-        )
-    if not input_tensor.is_cuda:
-        raise ValueError("Only CUDA tensor is supported by SwiGLU")
-
-    shape = input_tensor.shape
-    H = shape[-1] // 2
-    M = input_tensor.numel() // (2 * H)
-    input_2d = input_tensor.contiguous().view(M, 2 * H)
-    output_2d = torch.empty(M, H, device=input_tensor.device, dtype=input_tensor.dtype)
-
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_SIZE_M"]),
-        triton.cdiv(H, META["BLOCK_SIZE_H"]),
-    )
-
-    swiglu_kernel[grid](
-        input_2d,
-        output_2d,
-        M,
-        H,
-        input_2d.stride(0),
-        input_2d.stride(1),
-        output_2d.stride(0),
-        output_2d.stride(1),
-        BLOCK_SIZE_M=64,
-        BLOCK_SIZE_H=64,
-    )
-
-    return output_2d.view(*shape[:-1], H)
+    BLOCK_ROW = 16
+    BLOCK_COL = 128
+    grid = (triton.cdiv(rows, BLOCK_ROW), triton.cdiv(D, BLOCK_COL))
+    swiglu_fwd_kernel[grid](x_2d, out_2d, rows, D, BLOCK_ROW, BLOCK_COL)
+    return out_2d.reshape((*orig_shape[:-1], D))
 
 
-def dswiglu(
-    grad_output: torch.Tensor,
-    input_tensor: torch.Tensor,
-    quantizer: Optional[Any] = None,
-) -> torch.Tensor:
-    logger.debug("GEMS DSWIGLU")
-    shape = input_tensor.shape
-    assert (
-        shape[-1] % 2 == 0
-    ), f"The last dimension of input_tensor must be an even number, got {shape[-1]}"
-    H = shape[-1] // 2
-    M = input_tensor.numel() // (2 * H)
-    grad_out_2d = grad_output.contiguous().view(M, H)
-    input_2d = input_tensor.contiguous().view(M, 2 * H)
-    grad_in_2d = torch.empty_like(input_2d)
+def dswiglu(dout: torch.Tensor, x: torch.Tensor):
+    assert x.shape[-1] % 2 == 0
+    D = x.shape[-1] // 2
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, 2 * D)
+    dout_2d = dout.reshape(-1, D)
+    rows = x_2d.shape[0]
+    dx_2d = torch.empty_like(x_2d)
 
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_SIZE_M"]),
-        triton.cdiv(H, META["BLOCK_SIZE_H"]),
-    )
-
-    dswiglu_kernel[grid](
-        grad_out_2d,
-        input_2d,
-        grad_in_2d,
-        M,
-        H,
-        grad_out_2d.stride(0),
-        grad_out_2d.stride(1),
-        input_2d.stride(0),
-        input_2d.stride(1),
-        grad_in_2d.stride(0),
-        grad_in_2d.stride(1),
-        BLOCK_SIZE_M=64,
-        BLOCK_SIZE_H=64,
-    )
-
-    return grad_in_2d.view_as(input_tensor)
-
-
-__all__ = ["swiglu", "dswiglu"]
+    BLOCK_ROW = 16
+    BLOCK_COL = 128
+    grid = (triton.cdiv(rows, BLOCK_ROW), triton.cdiv(D, BLOCK_COL))
+    swiglu_bwd_kernel[grid](dout_2d, x_2d, dx_2d, rows, D, BLOCK_ROW, BLOCK_COL)
+    return dx_2d.reshape(orig_shape)

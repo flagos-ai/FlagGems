@@ -3,30 +3,13 @@ title: Running on Non-NVIDIA Hardware
 weight: 50
 ---
 
-<!--
- Copyright 2026 FlagOS Contributors
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
-     http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
- -->
-
-
 # Running FlagGems on Non-NVIDIA Hardware
 
 ## 1. Supported platforms
 
 FlagGems supports a range of AI chips/platforms beyond NVIDIA.
 For an up-to-date list of validated platforms, please refer to
-[Supported Platforms](../overview/platforms.md)
+[Supported Platforms](/FlagGems/overview//features/#platforms-supported)
 
 ## 2. Unified usage interface
 
@@ -34,7 +17,7 @@ Regardless of the underlying hardware, the usage of `flag_gems` remains exactly 
 There is no need to modify application code when switching from NVIDIA to non-NVIDIA platforms.
 
 Once you have imported `flag_gems` into your code and
-[enabled *FlagGems* acceleration](basic.md#enabling-flaggems),
+[enabled *FlagGems* acceleration](/FlagGems/usage/basic/#enabling-flaggems),
 the operator dispatch mechanism will automatically route operator invocations
 to the correct implementation for the backend.
 This provides a consistent developer experience across different environments.
@@ -80,7 +63,7 @@ export GEMS_VENDOR=<vendor_name>
 ```
 
 For the list of valid `vendor_name`s, please check the
-[supported platforms](../overview/platforms.md) documentation
+[supported platforms](/FlagGems/overview/features/#platforms-supported) documentation
 for details.
 
 > [!WARNING]

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,7 +7,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +39,8 @@ def vstack_kernel(
     max_tile_elems,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_x = ext.program_id(axis=0)
-    tensor_idx = ext.program_id(axis=1)
+    pid_x = tle.program_id(axis=0)
+    tensor_idx = tle.program_id(axis=1)
     col_idx = tl.arange(0, BLOCK_SIZE)
 
     intensor_ptr = tl.where(tensor_idx == 0, itensor_ptr0, itensor_ptr1)
@@ -88,11 +74,7 @@ def vstack(tensors: list):
     device = tensors[0].device
     dtype = tensors[0].dtype
     for tensor in tensors:
-        assert (
-            tensor.device == device
-            and tensor.dtype == dtype
-            and tensors[0].shape[1:] == tensor.shape[1:]
-        )
+        assert tensor.device == device and tensor.dtype == dtype and tensors[0].shape[1:] == tensor.shape[1:]
 
     c_tensors = [t.contiguous() for t in tensors]
     # Calculate the output shape
@@ -121,9 +103,7 @@ def vstack(tensors: list):
                 array_row_offset += c_tensors[tensor_idx].shape[0]
                 max_rows = max(max_rows, c_tensors[tensor_idx].shape[0])
             else:
-                empty_tensor = torch.empty(
-                    0, dtype=c_tensors[0].dtype, device=c_tensors[0].device
-                )
+                empty_tensor = torch.empty(0, dtype=c_tensors[0].dtype, device=c_tensors[0].device)
                 itensors.append(empty_tensor)
                 local_row.append(local_row[-1])
                 exclusive_row.append(exclusive_row[-1])

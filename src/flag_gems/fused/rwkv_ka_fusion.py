@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -62,10 +48,8 @@ def rwkv_ka_fusion_kernel(
         tl.store(o_kka_ptr + offs, okka, mask=offs < T * C)
 
 
-def rwkv_ka_fusion(
-    k: torch.Tensor, kk: torch.Tensor, a: torch.Tensor, ka: torch.Tensor, H: int, N: int
-):
-    logger.debug("GEMS RWKV_KA_FUSION")
+def rwkv_ka_fusion(k: torch.Tensor, kk: torch.Tensor, a: torch.Tensor, ka: torch.Tensor, H: int, N: int):
+    logger.debug("GEMS RWKV KA FUSION")
     if k.dim() == 1:
         T = 1
         C = k.shape[0]
@@ -79,8 +63,6 @@ def rwkv_ka_fusion(
     BLOCK_SIZE = 1 * C
     grid = lambda meta: (triton.cdiv(T * C, BLOCK_SIZE),)
     N_size = triton.next_power_of_2(N)
-    rwkv_ka_fusion_kernel[grid](
-        k, kk, a, ka, o_k, o_kk, o_kka, T, C, H, N, N_size, BLOCK_SIZE
-    )
+    rwkv_ka_fusion_kernel[grid](k, kk, a, ka, o_k, o_kk, o_kka, T, C, H, N, N_size, BLOCK_SIZE)
 
     return o_k, o_kk, o_kka

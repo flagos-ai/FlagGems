@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -22,8 +8,8 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops import weight_norm_interface, weight_norm_interface_backward
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, tl_extra_shim
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +33,7 @@ def weight_norm_except_dim_kernel(
     BLOCK_COL_SIZE: tl.constexpr,
 ):
     tid_m = tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-    pid = ext.program_id(axis=0) * BLOCK_ROW_SIZE
+    pid = tle.program_id(axis=0) * BLOCK_ROW_SIZE
     row_offset = pid + tid_m
     row_mask = row_offset < v_shape1
 
@@ -104,7 +90,7 @@ def weight_norm_except_dim_bwd_kernel(
     BLOCK_COL_SIZE: tl.constexpr,
 ):
     tid_m = tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-    pid = ext.program_id(axis=0) * BLOCK_ROW_SIZE
+    pid = tle.program_id(axis=0) * BLOCK_ROW_SIZE
     row_offset = pid + tid_m
     row_mask = row_offset < v_shape1
 
@@ -112,10 +98,6 @@ def weight_norm_except_dim_bwd_kernel(
     norm_value = tl.load(norm + row_offset, mask=row_mask).to(tl.float32)
 
     tid_n = tl.arange(0, BLOCK_COL_SIZE)[None, :]
-
-    # norm_value is already sqrt(sum(v^2) + eps) from forward, safe to divide directly
-    norm_1 = 1 / norm_value
-    norm_cu = tl_extra_shim.pow(norm_value, 3)
 
     v_block = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
     for base in range(0, v_shape0 * v_shape2, BLOCK_COL_SIZE):
@@ -143,17 +125,17 @@ def weight_norm_except_dim_bwd_kernel(
         v_offsets = m_idx * v_shape1 * v_shape2 + n_idx * v_shape2 + k_idx
         v_value = tl.load(v + v_offsets, mask=mask).to(tl.float32)
         grad_value = tl.load(grad + v_offsets, mask=mask).to(tl.float32)
-        # v_grad = g * (grad / norm - v * <v, grad> / norm^3)
-        v_grad_value = g_value * (grad_value * norm_1 - v_value * vw_sum / norm_cu)
+        v_grad_value = g_value * (
+            grad_value / (norm_value + eps) - v_value / (norm_value * norm_value * norm_value + eps) * vw_sum
+        )
         tl.store(v_grad + v_offsets, v_grad_value, mask=mask)
 
-    # g_grad = <v, grad> / norm
-    g_grad_value = vw_sum * norm_1
+    g_grad_value = vw_sum / (norm_value + eps)
     tl.store(g_grad + row_offset, g_grad_value, mask=row_mask)
 
 
 def weight_norm_except_dim(v, g, dim):
-    logger.debug("GEMS WEIGHT_NORM_EXCEPT_DIM_FORWARD")
+    logger.debug("GEMS WEIGHT NORM EXCEPT DIM FORWARD")
     v = v.contiguous()
     output = torch.empty_like(v)
     norm = torch.empty_like(g, dtype=torch.float32)
@@ -180,7 +162,7 @@ def weight_norm_except_dim(v, g, dim):
 
 
 def weight_norm_except_dim_backward(grad, v, g, norm, dim):
-    logger.debug("GEMS WEIGHT_NORM_EXCEPT_DIM_BACKWARD")
+    logger.debug("GEMS WEIGHT NORM EXCEPT DIM BACKWARD")
     grad = grad.contiguous()
     v_grad = torch.empty_like(v)
     g_grad = torch.empty_like(g)
@@ -208,7 +190,7 @@ def weight_norm_except_dim_backward(grad, v, g, norm, dim):
 class WeightNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, v, g, dim=0):
-        logger.debug("GEMS WEIGHT_NORM")
+        logger.debug("GEMS WEIGHT NORM")
         dim = dim % v.ndim
         can_use_fused = dim == 0 or dim == v.ndim - 1
         if can_use_fused:
@@ -222,7 +204,7 @@ class WeightNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        logger.debug("GEMS WEIGHT_NORM_BACKWARD")
+        logger.debug("GEMS WEIGHT NORM BACKWARD")
         v, g, norm = ctx.saved_tensors
         dim = ctx.dim
         if ctx.can_use_fused:

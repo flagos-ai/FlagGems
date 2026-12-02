@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import random
 import time
 
@@ -38,9 +24,7 @@ random.seed(time.time() // 100)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + utils.INT_DTYPES + [torch.bool])
 def test_nonzero(shape, dtype):
     if dtype == torch.bool:
-        inp = torch.randint(0, 2, shape, dtype=torch.int, device=flag_gems.device).to(
-            dtype
-        )
+        inp = torch.randint(0, 2, shape, dtype=torch.int, device=flag_gems.device).to(dtype)
     elif dtype in utils.INT_DTYPES:
         inp = torch.randint(-3, 3, shape, device=flag_gems.device).to(dtype)
     else:
@@ -49,6 +33,7 @@ def test_nonzero(shape, dtype):
     ref_inp = utils.to_reference(inp, False)
     ref_out = torch.nonzero(ref_inp)
 
-    res_out = flag_gems.nonzero(inp)
+    with flag_gems.use_gems():
+        res_out = torch.nonzero(inp)
 
     utils.gems_assert_equal(res_out, ref_out)

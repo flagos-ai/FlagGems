@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -25,11 +11,11 @@ from flag_gems.utils.shape_utils import can_use_int32_index
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
-@triton.autotune(configs=runtime.get_tuned_config("triu"), key=["M", "N"])
 @libentry()
+@triton.autotune(configs=runtime.get_tuned_config("triu"), key=["M", "N"])
 @triton.jit(do_not_specialize=["diagonal"])
 def triu_kernel(
     X,
@@ -57,7 +43,7 @@ def triu_kernel(
             for n_offset in range(0, N, N_BLOCK_SIZE):
                 cols = n_offset + tl.arange(0, N_BLOCK_SIZE)[None, :]
                 n_mask = cols < N
-                mask = m_mask & n_mask
+                mask = m_mask and n_mask
 
                 x = tl.load(PX + cols, mask, other=0.0)
                 y = tl.where(row + diagonal <= cols, x, 0.0)
@@ -78,11 +64,11 @@ def triu_kernel(
             tl.store(Y + offset, write, mask=n_mask)
 
 
+@libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("triu_batch"),
     key=["batch", "MN", "N", "diagonal"],
 )
-@libentry()
 @triton.jit(do_not_specialize=["diagonal"])
 def triu_batch_kernel(
     X,
@@ -107,7 +93,7 @@ def triu_batch_kernel(
 
     cols = mn_id * MN_BLOCK_SIZE + tl.arange(0, MN_BLOCK_SIZE)[None, :]
     mn_mask = cols < MN
-    mask = batch_mask & mn_mask
+    mask = batch_mask and mn_mask
     x = tl.load(X + cols, mask, other=0.0)
     m = cols // N
     n = cols % N
@@ -133,11 +119,7 @@ def _check_batch_contiguous(tensor, allow_zero_stride=True):
 
     expected_stride = tensor.size(-1) * tensor.size(-2)
     for i in range(dims - 3, -1, -1):
-        if (
-            allow_zero_stride
-            and i == 0
-            and (tensor.stride(i) == 0 or tensor.size(i) == 1)
-        ):
+        if allow_zero_stride and i == 0 and (tensor.stride(i) == 0 or tensor.size(i) == 1):
             continue
 
         if tensor.stride(i) != expected_stride:
@@ -155,17 +137,13 @@ def triu(A, diagonal=0):
 
     can_use_directly, A_input = _check_batch_contiguous(A, allow_zero_stride=False)
 
-    out = torch.empty(
-        A.shape, dtype=A.dtype, device=A.device, memory_format=torch.contiguous_format
-    )
+    out = torch.empty(A.shape, dtype=A.dtype, device=A.device, memory_format=torch.contiguous_format)
 
     M, N = A_input.shape[-2:]
     use_int64_index = not can_use_int32_index(A_input)
     with torch_device_fn.device(A_input.device):
         if len(A_input.shape) == 2:
-            grid = lambda meta: (
-                min(triton.cdiv(M, meta["M_BLOCK_SIZE"]), TOTAL_CORE_NUM),
-            )
+            grid = lambda meta: (min(triton.cdiv(M, meta["M_BLOCK_SIZE"]), TOTAL_CORE_NUM),)
             # A large value for n_block_size can lead to insufficient MLU resources,
             # causing the compilation to fail. Therefore, a conservative upper limit of 8192
             # is currently set, but the actual maximum achievable value should be confirmed
@@ -190,15 +168,13 @@ def triu(A, diagonal=0):
                 triton.cdiv(batch, meta["BATCH_BLOCK_SIZE"]),
                 triton.cdiv(M * N, meta["MN_BLOCK_SIZE"]),
             )
-            triu_batch_kernel[grid](
-                B, out, batch, M * N, N, diagonal, INT64_INDEX=use_int64_index
-            )
+            triu_batch_kernel[grid](B, out, batch, M * N, N, diagonal, INT64_INDEX=use_int64_index)
             out = out.view(A.shape)
     return out
 
 
 def triu_(A, diagonal=0):
-    logger.debug("GEMS_CAMBRICON TRIU_")
+    logger.debug("GEMS_CAMBRICON TRIU_(inplace)")
 
     assert len(A.shape) > 1, "Input tensor must have at least 2 dimensions"
     diagonal = int(diagonal)
@@ -207,18 +183,13 @@ def triu_(A, diagonal=0):
     can_use_directly, A_to_use = _check_batch_contiguous(A, allow_zero_stride=True)
 
     if not can_use_directly:
-        logger.debug(
-            "GEMS_CAMBRICON Input tensor does not satisfy contiguity requirements, "
-            "using temporary tensor for computation"
-        )
+        logger.debug("Input tensor does not satisfy contiguity requirements, " "using temporary tensor for computation")
 
         result_temp = torch.empty_like(A_to_use, memory_format=torch.contiguous_format)
         use_int64_index = not can_use_int32_index(A_to_use)
         with torch_device_fn.device(A.device):
             if len(A.shape) == 2:
-                grid = lambda meta: (
-                    min(triton.cdiv(M, meta["M_BLOCK_SIZE"]), TOTAL_CORE_NUM),
-                )
+                grid = lambda meta: (min(triton.cdiv(M, meta["M_BLOCK_SIZE"]), TOTAL_CORE_NUM),)
                 # A large value for n_block_size can lead to insufficient MLU resources,
                 # causing the compilation to fail. Therefore, a conservative upper limit of 8192
                 # is currently set, but the actual maximum achievable value should be confirmed
@@ -258,9 +229,7 @@ def triu_(A, diagonal=0):
         use_int64_index = not can_use_int32_index(A)
         with torch_device_fn.device(A.device):
             if len(A.shape) == 2:
-                grid = lambda meta: (
-                    min(triton.cdiv(M, meta["M_BLOCK_SIZE"]), TOTAL_CORE_NUM),
-                )
+                grid = lambda meta: (min(triton.cdiv(M, meta["M_BLOCK_SIZE"]), TOTAL_CORE_NUM),)
                 # A large value for n_block_size can lead to insufficient MLU resources,
                 # causing the compilation to fail. Therefore, a conservative upper limit of 8192
                 # is currently set, but the actual maximum achievable value should be confirmed
@@ -285,7 +254,5 @@ def triu_(A, diagonal=0):
                     triton.cdiv(batch, meta["BATCH_BLOCK_SIZE"]),
                     triton.cdiv(M * N, meta["MN_BLOCK_SIZE"]),
                 )
-                triu_batch_kernel[grid](
-                    B, B, batch, M * N, N, diagonal, INT64_INDEX=use_int64_index
-                )
+                triu_batch_kernel[grid](B, B, batch, M * N, N, diagonal, INT64_INDEX=use_int64_index)
     return A

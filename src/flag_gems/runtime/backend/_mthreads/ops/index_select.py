@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,9 +7,9 @@ import triton.language as tl
 from flag_gems.ops.index_select import index_select as default_index_select
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}')
 
 
 @libentry()
@@ -39,7 +25,7 @@ def index_select_dim0_1d_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Kernel for dim=0 index_select - each program handles one row."""
-    pid = ext.program_id(axis=0)
+    pid = tle.program_id(axis=0)
 
     # Load the index for this row
     row_index = tl.load(index_ptr + pid)
@@ -73,8 +59,8 @@ def index_select_dim0_split_kernel(
     """Kernel for dim=0 index_select - 2D grid for large row_size.
     First dimension: indices, Second dimension: column chunks.
     """
-    pid_idx = ext.program_id(axis=0)
-    pid_col = ext.program_id(axis=1)
+    pid_idx = tle.program_id(axis=0)
+    pid_col = tle.program_id(axis=1)
 
     # Load the index for this row
     row_index = tl.load(index_ptr + pid_idx)
@@ -109,8 +95,8 @@ def index_select_dim1_kernel(
     """Optimized kernel for dim=1 index_select on 2D tensors.
     Each program handles a tile of rows x indices.
     """
-    pid_m = ext.program_id(axis=0)
-    pid_n = ext.program_id(axis=1)
+    pid_m = tle.program_id(axis=0)
+    pid_n = tle.program_id(axis=1)
 
     row_start = pid_m * BLOCK_M
     idx_start = pid_n * BLOCK_N
@@ -147,7 +133,7 @@ def _get_num_warps(total_elements):
 
 
 def index_select(inp, dim, index):
-    logger.debug("GEMS_MTHREADS INDEX_SELECT")
+    logger.debug("GEMS_MTHREADS INDEX SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
 

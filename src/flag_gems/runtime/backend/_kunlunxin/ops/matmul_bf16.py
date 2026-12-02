@@ -27,8 +27,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import libentry
-
 DEV = "cuda"
 
 
@@ -44,7 +42,6 @@ def get_autotune_config():
     ]
 
 
-@libentry()
 @triton.autotune(
     configs=get_autotune_config(),
     key=["M", "N", "K"],
@@ -165,9 +162,7 @@ def matmul_bf16(a, b):
     c_dtype = get_output_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=a.device, dtype=c_dtype)
     # 1D launch kernel where each block gets its own program.
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-    )
+    grid = lambda META: (triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),)
     matmul_kernel[grid](
         a,
         b,

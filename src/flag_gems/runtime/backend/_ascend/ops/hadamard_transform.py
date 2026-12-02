@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """Fast Hadamard Transform in Triton (Ascend NPU).
 
 v1: Single-kernel fused butterfly with chained buffers + fused scale/cast.
@@ -219,9 +205,7 @@ def _hadamard_transform_fwd(x: torch.Tensor, scale: float) -> torch.Tensor:
     # Scratch buffer: (log_n - 1) segments of (batch, dim_padded) in fp32
     # Stage s writes to segment s (0..log_n-2), last stage writes to output
     n_scratch = max(log_n - 1, 1)
-    scratch = torch.empty(
-        n_scratch, batch, dim_padded, dtype=torch.float32, device=x.device
-    )
+    scratch = torch.empty(n_scratch, batch, dim_padded, dtype=torch.float32, device=x.device)
     seg_stride = batch * dim_padded
 
     # Grid calculation

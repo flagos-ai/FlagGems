@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -20,10 +6,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils.random_utils import (
-    philox_backend_seed_offset,
-    uint_to_uniform_float,
-)
+from flag_gems.utils.random_utils import philox_backend_seed_offset, uint_to_uniform_float
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +77,8 @@ def transform_exponential(u, lambd, eps):
     return v
 
 
-def exponential_(x, lambd: float = 1.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME EXPONENTIAL_")
+def exponential_(x, lambd: float = 1.0, *, gen=None):
+    logger.debug("GEMS EXPONENTIAL_")
     if x.dtype == torch.int64:
         x = x.to(torch.int32)
     elif x.dtype == torch.float64:
@@ -110,16 +93,8 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
-    # Each program draws BLOCK philox counters, including the lanes its masked
-    # tail stores drop, so a call consumes grid * BLOCK counters. `N // UNROLL`
-    # under-reserves whenever BLOCK > 1 (e.g. small N), and the next call then
-    # replays part of this call's random stream (Issue #7162). Evaluate the same
-    # BLOCK heuristic here so the reservation matches the launch.
-    block = runtime.get_heuristic_config("exponential_")["BLOCK"]({"N": N})
-    increment = triton.cdiv(N, block * UNROLL) * block
-    philox_seed, philox_offset = philox_backend_seed_offset(
-        increment, generator=generator
-    )
+    increment = triton.cdiv(N, UNROLL)
+    philox_seed, philox_offset = philox_backend_seed_offset(increment, generator=gen)
     eps = torch.finfo(dtype).eps
     x_ = x if inplace else torch.empty(x.size(), dtype=dtype, device=device)
     seed = torch.tensor(philox_seed, dtype=torch.int64).to(torch.int32)

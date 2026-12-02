@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from typing import Optional
@@ -24,9 +10,9 @@ from flag_gems import runtime
 from flag_gems.ops.arange import arange_start as default_arange_start
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f"flag_gems.runtime.backend._mthreads.ops.{__name__.split('.')[-1]}")
 
 device_ = runtime.device
 _SUPPORTED_DTYPES = {
@@ -56,7 +42,7 @@ def arange_kernel(
     USE_INT64: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if USE_INT64:
         offsets = offsets.to(tl.int64)
@@ -154,11 +140,7 @@ def arange_start(
 
     # Handle int64 dtype with float parameters - convert to int
     if dtype is torch.int64:
-        if (
-            isinstance(start, float)
-            or isinstance(end, float)
-            or isinstance(step, float)
-        ):
+        if isinstance(start, float) or isinstance(end, float) or isinstance(step, float):
             start = int(start) if isinstance(start, float) else start
             end = int(end) if isinstance(end, float) else end
             step = int(step) if isinstance(step, float) else step

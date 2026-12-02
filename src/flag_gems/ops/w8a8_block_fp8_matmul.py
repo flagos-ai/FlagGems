@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import functools
 import logging
 import os
@@ -123,16 +109,15 @@ def w8a8_block_fp8_matmul_kernel(
 
 
 @functools.lru_cache
-def get_w8a8_block_fp8_configs(
-    N: int, K: int, block_n: int, block_k: int
-) -> Optional[Dict[int, Any]]:
+def get_w8a8_block_fp8_configs(N: int, K: int, block_n: int, block_k: int) -> Optional[Dict[int, Any]]:
     if not torch.cuda.is_available():
-        logger.debug(
-            "CUDA is unavailable on this backend; using default W8A8 block FP8 config."
-        )
+        logger.debug("CUDA is unavailable on this backend; using default W8A8 block FP8 config.")
         return None
 
     device_name = torch.cuda.get_device_name().replace(" ", "_")
+    name_parts = device_name.split("_")
+    if any(part.startswith("H20") for part in name_parts):
+        device_name = "NVIDIA_H20"
     file_name = f"fp8_w8a8-{block_n}-{block_k}.yaml"
 
     config_dir = os.path.join(os.path.dirname(__file__), "..", "utils", "configs")
@@ -163,8 +148,7 @@ def get_w8a8_block_fp8_configs(
             return result
 
     logger.warning(
-        "Using default W8A8 Block FP8 kernel config. Performance might "
-        "be sub-optimal! Config file not found at %s",
+        "Using default W8A8 Block FP8 kernel config. Performance might " "be sub-optimal! Config file not found at %s",
         cfg_file,
     )
     return None
@@ -201,9 +185,7 @@ def w8a8_block_fp8_matmul(
         config = _get_default_w8a8_block_fp8_config(block_n, block_k)
 
     def grid(META):
-        return (
-            triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-        )
+        return (triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),)
 
     w8a8_block_fp8_matmul_kernel[grid](
         A,

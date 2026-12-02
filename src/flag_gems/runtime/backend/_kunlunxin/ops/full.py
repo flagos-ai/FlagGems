@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -20,10 +6,10 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.shape_utils import volume
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 @triton.jit(do_not_specialize=["fill_value_or_ptr"])
@@ -34,7 +20,7 @@ def full_kernel(
     FILL_VALUE_IS_PTR: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(axis=0)
+    pid = tle.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -54,17 +40,12 @@ def check_dtype(fill_value, dtype, device):
         if dtype != torch.bool:
             fill_value = int(fill_value)
 
-    elif (
-        dtype in ALL_INT_DTYPES
-        and (fill_value < torch.iinfo(dtype).min or fill_value > torch.iinfo(dtype).max)
-    ) or (
+    elif (dtype in ALL_INT_DTYPES and (fill_value < torch.iinfo(dtype).min or fill_value > torch.iinfo(dtype).max)) or (
         dtype in ALL_FLOAT_DTYPES
         and not (math.isinf(fill_value) or math.isnan(fill_value))
         and (fill_value < torch.finfo(dtype).min or fill_value > torch.finfo(dtype).max)
     ):
-        raise RuntimeError(
-            f"value cannot be converted to type {dtype} without overflow"
-        )
+        raise RuntimeError(f"value cannot be converted to type {dtype} without overflow")
 
     if dtype == torch.float64:
         fill_value = torch.tensor(fill_value, dtype=dtype, device=device)
@@ -73,7 +54,7 @@ def check_dtype(fill_value, dtype, device):
 
 
 def full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_KUNLUNXIN FULL")
+    logger.debug("GEMS FULL")
     if size == [0]:
         out = torch.empty(size, device=device, dtype=dtype)
         return out

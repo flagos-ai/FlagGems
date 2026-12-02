@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,9 +7,9 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
 
 
 @libentry()
@@ -53,8 +39,8 @@ def vstack_kernel(
     max_tile_elems,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_x = ext.program_id(axis=0)
-    tensor_idx = ext.program_id(axis=1)
+    pid_x = tle.program_id(axis=0)
+    tensor_idx = tle.program_id(axis=1)
     col_idx = tl.arange(0, BLOCK_SIZE)
 
     # create a mask to select a corresponding tensor
@@ -65,18 +51,10 @@ def vstack_kernel(
 
     # using mask and mathematical operations to select parameters
     base_exc_row_idx = (
-        mask0 * exc_row_offset0
-        + mask1 * exc_row_offset1
-        + mask2 * exc_row_offset2
-        + mask3 * exc_row_offset3
+        mask0 * exc_row_offset0 + mask1 * exc_row_offset1 + mask2 * exc_row_offset2 + mask3 * exc_row_offset3
     )
 
-    local_row = (
-        mask0 * local_row0
-        + mask1 * local_row1
-        + mask2 * local_row2
-        + mask3 * local_row3
-    )
+    local_row = mask0 * local_row0 + mask1 * local_row1 + mask2 * local_row2 + mask3 * local_row3
 
     end_idx = local_row * row_stride.to(tl.int64)
     idx = (pid_x * BLOCK_SIZE + col_idx).to(tl.int64)
@@ -113,11 +91,7 @@ def vstack(tensors: list):
     device = tensors[0].device
     dtype = tensors[0].dtype
     for tensor in tensors:
-        assert (
-            tensor.device == device
-            and tensor.dtype == dtype
-            and tensors[0].shape[1:] == tensor.shape[1:]
-        )
+        assert tensor.device == device and tensor.dtype == dtype and tensors[0].shape[1:] == tensor.shape[1:]
 
     c_tensors = [t.contiguous() for t in tensors]
     # Calculate the output shape
@@ -146,9 +120,7 @@ def vstack(tensors: list):
                 array_row_offset += c_tensors[tensor_idx].shape[0]
                 max_rows = max(max_rows, c_tensors[tensor_idx].shape[0])
             else:
-                empty_tensor = torch.empty(
-                    0, dtype=c_tensors[0].dtype, device=c_tensors[0].device
-                )
+                empty_tensor = torch.empty(0, dtype=c_tensors[0].dtype, device=c_tensors[0].device)
                 itensors.append(empty_tensor)
                 local_row.append(local_row[-1])
                 exclusive_row.append(exclusive_row[-1])
@@ -172,9 +144,7 @@ def vstack(tensors: list):
                 exclusive_row[0],  # 0
                 exclusive_row[1],  # 0 + tensor[0]的shape[0]
                 exclusive_row[2],  # 0 + tensor[0]的shape[0] + tensor[1]的shape[0]
-                exclusive_row[
-                    3
-                ],  # 0 + tensor[0]的shape[0] + tensor[1]的shape[0] + tensor[2]的shape[0]
+                exclusive_row[3],  # 0 + tensor[0]的shape[0] + tensor[1]的shape[0] + tensor[2]的shape[0]
                 total_row_offset,
                 row_stride,  # stride(0)
                 max_tile_elems,

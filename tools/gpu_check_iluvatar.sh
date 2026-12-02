@@ -1,24 +1,8 @@
 #!/bin/bash
 
-
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # Configuration parameters
-mem_threshold=30000     # Minimum free memory required (MB)
-sleep_time=120          # Wait time between retries (seconds)
-max_wait=600           # Maximum total wait time (seconds)
+memory_usage_max=30000     # Maximum memory usage limit (MB)
+sleep_time=120             # Wait time (seconds), default is 2 minutes
 
 export LD_LIBRARY_PATH=/usr/local/corex/lib:$LD_LIBRARY_PATH
 
@@ -34,44 +18,41 @@ echo "Detected $gpu_count Iluvatar GPU(s)."
 
 ixsmi
 
-waited_time=0
 while true; do
+    # Query GPU memory usage and total memory
     memory_usage=$(ixsmi --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null)
     memory_total=$(ixsmi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null)
 
+    # Check if ixsmi command was successful
     if [ $? -ne 0 ]; then
-        echo "Failed to query GPU memory information."
+        echo "Failed to query GPU memory information. Please check if ixsmi is working correctly."
         exit 1
     fi
 
+    # Convert query results to arrays
     IFS=$'\n' read -d '' -r -a memory_usage_array <<< "$memory_usage"
     IFS=$'\n' read -d '' -r -a memory_total_array <<< "$memory_total"
 
-    available_gpus=()
+    need_wait=false
 
-    printf " GPU  Total (MiB)  Used (MiB)  Free (MiB)\n"
+    # Check the available memory for each GPU
     for ((i=0; i<$gpu_count; i++)); do
-        used_i=${memory_usage_array[$i]}
-        total_i=${memory_total_array[$i]}
-        free_i=$((total_i - used_i))
+        memory_usage_i=${memory_usage_array[$i]}
+        memory_total_i=${memory_total_array[$i]}
+        memory_remin_i=$((memory_total_i - memory_usage_i))
 
-        printf "%4d%'13d%'12d%'12d\n" $i ${total_i} ${used_i} ${free_i}
-        if [ $free_i -ge $mem_threshold ]; then
-            available_gpus+=($i)
+        if [ $memory_remin_i -lt $memory_usage_max ]; then
+            need_wait=true
+            echo "GPU $i: Used ${memory_usage_i}MiB / Total ${memory_total_i}MiB (Available: ${memory_remin_i}MiB < ${memory_usage_max}MiB)"
+            break
         fi
     done
 
-    if [ ${#available_gpus[@]} -gt 0 ]; then
-        AVAILABLE_GPUS=$(IFS=,; echo "${available_gpus[*]}")
-        echo "Available GPUs: ${AVAILABLE_GPUS}"
+    if [ "$need_wait" = false ]; then
+        echo "All Iluvatar GPUs have sufficient available memory. Proceeding with execution."
         break
     fi
 
-    echo "No GPU has sufficient memory, waiting for $sleep_time seconds..."
+    echo "GPU memory is insufficient, waiting for $sleep_time seconds before retrying..."
     sleep $sleep_time
-    waited_time=$((waited_time + sleep_time))
-    if [ $waited_time -ge $max_wait ]; then
-        echo "Error: Timed out waiting for available GPU."
-        exit 1
-    fi
 done

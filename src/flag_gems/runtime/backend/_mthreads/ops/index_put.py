@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -22,7 +8,7 @@ import torch
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f"flag_gems.runtime.backend._mthreads.ops.{__name__.split('.')[-1]}")
 
 
 def get_max_rank_shape(indices: List[torch.Tensor]) -> List[int]:
@@ -55,16 +41,14 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("from flag_gems.utils import libentry, libtuner")
     code.writeline("from flag_gems import runtime")
     code.writeline("from flag_gems.utils.shape_utils import volume")
-    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
 
     code.newline()
     code.newline()
     return code
 
 
-def generate_index_put_kernel(
-    inp_rank, indices_len, index_rank, kernel_name: str, code: IndentedBuffer
-):
+def generate_index_put_kernel(inp_rank, indices_len, index_rank, kernel_name: str, code: IndentedBuffer):
     code.writeline("@libentry()")
     code.writeline("@libtuner(")
     with code.indent():
@@ -87,9 +71,7 @@ def generate_index_put_kernel(
         args += [f"input_stride{i}," for i in range(inp_rank)]
         for i in range(indices_len):
             args += [f"indices{i}_stride{j}," for j in range(index_rank)]
-        args += [
-            f"values_stride{i}," for i in range(index_rank + inp_rank - indices_len)
-        ]
+        args += [f"values_stride{i}," for i in range(index_rank + inp_rank - indices_len)]
         args += [
             "M,",
             "N,",
@@ -101,17 +83,13 @@ def generate_index_put_kernel(
     code.writeline("):")
 
     with code.indent():
-        code.writeline("pid0 = ext.program_id(axis=0)")
-        code.writeline("pid1 = ext.program_id(axis=1)")
-        code.writeline(
-            "offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)[:, None]"
-        )
+        code.writeline("pid0 = tle.program_id(axis=0)")
+        code.writeline("pid1 = tle.program_id(axis=1)")
+        code.writeline("offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)[:, None]")
         if inp_rank == indices_len:
             code.writeline("offset1 = pid1 * 1 + tl.arange(0, 1)[None, :]")
         else:
-            code.writeline(
-                "offset1 = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]"
-            )
+            code.writeline("offset1 = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]")
         code.newline()
         code.writeline("cur_idx = offset0")
         for i in range(index_rank - 1, -1, -1):
@@ -126,36 +104,24 @@ def generate_index_put_kernel(
         code.writeline("mask0 = offset0 < M")
         for i in range(indices_len):
             comp = [f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)]
-            code.writeline(
-                f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
-            )
+            code.writeline(f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)")
         code.newline()
-        index_mask = [
-            f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
-            for i in range(indices_len)
-        ]
+        index_mask = [f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})" for i in range(indices_len)]
         code.writeline(f"index_mask = {' & '.join(index_mask)}")
         code.writeline("mask1 = offset1 < N")
         code.writeline("mask = index_mask & mask0 & mask1")
         code.newline()
         comp = [f"cur_index{i} * input_stride{i}" for i in range(indices_len)]
-        comp += [
-            f"input_idx{i} * input_stride{i}" for i in range(indices_len, inp_rank)
-        ]
+        comp += [f"input_idx{i} * input_stride{i}" for i in range(indices_len, inp_rank)]
         code.writeline(f"input_offset = {' + '.join(comp)}")
         comp = [f"indices_idx{i} * values_stride{i}" for i in range(index_rank)]
-        comp += [
-            f"input_idx{indices_len + i} * values_stride{index_rank + i}"
-            for i in range(inp_rank - indices_len)
-        ]
+        comp += [f"input_idx{indices_len + i} * values_stride{index_rank + i}" for i in range(inp_rank - indices_len)]
         code.writeline(f"values_offset = {' + '.join(comp)}")
         code.newline()
         code.writeline("cur_value = tl.load(values_ptr + values_offset, mask=mask)")
         code.writeline("if IS_ACCUMULATE:")
         with code.indent():
-            code.writeline(
-                "tl.atomic_add(input_ptr + input_offset, cur_value, mask=mask)"
-            )
+            code.writeline("tl.atomic_add(input_ptr + input_offset, cur_value, mask=mask)")
         code.writeline("else:")
         with code.indent():
             code.writeline("tl.store(input_ptr + input_offset, cur_value, mask=mask)")
@@ -202,10 +168,7 @@ def generate_index_put_wrapper(
             args += [f"input_stride[{i}]," for i in range(inp_rank)]
             for i in range(indices_len):
                 args += [f"indices{i}_stride[{j}]," for j in range(index_rank)]
-            args += [
-                f"values_stride[{i}],"
-                for i in range(index_rank + inp_rank - indices_len)
-            ]
+            args += [f"values_stride[{i}]," for i in range(index_rank + inp_rank - indices_len)]
             args += ["M,", "N,", "accumulate==True,"]
             code.writelines(args)
         code.writeline(")")
@@ -230,9 +193,7 @@ def generate_code(
     index_rank = tensor_indices[0].ndim
     code = generate_imports(code)
     generate_index_put_kernel(inp_rank, indices_len, index_rank, kernel_name, code)
-    generate_index_put_wrapper(
-        inp_rank, indices_len, index_rank, wrapper_name, kernel_name, code
-    )
+    generate_index_put_wrapper(inp_rank, indices_len, index_rank, wrapper_name, kernel_name, code)
     return code
 
 
@@ -287,7 +248,7 @@ _index_put_func = IndexPutFunction()
 
 
 def index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_MTHREADS INDEX_PUT")
+    logger.debug("GEMS_MTHREADS INDEX PUT")
 
     indices = list(indices)
     if len(indices) == 1 and indices[0].dtype == torch.bool:
@@ -302,9 +263,7 @@ def index_put(inp, indices, values, accumulate=False):
         target_shape = (K,) + inp.shape[len(indices) :]
 
         if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
+            values = torch.full(target_shape, values.item(), dtype=inp.dtype, device=inp.device)
         elif values.numel() == K:
             values = values.reshape((K,)).expand(target_shape)
 
@@ -312,12 +271,7 @@ def index_put(inp, indices, values, accumulate=False):
         raise ValueError("At least one index tensor is required")
 
     indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
+        (index.to(inp.device) if index is not None and index.device != inp.device else index) for index in indices
     ]
 
     processed_indices = []
@@ -329,9 +283,7 @@ def index_put(inp, indices, values, accumulate=False):
         elif torch.is_tensor(idx):
             processed_indices.append(idx)
         else:
-            raise TypeError(
-                "tensors used as indices must be long, int, byte or bool tensors"
-            )
+            raise TypeError("tensors used as indices must be long, int, byte or bool tensors")
 
     indices = processed_indices
 
@@ -359,9 +311,7 @@ def index_put(inp, indices, values, accumulate=False):
     if need_transpose:
         perm_order = tensor_pos + [i for i, x in enumerate(indices) if x is None]
         inp_view = out.permute(perm_order)
-        final_indices = [indices[i] for i in tensor_pos] + [None] * (
-            len(indices) - len(tensor_pos)
-        )
+        final_indices = [indices[i] for i in tensor_pos] + [None] * (len(indices) - len(tensor_pos))
     else:
         inp_view = out
         final_indices = indices
@@ -381,9 +331,7 @@ def index_put(inp, indices, values, accumulate=False):
         values = values.broadcast_to(natural_shape)
 
         B, T = len(before_dims), len(broadcast_shape)
-        val_perm = (
-            list(range(B, B + T)) + list(range(0, B)) + list(range(B + T, values.ndim))
-        )
+        val_perm = list(range(B, B + T)) + list(range(0, B)) + list(range(B + T, values.ndim))
         values = values.permute(val_perm)
     else:
         values = values.broadcast_to(target_shape)
@@ -393,7 +341,7 @@ def index_put(inp, indices, values, accumulate=False):
 
 
 def index_put_(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_MTHREADS INDEX_PUT_")
+    logger.debug("GEMS_MTHREADS INDEX PUT_")
 
     indices = list(indices)
     if len(indices) == 1 and indices[0].dtype == torch.bool:
@@ -408,9 +356,7 @@ def index_put_(inp, indices, values, accumulate=False):
         target_shape = (K,) + inp.shape[len(indices) :]
 
         if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
+            values = torch.full(target_shape, values.item(), dtype=inp.dtype, device=inp.device)
         elif values.numel() == K:
             values = values.reshape((K,)).expand(target_shape)
 
@@ -418,12 +364,7 @@ def index_put_(inp, indices, values, accumulate=False):
         raise ValueError("At least one index tensor is required")
 
     indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
+        (index.to(inp.device) if index is not None and index.device != inp.device else index) for index in indices
     ]
 
     processed_indices = []
@@ -435,9 +376,7 @@ def index_put_(inp, indices, values, accumulate=False):
         elif torch.is_tensor(idx):
             processed_indices.append(idx)
         else:
-            raise TypeError(
-                "tensors used as indices must be long, int, byte or bool tensors"
-            )
+            raise TypeError("tensors used as indices must be long, int, byte or bool tensors")
 
     indices = processed_indices
 
@@ -464,9 +403,7 @@ def index_put_(inp, indices, values, accumulate=False):
     if need_transpose:
         perm_order = tensor_pos + [i for i, x in enumerate(indices) if x is None]
         inp_view = inp.permute(perm_order)
-        final_indices = [indices[i] for i in tensor_pos] + [None] * (
-            len(indices) - len(tensor_pos)
-        )
+        final_indices = [indices[i] for i in tensor_pos] + [None] * (len(indices) - len(tensor_pos))
     else:
         inp_view = inp
         final_indices = indices
@@ -486,115 +423,7 @@ def index_put_(inp, indices, values, accumulate=False):
         values = values.broadcast_to(natural_shape)
 
         B, T = len(before_dims), len(broadcast_shape)
-        val_perm = (
-            list(range(B, B + T)) + list(range(0, B)) + list(range(B + T, values.ndim))
-        )
-        values = values.permute(val_perm)
-    else:
-        values = values.broadcast_to(target_shape)
-
-    _index_put_func(inp_view, tensors, values, accumulate)
-    return inp
-
-
-def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
-    logger.debug("GEMS_MTHREADS INDEX_PUT_IMPL_")
-
-    # The `unsafe` parameter is a hint to PyTorch for bounds checking.
-    # Our implementation always performs bounds checking, so we ignore this parameter.
-    # This is consistent with how PyTorch handles it internally.
-
-    indices = list(indices)
-    if len(indices) == 1 and indices[0].dtype == torch.bool:
-        mask = indices[0]
-
-        if mask.device != inp.device:
-            mask = mask.to(inp.device)
-
-        indices = list(torch.where(mask))
-
-        K = indices[0].numel()
-        target_shape = (K,) + inp.shape[len(indices) :]
-
-        if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
-        elif values.numel() == K:
-            values = values.reshape((K,)).expand(target_shape)
-
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
-
-    processed_indices = []
-    for idx in indices:
-        if idx is None:
-            processed_indices.append(None)
-        elif idx.dtype in (torch.bool, torch.int8):
-            processed_indices.extend(idx.nonzero(as_tuple=True))
-        elif torch.is_tensor(idx):
-            processed_indices.append(idx)
-        else:
-            raise TypeError(
-                "tensors used as indices must be long, int, byte or bool tensors"
-            )
-
-    indices = processed_indices
-
-    if len(indices) < inp.ndim:
-        indices.extend([None] * (inp.ndim - len(indices)))
-
-    if len(indices) > inp.ndim:
-        raise IndexError("too many indices for tensor of dimension {}".format(inp.ndim))
-
-    tensor_pos = [i for i, x in enumerate(indices) if x is not None]
-    if not tensor_pos:
-        raise ValueError("At least one non-None index tensor is required")
-
-    tensor_indices = [indices[i] for i in tensor_pos]
-    if len(tensor_indices) > 1:
-        broadcasted = torch.broadcast_tensors(*tensor_indices)
-        for i, pos in enumerate(tensor_pos):
-            indices[pos] = broadcasted[i]
-
-    is_contiguous = (tensor_pos[-1] - tensor_pos[0] + 1) == len(tensor_pos)
-    starts_with_none = indices[0] is None
-    need_transpose = not is_contiguous or starts_with_none
-
-    if need_transpose:
-        perm_order = tensor_pos + [i for i, x in enumerate(indices) if x is None]
-        inp_view = inp.permute(perm_order)
-        final_indices = [indices[i] for i in tensor_pos] + [None] * (
-            len(indices) - len(tensor_pos)
-        )
-    else:
-        inp_view = inp
-        final_indices = indices
-
-    tensors = [x for x in final_indices if x is not None]
-    broadcast_shape = list(tensors[0].shape)
-    slice_shape = [inp_view.shape[i] for i, x in enumerate(final_indices) if x is None]
-
-    target_shape = broadcast_shape + slice_shape
-    values = values.to(inp.device)
-    if need_transpose and is_contiguous:
-        num_before = tensor_pos[0]
-
-        before_dims = slice_shape[:num_before]
-        after_dims = slice_shape[num_before:]
-        natural_shape = before_dims + broadcast_shape + after_dims
-        values = values.broadcast_to(natural_shape)
-
-        B, T = len(before_dims), len(broadcast_shape)
-        val_perm = (
-            list(range(B, B + T)) + list(range(0, B)) + list(range(B + T, values.ndim))
-        )
+        val_perm = list(range(B, B + T)) + list(range(0, B)) + list(range(B + T, values.ndim))
         values = values.permute(val_perm)
     else:
         values = values.broadcast_to(target_shape)

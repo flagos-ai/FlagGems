@@ -4,7 +4,7 @@ from typing import Tuple
 import triton
 
 from flag_gems.runtime import device
-from flag_gems.runtime.backend import _state
+from flag_gems.runtime.backend import vendor_module
 from flag_gems.runtime.common import vendors
 
 
@@ -38,6 +38,8 @@ class CodeGenConfig:
 
     prefer_block_pointer: bool
     prefer_1d_tile: bool
+    # gen_configs: -> configs
+    # prune_config: (as jit function, ) cofigs -> configs
     is_scatter_slice: bool = False
     is_cat: bool = False
     isCloseVectorization: bool = False
@@ -47,9 +49,6 @@ class CodeGenConfig:
     kunlunAutoGrid: bool = False
     buffer_size_limit: int = 0
     unroll_num: int = 0
-    # Fixed 1D-tile CTA count. 0 keeps the auto-grid policy (kunlunAutoGrid).
-    # pointwise_dynamic's 1D-tile codegen reads this field (upstream #7212).
-    num_ctas_1d: int = 0
 
     def __post_init__(self):
         if self.prefer_1d_tile:
@@ -67,12 +66,12 @@ CODEGEN_COFIGS = {
     vendors.CAMBRICON: (
         CodeGenConfig(
             8192,
-            tuple([_state.vendor_module.TOTAL_CORE_NUM, 1, 1]),
+            tuple([vendor_module.TOTAL_CORE_NUM, 1, 1]),
             32,
             False,
             prefer_1d_tile=int(triton.__version__[0]) < 3,
         )
-        if _state.vendor_module.vendor_info.vendor_name == "cambricon"
+        if vendor_module.vendor_info.vendor_name == "cambricon"
         else None
     ),
     vendors.METAX: CodeGenConfig(

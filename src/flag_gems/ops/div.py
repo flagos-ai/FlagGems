@@ -1,19 +1,4 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
-import numbers
 
 import torch
 import triton
@@ -21,7 +6,7 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.pointwise_dynamic import ComplexMode
-from flag_gems.utils.triton_lang_extension import div_rn, fmod, trunc
+from flag_gems.utils.triton_lang_extension import div_rn, div_rz, fmod, trunc
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +85,7 @@ def true_divide(A, B):
 
 
 def true_divide_out(A, B, out):
-    logger.debug("GEMS TRUE_DIVIDE_OUT")
+    logger.debug("GEMS TRUE_DIVIDE OUT")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return true_div_func(A, B, out0=out)
     elif isinstance(A, torch.Tensor):
@@ -123,23 +108,19 @@ def true_divide_(A, B):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func(x, y):
-    # Use IEEE 754 RNE division (div_rn) then trunc, matching PyTorch's
-    # trunc_divide semantics.  div_rz (RTZ) and Triton's default f32 `/`
-    # (fdiv.approx) both give wrong results when the exact quotient falls
-    # just below an integer boundary.
-    return trunc(div_rn(x, y))
+    return trunc(div_rz(x, y))
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func_tensor_scalar(x, y):
-    return trunc(div_rn(x, tl.cast(y, x.dtype)))
+    return trunc(div_rz(x, tl.cast(y, x.dtype)))
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def trunc_div_func_scalar_tensor(x, y):
-    return trunc(div_rn(tl.cast(x, y.dtype), y))
+    return trunc(div_rz(tl.cast(x, y.dtype), y))
 
 
 # Integer truncation division: Triton's // on integers is C-style (truncates toward zero)
@@ -178,32 +159,8 @@ def trunc_divide(A, B):
     elif isinstance(B, torch.Tensor):
         return trunc_div_func_scalar_tensor(A, B)
     else:
-        return _trunc_divide_scalars(A, B)
-
-
-def _trunc_divide_scalars(A, B):
-    """Both operands are Python/NumPy scalars: mirror aten's wrapped-number
-    semantics for ``div(..., rounding_mode="trunc")``.
-
-    A plain ``A / B`` is wrong twice over: it does not truncate, and it turns
-    int inputs into a float result. aten promotes two int scalars to int64 and
-    truncates toward zero; any float operand promotes to the default float
-    dtype. Bool operands are rejected, and int division by zero raises, as they
-    do in aten.
-    """
-    if isinstance(A, bool) or isinstance(B, bool):
-        raise NotImplementedError("\"div_trunc_cpu\" not implemented for 'Bool'")
-    if isinstance(A, numbers.Integral) and isinstance(B, numbers.Integral):
-        if B == 0:
-            raise RuntimeError("ZeroDivisionError")
-        # int() before abs() so huge NumPy ints cannot overflow the negation
-        quot = abs(int(A)) // abs(int(B))
-        return torch.tensor(-quot if (A < 0) != (B < 0) else quot)
-    # At least one float operand: compute in the default float dtype so inf/nan
-    # and the sign of zero come out exactly as torch produces them.
-    a = torch.tensor(float(A), dtype=torch.get_default_dtype())
-    b = torch.tensor(float(B), dtype=torch.get_default_dtype())
-    return torch.trunc(a / b)
+        # Both scalar
+        return torch.tensor(A / B)
 
 
 def trunc_divide_(A, B):
@@ -251,18 +208,13 @@ def _int_floordiv(x, y):
 # https://github.com/pytorch/pytorch/blob/d6d9183456cd07ca0b361a194b98c2fb196e7c36/c10/util/generic_math.h#L23
 @triton.jit
 def _float_floordiv(x, y):
-    # Cast to float32 for fmod/div_rn which only support fp32/fp64 on CUDA
-    orig_dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-
     # NOTE: fmod's sign is the same as the dividend
-    remainder = fmod(x_fp32, y_fp32)
+    remainder = fmod(x, y)
     imperfect = remainder != 0.0
-    different_sign = (x_fp32 < 0) ^ (y_fp32 < 0)
+    different_sign = (x < 0) ^ (y < 0)
 
     # NOTE: we have to use div_rn explicitly here
-    q = div_rn(x_fp32 - remainder, y_fp32)
+    q = div_rn(x - remainder, y)
     q = tl.where(imperfect & different_sign, q - 1, q)
 
     floor_q = tl.math.floor(q)
@@ -272,16 +224,16 @@ def _float_floordiv(x, y):
     q_is_zeros = q == 0.0
     floor_q = tl.where(q_is_zeros, tl.where(different_sign, -0.0, 0.0), floor_q)
 
-    is_div_by_zero = y_fp32 == 0.0
-    float_division = x_fp32 / y_fp32
+    is_div_by_zero = y == 0.0
+    float_division = x / y
     out = tl.where(is_div_by_zero, float_division, floor_q)
-    return out.to(orig_dtype)
+    return out
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def floor_div_func(x, y):
-    if x.type.scalar.is_int() & y.type.scalar.is_int():
+    if x.type.scalar.is_int() & x.type.scalar.is_int():
         return _int_floordiv(x, y)
     else:
         return _float_floordiv(x, y)
@@ -290,7 +242,7 @@ def floor_div_func(x, y):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def floor_div_func_tensor_scalar(x, y):
-    if x.type.scalar.is_int() & y.type.scalar.is_int():
+    if x.type.scalar.is_int() & x.type.scalar.is_int():
         return _int_floordiv(x, y)
     else:
         return _float_floordiv(x, y)
@@ -299,7 +251,7 @@ def floor_div_func_tensor_scalar(x, y):
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def floor_div_func_scalar_tensor(x, y):
-    if x.type.scalar.is_int() & y.type.scalar.is_int():
+    if x.type.scalar.is_int() & x.type.scalar.is_int():
         return _int_floordiv(x, y)
     else:
         return _float_floordiv(x, y)
@@ -350,3 +302,50 @@ def div_mode_(A, B, rounding_mode=None):
     else:
         msg = f"div expected rounding_mode to be one of None, 'trunc', or 'floor' but found {rounding_mode}."
         raise ValueError(msg)
+
+
+@triton.jit
+def _remainder(x, y):
+    r = x % y
+    c1 = r != 0
+    c2 = (x < 0) ^ (y < 0)
+    return tl.where(c1 & c2, r + y, r)
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def rem_tt(x, y):
+    return _remainder(x, y)
+
+
+@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def rem_ts(x, y):
+    return _remainder(x, y)
+
+
+@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def rem_st(x, y):
+    return _remainder(x, y)
+
+
+def remainder(A, B):
+    logger.debug("GEMS REMAINDER")
+    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        return rem_tt(A, B)
+    elif isinstance(A, torch.Tensor):
+        return rem_ts(A, B)
+    elif isinstance(B, torch.Tensor):
+        return rem_st(A, B)
+    else:
+        # Both scalar
+        return torch.tensor(A % B)
+
+
+def remainder_(A, B):
+    logger.debug("GEMS REMAINDER_")
+    if isinstance(B, torch.Tensor):
+        return rem_tt(A, B, out0=A)
+    else:
+        return rem_ts(A, B, out0=A)

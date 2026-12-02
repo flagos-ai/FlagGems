@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 import triton.language as tl
@@ -41,9 +27,7 @@ def _tl_dtype_from_torch(dtype: torch.dtype):
 
 
 @triton.jit
-def _copy_kernel(
-    dst_ptr, src_ptr, n_elements, BLOCK_SIZE: tl.constexpr, DST_DTYPE: tl.constexpr
-):
+def _copy_kernel(dst_ptr, src_ptr, n_elements, BLOCK_SIZE: tl.constexpr, DST_DTYPE: tl.constexpr):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
@@ -54,9 +38,7 @@ def _copy_kernel(
 
 
 @triton.jit
-def _fill_kernel(
-    dst_ptr, scalar_value, n_elements, BLOCK_SIZE: tl.constexpr, DST_DTYPE: tl.constexpr
-):
+def _fill_kernel(dst_ptr, scalar_value, n_elements, BLOCK_SIZE: tl.constexpr, DST_DTYPE: tl.constexpr):
     pid = tl.program_id(axis=0)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
@@ -67,13 +49,9 @@ def _fill_kernel(
 
 def _launch_copy_tensor(dst: torch.Tensor, src: torch.Tensor):
     assert dst.is_cuda and src.is_cuda, "Triton copy_ supports CUDA tensors only."
-    assert (
-        dst.is_contiguous() and src.is_contiguous()
-    ), "Only contiguous tensors are supported."
+    assert dst.is_contiguous() and src.is_contiguous(), "Only contiguous tensors are supported."
     n_elements = dst.numel()
-    assert (
-        src.numel() == n_elements
-    ), "Source and destination must have the same number of elements."
+    assert src.numel() == n_elements, "Source and destination must have the same number of elements."
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     DST_DTYPE = _tl_dtype_from_torch(dst.dtype)
     _copy_kernel[grid](

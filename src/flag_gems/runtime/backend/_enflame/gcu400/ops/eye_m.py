@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -27,23 +13,33 @@ device_ = device
 
 @libentry()
 @triton.jit
-def eye_kernel(out_ptr, N, M, BLOCK_M: tl.constexpr):
-    # Each program handles several whole rows: rows are written contiguously, so diagonal detection degenerates to a 1D
-    # scalar comparison
-    pid = tl.program_id(0)
-    num_programs = tl.num_programs(0)
-    cols = tl.arange(0, BLOCK_M)
-    col_mask = cols < M
-    for row in tl.range(pid, N, num_programs):
-        val = tl.where(cols == row, 1.0, 0.0)
-        tl.store(out_ptr + row * M + cols, val, mask=col_mask)
+def eye_kernel(
+    out_ptr,
+    N,
+    M,
+    BLOCK_i: tl.constexpr,
+    BLOCK_j: tl.constexpr,
+):
+    pid_i = tl.program_id(0)  # block id
+    off_i = pid_i * BLOCK_i + tl.arange(0, BLOCK_i)
+    mask_i = off_i < N
+
+    pid_j = tl.program_id(1)  # block id
+    off_j = pid_j * BLOCK_j + tl.arange(0, BLOCK_j)
+    mask_j = off_j < M
+
+    val = tl.where(off_i[:, None] == off_j[None, :], 1.0, 0.0)
+    mask = mask_i[:, None] & mask_j[None, :]
+    off_ij = off_i[:, None] * M + off_j[None, :]
+
+    tl.store(out_ptr + off_ij, val, mask=mask)
 
 
 def eye_m(n, m, *, dtype=None, layout=torch.strided, device=None, pin_memory=None):
     """
     Triton-based implementation of torch.eye_m(n, m), using 2D tiles to split the matrix into blocks.
     """
-    logger.debug("GEMS_ENFLAME EYE_M")
+    logger.debug("GEMS EYE_M")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:
@@ -51,12 +47,16 @@ def eye_m(n, m, *, dtype=None, layout=torch.strided, device=None, pin_memory=Non
     if layout != torch.strided:
         raise ValueError("Currently only strided layout is supported for eye_m.")
 
-    out = torch.empty(
-        (n, m), dtype=dtype, device=device, layout=layout, pin_memory=pin_memory
-    )
-    BLOCK_M = triton.next_power_of_2(m)
-    grid = (min(24, n),)
-    with torch_device_fn.device(device):
-        eye_kernel[grid](out, n, m, BLOCK_M, num_warps=4)
+    out = torch.empty((n, m), dtype=dtype, device=device, layout=layout, pin_memory=pin_memory)
+    BLOCK_SIZE = 256
+    grid = (triton.cdiv(n, BLOCK_SIZE), triton.cdiv(m, BLOCK_SIZE))
 
+    with torch_device_fn.device(device):
+        eye_kernel[grid](
+            out,
+            n,
+            m,
+            BLOCK_SIZE,
+            BLOCK_SIZE,
+        )
     return out

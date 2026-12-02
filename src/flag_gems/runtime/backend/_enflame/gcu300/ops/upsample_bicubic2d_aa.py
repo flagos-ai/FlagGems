@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 from typing import Optional, Tuple
 
@@ -59,12 +45,8 @@ def upsample_bicubic2d_aa_kernel(
     center_h = (oh + 0.5) * reciprocal_scale_h
     span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
     span_start_h = tl.maximum(center_h - support_h + 0.5, 0).to(tl.int32)
-    span_size_w = (tl.minimum(center_w + support_w + 0.5, IW) - span_start_w).to(
-        tl.int32
-    )
-    span_size_h = (tl.minimum(center_h + support_h + 0.5, IH) - span_start_h).to(
-        tl.int32
-    )
+    span_size_w = (tl.minimum(center_w + support_w + 0.5, IW) - span_start_w).to(tl.int32)
+    span_size_h = (tl.minimum(center_h + support_h + 0.5, IH) - span_start_h).to(tl.int32)
     start_minus_center_w = span_start_w - center_w
     start_minus_center_h = span_start_h - center_h
     invscale_w = 1.0
@@ -199,9 +181,7 @@ def upsample_bicubic2d_aa_kernel(
 
     for n in range(0, N, 1):
         for c in range(0, C, 1):
-            offset_base = (
-                (n * C + c) * IH + span_start_h[:, None]
-            ) * IW + span_start_w[None, :]
+            offset_base = ((n * C + c) * IH + span_start_h[:, None]) * IW + span_start_w[None, :]
 
             data00 = tl.load(
                 ptr_i + (offset_base + 0 * IW + 0),
@@ -416,12 +396,8 @@ def general_interpolate_bicubic2d_aa_kernel(
     center_h = (oh + 0.5) * reciprocal_scale_h
     span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
     span_start_h = tl.maximum(center_h - support_h + 0.5, 0).to(tl.int32)
-    span_size_w = (tl.minimum(center_w + support_w + 0.5, IW) - span_start_w).to(
-        tl.int32
-    )
-    span_size_h = (tl.minimum(center_h + support_h + 0.5, IH) - span_start_h).to(
-        tl.int32
-    )
+    span_size_w = (tl.minimum(center_w + support_w + 0.5, IW) - span_start_w).to(tl.int32)
+    span_size_h = (tl.minimum(center_h + support_h + 0.5, IH) - span_start_h).to(tl.int32)
 
     invscale_w = 1.0 / reciprocal_scale_w if (reciprocal_scale_w >= 1.0) else 1.0
     invscale_h = 1.0 / reciprocal_scale_h if (reciprocal_scale_h >= 1.0) else 1.0
@@ -462,8 +438,7 @@ def general_interpolate_bicubic2d_aa_kernel(
                     weight_x_total += weight_x
                     data = tl.load(
                         ptr_i + (offset_base + y * IW + x),
-                        mask=(span_start_h[:, None] + y < IH)
-                        & (span_start_w[None, :] + x < IW),
+                        mask=(span_start_h[:, None] + y < IH) & (span_start_w[None, :] + x < IW),
                         other=0,
                     )
                     buffer += data * weight_x[None, :]
@@ -496,7 +471,7 @@ def _upsample_bicubic2d_aa(
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
 ):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_BICUBIC2D_AA")
+    logger.debug("GEMS UPSAMPLE BICUBIC2D AA")
     assert input.device.type == device
     assert input.ndim == 4, "The ndim of input must be 4"
     assert len(output_size) == 2, "The len of output_size must be 2"

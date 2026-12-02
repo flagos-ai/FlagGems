@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -48,11 +34,9 @@ def index_select_kernel(
             rows_mask = rows_offsets < M
             cols_offsets = pid_y * BLOCK_N + tl.arange(0, BLOCK_N)
 
-            out_mask = rows_mask & (cols_offsets < index_len)
+            out_mask = rows_mask and (cols_offsets < index_len)
 
-            indices = tl.load(
-                index + cols_offsets, mask=(cols_offsets < index_len), other=0
-            )
+            indices = tl.load(index + cols_offsets, mask=(cols_offsets < index_len), other=0)
             inp_off = rows_offsets * N + indices[None, :]
             out_off = rows_offsets * index_len + cols_offsets[None, :]
 
@@ -62,16 +46,16 @@ def index_select_kernel(
 
 
 def make_contiguous_with_correct_stride(tensor):
-    """Ensure the tensor has the correct stride after calling contiguous."""
+    """确保 contiguous 后的 tensor 具有正确的 stride"""
     if tensor.numel() == 0:
-        # For empty tensors, manually build a version with the correct stride
+        # 对于空 tensor，手动创建具有正确 stride 的版本
         new_tensor = tensor.flatten().view(tensor.shape)
         return new_tensor.contiguous()
     return tensor.contiguous()
 
 
 def index_select(inp, dim, index):
-    logger.debug("GEMS_ENFLAME INDEX_SELECT")
+    logger.debug("GEMS INDEX SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
     assert ((i >= 0 and i < inp.size(dim)) for i in index), "Index out of range"

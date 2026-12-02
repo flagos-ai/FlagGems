@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -20,9 +6,9 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import broadcastable_to, libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
 
 
 @libentry()
@@ -37,7 +23,7 @@ def masked_fill_kernel(
     BLOCK_SIZE: tl.constexpr,
     BLOCK_SIZE_SUB: tl.constexpr,
 ):
-    pid = ext.program_id(axis=0)
+    pid = tle.program_id(axis=0)
     base_offset = pid * BLOCK_SIZE
 
     # 计算需要处理的总块数
@@ -59,19 +45,15 @@ def masked_fill_kernel(
 
         # 再在需要填充的位置覆盖写入 value
         value_to_write = tl.full([BLOCK_SIZE_SUB], value, dtype=input_vals.dtype)
-        overwrite_vals = tl.where(
-            fill_mask_vals, value_to_write, tl.load(out + offsets, mask=mask, other=0)
-        )
+        overwrite_vals = tl.where(fill_mask_vals, value_to_write, tl.load(out + offsets, mask=mask, other=0))
         tl.store(out + offsets, overwrite_vals, mask=mask)
 
 
 @libentry()
 @triton.autotune(configs=runtime.get_tuned_config("masked_fill"), key=["N"])
 @triton.jit
-def masked_fill_kernel_self(
-    inp, expand_mask, value, N, BLOCK_SIZE: tl.constexpr, BLOCK_SIZE_SUB: tl.constexpr
-):
-    pid = ext.program_id(axis=0)
+def masked_fill_kernel_self(inp, expand_mask, value, N, BLOCK_SIZE: tl.constexpr, BLOCK_SIZE_SUB: tl.constexpr):
+    pid = tle.program_id(axis=0)
     base_offset = pid * BLOCK_SIZE
 
     # 计算需要处理的总块数
@@ -97,11 +79,9 @@ def masked_fill_kernel_self(
 
 
 def masked_fill(inp, mask, value):
-    logger.debug("GEMS_ASCEND MASKED_FILL")
+    logger.debug("GEMS_ASCEND MASKED FILL")
     assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
+        (torch.is_tensor(value) and value.ndim == 0) or isinstance(value, int) or isinstance(value, float)
     ), "masked_fill_ only supports a 0-dimensional value tensor"
     if torch.is_tensor(value):
         # Value can be a tensor or a scalar
@@ -112,11 +92,7 @@ def masked_fill(inp, mask, value):
 
     if inp.ndim == 0:
         # inp is a single-value
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
+        return torch.tensor(value, dtype=inp.dtype, device=inp.device) if mask.item() else inp.clone()
 
     inp = inp.contiguous()
     mask = mask.contiguous()
@@ -132,11 +108,9 @@ def masked_fill(inp, mask, value):
 
 
 def masked_fill_(inp, mask, value):
-    logger.debug("GEMS_ASCEND MASKED_FILL_")
+    logger.debug("GEMS_ASCEND MASKED FILL_")
     assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
+        (torch.is_tensor(value) and value.ndim == 0) or isinstance(value, int) or isinstance(value, float)
     ), "masked_fill_ only supports a 0-dimensional value tensor"
     if torch.is_tensor(value):
         # Value can be a tensor or a scalar

@@ -1,24 +1,10 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +19,7 @@ def resolve_conj_kernel_1d(
     BLOCK_SIZE: tl.constexpr,  # Block size
 ):
     # Get PID of current program
-    pid = ext.program_id(axis=0)
+    pid = tle.program_id(axis=0)
 
     # Create element index range for current block (complex element index, not float32 index)
     block_start = pid * BLOCK_SIZE
@@ -73,7 +59,7 @@ def resolve_conj_kernel_2d_strided(
     BLOCK_SIZE: tl.constexpr,  # Block size
 ):
     # Get 2D PID of current program
-    pid_row = ext.program_id(axis=0)
+    pid_row = tle.program_id(axis=0)
     pid_col_block = tl.program_id(axis=1)
 
     # Calculate column index range (complex element index)
@@ -118,8 +104,8 @@ def resolve_conj_kernel_large_2d(
     BLOCK_SIZE_COLS: tl.constexpr,  # Column block size
 ):
     # Get 2D PID of current program
-    pid_row = ext.program_id(axis=0)
-    pid_col = ext.program_id(axis=1)
+    pid_row = tle.program_id(axis=0)
+    pid_col = tle.program_id(axis=1)
 
     # Calculate row and column index ranges (complex element index)
     row_offsets = pid_row * BLOCK_SIZE_ROWS + tl.arange(0, BLOCK_SIZE_ROWS)
@@ -182,9 +168,7 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
     if x.dtype == torch.complex64:
         # Input separate real/imaginary parts (avoid view(), get float32 tensor directly with .real/.imag)
         x_real = x.real  # shape same as x, dtype=float32 (real part separate storage)
-        x_img = (
-            x.imag
-        )  # shape same as x, dtype=float32 (imaginary part separate storage)
+        x_img = x.imag  # shape same as x, dtype=float32 (imaginary part separate storage)
 
         # Output still use view() to convert to float32 pointer (only for kernel storage, no change to output structure)
         output_view = output.view(torch.float32)
@@ -223,24 +207,18 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
                 # Use 1D kernel for small 2D tensors
                 BLOCK_SIZE = 256
                 grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
-                resolve_conj_kernel_1d[grid](
-                    x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
-                )
+                resolve_conj_kernel_1d[grid](x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE)
         elif len(shape) == 3:
             # Use 1D kernel for 3D tensors (flatten processing)
             n_elements_total = x.numel()
             BLOCK_SIZE = min(1024, n_elements_total)
             grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
-            resolve_conj_kernel_1d[grid](
-                x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
-            )
+            resolve_conj_kernel_1d[grid](x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE)
         else:
             # Use general 1D kernel for 1D or other dimensions
             BLOCK_SIZE = 1024 if n_elements_total > 1000000 else 256
             grid = (triton.cdiv(n_elements_total, BLOCK_SIZE),)
-            resolve_conj_kernel_1d[grid](
-                x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE
-            )
+            resolve_conj_kernel_1d[grid](x_real, x_img, output_view, n_elements_total, is_conj, BLOCK_SIZE)
 
         # Output is still complex tensor, structure unchanged
         return output
@@ -255,19 +233,9 @@ def resolve_conj_triton(x: torch.Tensor, is_conj: bool) -> torch.Tensor:
 def resolve_conj(A: torch.Tensor):
     logger.debug("GEMS_MTHREADS RESOLVE_CONJ")
     if A.is_conj():
-        # Aligned with the common op (src/flag_gems/ops/resolve_conj.py):
-        # Use clone() to resolve conjugation physically at the C++ aten::clone
-        # level, bypassing Python dispatch entirely.
-        #
-        # Previous implementation attempted Triton kernel for 2D/3D and used
-        # torch.complex(A.real, A.imag.neg()) as fallback, both of which cause
-        # infinite recursion because accessing conjugated tensor data at Python
-        # level triggers aten::resolve_conj dispatch back to this function.
-        #
-        # if len(A.shape) in (2, 3):
-        #     return resolve_conj_triton(A, is_conj=True)
-        # else:
-        #     return torch.complex(A.real, A.imag.neg())
-        return A.clone()
+        if len(A.shape) in (2, 3):
+            return resolve_conj_triton(A, is_conj=True)
+        else:
+            return torch.complex(A.real, A.imag.neg())
     else:
         return A

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -26,7 +12,7 @@ from flag_gems.utils.shape_utils import can_use_int32_index
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 def cfggen_reduce_op():
@@ -46,12 +32,12 @@ def argmax_kernel_once(
     tl.store(out, index_val.to(tl.int64))
 
 
+@libentry()
 @libtuner(
     configs=cfggen_reduce_op(),
     key=["M"],
     strategy=["log"],
 )
-@libentry()
 @triton.jit
 def argmax_kernel_1(
     inp,
@@ -103,6 +89,7 @@ def argmax_kernel_2(mid_value, mid_index, out, real_size, mid_size: tl.constexpr
     tl.store(out, out_val)
 
 
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("argmax"),
     key=[
@@ -111,7 +98,6 @@ def argmax_kernel_2(mid_value, mid_index, out, real_size, mid_size: tl.constexpr
     ],
     strategy=["log", "log"],
 )
-@libentry()
 @triton.jit
 def argmax_kernel(
     inp,
@@ -136,12 +122,10 @@ def argmax_kernel(
     for start_n in range(0, N, BLOCK_N):
         n_offset = start_n + tl.arange(0, BLOCK_N)
         offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+        mask = m_offset[:, None] < M and n_offset[None, :] < N
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=-float("inf"))
-        local_max, local_argmax = tl.max(
-            inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
-        )
+        local_max, local_argmax = tl.max(inp_vals, 1, return_indices=True, return_indices_tie_break_left=True)
         # if return indices is not supported, call a tl.argmax in addition
         # local_argmax = tl.argmax(inp_vals, 1)
         update = local_max > max_values
@@ -175,9 +159,7 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
             with torch_device_fn.device(inp.device):
                 argmax_kernel_once[(1, 1, 1)](inp, out, M)
         else:
-            grid = lambda meta: (
-                min(triton.cdiv(M, meta["BLOCK_SIZE"]), TOTAL_CORE_NUM),
-            )
+            grid = lambda meta: (min(triton.cdiv(M, meta["BLOCK_SIZE"]), TOTAL_CORE_NUM),)
             mid_size = TOTAL_CORE_NUM
             real_size = torch.empty([], dtype=torch.int32, device=inp.device)
             mid_value = torch.empty((mid_size,), dtype=torch.float32, device=inp.device)
@@ -191,9 +173,7 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                     M,
                     INT64_INDEX=use_int64_index,
                 )
-                argmax_kernel_2[(1, 1, 1)](
-                    mid_value, mid_index, out, real_size, mid_size
-                )
+                argmax_kernel_2[(1, 1, 1)](mid_value, mid_index, out, real_size, mid_size)
         return out
     else:
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

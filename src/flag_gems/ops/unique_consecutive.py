@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -19,7 +5,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.libentry import libentry
 
 logger = logging.getLogger(__name__)
@@ -47,8 +33,7 @@ def simple_unique_consecutive_flat_kernel(
     i0_prev = tl.where(i0 > 0, i0 - 1, 0)
     b = tl.load(data_ptr + i0_prev, mask=mask)
 
-    # Check if element differs from previous
-    # (first element always starts a new group)
+    # Check if element differs from previous (first element always starts a new group)
     ne_result = tl.where(i0 > 0, a != b, 1)
     cumsum = tl.cumsum(ne_result)
 
@@ -95,8 +80,7 @@ def output_counts_impl(
     next_mask = i0_next < num_tasks
     idx_next = tl.load(idx_ptr + i0_next, mask=next_mask)
 
-    # counts = next_idx - current_idx
-    # (or total - current_idx for last element)
+    # counts = next_idx - current_idx (or total - current_idx for last element)
     counts = tl.where(i0_next < num_tasks, idx_next - idx, origin_num_tasks - idx)
 
     # store counts
@@ -113,8 +97,8 @@ def output_counts_kernel(
     tiles_per_cta: int,
     tile_size: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
         output_counts_impl(
@@ -137,10 +121,7 @@ def local_ne_consecutive_impl(
     num_tasks: int,
     tile_size: tl.constexpr,
 ):
-    """Compute ne_result for a tile.
-
-    Check whether each element differs from previous element.
-    """
+    """Compute ne_result (whether each element differs from previous) for a tile."""
     r = tl.arange(0, tile_size)
     i0 = global_pid * tile_size + r
     mask = i0 < num_tasks
@@ -173,8 +154,8 @@ def local_ne_consecutive_kernel(
     tiles_per_cta: int,
     tile_size: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
         local_ne_consecutive_impl(
@@ -217,12 +198,7 @@ def global_cumsum_consecutive_impl(
 
     # load tile_sum for previous tiles
     p = tl.arange(0, next_power_global_ctas_num)
-    pre_tile_sum_mask = (
-        (p >= global_pid - ctas_num)
-        & (p < global_pid)
-        & (p >= 0)
-        & (p < global_ctas_num)
-    )
+    pre_tile_sum_mask = (p >= global_pid - ctas_num) & (p < global_pid) & (p >= 0) & (p < global_ctas_num)
     pre_tile_sum = tl.load(tile_sum_ptr + p, mask=pre_tile_sum_mask, other=0)
 
     # cumsum within tile
@@ -246,8 +222,7 @@ def global_cumsum_consecutive_impl(
     # output index (0-indexed)
     out_idx = cumsum - 1
 
-    # data_out: scatter unique values
-    # (only first element of each consecutive group)
+    # data_out: scatter unique values (only first element of each consecutive group)
     tl.store(data_out_ptr + out_idx, data, mask=ne_result_i1 & mask)
 
     # inverse_indices: each input position maps to its output index
@@ -280,8 +255,8 @@ def global_cumsum_consecutive_kernel(
     return_inverse: tl.constexpr,
     return_counts: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     if one_tile_per_cta:
         global_cumsum_consecutive_impl(
             pid,
@@ -334,16 +309,8 @@ def simple_unique_consecutive_flat(
 
     # allocate tensors
     data_out = torch.empty_like(data)
-    inverse_indices = (
-        torch.empty(num_tasks, dtype=torch.int64, device=data.device)
-        if return_inverse
-        else None
-    )
-    idx = (
-        torch.empty(num_tasks, dtype=torch.int64, device=data.device)
-        if return_counts
-        else None
-    )
+    inverse_indices = torch.empty(num_tasks, dtype=torch.int64, device=data.device) if return_inverse else None
+    idx = torch.empty(num_tasks, dtype=torch.int64, device=data.device) if return_counts else None
     unique_size = torch.empty([1], dtype=torch.int64, device=data.device)
 
     # launch kernel
@@ -361,10 +328,10 @@ def simple_unique_consecutive_flat(
             num_warps=8,
         )
 
-    out_size = int(unique_size.item())
+    out_size = unique_size.item()
     counts = None
     if return_counts:
-        idx = idx.narrow(0, 0, out_size)
+        idx = idx[:out_size]
         counts = torch.empty_like(idx)
         with torch_device_fn.device(data.device.index):
             output_counts_kernel[grid](
@@ -377,7 +344,7 @@ def simple_unique_consecutive_flat(
                 num_warps=8,
             )
 
-    return data_out.narrow(0, 0, out_size), inverse_indices, counts
+    return data_out[:out_size], inverse_indices, counts
 
 
 def large_unique_consecutive_flat(
@@ -409,16 +376,8 @@ def large_unique_consecutive_flat(
     ne_result = torch.empty(num_tasks, dtype=torch.bool, device=data.device)
     tile_sum = torch.empty(global_ctas_num, dtype=torch.int64, device=data.device)
     data_out = torch.empty_like(data)
-    inverse_indices = (
-        torch.empty(num_tasks, dtype=torch.int64, device=data.device)
-        if return_inverse
-        else None
-    )
-    idx = (
-        torch.empty(num_tasks, dtype=torch.int64, device=data.device)
-        if return_counts
-        else None
-    )
+    inverse_indices = torch.empty(num_tasks, dtype=torch.int64, device=data.device) if return_inverse else None
+    idx = torch.empty(num_tasks, dtype=torch.int64, device=data.device) if return_counts else None
 
     # launch kernels
     with torch_device_fn.device(data.device.index):
@@ -450,11 +409,11 @@ def large_unique_consecutive_flat(
             return_counts=return_counts,
             num_warps=num_warps,
         )
-        out_size = int(tile_sum[-1].item())
+        out_size = tile_sum[-1].item()
 
         counts = None
         if return_counts:
-            idx = idx.narrow(0, 0, out_size)
+            idx = idx[:out_size]
             counts = torch.empty_like(idx)
             output_counts_kernel[grid](
                 idx,
@@ -466,7 +425,7 @@ def large_unique_consecutive_flat(
                 num_warps=num_warps,
             )
 
-    return data_out.narrow(0, 0, out_size), inverse_indices, counts
+    return data_out[:out_size], inverse_indices, counts
 
 
 def unique_consecutive(
@@ -475,21 +434,17 @@ def unique_consecutive(
     return_counts: bool = False,
     dim: int = None,
 ):
-    """Eliminates all but the first element from every consecutive group.
-
-    Removes all but the first element from every consecutive group of
-    equivalent elements.
+    """
+    Eliminates all but the first element from every consecutive group of equivalent elements.
 
     Args:
         input: the input tensor
         return_inverse: Whether to return inverse indices
         return_counts: Whether to return counts for each unique element
-        dim: the dimension to apply unique. If None, the unique of the
-            flattened input is returned.
+        dim: the dimension to apply unique. If None, the unique of the flattened input is returned.
 
     Returns:
-        (Tensor, Tensor (optional), Tensor (optional)): output,
-            inverse_indices, counts
+        (Tensor, Tensor (optional), Tensor (optional)): output, inverse_indices, counts
     """
     logger.debug("GEMS UNIQUE_CONSECUTIVE")
 
@@ -510,27 +465,15 @@ def unique_consecutive(
     if num_tasks == 0:
         # Handle empty input
         output = torch.empty(0, dtype=input.dtype, device=input.device)
-        inverse_indices = (
-            torch.empty(0, dtype=torch.int64, device=input.device)
-            if return_inverse
-            else None
-        )
-        counts = (
-            torch.empty(0, dtype=torch.int64, device=input.device)
-            if return_counts
-            else None
-        )
+        inverse_indices = torch.empty(0, dtype=torch.int64, device=input.device) if return_inverse else None
+        counts = torch.empty(0, dtype=torch.int64, device=input.device) if return_counts else None
         return output, inverse_indices, counts
 
     # Choose algorithm based on input size
     if num_tasks <= 8192:
-        output, inverse_indices, counts = simple_unique_consecutive_flat(
-            flat_input, return_inverse, return_counts
-        )
+        output, inverse_indices, counts = simple_unique_consecutive_flat(flat_input, return_inverse, return_counts)
     else:
-        output, inverse_indices, counts = large_unique_consecutive_flat(
-            flat_input, return_inverse, return_counts
-        )
+        output, inverse_indices, counts = large_unique_consecutive_flat(flat_input, return_inverse, return_counts)
 
     # Reshape inverse_indices to match input shape
     if inverse_indices is not None:

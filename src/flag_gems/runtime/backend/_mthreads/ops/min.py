@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import builtins
 import logging
 import math
@@ -24,10 +10,10 @@ import triton.language as tl
 from flag_gems.ops import min_dim as base_min_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}')
 
 MinOut = namedtuple("min", ["values", "indices"])
 
@@ -67,7 +53,7 @@ def min_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
@@ -111,7 +97,7 @@ def min_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = rows.to(tl.int64)
     row_mask = rows < M
@@ -135,9 +121,7 @@ def min_kernel(
         local_argmin = local_argmin.to(tl.int32)
         update = local_min < min_values
         min_values = tl.where(update, local_min, min_values)
-        argmin_values = tl.where(
-            update, (start_n + local_argmin).to(tl.int32), argmin_values
-        )
+        argmin_values = tl.where(update, (start_n + local_argmin).to(tl.int32), argmin_values)
 
     out_value_ptrs = out_value + rows
     out_index_ptrs = out_index + rows
@@ -161,17 +145,13 @@ def min(inp):
     num_warps_mid = builtins.min(8, max(1, block_mid // 128))
 
     with torch_device_fn.device(inp.device):
-        min_kernel_1[(mid_size, 1, 1)](
-            inp, mid, M, block_size, num_warps=num_warps_block, num_stages=2
-        )
-        min_kernel_2[(1, 1, 1)](
-            mid, out, mid_size, block_mid, num_warps=num_warps_mid, num_stages=2
-        )
+        min_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, num_warps=num_warps_block, num_stages=2)
+        min_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, num_warps=num_warps_mid, num_stages=2)
     return out
 
 
 def min_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_MTHREADS MIN_DIM")
+    logger.debug("GEMS_MTHREADS MIN DIM")
     assert dim is not None, "dim must be specified"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim

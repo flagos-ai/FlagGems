@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -23,11 +9,11 @@ from flag_gems.utils import libentry
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
-@triton.heuristics(runtime.get_heuristic_config("linspace"))
 @libentry()
+@triton.heuristics(runtime.get_heuristic_config("linspace"))
 @triton.jit
 def linspace_kernel(
     out_ptr,
@@ -54,9 +40,7 @@ def linspace_kernel(
         tl.store(out_ptr + idx * out_stride0, out_val, mask=mask)
 
 
-def linspace(
-    start, end, steps, *, dtype=None, layout=None, device=None, pin_memory=None
-) -> torch.Tensor:
+def linspace(start, end, steps, *, dtype=None, layout=None, device=None, pin_memory=None) -> torch.Tensor:
     logger.debug("GEMS_CAMBRICON LINSPACE")
     assert steps >= 1, "steps must be >= 1"
 
@@ -78,7 +62,5 @@ def linspace(
         step_size = (float(end) - float(start)) / (steps - 1)
         block_size = triton.cdiv(steps, TOTAL_CORE_NUM)
         grid = (TOTAL_CORE_NUM,)
-        linspace_kernel[grid](
-            out, out.stride(0), start, mid, end, step_size, steps, BLOCK_SIZE=block_size
-        )
+        linspace_kernel[grid](out, out.stride(0), start, mid, end, step_size, steps, BLOCK_SIZE=block_size)
         return out

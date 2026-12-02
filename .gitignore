@@ -9,7 +9,6 @@ bin-release/
 __pycache__/
 .vscode/
 .DS_Store
-.claude/
 
 # Python venv directory
 .venv
@@ -24,9 +23,6 @@ dist/
 .skbuild-info.json
 CMakeInit.txt
 
-# Auto-generated version file (setuptools-scm)
-src/flag_gems/_version.py
-
 # An auxiliary product of unittests
 /*.json
 tests/*.json
@@ -38,15 +34,35 @@ tests/*.json
 *.ipa
 *.apk
 
-# Generated benchmark data (lives in gh-pages only)
-docs/benchmark/
-
-# Local outputs from FlagTune
-/flagtune*/
-
-# Packaging build outputs (packaging/{debian,rpm} helpers)
-debian-packages/
-rpm-packages/
-
-# flag_gems test-run artifacts
-log/
+docs/
+scripts/
+# Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
+# should NOT be excluded as they contain compiler settings and other important
+# information for Eclipse / Flash Builder.
+*.swp
+FlagGems-compiler-command
+*.bak
+*.swp
+*.swo
+.venv*/
+venv*/
+*.sh
+smoke_*.py
+verify_*.py
+check_*.py
+# Vim swap files
+*.swn
+*.swp
+*.swo
+# Backup files
+*.bak
+*.bak*
+*.bak_review
+# Temporary test scripts
+tmp_*.py
+test_fix.py
+test_all_fix.py
+# Standalone copy
+*standalone_spec-copy.py
+[opt/mm-conv-glu-iluvatar 24d15e8f3] [gitignore] add vim swap, bak, tmp test scriptscat
+ 1 file changed, 23 insertions(+)

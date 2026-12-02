@@ -1,21 +1,6 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import os
 from dataclasses import dataclass
-from enum import Enum, auto
 from typing import Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import torch
@@ -77,20 +62,6 @@ def _broadcast_vec(i, ndim):
     return f"[{_cs(axes)}]"
 
 
-def _tensor_inputs_all_complex(schema: "FunctionSchema") -> bool:
-    saw_typed_tensor = False
-    for i in range(schema.num_inputs()):
-        if not schema.is_tensor(i):
-            continue
-        input_dtype = schema.input_type(i)
-        if input_dtype is None:
-            return False
-        saw_typed_tensor = True
-        if input_dtype not in (torch.complex64, torch.complex128):
-            return False
-    return saw_typed_tensor
-
-
 class FunctionSchema:
     _num_inputs: int
     _is_tensor: List[bool]
@@ -121,9 +92,7 @@ class FunctionSchema:
                 "No type promotion method provided! You must provide type promotion method for each output!"
             )
         else:
-            self._promotion_methods = self.canonicalize_promotion_methods(
-                promotion_methods
-            )
+            self._promotion_methods = self.canonicalize_promotion_methods(promotion_methods)
         if num_inputs is not None:
             self._num_inputs = num_inputs
             if is_tensor is not None:
@@ -154,9 +123,7 @@ class FunctionSchema:
             else:
                 self._is_tensor = [item is None for item in dtypes]
         else:
-            raise ValueError(
-                "Cannot create FunctionSchema when none of (num_inputs, is_tensor, dtypes) is specified."
-            )
+            raise ValueError("Cannot create FunctionSchema when none of (num_inputs, is_tensor, dtypes) is specified.")
 
         if num_outputs is not None:
             self._num_outputs = num_outputs
@@ -176,9 +143,7 @@ class FunctionSchema:
         canonicalized = []
         for item in promotion_methods:
             *arg_indices, method = item
-            canonicalized.append(
-                (*arg_indices, ELEMENTWISE_TYPE_PROMOTION_KIND[method])
-            )
+            canonicalized.append((*arg_indices, ELEMENTWISE_TYPE_PROMOTION_KIND[method]))
         return canonicalized
 
     def num_inputs(self):
@@ -226,7 +191,7 @@ class FunctionSchema:
         else:
             for _ in range(self.num_outputs()):
                 output_types.append("StridedBuffer")
-        sig = f'Pointwise: {", ".join(input_types)} -> {", ".join(output_types)}'
+        sig = f"Pointwise: {', '.join(input_types)} -> {', '.join(output_types)}"
         return sig
 
     def _compute_input_id(self):
@@ -279,42 +244,32 @@ class KernelGenerator:
             code.writeline("new_configs = []")
             code.writeline("elem_sizes = []")
             for i in range(self.fx.num_input_tensors()):
-                code.writeline(
-                    f"elem_sizes.append(named_args['in{i}_ptr'].dtype.itemsize)"
-                )
+                code.writeline(f"elem_sizes.append(named_args['in{i}_ptr'].dtype.itemsize)")
             for i in range(self.fx.num_output_tensors()):
-                code.writeline(
-                    f"elem_sizes.append(named_args['out{i}_ptr'].dtype.itemsize)"
-                )
+                code.writeline(f"elem_sizes.append(named_args['out{i}_ptr'].dtype.itemsize)")
 
             code.writeline("max_elem_size = max(elem_sizes)")
             shape = ", ".join(f"s{i}" for i in range(self.ndim))
             named_shape = ", ".join(f"named_args['s{i}']" for i in range(self.ndim))
             code.writeline(f"{shape} = {named_shape}")
             tile_sizes = ", ".join(f"tile_size{i}" for i in range(self.ndim))
-            tile_size_dict = ", ".join(
-                f"'tile_size{i}': tile_size{i}" for i in range(self.ndim)
-            )
+            tile_size_dict = ", ".join(f"'tile_size{i}': tile_size{i}" for i in range(self.ndim))
 
             code.writeline("if max_elem_size < 8:")
             with code.indent():
-                code.writeline("max_tile_sizes = [1024, 2048, 4096, 8192, 16384]")
+                code.writeline("max_tile_sizes = [1024, 2048, 4096, 8192, 16000]")
                 code.writeline("for max_tile_size in max_tile_sizes:")
                 with code.indent():
-                    code.writeline(
-                        f"({tile_sizes}, ) = heuristics_for_tile_size(max_tile_size, {shape})"
-                    )
+                    code.writeline(f"({tile_sizes}, ) = heuristics_for_tile_size(max_tile_size, {shape})")
                     code.writeline(
                         f"new_configs.append(triton.Config({{{tile_size_dict}}}, num_stages=3, num_warps=1))"
                     )
             code.writeline("else:")
             with code.indent():
-                code.writeline("max_tile_sizes = [1024, 2048, 4096, 8192]")
+                code.writeline("max_tile_sizes = [1024, 2048, 4096, 8000]")
                 code.writeline("for max_tile_size in max_tile_sizes:")
                 with code.indent():
-                    code.writeline(
-                        f"({tile_sizes}, ) = heuristics_for_tile_size(max_tile_size, {shape})"
-                    )
+                    code.writeline(f"({tile_sizes}, ) = heuristics_for_tile_size(max_tile_size, {shape})")
                     code.writeline(
                         f"new_configs.append(triton.Config({{{tile_size_dict}}}, num_stages=3, num_warps=1))"
                     )
@@ -325,33 +280,23 @@ class KernelGenerator:
         code.newline()
         code.newline()
         code.writeline("restore_copies = {}")
-        code.writeline(
-            "KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.PrivateUse1)"
-        )
+        code.writeline("KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.PrivateUse1)")
         code.writeline("def pre_hook(kwargs, reset_only=False):")
         with code.indent():
             code.writeline("if not reset_only:")
             with code.indent():
-                code.writeline(
-                    "torch_copy_ = flag_gems.current_work_registrar.torch_ops_map['aten::copy_']"
-                )
+                code.writeline("torch_copy_ = flag_gems.current_work_registrar.torch_ops_map['aten::copy_']")
                 code.writeline(f"for name in {self.name}.fn.restore_value:")
                 with code.indent():
                     code.writeline("restore_copy = torch.empty_like(kwargs[name])")
-                    code.writeline(
-                        "restore_copies[name] = torch_copy_.call_boxed(KEYSET, restore_copy, kwargs[name])"
-                    )
+                    code.writeline("restore_copies[name] = torch_copy_.call_boxed(KEYSET, restore_copy, kwargs[name])")
 
         code.writeline("def post_hook(kwargs, exception):")
         with code.indent():
             code.writeline(f"for name in {self.name}.fn.restore_value:")
             with code.indent():
-                code.writeline(
-                    "torch_copy_ = flag_gems.current_work_registrar.torch_ops_map['aten::copy_']"
-                )
-                code.writeline(
-                    "kwargs[name] = torch_copy_.call_boxed(KEYSET, kwargs[name], restore_copies[name])"
-                )
+                code.writeline("torch_copy_ = flag_gems.current_work_registrar.torch_ops_map['aten::copy_']")
+                code.writeline("kwargs[name] = torch_copy_.call_boxed(KEYSET, kwargs[name], restore_copies[name])")
 
     def gen_decorators(self, code):
         if self.ndim in [1, 2, 3, 4] and (not self.config.prefer_1d_tile):
@@ -362,9 +307,7 @@ class KernelGenerator:
 
         num_non_tensor_args = self.fx.num_non_tensor_args()
         if num_non_tensor_args > 0:
-            non_tensor_arg_names = ", ".join(
-                f"'val{i}'" for i in range(num_non_tensor_args)
-            )
+            non_tensor_arg_names = ", ".join(f"'val{i}'" for i in range(num_non_tensor_args))
 
         shapes = ", ".join(f"'s{i}'" for i in range(self.ndim))
         stride_args = []
@@ -379,23 +322,15 @@ class KernelGenerator:
             with code.indent():
                 code.writeline("configs=[")
                 with code.indent():
-                    code.writeline(
-                        "triton.Config({'tile_size0': 1024}, num_stages=3, num_warps=1),"
-                    )
-                    code.writeline(
-                        "triton.Config({'tile_size0': 2048}, num_stages=3, num_warps=1),"
-                    )
+                    code.writeline("triton.Config({'tile_size0': 1024}, num_stages=3, num_warps=1),")
+                    code.writeline("triton.Config({'tile_size0': 2048}, num_stages=3, num_warps=1),")
                 code.writeline("],")
                 if num_non_tensor_args > 0:
-                    code.writeline(
-                        f"key=['num_tasks', {_cs(stride_args)}, {non_tensor_arg_names}],"
-                    )
+                    code.writeline(f"key=['num_tasks', {_cs(stride_args)}, {non_tensor_arg_names}],")
                 else:
                     code.writeline(f"key=['num_tasks', {_cs(stride_args)}],")
                 code.writeline("prune_configs_by={'early_config_prune': config_prune},")
-                output_params = [
-                    f"out{i}_ptr" for i in range(self.fx.num_output_tensors())
-                ]
+                output_params = [f"out{i}_ptr" for i in range(self.fx.num_output_tensors())]
                 output_elements = ", ".join(f"'{name}'" for name in output_params)
                 code.writeline(f"restore_value=[{output_elements}],")
                 if self.fn_name == "_copy_kernel":
@@ -408,23 +343,15 @@ class KernelGenerator:
             with code.indent():
                 code.writeline("configs=[")
                 with code.indent():
-                    code.writeline(
-                        "triton.Config({'tile_size0': 1, 'tile_size1': 1024}, num_stages=3, num_warps=1),"
-                    )
-                    code.writeline(
-                        "triton.Config({'tile_size0': 1, 'tile_size1': 2048}, num_stages=3, num_warps=1),"
-                    )
+                    code.writeline("triton.Config({'tile_size0': 1, 'tile_size1': 1024}, num_stages=3, num_warps=1),")
+                    code.writeline("triton.Config({'tile_size0': 1, 'tile_size1': 2048}, num_stages=3, num_warps=1),")
                 code.writeline("],")
                 if num_non_tensor_args > 0:
-                    code.writeline(
-                        f"key=[{shapes}, {_cs(stride_args)}, {non_tensor_arg_names}],"
-                    )
+                    code.writeline(f"key=[{shapes}, {_cs(stride_args)}, {non_tensor_arg_names}],")
                 else:
                     code.writeline(f"key=[{shapes}, {_cs(stride_args)}],")
                 code.writeline("prune_configs_by={'early_config_prune': config_prune},")
-                output_params = [
-                    f"out{i}_ptr" for i in range(self.fx.num_output_tensors())
-                ]
+                output_params = [f"out{i}_ptr" for i in range(self.fx.num_output_tensors())]
                 output_elements = ", ".join(f"'{name}'" for name in output_params)
                 code.writeline(f"restore_value=[{output_elements}],")
                 if self.fn_name == "_copy_kernel":
@@ -445,15 +372,11 @@ class KernelGenerator:
                         """)
                 code.writeline("],")
                 if num_non_tensor_args > 0:
-                    code.writeline(
-                        f"key=[{shapes}, {_cs(stride_args)}, {non_tensor_arg_names}],"
-                    )
+                    code.writeline(f"key=[{shapes}, {_cs(stride_args)}, {non_tensor_arg_names}],")
                 else:
                     code.writeline(f"key=[{shapes}, {_cs(stride_args)}],")
                 code.writeline("prune_configs_by={'early_config_prune': config_prune},")
-                output_params = [
-                    f"out{i}_ptr" for i in range(self.fx.num_output_tensors())
-                ]
+                output_params = [f"out{i}_ptr" for i in range(self.fx.num_output_tensors())]
                 output_elements = ", ".join(f"'{name}'" for name in output_params)
                 code.writeline(f"restore_value=[{output_elements}],")
                 if self.fn_name == "_copy_kernel":
@@ -474,15 +397,11 @@ class KernelGenerator:
                         """)
                 code.writeline("],")
                 if num_non_tensor_args > 0:
-                    code.writeline(
-                        f"key=[{shapes}, {_cs(stride_args)}, {non_tensor_arg_names}],"
-                    )
+                    code.writeline(f"key=[{shapes}, {_cs(stride_args)}, {non_tensor_arg_names}],")
                 else:
                     code.writeline(f"key=[{shapes}, {_cs(stride_args)}],")
                 code.writeline("prune_configs_by={'early_config_prune': config_prune},")
-                output_params = [
-                    f"out{i}_ptr" for i in range(self.fx.num_output_tensors())
-                ]
+                output_params = [f"out{i}_ptr" for i in range(self.fx.num_output_tensors())]
                 output_elements = ", ".join(f"'{name}'" for name in output_params)
                 code.writeline(f"restore_value=[{output_elements}],")
                 if self.fn_name == "_copy_kernel":
@@ -518,24 +437,18 @@ class KernelGenerator:
             # signature: inputs ptrs & non tensor inputs
             for i in range(schema.num_inputs()):
                 if schema.is_tensor(i):
-                    code.writeline(
-                        f"in{input_tensor_index}_ptr: tl.tensor, # of tl.pointer_type"
-                    )
+                    code.writeline(f"in{input_tensor_index}_ptr: tl.tensor, # of tl.pointer_type")
                     input_tensor_index += 1
                 else:
                     if schema.input_type(i) is not None:
-                        code.writeline(
-                            f"val{non_tensor_index}: {_type_name(schema.input_type(i))},"
-                        )
+                        code.writeline(f"val{non_tensor_index}: {_type_name(schema.input_type(i))},")
                     else:
                         code.writeline(f"val{non_tensor_index},")
                     non_tensor_index += 1
 
             # signature: output ptrs
             for i in range(schema.num_outputs()):
-                code.writeline(
-                    f"out{output_tensor_index}_ptr: tl.tensor, # of tl.pointer_type"
-                )
+                code.writeline(f"out{output_tensor_index}_ptr: tl.tensor, # of tl.pointer_type")
                 output_tensor_index += 1
 
             # signature: strides, for each tensor arguments
@@ -543,41 +456,23 @@ class KernelGenerator:
             if ndim > 0:
                 # strides for inputs
                 for i in range(schema.num_input_tensors()):
-                    stride_args = _cs(
-                        f"in{i}_stride{j}: tl.constexpr" for j in range(ndim)
-                    )
+                    stride_args = _cs(f"in{i}_stride{j}: int" for j in range(ndim))
                     code.writeline(f"{stride_args}, # strides for in{i}")
                     if with_block_pointer:
-                        stride_order_args = _cs(
-                            f"in{i}_stride_order{j}: tl.constexpr" for j in range(ndim)
-                        )
+                        stride_order_args = _cs(f"in{i}_stride_order{j}: tl.constexpr" for j in range(ndim))
                         code.writeline(f"{stride_order_args}, # stride order for in{i}")
-                        zero_stride_args = _cs(
-                            f"in{i}_zero_stride{j}: tl.constexpr" for j in range(ndim)
-                        )
-                        code.writeline(
-                            f"{zero_stride_args}, # zero stride flag for in{i}"
-                        )
+                        zero_stride_args = _cs(f"in{i}_zero_stride{j}: tl.constexpr" for j in range(ndim))
+                        code.writeline(f"{zero_stride_args}, # zero stride flag for in{i}")
 
                 # strides for outputs
                 for i in range(schema.num_output_tensors()):
-                    stride_args = _cs(
-                        f"out{i}_stride{j}: tl.constexpr" for j in range(ndim)
-                    )
+                    stride_args = _cs(f"out{i}_stride{j}: int" for j in range(ndim))
                     code.writeline(f"{stride_args}, # strides for out{i}")
                     if with_block_pointer:
-                        stride_order_args = _cs(
-                            f"out{i}_stride_order{j}: tl.constexpr" for j in range(ndim)
-                        )
-                        code.writeline(
-                            f"{stride_order_args}, # stride order for out{i}"
-                        )
-                        zero_stride_args = _cs(
-                            f"out{i}_zero_stride{j}: tl.constexpr" for j in range(ndim)
-                        )
-                        code.writeline(
-                            f"{zero_stride_args}, # zero stride flag for out{i}"
-                        )
+                        stride_order_args = _cs(f"out{i}_stride_order{j}: tl.constexpr" for j in range(ndim))
+                        code.writeline(f"{stride_order_args}, # stride order for out{i}")
+                        zero_stride_args = _cs(f"out{i}_zero_stride{j}: tl.constexpr" for j in range(ndim))
+                        code.writeline(f"{zero_stride_args}, # zero stride flag for out{i}")
 
                 # task space, used to reconstruct multi index
                 task_space_args = _cs(f"s{i}" for i in range(ndim))
@@ -608,24 +503,18 @@ class KernelGenerator:
             # signature: inputs ptrs & non tensor inputs
             for i in range(schema.num_inputs()):
                 if schema.is_tensor(i):
-                    code.writeline(
-                        f"in{input_tensor_index}_ptr: tl.tensor, # of tl.pointer_type"
-                    )
+                    code.writeline(f"in{input_tensor_index}_ptr: tl.tensor, # of tl.pointer_type")
                     input_tensor_index += 1
                 else:
                     if schema.input_type(i) is not None:
-                        code.writeline(
-                            f"val{non_tensor_index}: {_type_name(schema.input_type(i))},"
-                        )
+                        code.writeline(f"val{non_tensor_index}: {_type_name(schema.input_type(i))},")
                     else:
                         code.writeline(f"val{non_tensor_index},")
                     non_tensor_index += 1
 
             # signature: output ptrs
             for i in range(schema.num_outputs()):
-                code.writeline(
-                    f"out{output_tensor_index}_ptr: tl.tensor, # of tl.pointer_type"
-                )
+                code.writeline(f"out{output_tensor_index}_ptr: tl.tensor, # of tl.pointer_type")
                 output_tensor_index += 1
 
             # signature: strides, for each tensor arguments
@@ -668,9 +557,7 @@ class KernelGenerator:
     def gen_body_for_0d(self, code):
         schema = self.fx
         inputs_to_scalar_fn = [self.input_name(i) for i in range(schema.num_inputs())]
-        outputs_to_scalar_fn = [
-            self.output_name(i) for i in range(schema.num_output_tensors())
-        ]
+        outputs_to_scalar_fn = [self.output_name(i) for i in range(schema.num_output_tensors())]
         inputs_to_scalar_fn = _cs(inputs_to_scalar_fn)
         outputs_to_scalar_fn = _cs(outputs_to_scalar_fn)
 
@@ -683,16 +570,12 @@ class KernelGenerator:
         code.newline()
 
         code.writeline("# compute")
-        code.writeline(
-            f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})"
-        )
+        code.writeline(f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})")
         code.newline()
 
         code.writeline("# stores")
         for i in range(schema.num_output_tensors()):
-            code.writeline(
-                f"tl.store(out{i}_ptr, out{i}.to(out{i}_ptr.type.element_ty))"
-            )
+            code.writeline(f"tl.store(out{i}_ptr, out{i}.to(out{i}_ptr.type.element_ty))")
         code.newline()
         return code
 
@@ -707,9 +590,7 @@ class KernelGenerator:
         tile_sizes = _tuple_content(tuple(f"tile_size{i}" for i in range(ndim)))
 
         # reconstruct pid multi index
-        code.writeline(
-            "# pid multi index recontruction: we use c ordering, right axes changes fastest"
-        )
+        code.writeline("# pid multi index recontruction: we use c ordering, right axes changes fastest")
         for i in reversed(range(ndim)):
             if i > 0:
                 code.writeline(f"tile_id{i} = tile_id % num_tiles{i}")
@@ -735,74 +616,41 @@ class KernelGenerator:
             code.writeline("# loads")
             for i in range(schema.num_input_tensors()):
                 strides = _tuple_content(tuple(f"in{i}_stride{j}" for j in range(ndim)))
-                import flag_gems
-
-                if flag_gems.vendor_name == "spacemit":
-                    order = _tuple_content(
-                        tuple(f"{ndim - j - 1}" for j in range(ndim))
-                    )
-                else:
-                    order = _tuple_content(
-                        tuple(f"in{i}_stride_order{j}" for j in range(ndim))
-                    )
+                order = _tuple_content(tuple(f"in{i}_stride_order{j}" for j in range(ndim)))
 
                 for j in range(ndim):
                     code.writeline(f"if in{i}_zero_stride{j}:")
                     with code.indent():
-                        code.writeline(f"in{i}_stride{j}_resolved = 0")
-                    code.writeline("else:")
-                    with code.indent():
-                        code.writeline(f"in{i}_stride{j}_resolved = in{i}_stride{j}")
-                strides = _tuple_content(
-                    tuple(f"in{i}_stride{j}_resolved" for j in range(ndim))
-                )
+                        code.writeline(f"in{i}_stride{j} = 0")
 
                 code.writeline(
                     f"in{i}_bptr = tl.make_block_ptr("
                     f"in{i}_ptr, ({shape}), ({strides}), ({offsets}), ({tile_sizes}), order=({order}))"
                 )
 
-                code.writeline(
-                    f"in{i} = tl.load(in{i}_bptr, boundary_check=({order})).to(in{i}_ptr.type.element_ty) "
-                )
+                code.writeline(f"in{i} = tl.load(in{i}_bptr, boundary_check=({order})).to(in{i}_ptr.type.element_ty) ")
             code.newline()
 
             # compute
             # TODO: sepearate this part
-            inputs_to_scalar_fn = [
-                self.input_name(i) for i in range(schema.num_inputs())
-            ]
-            outputs_to_scalar_fn = [
-                self.output_name(i) for i in range(schema.num_output_tensors())
-            ]
+            inputs_to_scalar_fn = [self.input_name(i) for i in range(schema.num_inputs())]
+            outputs_to_scalar_fn = [self.output_name(i) for i in range(schema.num_output_tensors())]
             inputs_to_scalar_fn = _cs(inputs_to_scalar_fn)
             outputs_to_scalar_fn = _cs(outputs_to_scalar_fn)
 
             code.writeline("# compute")
-            code.writeline(
-                f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})"
-            )
+            code.writeline(f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})")
             code.newline()
 
             # stores
             for i in range(schema.num_output_tensors()):
-                strides = _tuple_content(
-                    tuple(f"out{i}_stride{j}" for j in range(ndim))
-                )
-                order = _tuple_content(
-                    tuple(f"out{i}_stride_order{j}" for j in range(ndim))
-                )
+                strides = _tuple_content(tuple(f"out{i}_stride{j}" for j in range(ndim)))
+                order = _tuple_content(tuple(f"out{i}_stride_order{j}" for j in range(ndim)))
 
                 for j in range(ndim):
                     code.writeline(f"if out{i}_zero_stride{j}:")
                     with code.indent():
-                        code.writeline(f"out{i}_stride{j}_resolved = 0")
-                    code.writeline("else:")
-                    with code.indent():
-                        code.writeline(f"out{i}_stride{j}_resolved = out{i}_stride{j}")
-                strides = _tuple_content(
-                    tuple(f"out{i}_stride{j}_resolved" for j in range(ndim))
-                )
+                        code.writeline(f"out{i}_stride{j} = 0")
 
                 code.writeline(
                     f"out{i}_bptr = tl.make_block_ptr("
@@ -816,9 +664,7 @@ class KernelGenerator:
         with code.indent():
             # offsets
             for i in range(ndim):
-                code.writeline(
-                    f"offsets{i} = tile_id{i} * tile_size{i} + tl.arange(0, tile_size{i})"
-                )
+                code.writeline(f"offsets{i} = tile_id{i} * tile_size{i} + tl.arange(0, tile_size{i})")
 
             # masks
             for i in range(ndim):
@@ -831,21 +677,13 @@ class KernelGenerator:
             code.writeline("# loads")
             for i in range(schema.num_input_tensors()):
                 strides = _tuple_content(tuple(f"in{i}_stride{j}" for j in range(ndim)))
-                order = _tuple_content(
-                    tuple(f"in{i}_stride_order{j}" for j in range(ndim))
-                )
+                order = _tuple_content(tuple(f"in{i}_stride_order{j}" for j in range(ndim)))
 
                 for j in range(ndim):
                     code.writeline(f"if in{i}_zero_stride{j}:")
                     with code.indent():
-                        code.writeline(f"in{i}_stride{j}_resolved = 0")
-                    code.writeline("else:")
-                    with code.indent():
-                        code.writeline(f"in{i}_stride{j}_resolved = in{i}_stride{j}")
-                offsets = tuple(
-                    f"offsets{j}{_broadcast_vec(j, ndim)} * in{i}_stride{j}_resolved"
-                    for j in range(ndim)
-                )
+                        code.writeline(f"in{i}_stride{j} = 0")
+                offsets = tuple(f"offsets{j}{_broadcast_vec(j, ndim)} * in{i}_stride{j}" for j in range(ndim))
                 offset_combine = " + ".join(offsets)
                 code.writeline(
                     f"in{i} = tl.load(in{i}_ptr + {offset_combine}, mask=mask).to(in{i}_ptr.type.element_ty)"
@@ -854,54 +692,34 @@ class KernelGenerator:
             code.newline()
 
             # compute
-            inputs_to_scalar_fn = [
-                self.input_name(i) for i in range(schema.num_inputs())
-            ]
-            outputs_to_scalar_fn = [
-                self.output_name(i) for i in range(schema.num_output_tensors())
-            ]
+            inputs_to_scalar_fn = [self.input_name(i) for i in range(schema.num_inputs())]
+            outputs_to_scalar_fn = [self.output_name(i) for i in range(schema.num_output_tensors())]
             inputs_to_scalar_fn = _cs(inputs_to_scalar_fn)
             outputs_to_scalar_fn = _cs(outputs_to_scalar_fn)
 
             code.writeline("# compute")
-            code.writeline(
-                f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})"
-            )
+            code.writeline(f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})")
             code.newline()
 
             # store
             for i in range(schema.num_output_tensors()):
-                strides = _tuple_content(
-                    tuple(f"out{i}_stride{j}" for j in range(ndim))
-                )
-                order = _tuple_content(
-                    tuple(f"out{i}_stride_order{j}" for j in range(ndim))
-                )
+                strides = _tuple_content(tuple(f"out{i}_stride{j}" for j in range(ndim)))
+                order = _tuple_content(tuple(f"out{i}_stride_order{j}" for j in range(ndim)))
 
                 for j in range(ndim):
                     code.writeline(f"if out{i}_zero_stride{j}:")
                     with code.indent():
-                        code.writeline(f"out{i}_stride{j}_resolved = 0")
-                    code.writeline("else:")
-                    with code.indent():
-                        code.writeline(f"out{i}_stride{j}_resolved = out{i}_stride{j}")
+                        code.writeline(f"out{i}_stride{j} = 0")
 
-                offsets = tuple(
-                    f"offsets{j}{_broadcast_vec(j, ndim)} * out{i}_stride{j}_resolved"
-                    for j in range(ndim)
-                )
+                offsets = tuple(f"offsets{j}{_broadcast_vec(j, ndim)} * out{i}_stride{j}" for j in range(ndim))
                 offset_combine = " + ".join(offsets)
-                code.writeline(
-                    f"in{i} = tl.store(out{i}_ptr + {offset_combine}, out{i}, mask=mask)"
-                )
+                code.writeline(f"in{i} = tl.store(out{i}_ptr + {offset_combine}, out{i}, mask=mask)")
 
     def gen_body_gsl_with_bptr(self, code):
-        code.writeline("num_ctas = ext.num_programs(0)")
+        code.writeline("num_ctas = tle.num_programs(0)")
         if self.ndim <= 4:
             num_tiles = " * ".join([f"num_tiles{i}" for i in range(self.ndim)])
-            code.writeline(
-                f"tiles_per_cta = tl.cdiv({num_tiles}, num_ctas).to(tl.int32)"
-            )
+            code.writeline(f"tiles_per_cta = tl.cdiv({num_tiles}, num_ctas).to(tl.int32)")
         code.writeline("for j in range(0, tiles_per_cta):")
         with code.indent():
             code.writeline("tile_id = pid + j * num_ctas")
@@ -912,9 +730,7 @@ class KernelGenerator:
         schema = self.fx
 
         # reconstruct pid multi index
-        code.writeline(
-            "# pid multi index recontruction: we use c ordering, right axes changes fastest"
-        )
+        code.writeline("# pid multi index recontruction: we use c ordering, right axes changes fastest")
         for i in reversed(range(ndim)):
             if i > 0:
                 code.writeline(f"tile_id{i} = tile_id % num_tiles{i}")
@@ -925,9 +741,7 @@ class KernelGenerator:
 
         # offsets
         for i in range(ndim):
-            code.writeline(
-                f"offsets{i} = tile_id{i} * tile_size{i} + tl.arange(0, tile_size{i})"
-            )
+            code.writeline(f"offsets{i} = tile_id{i} * tile_size{i} + tl.arange(0, tile_size{i})")
 
         # masks
         for i in range(ndim):
@@ -939,45 +753,31 @@ class KernelGenerator:
         # loads
         code.writeline("# loads")
         for i in range(schema.num_input_tensors()):
-            offsets = tuple(
-                f"offsets{j}{_broadcast_vec(j, ndim)} * in{i}_stride{j}"
-                for j in range(ndim)
-            )
+            offsets = tuple(f"offsets{j}{_broadcast_vec(j, ndim)} * in{i}_stride{j}" for j in range(ndim))
             offset_combine = " + ".join(offsets)
-            code.writeline(
-                f"in{i} = tl.load(in{i}_ptr + {offset_combine}, mask=mask).to(in{i}_ptr.type.element_ty)"
-            )
+            code.writeline(f"in{i} = tl.load(in{i}_ptr + {offset_combine}, mask=mask).to(in{i}_ptr.type.element_ty)")
 
         code.newline()
 
         # compute
         # TODO: sepearate this part
         inputs_to_scalar_fn = [self.input_name(i) for i in range(schema.num_inputs())]
-        outputs_to_scalar_fn = [
-            self.output_name(i) for i in range(schema.num_output_tensors())
-        ]
+        outputs_to_scalar_fn = [self.output_name(i) for i in range(schema.num_output_tensors())]
         inputs_to_scalar_fn = _cs(inputs_to_scalar_fn)
         outputs_to_scalar_fn = _cs(outputs_to_scalar_fn)
 
         code.writeline("# compute")
-        code.writeline(
-            f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})"
-        )
+        code.writeline(f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})")
         code.newline()
 
         # stores
         for i in range(schema.num_output_tensors()):
-            offsets = tuple(
-                f"offsets{j}{_broadcast_vec(j, ndim)} * out{i}_stride{j}"
-                for j in range(ndim)
-            )
+            offsets = tuple(f"offsets{j}{_broadcast_vec(j, ndim)} * out{i}_stride{j}" for j in range(ndim))
             offset_combine = " + ".join(offsets)
-            code.writeline(
-                f"in{i} = tl.store(out{i}_ptr + {offset_combine}, out{i}, mask=mask)"
-            )
+            code.writeline(f"in{i} = tl.store(out{i}_ptr + {offset_combine}, out{i}, mask=mask)")
 
     def gen_body_gsl_without_bptr(self, code):
-        code.writeline("num_ctas = ext.num_programs(0)")
+        code.writeline("num_ctas = tle.num_programs(0)")
         if self.ndim <= 4:
             num_tiles = " * ".join([f"num_tiles{i}" for i in range(self.ndim)])
             code.writeline(f"tiles_per_cta = tl.cdiv({num_tiles}, num_ctas)")
@@ -999,7 +799,7 @@ class KernelGenerator:
             return code
 
         with code.indent():
-            code.writeline("pid = ext.program_id(0)")
+            code.writeline("pid = tle.program_id(0)")
             self.gen_num_tiles(code)
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
             if self.ndim > 4:
@@ -1028,7 +828,7 @@ class KernelGenerator:
             return code
 
         with code.indent():
-            code.writeline("pid = ext.program_id(0)")
+            code.writeline("pid = tle.program_id(0)")
             self.gen_num_tiles(code)
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
             if self.ndim > 4:
@@ -1075,37 +875,29 @@ class KernelGenerator:
         for i in range(schema.num_input_tensors()):
             offsets = tuple(f"i{j} * in{i}_stride{j}" for j in range(ndim))
             offset_combine = " + ".join(offsets)
-            code.writeline(
-                f"in{i} = tl.load(in{i}_ptr + {offset_combine}, mask=mask).to(in{i}_ptr.type.element_ty)"
-            )
+            code.writeline(f"in{i} = tl.load(in{i}_ptr + {offset_combine}, mask=mask).to(in{i}_ptr.type.element_ty)")
 
         code.newline()
 
         # compute
         # TODO: sepearate this part
         inputs_to_scalar_fn = [self.input_name(i) for i in range(schema.num_inputs())]
-        outputs_to_scalar_fn = [
-            self.output_name(i) for i in range(schema.num_output_tensors())
-        ]
+        outputs_to_scalar_fn = [self.output_name(i) for i in range(schema.num_output_tensors())]
         inputs_to_scalar_fn = _cs(inputs_to_scalar_fn)
         outputs_to_scalar_fn = _cs(outputs_to_scalar_fn)
 
         code.writeline("# compute")
-        code.writeline(
-            f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})"
-        )
+        code.writeline(f"{outputs_to_scalar_fn} = {self.fn_name}({inputs_to_scalar_fn})")
         code.newline()
 
         # stores
         for i in range(schema.num_output_tensors()):
             offsets = tuple(f"i{j} * out{i}_stride{j}" for j in range(ndim))
             offset_combine = " + ".join(offsets)
-            code.writeline(
-                f"in{i} = tl.store(out{i}_ptr + {offset_combine}, out{i}, mask=mask)"
-            )
+            code.writeline(f"in{i} = tl.store(out{i}_ptr + {offset_combine}, out{i}, mask=mask)")
 
     def gen_body_gsl_1d_tile(self, code):
-        code.writeline("num_ctas = ext.num_programs(0)")
+        code.writeline("num_ctas = tle.num_programs(0)")
         code.writeline("for j in range(0, tiles_per_cta):")
         with code.indent():
             code.writeline("tile_id = pid + j * num_ctas")
@@ -1124,7 +916,7 @@ class KernelGenerator:
             return code
 
         with code.indent():
-            code.writeline("pid = ext.program_id(0)")
+            code.writeline("pid = tle.program_id(0)")
             # code.writeline("num_ctas = te.num_programs(0)")
             # monolitic kernel: one_tile_per_cta, it may requires a very large grid to compute
             code.writeline("if one_tile_per_cta: # monolitic kernel style")
@@ -1169,9 +961,7 @@ class WrapperGenerator:
         params: List[str] = []
         for i in range(schema.num_inputs()):
             if schema.is_tensor(i):
-                params.append(
-                    f"{self.input_name(i)}: Union[torch.Tensor, StridedBuffer]"
-                )
+                params.append(f"{self.input_name(i)}: Union[torch.Tensor, StridedBuffer]")
             else:
                 arg_type = schema.input_type(i)
                 if arg_type is not None:
@@ -1241,11 +1031,7 @@ class WrapperGenerator:
             with code.indent():
                 self.gen_return(code)
             max_tile_size = self.config.max_tile_size
-            if _tensor_inputs_all_complex(self.fx):
-                max_tile_size = max_tile_size // 2
-            code.writeline(
-                f"tile_sizes = heuristics_for_tile_size({max_tile_size}, *shape)"
-            )
+            code.writeline(f"tile_sizes = heuristics_for_tile_size({max_tile_size}, *shape)")
             code.writeline("tile_size = math.prod(tile_sizes)")
             code.writeline(
                 "num_tiles = math.prod(triton.cdiv(size, tile_size) for size, tile_size in zip(shape, tile_sizes))"
@@ -1258,12 +1044,8 @@ class WrapperGenerator:
             code.writeline("one_tile_per_cta = tiles_per_cta==1")
             if self.config.prefer_block_pointer:
                 code.writeline("FALLBACK_BPTR = False")
-                inputs = ",".join(
-                    [f"in{i}" for i in range(self.fx.num_input_tensors())]
-                )
-                outputs = ",".join(
-                    [f"out{i}" for i in range(self.fx.num_output_tensors())]
-                )
+                inputs = ",".join([f"in{i}" for i in range(self.fx.num_input_tensors())])
+                outputs = ",".join([f"out{i}" for i in range(self.fx.num_output_tensors())])
                 code.writeline(f"all_tensors = [{inputs}, {outputs}]")
                 code.writeline("for t in all_tensors:")
                 with code.indent():
@@ -1273,12 +1055,8 @@ class WrapperGenerator:
                         code.writeline("break")
         if ndim > 0 and ndim <= 4:
             max_grid_size0 = self.config.max_grid_size[0]
-            dynamic_num_tiles = " * ".join(
-                f"triton.cdiv(meta['s{i}'], meta['tile_size{i}'])" for i in range(ndim)
-            )
-            code.writeline(
-                f"grid = lambda meta: (min({max_grid_size0} // num_warps, {dynamic_num_tiles}), )"
-            )
+            dynamic_num_tiles = " * ".join(f"triton.cdiv(meta['s{i}'], meta['tile_size{i}'])" for i in range(ndim))
+            code.writeline(f"grid = lambda meta: (min({max_grid_size0} // num_warps, {dynamic_num_tiles}), )")
         else:
             code.writeline("grid = (num_ctas, 1, 1)")
 
@@ -1295,11 +1073,7 @@ class WrapperGenerator:
             with code.indent():
                 self.gen_return(code)
             max_tile_size = self.config.max_tile_size
-            if _tensor_inputs_all_complex(self.fx):
-                max_tile_size = max_tile_size // 2
-            code.writeline(
-                f"tile_sizes = heuristics_for_tile_size({max_tile_size}, num_tasks)"
-            )
+            code.writeline(f"tile_sizes = heuristics_for_tile_size({max_tile_size}, num_tasks)")
             code.writeline("tile_size = tile_sizes[0]")
             code.writeline("num_tiles = triton.cdiv(num_tasks, tile_size)")
             max_grid_size0 = self.config.max_grid_size[0]
@@ -1310,12 +1084,8 @@ class WrapperGenerator:
             code.writeline("one_tile_per_cta = tiles_per_cta==1")
             if self.config.prefer_block_pointer:
                 code.writeline("FALLBACK_BPTR = False")
-                inputs = ",".join(
-                    [f"in{i}" for i in range(self.fx.num_input_tensors())]
-                )
-                outputs = ",".join(
-                    [f"out{i}" for i in range(self.fx.num_output_tensors())]
-                )
+                inputs = ",".join([f"in{i}" for i in range(self.fx.num_input_tensors())])
+                outputs = ",".join([f"out{i}" for i in range(self.fx.num_output_tensors())])
                 code.writeline(f"all_tensors = [{inputs}, {outputs}]")
                 code.writeline("for t in all_tensors:")
                 with code.indent():
@@ -1343,9 +1113,7 @@ class WrapperGenerator:
                 code.writeline(f"in{i}_stride_order = stride_order(in{i}_strides)")
             else:
                 code.writeline(f"in{i}_stride_order = (0,)")
-            code.writeline(
-                f"in{i}_zero_strides = [True if s == 0 else False for s in in{i}_strides]"
-            )
+            code.writeline(f"in{i}_zero_strides = [True if s == 0 else False for s in in{i}_strides]")
         for i in range(schema.num_output_tensors()):
             code.writeline(f"out{i}_strides = out{i}.stride()")
             if not with_block_pointer:
@@ -1354,9 +1122,7 @@ class WrapperGenerator:
                 code.writeline(f"out{i}_stride_order = stride_order(out{i}_strides)")
             else:
                 code.writeline(f"out{i}_stride_order = (0,)")
-            code.writeline(
-                f"out{i}_zero_strides = [True if s == 0 else False for s in out{i}_strides]"
-            )
+            code.writeline(f"out{i}_zero_strides = [True if s == 0 else False for s in out{i}_strides]")
 
         code.writeline("with torch_device_fn.device(in0.device.index):")
         with code.indent():
@@ -1379,31 +1145,19 @@ class WrapperGenerator:
                         s = ", ".join(f"in{i}_strides[{j}]" for j in range(ndim))
                         code.writeline(f"{s}, # stride for in{i}")
                         if with_block_pointer:
-                            order = ", ".join(
-                                f"in{i}_stride_order[{j}]" for j in range(ndim)
-                            )
+                            order = ", ".join(f"in{i}_stride_order[{j}]" for j in range(ndim))
                             code.writeline(f"{order}, # stride order for in{i}")
-                            zero_strides = ", ".join(
-                                f"in{i}_zero_strides[{j}]" for j in range(ndim)
-                            )
-                            code.writeline(
-                                f"{zero_strides}, # zero stride flag for in{i}"
-                            )
+                            zero_strides = ", ".join(f"in{i}_zero_strides[{j}]" for j in range(ndim))
+                            code.writeline(f"{zero_strides}, # zero stride flag for in{i}")
 
                     for i in range(schema.num_output_tensors()):
                         s = ", ".join(f"out{i}_strides[{j}]" for j in range(ndim))
                         code.writeline(f"{s}, # stride for out{i}")
                         if with_block_pointer:
-                            order = ", ".join(
-                                f"out{i}_stride_order[{j}]" for j in range(ndim)
-                            )
+                            order = ", ".join(f"out{i}_stride_order[{j}]" for j in range(ndim))
                             code.writeline(f"{order}, # stride orderfor out{i}")
-                            zero_strides = ", ".join(
-                                f"out{i}_zero_strides[{j}]" for j in range(ndim)
-                            )
-                            code.writeline(
-                                f"{zero_strides}, # zero stride flag for out{i}"
-                            )
+                            zero_strides = ", ".join(f"out{i}_zero_strides[{j}]" for j in range(ndim))
+                            code.writeline(f"{zero_strides}, # zero stride flag for out{i}")
 
                     shape_args: str = ", ".join(f"shape[{i}]" for i in range(ndim))
                     code.writeline(f"{shape_args}, # task indexing space")
@@ -1418,7 +1172,6 @@ class WrapperGenerator:
                     if ndim > 4:
                         code.writeline("one_tile_per_cta=one_tile_per_cta,")
                         code.writeline("num_warps=num_warps,")
-                    code.writeline("task_type='block'")
             code.writeline(")")
 
     def gen_kernel_launch_1d(
@@ -1514,12 +1267,8 @@ class ModuleGenerator:
     ):
         self.config = config
         self.scalar_fn = scalar_fn
-        self.wrapper_gen = WrapperGenerator(
-            function_schema, jit_fn_name, ndim, wrapper_name, config
-        )
-        self.kernel_gen = KernelGenerator(
-            function_schema, scalar_fn, ndim, jit_fn_name, config
-        )
+        self.wrapper_gen = WrapperGenerator(function_schema, jit_fn_name, ndim, wrapper_name, config)
+        self.kernel_gen = KernelGenerator(function_schema, scalar_fn, ndim, jit_fn_name, config)
 
     @staticmethod
     def _collect_jit_deps(scalar_fn):
@@ -1596,9 +1345,7 @@ class ModuleGenerator:
         for node in ast.iter_child_nodes(tree):
             if not isinstance(node, ast.FunctionDef):
                 continue
-            if not _has_decorator(node, "triton.jit") and not _has_decorator(
-                node, "jit"
-            ):
+            if not _has_decorator(node, "triton.jit") and not _has_decorator(node, "jit"):
                 continue
             if _has_decorator(node, "pointwise_dynamic"):
                 continue
@@ -1621,7 +1368,7 @@ class ModuleGenerator:
         code.writeline(")")
         code.writeline("from flag_gems.utils.tensor_wrapper import StridedBuffer")
         code.writeline("from flag_gems.utils.libentry import libentry, libtuner")
-        code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+        code.writeline("from flag_gems.utils import triton_lang_extension as tle")
         code.writeline("from flag_gems.runtime import torch_device_fn")
 
         # Generate extra imports and local JIT deps of the scalar function
@@ -1662,28 +1409,6 @@ class KernelInfo:
     ndim: int
 
 
-class ComplexMode(Enum):
-    NONE = auto()
-    ELEMENTWISE = auto()  # add/sub: view_as_real → same kernel → view_as_complex
-    CROSS = auto()  # mul/div: split ar/ai/br/bi → cross_kernel
-
-
-@dataclass
-class ComplexStrategy:
-    mode: ComplexMode = ComplexMode.NONE
-    cross_kernel: object = None
-    tensorize_scalars: bool = False
-    fallback_target: object = None
-
-
-_REAL_TO_COMPLEX = {
-    torch.float16: torch.complex32,
-    torch.bfloat16: torch.complex32,
-    torch.float32: torch.complex64,
-    torch.float64: torch.complex128,
-}
-
-
 class PointwiseDynamicFunction:
     """Utility to generate function for general pointwise operation. It generate wrapper & JITFunction
     which are specialized according to the rank of the task space(the broadcasted shape of all input tensors).
@@ -1705,229 +1430,27 @@ class PointwiseDynamicFunction:
         # cached kernel info for C++ integration
         self._kernel_info_cache: Mapping[str, KernelInfo] = {}
 
-        # complex dispatch support
-        self.complex_strategy = ComplexStrategy()
-        self._operand_indices = self._infer_operand_indices()
-
-    # -------------------- operand index inference --------------------
-
-    def _infer_operand_indices(self):
-        """Infer operand indices from schema._promotion_methods, done once at init."""
-        indices = set()
-        for pm in self.fx._promotion_methods:
-            for idx in pm[:-1]:
-                indices.add(idx)
-        return frozenset(indices)
-
-    # -------------------- register_complex --------------------
-
-    def register_complex(
-        self, mode, cross_kernel=None, tensorize_scalars=False, fallback_target=None
-    ):
-        """Register complex number support for this kernel.
-
-        Args:
-            mode: ComplexMode.ELEMENTWISE (add/sub) or ComplexMode.CROSS (mul/div).
-            cross_kernel: A PointwiseDynamicFunction for cross-term ops (mul/div).
-            tensorize_scalars: If True, scalar operands are converted to tensors
-                before delegating to fallback_target.
-            fallback_target: A PointwiseDynamicFunction (tensor-tensor version)
-                to delegate to after tensorizing scalar operands.
-        """
-        self.complex_strategy = ComplexStrategy(
-            mode=mode,
-            cross_kernel=cross_kernel,
-            tensorize_scalars=tensorize_scalars,
-            fallback_target=fallback_target,
-        )
-        return self
-
-    # -------------------- call entry --------------------
-
     def __call__(self, *args, **kwargs):
-        if self._should_use_complex_path(args):
-            return self._call_complex_dispatch(*args, **kwargs)
-        return self._call_real_impl(*args, **kwargs)
-
-    def _call_real_impl(self, *args, **kwargs):
-        """Single entry point for real kernel invocation."""
+        # inputs must be passed by position, outputs must be passed by keyword
         ndim, args, kwargs = self.prepare_args(*args, **kwargs)
         overload = self.instantiate(ndim)
         out = overload(*args, **kwargs)
+        # NOTE: overload keeps the type of outputs:
+        # if a pre-defiend output is a Tensor or StridedBuffer, the corresponding
+        # output is also a Tensor StridedBuffer, respectively
+        # since prepare_args Wraps all the arguments, the outputs are all StridedBuffer
+        # but if manually instantiated overload is directly called, take care of
+        # that manually
         return self._unwrap(out)
-
-    # -------------------- complex helpers --------------------
-
-    @staticmethod
-    def _is_complex_arg(a):
-        return (isinstance(a, torch.Tensor) and a.is_complex()) or isinstance(
-            a, complex
-        )
-
-    def _should_use_complex_path(self, args):
-        if self.complex_strategy.mode == ComplexMode.NONE:
-            return False
-        return any(
-            self._is_complex_arg(args[i])
-            for i in self._operand_indices
-            if i < len(args)
-        )
-
-    def _split_args(self, args):
-        """Split args into operands and others by original position index."""
-        operands = {}
-        others = {}
-        for i, a in enumerate(args):
-            if i in self._operand_indices:
-                operands[i] = a
-            else:
-                others[i] = a
-        return operands, others
-
-    def _merge_args(self, operands, others):
-        """Rebuild args tuple from operands and others by original position index."""
-        total = len(operands) + len(others)
-        merged = [None] * total
-        for i, v in operands.items():
-            merged[i] = v
-        for i, v in others.items():
-            merged[i] = v
-        return tuple(merged)
-
-    def _classify_complex_inputs(self, operands):
-        """Classify operands as 'all_complex', 'mixed', or 'real'."""
-        complex_count = sum(1 for v in operands.values() if self._is_complex_arg(v))
-        if complex_count == len(operands):
-            return "all_complex"
-        elif complex_count > 0:
-            return "mixed"
-        return "real"
-
-    def _infer_device(self, operands):
-        for v in operands.values():
-            if isinstance(v, torch.Tensor):
-                return v.device
-        return None
-
-    def _infer_complex_dtype(self, operands):
-        return torch.result_type(*operands.values())
-
-    def _tensorize_scalar_operands(self, operands, dtype, device):
-        """Convert scalar operands to tensors."""
-        result = {}
-        for i, v in operands.items():
-            if not isinstance(v, torch.Tensor):
-                if isinstance(v, complex):
-                    result[i] = torch.tensor(v, dtype=dtype, device=device)
-                elif isinstance(v, float):
-                    result[i] = torch.tensor(v, dtype=torch.float32, device=device)
-                elif isinstance(v, (int, bool)):
-                    result[i] = torch.tensor(v, dtype=torch.int64, device=device)
-                else:
-                    result[i] = v
-            else:
-                result[i] = v
-        return result
-
-    def _to_complex_tensor(self, a, target_dtype, device):
-        """Convert a scalar or real tensor to a complex tensor."""
-        if isinstance(a, torch.Tensor):
-            if a.is_complex():
-                return a
-            if a.is_floating_point():
-                cdtype = _REAL_TO_COMPLEX.get(a.dtype, torch.complex64)
-            else:
-                a = a.to(torch.float32)
-                cdtype = torch.complex64
-            return torch.complex(a, torch.zeros_like(a)).to(cdtype)
-        elif isinstance(a, complex):
-            return torch.tensor(a, dtype=target_dtype, device=device)
-        elif isinstance(a, (int, float)):
-            return torch.tensor(complex(a, 0), dtype=target_dtype, device=device)
-        return a
-
-    # -------------------- complex dispatch --------------------
-
-    def _call_complex_dispatch(self, *args, **kwargs):
-        """Unified complex dispatch entry point."""
-        strategy = self.complex_strategy
-        operands, others = self._split_args(args)
-
-        device = self._infer_device(operands)
-        result_dtype = self._infer_complex_dtype(operands)
-
-        # tensorize scalar operands and delegate to fallback_target
-        if strategy.tensorize_scalars and strategy.fallback_target is not None:
-            operands = self._tensorize_scalar_operands(operands, result_dtype, device)
-            new_args = self._merge_args(operands, others)
-            return strategy.fallback_target(*new_args, **kwargs)
-
-        # convert all operands to complex tensors
-        for i in list(operands.keys()):
-            operands[i] = self._to_complex_tensor(operands[i], result_dtype, device)
-
-        # broadcast complex tensor operands
-        complex_tensors = [operands[i] for i in sorted(operands.keys())]
-        complex_tensors = torch.broadcast_tensors(*complex_tensors)
-        for idx, key in enumerate(sorted(operands.keys())):
-            operands[key] = complex_tensors[idx]
-
-        classification = self._classify_complex_inputs(operands)
-
-        if strategy.mode == ComplexMode.CROSS and classification == "all_complex":
-            return self._call_complex_cross(operands, result_dtype)
-        elif classification in ("all_complex", "mixed"):
-            return self._call_complex_elementwise(
-                operands, others, result_dtype, kwargs
-            )
-        else:
-            new_args = self._merge_args(operands, others)
-            return self._call_real_impl(*new_args, **kwargs)
-
-    def _call_complex_elementwise(self, operands, others, result_dtype, kwargs):
-        """Elementwise: view_as_real -> call real kernel -> view_as_complex."""
-        real_tensors = {i: torch.view_as_real(t) for i, t in operands.items()}
-
-        # promote to common real dtype
-        dtypes = [t.dtype for t in real_tensors.values()]
-        common_dtype = dtypes[0]
-        for d in dtypes[1:]:
-            common_dtype = torch.promote_types(common_dtype, d)
-        real_tensors = {i: t.to(common_dtype) for i, t in real_tensors.items()}
-
-        new_args = self._merge_args(real_tensors, others)
-        out_real = self._call_real_impl(*new_args, **kwargs)
-        return torch.view_as_complex(out_real.contiguous()).to(result_dtype)
-
-    def _call_complex_cross(self, operands, result_dtype):
-        """Cross-term: split ar/ai/br/bi -> call cross_kernel -> stack -> view_as_complex."""
-        sorted_keys = sorted(operands.keys())
-        A, B = operands[sorted_keys[0]], operands[sorted_keys[1]]
-        Ar = torch.view_as_real(A)
-        Br = torch.view_as_real(B)
-        ar, ai = Ar[..., 0], Ar[..., 1]
-        br, bi = Br[..., 0], Br[..., 1]
-
-        common_dtype = torch.promote_types(ar.dtype, br.dtype)
-        ar, ai = ar.to(common_dtype), ai.to(common_dtype)
-        br, bi = br.to(common_dtype), bi.to(common_dtype)
-
-        real, imag = self.complex_strategy.cross_kernel(ar, ai, br, bi)
-
-        out = torch.stack((real, imag), dim=-1)
-        return torch.view_as_complex(out.contiguous()).to(result_dtype)
 
     @staticmethod
     def use_fast_path(tensors):
         return all_the_same_shape(tensors) and (
             all_c_contiguous(tensors)
-            or (
-                all_the_same_stride(tensors)
-                and torch.ops.aten.is_non_overlapping_and_dense(tensors[0])
-            )
+            or (all_the_same_stride(tensors) and torch.ops.aten.is_non_overlapping_and_dense(tensors[0]))
         )
 
-    def prepare_args(self, *args, _skip_tensor_check=False, **kwargs):
+    def prepare_args(self, *args, **kwargs):
         # output allocation(when needed)
         # task simplification & task-rank infernece & input-output reinterpretation
         schema = self.fx
@@ -1935,17 +1458,12 @@ class PointwiseDynamicFunction:
         out_tensors = []
         for i in range(schema.num_output_tensors()):
             k = f"out{i}"
-            if k in kwargs and kwargs[k] is not None:
+            if k in kwargs:
                 out_tensors.append(kwargs[k])
             else:
                 outputs_that_need_allocation.append(i)
-
-        # Clean kwargs: only keep valid outN keys, discard mismatched keys
-        # and None values that leaked through caller wrappers.
-        valid_out_keys = {f"out{i}" for i in range(schema.num_output_tensors())}
-        kwargs = {k: v for k, v in kwargs.items() if k in valid_out_keys}
         # input arguments must be passed by position
-        if not _skip_tensor_check and schema._is_tensor is not None:
+        if schema._is_tensor is not None:
             if not check_tensor_attributes(args, (schema._is_tensor)):
                 raise ValueError(
                     "Input arguments must be passed by position, and the corresponding dtype must be specified."
@@ -1962,29 +1480,17 @@ class PointwiseDynamicFunction:
 
         tensors = out_tensors + in_tensors
         if self.use_fast_path(tensors):  # dimension collapse & use physical ordering
-            allocated_outputs = [
-                torch.empty_like(tensors[0], dtype=dtype)
-                for dtype in outputs_dtypes_for_allocation
-            ]
+            allocated_outputs = [torch.empty_like(tensors[0], dtype=dtype) for dtype in outputs_dtypes_for_allocation]
             task_shape = (tensors[0].numel(),)
             strides = (1,)
             ndim = 1
             args = tuple(
-                (
-                    StridedBuffer(item, task_shape, strides)
-                    if schema.is_tensor(i)
-                    else item
-                )
+                (StridedBuffer(item, task_shape, strides) if schema.is_tensor(i) else item)
                 for i, item in enumerate(args)
             )
-            kwargs = {
-                k: StridedBuffer(item, task_shape, strides)
-                for k, item in kwargs.items()
-            }
+            kwargs = {k: StridedBuffer(item, task_shape, strides) for k, item in kwargs.items()}
             for seq_id, output_id in enumerate(outputs_that_need_allocation):
-                kwargs[f"out{output_id}"] = StridedBuffer(
-                    allocated_outputs[seq_id], task_shape, strides
-                )
+                kwargs[f"out{output_id}"] = StridedBuffer(allocated_outputs[seq_id], task_shape, strides)
         else:
             # a simple strategy: all the undefined tensors will follow the first
             # tensor that is not broadcated, no attempts to simplify task, no reordering,
@@ -2001,23 +1507,17 @@ class PointwiseDynamicFunction:
                         )
                     # output arguments must not have internal overlapping for pointwise operation
                     if has_internal_overlapping(item) == MemOverlap.Yes:
-                        raise RuntimeError(
-                            "Pointwise Input arguments should not have internal overlapping."
-                        )
+                        raise RuntimeError("Pointwise Input arguments should not have internal overlapping.")
 
             ndim = len(task_shape)
             for item in tensors:
                 if item.shape == task_shape:
-                    allocated_outputs = [
-                        torch.empty_like(item, dtype=dtype)
-                        for dtype in outputs_dtypes_for_allocation
-                    ]
+                    allocated_outputs = [torch.empty_like(item, dtype=dtype) for dtype in outputs_dtypes_for_allocation]
                     break
             else:  # nobreak
                 device = tensors[0].device
                 allocated_outputs = [
-                    torch.empty(task_shape, dtype=dtype, device=device)
-                    for dtype in outputs_dtypes_for_allocation
+                    torch.empty(task_shape, dtype=dtype, device=device) for dtype in outputs_dtypes_for_allocation
                 ]
             args = tuple(
                 (
@@ -2072,7 +1572,6 @@ class PointwiseDynamicFunction:
             f"pointwise_dynamic_{self._scalar_fn_cache_key}_{kernel_name}_"
             f"{'1d_tile_' if self.config.prefer_1d_tile else ''}"
             f"{'bptr' if (not self.config.prefer_1d_tile and self.config.prefer_block_pointer) else ''}"
-            f"_t{self.config.max_tile_size}"
             ".py"
         )
         file_path = str(code_cache_dir() / file_name)

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import os
 
 import triton
@@ -36,11 +22,7 @@ def heuristics_for_tile_size(max_tile_size, *sizes):
     for i in range(ndim):
         size = sizes[ndim - 1 - i]
         tile_size = min(max_tile_size, triton.next_power_of_2(size))
-        if (
-            ENFLAME_GCU300_4SIPS != 1
-            and triton.next_power_of_2(size) <= 512 * 1024
-            and max_tile_size > 1
-        ):
+        if ENFLAME_GCU300_4SIPS != 1 and triton.next_power_of_2(size) <= 512 * 1024 and max_tile_size > 1:
             tile_size = min(max_tile_size // 2, tile_size)
         if max_tile_size > 1:
             tile_size = max(2, tile_size)
@@ -50,9 +32,7 @@ def heuristics_for_tile_size(max_tile_size, *sizes):
 
 
 # This function is used to get the tile sizes with the constraint of MMU memory(512MB)
-def heuristics_for_tile_size_with_mmu_constraint(
-    max_tile_size, element_size, strides, *sizes
-):
+def heuristics_for_tile_size_with_mmu_constraint(max_tile_size, element_size, strides, *sizes):
     mmu_size_left = MMU_LIMIT
     ndim = len(sizes)
     tile_sizes = [0] * ndim
@@ -71,9 +51,7 @@ def heuristics_for_tile_size_with_mmu_constraint(
         # Adjust tile_size based on MMU memory constraint
         mem_cost = (tile_size - 1) * stride * element_size
         if mem_cost > mmu_size_left:
-            tile_size = prev_power_of_2(
-                max(1, mmu_size_left // (stride * element_size))
-            )
+            tile_size = prev_power_of_2(max(1, mmu_size_left // (stride * element_size)))
             mem_cost = (tile_size - 1) * stride * element_size
 
         mmu_size_left -= mem_cost
@@ -81,30 +59,3 @@ def heuristics_for_tile_size_with_mmu_constraint(
         max_tile_size = max(1, max_tile_size // tile_size)
 
     return tuple(tile_sizes)
-
-
-def mmu_safe_index_put_block_sizes(
-    block_size0: int,
-    block_size1: int,
-    input_stride,
-    input_shape,
-    element_size: int,
-) -> tuple[int, int]:
-    """Clamp index_put tile sizes for GCU300 MMU scatter-store limit (512MB)."""
-    index_stride = input_stride[0]
-    index_dim = input_shape[0]
-
-    # Tensor indices on dim 0 may scatter across the full indexed dimension.
-    scatter_span = index_stride * max(1, index_dim - 1) * element_size
-    if scatter_span >= MMU_LIMIT:
-        block_size0 = 1
-
-    # block_ptr-style tile footprint: stride * (BLOCK - 1) along each tiled axis.
-    mmu_size = (
-        index_stride * max(0, block_size0 - 1) + max(0, block_size1 - 1)
-    ) * element_size
-    if mmu_size >= MMU_LIMIT:
-        block_size0 = 1
-        block_size1 = max(1, MMU_LIMIT // element_size)
-
-    return block_size0, block_size1

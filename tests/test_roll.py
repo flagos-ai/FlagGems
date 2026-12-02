@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import pytest
 import torch
 
@@ -36,8 +22,7 @@ def test_roll_single_dim(shape, dtype, shifts_dims):
     ndim = len(shape)
     # Adjust dims if it's out of range for this shape
     if dims >= ndim or dims < -ndim:
-        # Skip test if dims is out of range for the specified shape
-        return
+        pytest.skip(f"dims {dims} out of range for shape {shape}")
 
     if dtype in utils.ALL_FLOAT_DTYPES:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -46,7 +31,8 @@ def test_roll_single_dim(shape, dtype, shifts_dims):
     ref_inp = utils.to_reference(inp, False)
 
     ref_out = torch.roll(ref_inp, shifts, dims)
-    res_out = flag_gems.roll(inp, shifts, dims)
+    with flag_gems.use_gems():
+        res_out = torch.roll(inp, shifts, dims)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -68,14 +54,14 @@ def test_roll_multi_dims(shape, dtype, shifts_dims):
     # Check all dims are valid for this shape
     for d in dims:
         if d >= ndim or d < -ndim:
-            # Skip the case when dims is out of range for the shape
-            return
+            pytest.skip(f"dims {d} out of range for shape {shape}")
 
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, False)
 
     ref_out = torch.roll(ref_inp, shifts, dims)
-    res_out = flag_gems.roll(inp, shifts, dims)
+    with flag_gems.use_gems():
+        res_out = torch.roll(inp, shifts, dims)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -93,7 +79,8 @@ def test_roll_flatten(shape, dtype, shifts):
 
     # Roll without specifying dims (flatten case)
     ref_out = torch.roll(ref_inp, shifts)
-    res_out = flag_gems.roll(inp, shifts)
+    with flag_gems.use_gems():
+        res_out = torch.roll(inp, shifts)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -103,8 +90,7 @@ def test_roll_flatten(shape, dtype, shifts):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_roll_with_non_dense_input(shape, dtype):
     if len(shape) < 2:
-        # Need at least 2D for non-dense test
-        return
+        pytest.skip("Need at least 2D for non-dense test")
 
     shape_dilated = tuple(item * 2 for item in shape)
     inp = torch.randn(shape_dilated, dtype=dtype, device=flag_gems.device)[::2, ::2]
@@ -114,6 +100,7 @@ def test_roll_with_non_dense_input(shape, dtype):
     dims = 0
 
     ref_out = torch.roll(ref_inp, shifts, dims)
-    res_out = flag_gems.roll(inp, shifts, dims)
+    with flag_gems.use_gems():
+        res_out = torch.roll(inp, shifts, dims)
 
     utils.gems_assert_equal(res_out, ref_out)

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -23,14 +9,14 @@ from flag_gems.utils import broadcastable_to, libentry, libtuner
 
 from ..utils import MAX_GRID_SIZE_X
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("masked_fill"),
     key=["N"],
 )
-@libentry()
 @triton.jit
 def masked_fill_kernel(inp, expand_mask, value, out, N, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(axis=0)
@@ -38,16 +24,16 @@ def masked_fill_kernel(inp, expand_mask, value, out, N, BLOCK_SIZE: tl.constexpr
     mask = offsets < N
 
     fill_mask = tl.load(expand_mask + offsets, mask=mask, other=0).to(tl.int1)
-    cur_inp = tl.load(inp + offsets, mask=(~fill_mask) & mask, other=0)
-    tl.store(out + offsets, cur_inp, (~fill_mask) & mask)
-    tl.store(out + offsets, value, fill_mask & mask)
+    cur_inp = tl.load(inp + offsets, mask=(not fill_mask) and mask, other=0)
+    tl.store(out + offsets, cur_inp, (not fill_mask) and mask)
+    tl.store(out + offsets, value, fill_mask and mask)
 
 
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("masked_fill"),
     key=["N"],
 )
-@libentry()
 @triton.jit
 def masked_fill_kernel_self(inp, expand_mask, value, N, BLOCK_SIZE: tl.constexpr):
     num_programs = tl.num_programs(0)
@@ -60,15 +46,13 @@ def masked_fill_kernel_self(inp, expand_mask, value, N, BLOCK_SIZE: tl.constexpr
 
         fill_mask = tl.load(expand_mask + offsets, mask=mask, other=0).to(tl.int1)
         cur_val = tl.full((BLOCK_SIZE,), value, dtype=inp.dtype.element_ty)
-        tl.store(inp + offsets, cur_val, fill_mask & mask)
+        tl.store(inp + offsets, cur_val, fill_mask and mask)
 
 
 def masked_fill(inp, mask, value):
-    logger.debug("GEMS_CAMBRICON MASKED_FILL")
+    logger.debug("GEMS_CAMBRICON MASKED FILL")
     assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
+        (torch.is_tensor(value) and value.ndim == 0) or isinstance(value, int) or isinstance(value, float)
     ), "masked_fill_ only supports a 0-dimensional value tensor"
     if torch.is_tensor(value):
         # Value can be a tensor or a scalar
@@ -79,11 +63,7 @@ def masked_fill(inp, mask, value):
 
     if inp.ndim == 0:
         # inp is a single-value
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
+        return torch.tensor(value, dtype=inp.dtype, device=inp.device) if mask.item() else inp.clone()
 
     inp = inp.contiguous()
     mask = mask.contiguous()
@@ -105,11 +85,9 @@ def masked_fill(inp, mask, value):
 
 
 def masked_fill_(inp, mask, value):
-    logger.debug("GEMS_CAMBRICON MASKED_FILL_")
+    logger.debug("GEMS_CAMBRICON MASKED FILL")
     assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
+        (torch.is_tensor(value) and value.ndim == 0) or isinstance(value, int) or isinstance(value, float)
     ), "masked_fill_ only supports a 0-dimensional value tensor"
     if torch.is_tensor(value):
         # Value can be a tensor or a scalar

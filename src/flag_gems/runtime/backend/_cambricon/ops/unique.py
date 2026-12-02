@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -23,20 +9,16 @@ from flag_gems.utils.libentry import libentry
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
+@libentry()
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_SIZE": 2**k}, num_stages=s, num_warps=1)
-        for k in range(11, 17, 1)
-        for s in [1, 3]
-    ],
+    configs=[triton.Config({"BLOCK_SIZE": 2**k}, num_stages=s, num_warps=1) for k in range(11, 17, 1) for s in [1, 3]],
     key=[
         "tile_size",
     ],
 )
-@libentry()
 @triton.jit
 def get_ne_kernel(
     sorted_data_ptr: tl.tensor,
@@ -61,17 +43,15 @@ def get_ne_kernel(
         tl.store(ne_out_ptr + offset, ne_result, mask=mask)
 
 
+@libentry()
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK_SIZE": k}, num_stages=s, num_warps=1)
-        for k in [32, 256, 1024, 2048, 4096]
-        for s in [1, 3]
+        triton.Config({"BLOCK_SIZE": k}, num_stages=s, num_warps=1) for k in [32, 256, 1024, 2048, 4096] for s in [1, 3]
     ],
     key=[
         "tile_size",
     ],
 )
-@libentry()
 @triton.jit
 def get_unique_out_kernel(
     sorted_data_ptr: tl.tensor,
@@ -115,11 +95,7 @@ def get_unique_out_kernel(
 
 
 @triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_SIZE": 2**k}, num_stages=s, num_warps=1)
-        for k in range(7, 14, 1)
-        for s in [1, 3]
-    ],
+    configs=[triton.Config({"BLOCK_SIZE": 2**k}, num_stages=s, num_warps=1) for k in range(7, 14, 1) for s in [1, 3]],
     key=[
         "tile_size",
     ],
@@ -159,9 +135,7 @@ def sorted_unique_flat(
     return_counts: bool,
 ):
     num_tasks = sorted_data.numel()
-    grid = lambda meta: (
-        min(triton.cdiv(num_tasks, meta["BLOCK_SIZE"]), TOTAL_CORE_NUM),
-    )
+    grid = lambda meta: (min(triton.cdiv(num_tasks, meta["BLOCK_SIZE"]), TOTAL_CORE_NUM),)
 
     # allocate tensor
     ne_out = torch.empty_like(sorted_data, dtype=torch.bool)
@@ -223,11 +197,9 @@ def _unique2(
     return_inverse: bool = False,
     return_counts: bool = False,
 ):
-    logger.debug("GEMS_CAMBRICON UNIQUE2")
+    logger.debug("GEMS_CAMBRICON _UNIQUE2")
     sorted_data, sorted_indices = torch.sort(in0.ravel(), stable=False)
-    data_out, inverse_indices, counts = sorted_unique_flat(
-        sorted_data, sorted_indices, return_inverse, return_counts
-    )
+    data_out, inverse_indices, counts = sorted_unique_flat(sorted_data, sorted_indices, return_inverse, return_counts)
     return (
         data_out,
         inverse_indices if inverse_indices is None else inverse_indices.view_as(in0),

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import copy
 import logging
 import math
@@ -25,7 +11,7 @@ from flag_gems.utils import libentry, libtuner
 
 from ..utils import MAX_GRID_SIZE_Y, TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 device = device.name
 
 # FIXME(cambricon): double 8192 when JIRA:1488 is fixed
@@ -109,11 +95,7 @@ def config_prune(configs, named_args, **kwargs):
                 continue
             if BLOCK_N >= 2048 and TILE_N < 8:
                 continue
-            if (
-                BLOCK_N < MAX_C_MLU_CUMSUM
-                and BLOCK_M < M
-                and BLOCK_M <= (MAX_C_MLU_CUMSUM // BLOCK_N * 2)
-            ):
+            if BLOCK_N < MAX_C_MLU_CUMSUM and BLOCK_M < M and BLOCK_M <= (MAX_C_MLU_CUMSUM // BLOCK_N * 2):
                 continue
         # BLOCK_M can only be 1 when BLOCK_N is at its maximum
         if BLOCK_N == MAX_C_MLU_CUMSUM and BLOCK_M > 1:
@@ -136,6 +118,7 @@ def config_prune(configs, named_args, **kwargs):
     return pruned_configs
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(
@@ -164,16 +147,12 @@ def config_prune(configs, named_args, **kwargs):
     values={
         "TILE_NUM": lambda args: (
             args["BLOCK_N"] // args["TILE_N"]
-            if args["BLOCK_N"] % args["TILE_N"] == 0
-            and args["BLOCK_N"] // args["TILE_N"] >= 1
+            if args["BLOCK_N"] % args["TILE_N"] == 0 and args["BLOCK_N"] // args["TILE_N"] >= 1
             else 1
         ),
-        "TILE_N": lambda args: (
-            args["BLOCK_N"] if args["TILE_NUM"] == 1 else args["TILE_N"]
-        ),
+        "TILE_N": lambda args: (args["BLOCK_N"] if args["TILE_NUM"] == 1 else args["TILE_N"]),
     },
 )
-@libentry()
 @triton.jit
 def cumsum_blelloch(
     inp,
@@ -195,16 +174,14 @@ def cumsum_blelloch(
         n_offset = col_offset + tl.arange(0, BLOCK_N)
         # Pointers to the start of the row
         offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+        mask = m_offset[:, None] < M and n_offset[None, :] < N
         x_ptrs = inp + offsets
         y_ptrs = out + offsets
 
         # Load data into NRAM
         in_block = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.dtype(DTYPE))
 
-        x_block = cumsum_blelloch_impl(
-            in_block, DTYPE, BLOCK_M, BLOCK_N, 1, TILE_N, TILE_NUM
-        )
+        x_block = cumsum_blelloch_impl(in_block, DTYPE, BLOCK_M, BLOCK_N, 1, TILE_N, TILE_NUM)
         # Add last block partial sum to current block
         x_block = tl.reshape(x_block, (BLOCK_M, BLOCK_N))
         kep_tmp = kep[:, BLOCK_N - 1, :]
@@ -261,6 +238,7 @@ def config_prune_mid(configs, named_args, **kwargs):
     return pruned_configs
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(
@@ -290,16 +268,12 @@ def config_prune_mid(configs, named_args, **kwargs):
     values={
         "TILE_NUM": lambda args: (
             args["BLOCK_N"] // args["TILE_N"]
-            if args["BLOCK_N"] % args["TILE_N"] == 0
-            and args["BLOCK_N"] // args["TILE_N"] >= 1
+            if args["BLOCK_N"] % args["TILE_N"] == 0 and args["BLOCK_N"] // args["TILE_N"] >= 1
             else 1
         ),
-        "TILE_N": lambda args: (
-            args["BLOCK_N"] if args["TILE_NUM"] == 1 else args["TILE_N"]
-        ),
+        "TILE_N": lambda args: (args["BLOCK_N"] if args["TILE_NUM"] == 1 else args["TILE_N"]),
     },
 )
-@libentry()
 @triton.jit
 def cumsum_kernel_mid(
     inp,
@@ -332,46 +306,22 @@ def cumsum_kernel_mid(
         * K
         + k_offset[None, None, :]
     )
-    mask = (
-        (m_offset[:, None, None] < M)
-        & (n_offset[None, :, None] < N)
-        & (k_offset[None, None, :] < K)
-    )
+    mask = (m_offset[:, None, None] < M and n_offset[None, :, None] < N) and k_offset[None, None, :] < K
     x_ptrs = inp + offsets
     y_ptrs = out + offsets
 
     # Load data into NRAM
     in_block = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.dtype(DTYPE))
 
-    x_block = cumsum_blelloch_impl(
-        in_block, DTYPE, BLOCK_M, BLOCK_N, BLOCK_K, TILE_N, TILE_NUM
-    )
+    x_block = cumsum_blelloch_impl(in_block, DTYPE, BLOCK_M, BLOCK_N, BLOCK_K, TILE_N, TILE_NUM)
     tl.store(y_ptrs, x_block, mask=mask)
-    prefix_sum_offsets = (
-        m_offset[:, None] * num_jobs_n * K + pid_n * K + k_offset[None, :]
-    )
-    prefix_sum_mask = (m_offset[:, None] < M) & (k_offset[None, :] < K)
+    prefix_sum_offsets = m_offset[:, None] * num_jobs_n * K + pid_n * K + k_offset[None, :]
+    prefix_sum_mask = m_offset[:, None] < M and k_offset[None, :] < K
     prefix_sum_ptrs = prefix_sum + prefix_sum_offsets
     tl.store(prefix_sum_ptrs, x_block[:, BLOCK_N - 1, :], prefix_sum_mask)
 
 
-def config_prune_result(configs, named_args, **kwargs):
-    M = named_args["M"]
-    K = named_args["K"]
-    BLOCK_N = named_args["BLOCK_N"]
-    pruned_configs = []
-    for config in configs:
-        kw = config.kwargs
-        BLOCK_M = kw["BLOCK_M"]
-        BLOCK_K = kw["BLOCK_K"]
-        if BLOCK_M > M or BLOCK_K > K:
-            continue
-        if BLOCK_N * BLOCK_K * BLOCK_M > MAX_C_MLU_SPILT_CUMSUM:
-            continue
-        pruned_configs.append(config)
-    return pruned_configs
-
-
+@libentry()
 @libtuner(
     configs=[
         triton.Config(
@@ -393,9 +343,7 @@ def config_prune_result(configs, named_args, **kwargs):
         "BLOCK_N",
     ],
     strategy=["log", "log", "log", "log"],
-    prune_configs_by={"early_config_prune": config_prune_result},
 )
-@libentry()
 @triton.jit
 def cumsum_kernel_result(
     inp,
@@ -427,11 +375,7 @@ def cumsum_kernel_result(
         * K
         + k_offset[None, None, :]
     )
-    mask = (
-        (m_offset[:, None, None] < M)
-        & (n_offset[None, :, None] < N)
-        & (k_offset[None, None, :] < K)
-    )
+    mask = (m_offset[:, None, None] < M and n_offset[None, :, None] < N) and k_offset[None, None, :] < K
     x_ptrs = inp + offsets
     y_ptrs = out + offsets
 
@@ -439,10 +383,8 @@ def cumsum_kernel_result(
     x_block = tl.load(x_ptrs, mask=mask, other=0.0).to(tl.dtype(DTYPE))
 
     if pid_n > 0:
-        sum_offsets = (
-            m_offset[:, None] * num_jobs_n * K + (pid_n - 1) * K + k_offset[None, :]
-        )
-        sum_mask = (m_offset[:, None] < M) & (k_offset[None, :] < K)
+        sum_offsets = m_offset[:, None] * num_jobs_n * K + (pid_n - 1) * K + k_offset[None, :]
+        sum_mask = m_offset[:, None] < M and k_offset[None, :] < K
         sum_ptrs = prefix_sum + sum_offsets
         sum_block = tl.load(sum_ptrs, mask=sum_mask, other=0.0).to(tl.dtype(DTYPE))
         x_block += sum_block[:, None, :]
@@ -460,6 +402,7 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     for i in range(dim):
         M *= shape[i]
     inp = inp.contiguous()
+    K = inp.numel() // M // N
 
     if dtype is None:
         dtype = inp.dtype
@@ -467,13 +410,6 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
             dtype = torch.int32
     if out is None:
         out = torch.empty_like(inp, dtype=dtype)
-
-    # Empty tensor: return early to avoid the zero-size division below
-    # (issue #4602), matching torch.cumsum semantics.
-    if inp.numel() == 0:
-        return out
-
-    K = inp.numel() // M // N
 
     blelloch_grid = lambda meta: (
         triton.cdiv(M, meta["BLOCK_M"]),
@@ -485,27 +421,17 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         # result BLOCK_N must be same as mid BLOCK_N
         mid_out = torch.empty_like(inp, dtype=dtype)
         BLOCK_N = get_reduction_dim_block_size(N)
-        prefix_sum_inp = torch.empty(
-            M, triton.cdiv(N, BLOCK_N), K, dtype=dtype, device=inp.device
-        )
-        prefix_sum = torch.empty(
-            M, triton.cdiv(N, BLOCK_N), K, dtype=dtype, device=inp.device
-        )
+        prefix_sum_inp = torch.empty(M, triton.cdiv(N, BLOCK_N), K, dtype=dtype, device=inp.device)
+        prefix_sum = torch.empty(M, triton.cdiv(N, BLOCK_N), K, dtype=dtype, device=inp.device)
         grid = lambda meta: (
             triton.cdiv(M, meta["BLOCK_M"]),
             triton.cdiv(N, BLOCK_N),
             triton.cdiv(K, meta["BLOCK_K"]),
         )
         with torch_device_fn.device(inp.device):
-            cumsum_kernel_mid[grid](
-                inp, mid_out, prefix_sum_inp, M, N, K, BLOCK_N, dtypestr
-            )
-            cumsum_blelloch[blelloch_grid](
-                prefix_sum_inp, prefix_sum, M, triton.cdiv(N, BLOCK_N), K, dtypestr
-            )
-            cumsum_kernel_result[grid](
-                mid_out, prefix_sum, out, M, N, K, BLOCK_N, dtypestr
-            )
+            cumsum_kernel_mid[grid](inp, mid_out, prefix_sum_inp, M, N, K, BLOCK_N, dtypestr)
+            cumsum_blelloch[blelloch_grid](prefix_sum_inp, prefix_sum, M, triton.cdiv(N, BLOCK_N), K, dtypestr)
+            cumsum_kernel_result[grid](mid_out, prefix_sum, out, M, N, K, BLOCK_N, dtypestr)
     else:
         with torch_device_fn.device(inp.device):
             cumsum_blelloch[blelloch_grid](inp, out, M, N, K, dtypestr)
@@ -720,7 +646,7 @@ def normed_cumsum(inp, dim=-1):
 
         if inp.dtype != torch.float64:
             acc_dtype = torch.float32
-        sums = torch.empty((n_rows, n_chunks), dtype=acc_dtype, device=device)
+        sums = torch.empty((n_rows, n_chunks), dtype=acc_dtype, device=device.name)
         cumsums = torch.empty_like(sums)
         block_cumsum_kernel[grid](
             inp,

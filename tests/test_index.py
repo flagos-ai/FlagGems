@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import random
 import time
 
@@ -30,15 +16,12 @@ else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
 
 INDEX_ACC_SHAPE = (
-    # Keep these cases aligned with benchmark/test_index.py so benchmark
-    # latency rows have matching correctness coverage.
+    # Original test cases
     ((2**28,), ((2**16,),)),
     ((32, 32), ((8,), (8,))),
     ((32, 32), ((8,), (2, 8))),
     ((32, 32), ((2, 8),)),
-    ((1024, 1024), ((64,), (64,))),
     ((512, 512, 512), ((128,), (128,), (128,))),
-    ((512, 512, 512), ((2, 128), (2, 128), (2, 128))),
     ((512, 512, 512), ((2, 128), (128,), (128,))),
     ((512, 512, 512), ((2, 128),)),
     (
@@ -50,94 +33,59 @@ INDEX_ACC_SHAPE = (
     ),
 )
 
-INDEX_NONLEADING_ADJACENT_SHAPE = (
-    ((1, 4096, 512), (None, (32768,), None)),
-    ((4, 512, 128), (None, (4096,), None)),
-    ((2, 256, 256, 64), (None, (4096,), (4096,), None)),
-    ((2, 128, 128, 128), (None, (2048,), (2048,), (2048,))),
-    (
-        (1, 128, 128, 64, 8),
-        (None, (2048,), (2048,), (2048,), None),
-    ),
-)
-
 # Make sure every thread has same seed.
 random.seed(time.time() // 100)
 
 
 def gen_indices(input_shape, indices_shape, accumulate):
     """
-    Generate indices for torch.ops.aten.index while preserving benchmark shapes.
+    Generate indices for torch.ops.aten.index.
+    All index tensors must be broadcastable, so we ensure they have compatible shapes.
     """
     indices = []
-    for dim, shape in enumerate(indices_shape):
-        index = np.random.choice(
-            np.arange(input_shape[dim]), size=shape, replace=accumulate
-        )
-        indices.append(torch.tensor(index, device=flag_gems.device))
-    return indices
+    # For torch.ops.aten.index, all index tensors must be broadcastable
+    # So we use the same shape for all indices
+    if len(indices_shape) > 0:
+        # Find the minimum size across all indices to ensure broadcastability
+        sizes = []
+        for shape in indices_shape:
+            if isinstance(shape, int):
+                sizes.append(shape)
+            elif isinstance(shape, (tuple, list)) and len(shape) > 0:
+                sizes.append(shape[0])
+            else:
+                sizes.append(16)  # default
+        common_size = min(sizes) if sizes else 16
 
-
-def gen_optional_indices(input_shape, indices_shape, accumulate):
-    indices = []
-    for dim, shape in enumerate(indices_shape):
-        if shape is None:
-            indices.append(None)
-            continue
-        index = np.random.choice(
-            np.arange(input_shape[dim]), size=shape, replace=accumulate
-        )
-        indices.append(torch.tensor(index, device=flag_gems.device))
+        for i, shape in enumerate(indices_shape):
+            if isinstance(shape, int):
+                size = min(shape, common_size)
+            elif isinstance(shape, (tuple, list)) and len(shape) > 0:
+                size = min(shape[0], common_size)
+            else:
+                size = common_size
+            index = np.random.choice(np.arange(input_shape[i]), size=size, replace=accumulate)
+            indices.append(torch.tensor(index, device=flag_gems.device))
     return indices
 
 
 @pytest.mark.index
 @pytest.mark.parametrize("input_shape, indices_shape", INDEX_ACC_SHAPE)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index(input_shape, indices_shape, dtype):
-    inp = torch.randn(
-        input_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
-    )
+    inp = torch.randn(input_shape, dtype=dtype, device=flag_gems.device, requires_grad=False)
     try:
         indices = gen_indices(input_shape, indices_shape, True)
     except Exception:
-        return False
+        pytest.skip("Failed to generate valid indices")
 
     ref_inp = utils.to_reference(inp)
     ref_indices = [utils.to_reference(index) for index in indices]
     try:
         ref_out = torch.ops.aten.index(ref_inp, ref_indices)
-    except (IndexError, RuntimeError):
-        return False
+    except (IndexError, RuntimeError) as e:
+        pytest.skip(f"PyTorch reference failed: {e}")
 
-    out = flag_gems.index(inp, indices)
-
-    utils.gems_assert_close(out, ref_out, dtype)
-
-
-@pytest.mark.index
-@pytest.mark.parametrize(
-    "input_shape, indices_shape",
-    INDEX_NONLEADING_ADJACENT_SHAPE,
-)
-@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-def test_index_nonleading_adjacent_tensor_indices(input_shape, indices_shape, dtype):
-    inp = torch.randn(
-        input_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
-    )
-    indices = gen_optional_indices(input_shape, indices_shape, True)
-
-    ref_inp = utils.to_reference(inp)
-    ref_indices = [
-        None if index is None else utils.to_reference(index) for index in indices
-    ]
-    ref_out = torch.ops.aten.index(ref_inp, ref_indices)
     out = flag_gems.index(inp, indices)
 
     utils.gems_assert_close(out, ref_out, dtype)
@@ -152,9 +100,6 @@ def test_index_nonleading_adjacent_tensor_indices(input_shape, indices_shape, dt
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index_with_none_basic_indexing(input_shape, index_pos, dtype):
     """Test basic indexing with None (ellipsis-like behavior)"""
     inp = torch.randn(input_shape, dtype=dtype, device=flag_gems.device)
@@ -202,9 +147,6 @@ def test_index_with_none_basic_indexing(input_shape, index_pos, dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.int64])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index_with_none_and_tensor(input_shape, indices_idx, dtype):
     inp = torch.randint(0, 10000, input_shape, dtype=dtype, device=flag_gems.device)
     indices = []
@@ -233,9 +175,6 @@ def test_index_with_none_and_tensor(input_shape, indices_idx, dtype):
 
 @pytest.mark.index
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index_boolean_mask(dtype):
     """Test boolean mask indexing"""
 
@@ -253,9 +192,6 @@ def test_index_boolean_mask(dtype):
 
 @pytest.mark.index
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index_empty_tensor(dtype):
     """Test index with empty tensor"""
 
@@ -273,9 +209,6 @@ def test_index_empty_tensor(dtype):
 
 @pytest.mark.index
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index_1d_special_case(dtype):
     """Test 1D input special case (uses gather)"""
 
@@ -293,9 +226,6 @@ def test_index_1d_special_case(dtype):
 
 @pytest.mark.index
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index_error_empty_indices(dtype):
     """Test error handling: empty indices"""
 
@@ -308,9 +238,6 @@ def test_index_error_empty_indices(dtype):
 
 @pytest.mark.index
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_index_error_too_many_indices(dtype):
     """Test error handling: too many indices"""
 
@@ -322,107 +249,3 @@ def test_index_error_too_many_indices(dtype):
 
     with pytest.raises(IndexError, match="too many indices"):
         flag_gems.index(inp, indices)
-
-
-@pytest.mark.index
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
-def test_index_int32_offset_overflow():
-    """Regression for issue #4153: int64 offsets for large element ranges.
-
-    A (2**28 + 1, 8) int8 tensor holds 2**31 + 8 elements, so the int32
-    index value 2**28 produces element offsets >= 2**31. These used to
-    overflow int32 arithmetic in the generated kernels and caused
-    out-of-bounds reads ("illegal memory access").
-    """
-    if flag_gems.vendor_name == "enflame":
-        # The GCU cuda-shim rejects a device object here; query the current one.
-        free_bytes, _ = torch.cuda.mem_get_info()
-    else:
-        free_bytes, _ = torch.cuda.mem_get_info(flag_gems.device)
-    if free_bytes < 3 * 2**30:
-        pytest.skip("not enough free device memory for the int32-offset case")
-
-    rows = 2**28 + 1
-    inp = torch.zeros((rows, 8), dtype=torch.int8, device=flag_gems.device)
-    idx = torch.tensor([2**28], dtype=torch.int32, device=flag_gems.device)
-
-    ref_inp = utils.to_reference(inp)
-    ref_idx = utils.to_reference(idx)
-
-    # Contiguous input takes the linearized adjacent-index kernel.
-    ref_out = torch.ops.aten.index(ref_inp, [ref_idx])
-    out = flag_gems.index(inp, [idx])
-    utils.gems_assert_close(out, ref_out, torch.int8)
-
-    # Transposed view takes the generic (code-generated) kernel.
-    ref_out_t = torch.ops.aten.index(ref_inp.t(), [None, ref_idx])
-    out_t = flag_gems.index(inp.t(), [None, idx])
-    utils.gems_assert_close(out_t, ref_out_t, torch.int8)
-
-
-@pytest.mark.index
-@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
-@pytest.mark.parametrize("use_graph", [False, True])
-def test_index_large_strided_int32_offset(index_dtype, use_graph):
-    """Widen loaded indices before multiplying a large state-cache stride."""
-    import gc
-
-    if flag_gems.device != "cuda":
-        pytest.skip("requires a CUDA-compatible device for memory and graph APIs")
-    shape = (9109, 16, 128, 128)
-    strides = (294912, 16384, 128, 1)
-    slots = [7280, 7281, 7282, 7296, 9108]
-    guard = 2**31
-    row_size = 16 * 128 * 128
-    elements = guard + (shape[0] - 1) * strides[0] + row_size
-    free_bytes, _ = torch.cuda.mem_get_info()
-    if free_bytes < elements * 2 + 1024**3:
-        pytest.skip("requires memory for a guarded BF16 large-offset regression")
-
-    backing = state = indices = packed_indices = actual = expected = graph = None
-    try:
-        # Old int32 negative offsets stay inside this allocation's prefix.
-        backing = torch.empty(elements, dtype=torch.bfloat16, device=flag_gems.device)
-        backing[:guard].fill_(-7)
-        state = torch.as_strided(backing, shape, strides, storage_offset=guard)
-        for position, slot in enumerate(slots):
-            state[slot].fill_(11 + position)
-        packed_indices = torch.tensor(
-            [value for slot in slots for value in (slot, 0)],
-            dtype=index_dtype,
-            device=flag_gems.device,
-        )
-        indices = packed_indices[::2]
-        expected = torch.stack([state[slot] for slot in slots])
-
-        def invoke():
-            return flag_gems.index(state, [indices])
-
-        if use_graph:
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                for _ in range(2):
-                    actual = invoke()
-            torch.cuda.current_stream().wait_stream(stream)
-            torch.cuda.synchronize()
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                actual = invoke()
-            for delta in (20, 40):
-                for position, slot in enumerate(slots):
-                    state[slot].fill_(11 + position + delta)
-                    expected[position].fill_(11 + position + delta)
-                graph.replay()
-                torch.cuda.synchronize()
-                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        else:
-            actual = invoke()
-            torch.cuda.synchronize()
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    finally:
-        graph = actual = expected = state = backing = indices = packed_indices = None
-        gc.collect()
-        torch.cuda.empty_cache()

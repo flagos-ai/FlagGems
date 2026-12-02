@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -28,12 +14,12 @@ except ImportError:
     pass
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 from ..utils import MAX_GRID_SIZE_X
 from .topk import _get_finfo_val
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 INTERPOLATION_METHOD = ["linear", "lower", "higher", "nearest", "midpoint"]
 MAX_BITONIC_M = 1024
@@ -62,12 +48,8 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
     left = core.reshape(left, x.shape)
     right = core.reshape(right, x.shape)
 
-    left_idx = core.broadcast_to(tl.sum(y_idx * (1 - mask), 1)[:, None, :], shape).to(
-        ids.dtype
-    )
-    right_idx = core.broadcast_to(tl.sum(y_idx * mask, 1)[:, None, :], shape).to(
-        ids.dtype
-    )
+    left_idx = core.broadcast_to(tl.sum(y_idx * (1 - mask), 1)[:, None, :], shape).to(ids.dtype)
+    right_idx = core.broadcast_to(tl.sum(y_idx * mask, 1)[:, None, :], shape).to(ids.dtype)
     left_idx = core.reshape(left_idx, ids.shape)
     right_idx = core.reshape(right_idx, ids.shape)
 
@@ -110,9 +92,7 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
 
 
 @triton.jit
-def _bitonic_merge(
-    x, ids, stage: core.constexpr, order: core.constexpr, n_dims: core.constexpr
-):
+def _bitonic_merge(x, ids, stage: core.constexpr, order: core.constexpr, n_dims: core.constexpr):
     """
     order_type 0 == ascending
     order_type 1 == descending
@@ -127,9 +107,7 @@ def _bitonic_merge(
     # a stride of 2) at this stage
     if order == 2:
         shape: core.constexpr = [n_outer * 2 ** (n_dims - 1 - stage), 2, 2**stage]
-        flip = core.reshape(
-            core.broadcast_to(core.arange(0, 2)[None, :, None], shape), x.shape
-        )
+        flip = core.reshape(core.broadcast_to(core.arange(0, 2)[None, :, None], shape), x.shape)
     else:
         flip = order
     # perform `stage` rounds of `compare-and-swap`
@@ -165,8 +143,8 @@ def heur_block_n(args):
         return 1
 
 
-@triton.heuristics(values={"BLOCK_Q": heur_block_q, "BLOCK_N": heur_block_n})
 @libentry()
+@triton.heuristics(values={"BLOCK_Q": heur_block_q, "BLOCK_N": heur_block_n})
 @triton.jit
 def quantile_kernel(
     inp,
@@ -179,8 +157,8 @@ def quantile_kernel(
     BLOCK_N: tl.constexpr,
     interpolation: tl.constexpr,
 ):
-    pid_Q = ext.program_id(0)
-    pid_N = ext.program_id(1)
+    pid_Q = tle.program_id(0)
+    pid_N = tle.program_id(1)
     ctype = inp.dtype.element_ty
 
     offsets_Q = pid_Q * BLOCK_Q + tl.arange(0, BLOCK_Q)
@@ -197,12 +175,8 @@ def quantile_kernel(
     q_lower = tl.floor(q_block).to(tl.int32)
     q_upper = tl.ceil(q_block).to(tl.int32)
 
-    inp_lower = tl.load(
-        inp + offsets_N[:, None] * M + q_lower[None, :], mask_N[:, None], 0.0
-    )
-    inp_upper = tl.load(
-        inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0
-    )
+    inp_lower = tl.load(inp + offsets_N[:, None] * M + q_lower[None, :], mask_N[:, None], 0.0)
+    inp_upper = tl.load(inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0)
 
     if interpolation == "linear":
         q_frac = q_block - q_lower
@@ -236,7 +210,7 @@ def quantile_bitonic_kernel(
     BLOCK_M: tl.constexpr,
     interpolation: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     grid_0 = tl.num_programs(0)
     ctype = inp.dtype.element_ty
 
@@ -283,10 +257,8 @@ def quantile_bitonic_kernel(
         pid += grid_0
 
 
-def quantile(
-    inp, q, dim=None, keepdim=False, interpolation="linear", out=None
-) -> Tensor:
-    logger.debug("GEMS_CAMBRICON QUANTILE")
+def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None) -> Tensor:
+    logger.debug("GEMS_CAMBRICON QUANTILE DIM")
     assert torch.is_floating_point(inp)
     assert dim is None or isinstance(dim, int)
     assert isinstance(q, (float, torch.Tensor))
@@ -360,9 +332,7 @@ def quantile(
             triton.cdiv(N, meta["BLOCK_N"]),
         )
         with torch_device_fn.device(inp.device):
-            quantile_kernel[grid](
-                sorted_vals, q, output, N, M, Q, interpolation=interpolation
-            )
+            quantile_kernel[grid](sorted_vals, q, output, N, M, Q, interpolation=interpolation)
 
     if Q == 1:
         output = output.squeeze(-1)

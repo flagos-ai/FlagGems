@@ -1,126 +1,18 @@
 #!/usr/bin/env python3
-
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # -*- coding: utf-8 -*-
-"""
-run_tests.py - FlagGems Operator Accuracy & Performance Automated Test Scheduler
-=================================================================================
-
-Overview
---------
-This script batch-runs FlagGems operator accuracy tests and performance benchmarks.
-It supports multi-GPU parallel scheduling: each GPU corresponds to a worker process
-that pulls operators from a shared queue and sequentially runs pytest accuracy tests
-and benchmark tests.
-
-When stdout is a TTY, a live-refreshing display with GPU status lines is shown;
-when output is redirected, it falls back to plain line-by-line output without ANSI
-colors.
-
-Operator Source
----------------
-By default, the operator list is read from conf/operators.yaml and filtered by
-stage (alpha/beta/stable). You can also explicitly specify operators via --ops or
---op-list-file.
-
-Output Structure
-----------------
-All test results are written to the directory specified by --output-dir
-(default: logs_results_YYYYMMDD_HHMM). Directory layout::
-
-    <output-dir>/
-    ├── summary.json              # Aggregated results (with env info)
-    ├── summary0.json             # Intermediate results for GPU0
-    ├── summary1.json             # Intermediate results for GPU1 (if any)
-    └── <op_name>/
-        ├── accuracy_result.json  # Accuracy test pytest records
-        ├── accuracy_stdout.log   # Accuracy test stdout (requires --dump-output)
-        ├── accuracy_stderr.log   # Accuracy test stderr (requires --dump-output)
-        ├── performance_result.json
-        ├── performance_stdout.log
-        └── performance_stderr.log
-
-CLI Arguments
--------------
-  --ops OPS           Comma-separated operator ID list. Directly specify which
-                      operators to test, bypassing operators.yaml stage filtering.
-                      Example: --ops "add,mul,softmax"
-
-  --op-list-file FILE Read operator list from file, one ID per line (# = comment).
-                      Mutually exclusive with --ops.
-                      Priority: --ops > --op-list-file > --stages
-
-  --start OP_ID       Start from this operator ID; only test operators with
-                      lexicographic order >= this ID. Useful for resuming.
-
-  --gpus GPUS         Comma-separated GPU ID list, or "all" for all detected GPUs.
-                      Default: "0" (single GPU).
-                      Example: --gpus "0,1,2,3" or --gpus all
-
-  --output-dir DIR    Test results output directory (relative or absolute path).
-                      Default: logs_results_YYYYMMDD_HHMM (current timestamp).
-
-  --stages STAGES     Comma-separated operator stage filter.
-                      Options: alpha, beta, stable, all, removed
-                      Default: "stable" (only test stable-stage operators).
-                      Example: --stages "stable,beta"
-
-  --dump-output       Save each test's stdout/stderr to log files.
-                      Without this flag, subprocess output is discarded.
-
-  --color MODE        ANSI color output mode.
-                      Options: auto (TTY only), always, never
-                      Default: "auto"
-
-Examples
---------
-  # Run all stable operators on 4 GPUs, saving logs
-  python run_tests.py --gpus 0,1,2,3 --dump-output
-
-  # Test specific operators only
-  python run_tests.py --ops "add,softmax,multinomial" --gpus 0
-
-  # Read operator list from file, use all GPUs
-  python run_tests.py --op-list-file my_ops.txt --gpus all
-
-  # Resume from "mul", test stable+beta stages
-  python run_tests.py --start mul --stages "stable,beta" --gpus 0,1
-
-  # Show help
-  python run_tests.py -h
-"""
-
 import argparse
 import datetime
 import json
 import os
 import platform
-import queue as queue_module
 import re
-import shlex
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
 import time
-import types
-from decimal import getcontext
+from decimal import Decimal, getcontext
 from importlib import metadata
-from multiprocessing import Process, Queue
+from multiprocessing import Process
 from pathlib import Path
 
 import distro
@@ -128,189 +20,93 @@ import yaml
 
 import flag_gems
 
-if __package__:
-    from .performance_report import parse_perf_data
-else:
-    from performance_report import parse_perf_data
-
+# increase decimal precision
 getcontext().prec = 18
-RED = "\033[31m"
-GREEN = "\033[32m"
-YELLOW = "\033[93m"
-CYAN = "\033[36m"
-DIM = "\033[2m"
-NC = "\033[0m"
 
-ROOT = Path(__file__).parent.parent
-
-OPTS = argparse.Namespace()
-CFG = types.SimpleNamespace()
-
+# Global lock for writing result file and the result file
 GLOBAL_RESULTS = {}
 ENV_INFO = {}
-
+HAS_TRITON = False
+HAS_FLAGTREE = False
+ROOT = Path(__file__).parent.parent
+OUPUT_DIR = None
+OP_LIST = []
 TIMEOUT = -100
-WORKER_PROCESSES = []
-INTERRUPTED = False
 
-IS_TTY = sys.stdout.isatty()
-USE_COLORS = IS_TTY
+NO_CPU_LIST = [
+    "flash_attention_forward",
+    "get_scheduler_metadata",
+    "grouped_topk",
+    "per_token_group_quant_fp8",
+]
 
-if not USE_COLORS:
-    RED = GREEN = YELLOW = CYAN = DIM = NC = ""
+DTYPE_MAP = {
+    "torch.float16": "fp16",
+    "torch.float32": "fp32",
+    "torch.bfloat16": "bf16",
+    "torch.int16": "int16",
+    "torch.int32": "int32",
+    "torch.bool": "bool",
+    "torch.complex64": "cf64",
+}
+
+# Regex for numeric validator
+NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+
+# Regex for ANSI
+ANSI_RE = re.compile(r"\x1B\[[0-?]*[ -/]*[@-~]")
 
 
-def pinfo(msg, **kwargs):
-    print(f"{GREEN}[INFO]{NC} {msg}", flush=True, **kwargs)
+def pinfo(str, **args):
+    print(f"\033[32m[INFO]\033[0m {str}", **args)
 
 
-def perror(msg, **kwargs):
-    print(f"{RED}[ERROR]{NC} {msg}", flush=True, **kwargs)
+def perror(str, **args):
+    print(f"\033[31m[ERROR]\033[0m {str}", **args)
 
 
-def pwarn(msg, **kwargs):
-    print(f"{YELLOW}[WARN]{NC} {msg}", flush=True, **kwargs)
+def pwarn(str, **args):
+    print(f"\033[93m[WARN]\033[0m {str}", **args)
 
 
 def ensure_dir(p):
     p.mkdir(parents=True, exist_ok=True)
-    # set directory permissions to 755/0o755 (drwxr-xr-x)
-    p.chmod(0o755)
 
 
-class LiveDisplay:
-    """Manages terminal output with a pinned footer for GPU status lines."""
-
-    def __init__(self, gpu_ids, op_count, op_width=20):
-        self.gpu_ids = gpu_ids
-        self.op_count = op_count
-        self.op_width = op_width
-        self.gpu_index = {gid: i + 1 for i, gid in enumerate(gpu_ids)}
-        # Match progress line width to scrolling log lines (55 + op_width visible chars).
-        # Progress line: "[Progress] [" (12) + bar + "]  " (3) + nums_str
-        nums_width = len(f"{op_count}/{op_count} ops")
-        self.bar_width = max(20, 55 + op_width - 12 - 3 - nums_width)
-        self.nums_width = nums_width
-        progress_line = self._fmt_progress(0)
-        gpu_lines = [f"{DIM}[GPU {gid:2d}] idle{NC}" for gid in gpu_ids]
-        self.footer = [progress_line] + gpu_lines
-        self.n = len(self.footer)
-        self.footer_drawn = False
-
-    def _fmt_progress(self, tests_done):
-        total_tests = self.op_count * 2
-        color = GREEN if tests_done >= total_tests else CYAN
-        bar = (
-            _progress_bar(tests_done, total_tests, self.bar_width, color=color)
-            if self.op_count
-            else " " * self.bar_width
-        )
-        ops_done = tests_done // 2
-        nums = f"{ops_done}/{self.op_count} ops"
-        return f"[Progress] [{color}{bar}{NC}]  {nums:>{self.nums_width}}"
-
-    def _draw_footer(self):
-        if not IS_TTY:
-            return
-        for line in self.footer:
-            sys.stdout.write(line + "\n")
-        sys.stdout.flush()
-        self.footer_drawn = True
-
-    def _erase_footer(self):
-        if not IS_TTY or not self.footer_drawn:
-            return
-        for _ in range(self.n):
-            sys.stdout.write("\033[A\033[2K")
-
-    def init(self):
-        if IS_TTY:
-            self._draw_footer()
-
-    def log(self, msg):
-        """Print a scrolling log line above the footer."""
-        if IS_TTY:
-            self._erase_footer()
-            sys.stdout.write(msg + "\n")
-            self._draw_footer()
-        else:
-            sys.stdout.write(msg + "\n")
-            sys.stdout.flush()
-
-    def update_gpu(self, gpu_id, status_line):
-        """Update a GPU's footer line."""
-        idx = self.gpu_index.get(gpu_id)
-        if idx is None:
-            return
-        self.footer[idx] = status_line
-        if IS_TTY:
-            self._erase_footer()
-            self._draw_footer()
-
-    def update_progress(self, tests_done):
-        """Update the global progress bar."""
-        self.footer[0] = self._fmt_progress(tests_done)
-        if IS_TTY:
-            self._erase_footer()
-            self._draw_footer()
-        else:
-            sys.stdout.write(self.footer[0] + "\n")
-            sys.stdout.flush()
-
-    def finish(self):
-        """Clear the footer when done."""
-        if IS_TTY:
-            self._erase_footer()
-            sys.stdout.flush()
-
-
-def _progress_bar(done, total, width=40, color=""):
-    if not total:
-        return " " * width
-    frac = done * width / total
-    full = int(frac)
-    has_half = (frac - full) >= 0.5 and full < width
-    empty = width - full - (1 if has_half else 0)
-    bar = "█" * full
-    if has_half:
-        bar += f"{DIM}█{NC}{color}"
-    bar += " " * empty
-    return bar
-
-
-def _format_status(status, dur):
-    STATUS_MAP = {
-        "Passed": (GREEN, "OK"),
-        "Failed": (RED, "FAILED"),
-        "Timeout": (RED, "TIMEOUT"),
-        "Error": (RED, "ERROR"),
-        "NotFound": (YELLOW, "NOTFOUND"),
-        "Skipped": (YELLOW, "SKIPPED"),
-    }
-    color, label = STATUS_MAP.get(status, (YELLOW, status.upper()))
-    return f"{color}[{label:<8} {dur:>6.1f}s]{NC}"
+def to_decimal(s):
+    stripped = s.strip()
+    is_number = bool(NUM_RE.match(stripped))
+    if not is_number:
+        raise ValueError(f"Not numeric: {s}")
+    return Decimal(stripped)
 
 
 def get_ops_from_inventory():
     catalog = []
     try:
-        op_inventory = ROOT / "conf" / "operators.yaml"
+        op_inventory = ROOT / "conf" / "operators.yaml"  # noqa: E226
         with open(str(op_inventory), "r") as f:
             data = yaml.safe_load(f)
             catalog = data.get("ops", [])
     except Exception as e:
         perror(f"Failed to load operator inventory: {e}")
+
     return catalog
 
 
-def _probe_torch():
-    ENV_INFO.setdefault("torch", {})
+def init():
+    ENV_INFO["architecture"] = platform.machine()
+    ENV_INFO["os_name"] = distro.id()
+    ENV_INFO["os_release"] = distro.version()
+    ENV_INFO["python"] = platform.python_version()
+
     try:
         import torch
 
         version = torch.__version__
-        ENV_INFO["torch"]["version"] = version
+        ENV_INFO["torch"] = {"version": version}
         pinfo(f"PyTorch detected ... {version}")
+
     except Exception as e:
         perror(f"pytorch not installed, please fix it - {e}")
         sys.exit(-1)
@@ -335,42 +131,14 @@ def _probe_torch():
         pinfo(f"PyTorch device count ... {dev_count}")
     except Exception:
         ENV_INFO["torch"]["device_count"] = 0
-        dev_count = 0
 
-    if dev_count > 0:
-        return
-
-    try:
-        # Is this a TsingMicro chip?
-        import torch_txda
-
-        dev_count = torch_txda.device_count()
-
-        ENV_INFO["torch"]["device_count"] = dev_count
-        pinfo(f"TorchTXDA device count ... {dev_count}")
-    except Exception:
-        pass
-
-    try:
-        # Is this a Ascend chip?
-        import torch.npu
-
-        dev_count = torch.npu.device_count()
-
-        ENV_INFO["torch"]["device_count"] = dev_count
-        pinfo(f"Torch NPU device count ... {dev_count}")
-    except Exception:
-        pass
-
-
-def _probe_triton():
     try:
         version = metadata.version("flagtree")
         ENV_INFO["flagtree"] = version
         pinfo(f"FlagTree (flagtree) detected ... {version}")
-        has_flagtree = True
+        HAS_FLAGTREE = True
     except Exception:
-        has_flagtree = False
+        HAS_FLAGTREE = False
         ENV_INFO["flagtree"] = None
         pwarn("FlagTree (flagtree) not installed, testing Triton ...")
 
@@ -381,22 +149,33 @@ def _probe_triton():
         ENV_INFO["triton"] = {"version": version}
         pinfo(f"Triton (triton) detected ... {version}")
 
+        # TODO(Qiming): Fix this. FlagTree contains a Triton, which should not be treated as conflict.
+        # if HAS_FLAGTREE:
+        #     perror(
+        #        "Both FlagTree and Triton are installed, please uninstall one of them."
+        #    )
+        #    sys.exit(-1)
+
         if version:
             has_config = hasattr(triton, "Config")
             ENV_INFO["triton"]["has_config"] = has_config
             pinfo(f"Triton (triton) has Config ... [{has_config}]")
+
     except Exception:
         ENV_INFO["triton"] = None
-        if not has_flagtree:
+        if not HAS_FLAGTREE:
             perror("Neither FlagTree nor Triton is installed, please fix it.")
             sys.exit(-1)
 
-
-def _probe_flaggems():
     try:
+        # This may print an error "no device detected on your machine."
+
         version = flag_gems.__version__
         ENV_INFO["flag_gems"] = {"version": version}
         pinfo(f"flag_gems detected ... {version}")
+    except RuntimeError as e:
+        perror(f"{e}")
+        sys.exit(-1)
     except Exception as e:
         perror(f"{e}")
         perror("flag_gems has not been installed, please run `uv pip install -e .`")
@@ -406,6 +185,7 @@ def _probe_flaggems():
         vendor = flag_gems.vendor_name
         ENV_INFO["flag_gems"]["vendor"] = vendor
         pinfo(f"flag_gems vendor detection ... {vendor}")
+
     except Exception as e:
         perror(f"{e}")
         perror("flag_gems failed to detect vendor info.`")
@@ -415,769 +195,368 @@ def _probe_flaggems():
         device = flag_gems.device
         ENV_INFO["flag_gems"]["device"] = device
         pinfo(f"flag_gems device detection ... {device}")
+
     except Exception as e:
         perror(f"{e}")
         perror("flag_gems failed to detect device info.`")
         sys.exit(-1)
 
 
-def _probe_vllm():
-    try:
-        import vllm
-
-        version = vllm.__version__
-        ENV_INFO["vllm"] = {"version": version}
-        pinfo(f"vllm detected ... {version}")
-    except ImportError:
-        ENV_INFO["vllm"] = {"version": None}
-        pwarn(
-            "vllm is NOT installed (some ops like grouped_topk/topk_softmax may skip)"
-        )
-    except Exception as e:
-        ENV_INFO["vllm"] = {"version": None}
-        pwarn(f"vllm detection failed: {e}")
-
-
-def _strip_cpu_fallback():
-    """Drop vendor debug settings that force every op onto the CPU.
-
-    The enflame runtime image exports
-    ENFLAME_PT_OP_DEBUG_CONFIG=fallback_cpu=all_ops from
-    /etc/profile.d/runtime_env.sh, which routes *every* aten op through a
-    host round-trip. Accuracy still passes (the reference runs on CPU
-    anyway), but the performance baseline then measures D2H + CPU + H2D
-    instead of the device, inflating the reported speedup by ~60x. Strip it
-    here so the setting cannot silently reach the benchmark subprocesses,
-    whatever the image or the login shell did.
-    """
-    var = "ENFLAME_PT_OP_DEBUG_CONFIG"
-    value = os.environ.get(var)
-    if value and "fallback_cpu" in value:
-        pwarn(f"{var}={value} forces CPU fallback; unsetting it for the test run")
-        del os.environ[var]
-
-
-def _read_cann_version():
-    """Read CANN version from $ASCEND_HOME_PATH/opp/version.info (best-effort).
-
-    The file holds a ``Version=8.5.0`` line; return the value after ``Version=``.
-    """
-    roots = [
-        os.environ.get(v)
-        for v in (
-            "ASCEND_HOME_PATH",
-            "ASCEND_TOOLKIT_HOME",
-            "ASCEND_TOOLKIT_LATEST_HOME",
-        )
-    ]
-    roots.append("/usr/local/Ascend/ascend-toolkit/latest")
-    for root in filter(None, roots):
-        info = Path(root) / "opp" / "version.info"
-        if info.is_file():
-            try:
-                m = re.search(r"^Version=([\w.]+)", info.read_text(), re.MULTILINE)
-                if m:
-                    return m.group(1)
-            except Exception:
-                pass
-    return None
-
-
-def _read_xpu_version():
-    """Read Kunlunxin XRE version from /usr/local/xpu/version.txt (first line)."""
-    txt = Path("/usr/local/xpu/version.txt")
-    if txt.is_file():
-        try:
-            first = txt.read_text().strip().splitlines()[0].strip()
-            if first:
-                return first
-        except Exception:
-            pass
-    return None
-
-
-def _read_tops_version():
-    """Read Enflame TOPS version from the ``EFSMI:`` field of ``efsmi`` output."""
-    try:
-        out = subprocess.run(
-            ["efsmi"], capture_output=True, text=True, timeout=30
-        ).stdout
-        m = re.search(r"EFSMI:\s*([\d.]+)", out)
-        if m:
-            return m.group(1)
-    except Exception:
-        pass
-    return None
-
-
-def _read_ppu_version():
-    """Read T-Head PPU version from /usr/local/PPU_SDK/release.yaml.
-
-    The file has a ``version: 2.1.0-a5f865`` line; keep the numeric part.
-    """
-    yml = Path("/usr/local/PPU_SDK/release.yaml")
-    if yml.is_file():
-        try:
-            m = re.search(r"^version:\s*(\d+\.\d+\.\d+)", yml.read_text(), re.MULTILINE)
-            if m:
-                return m.group(1)
-        except Exception:
-            pass
-    return None
-
-
-def _probe_sdk():
-    """Probe the accelerator SDK version.
-
-    Most domestic torch builds encode their SDK version in the PyPI local
-    version suffix (``torch==<ver>+<vendor><sdk>``); scan those first. Then a
-    vendor fallback for stacks that expose the SDK elsewhere (Ascend/CANN,
-    Kunlunxin/XRE) -- these come before generic CUDA because such boxes also
-    report a CUDA-compatible version we do not want to pick. Finally plain CUDA
-    via ``torch.version.cuda`` for NVIDIA and pure CUDA-compatible stacks.
-    """
-    import torch
-
-    full = metadata.version("torch")
-    name, version = None, None
-
-    # (display name, regex capturing the SDK version from the torch suffix)
-    SDK_SUFFIX = (
-        ("COREX", r"corex\.?(\d+\.\d+\.\d+)"),  # iluvatar: 4.5.0.20260804 -> 4.5.0
-        ("METAX", r"metax(\d+\.\d+\.\d+)"),  # metax:    3.8.1.0       -> 3.8.1
-        ("MUSA", r"musa(\d+\.\d+\.\d+)"),  # mthreads: 5.2.0
-        ("DTK", r"dtk(\d+)"),  # hygon:    2604
+def run_cmd_capture(cmd, cwd=None, env=None):
+    p = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    for sdk_name, pat in SDK_SUFFIX:
-        m = re.search(pat, full)
-        if m:
-            name, version = sdk_name, m.group(1)
-            if sdk_name == "DTK":  # 2604 -> 26.04 (year.month)
-                version = f"{version[:2]}.{version[2:]}"
-            break
-
-    if version is None:
-        vendor = ENV_INFO.get("flag_gems", {}).get("vendor", "")
-        if vendor == "ascend":
-            name = "CANN"
-            version = os.environ.get("ASCEND_TOOLKIT_VERSION") or _read_cann_version()
-        elif vendor == "kunlunxin":
-            name = "XRE"
-            version = _read_xpu_version()
-        elif vendor == "enflame":
-            name = "TOPS"
-            version = _read_tops_version()
-        elif vendor == "thead":
-            name = "PPU"
-            version = _read_ppu_version()
-
-    if version is None:
-        v = getattr(torch.version, "cuda", None)
-        if v:
-            name, version = "CUDA", v
-
-    ENV_INFO["sdk"] = {"name": name, "version": version}
-    pinfo(f"SDK detection ... {name} {version}")
+    # TODO(Qiming): chk if pytest-timeout is more suitable for this purpose
+    try:
+        out, err = p.communicate(timeout=300)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        out, err = p.communicate()
+        return out or "", err or "", TIMEOUT
+    return out or "", err or "", p.returncode
 
 
-def probe_env():
-    ENV_INFO["architecture"] = platform.machine()
-    ENV_INFO["os_name"] = distro.id()
-    ENV_INFO["os_release"] = distro.version()
-    ENV_INFO["python"] = platform.python_version()
+def parse_accuracy_log(text):
+    record = {
+        "status": "",
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "skipped": 0,
+        "errors": 0,
+    }
 
-    _strip_cpu_fallback()
-    _probe_torch()
-    _probe_triton()
-    _probe_flaggems()
-    _probe_vllm()
-    _probe_sdk()
+    clean = ANSI_RE.sub("", text)
+    for m in re.finditer(r"(\d+)\s+([A-Za-z_]+)", clean):
+        num = int(m.group(1))
+        key = m.group(2).lower()
+        if key in record:
+            record[key] = num
+
+    total = record["failed"] + record["passed"] + record["skipped"]
+    record["total"] = total
+
+    if record["failed"] > 0:
+        record["status"] = "FAIL"
+    elif record["errors"] > 0 and total == 0:
+        record["status"] = "FAIL"  # pytest failed to start
+    elif record["passed"] == 0:
+        record["status"] = "FAIL"
+    else:
+        record["status"] = "PASS"
+
+    return record
 
 
 def get_env(gpu_ids):
     env = os.environ.copy()
     vendor = ENV_INFO.get("flag_gems", {}).get("vendor", "")
 
-    vendor_env_map = {
-        "ascend": ["ASCEND_RT_VISIBLE_DEVICES", "NPU_VISIBLE_DEVICES"],
-        "hygon": ["HIP_VISIBLE_DEVICES"],
-        "metax": ["MACA_VISIBLE_DEVICES"],
-        "mthreads": ["MUSA_VISIBLE_DEVICES"],
-        "tsingmicro": ["TXDA_VISIBLE_DEVICES"],
-        "iluvatar": ["ILUVATAR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"],
-        "thead": ["CUDA_VISIBLE_DEVICES"],
-        "cambricon": ["MLU_VISIBLE_DEVICES"],
-        "kunlunxin": ["CUDA_VISIBLE_DEVICES"],
-        "sunrise": ["TANG_VISIBLE_DEVICES"],
-        "enflame": ["TOPS_VISIBLE_DEVICES"],
-    }
+    if vendor == "ascend":
+        env["ASCEND_RT_VISIBLE_DEVICES"] = gpu_ids
+        env["NPU_VISIBLE_DEVICES"] = gpu_ids
+        return env
 
-    env_vars = vendor_env_map.get(vendor, None)
-    # new vendor not in the map, fallback to CUDA_VISIBLE_DEVICES with a warning
-    if env_vars is None:
-        pwarn(
-            f"No vendor-specific device masking for '{vendor}', falling back to  CUDA_VISIBLE_DEVICES"
-        )
-        env_vars = ["CUDA_VISIBLE_DEVICES"]
-    for var in env_vars:
-        env[var] = gpu_ids
+    if vendor == "hygon":
+        env["HIP_VISIBLE_DEVICES"] = gpu_ids
+        return env
+
+    if vendor == "metax":
+        env["MACA_VISIBLE_DEVICES"] = gpu_ids
+        return env
+
+    if vendor == "mthreads":
+        env["MUSA_VISIBLE_DEVICES"] = gpu_ids
+        return env
+
+    if vendor == "tsingmicro":
+        env["TXDA_VISIBLE_DEVICES"] = gpu_ids
+        return env
+
+    # NOTE: Iluvatar said to support CUDA_VISIBLE_DEVICES as well
+    if vendor == "iluvatar":
+        env["ILUVATAR_VISIBLE_DEVICES"] = gpu_ids
+        env["CUDA_VISIBLE_DEVICES"] = gpu_ids
+        return env
+
+    # TODO(Qiming): check T-Head vendor name
+    if vendor == "thead":
+        env["PPU_VISIBLE_DEVICES"] = gpu_ids
+        return env
+
+    env["CUDA_VISIBLE_DEVICES"] = gpu_ids
+
     return env
 
 
-def run_cmd(op, cmd, cwd=None, env=None, timeout=1800, flavor=None):
-    stdout = subprocess.DEVNULL
-    stderr = subprocess.DEVNULL
-    if CFG.dump_output:
-        op_dir = CFG.output_dir.joinpath(op)
-        stdout_log = str(op_dir / f"{flavor}_stdout.log")
-        stderr_log = str(op_dir / f"{flavor}_stderr.log")
-        try:
-            stdout = open(stdout_log, "w")
-            stderr = open(stderr_log, "w")
-            # Log the executed command to stderr log for debugging
-            stderr.write(f"[CMD] {cmd}\n")
-            stderr.write(f"[CWD] {cwd}\n\n")
-            stderr.flush()
-        except Exception:
-            pass
+def dedup(fn):
+    with open(fn) as f:
+        lines = f.readlines()
 
-    p = subprocess.Popen(
-        shlex.split(cmd),
-        cwd=cwd,
-        env=env,
-        stdout=stdout,
-        stderr=stderr,
-        start_new_session=True,
-    )
+    # Compress verbose output
+    seen = set()
+    uniq = []
+    for line in lines:
+        if line not in seen:
+            seen.add(line)
+            uniq.append(line)
 
-    try:
-        p.wait(timeout=timeout)
-        return p.returncode
-    except subprocess.TimeoutExpired:
-        pgid = os.getpgid(p.pid)
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            return TIMEOUT
-        try:
-            p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        return TIMEOUT
-    except Exception as e:
-        perror(f"run_cmd failed: {e}")
-        return -1
-    finally:
-        if stdout != subprocess.DEVNULL:
-            stdout.close()
-        if stderr != subprocess.DEVNULL:
-            stderr.close()
+    with open(fn, "w") as f:
+        f.writelines(uniq)
 
 
-def parse_accuracy_data(result_file):
-    raw_data = {}
-    try:
-        with result_file.open("r") as f:
-            raw_data = json.load(f)
-    except (json.JSONDecodeError, ValueError):
-        return {
-            "total": 0,
-            "skipped": 0,
-            "failed": 0,
-            "passed": 0,
-            "status": "Error",
-            "details": {"error": f"Invalid JSON in {result_file}"},
-        }
+def run_accuracy(gpu_id, start, index, count):
+    op = OP_LIST[start + index].strip()
+    n = (index + 1) * 10 // count
+    prog = "█" * n + " " * (10 - n)
+    nums = f"{index + 1}/{count}"
+    pinfo(f"[GPU {gpu_id:2d}][{nums:>7}][{prog}] Running accuracy tests for '{op}'")
 
-    passed = []
-    skipped = {}
-    failed = {}
-    num_skipped = 0
-    num_failed = 0
-    num_passed = 0
-    skipped_with_issue = False
-    for test_case, item in raw_data.items():
-        case_str = test_case[: test_case.find("[")]
-        result = item.get("result", "")
-        params = [case_str]
-        for k, v in item.get("params", {}).items():
-            params.append(str(v).replace(" ", ""))
-        param_str = ":".join(params)
-
-        if result == "passed":
-            passed.append(param_str)
-            num_passed += 1
-        elif result == "skipped":
-            reason = item.get("reason", "Unknown")
-            if "Issue" in reason:
-                skipped_with_issue = True
-            skipped.setdefault(reason, set())
-            skipped[reason].add(param_str)
-            num_skipped += 1
-        else:
-            reason = item.get("reason", "Unknown")
-            failed.setdefault(reason, set())
-            failed[reason].add(param_str)
-            num_failed += 1
-
-    num_total = num_passed + num_skipped + num_failed
-    result = {
-        "total": num_total,
-        "skipped": num_skipped,
-        "failed": num_failed,
-        "passed": num_passed,
-        "details": {},
-    }
-    if len(skipped) == 0 and len(failed) == 0:
-        if len(passed) == 0:
-            result["status"] = "NotFound"
-        else:
-            result["status"] = "Passed"
-        return result
-
-    if num_failed > 0:
-        result["status"] = "Failed"
-        for k, v in failed.items():
-            failed[k] = list(v)
-        result["details"]["failed"] = failed
-        return result
-
-    # Some tests skipped but none failed.
-    # If there are also passing tests, treat overall status as Passed
-    # (e.g. to_copy skips "same dtype conversion" but other cases pass).
-    if num_passed > 0:
-        result["status"] = "Passed"
-    elif skipped_with_issue:
-        result["status"] = "Failed"
-    else:
-        result["status"] = "Skipped"
-
-    for k, v in skipped.items():
-        skipped[k] = list(v)
-    result["details"]["skipped"] = skipped
-    return result
-
-
-def op_marker(op):
-    """Return the pytest marker name for an operator id.
-
-    Operators whose id starts with an underscore (e.g. ``_stack``) cannot use
-    that id verbatim as a pytest marker, because ``pytest.mark._stack`` is
-    rejected by ``pytest.mark``'s attribute access. The convention is:
-
-      1. Strip the leading underscore(s): ``_stack`` -> ``stack``.
-      2. If the stripped name collides with an existing operator id (e.g. the
-         distinct ``stack`` operator), prefix it with ``underscore_`` instead:
-         ``_stack`` -> ``underscore_stack``.
-
-    Non-underscore operator ids are returned unchanged. This mirrors the markers
-    declared in the test files and enforced by
-    ``tools/ci_checks/check_operator_markers.py``.
-    """
-    if not op.startswith("_"):
-        return op
-    stripped = op.lstrip("_")
-    if stripped in CFG.all_op_ids:
-        return f"underscore_{stripped}"
-    return stripped
-
-
-def run_accuracy_q(gpu_id, op):
-    """Run accuracy test for one op. Returns result dict."""
     env = get_env(str(gpu_id))
 
-    marker = op_marker(op)
-    base = f'pytest -m "{marker}" --record json --output accuracy_{op}.json'
-    if op not in CFG.skip_cpu_tests:
-        base += " --ref cpu"
-    if CFG.quick:
-        base += " --quick"
-    cmd = base + " --continue-on-collection-errors -vs"
+    if op in NO_CPU_LIST:
+        cmd = f'pytest -m "{op}" -vs'
+    else:
+        cmd = f'pytest -m "{op}" --ref cpu -vs'
 
-    accuracy_dir = ROOT.joinpath("tests")
-    result_file = accuracy_dir / f"accuracy_{op}.json"
-    if result_file.exists():
-        result_file.unlink()
+    start = time.time()
+    stdout, stderr, code = run_cmd_capture(cmd, cwd=ROOT.joinpath("tests"), env=env)
+    end = time.time()
 
-    op_dir = CFG.output_dir.joinpath(op)
-    ensure_dir(op_dir)
-    dur = time.time()
-    code = run_cmd(op, cmd, cwd=accuracy_dir, env=env, flavor="accuracy")
-    dur = time.time() - dur
-
-    if code == TIMEOUT:
+    if code == TIMEOUT:  # Timeout
         return {
-            "status": "Timeout",
+            "status": "TIMEOUT",
             "exit_code": TIMEOUT,
             "total": 0,
             "passed": 0,
             "failed": 0,
             "skipped": 0,
             "errors": 0,
-            "duration": dur,
+            "duration": end - start,
         }
 
-    if not result_file.exists():
-        return {
-            "status": "Error",
-            "exit_code": code,
-            "total": 0,
-            "passed": 0,
-            "failed": 0,
-            "skipped": 0,
-            "errors": 1,
-            "duration": dur,
-            "data_file": None,
-        }
+    combined = stdout + "\n---\n" + stderr
+    op_dir = OUTPUT_DIR.joinpath(op)
+    log_file = op_dir.joinpath("accuracy.log")
+    with open(log_file, "w") as f:
+        f.write(combined)
 
-    op_dir = CFG.output_dir.joinpath(op)
-    dest = op_dir / "accuracy_result.json"
-    shutil.move(result_file, str(dest))
-    result_file = dest
-
-    result = parse_accuracy_data(result_file)
+    result = parse_accuracy_log(combined)
     result["exit_code"] = code
-    result["duration"] = dur
-    result["data_file"] = str(result_file.relative_to(CFG.output_dir))
+    result["duration"] = end - start
+    result["log_file"] = str(log_file.relative_to(OUTPUT_DIR))
+
     return result
 
 
-def run_benchmark_q(gpu_id, op):
-    """Run benchmark for one op. Returns result dict."""
+def parse_perf_log(op_dir):
+    record = {}
+
+    # Parse log output first
+    perf_log_file = op_dir / "performance_output.log"
+    lines = []
+    with perf_log_file.open("r") as f:
+        lines = f.readlines()
+    line_no = 0
+    data = {}
+    while line_no < len(lines):
+        line = lines[line_no]
+        if "deselected / 0 selected" in line:
+            record = {"status": "UNKNOWN", "error": "No test case.", "data": {}}
+            return record
+
+        if "FAILED" in line and "Operator" in line and "dtype" in line:
+            # skip stack trace
+            if "print" in line:
+                continue
+            pos1 = line.find("dtype=")
+            pos2 = line.find(" ", pos1)
+            dtype = line[pos1 + 6 : pos2]
+            dtype = DTYPE_MAP.get(dtype, dtype)
+            pos1 = line.find("<<<") + 3
+            pos2 = line.find(">>>")
+            err_str = line[pos1:pos2]
+            while (pos2 < 0) and line_no < len(lines):
+                line_no += 1
+                line = lines[line_no]
+                pos2 = line.find(">>>")
+                err_str += line[:pos2]
+            data[dtype] = {
+                "result": "FAILED",
+                "error": err_str,
+            }
+        line_no += 1
+
+    # Check if there are usable records
+    perf_res_file = op_dir / "performance_result.log"
+    log_lines = []
+    with perf_res_file.open("r") as f:
+        log_lines = [line for line in f.read().strip().split("\n") if line.startswith("[INFO] {")]
+
+    for line in log_lines:
+        item = {}
+        try:
+            item = json.loads(line[7:])
+        except Exception:
+            # Bad (corrupted) JSON or empty string
+            continue
+
+        dtype = DTYPE_MAP.get(item["dtype"], item["dtype"])
+        details = {}
+        total = 0.0
+        count = 0
+        # Iterate through shapes
+        for res in item.get("result", []):
+            shape = str(res.get("shape_detail", "UNKNOWN")).replace(" ", "")
+            details.setdefault(shape, {})
+            details[shape]["base"] = res.get("latency_base", 0.0)
+            details[shape]["gems"] = res.get("latency", 0.0)
+            speedup = res.get("speedup", 0.0)
+            details[shape]["speedup"] = speedup
+            count += 1
+            total += speedup
+
+        if details:
+            data[dtype] = {
+                "result": "OK",
+                "details": details,
+                "speedup": total / count,
+            }
+        else:
+            data[dtype] = {
+                "result": "UNKNOWN",
+                "details": details,
+                "speedup": 0,
+            }
+
+    return {
+        "data": data,
+    }
+
+
+def run_benchmark(gpu_id, start, index, count):
+    """Run benchmark for a specific operator on a specific GPU/DCU.
+
+    This returns a dict as report summary.
+    """
+    op = OP_LIST[start + index].strip()
+    n = (index + 1) * 10 // count
+    prog = "█" * n + " " * (10 - n)
+    if (index + 1) == count:
+        prog = f"\033[32m{prog}\033[0m"
+    nums = f"{index + 1}/{count}"
+    pinfo(f"[GPU {gpu_id:2d}][{nums:>7}][{prog}] Running perf benchmark for '{op}'")
+
     env = get_env(str(gpu_id))
 
     benchmark_dir = ROOT / "benchmark"
-    result_file = benchmark_dir / f"benchmark_{op}.json"
-    if result_file.exists():
-        result_file.unlink()
+    pattern = f"result-m_{op}--level_core--record_log.log"
+    for p in benchmark_dir.glob(pattern):
+        try:
+            p.unlink()
+        except Exception:
+            pass
 
-    op_dir = CFG.output_dir.joinpath(op)
-    ensure_dir(op_dir)
+    start = time.time()
+    cmd = f'pytest -m "{op}" --level core --record log'
+    stdout, stderr, code = run_cmd_capture(cmd, cwd=benchmark_dir, env=env)
+    end = time.time()
 
-    dur = time.time()
-    marker = op_marker(op)
-    cmd = (
-        f'pytest -m "{marker}" --level core --record json '
-        f"--output benchmark_{op}.json --continue-on-collection-errors"
-    )
-    if getattr(CFG, "base_data", None):
-        cmd += f" --base-data={shlex.quote(CFG.base_data)}"
-    code = run_cmd(op, cmd, cwd=benchmark_dir, env=env, flavor="performance")
-    dur = time.time() - dur
+    # Write raw command output
+    op_dir = OUTPUT_DIR.joinpath(op)
+    output_file = op_dir.joinpath("performance_output.log")
+    with open(output_file, "w") as f:
+        f.write(stdout + "\n---\n" + stderr)
 
+    # Search for record logs which may and may not be there
+    result_file = None
+    for p in benchmark_dir.glob(pattern):
+        result_file = str(p)
+        break
+
+    status = "No Result"
     if code == TIMEOUT:
-        return {
-            "status": "Timeout",
-            "exit_code": TIMEOUT,
-            "duration": dur,
-            "data": {},
-        }
+        status = "TIMEOUT"
 
-    if not result_file.exists():
+    # Not found
+    if not result_file:
         return {
-            "status": "NotFound",
-            "duration": dur,
+            "status": status,
+            "duration": end - start,
             "exit_code": code,
-            "data": {},
+            "log_file": str(output_file.relative_to(OUTPUT_DIR)),
+            "result_file": None,
+            "data": [],
         }
 
-    dest = op_dir / "performance_result.json"
+    # Move record log to output directory
+    dest = op_dir / "performance_result.log"
     shutil.move(result_file, str(dest))
     result_file = dest
 
+    # Remove duplicate lines in the result file
+    dedup(result_file)
+
     record = {
-        "duration": dur,
+        "status": "OK",
+        "duration": end - start,
         "exit_code": code,
-        "data_file": str(result_file.relative_to(CFG.output_dir)),
-        "data": {},
+        "log_file": str(output_file.relative_to(OUTPUT_DIR)),
+        "result_file": str(result_file.relative_to(OUTPUT_DIR)),
+        "data": [],
     }
-    record.update(parse_perf_data(op, result_file))
+    record.update(parse_perf_log(op_dir))
+
     return record
 
 
-def worker_proc(gpu_id, work_queue, display_queue):
-    # Redirect stdout/stderr to /dev/null to avoid file handle issues in subprocesses.
-    # Open file handles in forked processes can cause deadlocks.
-    sys.stdout = open(os.devnull, "w")
-    sys.stderr = open(os.devnull, "w")
-
-    notfound_result = {
-        "status": "NotFound",
-        "exit_code": 0,
-        "total": 0,
-        "passed": 0,
-        "failed": 0,
-        "skipped": 0,
-        "duration": 0,
-    }
-
+def worker_proc(gpu_id, start, count):
     worker_result = {}
-    # try/finally ensures the exit signal is always sent, even if the worker
-    # crashes midway. Without this, display_loop would wait forever for a signal
-    # that never arrives, causing the entire test run to hang indefinitely.
-    try:
-        while True:
-            try:
-                op = work_queue.get_nowait()
-            except queue_module.Empty:
-                break
-            op = op.strip()
-            if not op:
-                continue
-
-            op_dir = CFG.output_dir.joinpath(op)
-            ensure_dir(op_dir)
-
-            # Wrap per-op execution in try/except to prevent one bad op from
-            # crashing the entire worker and orphaning remaining ops in the queue.
-            # This allows the worker to continue processing other ops even if one fails.
-            try:
-                if op in CFG.accuracy_marks:
-                    display_queue.put(("start", gpu_id, "accuracy", op))
-                    acc = run_accuracy_q(gpu_id, op)
-                    display_queue.put(
-                        (
-                            "done",
-                            gpu_id,
-                            "accuracy",
-                            op,
-                            acc.get("status", "Error"),
-                            acc.get("duration", 0),
-                        )
-                    )
-                else:
-                    acc = notfound_result
-                    display_queue.put(("done", gpu_id, "accuracy", op, "NotFound", 0))
-
-                if op in CFG.benchmark_marks:
-                    display_queue.put(("start", gpu_id, "benchmark", op))
-                    perf = run_benchmark_q(gpu_id, op)
-                    display_queue.put(
-                        (
-                            "done",
-                            gpu_id,
-                            "benchmark",
-                            op,
-                            perf.get("status", "Error"),
-                            perf.get("duration", 0),
-                        )
-                    )
-                else:
-                    perf = {
-                        "status": "NotFound",
-                        "exit_code": 0,
-                        "duration": 0,
-                        "data": {},
-                    }
-                    display_queue.put(("done", gpu_id, "benchmark", op, "NotFound", 0))
-
-                customized_ops = [
-                    o[0] for o in flag_gems.runtime.backend.get_customized_ops()
-                ]
-                result = {
-                    "customized": op in customized_ops,
-                    "accuracy": acc,
-                    "performance": perf,
-                }
-                worker_result.setdefault(op, result)
-
-                json_path = CFG.output_dir.joinpath(f"summary{gpu_id}.json")
-                tmp_path = json_path.with_suffix(".tmp")
-                with open(tmp_path, "w") as f:
-                    json.dump(worker_result, f, indent=2)
-                os.replace(tmp_path, json_path)
-
-            except Exception:
-                # Mark op as Error and continue with next op
-                display_queue.put(("done", gpu_id, "accuracy", op, "Error", 0))
-                display_queue.put(("done", gpu_id, "benchmark", op, "Error", 0))
-
-    finally:
-        # Always send exit signal, even if worker crashes midway.
-        # This is critical: display_loop waits for exactly N exit signals (one per worker).
-        # If any worker dies without sending this signal, the main loop hangs forever.
-        display_queue.put(("exit", gpu_id))
-
-
-def display_loop(queue, display, workers):
-    """Main progress display loop.
-
-    Args:
-        queue: Message queue from workers
-        display: LiveDisplay instance
-        workers: List of Process objects (not count), used to detect dead workers
-
-    This loop waits for "exit" signals from all workers. To prevent infinite hangs
-    when a worker crashes without sending its signal, we use Process.is_alive() checks
-    during queue timeouts to detect dead workers and break the loop gracefully.
-    """
-    # Track which workers have exited (by their Process object id)
-    exited = set()
-    # Build a map from gpu_id to Process for liveness checks
-    gpu_to_proc = {getattr(p, "_gpu_id", None): p for p in workers}
-
-    tests_done = 0
-    per_gpu_done = {gid: 0 for gid in display.gpu_ids}
-
-    while len(exited) < len(workers):
-        try:
-            msg = queue.get(timeout=1)
-        except Exception:
-            # Timeout: check if any worker died without sending "exit".
-            # This handles hard crashes (OOM-kill, segfault, etc.) where the
-            # worker's finally block never executes.
-            for p in workers:
-                if p not in exited and not p.is_alive():
-                    gpu_id = getattr(p, "_gpu_id", "?")
-                    n = per_gpu_done.get(gpu_id, 0)
-                    display.log(
-                        f"{RED}[ERROR]{NC} worker pid={p.pid} (GPU {gpu_id}) "
-                        f"died without exit signal, exitcode={p.exitcode}"
-                    )
-                    display.update_gpu(
-                        gpu_id,
-                        f"{RED}[GPU {gpu_id:2d}] DIED ({n} ops, code={p.exitcode}){NC}",
-                    )
-                    exited.add(p)
+    for i in range(count):
+        op = OP_LIST[start + i].strip()
+        if not op:
             continue
 
-        kind = msg[0]
+        op_dir = OUTPUT_DIR.joinpath(op)
+        ensure_dir(op_dir)
 
-        if kind == "exit":
-            gpu_id = msg[1]
-            n = per_gpu_done.get(gpu_id, 0)
-            display.update_gpu(gpu_id, f"{DIM}[GPU {gpu_id:2d}] done ({n} ops){NC}")
-            # Mark the corresponding Process as exited
-            proc = gpu_to_proc.get(gpu_id)
-            if proc:
-                exited.add(proc)
-            else:
-                # Fallback: if we can't map gpu_id to proc, just count it
-                # (shouldn't happen with proper setup, but defensive)
-                exited.add(gpu_id)
+        acc = run_accuracy(gpu_id, start, i, count)
+        perf = run_benchmark(gpu_id, start, i, count)
 
-        elif kind == "start":
-            _, gpu_id, phase, op = msg
-            label = "accuracy " if phase == "accuracy" else "benchmark"
-            op_display = (
-                op
-                if len(op) <= display.op_width
-                else op[: display.op_width - 3] + "..."
-            )
-            op_col = op_display.ljust(display.op_width)
-            n = per_gpu_done.get(gpu_id, 0)
-            if IS_TTY:
-                display.update_gpu(
-                    gpu_id,
-                    f"[GPU {gpu_id:2d}] ({n:>3} done)  {label} {op_col}",
-                )
-            else:
-                ts = datetime.datetime.now().strftime("%H:%M:%S")
-                display.log(f"[INFO] [{ts}][GPU {gpu_id:2d}]" f" {label} {op_col} ...")
+        customized_ops = [op[0] for op in flag_gems.runtime.backend.get_customized_ops()]
+        result = {
+            "customized": op in customized_ops,
+            "accuracy": acc,
+            "performance": perf,
+        }
+        worker_result.setdefault(op, result)
 
-        elif kind == "done":
-            _, gpu_id, phase, op, status, dur = msg
-            ts = datetime.datetime.now().strftime("%H:%M:%S")
-            label = "accuracy " if phase == "accuracy" else "benchmark"
-            op_display = (
-                op
-                if len(op) <= display.op_width
-                else op[: display.op_width - 3] + "..."
-            )
-            op_col = op_display.ljust(display.op_width)
-            status_str = _format_status(status, dur)
-            log_line = (
-                f"{GREEN}[INFO]{NC} [{ts}][GPU {gpu_id:2d}]"
-                f" {label} {op_col} {status_str}"
-            )
+        json_path = OUTPUT_DIR.joinpath(f"summary{gpu_id}.json")
+        with open(json_path, "w") as f:
+            json.dump(worker_result, f, indent=2)
 
-            tests_done += 1
-            if phase == "benchmark":
-                per_gpu_done[gpu_id] = per_gpu_done.get(gpu_id, 0) + 1
-
-            ops_done = tests_done // 2
-            total_ops = display.op_count
-            pct = ops_done * 100 // total_ops
-            if not IS_TTY:
-                total_w = len(str(total_ops))
-                log_line += f"  ({pct:>3}% {ops_done:>{total_w}}/{total_ops} ops)"
-
-            # Update progress state BEFORE log so the footer is drawn once
-            # with the correct progress value.
-            display.footer[0] = display._fmt_progress(tests_done)
-            display.log(log_line)
+    return
 
 
-def cleanup_intermediate_files():
-    patterns = [
-        (ROOT / "tests", "accuracy_*.json"),
-        (ROOT / "benchmark", "benchmark_*.json"),
-    ]
-    for directory, pattern in patterns:
-        for f in directory.glob(pattern):
-            try:
-                f.unlink()
-            except OSError:
-                pass
-
-    if hasattr(CFG, "output_dir"):
-        for f in CFG.output_dir.glob("summary*.tmp"):
-            try:
-                f.unlink()
-            except OSError:
-                pass
-
-
-def terminate_workers():
-    for p in WORKER_PROCESSES:
-        if p.is_alive():
-            try:
-                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-            except (OSError, ProcessLookupError):
-                pass
-    for p in WORKER_PROCESSES:
-        p.join(timeout=5)
-        if p.is_alive():
-            p.kill()
-
-
-def handle_interrupt(signum, frame):
-    global INTERRUPTED
-    if INTERRUPTED:
-        return
-    INTERRUPTED = True
-    if IS_TTY:
-        sys.stdout.write("\n")
-    pwarn("Interrupted. Cleaning up ...")
-    terminate_workers()
-    cleanup_intermediate_files()
-    pwarn("Cleanup done.")
-    sys.exit(1)
-
-
-def get_ops_to_test():
-    op_catalog = get_ops_from_inventory()
-    skip_cpu_tests = []
-    for op in op_catalog:
-        labels = op.get("labels", [])
-        if "NoCPU" in labels:
-            skip_cpu_tests.append(op["id"])
-    CFG.skip_cpu_tests = skip_cpu_tests
-    CFG.all_op_ids = {op["id"] for op in op_catalog}
-
-    if OPTS.ops:
+def get_ops_to_test(ops_file, ops_list, stages):
+    if ops_list:
         ops = []
-        for op in OPTS.ops.split(","):
-            ops.append(op.strip())
+        for op in ops_list.split(","):
+            # Leading underscores are not valid pytest marks
+            ops.append(op.strip().lstrip("_"))
+
         return ops
 
-    if OPTS.op_list_file:
+    if ops_file:
         lines = []
         try:
-            with open(OPTS.op_list_file, "r") as f:
+            with open(ops_file, "r") as f:
                 lines = f.readlines()
         except Exception as e:
             perror(f"Failed reading the specified op list file: {e}")
@@ -1186,353 +565,126 @@ def get_ops_to_test():
         ops = []
         for ln in lines:
             ln = ln.strip()
+            # comment line
             if ln.startswith("#"):
                 continue
-            ops.append(ln)
+            # Remove leading underscore to make valid pytest mark
+            ops.append(ln.lstrip("_"))
+
         return ops
 
+    # Now fall-back to inventory
     effective_stages = []
-    for s in OPTS.stages.split(","):
+    for s in stages.split(","):
         stage = s.strip()
-        if stage not in ["alpha", "beta", "stable", "all", "removed"]:
+        if stage not in ["alpha", "beta", "stable", "all"]:
             pwarn(f"ignoring unsupported stage name '{s}'...")
             continue
+        # Stop checking if 'all' specified
         if stage == "all":
             effective_stages = ["alpha", "beta", "stable"]
             break
         effective_stages.append(stage)
 
+    # Fall back to 'stable' if no effective filter specified
     if not effective_stages:
         effective_stages = ["stable"]
 
+    op_catalog = get_ops_from_inventory()
     ops = []
     for op in op_catalog:
         stages = op.get("stages", [])
         if len(stages) == 0:
+            # won't happen
             continue
         stage = next(iter(stages[-1].keys()), None)
         if stage not in effective_stages:
             continue
-        if OPTS.start is not None and op["id"] < OPTS.start:
+        # Always skip operators not exposed.
+        if "exposed" in op and op["exposed"] is False:
             continue
-        ops.append(op["id"])
+        ops.append(op["name"].lstrip("_"))
 
     return ops
 
 
-def _parse_marks_file(marks_file):
-    marks = set()
-    try:
-        with open(marks_file, "r") as f:
-            data = yaml.safe_load(f)
-        if data:
-            for item in data:
-                for mark in item.get("marks", []):
-                    marks.add(mark)
-    except Exception as e:
-        pwarn(f"Failed to read or parse marks file {marks_file}: {e}")
-    return marks
-
-
-def collect_marks(ops):
-    if len(ops) <= 10:
-        pinfo(f"Only {len(ops)} operators requested, skipping mark collection")
-        return set(ops), set(ops)
-
-    accuracy_marks = set()
-    benchmark_marks = set()
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        acc_file = os.path.join(tmpdir, "accuracy_marks.yaml")
-        bench_file = os.path.join(tmpdir, "benchmark_marks.yaml")
-
-        pinfo("Collecting accuracy test marks ...")
-        subprocess.call(
-            [
-                "pytest",
-                f"--collect-marks={acc_file}",
-                "--continue-on-collection-errors",
-                "tests/",
-            ],
-            cwd=str(ROOT),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if os.path.exists(acc_file):
-            accuracy_marks = _parse_marks_file(acc_file)
-            if accuracy_marks:
-                pinfo(f"Found accuracy tests for {len(accuracy_marks)} operators")
-            else:
-                pwarn("Marks file empty, falling back to all ops for accuracy")
-                accuracy_marks = set(ops)
-        else:
-            pwarn(
-                "Failed to collect accuracy marks, all ops will be tested for accuracy"
-            )
-            accuracy_marks = set(ops)
-
-        pinfo("Collecting benchmark marks ...")
-        subprocess.call(
-            [
-                "pytest",
-                f"--collect-marks={bench_file}",
-                "--continue-on-collection-errors",
-                "benchmark/",
-            ],
-            cwd=str(ROOT),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if os.path.exists(bench_file):
-            benchmark_marks = _parse_marks_file(bench_file)
-            if benchmark_marks:
-                pinfo(f"Found benchmark tests for {len(benchmark_marks)} operators")
-            else:
-                pwarn("Marks file empty, falling back to all ops for benchmark")
-                benchmark_marks = set(ops)
-        else:
-            pwarn("Failed to collect benchmark marks, all ops will be benchmarked")
-            benchmark_marks = set(ops)
-
-    # Ensure all requested ops are included even if mark collection missed them
-    accuracy_marks.update(ops)
-    benchmark_marks.update(ops)
-    return accuracy_marks, benchmark_marks
-
-
 def main():
-    global OPTS
+    global OUTPUT_DIR
+    global OP_LIST
 
-    signal.signal(signal.SIGINT, handle_interrupt)
-    signal.signal(signal.SIGTERM, handle_interrupt)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--op-list", required=False)
+    parser.add_argument("--ops", required=False)
+    parser.add_argument("--gpus", default="0")
+    parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--stages", required=False, default="stable")
+    args = parser.parse_args()
 
-    parser = argparse.ArgumentParser(
-        description=(
-            "FlagGems operator accuracy & performance automated test scheduler.\n"
-            "Supports multi-GPU parallel scheduling: each GPU has a worker process\n"
-            "that sequentially runs pytest accuracy tests and benchmark tests.\n"
-            "Operator list defaults to conf/operators.yaml, filtered by --stages."
-        ),
-        epilog=(
-            "Examples:\n"
-            "  python run_tests.py --gpus 0,1,2,3 --dump-output\n"
-            '  python run_tests.py --ops "add,softmax,multinomial" --gpus 0\n'
-            "  python run_tests.py --op-list-file my_ops.txt --gpus all\n"
-            '  python run_tests.py --start mul --stages "stable,beta" --gpus 0,1\n'
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "--ops",
-        required=False,
-        metavar="OPS",
-        help=(
-            "Comma-separated operator ID list. Directly specify operators to test, "
-            "bypassing operators.yaml stage filtering. "
-            'Example: --ops "add,mul,softmax"'
-        ),
-    )
-    parser.add_argument(
-        "--op-list-file",
-        required=False,
-        metavar="FILE",
-        help=(
-            "Read operator list from file, one ID per line (# = comment). "
-            "Priority: --ops > --op-list-file > --stages"
-        ),
-    )
-    parser.add_argument(
-        "--start",
-        required=False,
-        metavar="OP_ID",
-        help=(
-            "Start from this operator ID; only test operators with "
-            "lexicographic order >= this ID. Useful for resuming."
-        ),
-    )
-    parser.add_argument(
-        "--gpus",
-        default="0",
-        metavar="GPUS",
-        help=(
-            'Comma-separated GPU ID list, or "all" for all detected GPUs. '
-            'Default: "0" (single GPU). Example: --gpus "0,1,2,3"'
-        ),
-    )
-    parser.add_argument(
-        "--output-dir",
-        default=None,
-        metavar="DIR",
-        help=(
-            "Test results output directory (relative or absolute path). "
-            "Default: logs_results_YYYYMMDD_HHMM"
-        ),
-    )
-    parser.add_argument(
-        "--stages",
-        required=False,
-        default="stable",
-        metavar="STAGES",
-        help=(
-            "Comma-separated operator stage filter. "
-            "Options: alpha, beta, stable, all, removed. "
-            'Default: "stable". Example: --stages "stable,beta"'
-        ),
-    )
-    parser.add_argument(
-        "--dump-output",
-        action="store_true",
-        default=False,
-        help="Save each test's stdout/stderr to log files (default: discard)",
-    )
-    parser.add_argument(
-        "--quick",
-        action="store_true",
-        default=False,
-        help="Run tests in quick mode (reduced parameter combinations for faster testing)",
-    )
-    parser.add_argument(
-        "--color",
-        choices=["auto", "always", "never"],
-        default="auto",
-        help="ANSI color output mode: auto (TTY only), always, never. Default: auto",
-    )
-    parser.add_argument(
-        "--base-data",
-        metavar="FILE",
-        default=None,
-        help="Optional ops-baseline JSON; matched external speedup wins in summaries.",
-    )
-    OPTS = parser.parse_args()
-    CFG.base_data = str(Path(OPTS.base_data).resolve()) if OPTS.base_data else None
-    CFG.dump_output = OPTS.dump_output
-    CFG.quick = OPTS.quick
-    CFG.start = OPTS.start
+    # Probe environment setttings
+    init()
 
-    # Apply color mode (IS_TTY controls cursor-based footer, USE_COLORS controls ANSI colors)
-    global USE_COLORS, RED, GREEN, YELLOW, CYAN, DIM, NC
-    if OPTS.color == "always":
-        USE_COLORS = True
-        RED, GREEN, YELLOW, CYAN, DIM, NC = (
-            "\033[31m",
-            "\033[32m",
-            "\033[93m",
-            "\033[36m",
-            "\033[2m",
-            "\033[0m",
-        )
-    elif OPTS.color == "never":
-        USE_COLORS = False
-        RED = GREEN = YELLOW = CYAN = DIM = NC = ""
-
-    # ---- Record the start time of the whole test run ----
-    # Kept as a datetime object so the total elapsed time can be computed
-    # once all accuracy/benchmark tests finish.
-    test_start_time = datetime.datetime.now()
-    pinfo(f"Test started at ... {test_start_time.strftime('%Y-%m-%d %H:%M:%S')}")
-
-    probe_env()
-
-    ops = get_ops_to_test()
+    ops = get_ops_to_test(args.op_list, args.ops, args.stages)
     op_count = len(ops)
     if op_count == 0:
         pwarn("No operators to test. Please specify at lease one operator.")
         sys.exit(1)
-    pinfo(f"Testing {op_count} operators ...")
-
-    CFG.accuracy_marks, CFG.benchmark_marks = collect_marks(ops)
-
-    CFG.ops = ops
-
-    if OPTS.output_dir is None:
-        output_dir = Path(
-            f"logs_results_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}"
-        )
     else:
-        output_dir = Path(OPTS.output_dir)
-    ensure_dir(output_dir)
-    CFG.output_dir = output_dir
+        pinfo(f"Testing {op_count} operators ...")
 
-    if OPTS.gpus.strip().lower() == "all":
-        dev_count = ENV_INFO.get("torch", {}).get("device_count", 0)
-        if dev_count == 0:
-            perror("--gpus all specified but no devices detected.")
-            sys.exit(1)
-        gpu_ids = list(range(dev_count))
-    else:
-        gpu_list = OPTS.gpus.strip().split(",")
-        if len(gpu_list) == 0:
-            pwarn("Empty GPU list specified.")
-            sys.exit(1)
-        gpu_ids = [int(x) for x in gpu_list if x.strip()]
+    # Set global variable for convenience
+    OP_LIST = ops
+
+    OUTPUT_DIR = ROOT.joinpath("results")
+    if args.output_dir:
+        OUTPUT_DIR = Path(args.output_dir)
+    ensure_dir(OUTPUT_DIR)
+
+    # Split the operators among GPUs
+    gpu_ids = [int(x) for x in args.gpus.split(",") if x.strip()]
     gpu_count = len(gpu_ids)
+    if gpu_count == 1:
+        worker_proc(gpu_ids[0], 0, op_count)
+    else:
+        # with ThreadPoolExecutor(max_workers=gpu_count) as exe:
+        #    futures = []
+        processes = []
+        m, n = divmod(op_count, gpu_count)
+        start = 0
+        for i, gpu in enumerate(gpu_ids):
+            if i < n:
+                count = m + 1
+            else:
+                count = m
+            # futures.append(exe.submit(worker_proc, gpu, start, count))
+            p = Process(target=worker_proc, args=(gpu, start, count))
+            p.start()
+            processes.append(p)
+            start += count
 
-    # Don't spawn more workers than there are ops to test
-    if gpu_count > op_count:
-        gpu_ids = gpu_ids[:op_count]
-        gpu_count = op_count
+        for p in processes:
+            p.join()
 
-    op_width = min(max(len(op) for op in ops), 40) if ops else 20
-
-    work_queue = Queue()
-    for op in ops:
-        work_queue.put(op)
-
-    display_queue = Queue()
-    display = LiveDisplay(gpu_ids, op_count, op_width=op_width)
-
-    for gpu in gpu_ids:
-        p = Process(target=worker_proc, args=(gpu, work_queue, display_queue))
-        p._gpu_id = gpu  # Attach gpu_id for display_loop to identify dead workers
-        p.start()
-        WORKER_PROCESSES.append(p)
-
-    display.init()
-    display_loop(
-        display_queue, display, WORKER_PROCESSES
-    )  # Pass process list, not count
-
-    for p in WORKER_PROCESSES:
-        p.join()
-
-    display.finish()
-
-    # ---- Record the end time of the whole test run ----
-    # Replaces the old `timestamp`; the run's end time is stored directly as
-    # `end_time` in summary.json and reused for the elapsed-time calculation.
-    test_end_time = datetime.datetime.now()
-
-    # Total wall-clock time the whole run took (start -> end).
-    total_duration = round((test_end_time - test_start_time).total_seconds(), 2)
-    total_duration_str = str(datetime.timedelta(seconds=int(total_duration)))
-
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     op_data = {}
     for gpu_id in gpu_ids:
-        gpu_file = CFG.output_dir.joinpath(f"summary{gpu_id}.json")
+        gpu_file = OUTPUT_DIR.joinpath(f"summary{gpu_id}.json")
         if not gpu_file.exists():
             perror(f"GPU {gpu_id} failed to produce a summary, recovery needed.")
             continue
         with gpu_file.open("r") as f:
-            try:
-                result = json.load(f)
-            except (json.JSONDecodeError, ValueError):
-                perror(f"GPU {gpu_id} summary is invalid JSON, skipping.")
-                continue
+            result = json.load(f)
             op_data.update(result)
 
     final_data = {
-        "timestamp": test_end_time.strftime("%Y-%m-%d %H:%M:%S"),
-        "total_duration": total_duration_str,
+        "timestamp": timestamp,
         "env": ENV_INFO,
         "result": op_data,
     }
 
-    json_path = CFG.output_dir.joinpath("summary.json")
+    json_path = OUTPUT_DIR.joinpath("summary.json")
     with json_path.open("w") as f:
-        json.dump(final_data, f, indent=2)
+        f.write(json.dumps(final_data))
 
-    cleanup_intermediate_files()
-    pinfo(f"Total elapsed time ... {total_duration_str} ({total_duration}s)")
     pinfo("Test completed.")
 
 

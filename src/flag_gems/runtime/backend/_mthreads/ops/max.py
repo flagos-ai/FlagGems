@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import builtins
 import logging
 import math
@@ -25,10 +11,10 @@ from flag_gems.ops.max import max as base_max
 from flag_gems.ops.max import max_dim as base_max_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_min
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}')
 
 MaxOut = namedtuple("max", ["values", "indices"])
 
@@ -75,7 +61,7 @@ def max_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < M
     min_value = get_dtype_min(inp.type.element_ty)
@@ -105,7 +91,7 @@ def max_kernel_small(
     STRIDE_REDUCE,
     BLOCK_N: tl.constexpr,
 ):
-    row = ext.program_id(0)
+    row = tle.program_id(0)
     row_mask = row < M
     cols = tl.arange(0, BLOCK_N)
     col_mask = cols < N
@@ -117,9 +103,7 @@ def max_kernel_small(
     dtype = inp.type.element_ty
     acc_type = tl.float32 if (dtype is tl.float16 or dtype is tl.bfloat16) else dtype
     min_value = get_dtype_min(dtype)
-    vals = tl.load(inp + offsets, mask=row_mask & col_mask, other=min_value).to(
-        acc_type
-    )
+    vals = tl.load(inp + offsets, mask=row_mask & col_mask, other=min_value).to(acc_type)
     row_max, row_argmax = tl.max(
         vals,
         axis=0,
@@ -151,7 +135,7 @@ def max_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = rows.to(tl.int64)
     row_mask = rows < M
@@ -182,9 +166,7 @@ def max_kernel(
         local_argmax = local_argmax.to(tl.int32)
         update = local_max > max_values
         max_values = tl.where(update, local_max, max_values)
-        argmax_values = tl.where(
-            update, (start_n + local_argmax).to(tl.int32), argmax_values
-        )
+        argmax_values = tl.where(update, (start_n + local_argmax).to(tl.int32), argmax_values)
 
     out_value_ptrs = out_value + rows
     out_index_ptrs = out_index + rows
@@ -213,17 +195,13 @@ def max(inp):
     num_warps_mid = builtins.min(8, builtins.max(1, block_mid // 128))
 
     with torch_device_fn.device(inp.device):
-        max_kernel_1[(mid_size, 1, 1)](
-            inp, mid, M, block_size, num_warps=num_warps_block, num_stages=2
-        )
-        max_kernel_2[(1, 1, 1)](
-            mid, out, mid_size, block_mid, num_warps=num_warps_mid, num_stages=2
-        )
+        max_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, num_warps=num_warps_block, num_stages=2)
+        max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, num_warps=num_warps_mid, num_stages=2)
     return out
 
 
 def max_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_MTHREADS MAX_DIM")
+    logger.debug("GEMS_MTHREADS MAX DIM")
     assert dim is not None, "dim must be specified"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim

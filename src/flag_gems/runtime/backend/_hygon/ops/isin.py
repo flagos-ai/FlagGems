@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -20,9 +6,11 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.libentry import libentry
 
+from .all import reduce_all
+from .any import reduce_any
 from .unique import _unique2
 
 logger = logging.getLogger(__name__)
@@ -56,14 +44,14 @@ def isin_by_comparation_impl(
     for col_off in range(0, N, BLOCK_N):
         cols = col_off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask & col_mask
+        mask = row_mask and col_mask
         in1 = tl.load(in1_ravel_ptr + cols, mask, other=0)
         block = tl.where(
             mask,
-            tl.where(invert, block & (in0 != in1), block | (in0 == in1)),
-            block,
+            tl.where(invert, block and (in0 != in1), block or (in0 == in1)),
+            invert,
         )
-    out = tl.min(block, axis=1) if invert else tl.max(block, axis=1)
+    out = tl.reduce(block, axis=1, combine_fn=(reduce_all if invert else reduce_any))
     tl.store(out_ptr, out[:, None], row_mask)
 
 
@@ -80,8 +68,8 @@ def isin_by_comparation_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -156,23 +144,23 @@ def isin_by_search_impl(
     mask = i0 < M
 
     # load in0_ravel
-    in0_ravel = tl.load(in0_ravel_ptr + i0, mask=mask, other=0)
+    in0_ravel = tl.load(in0_ravel_ptr + i0, mask=mask)
 
     # binary search: lower_bound
     out = tl.zeros_like(r).to(tl.int1)
     start = tl.zeros_like(r)
     end = start + N
-    while_mask = mask & (start < end)
+    while_mask = start < end
     for i in range(log_n):
         mid = tl.where(while_mask, start + (end - start) // 2, 0)
-        mid_val = tl.load(in1_sorted_ptr + mid, mask=while_mask, other=0)
-        out |= while_mask & (mid_val == in0_ravel)
-        start = tl.where(while_mask & (mid_val < in0_ravel), mid + 1, start)
-        end = tl.where(while_mask & (mid_val > in0_ravel), mid, end)
-        while_mask = mask & (start < end)
+        mid_val = tl.load(in1_sorted_ptr + mid, mask=while_mask)
+        out = tl.where(while_mask, out or (mid_val == in0_ravel), out)  # found
+        start = tl.where(while_mask and (mid_val < in0_ravel), mid + 1, start)
+        end = tl.where(while_mask and (mid_val > in0_ravel), mid, end)
+        while_mask = start < end
 
     # store out
-    tl.store(out_ptr + i0, ~out if invert else out, mask=mask)
+    tl.store(out_ptr + i0, not out if invert else out, mask=mask)
 
 
 @libentry()
@@ -188,8 +176,8 @@ def isin_by_search_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -215,15 +203,11 @@ def isin_by_search(
 ):
     # unique or sort or ravel
     if unique_in0:
-        in0_ravel, unique_order, _ = _unique2(
-            in0, sorted=True, return_inverse=True, return_counts=False
-        )
+        in0_ravel, unique_order, _ = _unique2(in0, sorted=True, return_inverse=True, return_counts=False)
     else:
         in0_ravel = in0.contiguous().ravel()
     if unique_in1:
-        in1_ravel, _, _ = _unique2(
-            in1, sorted=True, return_inverse=False, return_counts=False
-        )
+        in1_ravel, _, _ = _unique2(in1, sorted=True, return_inverse=False, return_counts=False)
     else:
         in1_ravel, _ = torch.sort(in1.ravel())
     # launch kernel func
@@ -264,53 +248,6 @@ def isin_by_search(
     return out.view_as(in0)
 
 
-_ISIN_INTEGER_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
-
-
-@libentry()
-@triton.jit(do_not_specialize=["value"])
-def _isin_tensor_scalar_kernel(
-    inp,
-    out,
-    value,
-    N: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    CONTIGUOUS: tl.constexpr,
-    INVERT: tl.constexpr,
-    BLOCK: tl.constexpr,
-    STREAMING: tl.constexpr,
-):
-    load_cache: tl.constexpr = ".cg" if STREAMING else ""
-    store_cache: tl.constexpr = ".cs" if STREAMING else ""
-    pid = tl.program_id(0)
-    if N > 2147483647:
-        index = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    else:
-        index = pid * BLOCK + tl.arange(0, BLOCK)
-    if CONTIGUOUS:
-        offset = index
-    else:
-        offset = tl.full((BLOCK,), 0, tl.int64)
-        remaining = index
-        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            coord = remaining % SHAPE[axis]
-            remaining = remaining // SHAPE[axis]
-            offset += coord.to(tl.int64) * STRIDES[axis]
-    if N % BLOCK == 0:
-        x = tl.load(inp + offset, cache_modifier=load_cache)
-    else:
-        x = tl.load(inp + offset, index < N, other=0, cache_modifier=load_cache)
-    # Match native Tensor-Scalar equality, including wrapped integer scalars.
-    result = x == value.to(x.dtype)
-    if INVERT:
-        result = ~result
-    if N % BLOCK == 0:
-        tl.store(out + index, result, cache_modifier=store_cache)
-    else:
-        tl.store(out + index, result, index < N, cache_modifier=store_cache)
-
-
 def isin(
     in0,
     in1,
@@ -318,45 +255,7 @@ def isin(
     assume_unique: bool = False,
     invert: bool = False,
 ) -> torch.Tensor:
-    logger.debug("GEMS_HYGON ISIN")
-
-    if (
-        torch.is_tensor(in0)
-        and type(in1) is int
-        and in0.dtype in _ISIN_INTEGER_DTYPES
-        and -(1 << 63) <= in1 < (1 << 63)
-    ):
-        out = torch.empty(in0.shape, dtype=torch.bool, device=in0.device)
-        count = in0.numel()
-        if count:
-            contiguous = in0.is_contiguous()
-            shape = () if contiguous else tuple(in0.shape)
-            strides = () if contiguous else tuple(in0.stride())
-            streaming = contiguous and count >= 1 << 24
-            if not contiguous or count <= 8192:
-                block, warps = 512, 4
-            elif in0.dtype == torch.int16:
-                block, warps = (4096, 8) if streaming else (2048, 4)
-            elif in0.dtype == torch.int32:
-                block, warps = (2048, 8) if streaming else (1024, 4)
-            else:
-                block, warps = 512, 4
-            with torch_device_fn.device(in0.device):
-                _isin_tensor_scalar_kernel[(triton.cdiv(count, block),)](
-                    in0,
-                    out,
-                    in1,
-                    count,
-                    shape,
-                    strides,
-                    contiguous,
-                    invert,
-                    BLOCK=block,
-                    STREAMING=streaming,
-                    num_warps=warps,
-                )
-        return out
-
+    logger.debug("GEMS ALLCLOSE")
     if not torch.is_tensor(in0):
         assert torch.is_tensor(in1)
         in0 = torch.tensor(in0, device=in1.device)
@@ -364,7 +263,7 @@ def isin(
         assert torch.is_tensor(in0)
         in1 = torch.tensor(in1, device=in0.device)
     if in0.numel() == 0 or in1.numel() == 0:
-        return torch.full_like(in0, invert, dtype=torch.bool)
+        return torch.zeros_like(in0, dtype=torch.bool)
     elif in0.numel() <= 12288 and in1.numel() <= 12288:  # 1024 * 12
         return isin_by_comparation(in0, in1, invert)
     elif assume_unique or in1.numel() <= 4194304:  # 1024 * 4096

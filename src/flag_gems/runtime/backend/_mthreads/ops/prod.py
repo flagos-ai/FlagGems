@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from typing import Sequence
@@ -22,9 +8,9 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}')
 
 
 @triton.jit
@@ -57,8 +43,7 @@ def _prune_reduction_configs(configs, named_args, **meta):
     filtered = [
         cfg
         for cfg in configs
-        if min_block_m <= cfg.kwargs["BLOCK_M"] <= max_block_m
-        and cfg.kwargs["BLOCK_N"] <= max(256, n_cap)
+        if min_block_m <= cfg.kwargs["BLOCK_M"] <= max_block_m and cfg.kwargs["BLOCK_N"] <= max(256, n_cap)
     ]
     return filtered or configs
 
@@ -90,7 +75,7 @@ def prod_kernel_mid(
 ):
     dtype = inp.type.element_ty
     acc_dtype = tl.float32
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
@@ -122,7 +107,7 @@ def prod_kernel_dim_64(
     STRIDE_OUTER,
     BLOCK_M: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < M
     base_ptr = inp + rows * STRIDE_OUTER
@@ -142,7 +127,7 @@ def prod_kernel_dim_contig(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < M
     base_ptr = inp + rows * STRIDE_OUTER
@@ -173,7 +158,7 @@ def prod_kernel_dim_dense(
 ):
     dtype = inp.type.element_ty
     acc_dtype = tl.float32
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     outer_idx = rows // INNER
     inner_idx = rows % INNER
@@ -213,7 +198,7 @@ def prod_kernel_dim(
 ):
     dtype = inp.type.element_ty
     acc_dtype = tl.float32
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = rows.to(tl.int64)
     row_mask = rows < M
@@ -264,7 +249,7 @@ def prod(inp, *, dtype=None):
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_MTHREADS PROD_DIM")
+    logger.debug("GEMS_MTHREADS PROD DIM")
     assert dim is not None, "dim must be specified"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim
@@ -288,22 +273,16 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     if n == 64 and stride_reduce == 1 and stride_outer == n:
         grid_64 = (triton.cdiv(m, 8),)
         with torch_device_fn.device(inp.device):
-            prod_kernel_dim_64[grid_64](
-                inp, out_flat, m, inner, stride_outer, BLOCK_M=8, num_warps=2
-            )
+            prod_kernel_dim_64[grid_64](inp, out_flat, m, inner, stride_outer, BLOCK_M=8, num_warps=2)
         return _reshape_output(out_flat, shape, dim, keepdim)
 
     key = (m, n, str(dtype), str(out_flat.dtype))
     config = prod_kernel_dim.cache.get(key, None)
     if m * n >= 64 * 1024 * 1024 and config is None:
         if dtype in (torch.float16, torch.bfloat16):
-            config = triton.Config(
-                {"BLOCK_M": 64, "BLOCK_N": 256}, num_warps=8, num_stages=2
-            )
+            config = triton.Config({"BLOCK_M": 64, "BLOCK_N": 256}, num_warps=8, num_stages=2)
         else:
-            config = triton.Config(
-                {"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=1
-            )
+            config = triton.Config({"BLOCK_M": 64, "BLOCK_N": 128}, num_warps=4, num_stages=1)
         prod_kernel_dim.cache[key] = config
 
     if config is not None:
@@ -346,9 +325,7 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
         return _reshape_output(out_flat, shape, dim, keepdim)
 
     if n <= 64:
-        prod_kernel_dim.cache[key] = triton.Config(
-            {"BLOCK_M": 8, "BLOCK_N": 64}, num_warps=2, num_stages=1
-        )
+        prod_kernel_dim.cache[key] = triton.Config({"BLOCK_M": 8, "BLOCK_N": 64}, num_warps=2, num_stages=1)
 
     grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]),)
     with torch_device_fn.device(inp.device):

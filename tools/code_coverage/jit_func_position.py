@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import argparse
 import ast
 import logging
@@ -65,21 +51,14 @@ class DecoratorFinder(ast.NodeVisitor):
             if hasattr(stmt, "lineno"):
                 end_line = max(
                     end_line,
-                    stmt.lineno
-                    + (
-                        stmt.end_lineno - stmt.lineno
-                        if hasattr(stmt, "end_lineno")
-                        else 0
-                    ),
+                    stmt.lineno + (stmt.end_lineno - stmt.lineno if hasattr(stmt, "end_lineno") else 0),
                 )
         return end_line
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Process a list of arguments.")
-    parser.add_argument(
-        "files", nargs="+", help="List of files or arguments to process"
-    )
+    parser.add_argument("files", nargs="+", help="List of files or arguments to process")
     args = parser.parse_args()
 
     for filename in args.files:
@@ -99,7 +78,5 @@ if __name__ == "__main__":
             print(filename)
             for item in finder.functions_with_decorator:
                 logging.debug(item)
-                logging.debug(
-                    f"{filename} {item['name']}  {item['start_line']}:{item['end_line']}"
-                )
+                logging.debug(f"{filename} {item['name']}  {item['start_line']}:{item['end_line']}")
                 print(f"--- {item['start_line']} : {item['end_line']}")

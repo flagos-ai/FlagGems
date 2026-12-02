@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -40,9 +26,7 @@ def rms_norm_kernel(
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
 ):
-    if tl.constexpr(in_ptr.dtype.element_ty == tl.float16) | tl.constexpr(
-        in_ptr.dtype.element_ty == tl.bfloat16
-    ):
+    if tl.constexpr(in_ptr.dtype.element_ty == tl.float16) or tl.constexpr(in_ptr.dtype.element_ty == tl.bfloat16):
         cdtype = tl.float32
     else:
         cdtype = in_ptr.dtype.element_ty
@@ -162,7 +146,7 @@ def rms_norm_grad_dw_kernel(
 
 
 def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
-    logger.debug("GEMS_ENFLAME RMS_NORM")
+    logger.debug("GEMS RMS_NORM FORWARD")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
@@ -180,7 +164,7 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
 
 
 def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
-    logger.debug("GEMS_ENFLAME RMS_NORM_BACKWARD")
+    logger.debug("GEMS RMS_NORM BACKWARD")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
@@ -192,18 +176,14 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     dx = torch.empty_like(x)
 
     with torch_device_fn.device(x.device):
-        rms_norm_grad_dx_kernel[M,](
-            x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
-        )
+        rms_norm_grad_dx_kernel[M,](x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE)
 
     ROW_BLOCK_SIZE = 16
     COL_BLOCK_SIZE = 256
     row_block_num = triton.cdiv(M, ROW_BLOCK_SIZE)
     col_block_num = triton.cdiv(N, COL_BLOCK_SIZE)
 
-    partial_buffer = torch.empty(
-        (row_block_num, N), dtype=torch.float32, device=x.device
-    )
+    partial_buffer = torch.empty((row_block_num, N), dtype=torch.float32, device=x.device)
 
     with torch_device_fn.device(x.device):
         rms_norm_grad_dw_kernel[row_block_num, col_block_num](
@@ -220,11 +200,7 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
             ROW_BLOCK_SIZE,
             COL_BLOCK_SIZE,
         )
-        dw = (
-            torch.sum(partial_buffer, dim=0, dtype=torch.float32)
-            .to(x.dtype)
-            .reshape(-1)
-        )
+        dw = torch.sum(partial_buffer, dim=0, dtype=torch.float32).to(x.dtype).reshape(-1)
 
     return dx, dw
 

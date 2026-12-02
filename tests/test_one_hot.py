@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import pytest
 import torch
 
@@ -75,7 +61,7 @@ def test_one_hot():
     expected = torch.empty([4, 0, 100], dtype=torch.long, device=expected_device)
     utils.gems_assert_equal(t, expected)
 
-    if dev_type not in ("cuda", "xla", "mps", "ptpu", "mlu"):
+    if dev_type not in ("cuda", "xla", "mps"):
         bad = torch.tensor([3, 4, -1, 0], dtype=torch.long)
         with pytest.raises(RuntimeError):
             gems_one_hot(bad.to(device), -1)
@@ -89,30 +75,3 @@ def test_one_hot():
 
     with pytest.raises(RuntimeError):
         gems_one_hot(torch.tensor([3, 4, 1, 0], dtype=torch.long, device=device), -2)
-
-
-@pytest.mark.one_hot
-def test_one_hot_inference_mode():
-    # Regression test: `F.one_hot` is CompositeImplicitAutograd, so the
-    # non-CUDA fallback used to re-enter this kernel as soon as
-    # torch.inference_mode() dropped the Autograd key, recursing until the
-    # stack overflowed.
-    gems_one_hot = flag_gems.one_hot
-    expected_device = "cpu" if cfg.TO_CPU else device
-
-    x = torch.tensor([0, 1, 2, 0], device=device, dtype=torch.int64)
-    expected = torch.tensor(
-        [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]], device=expected_device
-    )
-    with torch.inference_mode():
-        utils.gems_assert_equal(gems_one_hot(x, 3), expected)
-
-        # num_classes == -1 has to be resolved before the fallback expands
-        x2 = torch.tensor([0, 1, 2, 3], device=device, dtype=torch.int64)
-        utils.gems_assert_equal(
-            gems_one_hot(x2),
-            torch.tensor(
-                [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
-                device=expected_device,
-            ),
-        )

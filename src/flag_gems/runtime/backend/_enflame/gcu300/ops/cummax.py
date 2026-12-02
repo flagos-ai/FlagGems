@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from typing import List, Tuple, Union
@@ -22,7 +8,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_min
 
 Tensor = torch.Tensor
@@ -32,9 +18,7 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def tl_cummax(input, index, axis=0):
-    return tl.associative_scan(
-        (input, index), axis, ext.maximum_with_index_tie_break_right
-    )
+    return tl.associative_scan((input, index), axis, tle.maximum_with_index_tie_break_right)
 
 
 @triton.jit
@@ -42,7 +26,7 @@ def tl_max_tie_break_right(input, index, axis=None, keep_dims=False):
     return tl.reduce(
         (input, index),
         axis,
-        ext.maximum_with_index_tie_break_right,
+        tle.maximum_with_index_tie_break_right,
         keep_dims=keep_dims,
     )
 
@@ -73,9 +57,7 @@ def add_base_max_kernel(
         last_part_max_index_via_max = tl.load(partial_max_indices_ptrs)
 
         final_vals = tl.maximum(out_vals, last_part_max_via_max)
-        final_indices = tl.where(
-            out_vals >= last_part_max_via_max, out_indices, last_part_max_index_via_max
-        )
+        final_indices = tl.where(out_vals >= last_part_max_via_max, out_indices, last_part_max_index_via_max)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 
@@ -101,10 +83,9 @@ def scan_part_max_kernel(
     min_value = get_dtype_min(inp.type.element_ty)
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        | tl.constexpr(inp_vals.dtype.is_uint64())
-    ) | tl.constexpr(inp_vals.dtype.is_fp64()):
+    if (tl.constexpr(inp_vals.dtype.is_int64()) or tl.constexpr(inp_vals.dtype.is_uint64())) or tl.constexpr(
+        inp_vals.dtype.is_fp64()
+    ):
         inp_vals = inp_vals
     elif tl.constexpr(inp_vals.dtype.is_int()):
         inp_vals = inp_vals.to(tl.int32)
@@ -119,9 +100,7 @@ def scan_part_max_kernel(
 
     if tl.constexpr(NEED_PARTIAL):
         # tl.max do not support max_indices_tie_break_right
-        part_max_via_max, part_max_indices_via_max = tl_max_tie_break_right(
-            inp_vals, in_indices_vals, axis=0
-        )
+        part_max_via_max, part_max_indices_via_max = tl_max_tie_break_right(inp_vals, in_indices_vals, axis=0)
 
     out_ptrs = out + offset
     tl.store(out_ptrs, result, mask=mask)
@@ -146,9 +125,7 @@ def scan_then_fan_col(inp, out, out_indices, n_ele, dtype, use_out_indices=False
     need_partial = True if part_num >= 2 else False
     if need_partial:
         partial_max = torch.empty(part_num, dtype=dtype, device=inp.device)
-        partial_max_indices = torch.empty(
-            part_num, dtype=torch.int64, device=inp.device
-        )
+        partial_max_indices = torch.empty(part_num, dtype=torch.int64, device=inp.device)
     else:
         partial_max = None
         partial_max_indices = None
@@ -178,9 +155,7 @@ def scan_then_fan_col(inp, out, out_indices, n_ele, dtype, use_out_indices=False
             use_out_indices=True,
         )
         with torch_device_fn.device(inp.device):
-            add_base_max_kernel[grid](
-                out, out_indices, partial_max, partial_max_indices, n_ele, BLOCK_SIZE
-            )
+            add_base_max_kernel[grid](out, out_indices, partial_max, partial_max_indices, n_ele, BLOCK_SIZE)
 
 
 @libentry()
@@ -215,10 +190,9 @@ def scan_part_max_abc_kernel(
     inp_ptrs = inp + offset
     min_value = get_dtype_min(inp.type.element_ty)
     inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        | tl.constexpr(inp_vals.dtype.is_uint64())
-    ) | tl.constexpr(inp_vals.dtype.is_fp64()):
+    if (tl.constexpr(inp_vals.dtype.is_int64()) or tl.constexpr(inp_vals.dtype.is_uint64())) or tl.constexpr(
+        inp_vals.dtype.is_fp64()
+    ):
         inp_vals = inp_vals
     elif tl.constexpr(inp_vals.dtype.is_int()):
         inp_vals = inp_vals.to(tl.int32)
@@ -233,9 +207,7 @@ def scan_part_max_abc_kernel(
 
     if tl.constexpr(NEED_PARTIAL):
         # tl.max do not support max_indices_tie_break_right
-        part_max_via_max, part_max_indices_via_max = tl_max_tie_break_right(
-            inp_vals, in_indices_vals, axis=0
-        )
+        part_max_via_max, part_max_indices_via_max = tl_max_tie_break_right(inp_vals, in_indices_vals, axis=0)
 
     out_ptrs = out + offset
     tl.store(out_ptrs, result, mask=mask)
@@ -289,9 +261,7 @@ def add_base_max_abc_kernel(
         last_part_max_index_via_max = tl.load(partial_max_index_ptrs)
 
         final_vals = tl.maximum(out_vals, last_part_max_via_max)
-        final_indices = tl.where(
-            out_vals >= last_part_max_via_max, out_indices, last_part_max_index_via_max
-        )
+        final_indices = tl.where(out_vals >= last_part_max_via_max, out_indices, last_part_max_index_via_max)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 
@@ -305,9 +275,7 @@ def scan_then_fan(inp, out, out_indices, A, B, C, dtype, use_out_indices=False):
     need_partial = True if part_num >= 2 else False
     if need_partial:
         partial_max = torch.empty(A, part_num, C, dtype=dtype, device=inp.device)
-        partial_max_indices = torch.empty(
-            A, part_num, C, dtype=torch.int64, device=inp.device
-        )
+        partial_max_indices = torch.empty(A, part_num, C, dtype=torch.int64, device=inp.device)
     else:
         partial_max = None
         partial_max_indices = None
@@ -384,10 +352,9 @@ def scan_part_max_abc_loop_kernel(
         offset = ac_offset + b_idx * C
 
         inp_vals = tl.load(inp + offset, mask=mask, other=min_value)
-        if (
-            tl.constexpr(inp_vals.dtype.is_int64())
-            | tl.constexpr(inp_vals.dtype.is_uint64())
-        ) | tl.constexpr(inp_vals.dtype.is_fp64()):
+        if (tl.constexpr(inp_vals.dtype.is_int64()) or tl.constexpr(inp_vals.dtype.is_uint64())) or tl.constexpr(
+            inp_vals.dtype.is_fp64()
+        ):
             vals = inp_vals
         elif tl.constexpr(inp_vals.dtype.is_int()):
             vals = inp_vals.to(tl.int32)
@@ -403,9 +370,7 @@ def scan_part_max_abc_loop_kernel(
         prev_max_val_idx_b = tl.broadcast_to(prev_max_val_idx, (BLOCK_SIZE,))
 
         # update result from prev val and idx
-        cummax_indices = tl.where(
-            result >= prev_max_val_b, cummax_indices, prev_max_val_idx_b
-        )
+        cummax_indices = tl.where(result >= prev_max_val_b, cummax_indices, prev_max_val_idx_b)
         result = tl.maximum(result, prev_max_val_b)
 
         # update global max val and idx
@@ -443,7 +408,7 @@ def cummax(
     *,
     out: Union[Tensor, Tuple[Tensor, ...], List[Tensor], None] = None,
 ) -> torch.return_types.cummax:
-    logger.debug("GEMS_ENFLAME CUMMAX")
+    logger.debug("GEMS cummax")
     assert dim >= -input.ndim and dim < input.ndim, "Invalid dim"
     shape = input.shape
     dim = dim % input.ndim

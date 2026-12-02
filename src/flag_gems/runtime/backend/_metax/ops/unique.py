@@ -1,28 +1,10 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-import logging
-
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.libentry import libentry
-
-logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -107,8 +89,8 @@ def output_counts_flat_kernel(
     tiles_per_cta: int,
     tile_size: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -168,8 +150,8 @@ def quick_output_flat_kernel(
     tiles_per_cta: int,
     tile_size: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -224,9 +206,7 @@ def local_quick_unique_flat_impl(
         )
     else:
         # local_unique: scatter_(to=cumsum, sorted_data)
-        tl.store(
-            local_unique_ptr + (offset + local_unique_offset), a, mask=local_unique_mask
-        )
+        tl.store(local_unique_ptr + (offset + local_unique_offset), a, mask=local_unique_mask)
 
     # tile_sum
     tile_sum_mask = (r == tile_size - 1) & (global_pid < global_ctas_num)
@@ -247,8 +227,8 @@ def local_quick_unique_flat_kernel(
     tile_size: tl.constexpr,
     return_counts: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -287,12 +267,7 @@ def global_quick_unique_flat_impl(
 
     # load tile_sum
     p = tl.arange(0, next_power_global_ctas_num)
-    pre_tile_sum_mask = (
-        (p >= global_pid - ctas_num)
-        & (p < global_pid)
-        & (p >= 0)
-        & (p < global_ctas_num)
-    )
+    pre_tile_sum_mask = (p >= global_pid - ctas_num) & (p < global_pid) & (p >= 0) & (p < global_ctas_num)
     pre_tile_sum = tl.load(tile_sum_ptr + p, mask=pre_tile_sum_mask, other=0)
     cur_tile_sum_mask = global_pid < global_ctas_num
     cur_tile_sum = tl.load(tile_sum_ptr + global_pid, mask=cur_tile_sum_mask)
@@ -335,8 +310,8 @@ def global_quick_unique_flat_kernel(
     one_tile_per_cta: tl.constexpr,
     return_counts: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     if one_tile_per_cta:  # monolitic kernel style
         global_quick_unique_flat_impl(
             pid,
@@ -380,14 +355,12 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
     tile_size = min(8192, next_power_num_tasks)
     global_ctas_num = triton.cdiv(num_tasks, tile_size)
     if global_ctas_num <= 8192:
-        tile_size = max(
-            32, min(triton.next_power_of_2(global_ctas_num), next_power_num_tasks)
-        )
+        tile_size = max(32, min(triton.next_power_of_2(global_ctas_num), next_power_num_tasks))
         global_ctas_num = triton.cdiv(num_tasks, tile_size)
     next_power_global_ctas_num = triton.next_power_of_2(global_ctas_num)
     ctas_num = global_ctas_num if global_ctas_num < 65536 else 2048
     tiles_per_cta = triton.cdiv(num_tasks, tile_size * ctas_num)
-    num_warps = 8  # MetaX C550: max 512 threads = 8 warps × 64
+    num_warps = 8 if tiles_per_cta == 1 else 16  # maca support up to 16
     grid = (ctas_num, 1, 1)
 
     # allocate tensor
@@ -400,9 +373,7 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
         origin_idx = None
         idx = None
         counts = None
-    tile_sum = torch.empty(
-        (global_ctas_num,), dtype=torch.int64, device=sorted_data.device
-    )
+    tile_sum = torch.empty((global_ctas_num,), dtype=torch.int64, device=sorted_data.device)
     data_out = None
     if not return_counts:
         data_out = torch.empty_like(sorted_data)
@@ -439,9 +410,7 @@ def sorted_quick_unique_flat(sorted_data: torch.Tensor, return_counts: bool):
         )
         out_size = tile_sum[-1].item()
         if return_counts:
-            data_out = torch.empty(
-                (out_size,), dtype=sorted_data.dtype, device=sorted_data.device
-            )
+            data_out = torch.empty((out_size,), dtype=sorted_data.dtype, device=sorted_data.device)
             idx = idx[:out_size]
             counts = origin_idx[:out_size]
             quick_output_flat_kernel[grid](
@@ -504,8 +473,8 @@ def local_ne_flat_kernel(
     tiles_per_cta: int,
     tile_size: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -549,12 +518,7 @@ def global_cumsum_flat_impl(
 
     # load tile_sum
     p = tl.arange(0, next_power_global_ctas_num)
-    pre_tile_sum_mask = (
-        (p >= global_pid - ctas_num)
-        & (p < global_pid)
-        & (p >= 0)
-        & (p < global_ctas_num)
-    )
+    pre_tile_sum_mask = (p >= global_pid - ctas_num) & (p < global_pid) & (p >= 0) & (p < global_ctas_num)
     pre_tile_sum = tl.load(tile_sum_ptr + p, mask=pre_tile_sum_mask, other=0)
 
     # cumsum
@@ -608,8 +572,8 @@ def global_cumsum_flat_kernel(
     one_tile_per_cta: tl.constexpr,
     return_counts: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     if one_tile_per_cta:  # monolitic kernel style
         global_cumsum_flat_impl(
             pid,
@@ -651,9 +615,7 @@ def global_cumsum_flat_kernel(
             )
 
 
-def sorted_indices_unique_flat(
-    sorted_data: torch.Tensor, sorted_indices: torch.Tensor, return_counts: bool
-):
+def sorted_indices_unique_flat(sorted_data: torch.Tensor, sorted_indices: torch.Tensor, return_counts: bool):
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
     tile_size = min(8192, next_power_num_tasks)
@@ -668,14 +630,12 @@ def sorted_indices_unique_flat(
     next_power_global_ctas_num = triton.next_power_of_2(global_ctas_num)
     ctas_num = global_ctas_num if global_ctas_num < 32768 else 8192
     tiles_per_cta = triton.cdiv(num_tasks, tile_size * ctas_num)
-    num_warps = 8  # MetaX C550: max 512 threads = 8 warps × 64
+    num_warps = 8 if tiles_per_cta == 1 else 16  # maca support up to 16
     grid = (ctas_num, 1, 1)
 
     # allocate tensor
     ne_result = torch.empty_like(sorted_data, dtype=torch.bool)
-    tile_sum = torch.empty(
-        (global_ctas_num,), dtype=torch.int64, device=sorted_data.device
-    )
+    tile_sum = torch.empty((global_ctas_num,), dtype=torch.int64, device=sorted_data.device)
     data_out = torch.empty_like(sorted_data)
     inverse_indices = torch.empty_like(sorted_data, dtype=torch.int64)
     idx = None
@@ -790,7 +750,6 @@ def _unique2(
     return_inverse: bool = False,
     return_counts: bool = False,
 ):
-    logger.debug("GEMS_METAX _UNIQUE2")
     if in0.numel() <= 8192:
         sorted_data, sorted_indices = torch.sort(in0.ravel())
         data_out, inverse_indices, counts = simple_unique_flat(
@@ -798,14 +757,10 @@ def _unique2(
         )
     elif return_inverse:
         sorted_data, sorted_indices = torch.sort(in0.ravel())
-        data_out, inverse_indices, counts = sorted_indices_unique_flat(
-            sorted_data, sorted_indices, return_counts
-        )
+        data_out, inverse_indices, counts = sorted_indices_unique_flat(sorted_data, sorted_indices, return_counts)
     else:
         sorted_data, _ = torch.sort(in0.ravel())
-        data_out, inverse_indices, counts = sorted_quick_unique_flat(
-            sorted_data, return_counts
-        )
+        data_out, inverse_indices, counts = sorted_quick_unique_flat(sorted_data, return_counts)
     return (
         data_out,
         inverse_indices if inverse_indices is None else inverse_indices.view_as(in0),

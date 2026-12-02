@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 import triton.language as tl
@@ -42,17 +28,13 @@ def cos_(*args, **kwargs):
     elif "input" in kwargs and isinstance(kwargs["input"], torch.Tensor):
         x = kwargs["input"]
     else:
-        raise TypeError(
-            "cos_ expects a single Tensor argument (positional or keyword 'input')."
-        )
+        raise TypeError("cos_ expects a single Tensor argument (positional or keyword 'input').")
 
     # Fallback to PyTorch for unsupported cases
     if (
         (not x.is_cuda)
         or (not x.is_contiguous())
-        or (
-            x.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-        )
+        or (x.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64))
     ):
         return torch.cos_(x)
 

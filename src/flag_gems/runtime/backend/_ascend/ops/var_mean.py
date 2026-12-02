@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -20,11 +6,10 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import dim_compress, libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
 
 
 @triton.jit
@@ -52,7 +37,7 @@ def var_mean_welford_kernel(
     BLOCK_N: tl.constexpr,
 ):
     # Map the program id to the row of X it should compute.
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = tle.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Var = Var + pid
     Mean = Mean + pid
@@ -91,9 +76,7 @@ def var_mean_welford_kernel(
 
     # 计算每个局部统计量对总体方差的贡献
     # 这是 Welford 算法的并行化版本
-    local_var_contrib = _acc + _count * (_mean - mean_expanded) * (
-        _mean - mean_expanded
-    )
+    local_var_contrib = _acc + _count * (_mean - mean_expanded) * (_mean - mean_expanded)
     acc = tl.sum(local_var_contrib, axis=1)  # shape: (BLOCK_M,)
 
     var = acc / (N - correction)
@@ -119,7 +102,7 @@ def var_mean_welford_kernel_simple(
     BLOCK_N: tl.constexpr,
 ):
     # 程序ID映射
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = tle.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Var = Var + pid
     Mean = Mean + pid
@@ -142,9 +125,7 @@ def var_mean_welford_kernel_simple(
                     col_mask = cols < N
 
                     # 加载数据
-                    x_vals = tl.load(X + row * N + cols, col_mask, other=0.0).to(
-                        tl.float32
-                    )
+                    x_vals = tl.load(X + row * N + cols, col_mask, other=0.0).to(tl.float32)
 
                     # 对块内每个有效元素进行在线更新
                     for i in range(BLOCK_N):
@@ -176,7 +157,7 @@ def var_mean_kernel_1(
     BLOCK_N: tl.constexpr,
 ):
     # Map the program id to the row of X it should compute.
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
 
     X = X + offset
@@ -197,7 +178,7 @@ def var_mean_kernel_1(
 
 
 @libentry()
-@triton.heuristics(_hcu.HEURISTICS_CONFIGS["var_mean"])
+@triton.heuristics(runtime.get_heuristic_config("var_mean"))
 @triton.jit(do_not_specialize=["correction"])
 def var_mean_kernel_2(
     Acc,
@@ -240,7 +221,7 @@ def var_mean_kernel_2(
 
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ASCEND VAR_MEAN")
+    logger.debug("GEMS_ASCEND VAR MEAN")
     if correction is None:
         correction = 1.0
 
@@ -258,9 +239,7 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
 
         with torch_device_fn.device(x.device):
             var_mean_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
-            var_mean_kernel_2[(1,)](
-                acc, average, count, var, mean, N, correction, BLOCK_NUM
-            )
+            var_mean_kernel_2[(1,)](acc, average, count, var, mean, N, correction, BLOCK_NUM)
     else:
         shape = list(x.shape)
         dim = [d % x.ndim for d in dim]

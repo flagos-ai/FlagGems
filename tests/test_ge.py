@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import pytest
 import torch
 
@@ -30,7 +16,8 @@ def test_ge(shape, dtype):
     ref_inp2 = utils.to_reference(inp2)
 
     ref_out = torch.ge(ref_inp1, ref_inp2)
-    res_out = flag_gems.ge(inp1, inp2)
+    with flag_gems.use_gems():
+        res_out = torch.ge(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -44,6 +31,7 @@ def test_ge_scalar(shape, dtype):
     ref_inp1 = utils.to_reference(inp1)
 
     ref_out = torch.ge(ref_inp1, inp2)
-    res_out = flag_gems.ge_scalar(inp1, inp2)
+    with flag_gems.use_gems():
+        res_out = torch.ge(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)

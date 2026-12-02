@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -100,12 +86,10 @@ def argmax_kernel(
         for start_n in range(0, N, BLOCK_N):
             n_offset = start_n + tl.arange(0, BLOCK_N)
             offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-            mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+            mask = m_offset[:, None] < M and n_offset[None, :] < N
             inp_ptrs = inp + offset
             inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-            local_max, local_argmax = tl.max(
-                inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
-            )
+            local_max, local_argmax = tl.max(inp_vals, 1, return_indices=True, return_indices_tie_break_left=True)
             # if return indices is not supported, call a tl.argmax in addition
             # local_argmax = tl.argmax(inp_vals, 1)
             update = local_max > max_values
@@ -119,7 +103,7 @@ def argmax_kernel(
 
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME ARGMAX")
+    logger.debug("GEMS ARGMAX")
     if dim is None:
         M = inp.numel()
         if dtype is None:
@@ -158,9 +142,7 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                 out_shape[dim] = 1
             else:
                 del out_shape[dim]
-            return torch.zeros(out_shape, dtype=torch.int32, device=inp.device).to(
-                torch.int64
-            )
+            return torch.zeros(out_shape, dtype=torch.int32, device=inp.device).to(torch.int64)
         N = shape[dim]
         M = math.prod(shape[:dim])
         K = inp.numel() // M // N

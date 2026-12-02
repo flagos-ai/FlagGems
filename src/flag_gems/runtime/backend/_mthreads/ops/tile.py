@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -19,10 +5,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.libentry import libentry
 
 logger = logging.getLogger(__name__)
+
+_FALLBACK_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeImplicitAutograd)
 
 
 @libentry()
@@ -54,8 +42,8 @@ def tile_kernel_2d(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    pid_n = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_n = tle.program_id(1)
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -69,9 +57,7 @@ def tile_kernel_2d(
     inp_offs_n = offs_n % inp_shape1
 
     # Load from input
-    inp_ptrs = (
-        inp_ptr + inp_offs_m[:, None] * inp_stride0 + inp_offs_n[None, :] * inp_stride1
-    )
+    inp_ptrs = inp_ptr + inp_offs_m[:, None] * inp_stride0 + inp_offs_n[None, :] * inp_stride1
     data = tl.load(inp_ptrs, mask=mask, other=0.0)
 
     # Store to output
@@ -99,7 +85,7 @@ def tile_kernel_1d(
     out_shape0,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < out_shape0
 
@@ -143,8 +129,8 @@ def tile_kernel_3d(
     BLOCK_K: tl.constexpr,
 ):
     """Process 3D tile: one program handles one (m, n_block, k_block)"""
-    pid_m = ext.program_id(0)
-    pid_nk = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_nk = tle.program_id(1)
 
     num_k_blocks = tl.cdiv(out_shape2, BLOCK_K)
     pid_n = pid_nk // num_k_blocks
@@ -166,20 +152,10 @@ def tile_kernel_3d(
     inp_n = offs_n % inp_shape1
     inp_k = offs_k % inp_shape2
 
-    inp_ptrs = (
-        inp_ptr
-        + inp_m * inp_stride0
-        + inp_n[:, None] * inp_stride1
-        + inp_k[None, :] * inp_stride2
-    )
+    inp_ptrs = inp_ptr + inp_m * inp_stride0 + inp_n[:, None] * inp_stride1 + inp_k[None, :] * inp_stride2
     data = tl.load(inp_ptrs, mask=mask, other=0.0)
 
-    out_ptrs = (
-        out_ptr
-        + m_idx * out_stride0
-        + offs_n[:, None] * out_stride1
-        + offs_k[None, :] * out_stride2
-    )
+    out_ptrs = out_ptr + m_idx * out_stride0 + offs_n[:, None] * out_stride1 + offs_k[None, :] * out_stride2
     tl.store(out_ptrs, data, mask=mask)
 
 
@@ -219,8 +195,8 @@ def tile_kernel_4d(
     BLOCK_L: tl.constexpr,
 ):
     """Process 4D tile: one program handles one (m, n, k_block, l_block)"""
-    pid_mn = ext.program_id(0)
-    pid_kl = ext.program_id(1)
+    pid_mn = tle.program_id(0)
+    pid_kl = tle.program_id(1)
 
     num_l_blocks = tl.cdiv(out_shape3, BLOCK_L)
     pid_k = pid_kl // num_l_blocks
@@ -295,8 +271,8 @@ def tile_kernel_nd_flat(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Generic N-D tile kernel (up to 5D) using flat indexing with modulo"""
-    pid = ext.program_id(0)
-    num_ctas = ext.num_programs(0)
+    pid = tle.program_id(0)
+    num_ctas = tle.num_programs(0)
 
     for idx in range(pid * BLOCK_SIZE, num_tasks, num_ctas * BLOCK_SIZE):
         offs = idx + tl.arange(0, BLOCK_SIZE)
@@ -360,7 +336,10 @@ def tile_kernel_nd_flat(
 
 
 def tile(inp: torch.Tensor, dims) -> torch.Tensor:
-    logger.debug("GEMS_MTHREADS TILE")
+    logger.debug("GEMS TILE")
+    if torch.is_grad_enabled():
+        return torch.ops.aten.tile.default.redispatch(_FALLBACK_KEYSET, inp, dims)
+
     in0_rank = inp.dim()
     dims_rank = len(dims)
     in0_shape = list(inp.shape)
@@ -432,8 +411,7 @@ def tile(inp: torch.Tensor, dims) -> torch.Tensor:
             # 3D case
             grid = lambda META: (
                 out_shape[0],
-                triton.cdiv(out_shape[1], META["BLOCK_N"])
-                * triton.cdiv(out_shape[2], META["BLOCK_K"]),
+                triton.cdiv(out_shape[1], META["BLOCK_N"]) * triton.cdiv(out_shape[2], META["BLOCK_K"]),
             )
             tile_kernel_3d[grid](
                 inp,
@@ -456,8 +434,7 @@ def tile(inp: torch.Tensor, dims) -> torch.Tensor:
             num_mn = out_shape[0] * out_shape[1]
             grid = lambda META: (
                 num_mn,
-                triton.cdiv(out_shape[2], META["BLOCK_K"])
-                * triton.cdiv(out_shape[3], META["BLOCK_L"]),
+                triton.cdiv(out_shape[2], META["BLOCK_K"]) * triton.cdiv(out_shape[3], META["BLOCK_L"]),
             )
             tile_kernel_4d[grid](
                 inp,

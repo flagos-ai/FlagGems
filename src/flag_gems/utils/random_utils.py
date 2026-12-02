@@ -1,25 +1,9 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 import triton.language as tl
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
-
-_SPACEMIT_CPU_GENERATOR = None
 
 try:
     uint_to_uniform_float = tl.uint_to_uniform_float
@@ -38,9 +22,7 @@ except AttributeError:
             x = x.to(tl.int32, bitcast=True)
             scale = 4.6566127342e-10
         else:
-            tl.static_assert(
-                tl.constexpr(x.dtype == tl.uint64) or tl.constexpr(x.dtype == tl.int64)
-            )
+            tl.static_assert(tl.constexpr(x.dtype == tl.uint64) or tl.constexpr(x.dtype == tl.int64))
             x = x.to(tl.int64, bitcast=True)
             scale = 1.0842020432385337e-19
         x = tl.where(x < 0, -x - 1, x)
@@ -52,25 +34,13 @@ except AttributeError:
 # It returns the current state of the default Philox RNG in seed and offset and
 # updates the next offset by adding `increment`.
 def philox_backend_seed_offset(increment, generator=None):
-    global _SPACEMIT_CPU_GENERATOR
-
     if generator is None:
         device = torch_device_fn.current_device()
-        # SPACEMIT uses CPU generator
-        if flag_gems.vendor_name == "spacemit":
-            if _SPACEMIT_CPU_GENERATOR is None:
-                _SPACEMIT_CPU_GENERATOR = torch.Generator(device="cpu")
-            generator = _SPACEMIT_CPU_GENERATOR
-        else:
-            generator = torch_device_fn.default_generators[device]
+        generator = torch_device_fn.default_generators[device]
     state_copy = generator.get_state()
     # TODO[kunlunxin]: we will upgrade torch version in 2025.04
     if flag_gems.vendor_name in ("kunlunxin", "aipu"):
         c0, c1 = state_copy.view(torch.int64)[-2], state_copy.view(torch.int64)[-1]
-    elif flag_gems.vendor_name == "spacemit":
-        state_view = state_copy.view(torch.int64)
-        c0 = state_view[-2].item()
-        c1 = state_view[-1].item()
     else:
         c0, c1 = state_copy.view(torch.int64)
 
@@ -83,26 +53,13 @@ def philox_backend_seed_offset(increment, generator=None):
 
 
 def set_philox_state(seed, offset, device=None):
-    global _SPACEMIT_CPU_GENERATOR
     assert offset % 4 == 0
-    if flag_gems.vendor_name == "spacemit":
-        if _SPACEMIT_CPU_GENERATOR is None:
-            _SPACEMIT_CPU_GENERATOR = torch.Generator(device="cpu")
-        gen = _SPACEMIT_CPU_GENERATOR
-        # CPU mt19937 state: write seed/offset into the last two int64 slots
-        # (matching the read positions in philox_backend_seed_offset)
-        state_copy = gen.get_state()
-        state_view = state_copy.view(torch.int64)
-        state_view[-2] = seed
-        state_view[-1] = offset
-        gen.set_state(state_copy)
-    else:
-        device = device or torch_device_fn.current_device()
-        gen = torch_device_fn.default_generators[device]
-        state_copy = gen.get_state()
-        state_copy.view(torch.int64)[0] = seed
-        state_copy.view(torch.int64)[1] = offset
-        gen.set_state(state_copy)
+    device = device or torch_device_fn.current_device()
+    gen = torch_device_fn.default_generators[device]
+    state_copy = gen.get_state()
+    state_copy.view(torch.int64)[0] = seed
+    state_copy.view(torch.int64)[1] = offset
+    gen.set_state(state_copy)
     return
 
 

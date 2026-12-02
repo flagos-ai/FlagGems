@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import builtins
 import logging
 import math
@@ -23,10 +9,10 @@ import triton.language as tl
 from flag_gems.ops.amax import amax as base_amax
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_min
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}')
 
 AMAX_REDUCTION_CONFIGS = [
     triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=1),
@@ -71,7 +57,7 @@ def amax_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < M
     min_value = get_dtype_min(inp.type.element_ty)
@@ -100,7 +86,7 @@ def amax_kernel_small(
     STRIDE_REDUCE,
     BLOCK_N: tl.constexpr,
 ):
-    row = ext.program_id(0)
+    row = tle.program_id(0)
     row_mask = row < M
     cols = tl.arange(0, BLOCK_N)
     col_mask = cols < N
@@ -112,9 +98,7 @@ def amax_kernel_small(
     dtype = inp.type.element_ty
     acc_type = tl.float32 if (dtype is tl.float16 or dtype is tl.bfloat16) else dtype
     min_value = get_dtype_min(dtype)
-    vals = tl.load(inp + offsets, mask=row_mask & col_mask, other=min_value).to(
-        acc_type
-    )
+    vals = tl.load(inp + offsets, mask=row_mask & col_mask, other=min_value).to(acc_type)
     row_max = tl.max(vals, axis=0)
     tl.store(out_value + row, row_max, mask=row_mask)
 
@@ -139,7 +123,7 @@ def amax_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = rows.to(tl.int64)
     row_mask = rows < M
@@ -196,12 +180,8 @@ def amax(inp, dim=None, keepdim=False):
         num_warps_mid = builtins.min(8, builtins.max(1, block_mid // 128))
 
         with torch_device_fn.device(inp.device):
-            amax_kernel_1[(mid_size, 1, 1)](
-                inp, mid, M, block_size, num_warps=num_warps_block, num_stages=2
-            )
-            amax_kernel_2[(1, 1, 1)](
-                mid, out, mid_size, block_mid, num_warps=num_warps_mid, num_stages=2
-            )
+            amax_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size, num_warps=num_warps_block, num_stages=2)
+            amax_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, num_warps=num_warps_mid, num_stages=2)
         return out
     else:
         # Dimension-specific reduction

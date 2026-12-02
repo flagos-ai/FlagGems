@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 
@@ -137,9 +123,7 @@ def randn_heur_num_warps(args):
 
 def softmax_heur_tile_k(args):
     MAX_TILE_K = 8192
-    NUM_SMS = torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+    NUM_SMS = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     tile_k = 1
     upper_bound = min(args["K"], MAX_TILE_K)
     while tile_k <= upper_bound:
@@ -303,16 +287,6 @@ HEURISTICS_CONFIGS = {
     "softmax_backward_inner": {
         "TILE_M": softmax_heur_tile_m,
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
-    },
-    "layer_norm_backward_fused": {
-        "MIN_ELEMENTS": lambda args: (
-            16 * 1024 * 1024 if args["IS_LOW_PRECISION"] else 1024 * 1024
-        ),
-        "MAX_RESIDENT_N": lambda _args: 512,
-        "TILE_ELEMENTS": lambda args: (512 if args["IS_LOW_PRECISION"] else 4096),
-        "MAX_BLOCK_M": lambda _args: 256,
-        "PROGRAM_WAVES": lambda args: 8 if args["IS_LOW_PRECISION"] else 1,
-        "DIRECT_LOWP_ATOMIC": lambda _args: False,
     },
     "uniform": {
         "BLOCK": uniform_heur_block,

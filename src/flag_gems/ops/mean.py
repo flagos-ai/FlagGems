@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from functools import reduce
@@ -23,8 +9,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
-from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -38,14 +23,12 @@ def mean_kernel_1(
     BLOCK_SIZE: tl.constexpr,
 ):
     # accumulation dtype
-    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(
-        inp.dtype.element_ty == tl.bfloat16
-    ):
+    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(inp.dtype.element_ty == tl.bfloat16):
         cdtype = tl.float32
     else:
         cdtype = inp.dtype.element_ty
 
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
@@ -59,9 +42,7 @@ def mean_kernel_1(
 @libentry()
 @triton.jit
 def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_MID: tl.constexpr):
-    if tl.constexpr(mid.dtype.element_ty == tl.float16) or tl.constexpr(
-        mid.dtype.element_ty == tl.bfloat16
-    ):
+    if tl.constexpr(mid.dtype.element_ty == tl.float16) or tl.constexpr(mid.dtype.element_ty == tl.bfloat16):
         cdtype = tl.float32
     else:
         cdtype = mid.dtype.element_ty
@@ -76,33 +57,12 @@ def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_MID: tl.constexpr):
     tl.store(out, mean_val)
 
 
-def _mean_dtype(inp, dtype):
-    if dtype is None:
-        dtype = inp.dtype
-        if not (dtype.is_floating_point or dtype.is_complex):
-            raise RuntimeError(
-                "mean(): could not infer output dtype. Input dtype must be either "
-                f"a floating point or complex dtype. Got: {dtype}"
-            )
-    elif not (dtype.is_floating_point or dtype.is_complex):
-        raise RuntimeError(
-            "mean(): could not infer output dtype. Optional dtype must be either "
-            f"a floating point or complex dtype. Got: {dtype}"
-        )
-    return dtype
-
-
 def mean(inp, *, dtype=None):
     logger.debug("GEMS MEAN")
-    M = inp.numel()
-    dtype = _mean_dtype(inp, dtype)
-
-    if M == 0:
-        out = torch.empty([], dtype=dtype, device=inp.device)
-        out.fill_(float("nan"))
-        return out
-
     inp = inp.contiguous()
+    M = inp.numel()
+    if dtype is None:
+        dtype = inp.dtype
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
@@ -129,25 +89,19 @@ def mean_dim_kernel_non_inner_vec(
 ):
     # Determine accumulation and load behavior
     input_dtype = input_ptr.dtype.element_ty
-    if tl.constexpr(input_dtype == tl.float16) or tl.constexpr(
-        input_dtype == tl.bfloat16
-    ):
+    if tl.constexpr(input_dtype == tl.float16) or tl.constexpr(input_dtype == tl.bfloat16):
         ACC_DTYPE = tl.float32
         # VEC_SIZE should be 4 or 8 for vectorization
     else:
         ACC_DTYPE = input_dtype
         # VEC_SIZE = 1 for FP32
 
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
 
     # Each thread handles VEC_SIZE consecutive elements
     k_base = pid_k * BLOCK_SIZE_K * VEC_SIZE
-    k_offsets = (
-        k_base
-        + tl.arange(0, BLOCK_SIZE_K)[:, None] * VEC_SIZE
-        + tl.arange(0, VEC_SIZE)[None, :]
-    )
+    k_offsets = k_base + tl.arange(0, BLOCK_SIZE_K)[:, None] * VEC_SIZE + tl.arange(0, VEC_SIZE)[None, :]
     # Shape: [BLOCK_SIZE_K, VEC_SIZE]
     k_mask = k_offsets < K
 
@@ -190,8 +144,8 @@ def mean_dim_kernel_non_inner(
     else:
         cdtype = input_ptr.dtype.element_ty
 
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
 
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
@@ -241,7 +195,7 @@ def mean_dim_kernel_inner(
     else:
         cdtype = input_ptr.dtype.element_ty
 
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     if ONE_TILE_PER_CTA:
         n_offsets = tl.arange(0, TILE_N)
         inp_offset = pid_m * N + n_offsets
@@ -287,15 +241,13 @@ def mean_dim_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(
-        inp.dtype.element_ty == tl.bfloat16
-    ):
+    if tl.constexpr(inp.dtype.element_ty == tl.float16) or tl.constexpr(inp.dtype.element_ty == tl.bfloat16):
         cdtype = tl.float32
     else:
         cdtype = inp.dtype.element_ty
 
     # Map the program id to the row of inp it should compute.
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = tle.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     inp = inp + pid * N
     out = out + pid
     row_mask = pid < M
@@ -315,9 +267,13 @@ def mean_dim_kernel(
 
 def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     logger.debug("GEMS MEAN_DIM")
-    dtype = _mean_dtype(inp, dtype)
+    if dtype is None:
+        dtype = inp.dtype
+        if dtype is torch.bool:
+            inp = inp.to(torch.int64)
+            dtype = torch.int64
 
-    if dim == [] or dim == ():
+    if dim == []:
         # mean over all elements
         if not keepdim:
             return mean(inp, dtype=dtype)
@@ -334,9 +290,7 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
         try:
             dim = list(dim)
         except TypeError:
-            raise TypeError(
-                f"dim must be an int, iterable of ints, or [], got {type(dim)}"
-            )
+            raise TypeError(f"dim must be an int, iterable of ints, or [], got {type(dim)}")
 
     dim = [d % inp.ndim for d in dim]
     # -------------------------------------------------
@@ -346,19 +300,12 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
         N = inp.shape[dim0]  # reduction length
         # product of dims before dim0; use initializer 1 for empty slice
         M = reduce(lambda x, y: x * y, shape[:dim0], 1)
-        K = reduce(lambda x, y: x * y, shape[dim0 + 1 :], 1)
+        inp = inp.contiguous()
+        K = inp.numel() // M // N
         shape[dim0] = 1
         if out is None:
             out = torch.empty(shape, dtype=dtype, device=inp.device)
 
-        if M * K == 0:
-            return out if keepdim else out.squeeze(dim=dim0)
-
-        if N == 0:
-            out.fill_(float("nan"))
-            return out if keepdim else out.squeeze(dim=dim0)
-
-        inp = inp.contiguous()
         with torch_device_fn.device(inp.device):
             if K >= 1024:
                 input_dtype = inp.dtype
@@ -377,11 +324,7 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                     K,
                     BLOCK_SIZE_K=BLOCK_SIZE_K,
                     VEC_SIZE=VEC_SIZE,
-                    num_warps=(
-                        8
-                        if BLOCK_SIZE_K <= 128
-                        else min(16, get_codegen_config().max_num_warps_per_cta)
-                    ),
+                    num_warps=8 if BLOCK_SIZE_K <= 128 else 16,
                 )
             elif K > 1:
                 grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
@@ -404,22 +347,15 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
             out = out.squeeze(dim=dim0)
         return out
     else:
+        inp = dim_compress(inp, dim)
         N = 1
         for i in dim:
             N *= shape[i]
             shape[i] = 1
-        M = reduce(lambda x, y: x * y, shape, 1)
+        M = inp.numel() // N
         if out is None:
             out = torch.empty(shape, dtype=dtype, device=inp.device)
 
-        if M == 0:
-            return out if keepdim else out.squeeze(dim=dim)
-
-        if N == 0:
-            out.fill_(float("nan"))
-            return out if keepdim else out.squeeze(dim=dim)
-
-        inp = dim_compress(inp, dim)
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
         with torch_device_fn.device(inp.device):
             mean_dim_kernel[grid](inp, out, M, N)

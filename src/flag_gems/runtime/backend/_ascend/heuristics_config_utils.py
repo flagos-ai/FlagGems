@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import triton
 
 
@@ -21,6 +7,19 @@ def argmax_heur_block_m(args):
 
 def argmax_heur_block_n(args):
     return 100
+
+
+def argmax_heur_tile_k(args):
+    tile_k = 64
+    return tile_k
+
+
+def argmax_heur_tile_n_non_inner(args):
+    return 128
+
+
+def argmax_heur_one_tile_per_cta(args):
+    return args["TILE_N"] >= args["N"]
 
 
 def argmin_heur_block_m(args):
@@ -41,53 +40,6 @@ def bmm_heur_divisible_n(args):
 
 def bmm_heur_divisible_k(args):
     return args["K"] % args["TILE_K"] == 0
-
-
-def rrelu_with_noise_heur_block(args):
-    if args["N"] <= 512:
-        return 512
-    elif args["N"] <= 4096:
-        return 1024
-    else:
-        # Large tiles pipeline GM<->UB transfers best; 8192 overflows the
-        # 192 KB UB for the fp32 eval kernel (in+out tiles with buffering).
-        return 4096
-
-
-def rrelu_with_noise_eval_heur_block(args):
-    if args["N"] <= 512:
-        return 512
-    elif args["N"] <= 4096:
-        return 1024
-    elif args["N"] < (1 << 20):
-        return 4096
-    else:
-        # 8192-element tiles pipeline GM<->UB transfers best for every dtype
-        # (in+out tiles still fit the 192 KB UB for fp32).
-        return 8192
-
-
-def rrelu_with_noise_eval_heur_unroll(args):
-    # Tiles per program; every program pays a fixed setup cost on this
-    # backend, so larger inputs benefit from fewer, fatter programs. Fewer
-    # buckets also means fewer kernel variants: benchmark sweeps and real
-    # workloads with mixed shapes then reuse one compiled binary per bucket
-    # instead of paying a fresh compile for every size class.
-    if args["N"] <= 4096:
-        return 1
-    elif args["N"] < (1 << 20):
-        return 2
-    else:
-        return 8
-
-
-def rrelu_with_noise_heur_num_warps(args):
-    # Keep the small-input tiers aligned with the BLOCK tiers so nearby sizes
-    # compile to the same kernel variant (see eval_heur_unroll's comment).
-    if args["N"] <= 512:
-        return 4
-    else:
-        return 16
 
 
 def dropout_heur_block(args):
@@ -139,20 +91,8 @@ def index_select_heur_block_n(args):
     return max(m, 16)
 
 
-def log_normal_heur_block(args):
-    if args["N"] <= 512:
-        return 512
-    else:
-        return 1024
-
-
-def log_normal_heur_num_warps(args):
-    if args["N"] <= 512:
-        return 4
-    elif args["N"] <= 1024:
-        return 8
-    else:
-        return 16
+def mm_heur_even_k(args):
+    return args["K"] % (args["BLOCK_K"]) == 0
 
 
 def rand_heur_block(args):
@@ -206,7 +146,7 @@ def softmax_heur_tile_k(args):
 
 
 def softmax_heur_tile_n_non_inner(args):
-    return triton.cdiv(1024, args["TILE_K"])
+    return triton.cdiv(768, args["TILE_K"])
 
 
 def softmax_heur_one_tile_per_cta(args):
@@ -224,15 +164,7 @@ def softmax_heur_num_warps_non_inner(args):
 
 
 def softmax_heur_tile_n_inner(args):
-    # `one_tile_per_cta` is `TILE_N >= N`, and that branch keeps the loaded row
-    # plus its fp32 exp() result live at the same time. Ascend's unified buffer
-    # is 192 KiB, so a 32768-wide tile needs 196640 B with 16-bit inputs and
-    # 262176 B in fp32 -- both over budget, and the compiler aborts with
-    # "ub overflow ... while 1572864 bits available" (BiShengHIR pipeline).
-    # 16384 is the largest tile that fits in every supported dtype
-    # (16384*4 + 16384*4 = 131072 B), so only single-tile shapes up to that
-    # width may use next_power_of_2; wider rows fall back to the tiled path.
-    if args["N"] <= (16 * 1024):
+    if args["N"] <= (32 * 1024):
         return triton.next_power_of_2(args["N"])
     else:
         return 4096
@@ -287,13 +219,14 @@ def upsample_nearest2d_SAME_W(args):
 
 
 def batch_norm_heur_block_m(args):
-    return min(64, triton.next_power_of_2(args["batch_dim"]))
+    return min(128, triton.next_power_of_2(args["batch_dim"]))
 
 
 def batch_norm_heur_block_n(args):
+    # A maximum of 4096 elements are loaded at once.
     BLOCK_M = batch_norm_heur_block_m(args)
     BLOCK_N = triton.next_power_of_2(args["spatial_dim"])
-    return min(BLOCK_N, max(1, 2**10 // BLOCK_M))
+    return min(BLOCK_N, max(1, 2**12 // BLOCK_M))
 
 
 def vdot_heur_block_size(args):
@@ -306,24 +239,12 @@ def vdot_heur_block_size(args):
         return 1024
 
 
-def mm_heur_even_k(args):
-    return args["K"] % (args["BLOCK_K"] * args["SPLIT_K"]) == 0
-
-
-def post_layer_norm_residual_heur_tile_n(args):
-    return triton.next_power_of_2(args["N"])
-
-
-def post_layer_norm_residual_heur_tile_m(args):
-    tile_n = triton.next_power_of_2(args["N"])
-    # Eight resident rows are beneficial through 1K columns on Ascend.
-    if tile_n <= 1024:
-        return 8
-    # Keep larger tiles within the one-pass kernel's original element budget.
-    return max(1, min(8, 4096 // tile_n))
-
-
 HEURISTICS_CONFIGS = {
+    "argmax_non_inner": {
+        "TILE_K": argmax_heur_tile_k,
+        "TILE_N": argmax_heur_tile_n_non_inner,
+        "ONE_TILE_PER_CTA": argmax_heur_one_tile_per_cta,
+    },
     "argmax": {
         "BLOCK_M": argmax_heur_block_m,
         "BLOCK_N": argmax_heur_block_n,
@@ -331,11 +252,6 @@ HEURISTICS_CONFIGS = {
     "argmin": {
         "BLOCK_M": argmin_heur_block_m,
         "BLOCK_N": argmin_heur_block_n,
-    },
-    "baddbmm": {
-        "DIVISIBLE_M": bmm_heur_divisible_m,
-        "DIVISIBLE_N": bmm_heur_divisible_n,
-        "DIVISIBLE_K": bmm_heur_divisible_k,
     },
     "bmm": {
         "DIVISIBLE_M": bmm_heur_divisible_m,
@@ -358,10 +274,6 @@ HEURISTICS_CONFIGS = {
         "BLOCK_M": index_select_heur_block_m,
         "BLOCK_N": index_select_heur_block_n,
     },
-    "log_normal": {
-        "BLOCK": log_normal_heur_block,
-        "num_warps": log_normal_heur_num_warps,
-    },
     "mm": {
         "EVEN_K": mm_heur_even_k,
     },
@@ -372,15 +284,6 @@ HEURISTICS_CONFIGS = {
     "randn": {
         "BLOCK": randn_heur_block,
         "num_warps": randn_heur_num_warps,
-    },
-    "rrelu_with_noise_train": {
-        "BLOCK": rrelu_with_noise_heur_block,
-        "num_warps": rrelu_with_noise_heur_num_warps,
-    },
-    "rrelu_with_noise_eval": {
-        "BLOCK": rrelu_with_noise_eval_heur_block,
-        "num_warps": rrelu_with_noise_heur_num_warps,
-        "UNROLL": rrelu_with_noise_eval_heur_unroll,
     },
     "softmax_non_inner": {
         "TILE_K": softmax_heur_tile_k,
@@ -401,19 +304,6 @@ HEURISTICS_CONFIGS = {
         "TILE_M": softmax_heur_tile_m,
         "ONE_TILE_PER_CTA": softmax_heur_one_tile_per_cta,
     },
-    "layer_norm_backward_fused": {
-        "MIN_ELEMENTS": lambda _args: 1024 * 1024,
-        "MAX_RESIDENT_N": lambda _args: 512,
-        # Bound BLOCK_M * TILE_N to a stable two-dimensional reduction tile.
-        "TILE_ELEMENTS": lambda _args: 2048,
-        "MAX_BLOCK_M": lambda _args: 256,
-        "PROGRAM_WAVES": lambda _args: 1,
-        "DIRECT_LOWP_ATOMIC": lambda _args: False,
-    },
-    "post_layer_norm_residual": {
-        "TILE_M": post_layer_norm_residual_heur_tile_m,
-        "TILE_N": post_layer_norm_residual_heur_tile_n,
-    },
     "uniform": {
         "BLOCK": uniform_heur_block,
         "num_warps": uniform_heur_num_warps,
@@ -431,11 +321,5 @@ HEURISTICS_CONFIGS = {
     },
     "vdot": {
         "BLOCK_SIZE": vdot_heur_block_size,
-    },
-    "mha_block_16": {
-        "BLOCK_M": lambda args: 16,  # 16
-        "BLOCK_N": lambda args: 16,  # 64
-        "num_warps": lambda args: 4,  # 4
-        "num_stages": lambda args: 3,  # 3
     },
 }

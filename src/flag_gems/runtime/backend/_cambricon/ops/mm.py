@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -22,9 +8,10 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K", "stride_am", "stride_bk", "stride_ak", "stride_bn"],
@@ -39,7 +26,6 @@ logger = logging.getLogger(__name__)
     ],
 )
 @triton.heuristics(runtime.get_heuristic_config("mm"))
-@libentry()
 @triton.jit
 def mm_kernel(
     A,
@@ -92,12 +78,8 @@ def mm_kernel(
             b = tl.load(B, mask=(rn < N)[None, :], other=0.0)
         else:
             k_remaining = K - k * (BLOCK_K * SPLIT_K)
-            a = tl.load(
-                A, mask=(rk[None, :] < k_remaining) & (rm < M)[:, None], other=0.0
-            )
-            b = tl.load(
-                B, mask=(rk[:, None] < k_remaining) & (rn < N)[None, :], other=0.0
-            )
+            a = tl.load(A, mask=(rk[None, :] < k_remaining) & (rm < M)[:, None], other=0.0)
+            b = tl.load(B, mask=(rk[:, None] < k_remaining) & (rn < N)[None, :], other=0.0)
 
         if a.dtype != b.dtype:
             a = a.to(C.dtype.element_ty)
@@ -156,11 +138,6 @@ def mm(a, b):
         or N * max(b.stride(1), c.stride(1)) >= 1 << 31
         or K * max(a.stride(1), b.stride(0)) >= 1 << 31
     )
-    # Broadcast tensors from expand() have stride=0, incompatible with TMA
-    if 0 in a.stride():
-        a = a.contiguous()
-    if 0 in b.stride():
-        b = b.contiguous()
     # launch kernel
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
@@ -207,11 +184,6 @@ def mm_out(a, b, *, out):
         or K * max(a.stride(1), b.stride(0)) >= 1 << 31
     )
     # launch kernel
-    # Broadcast tensors from expand() have stride=0, incompatible with TMA
-    if 0 in a.stride():
-        a = a.contiguous()
-    if 0 in b.stride():
-        b = b.contiguous()
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
         META["SPLIT_K"],
@@ -226,45 +198,6 @@ def mm_out(a, b, *, out):
             K,
             a.stride(0),
             a.stride(1),
-            b.stride(0),
-            b.stride(1),
-            c.stride(0),
-            c.stride(1),
-            dot_out_dtype=dot_out_dtype,
-            GROUP_M=8,
-            UPCAST=UPCAST,
-        )
-    return c
-
-
-def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """bf16 x bf16 -> fp32 GEMM for MoE router gate. weight shape: (N, K)."""
-    if x.stride(0) > 1 and x.stride(1) > 1:
-        x = x.contiguous()
-    M, K = x.shape
-    N = weight.shape[0]
-    c = torch.empty((M, N), device=x.device, dtype=torch.float32)
-    b = weight.t().contiguous()
-    dot_out_dtype = tl.float32
-    UPCAST = (
-        M * max(x.stride(0), c.stride(0)) >= 1 << 31
-        or N * max(b.stride(1), c.stride(1)) >= 1 << 31
-        or K * max(x.stride(1), b.stride(0)) >= 1 << 31
-    )
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-        META["SPLIT_K"],
-    )
-    with torch_device_fn.device(x.device):
-        mm_kernel[grid](
-            x,
-            b,
-            c,
-            M,
-            N,
-            K,
-            x.stride(0),
-            x.stride(1),
             b.stride(0),
             b.stride(1),
             c.stride(0),

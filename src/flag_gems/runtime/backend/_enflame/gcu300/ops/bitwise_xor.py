@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import triton
@@ -28,12 +14,12 @@ def bitwise_xor_func(x, y):
 
 
 def bitwise_xor_tensor(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR")
+    logger.debug("GEMS BITWISE OR")
     return bitwise_xor_func(A, B)
 
 
 def bitwise_xor_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_")
+    logger.debug("GEMS BITWISE OR_")
     return bitwise_xor_func(A, B, out0=A)
 
 
@@ -44,15 +30,15 @@ def bitwise_xor_func_scalar(x, y):
 
 
 def bitwise_xor_scalar(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR")
+    logger.debug("GEMS BITWISE OR SCALAR")
     return bitwise_xor_func_scalar(A, B)
 
 
 def bitwise_xor_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR")
+    logger.debug("GEMS BITWISE OR_ SCALAR")
     return bitwise_xor_func_scalar(A, B, out0=A)
 
 
 def bitwise_xor_scalar_tensor(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR_TENSOR")
+    logger.debug("GEMS BITWISE OR SCALAR TENSOR")
     return bitwise_xor_func_scalar(B, A)

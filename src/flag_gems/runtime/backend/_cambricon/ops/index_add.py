@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -25,22 +11,18 @@ from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 def cfggen():
     block_m = [1, 2, 4, 8]
     block_n = [128, 1024, 2048, 4096]
-    configs = [
-        triton.Config({"BLOCK_M": m, "BLOCK_N": n}, num_warps=1)
-        for m in block_m
-        for n in block_n
-    ]
+    configs = [triton.Config({"BLOCK_M": m, "BLOCK_N": n}, num_warps=1) for m in block_m for n in block_n]
     return configs
 
 
-@triton.autotune(configs=cfggen(), key=["M", "N"])
 @libentry()
+@triton.autotune(configs=cfggen(), key=["M", "N"])
 @triton.jit
 def index_add_kernel(
     inp,
@@ -61,7 +43,7 @@ def index_add_kernel(
 
     rows_mask = rows_offsets < M
     index_mask = cols_offsets < N
-    block_mask = rows_mask & index_mask
+    block_mask = rows_mask and index_mask
 
     cur_indices = tl.load(index + cols_offsets, mask=index_mask, other=0)
     inp_off = rows_offsets * inp_len + cur_indices[None, :]
@@ -74,17 +56,15 @@ def index_add_kernel(
 
 
 def index_add(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_CAMBRICON INDEX_ADD")
+    logger.debug("GEMS_CAMBRICON INDEX ADD")
     assert ((0 <= index) * (index < inp.size(dim))).equal(
-        torch.ones(tuple(index.shape), dtype=torch.bool, device="mlu")
+        torch.ones(tuple(index.shape), dtype=torch.bool, device="cuda")
     ), "0 <= index < self.size(dim)"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.numel() == src.size(
         dim
     ), "The dimth dimension of source must have the same size as the length of index"
-    assert (
-        inp.ndim == src.ndim
-    ), "Self and source should have the same number of dimensions"
+    assert inp.ndim == src.ndim, "Self and source should have the same number of dimensions"
     assert (
         ((inp.size(i) == src.size(i)) or i == dim) for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
@@ -178,26 +158,16 @@ def generate_index_add_kernel(
 
             # index add
             code.writeline("pre_idx = (src_offset // pre_cal).to(tl.int64)")
-            code.writeline(
-                "dim_idx = (src_offset % pre_cal // inp_stride_dim).to(tl.int64)"
-            )
-            code.writeline(
-                "src_dim_idx = (tl.load(index + dim_idx, mask=mask, other=0)).to(tl.int64)"
-            )
-            code.writeline(
-                'assert src_dim_idx >= 0 and src_dim_idx < inp_shape_dim, "0 <= index < self.size(dim)"'
-            )
+            code.writeline("dim_idx = (src_offset % pre_cal // inp_stride_dim).to(tl.int64)")
+            code.writeline("src_dim_idx = (tl.load(index + dim_idx, mask=mask, other=0)).to(tl.int64)")
+            code.writeline('assert src_dim_idx >= 0 and src_dim_idx < inp_shape_dim, "0 <= index < self.size(dim)"')
             code.writeline(
                 "input_idx = (src_offset + (delta * pre_idx + src_dim_idx - dim_idx) * inp_stride_dim).to(tl.int64)"
             )
 
             code.writeline("input_mask = input_idx < inp_numel")
-            code.writeline(
-                "add_on = tl.load(src + src_offset, mask=mask, other=0) * alpha"
-            )
-            code.writeline(
-                "tl.atomic_add(out + input_idx, add_on, mask=input_mask, sem='relaxed')"
-            )
+            code.writeline("add_on = tl.load(src + src_offset, mask=mask, other=0) * alpha")
+            code.writeline("tl.atomic_add(out + input_idx, add_on, mask=input_mask, sem='relaxed')")
             # TODO: tl.atomic_add doesn't support bfloat16! The following method may be unsafe.
             # code.writeline("cur_out = tl.load(out + input_idx, mask=input_mask)")
             # code.writeline("tl.store(out + input_idx, cur_out + add_on, mask=input_mask)")
@@ -323,7 +293,7 @@ _index_add_func = IndexAddFunction()
 
 
 def index_add_(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_CAMBRICON INDEX_ADD_")
+    logger.debug("GEMS_CAMBRICON INDEX ADD_")
     assert ((0 <= index) * (index < inp.size(dim))).equal(
         torch.ones(tuple(index.shape), dtype=torch.bool, device=inp.device)
     ), "0 <= index < self.size(dim)"
@@ -331,9 +301,7 @@ def index_add_(inp, dim, index, src, alpha=1):
     assert index.numel() == src.size(
         dim
     ), "The dimth dimension of source must have the same size as the length of index"
-    assert (
-        inp.ndim == src.ndim
-    ), "Self and source should have the same number of dimensions"
+    assert inp.ndim == src.ndim, "Self and source should have the same number of dimensions"
     assert (
         ((inp.size(i) == src.size(i)) or i == dim) for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"

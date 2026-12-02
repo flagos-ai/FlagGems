@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from collections import namedtuple
@@ -27,7 +13,7 @@ from flag_gems.utils.limits import get_dtype_min
 
 from ..utils import TOTAL_CORE_NUM, cfggen_reduce_op, prune_reduce_config
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 @libentry()
@@ -43,23 +29,16 @@ def max_kernel_float_once(
     tl.store(out, max_val)
 
 
+@libentry()
 @libtuner(
     configs=cfggen_reduce_op(),
     key=["M"],
     strategy=["log"],
     prune_configs_by={"early_config_prune": prune_reduce_config},
 )
-@triton.heuristics(
-    values={
-        "ONE_TILE_PER_CTA": lambda args: args["M"]
-        <= args["BLOCK_SIZE"] * TOTAL_CORE_NUM
-    }
-)
-@libentry()
+@triton.heuristics(values={"ONE_TILE_PER_CTA": lambda args: args["M"] <= args["BLOCK_SIZE"] * TOTAL_CORE_NUM})
 @triton.jit
-def max_kernel_float(
-    inp, out, M, BLOCK_SIZE: tl.constexpr, ONE_TILE_PER_CTA: tl.constexpr
-):
+def max_kernel_float(inp, out, M, BLOCK_SIZE: tl.constexpr, ONE_TILE_PER_CTA: tl.constexpr):
     pid = tl.program_id(0)
     block_start = pid * BLOCK_SIZE
     res = -float("inf")
@@ -83,23 +62,16 @@ def max_kernel_float(
         tl.atomic_max(out, res)
 
 
+@libentry()
 @libtuner(
     configs=cfggen_reduce_op(),
     key=["M"],
     strategy=["log"],
     prune_configs_by={"early_config_prune": prune_reduce_config},
 )
-@triton.heuristics(
-    values={
-        "ONE_TILE_PER_CTA": lambda args: args["M"]
-        <= args["BLOCK_SIZE"] * TOTAL_CORE_NUM
-    }
-)
-@libentry()
+@triton.heuristics(values={"ONE_TILE_PER_CTA": lambda args: args["M"] <= args["BLOCK_SIZE"] * TOTAL_CORE_NUM})
 @triton.jit
-def max_kernel_int(
-    inp, out, M, FILL_VALUE, BLOCK_SIZE: tl.constexpr, ONE_TILE_PER_CTA: tl.constexpr
-):
+def max_kernel_int(inp, out, M, FILL_VALUE, BLOCK_SIZE: tl.constexpr, ONE_TILE_PER_CTA: tl.constexpr):
     pid = tl.program_id(0)
     block_start = pid * BLOCK_SIZE
     res = FILL_VALUE
@@ -122,23 +94,16 @@ def max_kernel_int(
     tl.atomic_max(out, res)
 
 
+@libentry()
 @libtuner(
     configs=cfggen_reduce_op(),
     key=["M"],
     strategy=["log"],
     prune_configs_by={"early_config_prune": prune_reduce_config},
 )
-@triton.heuristics(
-    values={
-        "ONE_TILE_PER_CTA": lambda args: args["M"]
-        <= args["BLOCK_SIZE"] * TOTAL_CORE_NUM
-    }
-)
-@libentry()
+@triton.heuristics(values={"ONE_TILE_PER_CTA": lambda args: args["M"] <= args["BLOCK_SIZE"] * TOTAL_CORE_NUM})
 @triton.jit
-def max_kernel_int64_1(
-    inp, mid, M, BLOCK_SIZE: tl.constexpr, ONE_TILE_PER_CTA: tl.constexpr
-):
+def max_kernel_int64_1(inp, mid, M, BLOCK_SIZE: tl.constexpr, ONE_TILE_PER_CTA: tl.constexpr):
     pid = tl.program_id(0)
     block_start = pid * BLOCK_SIZE
     FILL_VALUE = -(2**63)
@@ -175,6 +140,7 @@ def heur_block_n(args):
     return triton.next_power_of_2(args["N"])
 
 
+@libentry()
 @libtuner(
     configs=runtime.get_tuned_config("max"),
     key=[
@@ -183,7 +149,6 @@ def heur_block_n(args):
     ],
     strategy=["log", "log"],
 )
-@libentry()
 @triton.jit
 def max_kernel(
     inp,
@@ -211,7 +176,7 @@ def max_kernel(
         n_offset = i + tl.arange(0, BLOCK_N)
         offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
         # set mask
-        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+        mask = m_offset[:, None] < M and n_offset[None, :] < N
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
         max_value, max_index = tl.max(inp_vals, axis=1, return_indices=True)
@@ -249,9 +214,7 @@ def max(inp):
             out = torch.empty([], dtype=dtype, device=device)
             # Because atomic op don't support i64, use two kernels.
             max_kernel_int64_1[(mid_size, 1, 1)](inp, mid, M, enable_soft_i64=True)
-            max_kernel_int64_2[(1, 1, 1)](
-                mid, out, BLOCK_NUM=mid_size, enable_soft_i64=True
-            )
+            max_kernel_int64_2[(1, 1, 1)](mid, out, BLOCK_NUM=mid_size, enable_soft_i64=True)
         else:
             fill_value = torch.iinfo(dtype).min
             out = torch.full([], -(2**31), dtype=torch.int32, device=device)
@@ -260,7 +223,7 @@ def max(inp):
 
 
 def max_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_CAMBRICON MAX_DIM")
+    logger.debug("GEMS_CAMBRICON MAX DIM")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = inp.shape
     dim = dim % inp.ndim

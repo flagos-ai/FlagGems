@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -22,14 +8,14 @@ import torch
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems." + __name__)
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("import triton")
     code.writeline("import triton.language as tl")
     code.writeline("from flag_gems.utils import libentry, libtuner")
-    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
     code.writeline("from flag_gems import runtime")
     code.writeline("from flag_gems.runtime import torch_device_fn")
 
@@ -46,9 +32,7 @@ def generate_nonzero_kernel(
 ) -> IndentedBuffer:
     # the decorators
     code.writeline("@libentry()")
-    code.writeline(
-        "@triton.heuristics(runtime.get_heuristic_config('elementwise_generic'))"
-    )
+    code.writeline("@triton.heuristics(runtime.get_heuristic_config('elementwise_generic'))")
     code.writeline("@triton.jit")
 
     # signature
@@ -70,7 +54,7 @@ def generate_nonzero_kernel(
 
         # Kernel Code
         with code.indent():
-            code.writeline("pid = ext.program_id(0)")
+            code.writeline("pid = tle.program_id(0)")
             code.writeline("offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)")
             code.writeline("mask = offset < n_elements")
             code.newline()
@@ -84,9 +68,7 @@ def generate_nonzero_kernel(
             for i in range(rank - 1, -1, -1):
                 code.writeline(f"remainder = idx_flat % dim{i}_size")
                 code.writeline(f"idx_flat //= dim{i}_size")
-                code.writeline(
-                    f"tl.store(out + out_offset * ndim + {i}, remainder, mask=nonzero_mask)"
-                )
+                code.writeline(f"tl.store(out + out_offset * ndim + {i}, remainder, mask=nonzero_mask)")
                 code.newline()
 
         code.newline()
@@ -118,9 +100,7 @@ def generate_destination_passing_wrapper(
     code.writeline(wrapper_signature)
 
     with code.indent():
-        code.writeline(
-            'grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)'
-        )
+        code.writeline('grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)')
         kernel_launch: str = f"{kernel_name}[grid]("
         code.writeline(kernel_launch)
         with code.indent():
@@ -195,7 +175,7 @@ _nonzero_func = NonzeroFunction()
 
 
 def nonzero(inp, *, as_tuple=False):
-    logger.debug("GEMS_METAX NONZERO")
+    logger.debug("METAX GEMS NONZERO")
 
     assert len(inp.shape) > 0, "Invalid input shape, input dimension must > 0"
     inp_ndim = inp.ndim

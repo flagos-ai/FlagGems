@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 from typing import List, Tuple, Union
 
@@ -79,11 +65,7 @@ def hstack_copy_func_kernel_4(
     dim_idx = (idx // dim_prod_post) % dim_size_in
     post_idx = idx % dim_prod_post
 
-    out_idx = (
-        pre_idx * dim_size_out * dim_prod_post
-        + (dim_idx + dim_offset) * dim_prod_post
-        + post_idx
-    )
+    out_idx = pre_idx * dim_size_out * dim_prod_post + (dim_idx + dim_offset) * dim_prod_post + post_idx
 
     data = tl.load(in_ptr + idx, mask=mask)
     tl.store(out_ptr + out_idx, data, mask=mask)
@@ -112,20 +94,16 @@ def hstack(
         if tensor.ndim == 0:
             tensor = tensor.view(1)
         if tensor.ndim != tensors[0].ndim:
-            raise RuntimeError(
-                f"Tensors must have same number of dimensions: got {tensors[0].ndim} and {tensor.ndim}"
-            )
+            raise RuntimeError(f"Tensors must have same number of dimensions: got {tensors[0].ndim} and {tensor.ndim}")
 
         inp_shape = tensor.shape
         inp_shapes.append(inp_shape)
 
         for i in range(len(inp_shape)):
             if i != dim and inp_shape[i] != inp0_shape[i]:
-                raise RuntimeError(
-                    f"Sizes of tensors must match except in dimension {dim}. \
+                raise RuntimeError(f"Sizes of tensors must match except in dimension {dim}. \
                         Expected size {inp0_shape[i]} but got size {inp_shape[i]} \
-                        for tensor number {tensor_num + 1} in the list."
-                )
+                        for tensor number {tensor_num + 1} in the list.")
 
     inp_shapes = [list(_.shape) for _ in tensors]
     inp0_shape = inp_shapes[0]

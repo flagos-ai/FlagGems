@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,219 +7,51 @@ import triton.language as tl
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset, uniform
 
+from .cumsum import normed_cumsum
+
 logger = logging.getLogger(__name__)
 
-# Sampling kernel: one NBLOCK-wide sample block per program, 128 or 256 lanes
-# selected per shape by the host (see below); 2 warps measured best everywhere.
-_SAMPLE_NUM_WARPS = 2
-
-# Gumbel-score kernel for the without-replacement / single-sample paths.
-_SCORE_BLOCK = 1024
-_SCORE_NUM_WARPS = 4
-
-# Per-distribution fp32 prefix scan, produced by one of the two kernels below.
-# The prefix stays unnormalized: the sampling kernel compares against
-# rv * row_total, which is exactly equivalent to the normalized-cdf compare
-# and skips a whole normalize pass.
-_ROW_PREFIX_MAX_ROWS = 16
-_ROW_PREFIX_MAX_K = 16384
-
 
 @libentry()
-@triton.jit(do_not_specialize=["K", "n_rows"])
-def multinomial_prefix_row_kernel(src, dst, K, n_rows, BLOCK: tl.constexpr):
-    # One distribution per program, single in-register tl.cumsum block scan.
-    # Fastest prefix for a handful of rows (measured 7.3us for (1, 1000) vs
-    # 24.4us for the dot scan): the dot kernel's serial chunk chain and its
-    # M>=16 tile padding cannot amortize over so few rows.
-    row = tl.program_id(0)
-    if row < n_rows:
-        k = tl.arange(0, BLOCK)
-        x = tl.load(src + row * K + k, mask=k < K, other=0.0).to(tl.float32)
-        y = tl.cumsum(x, 0)
-        tl.store(dst + row * K + k, y, mask=k < K)
+@triton.jit(do_not_specialize=["K", "N", "philox_seed", "philox_offset"])
+def multinomial_with_replacement(cdf_ptr, out_ptr, K, N, philox_seed, philox_offset, NBLOCK: tl.constexpr = 128):
+    # The computation is arranged in a 2d grid of blocks, each producing
+    # a batch of samples for a particular distribution.
+    #            <------------------- grid.x --------------------->
+    #           |   dist0.batch0 | dist0.batch1 | dist0.batch2 ...
+    #   grid.y  |   dist1.batch0 | dist1.batch1 | dist1.batch2 ...
+    #           |   dist2.batch0 | dist2.batch1 | dist2.batch2 ...
+    y_off = tl.program_id(1) * N
+    n = tl.program_id(0) * NBLOCK + tl.arange(0, NBLOCK)
+    rv, _, _, _ = uniform(philox_seed, philox_offset, y_off + n)
 
+    # Do a binary search for each random number on the cumulative probabilities.
+    # Each random number always selects the leftmost index of the data greater
+    # than or equal to itself. However, this is likely to give a wrong result
+    # in case the first probability is zero which is not expected to selected.
+    # This error happens when the tossed random number is also zero. To avoid
+    # this mistake, we simply perturb random variable with a small number.
+    rv += 0.0001
+    rv = tl.where(rv > 0.9999, 0.9999, rv)
 
-@libentry()
-@triton.jit(do_not_specialize=["N", "rows", "num_blocks", "num_chunks"])
-def multinomial_prefix_dot_kernel(
-    src,
-    dst,
-    N,
-    rows,
-    num_blocks,
-    num_chunks,
-    R: tl.constexpr,
-    V: tl.constexpr,
-):
-    # Triangular-dot prefix scan (the gcu400-cumsum trick): prefix = x @ tri is
-    # the only fast scan primitive on this backend (tl.cumsum in a loop body
-    # measures an order of magnitude slower per element at high row counts).
-    # R rows per program amortize the dot's [R, V] tiles; fp16/bf16/fp32
-    # inputs all accumulate exactly in fp32.
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-    lanes = tl.arange(0, V)
-    ri = tl.arange(0, V)[:, None]
-    ci = tl.arange(0, V)[None, :]
-    tri = tl.where(ri <= ci, 1.0, 0.0).to(src.dtype.element_ty)
-    for rb in tl.range(pid, num_blocks, nprog):
-        r = rb * R + tl.arange(0, R)
-        rv = r < rows
-        base = r * N
-        carry = tl.zeros([R], dtype=tl.float32)
-        for c in tl.range(0, num_chunks):
-            offs = c * V + lanes
-            lv = offs < N
-            x = tl.load(
-                src + base[:, None] + offs[None, :],
-                mask=rv[:, None] & lv[None, :],
-                other=0.0,
-            )
-            s = tl.dot(x, tri, input_precision="ieee")
-            res = s + carry[:, None]
-            carry = carry + tl.sum(x.to(tl.float32), axis=1)
-            tl.store(
-                dst + base[:, None] + offs[None, :],
-                res,
-                mask=rv[:, None] & lv[None, :],
-            )
+    cdf_ptr += tl.program_id(1) * K
+    start = tl.zeros((NBLOCK,), dtype=tl.int32)
+    end = tl.zeros((NBLOCK,), dtype=tl.int32) + K - 1
+    steps = tl.math.log2(K.to(tl.float32)).to(tl.int32) + 1
+    for _ in range(steps):
+        mid = start + (end - start) // 2
+        x = tl.load(cdf_ptr + mid, mask=n < N)
+        start = tl.where(x < rv, mid + 1, start)
+        end = tl.where(x < rv, end, mid)
 
+    # Returns the last index in case of an overflow
+    start = tl.where(start >= K, K - 1, start)
 
-@libentry()
-@triton.jit(
-    do_not_specialize=[
-        "K",
-        "N",
-        "n_sample_blocks",
-        "n_work",
-        "philox_seed",
-        "philox_offset",
-    ]
-)
-def multinomial_with_replacement_kernel(
-    cdf_ptr,
-    out_ptr,
-    K,
-    N,
-    n_sample_blocks,
-    n_work,
-    philox_seed,
-    philox_offset,
-    NBLOCK: tl.constexpr,
-):
-    # Inverse-CDF sampling: a per-lane binary search of the fp32 prefix row.
-    # The returned index is the leftmost category whose cumulative mass is
-    # strictly greater than rv * row_total, i.e. the textbook inverse-CDF
-    # sample with the same strict semantics as the generic implementation
-    # (zero-mass categories can never be drawn, including a zero-mass leading
-    # category when rv == 0). The flattened 1D grid (dist_id, sample_block)
-    # keeps grid.y clear of the gcu400 255 limit; a grid-stride work loop
-    # keeps n_dist * n_sample_blocks within the 65535 grid.x cap.
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-    for wid in tl.range(pid, n_work, nprog):
-        dist_id = wid // n_sample_blocks
-        sample_batch = wid % n_sample_blocks
-
-        n = sample_batch * NBLOCK + tl.arange(0, NBLOCK)
-        y_off = dist_id * N
-        rv, _, _, _ = uniform(philox_seed, philox_offset, y_off + n)
-
-        row = cdf_ptr + dist_id * K
-        total = tl.load(row + K - 1)
-        target = rv * total
-
-        start = tl.zeros((NBLOCK,), dtype=tl.int32)
-        end = tl.zeros((NBLOCK,), dtype=tl.int32) + K - 1
-        steps = tl.math.log2(K.to(tl.float32)).to(tl.int32) + 1
-        for _ in range(steps):
-            mid = start + (end - start) // 2
-            x = tl.load(row + mid, mask=n < N)
-            start = tl.where(x <= target, mid + 1, start)
-            end = tl.where(x <= target, end, mid)
-
-        # Clamp for rows whose fp32 prefix never reaches rv * total (rounding),
-        # and for degenerate all-zero rows (total == 0).
-        start = tl.where(start >= K, K - 1, start)
-        tl.store(out_ptr + y_off + n, start.to(out_ptr.dtype.element_ty), mask=n < N)
-
-
-@libentry()
-@triton.jit(
-    do_not_specialize=["n_elements", "n_blocks", "philox_seed", "philox_offset"]
-)
-def multinomial_gumbel_scores_kernel(
-    prob_ptr,
-    out_ptr,
-    n_elements,
-    n_blocks,
-    philox_seed,
-    philox_offset,
-    BLOCK: tl.constexpr,
-):
-    # scores = prob / q with q ~ Exp(1): the gumbel-max ordering used for
-    # without-replacement sampling (taking the top-n scores of s = p / q
-    # selects n categories without replacement). Computed in fp32 so
-    # fp16/bf16 inputs cannot overflow to inf (matching the generic op).
-    # Grid-stride so tensors larger than BLOCK * 65535 stay covered.
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-    for blk in tl.range(pid, n_blocks, nprog):
-        offs = blk * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < n_elements
-
-        u, _, _, _ = uniform(philox_seed, philox_offset, offs)
-        q = -tl.log(1.0 - u)
-        q = tl.maximum(q, 1e-20)
-
-        p = tl.load(prob_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        p = tl.maximum(p, 1e-12)
-
-        tl.store(out_ptr + offs, p / q, mask=mask)
-
-
-def _multinomial_prefix(prob):
-    """Unnormalized fp32 prefix along the last dim; prob is 1D or 2D."""
-    n_rows = prob.numel() // prob.size(-1)
-    K = prob.size(-1)
-    out = torch.empty(prob.shape, dtype=torch.float32, device=prob.device)
-    if n_rows <= _ROW_PREFIX_MAX_ROWS and K <= _ROW_PREFIX_MAX_K:
-        block = triton.next_power_of_2(K)
-        num_warps = 1 if block <= 1024 else (2 if block <= 4096 else 4)
-        multinomial_prefix_row_kernel[(n_rows,)](
-            prob, out, K, n_rows, BLOCK=block, num_warps=num_warps
-        )
-        return out
-    # Dot-scan configs, measured on the core shapes (do_bench median) and kept
-    # inside the gcu400 917KB per-program DSM budget for every input dtype:
-    # V is capped at 128 because a fresh compile of the fp32 (V=256, R=32)
-    # tile set already needs 1,099,776 bytes (tri 256KB + [R, V] load/dot/
-    # store tiles + fp32 promotion copies, double-buffered) and the tuner's
-    # block-size exploration doubles V on cold keys.
-    if n_rows <= 512:
-        V, R, num_warps = 128, 8, 2
-    elif n_rows <= 4096:
-        V, R, num_warps = 128, 32, 4
-    else:
-        V, R, num_warps = 128, 128, 2
-    num_blocks = triton.cdiv(n_rows, R)
-    multinomial_prefix_dot_kernel[(min(num_blocks, 65535),)](
-        prob,
-        out,
-        K,
-        n_rows,
-        num_blocks,
-        triton.cdiv(K, V),
-        R=R,
-        V=V,
-        num_warps=num_warps,
-    )
-    return out
+    tl.store(out_ptr + y_off + n, start, mask=n < N)
 
 
 def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
-    logger.debug("GEMS_ENFLAME MULTINOMIAL")
+    logger.debug("GEMS MULTINOMIAL")
     assert prob.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.float64)
     assert 0 < prob.dim() <= 2, "prob_dist must be 1 or 2 dim"
     n_categories = prob.size(-1)
@@ -242,40 +60,20 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
         with_replacement or n_samples <= n_categories
     ), "cannot sample n_samples > prob.size(-1) samples without replacement."
 
-    # Sampling without replacement (and the n_samples == 1 shortcut): rank the
-    # gumbel-perturbed scores and take the winners. All heavy lifting runs on
-    # this backend's own kernels: one scores launch here plus the FlagGems
-    # argmax / sort ops for the ranking.
+    # Sampling without replacement
     if (not with_replacement) or n_samples == 1:
-        import flag_gems
-
-        scores = torch.empty(prob.shape, dtype=torch.float32, device=prob.device)
-        n_elements = prob.numel()
-        # philox_backend_seed_offset rounds the increment up to a multiple of 4.
-        philox_seed, philox_offset = philox_backend_seed_offset(
-            n_elements, generator=gen
-        )
-        n_blocks = triton.cdiv(n_elements, _SCORE_BLOCK)
-        multinomial_gumbel_scores_kernel[(min(n_blocks, 65535),)](
-            prob,
-            scores,
-            n_elements,
-            n_blocks,
-            philox_seed,
-            philox_offset,
-            BLOCK=_SCORE_BLOCK,
-            num_warps=_SCORE_NUM_WARPS,
-        )
+        # In case of with_replacement, sampling is approximated by selecing
+        # the top k indices over sorted probabilities with an exponential pertubation
+        # s = argmax( p / q ) where q ~ Exp(1)
+        q = torch.empty_like(prob).exponential_(1.0)
+        s = torch.div(prob, q, out=q)
         if n_samples == 1:
-            return flag_gems.argmax(scores, dim=-1, keepdim=True)
-        _, indices = flag_gems.sort(scores, dim=-1, descending=True)
-        return indices[..., :n_samples]
+            return torch.argmax(s, dim=-1, keepdim=True).to(torch.int64)
+        else:
+            vals, indices = torch.topk(s, n_samples, dim=-1)
+            return indices.to(torch.int64)
 
-    # With replacement: fp32 prefix row per distribution (unnormalized - the
-    # sampling kernel compares against rv * row_total), then one
-    # binary-search sampling launch over the flattened (dist, sample_block)
-    # work items.
-    cum_prob = _multinomial_prefix(prob)
+    cum_prob = normed_cumsum(prob, dim=-1)
 
     if cum_prob.dim() == 1:
         n_dist = 1
@@ -283,25 +81,10 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
     else:
         n_dist = cum_prob.size(0)
         out = torch.empty((n_dist, n_samples), device=prob.device, dtype=torch.int64)
+    # The CTA level parallelism is framed in a 2d grid of blocks with grid.y
+    # indexing into distributions and grid.x output sample batches
     increment = n_dist * n_samples
     philox_seed, philox_offset = philox_backend_seed_offset(increment, generator=gen)
-    # Measured per-shape optimum: wide sample blocks (fewer programs) win once
-    # the wide-block grid still holds enough programs to fill the device;
-    # single small distributions keep the narrow block for its extra programs.
-    wide_blocks = triton.cdiv(n_samples, 256)
-    nblock = 256 if n_dist * wide_blocks >= 32 else 128
-    n_sample_blocks = triton.cdiv(n_samples, nblock)
-    n_work = n_sample_blocks * n_dist
-    multinomial_with_replacement_kernel[(min(n_work, 65535),)](
-        cum_prob,
-        out,
-        n_categories,
-        n_samples,
-        n_sample_blocks,
-        n_work,
-        philox_seed,
-        philox_offset,
-        NBLOCK=nblock,
-        num_warps=_SAMPLE_NUM_WARPS,
-    )
+    grid = lambda META: (triton.cdiv(n_samples, META["NBLOCK"]), n_dist)
+    multinomial_with_replacement[grid](cum_prob, out, n_categories, n_samples, philox_seed, philox_offset)
     return out

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -21,13 +7,13 @@ import triton.language as tl
 
 from flag_gems.ops.all import reduce_all
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.libentry import libentry
 
 from .any import reduce_any
 from .unique import _unique2
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
 
 
 def launch_arg(BLOCK_M, BLOCK_N, N, num_warps):
@@ -57,9 +43,7 @@ def isin_by_comparation_impl(
     block = tl.full([BLOCK_M, BLOCK_N], value=(1 if invert else 0), dtype=tl.int1)
 
     # 加载 in0，每行一个元素
-    in0 = tl.load(
-        in0_ravel_ptr + in0_offsets, row_mask[:, None], other=0
-    )  # [BLOCK_M, 1]
+    in0 = tl.load(in0_ravel_ptr + in0_offsets, row_mask[:, None], other=0)  # [BLOCK_M, 1]
 
     # 遍历 in1 的列
     for col_off in range(0, N, BLOCK_N):
@@ -70,9 +54,7 @@ def isin_by_comparation_impl(
         mask = row_mask[:, None] & col_mask[None, :]
 
         # 加载 in1 的一块
-        in1 = tl.load(
-            in1_ravel_ptr + cols[None, :], col_mask[None, :], other=0
-        )  # [1, BLOCK_N]
+        in1 = tl.load(in1_ravel_ptr + cols[None, :], col_mask[None, :], other=0)  # [1, BLOCK_N]
 
         if invert:
             block = tl.where(mask, block & (in0 != in1), block)
@@ -102,8 +84,8 @@ def isin_by_comparation_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -208,8 +190,8 @@ def isin_by_search_kernel(
     tiles_per_cta: int,
     invert: tl.constexpr,
 ):
-    pid = ext.program_id(0)
-    ctas_num = ext.num_programs(0)
+    pid = tle.program_id(0)
+    ctas_num = tle.num_programs(0)
     # grid-stride-loop style kernel
     for j in range(0, tiles_per_cta):
         global_pid = pid + j * ctas_num
@@ -235,15 +217,11 @@ def isin_by_search(
 ):
     # unique or sort or ravel
     if unique_in0:
-        in0_ravel, unique_order, _ = _unique2(
-            in0, sorted=True, return_inverse=True, return_counts=False
-        )
+        in0_ravel, unique_order, _ = _unique2(in0, sorted=True, return_inverse=True, return_counts=False)
     else:
         in0_ravel = in0.contiguous().ravel()
     if unique_in1:
-        in1_ravel, _, _ = _unique2(
-            in1, sorted=True, return_inverse=False, return_counts=False
-        )
+        in1_ravel, _, _ = _unique2(in1, sorted=True, return_inverse=False, return_counts=False)
     else:
         in1_ravel, _ = torch.sort(in1.ravel())
     # launch kernel func
@@ -298,35 +276,9 @@ def isin(
         in1 = torch.tensor(in1, device=in0.device)
     if in0.numel() == 0 or in1.numel() == 0:
         return torch.zeros_like(in0, dtype=torch.bool)
-    elif in0.numel() <= 12288 and in1.numel() <= 12288:
+    elif in0.numel() <= 12288 and in1.numel() <= 12288:  # 1024 * 12
         return isin_by_comparation(in0, in1, invert)
-    elif in0.numel() > 100000000 or in1.numel() > 100000000:
-        in0_ravel = in0.contiguous().ravel()
-        in1_ravel = torch.unique(in1.contiguous().ravel())
-        in1_sorted, _ = torch.sort(in1_ravel)
-        M = in0_ravel.numel()
-        N = in1_sorted.numel()
-        BLOCK_M = 512
-        log_n = int(math.log2(N)) + 1
-        ctas_num = min(65536, triton.cdiv(M, BLOCK_M))
-        tiles_per_cta = triton.cdiv(M, BLOCK_M * ctas_num)
-        grid = (ctas_num,)
-        out = torch.empty_like(in0_ravel, dtype=torch.bool)
-        with torch_device_fn.device(in0_ravel.device.index):
-            isin_by_search_kernel[grid](
-                in0_ravel,
-                in1_sorted,
-                out,
-                M,
-                N,
-                log_n,
-                BLOCK_M,
-                tiles_per_cta=tiles_per_cta,
-                invert=invert,
-                num_warps=8,
-            )
-        return out.view_as(in0)
-    elif assume_unique or in1.numel() <= 4194304:
+    elif assume_unique or in1.numel() <= 4194304:  # 1024 * 4096
         return isin_by_search(in0, in1, invert, unique_in0=False, unique_in1=False)
     else:
         return isin_by_search(in0, in1, invert, unique_in0=False, unique_in1=True)

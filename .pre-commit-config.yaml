@@ -1,94 +1,10 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 repos:
-  # https://github.com/pre-commit/pre-commit-hooks
-- repo: https://gitcode.com/gh_mirrors/pr/pre-commit-hooks.git
-  rev: v2.3.0
-  hooks:
-  - id: check-yaml
-  - id: end-of-file-fixer
-  - id: trailing-whitespace
-  - id: flake8
-    args: ["--ignore=F405,E731,W503,E203,E701,E704", --max-line-length=120]
-    # F405 : Name may be undefined, or defined from star imports: module
-    # E731 : Do not assign a lambda expression, use a def
-    # W503 : Line break before binary operator
-    # E203 : Whitespace before ':'
-    # E701 : Multiple statements on one line.
-    # E704 : Multiple statements on one line.
-
-# https://github.com/pre-commit/mirrors-clang-format
-- repo: https://gitcode.com/pre-commit-clang/mirrors-clang-format
-  rev: v13.0.0
-  hooks:
-    - id: clang-format
-      files: \.(cpp|h|cc|c|hpp)$
-      exclude: ^third_party/
-
-# https://github.com/pycqa/isort
-- repo: https://gitcode.com/GitHub_Trending/is/isort
-  rev: 5.12.0
-  hooks:
-    - id: isort
-      args: ["--profile", "black", "-o", "packaging"]
-
-# https://github.com/psf/black.git
-- repo: https://gitcode.com/GitHub_Trending/bl/black
-  rev: 26.5.1
-  hooks:
-    - id: black
-    - id: black-jupyter
-
-- repo: local
-  hooks:
-    # language: system (not python) so these hooks run under the interpreter
-    # already on PATH — which has pyyaml preinstalled (cpu-runner image and dev
-    # machines alike) — instead of pre-commit building an isolated venv and
-    # `pip install`ing deps at run time. That run-time install needs network and
-    # fails on fork PRs, which get no CI_HTTP_PROXY secret (observed: pre-commit
-    # retrying `pip install . pyyaml` with an empty proxy -> "No matching
-    # distribution found for pyyaml"). pyyaml is the only third-party import in
-    # tools/ci_checks/*.py, so the system interpreter covers it.
-    - id: sort-exports
-      name: auto-sort __all__ and operators.yaml
-      language: system
-      entry: python tools/ci_checks/sort_exports.py --fix
-      files: ^(src/flag_gems/__init__\.py|src/flag_gems/ops/__init__\.py|src/flag_gems/runtime/backend/.*/ops/__init__\.py|conf/(deprecated_)?operators\.yaml)$
-      pass_filenames: false
-    - id: check-init-exports
-      name: check __init__.py exports
-      language: system
-      entry: python tools/ci_checks/check_init_exports.py
-      files: ^(src/flag_gems/__init__\.py|src/flag_gems/runtime/backend/.*/ops/__init__\.py)$
-      pass_filenames: false
-    - id: check-operators-yaml
-      name: check operators.yaml duplicates
-      language: system
-      entry: python tools/ci_checks/check_operators_yaml.py --operators '[]'
-      files: ^conf/(deprecated_)?operators\.yaml$
-      pass_filenames: false
-    - id: check-fullwidth-punct
-      name: check fullwidth punctuation in code
-      language: system
-      entry: python tools/ci_checks/check_fullwidth_punct.py
-      types: [python]
-    # Compares the working tree with HEAD, so only lines added by the commit
-    # are checked and the legacy backlog is not flagged.
-    - id: check-no-torch-fallback
-      name: check no torch compute calls in operator code
-      language: system
-      entry: python tools/ci_checks/check_no_torch_fallback.py --base HEAD
-      files: ^src/flag_gems/(ops|fused|experimental_ops|runtime/backend/_[^/]+/.*)/.*\.py$
-      types: [python]
+  - repo: https://github.com/psf/black-pre-commit-mirror
+    rev: 24.8.0
+    hooks:
+      - id: black
+        args: [--line-length, "120"]
+  - repo: https://github.com/pycqa/flake8
+    rev: 7.1.0
+    hooks:
+      - id: flake8

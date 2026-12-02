@@ -1,20 +1,6 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 """
-unique_int64.py - variant with all int32 values changed to int64
-Used to verify by comparison whether int32 causes incorrect results
+unique_int64.py - 将所有 int32 改为 int64 的版本
+用于对比验证 int32 是否导致结果偏差
 """
 
 import torch
@@ -224,9 +210,7 @@ def local_quick_unique_flat_impl_int64(
         )
     else:
         # local_unique: scatter_(to=cumsum, sorted_data)
-        tl.store(
-            local_unique_ptr + (offset + local_unique_offset), a, mask=local_unique_mask
-        )
+        tl.store(local_unique_ptr + (offset + local_unique_offset), a, mask=local_unique_mask)
 
     # tile_sum
     tile_sum_mask = (r == tile_size - 1) & (global_pid < global_ctas_num)
@@ -287,12 +271,7 @@ def global_quick_unique_flat_impl_int64(
 
     # load tile_sum
     p = tl.arange(0, next_power_global_ctas_num)
-    pre_tile_sum_mask = (
-        (p >= global_pid - ctas_num)
-        & (p < global_pid)
-        & (p >= 0)
-        & (p < global_ctas_num)
-    )
+    pre_tile_sum_mask = (p >= global_pid - ctas_num) & (p < global_pid) & (p >= 0) & (p < global_ctas_num)
     pre_tile_sum = tl.load(tile_sum_ptr + p, mask=pre_tile_sum_mask, other=0)
     cur_tile_sum_mask = global_pid < global_ctas_num
     cur_tile_sum = tl.load(tile_sum_ptr + global_pid, mask=cur_tile_sum_mask)
@@ -354,7 +333,7 @@ def global_quick_unique_flat_kernel_int64(
             return_counts,
         )
     else:  # grid-stride-loop style kernel
-        # Key change: int32 -> int64
+        # 关键修改：int32 -> int64
         total = tl.zeros([1], dtype=tl.int64)
         for j in range(0, tiles_per_cta):
             global_pid = pid + j * ctas_num
@@ -381,9 +360,7 @@ def sorted_quick_unique_flat_int64(sorted_data: torch.Tensor, return_counts: boo
     tile_size = min(8192, next_power_num_tasks)
     global_ctas_num = triton.cdiv(num_tasks, tile_size)
     if global_ctas_num <= 8192:
-        tile_size = max(
-            32, min(triton.next_power_of_2(global_ctas_num), next_power_num_tasks)
-        )
+        tile_size = max(32, min(triton.next_power_of_2(global_ctas_num), next_power_num_tasks))
         global_ctas_num = triton.cdiv(num_tasks, tile_size)
     next_power_global_ctas_num = triton.next_power_of_2(global_ctas_num)
     ctas_num = global_ctas_num if global_ctas_num < 65536 else 2048
@@ -391,7 +368,7 @@ def sorted_quick_unique_flat_int64(sorted_data: torch.Tensor, return_counts: boo
     num_warps = 8 if tiles_per_cta == 1 else 32
     grid = (ctas_num, 1, 1)
 
-    # Allocate tensor - key change: int32 -> int64
+    # allocate tensor - 关键修改：int32 -> int64
     if return_counts:
         local_unique = None
         origin_idx = torch.empty_like(sorted_data, dtype=torch.int64)  # int32 -> int64
@@ -442,9 +419,7 @@ def sorted_quick_unique_flat_int64(sorted_data: torch.Tensor, return_counts: boo
         )
         out_size = tile_sum[-1].item()
         if return_counts:
-            data_out = torch.empty(
-                (out_size,), dtype=sorted_data.dtype, device=sorted_data.device
-            )
+            data_out = torch.empty((out_size,), dtype=sorted_data.dtype, device=sorted_data.device)
             idx = idx[:out_size]
             counts = origin_idx[:out_size]
             quick_output_flat_kernel_int64[grid](
@@ -552,19 +527,14 @@ def global_cumsum_flat_impl_int64(
 
     # load tile_sum
     p = tl.arange(0, next_power_global_ctas_num)
-    pre_tile_sum_mask = (
-        (p >= global_pid - ctas_num)
-        & (p < global_pid)
-        & (p >= 0)
-        & (p < global_ctas_num)
-    )
+    pre_tile_sum_mask = (p >= global_pid - ctas_num) & (p < global_pid) & (p >= 0) & (p < global_ctas_num)
     pre_tile_sum = tl.load(tile_sum_ptr + p, mask=pre_tile_sum_mask, other=0)
 
     # cumsum
     total += tl.sum(pre_tile_sum)
     ne_result = tl.load(ne_result_ptr + i0, mask=mask)
     ne_result_i1 = ne_result.to(tl.int1)
-    # Key change: int32 -> int64
+    # 关键修改：int32 -> int64
     ne_result = ne_result.to(tl.int64)
     cumsum = tl.cumsum(ne_result)
 
@@ -633,7 +603,7 @@ def global_cumsum_flat_kernel_int64(
             return_counts,
         )
     else:  # grid-stride-loop style kernel
-        # Key change: int32 -> int64
+        # 关键修改：int32 -> int64
         total = tl.zeros([1], dtype=tl.int64)
         for j in range(0, tiles_per_cta):
             global_pid = pid + j * ctas_num
@@ -656,9 +626,7 @@ def global_cumsum_flat_kernel_int64(
             )
 
 
-def sorted_indices_unique_flat_int64(
-    sorted_data: torch.Tensor, sorted_indices: torch.Tensor, return_counts: bool
-):
+def sorted_indices_unique_flat_int64(sorted_data: torch.Tensor, sorted_indices: torch.Tensor, return_counts: bool):
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
     tile_size = min(8192, next_power_num_tasks)
@@ -676,7 +644,7 @@ def sorted_indices_unique_flat_int64(
     num_warps = 8 if tiles_per_cta == 1 else 32
     grid = (ctas_num, 1, 1)
 
-    # Allocate tensor - key change: int32 -> int64
+    # allocate tensor - 关键修改：int32 -> int64
     ne_result = torch.empty_like(sorted_data, dtype=torch.bool)
     tile_sum = torch.empty(
         (global_ctas_num,),
@@ -738,7 +706,7 @@ def sorted_indices_unique_flat_int64(
         data_out[:out_size],
         inverse_indices,
         counts,
-    )  # No int64 conversion needed, already int64
+    )  # 不需要转换为 int64，已经是 int64
 
 
 def simple_unique_flat_int64(
@@ -750,21 +718,17 @@ def simple_unique_flat_int64(
     num_tasks = sorted_data.numel()
     grid = (1, 1, 1)
 
-    # Allocate tensor - key change: int32 -> int64
+    # allocate tensor - 关键修改：int32 -> int64
     data_out = torch.empty_like(sorted_data)
     if return_inverse:
-        inverse_indices = torch.empty_like(
-            sorted_data, dtype=torch.int64
-        )  # int32 -> int64
+        inverse_indices = torch.empty_like(sorted_data, dtype=torch.int64)  # int32 -> int64
     else:
         inverse_indices = None
     if return_counts:
         idx = torch.empty_like(sorted_data, dtype=torch.int64)  # int32 -> int64
     else:
         idx = None
-    unique_size = torch.empty(
-        [1], dtype=torch.int64, device=sorted_data.device
-    )  # int32 -> int64
+    unique_size = torch.empty([1], dtype=torch.int64, device=sorted_data.device)  # int32 -> int64
 
     # launch kernel
     with torch_device_fn.device(sorted_data.device.index):
@@ -796,11 +760,7 @@ def simple_unique_flat_int64(
                 tile_size=triton.next_power_of_2(out_size),
                 num_warps=8,
             )
-    return (
-        data_out[:out_size],
-        inverse_indices,
-        counts,
-    )  # No conversion needed, already int64
+    return data_out[:out_size], inverse_indices, counts  # 不需要转换，已经是 int64
 
 
 def _unique2_int64(
@@ -816,14 +776,10 @@ def _unique2_int64(
         )
     elif return_inverse:
         sorted_data, sorted_indices = torch.sort(in0.ravel())
-        data_out, inverse_indices, counts = sorted_indices_unique_flat_int64(
-            sorted_data, sorted_indices, return_counts
-        )
+        data_out, inverse_indices, counts = sorted_indices_unique_flat_int64(sorted_data, sorted_indices, return_counts)
     else:
         sorted_data, _ = torch.sort(in0.ravel())
-        data_out, inverse_indices, counts = sorted_quick_unique_flat_int64(
-            sorted_data, return_counts
-        )
+        data_out, inverse_indices, counts = sorted_quick_unique_flat_int64(sorted_data, return_counts)
     return (
         data_out,
         inverse_indices if inverse_indices is None else inverse_indices.view_as(in0),

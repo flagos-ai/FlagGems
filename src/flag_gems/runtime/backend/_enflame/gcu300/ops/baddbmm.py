@@ -1,26 +1,12 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
-from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, libtuner
+from .. import runtime
+from ..runtime import torch_device_fn
+from ..utils import libentry, libtuner
 
 if runtime.device.vendor_name == "iluvatar":
     from flag_gems.runtime.backend._iluvatar.ops.bmm import bmm
@@ -82,9 +68,7 @@ def baddbmm_kernel(
         num_CTA_per_group = gridy * GROUP_M
         group_id = pid // num_CTA_per_group
         inner_group_id = pid % num_CTA_per_group
-        GROUP_SIZE = tl.where(
-            (group_id * GROUP_M + GROUP_M) > gridx, gridx % GROUP_M, GROUP_M
-        )
+        GROUP_SIZE = tl.where((group_id * GROUP_M + GROUP_M) > gridx, gridx % GROUP_M, GROUP_M)
         pid_m = group_id * GROUP_M + inner_group_id % GROUP_SIZE
         pid_n = inner_group_id // GROUP_SIZE
 
@@ -132,7 +116,7 @@ def baddbmm_kernel(
 
     bias_ptrs = bias + offs_m[:, None] * bias_M_stride + offs_n[None, :] * bias_N_stride
 
-    if DIVISIBLE_M & DIVISIBLE_N:
+    if DIVISIBLE_M and DIVISIBLE_N:
         mask_c = None
     else:
         mask_c = True
@@ -150,7 +134,7 @@ def baddbmm_kernel(
 class BaddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, bias, A, B, beta, alpha):
-        logger.debug("GEMS_ENFLAME BADDBMM_FORWARD")
+        logger.debug("GEMS BADDBMM FORWARD")
 
         ctx.save_for_backward(A, B, bias)
         ctx.alpha = alpha
@@ -191,7 +175,7 @@ class BaddbmmFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS_ENFLAME BADDBMM_BACKWARD")
+        logger.debug("GEMS BADDBMM BACKWARD")
         A, B, bias = ctx.saved_tensors
 
         grad_A = None
@@ -234,14 +218,7 @@ def compute_A_grad(d_output, B, alpha):
 
 
 def compute_B_grad(A, d_output, alpha):
-    # GCU300: when grad_B's trailing dim is 1 the bmm tile strides degenerate
-    # to (1, 1) and the kernel miscompiles its stores. Compute the transposed
-    # product (d_output^T @ A)^T instead, whose bmm output ends in K.
-    transposed = d_output.shape[2] == 1
-    if transposed:
-        A_T, d_output = d_output.transpose(1, 2), A
-    else:
-        A_T = A.transpose(1, 2)
+    A_T = A.transpose(1, 2)
     if A.dtype == torch.float16:
         Acopy = A_T.to(torch.float32)
         dcopye = d_output.to(torch.float32)
@@ -251,8 +228,6 @@ def compute_B_grad(A, d_output, alpha):
     else:
         mul2 = bmm(A_T, d_output)
         grad_B = mul(mul2, alpha)
-    if transposed:
-        grad_B = grad_B.transpose(1, 2).contiguous()
     return grad_B
 
 

@@ -1,27 +1,13 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import enum
 import functools
 import operator
-from typing import Iterable, Optional, Sequence, Tuple
+from typing import Iterable, Sequence, Tuple
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.codegen_config_utils import get_heuristics_for_num_warps
 
 Shape = Tuple[int]
@@ -120,67 +106,6 @@ def broadcasted_stride(shape: Shape, stride: Stride, new_shape: Shape) -> Stride
     return tuple(new_stride)
 
 
-def computeStride(
-    oldshape: Shape, oldstride: Shape, newshape: Shape
-) -> Optional[Stride]:
-    """Return the strides of a view of ``newshape`` over the given layout.
-
-    A faithful port of ``computeStride_impl`` in ``aten/src/ATen/TensorUtils.cpp``
-    (the helper backing ``Tensor::view``), so callers can decide whether a view is
-    possible without paying for the C++ exception a failing ``view`` raises. The
-    old dims are split into chunks that are contiguous in memory; the new dims
-    must tile those chunks exactly, from innermost outward. Size-1 old dims are
-    absorbed into whatever chunk surrounds them, and a size-1 new dim is valid at
-    any stride (marked ``-1``, like ATen). Returns ``None`` when the target cannot
-    be expressed as a view.
-    """
-    oldshape = list(oldshape)
-    oldstride = list(oldstride)
-    newshape = list(newshape)
-    if not oldshape:
-        return tuple([1] * len(newshape))
-    numel = 1
-    for s in oldshape:
-        numel *= s
-    zero_numel = numel == 0
-    if zero_numel and oldshape == newshape:
-        return tuple(oldstride)
-    newstride = [0] * len(newshape)
-    if zero_numel:
-        for view_d in range(len(newshape) - 1, -1, -1):
-            if view_d == len(newshape) - 1:
-                newstride[view_d] = 1
-            else:
-                newstride[view_d] = max(newshape[view_d + 1], 1) * newstride[view_d + 1]
-        return tuple(newstride)
-    view_d = len(newshape) - 1
-    chunk_base_stride = oldstride[-1]
-    tensor_numel = 1
-    view_numel = 1
-    for tensor_d in range(len(oldshape) - 1, -1, -1):
-        tensor_numel *= oldshape[tensor_d]
-        # End of a size chunk when the dim to the left is not size 1 and its
-        # stride does not continue this chunk contiguously.
-        if (
-            tensor_d == 0
-            or oldshape[tensor_d - 1] != 1
-            and oldstride[tensor_d - 1] != tensor_numel * chunk_base_stride
-        ):
-            while view_d >= 0 and (view_numel < tensor_numel or newshape[view_d] == 1):
-                newstride[view_d] = view_numel * chunk_base_stride
-                view_numel *= newshape[view_d]
-                view_d -= 1
-            if view_numel != tensor_numel:
-                return None
-            if tensor_d > 0:
-                chunk_base_stride = oldstride[tensor_d - 1]
-                tensor_numel = 1
-                view_numel = 1
-    if view_d != -1:
-        return None
-    return tuple(newstride)
-
-
 def volume(shape: Shape) -> int:
     return functools.reduce(operator.mul, shape, 1)
 
@@ -257,7 +182,6 @@ def all_c_contiguous(tensors: Sequence[torch.Tensor]) -> bool:
     return all(tensor.is_contiguous() for tensor in tensors)
 
 
-@functools.lru_cache(maxsize=1024)
 def heuristics_for_tile_size(max_tile_size, *sizes):
     ndim = len(sizes)
     tile_sizes = [0 for _ in range(ndim)]
@@ -328,11 +252,7 @@ def restride_dim(src, dim, shape, step=0, storage_offset=None):
 def cfggen():
     block_m = [1, 2, 4]
     block_n = [256, 1024, 2048, 4096]
-    configs = [
-        triton.Config({"BLOCK_M": m, "BLOCK_N": n}, num_warps=4)
-        for m in block_m
-        for n in block_n
-    ]
+    configs = [triton.Config({"BLOCK_M": m, "BLOCK_N": n}, num_warps=4) for m in block_m for n in block_n]
     return configs
 
 
@@ -348,8 +268,8 @@ def add_on_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_x = ext.program_id(axis=0)
-    pid_y = ext.program_id(axis=1)
+    pid_x = tle.program_id(axis=0)
+    pid_y = tle.program_id(axis=1)
     rows_offset = pid_x * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     rows_mask = rows_offset < M
 
@@ -377,17 +297,13 @@ def check_tensor_attributes(data_list, is_tensor_list):
     """
     # Check if both lists have the same length
     if len(data_list) != len(is_tensor_list):
-        raise ValueError(
-            "Error: The lists of inputs and is_tensor must have the same length."
-        )
+        raise ValueError("Error: The lists of inputs and is_tensor must have the same length.")
 
     for i, (data, is_tensor) in enumerate(zip(data_list, is_tensor_list)):
         actual_is_tensor = isinstance(data, torch.Tensor)
 
         if actual_is_tensor != is_tensor:
-            raise ValueError(
-                f"Element at index {i} is incorrect. Expected {is_tensor}, but got {actual_is_tensor}."
-            )
+            raise ValueError(f"Element at index {i} is incorrect. Expected {is_tensor}, but got {actual_is_tensor}.")
 
     return True
 

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 from typing import Optional, Tuple
 
@@ -21,15 +7,13 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import device, torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems." + __name__)
 device = device.name
 
 
-@triton.autotune(
-    configs=runtime.get_tuned_config("upsample_nearest2d"), key=["N", "C", "OH", "OW"]
-)
+@triton.autotune(configs=runtime.get_tuned_config("upsample_nearest2d"), key=["N", "C", "OH", "OW"])
 @triton.heuristics(runtime.get_heuristic_config("upsample_nearest2d"))
 @triton.jit
 def upsample_nearest2d_kernel(
@@ -51,7 +35,7 @@ def upsample_nearest2d_kernel(
     if USE_INT32_IDX:
         pid = tl.program_id(axis=0)
     else:
-        pid = ext.program_id(axis=0)
+        pid = tle.program_id(axis=0)
     idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     ow = idx % OW
     oh = idx // OW % OH
@@ -78,7 +62,7 @@ def upsample_nearest2d(
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_METAX UPSAMPLE_NEAREST2D")
+    logger.debug("METAX GEMS UPSAMPLE NEAREST2D")
     assert input.device.type == device
     assert input.ndim == 4, "The ndim of input must be 4"
     assert len(output_size) == 2, "The len of output_size must be 2"
@@ -97,7 +81,5 @@ def upsample_nearest2d(
     total_threads = N * C * OH * OW
     grid = lambda META: (triton.cdiv(total_threads, META["BLOCK_SIZE"]),)
     with torch_device_fn.device(input.device):
-        upsample_nearest2d_kernel[grid](
-            output, input, N, C, OH, OW, IH, IW, reciprocal_scale_h, reciprocal_scale_w
-        )
+        upsample_nearest2d_kernel[grid](output, input, N, C, OH, OW, IH, IW, reciprocal_scale_h, reciprocal_scale_w)
     return output

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import triton
@@ -21,7 +7,7 @@ from flag_gems.utils import tl_extra_shim
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 pow = tl_extra_shim.pow
 _tanh = tl_extra_shim.fast_tanh
 
@@ -40,18 +26,18 @@ def tanh_backward_kernel(y, dy):
 
 
 def tanh(self):
-    logger.debug("GEMS_CAMBRICON TANH")
+    logger.debug("GEMS_CAMBRICON TANH FORWARD")
     out = tanh_kernel(self, False)
     return out
 
 
 def tanh_backward(grad_output, output):
-    logger.debug("GEMS_CAMBRICON TANH_BACKWARD")
+    logger.debug("GEMS_CAMBRICON TANH BACKWARD")
     in_grad = tanh_backward_kernel(output, grad_output)
     return in_grad
 
 
 def tanh_(A):
-    logger.debug("GEMS_CAMBRICON TANH_")
+    logger.debug("GEMS_CAMBRICON TANH_ FORWARD")
     out = tanh_kernel(A, True, out0=A)
     return out

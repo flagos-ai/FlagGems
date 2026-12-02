@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -76,12 +62,8 @@ def quantile_kernel(
     q_lower = tl.floor(q_block).to(tl.int32)
     q_upper = tl.ceil(q_block).to(tl.int32)
 
-    inp_lower = tl.load(
-        inp + offsets_N[:, None] * M + q_lower[None, :], mask_N[:, None], 0.0
-    )
-    inp_upper = tl.load(
-        inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0
-    )
+    inp_lower = tl.load(inp + offsets_N[:, None] * M + q_lower[None, :], mask_N[:, None], 0.0)
+    inp_upper = tl.load(inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0)
 
     if interpolation == "linear":
         q_frac = q_block - q_lower
@@ -102,10 +84,8 @@ def quantile_kernel(
         tl.store(out_ptrs, (inp_lower + inp_upper) / 2, mask_out)
 
 
-def quantile(
-    inp, q, dim=None, keepdim=False, interpolation="linear", out=None
-) -> Tensor:
-    logger.debug("GEMS_ENFLAME QUANTILE")
+def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None) -> Tensor:
+    logger.debug("GEMS QUANTILE DIM")
     assert torch.is_floating_point(inp)
     assert dim is None or isinstance(dim, int)
     assert isinstance(q, (float, torch.Tensor))
@@ -144,9 +124,7 @@ def quantile(
     with torch_device_fn.device(inp.device):
         quantile_kernel[grid](inp, q, output, N, M, Q, interpolation=interpolation)
 
-    output = output.permute(
-        (-1,) + tuple(range(0, inp.ndim - 1))
-    )  # Same as torch.quantile()
+    output = output.permute((-1,) + tuple(range(0, inp.ndim - 1)))  # Same as torch.quantile()
     if keepdim:
         output = output.unsqueeze(dim + 1)
     if Q == 1:

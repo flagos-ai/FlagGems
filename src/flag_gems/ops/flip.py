@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -29,36 +15,15 @@ def copy_func(x):
     return x
 
 
-class FlipFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, A, dims):
-        ctx.dims = dims
-        return _flip_impl(A, dims)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        return _flip_impl(grad_output, ctx.dims), None
-
-
 def flip(A: torch.Tensor, dims) -> torch.Tensor:
     logger.debug("GEMS FLIP")
-    if torch.is_grad_enabled() and A.requires_grad:
-        return FlipFunction.apply(A, tuple(dims))
-    return _flip_impl(A, dims)
-
-
-def _flip_impl(A: torch.Tensor, dims) -> torch.Tensor:
     strides = list(A.stride())
     flip_dims_b = [False for _ in A.stride()]
     for dim in dims:
         assert (
             dim >= -A.dim() and dim < A.dim()
-        ), "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-            -A.dim(), A.dim() - 1, dim
-        )
-        assert not flip_dims_b[
-            dim
-        ], "dim {} appears multiple times in the list of dims".format(dim)
+        ), "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(-A.dim(), A.dim() - 1, dim)
+        assert not flip_dims_b[dim], "dim {} appears multiple times in the list of dims".format(dim)
         flip_dims_b[dim] = True
     n = 0
     offset = 0

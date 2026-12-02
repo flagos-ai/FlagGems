@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,7 +7,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 @libentry()
@@ -67,16 +53,19 @@ def trace_kernel(
 
 
 def trace(self):
-    logger.debug("GEMS_KUNLUNXIN TRACE")
+    logger.debug("GEMS TRACE")
 
     if self.ndim != 2:
-        raise RuntimeError(
-            f"trace: expected a 2D tensor, but got a {self.ndim}D tensor"
-        )
+        raise RuntimeError(f"trace: expected a 2D tensor, but got a {self.ndim}D tensor")
 
     M, N = self.shape
     stride0, stride1 = self.stride()
     num_diag = min(M, N)
+    if num_diag == 0:
+        if self.dtype.is_floating_point:
+            return torch.tensor(0.0, dtype=self.dtype, device=self.device)
+        else:
+            return torch.tensor(0, dtype=torch.int64, device=self.device)
 
     if self.dtype.is_floating_point:
         output_dtype = self.dtype

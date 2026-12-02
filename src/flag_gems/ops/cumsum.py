@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import functools
 import logging
 import math
@@ -23,7 +9,7 @@ from torch._prims_common import is_boolean_dtype, is_integer_dtype
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 device = device.name
 logger = logging.getLogger(__name__)
@@ -54,16 +40,15 @@ def scan_part_sum_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
 
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+    if (tl.constexpr(inp_vals.dtype.is_int64()) or tl.constexpr(inp_vals.dtype.is_uint64())) or tl.constexpr(
+        inp_vals.dtype.is_fp64()
+    ):
         inp_vals = inp_vals
     elif tl.constexpr(inp_vals.dtype.is_int()):
         inp_vals = inp_vals.to(tl.int32)
@@ -89,7 +74,7 @@ def add_base_sum_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offset < n_elements
 
@@ -115,9 +100,9 @@ def scan_part_sum_abc_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
+    pid_a = tle.program_id(0)
+    pid_b = tle.program_id(1)
+    pid_c = tle.program_id(2)
 
     a_idx = pid_a
     b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -130,10 +115,9 @@ def scan_part_sum_abc_kernel(
     mask = b_idx < B
     inp_ptrs = inp + offset
     inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
+    if (tl.constexpr(inp_vals.dtype.is_int64()) or tl.constexpr(inp_vals.dtype.is_uint64())) or tl.constexpr(
+        inp_vals.dtype.is_fp64()
+    ):
         inp_vals = inp_vals
     elif tl.constexpr(inp_vals.dtype.is_int()):
         inp_vals = inp_vals.to(tl.int32)
@@ -160,9 +144,9 @@ def add_base_sum_abc_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
+    pid_a = tle.program_id(0)
+    pid_b = tle.program_id(1)
+    pid_c = tle.program_id(2)
 
     a_idx = pid_a
     b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -213,9 +197,7 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
     grid = (A, part_num, C)
     with torch_device_fn.device(inp.device):
-        scan_part_sum_abc_kernel[grid](
-            inp, out, partial_sum, B, C, part_num, BLOCK_SIZE
-        )
+        scan_part_sum_abc_kernel[grid](inp, out, partial_sum, B, C, part_num, BLOCK_SIZE)
 
     if part_num >= 2:
         scan_then_fan(partial_sum, partial_sum, A, part_num, C, dtype)
@@ -225,8 +207,15 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+    shape = inp.shape
     dim = dim % inp.ndim
+    M = 1
+    N = shape[dim]
+    for i in range(dim):
+        M *= shape[i]
     inp = inp.contiguous()
+    K = inp.numel() // M // N
+
     if dtype is None:
         dtype = inp.dtype
         if is_integer_dtype(dtype) or is_boolean_dtype(dtype):
@@ -234,15 +223,6 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if out is None:
         out = torch.empty_like(inp, dtype=dtype)
 
-    if inp.numel() == 0:
-        return out
-
-    shape = inp.shape
-    M = 1
-    N = shape[dim]
-    for i in range(dim):
-        M *= shape[i]
-    K = inp.numel() // M // N
     compute_dtype = out.dtype
     if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
         compute_dtype = torch.float32
@@ -259,9 +239,7 @@ def reduce_then_scan_row(x, out, M, N, compute_dtype):
     if N <= 16384:  # persistent
         TILE_SIZE = triton.next_power_of_2(N)
         num_warps = 8 if TILE_SIZE > 2048 else 4
-        reduce_then_scan_root_scan_kernel_row[(M, 1, 1)](
-            x, out, N, TILE_SIZE, num_warps=num_warps
-        )
+        reduce_then_scan_root_scan_kernel_row[(M, 1, 1)](x, out, N, TILE_SIZE, num_warps=num_warps)
         return out
 
     TILE_SIZE = min(4096, triton.next_power_of_2(N))
@@ -334,9 +312,7 @@ def reduce_then_scan_block_sum_kernel_row(
         x = tl.load(in_ptr + pid_m * N + offsets, mask=offsets < N).to(acc_dtype)
         acc += x
     block_sum = tl.sum(acc, 0)
-    tl.store(
-        block_sum_ptr + pid_m * num_programs_n + pid_n, block_sum, cache_modifier=".cg"
-    )
+    tl.store(block_sum_ptr + pid_m * num_programs_n + pid_n, block_sum, cache_modifier=".cg")
 
 
 @triton.jit
@@ -367,36 +343,18 @@ def reduce_then_scan_block_scan_kernel_row(
     block_end = min(block_offset + tiles_per_cta * TILE_SIZE, N)
     acc_dtype: tl.constexpr = get_scan_accum_type(in_ptr.type.element_ty)
 
-    prefix = tl.load(
-        previous_sum_ptr + pid_m * num_tiles_n + pid_n - 1, mask=pid_n > 0, other=0
-    ).to(acc_dtype)
+    prefix = tl.load(previous_sum_ptr + pid_m * num_tiles_n + pid_n - 1, mask=pid_n > 0, other=0).to(acc_dtype)
     for start in range(block_offset, block_end, TILE_SIZE):
         offsets = start + tl.arange(0, TILE_SIZE)
         mask = offsets < N
         x = tl.load(in_ptr + pid_m * N + offsets, mask=mask).to(acc_dtype)
         tile_scan = prefix + tl.cumsum(x, 0)
         prefix += tl.sum(x, 0)
-        tl.store(
-            out_ptr + pid_m * N + offsets, tile_scan, mask=mask, cache_modifier=".cg"
-        )
+        tl.store(out_ptr + pid_m * N + offsets, tile_scan, mask=mask, cache_modifier=".cg")
 
 
 def cumsum(inp, dim=1, *, dtype=None):
     logger.debug("GEMS CUMSUM")
-    # Route differentiable inputs through the autograd bridge so the Triton
-    # reverse-scan kernel is reachable from ``flag_gems.cumsum``; ATen has no
-    # ``aten::cumsum_backward`` schema. When the dispatcher calls this under the
-    # Autograd key (``torch.cumsum``), grad mode is already disabled, so ATen's
-    # own ``CumsumBackward0`` keeps owning that path.
-    if (
-        torch.is_grad_enabled()
-        and isinstance(inp, torch.Tensor)
-        and inp.requires_grad
-        and inp.is_floating_point()
-    ):
-        from flag_gems.ops.cumsum_backward import CumsumFunction
-
-        return CumsumFunction.apply(inp, dim, dtype)
     return cumsum_wrapper(inp, dim, dtype)
 
 
@@ -408,7 +366,7 @@ def cumsum_out(inp, dim=1, *, dtype=None, out):
 @libentry()
 @triton.jit(do_not_specialize=["K"])
 def normed_cumsum_kernel(inp, out, K, BLOCK: tl.constexpr):
-    row_start = ext.program_id(0) * K
+    row_start = tle.program_id(0) * K
     row_off = tl.arange(0, BLOCK)
     x = tl.load(inp + row_start + row_off, mask=row_off < K, other=0)
     if x.dtype.is_fp16():
@@ -450,9 +408,9 @@ def block_cumsum_kernel(
     # One CTA processes a (r, t*tile) chunk
     # rows = [ grid.y, grid.y + r )
     # cols = [ grid.x * t * tile, (grid.x + 1) * t * tile )
-    gridx = ext.program_id(0).to(tl.int64)
-    gridy = ext.program_id(1).to(tl.int64)
-    n_chunks = ext.num_programs(0)
+    gridx = tle.program_id(0).to(tl.int64)
+    gridy = tle.program_id(1).to(tl.int64)
+    n_chunks = tle.num_programs(0)
 
     for row in range(gridy * r, min((gridy + 1) * r, R)):
         curr_cumsum = tl.zeros((1,), tl.float32)
@@ -519,9 +477,9 @@ def block_update_kernel(
     # One CTA processes a (r, t*tile) chunk
     # rows = [ grid.y, grid.y + r )
     # cols = [ grid.x * t * tile, (grid.x + 1) * t * tile )
-    gridx = ext.program_id(0).to(tl.int64)
-    gridy = ext.program_id(1).to(tl.int64)
-    n_gridx = ext.num_programs(1)
+    gridx = tle.program_id(0).to(tl.int64)
+    gridy = tle.program_id(1).to(tl.int64)
+    n_gridx = tle.num_programs(1)
 
     base += gridy * n_gridx + gridx
     rscale_ptr += gridy * rscale_stride
@@ -603,7 +561,7 @@ def normed_cumsum(inp, dim=-1):
 
         if inp.dtype != torch.float64:
             acc_dtype = torch.float32
-        sums = torch.empty((n_rows, n_chunks), dtype=acc_dtype, device=device)
+        sums = torch.empty((n_rows, n_chunks), dtype=acc_dtype, device=device.name)
         cumsums = torch.empty_like(sums)
         block_cumsum_kernel[grid](
             inp,

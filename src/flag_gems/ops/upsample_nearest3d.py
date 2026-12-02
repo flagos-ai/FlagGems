@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 from typing import Optional, Tuple
 
@@ -73,23 +59,17 @@ def upsample_nearest3d_kernel(
     if SAME_D:
         id = od
     else:
-        id = tl.minimum(
-            tl.math.floor(od.to(tl.float32) * reciprocal_scale_d).to(tl.int32), ID - 1
-        )
+        id = tl.minimum(tl.math.floor(od.to(tl.float32) * reciprocal_scale_d).to(tl.int32), ID - 1)
 
     if SAME_H:
         ih = oh
     else:
-        ih = tl.minimum(
-            tl.math.floor(oh.to(tl.float32) * reciprocal_scale_h).to(tl.int32), IH - 1
-        )
+        ih = tl.minimum(tl.math.floor(oh.to(tl.float32) * reciprocal_scale_h).to(tl.int32), IH - 1)
 
     if SAME_W:
         iw = ow
     else:
-        iw = tl.minimum(
-            tl.math.floor(ow.to(tl.float32) * reciprocal_scale_w).to(tl.int32), IW - 1
-        )
+        iw = tl.minimum(tl.math.floor(ow.to(tl.float32) * reciprocal_scale_w).to(tl.int32), IW - 1)
 
     offset_o = nc_iter * (OD * OH * OW) + idx
     offset_i = nc_iter * (ID * IH * IW) + (id * IH * IW + ih * IW + iw)
@@ -113,7 +93,7 @@ def upsample_nearest3d(
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS UPSAMPLE_NEAREST3D")
+    logger.debug("GEMS UPSAMPLE NEAREST3D")
     assert input.device.type == device
     assert input.ndim == 5, "The ndim of input must be 5"
 
@@ -123,12 +103,7 @@ def upsample_nearest3d(
     def calculate_scale(in_sz, out_sz, s):
         if s is not None:
             return float(torch.tensor(1.0 / s, dtype=torch.float32).item())
-        return float(
-            (
-                torch.tensor(in_sz, dtype=torch.float32)
-                / torch.tensor(out_sz, dtype=torch.float32)
-            ).item()
-        )
+        return float((torch.tensor(in_sz, dtype=torch.float32) / torch.tensor(out_sz, dtype=torch.float32)).item())
 
     reciprocal_scale_d = calculate_scale(ID, OD, scales_d)
     reciprocal_scale_h = calculate_scale(IH, OH, scales_h)

@@ -3,30 +3,13 @@ title: Getting Started
 weight: 30
 ---
 
-<!--
- Copyright 2026 FlagOS Contributors
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
-     http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
- -->
-
-
 # Get Started With FlagGems
 
 ## 1. Install FlagGems
 
 *FlagGems* can be installed either as a pure python package
 or a package with C-extensions for better runtime performance.
-See [installation](install.md) for some detailed guidance
+See [installation](/FlagGems/getting-started//install/) for some detailed guidance
 on different installation options.
 
 ## 2. Verify the installation
@@ -43,7 +26,7 @@ The first thing you want to check is that you can import
 python -c "import torch; print(torch.__version__)"
 ```
 
-If you are using a [non-NVIDIA platform](../usage/non-nvidia.md),
+If you are using a [non-NVIDIA platform](/FlagGems/usage/non-nvidia/),
 you may have a PyTorch plugin that is provided by the backend vendor.
 You can perform a similar verification against this plugin.
 For example, on a MooreThreads GPU platform, you can verify if the plugin
@@ -63,7 +46,7 @@ command:
 python -c "import torch, triton; print(triton.__version__)"
 ```
 
-Note that if you are using a [non-NVIDIA platform](../usage/non-nvidia.md),
+Note that if you are using a [non-NVIDIA platform](/FlagGems/usage/non-nvidia/),
 you have to consult your platform vendor to see if they have
 a customized version.
 
@@ -122,7 +105,7 @@ with flag_gems.use_gems():
 ```
 
 You can bypass the PyTorch dispatch process and directly invoke operators from
-the `flag_gems.ops` & `flag_gems.deprecated` package.
+the `flag_gems.ops` & `flag_gems.fused` package.
 
 ```python
 import flag_gems
@@ -139,8 +122,8 @@ topk_ids = torch.randint(
     device=flag_gems.device,
     dtype=torch.int32,
 )
-sorted_ids, expert_ids, num_tokens_post_pad = flag_gems.deprecated.moe_align_block_size.moe_align_block_size(topk_ids, block_size, num_experts)
+sorted_ids, expert_ids, num_tokens_post_pad = flag_gems.fused.moe_align_block_size.moe_align_block_size(topk_ids, block_size, num_experts)
 ```
 
-Check the [using FlagGems](../usage/_index.md) section for more detailed
+Check the [using FlagGems](/FlagGems/usage/) section for more detailed
 documentation on the various usage patterns about *FlagGems*.

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import random
 import time
 
@@ -44,22 +30,15 @@ random.seed(time.time() // 100)
 @pytest.mark.parametrize("keepdim", KEEP_DIM)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_var_mean(shape, dim, correction, keepdim, dtype):
-    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float16:
-        pytest.skip("Issue #8507: Skip fp16 var_mean test on tsingmicro platform")
     if shape[0] == 1:  # TODO: res is inf, while ref is nan
         shape = (2, 2)
 
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
-    ref_var, ref_mean = torch.var_mean(
-        ref_inp, dim, correction=correction, keepdim=keepdim
-    )
-    # Direct GEMS call: the dispatcher lifts an int dim to IntList.
-    dims = dim if isinstance(dim, (list, tuple)) or dim is None else [dim]
-    res_var, res_mean = flag_gems.var_mean(
-        inp, dims, correction=correction, keepdim=keepdim
-    )
+    ref_var, ref_mean = torch.var_mean(ref_inp, dim, correction=correction, keepdim=keepdim)
+    with flag_gems.use_gems():
+        res_var, res_mean = torch.var_mean(inp, dim, correction=correction, keepdim=keepdim)
 
     utils.gems_assert_close(res_mean, ref_mean, dtype)
     utils.gems_assert_close(res_var, ref_var, dtype)

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import importlib
 import logging
 import os
@@ -22,7 +8,7 @@ import torch
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -32,7 +18,7 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.newline()
     code.writeline("from flag_gems.utils import libentry, libtuner")
     code.writeline("from flag_gems import runtime")
-    code.writeline("from flag_gems.utils import triton_lang_extension as ext")
+    code.writeline("from flag_gems.utils import triton_lang_extension as tle")
     code.newline()
     code.newline()
     return code
@@ -54,12 +40,10 @@ def generate_scatter_kernel(
     code.newline()
 
     # the decorators
-    code.writeline(
-        '@libtuner(configs=runtime.get_tuned_config("scatter"), key=["N"], strategy=["log"],'
-    )
+    code.writeline("@libentry()")
+    code.writeline('@libtuner(configs=runtime.get_tuned_config("scatter"), key=["N"], strategy=["log"],')
     code.writeline('          restore_value=["out"], )')
 
-    code.writeline("@libentry()")
     code.writeline("@triton.jit")
 
     # signature
@@ -120,9 +104,7 @@ def generate_scatter_kernel(
         if large_tensor:
             code.writeline("cur_index = tl.load(index + offsets, mask=mask, other=0)")
         else:
-            code.writeline(
-                "cur_index = tl.load(index + offsets, mask=mask, other=0).to(tl.int32)"
-            )
+            code.writeline("cur_index = tl.load(index + offsets, mask=mask, other=0).to(tl.int32)")
         code.writeline("inp_offsets += cur_index * stride_dim")
 
         code.newline()
@@ -295,9 +277,7 @@ def scatter(inp, dim, index, src, reduce=None):
 
     N = index.numel()
 
-    large_tensor = (src.numel() * src.element_size() > 2**31) or (
-        out.numel() * out.element_size() > 2**31
-    )
+    large_tensor = (src.numel() * src.element_size() > 2**31) or (out.numel() * out.element_size() > 2**31)
 
     # <rank>_<dim>_<large_tensor> is part of the key of overloads
     _scatter_func(
@@ -324,9 +304,7 @@ def scatter_(inp, dim, index, src, reduce=None):
 
     N = index.numel()
 
-    large_tensor = (src.numel() * src.element_size() > 2**31) or (
-        out.numel() * out.element_size() > 2**31
-    )
+    large_tensor = (src.numel() * src.element_size() > 2**31) or (out.numel() * out.element_size() > 2**31)
 
     _scatter_func(
         src,

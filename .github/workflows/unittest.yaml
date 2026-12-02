@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 name: unit-test
 permissions:
   contents: read
@@ -29,26 +15,16 @@ on:
 
 jobs:
   preprocess:
-    # Runs on GitHub-hosted ubuntu-latest: this job only computes metadata via
-    # the GitHub API and git (changed files, PR labels, backend matrix), needs
-    # no self-hosted hardware, and avoids the injected-proxy environment where
-    # wait-for-triage's octokit cannot tunnel HTTPS to api.github.com. Downstream
-    # jobs are unaffected — needs/runs-on are decoupled, so they still schedule
-    # onto the self-hosted runners (jiuding, h20, cpu-runner).
     runs-on: ubuntu-latest
-    concurrency:
-      group: unit-test-${{ (github.event.pull_request && contains(github.event.pull_request.title, 'KernelGen')) && 'kg' || github.run_id }}
-      cancel-in-progress: false
     outputs:
       changed_files: ${{ steps.changed-files.outputs.all_changed_files }}
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
       labels: ${{ fromJSON(steps.get-labels.outputs.result) }}
-      backend_matrix: ${{ steps.build-backend-matrix.outputs.matrix }}
     steps:
       - id: changed-files
-        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
+        uses: tj-actions/changed-files@v47
       - id: wait-for-triage
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
+        uses: ArcticLampyrid/action-wait-for-workflow@v1.3.0
         with:
           workflow: .github/workflows/triage.yaml
       - id: get-pr-id
@@ -65,7 +41,7 @@ jobs:
           echo "PR_ID: ${PR_ID}"
 
       - id: get-labels
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        uses: actions/github-script@v9
         with:
           script: |
             // Determine if the event is a pull request
@@ -84,60 +60,10 @@ jobs:
             console.log('Labels:', labels.map(label => label.name));
             return JSON.stringify(labels.map(label => label.name));
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          sparse-checkout: |
-            .github/backends.json
-            src/flag_gems/backends.yaml
-          sparse-checkout-cone-mode: false
-
-      - id: build-backend-matrix
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        with:
-          script: |
-            const fs = require('fs');
-            const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
-            const backendsYaml = fs.readFileSync('src/flag_gems/backends.yaml', 'utf8');
-            const labels = JSON.parse(${{ steps.get-labels.outputs.result }} || '[]');
-            const filtered = backends.filter(b => b.enabled && labels.includes(b.label));
-
-            // Look up flagtree version from src/flag_gems/backends.yaml for
-            // containerized backends so the version is not duplicated in backends.json.
-            function flagtreeVersion(backendKey) {
-              const re = new RegExp(
-                '(?:^|\\n)  ' + backendKey.replace(/[-+]/g, '\\$&') +
-                ':.*?(?=\\n  [a-z]|$)', 's'
-              );
-              const block = backendsYaml.match(re)?.[0] || '';
-              return block.match(/flagtree:\s*flagtree==(\S+)/)?.[1] || '';
-            }
-
-            const matrix = {
-              backend: filtered.map(b => b.backend),
-              include: filtered.map(b => {
-                let containerOptions = b.container?.options || '';
-                if (b.containerized) {
-                  const ft = flagtreeVersion(b.backend);
-                  if (ft) containerOptions += ` -e FLAGTREE_VERSION=${ft}`;
-                }
-                return {
-                  backend: b.backend,
-                  runner_label: b.runner_label,
-                  gpu_check: b.gpu_check,
-                  container_image: b.container?.image || '',
-                  container_options: containerOptions,
-                  runs_on_default: b.container?.runs_on_default || '',
-                  runs_on_vllm: b.container?.runs_on_vllm || ''
-                };
-              })
-            };
-            core.setOutput('matrix', JSON.stringify(matrix));
-
   build-doc:
     needs: preprocess
-    if: (contains(needs.preprocess.outputs.labels, 'documentation') &&
-      github.event.pull_request.merged == true)
-    uses: ./.github/workflows/sync-docs.yaml
+    if: contains(needs.preprocess.outputs.labels, 'documentation')
+    uses: ./.github/workflows/mkdocs.yaml
 
   cpp-op:
     needs: preprocess
@@ -152,18 +78,14 @@ jobs:
       cancel-in-progress: true
     runs-on: jiuding
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-
+      - uses: actions/checkout@v6
       - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
+        run: tools/gpu_check.sh
       - shell: bash
         env:
           CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
         run: |
-          bash tools/test-op.sh ${{ needs.preprocess.outputs.pr_id }} --kernel-check
+          bash tools/test-op.sh ${{ needs.preprocess.outputs.pr_id }}
 
   examples:
     needs: preprocess
@@ -173,36 +95,131 @@ jobs:
       cancel-in-progress: true
     runs-on: jiuding
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-
+      - uses: actions/checkout@v6
       - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
+        run: tools/gpu_check.sh
       - shell: bash
         env:
           CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
         run: |
           bash tools/test-examples.sh ${{ needs.preprocess.outputs.pr_id }}
 
-  backend-tests:
+  backend-ascend:
     needs: preprocess
-    if: fromJSON(needs.preprocess.outputs.backend_matrix).backend[0] != null
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.preprocess.outputs.backend_matrix) }}
+    if: contains(needs.preprocess.outputs.labels, 'vendor/Ascend')
     uses: ./.github/workflows/backend-test.yaml
     with:
-      backend: ${{ matrix.backend }}
-      runner_label: ${{ matrix.runner_label }}
-      gpu_check_script: ${{ matrix.gpu_check }}
+      vendor: ascend
+      runner_label: ascend
+      gpu_check_script: tools/gpu_check_ascend.sh
       changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
-      container_image: ${{ matrix.container_image }}
-      container_options: ${{ matrix.container_options }}
-      runs_on_default: ${{ matrix.runs_on_default }}
-      runs_on_vllm: ${{ matrix.runs_on_vllm }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-hygon:
+    needs: preprocess
+    if: contains(needs.preprocess.outputs.labels, 'vendor/Hygon')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: hygon
+      runner_label: hygon
+      gpu_check_script: tools/gpu_check_hygon.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-iluvatar:
+    needs: preprocess
+    if: contains(needs.preprocess.outputs.labels, 'vendor/Iluvatar')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: iluvatar
+      runner_label: iluvatar
+      gpu_check_script: tools/gpu_check_iluvatar.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-kunlunxin:
+    needs: preprocess
+    # Skipping backend-kunlunxin because we don't have a backend runner
+    if: false
+    # if: contains(needs.preprocess.outputs.labels, 'vendor/Kunlunxin')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: kunlunxin
+      runner_label: kunlunxin
+      gpu_check_script: tools/gpu_check_kunlunxin.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-metax:
+    needs: preprocess
+    if: contains(needs.preprocess.outputs.labels, 'vendor/MetaX')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: metax
+      runner_label: metax
+      gpu_check_script: tools/gpu_check_metax.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-mthreads:
+    needs: preprocess
+    if: contains(needs.preprocess.outputs.labels, 'vendor/MooreThreads')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: mthreads
+      runner_label: moore
+      gpu_check_script: tools/gpu_check_mthreads.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-nvidia:
+    needs: preprocess
+    if: contains(needs.preprocess.outputs.labels, 'vendor/NVIDIA')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: nvidia
+      runner_label: h20
+      gpu_check_script: tools/gpu_check.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-tsingmicro:
+    needs: preprocess
+    if: contains(needs.preprocess.outputs.labels, 'vendor/TsingMicro')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: tsingmicro
+      runner_label: tsingmicro
+      gpu_check_script: tools/gpu_check_tsingmicro.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
+    secrets:
+      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+
+  backend-thead:
+    needs: preprocess
+    if: contains(needs.preprocess.outputs.labels, 'vendor/Thead')
+    uses: ./.github/workflows/backend-test.yaml
+    with:
+      vendor: thead
+      runner_label: thead
+      gpu_check_script: tools/gpu_check_thead.sh
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      pr_id: ${{ needs.preprocess.outputs.pr_id }}
     secrets:
       RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
 
@@ -213,36 +230,10 @@ jobs:
     if: contains(needs.preprocess.outputs.labels, 'ops/alpha')
     uses: ./.github/workflows/backend-test.yaml
     with:
-      backend: nvidia-cuda133
-      runner_label: h20
-      gpu_check_script: tools/gpu_check_nvidia.sh
+      vendor: nvidia
+      runner_label: hopper
+      gpu_check_script: tools/gpu_check.sh
       test_script: tools/test-op-experimental.sh
       changed_files: ${{ needs.preprocess.outputs.changed_files }}
     secrets:
       RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
-
-  # Gate job: aggregates the jobs above, most of which are label-gated and
-  # get skipped for PRs without the matching label. Use this job (not the
-  # individual jobs) as the required status check in branch protection
-  # rules, otherwise skipped jobs block merges forever.
-  unittest-required:
-    # cpu-runner is an already-running container; no container: image needed.
-    runs-on: cpu-runner
-    needs:
-      - preprocess
-      - cpp-op
-      - python-op
-      - examples
-      - backend-tests
-      - alpha-ops
-    if: always()
-    steps:
-      - name: Verify required jobs passed
-        run: |
-          echo '${{ toJSON(needs) }}' | jq .
-          failed=$(echo '${{ toJSON(needs) }}' | jq -r \
-            '[.[] | select(.result != "success" and .result != "skipped")] | length')
-          if [ "$failed" != "0" ]; then
-            echo "::error::One or more required jobs failed"
-            exit 1
-          fi

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import math
 
 import torch
@@ -69,20 +55,13 @@ def _choose_block_size(K: int) -> int:
     return min(1024, max(1, bs))
 
 
-def _log_softmax_backward_data_impl(
-    grad_output: torch.Tensor, output: torch.Tensor, dim: int
-):
-    assert (
-        grad_output.shape == output.shape
-    ), "grad_output and output must have the same shape"
-    assert (
-        grad_output.device.type == "cuda" and output.device.type == "cuda"
-    ), "Inputs must be CUDA tensors"
+def _log_softmax_backward_data_impl(grad_output: torch.Tensor, output: torch.Tensor, dim: int):
+    assert grad_output.shape == output.shape, "grad_output and output must have the same shape"
+    assert grad_output.device.type == "cuda" and output.device.type == "cuda", "Inputs must be CUDA tensors"
     assert grad_output.device == output.device, "Inputs must be on the same device"
     assert grad_output.dtype == output.dtype, "Inputs must have the same dtype"
     assert (
-        grad_output.is_contiguous(memory_format=torch.contiguous_format)
-        == grad_output.is_contiguous()
+        grad_output.is_contiguous(memory_format=torch.contiguous_format) == grad_output.is_contiguous()
     ), "Unsupported memory format"
 
     if grad_output.dtype not in (torch.float16, torch.bfloat16, torch.float32):
@@ -123,9 +102,7 @@ def _log_softmax_backward_data_impl(
     return grad_input
 
 
-def _log_softmax_backward_data(
-    grad_output: torch.Tensor, output: torch.Tensor, dim: int, input_dtype: torch.dtype
-):
+def _log_softmax_backward_data(grad_output: torch.Tensor, output: torch.Tensor, dim: int, input_dtype: torch.dtype):
     return _log_softmax_backward_data_impl(grad_output, output, dim)
 
 

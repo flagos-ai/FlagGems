@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 from typing import Tuple
 
@@ -24,7 +10,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.triton_lang_helper import tl_extra_shim
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}')
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 
@@ -48,7 +34,6 @@ def log_kernel(
     dtype_size,
     BLOCK_SIZE: tl.constexpr,
     USE_APPROX: tl.constexpr,
-    SCALE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -65,13 +50,15 @@ def log_kernel(
         k = exp.to(tl.int32) - 127
         t = (m - 1.0) / (m + 1.0)
         t2 = t * t
+        # t4 = t2 * t2
+        # t6 = t4 * t2
         log_m = 2.0 * (t + t2 * t * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0))))
         log_val = log_m + k.to(tl.float32) * 0.6931471805599453
         nan_or_inf = tl.where(zero_mask, -float("inf"), float("nan"))
         y = tl.where(pos_mask, log_val, nan_or_inf)
     else:
         y = tl_extra_shim.log(x_fp32)
-    tl.store(out_ptr + offsets, y * SCALE, mask=mask)
+    tl.store(out_ptr + offsets, y, mask=mask)
 
 
 def _use_triton_kernel(x: torch.Tensor) -> Tuple[bool, int]:
@@ -84,15 +71,11 @@ def _use_triton_kernel(x: torch.Tensor) -> Tuple[bool, int]:
     return True, x.element_size()
 
 
-def _launch_log(
-    x: torch.Tensor, out: torch.Tensor, dtype_size: int, scale: float = 1.0
-):
+def _launch_log(x: torch.Tensor, out: torch.Tensor, dtype_size: int):
     n_elements = out.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(out.device):
-        log_kernel[grid](
-            x, out, n_elements, dtype_size, USE_APPROX=dtype_size == 2, SCALE=scale
-        )
+        log_kernel[grid](x, out, n_elements, dtype_size, USE_APPROX=dtype_size == 2)
     return out
 
 

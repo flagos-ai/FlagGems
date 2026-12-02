@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 
@@ -26,9 +12,7 @@ def simple_elementwise_blocksize_heur(args):
 
 def argmax_heur_tile_k(args):
     MAX_TILE_K = 512
-    NUM_SMS = torch.musa.get_device_properties(
-        torch.musa.current_device()
-    ).multi_processor_count
+    NUM_SMS = torch.musa.get_device_properties(torch.musa.current_device()).multi_processor_count
 
     K = args["K"]
     M = args["M"]
@@ -198,7 +182,7 @@ def index_add_heur_block_m(args):
 
 
 def index_add_heur_block_n(args):
-    return min(4096, triton.next_power_of_2(args["N"]))
+    return min(8192, triton.next_power_of_2(args["N"]))
 
 
 def mm_heur_even_k(args):
@@ -239,9 +223,7 @@ def randn_heur_num_warps(args):
 
 def softmax_heur_tile_k(args):
     MAX_TILE_K = 8192
-    NUM_SMS = torch.musa.get_device_properties(
-        torch.musa.current_device()
-    ).multi_processor_count
+    NUM_SMS = torch.musa.get_device_properties(torch.musa.current_device()).multi_processor_count
     tile_k = 1
     upper_bound = min(args["K"], MAX_TILE_K)
     while tile_k <= upper_bound:
@@ -369,9 +351,7 @@ def vdot_heur_block_size(args):
 def mean_heur_tile_k(args):
     MAX_TILE_K = 512
     MAX_GRID_Y = 65535
-    NUM_SMS = torch.musa.get_device_properties(
-        torch.musa.current_device()
-    ).multi_processor_count
+    NUM_SMS = torch.musa.get_device_properties(torch.musa.current_device()).multi_processor_count
     tile_k = 1
     upper_bound = min(args["K"], MAX_TILE_K)
     max_tile_k_allowed_by_tile_n = max(1, _MAX_TILE_N_PER_ROW // _MIN_TILE_N)
@@ -405,15 +385,6 @@ def mean_heur_tile_n_non_inner(args):
 
 def mean_heur_one_tile_per_cta(args):
     return args["TILE_N"] >= args["N"]
-
-
-def post_layer_norm_residual_heur_tile_n(args):
-    return triton.next_power_of_2(args["N"])
-
-
-def post_layer_norm_residual_heur_tile_m(args):
-    # A full row grid outperforms packed rows for MUSA reduction kernels.
-    return 1
 
 
 HEURISTICS_CONFIGS = {
@@ -462,22 +433,6 @@ HEURISTICS_CONFIGS = {
         "BLOCK_M": index_add_heur_block_m,
         "BLOCK_N": index_add_heur_block_n,
     },
-    "layer_norm_backward_resident_dx": {
-        "MIN_ROWS": lambda _args: 32768,
-        "MAX_RESIDENT_N": lambda _args: 512,
-        "TILE_ELEMENTS": lambda _args: 512,
-        "PROGRAM_WAVES": lambda _args: 8,
-        "FULL_ROW_GRID": lambda args: args["TILE_N"] >= 256,
-    },
-    "layer_norm_weight_bias_backward": {
-        "ROWS_PER_PROGRAM": lambda _args: 256,
-        "BLOCK_COL_SIZE": lambda args: (
-            16
-            if args["N"] <= 16 or (args["IS_LOW_PRECISION"] and args["N"] <= 32)
-            else 32
-        ),
-        "MIN_ROW_GROUPS": lambda _args: 64,
-    },
     "mm": {
         "EVEN_K": mm_heur_even_k,
     },
@@ -513,10 +468,6 @@ HEURISTICS_CONFIGS = {
         "TILE_N": mean_heur_tile_n_non_inner,
         "ONE_TILE_PER_CTA": mean_heur_one_tile_per_cta,
         "num_warps": softmax_heur_num_warps_non_inner,
-    },
-    "post_layer_norm_residual": {
-        "TILE_M": post_layer_norm_residual_heur_tile_m,
-        "TILE_N": post_layer_norm_residual_heur_tile_n,
     },
     "uniform": {
         "BLOCK": uniform_heur_block,

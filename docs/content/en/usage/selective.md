@@ -3,23 +3,6 @@ title: Selective Operator Enablement
 weight: 30
 ---
 
-<!--
- Copyright 2026 FlagOS Contributors
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
-     http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
- -->
-
-
 # Selective Operator Enablement
 
 When enabling *FlagGems*, you can use several optional parameters for
@@ -77,11 +60,11 @@ certain operators.
   | `include`      | `List[str]` | Explicitly enable specific operators.  |
   | `exclude`      | `List[str]` | Explicitly disable specific operators. |
 
-  The `include` parameter, when specified, behaves identically to that of
+  The `include` parameter, when specified, behaves indentically to that of
   the `only_enable(include=...)` interface. Similarly, the `exclude` parameter,
   when specified, behaves identically to that of the `enable(unused=...)` interface.
-  For example, the following code only enables the *FlagGems* acceleration
-  for the operators `sum` and `add`:
+  For example, the following code only enable the *FlagGems* acceleration
+  for the operators `sum` and `and`:
 
 
   ```python

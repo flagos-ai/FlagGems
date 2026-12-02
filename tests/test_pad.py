@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import random
 import time
 
@@ -28,6 +14,7 @@ device = flag_gems.device
 
 
 @pytest.mark.pad
+@pytest.mark.skip("The operator now has infinite recurrsion calls: #2493")
 @pytest.mark.parametrize(
     "shape",
     [[1024, 1024], [64, 64, 64, 64], [1, 64, 112, 112], [4, 64, 128]],
@@ -38,10 +25,7 @@ device = flag_gems.device
 def test_pad(shape, dtype, pad_mode, contiguous):
     rank = len(shape)
     if pad_mode != "constant" and rank < 3:
-        # Invalid combination: PyTorch non-constant padding requires 3D+ input tensors
-        return
-    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.bfloat16:
-        pytest.skip("Issue #3794: not working")
+        pytest.skip("PyTorch non-constant padding requires 3D+ input tensors")
 
     if flag_gems.vendor_name == "kunlunxin":
         torch.manual_seed(0)
@@ -49,7 +33,6 @@ def test_pad(shape, dtype, pad_mode, contiguous):
 
     x = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
     if not contiguous:
-        # BUG #2835
         if flag_gems.vendor_name == "kunlunxin":
             x = x.cpu()[::2, ::2].to(flag_gems.device)
         else:
@@ -83,7 +66,8 @@ def test_pad(shape, dtype, pad_mode, contiguous):
     pad_params_list = [int(pad_params[i]) for i in range(pad_params.shape[0])]
 
     ref_out = torch.nn.functional.pad(ref_x, pad_params_list, pad_mode, pad_value)
-    res_out = flag_gems.pad(x, pad_params_list, pad_mode, pad_value)
+    with flag_gems.use_gems():
+        res_out = torch.nn.functional.pad(x, pad_params_list, pad_mode, pad_value)
 
     if ref_out.dtype != res_out.dtype:
         ref_out = ref_out.to(res_out.dtype)

@@ -2,27 +2,10 @@
 title: Add a C++ Wrapped Operator
 weight: 20
 ---
-
-<!--
- Copyright 2026 FlagOS Contributors
-
- Licensed under the Apache License, Version 2.0 (the "License");
- you may not use this file except in compliance with the License.
- You may obtain a copy of the License at
-
-     http://www.apache.org/licenses/LICENSE-2.0
-
- Unless required by applicable law or agreed to in writing, software
- distributed under the License is distributed on an "AS IS" BASIS,
- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- See the License for the specific language governing permissions and
- limitations under the License.
- -->
-
 # Add a C++ Wrapped Operator
 
 To add a C++ wrapped operator, you need to first build FlagGems with C++ extensions enabled.
-Please refer to [installation](../getting-started/install.md) section
+Please refer to [installation](/FlagGems/getting-started/install/) section
 for detailed instructions on setting up `flag_gems` with C++ extensions enabled.
 
 ## 1. Write the wrapper
@@ -47,7 +30,7 @@ FlagGems uses `ctest` and `googletest` for C++ unit tests.
 After having finished the C++ wrapper, a corresponding C++ test case should be added.
 Add your unit test in `ctests/test_triton_xxx.cpp` and `ctests/CMakeLists.txt`.
 Finally, build your test source and run it with
-[C++ Tests](../testing/unittest.md).
+[C++ Tests](/FlagGems/testing/ctests/).
 
 ## 3. Running the C++ test cases
 

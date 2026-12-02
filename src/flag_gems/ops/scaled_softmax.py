@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -71,12 +57,7 @@ def scaled_softmax_forward_kernel(
 
     query_mask = query_offsets < query_seq_len
 
-    row_start_ptr = (
-        input_ptr
-        + batch_idx * stride_b
-        + attn_head_idx * stride_h
-        + query_offsets * stride_q
-    )
+    row_start_ptr = input_ptr + batch_idx * stride_b + attn_head_idx * stride_h + query_offsets * stride_q
 
     m = tl.full([BLOCK_Q], -float("inf"), dtype=tl.float32)
     exp_sum = tl.zeros([BLOCK_Q], dtype=tl.float32)
@@ -89,9 +70,7 @@ def scaled_softmax_forward_kernel(
         col_mask = k_offsets[None, :] < key_seq_len
         mask = row_mask & col_mask
 
-        s_block = tl.load(
-            block_ptr, mask=mask, other=-float("inf"), cache_modifier=".ca"
-        )
+        s_block = tl.load(block_ptr, mask=mask, other=-float("inf"), cache_modifier=".ca")
         s_block = s_block * scale_factor
 
         m_new = tl.max(s_block, axis=1)
@@ -107,12 +86,7 @@ def scaled_softmax_forward_kernel(
 
     exp_sum_inv = 1.0 / exp_sum
 
-    out_row_start_ptr = (
-        output_ptr
-        + batch_idx * stride_b
-        + attn_head_idx * stride_h
-        + query_offsets * stride_q
-    )
+    out_row_start_ptr = output_ptr + batch_idx * stride_b + attn_head_idx * stride_h + query_offsets * stride_q
 
     for k_block_idx in range(0, tl.cdiv(key_seq_len, BLOCK_K)):
         k_offsets = k_block_idx * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -124,9 +98,7 @@ def scaled_softmax_forward_kernel(
         col_mask = k_offsets[None, :] < key_seq_len
         mask = row_mask & col_mask
 
-        s_block = tl.load(
-            block_ptr_in, mask=mask, other=-float("inf"), eviction_policy="evict_first"
-        )
+        s_block = tl.load(block_ptr_in, mask=mask, other=-float("inf"), eviction_policy="evict_first")
 
         s_block = s_block * scale_factor
         s_block = s_block - m[:, None]
@@ -137,7 +109,7 @@ def scaled_softmax_forward_kernel(
 
 
 def scaled_softmax_forward(input_t: torch.Tensor, scale_factor: float):
-    logger.debug("GEMS SCALED_SOFTMAX_FORWARD")
+    logger.debug("GEMS SCALED SOFTMAX FORWARD")
     assert input_t.dim() == 4, "expected 4D tensor"
     batch_size, attn_heads, query_seq_len, key_seq_len = input_t.shape
     assert input_t.dtype in [
@@ -197,26 +169,11 @@ def scaled_softmax_backward_kernel(
 
     query_mask = query_offsets < query_seq_len
 
-    output_row_ptr = (
-        output_ptr
-        + batch_idx * stride_b
-        + attn_head_idx * stride_h
-        + query_offsets * stride_q
-    )
+    output_row_ptr = output_ptr + batch_idx * stride_b + attn_head_idx * stride_h + query_offsets * stride_q
 
-    grad_output_row_ptr = (
-        grad_output_ptr
-        + batch_idx * stride_b
-        + attn_head_idx * stride_h
-        + query_offsets * stride_q
-    )
+    grad_output_row_ptr = grad_output_ptr + batch_idx * stride_b + attn_head_idx * stride_h + query_offsets * stride_q
 
-    grad_input_row_ptr = (
-        grad_input_ptr
-        + batch_idx * stride_b
-        + attn_head_idx * stride_h
-        + query_offsets * stride_q
-    )
+    grad_input_row_ptr = grad_input_ptr + batch_idx * stride_b + attn_head_idx * stride_h + query_offsets * stride_q
 
     D = tl.zeros([BLOCK_Q], dtype=tl.float32)
 
@@ -254,10 +211,8 @@ def scaled_softmax_backward_kernel(
         tl.store(ptr_dS, dS_block, mask=mask, cache_modifier=".cs")
 
 
-def scaled_softmax_backward(
-    grad_output: torch.Tensor, softmax_results: torch.Tensor, scale_factor: float
-):
-    logger.debug("GEMS SCALED_SOFTMAX_BACKWARD")
+def scaled_softmax_backward(grad_output: torch.Tensor, softmax_results: torch.Tensor, scale_factor: float):
+    logger.debug("GEMS SCALED SOFTMAX BACKWARD")
     assert grad_output.dim() == 4, "expected 4D tensor"
     assert softmax_results.dim() == 4, "expected 4D tensor"
     assert grad_output.dtype in [

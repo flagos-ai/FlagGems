@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -53,7 +39,7 @@ def eye_m(n, m, *, dtype=None, layout=torch.strided, device=None, pin_memory=Non
     """
     Triton-based implementation of torch.eye_m(n, m), using 2D tiles to split the matrix into blocks.
     """
-    logger.debug("GEMS_ENFLAME EYE_M")
+    logger.debug("GEMS EYE_M")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:
@@ -61,9 +47,7 @@ def eye_m(n, m, *, dtype=None, layout=torch.strided, device=None, pin_memory=Non
     if layout != torch.strided:
         raise ValueError("Currently only strided layout is supported for eye_m.")
 
-    out = torch.empty(
-        (n, m), dtype=dtype, device=device, layout=layout, pin_memory=pin_memory
-    )
+    out = torch.empty((n, m), dtype=dtype, device=device, layout=layout, pin_memory=pin_memory)
     BLOCK_SIZE = 256
     grid = (triton.cdiv(n, BLOCK_SIZE), triton.cdiv(m, BLOCK_SIZE))
 

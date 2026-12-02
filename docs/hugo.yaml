@@ -94,8 +94,6 @@ module:
       target: i18n
     - source: ../conf
       target: data
-    - source: benchmark
-      target: data/benchmark
 
 # outputFormats:
 #   coverage:
@@ -110,4 +108,3 @@ params:
   BookTheme: "auto"
   BookToC: true
   BookLastChangeLink: 'https://github.com/flagos-ai/FlagGems/commit/{{ .GitInfo.Hash }}'
-  BookPortableLinks: true

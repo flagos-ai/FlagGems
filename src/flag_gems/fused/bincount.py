@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -167,11 +153,7 @@ def _fused_bincount_launch(
 ):
     max_tensor = torch.zeros(1, dtype=torch.int64, device=input_contig.device)
     is_fp64 = out_dtype == torch.float64
-    compute_dtype = (
-        torch.float64
-        if is_fp64
-        else (torch.float32 if weights_contig is not None else torch.int64)
-    )
+    compute_dtype = torch.float64 if is_fp64 else (torch.float32 if weights_contig is not None else torch.int64)
     if weights_contig is None:
         compute_dtype = torch.int64
 
@@ -284,11 +266,7 @@ def bincount(input, weights=None, minlength=0):
         num_warps,
     )
 
-    if (
-        weights is not None
-        and weights.dtype != torch.float64
-        and weights.dtype != torch.float32
-    ):
+    if weights is not None and weights.dtype != torch.float64 and weights.dtype != torch.float32:
         output = output.to(dtype=weights.dtype)
 
     return output

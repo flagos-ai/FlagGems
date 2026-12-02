@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # XLOGY operator test
 
 import os
@@ -22,16 +8,10 @@ import torch
 import triton  # noqa: F401
 
 import flag_gems
-from flag_gems.experimental_ops.xlogy import (
-    xlogy_OutScalar_Other as gems_xlogy_OutScalar_Other,
-)
-from flag_gems.experimental_ops.xlogy import (
-    xlogy_OutScalar_Self as gems_xlogy_OutScalar_Self,
-)
+from flag_gems.experimental_ops.xlogy import xlogy_OutScalar_Other as gems_xlogy_OutScalar_Other
+from flag_gems.experimental_ops.xlogy import xlogy_OutScalar_Self as gems_xlogy_OutScalar_Self
 from flag_gems.experimental_ops.xlogy import xlogy_OutTensor as gems_xlogy_OutTensor
-from flag_gems.experimental_ops.xlogy import (
-    xlogy_Scalar_Other as gems_xlogy_Scalar_Other,
-)
+from flag_gems.experimental_ops.xlogy import xlogy_Scalar_Other as gems_xlogy_Scalar_Other
 from flag_gems.experimental_ops.xlogy import xlogy_Scalar_Self as gems_xlogy_Scalar_Self
 from flag_gems.experimental_ops.xlogy import xlogy_Tensor as gems_xlogy_Tensor
 

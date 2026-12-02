@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -111,9 +97,7 @@ def topk_stage1_kernel(
             cols = tl.arange(0, CHUNK_SIZE)
             mask = (chunk_offset + cols) < N
 
-            mask_val = _get_finfo_val(
-                x_ptr_cur.dtype.element_ty, return_max=not DESCENDING
-            )
+            mask_val = _get_finfo_val(x_ptr_cur.dtype.element_ty, return_max=not DESCENDING)
             x_val = tl.load(x_ptr_cur + cols, mask=mask, other=mask_val).to(tl.float32)
             for k_idx in range(k):
                 if DESCENDING:
@@ -164,12 +148,8 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
     left = core.reshape(left, x.shape)
     right = core.reshape(right, x.shape)
 
-    left_idx = core.broadcast_to(tl.sum(y_idx * (1 - mask), 1)[:, None, :], shape).to(
-        ids.dtype
-    )
-    right_idx = core.broadcast_to(tl.sum(y_idx * mask, 1)[:, None, :], shape).to(
-        ids.dtype
-    )
+    left_idx = core.broadcast_to(tl.sum(y_idx * (1 - mask), 1)[:, None, :], shape).to(ids.dtype)
+    right_idx = core.broadcast_to(tl.sum(y_idx * mask, 1)[:, None, :], shape).to(ids.dtype)
     left_idx = core.reshape(left_idx, ids.shape)
     right_idx = core.reshape(right_idx, ids.shape)
 
@@ -212,9 +192,7 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
 
 
 @triton.jit
-def _bitonic_merge(
-    x, ids, stage: core.constexpr, order: core.constexpr, n_dims: core.constexpr
-):
+def _bitonic_merge(x, ids, stage: core.constexpr, order: core.constexpr, n_dims: core.constexpr):
     """
     order_type 0 == ascending
     order_type 1 == descending
@@ -229,9 +207,7 @@ def _bitonic_merge(
     # a stride of 2) at this stage
     if order == 2:
         shape: core.constexpr = [n_outer * 2 ** (n_dims - 1 - stage), 2, 2**stage]
-        flip = core.reshape(
-            core.broadcast_to(core.arange(0, 2)[None, :, None], shape), x.shape
-        )
+        flip = core.reshape(core.broadcast_to(core.arange(0, 2)[None, :, None], shape), x.shape)
     else:
         flip = order
     # perform `stage` rounds of `compare-and-swap`
@@ -276,36 +252,19 @@ def topk_stage2_kernel(
             cols = tl.arange(0, BLOCK_SIZE)
             mask = cols < N
 
-            mask_val = _get_finfo_val(
-                chunk_x.dtype.element_ty, return_max=not DESCENDING
-            )
+            mask_val = _get_finfo_val(chunk_x.dtype.element_ty, return_max=not DESCENDING)
             mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
 
-            chunk_x_val = tl.load(chunk_x_cur + cols, mask=mask, other=mask_val).to(
-                tl.float32
-            )
-            chunk_index_val = tl.load(
-                chunk_index_cur + cols, mask=mask, other=mask_index_val
-            ).to(tl.int32)
+            chunk_x_val = tl.load(chunk_x_cur + cols, mask=mask, other=mask_val).to(tl.float32)
+            chunk_index_val = tl.load(chunk_index_cur + cols, mask=mask, other=mask_index_val).to(tl.int32)
 
-            sorted_chunk_x, sorted_chunk_index = argsort(
-                chunk_x_val, chunk_index_val, 0, descending=DESCENDING
-            )
+            sorted_chunk_x, sorted_chunk_index = argsort(chunk_x_val, chunk_index_val, 0, descending=DESCENDING)
             tl.store(y_ptr_cur + cols, sorted_chunk_x, mask=cols < k)
             tl.store(index_ptr_cur + cols, sorted_chunk_index, mask=cols < k)
 
 
 def topk(x, k, dim=-1, largest=True, sorted=True):
-    logger.debug("GEMS_ENFLAME TOPK")
-    # k can be 0 and should return empty tensors
-    if k == 0:
-        if dim < 0:
-            dim = dim + x.ndim
-        assert dim == x.ndim - 1, "Currently only support topk in last dimension"
-        out_shape = x.shape[:-1] + (0,)
-        values = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        indices = torch.empty(out_shape, device=x.device, dtype=torch.int64)
-        return (values, indices)
+    logger.debug("GEMS TOPK")
     # If dim equals to last dim, we set it to -1.
     if dim < 0:
         dim = dim + x.ndim
@@ -339,9 +298,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
     chunk_num = triton.cdiv(topk_elem_cnt, chunk_size)
 
     stage1_out = torch.empty(batch_size * chunk_num * k, device=x.device, dtype=x.dtype)
-    stage1_out_idx = torch.empty(
-        batch_size * chunk_num * k, device=x.device, dtype=torch.int32
-    )
+    stage1_out_idx = torch.empty(batch_size * chunk_num * k, device=x.device, dtype=torch.int32)
 
     out_shape = x.shape[:-1] + (k,)
     stage2_out = torch.empty(out_shape, device=x.device, dtype=x.dtype)

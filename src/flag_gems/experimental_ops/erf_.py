@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 import triton.language as tl
@@ -38,15 +24,7 @@ def erf_(x_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
             + t
             * (
                 -0.18628806
-                + t
-                * (
-                    0.27886807
-                    + t
-                    * (
-                        -1.13520398
-                        + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))
-                    )
-                )
+                + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277))))
             )
         )
     )
@@ -71,11 +49,7 @@ def erf_(*args, **kwargs):
         x = kwargs["input"]
     elif "self" in kwargs and isinstance(kwargs["self"], torch.Tensor):
         x = kwargs["self"]
-    elif (
-        "args" in kwargs
-        and isinstance(kwargs["args"], (list, tuple))
-        and kwargs["args"]
-    ):
+    elif "args" in kwargs and isinstance(kwargs["args"], (list, tuple)) and kwargs["args"]:
         x = kwargs["args"][0]
     if x is None:
         raise TypeError("erf_ expects a tensor as its first argument")

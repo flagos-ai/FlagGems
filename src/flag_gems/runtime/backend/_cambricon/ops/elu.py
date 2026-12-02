@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import triton
@@ -19,12 +5,10 @@ import triton.language as tl
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
-@pointwise_dynamic(
-    is_tensor=[True, False, False, False, False], promotion_methods=[(0, "DEFAULT")]
-)
+@pointwise_dynamic(is_tensor=[True, False, False, False, False], promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def elu_forward_kernel(x, alpha, scale, input_scale, inplace):
     return tl.where(
@@ -34,9 +18,7 @@ def elu_forward_kernel(x, alpha, scale, input_scale, inplace):
     )
 
 
-@pointwise_dynamic(
-    is_tensor=[True, False, False, False, True], promotion_methods=[(0, 4, "DEFAULT")]
-)
+@pointwise_dynamic(is_tensor=[True, False, False, False, True], promotion_methods=[(0, 4, "DEFAULT")])
 @triton.jit
 def elu_backward_kernel_with_self(grad_output, alpha, scale, input_scale, x):
     x_fp32 = x.to(tl.float32)
@@ -48,9 +30,7 @@ def elu_backward_kernel_with_self(grad_output, alpha, scale, input_scale, x):
     return grad_input
 
 
-@pointwise_dynamic(
-    is_tensor=[True, False, False, False, True], promotion_methods=[(0, 4, "DEFAULT")]
-)
+@pointwise_dynamic(is_tensor=[True, False, False, False, True], promotion_methods=[(0, 4, "DEFAULT")])
 @triton.jit
 def elu_backward_kernel_with_result(grad_output, alpha, scale, input_scale, y):
     grad_input = tl.where(
@@ -72,12 +52,8 @@ def elu_(A, alpha=1.0, scale=1.0, input_scale=1.0):
 
 
 def elu_backward(grad_output, alpha, scale, input_scale, is_result, self_or_result):
-    logger.debug("GEMS_CAMBRICON ELU_BACKWARD")
+    logger.debug("GEMS ELU BACKWARD")
     if is_result:
-        return elu_backward_kernel_with_result(
-            grad_output, alpha, scale, input_scale, self_or_result
-        )
+        return elu_backward_kernel_with_result(grad_output, alpha, scale, input_scale, self_or_result)
     else:
-        return elu_backward_kernel_with_self(
-            grad_output, alpha, scale, input_scale, self_or_result
-        )
+        return elu_backward_kernel_with_self(grad_output, alpha, scale, input_scale, self_or_result)

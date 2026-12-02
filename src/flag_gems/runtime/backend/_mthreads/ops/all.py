@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 from typing import Sequence
@@ -23,10 +9,10 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 shortname = __name__.split(".")[-1]
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f"flag_gems.runtime.backend._mthreads.ops.{shortname}")
 
 NAIVE_REDUCTION_CONFIGS = [
     triton.Config({"BLOCK_M": 4, "BLOCK_N": 1024}, num_warps=4),
@@ -81,9 +67,7 @@ def all_kernel_dim_strided(
         cols = cols.to(tl.int64)
         col_mask = cols < N
         mask = row_mask[:, None] and col_mask[None, :]
-        vals = tl.load(
-            base_ptr[:, None] + cols[None, :] * STRIDE_REDUCE, mask, other=1.0
-        )
+        vals = tl.load(base_ptr[:, None] + cols[None, :] * STRIDE_REDUCE, mask, other=1.0)
         acc = acc and (vals != 0)
     all_val = tl.reduce(acc, axis=1, combine_fn=reduce_all)
     tl.store(out + rows, all_val, mask=row_mask)
@@ -97,9 +81,7 @@ def _flatten_dim(shape: Sequence[int], dim: int):
     return dim, n, inner, outer
 
 
-def triton_all_dim_strided(
-    inp: torch.Tensor, dim: int, keepdim: bool = False
-) -> torch.Tensor:
+def triton_all_dim_strided(inp: torch.Tensor, dim: int, keepdim: bool = False) -> torch.Tensor:
     dim = dim % inp.ndim
     shape = list(inp.shape)
     dim, n, inner, outer = _flatten_dim(shape, dim)
@@ -142,7 +124,7 @@ def all_kernel_dim(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     inp = inp + rows * N
     out = out + rows
@@ -169,7 +151,7 @@ def all_kernel_1(
     mid_size,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < n_elements
@@ -209,7 +191,7 @@ def all(inp):
 
 
 def all_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_MTHREADS ALL_DIM")
+    logger.debug("GEMS_MTHREADS ALL DIM")
     if dim is None:
         out = all(inp)
         if keepdim:
@@ -224,7 +206,7 @@ def all_dim(inp, dim=None, keepdim=False):
 
 
 def all_dims(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_MTHREADS ALL_DIMS")
+    logger.debug("GEMS_MTHREADS ALL DIMS")
 
     if dim is None or isinstance(dim, int):
         return all_dim(inp, dim=dim, keepdim=keepdim)

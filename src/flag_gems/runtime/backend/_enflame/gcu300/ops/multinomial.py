@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -26,9 +12,7 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.jit(do_not_specialize=["K", "N", "philox_seed", "philox_offset"])
-def multinomial_with_replacement(
-    cdf_ptr, out_ptr, K, N, philox_seed, philox_offset, NBLOCK: tl.constexpr = 128
-):
+def multinomial_with_replacement(cdf_ptr, out_ptr, K, N, philox_seed, philox_offset, NBLOCK: tl.constexpr = 128):
     # The computation is arranged in a 2d grid of blocks, each producing
     # a batch of samples for a particular distribution.
     #            <------------------- grid.x --------------------->
@@ -65,7 +49,7 @@ def multinomial_with_replacement(
 
 
 def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
-    logger.debug("GEMS_ENFLAME MULTINOMIAL")
+    logger.debug("GEMS MULTINOMIAL")
     assert prob.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.float64)
     assert 0 < prob.dim() <= 2, "prob_dist must be 1 or 2 dim"
     n_categories = prob.size(-1)
@@ -113,7 +97,5 @@ def multinomial(prob, n_samples, with_replacement=False, *, gen=None):
     philox_offset = philox_list[1]
 
     grid = lambda META: (n_dist, triton.cdiv(n_samples, META["NBLOCK"]))
-    multinomial_with_replacement[grid](
-        cum_prob, out, n_categories, n_samples, philox_seed, philox_offset
-    )
+    multinomial_with_replacement[grid](cum_prob, out, n_categories, n_samples, philox_seed, philox_offset)
     return out.to(torch.int64)

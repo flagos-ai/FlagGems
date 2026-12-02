@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import random
 
 import pytest
@@ -27,19 +13,16 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES + utils.BOOL_TYPES)
 def test_bitwise_or_scalar(shape, dtype):
     if dtype in utils.BOOL_TYPES:
-        inp1 = torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(
-            flag_gems.device
-        )
+        inp1 = torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(flag_gems.device)
         inp2 = bool(random.randint(0, 2))
     else:
-        inp1 = torch.randint(
-            low=-0x7FFF, high=0x7FFF, size=shape, dtype=dtype, device="cpu"
-        ).to(flag_gems.device)
+        inp1 = torch.randint(low=-0x7FFF, high=0x7FFF, size=shape, dtype=dtype, device="cpu").to(flag_gems.device)
         inp2 = 0x00FF
     ref_inp1 = utils.to_reference(inp1)
 
     ref_out = torch.bitwise_or(ref_inp1, inp2)
-    res_out = flag_gems.bitwise_or_scalar(inp1, inp2)
+    with flag_gems.use_gems():
+        res_out = torch.bitwise_or(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -52,13 +35,12 @@ def test_bitwise_or_scalar_(shape, dtype):
         inp1 = torch.randint(0, 2, size=shape, dtype=dtype, device=flag_gems.device)
         inp2 = bool(random.randint(0, 2))
     else:
-        inp1 = torch.randint(
-            low=-0x7FFF, high=0x7FFF, size=shape, dtype=dtype, device="cpu"
-        ).to(flag_gems.device)
+        inp1 = torch.randint(low=-0x7FFF, high=0x7FFF, size=shape, dtype=dtype, device="cpu").to(flag_gems.device)
         inp2 = 0x00FF
     ref_inp1 = utils.to_reference(inp1.clone())
 
     ref_out = ref_inp1.bitwise_or_(inp2)
-    res_out = flag_gems.bitwise_or_scalar_(inp1, inp2)
+    with flag_gems.use_gems():
+        res_out = inp1.bitwise_or_(inp2)
 
     utils.gems_assert_equal(res_out, ref_out)

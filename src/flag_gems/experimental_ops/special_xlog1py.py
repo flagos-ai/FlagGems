@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 import triton.language as tl
@@ -89,9 +75,7 @@ def special_xlog1py_self_scalar(self, other):
 
 def special_xlog1py_out(x, y, out):
     out = _ensure_cuda_tensor(out)
-    xb_fp32, yb_fp32, dtype_out = _prepare_inputs(
-        _ensure_cuda_tensor(x), _ensure_cuda_tensor(y)
-    )
+    xb_fp32, yb_fp32, dtype_out = _prepare_inputs(_ensure_cuda_tensor(x), _ensure_cuda_tensor(y))
     # Validate output shape
     expected_shape = torch.broadcast_shapes(xb_fp32.shape, yb_fp32.shape)
     if out.shape != expected_shape:

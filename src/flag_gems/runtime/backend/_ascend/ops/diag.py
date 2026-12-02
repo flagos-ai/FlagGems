@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -19,16 +5,14 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(f'flag_gems.runtime._ascend.ops.{__name__.split(".")[-1]}')
 
 
 @triton.jit
-def diag_1d_to_2d_kernel(
-    data_ptr, output_ptr, N, M, stride, diagonal: tl.constexpr, BLOCK_SIZE: tl.constexpr
-):
-    idx = ext.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+def diag_1d_to_2d_kernel(data_ptr, output_ptr, N, M, stride, diagonal: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+    idx = tle.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
     if diagonal >= 0:
         row_idx = idx
@@ -56,7 +40,7 @@ def diag_2d_to_1d_kernel(
     diagonal: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    idx = ext.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    idx = tle.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
     if diagonal >= 0:
         row_idx = idx
@@ -66,9 +50,7 @@ def diag_2d_to_1d_kernel(
         row_idx = col_idx + tl.abs(diagonal)
     mask = (row_idx < N) & (col_idx < M)
 
-    diag_value = tl.load(
-        data_ptr + row_idx * stride0 + col_idx * stride1, mask=mask, other=0
-    )
+    diag_value = tl.load(data_ptr + row_idx * stride0 + col_idx * stride1, mask=mask, other=0)
     tl.store(output_ptr + idx, diag_value, mask=mask)
 
 
@@ -83,9 +65,7 @@ def diag_1d_to_2d(x, diagonal=0):
     grid = lambda meta: (triton.cdiv(N, BLOCK_SIZE),)
 
     with torch_device_fn.device(x.device):
-        diag_1d_to_2d_kernel[grid](
-            x, output, N, M, stride, diagonal, BLOCK_SIZE=BLOCK_SIZE
-        )
+        diag_1d_to_2d_kernel[grid](x, output, N, M, stride, diagonal, BLOCK_SIZE=BLOCK_SIZE)
     return output
 
 
@@ -105,9 +85,7 @@ def diag_2d_to_1d(x, diagonal=0):
     grid = lambda meta: (triton.cdiv(diag_len, BLOCK_SIZE),)
 
     with torch_device_fn.device(x.device):
-        diag_2d_to_1d_kernel[grid](
-            x, output, N, M, stride0, stride1, diagonal, BLOCK_SIZE=BLOCK_SIZE
-        )
+        diag_2d_to_1d_kernel[grid](x, output, N, M, stride0, stride1, diagonal, BLOCK_SIZE=BLOCK_SIZE)
     return output
 
 

@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import ast
 import functools
 import importlib
@@ -22,105 +8,21 @@ from pathlib import Path
 
 from ..common import vendors
 from . import backend_utils
-from .backend_utils import BackendEventBase
+
+vendor_module = None
+device_name = None
+torch_device_object = None
+torch_device_fn_device = None
+tl_extra_backend_module = None
+ops_module = None
+fused_module = None
+heuristic_config_module = None
+vendor_extra_lib_imported = False
+device_fn_cache = {}
+customized_ops = None
 
 
-class BackendState:
-    """Singleton class to manage backend state variables."""
-
-    _instance = None
-
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-            cls._instance._initialized = False
-        return cls._instance
-
-    def __init__(self):
-        if self._initialized:
-            return
-        self._initialized = True
-        self.vendor_module = None
-        self.device_name = None
-        self.torch_device_object = None
-        self.torch_device_fn_device = None
-        self.tl_extra_backend_module = None
-        self.ops_module = None
-        self.fused_module = None
-        self.heuristic_config_module = None
-        self.vendor_extra_lib_imported = False
-        self.device_fn_cache = {}
-        self.customized_ops = None
-
-    def is_available(self):
-        return True
-
-    def get_ops(self, vendor=None):
-        """Provide a unified interface for the upper layer"""
-        return get_customized_ops(vendor)
-
-
-# Global singleton instance
-_state = BackendState()
-
-
-class TritonVersionEvent(BackendEventBase):
-    _instance = None
-    has_version_spec = False
-
-    def __new__(cls, *args, **kwargs):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
-
-    def __init__(self, version=None):
-        self.has_version_spec = False
-        self.version = version if version is not None else self.get_version()
-        self.dir = self.get_version_spec_dir()
-        if self.dir and Path(self.dir).exists():
-            self.module = self.get_version_spec_module()
-            self.has_version_spec = True
-
-    def is_available(self):
-        return self.has_version_spec
-
-    def get_version_spec_dir(self, path=None):
-        dir_name = f"triton_{self.version}"
-        backend_path = Path(path or _state.vendor_module.__path__[0])
-        backend_path = backend_path.parent if backend_path.is_file() else backend_path
-        excluded = ("ops", "deprecated")
-        return {
-            p.name: str(p)
-            for p in backend_path.iterdir()
-            if p.is_dir() and p.name not in excluded and not p.name.startswith("_")
-        }.get(dir_name, None)
-
-    def get_functions_from_module(self, module):
-        return inspect.getmembers(module, inspect.isfunction) if module else []
-
-    def get_version_spec_module(self):
-        module_name = f"triton_{self.version}"
-        path_dir = os.path.dirname(self.dir)
-        sys.path.insert(0, str(path_dir))
-        version_module = importlib.import_module(module_name)
-        sys.path.remove(str(path_dir))
-        return version_module
-
-    def get_ops(self, *args, **kwargs):
-        return self.get_version_ops()
-
-    def get_version_ops(self):
-        pass
-
-    def get_version(self):
-        try:
-            import triton
-        except ImportError:
-            return None
-        return triton.__version__
-
-
-class BackendArchEvent(BackendEventBase):
+class BackendArchEvent:
     has_arch: bool = False
     _instance = None
     _initialized: bool = False
@@ -145,81 +47,56 @@ class BackendArchEvent(BackendEventBase):
             self.autotune_configs = self.get_autotune_configs()
             self.heuristics_configs = self.get_heuristics_configs()
 
-    def is_available(self):
-        return self.has_arch
-
     def get_functions_from_module(self, module):
         return inspect.getmembers(module, inspect.isfunction) if module else []
 
     def get_heuristics_configs(self):
+        heuristic_module = None
         try:
             heuristic_module = self.arch_module
         except Exception:  # noqa E722
             sys.path.insert(0, str(self.current_arch_path))
             heuristic_module = importlib.import_module("heuristics_config_utils")
             sys.path.remove(str(self.current_arch_path))
-        return getattr(heuristic_module, "HEURISTICS_CONFIGS", None)
+        if hasattr(heuristic_module, "HEURISTICS_CONFIGS"):
+            return heuristic_module.HEURISTICS_CONFIGS
+        return None
 
     def get_autotune_configs(self):
         path = self.current_arch_path
         return backend_utils.get_tune_config(file_path=path)
 
     def get_arch(self, device=0):
-        if not hasattr(_state.vendor_module, "ARCH_MAP"):
+        if not hasattr(vendor_module, "ARCH_MAP"):
             return
-        arch_map = _state.vendor_module.ARCH_MAP
-        # A vendor whose devices cannot be told apart by the generic rules
-        # below may own the lookup by exposing ``get_arch_key``: it returns the
-        # ``ARCH_MAP`` key for the current device, or None when the device is
-        # not one it specializes.
-        arch_detector = getattr(_state.vendor_module, "get_arch_key", None)
-        if arch_detector is not None:
-            arch_key = arch_detector(_state.torch_device_object, device)
-            if arch_key in arch_map:
-                self.has_arch = True
-                return arch_map[arch_key]
-            return
+        arch_map = vendor_module.ARCH_MAP
         arch_string = os.environ.get("ARCH", "")
-        # Candidate keys ordered from the most to the least specific. The last
-        # one is the major version alone, so a map that lists whole families
-        # keeps matching the same devices it did before.
-        keys = []
-        if arch_string:
-            keys.append(arch_string.split("_")[-1][0])
-        else:
+        arch_string_num = arch_string.split("_")[-1][0] if arch_string else arch_string
+        if not arch_string_num:
             try:
-                if not _state.torch_device_object.is_available():
+                if not torch_device_object.is_available():
                     return False
-                props = _state.torch_device_object.get_device_properties(device)
-                # AMD reports the exact target here, sometimes with feature
-                # suffixes such as "gfx942:sramecc+:xnack-". Other vendors do
-                # not expose this attribute at all.
-                gcn_arch = (getattr(props, "gcnArchName", "") or "").strip()
-                if gcn_arch:
-                    keys.append(gcn_arch.split(":")[0])
-                keys.append(f"{props.major}.{props.minor}")
-                keys.append(str(props.major))
+                props = torch_device_object.get_device_properties(device)
+                arch_string_num = str(props.major)
             except Exception:
                 self.has_arch = False
-
-        for key in keys:
-            if key in arch_map:
-                self.has_arch = True
-                return arch_map[key]
-        print(
-            "[INFO] : FlagGems Unsupported GPU arch "
-            f"{arch_string or (keys[0] if keys else 'unknown')} specialization"
-        )
+        if arch_string_num not in arch_map:
+            print(f"[INFO] : FlagGems Unsupported GPU arch {arch_string} specialization")
+        else:
+            self.has_arch = True
+            return arch_map[arch_string_num]
 
     def _get_supported_archs(self, path=None):
-        path = Path(path or _state.vendor_module.__path__[0])
+        path = path or vendor_module.__path__[0]
+        excluded = ("ops", "fused")
+        path = Path(path)
         path = path.parent if path.is_file() else path
-        excluded = ("ops", "deprecated")
-        return {
-            p.name: str(p)
-            for p in path.iterdir()
-            if p.is_dir() and p.name not in excluded and not p.name.startswith("_")
-        }
+        archs = {}
+        for p in path.iterdir():
+            name = str(p).split("/")[-1]
+            if p.is_dir() and name not in excluded and not name.startswith("_"):
+                archs.update({name: str(p)})
+        return archs
 
     def get_supported_archs(self):
         return list(self.supported_archs.keys())
@@ -232,73 +109,53 @@ class BackendArchEvent(BackendEventBase):
         sys.path.remove(str(path_dir))
         return current_arch_module
 
-    def get_ops(self, *args, **kwargs):
-        """Provide a unified interface for the upper layer"""
-        return self.get_arch_ops()
-
     def get_arch_ops(self):
         arch_specialized_ops = []
+        modules = []
         sys.path.append(self.current_arch_path)
-        ops_module = getattr(self.arch_module, "ops", None)
+        ops_module = importlib.import_module(f"{self.arch}.ops")
         try:
-            if ops_module is None:
-                ops_module = importlib.import_module(f"{self.arch}.ops")
+            ops_module = self.arch_module.ops
+            modules.append(ops_module)
         except Exception:
             try:
                 sys.path.append(self.current_arch_path)
                 ops_module = importlib.import_module(f"{self.arch}.ops")
-                arch_specialized_ops.extend(self.get_functions_from_module(ops_module))
+                modules.append(ops_module)
             except Exception as err_msg:
                 self.error_msgs.append(err_msg)
 
-        if ops_module is not None:
-            arch_specialized_ops.extend(self.get_functions_from_module(ops_module))
+        for mod in modules:
+            arch_specialized_ops.extend(self.get_functions_from_module(mod))
 
         return arch_specialized_ops
 
 
-class SpecOpRegistrar:
-    def __init__(self, registry, vendor=None):
-        self._globals = registry
-        self.vendor = vendor
-
-    def apply(self, vendor=None):
-        vendor = vendor or self.vendor
-        spec_events = self._get_specific_events()
-        for event in spec_events:
-            if not event.is_available():
-                continue
-            operators = event.get_ops(vendor)
-            for fn_name, fn in operators:
-                self._globals[fn_name] = fn
-
-    def _get_specific_events(self):
-        return (_state, BackendArchEvent(), TritonVersionEvent())
-
-
-def _import_module_safe(module_name, vendor_name, module_type):
-    """Helper to import a module with proper error handling."""
+def import_vendor_extra_lib(vendor_name=None):
+    global vendor_extra_lib_imported
+    if vendor_extra_lib_imported is True:
+        return
+    global ops_module, fused_module
     try:
-        return importlib.import_module(module_name)
+        ops_module = importlib.import_module(f"_{vendor_name}.ops")
     except ModuleNotFoundError:
         print(
-            f"[Note] No specialized {module_type} operators were found for "
-            f"the {vendor_name}, generic {module_type} operators will be used by default."
+            f"[Note] No specialized common operators were found in"
+            f"the {vendor_name} implementation, and general common operators are used by default."
         )
     except Exception as e:
-        raise RuntimeError(f"Failed to import vendor extra lib: {e}")
+        raise RuntimeError(f"Import vendor extra lib failed: {e}")
 
-
-def import_vendor_extra_lib(vendor_name=None):
-    if _state.vendor_extra_lib_imported:
-        return
-    _state.ops_module = _import_module_safe(
-        f"_{vendor_name}.ops", vendor_name, "common"
-    )
-    _state.fused_module = _import_module_safe(
-        f"_{vendor_name}.deprecated", vendor_name, "deprecated"
-    )
-    _state.vendor_extra_lib_imported = True
+    try:
+        fused_module = importlib.import_module(f"_{vendor_name}.fused")
+    except ModuleNotFoundError:
+        print(
+            f"[Note] No specialized fused operators were found in"
+            f"the {vendor_name} implementation, and general fused operators are used by default."
+        )
+    except Exception as e:
+        raise RuntimeError(f"Import vendor extra lib failed: {e}")
+    vendor_extra_lib_imported = True
 
 
 def get_codegen_result(code, result_key):
@@ -313,7 +170,8 @@ def get_codegen_result(code, result_key):
 
 @functools.lru_cache(maxsize=32)
 def gen_torch_tensor_attr_res(tensor, attr_name):
-    _state.device_name = _state.device_name or get_vendor_info().device_name
+    global device_name
+    device_name = device_name or get_vendor_info().device_name
     code = f"""
 import torch
 res = {tensor}.{attr_name}
@@ -322,66 +180,43 @@ res = {tensor}.{attr_name}
 
 
 def set_tl_extra_backend_module(vendor_name=None):
+    global device_name, tl_extra_backend_module
     vendor_info = get_vendor_info(vendor_name)
-    _state.device_name = _state.device_name or vendor_info.device_name
-    extra_name = vendor_info.triton_extra_name or _state.device_name
+    device_name = device_name or vendor_info.device_name
+    extra_name = vendor_info.triton_extra_name or device_name
     module_str = f"triton.language.extra.{extra_name}.libdevice"
-    _state.tl_extra_backend_module = importlib.import_module(module_str)
+    tl_extra_backend_module = importlib.import_module(module_str)
 
 
 def get_tl_extra_backend_module():
-    return _state.tl_extra_backend_module
+    return tl_extra_backend_module
 
 
 def set_torch_backend_device_fn(vendor_name=None):
-    _state.device_name = _state.device_name or get_vendor_info(vendor_name).device_name
-    module_str = f"torch.backends.{_state.device_name}"
-    if _state.device_name in (
-        "musa",
-        "aipu",
-        "npu",
-        "txda",
-        "raisa",
-        "ptpu",
-        "gcu",
-        "ifwa",
-    ):
-        _state.torch_device_fn_device = None
+    global device_name, torch_device_fn_device
+    device_name = device_name or get_vendor_info(vendor_name).device_name
+    module_str = f"torch.backends.{device_name}"
+    if device_name in ("musa", "aipu", "npu", "txda", "ptpu", "gcu"):
+        torch_device_fn_device = None
     else:
-        _state.torch_device_fn_device = importlib.import_module(module_str)
+        torch_device_fn_device = importlib.import_module(module_str)
 
 
 def get_torch_backend_device_fn():
-    return _state.torch_device_fn_device
+    return torch_device_fn_device
 
 
 def gen_torch_device_object(vendor_name=None):
-    if _state.torch_device_object is not None:
-        return _state.torch_device_object
-    _state.device_name = _state.device_name or get_vendor_info(vendor_name).device_name
+    global device_name, torch_device_object
+    if torch_device_object is not None:
+        return torch_device_object
+    device_name = device_name or get_vendor_info(vendor_name).device_name
     code = f"""
 import torch
-fn = torch.{_state.device_name}
+fn = torch.{device_name}
 """
-    _state.torch_device_object = get_codegen_result(code, "fn")
-
-    # SPACEMIT CPU backend needs special device guard handling
-    if vendor_name == "spacemit":
-        backends_module = importlib.import_module("flag_gems.runtime.backend._spacemit")
-        setattr(
-            _state.torch_device_object,
-            "_DeviceGuard",
-            getattr(backends_module, "_DeviceGuard"),
-        )
-        setattr(
-            _state.torch_device_object,
-            "device",
-            getattr(backends_module, "_DeviceWrapper"),
-        )
-        # Override current_device to return integer 0 for kernel cache indexing
-        setattr(_state.torch_device_object, "current_device", lambda: 0)
-
-    return _state.torch_device_object
+    torch_device_object = get_codegen_result(code, "fn")
+    return torch_device_object
 
 
 def get_vendor_module(vendor_name, query=False):
@@ -391,65 +226,66 @@ def get_vendor_module(vendor_name, query=False):
         sys.path.append(current_dir_path)
         return importlib.import_module(vendor_name)
 
-    if (
-        query
-    ):  # The purpose of a query is to provide the user with the instance that he wants to import
+    if query:  # The purpose of a query is to provide the user with the instance that he wants to import
         return get_module(vendor_name)
 
-    if _state.vendor_module is None:
-        _state.vendor_module = get_module("_" + vendor_name)
-    return _state.vendor_module
+    global vendor_module
+    if vendor_module is None:
+        vendor_module = get_module("_" + vendor_name)
+    return vendor_module
 
 
 def get_vendor_info(vendor_name=None, query=False):
     if query:
         return get_vendor_module(vendor_name, query).vendor_info
+    global vendor_module  # noqa: F824
     get_vendor_module(vendor_name)
-    return _state.vendor_module.vendor_info
+    return vendor_module.vendor_info
 
 
 def get_vendor_infos():
     infos = []
     for vendor_name in vendors.get_all_vendors():
+        vendor_name = "_" + vendor_name
         try:
-            infos.append(get_vendor_info(f"_{vendor_name}", query=True))
+            single_info = get_vendor_info(vendor_name, query=True)
+            infos.append(single_info)
         except Exception:
-            continue
+            pass
 
     return infos
 
 
 def get_customized_ops(vendor_name=None):
     import_vendor_extra_lib(vendor_name)
-    if _state.customized_ops is not None:
-        return _state.customized_ops
-    _state.customized_ops = []
-    if _state.ops_module is not None:
-        ops = inspect.getmembers(_state.ops_module, inspect.isfunction)
-        _state.customized_ops += ops
-    if _state.fused_module is not None:
-        fused_ops = inspect.getmembers(_state.fused_module, inspect.isfunction)
-        _state.customized_ops += fused_ops
-    return _state.customized_ops
-
-
-def get_ops(vendor_name=None):
-    """Provide a unified interface for the upper layer"""
-    return get_customized_ops(vendor_name)
+    global customized_ops
+    if customized_ops is not None:
+        return customized_ops
+    customized_ops = []
+    if ops_module is not None:
+        ops = inspect.getmembers(ops_module, inspect.isfunction)
+        customized_ops += ops
+    if fused_module is not None:
+        fused_ops = inspect.getmembers(fused_module, inspect.isfunction)
+        customized_ops += fused_ops
+    return customized_ops
 
 
 def get_unused_ops(vendor_name=None):
     global vendor_module  # noqa: F824
     get_vendor_module(vendor_name)
-    return list(_state.vendor_module.CUSTOMIZED_UNUSED_OPS)
+    return list(vendor_module.CUSTOMIZED_UNUSED_OPS)
 
 
 def get_heuristic_config(vendor_name=None):
-    config_name = "heuristics_config_utils"
-    vendor_name = vendor_name or "nvidia"
-    mod_name = f"_{vendor_name}.{config_name}"
-    _state.heuristic_config_module = importlib.import_module(mod_name)
-    return getattr(_state.heuristic_config_module, "HEURISTICS_CONFIGS", None)
+    global heuristic_config_module
+    try:
+        heuristic_config_module = importlib.import_module(f"_{vendor_name}.heuristics_config_utils")
+    except:  # noqa E722
+        heuristic_config_module = importlib.import_module("_nvidia.heuristics_config_utils")
+    if hasattr(heuristic_config_module, "HEURISTICS_CONFIGS"):
+        return heuristic_config_module.HEURISTICS_CONFIGS
+    return None
 
 
 def get_tune_config(vendor_name=None):
@@ -460,11 +296,6 @@ def get_tune_config(vendor_name=None):
 
 def get_expand_config(op_name=None, file_path=None):
     return backend_utils.get_expand_config(op_name=op_name, file_path=file_path)
-
-
-def get_backend_state() -> BackendState:
-    """Get the global BackendState singleton instance."""
-    return _state
 
 
 __all__ = ["*"]

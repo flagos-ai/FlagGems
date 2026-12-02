@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,7 +7,7 @@ from torch import Tensor
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 from .topk import _get_finfo_val, argsort
 
@@ -62,8 +48,8 @@ def quantile_kernel(
     BLOCK_N: tl.constexpr,
     interpolation: tl.constexpr,
 ):
-    pid_Q = ext.program_id(0)
-    pid_N = ext.program_id(1)
+    pid_Q = tle.program_id(0)
+    pid_N = tle.program_id(1)
     ctype = inp.dtype.element_ty
 
     offsets_Q = pid_Q * BLOCK_Q + tl.arange(0, BLOCK_Q)
@@ -80,12 +66,8 @@ def quantile_kernel(
     q_lower = tl.floor(q_block).to(tl.int32)
     q_upper = tl.ceil(q_block).to(tl.int32)
 
-    inp_lower = tl.load(
-        inp + offsets_N[:, None] * M + q_lower[None, :], mask_N[:, None], 0.0
-    )
-    inp_upper = tl.load(
-        inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0
-    )
+    inp_lower = tl.load(inp + offsets_N[:, None] * M + q_lower[None, :], mask_N[:, None], 0.0)
+    inp_upper = tl.load(inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0)
 
     if interpolation == "linear":
         q_frac = q_block - q_lower
@@ -119,7 +101,7 @@ def quantile_bitonic_kernel(
     BLOCK_M: tl.constexpr,
     interpolation: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     ctype = inp.dtype.element_ty
 
     cols = tl.arange(0, BLOCK_M)
@@ -163,9 +145,7 @@ def quantile_bitonic_kernel(
     tl.store(out_ptr, out_vals.to(ctype), mask=mask_Q)
 
 
-def quantile(
-    inp, q, dim=None, keepdim=False, interpolation="linear", out=None
-) -> Tensor:
+def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None) -> Tensor:
     logger.debug("GEMS QUANTILE")
     assert torch.is_floating_point(inp)
     assert dim is None or isinstance(dim, int)
@@ -240,9 +220,7 @@ def quantile(
             triton.cdiv(N, meta["BLOCK_N"]),
         )
         with torch_device_fn.device(inp.device):
-            quantile_kernel[grid](
-                sorted_vals, q, output, N, M, Q, interpolation=interpolation
-            )
+            quantile_kernel[grid](sorted_vals, q, output, N, M, Q, interpolation=interpolation)
 
     if Q == 1:
         output = output.squeeze(-1)

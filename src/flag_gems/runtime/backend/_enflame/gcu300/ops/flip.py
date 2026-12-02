@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -31,7 +17,7 @@ def copy_func(x):
 
 
 def flip(A: torch.Tensor, dims) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME FLIP")
+    logger.debug("GEMS FLIP")
     return_type = A.dtype
     if A.dtype == torch.int64:
         A = A.to(torch.int32)
@@ -40,12 +26,8 @@ def flip(A: torch.Tensor, dims) -> torch.Tensor:
     for dim in dims:
         assert (
             dim >= -A.dim() and dim < A.dim()
-        ), "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-            -A.dim(), A.dim() - 1, dim
-        )
-        assert not flip_dims_b[
-            dim
-        ], "dim {} appears multiple times in the list of dims".format(dim)
+        ), "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(-A.dim(), A.dim() - 1, dim)
+        assert not flip_dims_b[dim], "dim {} appears multiple times in the list of dims".format(dim)
         flip_dims_b[dim] = True
     n = 0
     offset = 0

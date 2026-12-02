@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import torch
 import triton
 import triton.language as tl
@@ -73,9 +59,7 @@ def replication_pad2d_kernel(
 
 def _prepare_dims_and_out(input: torch.Tensor, padding, out: torch.Tensor | None):
     if not isinstance(padding, (tuple, list)) or len(padding) != 4:
-        raise ValueError(
-            "padding must be a sequence of 4 integers: (pad_left, pad_right, pad_top, pad_bottom)"
-        )
+        raise ValueError("padding must be a sequence of 4 integers: (pad_left, pad_right, pad_top, pad_bottom)")
     pad_left, pad_right, pad_top, pad_bottom = map(int, padding)
     if pad_left < 0 or pad_right < 0 or pad_top < 0 or pad_bottom < 0:
         raise ValueError("replication_pad2d does not support negative padding")
@@ -89,22 +73,16 @@ def _prepare_dims_and_out(input: torch.Tensor, padding, out: torch.Tensor | None
         out_shape = (C, H + pad_top + pad_bottom, W + pad_left + pad_right)
         kernel_N, kernel_C = 1, C
     else:
-        raise ValueError(
-            "replication_pad2d expects a 3D (C, H, W) or 4D (N, C, H, W) input"
-        )
+        raise ValueError("replication_pad2d expects a 3D (C, H, W) or 4D (N, C, H, W) input")
 
     if H <= 0 or W <= 0:
-        raise ValueError(
-            "Input height and width must be greater than 0 for replication padding"
-        )
+        raise ValueError("Input height and width must be greater than 0 for replication padding")
 
     if out is None:
         out = torch.empty(out_shape, device=input.device, dtype=input.dtype)
     else:
         if tuple(out.shape) != tuple(out_shape):
-            raise ValueError(
-                f"Provided out tensor has shape {tuple(out.shape)}, expected {out_shape}"
-            )
+            raise ValueError(f"Provided out tensor has shape {tuple(out.shape)}, expected {out_shape}")
         if out.device != input.device:
             raise ValueError("Input and out must be on the same device")
         if out.dtype != input.dtype:
@@ -122,9 +100,7 @@ def _prepare_dims_and_out(input: torch.Tensor, padding, out: torch.Tensor | None
     ), out
 
 
-def _launch_replication_pad2d_kernel(
-    input: torch.Tensor, out: torch.Tensor, kernel_params
-):
+def _launch_replication_pad2d_kernel(input: torch.Tensor, out: torch.Tensor, kernel_params):
     if not input.is_cuda or not out.is_cuda:
         raise ValueError("Tensors must be CUDA tensors")
     if not input.is_contiguous() or not out.is_contiguous():

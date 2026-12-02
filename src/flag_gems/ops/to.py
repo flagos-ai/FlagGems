@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 from typing import Optional
 
@@ -22,12 +8,7 @@ from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(
-    torch._C.DispatchKey.CompositeExplicitAutograd
-)
-
-# Check if float8_e8m0fnu dtype is available in current PyTorch version
-_FLOAT8_E8M0FNU = getattr(torch, "float8_e8m0fnu", None)
+_FALLBACK_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.CompositeExplicitAutograd)
 
 
 @pointwise_dynamic(
@@ -85,17 +66,11 @@ def to_copy(
 ):
     # We only implement the dense strided kernel today; all other layouts fall back to PyTorch.
     if (layout is not None and layout != torch.strided) or x.layout != torch.strided:
-        raise NotImplementedError(
-            "FlagGems to_copy currently supports strided tensors only."
-        )
+        raise NotImplementedError("FlagGems to_copy currently supports strided tensors only.")
     if pin_memory is not None:
-        raise NotImplementedError(
-            "FlagGems to_copy does not yet support pin_memory=True."
-        )
+        raise NotImplementedError("FlagGems to_copy does not yet support pin_memory=True.")
     if x.is_quantized:
-        raise NotImplementedError(
-            "Quantized tensors are not supported in FlagGems to_copy yet."
-        )
+        raise NotImplementedError("Quantized tensors are not supported in FlagGems to_copy yet.")
 
     target_dtype = _resolve_dtype(x, dtype)
     target_device = _resolve_device(x, device)
@@ -114,24 +89,7 @@ def to_copy(
             memory_format=target_memory_format,
         )
 
-    # Triton does not support float8_e8m0fnu dtypes; fall back to PyTorch.
-    if _FLOAT8_E8M0FNU is not None and (
-        x.dtype == torch.float8_e8m0fnu or target_dtype == torch.float8_e8m0fnu
-    ):
-        return torch.ops.aten._to_copy.default.redispatch(
-            _FALLBACK_KEYSET,
-            x,
-            dtype=target_dtype,
-            layout=layout,
-            device=target_device,
-            pin_memory=pin_memory,
-            non_blocking=non_blocking,
-            memory_format=target_memory_format,
-        )
-
-    if target_device != x.device or (
-        x.device.type == "cpu" and target_device.type == "cpu"
-    ):
+    if target_device != x.device or (x.device.type == "cpu" and target_device.type == "cpu"):
         # Device transfer (d2h/h2d etc.) relies on PyTorch's implementation.
         return torch.ops.aten._to_copy.default.redispatch(
             _FALLBACK_KEYSET,
@@ -144,7 +102,7 @@ def to_copy(
             memory_format=target_memory_format,
         )
 
-    logger.debug("GEMS TO_COPY")
+    logger.debug("GEMS _TO_COPY")
     empty_kwargs = {"dtype": target_dtype, "device": target_device}
 
     if target_memory_format is torch.preserve_format:

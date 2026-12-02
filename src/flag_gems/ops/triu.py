@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,7 +7,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +24,7 @@ def triu_kernel(
     M_BLOCK_SIZE: tl.constexpr,
     N_BLOCK_SIZE: tl.constexpr,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
     row = pid * M_BLOCK_SIZE + tl.arange(0, M_BLOCK_SIZE)[:, None]
     m_mask = row < M
     X += row * N
@@ -70,8 +56,8 @@ def triu_batch_kernel(
     BATCH_BLOCK_SIZE: tl.constexpr,
     MN_BLOCK_SIZE: tl.constexpr,
 ):
-    batch_id = ext.program_id(0)
-    mn_id = ext.program_id(1)
+    batch_id = tle.program_id(0)
+    mn_id = tle.program_id(1)
     row = batch_id * BATCH_BLOCK_SIZE + tl.arange(0, BATCH_BLOCK_SIZE)[:, None]
     batch_mask = row < batch
     X += row * MN
@@ -105,11 +91,7 @@ def _check_batch_contiguous(tensor, allow_zero_stride=True):
 
     expected_stride = tensor.size(-1) * tensor.size(-2)
     for i in range(dims - 3, -1, -1):
-        if (
-            allow_zero_stride
-            and i == 0
-            and (tensor.stride(i) == 0 or tensor.size(i) == 1)
-        ):
+        if allow_zero_stride and i == 0 and (tensor.stride(i) == 0 or tensor.size(i) == 1):
             continue
 
         if tensor.stride(i) != expected_stride:
@@ -127,9 +109,7 @@ def triu(A, diagonal=0):
 
     can_use_directly, A_input = _check_batch_contiguous(A, allow_zero_stride=False)
 
-    out = torch.empty(
-        A.shape, dtype=A.dtype, device=A.device, memory_format=torch.contiguous_format
-    )
+    out = torch.empty(A.shape, dtype=A.dtype, device=A.device, memory_format=torch.contiguous_format)
 
     M, N = A_input.shape[-2:]
 
@@ -160,10 +140,7 @@ def triu_(A, diagonal=0):
     can_use_directly, A_to_use = _check_batch_contiguous(A, allow_zero_stride=True)
 
     if not can_use_directly:
-        logger.debug(
-            "Input tensor does not satisfy contiguity requirements, "
-            "using temporary tensor for computation"
-        )
+        logger.debug("Input tensor does not satisfy contiguity requirements, " "using temporary tensor for computation")
 
         result_temp = torch.empty_like(A_to_use, memory_format=torch.contiguous_format)
 

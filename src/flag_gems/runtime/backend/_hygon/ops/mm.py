@@ -1,26 +1,13 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import libentry, libtuner
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +19,12 @@ def prev_multiple_of(a, b):
 
 
 @libentry()
-@triton.jit(do_not_specialize=["M", "N", "K"])
+@libtuner(
+    configs=runtime.get_tuned_config("mm"),
+    key=["M", "N", "K"],
+    strategy=["log", "log", "log"],
+)
+@triton.jit
 def mm_kernel(
     a_ptr,
     b_ptr,
@@ -50,9 +42,8 @@ def mm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
-    IS_FP64: tl.constexpr = False,
 ):
-    pid = ext.program_id(0)
+    pid = tle.program_id(0)
 
     # --------------------------
     # match naming: num_pid_m, num_pid_n
@@ -84,10 +75,7 @@ def mm_kernel(
     prev_k_mult = tl.cdiv(K, BLOCK_K) * BLOCK_K - BLOCK_K
 
     # accumulator
-    if IS_FP64:
-        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float64)
-    else:
-        accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     # --------------------------
     # main K loop
@@ -95,21 +83,14 @@ def mm_kernel(
     for start_k in range(0, prev_k_mult, BLOCK_K):
         rk = start_k + offs_k
 
-        a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak)
-        )
-        b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn)
-        )
+        a = tl.load(a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak))
+        b = tl.load(b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn))
 
         if a.dtype != b.dtype:
             a = a.to(c_ptr.dtype.element_ty)
             b = b.to(c_ptr.dtype.element_ty)
 
-        if IS_FP64:
-            accumulator += tl.dot(a, b, out_dtype=tl.float64, allow_tf32=False)
-        else:
-            accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+        accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
 
     # --------------------------
     # loop peel
@@ -117,35 +98,20 @@ def mm_kernel(
     rk = prev_k_mult + offs_k
     mask_k = rk < K
 
-    if IS_FP64:
-        a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
-            mask=mask_k[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
-            mask=mask_k[:, None],
-            other=0.0,
-        )
-    else:
-        a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
-            mask=mask_k[None, :],
-        )
-        b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
-            mask=mask_k[:, None],
-        )
+    a = tl.load(
+        a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
+        mask=mask_k[None, :],
+    )
+    b = tl.load(
+        b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
+        mask=mask_k[:, None],
+    )
 
     if a.dtype != b.dtype:
         a = a.to(c_ptr.dtype.element_ty)
         b = b.to(c_ptr.dtype.element_ty)
 
-    if IS_FP64:
-        accumulator += tl.dot(a, b, out_dtype=tl.float64, allow_tf32=False)
-    else:
-        accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+    accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
 
     # cast to output dtype
     accumulator = accumulator.to(c_ptr.dtype.element_ty)
@@ -163,7 +129,7 @@ def mm_kernel(
     tl.store(c_ptr, accumulator, mask=mask_store)
 
 
-_ordered_datatypes = [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+_ordered_datatypes = [torch.float16, torch.bfloat16, torch.float32]
 
 
 def get_higher_dtype(a, b):
@@ -181,7 +147,7 @@ def get_higher_dtype(a, b):
 
 
 def mm(a, b):
-    logger.debug("GEMS_HYGON MM")
+    logger.debug("GEMS MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
@@ -196,9 +162,7 @@ def mm(a, b):
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
     # launch kernel
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-    )
+    grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
     with torch_device_fn.device(a.device):
         mm_kernel[grid](
             a,
@@ -213,20 +177,13 @@ def mm(a, b):
             b.stride(1),
             c.stride(0),
             c.stride(1),
-            BLOCK_M=64,
-            BLOCK_N=64,
-            BLOCK_K=32,
             GROUP_M=8,
-            num_stages=1,
-            num_warps=4,
-            num_ldmatrixes=0,
-            IS_FP64=a.dtype == torch.float64,
         )
     return c
 
 
 def mm_out(a, b, *, out):
-    logger.debug("GEMS_HYGON MM_OUT")
+    logger.debug("GEMS MM_OUT")
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
         a = a.contiguous()
@@ -239,9 +196,7 @@ def mm_out(a, b, *, out):
     # allocates output
     c = out
     # launch kernel
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-    )
+    grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),)
     with torch_device_fn.device(a.device):
         mm_kernel[grid](
             a,
@@ -256,13 +211,6 @@ def mm_out(a, b, *, out):
             b.stride(1),
             c.stride(0),
             c.stride(1),
-            BLOCK_M=64,
-            BLOCK_N=64,
-            BLOCK_K=32,
             GROUP_M=8,
-            num_stages=1,
-            num_warps=4,
-            num_ldmatrixes=0,
-            IS_FP64=a.dtype == torch.float64,
         )
     return c

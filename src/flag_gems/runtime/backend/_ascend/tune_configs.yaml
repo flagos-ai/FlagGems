@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 attention:
 - gen: true
   param_map:
@@ -37,39 +23,9 @@ bmm:
     TILE_K: 64
     GROUP_M: 1
 - META:
-    TILE_M: 64
-    TILE_N: 256
-    TILE_K: 64
-    GROUP_M: 1
-- META:
     TILE_M: 128
     TILE_N: 128
     TILE_K: 128
-    GROUP_M: 1
-- META:
-    TILE_M: 128
-    TILE_N: 256
-    TILE_K: 128
-    GROUP_M: 1
-- META:
-    TILE_M: 128
-    TILE_N: 256
-    TILE_K: 256
-    GROUP_M: 1
-- META:
-    TILE_M: 256
-    TILE_N: 64
-    TILE_K: 64
-    GROUP_M: 1
-- META:
-    TILE_M: 256
-    TILE_N: 128
-    TILE_K: 128
-    GROUP_M: 1
-- META:
-    TILE_M: 256
-    TILE_N: 128
-    TILE_K: 256
     GROUP_M: 1
 - META:
     TILE_M: 256
@@ -87,63 +43,13 @@ bmm:
     TILE_K: 1024
     GROUP_M: 1
 
-baddbmm:
-- META:
-    TILE_M: 64
-    TILE_N: 64
-    TILE_K: 64
-    GROUP_M: 1
-- META:
-    TILE_M: 64
-    TILE_N: 256
-    TILE_K: 64
-    GROUP_M: 1
-- META:
-    TILE_M: 128
-    TILE_N: 128
-    TILE_K: 128
-    GROUP_M: 1
-- META:
-    TILE_M: 128
-    TILE_N: 256
-    TILE_K: 128
-    GROUP_M: 1
-- META:
-    TILE_M: 128
-    TILE_N: 256
-    TILE_K: 256
-    GROUP_M: 1
-- META:
-    TILE_M: 256
-    TILE_N: 64
-    TILE_K: 64
-    GROUP_M: 1
-- META:
-    TILE_M: 256
-    TILE_N: 128
-    TILE_K: 128
-    GROUP_M: 1
-- META:
-    TILE_M: 256
-    TILE_N: 128
-    TILE_K: 256
-    GROUP_M: 1
-- META:
-    TILE_M: 256
-    TILE_N: 256
-    TILE_K: 256
-    GROUP_M: 1
-
 argmax:
 - META:
     BLOCK_M: 8
-    BLOCK_N: 512
 - META:
     BLOCK_M: 16
-    BLOCK_N: 512
 - META:
     BLOCK_M: 32
-    BLOCK_N: 512
 
 argmin:
 - META:
@@ -155,111 +61,25 @@ argmin:
 
 log_softmax:
 - META:
-    BLOCK_M: 8
-    BLOCK_N: 64
+    BLOCK_M: 32
+    BLOCK_N: 8
 - META:
-    BLOCK_M: 4
-    BLOCK_N: 32
-- META:
-    BLOCK_M: 1
-    BLOCK_N: 32
-- META:
-    BLOCK_M: 1
-    BLOCK_N: 16
+    BLOCK_M: 64
+    BLOCK_N: 4
 
 mm:
 - META:
     BLOCK_M: 16
     BLOCK_N: 32
     BLOCK_K: 32
-    SPLIT_K: 1
-- META:
-    BLOCK_M: 64
-    BLOCK_N: 128
-    BLOCK_K: 128
-    SPLIT_K: 1
 - META:
     BLOCK_M: 128
     BLOCK_N: 128
     BLOCK_K: 128
-    SPLIT_K: 1
-- META:
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 256
-    SPLIT_K: 1
-- META:
-    BLOCK_M: 128
-    BLOCK_N: 256
-    BLOCK_K: 256
-    SPLIT_K: 1
 - META:
     BLOCK_M: 256
-    BLOCK_N: 128
-    BLOCK_K: 256
-    SPLIT_K: 1
-- META:
-    BLOCK_M: 128
     BLOCK_N: 256
-    BLOCK_K: 128
-    SPLIT_K: 1
-- META:
-    BLOCK_M: 256
-    BLOCK_N: 128
-    BLOCK_K: 128
-    SPLIT_K: 1
-mul_flat:
-- META:
-    BLOCK_SIZE: 64
-  num_warps: 4
-  num_stages: 3
-- META:
-    BLOCK_SIZE: 128
-  num_warps: 4
-  num_stages: 3
-- META:
-    BLOCK_SIZE: 256
-  num_warps: 4
-  num_stages: 3
-- META:
-    BLOCK_SIZE: 512
-  num_warps: 4
-  num_stages: 3
-- META:
-    BLOCK_SIZE: 1024
-  num_warps: 4
-  num_stages: 3
-- META:
-    BLOCK_SIZE: 2048
-  num_warps: 4
-  num_stages: 3
-- META:
-    BLOCK_SIZE: 4096
-  num_warps: 4
-  num_stages: 3
-- META:
-    BLOCK_SIZE: 8192
-  num_warps: 4
-  num_stages: 3
-
-- META:
-    BLOCK_SIZE: 16384
-  num_warps: 4
-  num_stages: 3
-
-scaled_mm:
-- META:
-    BLOCK_M: 32
-    BLOCK_N: 32
-    BLOCK_K: 32
-- META:
-    BLOCK_M: 64
-    BLOCK_N: 64
-    BLOCK_K: 64
-- META:
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 128
+    BLOCK_K: 256
 
 softmax_non_inner:
 - META:
@@ -457,24 +277,9 @@ layer_norm_backward:
   param_map:
     META:
       BLOCK_ROW_SIZE: block_r
-      BLOCK_COL_SIZE: block_c
+      BLOCK_COL_SIZE: 128
   block_r:
   - 4
-  - 8
-  - 16
-  - 32
-  - 64
-  - 128
-  - 256
-  block_c:
-  - 16
-  - 32
-  - 64
-  - 128
-  - 256
-  - 512
-  - 1024
-  - 2048
 
 weight_bias_backward:
 - gen: true
@@ -503,10 +308,9 @@ mean:
       BLOCK_M: block_m
       BLOCK_N: 256
   block_m:
-  - 1
-  - 2
-  - 4
-  - 8
+  - 64
+  - 128
+  - 256
 
 instancenorm:
 - gen: true
@@ -590,9 +394,15 @@ mv:
     META:
       BLOCK_M: block_m
       BLOCK_N: block_n
-  block_m: [128, 256, 512, 1024, 2048, 4096]
-  block_n: [1, 2, 4, 8, 16, 32]
-
+  block_m:
+  - 32
+  - 64
+  - 128
+  block_n:
+  - 1
+  - 2
+  - 4
+  - 8
 
 nonzero:
 - gen: true
@@ -717,7 +527,7 @@ triu:
   param_map:
     META:
       M_BLOCK_SIZE: 2
-      N_BLOCK_SIZE: 256
+      N_BLOCK_SIZE: 2048
 
 triu_batch:
 - gen: true
@@ -779,15 +589,13 @@ weight_norm_kernel:
   - 2048
 
 vector_norm:
-- META:
-    BLOCK_M: 8
-    BLOCK_N: 256
-- META:
-    BLOCK_M: 4
-    BLOCK_N: 256
-- META:
-    BLOCK_M: 8
-    BLOCK_N: 128
+- gen: true
+  param_map:
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: 512
+  block_m:
+  - 8
 
 var_mean:
 - gen: true
@@ -796,38 +604,13 @@ var_mean:
       BLOCK_M: block_m
       BLOCK_N: block_n
   block_m:
-  - 18
+  - 8
+  - 16
+  - 32
   block_n:
   - 128
-
-conj_physical:
-  - META:
-      BLOCK_SIZE: 64
-    num_warps: 4
-  - META:
-      BLOCK_SIZE: 128
-    num_warps: 4
-  - META:
-      BLOCK_SIZE: 256
-    num_warps: 4
-  - META:
-      BLOCK_SIZE: 512
-    num_warps: 4
-  - META:
-      BLOCK_SIZE: 64
-    num_warps: 8
-  - META:
-      BLOCK_SIZE: 128
-    num_warps: 8
-  - META:
-      BLOCK_SIZE: 256
-    num_warps: 8
-  - META:
-      BLOCK_SIZE: 512
-    num_warps: 8
-  - META:
-      BLOCK_SIZE: 1024
-    num_warps: 8
+  - 256
+  - 512
 
 conv2d_forward:
 - META:
@@ -909,8 +692,6 @@ batch_norm:
 - gen: true
   param_map:
     META: {}
-    num_warps: 2
-    num_stages: 1
 
 kron:
 - gen: true
@@ -926,21 +707,6 @@ kron:
   block_n:
   - 128
   - 256
-
-moe_sum:
-- gen: true
-  param_map:
-    META:
-      BLOCK_SIZE: block_size
-      BLOCK_SIZE_SUB: block_size_sub
-  block_size:
-  - 512
-  - 1024
-  - 2048
-  block_size_sub:
-  - 256
-  - 512
-  - 1024
 
 index_add:
 - gen: true
@@ -965,429 +731,124 @@ index_put:
   - 2048
   - 4096
 
-index_adjacent_ascend:
+moe_sum:
+# Very small hidden_size configs (128-512) - single block covers all
 - META:
-    BLOCK_M: 32
-    BLOCK_S: 1
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 512
+    BLOCK_SIZE_SUB: 128
+  multibuffer: true
 - META:
-    BLOCK_M: 16
-    BLOCK_S: 1
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 512
+    BLOCK_SIZE_SUB: 256
+  multibuffer: true
+# Small hidden_size configs (512-1024)
 - META:
-    BLOCK_M: 32
-    BLOCK_S: 2
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 1024
+    BLOCK_SIZE_SUB: 256
+  multibuffer: true
 - META:
-    BLOCK_M: 16
-    BLOCK_S: 2
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 1024
+    BLOCK_SIZE_SUB: 512
+  multibuffer: true
+# Medium-small hidden_size configs (1024-2048)
 - META:
-    BLOCK_M: 32
-    BLOCK_S: 4
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 2048
+    BLOCK_SIZE_SUB: 256
+  multibuffer: true
 - META:
-    BLOCK_M: 16
-    BLOCK_S: 4
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 2048
+    BLOCK_SIZE_SUB: 512
+  multibuffer: true
 - META:
-    BLOCK_M: 32
-    BLOCK_S: 8
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 2048
+    BLOCK_SIZE_SUB: 1024
+  multibuffer: true
+# Medium hidden_size configs (2048-4096) - common LLM sizes
 - META:
-    BLOCK_M: 16
-    BLOCK_S: 8
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 4096
+    BLOCK_SIZE_SUB: 512
+  multibuffer: true
 - META:
-    BLOCK_M: 32
-    BLOCK_S: 16
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 4096
+    BLOCK_SIZE_SUB: 1024
+  multibuffer: true
 - META:
-    BLOCK_M: 16
-    BLOCK_S: 16
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 4096
+    BLOCK_SIZE_SUB: 2048
+  multibuffer: true
+# Large hidden_size configs (8192) - common LLM sizes
 - META:
-    BLOCK_M: 32
-    BLOCK_S: 32
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 8192
+    BLOCK_SIZE_SUB: 512
+  multibuffer: true
 - META:
-    BLOCK_M: 16
-    BLOCK_S: 32
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 8192
+    BLOCK_SIZE_SUB: 1024
+  multibuffer: true
 - META:
-    BLOCK_M: 4
-    BLOCK_S: 64
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 8192
+    BLOCK_SIZE_SUB: 2048
+  multibuffer: true
 - META:
-    BLOCK_M: 16
-    BLOCK_S: 128
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 8192
+    BLOCK_SIZE_SUB: 4096
+  multibuffer: true
+# Very large hidden_size configs (16384+)
 - META:
-    BLOCK_M: 8
-    BLOCK_S: 128
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 16384
+    BLOCK_SIZE_SUB: 1024
+  multibuffer: true
 - META:
-    BLOCK_M: 32
-    BLOCK_S: 128
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
+    BLOCK_SIZE: 16384
+    BLOCK_SIZE_SUB: 2048
+  multibuffer: true
 - META:
-    BLOCK_M: 8
-    BLOCK_S: 512
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
-- META:
-    BLOCK_M: 16
-    BLOCK_S: 256
-    LAYOUT: 0
-    SUFFIX_TILES_PER_PROGRAM: 1
-- META:
-    BLOCK_M: 32
-    BLOCK_S: 8192
-    LAYOUT: 1
-    SUFFIX_TILES_PER_PROGRAM: 1
-- META:
-    BLOCK_M: 32
-    BLOCK_S: 8192
-    LAYOUT: 1
-    SUFFIX_TILES_PER_PROGRAM: 2
-- META:
-    BLOCK_M: 32
-    BLOCK_S: 8192
-    LAYOUT: 1
-    SUFFIX_TILES_PER_PROGRAM: 4
-- META:
-    BLOCK_M: 32
-    BLOCK_S: 8192
-    LAYOUT: 1
-    SUFFIX_TILES_PER_PROGRAM: 8
-- META:
-    BLOCK_M: 32
-    BLOCK_S: 8192
-    LAYOUT: 1
-    SUFFIX_TILES_PER_PROGRAM: 16
-- META:
-    BLOCK_M: 32
-    BLOCK_S: 8192
-    LAYOUT: 1
-    SUFFIX_TILES_PER_PROGRAM: 32
+    BLOCK_SIZE: 16384
+    BLOCK_SIZE_SUB: 4096
+  multibuffer: true
 
-
-mul_broadcast_tiled:
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 256
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 512
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 1024
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 2048
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 1
-      BLOCK_N: 4096
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 256
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 512
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 1024
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 2048
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 2
-      BLOCK_N: 4096
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 256
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 512
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 1024
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 2048
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 4
-      BLOCK_N: 4096
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 8
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 8
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 8
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 8
-      BLOCK_N: 256
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 8
-      BLOCK_N: 512
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 8
-      BLOCK_N: 1024
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 8
-      BLOCK_N: 2048
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 16
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 16
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 16
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 16
-      BLOCK_N: 256
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 16
-      BLOCK_N: 512
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 16
-      BLOCK_N: 1024
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 32
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 32
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 32
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 32
-      BLOCK_N: 256
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 32
-      BLOCK_N: 512
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 64
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 64
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 64
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 64
-      BLOCK_N: 256
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 128
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 128
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 128
-      BLOCK_N: 128
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 256
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 256
-      BLOCK_N: 64
-    num_warps: 4
-    num_stages: 3
-  - META:
-      BLOCK_M: 512
-      BLOCK_N: 32
-    num_warps: 4
-    num_stages: 3
-
-linear:
+topk_softmax:
+# Small num_experts (8-32) - common MoE configurations
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 512
+    BLOCK_SIZE_ROWS: 16
+    BLOCK_SIZE_EXPERTS: 32
+    BLOCK_SIZE_EXPERTS_SUB: 32
+  multibuffer: true
 - META:
-    BLOCK_M: 256
-    BLOCK_N: 128
-    BLOCK_K: 128
+    BLOCK_SIZE_ROWS: 8
+    BLOCK_SIZE_EXPERTS: 64
+    BLOCK_SIZE_EXPERTS_SUB: 64
+  multibuffer: true
+# Medium num_experts (64-128)
 - META:
-    BLOCK_M: 16
-    BLOCK_N: 256
-    BLOCK_K: 256
+    BLOCK_SIZE_ROWS: 4
+    BLOCK_SIZE_EXPERTS: 128
+    BLOCK_SIZE_EXPERTS_SUB: 64
+  multibuffer: true
 - META:
-    BLOCK_M: 64
-    BLOCK_N: 64
-    BLOCK_K: 64
+    BLOCK_SIZE_ROWS: 2
+    BLOCK_SIZE_EXPERTS: 128
+    BLOCK_SIZE_EXPERTS_SUB: 128
+  multibuffer: true
+# Large num_experts (256-512)
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 128
+    BLOCK_SIZE_ROWS: 1
+    BLOCK_SIZE_EXPERTS: 256
+    BLOCK_SIZE_EXPERTS_SUB: 64
+  multibuffer: true
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 256
-    BLOCK_K: 256
+    BLOCK_SIZE_ROWS: 1
+    BLOCK_SIZE_EXPERTS: 256
+    BLOCK_SIZE_EXPERTS_SUB: 128
+  multibuffer: true
 - META:
-    BLOCK_M: 256
-    BLOCK_N: 128
-    BLOCK_K: 256
+    BLOCK_SIZE_ROWS: 1
+    BLOCK_SIZE_EXPERTS: 512
+    BLOCK_SIZE_EXPERTS_SUB: 128
+  multibuffer: true
+# Very large num_experts (1024)
 - META:
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 256
-- META:
-    BLOCK_M: 64
-    BLOCK_N: 128
-    BLOCK_K: 256
-- META:
-    BLOCK_M: 64
-    BLOCK_N: 128
-    BLOCK_K: 128
+    BLOCK_SIZE_ROWS: 1
+    BLOCK_SIZE_EXPERTS: 1024
+    BLOCK_SIZE_EXPERTS_SUB: 128
+  multibuffer: true

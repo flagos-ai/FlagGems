@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -21,7 +7,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +31,8 @@ def log_softmax_kernel_non_inner(
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_k = ext.program_id(1)
-    pid_m = ext.program_id(0)
+    pid_k = tle.program_id(1)
+    pid_m = tle.program_id(0)
 
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)
 
@@ -70,9 +56,7 @@ def log_softmax_kernel_non_inner(
             n_offsets = start_n + tl.arange(0, TILE_N)
             offsets = pid_m * N * K + n_offsets[:, None] * K + k_offsets
             mask = (n_offsets[:, None] < N) & (k_offsets < K)
-            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf")).to(
-                tl.float32
-            )
+            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
             m_new = tl.maximum(m, inp)
             all_neg_inf = m_new == float("-inf")
             z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
@@ -87,9 +71,7 @@ def log_softmax_kernel_non_inner(
             n_offsets = (previous_multiple - start_n) + tl.arange(0, TILE_N)
             offsets = pid_m * N * K + n_offsets[:, None] * K + k_offsets
             mask = (n_offsets[:, None] < N) & (k_offsets[None, :] < K)
-            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf")).to(
-                tl.float32
-            )
+            inp = tl.load(input_ptr + offsets, mask=mask, other=-float("inf")).to(tl.float32)
             o = inp - m[None, :] - tl.log(z)[None, :]
             tl.store(output_ptr + offsets, o, mask=mask)
 
@@ -171,7 +153,7 @@ def log_softmax_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     m_offset = pid_m * TILE_M + tl.arange(0, TILE_M)
 
     if ONE_TILE_PER_CTA:
@@ -194,9 +176,7 @@ def log_softmax_kernel_inner(
             n_offsets = start_n + tl.arange(0, TILE_N)
             offset = m_offset[:, None] * N + n_offsets[None, :]
             mask = (m_offset[:, None] < M) & (n_offsets[None, :] < N)
-            inp = tl.load(input_ptr + offset, mask=mask, other=-float("inf")).to(
-                tl.float32
-            )
+            inp = tl.load(input_ptr + offset, mask=mask, other=-float("inf")).to(tl.float32)
             m_new = tl.maximum(m, inp)
             all_neg_inf = m_new == float("-inf")
             z = tl.where(all_neg_inf, z, z * tl.exp(m - m_new) + tl.exp(inp - m_new))
@@ -210,9 +190,7 @@ def log_softmax_kernel_inner(
             n_offsets = start_n + tl.arange(0, TILE_N)
             offset = m_offset[:, None] * N + n_offsets[None, :]
             mask = (m_offset[:, None] < M) & (n_offsets[None, :] < N)
-            inp = tl.load(input_ptr + offset, mask=mask, other=-float("inf")).to(
-                tl.float32
-            )
+            inp = tl.load(input_ptr + offset, mask=mask, other=-float("inf")).to(tl.float32)
             out = inp - m[:, None] - tl.log(z)[:, None]
             tl.store(output_ptr + offset, out, mask=mask)
 
@@ -240,8 +218,8 @@ def log_softmax_backward_kernel_non_inner(
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
-    pid_k = ext.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_k = tle.program_id(1)
     offsets_k = pid_k * TILE_K + tl.arange(0, TILE_K)
 
     if ONE_TILE_PER_CTA:
@@ -296,7 +274,7 @@ def log_softmax_backward_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = ext.program_id(0)
+    pid_m = tle.program_id(0)
     m_offsets = pid_m * TILE_M + tl.arange(0, TILE_M)
     if ONE_TILE_PER_CTA:
         n_offsets = tl.arange(0, TILE_N)
@@ -324,9 +302,7 @@ def log_softmax_backward_kernel_inner(
         offsets = m_offsets[:, None] * N + n_offsets
         for _ in range(0, N, TILE_N):
             mask = (m_offsets[:, None] < M) & (n_offsets < N)
-            out_tile = tl.load(
-                out_ptr + offsets, mask=mask, eviction_policy="evict_first"
-            ).to(tl.float32)
+            out_tile = tl.load(out_ptr + offsets, mask=mask, eviction_policy="evict_first").to(tl.float32)
             out_grad_tile = tl.load(out_grad_ptr + offsets, mask=mask).to(tl.float32)
             in_grad_tile = out_grad_tile - tl.exp(out_tile) * scale[:, None]
             tl.store(in_grad_ptr + offsets, in_grad_tile, mask=mask)
@@ -334,34 +310,29 @@ def log_softmax_backward_kernel_inner(
             offsets += TILE_N
 
 
-def log_softmax_out(self, dim, half_to_float=False, *, out):
-    logger.debug("GEMS_MTHREADS LOG_SOFTMAX_OUT")
+def log_softmax(self, dim, half_to_float=False):
+    logger.debug("GEMS_MTHREADS LOG_SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
     M = 1
     N = self.shape[dim]
     for i in range(dim):
-        M *= self.shape[i]
-    inp = self.contiguous()
+        M *= self.shape[i]  # pre_dim
+    self = self.contiguous()
     if half_to_float:
         dtype = torch.float32
     else:
         dtype = self.dtype
-    if tuple(out.shape) != tuple(inp.shape):
-        out.resize_(inp.shape)
-    if out.dtype != dtype:
-        raise RuntimeError(
-            f"_log_softmax.out: expected out dtype {dtype}, got {out.dtype}"
-        )
-    K = inp.numel() // M // N
+    out = torch.empty_like(self, dtype=dtype)
+    K = self.numel() // M // N  # post_dim
 
-    with torch_device_fn.device(inp.device):
+    with torch_device_fn.device(self.device):
         if K > 1:
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
             log_softmax_kernel_non_inner[grid](
                 out,
-                inp,
+                self,
                 M,
                 N,
                 K,
@@ -370,24 +341,15 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
             grid = lambda meta: (triton.cdiv(M, meta["TILE_M"]), 1, 1)
             log_softmax_kernel_inner[grid](
                 out,
-                inp,
+                self,
                 M,
                 N,
             )
     return out
 
 
-def log_softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_MTHREADS LOG_SOFTMAX")
-    assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
-    dim = dim % self.ndim
-    dtype = torch.float32 if half_to_float else self.dtype
-    out = torch.empty_like(self.contiguous(), dtype=dtype)
-    return log_softmax_out(self, dim, half_to_float, out=out)
-
-
-def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
-    logger.debug("GEMS_MTHREADS LOG_SOFTMAX_BACKWARD_OUT")
+def log_softmax_backward(grad_output, output, dim, input_dtype):
+    logger.debug("GEMS_MTHREADS LOG_SOFTMAX BACKWARD")
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
@@ -397,21 +359,16 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
         M *= output.shape[i]
 
     grad_output = grad_output.contiguous()
-    if tuple(out.shape) != tuple(output.shape):
-        out.resize_(output.shape)
-    if out.dtype != input_dtype:
-        raise RuntimeError(
-            f"_log_softmax_backward_data.out: expected out dtype {input_dtype}, got {out.dtype}"
-        )
+    in_grad = torch.empty_like(output, dtype=input_dtype)
     K = output.numel() // M // N
 
-    with torch_device_fn.device(out.device):
+    with torch_device_fn.device(in_grad.device):
         if K > 1:
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
             log_softmax_backward_kernel_non_inner[grid](
                 output,
                 grad_output,
-                out,
+                in_grad,
                 M,
                 N,
                 K,
@@ -421,14 +378,8 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
             log_softmax_backward_kernel_inner[grid](
                 output,
                 grad_output,
-                out,
+                in_grad,
                 M,
                 N,
             )
-    return out
-
-
-def log_softmax_backward(grad_output, output, dim, input_dtype):
-    logger.debug("GEMS_MTHREADS LOG_SOFTMAX_BACKWARD")
-    in_grad = torch.empty_like(output, dtype=input_dtype)
-    return log_softmax_backward_out(grad_output, output, dim, input_dtype, out=in_grad)
+    return in_grad

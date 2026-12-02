@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 # _LOG_SOFTMAX_BACKWARD_DATA operator test
 
 import os
@@ -73,9 +59,7 @@ def test__log_softmax_backward_data_benchmark_tensor(shape_dim, dtype):
 
     # PyTorch reference implementation
     ms_torch, _, _ = triton.testing.do_bench(
-        lambda: torch.ops.aten._log_softmax_backward_data(
-            grad_output, output, dim, dtype
-        ),
+        lambda: torch.ops.aten._log_softmax_backward_data(grad_output, output, dim, dtype),
         rep=100,
         quantiles=quantiles,
     )
@@ -113,9 +97,7 @@ def test__log_softmax_backward_data_benchmark_out(shape_dim, dtype):
     ref_out_buf = torch.empty_like(x)
     # PyTorch reference implementation
     ms_torch, _, _ = triton.testing.do_bench(
-        lambda: torch.ops.aten._log_softmax_backward_data.out(
-            grad_output, output, dim, dtype, out=ref_out_buf
-        ),
+        lambda: torch.ops.aten._log_softmax_backward_data.out(grad_output, output, dim, dtype, out=ref_out_buf),
         rep=100,
         quantiles=quantiles,
     )
@@ -125,9 +107,7 @@ def test__log_softmax_backward_data_benchmark_out(shape_dim, dtype):
     # Triton implementation
     with flag_gems.use_gems():
         ms_triton, _, _ = triton.testing.do_bench(
-            lambda: gems__log_softmax_backward_data_out(
-                grad_output, output, dim, dtype, act_out_buf
-            ),
+            lambda: gems__log_softmax_backward_data_out(grad_output, output, dim, dtype, act_out_buf),
             rep=100,
             quantiles=quantiles,
         )

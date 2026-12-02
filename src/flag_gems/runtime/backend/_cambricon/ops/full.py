@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -25,9 +11,10 @@ from flag_gems.utils.shape_utils import volume
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(kwargs={"BLOCK_SIZE": 1024}, num_stages=1, num_warps=1),
@@ -37,7 +24,6 @@ logger = logging.getLogger(__name__)
     ],
     key=["n_elements"],
 )
-@libentry()
 @triton.jit(do_not_specialize=["fill_value_or_ptr"])
 def full_tensor_kernel(
     output_ptr,
@@ -57,6 +43,7 @@ def full_tensor_kernel(
         tl.store(output_ptr + offsets, fill_value, mask=mask)
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(kwargs={"BLOCK_SIZE": 1024}, num_stages=1, num_warps=1),
@@ -66,7 +53,6 @@ def full_tensor_kernel(
     ],
     key=["n_elements"],
 )
-@libentry()
 @triton.jit(do_not_specialize=["fill_value_or_ptr"])
 def full_scalar_kernel(
     output_ptr,
@@ -96,25 +82,13 @@ def check_dtype(fill_value, dtype, device):
     else:
         if isinstance(fill_value, float) and math.isinf(fill_value):
             if dtype not in ALL_FLOAT_DTYPES:
-                raise RuntimeError(
-                    f"value {fill_value!r} cannot be converted to type {dtype} without overflow"
-                )
+                raise RuntimeError(f"value {fill_value!r} cannot be converted to type {dtype} without overflow")
         elif (
-            dtype in ALL_INT_DTYPES
-            and (
-                fill_value < torch.iinfo(dtype).min
-                or fill_value > torch.iinfo(dtype).max
-            )
+            dtype in ALL_INT_DTYPES and (fill_value < torch.iinfo(dtype).min or fill_value > torch.iinfo(dtype).max)
         ) or (
-            dtype in ALL_FLOAT_DTYPES
-            and (
-                fill_value < torch.finfo(dtype).min
-                or fill_value > torch.finfo(dtype).max
-            )
+            dtype in ALL_FLOAT_DTYPES and (fill_value < torch.finfo(dtype).min or fill_value > torch.finfo(dtype).max)
         ):
-            raise RuntimeError(
-                f"value cannot be converted to type {dtype} without overflow"
-            )
+            raise RuntimeError(f"value cannot be converted to type {dtype} without overflow")
     if dtype in ALL_FLOAT_DTYPES:
         fill_value = torch.tensor(fill_value, dtype=dtype, device=device)
     return fill_value

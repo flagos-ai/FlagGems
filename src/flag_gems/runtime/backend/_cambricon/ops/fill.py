@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 
 import torch
@@ -23,9 +9,10 @@ from flag_gems.utils import libentry, libtuner
 
 from ..utils import TOTAL_CORE_NUM
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("flag_gems").getChild(__name__.lstrip("."))
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(kwargs={"BLOCK_SIZE": 1024}, num_stages=1, num_warps=1),
@@ -35,7 +22,6 @@ logger = logging.getLogger(__name__)
     key=["N"],
     strategy=["log"],
 )
-@libentry()
 @triton.jit(do_not_specialize=["value_scalar"])
 def fill_scalar_kernel(
     out_ptr,
@@ -53,6 +39,7 @@ def fill_scalar_kernel(
         tl.store(out_ptr + offset, value_scalar, mask=offset < N)
 
 
+@libentry()
 @libtuner(
     configs=[
         triton.Config(kwargs={"BLOCK_SIZE": 1024}, num_stages=1, num_warps=1),
@@ -62,7 +49,6 @@ def fill_scalar_kernel(
     ],
     key=["N"],
 )
-@libentry()
 @triton.jit
 def fill_tensor_kernel(
     out_ptr,
@@ -82,11 +68,9 @@ def fill_tensor_kernel(
 
 
 def fill_tensor(input, value):
-    logger.debug("GEMS_CAMBRICON FILL_TENSOR")
+    logger.debug("GEMS_CAMBRICON FILL TENSOR")
     if value.ndim != 0:
-        raise RuntimeError(
-            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
-        )
+        raise RuntimeError(f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions.")
     out = torch.empty_like(input)
     N = out.numel()
     # grid = triton.cdiv(N, BLOCK_SIZE)
@@ -98,7 +82,7 @@ def fill_tensor(input, value):
 
 
 def fill_scalar(input, value):
-    logger.debug("GEMS_CAMBRICON FILL_SCALAR")
+    logger.debug("GEMS_CAMBRICON FILL SCALAR")
     if 0 in input.shape:
         return input
     out = torch.empty_like(input)
@@ -112,7 +96,7 @@ def fill_scalar(input, value):
 
 
 def fill_scalar_out(input, value, *, out=None):
-    logger.debug("GEMS_CAMBRICON FILL_SCALAR_OUT")
+    logger.debug("GEMS_CAMBRICON FILL SCALAR_OUT")
     if out is None:
         return fill_scalar(input, value)
     N = out.numel()
@@ -127,9 +111,7 @@ def fill_scalar_out(input, value, *, out=None):
 def fill_tensor_out(input, value, *, out=None):
     logger.debug("GEMS_CAMBRICON FILL_TENSOR_OUT")
     if value.ndim != 0:
-        raise RuntimeError(
-            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
-        )
+        raise RuntimeError(f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions.")
     if out is None:
         return fill_tensor(input, value)
     N = out.numel()
@@ -143,9 +125,7 @@ def fill_tensor_out(input, value, *, out=None):
 def fill_tensor_(self, value):
     logger.debug("GEMS_CAMBRICON FILL_TENSOR_")
     if value.ndim != 0:
-        raise RuntimeError(
-            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
-        )
+        raise RuntimeError(f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions.")
     N = self.numel()
     grid_fn = lambda meta: (min(triton.cdiv(N, meta["BLOCK_SIZE"]), TOTAL_CORE_NUM),)
 
