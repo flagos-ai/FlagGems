@@ -12,7 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Antialiased Lanczos3 2-D resampling for Kunlunxin XPU.
+
+Vendor override of the generic implementation, which does not compile on this
+target and, once it does, gathers every tap with a separate load.
+
+The weights of one resampling axis form a dense (input, output) matrix with at
+most ``MAX_TAPS`` non-zeros per column.  This override materialises that matrix
+and evaluates each separable pass as a block matrix product, so both passes
+stream contiguous tiles.  Geometries whose extents do not divide a power-of-two
+tile, small inputs, and dtypes whose matrix product loses too much precision
+(bfloat16 always) fall back to a static-tap kernel; fp16 and fp32 take the
+dense path.
+
+Antialiased resampling places the filter centre at half a pixel in both
+``align_corners`` modes; the flag only changes the scale (see the reference's
+antialiased index computation).
+"""
+
 import logging
+from collections import OrderedDict
 
 import torch
 import triton
@@ -35,14 +54,15 @@ logger = logging.getLogger(__name__)
 def _sinc_pi(x):
     """sin(pi*x)/(pi*x).
 
-    Small arguments are evaluated by series so the ratio stays exact as x -> 0.
+    Small arguments are evaluated by series so the ratio stays exact as x -> 0;
+    the division never sees a zero argument.
     """
     abs_x = tl.abs(x)
     pix = x * 3.141592653589793
     q = pix * pix
     series = 1.0 - q * (1.0 / 6.0) + q * q * (1.0 / 120.0)
-    ratio = tl.sin(pix) / pix
-    return tl.where(abs_x < 0.05, series, tl.where(abs_x == 0.0, 1.0, ratio))
+    safe_pix = tl.where(abs_x < 0.05, 1.0, pix)
+    return tl.where(abs_x < 0.05, series, tl.sin(pix) / safe_pix)
 
 
 @triton.jit
@@ -62,6 +82,7 @@ def _lanczos_weights_kernel(
     SUPPORT: tl.constexpr,
     INVSCALE: tl.constexpr,
     MAX_TAPS: tl.constexpr,
+    TAPS_BLOCK: tl.constexpr,
     IS_FP64: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -76,7 +97,6 @@ def _lanczos_weights_kernel(
     # One 2-D tile of (row, tap) instead of a per-tap loop: the tap axis is a
     # constexpr-bounded arange, so nothing is unrolled and the per-program
     # footprint stays flat in MAX_TAPS.
-    TAPS_BLOCK: tl.constexpr = triton.next_power_of_2(MAX_TAPS)
     taps = tl.arange(0, TAPS_BLOCK)
     tap_index = taps[None, :]
     tap_lane = taps < MAX_TAPS
@@ -258,8 +278,11 @@ _DENSE_MIN_PLANES = 16
 _DENSE_DTYPES = (torch.float16, torch.float32)
 # Row blocks in descending preference; the first one dividing the row count wins.
 _DENSE_ROW_BLOCKS = (128, 64, 32, 16)
-_DENSE_PLAN_CACHE = {}
-_DENSE_PLAN_CACHE_LIMIT = 64
+# Each entry owns the two weight tiles of one geometry, so the cache is bounded
+# and evicted least-recently-used; the retained device memory is at most
+# _DENSE_PLAN_CACHE_LIMIT * 2 * _DENSE_MAX_ELEMS elements.
+_DENSE_PLAN_CACHE = OrderedDict()
+_DENSE_PLAN_CACHE_LIMIT = 16
 
 
 def _dense_block(size: int) -> int:
@@ -490,6 +513,7 @@ def _dense_plan(input: torch.Tensor, output_size, align_corners, scales_h, scale
         input.device,
     )
     if key in _DENSE_PLAN_CACHE:
+        _DENSE_PLAN_CACHE.move_to_end(key)
         return _DENSE_PLAN_CACHE[key]
 
     n, c, input_h, input_w = input.shape
@@ -497,8 +521,12 @@ def _dense_plan(input: torch.Tensor, output_size, align_corners, scales_h, scale
     rows = n * c * input_h
     row_block = _dense_row_block(rows)
     plan = None
+    # An unchanged axis is skipped by the tap path; the dense plan would pay
+    # for an identity pass instead, so it declines those geometries.
     if (
         input.dtype in _DENSE_DTYPES
+        and input_h != output_h
+        and input_w != output_w
         and input.numel() >= _DENSE_MIN_INPUT
         and row_block is not None
         and _dense_axis_ok(input_w, output_w)
@@ -559,7 +587,7 @@ def _dense_plan(input: torch.Tensor, output_size, align_corners, scales_h, scale
             len(kw_chunks) == 1 and n * c >= _DENSE_MIN_PLANES,
         )
     if len(_DENSE_PLAN_CACHE) >= _DENSE_PLAN_CACHE_LIMIT:
-        _DENSE_PLAN_CACHE.clear()
+        _DENSE_PLAN_CACHE.popitem(last=False)
     _DENSE_PLAN_CACHE[key] = plan
     return plan
 
@@ -693,6 +721,7 @@ def _make_lanczos_weights(
         SUPPORT=support,
         INVSCALE=1.0 / scale if scale >= 1.0 else 1.0,
         MAX_TAPS=taps,
+        TAPS_BLOCK=triton.next_power_of_2(taps),
         IS_FP64=is_fp64,
         BLOCK_SIZE=block_size,
     )
