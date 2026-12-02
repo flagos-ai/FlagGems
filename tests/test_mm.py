@@ -245,3 +245,24 @@ def test_mm_out_self_transpose(M, K, dtype):
     flag_gems.mm_out(mat, mat.t(), out=out)
 
     utils.gems_assert_close(out, ref_out, dtype, reduce_dim=K, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.mm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dense NT paths")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m, n, k", [(17, 128, 1025), (17, 512, 128)])
+def test_mm_dense_nt_out(m, n, k, dtype):
+    a = torch.randn((m, k), device=flag_gems.device, dtype=dtype)
+    b = torch.randn((n, k), device=flag_gems.device, dtype=dtype).t()
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    actual = flag_gems.mm(a, b)
+    utils.gems_assert_close(actual, ref, dtype, reduce_dim=k, atol=_mm_atol_base())
+
+    # Check both the shared NT path and the existing stride-aware fallback.
+    for out in (
+        torch.empty_like(actual),
+        torch.empty_like(actual.t()).contiguous().t(),
+    ):
+        assert flag_gems.mm_out(a, b, out=out) is out
+        utils.gems_assert_close(out, ref, dtype, reduce_dim=k, atol=_mm_atol_base())

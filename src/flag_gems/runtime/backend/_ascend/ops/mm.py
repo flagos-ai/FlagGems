@@ -15,6 +15,8 @@
 import contextlib
 import logging
 import os
+import threading
+from functools import lru_cache
 
 import torch
 import triton
@@ -29,17 +31,23 @@ from flag_gems.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 
+_BLOCKIFY_LOCK = threading.RLock()
+
+
 @contextlib.contextmanager
 def _blockified():
-    previous = os.environ.get("TRITON_ALL_BLOCKS_PARALLEL")
-    os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = "1"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
-        else:
-            os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = previous
+    # Some A2/A3 compiler versions still read the environment when emitting the
+    # blockify pass, even if the launcher accepts a per-kernel option.
+    with _BLOCKIFY_LOCK:
+        previous = os.environ.get("TRITON_ALL_BLOCKS_PARALLEL")
+        os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = "1"
+        try:
+            yield
+        finally:
+            if previous is None:
+                os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
+            else:
+                os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = previous
 
 
 def _prune_mm_configs(configs, named_args, **kwargs):
@@ -273,7 +281,7 @@ def _mm_narrow_n_kernel(
 
 @libentry()
 @triton.jit
-def _mm_nt_split_kernel(
+def _mm_nt_kernel(
     A,
     B,
     C,
@@ -285,14 +293,23 @@ def _mm_nt_split_kernel(
     BLOCK_K: tl.constexpr,
     SPLITS: tl.constexpr,
 ):
-    split = tl.program_id(1)
     pid = tl.program_id(0)
     rows = pid // tl.cdiv(N, BLOCK_N) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = pid % tl.cdiv(N, BLOCK_N) * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
-    for start in tl.range(tl.cdiv(K, BLOCK_K * SPLITS)):
-        kk = (split * tl.cdiv(K, BLOCK_K * SPLITS) + start) * BLOCK_K + rk
+    total_tiles = tl.cdiv(K, BLOCK_K)
+    if SPLITS == 1:
+        first_tile = 0
+        num_tiles = total_tiles
+    else:
+        split = tl.program_id(1)
+        tiles_per_split = total_tiles // SPLITS
+        extra_tiles = total_tiles % SPLITS
+        first_tile = split * tiles_per_split + tl.minimum(split, extra_tiles)
+        num_tiles = tiles_per_split + (split < extra_tiles).to(tl.int32)
+    for tile in tl.range(num_tiles):
+        kk = (first_tile + tile) * BLOCK_K + rk
         a = tl.load(
             A + rows[:, None] * K + kk[None, :],
             mask=(rows < M)[:, None] & (kk < K)[None, :],
@@ -306,11 +323,12 @@ def _mm_nt_split_kernel(
         al.compile_hint(a, "dot_pad_only_k")
         al.compile_hint(bt, "dot_pad_only_k")
         acc = tl.dot(a, tl.trans(bt), acc, allow_tf32=False)
-    tl.store(
-        C + split * M * N + rows[:, None] * N + cols[None, :],
-        acc,
-        mask=(rows < M)[:, None] & (cols < N)[None, :],
-    )
+    offset = rows[:, None] * N + cols[None, :]
+    mask = (rows < M)[:, None] & (cols < N)[None, :]
+    if SPLITS == 1:
+        tl.store(C + offset, acc.to(C.dtype.element_ty), mask)
+    else:
+        tl.store(C + split * M * N + offset, acc, mask)
 
 
 @libentry()
@@ -321,46 +339,6 @@ def _mm_nt_merge(P, C, MN: tl.constexpr, SPLITS: tl.constexpr, BLOCK: tl.constex
     partial = tl.load(P + ss[:, None] * MN + idx[None, :], idx[None, :] < MN, 0)
     out = tl.sum(partial, axis=0)
     tl.store(C + idx, out.to(C.dtype.element_ty), idx < MN)
-
-
-@libentry()
-@triton.jit
-def _mm_nt_kernel(
-    A,
-    B,
-    C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    rows = pid // tl.cdiv(N, BLOCK_N) * BLOCK_M + tl.arange(0, BLOCK_M)
-    cols = pid % tl.cdiv(N, BLOCK_N) * BLOCK_N + tl.arange(0, BLOCK_N)
-    rk = tl.arange(0, BLOCK_K)
-    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
-    for start in tl.range(tl.cdiv(K, BLOCK_K)):
-        kk = start * BLOCK_K + rk
-        a = tl.load(
-            A + rows[:, None] * K + kk[None, :],
-            mask=(rows < M)[:, None] & (kk < K)[None, :],
-            other=0.0,
-        )
-        bt = tl.load(
-            B + cols[:, None] * K + kk[None, :],
-            mask=(cols < N)[:, None] & (kk < K)[None, :],
-            other=0.0,
-        )
-        al.compile_hint(a, "dot_pad_only_k")
-        al.compile_hint(bt, "dot_pad_only_k")
-        acc = tl.dot(a, tl.trans(bt), acc, allow_tf32=False)
-    tl.store(
-        C + rows[:, None] * N + cols[None, :],
-        acc.to(C.dtype.element_ty),
-        mask=(rows < M)[:, None] & (cols < N)[None, :],
-    )
 
 
 @libentry()
@@ -553,33 +531,46 @@ def _mm_materialize_broadcast(x):
 
 
 @triton.jit
-def _mm_pack_wide_panels_kernel(
-    B, P, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr
+def _mm_pack_panels_kernel(
+    B,
+    P,
+    panel_start,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     panel = pid // (K // BK)
     block_k = pid % (K // BK)
     k = block_k * BK + tl.arange(0, BK)
-    n = tl.arange(0, BN)
-    b = tl.load(B + k[:, None] * N + panel * BN + n[None, :])
-    tl.store(P + panel * K * BN + k[:, None] * BN + n[None, :], b)
+    cols = tl.arange(0, BN)
+    n = (panel_start + panel) * BN + cols
+    ptr = B + k[:, None] * N + n[None, :]
+    if N % BN == 0:
+        b = tl.load(ptr)
+    else:
+        b = tl.load(ptr, n[None, :] < N, other=0)
+    tl.store(P + panel * K * BN + k[:, None] * BN + cols[None, :], b)
 
 
 @triton.jit
-def _mm_wide_panel_cube_kernel(
+def _mm_panel_cube_kernel(
     A,
     P,
     C,
+    panel_start,
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    PANELS: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    panel = pid % (N // BN)
-    rows = (pid // (N // BN)) * BM + tl.arange(0, BM)
+    panel = pid % PANELS
+    rows = (pid // PANELS) * BM + tl.arange(0, BM)
     cols = tl.arange(0, BN)
     rk = tl.arange(0, BK)
     acc = tl.zeros((BM, BN), tl.float32)
@@ -590,60 +581,64 @@ def _mm_wide_panel_cube_kernel(
         al.compile_hint(a, "dot_pad_only_k")
         al.compile_hint(b, "dot_pad_only_k")
         acc = tl.dot(a, b, acc, allow_tf32=False)
-    tl.store(
-        C + rows[:, None] * N + panel * BN + cols[None, :],
-        acc.to(C.dtype.element_ty),
-        rows[:, None] < M,
+    output_cols = (panel_start + panel) * BN + cols
+    ptr = C + rows[:, None] * N + output_cols[None, :]
+    if N % BN == 0:
+        tl.store(ptr, acc.to(C.dtype.element_ty), rows[:, None] < M)
+    else:
+        tl.store(
+            ptr,
+            acc.to(C.dtype.element_ty),
+            (rows[:, None] < M) & (output_cols[None, :] < N),
+        )
+
+
+_PANEL_PACK_BUDGET = 64 * 1024**2
+
+
+def _mm_packed_panels(a, b, block_m, block_k):
+    m, k = a.shape
+    n = b.shape[1]
+    block_n = 256
+    total_panels = triton.cdiv(n, block_n)
+    panels_per_chunk = min(
+        total_panels, _PANEL_PACK_BUDGET // (k * block_n * b.element_size())
     )
-
-
-@triton.jit
-def _mm_pack_large_panels_kernel(
-    B, P, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr
-):
-    pid = tl.program_id(0)
-    panel = pid // (K // BK)
-    block_k = pid % (K // BK)
-    k = block_k * BK + tl.arange(0, BK)
-    n = tl.arange(0, BN)
-    b = tl.load(
-        B + k[:, None] * N + panel * BN + n[None, :],
-        (panel * BN + n[None, :]) < N,
-        other=0,
+    c = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    packed_b = torch.empty(
+        (panels_per_chunk, k, block_n), device=b.device, dtype=b.dtype
     )
-    tl.store(P + panel * K * BN + k[:, None] * BN + n[None, :], b)
-
-
-@triton.jit
-def _mm_large_panel_cube_kernel(
-    A,
-    P,
-    C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    panel = pid % tl.cdiv(N, BN)
-    rows = (pid // tl.cdiv(N, BN)) * BM + tl.arange(0, BM)
-    cols = tl.arange(0, BN)
-    rk = tl.arange(0, BK)
-    acc = tl.zeros((BM, BN), tl.float32)
-    for step in range(K // BK):
-        k = step * BK + rk
-        a = tl.load(A + rows[:, None] * K + k[None, :], rows[:, None] < M, other=0)
-        b = tl.load(P + panel * K * BN + k[:, None] * BN + cols[None, :])
-        al.compile_hint(a, "dot_pad_only_k")
-        al.compile_hint(b, "dot_pad_only_k")
-        acc = tl.dot(a, b, acc, allow_tf32=False)
-    tl.store(
-        C + rows[:, None] * N + panel * BN + cols[None, :],
-        acc.to(C.dtype.element_ty),
-        (rows[:, None] < M) & (panel * BN + cols[None, :] < N),
-    )
+    with torch_device_fn.device(a.device), _blockified():
+        # Both kernels use the current stream, so each chunk can reuse the buffer.
+        for start in range(0, total_panels, panels_per_chunk):
+            panels = min(panels_per_chunk, total_panels - start)
+            _mm_pack_panels_kernel[(panels * (k // 64),)](
+                b,
+                packed_b,
+                start,
+                n,
+                k,
+                block_n,
+                64,
+                multibuffer=False,
+            )
+            _mm_panel_cube_kernel[(triton.cdiv(m, block_m) * panels,)](
+                a,
+                packed_b,
+                c,
+                start,
+                m,
+                n,
+                k,
+                block_m,
+                block_n,
+                block_k,
+                panels,
+                multibuffer=True,
+                unit_flag=True,
+                sync_solver=False,
+            )
+    return c
 
 
 @triton.jit
@@ -727,6 +722,95 @@ def _mm_nn_rectangular_tile(m, n, k):
     return None
 
 
+@lru_cache(maxsize=None)
+def _mm_cube_cores(device):
+    return getattr(torch_device_fn.get_device_properties(device), "cube_core_num", 0)
+
+
+def _mm_nt_splits(m, n, k, bm, bn, bk, device):
+    output_tiles = triton.cdiv(m, bm) * triton.cdiv(n, bn)
+    k_tiles = triton.cdiv(k, bk)
+    cores = _mm_cube_cores(device)
+    if cores and output_tiles >= cores and k_tiles <= 16:
+        # A full output wave and short K do not need a separate reduction.
+        return 1
+    if cores and output_tiles * 8 <= cores and k_tiles >= 32:
+        # Give long reductions more workers when the output grid is tiny.
+        return 8
+    return 4
+
+
+def _mm_nt_plan(a, b):
+    m, k = a.shape
+    n = b.shape[1]
+    if (
+        not m
+        or not n
+        or a.dtype != b.dtype
+        or a.dtype not in (torch.float16, torch.bfloat16)
+        or b.is_contiguous()
+        or b.stride() != (1, k)
+    ):
+        return None
+    if m <= 128 and 64 <= n <= 1024 and k >= 1024:
+        bm, bn, bk = (16 if m <= 16 else 32), 64, 128
+        return bm, bn, bk, _mm_nt_splits(m, n, k, bm, bn, bk, a.device)
+    if k >= 128 and k % 128 == 0:
+        bm = 16 if m <= 16 else (32 if m <= 32 else 128)
+        bn = 16 if n <= 16 else (64 if n <= 64 else 256)
+        return bm, bn, (256 if k % 256 == 0 else 128), 1
+    return None
+
+
+def _launch_mm_nt(a, b, out, plan):
+    m, k = a.shape
+    n = b.shape[1]
+    bm, bn, bk, splits = plan
+    grid = triton.cdiv(m, bm) * triton.cdiv(n, bn)
+    if out is None:
+        out = torch.empty((m, n), device=a.device, dtype=a.dtype)
+    partial = out
+    if splits > 1:
+        partial = torch.empty((splits, m, n), device=a.device, dtype=torch.float32)
+    with torch_device_fn.device(a.device), _blockified():
+        _mm_nt_kernel[(grid, splits)](
+            a,
+            b,
+            partial,
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            bk,
+            splits,
+            multibuffer=True,
+            unit_flag=True,
+            sync_solver=False,
+        )
+        if splits > 1:
+            _mm_nt_merge[(triton.cdiv(m * n, 256),)](partial, out, m * n, splits, 256)
+    return out
+
+
+def _try_mm_nt(a, b, out=None):
+    plan = _mm_nt_plan(a, b)
+    if plan is None:
+        return None
+    if out is not None and (
+        out.shape != (a.shape[0], b.shape[1])
+        or out.device != a.device
+        or out.dtype != a.dtype
+        or not out.is_contiguous()
+        or out.untyped_storage().data_ptr()
+        in (a.untyped_storage().data_ptr(), b.untyped_storage().data_ptr())
+    ):
+        return None
+    if not a.is_contiguous():
+        a = a.contiguous()
+    return _launch_mm_nt(a, b, out, plan)
+
+
 def mm(a, b):
     logger.debug("GEMS_ASCEND MM")
     device = a.device
@@ -740,76 +824,13 @@ def mm(a, b):
     # Materialize irregular operands; dense NT inputs have a direct Cube path.
     if not a.is_contiguous():
         a = a.contiguous()
-    if (
-        a.dtype == b.dtype
-        and a.dtype in (torch.float16, torch.bfloat16)
-        and b.stride(0) == 1
-        and b.stride(1) == b.shape[0]
-        and 1 <= a.shape[0] <= 128
-        and 64 <= b.shape[1] <= 1024
-        and b.shape[0] >= 1024
-    ):
-        m, k = a.shape
-        n = b.shape[1]
-        splits = 4
-        bm = 16 if m <= 16 else 32
-        bn = 64
-        c = torch.empty((m, n), device=device, dtype=a.dtype)
-        partial = torch.empty((splits, m, n), device=device, dtype=torch.float32)
-        with torch_device_fn.device(device), _blockified():
-            _mm_nt_split_kernel[(triton.cdiv(m, bm) * triton.cdiv(n, bn), splits)](
-                a,
-                b,
-                partial,
-                m,
-                n,
-                k,
-                bm,
-                bn,
-                128,
-                splits,
-                multibuffer=True,
-                unit_flag=True,
-                sync_solver=False,
-            )
-            _mm_nt_merge[(triton.cdiv(m * n, 256),)](partial, c, m * n, splits, 256)
-        return c
-    # The NT kernel reads contiguous K rows from the transposed B storage.
-    # Keep the existing materialization path for irregular views and K tails.
-    direct_nt = (
-        a.dtype == b.dtype
-        and a.dtype in (torch.float16, torch.bfloat16)
-        and b.stride(0) == 1
-        and b.stride(1) == b.shape[0]
-        and b.shape[0] >= 128
-        and b.shape[0] % 128 == 0
-    )
-    if not b.is_contiguous() and not direct_nt:
-        b = b.contiguous()
-    # checks constraints
     M, K = a.shape
-    _, N = b.shape
-    if direct_nt and not b.is_contiguous():
-        block_m = 16 if M <= 16 else (32 if M <= 32 else 128)
-        block_n = 16 if N <= 16 else (64 if N <= 64 else 256)
-        block_k = 256 if K % 256 == 0 else 128
-        c = torch.empty((M, N), device=device, dtype=a.dtype)
-        with torch_device_fn.device(device), _blockified():
-            _mm_nt_kernel[(triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)](
-                a,
-                b,
-                c,
-                M,
-                N,
-                K,
-                block_m,
-                block_n,
-                block_k,
-                multibuffer=True,
-                unit_flag=True,
-                sync_solver=False,
-            )
-        return c
+    N = b.shape[1]
+    result = _try_mm_nt(a, b)
+    if result is not None:
+        return result
+    if not b.is_contiguous():
+        b = b.contiguous()
     # Pack the narrow right operand once so Cube reads contiguous K rows.
     if (
         a.dtype == b.dtype
@@ -894,29 +915,8 @@ def mm(a, b):
         and a.is_contiguous()
         and b.is_contiguous()
     ):
-        block_m = 16 if M <= 16 else 128
-        block_n = 256
-        c = torch.empty((M, N), device=device, dtype=a.dtype)
-        packed_b = torch.empty((N // block_n, K, block_n), device=device, dtype=b.dtype)
-        with torch_device_fn.device(device), _blockified():
-            _mm_pack_wide_panels_kernel[(N // block_n * (K // 64),)](
-                b, packed_b, N, K, block_n, 64, multibuffer=False
-            )
-            _mm_wide_panel_cube_kernel[(triton.cdiv(M, block_m) * (N // block_n),)](
-                a,
-                packed_b,
-                c,
-                M,
-                N,
-                K,
-                block_m,
-                block_n,
-                128,
-                multibuffer=True,
-                unit_flag=True,
-                sync_solver=False,
-            )
-        return c
+        return _mm_packed_panels(a, b, 16 if M <= 16 else 128, 128)
+
     # Panel families: tall/narrow outputs and wide outputs with a large
     # reduction. K alignment is required by the unmasked panel kernels.
     if (
@@ -935,35 +935,8 @@ def mm(a, b):
         and a.is_contiguous()
         and b.is_contiguous()
     ):
-        c = torch.empty((M, N), device=device, dtype=a.dtype)
-        packed_b = torch.empty(
-            (triton.cdiv(N, 256), K, 256), device=device, dtype=b.dtype
-        )
-        with torch_device_fn.device(device), _blockified():
-            _mm_pack_large_panels_kernel[(triton.cdiv(N, 256) * (K // 64),)](
-                b,
-                packed_b,
-                N,
-                K,
-                256,
-                64,
-                multibuffer=False,
-            )
-            _mm_large_panel_cube_kernel[(triton.cdiv(M, 128) * triton.cdiv(N, 256),)](
-                a,
-                packed_b,
-                c,
-                M,
-                N,
-                K,
-                128,
-                256,
-                256,
-                multibuffer=True,
-                unit_flag=True,
-                sync_solver=False,
-            )
-        return c
+        return _mm_packed_panels(a, b, 128, 256)
+
     # Compatibility exceptions: nearby shapes use the generic path in the
     # established workload. Keep their dispatch until wider ranges are measured.
     # Four M tiles per program keep this 64-tile workload balanced over 16 cores.
@@ -1204,11 +1177,14 @@ def mm(a, b):
 
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ASCEND MM_OUT")
+    assert a.shape[1] == b.shape[0], "incompatible dimensions"
+    result = _try_mm_nt(a, b, out)
+    if result is not None:
+        return result
     if not a.is_contiguous():
         a = a.contiguous()
     if not b.is_contiguous():
         b = b.contiguous()
-    assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape
     dot_out_dtype = tl.float32
