@@ -57,7 +57,7 @@ def test_scaled_dot_product_fused_attention_overrideable(
     # PV dot (standard FlashAttention), as native does. Relative to an FP64
     # reference that quantization bounds the absolute error by roughly
     # eps(dtype) * max|V|, which exceeds the default 1e-4 atol for BF16.
-    atol = 1e-4 + torch.finfo(dtype).eps * value.float().abs().max().item()
+    atol = 1e-4 + torch.finfo(dtype).eps * v.float().abs().max().item()
     gems_assert_close(output, ref_output, dtype, atol=atol)
 
     # Verify return values shape and content
