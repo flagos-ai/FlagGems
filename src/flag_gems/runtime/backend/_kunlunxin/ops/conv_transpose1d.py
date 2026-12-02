@@ -60,7 +60,8 @@ def conv_transpose1d(
     if unbatched:
         input = input.unsqueeze(0)
 
-    if input.dtype == torch.float16:
+    ride_fp32 = input.dtype == torch.float16 and (bias is not None or dilation != 1)
+    if ride_fp32:
         out = conv_transpose2d(
             input.to(torch.float32).unsqueeze(2),
             weight.to(torch.float32).unsqueeze(2),

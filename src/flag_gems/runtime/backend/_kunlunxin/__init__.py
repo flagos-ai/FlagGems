@@ -29,7 +29,6 @@ CUSTOMIZED_UNUSED_OPS = (
     "randperm",
     "topk",
     "unique",
-    "conv_transpose1d",
     "mkldnn_rnn_layer",
     "_linalg_eigvals",
     "linalg_eig",
