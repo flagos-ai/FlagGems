@@ -144,6 +144,7 @@ from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .full import full
 from .full_like import full_like
 from .gcd_ import gcd_
+from .greater_ import greater_
 from .greater_equal import greater_equal_
 from .grid_sampler_3d import grid_sampler_3d
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
@@ -436,6 +437,7 @@ __all__ = [
     "full",
     "full_like",
     "gcd_",
+    "greater_",
     "greater_equal_",
     "grid_sampler_3d",
     "group_norm",
