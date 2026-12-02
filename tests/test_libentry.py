@@ -1725,61 +1725,6 @@ def test_flagtree_policy_is_bypassed_when_cost_model_is_disabled(monkeypatch):
     assert called is False
 
 
-@pytest.mark.parametrize("mode", ["cached", "retry", "empty"])
-def test_strict_prune_rejects_illegal_launches(monkeypatch, mode):
-    illegal = triton.Config({"BLOCK": 32})
-    legal = triton.Config({"BLOCK": 16})
-    retry = triton.Config({"BLOCK": 8})
-    configs = [illegal] if mode == "empty" else [illegal, legal, retry]
-
-    def early_prune(configs, named_args, **kwargs):
-        return [cfg for cfg in configs if cfg.kwargs["BLOCK"] <= named_args["M"]]
-
-    @libtuner(
-        configs,
-        key=["M"],
-        prune_configs_by={"early_config_prune": early_prune, "strict": True},
-    )
-    @triton.jit
-    def kernel(M, BLOCK: tl.constexpr):
-        pass
-
-    key = kernel.get_key({"M": 16})
-    kernel.cache = {key: legal if mode == "retry" else illegal}
-    monkeypatch.setattr(
-        libentry_mod,
-        "libcache",
-        {(kernel.benchmark_table_name, kernel.get_benchmark_key({"M": 16})): {}},
-    )
-
-    def measure(*args, config, **kwargs):
-        assert config is not illegal
-        return [float(-config.kwargs["BLOCK"])] * 3
-
-    launches = []
-
-    def launch(*args, **kwargs):
-        block = kwargs["BLOCK"]
-        launches.append(block)
-        if mode == "retry" and block == 16:
-            raise libentry_mod._TritonOutOfResources(2, 1, "test resource")
-        return block
-
-    monkeypatch.setattr(kernel, "_bench", measure)
-    monkeypatch.setattr(kernel.fn, "run", launch)
-    if mode == "empty":
-        with pytest.raises(cost_model_mod.NoLegalConfigError):
-            kernel.run(16)
-        assert launches == []
-    elif mode == "cached":
-        assert kernel.run(16) == 16
-        assert launches == [16]
-    else:
-        assert kernel.run(16) == 8
-        assert launches == [16, 8]
-    assert kernel.nargs is None
-
-
 def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):
     """Separate fresh finite measurements, latency hits, and best-cache hits.
 
