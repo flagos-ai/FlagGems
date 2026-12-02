@@ -189,6 +189,7 @@ def test_squeeze_noncontiguous_layout(kind, dtype):
 
 
 @pytest.mark.squeeze
+@utils._SKIP_COMPLEX
 def test_squeeze_keeps_conjugate_bit():
     inp = torch.randn((2, 1, 3), dtype=torch.complex64, device=flag_gems.device).conj()
     ref_inp = _to_reference_layout(inp)

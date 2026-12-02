@@ -30,7 +30,7 @@ if QUICK_MODE:
 # fp32 (so complex128 becomes complex64) and torch.neg on complex64 is not
 # implemented in XDNN.  Complex cases are therefore not collected at all on
 # that backend (rather than skipped).
-_HAS_COMPLEX = flag_gems.vendor_name != "kunlunxin"
+_HAS_COMPLEX = utils.complex_is_supported and flag_gems.vendor_name != "kunlunxin"
 
 
 def _gen_input(shape, dtype):

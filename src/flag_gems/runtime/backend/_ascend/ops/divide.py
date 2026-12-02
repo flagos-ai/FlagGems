@@ -26,7 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
-logger = logging.getLogger("flag_gems.ops.divide")
+logger = logging.getLogger(__name__)
 
 _BLOCK_MAX = 2048
 _MAX_RANK = 8

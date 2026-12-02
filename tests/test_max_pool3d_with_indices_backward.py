@@ -134,6 +134,10 @@ CHANNELS_LAST_3D_CONFIGS = [
     CHANNELS_LAST_3D_CONFIGS,
 )
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="torch_npu does not support channels_last_3d memory format",
+)
 def test_accuracy_max_pool3d_with_indices_backward_channels_last_3d(
     shape, kernel_size, stride, padding, dilation, ceil_mode, dtype
 ):

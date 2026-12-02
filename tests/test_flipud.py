@@ -112,6 +112,8 @@ def _make_channels_last(dtype):
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_accuracy_flipud_noncontiguous(make_input, dtype):
+    if make_input is _make_channels_last and flag_gems.vendor_name == "ascend":
+        pytest.skip("channels_last memory format is not supported on NPU")
     inp = make_input(dtype)
     ref_inp = utils.to_reference(inp, False)
     expected = torch.flipud(ref_inp)

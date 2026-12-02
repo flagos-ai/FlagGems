@@ -310,6 +310,10 @@ def test_sparse_addmm_backward_dispatch(dtype):
 
 
 @pytest.mark.sparse_addmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_sparse_addmm_backward_single_kernel_attribution(dtype):
     """The FlagGems backward launches Triton kernels, not ATen's sparse ones."""

@@ -133,7 +133,7 @@ def test_topk_non_contiguous_input(topk, largest, dtype):
 
 @pytest.mark.topk
 def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic():
-    topk_op = import_module(flag_gems.topk.__module__)
+    topk_op = import_module("flag_gems.ops.topk")
 
     assert topk_op._get_topk_radix_tle_config(torch.float32, 32768, 256, 256) == (
         1024,

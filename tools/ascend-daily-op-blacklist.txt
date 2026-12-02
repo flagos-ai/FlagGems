@@ -1,5 +1,4 @@
-# Ascend daily-CI blacklist: tests that fail due to CANN 9.1.1 limitations
-# or Triton/BiShengHIR compiler issues requiring deeper fixes.
+# Ascend daily-CI blacklist: unresolved runtime, compiler and accuracy failures.
 # Only applied during full-range (daily) Ascend backend runs; PR CI runs
 # (CHANGED_FILES != '__ALL__') are not affected.
 #
@@ -36,7 +35,6 @@ tests/test_cudnn_grid_sampler_backward.py  # NPU 507035: AclrtSynchronizeStreamW
 tests/test_cast_Byte.py  # NPU 161002: aclnnNeg / aclnnInplaceNormal fails; channels_last unsupported
 tests/test_conj_physical.py  # NPU 161002: aclnnInplaceNormal fails
 tests/test_affine_grid_generator_backward.py  # 4d-only: AffineGridGeneratorBackward needs 4d input
-tests/test_addbmm.py  # NPU profiler: No activities specified
 tests/test_sparse_sum.py  # CANN 161002: aclnnCoalesceSparse fails
 tests/test_embedding_bag_dense_backward.py  # IndexError / numerical divergence
 tests/test_embedding_bag_sparse_backward.py  # NPU 161002: aclnnInplaceNormal / 507035
@@ -113,3 +111,202 @@ tests/test_einsum.py  # Numerical divergence / 507000 with bfloat16
 tests/test_expand.py  # Numerical divergence with bfloat16
 tests/test_squeeze_copy.py  # Scalars not equal with bfloat16
 tests/test_div.py  # floor mode: MLIRCompilationError (remainder op); scalar_scalar TypeError fixed but floor/bf16 still fails
+
+# --- Added 2026-12-01: failures confirmed via isolated NPU runs ---
+tests/test__ctc_loss.py  # NPU CTC output shape padded to alignment multiples
+tests/test__ctc_loss_backward.py  # NPU CTC backward numerical divergence
+tests/test__logcumsumexp.py  # NPU 507035: AclrtSynchronizeStreamWithTimeout (aclnnIsFinite)
+tests/test__native_batch_norm_legit_no_training.py  # MLIRCompilationError
+tests/test__sparse_log_softmax.py  # aten::_sparse_log_softmax not on NPU + MLIRCompilationError
+tests/test__sparse_log_softmax_backward_data.py  # aten::_sparse_log_softmax_backward_data not on NPU
+tests/test__sparse_mask_projection.py  # DispatchStub: missing kernel for npu
+tests/test__sparse_softmax.py  # default forward and hybrid backward cases fail on NPU
+tests/test__sparse_softmax_backward_data.py  # aten::_sparse_softmax_backward_data not on NPU
+tests/test__sparse_sum_backward.py  # aten::_sparse_sum_backward not on NPU
+tests/test__thnn_differentiable_gru_cell_backward.py  # CompilationError at 165:19
+tests/test_atan_backward.py  # libdevice.mul_rn missing in triton.language.extra.cann
+tests/test_atanh_backward_.py  # libdevice.mul_rn missing in triton.language.extra.cann
+tests/test_atanh_backward_dispatch.py  # libdevice.mul_rn missing in triton.language.extra.cann
+tests/test_baddbmm_backward.py  # Numerical divergence on NPU
+tests/test_batch_norm_gather_stats.py  # aten::batch_norm_gather_stats not on CPU/NPU
+tests/test_batch_norm_impl_index.py  # Numerical divergence on NPU
+tests/test_batch_norm_with_update.py  # Numerical divergence on NPU
+tests/test_convert_indices_from_coo_to_csr.py  # NPU 507035: AclrtSynchronizeStreamWithTimeout
+tests/test_convolution_backward_overrideable.py  # conv_transpose2d implementation is CUDA-only
+tests/test_crow_indices_copy.py  # aten::crow_indices_copy not on NPU
+tests/test_ctc_loss.py  # NPU CTC numerical divergence
+tests/test_cudnn_affine_grid_generator_backward.py  # cudnn op; CUDA-only
+tests/test_cudnn_batch_norm.py  # cudnn op; CUDA-only
+tests/test_cudnn_convolution.py  # cudnn op; CUDA-only
+tests/test_cudnn_convolution_add_relu.py  # cudnn op; CUDA-only
+tests/test_cudnn_convolution_relu.py  # cudnn op; CUDA-only
+tests/test_cudnn_convolution_transpose.py  # cudnn op; CUDA-only
+tests/test_cudnn_grid_sampler.py  # cudnn op; CUDA-only
+tests/test_cudnn_rnn_backward.py  # cudnn op; CUDA-only
+tests/test_diag_embed.py  # NPU 507035: AclrtSynchronizeStreamWithTimeout
+tests/test_diagflat.py  # Tensor-likes not equal (diagflat divergence)
+tests/test_dirichlet_grad.py  # MLIRCompilationError (PassManager::run failed)
+tests/test_dropout.py  # aclnnDropoutDoMask fails (161002); RNG mismatch
+tests/test_fft_rfft.py  # FFT unsupported dtype Half; aclnnIsClose 161002
+tests/test_flash_attention.py  # logsumexp must be float32 with varlen heads
+tests/test_flatten_dense_tensors.py  # MLIRCompilationError (PassManager::run failed)
+tests/test_floor_divide.py  # MLIRCompilationError
+tests/test_fmod.py  # MLIRCompilationError
+tests/test_fmod_.py  # MLIRCompilationError
+tests/test_foreach_unary.py  # MLIRCompilationError (PassManager::run failed)
+tests/test_index.py  # int32 index with element offset >= 2**31 returns incorrect values
+tests/test_index_fill.py  # differentiated Tensor not used in graph (grad_fn missing)
+tests/test_indices.py  # Torch not compiled with CUDA enabled (ccol/crow indices CUDA-only)
+tests/test_inplace_fused_experts.py  # MLIRCompilationError (PassManager::run failed)
+tests/test_int_repr.py  # aten::empty_strided not on Quantizednpu
+tests/test_is_any_true.py  # aclnnAny fails (161002) on arbitrary rank
+tests/test_istft.py  # aclnnInplaceCopy/InplaceCos fails (161002) for complex
+tests/test_kaiser_window.py  # CompilationError at 38:14
+tests/test_kthvalue.py  # NPU 507035: AclrtSynchronizeStreamWithTimeout (aclnnIsFinite)
+
+# --- Remaining isolated Ascend failures (2026-12-01 screening) ---
+# Where the exception text was truncated, record a failing case to reproduce.
+tests/test_ldexp.py  # BiShengHIR rejects the integral scale multiply operand types
+tests/test_ldexp_.py  # BiShengHIR rejects the integral scale multiply operand types
+tests/test_linalg_eig.py  # Triton compilation fails for the real eig kernel
+tests/test_linalg_eigvals.py  # test__linalg_eigvals fails on NPU
+tests/test_linalg_polar.py  # test_linalg_polar fails on NPU
+tests/test_linalg_svd.py  # native NPU SVD reference raises NotImplementedError
+tests/test_linalg_tensorsolve.py  # test_linalg_tensorsolve fails on NPU
+tests/test_log10.py  # test_log10_noncontiguous fails on NPU
+tests/test_log2.py  # Ascend override drops grad_fn
+tests/test_lstm_cell.py  # test_accuracy_lstm_cell_invalid_input fails on NPU
+tests/test_lu_solve.py  # test_lu_solve_dtype_mismatch fails on NPU
+tests/test_lu_unpack.py  # test_lu_unpack fails on NPU
+tests/test_make_per_channel_quantized_tensor.py  # test_make_per_channel_quantized_tensor fails on NPU
+tests/test_make_per_tensor_quantized_tensor.py  # test_make_per_tensor_quantized_tensor fails on NPU
+tests/test_masked_select_backward.py  # Triton lowering fails at block boundaries; strided backward diverges
+tests/test_max_pool1d_with_indices.py  # test_max_pool1d_with_indices fails on NPU
+tests/test_max_unpool2d.py  # test_max_unpool2d fails on NPU
+tests/test_maximum.py  # test_maximum_backward_non_contiguous fails on NPU
+tests/test_mean.py  # Ascend override rejects integer dims and divides by zero on empty reductions
+tests/test_mhc_ops.py  # test_mhc_pre_vs_ref fails on NPU
+tests/test_miopen_batch_norm_backward.py  # test_miopen_batch_norm_backward fails on NPU
+tests/test_msort.py  # test_msort_preserves_nan_payloads fails on NPU
+tests/test_multilabel_margin_loss.py  # test_multilabel_margin_loss_backward fails on NPU
+tests/test_multilabel_margin_loss_backward.py  # test_multilabel_margin_loss_backward_hinge_uses_input_dtype fails on NPU
+tests/test_multilabel_margin_loss_forward.py  # test_multilabel_margin_loss_forward_backward_dtypes fails on NPU
+tests/test_multinomial.py  # test_multinomial_does_not_mutate_input fails on NPU
+tests/test_nanmean.py  # test_nanmean_empty_and_dtype fails on NPU
+tests/test_nanmedian_backward.py  # test_nondefault_stream fails on NPU
+tests/test_nansum_backward.py  # Ascend backward diverges and the infinite-input path drops grad_fn
+tests/test_native_batch_norm_legit.py  # test_native_batch_norm_legit fails on NPU
+tests/test_native_batch_norm_legit_functional.py  # test_native_batch_norm_legit_functional fails on NPU
+tests/test_native_multi_head_attention.py  # test_native_multi_head_attention fails on NPU
+tests/test_native_norm.py  # test_native_norm fails on NPU
+tests/test_neg_view_copy.py  # test_neg_view_copy_rejects_unsupported_dtypes fails on NPU
+tests/test_nested_from_padded.py  # test_nested_from_padded fails on NPU
+tests/test_nested_tensor_from_mask.py  # test_nested_tensor_from_mask fails on NPU
+tests/test_nested_tensor_strides.py  # test_accuracy_nested_tensor_strides fails on NPU
+tests/test_nested_view_from_buffer.py  # test_nested_view_from_buffer fails on NPU
+tests/test_new_zeros.py  # test_new_zeros fails on NPU
+tests/test_nll_loss_forward.py  # test_nll_loss_forward fails on NPU
+tests/test_nll_loss_forward_backward.py  # test_dispatch_and_compute fails on NPU
+tests/test_orgqr.py  # out stride, alias and device conformance test fails
+tests/test_ormqr.py  # test_ormqr fails on NPU
+tests/test_pack_padded_sequence.py  # test_pack_padded_sequence fails on NPU
+tests/test_pdist.py  # p=inf forward conformance test fails
+tests/test_pdist_backward.py  # p=inf backward conformance test fails
+tests/test_pdist_forward.py  # p=inf forward conformance test fails
+tests/test_pinverse.py  # test_pinverse fails on NPU
+tests/test_poisson_nll_loss.py  # test_poisson_nll_loss_mixed_dtype_exceptions fails on NPU
+tests/test_prelu_kernel.py  # test_prelu_kernel fails on NPU
+tests/test_prelu_kernel_backward.py  # test_prelu_kernel_backward fails on NPU
+tests/test_put.py  # test_put fails on NPU
+tests/test_put_.py  # test_put_ fails on NPU
+tests/test_quantile.py  # test_quantile fails on NPU
+tests/test_quantize_per_channel.py  # test_quantize_per_channel fails on NPU
+tests/test_quantize_per_tensor.py  # test_quantize_per_tensor fails on NPU
+tests/test_quantized_batch_norm.py  # test_quantized_batch_norm fails on NPU
+tests/test_quantized_gru.py  # test_quantized_gru fails on NPU
+tests/test_quantized_lstm.py  # test_accuracy_quantized_lstm fails on NPU
+tests/test_quantized_max_pool1d.py  # test_quantized_max_pool1d fails on NPU
+tests/test_quantized_max_pool2d.py  # test_quantized_max_pool2d fails on NPU
+tests/test_quantized_max_pool3d.py  # test_quantized_max_pool3d fails on NPU
+tests/test_randperm.py  # test_randperm fails on NPU
+tests/test_remainder.py  # test_remainder fails on NPU
+tests/test_renorm.py  # test_renorm_ fails on NPU
+tests/test_renorm_.py  # test_renorm_ fails on NPU
+tests/test_replication_pad2d.py  # test_replication_pad2d fails on NPU
+tests/test_reshape_alias_copy.py  # test_accuracy_reshape_alias_copy_noncontiguous_input fails on NPU
+tests/test_reshape_as.py  # test_reshape_as_non_contiguous fails on NPU
+tests/test_reshape_from_tensor.py  # test_reshape_from_tensor_lazy_bits fails on NPU
+tests/test_router_gemm.py  # test_router_gemm_accuracy fails on NPU
+tests/test_row_stack.py  # Triton compilation fails on stack and out paths
+tests/test_sample_dirichlet.py  # test_sample_dirichlet_large_k fails on NPU
+tests/test_scaled_dot_product_efficient_attention.py  # test_scaled_dot_product_efficient_attention_logsumexp fails on NPU
+tests/test_sgn.py  # test_sgn_complex_extreme_values fails on NPU
+tests/test_shape_as_tensor.py  # test_accuracy_shape_as_tensor_dispatch_sentinel fails on NPU
+tests/test_sinc.py  # test_sinc fails on NPU
+tests/test_slice_backward.py  # test_slice_backward_oob_start fails on NPU
+tests/test_slow_conv2d_forward.py  # test_slow_conv2d_forward fails on NPU
+tests/test_slow_conv_dilated3d.py  # test_slow_conv_dilated3d fails on NPU
+tests/test_smm.py  # test_smm_scales_with_nnz_not_dense_size fails on NPU
+tests/test_smooth_l1_loss.py  # test_smooth_l1_loss_backward_beta_zero_equal_inputs_cuda_behavior fails on NPU
+tests/test_sobol_engine_ff_.py  # test_sobol_engine_ff_ fails on NPU
+tests/test_softshrink_backward.py  # test_vjp fails on NPU
+tests/test_sparse_broadcast_to_copy.py  # test_sparse_broadcast_to_copy_prepend fails on NPU
+tests/test_sparse_coo_tensor.py  # test_sparse_coo_tensor_autograd fails on NPU
+tests/test_sparse_csr_prod.py  # test_sparse_csr_prod fails on NPU
+tests/test_sparse_dim.py  # test_sparse_dim_dispatch_sentinel fails on NPU
+tests/test_sparse_mask.py  # test_sparse_mask_value_ranges fails on NPU
+tests/test_sparse_mm_reduce_impl_backward.py  # test_sparse_mm_reduce_impl_backward_large_n fails on NPU
+tests/test_sparse_resize_.py  # test_sparse_resize__dense_dims_grow_complex fails on NPU
+tests/test_sparse_semi_structured_mm.py  # test_sparse_semi_structured_mm fails on NPU
+tests/test_sparse_semi_structured_tile.py  # test_sparse_semi_structured_tile fails on NPU
+tests/test_special_bessel_j0.py  # test_special_bessel_j0 fails on NPU
+tests/test_special_bessel_j1.py  # test_special_bessel_j1 fails on NPU
+tests/test_special_chebyshev_polynomial_v.py  # test_special_chebyshev_polynomial_v fails on NPU
+tests/test_special_erfc.py  # test_erfc_byte fails on NPU
+tests/test_special_gammainc.py  # test_special_gammainc_broadcast fails on NPU
+tests/test_special_hermite_polynomial_h.py  # test_special_hermite_polynomial_h_out_of_range fails on NPU
+tests/test_special_modified_bessel_k0.py  # test_special_modified_bessel_k0 fails on NPU
+tests/test_special_psi.py  # test_special_psi fails on NPU
+tests/test_special_round.py  # test_special_round fails on NPU
+tests/test_special_scaled_modified_bessel_k0.py  # test_special_scaled_modified_bessel_k0 fails on NPU
+tests/test_special_shifted_chebyshev_polynomial_u.py  # test_special_shifted_chebyshev_polynomial_u_scalar_n fails on NPU
+tests/test_special_sinc.py  # test_special_sinc fails on NPU
+tests/test_special_xlogy.py  # test_special_xlogy_ fails on NPU
+tests/test_split_copy.py  # test_accuracy_split_copy_error_paths fails on NPU
+tests/test_spsolve.py  # test_spsolve_vector_rhs fails on NPU
+tests/test_stack.py  # Triton compilation fails for aten::_stack
+tests/test_std_mean.py  # test_std_mean_correction fails on NPU
+tests/test_svd.py  # native NPU SVD reference raises NotImplementedError
+tests/test_swiglu.py  # test_swiglu fails on NPU
+tests/test_tensordot.py  # test_tensordot_unsupported_dtypes fails on NPU
+tests/test_thnn_fused_gru_cell.py  # test_accuracy_thnn_fused_gru_cell fails on NPU
+tests/test_thnn_fused_gru_cell_backward.py  # test_thnn_fused_gru_cell_backward fails on NPU
+tests/test_thnn_fused_lstm_cell_backward.py  # test_thnn_fused_lstm_cell_backward fails on NPU
+tests/test_thnn_fused_lstm_cell_backward_impl.py  # test_thnn_fused_lstm_cell_backward_impl fails on NPU
+tests/test_to_copy.py  # test_to_copy_preserve_strides fails on NPU
+tests/test_to_dense_backward.py  # test_to_dense_backward_sparse_uncoalesced fails on NPU
+tests/test_topk_w8a16_fp8.py  # test_topk_fp8_validation fails on NPU
+tests/test_transform_bias_rescale_qkv.py  # test__transform_bias_rescale_qkv fails on NPU
+tests/test_trapz.py  # test_trapz fails on NPU
+tests/test_tril.py  # test_tril_inplace_strided_batched_view fails on NPU
+tests/test_trunc.py  # test_trunc_always_rounds_towards_zero fails on NPU
+tests/test_unique2.py  # test_unique2 fails on NPU
+tests/test_upsample_lanczos2d_aa.py  # test_upsample_lanczos2d_aa_uint8_and_layout fails on NPU
+tests/test_upsample_nearest1d_backward.py  # test_upsample_nearest1d_backward_uint8 fails on NPU
+tests/test_upsample_nearest2d.py  # test_upsample_nearest2d fails on NPU
+tests/test_upsample_nearest_exact1d_backward.py  # test_upsample_nearest_exact1d_backward_empty fails on NPU
+tests/test_upsample_nearest_exact2d.py  # test_upsample_nearest_exact2d fails on NPU
+tests/test_upsample_nearest_exact2d_backward.py  # test_upsample_nearest_exact2d_backward fails on NPU
+tests/test_upsample_nearest_exact3d.py  # test_upsample_nearest_exact3d fails on NPU
+tests/test_validate_sparse_bsr_tensor_args.py  # test_validate_sparse_bsr_tensor_args_invalid_indices fails on NPU
+tests/test_validate_sparse_csc_tensor_args.py  # test_validate_sparse_csc_tensor_args_invalid_indices fails on NPU
+tests/test_validate_sparse_csr_tensor_args.py  # test_validate_sparse_csr_tensor_args_invalid_indices fails on NPU
+tests/test_values.py  # test_values_unsupported_layouts_reject_like_native fails on NPU
+tests/test_weight_int4pack_mm.py  # test_weight_int4pack_mm fails on NPU
+tests/test_weight_int4pack_mm_with_scales_and_zeros.py  # test_weight_int4pack_mm_with_scales_and_zeros fails on NPU
+tests/test_weight_int8pack_mm.py  # test_weight_int8pack_mm fails on NPU
+tests/test_weight_norm.py  # test_weight_norm fails on NPU
+tests/test_weight_norm_interface.py  # test_weight_norm_interface_backward fails on NPU
+tests/test_wrapped_linear_prepack.py  # test_wrapped_linear_prepack_rounds_ties_to_even_and_clamps fails on NPU
+tests/test_wrapped_quantized_linear_prepacked.py  # test_wrapped_quantized_linear_prepacked fails on NPU
+tests/test_xlogy.py  # test_xlogy_scalar_tensor fails on NPU

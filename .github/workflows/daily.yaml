@@ -107,7 +107,7 @@ jobs:
 
   # Full-range unit tests on Ascend. Runner label and GPU check script match
   # the ascend-cann900 entry in .github/backends.json.
-  # TODO: Re-enable once Ascend runner is stable.
+  # TODO: Re-enable after the remaining tests pass in a full sharded run.
   # ascend-op:
   #   needs: prepare
   #   strategy:

@@ -195,6 +195,10 @@ def test_log1p_backward_via_torch_dispatch(dtype):
 
 
 @pytest.mark.log1p_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_log1p_backward_fused_kernel_count(dtype):
     """The backward launches a single kernel (no ATen add + div composite)."""
