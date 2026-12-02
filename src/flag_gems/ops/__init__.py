@@ -1768,7 +1768,6 @@ from flag_gems.ops.trapezoid import trapezoid_x
 from flag_gems.ops.trapz import trapz
 from flag_gems.ops.triangular_indices import tril_indices, triu_indices
 from flag_gems.ops.triangular_solve import triangular_solve, triangular_solve_out
-from flag_gems.ops.triangular_solve_backward import triangular_solve_backward
 from flag_gems.ops.tril import tril, tril_, tril_out
 from flag_gems.ops.trilinear import _trilinear, _trilinear_out
 from flag_gems.ops.triplet_margin_loss import triplet_margin_loss
@@ -1777,7 +1776,6 @@ from flag_gems.ops.triu_backward import triu_backward
 from flag_gems.ops.true_divide import true_divide, true_divide_tensor
 from flag_gems.ops.true_divide_ import true_divide_, true_divide_tensor_
 from flag_gems.ops.trunc_ import trunc, trunc_
-from flag_gems.ops.trunc_backward import trunc_backward
 from flag_gems.ops.unbind_copy import unbind_copy
 from flag_gems.ops.underscore_sobol_engine_draw import underscore_sobol_engine_draw
 from flag_gems.ops.unflatten_dense_tensors import unflatten_dense_tensors
@@ -1785,7 +1783,6 @@ from flag_gems.ops.unfold import unfold
 from flag_gems.ops.unfold_backward import unfold_backward
 from flag_gems.ops.unfold_copy import unfold_copy
 from flag_gems.ops.uniform import uniform, uniform_
-from flag_gems.ops.uniform_backward_ import uniform_backward_
 from flag_gems.ops.unique import _unique2
 from flag_gems.ops.unique_consecutive import unique_consecutive
 from flag_gems.ops.unique_dim import unique_dim
@@ -1832,15 +1829,11 @@ from flag_gems.ops.value_selecting_reduction_backward import (
     value_selecting_reduction_backward,
 )
 from flag_gems.ops.values import _values as values
-from flag_gems.ops.values_backward import values_backward
 from flag_gems.ops.values_copy import values_copy, values_copy_out
 from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
-from flag_gems.ops.var_backward import var_backward
 from flag_gems.ops.var_mean import var_mean
-from flag_gems.ops.var_mean_backward import var_mean_backward
 from flag_gems.ops.vdot import vdot
-from flag_gems.ops.vdot_backward import vdot_backward
 from flag_gems.ops.vector_norm import vector_norm
 from flag_gems.ops.version import version
 from flag_gems.ops.view_as_complex_copy import view_as_complex_copy
@@ -1860,7 +1853,6 @@ from flag_gems.ops.where import (
     where_self,
     where_self_out,
 )
-from flag_gems.ops.where_backward import where_backward
 from flag_gems.ops.xlogy import (
     xlogy,
     xlogy_out,
@@ -3591,7 +3583,6 @@ __all__ = [
     "trapezoid_x",
     "trapz",
     "triangular_solve",
-    "triangular_solve_backward",
     "triangular_solve_out",
     "tril",
     "tril_",
@@ -3609,7 +3600,6 @@ __all__ = [
     "true_divide_tensor_",
     "trunc",
     "trunc_",
-    "trunc_backward",
     "unbind_copy",
     "underscore_sobol_engine_draw",
     "unflatten_dense_tensors",
@@ -3618,7 +3608,6 @@ __all__ = [
     "unfold_copy",
     "uniform",
     "uniform_",
-    "uniform_backward_",
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
@@ -3647,18 +3636,14 @@ __all__ = [
     "upsample_trilinear3d_backward",
     "value_selecting_reduction_backward",
     "values",
-    "values_backward",
     "values_copy",
     "values_copy_out",
     "vander",
     "var",
-    "var_backward",
     "var_correction",
     "var_dim",
     "var_mean",
-    "var_mean_backward",
     "vdot",
-    "vdot_backward",
     "vector_norm",
     "version",
     "view_as_complex_copy",
@@ -3671,7 +3656,6 @@ __all__ = [
     "weight_norm_differentiable_backward",
     "weight_norm_interface",
     "weight_norm_interface_backward",
-    "where_backward",
     "where_scalar_other",
     "where_scalar_self",
     "where_self",
