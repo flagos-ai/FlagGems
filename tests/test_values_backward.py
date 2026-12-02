@@ -86,7 +86,7 @@ def test_values_backward_is_copy(dtype):
     values = torch.randn(24, dtype=dtype, device=flag_gems.device)
     grad = torch.randn_like(values)
     res_grad = flag_gems.values_backward(grad, values)
-    utils.gems_assert_equal(res_grad, grad)
+    utils.gems_assert_equal(res_grad, utils.to_reference(grad))
     assert res_grad.data_ptr() != grad.data_ptr()
 
 
@@ -96,4 +96,4 @@ def test_values_backward_noncontiguous(dtype):
     grad = torch.randn((7, 5), dtype=dtype, device=flag_gems.device).t()
     values = torch.randn(35, dtype=dtype, device=flag_gems.device)
     res_grad = flag_gems.values_backward(grad, values)
-    utils.gems_assert_equal(res_grad, grad)
+    utils.gems_assert_equal(res_grad, utils.to_reference(grad))
