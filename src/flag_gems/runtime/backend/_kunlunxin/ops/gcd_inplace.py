@@ -160,29 +160,10 @@ def _gcd_flat_kernel(
         res = _gcd_compute(a, b, BLOCK, MAX_ITER, ELEM_BITS, SIGNED, MINVAL)
         tl.store(a_ptr + offs, res.to(a_ptr.dtype.element_ty), mask=mask)
     else:
-        # Uniform full block: express it as an aligned tensor block so the
-        # backend can move it as a block instead of element by element.
-        off = base + pid * BLOCK
-        a_blk = tl.make_block_ptr(
-            base=a_ptr,
-            shape=(numel,),
-            strides=(1,),
-            offsets=(off,),
-            block_shape=(BLOCK,),
-            order=(0,),
-        )
-        b_blk = tl.make_block_ptr(
-            base=b_ptr,
-            shape=(numel,),
-            strides=(1,),
-            offsets=(off,),
-            block_shape=(BLOCK,),
-            order=(0,),
-        )
-        a = tl.load(a_blk)
-        b = tl.load(b_blk)
+        a = tl.load(a_ptr + offs)
+        b = tl.load(b_ptr + offs)
         res = _gcd_compute(a, b, BLOCK, MAX_ITER, ELEM_BITS, SIGNED, MINVAL)
-        tl.store(a_blk, res.to(a_ptr.dtype.element_ty))
+        tl.store(a_ptr + offs, res.to(a_ptr.dtype.element_ty))
 
 
 @triton.jit
