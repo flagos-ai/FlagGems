@@ -25,6 +25,10 @@ cover 1-D dot products, 2-D x 2-D contractions over the last axis, and a
 2-D x 1-D case.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "inner"

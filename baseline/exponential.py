@@ -26,6 +26,10 @@ This is the functional overload: it returns a new tensor of exponentially
 distributed samples rather than filling the input, so the input is not mutated.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "exponential"

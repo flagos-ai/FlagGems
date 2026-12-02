@@ -43,6 +43,10 @@ benchmark attaches are only read by the non-NVIDIA fallback and are not
 needed here.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_sampled_addmm"

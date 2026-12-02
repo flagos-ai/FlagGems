@@ -24,6 +24,10 @@ Both arguments must be positive for a Gamma distribution, so the input_fn draws
 them from rand(shape) * 4.0 + 0.5 rather than randn.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "standard_gamma_grad"

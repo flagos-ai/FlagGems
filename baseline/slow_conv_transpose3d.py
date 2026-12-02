@@ -28,6 +28,10 @@ not (C_out, C_in, ...).
 output_padding is [0, 0, 0] and dilation [1, 1, 1].
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "slow_conv_transpose3d"

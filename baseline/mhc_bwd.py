@@ -38,6 +38,10 @@ running the Sinkhorn forward, so build_inputs does the same -- which also makes
 the collector's two build_inputs calls agree.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "mhc_bwd"

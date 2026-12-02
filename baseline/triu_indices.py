@@ -28,6 +28,10 @@ This is a factory operator: it takes no input tensor. At --level core offset is
 keywords, as the input_fn yields them.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "triu_indices"

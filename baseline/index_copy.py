@@ -31,6 +31,10 @@ randperm(index_len) where index_len = dim_size // 2 (or 1 when dim_size < 2),
 and src matches the input shape with that dim replaced by index_len.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "index_copy"

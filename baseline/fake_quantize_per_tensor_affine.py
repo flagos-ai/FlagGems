@@ -25,6 +25,10 @@ not consulted. The input_fn yields (input, 0.125, 3, 0, 255) -- scale,
 zero_point, quant_min, quant_max are all fixed scalars.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fake_quantize_per_tensor_affine"

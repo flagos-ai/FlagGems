@@ -31,6 +31,10 @@ pointer values -- unsupported_reason() reproduces that filter so the collector
 records an explicit row instead of silently dropping the workload.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "convert_indices_from_csr_to_coo_out"

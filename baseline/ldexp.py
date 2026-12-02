@@ -27,6 +27,10 @@ The exponent operand is an int32 tensor drawn from randint(-8, 9), matching
 ldexp_input_fn.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "ldexp"

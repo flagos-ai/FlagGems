@@ -6,11 +6,9 @@
 
 import json
 import os
-import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _recon  # noqa: E402
 
 OP_NAME = "cdist"
@@ -72,6 +70,10 @@ def config(binding, dtype):
     """
     import inspect
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
     from _common import describe as describe_call
 
     op = native()

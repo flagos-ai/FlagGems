@@ -29,6 +29,10 @@ The masked branch of that reference is kept so the signature matches, but with
 masked=False the attention_mask is always None for this operator name.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "moe_load_balance_loss"

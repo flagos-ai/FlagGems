@@ -29,6 +29,10 @@ every timed interval; repeated in-place dropout on one buffer otherwise zeroes
 more and more channels across warmups.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "feature_alpha_dropout_"

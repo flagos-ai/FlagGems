@@ -23,6 +23,10 @@ Mirrors benchmark/test_norm.py (base.GenericBenchmarkExcluse1D):
 norm_input_fn yields (inp, 2) -- the Frobenius norm over the whole tensor.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "norm"

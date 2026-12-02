@@ -30,6 +30,10 @@ int64, where C = shape[1]. At --level core no weight / ignore_index /
 reduction keywords are passed.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "nll_loss_nd_forward"

@@ -30,6 +30,10 @@ _input_fn yields (bias, mat1, mat2) and leaves use_gelu at its default, so the
 measured kernel is the ReLU-fused addmm.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "addmm_activation"

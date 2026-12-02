@@ -35,6 +35,10 @@ arange(0, num_samples + 1, samples_per_bag), which is reproduced here.
 This calls the ATen backward kernel directly; it is not an autograd benchmark.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "embedding_bag_dense_backward"

@@ -28,6 +28,10 @@ outside every timed interval; repeated in-place dropout on the same buffer
 otherwise drives more and more elements to zero across warmups.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "alpha_dropout_"

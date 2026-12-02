@@ -22,6 +22,10 @@ Mirrors benchmark/test_cosh.py (base.UnaryPointwiseOutBenchmark):
     shapes   = yaml:cosh_out (benchmark/core_shapes.yaml)
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "cosh_out"

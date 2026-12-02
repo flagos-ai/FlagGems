@@ -29,6 +29,10 @@ name's own yaml lookup never applies.
 The out buffer is (N, C * r * r, H // r, W // r).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "pixel_unshuffle_out"

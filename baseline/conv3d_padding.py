@@ -31,6 +31,10 @@ same flag is set here. All arguments are passed as one keyword dict with
 bias=None, as the input_fn yields them.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "conv3d_padding"

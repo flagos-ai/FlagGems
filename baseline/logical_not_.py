@@ -24,6 +24,10 @@ Mirrors benchmark/test_logical_not.py (base.UnaryPointwiseBenchmark):
 dtypes are consts.INT_DTYPES + consts.BOOL_DTYPES, not the float set.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "logical_not_"

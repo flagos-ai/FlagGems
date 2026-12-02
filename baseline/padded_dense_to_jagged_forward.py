@@ -34,6 +34,10 @@ prefixed with 0. int64 inputs are drawn from randint(-1024, 1024) and the
 float dtypes from randn.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import numpy as np
 import torch
 

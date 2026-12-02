@@ -31,6 +31,10 @@ region, as the benchmark does.
 This calls the ATen backward kernel directly; it is not an autograd benchmark.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "reflection_pad2d_backward"

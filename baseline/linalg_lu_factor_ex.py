@@ -31,6 +31,10 @@ with check_errors in [False, True] for pivot=True and [False] for pivot=False,
 which is expanded into the grid below.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_lu_factor_ex"

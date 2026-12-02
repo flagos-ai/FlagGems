@@ -27,6 +27,10 @@ axis that matters for a foreach operator: a per-tensor implementation
 pays one launch each.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "foreach_log1p"

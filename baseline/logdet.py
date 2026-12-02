@@ -28,6 +28,10 @@ scaled by 1/sqrt(n), then A @ A^T + I, which keeps the determinant positive so
 logdet is finite.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import math
 
 import torch

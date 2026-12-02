@@ -30,6 +30,10 @@ The target shape is a CPU int64 tensor [size], not a Python list; that is what
 this overload takes.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "reshape_from_tensor"

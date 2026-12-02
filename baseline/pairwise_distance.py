@@ -33,6 +33,10 @@ The input_fn sweeps p over (-inf, inf, 0.0, 1.0, 2.0, 6.6), giving six
 collection points per shape; p is passed as a keyword.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "pairwise_distance"

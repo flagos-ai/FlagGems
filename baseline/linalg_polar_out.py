@@ -34,6 +34,10 @@ The .out subclass additionally allocates U (empty_like(inp)) and H
 (empty(*inp.shape[:-2], n, n)), passed as keywords.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_polar_out"

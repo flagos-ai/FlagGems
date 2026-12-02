@@ -24,6 +24,10 @@ The class overrides set_shapes with LOGSUMEXP_SHAPES, so core_shapes.yaml is
 not consulted. get_input_iter yields (inp, 1) -- reduce over dim 1.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_logsumexp"

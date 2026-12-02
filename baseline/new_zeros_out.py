@@ -30,6 +30,10 @@ allocation stays outside the timed region and the measured work is the
 in-place zero fill of `size`.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "new_zeros_out"

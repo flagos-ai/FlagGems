@@ -30,6 +30,10 @@ produced here with a seeded numpy Generator-free call so the collector's two
 build_inputs invocations agree.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import numpy as np
 import torch
 

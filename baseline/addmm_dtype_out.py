@@ -35,6 +35,10 @@ and is not used on NVIDIA. The wrapper below keeps that exact call shape, so
 the measured kernel sees the same bound arguments.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "addmm_dtype_out"

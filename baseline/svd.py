@@ -25,6 +25,10 @@ get_input_iter yields (inp, some=True, compute_uv=True) with both flags as
 keywords.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "svd"

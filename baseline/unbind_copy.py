@@ -25,6 +25,10 @@ core_shapes.yaml is not consulted. dim is 0, so the operator returns
 shape[0] separate copies.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "unbind_copy"

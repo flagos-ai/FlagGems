@@ -29,6 +29,10 @@ one op_name, so each shape contributes three collection points; the grid below
 carries the mode explicitly. mode is passed as a keyword.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_qr"

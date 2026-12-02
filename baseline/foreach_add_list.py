@@ -27,6 +27,10 @@ ATen key `_foreach_add.List`; each shape becomes a
 TensorList of 16 tensors.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "foreach_add_list"

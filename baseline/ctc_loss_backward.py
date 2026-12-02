@@ -37,6 +37,10 @@ Only the autograd backward is timed; config() describes the forward call
 because that is what the benchmark records for --base-data matching.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "ctc_loss_backward"

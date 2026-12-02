@@ -28,6 +28,10 @@ elementwise torch ops; on CUDA it calls torch.linalg.det(A, out=out) directly,
 which is what this baseline resolves.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_det_out"

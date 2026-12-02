@@ -30,6 +30,10 @@ benchmark/utils.py::generate_tensor_input has none; every other dtype keeps
 the shared builder. The same split is reproduced here.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_psi"

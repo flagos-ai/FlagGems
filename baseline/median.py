@@ -24,6 +24,10 @@ subclass):
 This is the whole-tensor reduction: no dim argument, so the result is a scalar.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "median"

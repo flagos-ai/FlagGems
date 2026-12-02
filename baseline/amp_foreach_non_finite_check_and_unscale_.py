@@ -36,6 +36,10 @@ dimension -- plus float32 `found_inf` and `inv_scale` scalars.
 bfloat16 is excluded: the CUDA kernel for this operator does not support it.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "amp_foreach_non_finite_check_and_unscale_"

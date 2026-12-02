@@ -25,6 +25,10 @@ pairs -- so core_shapes.yaml is not consulted. The second entry's identity
 permutation (0, 1) is deliberate: it measures the copy with no reordering.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "permute_copy"

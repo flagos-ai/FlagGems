@@ -24,6 +24,10 @@ Mirrors benchmark/test_frobenius_norm.py (base.GenericBenchmarkExcluse1D):
 input_fn yields (inp, [1], False) -- reduce over dim 1 without keepdim.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "frobenius_norm"

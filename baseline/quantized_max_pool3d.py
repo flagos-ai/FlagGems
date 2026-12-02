@@ -33,6 +33,10 @@ transfer. That split is reproduced here: build_inputs attaches the CPU twin and
 the timed callable only pools. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "quantized_max_pool3d"

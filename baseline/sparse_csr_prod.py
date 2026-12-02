@@ -29,6 +29,10 @@ is op(sp, [0], True, dtype=dtype) -- reduce over dim 0, keepdim True, and the
 accumulate dtype passed as a keyword.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_csr_prod"

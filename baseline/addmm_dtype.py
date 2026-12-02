@@ -34,6 +34,10 @@ Mixed precision is the point of the overload: bias and out_dtype are float32
 while mat1/mat2 carry the parametrized low-precision dtype.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "addmm_dtype"

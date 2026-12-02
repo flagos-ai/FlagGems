@@ -25,6 +25,10 @@ is not consulted. Each entry is (M, in1, in2, out) and becomes
 input1[M, in1], input2[M, in2], weight[out, in1, in2], bias[out].
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "bilinear"

@@ -32,6 +32,10 @@ The input is always built in float32 regardless of the dtype axis, as the
 benchmark's input_fn does (SVD on CUDA is float32-only in PyTorch).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_svdvals"

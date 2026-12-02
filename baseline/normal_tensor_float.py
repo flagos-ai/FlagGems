@@ -24,6 +24,10 @@ This is the (Tensor mean, float std) overload: `loc` is a full tensor of 3.0
 and `scale` the Python float 10.0, as normal_tensor_float_input_fn yields them.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "normal_tensor_float"

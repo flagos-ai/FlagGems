@@ -29,6 +29,10 @@ are 0-d tensors (float32 / int32 / int64) rather than Python scalars.
 quant_min/quant_max are -128/127, the int8 range.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fake_quantize_per_tensor_affine_cachemask_tensor_qparams"

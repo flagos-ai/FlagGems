@@ -40,6 +40,10 @@ igammac(a, x) is defined for a > 0 and x >= 0, so `_igammac_input_out` draws
 both from rand(shape) * 10 + 0.1 rather than randn.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "igammac_out"

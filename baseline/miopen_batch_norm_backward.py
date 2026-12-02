@@ -34,6 +34,10 @@ save_var are float32 regardless of the input dtype. train is True and eps is
 1e-5.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "miopen_batch_norm_backward"

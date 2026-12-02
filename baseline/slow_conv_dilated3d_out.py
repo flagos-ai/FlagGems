@@ -29,6 +29,10 @@ benchmark's own formula, which assumes dilation 1:
     out = (in + 2 * padding - (k - 1) - 1) // stride + 1
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "slow_conv_dilated3d_out"

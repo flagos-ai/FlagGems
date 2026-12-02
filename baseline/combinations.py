@@ -26,6 +26,10 @@ Each case builds a 1-D tensor of `n` elements and calls
 torch.combinations(inp, r, with_replacement).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "combinations"

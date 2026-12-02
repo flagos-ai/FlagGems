@@ -34,6 +34,10 @@ The benchmark sets torch.backends.cudnn.allow_tf32 = False before running; the
 same flag is set here.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "conv_depthwise2d"

@@ -32,6 +32,10 @@ native unsafe constructor fails its internal values/instance device check when
 the keyword is omitted.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_bsr_tensor_unsafe"

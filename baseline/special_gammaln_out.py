@@ -25,6 +25,10 @@ The subclass's get_input_iter is the same (inp, out=empty_like(inp)) shape as
 the base class's; it exists only to use base.generate_tensor_input directly.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_gammaln_out"

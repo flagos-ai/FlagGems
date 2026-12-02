@@ -29,6 +29,10 @@ more than the valid spatial range so the padding branches run. The trailing
 arguments are (0, 0, False): bilinear, zeros padding, align_corners=False.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "grid_sampler_3d"

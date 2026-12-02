@@ -37,6 +37,10 @@ ch_axis -1, per_row_fake_quant and symmetric_quant both False.
 running_min/running_max/scale/zero_point are updated in place.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fused_moving_avg_obs_fake_quant"

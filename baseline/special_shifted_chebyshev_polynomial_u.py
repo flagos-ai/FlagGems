@@ -24,6 +24,10 @@ Mirrors benchmark/test_special_shifted_chebyshev_polynomial_u.py (base.BinaryPoi
 shifted_chebyshev_polynomial_u_cuda is float32-only.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_shifted_chebyshev_polynomial_u"

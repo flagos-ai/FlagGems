@@ -33,6 +33,10 @@ core_shapes.yaml is overridden. bins is [20] * ndim and range is
 randn(shape) * 10.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "histogramdd_from_bin_cts"

@@ -32,6 +32,10 @@ than the file stem, so the rename is invisible downstream and OP_NAME stays
 "copy". See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "copy"

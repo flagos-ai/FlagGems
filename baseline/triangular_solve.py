@@ -21,6 +21,10 @@ this operator's benchmark uses (A batch, B batch, n, nrhs, upper, transpose,
 unitriangular).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import _common
 import torch
 

@@ -29,6 +29,10 @@ bool tensor of the same shape drawn from randint(0, 2).
 This calls the ATen backward kernel directly; it is not an autograd benchmark.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fake_quantize_per_tensor_affine_cachemask_backward"

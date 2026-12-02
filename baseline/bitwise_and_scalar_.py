@@ -25,6 +25,10 @@ bitwise_and_scalar_input_fn picks the scalar by dtype: True for torch.bool and
 0x00FF otherwise.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "bitwise_and_scalar_"

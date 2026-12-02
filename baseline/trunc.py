@@ -22,6 +22,10 @@ Mirrors benchmark/test_trunc.py (base.UnaryPointwiseBenchmark):
     shapes   = yaml:trunc (benchmark/core_shapes.yaml)
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "trunc"

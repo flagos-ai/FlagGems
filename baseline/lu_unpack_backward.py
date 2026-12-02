@@ -36,6 +36,10 @@ LU and pivots come from a real torch.linalg.lu_factor, which supports float32
 and float64 only -- hence the dtype list.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "lu_unpack_backward"

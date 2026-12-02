@@ -29,6 +29,10 @@ This is the functional overload: it returns a new tensor and leaves the input
 alone; mean and std keep their ATen defaults (1.0 and 2.0).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "log_normal"

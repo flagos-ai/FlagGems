@@ -25,6 +25,10 @@ _input_fn_out reads each core shape as (m, n) and yields
 (bias[m], mat[m, n], vec[n], out=out[m]).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "addmv_out"

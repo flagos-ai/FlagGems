@@ -30,6 +30,10 @@ are [4, C] float32, count is N * prod(shape[2:]), momentum 0.1 and eps 1e-5.
 running_mean/running_var are updated in place by the operator.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "batch_norm_gather_stats"

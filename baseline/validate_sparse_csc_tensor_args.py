@@ -33,6 +33,10 @@ This operator validates metadata rather than computing on it, so the measured
 work is shape and index checking.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "validate_sparse_csc_tensor_args"

@@ -30,6 +30,10 @@ The Tensor overload takes its value tensor on the CPU; the
 benchmark builds it with torch.tensor([0.5] * 16) and no device.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "foreach_addcmul_tensor_"

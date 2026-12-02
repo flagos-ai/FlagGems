@@ -26,6 +26,10 @@ interval -- after one call the upper triangle is already zero, so repeated
 calls on the same buffer would measure a different workload.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "tril_"

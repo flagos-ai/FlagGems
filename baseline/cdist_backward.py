@@ -31,6 +31,10 @@ float32 only: _cdist_backward accumulates in fp32 and lower precisions are not
 numerically stable.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "cdist_backward"

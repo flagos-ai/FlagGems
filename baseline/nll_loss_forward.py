@@ -30,6 +30,10 @@ count for a 2-D (N, C) input is shape[1] -- for a square core shape these
 coincide, which is why the benchmark passes.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "nll_loss_forward"

@@ -32,6 +32,10 @@ exactly as the input_fn yields them. The no_stats overload takes no
 running statistics.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "native_batch_norm_legit_no_stats_out"

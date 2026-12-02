@@ -26,6 +26,10 @@ normalized_shape is shape[1:], so weight and bias carry every dimension but
 the leading one. eps is 1e-5.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "native_layer_norm"
