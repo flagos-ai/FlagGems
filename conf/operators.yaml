@@ -24717,6 +24717,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: where_backward
+  description: |
+    The backward computation of `where()`, routing the upstream gradient to whichever operand the condition selected.
+    ATen has no `where_backward` schema, so this is reached through the autograd of the forward operator.
+  for:
+    - where_backward
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.5.0'
 - id: where_self
   description: 'Returns a LongTensor. This operation is identical to `torch.nonzero(condition,
     as_tuple=True)`.
