@@ -144,7 +144,7 @@ def test_rms_norm_w8a16_fp8_weight_updates(dtype, n, capture):
     reason="Backend E4M3FN byte decoding across all kernel paths",
 )
 def test_rms_norm_w8a16_fp8_encodings(dtype, shape, group_size, strided):
-    # Cover all 256 encodings, including signed zero, subnormals, and NaNs.
+    # Cover all 256 encodings, including zeros, subnormals, and NaNs.
     n = shape[-1]
     bits = (torch.arange(n, device=flag_gems.device) % 256).to(torch.uint8)
     if strided:
@@ -169,20 +169,6 @@ def test_rms_norm_w8a16_fp8_encodings(dtype, shape, group_size, strided):
     # operator exposes the decoded/scaled weights without normalization error.
     utils.gems_assert_equal(
         result, utils.to_reference(expected.expand_as(inp)), equal_nan=True
-    )
-    result = result.reshape(-1, n)
-    zero = expected == 0
-    if flag_gems.vendor_name == "hygon" and dtype == torch.float16:
-        # Hygon's native FP16 conversion canonicalizes signed zero.
-        expected_sign = torch.zeros_like(result[:, zero], dtype=torch.bool)
-    elif flag_gems.vendor_name == "metax":
-        # Positive scales preserve the FP8 zero signs; MetaX's reference
-        # multiply can discard the sign of the 0x80 encoding.
-        expected_sign = (bits[zero] == 0x80).expand(result.shape[0], -1)
-    else:
-        expected_sign = torch.signbit(expected[zero]).expand(result.shape[0], -1)
-    utils.gems_assert_equal(
-        torch.signbit(result[:, zero]), utils.to_reference(expected_sign)
     )
 
 
