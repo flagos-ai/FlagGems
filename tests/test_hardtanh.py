@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 HARDTANH_MIN_MAX = [(-1.0, 1.0), (-0.5, 0.5), (0.0, 6.0), (-2.0, 0.5)]
 
 
@@ -103,7 +105,10 @@ def test_hardtanh_special_values(dtype):
         -2.0,
     ]
     res_inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(res_inp, True)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(res_inp, True).cpu()
+    else:
+        ref_inp = utils.to_reference(res_inp, True)
 
     ref_out = torch.ops.aten.hardtanh(ref_inp)
     res_out = flag_gems.hardtanh(res_inp)
@@ -129,7 +134,10 @@ def test_hardtanh_out_special_values(dtype):
         -2.0,
     ]
     inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp, True).cpu()
+    else:
+        ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.empty_like(ref_inp)
     torch.ops.aten.hardtanh.out(ref_inp, out=ref_out)
