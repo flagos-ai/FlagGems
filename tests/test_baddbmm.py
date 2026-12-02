@@ -63,6 +63,23 @@ def test_baddbmm(batch, M, N, K, scalar, dtype, b_column_major):
 
 
 @pytest.mark.baddbmm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU routing")
+def test_baddbmm_out_nt_tail_alias():
+    a = torch.randn((2, 31, 71), device=flag_gems.device, dtype=torch.float16)
+    b = torch.randn((2, 71, 71), device=a.device, dtype=a.dtype).transpose(1, 2)
+    bias = torch.randn((2, 31, 71), device=a.device, dtype=a.dtype)
+    ref = torch.baddbmm(
+        to_reference(bias, True),
+        to_reference(a, True),
+        to_reference(b, True),
+        alpha=0.5,
+        beta=-0.25,
+    )
+    assert flag_gems.baddbmm_out(bias, a, b, alpha=0.5, beta=-0.25, out=bias) is bias
+    gems_assert_close(bias, ref, a.dtype, reduce_dim=71)
+
+
+@pytest.mark.baddbmm_out
 @pytest.mark.parametrize("M, N, K", MNK_SHAPES)
 @pytest.mark.parametrize("scalar", SCALARS)
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)

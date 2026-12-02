@@ -21,6 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.flagtune.inference.cost_model import NoLegalConfigError
 from flag_gems.ops.bmm import bmm as _generic_bmm
 from flag_gems.ops.bmm import bmm_out as _generic_bmm_out
 from flag_gems.runtime import torch_device_fn
@@ -219,13 +220,13 @@ def _ppu_split_k_bmm_configs():
 
 def _prune_bmm_small_m_configs(configs, named_args, **kwargs):
     """Apply GEMM legality to a masked BM16 tile, including scalar M."""
-    args = dict(named_args)
+    args = {**named_args, **kwargs}
     if args.get("M") is not None:
         # BM16 uses MASK_M=True and is valid with fewer than four rows. The
         # generic BM>=32 underfill rule would otherwise reject every config
         # and let its fallback reintroduce unsupported B-AIU load modes.
         args["M"] = max(4, int(args["M"]))
-    return _prune_gemm_configs(configs, args, **kwargs)
+    return _prune_gemm_configs(configs, args)
 
 
 def _ppu_split_k_bmm_reduce_configs():
@@ -576,7 +577,7 @@ if HAS_PPU_TLE:
             _ppu_bucket_strategy,
             _ppu_reduction_bucket_strategy,
         ],
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="bmm",
@@ -719,7 +720,7 @@ if HAS_PPU_TLE:
             _ppu_bucket_strategy,
             _ppu_reduction_bucket_strategy,
         ],
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="bmm",
@@ -862,7 +863,10 @@ if HAS_PPU_TLE:
             _ppu_bucket_strategy,
             _ppu_reduction_bucket_strategy,
         ],
-        prune_configs_by={"early_config_prune": _prune_bmm_small_m_configs},
+        prune_configs_by={
+            "early_config_prune": _prune_bmm_small_m_configs,
+            "strict": True,
+        },
         warmup=5,
         rep=10,
         flagtune_op_name="bmm",
@@ -986,7 +990,7 @@ if HAS_PPU_TLE:
             _ppu_bucket_strategy,
             _ppu_reduction_bucket_strategy,
         ],
-        prune_configs_by={"early_config_prune": _prune_split_k_configs},
+        prune_configs_by={"early_config_prune": _prune_split_k_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="bmm",
@@ -1750,9 +1754,17 @@ def _dispatch_ppu_bmm(A, B, out, *, bias=None, alpha=1.0, beta=0.0):
         b_transposed=_b_transposed_layout(B),
         fuse_bias=bias is not None,
     )
-    return _PPU_BMM_RUNNERS[route](
-        A, B, out, expanded_bias, alpha, beta, bias is not None
-    )
+    args = A, B, out, expanded_bias, alpha, beta, bias is not None
+    try:
+        routed = _PPU_BMM_RUNNERS[route](*args)
+    except NoLegalConfigError:
+        routed = None
+    if routed is None and route is not _PPUBMMRoute.MAIN:
+        try:
+            return _run_ppu_bmm_main(*args)
+        except NoLegalConfigError:
+            return None
+    return routed
 
 
 def bmm(A, B):
@@ -1764,7 +1776,9 @@ def bmm(A, B):
             device=A.device,
         )
         if _can_use_ppu_bmm(A, B, out):
-            return _dispatch_ppu_bmm(A, B, out)
+            routed = _dispatch_ppu_bmm(A, B, out)
+            if routed is not None:
+                return routed
     return _generic_bmm(A, B)
 
 
@@ -1773,7 +1787,9 @@ def bmm_out(A, B, out):
     if _can_use_ppu_bmm(A, B, out):
         if _output_overlaps_inputs(out, A, B):
             return out.copy_(bmm(A, B))
-        return _dispatch_ppu_bmm(A, B, out)
+        routed = _dispatch_ppu_bmm(A, B, out)
+        if routed is not None:
+            return routed
     return _generic_bmm_out(A, B, out)
 
 

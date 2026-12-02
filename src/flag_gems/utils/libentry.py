@@ -590,6 +590,8 @@ class LibTuner(triton.runtime.Autotuner):
             )
         self._benchmark_retries = benchmark_retries
         self.__name__ = self.base_fn.__name__
+        # A hard legality filter also applies to cached and single configs.
+        self.strict_early_config_prune = (prune_configs_by or {}).get("strict", False)
         self.keys = key
         self.strategy: List[Callable[[Any], Any]] = self._normalize_strategy(strategy)
         self._flagtune_default_configs = self.configs
@@ -1089,6 +1091,14 @@ class LibTuner(triton.runtime.Autotuner):
         finally:
             self.nargs = original_nargs
 
+    def prune_configs(self, kwargs):
+        if not self.strict_early_config_prune:
+            return super().prune_configs(kwargs)
+        configs = self.early_config_prune(self.configs, self.nargs, **kwargs)
+        if not configs:
+            raise cost_model.NoLegalConfigError(self.__name__)
+        return configs
+
     def run(self, *args, **kwargs):
         """Select and launch a config under the current scoped run mode.
 
@@ -1104,8 +1114,15 @@ class LibTuner(triton.runtime.Autotuner):
         raw autotune key plus tensor dtypes and the scoped warmup/repetition
         protocol; ConfigCache continues to use the strategy-normalized key.
         """
+        try:
+            return LibTuner._select_and_launch(self, *args, **kwargs)
+        finally:
+            self.nargs = None
+
+    def _select_and_launch(self, *args, **kwargs):
         self.benchmark_success_count = 0
         self.benchmark_cache_hit_count = 0
+        strict_prune = getattr(self, "strict_early_config_prune", False)
         # Bind this invocation before consulting its model's failure state.
         self.nargs = dict(zip(self.arg_names, args))
         retry_cost_model = False
@@ -1141,7 +1158,14 @@ class LibTuner(triton.runtime.Autotuner):
             _args = {k: v for k, v in all_args.items() if k in self.arg_names}
             config_key = self.get_key(_args)
             benchmark_key = self.get_benchmark_key(_args)
-            if bypass_config_cache or config_key not in self.cache:
+            has_cached_config = not bypass_config_cache and config_key in self.cache
+            if has_cached_config:
+                config = self.cache[config_key]
+                if strict_prune:
+                    has_cached_config = bool(
+                        self.early_config_prune([config], self.nargs, **kwargs)
+                    )
+            if not has_cached_config:
                 cache: BenchmarkCache = libcache[
                     self.benchmark_table_name, benchmark_key
                 ]
@@ -1208,7 +1232,8 @@ class LibTuner(triton.runtime.Autotuner):
                 if not bypass_config_cache:
                     if self._flagtune_fallback_cache is None:
                         self.cache[config_key] = best_config
-                        config = self.cache[config_key]
+                        if not strict_prune:
+                            config = self.cache[config_key]
                     else:
                         fallback_cache, fallback_key = self._flagtune_fallback_cache
                         fallback_cache[fallback_key] = best_config
@@ -1219,8 +1244,6 @@ class LibTuner(triton.runtime.Autotuner):
                 }
                 self.pre_hook(full_nargs, reset_only=True)
                 self.configs_timings = timings
-            else:
-                config = self.cache[config_key]
             if config.pre_hook is None:
                 cached_kwargs = config.all_kwargs()
                 for original_config in self.configs:
@@ -1229,7 +1252,8 @@ class LibTuner(triton.runtime.Autotuner):
                         config = original_config
                         break
         else:
-            config = self.configs[0]
+            configs = self.prune_configs(kwargs) if strict_prune else self.configs
+            config = configs[0]
         self.best_config = config
         if os.getenv("TRITON_PRINT_AUTOTUNING", None) == "1" and not used_cached_result:
             print(
@@ -1269,7 +1293,9 @@ class LibTuner(triton.runtime.Autotuner):
             # user's prune hook already ruled out; fall back to all configs if
             # pruning is unset or fails.
             candidate_configs = self.configs
-            if getattr(self, "early_config_prune", None) is not None:
+            if strict_prune:
+                candidate_configs = self.prune_configs(kwargs)
+            elif getattr(self, "early_config_prune", None) is not None:
                 try:
                     pruned = self.early_config_prune(self.configs, self.nargs, **kwargs)
                     if pruned:
@@ -1291,8 +1317,9 @@ class LibTuner(triton.runtime.Autotuner):
                 except _TritonOutOfResources:
                     continue
             if ret is None:
+                if strict_prune:
+                    raise cost_model.NoLegalConfigError(self.__name__)
                 raise
-        self.nargs = None
         return ret
 
 
@@ -1423,6 +1450,10 @@ def default_policy(
         config: bench_fn(config) for config in configs
     }
     best_config: triton.Config = min(timings, key=timings.get)
+    if getattr(self, "strict_early_config_prune", False) and not math.isfinite(
+        timings[best_config][0]
+    ):
+        raise cost_model.NoLegalConfigError(self.__name__)
     return best_config, timings
 
 

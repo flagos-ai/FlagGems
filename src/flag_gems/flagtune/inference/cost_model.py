@@ -108,6 +108,10 @@ def cost_model_boundary(phase: str) -> Iterator[None]:
         yield
 
 
+class NoLegalConfigError(RuntimeError):
+    """Signal that the caller needs a different kernel for this launch."""
+
+
 class NoModelBundleMissingError(Exception):
     """Placeholder for FlagTree versions without ModelBundleMissingError."""
 
@@ -260,6 +264,8 @@ def runtime_candidates(tuner: Any, op_name: str, kwargs: Dict[str, Any]):
             )
         )
     if not candidate_configs:
+        if getattr(tuner, "strict_early_config_prune", False):
+            raise NoLegalConfigError(tuner.__name__)
         raise RuntimeError(
             f"FlagTune early_config_prune returned no legal configs for {op_name}"
         )
@@ -458,10 +464,17 @@ def run_policy(
     intent_required = intent is runtime.CostModelIntent.REQUIRED
     identity_key = identity_cache_key(self, arguments, runtime.device.vendor_name)
 
+    # An unsupported launch shape is independent of model availability.
+    candidates = (
+        runtime_candidates(self, op_name, kwargs)
+        if getattr(self, "strict_early_config_prune", False)
+        else None
+    )
     phase = "preload"
     try:
         with cost_model_boundary(phase):
-            candidates = runtime_candidates(self, op_name, kwargs)
+            if candidates is None:
+                candidates = runtime_candidates(self, op_name, kwargs)
             # A single legal runtime candidate needs neither identity discovery
             # nor a model. Its ordinary benchmark failure is not a CM failure.
             loaded = (

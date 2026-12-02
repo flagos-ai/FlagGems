@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.flagtune.inference.cost_model import NoLegalConfigError
 from flag_gems.ops.mm import mm as _generic_mm
 from flag_gems.ops.mm import mm_out as _generic_mm_out
 from flag_gems.ops.mv import mv as _generic_mv
@@ -34,6 +35,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
 from .gemm_utils import (
+    _AIU_LOAD_B,
     _GEMV_PROGRAM_WIDTH,
     _GEMV_REDUCTION_TILE,
     _GEMV_ROW_VECTOR_MAX_WORK,
@@ -620,6 +622,10 @@ def _ppu_split_k_configs():
         (2, 128, 128, 32, 5, 4, _LOAD_BOTH_AIU, False),
         (8, 16, 64, 32, 5, 4, _LOAD_REGULAR, False),
         (2, 32, 128, 32, 5, 4, _LOAD_REGULAR, False),
+        # Interleaved pointer loads mask the last K tile independently of
+        # slice alignment. Keep these for deep NT reductions without AIU.
+        (4, 32, 128, 32, 4, 4, _LOAD_REGULAR, True),
+        (8, 64, 64, 32, 4, 4, _LOAD_REGULAR, True),
         (6, 64, 256, 32, 4, 4, _LOAD_B_AIU, True),
     )
     return _configs_from_specs(
@@ -1014,7 +1020,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         # PPU's event benchmarker is noisy in the sub-30us regime.  Match the
         # production benchmark protocol so nearby configs are not ranked by
         # compiler/cache warmup effects.
@@ -1134,7 +1140,10 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_narrow_n_configs},
+        prune_configs_by={
+            "early_config_prune": _prune_narrow_n_configs,
+            "strict": True,
+        },
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1242,7 +1251,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1363,7 +1372,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1590,7 +1599,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_split_k_configs},
+        prune_configs_by={"early_config_prune": _prune_split_k_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1989,8 +1998,11 @@ def _run_ppu_mm(
     return out
 
 
-def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUMMRoute:
+def _select_ppu_mm_route(
+    M: int, N: int, K: int, *, b_transposed: bool, b_aiu: bool
+) -> _PPUMMRoute:
     """Classify one legal MM shape without launching or touching a tensor."""
+    nt_b_aiu = b_transposed and b_aiu
     # A true column product is either exact GEMV or the narrow matrix-unit
     # family.  Singleton and very tall columns explicitly remain GEMV regimes;
     # their complete legal configuration space is selected by LibTuner.
@@ -2071,7 +2083,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
     ):
         return _PPUMMRoute.NARROW_N
     if N == 384 and K == 7168 and M <= 64:
-        return _PPUMMRoute.MAIN if b_transposed else _PPUMMRoute.SPLIT_K
+        return _PPUMMRoute.MAIN if nt_b_aiu else _PPUMMRoute.SPLIT_K
     # Fuse a small number of output columns when the row count is larger than
     # the launch-bound multi-row bucket.  This avoids padding every column to
     # the narrow-N matrix tile while keeping all columns in one kernel launch.
@@ -2098,7 +2110,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
     # keeps the descriptor within one bounded launch, so leave split-K to the
     # latency-sized wide-N regime.
     if M <= 32 and 1024 <= N <= 4096 and K >= 7 * _GEMV_REDUCTION_TILE:
-        return _PPUMMRoute.MAIN if b_transposed else _PPUMMRoute.SPLIT_K
+        return _PPUMMRoute.MAIN if nt_b_aiu else _PPUMMRoute.SPLIT_K
     # Small-M matrix tiles are preferable to scalar/masked families once a
     # deep output spans multiple columns. Check this before the multi-row
     # GEMV and low-output branches so M=1..16 does not inherit their launch
@@ -2145,7 +2157,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
         # low-wave families improved from 79-86% on split-K to 112-115% on
         # the direct descriptor kernel. Preserve split-K for very narrow N,
         # where output parallelism rather than B loading remains the limit.
-        if b_transposed and N > 64:
+        if nt_b_aiu and N > 64:
             return _PPUMMRoute.MAIN
         return _PPUMMRoute.SPLIT_K
     if N <= 64:
@@ -2162,7 +2174,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
         # which originally justified a workspace split in this bucket; the
         # extra reduction launch is now pure overhead (and was 27% slower on
         # the lowest M=1032,N=384,K=7168 member).
-        if b_transposed:
+        if nt_b_aiu:
             return _PPUMMRoute.MAIN
         return _PPUMMRoute.SPLIT_K
     # Once the physical BM64 row grid is already many waves, split-K's
@@ -2481,10 +2493,11 @@ def _select_ppu_gemm_route(
     K: int,
     *,
     b_transposed: bool,
+    b_aiu: bool,
     fuse_bias: bool,
     fp32_output: bool,
 ) -> _PPUMMRoute:
-    route = _select_ppu_mm_route(M, N, K, b_transposed=b_transposed)
+    route = _select_ppu_mm_route(M, N, K, b_transposed=b_transposed, b_aiu=b_aiu)
     # Bias fusion or an FP32 output changes the wide NT crossover: a physical
     # BM16 tile avoids carrying mostly masked BM64 rows through the epilogue.
     # The original BF16/FP16 MM route remains unchanged.
@@ -2531,10 +2544,25 @@ def _dispatch_ppu_gemm(
         N,
         K,
         b_transposed=b_transposed,
+        b_aiu=b_transposed and bool(_aiu_load_mask(a, b) & _AIU_LOAD_B),
         fuse_bias=bias is not None,
         fp32_output=out.dtype == torch.float32,
     )
-    return _PPU_MM_RUNNERS[route](a, b, out, bias=bias, alpha=alpha, beta=beta)
+    try:
+        return _PPU_MM_RUNNERS[route](a, b, out, bias=bias, alpha=alpha, beta=beta)
+    except NoLegalConfigError:
+        # Odd K can rule out every split, while a single masked GEMM still works.
+        if route is _PPUMMRoute.MAIN:
+            return None
+        fallback = (
+            _run_ppu_narrow_n_mm
+            if route is _PPUMMRoute.SPLIT_K and N <= 64 and M > _SMALL_M_TILE
+            else _run_ppu_mm
+        )
+        try:
+            return fallback(a, b, out, bias=bias, alpha=alpha, beta=beta)
+        except NoLegalConfigError:
+            return None
 
 
 def _dispatch_ppu_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import random
 
 import numpy as np
@@ -70,6 +71,76 @@ def test_mm(M, N, K, dtype, b_column_major):
     res_out = flag_gems.mm(mat1, mat2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU routing")
+@pytest.mark.parametrize("k, expected_load_mask", [(144, 3), (145, 0)])
+def test_mm_nt_tail_load_modes(k, expected_load_mask):
+    backend = importlib.import_module(flag_gems.mm.__module__)
+    if not backend.HAS_PPU_TLE:
+        pytest.skip("requires TLE load support")
+    a = torch.randn((129, k), device=flag_gems.device, dtype=torch.float16)
+    b = torch.randn((257, k), device=a.device, dtype=a.dtype).t()
+    assert backend._aiu_load_mask(a, b) == expected_load_mask
+
+    out = torch.empty((129, 257), device=a.device, dtype=a.dtype)
+    assert backend._dispatch_ppu_mm(a, b, out) is out
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    utils.gems_assert_close(out, ref, a.dtype, reduce_dim=k)
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU routing")
+@pytest.mark.parametrize(
+    "m, n, k, dtype, force_fallback",
+    [
+        (32, 2048, 7169, torch.bfloat16, True),
+        (640, 64, 8209, torch.bfloat16, False),
+        (640, 64, 8209, torch.float16, False),
+    ],
+)
+def test_mm_nt_tail_split_k(monkeypatch, m, n, k, dtype, force_fallback):
+    backend = importlib.import_module(flag_gems.mm.__module__)
+    if not backend.HAS_PPU_TLE:
+        pytest.skip("requires TLE load support")
+    route = backend._select_ppu_mm_route(m, n, k, b_transposed=True, b_aiu=False)
+    assert route is backend._PPUMMRoute.SPLIT_K
+    configs = backend._ppu_split_k_configs()
+    args = {"M": m, "N": n, "K": k}
+    legal = backend._prune_split_k_configs(configs, args, aiu_load_mask=0)
+    assert legal
+    assert all(
+        cfg.kwargs["INTERLEAVED"] and cfg.kwargs["LOAD_MODE"] == 3 for cfg in legal
+    )
+
+    if force_fallback:
+
+        def unavailable(*args, **kwargs):
+            raise backend.NoLegalConfigError("split-K")
+
+        monkeypatch.setitem(backend._PPU_MM_RUNNERS, route, unavailable)
+
+    def reject_generic(*args, **kwargs):
+        pytest.fail("expected a masked PPU GEMM for dense NT inputs")
+
+    monkeypatch.setattr(backend, "_generic_mm", reject_generic)
+    a = torch.randn((m, k), device=flag_gems.device, dtype=dtype)
+    b = torch.randn((n, k), device=a.device, dtype=a.dtype).t()
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    for _ in range(2):
+        out = flag_gems.mm(a, b)
+        utils.gems_assert_close(out, ref, a.dtype, reduce_dim=k)
+
+
+@pytest.mark.mm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head PPU routing")
+def test_mm_out_nt_tail_alias():
+    a = torch.randn((31, 71), device=flag_gems.device, dtype=torch.float16)
+    b = torch.randn((71, 71), device=a.device, dtype=a.dtype).t()
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    assert flag_gems.mm_out(a, b, out=a) is a
+    utils.gems_assert_close(a, ref, a.dtype, reduce_dim=71)
 
 
 @pytest.mark.mm

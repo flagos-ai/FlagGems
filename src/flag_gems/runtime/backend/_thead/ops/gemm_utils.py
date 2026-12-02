@@ -22,12 +22,17 @@ import triton
 import triton.language as tl
 
 try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
-
-    HAS_PPU_TLE = True
 except ImportError:
+    tle_api = None
     tle = None
-    HAS_PPU_TLE = False
+
+HAS_PPU_TLE = (
+    tle_api is not None
+    and hasattr(tle_api, "is_tle_supported")
+    and tle_api.is_tle_supported("load")
+)
 
 
 _LOAD_BOTH_AIU = 0
@@ -420,7 +425,7 @@ def _load_mode_supported(load_mode: int, aiu_load_mask: int) -> bool:
         return bool(aiu_load_mask & _AIU_LOAD_A)
     if load_mode == _LOAD_B_AIU:
         return bool(aiu_load_mask & _AIU_LOAD_B)
-    return True
+    return load_mode == _LOAD_REGULAR
 
 
 def _split_k_wave_plan(batch: int, M: int, N: int, K: int):
@@ -583,14 +588,15 @@ def _prune_split_k_configs(configs, named_args, **kwargs):
     only rejects candidates whose non-interleaved slices cannot be represented
     by the kernel or whose temporary workspace exceeds a generic bound.
     """
-    K = named_args.get("K")
+    args = {**named_args, **kwargs}
+    K = args.get("K")
     if K is None:
         return configs
     K = int(K)
-    M = int(named_args.get("M", 1))
-    N = int(named_args.get("N", 1))
-    batch = max(int(named_args.get("batch", 1)), 1)
-    aiu_load_mask = named_args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
+    M = int(args.get("M", 1))
+    N = int(args.get("N", 1))
+    batch = max(int(args.get("batch", 1)), 1)
+    aiu_load_mask = args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
     filtered = []
     for config in configs:
         split_k = int(config.kwargs.get("SPLIT_K", 1))
@@ -606,7 +612,7 @@ def _prune_split_k_configs(configs, named_args, **kwargs):
         if split_k * batch * max(M, 1) * max(N, 1) * 4 > 128 * 1024 * 1024:
             continue
         filtered.append(config)
-    return filtered or configs
+    return filtered
 
 
 def _prune_gemv_configs(configs, named_args, **kwargs):
@@ -685,9 +691,10 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
     dispatch table and can regress a neighbouring shape.  The remaining
     checks describe addressability and compiler/resource limits only.
     """
-    M = named_args.get("M")
-    N = named_args.get("N")
-    aiu_load_mask = named_args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
+    args = {**named_args, **kwargs}
+    M = args.get("M")
+    N = args.get("N")
+    aiu_load_mask = args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
 
     filtered = []
     for config in configs:
@@ -734,16 +741,13 @@ def _prune_gemm_configs(configs, named_args, **kwargs):
             continue
         filtered.append(config)
 
-    # Never return an empty candidate list solely because an optional
-    # metadata field was unavailable.  LibTuner can then report/skip a
-    # compile-invalid candidate instead of silently selecting a hidden
-    # shape-specific fallback.
-    return filtered or configs
+    return filtered
 
 
 def _prune_narrow_n_configs(configs, named_args, **kwargs):
     """Keep narrow-N candidates based only on legality/resource checks."""
-    aiu_load_mask = named_args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
+    args = {**named_args, **kwargs}
+    aiu_load_mask = args.get("aiu_load_mask", _AIU_LOAD_A | _AIU_LOAD_B)
     filtered = []
     for config in configs:
         bm = int(config.kwargs.get("BLOCK_M", 16))
@@ -760,7 +764,7 @@ def _prune_narrow_n_configs(configs, named_args, **kwargs):
         if stages * (bm + bn) * bk * 2 > 192 * 1024:
             continue
         filtered.append(config)
-    return filtered or configs
+    return filtered
 
 
 if HAS_PPU_TLE:
