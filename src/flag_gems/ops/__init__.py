@@ -559,11 +559,12 @@ from flag_gems.ops.addr_ import addr_
 from flag_gems.ops.adjoint import adjoint
 from flag_gems.ops.affine_grid_generator import affine_grid_generator
 from flag_gems.ops.affine_grid_generator_backward import affine_grid_generator_backward
+from flag_gems.ops.alias import alias, alias_backward
 from flag_gems.ops.alias_copy import alias_copy, alias_copy_out
 from flag_gems.ops.all import all, all_dim, all_dims
 from flag_gems.ops.alpha_dropout import alpha_dropout
 from flag_gems.ops.alpha_dropout_ import alpha_dropout_
-from flag_gems.ops.amax import amax
+from flag_gems.ops.amax import amax, amax_backward
 from flag_gems.ops.amin import amin, amin_, amin_backward
 from flag_gems.ops.aminmax import aminmax
 from flag_gems.ops.and_scalar import and_scalar
@@ -586,7 +587,10 @@ from flag_gems.ops.argmin import argmin
 from flag_gems.ops.argsort import argsort
 from flag_gems.ops.argwhere import argwhere
 from flag_gems.ops.as_strided_copy import as_strided_copy, as_strided_copy_out
-from flag_gems.ops.as_strided_scatter import as_strided_scatter
+from flag_gems.ops.as_strided_scatter import (
+    as_strided_scatter,
+    as_strided_scatter_backward,
+)
 from flag_gems.ops.asin import asin, asin_
 from flag_gems.ops.asinh import asinh, asinh_out
 from flag_gems.ops.asinh_ import asinh_
@@ -1431,7 +1435,7 @@ from flag_gems.ops.randperm import randperm
 from flag_gems.ops.range import range
 from flag_gems.ops.ravel import ravel
 from flag_gems.ops.real import real, real_conjugate, real_device
-from flag_gems.ops.reciprocal import reciprocal, reciprocal_
+from flag_gems.ops.reciprocal import reciprocal, reciprocal_, reciprocal_backward
 from flag_gems.ops.reflection_pad1d import reflection_pad1d, reflection_pad1d_out
 from flag_gems.ops.reflection_pad1d_backward import reflection_pad1d_backward
 from flag_gems.ops.reflection_pad2d import reflection_pad2d, reflection_pad2d_out
@@ -2311,6 +2315,8 @@ __all__ = [
     "adjoint",
     "affine_grid_generator",
     "affine_grid_generator_backward",
+    "alias",
+    "alias_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -2320,6 +2326,7 @@ __all__ = [
     "alpha_dropout",
     "alpha_dropout_",
     "amax",
+    "amax_backward",
     "amin",
     "amin_",
     "amin_backward",
@@ -2357,6 +2364,7 @@ __all__ = [
     "as_strided_copy",
     "as_strided_copy_out",
     "as_strided_scatter",
+    "as_strided_scatter_backward",
     "asin",
     "asin_",
     "asinh",
@@ -3211,6 +3219,7 @@ __all__ = [
     "real_device",
     "reciprocal",
     "reciprocal_",
+    "reciprocal_backward",
     "reflection_pad1d",
     "reflection_pad1d_backward",
     "reflection_pad1d_out",

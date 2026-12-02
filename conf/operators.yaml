@@ -1344,6 +1344,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: alias_backward
+  description: Materializes the input gradient of alias with one pure Triton kernel.
+  for:
+  - alias
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: alias_copy
   description: 'Creates a new tensor that shares the same storage data as the original
     tensor,
@@ -1475,6 +1487,18 @@ ops:
   - LinearAlg
   stages:
   - stable: '2.0'
+- id: amax_backward
+  description: Computes tie-aware input gradients for amax in one Triton launch.
+  for:
+  - amax
+  labels:
+  - aten
+  - KernelGen
+  - reduction
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: amin
   description: Returns the minimum value of each row of the input tensor in the given
     dimension dim.
@@ -2000,6 +2024,18 @@ ops:
     view defined by the requested size, stride, and storage offset.
 
     '
+  for:
+  - as_strided_scatter
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
+- id: as_strided_scatter_backward
+  description: Computes the gradients of `as_strided_scatter()` for both the input
+    and source tensors with one fused Triton kernel.
   for:
   - as_strided_scatter
   labels:
@@ -9159,6 +9195,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: frac_backward
+  description: Backward of frac through autograd; input gradients equal upstream gradients.
+  for:
+  - frac
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: fractional_max_pool2d
   description: 'Applies 2D fractional max pooling over an input signal composed of
     several input planes.
@@ -9220,6 +9267,19 @@ ops:
   - frexp.Tensor
   labels:
   - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: frexp_backward
+  description: The backward computation of the mantissa returned by `frexp()`,
+    exercised through autograd; the integer exponent is nondifferentiable.
+  for:
+  - frexp.Tensor
+  labels:
+  - aten
+  - pointwise
   - KernelGen
   kind:
   - Math
