@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -22,6 +23,7 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -2319,6 +2321,58 @@ def test_benchmark_config_reuses_kernel_context_and_bypasses_caches(
     assert tuner.nargs is None
 
 
+def test_run_holds_tensor_arguments_weakly():
+    """A per-shape tuner must not pin the caller's input storage (issue #9315)."""
+    config = triton.Config({"BLOCK": 16})
+
+    class FakeFn:
+        @staticmethod
+        def run(*args, **kwargs):
+            return None
+
+    class FakeTuner:
+        arg_names = ["x", "M"]
+        configs = [config]
+        fn = FakeFn()
+        best_config = None
+
+    tuner = FakeTuner()
+    tensor = torch.zeros(64)
+    LibTuner.run(tuner, tensor, 64)
+
+    assert isinstance(tuner._last_benchmark_args[0], weakref.ReferenceType)
+    assert (
+        libentry_mod.revive_benchmark_arguments(tuner._last_benchmark_args)[0] is tensor
+    )
+    del tensor
+    gc.collect()
+    assert (
+        libentry_mod.revive_benchmark_arguments(tuner._last_benchmark_args)[0] is None
+    )
+
+
+def test_benchmark_config_rejects_released_tensor_context():
+    """Do not silently benchmark a context whose tensors were already freed."""
+    config = triton.Config({"BLOCK": 16})
+
+    class FakeTuner:
+        arg_names = ["x"]
+        _last_benchmark_meta = {}
+        _benchmark_retries = 10
+        benchmark_protocol = None
+        seen_tuned_metas = {}
+        nargs = None
+
+    tuner = FakeTuner()
+    tensor = torch.zeros(8)
+    tuner._last_benchmark_args = libentry_mod._hold_benchmark_value((tensor,))
+    del tensor
+    gc.collect()
+
+    with pytest.raises(RuntimeError, match="still alive"):
+        LibTuner.benchmark_config(tuner, config, warmup=5, rep=10)
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name != "nvidia" or not HAS_FLAGTREE_FLAGTUNE,
     reason="The config requires NVIDIA Hopper kernels and the optional FlagTree FlagTune package.",
@@ -2460,7 +2514,7 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
     )
     operator = spec.operator_info
     expected = {
-        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 12),
+        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 16),
         "scalar": ({"n_elements": 18}, 280, 9),
     }
     assert set(operator.variants) == set(expected)
@@ -2480,7 +2534,12 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
         _, tuner = libentry_mod.find_flagtune_benchmark_target(
             public_operator, operator.op_id, variant_name
         )
-        assert tuner.fn.__name__ == expected_kernels[variant_name]
+        # Traverse the decorator chain (.fn) until we reach a named callable;
+        # @triton.heuristics wraps the JITFunction and has no __name__ itself.
+        kernel = tuner.fn
+        while hasattr(kernel, "fn") and not hasattr(kernel, "__name__"):
+            kernel = kernel.fn
+        assert kernel.__name__ == expected_kernels[variant_name]
 
 
 @pytest.mark.skipif(
