@@ -79,8 +79,14 @@ def test_var_mean_backward_closed_form(dtype):
     grad_var = torch.ones(2, dtype=dtype, device=flag_gems.device)
     grad_mean = torch.full((2,), 3.0, dtype=dtype, device=flag_gems.device)
     res_grad = flag_gems.var_mean_backward(grad_var, grad_mean, x, [1], 1.0, False)
-    mean = x.mean(dim=1, keepdim=True)
+    # Closed form in reference space so gems_assert_close sees matching devices
+    # under --ref=cpu.
+    ref_x = utils.to_reference(x)
+    ref_grad_var = utils.to_reference(grad_var)
+    ref_grad_mean = utils.to_reference(grad_mean)
+    mean = ref_x.mean(dim=1, keepdim=True)
     expected = (
-        2 * (x - mean) / (5 - 1) * grad_var.unsqueeze(1) + grad_mean.unsqueeze(1) / 5
+        2 * (ref_x - mean) / (5 - 1) * ref_grad_var.unsqueeze(1)
+        + ref_grad_mean.unsqueeze(1) / 5
     )
     utils.gems_assert_close(res_grad, expected, dtype)
