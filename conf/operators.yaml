@@ -24390,6 +24390,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: values_backward
+  description: |
+    The backward computation of `values()`, copying the upstream gradient back to the stored values of a coalesced sparse tensor.
+  for:
+  - values_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5.0'
 - id: values_copy
   description: 'Returns a fresh non-aliasing copy of the stored values of a compressed
     sparse tensor (CSR/CSC/BSR/BSC).
