@@ -2,10 +2,16 @@ import torch
 import pytest
 from flag_gems.ops.iluvatar import addmm
 
-def test_addmm():
-    inp = torch.randn(16,16)
-    m1 = torch.randn(16,32)
-    m2 = torch.randn(32,16)
-    ref = torch.addmm(inp, m1, m2, beta=0.5, alpha=2.0)
-    res = addmm(inp, m1, m2, 0.5, 2.0)
-    assert torch.allclose(res, ref, atol=1e-3)
+@pytest.mark.parametrize("shape", [
+    (128, 256, 512),
+    (64, 128, 128),
+])
+@pytest.mark.parametrize("alpha,beta", [(1.0,1.0), (0.5,2.0)])
+def test_addmm(shape, alpha, beta):
+    M, K, N = shape
+    bias = torch.randn(M, N, dtype=torch.float32)
+    a = torch.randn(M, K, dtype=torch.float32)
+    b = torch.randn(K, N, dtype=torch.float32)
+    ref = torch.addmm(bias, a, b, alpha=alpha, beta=beta)
+    out = addmm(bias, a, b, alpha=alpha, beta=beta)
+    torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)

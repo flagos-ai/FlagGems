@@ -2,9 +2,14 @@ import torch
 import pytest
 from flag_gems.ops.iluvatar import bmm
 
-def test_bmm():
-    a = torch.randn(4, 16, 32)
-    b = torch.randn(4, 32, 16)
-    ref = torch.bmm(a,b)
-    res = bmm(a,b)
-    assert torch.allclose(res, ref, atol=1e-3)
+@pytest.mark.parametrize("shape", [
+    (16, 128, 256, 128),
+    (8, 64, 64, 64),
+])
+def test_bmm(shape):
+    B, M, K, N = shape
+    a = torch.randn(B, M, K, dtype=torch.float32)
+    b = torch.randn(B, K, N, dtype=torch.float32)
+    ref = torch.bmm(a, b)
+    out = bmm(a, b)
+    torch.testing.assert_close(out, ref, atol=1e-4, rtol=1e-4)
