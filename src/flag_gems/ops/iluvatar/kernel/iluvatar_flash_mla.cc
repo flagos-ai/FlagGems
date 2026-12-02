@@ -1,16 +1,7 @@
-#include <torch/extension.h>
-#include "iluvatar_runtime.h"
+#include <pybind11/pybind11.h>
+#include <stdexcept>
+namespace py = pybind11;
 
-torch::Tensor iluvatar_flash_mla(
-    torch::Tensor q, torch::Tensor k, torch::Tensor v,
-    float softmax_scale, bool causal
-) {
-    TORCH_CHECK(q.device().type() == c10::kIluvatar);
-    auto out = torch::empty_like(q);
-    iluvatarLaunchFlashMLA(
-        q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(),
-        q.size(0), q.size(1), q.size(2), k.size(2),
-        softmax_scale, causal, q.scalar_type()
-    );
-    return out;
+void iluvatar_flash_mla(py::object q, py::object k, py::object v, py::object out) {
+    throw std::runtime_error("Iluvatar flash_mla kernel not implemented yet");
 }

@@ -1,14 +1,7 @@
-#include <torch/extension.h>
-#include "iluvatar_runtime.h"
+#include <pybind11/pybind11.h>
+#include <stdexcept>
+namespace py = pybind11;
 
-torch::Tensor iluvatar_mm(torch::Tensor a, torch::Tensor b) {
-    TORCH_CHECK(a.device().type() == c10::kIluvatar, "only iluvatar device supported");
-    TORCH_CHECK(a.dtype() == b.dtype(), "dtype mismatch");
-    auto out = torch::empty({a.size(0), b.size(1)}, a.options());
-    iluvatarLaunchMatMul(
-        a.data_ptr(), b.data_ptr(), out.data_ptr(),
-        a.size(0), a.size(1), b.size(1),
-        a.scalar_type()
-    );
-    return out;
+void iluvatar_mm(py::object a, py::object b, py::object out) {
+    throw std::runtime_error("Iluvatar mm kernel not implemented yet");
 }

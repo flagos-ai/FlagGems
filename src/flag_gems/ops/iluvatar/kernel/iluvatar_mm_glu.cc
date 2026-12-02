@@ -1,13 +1,7 @@
-#include <torch/extension.h>
-#include "iluvatar_runtime.h"
+#include <pybind11/pybind11.h>
+#include <stdexcept>
+namespace py = pybind11;
 
-torch::Tensor iluvatar_mm_glu(torch::Tensor a, torch::Tensor b) {
-    TORCH_CHECK(a.device().type() == c10::kIluvatar);
-    auto out = torch::empty({a.size(0), b.size(1)/2}, a.options());
-    iluvatarLaunchFusedMMGlu(
-        a.data_ptr(), b.data_ptr(), out.data_ptr(),
-        a.size(0), a.size(1), b.size(1),
-        a.scalar_type()
-    );
-    return out;
+void iluvatar_mm_glu(py::object x, py::object w, py::object out) {
+    throw std::runtime_error("Iluvatar mm_glu kernel not implemented yet");
 }

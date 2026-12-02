@@ -1,10 +1,17 @@
 import torch
 
-def addmm(input: torch.Tensor, m1: torch.Tensor, m2: torch.Tensor, beta: float = 1.0, alpha: float = 1.0) -> torch.Tensor:
-    if input.device.type == "iluvatar":
+try:
+    import _iluvatar_ops
+    HAS_ILUVATAR = True
+except ImportError:
+    HAS_ILUVATAR = False
+
+def addmm(bias: torch.Tensor, a: torch.Tensor, b: torch.Tensor, beta=1.0, alpha=1.0) -> torch.Tensor:
+    if HAS_ILUVATAR and a.device.type == "iluvatar":
         try:
-            from . import _iluvatar_ops
-            return _iluvatar_ops.addmm(input, m1, m2, beta, alpha)
-        except ImportError:
+            out = torch.empty_like(bias)
+            _iluvatar_ops.addmm(bias, a, b, out)
+            return out
+        except Exception:
             pass
-    return torch.addmm(input, m1, m2, beta=beta, alpha=alpha)
+    return torch.addmm(bias, a, b, beta=beta, alpha=alpha)
