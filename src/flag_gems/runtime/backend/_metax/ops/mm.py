@@ -12,6 +12,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._metax.tuner_strategies import aligned_gemm_m
 from flag_gems.utils import get_device_properties, libentry, libtuner
 
 from .mv import mv
@@ -50,6 +51,58 @@ _K_TILE = 64
 
 
 _STRIDE_KEY = ["M", "N", "K", "SAM", "SAK", "SBK", "SBN", "SCM", "SCN", "SPLIT_K"]
+_ENABLE_MM_GEMV = os.environ.get("FLAG_GEMS_METAX_MM_GEMV", "1") != "0"
+
+
+@libentry()
+@triton.jit
+def _row_gemv_kernel(
+    A,
+    W,
+    Bias,
+    C,
+    N,
+    K,
+    SWN,
+    SB,
+    HAS_BIAS: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    rn = tl.program_id(0) * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BN, BK), dtype=tl.float32)
+    for start in range(tl.cdiv(K, BK)):
+        k = start * BK + rk
+        a = tl.load(A + k, k < K, other=0).to(tl.float32)
+        w = tl.load(
+            W + rn[:, None].to(tl.int64) * SWN + k[None, :],
+            (rn < N)[:, None] & (k < K)[None, :],
+            other=0,
+        ).to(tl.float32)
+        acc += w * a[None, :]
+    value = tl.sum(acc, axis=1)
+    if HAS_BIAS:
+        value += tl.load(Bias + rn * SB, rn < N, other=0).to(tl.float32)
+    tl.store(C + rn, value, rn < N)
+
+
+def _launch_row_gemv(a, weight, bias, out, n, k):
+    # Eight weight rows per CTA give the C500 enough work for a single input row.
+    _row_gemv_kernel[(triton.cdiv(n, 8),)](
+        a,
+        weight,
+        weight if bias is None else bias,
+        out,
+        n,
+        k,
+        weight.stride(0),
+        0 if bias is None else bias.stride(0),
+        HAS_BIAS=bias is not None,
+        BN=8,
+        BK=512,
+        num_warps=4,
+    )
 
 
 def _is_native_mma_config(config):
@@ -322,6 +375,7 @@ def _keep_all(configs, _named_args, **_kwargs):
 @libtuner(
     configs=runtime.get_tuned_config("mm_gemm"),
     key=_STRIDE_KEY,
+    strategy=[aligned_gemm_m] + ["default"] * (len(_STRIDE_KEY) - 1),
     prune_configs_by={"early_config_prune": _prune_gemm},
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_gemm",
@@ -1273,7 +1327,20 @@ def mm(a, b, *, out=None):
             mv(a, b[:, 0], out=out[:, 0])
             return out
         if m == 1:
-            mv(b.transpose(0, 1), a[0], out=out[0])
+            if (
+                _ENABLE_MM_GEMV
+                and a.device.type == "cuda"
+                and a.device == b.device == out.device
+                and a.dtype == b.dtype == out.dtype
+                and a.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                and a_strides[1] == 1
+                and b_strides == (1, k)
+                and out.shape == (m, n)
+                and out.is_contiguous()
+            ):
+                _launch_row_gemv(a, b.transpose(0, 1), None, out, n, k)
+            else:
+                mv(b.transpose(0, 1), a[0], out=out[0])
             return out
 
         properties = get_device_properties(a.device.index)
