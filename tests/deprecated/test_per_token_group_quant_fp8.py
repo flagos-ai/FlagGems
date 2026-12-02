@@ -17,7 +17,7 @@ import torch
 
 import flag_gems
 
-from . import accuracy_utils as utils
+from .. import accuracy_utils as utils
 
 
 def native_per_token_group_quant_fp8(

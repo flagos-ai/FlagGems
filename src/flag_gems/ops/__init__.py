@@ -950,8 +950,6 @@ from flag_gems.ops.fmin import fmin, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
 from flag_gems.ops.fp8_matmul import fp8_matmul
-from flag_gems.ops.fp8_mqa_logits import fp8_mqa_logits
-from flag_gems.ops.fp8_paged_mqa_logits import fp8_paged_mqa_logits
 from flag_gems.ops.frac_ import frac, frac_
 from flag_gems.ops.fractional_max_pool2d import (
     fractional_max_pool2d,
@@ -977,8 +975,6 @@ from flag_gems.ops.gelu import gelu, gelu_, gelu_backward
 from flag_gems.ops.geometric import geometric, geometric_
 from flag_gems.ops.geqrf import geqrf
 from flag_gems.ops.ger import run as ger
-from flag_gems.ops.get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
-from flag_gems.ops.get_scheduler_metadata import get_scheduler_metadata
 from flag_gems.ops.glu import glu, glu_backward
 from flag_gems.ops.glu_backward_jvp import glu_backward_jvp
 from flag_gems.ops.glu_jvp import glu_jvp
@@ -1377,10 +1373,6 @@ from flag_gems.ops.pad_sequence import pad_sequence
 from flag_gems.ops.padded_dense_to_jagged_forward import _padded_dense_to_jagged_forward
 from flag_gems.ops.pairwise_distance import pairwise_distance
 from flag_gems.ops.pdist import pdist
-from flag_gems.ops.per_token_group_quant_fp8 import (
-    SUPPORTED_FP8_DTYPE,
-    per_token_group_quant_fp8,
-)
 from flag_gems.ops.permute_copy import permute_copy
 from flag_gems.ops.pin_memory import pin_memory
 from flag_gems.ops.pinverse import pinverse
@@ -1839,7 +1831,6 @@ from flag_gems.ops.view_as_complex_copy import view_as_complex_copy
 from flag_gems.ops.view_as_real_copy import view_as_real_copy
 from flag_gems.ops.view_copy import view_copy
 from flag_gems.ops.vstack import vstack
-from flag_gems.ops.w8a8_block_fp8_matmul import w8a8_block_fp8_matmul
 from flag_gems.ops.weight_int4pack_mm import weight_int4pack_mm
 from flag_gems.ops.weight_int8pack_mm import weight_int8pack_mm
 from flag_gems.ops.weightnorm import (
@@ -2712,8 +2703,6 @@ __all__ = [
     "fmod_tensor",
     "fmod_tensor_",
     "fp8_matmul",
-    "fp8_mqa_logits",
-    "fp8_paged_mqa_logits",
     "frac",
     "frac_",
     "fractional_max_pool2d",
@@ -2742,8 +2731,6 @@ __all__ = [
     "geometric_",
     "geqrf",
     "ger",
-    "get_paged_mqa_logits_metadata",
-    "get_scheduler_metadata",
     "glu",
     "glu_backward",
     "glu_backward_jvp",
@@ -3181,7 +3168,6 @@ __all__ = [
     "pad_sequence",
     "pairwise_distance",
     "pdist",
-    "per_token_group_quant_fp8",
     "permute_copy",
     "pin_memory",
     "pinverse",
@@ -3543,7 +3529,6 @@ __all__ = [
     "sum_dim_out",
     "sum_out",
     "sum_to_size",
-    "SUPPORTED_FP8_DTYPE",
     "svd",
     "swapaxes",
     "swapaxes_",
@@ -3649,7 +3634,6 @@ __all__ = [
     "view_as_real_copy",
     "view_copy",
     "vstack",
-    "w8a8_block_fp8_matmul",
     "weight_int4pack_mm",
     "weight_int8pack_mm",
     "weight_norm_differentiable_backward",

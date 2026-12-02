@@ -36,8 +36,8 @@ except ImportError:
 
 import flag_gems
 
-from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, to_reference
+from .. import conftest as cfg
+from ..accuracy_utils import gems_assert_close, to_reference
 
 # The vLLM/DeepGEMM reference kernel is CUDA Hopper only. Vendors listed here
 # are validated against the dequantized torch reference below so that the

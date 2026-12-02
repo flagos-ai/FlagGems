@@ -30,7 +30,7 @@ except ImportError:
 import flag_gems
 from flag_gems import fp8_paged_mqa_logits as gems_fp8_paged_mqa_logits
 
-from . import base
+from .. import base
 
 random.seed(42)
 
