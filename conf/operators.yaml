@@ -3664,7 +3664,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - beta: '5.4'
+  - alpha: '5.5.0'
 - id: col_indices
   description: Returns the column indices of a sparse compressed tensor as a zero-copy
     view.
