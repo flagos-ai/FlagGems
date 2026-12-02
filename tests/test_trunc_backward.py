@@ -38,7 +38,7 @@ def test_trunc_backward(shape, dtype):
     )
     assert torch.count_nonzero(ref_grad) == 0, "reference must be identically zero"
 
-    grad_before = grad.clone()
+    grad_before = utils.to_reference(grad.clone())
     res_grad = flag_gems.trunc_backward(grad, x)
     assert res_grad.shape == grad.shape
     assert res_grad.dtype == grad.dtype
@@ -46,7 +46,7 @@ def test_trunc_backward(shape, dtype):
     # upstream gradient would corrupt the surrounding autograd chain.
     assert res_grad.data_ptr() != grad.data_ptr(), "result aliases grad_output"
     utils.gems_assert_equal(grad, grad_before)
-    utils.gems_assert_equal(res_grad, torch.zeros_like(grad))
+    utils.gems_assert_equal(res_grad, torch.zeros_like(grad_before))
 
 
 @pytest.mark.trunc_backward
@@ -54,8 +54,8 @@ def test_trunc_backward(shape, dtype):
 def test_trunc_backward_noncontiguous(dtype):
     grad = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
     self_t = torch.randn((7, 5), dtype=dtype, device=flag_gems.device).t()
-    grad_before = grad.clone()
+    grad_before = utils.to_reference(grad.clone())
     res_grad = flag_gems.trunc_backward(grad, self_t)
     assert res_grad.data_ptr() != grad.data_ptr(), "result aliases grad_output"
     utils.gems_assert_equal(grad, grad_before)
-    utils.gems_assert_equal(res_grad, torch.zeros_like(grad))
+    utils.gems_assert_equal(res_grad, torch.zeros_like(grad_before))
