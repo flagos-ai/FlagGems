@@ -201,6 +201,7 @@ from .matmul_bf16 import matmul_bf16
 from .matmul_int8 import matmul_int8
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .min import min, min_dim
+from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm, mm_out
 
 try:
@@ -514,6 +515,7 @@ __all__ = [
     "max_pool3d_with_indices_backward",
     "min",
     "min_dim",
+    "mixed_dtypes_linear",
     "mm",
     "mm_out",
     "mm_w8a8_int8",
