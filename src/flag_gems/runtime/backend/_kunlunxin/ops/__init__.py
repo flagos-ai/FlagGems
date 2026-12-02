@@ -483,6 +483,7 @@ from .corrcoef import corrcoef
 from .cos import cos, cos_
 from .cosh import cosh, cosh_, cosh_out  # noqa: F401
 from .cosine_embedding_loss import cosine_embedding_loss
+from .cosine_similarity import cosine_similarity  # noqa: F401
 from .count_nonzero import count_nonzero
 from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
