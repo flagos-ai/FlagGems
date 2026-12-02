@@ -5140,7 +5140,7 @@ ops:
   kind:
     - NeuralNetwork
   stages:
-    - alpha: '5.5.0'  
+    - alpha: '5.5.0'
 - id: cudnn_ctc_loss
   description: |
     Triton kernel implementation of the cuDNN connectionist temporal
