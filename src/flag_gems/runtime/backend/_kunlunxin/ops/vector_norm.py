@@ -1475,6 +1475,162 @@ def _l2_dim_launch(x, m, n, plan, dtype):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Single middle-axis L2 (sum-of-squares fold). A dim that is neither leading
+# nor trailing cannot use the row path: `dim_compress` would permute it to the
+# end and materialise the whole tensor first (a full read + write before the
+# reduce reads anything). This keeps the (B, N, K) view untouched (N = reduced
+# axis, K = the contiguous tail), folds N into NBLOCK planes with an
+# elementwise [NBLOCK, KBLOCK] accumulator, and writes the partials with the
+# reduction index outermost -- (NBLOCK, B * K) -- so the second fold reads
+# contiguous planes instead of a transpose. Same geometry as the sum fold in
+# sum.py, with the square applied on the load.
+
+_TLE_FOLD_TILE = 16384 if os.environ.get("TRITONXPU_TLE_PIPELINE") == "1" else 32768
+
+
+@triton.jit(
+    do_not_specialize=["N", "K", "kblocks"],
+    do_not_specialize_on_alignment=["a_desc", "c_desc"],
+)
+def _l2_mid_fold_kernel(
+    a_desc,
+    c_desc,
+    N,
+    K,
+    kblocks,
+    NBLOCK: tl.constexpr,
+    KBLOCK: tl.constexpr,
+    IN_DTYPE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    SQRT_OUT: tl.constexpr,
+    SQUARE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    """`c[j, b, k] = sum_i f(a[b, i * NBLOCK + j, k])` over a (B, N, K) input,
+    with `f` the square when SQUARE. K's last block is shifted back to end at K
+    (K is contiguous, so an overhang would read the next row); NBLOCK divides N
+    by contract. Both copies clamp to the descriptor extents."""
+    pid = tl.program_id(0)
+    kb = pid % kblocks
+    b = pid // kblocks
+    k_off = tl.minimum(kb * KBLOCK, K - KBLOCK)
+
+    a_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    c_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    n_ids = tl.broadcast_to(tl.arange(0, NBLOCK)[:, None], (NBLOCK, KBLOCK))
+    k_ids = tl.broadcast_to(tl.arange(0, KBLOCK)[None, :], (NBLOCK, KBLOCK))
+    a_ptrs = tle.gpu.local_ptr(a_lmem, (n_ids, k_ids))
+    c_ptrs = tle.gpu.local_ptr(c_lmem, (n_ids, k_ids))
+
+    acc = tl.zeros([NBLOCK, KBLOCK], tl.float32)
+    for noff in tl.range(0, N, NBLOCK, num_stages=NUM_STAGES):
+        tle.gpu.copy(a_desc, a_lmem, [NBLOCK, KBLOCK], [b * N + noff, k_off])
+        v = tl.load(a_ptrs).to(tl.float32)
+        if SQUARE:
+            v = v * v
+        acc += v
+    if SQRT_OUT:
+        acc = tl.sqrt(acc)
+    tl.store(c_ptrs, acc.to(OUT_DTYPE))
+    tle.gpu.copy(c_lmem, c_desc, [NBLOCK, KBLOCK], [0, b * K + k_off])
+
+
+@functools.lru_cache(maxsize=256)
+def _l2_mid_plan(B, N, K, itemsize):
+    """(kblock, nblock) for the first fold and (kblock2,) for the second, or
+    None when the fold does not apply."""
+    if K < 64 or N < 2 or B < 1:
+        return None
+    kblock = min(triton.next_power_of_2(K), _TLE_FOLD_TILE)
+    while kblock > K:
+        kblock >>= 1
+    nblock = _TLE_FOLD_TILE // kblock
+    while nblock > 1 and (N % nblock or nblock >= N):
+        nblock >>= 1
+    plane = B * K
+    kblock2 = min(triton.next_power_of_2(plane), _TLE_FOLD_TILE)
+    while kblock2 > 1 and (kblock2 > plane or plane // kblock2 < 4):
+        kblock2 >>= 1
+    return (kblock, nblock, kblock2)
+
+
+def _l2_middle_dim(x, dim, keepdim, dtype):
+    """||x||_2 over a single non-trailing dim of a contiguous x, or None."""
+    if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE or dtype != x.dtype:
+        return None
+    if not x.is_contiguous() or len(dim) != 1:
+        return None
+    d = dim[0]
+    if d == 0 or d == x.ndim - 1:
+        return None
+    shape = list(x.shape)
+    B = 1
+    for s in shape[:d]:
+        B *= s
+    N = shape[d]
+    K = 1
+    for s in shape[d + 1 :]:
+        K *= s
+    if B * N * K >= _DIM_MAX_INDEX:
+        return None
+    # Both folds address 2-D descriptors, whose row pitch must be a multiple of
+    # 16 bytes (otherwise the copy faults on a misaligned address).
+    if (K * x.element_size()) % 16 or (B * K * 4) % 16:
+        return None
+    plan = _l2_mid_plan(B, N, K, x.element_size())
+    if plan is None:
+        return None
+    kblock, nblock, kblock2 = plan
+    plane = B * K
+    part = torch.empty_strided(
+        (nblock, plane), (plane, 1), dtype=torch.float32, device=x.device
+    )
+    out = torch.empty_strided((B, K), (K, 1), dtype=dtype, device=x.device)
+    xv = x.view(B * N, K)
+    try:
+        _l2_mid_fold_kernel[(B * triton.cdiv(K, kblock),)](
+            TensorDescriptor.from_tensor(xv, block_shape=[nblock, kblock]),
+            TensorDescriptor.from_tensor(part, block_shape=[nblock, kblock]),
+            N,
+            K,
+            triton.cdiv(K, kblock),
+            nblock,
+            kblock,
+            _TLE_NORM_DTYPE[dtype],
+            tl.float32,
+            False,
+            True,
+            2,
+            isCloseCoreTiling=False,
+        )
+        _l2_mid_fold_kernel[(triton.cdiv(plane, kblock2),)](
+            TensorDescriptor.from_tensor(part, block_shape=[1, kblock2]),
+            TensorDescriptor.from_tensor(out.view(1, plane), block_shape=[1, kblock2]),
+            nblock,
+            plane,
+            triton.cdiv(plane, kblock2),
+            1,
+            kblock2,
+            tl.float32,
+            _TLE_NORM_DTYPE[dtype],
+            True,
+            False,
+            1,
+            isCloseCoreTiling=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    kept = [s for k, s in enumerate(shape) if k != d]
+    if keepdim:
+        kept.insert(d, 1)
+    return out.view(kept)
+
+
 def _l2_trailing_dim(x, dim, keepdim, dtype):
     """||x||_2 over a trailing block of dims of a contiguous x, or None when the
     shape/dims/dtype are not eligible for the fast path. `dim` is already
@@ -1492,7 +1648,9 @@ def _l2_trailing_dim(x, dim, keepdim, dtype):
     for d in range(ndim - len(red)):
         m *= x.shape[d]
     kept = list(x.shape[: ndim - len(red)])
-    tle_plan = _tle_norm_plan(m, n, dtype)
+    # The descriptor copy needs a 16-byte-aligned row pitch; an odd row length
+    # (e.g. n=561) faults on a misaligned address instead of falling back.
+    tle_plan = _tle_norm_plan(m, n, dtype) if (n * x.element_size()) % 16 == 0 else None
     if tle_plan is not None:
         out = _tle_norm_launch(x, m, n, *tle_plan, dtype)
         if keepdim:
@@ -1647,6 +1805,8 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
         else:
             if ord == 2:
                 fast = _l2_trailing_dim(x, dim, keepdim, dtype)
+                if fast is None:
+                    fast = _l2_middle_dim(x, dim, keepdim, dtype)
                 if fast is not None:
                     return fast
             shape = list(x.shape)
