@@ -12,20 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
+import pytest
+import torch
 
-from .conv2d import conv2d
+import flag_gems
 
-logger = logging.getLogger(__name__)
-
-
-def thnn_conv2d_impl(
-    input, weight, kernel_size=0, bias=None, stride=1, padding=0, groups=1
-):
-    logger.debug("GEMS_SPACEMIT THNN_CONV2D")
-    dilation = 1
-    return conv2d(input, weight, bias, padding, stride, dilation, groups)
+from . import base, consts
 
 
-def thnn_conv2d(input, weight, kernel_size=0, bias=None, stride=1, padding=0, groups=1):
-    return thnn_conv2d_impl(input, weight, kernel_size, bias, stride, padding, groups)
+@pytest.mark.alias_backward
+def test_alias_backward():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="alias_backward",
+        # Native alias backward returns grad_output itself and launches no
+        # kernel. Compare the requested materializing backward kernel against
+        # the equivalent ATen device copy so both paths move the same data.
+        torch_op=torch.clone,
+        gems_op=flag_gems.alias_backward,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
