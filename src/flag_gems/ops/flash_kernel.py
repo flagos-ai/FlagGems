@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import triton
 import triton.language as tl
 
@@ -381,7 +367,6 @@ def flash_fwd_kernel(
     page_table_ptr,
     page_table_batch_stride: tl.constexpr,
     block_size: tl.constexpr,
-    k_page_stride: tl.constexpr,
     # kernel params
     IS_EVEN_MN: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
@@ -843,7 +828,6 @@ def flash_fwd_splitkv_kernel(
     page_table_ptr,
     page_table_batch_stride: tl.constexpr,
     block_size: tl.constexpr,
-    k_page_stride: tl.constexpr,
     # kernel params
     IS_EVEN_MN: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
@@ -1124,13 +1108,12 @@ def flash_fwd_splitkv_combine_kernel(
     BLOCK_K: tl.constexpr,
     q_total,
     MAX_N_SPLITS: tl.constexpr,
-    num_heads: tl.constexpr,
-    seqlen_q: tl.constexpr,
 ):
     pid = tl.program_id(0)
     lse_splits_ptr += pid * BLOCK_M
     lse_ptr += pid * BLOCK_M
     out_splits_ptr += pid * BLOCK_M * head_size
+    out_ptr += pid * BLOCK_M * head_size
 
     # Subtracting maximum from each of the split lse's for better numerical stability
     lse_split_offset = (
@@ -1171,33 +1154,18 @@ def flash_fwd_splitkv_combine_kernel(
     out = tl.sum(Zi_Z[:, :, None] * out_splits, 1)
     out = out.to(out_ptr.type.element_ty)
 
-    # Write back output.
-    # The split buffers flatten [batch, head, query], but `out` is a BSHD view
-    # whose batch/head/query strides need not follow that storage order. Decode
-    # each row into batch/head/query and use the real output strides, instead
-    # of advancing the base by a contiguous row pitch.
-    row = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    batch = row // (num_heads * seqlen_q)
-    head = (row // seqlen_q) % num_heads
-    query = row % seqlen_q
-    out_offset = (
-        batch[:, None] * out_b_stride
-        + head[:, None] * out_h_stride
-        + query[:, None] * out_s_stride
-        + tl.arange(0, BLOCK_K)[None, :]
-    )
+    # Write back output
+    out_offset = tl.arange(0, BLOCK_M)[:, None] * out_s_stride + tl.arange(0, BLOCK_K)
     dmask = tl.arange(0, BLOCK_K) < head_size
     tl.store(out_ptr + out_offset, out, mask=out_mask[:, None] & dmask[None, :])
 
 
 @triton.jit
-def virtual_to_cache_offset(
+def virtual_to_cache(
     virtual_index,
     max_virtual_index,
     page_table_ptr,
     block_size,
-    k_row_stride,
-    k_page_stride,
     boundary_check: tl.constexpr = False,
 ):
     # virtual_index is the kv sequence index in the current batch element
@@ -1210,10 +1178,10 @@ def virtual_to_cache_offset(
             page_table_ptr + virtual_page_index,
             mask=virtual_index < max_virtual_index,
             other=0,
-        ).to(tl.int64)
+        ).to(tl.int32)
     else:
-        page_block_index = tl.load(page_table_ptr + virtual_page_index).to(tl.int64)
-    return page_block_index * k_page_stride + page_offset * k_row_stride
+        page_block_index = tl.load(page_table_ptr + virtual_page_index).to(tl.int32)
+    return page_block_index * block_size + page_offset
 
 
 @triton.jit
@@ -1227,20 +1195,13 @@ def load_from_kvcache(
     d: tl.constexpr,
     k_row_stride,
     BLOCK_K: tl.constexpr,
-    k_page_stride=0,
     boundary_check: tl.constexpr = False,
 ):
-    cache_offset = virtual_to_cache_offset(
-        virtual_index,
-        max_virtual_index,
-        page_table_ptr,
-        block_size,
-        k_row_stride,
-        k_page_stride,
-        boundary_check,
+    kvcache_idx = virtual_to_cache(
+        virtual_index, max_virtual_index, page_table_ptr, block_size, boundary_check
     )
-    k_offset = tl.arange(0, BLOCK_K)[:, None] + cache_offset[None, :]
-    v_offset = tl.arange(0, BLOCK_K)[None, :] + cache_offset[:, None]
+    k_offset = tl.arange(0, BLOCK_K)[:, None] + kvcache_idx[None, :] * k_row_stride
+    v_offset = tl.arange(0, BLOCK_K)[None, :] + kvcache_idx[:, None] * k_row_stride
     if d == BLOCK_K:
         bK_mask = virtual_index[None, :] < max_virtual_index[None, :]
         bV_mask = virtual_index[:, None] < max_virtual_index[:, None]
@@ -1339,7 +1300,6 @@ def flash_varlen_fwd_kernel(
     page_table_ptr,
     page_table_batch_stride: tl.constexpr,
     block_size: tl.constexpr,
-    k_page_stride,
     # kernel params
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -1463,7 +1423,6 @@ def flash_varlen_fwd_kernel(
                 d,
                 k_row_stride,
                 BLOCK_K=BLOCK_K,
-                k_page_stride=k_page_stride,
                 boundary_check=True,
             )
         else:
@@ -1560,7 +1519,6 @@ def flash_varlen_fwd_kernel(
                 d,
                 k_row_stride,
                 BLOCK_K=BLOCK_K,
-                k_page_stride=k_page_stride,
             )
         else:
             start_n = n_block * BLOCK_N

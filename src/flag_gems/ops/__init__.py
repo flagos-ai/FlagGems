@@ -3649,3 +3649,6 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
+from .flash_attn_varlen import flash_attn_varlen_fun
+"flash_mla", "flash_attn_varlen_fun",
+from .flash_api import flash_mla

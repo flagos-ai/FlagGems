@@ -1,17 +1,3 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
 import logging
 import math
 
@@ -106,7 +92,6 @@ class fwd_params:
         "page_table_ptr",
         "page_table_batch_stride",
         "block_size",
-        "k_page_stride",
     )
 
     def __init__(
@@ -175,7 +160,6 @@ class fwd_params:
         page_table_ptr,
         page_table_batch_stride,
         block_size,
-        k_page_stride,
     ):
         self.q_ptr = q_ptr
         self.k_ptr = k_ptr
@@ -241,7 +225,6 @@ class fwd_params:
         self.page_table_ptr = page_table_ptr
         self.page_table_batch_stride = page_table_batch_stride
         self.block_size = block_size
-        self.k_page_stride = k_page_stride
 
     def args(self):
         return tuple(getattr(self, k) for k in self.__slots__)
@@ -530,7 +513,6 @@ def mha_varlan_fwd(
             page_table,  # page_table_ptr,
             page_table_batch_stride,  # page_table_batch_stride,
             block_size,  # block_size,
-            k.stride(0) if is_paged else 0,  # k_page_stride,
         )
 
         if flag_gems.vendor_name == "iluvatar":
@@ -880,7 +862,6 @@ def mha_varlan_fwd_opt(
             page_table,  # page_table_ptr,
             page_table_batch_stride,  # page_table_batch_stride,
             block_size,  # block_size,
-            k.stride(0) if is_paged else 0,  # k_page_stride,
         )
 
         if flag_gems.vendor_name == "iluvatar":
@@ -1116,7 +1097,7 @@ def mha_fwd(
         # Do kernel dispatching
         def dispatch(B, H, Q, K, D, params):
             num_sms = torch_device_fn.get_device_properties(
-                q_device
+                "cuda"
             ).multi_processor_count
 
             # Try bh parallel
@@ -1169,9 +1150,7 @@ def mha_fwd(
                         "lse_split_stride": lse_splits.stride(0),
                         "out_b_stride": out.stride(0),
                         "out_s_stride": out.stride(-3),
-                        # Head stride is the second-to-last dim of the BSHD view;
-                        # stride(-1) is the contiguous head-size stride.
-                        "out_h_stride": out.stride(-2),
+                        "out_h_stride": out.stride(-1),
                         "out_splits_ptr": out_splits,
                         "lse_splits_ptr": lse_splits,
                         "n_splits": n_splits,
@@ -1179,8 +1158,6 @@ def mha_fwd(
                         "BLOCK_K": BLOCK_K,
                         "q_total": B * H * Q,
                         "MAX_N_SPLITS": triton.next_power_of_2(n_splits),
-                        "num_heads": H,
-                        "seqlen_q": Q,
                     }
                     combine_kernel(**combine_args)
                     return kernel
@@ -1268,7 +1245,6 @@ def mha_fwd(
             None,  # page_table_ptr,
             0,  # page_table_batch_stride,
             0,  # block_size,
-            0,  # k_page_stride,
         )
 
         # Move TxD to last dims for correct stride in Triton tt.load
