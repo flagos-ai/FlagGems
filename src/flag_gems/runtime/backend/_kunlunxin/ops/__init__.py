@@ -576,6 +576,7 @@ from .geqrf import geqrf
 from .glu import glu, glu_backward
 from .gradient import gradient
 from .greater import greater, greater_out, greater_scalar, greater_scalar_out
+from .greater_ import greater_  # noqa: F401
 from .grid_sample import grid_sample
 from .grid_sampler import grid_sampler
 from .grid_sampler_2d import grid_sampler_2d
