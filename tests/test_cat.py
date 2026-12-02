@@ -65,9 +65,6 @@ def gen_cat_shapes_dim(shapes):
 @pytest.mark.cat
 @pytest.mark.parametrize("shape, dim", gen_cat_shapes_dim(CAT_SHAPES))
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.INT_DTYPES)
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_cat(shape, dim, dtype):
     if dtype in utils.FLOAT_DTYPES:
         inp = [torch.randn(s, dtype=dtype, device=flag_gems.device) for s in shape]
@@ -98,9 +95,6 @@ def test_cat(shape, dim, dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_cat_empty_tensor(shape, dim, dtype):
     inp = [torch.randn(s, dtype=dtype, device=flag_gems.device) for s in shape]
     ref_inp = [utils.to_reference(_) for _ in inp]
@@ -113,9 +107,6 @@ def test_cat_empty_tensor(shape, dim, dtype):
 
 @pytest.mark.cat_out
 @pytest.mark.parametrize("dtype", [torch.float32])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
-)
 def test_cat_out_matches_reference(dtype):
     a = torch.randn(3, 5, dtype=dtype, device=flag_gems.device)
     b = torch.randn(7, 5, dtype=dtype, device=flag_gems.device)
@@ -130,3 +121,15 @@ def test_cat_out_matches_reference(dtype):
     flag_gems.cat_out([a, b], dim, out=out)
 
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.cat
+def test_cat_single_input_is_a_copy():
+    """`torch.cat([x])` must return a fresh tensor, not alias the input."""
+    x = torch.randn((3, 4), device=flag_gems.device)
+    ref_x = utils.to_reference(x, False)
+
+    out = flag_gems.cat([x], dim=0)
+
+    assert out.data_ptr() != x.data_ptr()
+    utils.gems_assert_equal(out, ref_x)
