@@ -19,9 +19,9 @@ import torch
 
 import flag_gems
 
-from . import accuracy_utils as utils
-from . import conftest as cfg
-from .accuracy_utils import gems_assert_close
+from .. import accuracy_utils as utils
+from .. import conftest as cfg
+from ..accuracy_utils import gems_assert_close
 
 try:
     from vllm.utils.deep_gemm import fp8_mqa_logits
