@@ -91,9 +91,10 @@ def test_other_dtypes_keep_native(dtype):
     )
 
 
-def test_changed_input_graph_and_input_preservation():
+@pytest.mark.parametrize("n", [384, 768])
+def test_changed_input_graph_and_input_preservation(n):
     x = torch.randn(1, 6144, dtype=torch.bfloat16, device="cuda")
-    w = torch.randn(768, 6144, dtype=x.dtype, device=x.device)
+    w = torch.randn(n, 6144, dtype=x.dtype, device=x.device)
     original = x.clone()
     for _ in range(3):
         flag_gems.linear(x, w)

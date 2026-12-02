@@ -3,9 +3,10 @@
 """Complete-call MetaX Linear comparisons.
 
 Pass unmodified MetaX and generic Linear source files from
-860538c69bfb6457d3c2eb858feca35c352a00cf via --native-source and
+199f594eb9c3e8a0d301becd1c68ed9bc4a1612f via --native-source and
 --generic-source. Their exact hashes are checked before benchmarking.
 """
+
 import argparse
 import hashlib
 import importlib
@@ -87,7 +88,7 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(4)
     torch.backends.cuda.matmul.allow_tf32 = False
-    expected_sha = "9838150a35e7f0ef23c7d255bf22e459aac7c1b8eceeecfb00c5b0e630a33efe"
+    expected_sha = "0af7af2855357dbcab4b82629f829728a746e1c5a3bdffae39169b9a67ec960d"
     if hashlib.sha256(args.native_source.read_bytes()).hexdigest() != expected_sha:
         raise ValueError("Expected the pinned, unmodified MetaX Linear source")
     spec = importlib.util.spec_from_file_location(
@@ -110,7 +111,7 @@ def main():
     rows = []
     for m, n, k, qualified in [
         (1, 384, 6144, True),
-        (1, 768, 6144, True),
+        (1, 768, 6144, False),
         (8192, 1024, 6144, True),
         (2, 384, 6144, False),
         (1, 1024, 6144, False),

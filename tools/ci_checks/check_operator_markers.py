@@ -36,17 +36,29 @@ import yaml
 
 OPERATORS_YAML = Path("conf/operators.yaml")
 TESTS_DIR = Path("tests")
+# Tests of operators migrated to flag_gems.deprecated live in tests/deprecated.
+DEPRECATED_TESTS_DIR = TESTS_DIR / "deprecated"
 ALIASES_FILE = Path("conf/ci_test_aliases.yaml")
 
 
 def load_operators_yaml() -> dict[str, dict]:
-    """Load operators.yaml and return dict keyed by id."""
-    if not OPERATORS_YAML.exists():
-        print(f"::error::Cannot find {OPERATORS_YAML}", file=sys.stderr)
-        sys.exit(2)
-    with open(OPERATORS_YAML) as f:
-        data = yaml.safe_load(f)
-    return {op["id"]: op for op in data.get("ops", []) if "id" in op}
+    """Load active and deprecated metadata, keyed by operator ID."""
+    operators = {}
+    for path in (Path(OPERATORS_YAML), Path("conf/deprecated_operators.yaml")):
+        if not path.exists():
+            print(f"::error::Cannot find {path}", file=sys.stderr)
+            sys.exit(2)
+        with open(path) as f:
+            data = yaml.safe_load(f)
+        for op in data.get("ops", []):
+            if "id" in op:
+                if op["id"] in operators:
+                    print(
+                        f"::error::Duplicate operator ID: {op['id']}", file=sys.stderr
+                    )
+                    sys.exit(2)
+                operators[op["id"]] = op
+    return operators
 
 
 def load_aliases() -> dict[str, str]:
@@ -261,6 +273,8 @@ def main():
     # when the test lived in a differently-named file (e.g. native_group_norm
     # tested in tests/test_group_norm.py).
     marker_index = build_marker_index(TESTS_DIR)
+    for name, files in build_marker_index(DEPRECATED_TESTS_DIR).items():
+        marker_index.setdefault(name, []).extend(files)
     print(f"Indexed {len(marker_index)} pytest markers across test files")
 
     def marker_present(name: str) -> bool:

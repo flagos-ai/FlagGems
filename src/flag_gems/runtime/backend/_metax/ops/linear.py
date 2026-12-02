@@ -209,6 +209,44 @@ def _use_small_fp32_entry(input, weight, bias, rows):
     )
 
 
+@lru_cache(maxsize=1)
+def _small_bf16_entry():
+    """Tune BF16 small-M Linear against a short list of narrow-N tiles only."""
+    configs = copy.deepcopy(runtime.get_tuned_config("linear_small_bf16"))
+    return libentry()(
+        libtuner(
+            configs=configs,
+            key=["M", "N", "K"],
+            strategy=["align32", "align32", "align32"],
+            warmup=5,
+            rep=10,
+        )(linear_kernel.jit_function)
+    )
+
+
+def _use_small_bf16_entry(input, weight, bias, rows):
+    # Measured BF16 decode region; the default pool has no BLOCK_SIZE_N < 64.
+    return (
+        0 < rows <= 16
+        and input.device.type == "cuda"
+        and input.device == weight.device
+        and input.dtype == weight.dtype == torch.bfloat16
+        and (
+            bias is None or (bias.device == input.device and bias.dtype == input.dtype)
+        )
+        and input.is_contiguous()
+        and weight.is_contiguous()
+        and not (
+            torch.is_grad_enabled()
+            and (
+                input.requires_grad
+                or weight.requires_grad
+                or (bias is not None and bias.requires_grad)
+            )
+        )
+    )
+
+
 def linear(input, weight, bias=None):
     """
     Applies a linear transformation to the incoming data: y = xA^T + b
@@ -244,15 +282,7 @@ def linear(input, weight, bias=None):
     # Flatten input: (*, K) -> (M, K)
     input_flat = input.view(M, K)
 
-    entry = (
-        _small_fp32_entry()
-        if (
-            not single_1d
-            and input.dtype == torch.float32
-            and _use_small_fp32_entry(input, weight, bias, M)
-        )
-        else linear_kernel
-    )
+    original_weight = weight
     # Accept ordinary Parameter subclasses through the same public ATen API.
     # Keep the original Parameter and its loader metadata on the owning layer.
     if isinstance(weight, torch.nn.Parameter):
@@ -263,7 +293,7 @@ def linear(input, weight, bias=None):
     # Allocate output
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
 
-    qualified_shape = (M == 1 and K == 6144 and N in (384, 768)) or (
+    qualified_shape = (M == 1 and K == 6144 and N == 384) or (
         M == 8192 and N == 1024 and K == 6144
     )
     if (
@@ -273,7 +303,7 @@ def linear(input, weight, bias=None):
         and not (input.requires_grad or weight.requires_grad)
         and input_flat.is_contiguous()
     ):
-        if M == 1 and K == 6144 and N in (384, 768):
+        if M == 1:
             with torch_device_fn.device(input.device):
                 linear_gemv_untransposed_kernel[(M, N)](
                     input_flat,
@@ -318,6 +348,16 @@ def linear(input, weight, bias=None):
             return output.view(*batch_dims, N)
 
     # Unqualified shapes/dtypes/bias/training keep the existing native path.
+    entry = linear_kernel
+    if not single_1d:
+        if input.dtype == torch.float32 and _use_small_fp32_entry(
+            input, original_weight, bias, M
+        ):
+            entry = _small_fp32_entry()
+        elif input.dtype == torch.bfloat16 and _use_small_bf16_entry(
+            input, original_weight, bias, M
+        ):
+            entry = _small_bf16_entry()
     # Launch kernel
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]),
