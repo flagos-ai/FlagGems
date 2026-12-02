@@ -168,6 +168,7 @@ from .ldexp_ import ldexp_
 from .lgamma_ import lgamma, lgamma_
 from .lift_fresh import lift_fresh
 from .linalg_cholesky import linalg_cholesky
+from .linalg_inv_ex import linalg_inv_ex
 from .linalg_ldl_factor import ldl_factor
 from .linalg_ldl_factor_ex import ldl_factor_ex
 from .linalg_lstsq import linalg_lstsq
@@ -466,6 +467,7 @@ __all__ = [
     "lgamma_",
     "lift_fresh",
     "linalg_cholesky",
+    "linalg_inv_ex",
     "linalg_lstsq",
     "linalg_matrix_exp",
     "linalg_matrix_exp_out",
