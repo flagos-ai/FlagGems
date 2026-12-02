@@ -49,9 +49,15 @@ _SPLIT_TUNE_OPTIONS = dict(
 )
 
 
+def _ceil_div(n, d):
+    # Host launch grids use Python integers. Triton's constexpr wrapper adds
+    # dispatch overhead to each division on the small decode paths.
+    return (n + d - 1) // d
+
+
 def _active_splits(k, bk, splits):
     # Each slice owns ceil(K / (BK * SK)) consecutive K tiles.
-    return triton.cdiv(k, triton.cdiv(k, bk * splits) * bk)
+    return _ceil_div(k, _ceil_div(k, bk * splits) * bk)
 
 
 def _prune_empty_splits(configs, named_args, **kwargs):
@@ -285,22 +291,8 @@ def router_gemm_vector_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    _router_vector_tile(
-        X,
-        W,
-        OUT,
-        M,
-        N,
-        K,
-        1,
-        BN,
-        BK,
-        XM,
-        XK,
-        WN,
-        WK,
-        WIDE_ROWS=M * XM >= 2**31 or M * N >= 2**31,
-    )
+    wide: tl.constexpr = M * XM >= 2**31 or M * N >= 2**31
+    _router_vector_tile(X, W, OUT, M, N, K, 1, BN, BK, XM, XK, WN, WK, WIDE_ROWS=wide)
 
 
 @libentry()
@@ -322,22 +314,9 @@ def router_gemm_shared_vector_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
+    wide: tl.constexpr = M * K >= 2**31 or M * N >= 2**31
     _router_vector_tile(
-        X,
-        W,
-        OUT,
-        M,
-        N,
-        K,
-        BM,
-        BN,
-        BK,
-        K,
-        1,
-        K,
-        1,
-        M_FASTEST=True,
-        WIDE_ROWS=M * K >= 2**31 or M * N >= 2**31,
+        X, W, OUT, M, N, K, BM, BN, BK, K, 1, K, 1, M_FASTEST=True, WIDE_ROWS=wide
     )
 
 
@@ -429,19 +408,8 @@ def router_gemm_partial_kernel(
 ):
     # Retain input specialization for Hygon buffer loads. Scratch stores do
     # not need pointer-range/alignment specialization on the host.
-    _router_split_k(
-        X,
-        W,
-        P,
-        M,
-        N,
-        K,
-        BM,
-        BN,
-        BK,
-        SK,
-        WIDE_ROWS=M * K >= 2**31 or SK * M * N >= 2**31,
-    )
+    wide: tl.constexpr = M * K >= 2**31 or SK * M * N >= 2**31
+    _router_split_k(X, W, P, M, N, K, BM, BN, BK, SK, WIDE_ROWS=wide)
 
 
 @libentry(cache_binding=True)
@@ -473,19 +441,8 @@ def router_gemm_partial_generic_kernel(
         X = tl.multiple_of(X, 16)
         W = tl.multiple_of(W, 16)
         P = tl.multiple_of(P, 16)
-    _router_split_k(
-        X,
-        W,
-        P,
-        M,
-        N,
-        K,
-        BM,
-        BN,
-        BK,
-        SK,
-        WIDE_ROWS=M * K >= 2**31 or SK * M * N >= 2**31,
-    )
+    wide: tl.constexpr = M * K >= 2**31 or SK * M * N >= 2**31
+    _router_split_k(X, W, P, M, N, K, BM, BN, BK, SK, WIDE_ROWS=wide)
 
 
 @triton.jit
@@ -513,7 +470,7 @@ def router_gemm_reduce_kernel(
 
 def _launch_split_reduction(partials, out, splits):
     mn = out.numel()
-    router_gemm_reduce_kernel[(triton.cdiv(mn, 256),)](
+    router_gemm_reduce_kernel[(_ceil_div(mn, 256),)](
         partials, out, mn, splits, 256, splits * mn >= 2**31
     )
 
@@ -541,21 +498,8 @@ def _bf16_split_kernel(
     GROUP_M: tl.constexpr,
     OUT,
 ):
-    _router_split_k(
-        X,
-        W,
-        P,
-        m,
-        N,
-        K,
-        BM,
-        BN,
-        BK,
-        SK,
-        GROUP_M,
-        True,
-        WIDE_ROWS=m * K >= 2**31 or SK * m * N >= 2**31,
-    )
+    wide: tl.constexpr = m * K >= 2**31 or SK * m * N >= 2**31
+    _router_split_k(X, W, P, m, N, K, BM, BN, BK, SK, GROUP_M, True, WIDE_ROWS=wide)
 
 
 def _use_aligned_split(m, n, k):
@@ -601,7 +545,7 @@ def _split_launcher(kernel, device, dtype, m, n, k, *options):
                         workspace.set_()
                     workspace.resize_((splits, m, n))
             first_splits = None
-            return triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"]), splits
+            return _ceil_div(m, meta["BM"]) * _ceil_div(n, meta["BN"]), splits
 
         _, meta = kernel[grid](x, weight, partials, m, n, k, *options, OUT=out)
         splits_by_mode[mode] = meta["SK"]
@@ -713,7 +657,7 @@ def _packed_matrix_config(m, n, k, transposed):
 def _launch_narrow_router(x, weight, out, m, n, k, transposed):
     if not transposed and n <= 16 and m <= 128:
         tile = 1 if m <= 32 else 2
-        grid = (triton.cdiv(m, tile) * triton.cdiv(n, tile),)
+        grid = (_ceil_div(m, tile) * _ceil_div(n, tile),)
         _router_vector_tile[grid](
             x, weight, out, m, n, k, tile, tile, 512, k, 1, k, 1, num_warps=4
         )
@@ -749,12 +693,12 @@ def _launch_narrow_router(x, weight, out, m, n, k, transposed):
     ):
         # Preserve the split count selected for the end-to-end path. The
         # producer-only tuner does not measure the cost of a different reduce.
-        grid = lambda a: (triton.cdiv(m, a["BM"]) * triton.cdiv(n, a["BN"]), splits)
+        grid = lambda a: (_ceil_div(m, a["BM"]) * _ceil_div(n, a["BN"]), splits)
         _NARROW_MATRIX_TUNER[grid](
             *args, SK=splits, GROUP=group, matrix_instr_nonkdim=16, kpack=2
         )
     else:
-        grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), splits)
+        grid = (_ceil_div(m, bm) * _ceil_div(n, bn), splits)
         _narrow_router_matrix[grid](
             *args,
             bm,
@@ -769,7 +713,7 @@ def _launch_narrow_router(x, weight, out, m, n, k, transposed):
             kpack=pack,
         )
     if splits > 1:
-        _narrow_router_reduce[(triton.cdiv(m * n, 256),)](
+        _narrow_router_reduce[(_ceil_div(m * n, 256),)](
             partials.data_ptr(), out.data_ptr(), m * n, splits
         )
     return True
@@ -826,15 +770,15 @@ def _router_fast(x, weight):
         return launch(x, weight, out)
     elif contiguous and 4 < m <= 8 and n <= 512:
         router_gemm_shared_vector_kernel[
-            lambda a: (triton.cdiv(m, a["BM"]) * triton.cdiv(n, a["BN"]),)
+            lambda a: (_ceil_div(m, a["BM"]) * _ceil_div(n, a["BN"]),)
         ](x, weight, out, m, n, k)
     elif m <= 4:
-        router_gemm_vector_kernel[lambda a: (m * triton.cdiv(n, a["BN"]),)](
+        router_gemm_vector_kernel[lambda a: (m * _ceil_div(n, a["BN"]),)](
             x, weight, out, m, n, k, *x.stride(), *weight.stride()
         )
     else:
         router_gemm_kernel[
-            lambda a: (triton.cdiv(m, a["BLOCK_M"]) * triton.cdiv(n, a["BLOCK_N"]),)
+            lambda a: (_ceil_div(m, a["BLOCK_M"]) * _ceil_div(n, a["BLOCK_N"]),)
         ](
             x,
             weight,
