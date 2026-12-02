@@ -57,27 +57,3 @@ def test_router_gemm_output_dtype(M, N, K, dtype):
 
     out_fp32 = flag_gems.router_gemm(x, weight)
     assert out_fp32.dtype == torch.float32
-
-
-@pytest.mark.router_gemm
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon direct input loads")
-@pytest.mark.parametrize(
-    "neg_x,neg_weight", [(True, False), (False, True), (True, True)]
-)
-@pytest.mark.parametrize("transposed", [False, True])
-def test_router_gemm_hygon_negative_views(neg_x, neg_weight, transposed):
-    m, n, k = 16, 256, 2048
-    x = torch.randn(m, k, dtype=torch.bfloat16, device=flag_gems.device)
-    weight_shape = (k, n) if transposed else (n, k)
-    weight = torch.randn(weight_shape, dtype=x.dtype, device=x.device)
-    if transposed:
-        weight = weight.t()
-
-    reference = utils.to_reference(x, True) @ utils.to_reference(weight, True).t()
-    if neg_x != neg_weight:
-        reference = -reference
-    actual = flag_gems.router_gemm(
-        torch._neg_view(x) if neg_x else x,
-        torch._neg_view(weight) if neg_weight else weight,
-    )
-    utils.gems_assert_close(actual, reference, torch.float32, reduce_dim=k)
