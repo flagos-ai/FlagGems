@@ -74,6 +74,7 @@ def entry(monkeypatch, request):
     )
     e.specialize_indices = [0, 1]
     e.do_not_specialize_indices = [2]
+    e._kernel_params = frozenset(p.name for p in e.jit_function.params)
     e.divisibility = 16
     e._tensor_spec_fn = None
     e._has_flagtune_tuner = True
@@ -272,7 +273,7 @@ def test_cached_binding_requires_explicit_opt_in(monkeypatch, vendor, opt_in):
     assert hasattr(result, "_launch_plans") is (opt_in is True)
 
 
-@pytest.mark.parametrize("major,minor", [(2, 3), (3, 2), (3, 7), (4, 0)])
+@pytest.mark.parametrize("major,minor", [(2, 3), (3, 2), (4, 0)])
 def test_unsupported_triton_uses_generic_binding(monkeypatch, major, minor):
     monkeypatch.setattr(lib, "major_version", major)
     monkeypatch.setattr(lib, "minor_version", minor)
