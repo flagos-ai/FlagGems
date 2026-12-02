@@ -144,6 +144,7 @@ from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .full import full
 from .full_like import full_like
 from .gcd_ import gcd_
+from .greater_ import greater_
 from .greater_equal import greater_equal_
 from .grid_sampler_3d import grid_sampler_3d
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
@@ -152,6 +153,7 @@ from .gru import gru, gru_data
 from .gt_scalar_ import gt_scalar_
 from .gt_tensor_ import gt_tensor_
 from .hadamard_transform import hadamard_transform
+from .hash_tensor import hash_tensor
 from .histc import histc
 from .index import index
 from .index_put import index_put, index_put_
@@ -168,6 +170,7 @@ from .ldexp_ import ldexp_
 from .lgamma_ import lgamma, lgamma_
 from .lift_fresh import lift_fresh
 from .linalg_cholesky import linalg_cholesky
+from .linalg_inv_ex import linalg_inv_ex
 from .linalg_ldl_factor import ldl_factor
 from .linalg_ldl_factor_ex import ldl_factor_ex
 from .linalg_lstsq import linalg_lstsq
@@ -258,6 +261,7 @@ from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_multigammaln import special_multigammaln
 from .special_round import special_round
 from .special_round_out import special_round_out
+from .special_scaled_modified_bessel_k0 import special_scaled_modified_bessel_k0
 from .special_shifted_chebyshev_polynomial_w import (
     special_shifted_chebyshev_polynomial_w,
 )
@@ -266,6 +270,7 @@ from .tanh import tanh
 from .to_copy import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 from .triangular_solve import triangular_solve, triangular_solve_out
+from .triplet_margin_loss import triplet_margin_loss
 from .unique import _unique2
 from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from .upsample_linear1d import upsample_linear1d
@@ -434,6 +439,7 @@ __all__ = [
     "full",
     "full_like",
     "gcd_",
+    "greater_",
     "greater_equal_",
     "grid_sampler_3d",
     "group_norm",
@@ -443,6 +449,7 @@ __all__ = [
     "gt_scalar_",
     "gt_tensor_",
     "hadamard_transform",
+    "hash_tensor",
     "histc",
     "index",
     "index_put",
@@ -466,6 +473,7 @@ __all__ = [
     "lgamma_",
     "lift_fresh",
     "linalg_cholesky",
+    "linalg_inv_ex",
     "linalg_lstsq",
     "linalg_matrix_exp",
     "linalg_matrix_exp_out",
@@ -558,6 +566,7 @@ __all__ = [
     "special_multigammaln",
     "special_round",
     "special_round_out",
+    "special_scaled_modified_bessel_k0",
     "special_shifted_chebyshev_polynomial_w",
     "standard_gamma_grad",
     "tanh",
@@ -565,6 +574,7 @@ __all__ = [
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
+    "triplet_margin_loss",
     "upsample_linear1d",
     "upsample_nearest2d",
     "weight_int8pack_mm",
