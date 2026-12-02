@@ -4055,7 +4055,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.5'
+  - alpha: '5.5.0'
 - id: conv_tbc
   description: Applies a 1D convolution over an input with time-batch-channel (T,
     B, C) layout.
