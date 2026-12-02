@@ -154,6 +154,7 @@ from .gt_tensor_ import gt_tensor_
 from .hadamard_transform import hadamard_transform
 from .histc import histc
 from .index import index
+from .index_add import index_add, index_add_
 from .index_put import index_put, index_put_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
@@ -445,6 +446,8 @@ __all__ = [
     "hadamard_transform",
     "histc",
     "index",
+    "index_add",
+    "index_add_",
     "index_put",
     "index_put_",
     "index_reduce",
