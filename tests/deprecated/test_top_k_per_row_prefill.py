@@ -25,7 +25,6 @@ Test shapes match DeepSeek V4 production config:
     - num_rows=32/64/2048: prefill batch sizes
 """
 
-
 import pytest
 import torch
 
