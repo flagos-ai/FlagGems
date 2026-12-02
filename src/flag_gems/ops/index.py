@@ -426,10 +426,13 @@ def generate_index_linearized_kernel(
 ):
     """Generate a kernel for contiguous input with adjacent tensor indices."""
 
-    indexed_dims = [int(dim) for dim in inp_shape[start_dim : start_dim + indices_len]]
-    indexed_volume = _volume(indexed_dims)
+    # Indexed dims are runtime args (D0..Dk-1), so one generated kernel serves every size of
+    # the indexed dims (e.g. hidden_states[idx] for any number of tokens); only the suffix
+    # size stays a compile-time constant.
+    dim_names = [f"D{i}" for i in range(indices_len)]
+    indexed_volume = " * ".join([f"{dim_names[0]}.to(tl.int64)", *dim_names[1:]])
     indexed_strides = [
-        _volume(indexed_dims[pos + 1 :]) for pos in range(len(indexed_dims))
+        " * ".join(dim_names[pos + 1 :]) or "1" for pos in range(indices_len)
     ]
     suffix_size = _volume(inp_shape[start_dim + indices_len :])
 
@@ -442,7 +445,7 @@ def generate_index_linearized_kernel(
         code.writeline("warmup=5,")
         code.writeline("rep=10,")
     code.writeline(")")
-    code.writeline("@triton.jit")
+    code.writeline(f"@triton.jit(do_not_specialize={dim_names!r})")
     code.writeline(f"def {kernel_name}(")
     with code.indent():
         args = ["input_ptr,"]
@@ -451,6 +454,9 @@ def generate_index_linearized_kernel(
             "out_ptr,",
             "M,",
             "N,",
+        ]
+        args += [f"{d}," for d in dim_names]
+        args += [
             "BLOCK_SIZE0: tl.constexpr,",
             "BLOCK_SIZE1: tl.constexpr,",
             "INT32_OFFSET: tl.constexpr,",
@@ -481,7 +487,7 @@ def generate_index_linearized_kernel(
         code.writeline("index_mask = index_offsets < M")
         code.newline()
 
-        for i, dim in enumerate(indexed_dims):
+        for i, dim in enumerate(dim_names):
             code.writeline(
                 f"raw{i} = tl.load(indices{i}_ptr + index_offsets, mask=index_mask, other=0)"
             )
@@ -495,7 +501,7 @@ def generate_index_linearized_kernel(
 
         linear_terms = [f"idx{i} * {indexed_strides[i]}" for i in range(indices_len)]
         valid_terms = [
-            f"(idx{i} >= 0) & (idx{i} < {indexed_dims[i]})" for i in range(indices_len)
+            f"(idx{i} >= 0) & (idx{i} < {dim_names[i]})" for i in range(indices_len)
         ]
         code.writeline(f"linear_index = {' + '.join(linear_terms)}")
         code.writeline(f"valid_index = {' & '.join(valid_terms)}")
@@ -504,7 +510,7 @@ def generate_index_linearized_kernel(
         code.writeline("src_offsets = (")
         with code.indent():
             code.writeline(
-                f"(pid_p * {indexed_volume} + linear_index[:, None]) * {suffix_size}"
+                f"(pid_p * ({indexed_volume}) + linear_index[:, None]) * {suffix_size}"
             )
             code.writeline("+ suffix_offsets[None, :]")
         code.writeline(")")
@@ -535,19 +541,15 @@ def generate_index_linearized_wrapper(
     kernel_name: str,
     code: IndentedBuffer,
 ):
-    prefix_size = _volume(inp_shape[:start_dim])
     suffix_size = _volume(inp_shape[start_dim + indices_len :])
-    # raw + dim stays below 2**31 only for indexed dims < 2**30.
-    int32_dims_ok = all(
-        2 * int(dim) <= 2**31 - 1
-        for dim in inp_shape[start_dim : start_dim + indices_len]
-    )
+    end_dim = start_dim + indices_len
 
     code.writeline(f"def {wrapper_name}(input, start_dim, indices, out):")
     with code.indent():
         code.writeline("M = indices[0].numel()")
-        code.writeline(f"P = {prefix_size}")
+        code.writeline(f"P = volume(input.shape[:{start_dim}])")
         code.writeline(f"N = {suffix_size}")
+        code.writeline(f"indexed_dims = input.shape[{start_dim}:{end_dim}]")
         code.newline()
         # Match the kernel axes: prefix, flattened index elements, suffix.
         code.writeline("grid = lambda meta: (")
@@ -557,22 +559,21 @@ def generate_index_linearized_wrapper(
             code.writeline("triton.cdiv(N, meta['BLOCK_SIZE1']),")
         code.writeline(")")
         code.newline()
-        # int32 offsets are safe only when every provable bound stays
-        # within int32: element ranges of input, indices and out.
-        if int32_dims_ok:
-            code.writeline(
-                "int32_offset = can_use_int32_index(input) "
-                "and all(can_use_int32_index(i) for i in indices) "
-                "and can_use_int32_index(out)"
-            )
-        else:
-            code.writeline("int32_offset = False")
+        # Check the live shape because the wrapper can be reused. Include the
+        # raw + dim expression used to normalize negative indices.
+        code.writeline(
+            "int32_offset = all(2 * dim <= 2**31 - 1 for dim in indexed_dims) "
+            "and can_use_int32_index(input) "
+            "and all(can_use_int32_index(i) for i in indices) "
+            "and can_use_int32_index(out)"
+        )
         code.newline()
         code.writeline(f"{kernel_name}[grid](")
         with code.indent():
             args = ["input,"]
             args += [f"indices[{i}]," for i in range(indices_len)]
             args += ["out,", "M,", "N,"]
+            args += [f"input.shape[{start_dim + i}]," for i in range(indices_len)]
             code.writelines(args)
             code.writeline("INT32_OFFSET=int32_offset,")
         code.writeline(")")
@@ -656,13 +657,14 @@ class LinearizedAdjacentIndexFunction:
 
     def arg_key(self, *args, **kwargs):
         inp, start_dim, tensor_indices = args[0], int(args[1]), args[2]
-        inp_shape = "_".join(str(int(dim)) for dim in inp.shape)
         indices_len = len(tensor_indices)
         index_len = int(tensor_indices[0].numel()) if tensor_indices else 0
         suffix_size = _volume(inp.shape[start_dim + indices_len :])
         index_bucket, suffix_bucket = _shape_bucket(index_len, suffix_size)
+        # the generated code depends on the rank, start_dim, number of index tensors and
+        # the exact suffix size only (indexed dims / prefix are runtime arguments)
         return (
-            f"inp_shape_{inp_shape}_start_dim_{start_dim}_"
+            f"rank_{inp.dim()}_suffix_{suffix_size}_start_dim_{start_dim}_"
             f"indices_len_{indices_len}_"
             f"dtype_{str(inp.dtype).replace('.', '_')}_"
             f"m_{index_bucket}_n_{suffix_bucket}"

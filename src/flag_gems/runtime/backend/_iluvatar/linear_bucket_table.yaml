@@ -1,0 +1,61 @@
+# Iluvatar BI-V150: fixed linear_kernel configs for decode-sized GEMMs, (N, K) -> M buckets,
+# picked offline (ilu_linear_sweep.py). An M uses the smallest bucket >= M; M above the
+# largest bucket and other shapes keep the libtuner path.
+# Fields: max_m, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages
+shapes:
+  - N: 2048
+    K: 2048
+    buckets:
+      - [8, 16, 64, 128, 4, 2]  # x2.02 vs libtuner
+      - [16, 16, 64, 128, 4, 2]  # x2.98 vs libtuner
+      - [32, 32, 64, 128, 8, 2]  # x2.22 vs libtuner
+      - [48, 64, 64, 128, 8, 2]  # x1.97 vs libtuner
+      - [64, 64, 64, 128, 8, 2]  # x1.96 vs libtuner
+      - [96, 128, 128, 128, 16, 2]  # x1.08 vs libtuner
+      - [128, 128, 128, 128, 16, 2]  # x1.08 vs libtuner
+      - [256, 128, 128, 64, 16, 2]  # x1.02 vs libtuner
+      - [512, 128, 128, 32, 8, 2]  # x0.99 vs libtuner
+  - N: 2048
+    K: 6144
+    buckets:
+      - [8, 16, 32, 128, 4, 2]  # x1.92 vs libtuner
+      - [16, 16, 32, 128, 4, 2]  # x1.93 vs libtuner
+      - [32, 32, 64, 128, 8, 2]  # x2.06 vs libtuner
+      - [48, 64, 64, 128, 8, 2]  # x1.49 vs libtuner
+      - [64, 64, 64, 128, 8, 2]  # x1.50 vs libtuner
+      - [96, 128, 128, 128, 16, 2]  # x1.10 vs libtuner
+      - [128, 128, 128, 128, 16, 2]  # x1.10 vs libtuner
+      - [256, 128, 128, 64, 8, 2]  # x1.00 vs libtuner
+  - N: 2560
+    K: 2048
+    buckets:
+      - [8, 16, 64, 128, 4, 2]  # x1.49 vs libtuner
+      - [16, 16, 64, 128, 4, 2]  # x1.46 vs libtuner
+      - [32, 32, 64, 64, 4, 2]  # x1.70 vs libtuner
+      - [48, 64, 128, 64, 8, 2]  # x1.79 vs libtuner
+      - [64, 64, 128, 64, 8, 2]  # x1.79 vs libtuner
+      - [96, 128, 128, 64, 16, 2]  # x1.00 vs libtuner
+      - [128, 128, 128, 64, 16, 2]  # x1.00 vs libtuner
+      - [256, 128, 128, 32, 16, 2]  # x1.14 vs libtuner
+      - [512, 128, 128, 64, 16, 2]  # x1.23 vs libtuner
+  - N: 12288
+    K: 2048
+    buckets:
+      - [8, 16, 128, 128, 8, 1]  # x1.08 vs libtuner
+      - [16, 16, 128, 128, 8, 1]  # x1.15 vs libtuner
+      - [32, 32, 128, 64, 16, 1]  # x1.00 vs libtuner
+      - [48, 64, 256, 32, 4, 2]  # x1.07 vs libtuner
+      - [64, 64, 256, 32, 4, 2]  # x1.06 vs libtuner
+      - [96, 128, 128, 64, 8, 2]  # x1.00 vs libtuner
+      - [128, 128, 128, 64, 8, 2]  # x0.98 vs libtuner
+      - [256, 128, 128, 32, 8, 2]  # x1.03 vs libtuner
+  - N: 130560
+    K: 2048
+    buckets:
+      - [8, 16, 256, 64, 4, 1]  # x1.03 vs libtuner
+      - [16, 16, 128, 64, 4, 1]  # x1.10 vs libtuner
+      - [32, 32, 128, 64, 8, 1]  # x1.03 vs libtuner
+      - [48, 64, 256, 32, 4, 2]  # x1.11 vs libtuner
+      - [64, 64, 256, 32, 4, 2]  # x1.12 vs libtuner
+      - [96, 128, 256, 32, 8, 2]  # x1.03 vs libtuner
+      - [128, 128, 256, 32, 8, 2]  # x1.05 vs libtuner

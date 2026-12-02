@@ -5,10 +5,12 @@ import copy
 import logging
 import os
 from functools import lru_cache
+from pathlib import Path
 
 import torch
 import triton
 import triton.language as tl
+import yaml
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
@@ -1256,6 +1258,212 @@ def _dispatch_mm(
     return mm_kernel, split, pack
 
 
+@triton.jit
+def _mm_nt_bucket_kernel(
+    A,
+    B,
+    C,
+    M,
+    N,
+    K,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    grid_m = tl.cdiv(M, BLOCK_M)
+    grid_n = tl.cdiv(N, BLOCK_N)
+
+    width = GROUP_M * grid_n
+    group_id = pid // width
+    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+    pid_m = group_id * GROUP_M + pid % group_size
+    pid_n = pid % width // group_size
+
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if EVEN_M:
+        ram = tl.max_contiguous(tl.multiple_of(rm, BLOCK_M), BLOCK_M)
+    else:
+        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
+    if EVEN_N:
+        rbn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_N), BLOCK_N)
+    else:
+        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
+
+    rk = tl.arange(0, BLOCK_K)
+    a_ptrs = A + ram[:, None] * K + rk[None, :]
+    b_ptrs = B + rk[:, None] + rbn[None, :] * K
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+    for k in range(0, tl.cdiv(K, BLOCK_K)):
+        if EVEN_K:
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+        else:
+            k_remaining = K - k * BLOCK_K
+            a = tl.load(a_ptrs, mask=rk[None, :] < k_remaining, other=0.0)
+            b = tl.load(b_ptrs, mask=rk[:, None] < k_remaining, other=0.0)
+        if a.dtype != b.dtype:
+            a = a.to(C.dtype.element_ty)
+            b = b.to(C.dtype.element_ty)
+        acc = tl.dot(a, b, acc, out_dtype=tl.float32, allow_tf32=False)
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K
+
+    c_ptrs = C + rm[:, None] * N + rn[None, :]
+    result = acc.to(C.dtype.element_ty)
+    if EVEN_M and EVEN_N:
+        tl.store(c_ptrs, result)
+    else:
+        tl.store(c_ptrs, result, mask=(rm < M)[:, None] & (rn < N)[None, :])
+
+
+@triton.jit
+def _mm_nt_bucket_splitk_partial(
+    A,
+    B,
+    P,
+    M,
+    N,
+    K,
+    K_PER_SPLIT,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    """Split-K variant of mm_kernel_nt for small M: program (mn, k) computes the K slice
+    [k * K_PER_SPLIT, (k + 1) * K_PER_SPLIT) and writes fp32 partials P[k]. K_PER_SPLIT
+    must be a multiple of BLOCK_K, so the main loop keeps the mask-free form."""
+    pid_mn = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    grid_n = tl.cdiv(N, BLOCK_N)
+    pid_m = pid_mn // grid_n
+    pid_n = pid_mn % grid_n
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if EVEN_M:
+        ram = tl.max_contiguous(tl.multiple_of(rm, BLOCK_M), BLOCK_M)
+    else:
+        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
+    if EVEN_N:
+        rbn = tl.max_contiguous(tl.multiple_of(rn, BLOCK_N), BLOCK_N)
+    else:
+        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
+    rk = pid_k * K_PER_SPLIT + tl.arange(0, BLOCK_K)
+    a_ptrs = A + ram[:, None] * K + rk[None, :]
+    b_ptrs = B + rk[:, None] + rbn[None, :] * K
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for _ in range(0, K_PER_SPLIT // BLOCK_K):
+        a = tl.load(a_ptrs)
+        b = tl.load(b_ptrs)
+        acc = tl.dot(a, b, acc, out_dtype=tl.float32, allow_tf32=False)
+        a_ptrs += BLOCK_K
+        b_ptrs += BLOCK_K
+    p_ptrs = P + pid_k.to(tl.int64) * M * N + rm[:, None] * N + rn[None, :]
+    if EVEN_M and EVEN_N:
+        tl.store(p_ptrs, acc)
+    else:
+        tl.store(p_ptrs, acc, mask=(rm < M)[:, None] & (rn < N)[None, :])
+
+
+@lru_cache(maxsize=1)
+def _load_mm_nt_table():
+    path = Path(__file__).resolve().parents[1] / "mm_nt_bucket_table.yaml"
+    try:
+        with path.open(encoding="utf-8") as table_file:
+            table = yaml.safe_load(table_file)
+    except FileNotFoundError:
+        return {}, {}
+    shapes = {
+        tuple(map(int, shape.split(","))): entry
+        for shape, entry in table["shapes"].items()
+    }
+    return table["configs"], shapes
+
+
+@lru_cache(maxsize=None)
+def _mm_nt_fixed_kernel(config_name):
+    # A separate LibEntry keeps compile options from sharing a kernel cache entry.
+    configs, _ = _load_mm_nt_table()
+    entry = configs[config_name]
+    config = triton.Config(
+        {
+            "BLOCK_M": entry["BLOCK_M"],
+            "BLOCK_N": entry["BLOCK_N"],
+            "BLOCK_K": entry["BLOCK_K"],
+            "pipeline": entry["pipeline"],
+            "scenario": entry["scenario"],
+        },
+        num_warps=entry["num_warps"],
+        num_stages=entry["num_stages"],
+    )
+    heuristics = {
+        "EVEN_M": lambda args: args["M"] % args["BLOCK_M"] == 0,
+        "EVEN_N": lambda args: args["N"] % args["BLOCK_N"] == 0,
+    }
+    if entry.get("SPLIT_K", 1) > 1:
+        kernel = _mm_nt_bucket_splitk_partial
+    else:
+        kernel = _mm_nt_bucket_kernel
+        heuristics["EVEN_K"] = lambda args: args["K"] % args["BLOCK_K"] == 0
+    kernel = triton.heuristics(heuristics)(kernel)
+    return libentry()(triton.autotune(configs=[config], key=[])(kernel))
+
+
+def _try_table_mm_nt(a, b, out):
+    """Launch an offline-tuned MetaX kernel for registered dense NT shapes."""
+    m, k = a.shape
+    n = b.shape[1]
+    if (
+        os.environ.get("FLAGGEMS_METAX_MM_NT_TABLE", "1").lower() in ("0", "false")
+        or not (m and n and k)
+        or a.dtype not in (torch.float16, torch.bfloat16)
+        or not (a.dtype == b.dtype == out.dtype)
+        or a.stride() != (k, 1)
+        or b.stride() != (1, k)
+        or out.stride() != (n, 1)
+        or max(m * k, k * n, m * n) >= 2**31
+    ):
+        return False
+
+    configs, shapes = _load_mm_nt_table()
+    shape = shapes.get((n, k))
+    if shape is None or m < shape["min_m"]:
+        return False
+    if not all(t.data_ptr() % _VECTOR_ALIGNMENT_BYTES == 0 for t in (a, b, out)):
+        return False
+    buckets = shape["buckets"]
+    name = next((name for limit, name in buckets if m <= limit), buckets[-1][1])
+    config = configs[name]
+    split_k = config.get("SPLIT_K", 1)
+    if k % (split_k * config["BLOCK_K"]):
+        return False
+
+    tiles = triton.cdiv(m, config["BLOCK_M"]) * triton.cdiv(n, config["BLOCK_N"])
+    kernel = _mm_nt_fixed_kernel(name)
+    with torch_device_fn.device(a.device):
+        if split_k > 1:
+            partials = torch.empty(
+                (split_k, m, n), device=a.device, dtype=torch.float32
+            )
+            kernel[(tiles, split_k)](a, b, partials, m, n, k, k // split_k)
+            # Match the table's fixed launch and skip reduction autotuning.
+            reduce = mm_kernel_splitk_reduce.jit_function
+            reduce[(triton.cdiv(m * n, 1024),)](
+                partials, out, n, m * n, n, 1, SPLIT_K=split_k, BLOCK=1024, num_warps=4
+            )
+        else:
+            kernel[(tiles,)](a, b, out, m, n, k, GROUP_M=8)
+    return True
+
+
 def mm(a, b, *, out=None):
     logger.debug("GEMS METAX MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
@@ -1268,6 +1476,8 @@ def mm(a, b, *, out=None):
     with torch_device_fn.device(a.device):
         if not m or not n or not k:
             out.zero_()
+            return out
+        if _try_table_mm_nt(a, b, out):
             return out
         if n == 1:
             mv(a, b[:, 0], out=out[:, 0])

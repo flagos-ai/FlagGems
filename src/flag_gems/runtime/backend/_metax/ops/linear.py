@@ -29,6 +29,8 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
+from .mm import _try_table_mm_nt
+
 logger = logging.getLogger(__name__)
 
 
@@ -280,6 +282,10 @@ def linear(input, weight, bias=None):
 
     # Allocate output
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
+
+    if bias is None and _try_table_mm_nt(input_flat, weight.t(), output):
+        output = output.view(*batch_dims, N)
+        return output.squeeze(0) if single_1d else output
 
     # Launch kernel
     grid = lambda META: (
