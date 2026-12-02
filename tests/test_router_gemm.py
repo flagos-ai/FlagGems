@@ -82,15 +82,33 @@ def test_router_gemm_unaligned_base(unaligned, dtype):
 
 @pytest.mark.router_gemm
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "mthreads", reason="MThreads direct weight loads"
+    flag_gems.vendor_name != "mthreads", reason="MThreads lazy negative view handling"
 )
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)
-def test_router_gemm_negative_weight_view(dtype):
-    m, n, k = 16, 256, 2048
+@pytest.mark.parametrize("n", (8, 256), ids=("fallback", "optimized"))
+@pytest.mark.parametrize("b_column_major", (False, True), ids=("nn", "nt"))
+@pytest.mark.parametrize(
+    "negative_x, negative_weight",
+    [(True, False), (False, True), (True, True)],
+    ids=("input", "weight", "both"),
+)
+def test_router_gemm_negative_views(
+    dtype, n, b_column_major, negative_x, negative_weight
+):
+    m, k = 16, 2048
     device = flag_gems.device
     x = torch.randn((m, k), device=device, dtype=dtype)
-    weight = torch.randn((n, k), device=device, dtype=dtype)
+    weight = (
+        torch.randn((n, k), device=device, dtype=dtype)
+        if b_column_major
+        else torch.randn((k, n), device=device, dtype=dtype).t()
+    )
 
-    reference = -(utils.to_reference(x, True) @ utils.to_reference(weight, True).t())
-    actual = flag_gems.router_gemm(x, torch._neg_view(weight))
+    reference = utils.to_reference(x, True) @ utils.to_reference(weight, True).t()
+    if negative_x != negative_weight:
+        reference = -reference
+    actual = flag_gems.router_gemm(
+        torch._neg_view(x) if negative_x else x,
+        torch._neg_view(weight) if negative_weight else weight,
+    )
     utils.gems_assert_close(actual, reference, torch.float32, reduce_dim=k)

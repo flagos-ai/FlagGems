@@ -20,7 +20,6 @@ import torch
 import flag_gems
 
 from . import base, consts
-from .gemm_shapes import CORE_SHAPES, gemm_layouts
 
 ROUTER_GEMM_SHAPES = [
     (1, 8, 4096),
@@ -42,45 +41,20 @@ def torch_router_gemm(x, weight):
 
 class RouterGemmBenchmark(base.Benchmark):
     DEFAULT_METRICS = consts.DEFAULT_METRICS[:] + ["tflops"]
-    DEFAULT_SHAPES = ROUTER_GEMM_SHAPES
-    DEFAULT_SHAPE_FILES = CORE_SHAPES
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.shape_desc = "M, N, K"
 
     def set_shapes(self, shape_file_path=None):
-        if flag_gems.vendor_name == "mthreads":
-            super().set_shapes(shape_file_path or CORE_SHAPES)
-            shapes = []
-            for shape in self.shapes:
-                if len(shape) == 4 and shape[0] == 1:
-                    shape = shape[1:]
-                if len(shape) != 3:
-                    raise ValueError(
-                        "router_gemm requires (M, N, K) or (1, M, N, K) shapes"
-                    )
-                shapes.append(shape)
-            self.shapes = shapes
-        else:
-            self.shapes = ROUTER_GEMM_SHAPES[:]
+        self.shapes = ROUTER_GEMM_SHAPES[:]
         self.shape_desc = "M, N, K"
 
     def get_input_iter(self, dtype) -> Generator:
         for m, n, k in self.shapes:
-            layouts = (
-                gemm_layouts(self.op_name, (m, n, k))
-                if flag_gems.vendor_name == "mthreads"
-                else (True,)
-            )
-            for column_major in layouts:
-                x = torch.randn((m, k), dtype=dtype, device=self.device)
-                weight = (
-                    torch.randn((n, k), dtype=dtype, device=self.device)
-                    if column_major
-                    else torch.randn((k, n), dtype=dtype, device=self.device).t()
-                )
-                yield x, weight
+            x = torch.randn((m, k), dtype=dtype, device=self.device)
+            weight = torch.randn((n, k), dtype=dtype, device=self.device)
+            yield x, weight
 
     def get_tflops(self, op, *args, **kwargs):
         x, weight = args[0], args[1]
