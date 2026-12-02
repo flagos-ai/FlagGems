@@ -2,14 +2,18 @@ import torch
 import pytest
 from flag_gems.ops.iluvatar import flash_mla
 
-@pytest.mark.iluvatar
-def test_flash_mla():
-    torch.manual_seed(0)
-    q = torch.randn(1024, 128, device="iluvatar", dtype=torch.float16)
-    k = torch.randn(1024, 128, device="iluvatar", dtype=torch.float16)
-    v = torch.randn(1024, 128, device="iluvatar", dtype=torch.float16)
-    block_table = torch.arange(1024, device="iluvatar", dtype=torch.int32)
-    seq_len = torch.tensor([1024], device="iluvatar", dtype=torch.int32)
-    scale = 1.0 / (128 ** 0.5)
-    out = flash_mla(q, k, v, block_table, seq_len, scale)
-    assert out.shape == q.shape
+@pytest.mark.parametrize("causal", [True, False])
+def test_flash_mla(causal):
+    B, H, S, D = 2, 4, 32, 64
+    q = torch.randn(B, H, S, D, dtype=torch.float32)
+    k = torch.randn(B, H, S, D, dtype=torch.float32)
+    v = torch.randn(B, H, S, D, dtype=torch.float32)
+    softmax_scale = 1.0 / (D ** 0.5)
+    res = flash_mla(q, k, v, softmax_scale, causal)
+    attn = torch.matmul(q, k.transpose(-1, -2)) * softmax_scale
+    if causal:
+        mask = torch.triu(torch.ones_like(attn), diagonal=1).bool()
+        attn.masked_fill_(mask, -1e9)
+    attn = torch.softmax(attn, -1)
+    ref = torch.matmul(attn, v)
+    assert torch.allclose(res, ref, atol=1e-3)

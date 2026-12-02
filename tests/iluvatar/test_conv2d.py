@@ -2,12 +2,16 @@ import torch
 import pytest
 from flag_gems.ops.iluvatar import conv2d
 
-@pytest.mark.iluvatar
-def test_conv2d():
-    torch.manual_seed(0)
-    x = torch.randn(2, 16, 32, 32, device="iluvatar", dtype=torch.float16)
-    w = torch.randn(32, 16, 3, 3, device="iluvatar", dtype=torch.float16)
-    bias = torch.randn(32, device="iluvatar", dtype=torch.float16)
-    ref = torch.nn.functional.conv2d(x, w, bias, stride=[1,1], padding=[1,1], dilation=[1,1], groups=1)
-    res = conv2d(x, w, bias, stride=[1,1], padding=[1,1], dilation=[1,1], groups=1)
-    torch.testing.assert_close(res, ref, atol=1e-2, rtol=1e-2)
+@pytest.mark.parametrize("stride,padding,dilation,groups", [
+    ([1,1], [0,0], [1,1], 1),
+    ([2,2], [1,1], [1,1], 1),
+])
+def test_conv2d(stride, padding, dilation, groups):
+    N, C, H, W = 2, 4, 16, 16
+    OC = 8
+    x = torch.randn(N, C, H, W, dtype=torch.float32)
+    w = torch.randn(OC, C // groups, 3, 3, dtype=torch.float32)
+    bias = torch.randn(OC, dtype=torch.float32)
+    out_ref = torch.conv2d(x, w, bias, stride, padding, dilation, groups)
+    out = conv2d(x, w, bias, stride, padding, dilation, groups)
+    assert torch.allclose(out, out_ref, atol=1e-3)
