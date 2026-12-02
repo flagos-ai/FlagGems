@@ -202,3 +202,70 @@ def test__index_put_impl__error_all_none(dtype):
 
     with pytest.raises(ValueError):
         flag_gems._index_put_impl_(inp, indices, values, accumulate=False, unsafe=False)
+
+
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("accumulate", [False, True])
+def test__index_put_impl__mixed_none_indices(dtype, accumulate):
+    """Regression test for #10762: mixed None (full-slice) and tensor indices."""
+    device = flag_gems.device
+
+    # 2D leading None: x[:, ids] = scalar / 1D / 2D
+    ids = torch.tensor([1, 4], dtype=torch.int64, device=device)
+    for values in (
+        torch.tensor(0.0, dtype=dtype, device=device),
+        torch.tensor([2.0, -3.0], dtype=dtype, device=device),
+        torch.randn((3, 2), dtype=dtype, device=device),
+    ):
+        inp = torch.full((3, 5), 1.25, dtype=dtype, device=device)
+        ref_inp = utils.to_reference(inp, upcast=accumulate)
+        ref_ids = utils.to_reference(ids)
+        ref_values = utils.to_reference(values, upcast=accumulate)
+        torch.ops.aten._index_put_impl_.default(
+            ref_inp, [None, ref_ids], ref_values, accumulate, False
+        )
+        flag_gems._index_put_impl_(
+            inp, [None, ids], values, accumulate=accumulate, unsafe=False
+        )
+        utils.gems_assert_close(inp, ref_inp, dtype)
+
+    # 3D interior tensor index: x[:, ids, :] = scalar (Mamba state clearing pattern)
+    inp_3d = torch.randn((4, 6, 8), dtype=dtype, device=device)
+    ref_3d = utils.to_reference(inp_3d, upcast=accumulate)
+    val_0 = torch.tensor(0.0, dtype=dtype, device=device)
+    torch.ops.aten._index_put_impl_.default(
+        ref_3d, [None, utils.to_reference(ids), None], utils.to_reference(val_0, upcast=accumulate), accumulate, False
+    )
+    flag_gems._index_put_impl_(
+        inp_3d, [None, ids, None], val_0, accumulate=accumulate, unsafe=False
+    )
+    utils.gems_assert_close(inp_3d, ref_3d, dtype)
+
+    # 3D non-contiguous tensor indices: x[i0, :, i2] = scalar
+    i0 = torch.tensor([0, 2], dtype=torch.int64, device=device)
+    inp_nc = torch.randn((4, 6, 5), dtype=dtype, device=device)
+    ref_nc = utils.to_reference(inp_nc, upcast=accumulate)
+    torch.ops.aten._index_put_impl_.default(
+        ref_nc,
+        [utils.to_reference(i0), None, utils.to_reference(ids)],
+        utils.to_reference(val_0, upcast=accumulate),
+        accumulate,
+        False,
+    )
+    flag_gems._index_put_impl_(
+        inp_nc, [i0, None, ids], val_0, accumulate=accumulate, unsafe=False
+    )
+    utils.gems_assert_close(inp_nc, ref_nc, dtype)
+
+    # 2D mixed None + bool mask: x[:, mask] = scalar
+    mask = torch.tensor([False, True, False, False, True], dtype=torch.bool, device=device)
+    inp_m = torch.randn((3, 5), dtype=dtype, device=device)
+    ref_m = utils.to_reference(inp_m, upcast=accumulate)
+    torch.ops.aten._index_put_impl_.default(
+        ref_m, [None, utils.to_reference(mask)], utils.to_reference(val_0, upcast=accumulate), accumulate, False
+    )
+    flag_gems._index_put_impl_(
+        inp_m, [None, mask], val_0, accumulate=accumulate, unsafe=False
+    )
+    utils.gems_assert_close(inp_m, ref_m, dtype)
