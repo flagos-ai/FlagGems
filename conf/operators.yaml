@@ -23185,6 +23185,20 @@ ops:
   - BLAS
   stages:
   - beta: '5.3'
+- id: tril_backward
+  description: |
+    The backward computation of `tril()`, keeping the incoming gradient inside
+    the band the forward kept. ATen has no `tril_backward` schema, so this is
+    reached through the autograd of the forward operator.
+  for:
+    - tril_backward
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.5.0'
 - id: tril_indices
   description: Returns the row and column coordinates of the lower-triangular part
     of a `row` by `col` matrix in row-major order.
