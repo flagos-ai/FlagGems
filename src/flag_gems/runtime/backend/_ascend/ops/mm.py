@@ -462,15 +462,24 @@ def _mm_materialize_broadcast(x):
 
 @triton.jit
 def _mm_pack_wide_panels_kernel(
-    B, P, N: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr
+    B,
+    P,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    panel_start=0,
+    PANEL_COUNT: tl.constexpr = None,
 ):
-    pid = tl.program_id(0)
-    panel = pid // (K // BK)
-    block_k = pid % (K // BK)
-    k = block_k * BK + tl.arange(0, BK)
-    n = tl.arange(0, BN)
-    b = tl.load(B + k[:, None] * N + panel * BN + n[None, :])
-    tl.store(P + panel * K * BN + k[:, None] * BN + n[None, :], b)
+    panel_count = N // BN if PANEL_COUNT is None else PANEL_COUNT
+    first_panel = 0 if PANEL_COUNT is None else panel_start
+    for pid in range(tl.program_id(0), panel_count * (K // BK), tl.num_programs(0)):
+        panel = pid // (K // BK)
+        block_k = pid % (K // BK)
+        k = block_k * BK + tl.arange(0, BK)
+        n = tl.arange(0, BN)
+        b = tl.load(B + k[:, None] * N + (first_panel + panel) * BN + n[None, :])
+        tl.store(P + panel * K * BN + k[:, None] * BN + n[None, :], b)
 
 
 @triton.jit
