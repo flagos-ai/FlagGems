@@ -3473,7 +3473,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: '5.5'
+  - alpha: '5.5.0'
 - id: cholesky_solve_helper
   description: 'Solves a positive-definite linear system using its lower- or upper-triangular
 
