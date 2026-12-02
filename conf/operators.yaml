@@ -24890,6 +24890,19 @@ ops:
   - Tensor
   stages:
   - stable: '5.0'
+- id: zero_backward_
+  description: |
+    The backward computation of `zero_()`.
+    The result does not depend on the input, so the gradient is identically zero.
+  for:
+  - zero_backward_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5.0'
 - id: zero_out
   description: Fills tensor with zeros but assign the output to the `out` tensor.
   for:
