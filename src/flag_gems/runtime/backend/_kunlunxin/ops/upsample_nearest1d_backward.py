@@ -13,10 +13,18 @@
 # limitations under the License.
 """Kunlunxin copy of the generic module.
 
-The element loops are unrolled at trace time; a runtime ``range`` does not compile
-for these kernels on this backend.  Dense (N, C, W) float operands take a flat
-kernel whose runtime arguments are fixed in number; everything else takes the
-strided per-lane kernel.
+``_validate_args``, ``_as_float32`` and the ``start``/``end`` window derivation
+are intentionally duplicated from ``flag_gems.ops.upsample_nearest1d_backward``
+so both routes accept the same shapes and dtypes and raise the same errors.
+Everything below that is vendor-specific: the three affine fast paths (integer
+scale, ``1/r``, ``1.5``), the fp32 accumulation, and the split between a flat
+kernel for dense (N, C, W) float operands and a stride-addressed kernel for
+every other layout.
+
+The contributor loops are unrolled at trace time; a runtime ``range`` does not
+compile for the affine kernels on this backend.  The two general kernels keep a
+static unroll for the common narrow window, and switch to a runtime loop once
+the window is wider than ``_MAX_CONTRIBUTORS_UNROLL`` so the unroll stays bounded.
 """
 
 import logging
@@ -40,7 +48,7 @@ _MIN_BLOCK = 64
 _DENSE_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # Triton would specialize a runtime argument that equals 1 into a constant, so
 # these sizes stay ordinary runtime arguments.
-_DENSE_INT_ARGS = ("numel", "input_w", "output_w")
+_DENSE_INT_ARGS = ("numel", "input_w", "output_w", "max_contributors")
 
 # An integer backward scale s maps every grad_input[i] onto the fixed window
 # grad_output[i*s .. i*s + s), an affine lane index, so the loads stay contiguous.
@@ -48,6 +56,9 @@ _DENSE_INT_ARGS = ("numel", "input_w", "output_w")
 _INT_SCALE_DEFAULT_MAX = 16
 _RECIP_SCALE_MAX = 4
 _HALF_SCALE_MIN = 1 << 14
+# Upper bound on the statically unrolled contributor window.  Wider windows fall
+# back to a runtime loop so the compiled code does not grow with the scale.
+_MAX_CONTRIBUTORS_UNROLL = 16
 
 
 @triton.jit(do_not_specialize=["numel"])
@@ -143,6 +154,8 @@ def upsample_nearest1d_backward_dense_kernel(
     input_w,
     output_w,
     backward_scale,
+    max_contributors,
+    UNROLLED: tl.constexpr,
     MAX_CONTRIBUTORS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -157,15 +170,26 @@ def upsample_nearest1d_backward_dense_kernel(
     end = tl.ceil((input_x_f32 + 1.0) * backward_scale).to(tl.int32)
     start = tl.minimum(tl.maximum(start, 0), output_w)
     end = tl.minimum(tl.maximum(end, 0), output_w)
+    # Every output past input_w * scale clamps onto the last input index, so the
+    # last lane keeps the whole trailing tail rather than one scale-sized window.
+    end = tl.where(input_x == input_w - 1, output_w, end)
 
     accumulator = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-    for contributor in tl.static_range(MAX_CONTRIBUTORS):
-        output_x = start + contributor
-        contributor_mask = mask & (output_x < end)
-        # Clamped address: a masked-off lane still performs its access.
-        output_x_c = tl.minimum(output_x, output_w - 1)
-        value = tl.load(grad_output + plane * output_w + output_x_c)
-        accumulator += value.to(tl.float32) * contributor_mask.to(tl.float32)
+    if UNROLLED:
+        for contributor in tl.static_range(MAX_CONTRIBUTORS):
+            output_x = start + contributor
+            contributor_mask = mask & (output_x < end)
+            # Clamped address: a masked-off lane still performs its access.
+            output_x_c = tl.minimum(output_x, output_w - 1)
+            value = tl.load(grad_output + plane * output_w + output_x_c)
+            accumulator += value.to(tl.float32) * contributor_mask.to(tl.float32)
+    else:
+        for contributor in range(max_contributors):
+            output_x = start + contributor
+            contributor_mask = mask & (output_x < end)
+            output_x_c = tl.minimum(output_x, output_w - 1)
+            value = tl.load(grad_output + plane * output_w + output_x_c)
+            accumulator += value.to(tl.float32) * contributor_mask.to(tl.float32)
     tl.store(
         grad_input + offsets,
         accumulator.to(grad_input.dtype.element_ty),
@@ -173,7 +197,7 @@ def upsample_nearest1d_backward_dense_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["max_contributors"])
 def _upsample_nearest1d_backward_kernel(
     grad_output,
     grad_input,
@@ -188,9 +212,11 @@ def _upsample_nearest1d_backward_kernel(
     grad_input_stride_c,
     grad_input_stride_w,
     backward_scale,
+    max_contributors,
     BATCH: tl.constexpr,
     IS_FP64: tl.constexpr,
     IS_UINT8: tl.constexpr,
+    UNROLLED: tl.constexpr,
     MAX_CONTRIBUTORS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -211,18 +237,31 @@ def _upsample_nearest1d_backward_kernel(
     end = tl.ceil((input_x_f32 + 1.0) * backward_scale).to(tl.int32)
     start = tl.minimum(tl.maximum(start, 0), output_w)
     end = tl.minimum(tl.maximum(end, 0), output_w)
+    # Every output past input_w * scale clamps onto the last input index, so the
+    # last lane keeps the whole trailing tail rather than one scale-sized window.
+    end = tl.where(input_x == input_w - 1, output_w, end)
 
     accumulator = tl.zeros((BLOCK_SIZE,), dtype=acc_dtype)
     output_base = batch * grad_output_stride_n + channel * grad_output_stride_c
-    for contributor in tl.static_range(MAX_CONTRIBUTORS):
-        output_x = start + contributor
-        contributor_mask = mask & (output_x < end)
-        # Clamped address: a masked-off lane still performs its access.
-        output_x_c = tl.minimum(output_x, output_w - 1)
-        value = tl.load(
-            grad_output + output_base + output_x_c * grad_output_stride_w,
-        )
-        accumulator += value.to(acc_dtype) * contributor_mask.to(acc_dtype)
+    if UNROLLED:
+        for contributor in tl.static_range(MAX_CONTRIBUTORS):
+            output_x = start + contributor
+            contributor_mask = mask & (output_x < end)
+            # Clamped address: a masked-off lane still performs its access.
+            output_x_c = tl.minimum(output_x, output_w - 1)
+            value = tl.load(
+                grad_output + output_base + output_x_c * grad_output_stride_w,
+            )
+            accumulator += value.to(acc_dtype) * contributor_mask.to(acc_dtype)
+    else:
+        for contributor in range(max_contributors):
+            output_x = start + contributor
+            contributor_mask = mask & (output_x < end)
+            output_x_c = tl.minimum(output_x, output_w - 1)
+            value = tl.load(
+                grad_output + output_base + output_x_c * grad_output_stride_w,
+            )
+            accumulator += value.to(acc_dtype) * contributor_mask.to(acc_dtype)
     input_offset = (
         batch * grad_input_stride_n
         + channel * grad_input_stride_c
@@ -317,8 +356,21 @@ def _upsample_nearest1d_backward_impl(
         float(scales) if scales is not None and scales > 0.0 else output_w / input_w
     )
     # ceil(i*s) and ceil((i+1)*s) differ by at most ceil(s) contributors, and the
-    # [0, output_w] clamp can only shrink that difference.
-    max_contributors = min(output_w, max(1, math.ceil(backward_scale)))
+    # [0, output_w] clamp can only shrink that difference.  The last input index
+    # instead keeps every output past (input_w - 1) * s, so its window can be
+    # wider when output_w exceeds input_w * s.  The generic route keeps one spare
+    # iteration (ceil(s) + 1); that margin is redundant and only ever masked off,
+    # so it is dropped here to keep the unrolled loop exact.
+    max_contributors = min(
+        output_w,
+        max(
+            1,
+            math.ceil(backward_scale),
+            output_w - math.ceil((input_w - 1) * backward_scale),
+        ),
+    )
+    unrolled = max_contributors <= _MAX_CONTRIBUTORS_UNROLL
+    unroll_bound = max_contributors if unrolled else _MAX_CONTRIBUTORS_UNROLL
     numel = grad_input.numel()
     block_size = _block_for(numel, grad_output.dtype)
     with torch_device_fn.device(grad_output.device):
@@ -334,8 +386,7 @@ def _upsample_nearest1d_backward_impl(
                 int(backward_scale)
                 if backward_scale == int(backward_scale)
                 and 1 <= backward_scale <= _INT_SCALE_DEFAULT_MAX
-                and (input_w - 1) * int(backward_scale) + int(backward_scale)
-                <= output_w
+                and input_w * int(backward_scale) == output_w
                 else 0
             )
             recip_ratio = (
@@ -421,7 +472,9 @@ def _upsample_nearest1d_backward_impl(
                 input_w,
                 output_w,
                 backward_scale,
-                MAX_CONTRIBUTORS=max_contributors,
+                max_contributors,
+                UNROLLED=unrolled,
+                MAX_CONTRIBUTORS=unroll_bound,
                 BLOCK_SIZE=block_size,
             )
             return grad_input
@@ -437,10 +490,12 @@ def _upsample_nearest1d_backward_impl(
             *grad_output.stride(),
             *grad_input.stride(),
             backward_scale,
+            max_contributors,
             BATCH=batch,
             IS_FP64=grad_output.dtype == torch.float64,
             IS_UINT8=grad_output.dtype == torch.uint8,
-            MAX_CONTRIBUTORS=max_contributors,
+            UNROLLED=unrolled,
+            MAX_CONTRIBUTORS=unroll_bound,
             BLOCK_SIZE=block_size,
         )
     return grad_input
