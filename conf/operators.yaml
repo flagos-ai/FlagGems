@@ -24489,6 +24489,19 @@ ops:
   - BLAS
   stages:
   - stable: '2.2'
+- id: vdot_backward
+  description: |
+    The backward computation of `vdot()`.
+    ATen has no `vdot_backward` schema, so this is reached through the autograd of the forward operator.
+  for:
+    - vdot_backward
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - BLAS
+  stages:
+    - alpha: '5.5.0'
 - id: vector_norm
   description: Computes a vector norm.
   for:
