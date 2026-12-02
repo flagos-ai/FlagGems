@@ -2668,6 +2668,7 @@ _FULL_CONFIG = (
     ("true_divide_.Tensor", true_divide_tensor_),
     ("trunc", trunc),
     ("trunc_", trunc_),
+    ("trunc_backward", trunc_backward),
     ("unbind_copy.int", unbind_copy),
     ("unflatten_dense_tensors", unflatten_dense_tensors),
     ("unfold", unfold),

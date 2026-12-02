@@ -23557,6 +23557,20 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: trunc_backward
+  description: |
+    The backward computation of `trunc()`.
+    Truncation is piecewise constant, so the gradient is identically zero.
+    ATen has no `trunc_backward` schema, so this is reached through the autograd of the forward operator.
+  for:
+    - trunc_backward
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.5.0'
 - id: trunc_divide
   description: The `div` function with rounding_mode set to `trunc`.
   for:
