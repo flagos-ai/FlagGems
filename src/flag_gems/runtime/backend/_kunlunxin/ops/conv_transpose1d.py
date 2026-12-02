@@ -12,39 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# kunlunxin (XPU) re-implementation of conv_transpose1d.
+# kunlunxin (XPU) conv_transpose1d.
 #
-# Both previous paths miscompute on this backend:
-#   * the generic Triton kernel (flag_gems/ops/conv_transpose1d.py) is off by
-#     up to 9.4 against the CPU reference;
-#   * the earlier version of this override lifted 1D to the vendor 2D binding,
-#     whose launch-table entry (`conv_transpose2d_forward_kernel`) is absent
-#     from liblaunch_shared.so on XPU; the stub body ran and left the output
-#     buffer uninitialised (max abs error 2.7e+01).
+# The generic triton kernel miscomputes on this backend.  A 1-D transposed
+# convolution is a 2-D transposed convolution with a singleton height axis, so
+# the operands are lifted to 4-D and the in-tree conv_transpose2d
+# implementation is called directly; the singleton axis is squeezed afterwards.
+# The height axis keeps stride/padding/output_padding/dilation at their
+# identity values so the output height stays 1.
 #
-# Delegate to the native aten convolution kernel instead, captured before
-# FlagGems registers its own overrides -- the same pattern as
-# flag_gems/ops/_linalg_eigvals.py.  The native kernel is correct here
-# (max abs error 7.6e-06 against the CPU reference) and keeps the full dtype,
-# bias, grouped, dilated and output_padding contract.
+# fp16 runs the convolution in fp32 and rounds once at the end: the fp16
+# accumulate of a single pass drifts by more than one ulp at the magnitudes
+# this operator produces, while the 1-D test tolerance is tight.
 import logging
 
 import torch
 
-from flag_gems import runtime
+from .conv_transpose2d import conv_transpose2d
 
 logger = logging.getLogger(__name__)
-
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    _NATIVE_CONVOLUTION = torch.library.get_kernel(
-        torch.ops.aten.convolution.default, runtime.device.dispatch_key
-    )
-
-_NATIVE_KEY_SET = torch._C.DispatchKeySet(
-    getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-)
 
 
 def _one(v):
@@ -70,47 +56,34 @@ def conv_transpose1d(
     output_padding = _one(output_padding)
     dilation = _one(dilation)
 
-    if _CAN_CAPTURE_NATIVE_KERNEL:
-        # float16 output cannot resolve the test tolerance: one fp16 ulp is
-        # 7.8e-03 at a magnitude of 8, while tests/test_conv_transpose1d.py
-        # allows atol 1e-4 * 48.  Rounding the fp16 kernel's partial sums
-        # therefore drifts by more than one ulp from the fp32 reference in
-        # roughly one element in a few thousand.  Running the same native
-        # kernel in float32 and rounding once at the end makes the result the
-        # correctly rounded fp32 answer (max abs error 0.0 against the
-        # reference over 40 random seeds); measured end-to-end cost in
-        # --fg_mode operator is in the noise.
-        if input.dtype == torch.float16:
-            out = _NATIVE_CONVOLUTION.call_boxed(
-                _NATIVE_KEY_SET,
-                input.to(torch.float32),
-                weight.to(torch.float32),
-                None if bias is None else bias.to(torch.float32),
-                [stride],
-                [padding],
-                [dilation],
-                True,
-                [output_padding],
-                groups,
-            )
-            return out.to(torch.float16)
+    unbatched = input.dim() == 2
+    if unbatched:
+        input = input.unsqueeze(0)
 
-        return _NATIVE_CONVOLUTION.call_boxed(
-            _NATIVE_KEY_SET,
-            input,
-            weight,
+    if input.dtype == torch.float16:
+        out = conv_transpose2d(
+            input.to(torch.float32).unsqueeze(2),
+            weight.to(torch.float32).unsqueeze(2),
+            None if bias is None else bias.to(torch.float32),
+            stride=(1, stride),
+            padding=(0, padding),
+            output_padding=(0, output_padding),
+            groups=groups,
+            dilation=(1, dilation),
+        ).to(torch.float16)
+    else:
+        out = conv_transpose2d(
+            input.unsqueeze(2),
+            weight.unsqueeze(2),
             bias,
-            [stride],
-            [padding],
-            [dilation],
-            True,
-            [output_padding],
-            groups,
+            stride=(1, stride),
+            padding=(0, padding),
+            output_padding=(0, output_padding),
+            groups=groups,
+            dilation=(1, dilation),
         )
 
-    # Older PyTorch without torch.library.get_kernel: keep the generic path.
-    from flag_gems.ops.conv_transpose1d import conv_transpose1d as _generic
-
-    return _generic(
-        input, weight, bias, stride, padding, output_padding, groups, dilation
-    )
+    out = out.squeeze(2)
+    if unbatched:
+        out = out.squeeze(0)
+    return out
