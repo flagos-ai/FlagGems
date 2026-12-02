@@ -67,7 +67,10 @@ def test_feature_dropout(shape, p, dtype):
         if torch.all(out_by_channel[b, c] == 0)
     )
     total = batch_size * num_channels
-    tolerance = max(0.3, 2.0 / (total**0.5)) if total < 50 else 0.2
+    # The two branches meet at 2.0/sqrt(total) == 0.2, i.e. total == 100.
+    # Breaking earlier would leave shapes in between with a tolerance below
+    # what the sqrt scaling gives, shrinking the margin in units of sigma.
+    tolerance = max(0.3, 2.0 / (total**0.5)) if total < 100 else 0.2
     assert abs(dropped / total - p) < tolerance
 
 
