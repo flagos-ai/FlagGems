@@ -26,6 +26,7 @@ from .dequantize import dequantize
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .exponential_ import exponential_
+from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
 from .fake_quantize_per_tensor_affine_cachemask_backward import (
     fake_quantize_per_tensor_affine_cachemask_backward,
 )
@@ -325,6 +326,7 @@ __all__ = [
     "erfinv",
     "erfinv_",
     "exponential_",
+    "fake_quantize_per_tensor_affine",
     "fake_quantize_per_tensor_affine_cachemask_backward",
     "flash_attention_backward",
     "float_power_tensor_scalar_",
