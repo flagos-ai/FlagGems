@@ -321,6 +321,9 @@ from flag_gems.ops._nested_from_padded_and_nested_example import (
     _nested_from_padded_and_nested_example,
 )
 from flag_gems.ops._nested_from_padded_tensor import _nested_from_padded_tensor
+from flag_gems.ops._nested_from_padded_tensor import (
+    _nested_from_padded_tensor_backward as nested_from_padded_tensor_backward,
+)
 from flag_gems.ops._nested_select_backward import _nested_select_backward
 from flag_gems.ops._nested_sum_backward import _nested_sum_backward
 from flag_gems.ops._nested_tensor_from_mask import _nested_tensor_from_mask
@@ -696,6 +699,8 @@ from flag_gems.ops.cholesky_inverse import cholesky_inverse
 from flag_gems.ops.cholesky_solve import cholesky_solve, cholesky_solve_out
 from flag_gems.ops.choose_qparams_optimized import choose_qparams_optimized
 from flag_gems.ops.choose_qparams_per_tensor import choose_qparams_per_tensor
+from flag_gems.ops.chunk import chunk
+from flag_gems.ops.chunk_backward import chunk_backward
 from flag_gems.ops.clamp import (
     clamp,
     clamp_,
@@ -705,6 +710,7 @@ from flag_gems.ops.clamp import (
     clamp_tensor_,
 )
 from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
+from flag_gems.ops.clamp_max_backward import clamp_max_backward
 from flag_gems.ops.clip import clip, clip_
 from flag_gems.ops.clone import clone
 from flag_gems.ops.coalesce import coalesce
@@ -793,6 +799,7 @@ from flag_gems.ops.cudnn_convolution_relu import (
     cudnn_convolution_relu_out,
 )
 from flag_gems.ops.cudnn_convolution_transpose import cudnn_convolution_transpose
+from flag_gems.ops.cudnn_ctc_loss import cudnn_ctc_loss
 from flag_gems.ops.cudnn_grid_sampler import cudnn_grid_sampler, cudnn_grid_sampler_out
 from flag_gems.ops.cudnn_grid_sampler_backward import (
     cudnn_grid_sampler_backward,
@@ -1198,7 +1205,7 @@ from flag_gems.ops.log_softmax import (
     log_softmax_out,
 )
 from flag_gems.ops.logaddexp import logaddexp, logaddexp_out
-from flag_gems.ops.logaddexp2 import logaddexp2, logaddexp2_out
+from flag_gems.ops.logaddexp2 import logaddexp2, logaddexp2_backward, logaddexp2_out
 from flag_gems.ops.logcumsumexp import logcumsumexp, logcumsumexp_out
 from flag_gems.ops.logdet import logdet
 from flag_gems.ops.logical_and import logical_and, logical_and_
@@ -1256,7 +1263,7 @@ from flag_gems.ops.mean import mean, mean_dim
 from flag_gems.ops.median import median, median_dim, median_dim_values, median_out
 from flag_gems.ops.mH import mH
 from flag_gems.ops.min import min, min_dim
-from flag_gems.ops.minimum import minimum
+from flag_gems.ops.minimum import minimum, minimum_backward
 from flag_gems.ops.miopen_batch_norm import miopen_batch_norm
 from flag_gems.ops.miopen_batch_norm_backward import miopen_batch_norm_backward
 from flag_gems.ops.mish import mish, mish_
@@ -1581,6 +1588,7 @@ from flag_gems.ops.sparse_coo_tensor_with_dims import (
 )
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     sparse_coo_tensor_with_dims_and_tensors,
+    sparse_coo_tensor_with_dims_and_tensors_backward,
     sparse_coo_tensor_with_dims_and_tensors_out,
 )
 from flag_gems.ops.sparse_csc_tensor import sparse_csc_tensor
@@ -2472,10 +2480,13 @@ __all__ = [
     "cholesky_solve_out",
     "choose_qparams_optimized",
     "choose_qparams_per_tensor",
+    "chunk",
+    "chunk_backward",
     "clamp",
     "clamp_",
     "clamp_max",
     "clamp_max_",
+    "clamp_max_backward",
     "clamp_min",
     "clamp_min_",
     "clamp_tensor",
@@ -2555,6 +2566,7 @@ __all__ = [
     "cudnn_convolution_relu",
     "cudnn_convolution_relu_out",
     "cudnn_convolution_transpose",
+    "cudnn_ctc_loss",
     "cudnn_grid_sampler",
     "cudnn_grid_sampler_backward",
     "cudnn_grid_sampler_backward_out",
@@ -2983,6 +2995,7 @@ __all__ = [
     "log_softmax_out",
     "logaddexp",
     "logaddexp2",
+    "logaddexp2_backward",
     "logaddexp2_out",
     "logaddexp_out",
     "logcumsumexp",
@@ -3050,6 +3063,7 @@ __all__ = [
     "min",
     "min_dim",
     "minimum",
+    "minimum_backward",
     "miopen_batch_norm",
     "miopen_batch_norm_backward",
     "mish",
@@ -3117,6 +3131,7 @@ __all__ = [
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
+    "nested_from_padded_tensor_backward",
     "nested_tensor_storage_offsets",
     "nested_to_padded_tensor",
     "new_full",
@@ -3389,6 +3404,7 @@ __all__ = [
     "sparse_coo_tensor_unsafe",
     "sparse_coo_tensor_with_dims",
     "sparse_coo_tensor_with_dims_and_tensors",
+    "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_coo_tensor_with_dims_and_tensors_out",
     "sparse_coo_tensor_with_dims_out",
     "sparse_csc_tensor",
