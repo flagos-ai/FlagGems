@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # ---------------------------------------------------------------------------
 # less_equal / less_equal_scalar spec grid
 #
@@ -203,8 +205,12 @@ def test_less_equal_scalar(shape, dtype):
 def test_less_equal_byte(shape, dtype):
     inp1 = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
-    ref_inp1 = utils.to_reference(inp1)
-    ref_inp2 = utils.to_reference(inp2)
+    if IS_KUNLUNXIN:
+        ref_inp1 = utils.to_reference(inp1).cpu()
+        ref_inp2 = utils.to_reference(inp2).cpu()
+    else:
+        ref_inp1 = utils.to_reference(inp1)
+        ref_inp2 = utils.to_reference(inp2)
 
     ref_out = torch.less_equal(ref_inp1, ref_inp2)
     res_out = flag_gems.less_equal(inp1, inp2)
@@ -218,7 +224,10 @@ def test_less_equal_byte(shape, dtype):
 def test_less_equal_scalar_byte(shape, dtype):
     inp1 = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
     inp2 = 4
-    ref_inp1 = utils.to_reference(inp1)
+    if IS_KUNLUNXIN:
+        ref_inp1 = utils.to_reference(inp1).cpu()
+    else:
+        ref_inp1 = utils.to_reference(inp1)
 
     ref_out = torch.less_equal(ref_inp1, inp2)
     res_out = flag_gems.less_equal_scalar(inp1, inp2)
