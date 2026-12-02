@@ -23713,6 +23713,19 @@ ops:
   - Distribution
   stages:
   - stable: '2.1'
+- id: uniform_backward_
+  description: |
+    The backward computation of `uniform_()`.
+    Resampling severs the graph, so the gradient is identically zero.
+  for:
+  - uniform_backward_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5.0'
 - id: unique2
   description: Returns the unique elements of the input tensor. This is an internal
     PyTorch function.
