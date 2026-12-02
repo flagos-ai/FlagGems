@@ -301,6 +301,7 @@ from .greater_equal import (
     greater_equal,
     greater_equal_,
     greater_equal_scalar,
+    greater_equal_scalar_,
     greater_equal_tensor_,
 )
 from .greater_scalar__opt import greater_scalar
@@ -2582,6 +2583,7 @@ __all__ = [
     "greater_equal",
     "greater_equal_",
     "greater_equal_scalar",
+    "greater_equal_scalar_",
     "greater_equal_tensor_",
     "greater_out",
     "greater_scalar",

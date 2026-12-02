@@ -12,9 +12,7 @@
     "pytest_config": "--ref=cpu"
   },
   "_conj_physical": {
-    "pytest_config": "--ref=cpu",
-    "skip": "yes",
-    "skip_reason": "need analysis"
+    "pytest_config": "--ref=cpu"
   },
   "_conj_physical_out": {
     "pytest_config": "--ref=cpu"
@@ -591,17 +589,11 @@
   "ctc_loss": {},
   "ctc_loss_backward": {},
   "cudnn_attention_backward": {},
-  "cudnn_attention_forward": {
-    "skip": "yes",
-    "skip_reason": "There is no matching aten kernel on GCU400 (NotImplementedError) and the tests still fail under fallback_cpu, so the whole module is skipped for enflame."
-  },
+  "cudnn_attention_forward": {},
   "cudnn_batch_norm": {},
   "cudnn_batch_norm_backward": {},
   "cudnn_batch_norm_out": {},
-  "cudnn_convolution": {
-    "skip": "yes",
-    "skip_reason": "need analysis"
-  },
+  "cudnn_convolution": {},
   "cudnn_convolution_relu": {
     "pytest_config": "--ref=cpu"
   },

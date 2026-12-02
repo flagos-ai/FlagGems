@@ -22,30 +22,22 @@ from . import base, consts
 # refuses to generate a marker via attribute access for such names. Register it
 # directly on the MarkGenerator so ``@pytest.mark._transformer_encoder_layer_fwd``
 # and ``-m _transformer_encoder_layer_fwd`` both work.
-# The private ``_ispytest=True`` keyword is rejected by the pytest shipped in
-# this environment, which makes the whole module uncollectable and turns the
-# run's exit code into 1. Skip the module on the enflame backend with the real
-# cause instead of failing collection for every operator of the run.
+# pytest 6 rejects the private ``_ispytest`` keyword that newer releases require,
+# so the public constructor form is the fallback instead of a hard failure.
+_MARKER_NAME = "_transformer_encoder_layer_fwd"
 try:
-    setattr(
-        pytest.mark,
-        "_transformer_encoder_layer_fwd",
-        MarkDecorator(
-            Mark("_transformer_encoder_layer_fwd", (), {}, _ispytest=True),
-            _ispytest=True,
-        ),
+    _MARKER_DECORATOR = MarkDecorator(
+        Mark(_MARKER_NAME, (), {}, _ispytest=True), _ispytest=True
     )
-except TypeError as mark_api_error:
-    import flag_gems
+except TypeError:
+    _MARKER_DECORATOR = MarkDecorator(Mark(_MARKER_NAME, (), {}))
+setattr(pytest.mark, _MARKER_NAME, _MARKER_DECORATOR)
 
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU: pytest rejects Mark(..., _ispytest=True) in this "
-            f"environment ({mark_api_error}); collection-only pytest API "
-            "mismatch, not a GCU operator limitation",
-            allow_module_level=True,
-        )
-    raise
+if base.vendor_name == "enflame":
+    # tools/run_tests.py derives the marker of an underscore-prefixed operator id
+    # by stripping the leading underscore, so expose that spelling as an
+    # enflame-only alias; other vendors keep selecting the upstream marker name.
+    pytestmark = [pytest.mark.transformer_encoder_layer_fwd]
 
 
 def input_fn(shape, dtype, device):

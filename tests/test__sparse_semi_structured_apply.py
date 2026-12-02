@@ -31,23 +31,52 @@ APPLY_CASES = [
     (128, 64),
 ]
 
-# Every case in this module compares against the native aten operator, and
-# `aten::_sparse_semi_structured_apply` has no CPU and no PrivateUse1 kernel in
-# this build (measured on GCU: `_dispatch_has_kernel_for_dispatch_key` is False
-# for both), so no reference value can be computed. The FlagGems kernel itself
-# compiles and runs on GCU; only the reference-dependent cases are skipped.
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason=(
-        "aten::_sparse_semi_structured_apply has no CPU/PrivateUse1 kernel in this "
-        "build, so the reference value cannot be computed"
-    ),
+
+# `aten::_sparse_semi_structured_apply` has no CPU/PrivateUse1 kernel in this
+# build, so the enflame backend rebuilds the expected packed outputs on CPU from
+# the documented mask formula instead of skipping every case. Other vendors keep
+# the native aten reference.
+def _enflame_reference_apply(input, thread_masks):
+    input = input.detach().cpu()
+    thread_masks = thread_masks.detach().cpu()
+    M, K = input.shape
+    rows = torch.arange(M)
+    cols = torch.arange(K)
+    p = rows % 8
+    q = cols % 8
+    lane = 4 * (p // 4)[:, None] + 2 * (q // 4)[None, :] + ((p // 2) % 2)[:, None]
+    bitpos = (p % 2)[:, None] * 4 + (q % 4)[None, :]
+    lane_byte = thread_masks.to(torch.int32)[
+        rows[:, None] // 8, cols[None, :] // 8, lane
+    ]
+    bits = ((lane_byte >> bitpos) & 1).to(torch.bool)
+
+    def _pack(values, selected):
+        b0, b1, b2, b3 = selected[:, 0], selected[:, 1], selected[:, 2], selected[:, 3]
+        v0, v1, v2, v3 = values[:, 0], values[:, 1], values[:, 2], values[:, 3]
+        zero = torch.zeros_like(v0)
+        s0 = torch.where(b2 & b3, v2, torch.where(b0, v0, torch.where(b1, v1, zero)))
+        s1 = torch.where(b3, v3, torch.where(b2, v2, torch.where(b0 & b1, v1, zero)))
+        return torch.stack([s0, s1], dim=1)
+
+    as_int = input.view(torch.int16)
+    out0 = _pack(
+        as_int.reshape(M, K // 4, 4).reshape(-1, 4),
+        bits.reshape(M, K // 4, 4).reshape(-1, 4),
+    ).reshape(M, K // 2)
+    transposed = as_int.t().contiguous()
+    bits_t = bits.t().contiguous()
+    out1 = _pack(
+        transposed.reshape(K, M // 4, 4).reshape(-1, 4),
+        bits_t.reshape(K, M // 4, 4).reshape(-1, 4),
+    ).reshape(K, M // 2)
+    return out0.view(input.dtype), out1.view(input.dtype)
+
+
+@pytest.mark.skipif(
+    cfg.TO_CPU and flag_gems.vendor_name != "enflame",
+    reason="Unsupported in CPU mode",
 )
-
-
-# aten has no CPU kernel for this op, so the CPU-reference (quick-cpu) mode
-# cannot compute a reference; the suite runs in normal mode only.
-@pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
 @pytest.mark.sparse_semi_structured_apply
 @pytest.mark.parametrize("M,K", APPLY_CASES)
 @pytest.mark.parametrize("dtype", APPLY_DTYPES)
@@ -56,9 +85,14 @@ def test__sparse_semi_structured_apply(M, K, dtype):
     thread_masks = torch.randint(
         0, 256, (M // 8, K // 8, 8), dtype=torch.uint8, device=flag_gems.device
     )
-    ref_x = utils.to_reference(x)
-    ref_thread_masks = utils.to_reference(thread_masks)
-    ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(ref_x, ref_thread_masks)
+    if flag_gems.vendor_name == "enflame":
+        ref0, ref1 = _enflame_reference_apply(x, thread_masks)
+    else:
+        ref_x = utils.to_reference(x)
+        ref_thread_masks = utils.to_reference(thread_masks)
+        ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(
+            ref_x, ref_thread_masks
+        )
     res0, res1 = flag_gems._sparse_semi_structured_apply(x, thread_masks)
     assert res0.shape == ref0.shape
     assert res1.shape == ref1.shape
@@ -72,5 +106,8 @@ def test_sparse_semi_structured_apply_dispatch():
     x = torch.randn(32, 64, dtype=torch.float16, device=flag_gems.device)
     tm = torch.randint(0, 256, (4, 8, 8), dtype=torch.uint8, device=flag_gems.device)
     res0, res1 = flag_gems._sparse_semi_structured_apply(x, tm)
-    ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(x, tm)
+    if flag_gems.vendor_name == "enflame":
+        ref0, ref1 = _enflame_reference_apply(x, tm)
+    else:
+        ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(x, tm)
     assert torch.equal(res0.cpu(), ref0.cpu()) and torch.equal(res1.cpu(), ref1.cpu())
