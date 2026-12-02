@@ -37,7 +37,8 @@ _CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
 
 if _CAN_CAPTURE_NATIVE_KERNEL:
     _NATIVE_CONVOLUTION = torch.library.get_kernel(
-        torch.ops.aten.convolution.default, runtime.device.dispatch_key
+        torch.ops.aten.convolution.default,  # torch-ok: native kernel capture
+        runtime.device.dispatch_key,
     )
 
 _NATIVE_KEY_SET = torch._C.DispatchKeySet(
@@ -72,17 +73,38 @@ def _cast2_kernel(src1, dst1, n1, b1, src2, dst2, n2, BLOCK: tl.constexpr):
     tl.store(dst + offs, v.to(dst.dtype.element_ty), mask=mask)
 
 
-def _scratch_buf(shape, device):
-    key = (tuple(shape), str(device))
+def _scratch_buf(shape, device, role):
+    # One fp32 staging buffer per role and device, grown on demand, so the cache
+    # is bounded by the number of roles and devices.  Buffers are reused across
+    # calls: a caller owns its buffer only until the launch that consumes it
+    # completes, and concurrent calls on different streams are not supported
+    # (same-stream reuse is ordered by the stream itself).
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    key = (role, str(device))
     t = _SCRATCH_CACHE.get(key)
-    if t is None:
-        t = torch.empty(shape, dtype=torch.float32, device=device)
+    if t is None or t.numel() < numel:
+        t = torch.empty(max(numel, 1), dtype=torch.float32, device=device)
         _SCRATCH_CACHE[key] = t
-    return t
+    return t.narrow(0, 0, numel).view(shape)
+
+
+def _aligned16(t):
+    return t.data_ptr() % 16 == 0
 
 
 def _get_cast1_launcher(src, dst):
-    key = ("c1", src.dtype, dst.dtype, str(src.device))
+    # The compiled kernel is specialized on pointer divisibility by 16, so the
+    # key must carry it or an unaligned source would reuse the aligned variant.
+    key = (
+        "c1",
+        src.dtype,
+        dst.dtype,
+        str(src.device),
+        _aligned16(src),
+        _aligned16(dst),
+    )
     entry = _KERNEL_CACHE.get(key)
     if entry is None:
         k = _cast_kernel.warmup(
@@ -95,9 +117,20 @@ def _get_cast1_launcher(src, dst):
 
 
 def _get_cast2_launcher(src1, dst1, src2, dst2):
-    key = ("c2", src1.dtype, dst1.dtype, str(src1.device))
+    key = (
+        "c2",
+        src1.dtype,
+        dst1.dtype,
+        str(src1.device),
+        _aligned16(src1),
+        _aligned16(dst1),
+        _aligned16(src2),
+        _aligned16(dst2),
+    )
     entry = _KERNEL_CACHE.get(key)
     if entry is None:
+        # b1=1 and n=max(numel, 1) only shape the compiled signature: the three
+        # scalars are do_not_specialize, so their values never reach codegen.
         k = _cast2_kernel.warmup(
             src1,
             dst1,
@@ -117,12 +150,9 @@ def _get_cast2_launcher(src1, dst1, src2, dst2):
 
 def _three(v):
     # the aten schemas pass the spatial args as length-3 lists
-    if isinstance(v, int):
-        return [v, v, v]
     if isinstance(v, (list, tuple)):
         return [int(x) for x in v]
-    iv = int(v)
-    return [iv, iv, iv]
+    return [int(v)] * 3
 
 
 def conv_transpose3d(
@@ -147,8 +177,8 @@ def conv_transpose3d(
             if not weight.is_contiguous():
                 weight = weight.contiguous()
             dev = input.device
-            sx = _scratch_buf(input.shape, dev)
-            sw = _scratch_buf(weight.shape, dev)
+            sx = _scratch_buf(input.shape, dev, "x")
+            sw = _scratch_buf(weight.shape, dev, "w")
             nx = input.numel()
             nw = weight.numel()
             stream = torch.cuda.current_stream(dev).cuda_stream
@@ -177,7 +207,7 @@ def conv_transpose3d(
             if bias is not None:
                 if not bias.is_contiguous():
                     bias = bias.contiguous()
-                sb = _scratch_buf(bias.shape, dev)
+                sb = _scratch_buf(bias.shape, dev, "b")
                 nb = bias.numel()
                 if nb > 0:
                     runb, fnb, metab = _get_cast1_launcher(bias, sb)
