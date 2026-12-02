@@ -42,7 +42,10 @@ else:
 @pytest.mark.parametrize("shape", EUCLIDEAN_DIST_SHAPES)
 # cdist_cuda does not support Half/BFloat16
 @pytest.mark.parametrize("dtype", [torch.float32])
-def test_euclidean_dist(shape, dtype):
+def test_euclidean_dist(shape, dtype, monkeypatch):
+    # torch._euclidean_dist computes the reference with a matmul; NGC images enable TF32
+    # by default, which makes the reference inaccurate. Disable it for this test.
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
     (n1, d), (n2, d2) = shape
     assert d == d2, "Inner dimensions must match"
 
