@@ -494,6 +494,10 @@ from .fake_quantize_per_tensor_affine import (  # noqa: F401
 from .fake_quantize_per_tensor_affine_cachemask_backward import (  # noqa: F401
     fake_quantize_per_tensor_affine_cachemask_backward,
 )
+from .fake_quantize_per_tensor_affine_cachemask_simt import (  # noqa: F401
+    fake_quantize_per_tensor_affine_cachemask,
+    fake_quantize_per_tensor_affine_cachemask_out,
+)
 from .feature_alpha_dropout import feature_alpha_dropout
 from .feature_alpha_dropout_ import feature_alpha_dropout_
 from .feature_dropout import feature_dropout, feature_dropout_
