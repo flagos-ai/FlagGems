@@ -3885,7 +3885,7 @@ ops:
   kind:
   - Math
   stages:
-  - beta: '5.4'
+  - alpha: '5.5.0'
 - id: constant_pad_nd
   description: 'Pads the input tensor boundaries with a constant value.
 
