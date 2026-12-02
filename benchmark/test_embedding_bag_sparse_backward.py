@@ -19,6 +19,8 @@ import torch
 
 import flag_gems
 
+from flag_gems import _embedding_bag_sparse_backward
+
 from . import base, consts
 
 # _embedding_bag_sparse_backward benchmark
@@ -94,6 +96,14 @@ def test_embedding_bag_sparse_backward():
     bench = EmbeddingBagSparseBackwardBenchmark(
         op_name="embedding_bag_sparse_backward",
         torch_op=torch.ops.aten._embedding_bag_sparse_backward,
+        # ``gems_op`` binds the candidate directly (``_candidate_call`` then
+        # skips ``flag_gems.use_gems()``).  Without it the benchmark enters the
+        # global dispatch context, where this operator's own construction of
+        # the sparse tensor (`torch.sparse_coo_tensor` ->
+        # `_sparse_coo_tensor_with_dims_and_tensors`, also registered by the
+        # same context) redispatches into itself -> RecursionError.  The same
+        # idiom is used by `test_embedding_bag_backward.py`.
+        gems_op=_embedding_bag_sparse_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
