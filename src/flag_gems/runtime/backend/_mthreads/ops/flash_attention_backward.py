@@ -1500,7 +1500,26 @@ def flash_attention_backward(
         and not torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads a runtime flag
         and "S5000" in torch.musa.get_device_name(query.device)
     )
-    fold_heads = can_fold_heads and (native_default_scale or explicit_aligned_d64)
+    small_fold = (
+        musa_dense
+        and dropout_p == 0
+        and dim == 64
+        and hq == hk
+        and max_q == max_k == 128
+        and not is_causal
+        and wl == wr == -1
+        and (native_default_scale or scale == default_scale)
+        and 0 < batch * hq <= 65535
+        and 0 < query.numel() < 2**31
+        and "S5000" in torch.musa.get_device_name(query.device)
+        and logsumexp.is_contiguous()
+        and all(
+            t.transpose(1, 2).is_contiguous() for t in (query, key, value, grad_out)
+        )
+    )
+    fold_heads = small_fold or (
+        can_fold_heads and (native_default_scale or explicit_aligned_d64)
+    )
     if (
         can_fold_heads
         and dim == 64
@@ -1630,7 +1649,7 @@ def flash_attention_backward(
             num_warps=4,
         )
         return pdq, pdk, pdv
-    fold_out = fold_heads and out.is_contiguous()
+    fold_out = fold_heads and out.is_contiguous() and not small_fold
     out_heads = hq if fold_out else 0
     if fold_heads:
         # Dense MHA heads are independent when dropout is disabled.
@@ -1656,7 +1675,11 @@ def flash_attention_backward(
         )
     tile = 32
     num_warps = 4
-    dense_s5000 = fold_heads and "S5000" in torch.musa.get_device_name(query.device)
+    dense_s5000 = (
+        fold_heads
+        and not small_fold
+        and "S5000" in torch.musa.get_device_name(query.device)
+    )
     if dense_s5000:
         # Contiguous S5000 rows favor synchronous loads and wider FP16 tiles.
         launch_options["ASYNC_LOAD"] = False
@@ -1696,6 +1719,20 @@ def flash_attention_backward(
         varlen and padded_lse,
         wide_sequence_indices,
     )
+    # For short packed GQA, dKV can recompute Delta within its own program.
+    # Restrict this dispatch to the validated no-dropout, unwindowed D64 family.
+    short_packed = (
+        varlen
+        and dropout_p == 0
+        and dim == 64
+        and hq == 4
+        and hk == 2
+        and batch == 2
+        and max_q == max_k == 128
+        and not is_causal
+        and wl == wr == -1
+        and "S5000" in torch.musa.get_device_name(query.device)
+    )
     if (
         musa_dense
         and dropout_p == 0
@@ -1706,7 +1743,7 @@ def flash_attention_backward(
         and not is_causal
         and wl < 0
         and wr < 0
-    ):
+    ) or short_packed:
         if max_q or max_k:
             _musa_flash_bwd_small[
                 (triton.cdiv(max(max_q, max_k), tile), batch, hq + hk)
