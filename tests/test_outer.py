@@ -40,6 +40,14 @@ else:
 )
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "enflame torch_gcu aten::outer returns tensors without grad_fn, so the "
+        "device-side reference leg cannot be autograd.grad'ed; with a CPU "
+        "reference (--ref cpu) forward and both input gradients are covered"
+    ),
+)
+@pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro",
     reason="Issues #3861: some ops hang in op tests",
 )
