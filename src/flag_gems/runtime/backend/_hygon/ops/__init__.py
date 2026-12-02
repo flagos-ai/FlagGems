@@ -193,6 +193,7 @@ from .addmm_ import addmm_
 from .addmv_ import addmv_
 from .addr import addr
 from .any import any, any_dim, any_dims
+from .arccosh_ import arccosh_
 from .argsort import argsort
 from .as_strided_scatter import as_strided_scatter
 from .attention import (
@@ -219,6 +220,7 @@ from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_ten
 from .conj_physical import conj_physical
 from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
+from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
@@ -581,6 +583,7 @@ __all__ = [
     "any",
     "any_dim",
     "any_dims",
+    "arccosh_",
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
@@ -607,6 +610,7 @@ __all__ = [
     "conj_physical",
     "conv2d",
     "conv_depthwise2d",
+    "conv_tbc",
     "conv_tbc_backward",
     "convolution_overrideable",
     "convolution_overrideable_out",
