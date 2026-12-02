@@ -1256,6 +1256,26 @@ def _dispatch_mm(
     return mm_kernel, split, pack
 
 
+def _select_c500_mm_nt_config(M: int, N: int, K: int):
+    if M <= 64:
+        if N >= 65536:
+            return 64, 128, 64, 8, 3, 4, "basic"
+        if K >= 6144:
+            return 32, 64, 64, 8, 4, 4, "basic"
+        if N == 2560:
+            return 64, 64, 64, 8, 4, 4, "basic"
+        if N >= 2048:
+            return 64, 128, 64, 8, 2, 8, "basic"
+        return 32, 64, 64, 8, 4, 4, "basic"
+    if M <= 128:
+        return 64, 128, 64, 8, 2, 8, "basic"
+    if M <= 512:
+        return 128, 128, 64, 8, 2, 8, "basic"
+    if M <= 4096 and (N <= 2048 or K >= 6144):
+        return 128, 128, 64, 8, 2, 8, "basic"
+    return None
+
+
 def mm(a, b, *, out=None):
     logger.debug("GEMS METAX MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
@@ -1276,6 +1296,57 @@ def mm(a, b, *, out=None):
             mv(b.transpose(0, 1), a[0], out=out[0])
             return out
 
+        aligned = all(t.data_ptr() % _VECTOR_ALIGNMENT_BYTES == 0 for t in (a, b, out))
+        self_transpose = (
+            a.data_ptr() == b.data_ptr()
+            and a.shape == b.shape[::-1]
+            and a_strides == b_strides[::-1]
+        )
+        if (
+            m >= 16
+            and n >= 128
+            and k >= 128
+            and n != 256
+            and m * n > 65536
+            and not self_transpose
+            and aligned
+            and a.dtype in (torch.float16, torch.bfloat16)
+            and b.dtype == a.dtype
+            and out.dtype == a.dtype
+            and a_strides == (k, 1)
+            and b_strides == (1, k)
+            and c_strides == (n, 1)
+            and m * k < 2**31
+            and k * n < 2**31
+            and m * n < 2**31
+        ):
+            cfg = _select_c500_mm_nt_config(m, n, k)
+            if cfg is not None:
+                bm, bn, bk, gm, st, nw, pipe = cfg
+                grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
+                mm_kernel.jit_function[grid](
+                    a,
+                    b,
+                    out,
+                    m,
+                    n,
+                    k,
+                    *a_strides,
+                    *b_strides,
+                    *c_strides,
+                    BM=bm,
+                    BN=bn,
+                    BK=bk,
+                    GROUP_M=gm,
+                    SPLIT_K=1,
+                    TRANSPOSE=False,
+                    STATIC_K=False,
+                    num_stages=st,
+                    num_warps=nw,
+                    pipeline=pipe,
+                )
+                return out
+
         properties = get_device_properties(a.device.index)
         tuned, split_k, pack_rhs = _dispatch_mm(
             m,
@@ -1286,10 +1357,8 @@ def mm(a, b, *, out=None):
             c_strides,
             a.dtype,
             out.dtype,
-            all(t.data_ptr() % _VECTOR_ALIGNMENT_BYTES == 0 for t in (a, b, out)),
-            a.data_ptr() == b.data_ptr()
-            and a.shape == b.shape[::-1]
-            and a_strides == b_strides[::-1],
+            aligned,
+            self_transpose,
             properties.multi_processor_count,
             properties.shared_memory_per_block,
             properties.L2_cache_size,
