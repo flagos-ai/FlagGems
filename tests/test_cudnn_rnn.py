@@ -368,6 +368,16 @@ def test_cudnn_rnn_accuracy_no_bias(
     ):
         pytest.skip("bf16 LSTM accuracy exceeds tolerance on this configuration")
 
+    # The bf16 reference runs an ``nn.GRU`` forward on the device, and that
+    # forward calls ``aten::_thnn_fused_gru_cell``, which has no kernel on this
+    # backend (the op falls through to the CPU fallback and raises).  The bf16
+    # ``nn.RNN`` / ``nn.LSTM`` references do not use it, so only GRU is skipped.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.bfloat16 and mode == GRU:
+        pytest.skip(
+            "bf16 GRU reference needs aten::_thnn_fused_gru_cell, "
+            "which is unavailable on the enflame backend"
+        )
+
     device = flag_gems.device
 
     rnn = _make_rnn_weights(
