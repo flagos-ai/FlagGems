@@ -24479,6 +24479,18 @@ ops:
   - LinearAlg
   stages:
   - stable: '2.0'
+- id: var_mean_backward
+  description: |
+    The backward computation of `var_mean()`, combining the variance term with the mean term `grad_mean / N`.
+  for:
+  - var_mean_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5.0'
 - id: vdot
   description: Computes the dot product of two 1D vectors along a dimension.
   for:
