@@ -46,8 +46,15 @@ def _assert_triangular_grads_close(res_b, ref_b, res_a, ref_a, dtype):
     accumulated fp32 error."""
     if dtype == torch.float32:
         scale = max(ref_b.abs().max().item(), ref_a.abs().max().item(), 1.0)
-        torch.testing.assert_close(res_b, ref_b, atol=1e-3 * scale, rtol=0)
-        torch.testing.assert_close(res_a, ref_a, atol=1e-3 * scale, rtol=0)
+        # Compare on the reference device: under --ref=cpu the reference lives on
+        # CPU while the candidate result stays on the device, and bare
+        # torch.testing.assert_close requires matching devices.
+        torch.testing.assert_close(
+            res_b.to(ref_b.device), ref_b, atol=1e-3 * scale, rtol=0
+        )
+        torch.testing.assert_close(
+            res_a.to(ref_a.device), ref_a, atol=1e-3 * scale, rtol=0
+        )
     else:
         utils.gems_assert_close(res_b, ref_b, dtype)
         utils.gems_assert_close(res_a, ref_a, dtype)
