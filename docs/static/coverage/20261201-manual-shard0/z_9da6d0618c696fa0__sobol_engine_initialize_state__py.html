@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/_sobol_engine_initialize_state_.py: 49%</title>
+    <title>Coverage for src/flag_gems/ops/_sobol_engine_initialize_state_.py: 22%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>_sobol_engine_initialize_state_.py</b>:
-            <span class="pc_cov">49%</span>
+            <span class="pc_cov">22%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">41 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">20<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">21<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">9<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">32<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0__sobol_engine_scramble__py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:13 +0800
+            created at 2026-12-02 09:30 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -336,26 +336,26 @@
     <p class="pln"><span class="n"><a id="t254" href="#t254">254</a></span><span class="t"><span class="str">    - For larger dimensions, falls back to CPU computation</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t255" href="#t255">255</a></span><span class="t"><span class="str">    - Native PyTorch implementation supports up to 21111 dimensions</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t256" href="#t256">256</a></span><span class="t"><span class="str">    """</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t257" href="#t257">257</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS _SOBOL_ENGINE_INITIALIZE_STATE_"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t257" href="#t257">257</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS _SOBOL_ENGINE_INITIALIZE_STATE_"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t258" href="#t258">258</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t259" href="#t259">259</a></span><span class="t">    <span class="key">assert</span> <span class="nam">state</span><span class="op">.</span><span class="nam">dim</span><span class="op">(</span><span class="op">)</span> <span class="op">==</span> <span class="num">2</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">Expected 2D tensor, got </span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">dim</span><span class="op">(</span><span class="op">)</span><span class="op">}</span><span class="fst">D</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t260" href="#t260">260</a></span><span class="t">    <span class="key">assert</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t261" href="#t261">261</a></span><span class="t">        <span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">0</span><span class="op">]</span> <span class="op">==</span> <span class="nam">dimension</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t262" href="#t262">262</a></span><span class="t">    <span class="op">)</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">State shape[0] (</span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">}</span><span class="fst">) != dimension (</span><span class="op">{</span><span class="nam">dimension</span><span class="op">}</span><span class="fst">)</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t263" href="#t263">263</a></span><span class="t">    <span class="key">assert</span> <span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">1</span><span class="op">]</span> <span class="op">==</span> <span class="num">30</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">Expected shape[1]=30, got </span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">1</span><span class="op">]</span><span class="op">}</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t264" href="#t264">264</a></span><span class="t">    <span class="key">assert</span> <span class="nam">state</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">==</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">int64</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">Expected dtype int64, got </span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">dtype</span><span class="op">}</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t259" href="#t259">259</a></span><span class="t">    <span class="key">assert</span> <span class="nam">state</span><span class="op">.</span><span class="nam">dim</span><span class="op">(</span><span class="op">)</span> <span class="op">==</span> <span class="num">2</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">Expected 2D tensor, got </span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">dim</span><span class="op">(</span><span class="op">)</span><span class="op">}</span><span class="fst">D</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t260" href="#t260">260</a></span><span class="t">    <span class="key">assert</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t261" href="#t261">261</a></span><span class="t">        <span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">0</span><span class="op">]</span> <span class="op">==</span> <span class="nam">dimension</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t262" href="#t262">262</a></span><span class="t">    <span class="op">)</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">State shape[0] (</span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">}</span><span class="fst">) != dimension (</span><span class="op">{</span><span class="nam">dimension</span><span class="op">}</span><span class="fst">)</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t263" href="#t263">263</a></span><span class="t">    <span class="key">assert</span> <span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">1</span><span class="op">]</span> <span class="op">==</span> <span class="num">30</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">Expected shape[1]=30, got </span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">shape</span><span class="op">[</span><span class="num">1</span><span class="op">]</span><span class="op">}</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t264" href="#t264">264</a></span><span class="t">    <span class="key">assert</span> <span class="nam">state</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">==</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">int64</span><span class="op">,</span> <span class="fst">f"</span><span class="fst">Expected dtype int64, got </span><span class="op">{</span><span class="nam">state</span><span class="op">.</span><span class="nam">dtype</span><span class="op">}</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t265" href="#t265">265</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t266" href="#t266">266</a></span><span class="t">    <span class="com"># For dimensions > 5 or non-CUDA, fall back to native implementation</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t267" href="#t267">267</a></span><span class="t">    <span class="com"># (We only have 5 directions in the truncated table above)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t268" href="#t268">268</a></span><span class="t">    <span class="key">if</span> <span class="nam">dimension</span> <span class="op">></span> <span class="num">5</span> <span class="key">or</span> <span class="key">not</span> <span class="nam">state</span><span class="op">.</span><span class="nam">is_cuda</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t268" href="#t268">268</a></span><span class="t">    <span class="key">if</span> <span class="nam">dimension</span> <span class="op">></span> <span class="num">5</span> <span class="key">or</span> <span class="key">not</span> <span class="nam">state</span><span class="op">.</span><span class="nam">is_cuda</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t269" href="#t269">269</a></span><span class="t">        <span class="com"># Use CPU computation for fallback</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t270" href="#t270">270</a></span><span class="t">        <span class="key">if</span> <span class="nam">state</span><span class="op">.</span><span class="nam">is_cuda</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t271" href="#t271">271</a></span><span class="t">            <span class="nam">cpu_state</span> <span class="op">=</span> <span class="nam">state</span><span class="op">.</span><span class="nam">cpu</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t272" href="#t272">272</a></span><span class="t">            <span class="nam">torch</span><span class="op">.</span><span class="nam">ops</span><span class="op">.</span><span class="nam">aten</span><span class="op">.</span><span class="nam">_sobol_engine_initialize_state_</span><span class="op">(</span><span class="nam">cpu_state</span><span class="op">,</span> <span class="nam">dimension</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t273" href="#t273">273</a></span><span class="t">            <span class="nam">state</span><span class="op">.</span><span class="nam">copy_</span><span class="op">(</span><span class="nam">cpu_state</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t270" href="#t270">270</a></span><span class="t">        <span class="key">if</span> <span class="nam">state</span><span class="op">.</span><span class="nam">is_cuda</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t271" href="#t271">271</a></span><span class="t">            <span class="nam">cpu_state</span> <span class="op">=</span> <span class="nam">state</span><span class="op">.</span><span class="nam">cpu</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t272" href="#t272">272</a></span><span class="t">            <span class="nam">torch</span><span class="op">.</span><span class="nam">ops</span><span class="op">.</span><span class="nam">aten</span><span class="op">.</span><span class="nam">_sobol_engine_initialize_state_</span><span class="op">(</span><span class="nam">cpu_state</span><span class="op">,</span> <span class="nam">dimension</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t273" href="#t273">273</a></span><span class="t">            <span class="nam">state</span><span class="op">.</span><span class="nam">copy_</span><span class="op">(</span><span class="nam">cpu_state</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t274" href="#t274">274</a></span><span class="t">        <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t275" href="#t275">275</a></span><span class="t">            <span class="nam">torch</span><span class="op">.</span><span class="nam">ops</span><span class="op">.</span><span class="nam">aten</span><span class="op">.</span><span class="nam">_sobol_engine_initialize_state_</span><span class="op">(</span><span class="nam">state</span><span class="op">,</span> <span class="nam">dimension</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t276" href="#t276">276</a></span><span class="t">        <span class="key">return</span> <span class="nam">state</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t276" href="#t276">276</a></span><span class="t">        <span class="key">return</span> <span class="nam">state</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t277" href="#t277">277</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t278" href="#t278">278</a></span><span class="t">    <span class="com"># Triton kernel launch</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t279" href="#t279">279</a></span><span class="t">    <span class="com"># Use 32 as block size (30 elements per dimension, rounded up to 32)</span>&nbsp;</span><span class="r"></span></p>
@@ -397,7 +397,7 @@
             <a class="nav" href="z_9da6d0618c696fa0__sobol_engine_scramble__py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:13 +0800
+            created at 2026-12-02 09:30 +0800
         </p>
     </div>
 </footer>

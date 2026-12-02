@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/runtime/backend/__init__.py: 79%</title>
+    <title>Coverage for src/flag_gems/runtime/backend/__init__.py: 78%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>runtime<span class="sep">/</span>backend<span class="sep">/</span>__init__.py</b>:
-            <span class="pc_cov">79%</span>
+            <span class="pc_cov">78%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">301 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">238<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">63<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">236<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">65<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_afabf9d90c73938d___init___py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:13 +0800
+            created at 2026-12-02 09:30 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -373,7 +373,7 @@
     <p class="pln"><span class="n"><a id="t291" href="#t291">291</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t292" href="#t292">292</a></span><span class="t"><span class="key">def</span> <span class="nam">import_vendor_extra_lib</span><span class="op">(</span><span class="nam">vendor_name</span><span class="op">=</span><span class="key">None</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t293" href="#t293">293</a></span><span class="t">    <span class="key">if</span> <span class="nam">_state</span><span class="op">.</span><span class="nam">vendor_extra_lib_imported</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t294" href="#t294">294</a></span><span class="t">        <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t294" href="#t294">294</a></span><span class="t">        <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t295" href="#t295">295</a></span><span class="t">    <span class="nam">_state</span><span class="op">.</span><span class="nam">ops_module</span> <span class="op">=</span> <span class="nam">_import_module_safe</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t296" href="#t296">296</a></span><span class="t">        <span class="fst">f"</span><span class="fst">_</span><span class="op">{</span><span class="nam">vendor_name</span><span class="op">}</span><span class="fst">.ops</span><span class="fst">"</span><span class="op">,</span> <span class="nam">vendor_name</span><span class="op">,</span> <span class="str">"common"</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t297" href="#t297">297</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
@@ -504,7 +504,7 @@
     <p class="run"><span class="n"><a id="t422" href="#t422">422</a></span><span class="t"><span class="key">def</span> <span class="nam">get_customized_ops</span><span class="op">(</span><span class="nam">vendor_name</span><span class="op">=</span><span class="key">None</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t423" href="#t423">423</a></span><span class="t">    <span class="nam">import_vendor_extra_lib</span><span class="op">(</span><span class="nam">vendor_name</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t424" href="#t424">424</a></span><span class="t">    <span class="key">if</span> <span class="nam">_state</span><span class="op">.</span><span class="nam">customized_ops</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t425" href="#t425">425</a></span><span class="t">        <span class="key">return</span> <span class="nam">_state</span><span class="op">.</span><span class="nam">customized_ops</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t425" href="#t425">425</a></span><span class="t">        <span class="key">return</span> <span class="nam">_state</span><span class="op">.</span><span class="nam">customized_ops</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t426" href="#t426">426</a></span><span class="t">    <span class="nam">_state</span><span class="op">.</span><span class="nam">customized_ops</span> <span class="op">=</span> <span class="op">[</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t427" href="#t427">427</a></span><span class="t">    <span class="key">if</span> <span class="nam">_state</span><span class="op">.</span><span class="nam">ops_module</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t428" href="#t428">428</a></span><span class="t">        <span class="nam">ops</span> <span class="op">=</span> <span class="nam">inspect</span><span class="op">.</span><span class="nam">getmembers</span><span class="op">(</span><span class="nam">_state</span><span class="op">.</span><span class="nam">ops_module</span><span class="op">,</span> <span class="nam">inspect</span><span class="op">.</span><span class="nam">isfunction</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
@@ -559,7 +559,7 @@
             <a class="nav" href="z_afabf9d90c73938d___init___py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:13 +0800
+            created at 2026-12-02 09:30 +0800
         </p>
     </div>
 </footer>

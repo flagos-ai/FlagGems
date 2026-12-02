@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/_foreach_unary.py: 54%</title>
+    <title>Coverage for src/flag_gems/ops/_foreach_unary.py: 52%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>_foreach_unary.py</b>:
-            <span class="pc_cov">54%</span>
+            <span class="pc_cov">52%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">301 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">162<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">139<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">157<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">144<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0__functional_sym_constrain_range_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:13 +0800
+            created at 2026-12-02 09:30 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -793,9 +793,9 @@
     <p class="pln"><span class="n"><a id="t711" href="#t711">711</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t712" href="#t712">712</a></span><span class="t"><span class="key">def</span> <span class="nam">apply_unary</span><span class="op">(</span><span class="nam">name</span><span class="op">:</span> <span class="nam">str</span><span class="op">,</span> <span class="nam">self</span><span class="op">,</span> <span class="nam">inplace</span><span class="op">:</span> <span class="nam">bool</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t713" href="#t713">713</a></span><span class="t">    <span class="str">"""Dispatch one table row through the shared executor."""</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t714" href="#t714">714</a></span><span class="t">    <span class="nam">op</span> <span class="op">=</span> <span class="nam">UNARY_OPS</span><span class="op">[</span><span class="nam">name</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t715" href="#t715">715</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS _FOREACH_%s%s"</span><span class="op">,</span> <span class="nam">name</span><span class="op">.</span><span class="nam">upper</span><span class="op">(</span><span class="op">)</span><span class="op">,</span> <span class="str">"_"</span> <span class="key">if</span> <span class="nam">inplace</span> <span class="key">else</span> <span class="str">""</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t716" href="#t716">716</a></span><span class="t">    <span class="key">if</span> <span class="nam">inplace</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t714" href="#t714">714</a></span><span class="t">    <span class="nam">op</span> <span class="op">=</span> <span class="nam">UNARY_OPS</span><span class="op">[</span><span class="nam">name</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t715" href="#t715">715</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS _FOREACH_%s%s"</span><span class="op">,</span> <span class="nam">name</span><span class="op">.</span><span class="nam">upper</span><span class="op">(</span><span class="op">)</span><span class="op">,</span> <span class="str">"_"</span> <span class="key">if</span> <span class="nam">inplace</span> <span class="key">else</span> <span class="str">""</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t716" href="#t716">716</a></span><span class="t">    <span class="key">if</span> <span class="nam">inplace</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t717" href="#t717">717</a></span><span class="t">        <span class="com"># The alternate function is only valid when the result is 16-bit, and the</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t718" href="#t718">718</a></span><span class="t">        <span class="com"># executor casts each input to its own output dtype, so "16-bit result"</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t719" href="#t719">719</a></span><span class="t">        <span class="com"># means "every input is fp16/bf16".  The test runs inside this loop</span>&nbsp;</span><span class="r"></span></p>
@@ -841,13 +841,13 @@
     <p class="pln"><span class="n"><a id="t759" href="#t759">759</a></span><span class="t">        <span class="com"># The in-place schemas return ``()``; returning the list makes the</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t760" href="#t760">760</a></span><span class="t">        <span class="com"># dispatcher reject the kernel.</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t761" href="#t761">761</a></span><span class="t">        <span class="key">return</span> <span class="key">None</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t762" href="#t762">762</a></span><span class="t">    <span class="key">return</span> <span class="nam">foreach_unary</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t763" href="#t763">763</a></span><span class="t">        <span class="nam">self</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t764" href="#t764">764</a></span><span class="t">        <span class="nam">op</span><span class="op">.</span><span class="nam">fn</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t765" href="#t765">765</a></span><span class="t">        <span class="nam">complex_fn</span><span class="op">=</span><span class="nam">op</span><span class="op">.</span><span class="nam">complex_fn</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t766" href="#t766">766</a></span><span class="t">        <span class="nam">out_dtype_fn</span><span class="op">=</span><span class="nam">op</span><span class="op">.</span><span class="nam">out_dtype_fn</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t767" href="#t767">767</a></span><span class="t">        <span class="nam">allowed_dtypes</span><span class="op">=</span><span class="nam">op</span><span class="op">.</span><span class="nam">allowed</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t768" href="#t768">768</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t762" href="#t762">762</a></span><span class="t">    <span class="key">return</span> <span class="nam">foreach_unary</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t763" href="#t763">763</a></span><span class="t">        <span class="nam">self</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t764" href="#t764">764</a></span><span class="t">        <span class="nam">op</span><span class="op">.</span><span class="nam">fn</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t765" href="#t765">765</a></span><span class="t">        <span class="nam">complex_fn</span><span class="op">=</span><span class="nam">op</span><span class="op">.</span><span class="nam">complex_fn</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t766" href="#t766">766</a></span><span class="t">        <span class="nam">out_dtype_fn</span><span class="op">=</span><span class="nam">op</span><span class="op">.</span><span class="nam">out_dtype_fn</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t767" href="#t767">767</a></span><span class="t">        <span class="nam">allowed_dtypes</span><span class="op">=</span><span class="nam">op</span><span class="op">.</span><span class="nam">allowed</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t768" href="#t768">768</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t769" href="#t769">769</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t770" href="#t770">770</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t771" href="#t771">771</a></span><span class="t"><span class="key">def</span> <span class="nam">_foreach_abs</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1035,7 +1035,7 @@
     <p class="pln"><span class="n"><a id="t953" href="#t953">953</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t954" href="#t954">954</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t955" href="#t955">955</a></span><span class="t"><span class="key">def</span> <span class="nam">_foreach_sign</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t956" href="#t956">956</a></span><span class="t">    <span class="key">return</span> <span class="nam">apply_unary</span><span class="op">(</span><span class="str">"sign"</span><span class="op">,</span> <span class="nam">self</span><span class="op">,</span> <span class="nam">inplace</span><span class="op">=</span><span class="key">False</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t956" href="#t956">956</a></span><span class="t">    <span class="key">return</span> <span class="nam">apply_unary</span><span class="op">(</span><span class="str">"sign"</span><span class="op">,</span> <span class="nam">self</span><span class="op">,</span> <span class="nam">inplace</span><span class="op">=</span><span class="key">False</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t957" href="#t957">957</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t958" href="#t958">958</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t959" href="#t959">959</a></span><span class="t"><span class="key">def</span> <span class="nam">_foreach_sign_</span><span class="op">(</span><span class="nam">self</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1097,7 +1097,7 @@
             <a class="nav" href="z_9da6d0618c696fa0__functional_sym_constrain_range_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.14.3">coverage.py v7.14.3</a>,
-            created at 2026-12-01 16:13 +0800
+            created at 2026-12-02 09:30 +0800
         </p>
     </div>
 </footer>
