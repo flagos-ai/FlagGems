@@ -183,6 +183,13 @@ def mul_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="scalar",
     policy="flagtune",
+    # mul_ runs this kernel in-place (output_ptr aliases x_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and a small factor such
+    # as 0.001 underflows to 0. Restoring output_ptr between trials keeps the
+    # input pristine; it is harmless for out-of-place callers that pass a fresh
+    # buffer.
+    restore_value=["output_ptr"],
 )
 @triton.jit(do_not_specialize=["scalar"])
 def mul_scalar_kernel(
@@ -1315,7 +1322,6 @@ def _mul(
         result = _try_contiguous(A, B, out, launchers[0], real_output)
         if result is not None:
             return result
-    logger.debug("GEMS MUL")
     if isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor):
         if (
             (isinstance(A, torch.Tensor) and A.is_complex())
@@ -1331,6 +1337,7 @@ def _mul(
 
 
 def mul(A, B, *, out=None):
+    logger.debug("GEMS MUL")
     if (
         out is None
         and torch.is_grad_enabled()
@@ -1350,7 +1357,6 @@ def _mul_(
     real_output=_real_output,
     complex_mul=mul_complex_broadcast_func,
 ):
-    logger.debug("GEMS MUL_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
     dtype = _result_dtype(A, B)
@@ -1368,4 +1374,5 @@ def _mul_(
 
 
 def mul_(A, B):
+    logger.debug("GEMS MUL_")
     return _mul_(A, B)
