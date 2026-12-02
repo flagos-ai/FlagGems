@@ -549,7 +549,7 @@ from flag_gems.ops.adaptive_max_pool3d_backward import adaptive_max_pool3d_backw
 from flag_gems.ops.add import add, add_
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_out
-from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_out
+from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
 from flag_gems.ops.addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from flag_gems.ops.addmm_ import addmm_
 from flag_gems.ops.addmv import addmv, addmv_out
@@ -718,6 +718,7 @@ from flag_gems.ops.concatenate import concatenate
 from flag_gems.ops.conj import conj
 from flag_gems.ops.conj_physical import conj_physical
 from flag_gems.ops.conj_physical_ import conj_physical_
+from flag_gems.ops.constant_pad_nd_backward import constant_pad_nd_backward
 from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.conv1d import conv1d
 from flag_gems.ops.conv2d import conv2d
@@ -2301,6 +2302,7 @@ __all__ = [
     "addcdiv_out",
     "addcmul",
     "addcmul_",
+    "addcmul_backward",
     "addcmul_out",
     "addmm",
     "addmm_",
@@ -2495,6 +2497,7 @@ __all__ = [
     "conj_physical",
     "conj_physical_",
     "constant_pad_nd",
+    "constant_pad_nd_backward",
     "contiguous",
     "conv1d",
     "conv2d",
