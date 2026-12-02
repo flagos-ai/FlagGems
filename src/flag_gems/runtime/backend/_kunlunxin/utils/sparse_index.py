@@ -25,9 +25,7 @@ merging and compaction -- is produced here by Triton kernels instead:
 * ``_compact_kernel`` / ``gather`` -- prefix-sum driven stable scatter, so the
                      destination of an entry comes from a scan rather than an
                      atomic cursor;
-* ``csr_to_dense`` -- dense image of a CSR entry set, one program per row;
-* ``mark_rows`` / ``scale`` / ``dense_scatter`` -- row tables, integer
-                     scaling and plain scatter of unique coordinates.
+* ``csr_to_dense`` -- dense image of a CSR entry set, one program per row.
 
 Every kernel writes to locations that are distinct per lane, so no global
 atomic is involved. The only host value read back is a final scalar count used
@@ -280,7 +278,7 @@ def _eq_kernel(lhs_ptr, rhs_ptr, out_ptr, n, BLOCK: tl.constexpr):
 # Duplicate runs up to this length are summed directly; longer runs fall back
 # to the prefix-sum difference (the direct sum stays exact, the difference can
 # lose precision once the running total dwarfs the run).
-_DIRECT_RUN = 16
+_DIRECT_RUN = 8
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -474,7 +472,11 @@ def csc_entry_columns(ptr, nnz):
 
 
 def csr_to_dense(crow, cols, values, n_rows, n_cols):
-    """Dense image of a CSR entry set, one program per row."""
+    """Dense image of a CSR entry set, one program per row.
+
+    The column indices of each row must be sorted and unique: the fill is a
+    plain scatter, so a duplicate column would overwrite an earlier value.
+    """
     dense = torch.zeros((n_rows, n_cols), dtype=values.dtype, device=values.device)
     if cols.numel():
         _launch(

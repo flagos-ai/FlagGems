@@ -13,12 +13,13 @@
 # limitations under the License.
 """``aten::_sparse_mm.reduce``: SpMM plus a per-row reduction.
 
-All sparse layouts are reduced to a CSR view by device kernels: the row
-pointer array of a row-ordered entry set comes from a binary search over the
-row index, a CSC column pointer array is expanded to a per-entry column index
-the same way, and a CSC entry set is brought into row order by the in-tree
-radix sort. No host-side index table is built and no duplicate-removal happens
-on the host.
+The CSR, COO and CSC layouts are reduced to a CSR view by device kernels: the
+row pointer array of a row-ordered entry set comes from a binary search over
+the row index, a CSC column pointer array is expanded to a per-entry column
+index the same way, and a CSC entry set is brought into row order by the
+in-tree radix sort. BSR/BSC are rejected: their conversion to CSR is not
+available on this backend. No host-side index table is built and no
+duplicate-removal happens on the host.
 """
 
 import logging
@@ -61,7 +62,6 @@ _REDUCE_CODES = {
 
 # Per-program column tile. A 128-wide tile does not lower on this backend, so
 # the column range is split over the grid instead.
-_MAX_BLOCK_N = 64
 _BLOCK_N = 64
 
 
@@ -103,6 +103,8 @@ def _csr_view(sparse):
 
     if layout == torch.sparse_csc:
         ccol = sparse.ccol_indices().to(torch.int32)
+        # ``_nnz()`` returns the stored-entry count without materialising the
+        # index arrays; the public accessors are not needed for this count.
         nnz = sparse._nnz()
         cols = csc_entry_columns(ccol, nnz)
         rows = sparse.row_indices()
@@ -118,7 +120,10 @@ def _csr_view(sparse):
         return crow, cols, values
 
     if layout in (torch.sparse_bsr, torch.sparse_bsc):
-        return _csr_view(sparse.to_sparse_csr())
+        raise NotImplementedError(
+            "_sparse_mm_reduce_impl: BSR/BSC layouts are not supported on this "
+            "backend; convert to CSR first"
+        )
 
     raise RuntimeError(
         f"_sparse_mm_reduce_impl: Expected self to have a sparse layout, but "
@@ -176,10 +181,12 @@ def _sparse_mm_reduce_impl(self, other, reduce="sum"):
     M, K = self.shape
     N = other.shape[1]
 
-    out = torch.empty((M, N), dtype=other.dtype, device=other.device)
     arg_out = torch.empty((0,), dtype=torch.int64, device=other.device)
     if M == 0 or N == 0:
-        return out, arg_out
+        return (
+            torch.empty((M, N), dtype=other.dtype, device=other.device),
+            arg_out,
+        )
 
     crow, col, val = _csr_view(self)
 
@@ -188,6 +195,9 @@ def _sparse_mm_reduce_impl(self, other, reduce="sum"):
         # dense product of the row's stored values with ``other``: zero-fill the
         # unstored positions and let the in-tree matmul do the work. One program
         # fills one dense row, so no per-entry row index has to be derived.
+        # The scatter assumes canonical CSR: column indices must be sorted and
+        # unique within a row, otherwise a duplicate would overwrite an earlier
+        # value.
         dense = csr_to_dense(crow, col, val, M, K)
         out = _gems_mm(dense, other)
         if reduce == "mean":
@@ -197,7 +207,8 @@ def _sparse_mm_reduce_impl(self, other, reduce="sum"):
                 )
         return out, arg_out
 
-    block_n = min(triton.next_power_of_2(N), _MAX_BLOCK_N)
+    out = torch.empty((M, N), dtype=other.dtype, device=other.device)
+    block_n = min(triton.next_power_of_2(N), _BLOCK_N)
     grid = (M, triton.cdiv(N, block_n))
     with torch_device_fn.device(other.device):
         _sparse_mm_reduce_impl_kernel[grid](

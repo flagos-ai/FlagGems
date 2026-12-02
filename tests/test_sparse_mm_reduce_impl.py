@@ -203,6 +203,43 @@ def test_sparse_mm_reduce_impl_dense_noncontiguous(dtype):
 
 
 @pytest.mark.sparse_mm_reduce_impl
+@pytest.mark.parametrize("reduce", ["sum", "mean"])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_sparse_mm_reduce_impl_uncoalesced_coo(reduce, dtype):
+    device = flag_gems.device
+    indices = torch.tensor(
+        [[0, 0, 1, 1], [1, 1, 2, 2]], dtype=torch.int64, device=device
+    )
+    vals = torch.randn((4,), dtype=dtype, device=device)
+    sparse = torch.sparse_coo_tensor(
+        indices, vals, size=(2, 3), dtype=dtype, device=device
+    )
+    assert not sparse.is_coalesced()
+    mat2 = torch.randn((3, 5), dtype=dtype, device=device)
+
+    ref_out, _ = _cpu_reduce_reference(sparse, mat2, reduce)
+    res_out, _ = flag_gems._sparse_mm_reduce_impl(sparse, mat2, reduce)
+
+    atol = 1e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=atol)
+
+
+@pytest.mark.sparse_mm_reduce_impl
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="kunlunxin-specific layout guard")
+@pytest.mark.parametrize("layout", ["bsr", "bsc"])
+def test_sparse_mm_reduce_impl_rejects_block_layouts(layout):
+    device = flag_gems.device
+    dense = torch.randn((4, 4), device=device)
+    sparse = (
+        dense.to_sparse_bsr((2, 2)) if layout == "bsr" else dense.to_sparse_bsc((2, 2))
+    )
+    mat2 = torch.randn((4, 4), device=device)
+
+    with pytest.raises(NotImplementedError):
+        flag_gems._sparse_mm_reduce_impl(sparse, mat2, "sum")
+
+
+@pytest.mark.sparse_mm_reduce_impl
 def test_sparse_mm_reduce_impl_rejects_strided_self():
     device = flag_gems.device
     dense = torch.randn((4, 4), device=device)
