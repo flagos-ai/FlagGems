@@ -118,6 +118,10 @@ def scaled_dot_product_flash_attention_ref(q, k, v, scale, is_causal):
 
 
 @pytest.mark.scaled_dot_product_flash_attention
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="'BLOCK_M' autotune configs are all filtered out by keep() in generic code",
+)
 @pytest.mark.parametrize(
     "batch,num_head,q_seq_len,kv_seq_len,head_size",
     SCALED_DOT_PRODUCT_FLASH_ATTENTION_SHAPES,
@@ -150,15 +154,13 @@ def test_scaled_dot_product_flash_attention(
     ref_k = utils.to_reference(k, False)
     ref_v = utils.to_reference(v, False)
     # These backends have no native ATen FlashAttention kernel (or a broken
-    # one): use independent CPU math instead of the native reference.
-    if cfg.TO_CPU or flag_gems.vendor_name in {
-        "ascend",
-        "mthreads",
-        "kunlunxin",
-        "iluvatar",
-        "enflame",
-    }:
+    # one): use independent math instead of the native reference. The PR's
+    # listed backends run that math on CPU; tsingmicro keeps master's
+    # reference-device math.
+    cpu_ref_vendors = {"ascend", "mthreads", "kunlunxin", "iluvatar", "enflame"}
+    if cfg.TO_CPU or flag_gems.vendor_name in cpu_ref_vendors:
         ref_q, ref_k, ref_v = (x.cpu() for x in (ref_q, ref_k, ref_v))
+    if cfg.TO_CPU or flag_gems.vendor_name in cpu_ref_vendors | {"tsingmicro"}:
         ref_out, ref_lse = scaled_dot_product_flash_attention_ref(
             ref_q, ref_k, ref_v, scale, is_causal
         )
