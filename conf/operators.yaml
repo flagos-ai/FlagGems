@@ -24438,6 +24438,18 @@ ops:
   - Tensor
   stages:
   - beta: '5.3'
+- id: var_backward
+  description: |
+    The backward computation of `var()`, broadcasting `2 * (x - mean) / (N - correction)` over the reduced axes.
+  for:
+  - var_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5.0'
 - id: var_correction
   description: 'A variant of the `var()` operator, with an optional `correction` for
     specifying
