@@ -1,6 +1,7 @@
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
+from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmv_ import addmv_
@@ -25,6 +26,7 @@ from .dequantize import dequantize
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .exponential_ import exponential_
+from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
 from .fake_quantize_per_tensor_affine_cachemask_backward import (
     fake_quantize_per_tensor_affine_cachemask_backward,
 )
@@ -247,6 +249,7 @@ from .sigmoid import sigmoid
 from .silu import silu
 from .special_bessel_j0 import special_bessel_j0, special_bessel_j0_out
 from .special_bessel_y0 import special_bessel_y0
+from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_v import special_chebyshev_polynomial_v
 from .special_chebyshev_polynomial_w import (
@@ -256,6 +259,7 @@ from .special_chebyshev_polynomial_w import (
 from .special_gammainc import special_gammainc
 from .special_gammaln import special_gammaln
 from .special_gammaln_out import special_gammaln_out
+from .special_hermite_polynomial_h import special_hermite_polynomial_h
 from .special_hermite_polynomial_he import special_hermite_polynomial_he
 from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_multigammaln import special_multigammaln
@@ -291,6 +295,7 @@ __all__ = [
     "_unique2",
     "_unsafe_masked_index_put_accumulate",
     "_upsample_nearest_exact2d_backward",
+    "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
     "addmm",
     "addmm_dtype",
@@ -321,6 +326,7 @@ __all__ = [
     "erfinv",
     "erfinv_",
     "exponential_",
+    "fake_quantize_per_tensor_affine",
     "fake_quantize_per_tensor_affine_cachemask_backward",
     "flash_attention_backward",
     "float_power_tensor_scalar_",
@@ -554,6 +560,7 @@ __all__ = [
     "special_bessel_j0",
     "special_bessel_j0_out",
     "special_bessel_y0",
+    "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_v",
     "special_chebyshev_polynomial_w",
@@ -561,6 +568,7 @@ __all__ = [
     "special_gammainc",
     "special_gammaln",
     "special_gammaln_out",
+    "special_hermite_polynomial_h",
     "special_hermite_polynomial_he",
     "special_legendre_polynomial_p",
     "special_multigammaln",
