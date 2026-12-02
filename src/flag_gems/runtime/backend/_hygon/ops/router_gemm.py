@@ -356,6 +356,7 @@ def _router_split_k(
     GROUP_M: tl.constexpr = 1,
     FULL_TILES: tl.constexpr = False,
     TRANSPOSED_W: tl.constexpr = False,
+    WIDE_ROWS: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -376,16 +377,13 @@ def _router_split_k(
     if N * wn >= 2**31:
         pid_n = pid_n.to(tl.int64)
     cols = pid_n * BN + tl.arange(0, BN)
-    # M is dynamic. Widen the scalar tile origin while keeping ordinary
-    # per-lane offsets narrow, including in the reduction loop below.
-    row_start = pid_m.to(tl.int64) * BM
-    row_lane = tl.arange(0, BM)
-    if BM * K >= 2**31 or BM * N >= 2**31:
-        row_lane = row_lane.to(tl.int64)
-    valid_rows = row_start + row_lane[:, None] < M
+    if WIDE_ROWS:
+        pid_m = pid_m.to(tl.int64)
+        split = split.to(tl.int64)
+    rows = pid_m * BM + tl.arange(0, BM)
+    valid_rows = rows[:, None] < M
     first_k = split.to(k_index_type) * (steps * BK) + tl.arange(0, BK)
-    tile_x = X + row_start * K
-    a_ptrs = tile_x + row_lane[:, None] * K + first_k[None, :]
+    a_ptrs = X + rows[:, None] * K + first_k[None, :]
     b_ptrs = W + cols[None, :] * wn + first_k[:, None] * wk
     b_step = tl.full((), BK, k_index_type) * wk
     k = first_k
@@ -404,8 +402,7 @@ def _router_split_k(
         b_ptrs += b_step
         k += BK
     mask = valid_rows if FULL_TILES else valid_rows & (cols[None, :] < N)
-    tile_p = P + (split.to(tl.int64) * M + row_start) * N
-    tl.store(tile_p + row_lane[:, None] * N + cols[None, :], acc, mask)
+    tl.store(P + (split * M + rows[:, None]) * N + cols[None, :], acc, mask)
 
 
 @libentry(cache_binding=True)
@@ -421,7 +418,7 @@ def router_gemm_partial_kernel(
     X,
     W,
     P,
-    M,
+    M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     BM: tl.constexpr,
@@ -432,7 +429,19 @@ def router_gemm_partial_kernel(
 ):
     # Retain input specialization for Hygon buffer loads. Scratch stores do
     # not need pointer-range/alignment specialization on the host.
-    _router_split_k(X, W, P, M, N, K, BM, BN, BK, SK)
+    _router_split_k(
+        X,
+        W,
+        P,
+        M,
+        N,
+        K,
+        BM,
+        BN,
+        BK,
+        SK,
+        WIDE_ROWS=M * K >= 2**31 or SK * M * N >= 2**31,
+    )
 
 
 @libentry(cache_binding=True)
@@ -448,7 +457,7 @@ def router_gemm_partial_generic_kernel(
     X,
     W,
     P,
-    M,
+    M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     ALIGNED: tl.constexpr,
@@ -464,33 +473,49 @@ def router_gemm_partial_generic_kernel(
         X = tl.multiple_of(X, 16)
         W = tl.multiple_of(W, 16)
         P = tl.multiple_of(P, 16)
-    _router_split_k(X, W, P, M, N, K, BM, BN, BK, SK)
+    _router_split_k(
+        X,
+        W,
+        P,
+        M,
+        N,
+        K,
+        BM,
+        BN,
+        BK,
+        SK,
+        WIDE_ROWS=M * K >= 2**31 or SK * M * N >= 2**31,
+    )
 
 
 @triton.jit
-def _reduce_router_slices(P, OUT, MN, SK: tl.constexpr, B: tl.constexpr):
-    # Generic pointers avoid unnecessary alignment/storage-range dispatch work.
-    # Runtime MN allows the same reduction program to serve different shapes.
-    # Each lane owns an output element. Accumulate slices in a fixed order,
-    # without inter-CTA synchronization, atomics, or initialized scratch state.
-    offsets = ext.program_id(0) * B + tl.arange(0, B)
-    ptrs = P + offsets
+def _reduce_router_slices(
+    P, OUT, MN, SK: tl.constexpr, B: tl.constexpr, WIDE: tl.constexpr
+):
+    pid = tl.program_id(0)
+    if WIDE:
+        pid = pid.to(tl.int64)
+        MN = MN.to(tl.int64)
+    offsets = pid * B + tl.arange(0, B)
     total = tl.zeros((B,), tl.float32)
-    for _ in tl.static_range(SK):
-        total += tl.load(ptrs, offsets < MN, 0)
-        ptrs += MN
+    for split in tl.static_range(SK):
+        total += tl.load(P + split * MN + offsets, offsets < MN, 0)
     tl.store(OUT + offsets, total, offsets < MN)
 
 
 @libentry(cache_binding=True)
 @triton.jit(do_not_specialize=["P", "OUT", "MN"])
-def router_gemm_reduce_kernel(P, OUT, MN, SK: tl.constexpr, B: tl.constexpr):
-    _reduce_router_slices(P, OUT, MN, SK, B)
+def router_gemm_reduce_kernel(
+    P, OUT, MN, SK: tl.constexpr, B: tl.constexpr, WIDE_INDEX: tl.constexpr
+):
+    _reduce_router_slices(P, OUT, MN, SK, B, WIDE_INDEX)
 
 
 def _launch_split_reduction(partials, out, splits):
     mn = out.numel()
-    router_gemm_reduce_kernel[(triton.cdiv(mn, 256),)](partials, out, mn, splits, 256)
+    router_gemm_reduce_kernel[(triton.cdiv(mn, 256),)](
+        partials, out, mn, splits, 256, splits * mn >= 2**31
+    )
 
 
 @libentry(cache_binding=True)
@@ -506,7 +531,7 @@ def _bf16_split_kernel(
     X,
     W,
     P,
-    m,
+    m: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
     BM: tl.constexpr,
@@ -516,7 +541,21 @@ def _bf16_split_kernel(
     GROUP_M: tl.constexpr,
     OUT,
 ):
-    _router_split_k(X, W, P, m, N, K, BM, BN, BK, SK, GROUP_M, True)
+    _router_split_k(
+        X,
+        W,
+        P,
+        m,
+        N,
+        K,
+        BM,
+        BN,
+        BK,
+        SK,
+        GROUP_M,
+        True,
+        WIDE_ROWS=m * K >= 2**31 or SK * m * N >= 2**31,
+    )
 
 
 def _use_aligned_split(m, n, k):
@@ -612,7 +651,8 @@ def _narrow_router_matrix(
 def _narrow_router_reduce(P, OUT, MN, SK: tl.constexpr):
     partials = P.to(tl.pointer_type(tl.float32))
     out = OUT.to(tl.pointer_type(tl.float32))
-    _reduce_router_slices(partials, out, MN, SK, 256)
+    # Narrow dispatch bounds both the output and the full workspace to int32.
+    _reduce_router_slices(partials, out, MN, SK, 256, False)
 
 
 _NARROW_MATRIX_TUNER = libentry()(
