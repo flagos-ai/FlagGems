@@ -579,6 +579,7 @@ from .hardshrink_backward import (  # noqa: F401
 from .hardsigmoid import hardsigmoid, hardsigmoid_, hardsigmoid_out
 from .hardsigmoid_backward import hardsigmoid_backward  # noqa: F401
 from .hardswish_ import hardswish_  # noqa: F401
+from .hardtanh_ import hardtanh_  # noqa: F401
 from .hardtanh_backward import hardtanh_backward  # noqa: F401
 from .hash_tensor import hash_tensor
 from .heaviside_ import heaviside_  # noqa: F401
