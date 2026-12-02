@@ -1276,6 +1276,23 @@ def mm(a, b, *, out=None):
             mv(b.transpose(0, 1), a[0], out=out[0])
             return out
 
+        if (
+            a.dtype in (torch.float16, torch.bfloat16)
+            and b.dtype == a.dtype
+            and out.dtype == a.dtype
+            and a_strides[1] == 1
+            and b_strides == (1, k)
+            and c_strides == (n, 1)
+            and not (
+                a.data_ptr() == b.data_ptr()
+                and a.shape == b.shape[::-1]
+                and a_strides == b_strides[::-1]
+            )
+        ):
+            from .linear import linear_nt_dispatch
+
+            return linear_nt_dispatch(a, b.t(), None, out=out)
+
         properties = get_device_properties(a.device.index)
         tuned, split_k, pack_rhs = _dispatch_mm(
             m,

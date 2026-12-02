@@ -23,6 +23,7 @@ from flag_gems.fused.fused_add_rms_norm import fused_add_rms_norm
 from flag_gems.fused.fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
     fused_deepseek_v4_qnorm_rope_kv_rope_insert,
 )
+from flag_gems.fused.fused_swiglu_proj import fused_swiglu_proj
 from flag_gems.fused.geglu import dgeglu, geglu
 from flag_gems.fused.gelu_and_mul import gelu_and_mul
 from flag_gems.fused.instance_norm import instance_norm
@@ -39,11 +40,14 @@ from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
     stage_deepseek_v4_mega_moe_inputs,
 )
 from flag_gems.fused.swiglu import dswiglu, swiglu
+from flag_gems.fused.top_p_sampling import top_p_sampling_from_logits
+from flag_gems.fused.topk_topp_sampler import apply_top_k_top_p, topk_topp_random_sample
 from flag_gems.fused.weight_norm import weight_norm
 
 __all__ = [
     "act_quant_triton",
     "add_rms_norm",
+    "apply_top_k_top_p",
     "beam_search_score",
     "beam_search_score_",
     "bf16_paged_mqa_logits",
@@ -55,6 +59,7 @@ __all__ = [
     "dswiglu",
     "fused_add_rms_norm",
     "fused_deepseek_v4_qnorm_rope_kv_rope_insert",
+    "fused_swiglu_proj",
     "geglu",
     "gelu_and_mul",
     "instance_norm",
@@ -69,5 +74,7 @@ __all__ = [
     "rwkv_mm_sparsity",
     "stage_deepseek_v4_mega_moe_inputs",
     "swiglu",
+    "top_p_sampling_from_logits",
+    "topk_topp_random_sample",
     "weight_norm",
 ]
