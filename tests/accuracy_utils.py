@@ -448,6 +448,17 @@ def ref_fmod(a, b):
     return ref
 
 
+def ref_upsample_nearest1d_backward_uint8(grad_output, output_size, input_size):
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.ops.aten.upsample_nearest1d_backward.default(
+            grad_output, output_size, input_size
+        )
+    ref_grad_output = to_reference(grad_output).cpu().to(torch.float32)
+    return torch.ops.aten.upsample_nearest1d_backward.default(
+        ref_grad_output, output_size, input_size
+    ).to(torch.uint8)
+
+
 def to_cpu(res, ref):
     # Compare on the CPU whenever the reference is there (e.g. a CPU-only
     # eager op on a backend without fp64); the result tensor follows it.
