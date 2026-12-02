@@ -234,6 +234,9 @@ from ._upsample_nearest_exact1d_backward import (  # noqa: F401
 )
 from ._upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from ._upsample_nearest_exact3d import _upsample_nearest_exact3d
+from ._upsample_nearest_exact3d_backward import (  # noqa: F401
+    _upsample_nearest_exact3d_backward,
+)
 from ._weight_norm_differentiable_backward import (  # noqa: F401
     weight_norm_differentiable_backward,
 )
@@ -269,6 +272,7 @@ from .addmv import addmv, addmv_, addmv_out  # noqa: F401
 from .addr import addr
 from .addr_ import addr_
 from .affine_grid_generator import affine_grid_generator  # noqa: F401
+from .affine_grid_generator_backward import affine_grid_generator_backward  # noqa: F401
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout  # noqa: F401
@@ -453,6 +457,7 @@ from .div import (
 from .dot import dot
 from .dropout import dropout, dropout_backward
 from .dropout_ import dropout_  # noqa: F401
+from .dstack import dstack  # noqa: F401
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .empty import empty  # noqa: F401
@@ -529,6 +534,8 @@ from .foreach_div import (  # noqa: F401
 from .foreach_erf import _foreach_erf, _foreach_erf_  # noqa: F401
 from .foreach_log1p import _foreach_log1p, _foreach_log1p_  # noqa: F401
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
+from .fractional_max_pool3d import fractional_max_pool3d
+from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
 from .frexp import frexp
 from .full import full
 from .full_like import full_like
@@ -801,6 +808,7 @@ from .pairwise_distance import pairwise_distance
 from .pdist_forward import pdist_forward
 from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .permute_copy import permute_copy
+from .pinverse import pinverse  # noqa: F401
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from .polar import polar
 from .polygamma import polygamma, polygamma_, polygamma_out
@@ -1081,6 +1089,7 @@ from .weight_int8pack_mm import weight_int8pack_mm
 from .weight_norm import _weight_norm
 from .weightnorm import weight_norm_interface, weight_norm_interface_backward
 from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
+from .wrapped_linear_prepack import _wrapped_linear_prepack
 from .xlogy import (
     xlogy,
     xlogy_,
@@ -1317,8 +1326,10 @@ __all__ = [
     "_upsample_nearest_exact2d_backward",
     "_upsample_nearest_exact2d_out",
     "_upsample_nearest_exact3d",
+    "_upsample_nearest_exact3d_backward",
     "_upsample_nearest_exact3d_backward_grad_input",
     "_weight_norm",
+    "_wrapped_linear_prepack",
     "_wrapped_quantized_linear_prepacked",
     "abs",
     "abs_",
@@ -1352,6 +1363,7 @@ __all__ = [
     "addmv_out",
     "addr",
     "addr_",
+    "affine_grid_generator_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -1520,6 +1532,7 @@ __all__ = [
     "dot",
     "dropout",
     "dropout_backward",
+    "dstack",
     "efficient_attention_backward",
     "elu",
     "elu_",
@@ -1589,6 +1602,8 @@ __all__ = [
     "fmod_tensor_",
     "fractional_max_pool2d",
     "fractional_max_pool2d_backward",
+    "fractional_max_pool3d",
+    "fractional_max_pool3d_backward",
     "frexp",
     "full",
     "full_like",
@@ -1913,6 +1928,7 @@ __all__ = [
     "pdist_forward",
     "per_token_group_quant_fp8",
     "permute_copy",
+    "pinverse",
     "pixel_unshuffle",
     "pixel_unshuffle_out",
     "polar",
@@ -2388,3 +2404,31 @@ def _patch_sobol_engine_ff_ops_module():
 
 
 _patch_sobol_engine_ff_ops_module()
+
+# --- Route flag_gems.ops._fused_rms_norm_backward to the vendor kernel ---------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``; the
+# benchmark / tests that call the ops submodule directly
+# (``flag_gems.ops._fused_rms_norm_backward``, e.g.
+# ``benchmark/test_fused_rms_norm.py``) would otherwise hit the generic
+# implementation, whose 2D axis-0 ``tl.sum`` in the dw kernel does not legalize
+# on the current XPU triton (``TritonXPUUnrollControl`` pipeline failure).  The
+# ``setattr`` is process-global and idempotent; same pattern as
+# ``_patch_sobol_engine_ff_ops_module``.
+_fused_rms_norm_backward_ops_patched = False
+
+
+def _patch_fused_rms_norm_backward_ops_module():
+    global _fused_rms_norm_backward_ops_patched
+    if _fused_rms_norm_backward_ops_patched:
+        return
+    _fused_rms_norm_backward_ops_patched = True
+
+    import flag_gems
+
+    # Guard against an unusual import order where flag_gems.ops is not yet
+    # bound; in that case the SpecOpRegistrar top-level swap still applies.
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "_fused_rms_norm_backward", _fused_rms_norm_backward)
+
+
+_patch_fused_rms_norm_backward_ops_module()
