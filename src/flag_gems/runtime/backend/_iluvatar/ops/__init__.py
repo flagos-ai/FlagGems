@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import importlib
+import sys as _sys
 
 from ..utils.pointwise_dynamic import ModuleGenerator
+from . import quant_gemm as _quant_gemm  # noqa: F401
 from ._ctc_loss import _ctc_loss
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functional
@@ -160,6 +162,7 @@ from .triplet_margin_loss import triplet_margin_loss
 from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .var import var, var_correction, var_dim
+from .weight_int8pack_mm import weight_int8pack_mm
 from .xlogy_tensor_scalar import xlogy_tensor_scalar
 
 _pointwise_dynamic = importlib.import_module("flag_gems.utils.pointwise_dynamic")
@@ -319,5 +322,12 @@ __all__ = [
     "var",
     "var_correction",
     "var_dim",
+    "weight_int8pack_mm",
     "xlogy_tensor_scalar",
 ]
+
+for _k, _m in list(_sys.modules.items()):
+    if _k == "_iluvatar" or _k.startswith("_iluvatar."):
+        _sys.modules.setdefault(f"flag_gems.runtime.backend.{_k}", _m)
+    elif _k.startswith("flag_gems.runtime.backend._iluvatar"):
+        _sys.modules.setdefault(_k.removeprefix("flag_gems.runtime.backend."), _m)

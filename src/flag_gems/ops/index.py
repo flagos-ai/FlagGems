@@ -18,10 +18,14 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.fast_launcher import int_spec, launch_compiled_kernel
 
 logger = logging.getLogger(__name__)
 
@@ -426,12 +430,9 @@ def generate_index_linearized_kernel(
 ):
     """Generate a kernel for contiguous input with adjacent tensor indices."""
 
-    indexed_dims = [int(dim) for dim in inp_shape[start_dim : start_dim + indices_len]]
-    indexed_volume = _volume(indexed_dims)
-    indexed_strides = [
-        _volume(indexed_dims[pos + 1 :]) for pos in range(len(indexed_dims))
-    ]
     suffix_size = _volume(inp_shape[start_dim + indices_len :])
+    # Keep indexed dimensions and index count dynamic so one compiled binary serves varying shapes.
+    dns_fields = [*(f"dim{i}" for i in range(indices_len)), "M"]
 
     code.writeline("@libentry()")
     code.writeline("@libtuner(")
@@ -442,13 +443,14 @@ def generate_index_linearized_kernel(
         code.writeline("warmup=5,")
         code.writeline("rep=10,")
     code.writeline(")")
-    code.writeline("@triton.jit")
+    code.writeline(f"@triton.jit(do_not_specialize={dns_fields!r})")
     code.writeline(f"def {kernel_name}(")
     with code.indent():
         args = ["input_ptr,"]
         args += [f"indices{i}_ptr," for i in range(indices_len)]
+        args += ["out_ptr,"]
+        args += [f"dim{i}," for i in range(indices_len)]
         args += [
-            "out_ptr,",
             "M,",
             "N,",
             "BLOCK_SIZE0: tl.constexpr,",
@@ -481,7 +483,7 @@ def generate_index_linearized_kernel(
         code.writeline("index_mask = index_offsets < M")
         code.newline()
 
-        for i, dim in enumerate(indexed_dims):
+        for i in range(indices_len):
             code.writeline(
                 f"raw{i} = tl.load(indices{i}_ptr + index_offsets, mask=index_mask, other=0)"
             )
@@ -490,13 +492,17 @@ def generate_index_linearized_kernel(
             code.writeline("if not INT32_OFFSET:")
             with code.indent():
                 code.writeline(f"raw{i} = raw{i}.to(tl.int64)")
-            code.writeline(f"idx{i} = tl.where(raw{i} < 0, raw{i} + {dim}, raw{i})")
+            code.writeline(f"idx{i} = tl.where(raw{i} < 0, raw{i} + dim{i}, raw{i})")
         code.newline()
 
-        linear_terms = [f"idx{i} * {indexed_strides[i]}" for i in range(indices_len)]
-        valid_terms = [
-            f"(idx{i} >= 0) & (idx{i} < {indexed_dims[i]})" for i in range(indices_len)
-        ]
+        code.writeline(f"stride{indices_len - 1} = tl.full((), 1, tl.int64)")
+        for pos in range(indices_len - 2, -1, -1):
+            code.writeline(f"stride{pos} = stride{pos + 1} * dim{pos + 1}")
+        code.writeline("indexed_volume = stride0 * dim0")
+        code.newline()
+
+        linear_terms = [f"idx{i} * stride{i}" for i in range(indices_len)]
+        valid_terms = [f"(idx{i} >= 0) & (idx{i} < dim{i})" for i in range(indices_len)]
         code.writeline(f"linear_index = {' + '.join(linear_terms)}")
         code.writeline(f"valid_index = {' & '.join(valid_terms)}")
         code.newline()
@@ -504,7 +510,7 @@ def generate_index_linearized_kernel(
         code.writeline("src_offsets = (")
         with code.indent():
             code.writeline(
-                f"(pid_p * {indexed_volume} + linear_index[:, None]) * {suffix_size}"
+                f"(pid_p * indexed_volume + linear_index[:, None]) * {suffix_size}"
             )
             code.writeline("+ suffix_offsets[None, :]")
         code.writeline(")")
@@ -535,7 +541,6 @@ def generate_index_linearized_wrapper(
     kernel_name: str,
     code: IndentedBuffer,
 ):
-    prefix_size = _volume(inp_shape[:start_dim])
     suffix_size = _volume(inp_shape[start_dim + indices_len :])
     # raw + dim stays below 2**31 only for indexed dims < 2**30.
     int32_dims_ok = all(
@@ -546,8 +551,10 @@ def generate_index_linearized_wrapper(
     code.writeline(f"def {wrapper_name}(input, start_dim, indices, out):")
     with code.indent():
         code.writeline("M = indices[0].numel()")
-        code.writeline(f"P = {prefix_size}")
+        code.writeline(f"P = volume(input.shape[:{start_dim}])")
         code.writeline(f"N = {suffix_size}")
+        for i in range(indices_len):
+            code.writeline(f"dim{i} = int(input.shape[{start_dim + i}])")
         code.newline()
         # Match the kernel axes: prefix, flattened index elements, suffix.
         code.writeline("grid = lambda meta: (")
@@ -572,7 +579,9 @@ def generate_index_linearized_wrapper(
         with code.indent():
             args = ["input,"]
             args += [f"indices[{i}]," for i in range(indices_len)]
-            args += ["out,", "M,", "N,"]
+            args += ["out,"]
+            args += [f"dim{i}," for i in range(indices_len)]
+            args += ["M,", "N,"]
             code.writelines(args)
             code.writeline("INT32_OFFSET=int32_offset,")
         code.writeline(")")
@@ -655,15 +664,16 @@ class LinearizedAdjacentIndexFunction:
         return overload(*args)
 
     def arg_key(self, *args, **kwargs):
+        """Build a shape-agnostic cache key (rank + suffix + bucket) to share compiled kernels."""
         inp, start_dim, tensor_indices = args[0], int(args[1]), args[2]
-        inp_shape = "_".join(str(int(dim)) for dim in inp.shape)
         indices_len = len(tensor_indices)
         index_len = int(tensor_indices[0].numel()) if tensor_indices else 0
         suffix_size = _volume(inp.shape[start_dim + indices_len :])
         index_bucket, suffix_bucket = _shape_bucket(index_len, suffix_size)
         return (
-            f"inp_shape_{inp_shape}_start_dim_{start_dim}_"
+            f"runtime_v2_rank_{inp.ndim}_start_dim_{start_dim}_"
             f"indices_len_{indices_len}_"
+            f"suffix_{suffix_size}_"
             f"dtype_{str(inp.dtype).replace('.', '_')}_"
             f"m_{index_bucket}_n_{suffix_bucket}"
         )
@@ -725,8 +735,146 @@ def _run_linearized_adjacent_index(inp, indices):
     return out.contiguous()
 
 
+_FAST_GATHER_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.int32,
+    torch.int64,
+    torch.int8,
+    torch.uint8,
+)
+_ROW_GATHER_META = {(w, 1): {"num_warps": w, "num_stages": 1} for w in (1, 2, 4)}
+_GET_INDEX_DEVICE = getattr(torch._C, "_cuda_getDevice", torch.cuda.current_device)
+
+
+# Direct 1D leading-row gather kernel (`out[r] = inp[idx[r]]`):
+# Handles Python negative-index wraparound (`raw_idx + dim0`) and optional non-unit
+# 1D index strides (`STRIDED_IDX`) with zero host-device synchronization or dynamic
+# file-backed Triton code generation.
+@triton.jit
+def _leading_row_gather_kernel(
+    inp_ptr,
+    idx_ptr,
+    out_ptr,
+    dim0,
+    row_elems,
+    stride_idx,
+    STRIDED_IDX: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Gather rows along dimension 0 (`out[r] = inp[idx[r]]`) with negative-index wraparound."""
+    row_id = tl.program_id(0).to(tl.int64)
+    raw_idx = tl.load(idx_ptr + (row_id * stride_idx if STRIDED_IDX else row_id)).to(
+        tl.int64
+    )
+    src_row = tl.where(raw_idx < 0, raw_idx + dim0, raw_idx)
+    src_base, dst_base = inp_ptr + src_row * row_elems, out_ptr + row_id * row_elems
+    for col_start in range(0, row_elems, BLOCK_N):
+        cols = col_start + tl.arange(0, BLOCK_N)
+        mask = cols < row_elems
+        tl.store(dst_base + cols, tl.load(src_base + cols, mask=mask), mask=mask)
+
+
+def _try_leading_row_gather(inp, indices):
+    """Zero-sync fast path for leading-dimension integer row gather (`inp[idx]`).
+
+    LLM serving frequently indexes contiguous tables along dimension 0 with a single
+    `int32`/`int64` index tensor (e.g., RoPE cos/sin lookup, block-table gathering,
+    and sampler state indexing). Intercepting this case here avoids boolean-mask checks,
+    index broadcasting, and `@libtuner` dynamic module codegen, launching directly via
+    `launch_compiled_kernel`.
+    """
+    if (
+        not isinstance(inp, torch.Tensor)
+        or not inp.is_cuda
+        or inp.ndim < 1
+        or not inp.is_contiguous()
+        or inp.dtype not in _FAST_GATHER_DTYPES
+        or not isinstance(indices, (list, tuple))
+        or len(indices) == 0
+        or len(indices) > inp.ndim
+    ):
+        return None
+    idx = indices[0]
+    if (
+        not isinstance(idx, torch.Tensor)
+        or idx.dtype not in (torch.int32, torch.int64)
+        or any(x is not None for x in indices[1:])
+    ):
+        return None
+    idx = idx if idx.device == inp.device else idx.to(inp.device)
+    out_shape, num_idx = (*idx.shape, *inp.shape[1:]), int(idx.numel())
+    if num_idx == 0:
+        return inp.new_empty(out_shape)
+    dim0 = int(inp.shape[0])
+    if dim0 == 0:
+        raise IndexError("index is out of bounds for dimension 0 with size 0")
+    row_elems = int(inp.numel() // dim0)
+    if row_elems == 0:
+        return inp.new_empty(out_shape)
+    # Normalize 0-D scalar, 1-D non-negative-stride, or N-D index tensors into a 1-D view.
+    if idx.ndim == 0:
+        idx_1d, stride_idx, strided_idx = idx.view(1), 0, False
+    elif idx.ndim == 1 and int(idx.stride(0)) >= 0:
+        idx_1d, stride_idx, strided_idx = (
+            idx,
+            int(idx.stride(0)),
+            int(idx.stride(0)) != 1,
+        )
+    else:
+        idx_1d, stride_idx, strided_idx = (
+            (idx.view(-1) if idx.is_contiguous() else idx.contiguous().view(-1)),
+            1,
+            False,
+        )
+    inp_2d, out_2d = inp.view(dim0, row_elems), torch.empty(
+        (num_idx, row_elems), dtype=inp.dtype, device=inp.device
+    )
+    block_n, warps = (
+        (1024, 4) if row_elems >= 512 else ((512, 2) if row_elems > 128 else (128, 1))
+    )
+    dev_idx = inp.device.index if inp.device.index is not None else _GET_INDEX_DEVICE()
+    aligned_16 = ((inp_2d.data_ptr() | idx_1d.data_ptr() | out_2d.data_ptr()) & 15) == 0
+    spec_key = (
+        "leading_row_gather",
+        dev_idx,
+        inp.dtype,
+        idx_1d.dtype,
+        int_spec(dim0),
+        int_spec(row_elems),
+        int_spec(stride_idx),
+        strided_idx,
+        block_n,
+        warps,
+    )
+    rt_args = (inp_2d, idx_1d, out_2d, dim0, row_elems, stride_idx)
+    if not launch_compiled_kernel(
+        spec_key,
+        num_idx,
+        dev_idx,
+        aligned_16,
+        _leading_row_gather_kernel,
+        rt_args,
+        (*rt_args, strided_idx, block_n),
+        _ROW_GATHER_META[(warps, 1)],
+        disallow_when_profiling=True,
+    ):
+        with torch_device_fn.device(inp.device):
+            _leading_row_gather_kernel[(num_idx,)](
+                *rt_args,
+                STRIDED_IDX=strided_idx,
+                BLOCK_N=block_n,
+                num_warps=warps,
+                num_stages=1,
+            )
+    return out_2d.view(out_shape)
+
+
 def index(inp, indices):
     logger.debug("GEMS INDEX")
+    if (fast_out := _try_leading_row_gather(inp, indices)) is not None:
+        return fast_out
     original_indices = list(indices)  # Save original indices for later checks
     indices = list(indices)
 
