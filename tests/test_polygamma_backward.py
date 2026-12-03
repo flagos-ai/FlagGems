@@ -419,3 +419,26 @@ def test_negative_order_autograd_error_and_no_mutation(dtype, order):
         flag_gems.polygamma(order, value)
     assert value._version == version
     torch.testing.assert_close(value, before, rtol=0, atol=0)
+
+
+@pytest.mark.polygamma
+@pytest.mark.polygamma_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("order", [8, 16, 32])
+@pytest.mark.parametrize("strided", [False, True])
+def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
+    # Low-precision values overflow for these orders; use the two native dtypes
+    # with a useful finite reference on this positive-domain interval.
+    values = torch.linspace(2.0, 8.0, 33, dtype=dtype, device=flag_gems.device)
+    if strided:
+        storage = torch.empty((33, 2), dtype=dtype, device=values.device)
+        storage[:, 1] = values
+        values = storage[:, 1]
+    values = values.detach().requires_grad_()
+    output = flag_gems.polygamma(order, values)
+    grad = torch.full_like(output, 0.75)
+    actual = torch.autograd.grad(output, values, grad)[0]
+    reference = torch.polygamma(order + 1, values.detach().double()).to(dtype) * grad
+    utils.gems_assert_close(
+        actual, utils.to_reference(reference), dtype, equal_nan=True
+    )

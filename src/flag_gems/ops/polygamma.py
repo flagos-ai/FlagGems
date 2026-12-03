@@ -46,20 +46,27 @@ _CODE = {}
 
 @triton.jit
 def _polygamma_value(g, x, order: tl.constexpr, scale: tl.constexpr):
-    dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    # Repeated reciprocal powers accumulate order-dependent FP32 error.
+    # Use FP64 for large orders as well as double inputs, then round the
+    # derivative to the input dtype before multiplying the upstream gradient.
+    dtype: tl.constexpr = (
+        tl.float64 if x.dtype == tl.float64 or order > 16 else tl.float32
+    )
     q = x.to(dtype)
     s = order
     total = tl.full(x.shape, 0, dtype)
+    # Keep order-dependent multiplication in an ordinary loop rather than
+    # expanding n+1 operations into the Triton source for each order.
     for i in range(16):
         inverse = 1.0 / (q + i)
         power = inverse
-        for j in tl.static_range(order - 1):
+        for j in range(order - 1):
             power *= inverse
         total += power
     w = q + 16.0
     inverse = 1.0 / w
     b = inverse
-    for j in tl.static_range(order - 1):
+    for j in range(order - 1):
         b *= inverse
     total += b * w / (s - 1.0) + 0.5 * b
     a = s
@@ -440,6 +447,10 @@ def polygamma(n, A):
 
 
 def polygamma_(A, n):
+    return _polygamma_inplace_raw(A, n)
+
+
+def _polygamma_inplace_raw(A, n):
     logger.debug("GEMS POLYGAMMA_")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
@@ -501,12 +512,11 @@ class _PolygammaFunction(torch.autograd.Function):
     def forward(ctx, n, value, inplace):
         if n < 0:
             raise RuntimeError("polygamma(n, x) does not support negative n.")
-        ctx.order = n
         ctx.poly_plan = make_polygamma_plan(value, n)
         ctx.save_for_backward(copy_tensor(value) if inplace else value)
         if inplace:
             ctx.mark_dirty(value)
-            return polygamma_(value, n)
+            return _polygamma_inplace_raw(value, n)
         return _polygamma_raw(n, value)
 
     @staticmethod
