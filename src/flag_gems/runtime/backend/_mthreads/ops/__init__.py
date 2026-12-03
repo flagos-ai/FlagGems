@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import importlib.util
-import os as _os
 
 from torch_musa import current_device, get_device_capability
 
@@ -162,6 +161,7 @@ from .atan2 import atan2
 from .atan2_ import atan2_
 from .avg_pool2d import avg_pool2d_backward
 from .batch_norm import batch_norm, batch_norm_backward
+from .bf16_sort import sort_stable
 from .bucketize import bucketize
 from .celu import celu
 from .channel_shuffle import channel_shuffle
@@ -291,7 +291,7 @@ from .scaled_grouped_mm import scaled_grouped_mm
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .silu_backward import silu_backward
 from .softplus_backward import softplus_backward
-from .sort import sort, sort_stable
+from .sort import sort
 from .special_bessel_j0 import special_bessel_j0
 from .special_bessel_j1 import special_bessel_j1
 from .special_bessel_y0 import special_bessel_y0
@@ -782,10 +782,3 @@ if _HAS_TENSOR_DESCRIPTOR:
     from .scaled_mm import scaled_mm, scaled_mm_out  # noqa: F401
 
     __all__.extend(["scaled_mm", "scaled_mm_out"])
-
-
-if _os.getenv("FLAG_GEMS_BF16_STABLE_SORT") == "1":
-    from .bf16_sort import sort_stable  # noqa: F401, F811
-
-    if "sort_stable" not in __all__:
-        __all__.append("sort_stable")
