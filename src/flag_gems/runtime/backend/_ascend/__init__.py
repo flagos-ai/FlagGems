@@ -114,6 +114,47 @@ CUSTOMIZED_UNUSED_OPS = (
     "sort_stable",
     "topk",
     "exponential_",  # TODO: Err occurred when running Qwen3.6 vLLM with flagtree ascend3.5
+    # Lightweight ops where FlagGems Python dispatch + Triton launch overhead
+    # exceeds native torch_npu execution on Ascend (see #5954). Users can
+    # still opt back into any of these explicitly via only_enable(include=[...]).
+    # Scalar comparisons
+    "ge_scalar",
+    "lt_scalar",
+    "eq_scalar",
+    "gt_scalar",
+    "le",
+    "lt",
+    "rsub_scalar",
+    # Metadata / view ops
+    "alias",
+    "_reshape_alias_copy",
+    "narrow_copy",
+    "unbind_copy",
+    "pad",
+    "resize_",
+    "_has_compatible_shallow_copy_type",
+    "resolve_conj",
+    "scalar_tensor",
+    # Lightweight element-wise math / reductions
+    "cos",
+    "sin",
+    "exp",
+    "exp_",
+    "log_",
+    "softplus",
+    "clamp",
+    "cumsum_out",
+    "sum_dim",
+    # Predicates / bitwise
+    "isnan",
+    "isinf",
+    "is_nonzero",
+    "bitwise_and_tensor",
+    "bitwise_not",
+    # In-place init / RNG
+    "zero_",
+    "normal_",
+    "uniform_",
 )
 
 
