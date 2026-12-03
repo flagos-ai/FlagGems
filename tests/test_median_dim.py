@@ -37,7 +37,7 @@ def _selected_along_dim(inp, dim, indices, keepdim):
     """Elements that ``indices`` actually points at."""
     dim = dim % inp.ndim
     idx = indices if keepdim else indices.unsqueeze(dim)
-    picked = torch.gather(inp, dim, idx)
+    picked = torch.gather(inp.cpu(), dim, idx.cpu())
     return picked if keepdim else picked.squeeze(dim)
 
 
@@ -48,15 +48,20 @@ def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
 
     result = flag_gems.median_dim(inp, dim=dim, keepdim=keepdim)
 
+    assert result.values.device == inp.device and result.values.dtype == inp.dtype
+    assert result.indices.device == inp.device and result.indices.dtype == torch.int64
+    assert result.values.shape == result.indices.shape
+    assert result.values.shape == ref.values.shape
+    assert result.indices.shape == ref.indices.shape
     utils.gems_assert_equal(result.values, ref.values, equal_nan=equal_nan)
     assert tuple(result.values.shape) == tuple(ref.values.shape)
     assert tuple(result.indices.shape) == tuple(ref.indices.shape)
-    # Whatever index comes back has to point at the median it reports.  Both
-    # sides live on the accelerator, so move them to the reference device
-    # first: gems_assert_equal expects `ref` to be there when --ref=cpu is used.
+    # Observe that each index selects its reported value on CPU, after checking
+    # the original target metadata above. This also covers backends whose
+    # gather implementation does not accept the input dtype.
     utils.gems_assert_equal(
-        utils.to_reference(_selected_along_dim(inp, dim, result.indices, keepdim)),
-        utils.to_reference(result.values),
+        _selected_along_dim(inp, dim, result.indices, keepdim),
+        result.values.cpu(),
         equal_nan=equal_nan,
     )
     if exact_indices:
@@ -68,7 +73,7 @@ def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize(
-    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_INT_DTYPES
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 )
 def test_median_dim(dim, keepdim, dtype):
     inp = _unique_input((9, 7), dim, dtype)
@@ -180,6 +185,13 @@ def test_median_dim_empty_but_nonzero_reduction(shape, dim):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 def test_median_dim_named_dim_preserves_names(keepdim):
     """``dim`` may be given as a name, and the surviving names are kept."""
+    if flag_gems.vendor_name == "enflame" and not all(
+        hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")
+    ):
+        pytest.skip(
+            "enflame: this torch build removes the named-tensor API "
+            "(Tensor.names/rename/refine_names), so named cases cannot run"
+        )
     inp = torch.randn((32, 7), dtype=torch.float32, device=flag_gems.device)
     with warnings.catch_warnings():
         warnings.filterwarnings(
