@@ -22,32 +22,14 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
-
-
-class Launch:
-    """Keep compiled code per graph and use Triton's public stream-aware API."""
-
-    def __init__(self, kernel, grid, constants, options=()):
-        self.kernel = kernel
-        self.grid = (grid, 1, 1)
-        self.constants = constants
-        self.options = dict(options)
-        self.compiled = None
-
-    def __call__(self, *pointers):
-        if self.compiled is None:
-            self.compiled = self.kernel[self.grid](
-                *pointers, *self.constants, num_warps=4, **self.options
-            )
-        else:
-            self.compiled[self.grid](*pointers, *self.constants)
+from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 
 
 def prepare_pointwise(x, kernel):
     if not x.is_contiguous() or x.data_ptr() & 15:
         return None
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    constants = (n, "sinh", 0.0, 0.0, 1024)
+    constants = (n, 1024)
     launch = Launch(
         kernel,
         triton.cdiv(n, 1024),
@@ -88,7 +70,7 @@ def prepare_pointwise(x, kernel):
 cosh = tl_extra_shim.cosh
 
 
-def _run(kernel, grad, saved, *params, out=None):
+def _run(kernel, grad, saved, out=None):
     if grad.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError("backward requires a real floating gradient")
     if saved.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
@@ -97,7 +79,7 @@ def _run(kernel, grad, saved, *params, out=None):
         raise RuntimeError("gradient and saved tensor must be on the same device")
     if torch_device_fn.current_device() != saved.device.index:
         with torch_device_fn.device(saved.device):
-            return _run(kernel, grad, saved, *params, out=out)
+            return _run(kernel, grad, saved, out=out)
     if (
         grad.shape == saved.shape
         and grad.is_contiguous()
@@ -113,23 +95,18 @@ def _run(kernel, grad, saved, *params, out=None):
         )
         n = target.numel()
         if n:
-            first = params[0] if params else 0.0
-            second = params[1] if len(params) > 1 else 0.0
             _pointwise_flat[triton.cdiv(n, 1024),](
                 grad,
                 saved,
                 target,
                 n,
-                "sinh",
-                first,
-                second,
                 1024,
                 enable_fp_fusion=False,
             )
         return target
     if out is None:
-        return kernel(grad, saved, *params)
-    return kernel(grad, saved, *params, out0=out)
+        return kernel(grad, saved)
+    return kernel(grad, saved, out0=out)
 
 
 @triton.jit
@@ -154,11 +131,10 @@ def sinh_backward(grad_output, self):
 class PointwiseBackwardFunction(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, x, op, raw, params):
+    def forward(ctx, x, raw):
         ctx.save_for_backward(x)
-        ctx.op, ctx.params = ("sinh", params)
         ctx.prepared = prepare_pointwise(x, _pointwise_flat)
-        return raw(x, *params)
+        return raw(x)
 
     @staticmethod
     def backward(ctx, grad):
@@ -168,14 +144,14 @@ class PointwiseBackwardFunction(torch.autograd.Function):
         if ctx.prepared is not None:
             result = ctx.prepared(x, grad)
             if result is not None:
-                return (result, None, None, None)
-        return (sinh_backward(grad, x, *ctx.params), None, None, None)
+                return (result, None)
+        return (sinh_backward(grad, x), None)
 
 
-def pointwise_autograd(x, op, raw, *params):
+def pointwise_autograd(x, raw):
     if torch.is_grad_enabled() and x.requires_grad:
-        return PointwiseBackwardFunction.apply(x, "sinh", raw, params)
-    return raw(x, *params)
+        return PointwiseBackwardFunction.apply(x, raw)
+    return raw(x)
 
 
 @triton.jit
@@ -184,9 +160,6 @@ def _pointwise_flat(
     X,
     O,
     N: tl.constexpr,
-    OP: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -214,7 +187,7 @@ def sinh_kernel(x):
 
 
 def sinh(A):
-    return pointwise_autograd(A, "sinh", _sinh_forward_impl)
+    return pointwise_autograd(A, _sinh_forward_impl)
 
 
 def sinh_(A):
