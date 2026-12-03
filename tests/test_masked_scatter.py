@@ -68,3 +68,32 @@ def test_accuracy_masked_scatter_(shape, dtype, threshold):
     flag_gems.masked_scatter_(inp, mask, src)
 
     utils.gems_assert_equal(inp, ref_inp)
+
+
+@pytest.mark.masked_scatter
+def test_masked_scatter_broadcasts_input():
+    inp = torch.tensor([[1.0, 2.0, 3.0]])
+    mask = torch.tensor([[True, False, True], [False, True, False]])
+    src = torch.tensor([7.0, 8.0, 9.0])
+    expected = inp.masked_scatter(mask, src)
+    actual = flag_gems.masked_scatter(
+        inp.to(flag_gems.device), mask.to(flag_gems.device), src.to(flag_gems.device)
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("n", [3, 4103])
+def test_masked_scatter_strided_inplace(n):
+    initial = torch.arange(2 * n, dtype=torch.float32)
+    mask = torch.arange(n) % 2 == 0
+    source = torch.arange(n, dtype=torch.float32)
+    expected = initial.clone()
+    expected[::2].masked_scatter_(mask, source)
+    base = initial.to(flag_gems.device)
+    view = base[::2]
+    result = flag_gems.masked_scatter_(
+        view, mask.to(flag_gems.device), source.to(flag_gems.device)
+    )
+    assert result is view
+    torch.testing.assert_close(base.cpu(), expected)

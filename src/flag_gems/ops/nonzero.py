@@ -12,78 +12,91 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import importlib.util
 import logging
 
 import torch
 import triton
-import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.code_cache import code_cache_dir
+from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.indexing_kernels import copy_strided, launch_index
 
 logger = logging.getLogger(__name__)
 
 
-@libentry()
-@triton.heuristics(runtime.get_heuristic_config("elementwise_generic"))
-@triton.jit
-def nonzero_kernel(
-    inp,
-    prefix_sum,
-    out,
-    n_elements,
-    shape,
-    ndim: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = ext.program_id(0)
-
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offset < n_elements
-
-    inp_vals = tl.load(inp + offset, mask=mask).to(tl.int1)
-    out_offset = tl.load(prefix_sum + offset, mask=mask) - 1
-
-    nonzero_mask = mask and inp_vals  # noqa
-
-    idx_flat = offset
-    for dim in range(ndim - 1, -1, -1):
-        dim_size = tl.load(shape + dim)
-        remainder = idx_flat % dim_size
-        idx_flat //= dim_size
-        tl.store(out + out_offset * ndim + dim, remainder, mask=nonzero_mask)
+@functools.lru_cache(maxsize=32)
+def _nonzero_kernel(rank):
+    code = IndentedBuffer()
+    code.writeline("import triton")
+    code.writeline("import triton.language as tl")
+    code.writeline("from flag_gems.utils import libentry")
+    args = ["n", "count"] + [f"size{d}" for d in range(rank)]
+    code.writeline("@libentry()")
+    code.writeline(f"@triton.jit(do_not_specialize={args!r})")
+    signature = (
+        ["mask", "prefix", "out"]
+        + [f"{p}: tl.int64" for p in args]
+        + ["BLOCK: tl.constexpr"]
+    )
+    code.writeline(f"def kernel({', '.join(signature)}):")
+    with code.indent():
+        code.writeline("start = tl.program_id(0).to(tl.int64) * BLOCK")
+        code.writeline("step = tl.num_programs(0).to(tl.int64) * BLOCK")
+        code.writeline("for offset in range(start, n, step):")
+        with code.indent():
+            code.writeline("i = offset + tl.arange(0, BLOCK).to(tl.int64)")
+            code.writeline("valid = i < n")
+            code.writeline("selected = tl.load(mask + i, valid, 0)")
+            code.writeline("row = tl.load(prefix + i, valid, 0) - 1")
+            code.writeline("rem = i")
+            for d in reversed(range(rank)):
+                code.writeline(f"coord = rem % size{d}")
+                code.writeline(f"rem = rem // size{d}")
+                code.writeline(
+                    f"tl.store(out + row + {d} * count, coord, valid & selected)"
+                )
+    path = code_cache_dir() / f"nonzero_column_major_{rank}.py"
+    write_atomic(path, code.getvalue())
+    spec = importlib.util.spec_from_file_location(f"nonzero_column_major_{rank}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.kernel
 
 
 def nonzero(inp, *, as_tuple=False):
     logger.debug("GEMS NONZERO")
+    from flag_gems.ops.cumsum import cumsum
 
-    inp_ndim = inp.ndim
-
-    inp = inp.contiguous()
-    n_elements = inp.numel()
-    inp_view = inp.view(n_elements)
-
-    shape = torch.tensor(inp.shape, dtype=torch.int32, device=inp.device)
-
-    inp_bool = inp_view
-    if inp_view.dtype != torch.bool:
-        inp_bool = inp_view != 0
-
-    prefix_sum = inp_bool.cumsum(axis=0)
-
-    num_nonzeros = n_elements
-    out = torch.empty(num_nonzeros, inp_ndim, dtype=torch.int64, device=inp.device)
-
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(inp.device):
-        nonzero_kernel[grid](inp_bool, prefix_sum, out, n_elements, shape, inp_ndim)
-
-    num_nonzeros = prefix_sum[n_elements - 1].item()
-    out = out[0:num_nonzeros]
-
-    if as_tuple:
-        return torch.unbind(out, dim=0)
+    # NumPy/as_tuple treats a scalar as a one-element vector.
+    if as_tuple and inp.ndim == 0:
+        inp = inp.reshape(1)
+    rank, n = inp.ndim, inp.numel()
+    if n == 0:
+        out = torch.empty_strided(
+            (0, rank), (1, 0), dtype=torch.int64, device=inp.device
+        )
     else:
-        return out
+        predicate = torch.empty(inp.shape, dtype=torch.bool, device=inp.device)
+        if inp.is_complex():
+            parts = torch.view_as_real(inp)
+            copy_strided(parts.select(-1, 0), predicate)
+            launch_index(parts.select(-1, 1), (), [], predicate, mode="or")
+        else:
+            copy_strided(inp, predicate)
+        predicate = predicate.view(-1)
+        prefix = cumsum(predicate, dim=0, dtype=torch.int64)
+        # This is the dynamic-output API. Exact allocation avoids retaining an
+        # N*rank capacity view; the shape readback is also present in ATen.
+        count = int(prefix[-1].item())
+        out = torch.empty_strided(
+            (count, rank), (1, count), dtype=torch.int64, device=inp.device
+        )
+        if count and rank:
+            with torch_device_fn.device(inp.device):
+                _nonzero_kernel(rank)[(min(triton.cdiv(n, 256), 65535),)](
+                    predicate, prefix, out, n, count, *inp.shape, BLOCK=256
+                )
+    return out.unbind(1) if as_tuple else out
