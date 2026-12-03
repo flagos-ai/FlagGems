@@ -546,3 +546,44 @@ def test_index_put__single_element_index(input_shape, index_dim, dtype):
     ref_inp[tuple(ref_slices)] = ref_values
     flag_gems.index_put_(inp, indices, values, False)
     utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("kind", ["none", "mask", "separated"])
+def test_index_put_checked_broadcast(kind, accumulate):
+    inp = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    indices = {
+        "none": [None, torch.tensor([-1, 0]), None],
+        "mask": [torch.tensor([[True, False, True], [False, True, False]])],
+        "separated": [torch.tensor([0, -1]), None, torch.tensor([1, 3])],
+    }[kind]
+    values = torch.tensor(7.0)
+    expected = torch.ops.aten._index_put_impl_.default(
+        inp.clone(), indices, values, accumulate, False
+    )
+    device_indices = [
+        i.to(flag_gems.device) if i is not None else None for i in indices
+    ]
+    x = inp.to(flag_gems.device)
+    v = values.to(flag_gems.device)
+    result = flag_gems.index_put(x, device_indices, v, accumulate)
+    torch.testing.assert_close(result.cpu(), expected)
+    torch.testing.assert_close(x.cpu(), inp)
+    result = flag_gems._index_put_impl_(x, device_indices, v, accumulate, False)
+    assert result is x
+    torch.testing.assert_close(x.cpu(), expected)
+
+
+@pytest.mark.index_put_
+def test_index_put_duplicate_accumulate():
+    idx = torch.tensor([1, -3, 3])
+    values = torch.tensor([2.0, 4.0, 8.0])
+    expected = torch.zeros(4).index_put_((idx,), values, accumulate=True)
+    x = torch.zeros(4, device=flag_gems.device)
+    actual = flag_gems.index_put_(
+        x, (idx.to(flag_gems.device),), values.to(flag_gems.device), accumulate=True
+    )
+    assert actual is x
+    torch.testing.assert_close(actual.cpu(), expected)
