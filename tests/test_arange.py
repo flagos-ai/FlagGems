@@ -36,3 +36,16 @@ def test_arange(end, dtype):
     ref_out = torch.arange(end, dtype=dtype, device="cpu")
 
     utils.gems_assert_equal(res_out.cpu(), ref_out)
+
+
+@pytest.mark.arange
+@pytest.mark.parametrize("args", [(3.0,), (0.0, 1.0, 0.5), (3.0, -1.0, -0.5)])
+def test_arange_default_floating_dtype(args):
+    expected = torch.arange(*args)
+    result = (
+        flag_gems.arange(*args, device=flag_gems.device)
+        if len(args) == 1
+        else flag_gems.arange_start(*args, device=flag_gems.device)
+    )
+    assert result.dtype == expected.dtype
+    torch.testing.assert_close(result.cpu(), expected)

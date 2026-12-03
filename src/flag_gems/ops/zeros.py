@@ -77,6 +77,8 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
         _fill_scalar_(x, 0)
         return x
     N = x.numel()
+    if N == 0:
+        return x
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):
         zeros_kernel[grid_fn](x, N, BLOCK_SIZE=1024)

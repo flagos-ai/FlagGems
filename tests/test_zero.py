@@ -96,3 +96,29 @@ def test_zero__non_contiguous_view(dtype, view):
     flag_gems.zero_(act_view)
 
     utils.gems_assert_equal(act, ref)
+
+
+@pytest.mark.zero
+@pytest.mark.parametrize("strided", [False, True])
+def test_zero_is_functional(strided):
+    base = torch.arange(12, device=flag_gems.device)
+    inp = base[::2] if strided else base
+    before = base.clone()
+    result = flag_gems.zero(inp)
+    assert result.data_ptr() != inp.data_ptr()
+    torch.testing.assert_close(base, before)
+    torch.testing.assert_close(result.cpu(), torch.ops.aten.zero(inp.cpu()))
+
+
+@pytest.mark.zero_out
+def test_zero_out_resizes_and_preserves_strided_storage():
+    inp = torch.ones(4, device=flag_gems.device)
+    empty = torch.empty(0, device=flag_gems.device)
+    assert flag_gems.zero_out(inp, out=empty) is empty
+    assert empty.shape == inp.shape
+    storage = torch.full((8,), 17.0, device=flag_gems.device)
+    out = storage[::2]
+    assert flag_gems.zero_out(inp, out=out) is out
+    torch.testing.assert_close(
+        storage.cpu(), torch.tensor([0.0, 17.0, 0.0, 17.0, 0.0, 17.0, 0.0, 17.0])
+    )
