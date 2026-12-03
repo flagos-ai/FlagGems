@@ -15,7 +15,8 @@
 """FP16/BF16 MThreads BMM kernel for small-M shapes.
 
 The kernel uses BM64 x BN64 x BK64 payloads and one CTA per (batch, N tile).
-Each tile is consumed by one SQMMA. Both NN (contiguous B) and NT
+Each tile is consumed by one SQMMA. A and B share one CTA pipe because
+both tiles are produced and consumed together. Both NN (contiguous B) and NT
 (transpose-view B) are supported without materializing a copy.
 """
 
@@ -36,8 +37,7 @@ BK = 64
 
 @triton.jit
 def _bm64_bn64_bk64_s2_producer(
-    a_writer,
-    b_writer,
+    writer,
     a_desc,
     b_desc,
     pid_b,
@@ -53,25 +53,22 @@ def _bm64_bn64_bk64_s2_producer(
     n_offset = (pid_n * BN).to(tl.int32)
     for k_iter in tl.range(0, K_TILES, num_stages=1):
         k_offset = (k_iter * BLOCK_K).to(tl.int32)
-        a_slot = a_writer.acquire(k_iter)
-        b_slot = b_writer.acquire(k_iter)
-        tle.gpu.copy(a_desc, a_slot.a, (BM, BLOCK_K), (a_row, k_offset))
+        slot = writer.acquire(k_iter)
+        tle.gpu.copy(a_desc, slot.a, (BM, BLOCK_K), (a_row, k_offset))
         if TRANS_B:
             # Physical B is [batch, N, K].
             b_row = (pid_b * N + n_offset).to(tl.int32)
-            tle.gpu.copy(b_desc, b_slot.b, (BN, BLOCK_K), (b_row, k_offset))
+            tle.gpu.copy(b_desc, slot.b, (BN, BLOCK_K), (b_row, k_offset))
         else:
             # Physical/logical B is [batch, K, N].
             b_row = (pid_b * K + k_offset).to(tl.int32)
-            tle.gpu.copy(b_desc, b_slot.b, (BLOCK_K, BN), (b_row, n_offset))
-        a_writer.commit(k_iter)
-        b_writer.commit(k_iter)
+            tle.gpu.copy(b_desc, slot.b, (BLOCK_K, BN), (b_row, n_offset))
+        writer.commit(k_iter)
 
 
 @triton.jit
 def _bm64_bn64_bk64_s2_consumer(
-    a_reader,
-    b_reader,
+    reader,
     out_ptr,
     pid_b,
     pid_n,
@@ -91,13 +88,11 @@ def _bm64_bn64_bk64_s2_consumer(
         num_stages=1,
         loop_unroll_factor=UNROLL,
     ):
-        a_wait = a_reader.wait(k_iter)
-        b_wait = b_reader.wait(k_iter)
+        ready = reader.wait(k_iter)
         # A single SQMMA per tile keeps the loop-carried accumulator layout consistent.
-        acc = tle.gpu.wgmma(a_wait.slot.a, b_wait.slot.b, acc, trans_b=TRANS_B)
+        acc = tle.gpu.wgmma(ready.slot.a, ready.slot.b, acc, trans_b=TRANS_B)
         acc = tle.gpu.wgmma_wait(0, acc)
-        a_reader.release(k_iter)
-        b_reader.release(k_iter)
+        reader.release(k_iter)
 
     rows = tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
@@ -146,16 +141,11 @@ def _bmm_bm64_bn64_bk64_s2_small_m_ws_kernel(
         scope=tle.gpu.smem,
         nv_mma_shared_layout=True,
     )
-    a_pipe = tle.pipe(
+    pipe = tle.pipe(
         capacity=NUM_SLOTS,
         scope="cta",
-        name="bmm_small_m_bm64_bn64_bk64_s2_a",
+        name="bmm_small_m",
         a=a_smem,
-    )
-    b_pipe = tle.pipe(
-        capacity=NUM_SLOTS,
-        scope="cta",
-        name="bmm_small_m_bm64_bn64_bk64_s2_b",
         b=b_smem,
     )
     k_tiles: tl.constexpr = tl.cdiv(K, BLOCK_K)
@@ -164,8 +154,7 @@ def _bmm_bm64_bn64_bk64_s2_small_m_ws_kernel(
             (
                 _bm64_bn64_bk64_s2_consumer,
                 (
-                    a_pipe.reader(),
-                    b_pipe.reader(),
+                    pipe.reader(),
                     out_ptr,
                     pid_b,
                     pid_n,
@@ -182,8 +171,7 @@ def _bmm_bm64_bn64_bk64_s2_small_m_ws_kernel(
             (
                 _bm64_bn64_bk64_s2_producer,
                 (
-                    a_pipe.writer(),
-                    b_pipe.writer(),
+                    pipe.writer(),
                     a_desc,
                     b_desc,
                     pid_b,
