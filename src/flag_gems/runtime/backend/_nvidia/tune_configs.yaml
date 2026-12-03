@@ -73,6 +73,26 @@ _constant_pad_nd_backward:
       BLOCK: 1024
     num_warps: 4
 
+_copysign_backward:
+  - META:
+      BLOCK: 512
+    num_warps: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 4
+  - META:
+      BLOCK: 4096
+    num_warps: 8
+  - META:
+      BLOCK: 8192
+    num_warps: 8
+  - META:
+      BLOCK: 16384
+    num_warps: 16
+
 _conj_copy:
   - META:
       BLOCK_SIZE: 512
@@ -112,6 +132,248 @@ _conj_physical:
   - META:
       BLOCK_SIZE: 4096
     num_warps: 8
+
+_cudnn_convolution_backward:
+  - META:
+      BLOCK_S: 16
+    num_warps: 1
+    num_stages: 1
+  - META:
+      BLOCK_S: 16
+    num_warps: 1
+    num_stages: 2
+  - META:
+      BLOCK_S: 16
+    num_warps: 1
+    num_stages: 3
+  - META:
+      BLOCK_S: 16
+    num_warps: 2
+    num_stages: 1
+  - META:
+      BLOCK_S: 16
+    num_warps: 2
+    num_stages: 2
+  - META:
+      BLOCK_S: 16
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_S: 16
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_S: 16
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_S: 16
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_S: 16
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BLOCK_S: 16
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK_S: 16
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_S: 32
+    num_warps: 1
+    num_stages: 1
+  - META:
+      BLOCK_S: 32
+    num_warps: 1
+    num_stages: 2
+  - META:
+      BLOCK_S: 32
+    num_warps: 1
+    num_stages: 3
+  - META:
+      BLOCK_S: 32
+    num_warps: 2
+    num_stages: 1
+  - META:
+      BLOCK_S: 32
+    num_warps: 2
+    num_stages: 2
+  - META:
+      BLOCK_S: 32
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_S: 32
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_S: 32
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_S: 32
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_S: 32
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BLOCK_S: 32
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK_S: 32
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_S: 64
+    num_warps: 1
+    num_stages: 1
+  - META:
+      BLOCK_S: 64
+    num_warps: 1
+    num_stages: 2
+  - META:
+      BLOCK_S: 64
+    num_warps: 1
+    num_stages: 3
+  - META:
+      BLOCK_S: 64
+    num_warps: 2
+    num_stages: 1
+  - META:
+      BLOCK_S: 64
+    num_warps: 2
+    num_stages: 2
+  - META:
+      BLOCK_S: 64
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_S: 64
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_S: 64
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_S: 64
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_S: 64
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BLOCK_S: 64
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK_S: 64
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_S: 128
+    num_warps: 1
+    num_stages: 1
+  - META:
+      BLOCK_S: 128
+    num_warps: 1
+    num_stages: 2
+  - META:
+      BLOCK_S: 128
+    num_warps: 1
+    num_stages: 3
+  - META:
+      BLOCK_S: 128
+    num_warps: 2
+    num_stages: 1
+  - META:
+      BLOCK_S: 128
+    num_warps: 2
+    num_stages: 2
+  - META:
+      BLOCK_S: 128
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_S: 128
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_S: 128
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_S: 128
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_S: 128
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BLOCK_S: 128
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK_S: 128
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK_S: 256
+    num_warps: 1
+    num_stages: 1
+  - META:
+      BLOCK_S: 256
+    num_warps: 1
+    num_stages: 2
+  - META:
+      BLOCK_S: 256
+    num_warps: 1
+    num_stages: 3
+  - META:
+      BLOCK_S: 256
+    num_warps: 2
+    num_stages: 1
+  - META:
+      BLOCK_S: 256
+    num_warps: 2
+    num_stages: 2
+  - META:
+      BLOCK_S: 256
+    num_warps: 2
+    num_stages: 3
+  - META:
+      BLOCK_S: 256
+    num_warps: 4
+    num_stages: 1
+  - META:
+      BLOCK_S: 256
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK_S: 256
+    num_warps: 4
+    num_stages: 3
+  - META:
+      BLOCK_S: 256
+    num_warps: 8
+    num_stages: 1
+  - META:
+      BLOCK_S: 256
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK_S: 256
+    num_warps: 8
+    num_stages: 3
 
 _adaptive_avg_pool3d_backward:
   - META:
@@ -3619,6 +3881,26 @@ quantized_max_pool1d:
     num_warps: 8
     num_stages: 2
 
+_clamp_backward:
+  - META:
+      BLOCK: 512
+    num_warps: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 8
+  - META:
+      BLOCK: 4096
+    num_warps: 8
+  - META:
+      BLOCK: 8192
+    num_warps: 8
+
 quantized_max_pool3d:
   - META:
       BLOCK_H: 16
@@ -3752,7 +4034,7 @@ cudnn_grid_sampler:
     num_warps: 8
     num_stages: 3
 
-_clamp_backward:
+_clamp_min_backward:
   - META:
       BLOCK: 512
     num_warps: 2

@@ -675,9 +675,8 @@ __all__ = [
 
 if _HAS_TENSOR_DESCRIPTOR:
     from .linear import linear  # noqa: F401
-    from .w8a8_block_fp8_matmul import w8a8_block_fp8_matmul  # noqa: F401
 
-    __all__.extend(["linear", "w8a8_block_fp8_matmul"])
+    __all__.extend(["linear"])
 
 
 if get_device_capability(current_device())[0] >= 3:
