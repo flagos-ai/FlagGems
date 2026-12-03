@@ -406,3 +406,25 @@ def test_optional_and_fractional_norm(p, dim, keepdim, dtype):
     expected_grad = torch.autograd.grad(expected, ref, grad)[0]
     actual_grad = torch.autograd.grad(actual, x, grad)[0]
     utils.gems_assert_close(actual_grad, utils.to_reference(expected_grad), dtype)
+
+
+@pytest.mark.norm
+@pytest.mark.norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "p", [None, 0.0, 0.5, 1.0, 2.0, 3.0, float("inf"), -float("inf")]
+)
+@pytest.mark.parametrize("dim", [None, -1])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_inference_and_training_share_forward_reduction(dtype, p, dim, keepdim):
+    x = torch.rand((3, 7), device=flag_gems.device, dtype=dtype) + 0.5
+    plain = flag_gems.norm(x, p=p, dim=dim, keepdim=keepdim)
+    tracked = flag_gems.norm(x.detach().requires_grad_(), p=p, dim=dim, keepdim=keepdim)
+    with torch.no_grad():
+        disabled = flag_gems.norm(
+            x.detach().requires_grad_(), p=p, dim=dim, keepdim=keepdim
+        )
+    expected = torch.norm(x, p=2 if p is None else p, dim=dim, keepdim=keepdim)
+    utils.gems_assert_equal(plain, utils.to_reference(tracked))
+    utils.gems_assert_equal(plain, utils.to_reference(disabled))
+    utils.gems_assert_close(plain, utils.to_reference(expected), dtype)
