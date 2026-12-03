@@ -132,7 +132,11 @@ def nanmedian_select_kernel(
     mask = offsets < N
     dtype = inp.dtype.element_ty
     if dtype.is_floating():
-        max_value = _get_finfo_val(dtype, return_max=True)
+        # Use +inf (not the largest finite value) as the inactive filler: a
+        # finite sentinel would be smaller than genuine +inf data and the
+        # min-based selection would then pick the sentinel instead of the
+        # median for inputs that contain +inf.
+        max_value = float("inf")
         fallback_value = _get_finfo_val(dtype, return_max=False)
     else:
         max_value = get_dtype_max(dtype)

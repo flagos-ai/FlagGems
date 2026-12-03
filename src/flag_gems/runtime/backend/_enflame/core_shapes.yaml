@@ -39,6 +39,19 @@ unique2:
     - [262144]
   shape_desc: "N"
 
+# benchmark/test_cat_backward.py builds its second operand as
+# (shape[0] + 1, shape[1]), which only accepts 2-D input shapes. The generic
+# DEFAULT_SHAPES include 1-D and 3-D shapes, so both the native and the
+# FlagGems cat call reject the generated pair (and the benchmark aborts).
+# Pin the same 2-D sweep as the shared benchmark/core_shapes.yaml.
+cat_backward:
+  shapes:
+    - [1, 64]
+    - [64, 64]
+    - [1024, 64]
+    - [8192, 64]
+  shape_desc: "backward input shape"
+
 gelu_backward:
   shapes:
     - [1048576] # 1024 * 1024
@@ -453,6 +466,18 @@ multilabel_margin_loss_forward_backward:
     - [8, 1024]
     - [2, 2048]
   shape_desc: "N, C"
+
+# baddbmm_backward unpacks each case as (batch, m, k, n) to build the two
+# matrix inputs, so it cannot fall back to the generic DEFAULT_SHAPES below
+# (which contain (64, 64) two-tuples and fail with "not enough values to
+# unpack (expected 4, got 2)"). Mirror the common core_shapes.yaml list.
+baddbmm_backward:
+  shapes:
+    - [2, 16, 32, 24]
+    - [4, 64, 64, 64]
+    - [4, 128, 256, 128]
+    - [8, 256, 256, 256]
+  shape_desc: "Batch, M, K, N"
 
 # default 4d-only shapes
 GenericBenchmark4DOnly:

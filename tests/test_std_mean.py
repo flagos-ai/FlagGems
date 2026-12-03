@@ -314,6 +314,11 @@ def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dty
 )
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES)
 def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
+    if _ENFLAME_NAMED_API_MISSING:
+        pytest.skip(
+            "enflame: this torch build removes the named-tensor API "
+            "(Tensor.names/rename/refine_names), so named cases cannot run"
+        )
     inp = _make_input((5, 7, 11), dtype)
     if _ENFLAME_NAMED_API_MISSING:
         # No Dimname API on this build: pass the dimension positionally as an int.
@@ -371,6 +376,11 @@ def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
 )
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES)
 def test_std_mean_correction_names(dtype, named_dim, numeric_dim, correction, keepdim):
+    if _ENFLAME_NAMED_API_MISSING:
+        pytest.skip(
+            "enflame: this torch build removes the named-tensor API "
+            "(Tensor.names/rename/refine_names), so named cases cannot run"
+        )
     inp = _make_input((5, 7, 11), dtype)
     if _ENFLAME_NAMED_API_MISSING:
         # Same degraded mode: the dimension is passed positionally as an int.

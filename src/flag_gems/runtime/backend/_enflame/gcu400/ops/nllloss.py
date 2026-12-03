@@ -495,6 +495,7 @@ def nll_loss2d_backward(
 
 import triton.language as tl  # noqa: E402
 
+from flag_gems.ops.nllloss import nll_loss_backward as _common_backward  # noqa: E402
 from flag_gems.ops.nllloss import (  # noqa: E402
     nll_loss_forward_raw as _common_forward_raw,
 )
@@ -648,17 +649,32 @@ def nll_loss_backward(
     C = self.shape[-1]
     reduction = _as_int(reduction)
     ignore_index = _as_int(ignore_index)
-    # Every aten call made here is re-dispatched through the FlagGems python
-    # kernel while FlagGems is enabled, so a no-op contiguous() is far from
-    # free; only copy when the layout really differs.
-    grad_output = _contiguous_if_needed(grad_output)
-    target = _contiguous_if_needed(target)
-    weight = None if weight is None else _contiguous_if_needed(weight)
+    # Strided inputs are handled by the generic stride-aware plan, which decodes
+    # the addressing inside the Triton kernel (linear_offset).  Materialising
+    # contiguous copies here would dispatch ``aten::clone`` (forbidden under the
+    # compute recorder) and ``empty_like`` would inherit the input strides.
+    if not (
+        grad_output.is_contiguous()
+        and self.is_contiguous()
+        and target.is_contiguous()
+        and (weight is None or weight.is_contiguous())
+    ):
+        return _common_backward(
+            grad_output,
+            self,
+            target,
+            weight,
+            reduction,
+            ignore_index,
+            total_weight,
+        )
 
-    grad_input = torch.empty_like(self)
     out_elems = N * C
-    with torch_device_fn.device(self.device):
-        if out_elems <= _GCU400_BWD_FULL_WRITE_MAX_ELEMS:
+    if out_elems <= _GCU400_BWD_FULL_WRITE_MAX_ELEMS:
+        # The full-write kernel stores every grad_input lane, so a plain empty
+        # contiguous buffer suffices (no separate memset).
+        grad_input = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        with torch_device_fn.device(self.device):
             block_n = 16
             block_c = 256 if C >= 256 else max(16, triton.next_power_of_2(C))
             n_blocks = triton.cdiv(N, block_n)
@@ -684,6 +700,10 @@ def nll_loss_backward(
                 num_warps=4,
             )
             return grad_input
+
+    # Sparse scatter path: only the selected column is written, so the buffer
+    # must start zeroed.
+    grad_input = torch.zeros(self.shape, dtype=self.dtype, device=self.device)
 
     # One program per 512 rows wastes almost all lanes when N is small; size the
     # tile (and the warp count) from N so a launch still has enough programs.

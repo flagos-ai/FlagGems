@@ -134,6 +134,7 @@ class BackwardBenchmark(base.Benchmark):
         return (args, kwargs)
 
 
+@pytest.mark.nansum
 @pytest.mark.nansum_backward
 def test_backward():
     BackwardBenchmark("nansum_backward").run()

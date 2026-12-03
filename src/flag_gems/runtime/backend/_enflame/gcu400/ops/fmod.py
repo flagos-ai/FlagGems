@@ -28,22 +28,44 @@ _fma = tl_extra_shim.fma
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
+# Binary-long-division budget: fp32 exponent range spans fewer than 2^8 steps,
+# so 320 levels cover every normal input (the loop exits early at |y|).
+_GROW = 320
+_RED = 320
 
 
 @libentry()
 @triton.jit(do_not_specialize=["N", "Y_AY", "Y_INV"])
-def fmod_kernel(X, Y, Out, N, Y_AY, Y_INV, HAS_Y: tl.constexpr, BLOCK: tl.constexpr):
-    # fmod(x, y) = copysign(fmod(|x|, |y|), x), computed as x - q*|y| with the
-    # quotient q rounded-to-nearest-integer via the 2^23 magic add/sub (exact
-    # trunc for |x/y| < 2^23; large quotients stay bounded by |x|*2^-24).
-    # q can sit one unit on either side of trunc(|x|/|y|) because the fp32
-    # quotient rounds; the two range fixups and the sign fixup below restore
-    # the exact C99 remainder on the whole fp32 domain (randn-scale inputs are
-    # bit-exact against the libm reference).  z == 0 covers x == +-0 (result
-    # is x itself) and |y| == inf (fmod(x, inf) = x), matching ATen semantics;
-    # y == 0 keeps the NaN produced by -q*0 with q = inf.  The scalar variant
-    # multiplies by the host-computed reciprocal instead of dividing, so its
-    # loop body is pure ALU work.
+def fmod_kernel(
+    X,
+    Y,
+    Out,
+    N,
+    Y_AY,
+    Y_INV,
+    HAS_Y: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GROW: tl.constexpr,
+    RED: tl.constexpr,
+):
+    # fmod(x, y) = copysign(|x| mod |y|, x).
+    #
+    # Fast path: the 2^23 magic add/sub rounds |x|/|y| to the nearest integer
+    # in fp32 (q), and the exact FMA residual r = |x| - q*|y| stays inside
+    # [-|y|, 2|y|]; the two range fixups then restore the exact C99 remainder.
+    # This is exact while |x/y| < 2^23.
+    #
+    # Large-quotient path: once |x/y| >= 2^23 the fp32 quotient drops the
+    # integer part (this target's libdevice fmod has the same defect), so the
+    # remainder is built by exact binary long division: grow scaled = |y|*2^k
+    # to the largest power-of-two multiple that fits in |x|, then walk the
+    # levels back down to |y|, subtracting whenever the running remainder fits.
+    # Every subtraction has scaled <= r < 2*scaled, hence is exact by
+    # Sterbenz; the loop runs only when some lane in the block needs it.
+    #
+    # Non-finite operands follow ATen: fmod(finite, +-inf) = x,
+    # fmod(+-inf, *) = nan, any nan operand -> nan, zero divisor -> nan.
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     num_blocks = (N + BLOCK - 1) // BLOCK
@@ -63,8 +85,29 @@ def fmod_kernel(X, Y, Out, N, Y_AY, Y_INV, HAS_Y: tl.constexpr, BLOCK: tl.conste
         r = _fma(-q, ay, ax)
         r = tl.where(r < 0.0, r + ay, r)
         r = tl.where(r >= ay, r - ay, r)
-        r = tl.where(z == 0.0, x, r)
         r = tl.where(x < 0.0, -r, r)
+        if IS_FLOAT:
+            need = tl.max(tl.where(z == z, z, 0.0)) >= 8388608.0
+            if need:
+                rr = ax
+                ayb = ay + tl.zeros_like(ax)
+                scaled = ayb
+                for _ in tl.range(0, GROW):
+                    g = scaled * 2.0
+                    scaled = tl.where((scaled > 0.0) & (g <= rr), g, scaled)
+                for _ in tl.range(0, RED):
+                    active = scaled >= ayb
+                    rr = tl.where(active & (rr >= scaled), rr - scaled, rr)
+                    scaled = tl.where(active, scaled * 0.5, scaled)
+                r = tl.where(x < 0.0, -rr, rr)
+            x_is_inf = tl.abs(x) == float("inf")
+            y_is_inf = ay == float("inf")
+            x_is_nan = x != x
+            y_is_nan = ay != ay
+            r = tl.where(y_is_inf & (~x_is_inf), x, r)
+            r = tl.where(x_is_inf, float("nan"), r)
+            r = tl.where(x_is_nan | y_is_nan, float("nan"), r)
+            r = tl.where(ay == 0.0, float("nan"), r)
         tl.store(Out + off, r, mask=mask)
 
 
@@ -75,9 +118,10 @@ def _choose_block(N, is_fp32):
         return 2048
     if N <= 2097152:
         return 4096
-    if N <= 134217728:
-        return 32768
-    return 32768
+    # 16384 rather than 32768: the large-quotient reduction branch keeps
+    # several BLOCK-sized temporaries live, and BLOCK=32768 spilled past the
+    # GCU400 DSM budget. 16384 fits while staying bandwidth-bound.
+    return 16384
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -118,7 +162,10 @@ def _launch(inp, other, out, has_y):
             ay_f,
             inv_f,
             HAS_Y=has_y,
+            IS_FLOAT=inp.is_floating_point(),
             BLOCK=BLOCK,
+            GROW=_GROW,
+            RED=_RED,
             num_warps=2,
         )
     return out

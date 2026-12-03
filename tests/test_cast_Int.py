@@ -91,6 +91,8 @@ def test_cast_Int_strided(dtype, layout):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 @pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice"])
 def test_cast_Int_dense_extra(dtype, layout):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex64:
+        pytest.skip("native aten._cast_Int reference aborts on complex64 on GCU")
     x = torch.randn((3, 4, 5), device=flag_gems.device, dtype=dtype)
     if layout == "transpose":
         x = x.transpose(0, 2)
