@@ -20,15 +20,15 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.layernorm import (
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.layer_norm_backward import (
     _launch_layer_norm_backward_resident,
     _layer_norm_parallel_units,
     layer_norm_backward_kernel,
     weight_bias_backward_kernel,
 )
-from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
