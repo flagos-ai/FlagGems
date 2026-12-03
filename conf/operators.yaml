@@ -18775,6 +18775,19 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: rsqrt_backward
+  description: Computes the input gradient of rsqrt from its forward result
+    and the upstream gradient.
+  for:
+  - rsqrt
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: rsub_scalar
   description: Substracts `other`, scaled by `alpha`, from `input`. This is the scalar
     version.
