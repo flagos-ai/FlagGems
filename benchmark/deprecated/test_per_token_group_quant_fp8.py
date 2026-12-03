@@ -19,7 +19,7 @@ import torch
 
 import flag_gems
 
-from . import base
+from .. import base
 
 # The latency baseline below calls ``x_.abs().max(dim=-1)`` on a bf16 device
 # tensor, which topsaten cannot serve on Enflame GCU: the int64 index output is
