@@ -313,6 +313,8 @@ def check_saved_hooks_and_fresh_data(op, hooks):
 
 
 def check_stream(op):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     shape, _, _ = next(accuracy_specs(op))
     launcher = triton.runtime.driver.active.launcher_cls
     original = launcher.__call__
