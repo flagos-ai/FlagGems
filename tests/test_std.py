@@ -80,3 +80,37 @@ def test_std(shape, dim, correction, keepdim, dtype):
     ref_out = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "values,dtype,correction",
+    [
+        ([9999.0, 10001.0], torch.float32, 1),
+        ([400.0, -400.0], torch.float16, 0),
+        ([1.0, 2.0], torch.float32, 3),
+        ([1.0, 1.0], torch.float32, 3),
+        ([float("inf")], torch.float32, 0),
+        ([float("nan"), 1.0], torch.float32, 0),
+    ],
+)
+def test_operator_contract_std_cancellation_and_correction(values, dtype, correction):
+    x_ref = torch.tensor(values, dtype=dtype)
+    expected = torch.std(x_ref, correction=correction)
+    actual = flag_gems.std(x_ref.to(flag_gems.device), correction=correction)
+    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+
+
+@pytest.mark.std
+@pytest.mark.var_mean
+@pytest.mark.parametrize("name", ["std", "var_mean"])
+@pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
+def test_operator_contract_variance_strided_fp64(name, dim):
+    x_ref = (torch.arange(34, dtype=torch.float64).reshape(2, 17) % 3 + 1e10).T
+    x = x_ref.T.to(flag_gems.device).T
+    expected = getattr(torch, name)(x_ref, dim=dim, keepdim=True)
+    actual = getattr(flag_gems, name)(x, dim=dim, keepdim=True)
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    actual = actual if isinstance(actual, tuple) else (actual,)
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), ref, equal_nan=True, atol=1e-5, rtol=1e-5)

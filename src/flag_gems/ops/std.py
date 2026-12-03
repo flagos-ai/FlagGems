@@ -20,7 +20,14 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils import libentry
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    compress_dims,
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +38,7 @@ def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
     # difference of means, so it does not lose precision when the data mean is
     # far from zero.
     count = count_x + count_y
-    _count = tl.maximum(count, 1.0)
+    _count = tl.maximum(count, 1)
     delta = mean_y - mean_x
     mean = mean_x + delta * count_y / _count
     M = M_x + M_y + delta * delta * count_x * count_y / _count
@@ -39,40 +46,51 @@ def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
 
 
 @triton.jit
-def _std_map_kernel(X, Tmp_sum, Tmp_sum_sq, N, BLOCK_N: tl.constexpr):
-    pid = tl.program_id(0)
+def _std_map_kernel(X, Tmp_mean, Tmp_m2, N, BLOCK_N: tl.constexpr):
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    pid = tl.program_id(0).to(tl.int64)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = offset < N
-    x = tl.load(X + offset, mask=mask, other=0.0).to(tl.float32)
-    sum_val = tl.sum(x, axis=0)
-    sum_sq_val = tl.sum(x * x, axis=0)
-    tl.store(Tmp_sum + pid, sum_val)
-    tl.store(Tmp_sum_sq + pid, sum_sq_val)
+    x = tl.load(X + offset, mask=mask, other=0.0).to(cdtype)
+    count = tl.sum(mask.to(tl.int64))
+    mean = tl.sum(x, axis=0) / count
+    delta = x - mean
+    m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
+    tl.store(Tmp_mean + pid, mean)
+    tl.store(Tmp_m2 + pid, m2)
 
 
 @triton.jit
 def _std_reduce_kernel(
-    Tmp_sum, Tmp_sum_sq, Out, N, correction, BLOCK_NUM, BLOCK_SIZE: tl.constexpr
+    Tmp_mean,
+    Tmp_m2,
+    Out,
+    N,
+    correction,
+    BLOCK_NUM,
+    BLOCK_SIZE: tl.constexpr,
+    MAP_BLOCK: tl.constexpr,
 ):
-    total_sum_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-    total_sum_sq_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    cdtype: tl.constexpr = (
+        tl.float64 if Tmp_mean.dtype.element_ty == tl.float64 else tl.float32
+    )
+    mean_acc = tl.zeros((BLOCK_SIZE,), dtype=cdtype)
+    count_acc = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
+    m2_acc = tl.zeros((BLOCK_SIZE,), dtype=cdtype)
     for off in range(0, BLOCK_NUM, BLOCK_SIZE):
-        offset = off + tl.arange(0, BLOCK_SIZE)
+        offset = (off + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
         mask = offset < BLOCK_NUM
-        tmp_sum_vals = tl.load(Tmp_sum + offset, mask=mask, other=0.0).to(tl.float32)
-        tmp_sum_sq_vals = tl.load(Tmp_sum_sq + offset, mask=mask, other=0.0).to(
-            tl.float32
+        mean = tl.load(Tmp_mean + offset, mask=mask, other=0.0)
+        m2 = tl.load(Tmp_m2 + offset, mask=mask, other=0.0)
+        count = tl.where(mask, tl.minimum(MAP_BLOCK, N - offset * MAP_BLOCK), 0)
+        mean_acc, count_acc, m2_acc = welford_combine(
+            mean_acc, count_acc, m2_acc, mean, count, m2
         )
-        total_sum_acc += tmp_sum_vals
-        total_sum_sq_acc += tmp_sum_sq_vals
-    total_sum = tl.sum(total_sum_acc, axis=0)
-    total_sum_sq = tl.sum(total_sum_sq_acc, axis=0)
-    mean = total_sum / N
-    var = (total_sum_sq / N) - (mean * mean)
-    var = var * N / tl.maximum(N - correction, 1.0)
-    safe_var = tl.maximum(var, 0.0)
-    std_dev = tl.sqrt(safe_var)
-    tl.store(Out, std_dev.to(Out.dtype.element_ty))
+    _, _, m2 = tl.reduce((mean_acc, count_acc, m2_acc), 0, welford_combine)
+    variance = m2 / tl.maximum(N - correction, 0.0)
+    tl.store(Out, tl.sqrt(variance))
 
 
 @triton.autotune(configs=runtime.get_tuned_config("naive_reduction"), key=["M", "N"])
@@ -88,12 +106,15 @@ def _std_fused_dim_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_group = tl.program_id(axis=0)
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    pid_group = tl.program_id(axis=0).to(tl.int64)
     start_row = pid_group * BLOCK_M
     row_offsets = start_row + tl.arange(0, BLOCK_M)
     row_mask = row_offsets < M
 
-    mean_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    mean_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=cdtype)
     x_row_ptrs = X + row_offsets[:, None] * stride_x_row
 
     for off in range(0, N, BLOCK_N):
@@ -102,24 +123,24 @@ def _std_fused_dim_kernel(
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        mean_acc += x.to(tl.float32)
+        mean_acc += x.to(cdtype)
 
     mean = tl.sum(mean_acc, axis=1) / N
 
-    var_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    var_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=cdtype)
     for off in range(0, N, BLOCK_N):
         col_offsets = off + tl.arange(0, BLOCK_N)
         col_mask = col_offsets < N
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        diff = x.to(tl.float32) - mean[:, None]
+        diff = x.to(cdtype) - mean[:, None]
         var_acc += tl.where(final_mask, diff * diff, 0.0)
 
     var = tl.sum(var_acc, axis=1)
 
     denom = N - correction
-    var = var / tl.maximum(denom, 1e-12)
+    var = var / tl.maximum(denom, 0.0)
     safe_var = tl.maximum(var, 0.0)
     std_dev = tl.sqrt(safe_var)
 
@@ -139,14 +160,17 @@ def _std_dim_kernel_inner(
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    pid_m = tl.program_id(0).to(tl.int64)
     row = X + pid_m * N
 
     if ONE_TILE_PER_CTA:
         # The whole row fits in one tile: load once, reuse for mean and M2.
         n_offsets = tl.arange(0, TILE_N)
         mask = n_offsets < N
-        x = tl.load(row + n_offsets, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(row + n_offsets, mask=mask, other=0.0).to(cdtype)
         mean = tl.sum(x, axis=0) / N
         diff = x - mean
         m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0)
@@ -157,14 +181,14 @@ def _std_dim_kernel_inner(
         # streams a running (count, mean, M2) over its own elements with no
         # cross-lane reduction inside the loop, and the lanes are merged once at
         # the end with a numerically stable Chan combine.
-        count_acc = tl.zeros((TILE_N,), dtype=tl.float32)
-        mean_acc = tl.zeros((TILE_N,), dtype=tl.float32)
-        m2_acc = tl.zeros((TILE_N,), dtype=tl.float32)
+        count_acc = tl.zeros((TILE_N,), dtype=cdtype)
+        mean_acc = tl.zeros((TILE_N,), dtype=cdtype)
+        m2_acc = tl.zeros((TILE_N,), dtype=cdtype)
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)
             mask = n_offsets < N
-            x = tl.load(row + n_offsets, mask=mask, other=0.0).to(tl.float32)
-            new_count = count_acc + mask.to(tl.float32)
+            x = tl.load(row + n_offsets, mask=mask, other=0.0).to(cdtype)
+            new_count = count_acc + mask.to(cdtype)
             delta = x - mean_acc
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
@@ -174,7 +198,7 @@ def _std_dim_kernel_inner(
         )
 
     denom = N - correction
-    var = m2 / tl.maximum(denom, 1e-12)
+    var = m2 / tl.maximum(denom, 0.0)
     std_dev = tl.sqrt(tl.maximum(var, 0.0))
     tl.store(Out + pid_m, std_dev.to(Out.dtype.element_ty), mask=pid_m < M)
 
@@ -193,8 +217,11 @@ def _std_dim_kernel_non_inner(
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_k = tl.program_id(1)
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
     if ONE_TILE_PER_CTA:
@@ -202,7 +229,7 @@ def _std_dim_kernel_non_inner(
         n_offsets = tl.arange(0, TILE_N)[:, None]
         mask = (n_offsets < N) & (k_offsets < K)
         offsets = pid_m * N * K + n_offsets * K + k_offsets
-        x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(X + offsets, mask=mask, other=0.0).to(cdtype)
         mean = tl.sum(x, axis=0, keep_dims=True) / N
         diff = x - mean
         m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0, keep_dims=True)
@@ -211,15 +238,15 @@ def _std_dim_kernel_non_inner(
         # streams a running (count, mean, M2) with no cross-lane reduction in
         # the loop; the n lanes are merged once at the end with the stable Chan
         # combine.
-        count_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
-        mean_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
-        m2_acc = tl.zeros((TILE_N, TILE_K), dtype=tl.float32)
+        count_acc = tl.zeros((TILE_N, TILE_K), dtype=cdtype)
+        mean_acc = tl.zeros((TILE_N, TILE_K), dtype=cdtype)
+        m2_acc = tl.zeros((TILE_N, TILE_K), dtype=cdtype)
         for start_n in range(0, N, TILE_N):
             n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
             mask = (n_offsets < N) & (k_offsets < K)
             offsets = pid_m * N * K + n_offsets * K + k_offsets
-            x = tl.load(X + offsets, mask=mask, other=0.0).to(tl.float32)
-            new_count = count_acc + mask.to(tl.float32)
+            x = tl.load(X + offsets, mask=mask, other=0.0).to(cdtype)
+            new_count = count_acc + mask.to(cdtype)
             delta = x - mean_acc
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
@@ -232,7 +259,7 @@ def _std_dim_kernel_non_inner(
         )
 
     denom = N - correction
-    var = m2 / tl.maximum(denom, 1e-12)
+    var = m2 / tl.maximum(denom, 0.0)
     std_dev = tl.sqrt(tl.maximum(var, 0.0))
     out_offsets = pid_m * K + k_offsets
     tl.store(Out + out_offsets, std_dev.to(Out.dtype.element_ty), mask=k_offsets < K)
@@ -240,131 +267,57 @@ def _std_dim_kernel_non_inner(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS STD")
+    if not x.dtype.is_floating_point:
+        raise RuntimeError("std requires a real floating point input")
     effective_correction = 1.0 if correction is None else float(correction)
-    original_shape = x.shape
-    input_ndim = x.ndim
-
-    if dim is None:
-        N = x.numel()
-        if N == 0 or N - effective_correction <= 0:
-            return torch.full([], float("nan"), device=x.device, dtype=x.dtype)
-        if N == 1 and effective_correction == 0.0:
-            out = torch.zeros([], device=x.device, dtype=x.dtype)
-            return out.view([1] * input_ndim) if keepdim else out
-
-        BLOCK_N_MAP = 1024
-        BLOCK_NUM = triton.cdiv(N, BLOCK_N_MAP)
-        tmp_sum = torch.empty((BLOCK_NUM,), dtype=torch.float32, device=x.device)
-        tmp_sum_sq = torch.empty((BLOCK_NUM,), dtype=torch.float32, device=x.device)
-        out = torch.empty([], device=x.device, dtype=x.dtype)
-        BLOCK_SIZE_REDUCE = 1024
-        with torch_device_fn.device(x.device):
-            _std_map_kernel[(BLOCK_NUM,)](
-                x.contiguous(), tmp_sum, tmp_sum_sq, N, BLOCK_N_MAP
-            )
+    dims = normalize_dims(x, dim)
+    shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
+    final_shape = (
+        shape if keepdim else [s for d, s in enumerate(shape) if d not in dims]
+    )
+    out = torch.empty(final_shape, device=x.device, dtype=x.dtype)
+    N = 1
+    for d in dims:
+        N *= x.shape[d]
+    if out.numel() == 0:
+        return out
+    if N == 0:
+        return fill_scalar_(out, float("nan"))
+    x = contiguous_cast(x)
+    with torch_device_fn.device(x.device):
+        if len(dims) == x.ndim:
+            block = 1024
+            chunks = triton.cdiv(N, block)
+            dtype = accumulation_dtype(x.dtype)
+            tmp_mean = torch.empty((chunks,), dtype=dtype, device=x.device)
+            tmp_m2 = torch.empty_like(tmp_mean)
+            _std_map_kernel[(chunks,)](x, tmp_mean, tmp_m2, N, block)
             _std_reduce_kernel[(1,)](
-                tmp_sum,
-                tmp_sum_sq,
+                tmp_mean,
+                tmp_m2,
                 out,
                 N,
                 effective_correction,
-                BLOCK_NUM,
-                BLOCK_SIZE_REDUCE,
+                chunks,
+                min(1024, triton.next_power_of_2(chunks)),
+                block,
             )
-        return out.view([1] * input_ndim) if keepdim else out
-
-    else:
-        if isinstance(dim, int):
-            dim_list = [dim]
-        else:
-            dim_list = list(dim)
-        dim_list_normalized = [d % input_ndim for d in dim_list]
-
-        if len(dim_list_normalized) == 1:
-            dim0 = dim_list_normalized[0]
-            shape = list(original_shape)
-            N = shape[dim0]
+        elif len(dims) == 1:
+            d = dims[0]
             M = 1
-            for size in shape[:dim0]:
+            for size in x.shape[:d]:
                 M *= size
             K = 1
-            for size in shape[dim0 + 1 :]:
+            for size in x.shape[d + 1 :]:
                 K *= size
-            shape[dim0] = 1
-
-            if M * N * K > 0 and (N - effective_correction <= 0):
-                final_shape = shape if keepdim else shape[:dim0] + shape[dim0 + 1 :]
-                return torch.full(
-                    final_shape,
-                    float("nan"),
-                    device=x.device,
-                    dtype=x.dtype,
-                )
-
-            if N == 1 and effective_correction == 0.0:
-                final_shape = shape if keepdim else shape[:dim0] + shape[dim0 + 1 :]
-                return torch.zeros(final_shape, device=x.device, dtype=x.dtype)
-
-            out = torch.empty(shape, device=x.device, dtype=x.dtype)
-            if M * N * K == 0:
-                return out.squeeze(dim=dim0) if not keepdim else out
-
-            x_contiguous = x.contiguous()
-            with torch_device_fn.device(x.device):
-                if K > 1:
-                    grid = lambda META: (M, triton.cdiv(K, META["TILE_K"]), 1)
-                    _std_dim_kernel_non_inner[grid](
-                        out,
-                        x_contiguous,
-                        M,
-                        N,
-                        K,
-                        effective_correction,
-                    )
-                else:
-                    grid = (M, 1, 1)
-                    _std_dim_kernel_inner[grid](
-                        out,
-                        x_contiguous,
-                        M,
-                        N,
-                        effective_correction,
-                    )
-
-            return out.squeeze(dim=dim0) if not keepdim else out
-
-        x_view = dim_compress(x, dim_list_normalized)
-
-        N = 1
-        for d in dim_list_normalized:
-            N *= original_shape[d]
-        M = x.numel() // N
-
-        stride_x_row, stride_x_col = N, 1
-
-        output_shape_kept = list(original_shape)
-        for d in dim_list_normalized:
-            output_shape_kept[d] = 1
-
-        if M * N > 0 and (N - effective_correction <= 0):
-            final_shape = [
-                s for i, s in enumerate(original_shape) if i not in dim_list_normalized
-            ]
-            return torch.full(
-                final_shape if not keepdim else output_shape_kept,
-                float("nan"),
-                device=x.device,
-                dtype=x.dtype,
-            )
-
-        out = torch.empty(output_shape_kept, device=x.device, dtype=x.dtype)
-        if M * N == 0:
-            return out.squeeze(dim=tuple(dim_list_normalized)) if not keepdim else out
-
-        grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
-
-        _std_fused_dim_kernel[grid](
-            x_view, out.view(M), stride_x_row, stride_x_col, M, N, effective_correction
-        )
-
-        return out.squeeze(dim=tuple(dim_list_normalized)) if not keepdim else out
+            if K == 1:
+                _std_dim_kernel_inner[(M,)](out, x, M, N, effective_correction)
+            else:
+                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
+                _std_dim_kernel_non_inner[grid](out, x, M, N, K, effective_correction)
+        else:
+            x = compress_dims(x, dims)
+            M = out.numel()
+            grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+            _std_fused_dim_kernel[grid](x, out, N, 1, M, N, effective_correction)
+    return out
