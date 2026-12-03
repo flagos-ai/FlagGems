@@ -58,3 +58,11 @@ def test_pin_memory_registered_on_composite_key():
 
     assert len(entry) == 4, "pin_memory needs an explicit dispatch key list"
     assert list(entry[3]) == ["CompositeImplicitAutograd"]
+
+
+@pytest.mark.pin_memory
+def test_pin_memory_preserves_already_pinned_storage():
+    inp = torch.empty((2, 3), pin_memory=True)
+    result = flag_gems.pin_memory(inp)
+    assert result is inp
+    assert result.data_ptr() == inp.data_ptr()

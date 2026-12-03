@@ -17,6 +17,8 @@ import logging
 
 import torch
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 
@@ -25,8 +27,14 @@ def _pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     logger.debug("GEMS _PIN_MEMORY")
     if self.device.type != "cpu":
         raise RuntimeError("cannot pin a tensor that is not on the CPU")
-    if device is not None and torch.device(device).type != "cuda":
-        raise RuntimeError(f"{torch.device(device).type.upper()} is not an accelerator")
+    if device is not None:
+        requested = torch.device(device).type
+        supported = {runtime_device.name}
+        if requested not in supported:
+            raise RuntimeError(
+                f"pin_memory device {requested} does not match the active accelerator "
+                f"{runtime_device.name}"
+            )
     if self.layout != torch.strided:
         raise RuntimeError("_pin_memory currently supports strided tensors only")
 
