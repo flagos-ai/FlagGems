@@ -18476,6 +18476,17 @@ ops:
   - BLAS
   stages:
   - beta: '5.3'
+- id: roll_backward
+  description: Computes the input gradient of roll by reversing the forward shifts.
+  for:
+  - roll
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: rot90
   description: Triton kernel implementation for rot90.
   for:
