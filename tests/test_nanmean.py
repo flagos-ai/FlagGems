@@ -31,7 +31,17 @@ def test_nanmean(shape, dtype):
     inp = _nan_input(shape, dtype, flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
-    ref_out = torch.nanmean(ref_inp)
+    if (
+        flag_gems.vendor_name == "mthreads"
+        and ref_inp.device.type != "cpu"
+        and dtype == torch.float16
+        and shape == (200, 40999, 3)
+    ):
+        # At this size native MUSA FP16 overflows or rounds the sum/count
+        # before division. Keep the original FP16 input and output.
+        ref_out = torch.nanmean(ref_inp, dtype=torch.float32).to(dtype)
+    else:
+        ref_out = torch.nanmean(ref_inp)
     res_out = flag_gems.nanmean(inp)
 
     utils.gems_assert_close(
@@ -116,9 +126,17 @@ def test_nanmean_edge():
 
     # all NaN in a row -> result is NaN
     x = torch.full((5, 5), float("nan"), device=device)
-    ref_out = torch.nanmean(x, dim=1)
+    # torch_gcu segfaults inside aten::nanmean as soon as a reduction window is
+    # entirely NaN, so the reference for that check is evaluated on the host for
+    # enflame and stays on the device for every other vendor.
     res = flag_gems.nanmean(x, dim=1)
-    torch.testing.assert_close(res, ref_out, equal_nan=True)
+    if flag_gems.vendor_name == "enflame":
+        torch.testing.assert_close(
+            res.cpu(), torch.nanmean(x.cpu(), dim=1), equal_nan=True
+        )
+    else:
+        ref_out = torch.nanmean(x, dim=1)
+        torch.testing.assert_close(res, ref_out, equal_nan=True)
 
     # no NaN present -> equals mean
     x = torch.randn((4, 8), device=device)
@@ -166,8 +184,8 @@ def test_nanmean_zero_sized_free_dimensions(shape, dim, keepdim):
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend native nanmean does not support complex output dtypes",
+    flag_gems.vendor_name in ("ascend", "enflame"),
+    reason="Ascend and Enflame native nanmean does not support complex output dtypes",
 )
 def test_nanmean_real_input_complex_output(dtype):
     if dtype == torch.complex128 and not utils.fp64_is_supported:
