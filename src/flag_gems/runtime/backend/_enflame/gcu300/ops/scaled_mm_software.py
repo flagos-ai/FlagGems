@@ -3,6 +3,7 @@
 
 """Software E4M3FN matrix multiplication for the Enflame GCU300 target."""
 
+import torch
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
@@ -42,6 +43,31 @@ def _decode_e4m3fn(raw):
     half = tl.where(mag == 127, 0x7E00, tl.where(mag < 8, small, normal)).to(tl.uint16)
     signed = half | ((byte & 128) << 8)
     return signed.to(tl.float16, bitcast=True)
+
+
+@triton.jit
+def _decode_scaled_e4m3fn(raw):
+    # These FP16 bits encode the E4M3FN value multiplied by 2**-8.
+    byte = raw.to(tl.uint16)
+    magnitude = byte & 0x7F
+    sign = byte & 0x80
+    nan = (magnitude + 1) & 0x80
+    bits = ((byte + sign + nan) << 7).to(tl.uint16)
+    return bits.to(tl.float16, bitcast=True)
+
+
+@triton.jit
+def _decode_scaled_e4m3fn_pair(word):
+    # Widen each byte into a separate halfword before applying the carries.
+    value = word.to(tl.uint32)
+    pair = (value & 0xFF) | ((value & 0xFF00) << 8)
+    magnitude = pair & 0x007F007F
+    sign = pair & 0x00800080
+    nan = (magnitude + 0x00010001) & 0x00800080
+    bits = (pair + sign + nan) << 7
+    low = bits.to(tl.uint16).to(tl.float16, bitcast=True)
+    high = (bits >> 16).to(tl.uint16).to(tl.float16, bitcast=True)
+    return low, high
 
 
 @triton.jit
@@ -208,10 +234,120 @@ def _scaled_mm(
     tl.store(ptr, value, (rows[:, None] < m) & (cols[None, :] < n))
 
 
+@triton.jit
+def _scaled_mv_dense(
+    a,
+    b,
+    scale_a,
+    scale_b,
+    bias,
+    out,
+    n: tl.constexpr,
+    k: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    words: tl.constexpr = k // 4
+    inner = tl.arange(0, words)
+    a_word = tle.load(a + inner)
+    a0, a1 = _decode_scaled_e4m3fn_pair(a_word.to(tl.uint16))
+    a2, a3 = _decode_scaled_e4m3fn_pair((a_word >> 16).to(tl.uint16))
+    x0 = a0.to(tl.float32)
+    x1 = a1.to(tl.float32)
+    x2 = a2.to(tl.float32)
+    x3 = a3.to(tl.float32)
+    for tile in tl.range(tl.program_id(0), n // BLOCK_N, tl.num_programs(0)):
+        cols = tile * BLOCK_N + tl.arange(0, BLOCK_N)
+        b_word = tle.load(b + cols[:, None] * words + inner[None, :])
+        b0, b1 = _decode_scaled_e4m3fn_pair(b_word.to(tl.uint16))
+        product = x0[None, :] * b0.to(tl.float32)
+        product += x1[None, :] * b1.to(tl.float32)
+        b2, b3 = _decode_scaled_e4m3fn_pair((b_word >> 16).to(tl.uint16))
+        product += x2[None, :] * b2.to(tl.float32)
+        product += x3[None, :] * b3.to(tl.float32)
+        # Restore both input factors after the FP32 reduction.
+        acc = tl.sum(product, axis=1) * 65536.0
+        value = _epilogue(acc, scale_a, scale_b, bias, cols, n, k, 0, False, False)
+        tl.store(out + cols, value)
+
+
+@triton.jit
+def _scaled_mm_dense(
+    a,
+    b,
+    scale_a,
+    scale_b,
+    bias,
+    out,
+    m: tl.constexpr,
+    n: tl.constexpr,
+    k: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    tiles: tl.constexpr = (m // BLOCK_M) * (n // BLOCK_N)
+    for tile in tl.range(tl.program_id(0), tiles, tl.num_programs(0)):
+        rows = (tile % (m // BLOCK_M)) * BLOCK_M + tl.arange(0, BLOCK_M)
+        cols = (tile // (m // BLOCK_M)) * BLOCK_N + tl.arange(0, BLOCK_N)
+        inner = tl.arange(0, BLOCK_K)
+        pa = a + rows[:, None] * k + inner[None, :]
+        pb = b + inner[:, None] + cols[None, :] * k
+        acc = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
+        for _ in range(k // BLOCK_K):
+            lhs = _decode_scaled_e4m3fn(tle.load(pa))
+            rhs = _decode_scaled_e4m3fn(tle.load(pb))
+            acc += tl.dot(lhs, rhs, out_dtype=tl.float32)
+            pa += BLOCK_K
+            pb += BLOCK_K
+        value = _epilogue(
+            acc * 65536.0, scale_a, scale_b, bias, cols, n, k, 0, False, False
+        )
+        tl.store(out + rows[:, None] * n + cols[None, :], value)
+
+
 def launch_scaled_mm(a, b, scale_a, scale_b, bias, out, *, fp8_output):
     m, k = a.shape
     n = b.size(1)
     operands = (a, b, scale_a, scale_b, scale_a if bias is None else bias, out)
+    if (
+        m in (1, 128)
+        and n == k == 4096
+        and bias is None
+        and not fp8_output
+        and out.dtype == torch.bfloat16
+        and a.stride() == (k, 1)
+        and b.stride() == (1, k)
+        and out.stride() == (n, 1)
+    ):
+        if m == 128:
+            block_m, block_n, block_k = 128, 512, 1024
+            _scaled_mm_dense[(n // block_n,)](
+                *operands,
+                m,
+                n,
+                k,
+                block_m,
+                block_n,
+                block_k,
+                num_warps=2,
+                num_stages=3,
+            )
+            return
+        if a.data_ptr() % 4 == 0 and b.data_ptr() % 4 == 0:
+            packed_a = triton.reinterpret(a, tl.uint32)
+            packed_b = triton.reinterpret(b, tl.uint32)
+            _scaled_mv_dense[(24,)](
+                packed_a,
+                packed_b,
+                *operands[2:],
+                n,
+                k,
+                32,
+                num_warps=1,
+                num_stages=1,
+            )
+            return
+
     layout = (
         *a.stride(),
         *b.stride(),

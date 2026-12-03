@@ -405,6 +405,37 @@ def test_scaled_mm_software_packed(m, n, k):
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.scaled_mm_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame", reason="GCU300 dense FP8 kernels"
+)
+@pytest.mark.parametrize("m,offset", [(1, 0), (1, 1), (128, 0)])
+def test_scaled_mm_enflame_dense_fp8_subnormals(m, offset):
+    require_software_e4m3fn()
+    n = k = 4096
+    dtype = torch.float8_e4m3fn
+    a_codes = (torch.arange(m) % 7 + 1).to(torch.uint8)
+    b_codes = (torch.arange(n) % 256).to(torch.uint8)
+    a_storage = torch.zeros(m * k + offset, dtype=torch.uint8)
+    b_storage = torch.zeros((n, k), dtype=torch.uint8)
+    a_storage[offset:].view(m, k)[:, 0] = a_codes
+    b_storage[:, 0] = b_codes
+
+    # Slice after the copy to exercise the unaligned packed-load fallback.
+    a = a_storage.to(flag_gems.device)[offset:].view(m, k).view(dtype)
+    b = b_storage.to(flag_gems.device).view(dtype).t()
+    sa = torch.tensor([0.5], device=flag_gems.device)
+    sb = torch.tensor([0.0625], device=flag_gems.device)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=flag_gems.device)
+    expected = (
+        (a_codes.view(dtype).float()[:, None] * b_codes.view(dtype).float()[None, :])
+        * 0.03125
+    ).bfloat16()
+
+    assert flag_gems.scaled_mm_out(a, b, sa, sb, out=out) is out
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
 @pytest.mark.scaled_mm
 @pytest.mark.parametrize("rowwise", [False, True])
 def test_scaled_mm_software_bias(rowwise):
