@@ -208,7 +208,9 @@ def polar_kernel(abs, angle):
 
 
 def polar(abs, angle):
-    return PolarFunction.apply(abs, angle)
+    if torch.is_grad_enabled() and (abs.requires_grad or angle.requires_grad):
+        return PolarFunction.apply(abs, angle)
+    return polar_forward(abs, angle, broadcast_shapes([abs.shape, angle.shape]))
 
 
 class PolarFunction(torch.autograd.Function):
