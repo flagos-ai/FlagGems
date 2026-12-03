@@ -156,21 +156,37 @@ def test_rsub_backward_noncontiguous(dtype):
 
 
 @pytest.mark.rsub_backward
-def test_rsub_backward_single_kernel():
+@pytest.mark.parametrize(
+    "dtypes",
+    [
+        (torch.float32, torch.float32),
+        (torch.float16, torch.float32),
+        (torch.float32, torch.float16),
+    ],
+)
+def test_rsub_backward_single_kernel(dtypes):
     from torch.profiler import ProfilerActivity, profile
 
-    inp1 = torch.randn(
-        (64, 96), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    inputs = tuple(
+        torch.randn((64, 96), dtype=dtype, device=flag_gems.device, requires_grad=True)
+        for dtype in dtypes
     )
-    inp2 = torch.randn(
-        (64, 96), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    out = flag_gems.rsub_tensor(*inputs, alpha=0.5)
+    grad = torch.randn_like(out)
+    ref_inputs = tuple(
+        to_reference(value.detach()).requires_grad_() for value in inputs
     )
-    grad = torch.randn((64, 96), dtype=torch.float32, device=flag_gems.device)
-    out = flag_gems.rsub_tensor(inp1, inp2, alpha=0.5)
+    expected = torch.autograd.grad(
+        torch.rsub(*ref_inputs, alpha=0.5), ref_inputs, to_reference(grad)
+    )
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        torch.autograd.grad(out, (inp1, inp2), grad)
+        results = torch.autograd.grad(out, inputs, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
+
+    for result, reference, dtype in zip(results, expected, dtypes):
+        assert result.dtype == dtype
+        gems_assert_close(result, reference, dtype)
 
     launches = [
         (event.key, event.count)

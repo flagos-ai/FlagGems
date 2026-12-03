@@ -60,25 +60,40 @@ def _check_alpha(alpha, integral: bool):
 )
 @triton.jit
 def rsub_backward_kernel(grad_output, alpha):
-    grad = grad_output.to(tl.float32)
+    grad = grad_output
+    if grad.dtype != tl.float64:
+        grad = grad.to(tl.float32)
     return -grad * alpha, grad
 
 
-def rsub_backward(grad_output, alpha=1):
+def rsub_backward(grad_output, alpha=1, *, self_dtype=None, other_dtype=None):
     """Return both rsub tensor gradients from one fused Triton launch."""
     logger.debug("GEMS RSUB_BACKWARD")
-    return rsub_backward_kernel(grad_output, alpha)
+    # Explicit destinations fold mixed-dtype casts into the kernel stores.
+    outputs = {}
+    if self_dtype is not None and self_dtype != grad_output.dtype:
+        outputs["out0"] = torch.empty_like(grad_output, dtype=self_dtype)
+    if other_dtype is not None and other_dtype != grad_output.dtype:
+        outputs["out1"] = torch.empty_like(grad_output, dtype=other_dtype)
+    return rsub_backward_kernel(grad_output, alpha, **outputs)
 
 
 class RsubTensorAutogradFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B, alpha):
         ctx.alpha = alpha
+        ctx.self_dtype = A.dtype if A.requires_grad else None
+        ctx.other_dtype = B.dtype if B.requires_grad else None
         return rsub_func(A, B, alpha)
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_self, grad_other = rsub_backward(grad_output, ctx.alpha)
+        grad_self, grad_other = rsub_backward(
+            grad_output,
+            ctx.alpha,
+            self_dtype=ctx.self_dtype,
+            other_dtype=ctx.other_dtype,
+        )
         return grad_self, grad_other, None
 
 
@@ -86,11 +101,12 @@ class RsubScalarAutogradFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B, alpha):
         ctx.alpha = alpha
+        ctx.self_dtype = A.dtype
         return rsub_func_tensor_scalar(A, B, alpha)
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_self, _ = rsub_backward(grad_output, ctx.alpha)
+        grad_self, _ = rsub_backward(grad_output, ctx.alpha, self_dtype=ctx.self_dtype)
         return grad_self, None, None
 
 
