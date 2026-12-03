@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import os
+import sys
 from importlib import import_module
+from types import ModuleType
 
 import pytest
 import torch
@@ -71,6 +73,51 @@ def test_conv2d_ascend_registration(ascend_conv2d):
     assert flag_gems.conv2d is ascend_conv2d.conv2d
 
 
+@pytest.mark.parametrize(
+    "version,bitcode,raw_api,use_raw,expected",
+    [
+        ("8.5.0", True, True, True, "native"),
+        ("9.0.0", True, True, True, "native"),
+        ("9.0.0.beta2", True, True, True, "native"),
+        ("9.0.1", True, True, True, "raw"),
+        ("9.1.0", True, True, True, "raw"),
+        ("9.10.0", True, True, True, "raw"),
+        ("9.1.0", False, True, True, "native"),
+        ("9.1.0", True, False, True, "native"),
+        ("9.1.0", True, True, False, "native"),
+        (None, True, True, True, "native"),
+    ],
+)
+def test_conv2d_ascend_cann_dispatch(
+    ascend_conv2d, monkeypatch, tmp_path, version, bitcode, raw_api, use_raw, expected
+):
+    from torch_npu import utils as npu_utils
+
+    monkeypatch.setattr(
+        npu_utils, "get_cann_version", lambda module: version, raising=False
+    )
+    monkeypatch.setattr(
+        ascend_conv2d,
+        "_cann_supports_raw",
+        ascend_conv2d._cann_supports_raw.__wrapped__,
+    )
+    monkeypatch.delenv(ascend_conv2d._RAW_DIR, raising=False)
+    if bitcode:
+        raw_dir = tmp_path / "raw"
+        raw_dir.mkdir()
+        (raw_dir / "flaggems_conv2d_core1_fp16.bc").touch()
+
+    raw_module = ModuleType(f"{ascend_conv2d.__package__}._conv2d_raw")
+    raw_module.load_raw_launcher = lambda *args: "raw" if raw_api else None
+    monkeypatch.setitem(sys.modules, raw_module.__name__, raw_module)
+    monkeypatch.setattr(ascend_conv2d, "_load_launcher", lambda *args: "native")
+
+    assert (
+        ascend_conv2d._load_cube_launcher(tmp_path, 1, "fp16", True, use_raw)
+        == expected
+    )
+
+
 @pytest.mark.parametrize("case", range(5), ids=[f"core{i}" for i in range(1, 6)])
 @pytest.mark.parametrize("dtype", _DTYPES)
 def test_conv2d_ascend_specialized(enabled_conv2d, monkeypatch, case, dtype):
@@ -83,6 +130,15 @@ def test_conv2d_ascend_specialized(enabled_conv2d, monkeypatch, case, dtype):
     def check_plan(*args, **kwargs):
         plan = prepare(*args, **kwargs)
         assert plan is not None
+        if dtype != torch.float32:
+            op_name = getattr(plan.launch, "op_name", None)
+            if enabled_conv2d._cann_supports_raw():
+                scalar = "fp16" if dtype == torch.float16 else "bf16"
+                assert op_name and op_name.startswith(
+                    f"flaggems_conv2d_core{case + 1}_{scalar}_raw_"
+                )
+            else:
+                assert op_name is None
         dispatched.append(plan.problem.index)
         return plan
 

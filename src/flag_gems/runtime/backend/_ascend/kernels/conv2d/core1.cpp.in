@@ -64,9 +64,9 @@ __aicore__ inline void PrefetchA(LocalTensor<Scalar> dst,
              copy);
   }
 }
-extern "C" __global__ __aicore__ void @CONV2D_SYMBOL@_conv(
-    GM_ADDR xp, GM_ADDR wp, GM_ADDR yt, uint32_t kBegin, uint32_t kTiles) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+__aicore__ __attribute__((always_inline)) inline void RunCore1(
+    GM_ADDR xp, GM_ADDR wp, GM_ADDR yt, uint32_t kBegin, uint32_t kTiles,
+    uint32_t block, uint32_t blocks) {
   constexpr uint32_t M = 128, N = 32, K = 96, SLOTS = 2;
   constexpr uint32_t PATCH_M = 64;
   constexpr uint32_t GROUPS = 1, BATCH = 4, PATCHES = 256;
@@ -107,9 +107,9 @@ extern "C" __global__ __aicore__ void @CONV2D_SYMBOL@_conv(
   xg.SetGlobalBuffer((__gm__ Scalar*)xp, BATCH * GROUPS * 4 * INPUT_H * INPUT_W * 16);
   wg.SetGlobalBuffer((__gm__ Scalar*)wp, GROUPS * WE);
   yg.SetGlobalBuffer((__gm__ float*)yt, BATCH * GROUPS * PATCHES * NT * PATCH_M * 16);
-  const uint32_t group = GetBlockIdx() % GROUPS;
-  const uint32_t lane = GetBlockIdx() / GROUPS;
-  const uint32_t lanes = (GetBlockNum() + GROUPS - 1 - group) / GROUPS;
+  const uint32_t group = block % GROUPS;
+  const uint32_t lane = block / GROUPS;
+  const uint32_t lanes = (blocks + GROUPS - 1 - group) / GROUPS;
   DataCopy(w, wg[group * WE], WE);
   LoadData3DParamsV2<Scalar> p {};
   p.channelSize = 64;
@@ -230,6 +230,20 @@ extern "C" __global__ __aicore__ void @CONV2D_SYMBOL@_conv(
     pipe.ReleaseEventID<HardEvent::M_MTE1>(free[s]);
   }
 }
+#ifdef FLAGGEMS_CONV2D_TLE_RAW
+// Raw passes scalar GM addresses so the device function can write directly to YT.
+extern "C" __aicore__ __attribute__((always_inline)) void
+_mlir_ciface_@CONV2D_SYMBOL@_raw(uint64_t xp, uint64_t wp, uint64_t yt,
+                                 uint32_t block, uint32_t blocks, uint32_t kTiles) {
+  RunCore1((GM_ADDR)xp, (GM_ADDR)wp, (GM_ADDR)yt, 0, kTiles, block, blocks);
+}
+#else
+extern "C" __global__ __aicore__ void @CONV2D_SYMBOL@_conv(
+    GM_ADDR xp, GM_ADDR wp, GM_ADDR yt, uint32_t kBegin, uint32_t kTiles) {
+  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+  RunCore1(xp, wp, yt, kBegin, kTiles, GetBlockIdx(), GetBlockNum());
+}
+
 extern "C" __attribute__((visibility("default"))) void @CONV2D_SYMBOL@_launch(
     uint32_t blocks, void* stream, void* xp, void* wp, void* yt, uint32_t kBegin, uint32_t kTiles) {
   @CONV2D_SYMBOL@_conv<<<blocks, nullptr, stream>>>((GM_ADDR)xp,
@@ -238,3 +252,4 @@ extern "C" __attribute__((visibility("default"))) void @CONV2D_SYMBOL@_launch(
                                                                kBegin,
                                                                kTiles);
 }
+#endif

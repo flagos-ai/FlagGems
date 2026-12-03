@@ -29,6 +29,7 @@ from flag_gems.ops.conv2d import conv2d as _generic_conv2d
 from flag_gems.runtime import torch_device_fn
 
 _BUILD_DIR = "FLAG_GEMS_ASCEND_CONV2D_BUILD_DIR"
+_RAW_DIR = "FLAG_GEMS_ASCEND_CONV2D_RAW_DIR"
 _AIV_LAUNCH = dict(num_warps=4, num_stages=1, multibuffer=False)
 
 # N, Cin, H, W, Cout, KH, KW, stride, padding, groups
@@ -1795,8 +1796,35 @@ class _Fp32Conv2d:
         return self.output
 
 
+@lru_cache(maxsize=1)
+def _cann_supports_raw():
+    try:
+        from torch_npu.utils import get_cann_version
+
+        version = get_cann_version(module="CANN")
+    except (ImportError, OSError, RuntimeError, ValueError):
+        return False
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", str(version).strip())
+    return match is not None and tuple(map(int, match.groups())) > (9, 0, 0)
+
+
+def _load_cube_launcher(build_dir, case, dtype, streamed, use_raw):
+    if use_raw and _cann_supports_raw():
+        raw_dir = Path(os.environ.get(_RAW_DIR) or Path(build_dir) / "raw")
+        if (raw_dir / f"flaggems_conv2d_core{case}_{dtype}.bc").is_file():
+            try:
+                from ._conv2d_raw import load_raw_launcher
+            except ImportError:
+                pass
+            else:
+                launcher = load_raw_launcher(str(raw_dir), case, dtype)
+                if launcher is not None:
+                    return launcher
+    return _load_launcher(build_dir, case, dtype, streamed)
+
+
 def _prepare_conv2d(
-    input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1
+    input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1, *, use_raw=True
 ):
     build_dir = os.environ.get(_BUILD_DIR)
     if (
@@ -1848,7 +1876,9 @@ def _prepare_conv2d(
         ):
             return None
         dtype = "fp16" if input.dtype == torch.float16 else "bf16"
-        launch = _load_launcher(build_dir, problem.index + 1, dtype, streamed)
+        launch = _load_cube_launcher(
+            build_dir, problem.index + 1, dtype, streamed, use_raw
+        )
         return _CubeConv2d(
             problem, input, launch, props["num_aicore"], props["num_vectorcore"]
         )

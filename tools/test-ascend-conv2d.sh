@@ -66,7 +66,7 @@ export ASCEND_LAUNCH_BLOCKING=0
 export PYTHONPATH="$PWD:$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 unset USE_C_EXTENSION
 
-python - <<'PY'
+python3 - <<'PY'
 import torch
 
 import flag_gems
@@ -81,12 +81,12 @@ if not flag_gems.conv2d.__module__.endswith("_ascend.ops.conv2d"):
 print(f"Testing {flag_gems.conv2d.__module__} on {device}")
 PY
 
-python -m pytest -q -rs -x --ref cpu tests/test_conv2d_ascend.py tests/test_conv2d.py "$@"
+python3 -m pytest -q -rs -x --ref cpu tests/test_conv2d_ascend.py tests/test_conv2d.py "$@"
 if [[ "$full" == 0 ]]; then
     exit
 fi
 
-python - <<'PY'
+python3 - <<'PY'
 from importlib import import_module
 
 import flag_gems
@@ -99,12 +99,19 @@ for index, shape in enumerate(module._WORKLOADS):
         plan = module._prepare_conv2d(**kwargs)
         if plan is None or plan.problem.index != index:
             raise SystemExit(f"Specialized benchmark dispatch failed: core{index + 1}/{dtype}")
-        print(f"core{index + 1}/{dtype}: {type(plan).__name__}")
+        launcher = getattr(plan, "launch", None)
+        if launcher is None:
+            path = "Triton FP32"
+        elif getattr(launcher, "op_name", None):
+            path = "TLE Raw"
+        else:
+            path = "native Cube"
+        print(f"core{index + 1}/{dtype}: {path}")
         del plan, kwargs
 PY
 
 benchmark=benchmark/test_conv2d_ascend.py
 eager_case="$benchmark::test_conv2d_ascend_eager"
-python -m pytest -q -s -rs "$eager_case" --level core --mode kernel --record none "${base_args[@]}"
-python -m pytest -q -s -rs "$eager_case" --level core --mode operator --warmup 5 --iter 10 --record none
-python -m pytest -q -s -rs "$benchmark::test_conv2d_ascend_graph" --level core --record none
+python3 -m pytest -q -s -rs "$eager_case" --level core --mode kernel --record none "${base_args[@]}"
+python3 -m pytest -q -s -rs "$eager_case" --level core --mode operator --warmup 5 --iter 10 --record none
+python3 -m pytest -q -s -rs "$benchmark::test_conv2d_ascend_graph" --level core --record none
