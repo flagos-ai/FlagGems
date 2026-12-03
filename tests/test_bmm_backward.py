@@ -359,3 +359,21 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.bmm
+@pytest.mark.bmm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("strided_out", [False, True])
+def test_zero_inner_dimension_both_overloads(dtype, strided_out):
+    a = torch.empty((2, 3, 0), device=flag_gems.device, dtype=dtype)
+    b = torch.empty((2, 0, 4), device=flag_gems.device, dtype=dtype)
+    expected = torch.bmm(utils.to_reference(a), utils.to_reference(b))
+    utils.gems_assert_equal(flag_gems.bmm(a, b), expected)
+    storage = torch.full((2, 3, 8), 7, device=flag_gems.device, dtype=dtype)
+    out = storage[..., ::2] if strided_out else storage[..., :4].contiguous()
+    result = flag_gems.bmm_out(a, b, out)
+    assert result is out
+    utils.gems_assert_equal(result, expected)
+    if strided_out:
+        utils.gems_assert_equal(storage[..., 1::2], torch.full_like(expected, 7))

@@ -498,6 +498,16 @@ def bmm_kernel(
     tl.store(o_ptrs, o, mask_c)
 
 
+def _zero_bmm_output(out):
+    # Dense outputs use the same fill in both overloads. Preserve the
+    # stride-aware fill for non-contiguous out buffers.
+    if not out.is_contiguous():
+        return fill_scalar_(out, 0)
+    with torch_device_fn.device(out.device):
+        _bmm_zero_kernel[(triton.cdiv(out.numel(), 512),)](out, out.numel(), 512)
+    return out
+
+
 def _bmm_forward(A, B):
     logger.debug("GEMS BMM")
     assert A.shape[0] == B.shape[0], "Batch dim mismatch"
@@ -509,14 +519,7 @@ def _bmm_forward(A, B):
     if out.numel() == 0:
         return out
     if K == 0:
-        with torch_device_fn.device(A.device):
-            _bmm_zero_kernel[(triton.cdiv(out.numel(), 512),)](out, out.numel(), 512)
-        return out
-
-    if batch == 0 or M == 0 or N == 0:
-        return out
-    if K == 0:
-        return fill_scalar_(out, 0)
+        return _zero_bmm_output(out)
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),
@@ -555,7 +558,7 @@ def bmm_out(A, B, out):
     if batch == 0 or M == 0 or N == 0:
         return out
     if K == 0:
-        return fill_scalar_(out, 0)
+        return _zero_bmm_output(out)
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),
