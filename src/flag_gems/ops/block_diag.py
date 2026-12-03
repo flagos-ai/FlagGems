@@ -22,53 +22,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-
-
-@triton.jit
-def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
-    offset = tl.full(index.shape, 0, tl.int64)
-    for axis in tl.static_range(len(shape) - 1, -1, -1):
-        offset += index % shape[axis] * strides[axis]
-        index //= shape[axis]
-    return offset
-
-
-@triton.jit
-def _copy_kernel(
-    X,
-    Y,
-    N,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    CONTIGUOUS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if CONTIGUOUS:
-        offset = i
-    else:
-        offset = strided_offset(i, SHAPE, STRIDES)
-    value = tl.load(X + offset, i < N, other=0)
-    tl.store(Y + i, value, i < N)
-
-
-def copy_tensor(x, dtype=None):
-    out = torch.empty(
-        x.shape, dtype=x.dtype if dtype is None else dtype, device=x.device
-    )
-    if x.numel():
-        with torch_device_fn.device(x.device):
-            _copy_kernel[triton.cdiv(x.numel(), 512),](
-                x,
-                out,
-                x.numel(),
-                tuple(x.shape),
-                tuple(x.stride()),
-                x.is_contiguous(),
-                512,
-            )
-    return out
-
+from flag_gems.utils.kernel_utils import copy_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +305,14 @@ def _block_diag_forward(*tensors):
 
 
 class BlockDiagFunction(torch.autograd.Function):
+    """Block-diagonal VJP with an explicit higher-order support boundary.
+
+    Two 2-D blocks of the same dtype support higher-order differentiation when
+    both input gradients are requested: backward returns metadata-only views.
+    The general/mixed-dtype path is intentionally first-order-only because its
+    cast/copy kernels do not build a differentiable graph.
+    """
+
     @staticmethod
     def forward(ctx, *tensors):
         ctx.shapes = [x.shape for x in tensors]
@@ -407,7 +369,7 @@ class BlockDiagFunction(torch.autograd.Function):
             if needed:
                 result = grad.narrow(0, row, rows).narrow(1, col, cols).view(shape)
                 if result.dtype != dtype:
-                    result = copy_tensor(result, dtype)
+                    result = copy_tensor(result, dtype=dtype)
             else:
                 result = None
             outputs.append(result)

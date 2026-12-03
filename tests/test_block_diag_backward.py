@@ -204,3 +204,33 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.block_diag
+@pytest.mark.block_diag_backward
+@pytest.mark.parametrize("mixed_dtype", [False, True])
+@pytest.mark.parametrize("strided_grad", [False, True])
+def test_general_backward_first_order_only_contract(mixed_dtype, strided_grad):
+    # Native block_diag supports these higher derivatives. The general Gems
+    # cast/copy path currently promises first order; pin that boundary explicitly.
+    shapes = [(2, 3), (1, 2)] if mixed_dtype else [(3,), (2, 2)]
+    dtypes = [torch.float32, torch.float64] if mixed_dtype else [torch.float32] * 2
+    xs = [
+        torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+        for shape, dtype in zip(shapes, dtypes)
+    ]
+    refs = [x.detach().clone().requires_grad_() for x in xs]
+    actual, expected = flag_gems.block_diag(*xs), torch.block_diag(*refs)
+    shape = (*actual.shape, 2) if strided_grad else actual.shape
+    grad = torch.randn(shape, device=actual.device, dtype=actual.dtype)
+    grad = (grad[..., 1] if strided_grad else grad).detach().requires_grad_()
+    reference_grad = grad.detach().clone().requires_grad_()
+    got = torch.autograd.grad(actual, xs, grad, create_graph=True)
+    want = torch.autograd.grad(expected, refs, reference_grad, create_graph=True)
+    for a, b in zip(got, want):
+        utils.gems_assert_equal(a, utils.to_reference(b))
+    weights = [torch.ones_like(x) for x in xs]
+    native_second = torch.autograd.grad(want, reference_grad, weights)[0]
+    assert native_second.shape == expected.shape
+    with pytest.raises(RuntimeError):
+        torch.autograd.grad(got, grad, weights)
