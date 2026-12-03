@@ -526,3 +526,41 @@ def test_mm_ascend_nt_over_launch_cap(monkeypatch):
     assert flag_gems.mm_out(a, b, out=out) is out
     for result in (flag_gems.mm(a, b), out):
         utils.gems_assert_close(result, ref, dtype, reduce_dim=k, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+def test_mm_empty_inner_dimension():
+    a = torch.empty((3, 0), device=flag_gems.device)
+    b = torch.empty((0, 5), device=flag_gems.device)
+    actual = flag_gems.mm(a, b)
+    torch.testing.assert_close(actual.cpu(), torch.mm(a.cpu(), b.cpu()))
+
+
+@pytest.mark.mm_out
+@pytest.mark.parametrize("layout", ["resize", "strided", "alias"])
+def test_mm_out_preserves_selected_storage(layout):
+    values = torch.arange(9, device=flag_gems.device, dtype=torch.float32)
+    a = values.reshape(3, 3) / 8
+    b = a.transpose(-1, -2) + 1
+    expected = torch.mm(a.cpu(), b.cpu())
+    if layout == "resize":
+        out = torch.empty(0, device=flag_gems.device)
+    elif layout == "alias":
+        out = a
+    else:
+        backing = torch.full((3, 7), 123.0, device=flag_gems.device)
+        out = backing[..., 1::2]
+    actual = flag_gems.mm_out(a, b, out=out)
+    assert actual is out
+    torch.testing.assert_close(out.cpu(), expected)
+    if layout == "strided":
+        assert torch.all(backing[..., ::2].cpu() == 123)
+
+
+@pytest.mark.mm_out
+def test_mm_rejects_out_of_incompatible_dtype():
+    a = torch.ones((2, 2), device=flag_gems.device)
+    out = torch.full((2, 2), 9.0, dtype=torch.float16, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.mm_out(a, a, out=out)
+    torch.testing.assert_close(out.cpu(), torch.full(out.shape, 9.0, dtype=out.dtype))
