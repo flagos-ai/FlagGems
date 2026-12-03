@@ -434,3 +434,35 @@ def test_metadata_only_backward_saves_no_tensors():
     )
     for a, b in zip(actual, expected):
         utils.gems_assert_equal(a, utils.to_reference(b))
+
+
+@pytest.mark.slice_scatter
+@pytest.mark.slice_scatter_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["dense", "offset_gap", "expanded"])
+def test_output_inplace_mutation_then_backward(dtype, layout):
+    if layout == "offset_gap":
+        x = torch.randn((3, 10), device=flag_gems.device, dtype=dtype)[:, 1::2]
+    elif layout == "expanded":
+        x = torch.randn((1, 5), device=flag_gems.device, dtype=dtype).expand(3, 5)
+    else:
+        x = torch.randn((3, 5), device=flag_gems.device, dtype=dtype)
+    src = torch.randn((3, 3), device=x.device, dtype=dtype)
+    xs = [v.detach().requires_grad_() for v in (x, src)]
+    refs = [v.detach().clone().requires_grad_() for v in (x, src)]
+    before = [v.detach().clone() for v in xs]
+    kwargs = dict(dim=1, start=0, step=2)
+    expected = torch.slice_scatter(*refs, **kwargs)
+    with NoNativeCompute():
+        actual = flag_gems.slice_scatter(*xs, **kwargs)
+    expected.add_(2)
+    actual.add_(2)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    g = torch.randn_like(actual)
+    want = torch.autograd.grad(expected, refs, g)
+    with NoNativeCompute():
+        got = torch.autograd.grad(actual, xs, g)
+    for a, b in zip(got, want):
+        utils.gems_assert_equal(a, utils.to_reference(b))
+    for a, b in zip(xs, before):
+        utils.gems_assert_equal(a, utils.to_reference(b))

@@ -289,7 +289,9 @@ def _slice_scatter_forward_impl(inp, src, spec):
             n = inp.untyped_storage().nbytes() // inp.element_size()
             storage = torch.empty((n,), dtype=inp.dtype, device=inp.device)
             base, preserve = inp.storage_offset(), True
-            out = torch.as_strided(storage, inp.shape, inp.stride(), base)
+            # Bind metadata on the allocation itself: returning a view from a
+            # custom Function forbids later output mutation in autograd.
+            out = storage.as_strided_(inp.shape, inp.stride(), base)
             order = _storage_order(inp)
         if not n:
             return out
