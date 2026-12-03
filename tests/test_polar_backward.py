@@ -27,6 +27,35 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+@pytest.mark.polar
+@pytest.mark.polar_backward
+@pytest.mark.parametrize("disabled_grad", [False, True])
+def test_inference_bypasses_polar_function(disabled_grad, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.polar")
+    radius = torch.tensor(
+        [1.0, 2.0], device=flag_gems.device, requires_grad=disabled_grad
+    )
+    angle = torch.tensor(
+        [0.0, 0.25], device=flag_gems.device, requires_grad=disabled_grad
+    )
+
+    def forbidden_apply(*args):
+        raise AssertionError("inference must call the existing raw kernel directly")
+
+    monkeypatch.setattr(module.PolarFunction, "apply", forbidden_apply)
+    with torch.set_grad_enabled(not disabled_grad):
+        actual = flag_gems.polar(radius, angle)
+        expected = torch.polar(radius, angle)
+    utils.gems_assert_close(
+        torch.view_as_real(actual),
+        utils.to_reference(torch.view_as_real(expected)),
+        radius.dtype,
+    )
+    assert actual.grad_fn is None
+
+
 @dataclass
 class Case:
     args: tuple
