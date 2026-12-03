@@ -47,6 +47,7 @@ import argparse
 import re
 import subprocess
 import sys
+import time
 from importlib import metadata
 from pathlib import Path
 
@@ -251,7 +252,21 @@ def main() -> None:
         for extra in indexes[1:]:
             cmd += ["--extra-index-url", extra]
     log("Running: " + " ".join(cmd))
-    subprocess.run(cmd, check=True)
+    for attempt in range(1, 4):
+        result = subprocess.run(
+            cmd, stderr=subprocess.PIPE, text=True, errors="replace"
+        )
+        sys.stderr.write(result.stderr)
+        if result.returncode == 0:
+            break
+        if attempt == 3 or not any(
+            error in result.stderr for error in ("IncompleteRead", "ReadTimeoutError")
+        ):
+            result.check_returncode()
+        log(
+            f"Retrying dependency installation after an interrupted download ({attempt + 1}/3)."
+        )
+        time.sleep(2 * attempt)
 
 
 def _pip_supports_reinstall() -> bool:
