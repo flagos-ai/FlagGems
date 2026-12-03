@@ -176,8 +176,8 @@ def _layer_norm_backward_dx_kernel(
     Mean,
     Rstd,
     dX,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     stride_dy_r,
     stride_dy_c,
     stride_x_r,
@@ -244,8 +244,8 @@ def _layer_norm_backward_weight_bias_kernel(
     Rstd,
     dW,
     dB,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     stride_dy_r,
     stride_dy_c,
     stride_x_r,
@@ -299,12 +299,14 @@ def _layer_norm_backward_zero_affine_kernel(
         tl.store(dB + cols, tl.zeros([BLOCK_SIZE], dtype=tl.float32), mask=mask)
 
 
-def _zero_affine_grads(weight_grad, bias_grad, N, device):
+def _zero_affine_grads(weight_grad, bias_grad, N):
+    if N == 0 or (weight_grad is None and bias_grad is None):
+        return
+    dummy = weight_grad if weight_grad is not None else bias_grad
     block = 256
-    grid = (triton.cdiv(N, block), 1, 1)
-    _layer_norm_backward_zero_affine_kernel[grid](
-        weight_grad if weight_grad is not None else weight_grad,
-        bias_grad if bias_grad is not None else weight_grad,
+    _layer_norm_backward_zero_affine_kernel[(triton.cdiv(N, block), 1, 1)](
+        weight_grad if weight_grad is not None else dummy,
+        bias_grad if bias_grad is not None else dummy,
         N,
         BLOCK_SIZE=block,
         HAS_DW=weight_grad is not None,
@@ -380,7 +382,8 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 stride_w,
                 stride_mean,
                 stride_rstd,
-                BLOCK_ROW_SIZE=1,
+                # Keep each tile bounded while processing several short rows.
+                BLOCK_ROW_SIZE=min(4, max(1, 4096 // (triton.next_power_of_2(N) if N <= 8192 else 256))),
                 BLOCK_COL_SIZE=triton.next_power_of_2(N) if N <= 8192 else 256,
                 HAS_WEIGHT=weight is not None,
             )
@@ -424,7 +427,7 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 HAS_DB=bias_grad is not None,
             )
         else:
-            _zero_affine_grads(weight_grad, bias_grad, N, input.device)
+            _zero_affine_grads(weight_grad, bias_grad, N)
     return (in_grad, weight_grad, bias_grad)
 
 
@@ -719,72 +722,6 @@ def layer_norm_loop_kernel(
         tl.store(out_ptr + pid * N + n_offsets, out)
 
 
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("layer_norm_backward"),
-    key=["M", "N"],
-)
-@triton.jit
-def layer_norm_backward_kernel(
-    dY,
-    X,
-    W,
-    Mean,
-    Rstd,
-    dX,
-    M,
-    N,
-    BLOCK_ROW_SIZE: tl.constexpr,
-    BLOCK_COL_SIZE: tl.constexpr,
-):
-    pid = ext.program_id(0) * BLOCK_ROW_SIZE + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-    row_mask = pid < M
-    dY += pid * N
-    X += pid * N
-    dX += pid * N
-    Mean += pid
-    Rstd += pid
-
-    mean = tl.load(Mean, mask=row_mask).to(tl.float32)
-    rstd = tl.load(Rstd, mask=row_mask).to(tl.float32)
-
-    dx_part2 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    dx_part3 = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-
-    for off in range(0, N, BLOCK_COL_SIZE):
-        cols = off + tl.arange(0, BLOCK_COL_SIZE)
-        col_mask = cols[None, :] < N
-        mask = row_mask and col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
-        x = tl.where(mask, x - mean, 0.0)
-        x_hat = x * rstd
-        if W is None:
-            w = 1
-        else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
-        dx_hat = dy * w
-        dx_part2 += dx_hat
-        dx_part3 += dx_hat * x_hat
-
-    dx_2 = tl.sum(dx_part2, axis=1)[:, None]
-    dx_3 = tl.sum(dx_part3, axis=1)[:, None]
-
-    for off in range(0, N, BLOCK_COL_SIZE):
-        cols = off + tl.arange(0, BLOCK_COL_SIZE)
-        col_mask = cols[None, :] < N
-        mask = row_mask and col_mask
-        dy = tl.load(dY + cols[None, :], mask).to(tl.float32)
-        x = tl.load(X + cols[None, :], mask).to(tl.float32)
-        if W is None:
-            w = 1
-        else:
-            w = tl.load(W + cols, mask=cols < N).to(tl.float32)
-        x = tl.where(mask, x - mean, 0.0)
-        x_hat = x * rstd
-        dx_hat = dy * w
-        dx = rstd * (dx_hat - (dx_2 + x_hat * dx_3) / N)
-        tl.store(dX + cols, dx, mask=mask)
 
 
 @libentry()
@@ -963,6 +900,7 @@ def _launch_layer_norm_backward_resident(
     return in_grad, weight_grad, bias_grad
 
 
+# MetaX still imports this resident path; it is not dead generic code.
 def _launch_fused_layer_norm_backward(
     grad_out,
     input,
@@ -991,47 +929,6 @@ def _launch_fused_layer_norm_backward(
     )
 
 
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("weight_bias_backward"),
-    key=["N"],
-)
-@triton.jit
-def weight_bias_backward_kernel(
-    dY,
-    X,
-    Mean,
-    Rstd,
-    dW,
-    dB,
-    M,
-    N,
-    BLOCK_ROW_SIZE: tl.constexpr,
-    BLOCK_COL_SIZE: tl.constexpr,
-):
-    pid = ext.program_id(0) * BLOCK_COL_SIZE + tl.arange(0, BLOCK_COL_SIZE)
-    col_mask = pid < N
-    dY += pid[None, :]
-    X += pid[None, :]
-    accW = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    accB = tl.zeros([BLOCK_ROW_SIZE, BLOCK_COL_SIZE], dtype=tl.float32)
-    for off in range(0, M, BLOCK_ROW_SIZE):
-        rows = off + tl.arange(0, BLOCK_ROW_SIZE)[:, None]
-        row_mask = rows < M
-        mask = row_mask and col_mask[None, :]
-        dy = tl.load(dY + rows * N, mask).to(tl.float32)
-        x = tl.load(X + rows * N, mask).to(tl.float32)
-        mean = tl.load(Mean + rows, mask=rows < M).to(tl.float32)
-        rstd = tl.load(Rstd + rows, mask=rows < M).to(tl.float32)
-        x = tl.where(mask, x - mean, 0.0)
-        accW += dy * x * rstd
-        accB += dy
-    if dW:
-        dw = tl.sum(accW, axis=0)
-        tl.store(dW + pid, dw, mask=col_mask)
-    if dB:
-        db = tl.sum(accB, axis=0)
-        tl.store(dB + pid, db, mask=col_mask)
 
 
 def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
