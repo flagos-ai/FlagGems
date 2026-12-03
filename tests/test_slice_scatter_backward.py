@@ -94,10 +94,10 @@ def verify(inputs, p, strided):
     cpu_expected = torch.autograd.grad(cpu_result, cpu_inputs, grad.cpu())
     for a, e, c in zip(actual, expected, cpu_expected):
         rtol, atol = TOL[a.dtype]
-        torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
-        torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_equal(a, utils.to_reference(e), equal_nan=True)
+        utils.gems_assert_equal(a.cpu(), utils.to_reference(c), equal_nan=True)
     for a, b in zip(inputs, before):
-        torch.testing.assert_close(a, b)
+        utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
 
 
 @pytest.mark.slice_scatter
@@ -179,7 +179,7 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
 
 
 @pytest.mark.slice_scatter
@@ -202,13 +202,13 @@ def test_index_autograd(op, dtype, strided):
     refs = [x.detach().requires_grad_() for x in inputs]
     y = gems_forward(inputs, p)
     expected = forward(refs, p)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_equal(y, utils.to_reference(expected), equal_nan=True)
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
 
 
 _test_slice_scatter_prepared_OPS = ["slice_scatter"]
@@ -251,7 +251,7 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
         for a, b in zip(got, want):
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
 
 
 @pytest.mark.slice_scatter
@@ -266,6 +266,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("slice_scatter", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -280,9 +282,7 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
         stream.synchronize()
         for a, b in zip(got, want):
-            torch.testing.assert_close(
-                a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
-            )
+            utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
     assert len(events) >= 3
 
 
@@ -315,7 +315,7 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, grad)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
 
 
 @pytest.mark.slice_scatter
@@ -338,3 +338,99 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.slice_scatter
+@pytest.mark.slice_scatter_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["dense", "transpose", "offset_gap", "expanded"])
+@pytest.mark.parametrize(
+    "bounds",
+    [(None, None, 1), (None, 0, 1), (-4, None, 2), (1, 4, 2), (9, 15, 1), (3, 1, 1)],
+)
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_fused_forward_layout_and_slice_defaults(dtype, layout, bounds, requires_grad):
+    device = flag_gems.device
+    if layout == "transpose":
+        x = torch.randn((5, 3), dtype=dtype, device=device).t()
+    elif layout == "offset_gap":
+        x = torch.randn((3, 10), dtype=dtype, device=device)[:, 1::2]
+    elif layout == "expanded":
+        x = torch.randn((1, 5), dtype=dtype, device=device).expand(3, 5)
+    else:
+        x = torch.randn((3, 5), dtype=dtype, device=device)
+    start, end, step = bounds
+    length = len(range(*slice(start, end, step).indices(5)))
+    src = torch.randn((3, length, 2), dtype=dtype, device=device)[..., 1]
+    xs = [t.detach().requires_grad_(requires_grad) for t in (x, src)]
+    refs = [t.detach().requires_grad_(requires_grad) for t in (x, src)]
+    before = [t.detach().clone() for t in xs]
+    expected = torch.slice_scatter(*refs, -1, start, end, step)
+    with NoNativeCompute():
+        actual = flag_gems.slice_scatter(*xs, -1, start, end, step)
+    utils.gems_assert_equal(actual, utils.to_reference(expected), equal_nan=True)
+    assert actual.stride() == expected.stride()
+    assert actual.storage_offset() == expected.storage_offset()
+    assert actual.untyped_storage().nbytes() == expected.untyped_storage().nbytes()
+    if requires_grad:
+        grad = torch.randn((3, 5, 2), dtype=dtype, device=device)[..., 1]
+        want = torch.autograd.grad(expected, refs, grad)
+        with NoNativeCompute():
+            got = torch.autograd.grad(actual, xs, grad)
+        for a, b in zip(got, want):
+            utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
+    for a, b in zip(xs, before):
+        utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
+    # Native clones all storage for non-overlapping views, including padding.
+    if layout == "offset_gap":
+        size = actual.untyped_storage().nbytes() // actual.element_size()
+        a = torch.as_strided(actual.detach(), (size,), (1,), 0)
+        b = torch.as_strided(expected.detach(), (size,), (1,), 0)
+        utils.gems_assert_equal(a, utils.to_reference(b), equal_nan=True)
+
+
+@pytest.mark.slice_scatter
+@pytest.mark.slice_scatter_backward
+@pytest.mark.parametrize("shape", [(0, 5), (3, 0), (0, 0)])
+def test_empty_forward(shape):
+    x = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    expected = torch.slice_scatter(x, x, dim=1)
+    actual = flag_gems.slice_scatter(x, x, dim=1)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    assert actual.stride() == expected.stride()
+
+
+@pytest.mark.slice_scatter
+@pytest.mark.slice_scatter_backward
+def test_same_device_backend_requirement():
+    if not torch.cuda.is_available() or flag_gems.vendor_name != "nvidia":
+        pytest.skip("cross-device backend guard test requires NVIDIA CUDA")
+    x = torch.randn((3, 5), device=flag_gems.device)
+    cpu_source = torch.randn((3, 5), device="cpu")
+    # This is the existing GEMS backend limitation, not a claim that ATen
+    # rejects CPU-to-CUDA copies.
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.slice_scatter(x, cpu_source, dim=1)
+
+
+@pytest.mark.slice_scatter
+@pytest.mark.slice_scatter_backward
+def test_metadata_only_backward_saves_no_tensors():
+    x = torch.randn((3, 5), device=flag_gems.device, requires_grad=True)
+    src = torch.randn((3, 3), device=flag_gems.device, requires_grad=True)
+    packed = []
+
+    def pack(tensor):
+        packed.append(tensor)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        y = flag_gems.slice_scatter(x, src, dim=1, start=0, step=2)
+    assert not packed
+    grad = torch.randn_like(y)
+    actual = torch.autograd.grad(y, (x, src), grad)
+    expected = torch.autograd.grad(
+        torch.slice_scatter(x, src, dim=1, start=0, step=2), (x, src), grad
+    )
+    for a, b in zip(actual, expected):
+        utils.gems_assert_equal(a, utils.to_reference(b))
