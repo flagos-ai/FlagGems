@@ -101,10 +101,25 @@ extern "C" DEVICE void _raw_gemv(GLOBAL u16 *result, const GLOBAL u8 *left,
                 accumulate(odd, b >> 8u, low_odd, high_odd);
             }
             const vf value = (low_even + high_even) + (low_odd + high_odd);
+            // XPU3 LLVM cannot select a vector extraction with a runtime lane.
+            // Use constant lanes and preserve the original FP32 addition order.
             float subtotal = 0.0f;
-#pragma clang loop unroll(full)
-            for (u32 i = 0; i < 16; ++i)
-                subtotal += value[i];
+            subtotal += value[0];
+            subtotal += value[1];
+            subtotal += value[2];
+            subtotal += value[3];
+            subtotal += value[4];
+            subtotal += value[5];
+            subtotal += value[6];
+            subtotal += value[7];
+            subtotal += value[8];
+            subtotal += value[9];
+            subtotal += value[10];
+            subtotal += value[11];
+            subtotal += value[12];
+            subtotal += value[13];
+            subtotal += value[14];
+            subtotal += value[15];
             partial[p] += subtotal;
         }
     }
