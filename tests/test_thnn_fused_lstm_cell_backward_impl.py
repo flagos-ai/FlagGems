@@ -19,6 +19,9 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# aten::_thnn_fused_lstm_cell_backward_impl ships no CPU kernel, but torch_gcu
+# provides a GCU kernel, so the reference leg runs on the device.
+
 # LSTM cell backward test shapes
 LSTM_SHAPES = [
     (1, 4),  # batch=1, hidden=4

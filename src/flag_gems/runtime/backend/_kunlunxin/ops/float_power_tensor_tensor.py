@@ -19,6 +19,12 @@ import torch
 import triton
 import triton.language as tl
 
+# Reuse the tuned streaming launcher from the sibling float_power_ module
+# for the equal-shape contiguous case. The KernelGen _kp_flat kernel below
+# runs a per-block `tl.max` corner-detection reduction that makes it ~11x
+# slower than the tuned corner kernel at large sizes.
+from .float_power_ import _launch_float_power_tt_fast
+
 
 @triton.jit
 def _pow32(x, e):
@@ -227,6 +233,10 @@ def float_power_tensor_tensor(A, exponent):
             out = torch.empty_like(A, dtype=torch.float32)
             if n == 0:
                 return out
+            # Equal-shape contiguous: use the tuned streaming corner kernel
+            # (same one the in-place entry point uses).
+            _launch_float_power_tt_fast(A, exponent, out)
+            return out
             if n <= 4096:
                 # Tiny shapes are dominated by launch/fixed cost, so use the
                 # smallest tile that covers n, one CTA and few warps instead of
