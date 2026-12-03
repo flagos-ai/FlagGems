@@ -5,7 +5,6 @@
 # aten: aten::thnn_conv2d(Tensor self, Tensor weight, SymInt[2] kernel_size, Tensor? bias=None, SymInt[2] stride=[1, 1], SymInt[2] padding=[0, 0]) -> Tensor  # noqa: E501
 
 import json
-import os
 
 import torch
 
@@ -68,10 +67,6 @@ def config(binding, dtype):
     """
     import inspect
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
     from _common import describe as describe_call
 
     op = native()

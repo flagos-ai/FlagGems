@@ -5,7 +5,6 @@
 # aten: aten::cudnn_grid_sampler_backward.out(Tensor self, Tensor grid, Tensor grad_output, *, Tensor(a!) out0, Tensor(b!) out1) -> (Tensor(a!), Tensor(b!))  # noqa: E501
 
 import json
-import os
 
 import torch
 
@@ -68,10 +67,6 @@ def config(binding, dtype):
     """
     import inspect
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
     from _common import describe as describe_call
 
     op = native()

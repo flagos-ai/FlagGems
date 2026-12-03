@@ -46,10 +46,6 @@ None of this measures anything; the collector
 sampling by importing these modules.
 """
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
 import re
 
 import torch
@@ -119,6 +115,7 @@ def resolve_path(dotted_path):
         module_name = ".".join(parts[:split])
         try:
             module = importlib.import_module(module_name)
+        except ImportError:
             continue
         target = module
         for attribute in parts[split:]:

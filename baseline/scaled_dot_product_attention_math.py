@@ -5,7 +5,6 @@
 # aten: aten::_scaled_dot_product_attention_math(Tensor query, Tensor key, Tensor value, Tensor? attn_mask=None, float dropout_p=0., bool is_causal=False, Tensor? dropout_mask=None, *, float? scale=None, bool enable_gqa=False) -> (Tensor, Tensor)  # noqa: E501
 
 import json
-import os
 
 import torch
 
@@ -68,10 +67,6 @@ def config(binding, dtype):
     """
     import inspect
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
     from _common import describe as describe_call
 
     op = native()

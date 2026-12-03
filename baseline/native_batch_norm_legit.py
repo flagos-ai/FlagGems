@@ -5,7 +5,6 @@
 # aten: aten::_native_batch_norm_legit(Tensor input, Tensor? weight, Tensor? bias, Tensor(a!) running_mean, Tensor(b!) running_var, bool training, float momentum, float eps) -> (Tensor, Tensor, Tensor)  # noqa: E501
 
 import json
-import os
 
 import torch
 
@@ -68,10 +67,6 @@ def config(binding, dtype):
     """
     import inspect
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
     from _common import describe as describe_call
 
     op = native()

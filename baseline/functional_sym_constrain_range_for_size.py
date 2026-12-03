@@ -5,7 +5,6 @@
 # aten: aten::_functional_sym_constrain_range_for_size(Scalar size, int? min, int? max, Tensor dep_token) -> Tensor
 
 import json
-import os
 
 import torch
 
@@ -68,10 +67,6 @@ def config(binding, dtype):
     """
     import inspect
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
     from _common import describe as describe_call
 
     op = native()
