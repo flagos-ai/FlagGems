@@ -254,7 +254,27 @@ class BackendArchEvent(BackendEventBase):
         if ops_module is not None:
             arch_specialized_ops.extend(self.get_functions_from_module(ops_module))
 
+        # Operators migrated to flag_gems.deprecated keep their arch-specific
+        # overrides in <arch>/deprecated (optional).
+        deprecated_module = self._import_arch_deprecated_module()
+        if deprecated_module is not None:
+            arch_specialized_ops.extend(
+                self.get_functions_from_module(deprecated_module)
+            )
+
         return arch_specialized_ops
+
+    def _import_arch_deprecated_module(self):
+        module_name = f"{self.arch}.deprecated"
+        try:
+            return importlib.import_module(module_name)
+        except ModuleNotFoundError as err:
+            if err.name in (module_name, self.arch):
+                return None
+            self.error_msgs.append(err)
+        except Exception as err:
+            self.error_msgs.append(err)
+        return None
 
 
 class SpecOpRegistrar:
