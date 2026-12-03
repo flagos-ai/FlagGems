@@ -171,3 +171,78 @@ def test_metax_masked_fill_rejects_invalid_arguments(
     mask = torch.tensor([1, 0], dtype=mask_dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError, match=message):
         getattr(flag_gems, method)(inp, mask, value)
+
+
+@pytest.mark.masked_fill
+@pytest.mark.parametrize("value_kind", ["scalar", "device_tensor"])
+@pytest.mark.parametrize("shape", [(), (1, 3)])
+def test_masked_fill_mutual_broadcast_and_wide_values(shape, value_kind):
+    source = torch.full(shape, 2**53 + 1, dtype=torch.int64)
+    mask_cpu = torch.tensor([[True], [False]])
+    x, mask = source.to(flag_gems.device), mask_cpu.to(flag_gems.device)
+    value = -1 if value_kind == "scalar" else torch.tensor(-1, device=x.device)
+    actual = flag_gems.masked_fill(x, mask, value)
+    torch.testing.assert_close(actual.cpu(), source.masked_fill(mask_cpu, -1))
+    torch.testing.assert_close(x.cpu(), source)
+    assert actual.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
+
+
+@pytest.mark.masked_fill
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex64, torch.complex128])
+def test_masked_fill_precise_scalar_and_complex(dtype):
+    if (
+        dtype in (torch.float64, torch.complex128)
+        and flag_gems.vendor_name == "mthreads"
+    ):
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    value = 1.0000000000001 if not dtype.is_complex else 1.0000000000001 + 2j
+    source = torch.tensor([3, 4, 5], dtype=dtype)
+    mask_cpu = torch.tensor([True, False, True])
+    actual = flag_gems.masked_fill(
+        source.to(flag_gems.device), mask_cpu.to(flag_gems.device), value
+    )
+    torch.testing.assert_close(
+        actual.cpu(), source.masked_fill(mask_cpu, value), rtol=0, atol=0
+    )
+
+
+@pytest.mark.masked_fill_
+def test_masked_fill_inplace_view_preserves_outside_storage():
+    backing = torch.arange(24, dtype=torch.int64).reshape(4, 6)
+    expected = backing.clone()
+    expected[:, ::2].masked_fill_(torch.tensor([[True, False, True]]), 2**53 + 1)
+    device_backing = backing.to(flag_gems.device)
+    view = device_backing[:, ::2]
+    actual = flag_gems.masked_fill_(
+        view, torch.tensor([[True, False, True]], device=view.device), 2**53 + 1
+    )
+    assert actual is view
+    torch.testing.assert_close(device_backing.cpu(), expected)
+    with pytest.raises(RuntimeError):
+        flag_gems.masked_fill_(
+            view[:1], torch.ones((4, 1), device=view.device, dtype=torch.bool), 0
+        )
+
+
+@pytest.mark.masked_fill
+@pytest.mark.skipif(flag_gems.device != "cuda", reason="CUDA Graph regression")
+def test_masked_fill_graph_reads_changed_scalar_and_mask():
+    x = torch.tensor(7, dtype=torch.int64, device=flag_gems.device)
+    mask = torch.tensor(False, device=x.device)
+    value = torch.tensor(2**53 + 1, dtype=x.dtype, device=x.device)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            flag_gems.masked_fill(x, mask, value)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = flag_gems.masked_fill(x, mask, value)
+    mask.fill_(True)
+    value.fill_(2**53 + 3)
+    graph.replay()
+    torch.testing.assert_close(out.cpu(), torch.tensor(2**53 + 3))
+    mask.fill_(False)
+    x.fill_(11)
+    graph.replay()
+    torch.testing.assert_close(out.cpu(), torch.tensor(11))
