@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import functools
 import logging
 import math
 
@@ -498,17 +497,3 @@ def randperm(
             result, n, multiplier, offset, BLOCK_SIZE=block_size
         )
     return result
-
-
-_torch_randperm = torch.randperm
-
-
-@functools.wraps(_torch_randperm)
-def _kunlunxin_randperm_dispatch(*args, **kwargs):
-    device = kwargs.get("device")
-    if device is not None and torch.device(device).type == device_.name:
-        return randperm(*args, **kwargs)
-    return _torch_randperm(*args, **kwargs)
-
-
-torch.randperm = _kunlunxin_randperm_dispatch

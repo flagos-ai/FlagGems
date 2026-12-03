@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib import import_module
+
 import pytest
 import torch
 
@@ -96,6 +98,26 @@ def test_min(shape, dtype):
     res_out = flag_gems.min(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.min
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin backend")
+@pytest.mark.parametrize("shape", [(4, 8), (3, 8193)])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_min_global_fallback_accepts_multidimensional_input(
+    shape, transposed, monkeypatch
+):
+    backend = import_module(flag_gems.min.__module__)
+    monkeypatch.setattr(backend, "_HAS_RAW", False)
+    host = torch.ones(shape, dtype=torch.float32)
+    host[-1, -1] = -9
+    inp = host.to(flag_gems.device)
+    if transposed:
+        inp = inp.t()
+
+    result = flag_gems.min(inp)
+    assert result.device == inp.device
+    torch.testing.assert_close(result.cpu(), host.min(), atol=0, rtol=0)
 
 
 @pytest.mark.min
