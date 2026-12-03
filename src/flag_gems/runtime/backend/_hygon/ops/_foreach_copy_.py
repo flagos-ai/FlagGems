@@ -450,52 +450,11 @@ def _slow_pair(dst, s):
 
 
 def _foreach_copy_(self, src, non_blocking=False):
-    logger.debug("GEMS_HYGON _FOREACH_COPY_")
-    if len(self) != len(src):
-        raise RuntimeError(
-            "_foreach_copy_: expected the same number of tensors in self and src"
-        )
-    if not len(self):
-        raise RuntimeError("_foreach_copy_: tensor list must have at least one tensor")
+    # Shared checked copy path keeps pointer metadata in kernel arguments,
+    # including across graph capture/replay and tensor-list shape changes.
+    from flag_gems.ops._foreach_copy import foreach_copy_
 
-    dsts = []
-    srcs = []
-    sizes = []
-    slow = []
-    for dst, s in zip(self, src):
-        if dst.dtype in _SPECIAL_DTYPES or s.dtype in _SPECIAL_DTYPES:
-            slow.append((dst, s))
-            continue
-        if dst.device != s.device:
-            raise RuntimeError(
-                "_foreach_copy_: self and src tensors must be on the same device"
-            )
-        n = dst.numel()
-        if dst.shape == s.shape and dst.is_contiguous() and s.is_contiguous():
-            if n:
-                dsts.append(dst)
-                srcs.append(s)
-                sizes.append(n)
-        else:
-            slow.append((dst, s))
-
-    count = len(sizes)
-    if count == 1:
-        _launch_one(dsts[0], srcs[0], sizes[0])
-    elif count > 1:
-        if count <= _MAX_SLOTS:
-            _launch_group(dsts, srcs, sizes, count)
-        else:
-            for start in range(0, count, _MAX_SLOTS):
-                stop = start + _MAX_SLOTS
-                if stop > count:
-                    stop = count
-                _launch_group(
-                    dsts[start:stop], srcs[start:stop], sizes[start:stop], stop - start
-                )
-    for dst, s in slow:
-        _slow_pair(dst, s)
-    return None
+    return foreach_copy_(self, src, non_blocking=non_blocking)
 
 
 _foreach_copy_ = _foreach_copy_

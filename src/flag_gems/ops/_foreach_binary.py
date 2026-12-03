@@ -690,17 +690,10 @@ def _foreach_copy(self, src, non_blocking=False):
 
 
 def _foreach_copy_(self, src, non_blocking=False):
-    del non_blocking
+    from flag_gems.ops._foreach_copy import foreach_copy_
+
     _log("copy", "copy", True)
-    foreach_binary_list(
-        self,
-        src,
-        _copy_fn,
-        inplace=True,
-        allowed_dtypes=BINARY_OPS["copy"].allowed,
-        copy_semantics=True,
-    )
-    return None
+    return foreach_copy_(self, src, non_blocking=non_blocking)
 
 
 def _foreach_pow_ScalarAndTensor(self, exponent):

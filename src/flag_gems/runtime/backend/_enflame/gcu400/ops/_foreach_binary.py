@@ -1694,28 +1694,11 @@ def _foreach_copy(self, src, non_blocking=False):
 
 
 def _foreach_copy_(self, src, non_blocking=False):
-    logger.debug("GEMS_ENFLAME _FOREACH_COPY_")
-    del non_blocking
-    _log("copy", "copy", True)
-    res = run_copy(self, src, True)
-    if res is _COPY_FLAT_FALLBACK:
-        res = _flat_binary_list(
-            self,
-            src,
-            _copy_fn,
-            inplace=True,
-            copy_semantics=True,
-        )
-    if res is _FLAT_FALLBACK:
-        foreach_binary_list(
-            self,
-            src,
-            _copy_fn,
-            inplace=True,
-            allowed_dtypes=BINARY_OPS["copy"].allowed,
-            copy_semantics=True,
-        )
-    return None
+    # Shared checked copy path keeps pointer metadata in kernel arguments,
+    # including across graph capture/replay and tensor-list shape changes.
+    from flag_gems.ops._foreach_copy import foreach_copy_
+
+    return foreach_copy_(self, src, non_blocking=non_blocking)
 
 
 def _foreach_pow_ScalarAndTensor(self, exponent):

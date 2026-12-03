@@ -18,13 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._foreach_binary import BINARY_OPS, _copy_fn
-from flag_gems.utils.foreach import (
-    _check_same_length,
-    check_tensor_list,
-    foreach_binary_list,
-    tl_dtype,
-)
+from flag_gems.utils.foreach import tl_dtype
 
 from .copy import _copy_flat_kernel, _pick_flat_block
 
@@ -122,24 +116,8 @@ def _flat_copy(dst, src):
 
 
 def _foreach_copy_(self, src, non_blocking=False):
-    logger.debug("GEMS_KUNLUNXIN _FOREACH_COPY_")
-    self = check_tensor_list(self)
-    src = check_tensor_list(src)
-    _check_same_length(self, src, "tensor list")
-    if _is_fast_path(self, src):
-        total_bytes = sum(t.numel() * t.element_size() for t in src)
-        if total_bytes <= _META_BYTES_LIMIT:
-            _meta_launch(self, src)
-        else:
-            for dst, s in zip(self, src):
-                _flat_copy(dst, s)
-        return None
-    foreach_binary_list(
-        self,
-        src,
-        _copy_fn,
-        inplace=True,
-        allowed_dtypes=BINARY_OPS["copy"].allowed,
-        copy_semantics=True,
-    )
-    return None
+    # Shared checked copy path keeps pointer metadata in kernel arguments,
+    # including across graph capture/replay and tensor-list shape changes.
+    from flag_gems.ops._foreach_copy import foreach_copy_
+
+    return foreach_copy_(self, src, non_blocking=non_blocking)
