@@ -19,7 +19,7 @@ import torch
 
 import flag_gems
 
-from . import base, consts
+from .. import base, consts
 
 fp8_is_supported = flag_gems.runtime.device.support_fp8
 
