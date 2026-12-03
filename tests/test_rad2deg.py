@@ -64,7 +64,7 @@ def test_rad2deg_(shape, dtype):
 
 @pytest.mark.rad2deg_backward
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_rad2deg_backward(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -83,7 +83,7 @@ def test_rad2deg_backward(shape, dtype):
 
 
 @pytest.mark.rad2deg_backward
-@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_rad2deg_backward_functional(dtype):
     grad = torch.randn((31, 47), dtype=dtype, device=flag_gems.device)
     inp = torch.randn_like(grad, requires_grad=True)
@@ -97,7 +97,7 @@ def test_rad2deg_backward_functional(dtype):
 
 
 @pytest.mark.rad2deg_backward
-@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_rad2deg_backward_noncontiguous(dtype):
     inp = torch.randn((47, 31), dtype=dtype, device=flag_gems.device).t()
     grad = torch.randn((47, 31), dtype=dtype, device=flag_gems.device).t()
