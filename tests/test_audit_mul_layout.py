@@ -83,8 +83,7 @@ def test_mul_inplace_strided_broadcast_once(shape, dtype):
     weights_on_device = weights.to(flag_gems.device)
     cpu = base.clone()
     cpu[..., ::2].mul_(weights)
-    with flag_gems.use_gems(include=["mul_"]):
-        result = torch.ops.aten.mul_.Tensor(destination, weights_on_device)
+    result = flag_gems.mul_(destination, weights_on_device)
     assert result.data_ptr() == destination.data_ptr()
     torch.testing.assert_close(source.cpu(), cpu, atol=0, rtol=0)
 
@@ -101,12 +100,11 @@ def test_mul_wide_nd_stride_after_narrow_layout():
     expected[0].fill_(6)
     expected[1].fill_(14)
 
-    with flag_gems.use_gems(include=["mul"]):
-        for stride in (16, 2**31 + 1):
-            x = torch.empty_strided(
-                shape, (stride, 4, 1), dtype=torch.uint8, device=flag_gems.device
-            )
-            x[0].fill_(3)
-            x[1].fill_(7)
-            actual = torch.ops.aten.mul.Tensor(x, weights)
-            torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    for stride in (16, 2**31 + 1):
+        x = torch.empty_strided(
+            shape, (stride, 4, 1), dtype=torch.uint8, device=flag_gems.device
+        )
+        x[0].fill_(3)
+        x[1].fill_(7)
+        actual = flag_gems.mul(x, weights)
+        torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
