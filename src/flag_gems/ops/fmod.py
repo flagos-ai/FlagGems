@@ -14,52 +14,86 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    kernel_dtype,
+    pointwise_output,
+    promoted_dtypes,
+    scalar_payload,
+)
 from flag_gems.utils.triton_lang_extension import fmod as _fmod
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_func(x, y):
-    # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
-    dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-    result = _fmod(x_fp32, y_fp32)
-    return result.to(dtype)
+def fmod_func(x, y, DTYPE: tl.constexpr):
+    # fmod converts operands to the common dtype before evaluating opmath.
+    x = x.to(DTYPE)
+    y = y.to(DTYPE)
+    if DTYPE.is_int():
+        return x % y
+    elif DTYPE == tl.float64:
+        return _fmod(x, y)
+    else:
+        return _fmod(x.to(tl.float32), y.to(tl.float32))
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_func_tensor_scalar(x, y):
-    # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
-    dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-    result = _fmod(x_fp32, y_fp32)
-    return result.to(dtype)
+def fmod_func_tensor_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    x = x.to(DTYPE)
+    y = cast_operand(y, DTYPE, Y_BITS)
+    if DTYPE.is_int():
+        return x % y
+    elif DTYPE == tl.float64:
+        return _fmod(x, y)
+    else:
+        return _fmod(x.to(tl.float32), y.to(tl.float32))
+
+
+def _fmod_impl(A, B, out=None):
+    _, result = promoted_dtypes(A, B)
+    if result == torch.bool:
+        raise NotImplementedError("fmod is not implemented for Bool")
+    output = pointwise_output((A, B), result, out)
+    if isinstance(B, torch.Tensor):
+        return fmod_func(A, B, kernel_dtype(result), out0=output)
+    scalar, is_bits = scalar_payload(B, result)
+    return fmod_func_tensor_scalar(
+        A, scalar, kernel_dtype(result), is_bits, out0=output
+    )
 
 
 def fmod_tensor(A, B):
     logger.debug("GEMS FMOD_TENSOR")
-    return fmod_func(A, B)
+    return _fmod_impl(A, B)
 
 
 def fmod_scalar(A, B):
     logger.debug("GEMS FMOD_SCALAR")
-    return fmod_func_tensor_scalar(A, B)
+    return _fmod_impl(A, B)
 
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS FMOD_TENSOR_")
-    return fmod_func(A, B, out0=A)
+    return _fmod_impl(A, B, A)
 
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS FMOD_SCALAR_")
-    return fmod_func_tensor_scalar(A, B, out0=A)
+    return _fmod_impl(A, B, A)

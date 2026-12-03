@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems.ops.fmod import fmod_scalar_ as default_fmod_scalar_
 from flag_gems.ops.fmod import fmod_tensor_ as default_fmod_tensor_
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.scalar_promotion import validate_inplace_cast
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +184,8 @@ def _pick_config(dtype, n):
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS_MTHREADS FMOD_SCALAR_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     if _use_triton_kernel(A) and not isinstance(B, torch.Tensor):
         try:
             scalar = B if isinstance(B, (int, float)) else float(B)
@@ -219,6 +222,8 @@ def fmod_scalar_(A, B):
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS_MTHREADS FMOD_TENSOR_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     if _use_triton_kernel(A) and isinstance(B, torch.Tensor) and B.dtype == A.dtype:
         a_shape = A.shape
         n = A.numel()

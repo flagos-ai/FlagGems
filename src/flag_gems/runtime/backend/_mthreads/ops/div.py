@@ -45,6 +45,7 @@ from flag_gems.ops.div import true_divide as _common_true_divide
 from flag_gems.ops.div import true_divide_ as _common_true_divide_
 from flag_gems.ops.div import true_divide_out as _common_true_divide_out
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import validate_inplace_cast
 from flag_gems.utils.triton_lang_extension import fmod, trunc
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,8 @@ def true_divide_out(A, B, out):
 
 def true_divide_(A, B):
     logger.debug("GEMS_MTHREADS TRUE_DIVIDE_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="INT_TO_FLOAT")
     if _is_complex_real_div(A, B):
         result = _complex_div_real(A, B)
         A.copy_(result)
@@ -244,6 +247,8 @@ def trunc_divide(A, B):
 
 def trunc_divide_(A, B):
     logger.debug("GEMS_MTHREADS TRUNC_DIVIDE_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     if isinstance(B, torch.Tensor):
         if A.is_floating_point() or B.is_floating_point():
             return trunc_div_func(A, B, out0=A)
@@ -268,6 +273,8 @@ def floor_divide(A, B):
 
 def floor_divide_(A, B):
     logger.debug("GEMS_MTHREADS FLOOR_DIVIDE_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     if isinstance(B, torch.Tensor):
         return floor_div_func(A, B, out0=A)
     else:

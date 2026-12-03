@@ -22,18 +22,29 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    kernel_dtype,
+    pointwise_output,
+    promoted_dtypes,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
+@pointwise_dynamic(
+    is_tensor=[True, False],
+    dtypes=[None, tl.constexpr],
+    promotion_methods=[(0, "INT_TO_FLOAT")],
+)
 @triton.jit
-def reciprocal_func(x):
-    return 1.0 / x.to(tl.float32)
+def reciprocal_func(x, DTYPE: tl.constexpr):
+    return 1.0 / x.to(DTYPE)
 
 
-def _reciprocal_impl(A):
-    return reciprocal_func(A)
+def _reciprocal_impl(A, out=None):
+    compute, result = promoted_dtypes(A, kind="INT_TO_FLOAT")
+    output = pointwise_output((A,), result, out)
+    return reciprocal_func(A, kernel_dtype(compute), out0=output)
 
 
 @libentry()
@@ -51,7 +62,7 @@ def reciprocal_backward_kernel(
     IS_FP64: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
     if GRAD_CONTIGUOUS:
@@ -60,8 +71,8 @@ def reciprocal_backward_kernel(
         remaining = offsets
         grad_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
         for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
-            grad_offsets += (remaining % SHAPE.value[dim]) * GRAD_STRIDES.value[dim]
-            remaining //= SHAPE.value[dim]
+            grad_offsets += (remaining % SHAPE[dim]) * GRAD_STRIDES[dim]
+            remaining //= SHAPE[dim]
 
     if RESULT_CONTIGUOUS:
         result_offsets = offsets
@@ -69,8 +80,8 @@ def reciprocal_backward_kernel(
         remaining = offsets
         result_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
         for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
-            result_offsets += (remaining % SHAPE.value[dim]) * RESULT_STRIDES.value[dim]
-            remaining //= SHAPE.value[dim]
+            result_offsets += (remaining % SHAPE[dim]) * RESULT_STRIDES[dim]
+            remaining //= SHAPE[dim]
 
     grad = tl.load(grad_output_ptr + grad_offsets, mask=mask, other=0.0)
     result = tl.load(result_ptr + result_offsets, mask=mask, other=0.0)
@@ -153,4 +164,4 @@ def reciprocal(A):
 
 def reciprocal_(A):
     logger.debug("GEMS RECIPROCAL_")
-    return reciprocal_func(A, out0=A)
+    return _reciprocal_impl(A, out=A)

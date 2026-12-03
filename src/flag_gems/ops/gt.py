@@ -19,30 +19,61 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    kernel_dtype,
+    pointwise_output,
+    promoted_dtypes,
+    scalar_payload,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
 @triton.jit
-def gt_func(x, y):
-    return x.to(tl.float32) > y
+def gt_func(x, y, DTYPE: tl.constexpr):
+    return x.to(DTYPE) > y.to(DTYPE)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
+@triton.jit
+def gt_func_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    return x.to(DTYPE) > cast_operand(y, DTYPE, Y_BITS)
 
 
 def gt(A, B):
     logger.debug("GEMS GT")
-    return gt_func(A, B)
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
-@triton.jit
-def gt_func_scalar(x, y):
-    return x.to(tl.float32) > y
+    _, dtype = promoted_dtypes(A, B)
+    out = pointwise_output((A, B), torch.bool)
+    return gt_func(A, B, kernel_dtype(dtype), out0=out)
 
 
 def gt_scalar(A, B):
     logger.debug("GEMS GT_SCALAR")
-    return gt_func_scalar(A, B)
+    _, dtype = promoted_dtypes(A, B)
+    out = pointwise_output((A,), torch.bool)
+    value, is_bits = scalar_payload(B, dtype)
+    return gt_func_scalar(A, value, kernel_dtype(dtype), is_bits, out0=out)
+
+
+def _gt_write(receiver, other, scalar):
+    _, dtype = promoted_dtypes(receiver, other)
+    pointwise_output((receiver, other), torch.bool, receiver)
+    if scalar:
+        value, is_bits = scalar_payload(other, dtype)
+        return gt_func_scalar(
+            receiver, value, kernel_dtype(dtype), is_bits, out0=receiver
+        )
+    return gt_func(receiver, other, kernel_dtype(dtype), out0=receiver)
 
 
 def _is_fp8(t):
@@ -57,9 +88,9 @@ class _GtInplace(torch.autograd.Function):
         ctx.mark_dirty(receiver)
         if receiver.numel():
             if scalar:
-                gt_func_scalar(receiver, other, out0=receiver)
+                _gt_write(receiver, other, True)
             else:
-                gt_func(receiver, other, out0=receiver)
+                _gt_write(receiver, other, False)
         if not scalar:
             ctx.other_shape = other.shape
             ctx.other_dtype = other.dtype
@@ -100,9 +131,9 @@ def _gt_inplace(receiver, other, scalar):
 
     if receiver.numel():
         if scalar:
-            gt_func_scalar(receiver, other, out0=receiver)
+            _gt_write(receiver, other, True)
         else:
-            gt_func(receiver, other, out0=receiver)
+            _gt_write(receiver, other, False)
     torch.autograd.graph.increment_version(receiver)
     return receiver
 

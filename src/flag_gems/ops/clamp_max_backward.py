@@ -28,6 +28,12 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    kernel_dtype,
+    promoted_dtypes,
+    scalar_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +46,8 @@ def _clamp_max_bwd_kernel(
     out_ptr,
     n_elements,
     max_value,
+    DTYPE: tl.constexpr,
+    IS_BITS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
@@ -49,7 +57,8 @@ def _clamp_max_bwd_kernel(
     x = tl.load(self_ptr + offs, mask=mask, other=0.0)
     # PyTorch's clamp_max VJP keeps the gradient at the boundary (inclusive)
     # and drops it for NaN, which fails the comparison.
-    out = tl.where(x <= max_value, g, 0.0)
+    bound = cast_operand(max_value, DTYPE, IS_BITS)
+    out = tl.where(x.to(DTYPE) <= bound, g, 0.0)
     tl.store(out_ptr + offs, out, mask=mask)
 
 
@@ -68,16 +77,8 @@ def clamp_max_backward(grad_output, self, max_value):
     n = out.numel()
     if n == 0:
         return out
-    # Round the bound to the element dtype before comparing, mirroring the
-    # forward: torch converts the Scalar to ``self.dtype`` when it computes
-    # ``min(self, max)``, so the VJP predicate is evaluated against the
-    # rounded value. Comparing the full-precision scalar against an f16/bf16
-    # element instead drops the gradient wherever the element rounded *up*
-    # past the bound (f16 self=0.300048828125, max=0.3 keeps its gradient).
-    # Host-side so it is one scalar conversion per launch, not per element,
-    # and it keeps integer bounds working (they promote through the same
-    # tensor conversion as float ones).
-    bound = torch.tensor(max_value, dtype=x.dtype).item()
+    _, dtype = promoted_dtypes(self, max_value)
+    bound, is_bits = scalar_payload(max_value, dtype)
     # 1024 elements per program keeps four 128-bit vector loads in flight per warp,
     # which saturates HBM on H20 for this read-heavy elementwise pass.
     BLOCK = 1024
@@ -89,6 +90,8 @@ def clamp_max_backward(grad_output, self, max_value):
             out,
             n,
             bound,
+            kernel_dtype(dtype),
+            is_bits,
             BLOCK_SIZE=BLOCK,
             num_warps=4,
         )

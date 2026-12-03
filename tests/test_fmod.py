@@ -213,3 +213,14 @@ def test_fmod_scalar_broadcast(shapes, dtype):
     ref_out = ref_fmod(ref_inp1, 3.0)
     res_out = flag_gems.fmod_scalar(expanded, 3.0)
     gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
+def test_fmod_preserves_wide_values(dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor([16777217, -16777217, 2**40 + 1], dtype=dtype)
+    rhs = torch.full_like(ref, 3)
+    actual = flag_gems.fmod_tensor(ref.to(flag_gems.device), rhs.to(flag_gems.device))
+    torch.testing.assert_close(actual.cpu(), torch.fmod(ref, rhs), rtol=0, atol=0)

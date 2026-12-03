@@ -19,70 +19,99 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    checked_clamp_scalar,
+    kernel_dtype,
+    pointwise_output,
+    promoted_dtypes,
+    scalar_payload,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, True, True, False],
+    dtypes=[None, None, None, tl.constexpr],
+    promotion_methods=[(0, 1, 2, "DEFAULT")],
+)
 @triton.jit
-def clamp_func_tensor(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+def clamp_func_tensor(x, mini, maxi, DTYPE: tl.constexpr):
+    return tl.minimum(maxi.to(DTYPE), tl.maximum(mini.to(DTYPE), x.to(DTYPE)))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+def clamp_bound_tensor(x, bound, DTYPE: tl.constexpr, IS_MIN: tl.constexpr):
+    if IS_MIN:
+        return tl.maximum(bound.to(DTYPE), x.to(DTYPE))
+    return tl.minimum(bound.to(DTYPE), x.to(DTYPE))
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False, False, False],
+    dtypes=[None, None, None, tl.constexpr, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, 2, "DEFAULT")],
+)
 @triton.jit
-def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+def clamp_func(
+    x, mini, maxi, DTYPE: tl.constexpr, MIN_BITS: tl.constexpr, MAX_BITS: tl.constexpr
+):
+    low = cast_operand(mini, DTYPE, MIN_BITS)
+    high = cast_operand(maxi, DTYPE, MAX_BITS)
+    return tl.minimum(high, tl.maximum(low, x.to(DTYPE)))
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
+@triton.jit
+def clamp_bound_scalar(
+    x, bound, DTYPE: tl.constexpr, IS_BITS: tl.constexpr, IS_MIN: tl.constexpr
+):
+    value = cast_operand(bound, DTYPE, IS_BITS)
+    if IS_MIN:
+        return tl.maximum(value, x.to(DTYPE))
+    return tl.minimum(value, x.to(DTYPE))
+
+
+def _clamp_impl(A, mini=None, maxi=None, *, tensor_bounds=False, out=None):
+    if mini is None and maxi is None:
+        raise ValueError("At least one of mini or maxi must not be None")
+    operands = (A,) + tuple(x for x in (mini, maxi) if x is not None)
+    _, dtype = promoted_dtypes(*operands)
+    output = pointwise_output(operands, dtype, out)
+    compute = kernel_dtype(dtype)
+    if tensor_bounds:
+        if mini is not None and maxi is not None:
+            return clamp_func_tensor(A, mini, maxi, compute, out0=output)
+        bound = maxi if mini is None else mini
+        return clamp_bound_tensor(A, bound, compute, mini is not None, out0=output)
+    if mini is not None:
+        mini, min_bits = scalar_payload(checked_clamp_scalar(mini, dtype), dtype)
+    if maxi is not None:
+        maxi, max_bits = scalar_payload(checked_clamp_scalar(maxi, dtype), dtype)
+    if mini is not None and maxi is not None:
+        return clamp_func(A, mini, maxi, compute, min_bits, max_bits, out0=output)
+    bound, bits = (maxi, max_bits) if mini is None else (mini, min_bits)
+    return clamp_bound_scalar(A, bound, compute, bits, mini is not None, out0=output)
 
 
 def clamp_tensor(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP_TENSOR")
-    if mini is None and maxi is None:
-        raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
-        return clamp_func_max_tensor(A, maxi)
-    elif maxi is None:
-        return clamp_func_min_tensor(A, mini)
-    else:
-        return clamp_func_tensor(A, mini, maxi)
+    return _clamp_impl(A, mini, maxi, tensor_bounds=True)
 
 
 def clamp_tensor_(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP__TENSOR")
-    if mini is None and maxi is None:
-        raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
-        return clamp_func_max_tensor(A, maxi, out0=A)
-    elif maxi is None:
-        return clamp_func_min_tensor(A, mini, out0=A)
-    else:
-        return clamp_func_tensor(A, mini, maxi, out0=A)
-
-
-@pointwise_dynamic(
-    is_tensor=[True, False, False], promotion_methods=[(0, 1, 2, "DEFAULT")]
-)
-@triton.jit
-def clamp_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def clamp_func_min(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def clamp_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return _clamp_impl(A, mini, maxi, tensor_bounds=True, out=A)
 
 
 class ClampMinFunction(torch.autograd.Function):
@@ -90,7 +119,7 @@ class ClampMinFunction(torch.autograd.Function):
     def forward(ctx, A, mini):
         ctx.save_for_backward(A)
         ctx.mini = mini
-        return clamp_func_min(A, mini)
+        return _clamp_impl(A, mini=mini)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -109,35 +138,19 @@ def clamp_min(A, mini):
         raise ValueError("Mini must not be None")
     if torch.is_grad_enabled() and A.requires_grad:
         return ClampMinFunction.apply(A, mini)
-    return clamp_func_min(A, mini)
+    return _clamp_impl(A, mini=mini)
 
 
 def clamp_min_(A, mini):
     logger.debug("GEMS CLAMP__MIN")
-    if mini is None:
-        raise ValueError("Mini must not be None")
-    return clamp_func_min(A, mini, out0=A)
+    return _clamp_impl(A, mini=mini, out=A)
 
 
 def clamp(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP")
-    if mini is None and maxi is None:
-        raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
-        return clamp_func_max(A, maxi)
-    elif maxi is None:
-        return clamp_func_min(A, mini)
-    else:
-        return clamp_func(A, mini, maxi)
+    return _clamp_impl(A, mini, maxi)
 
 
 def clamp_(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP_")
-    if mini is None and maxi is None:
-        raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
-        return clamp_func_max(A, maxi, out0=A)
-    elif maxi is None:
-        return clamp_func_min(A, mini, out0=A)
-    else:
-        return clamp_func(A, mini, maxi, out0=A)
+    return _clamp_impl(A, mini, maxi, out=A)
