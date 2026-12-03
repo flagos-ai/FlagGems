@@ -92,6 +92,10 @@ def test_embedding_backward(
 
     ref_grad = utils.to_reference(res_grad)
     ref_indices = utils.to_reference(res_indices)
+    if flag_gems.vendor_name == "enflame":
+        # topsaten embedding_backward only accepts int32 indices; the gathered
+        # gradient does not depend on the index dtype.
+        ref_indices = ref_indices.to(torch.int32)
 
     ref_in_grad = torch.ops.aten.embedding_backward(
         ref_grad, ref_indices, num_weights, padding_idx, scale_grad_by_freq, sparse
@@ -135,6 +139,11 @@ def test_embedding_dense_backward(
     num_weights = embeddingsize
     ref_grad_output = utils.to_reference(grad_output)
     ref_indices = utils.to_reference(indices)
+    if flag_gems.vendor_name == "enflame":
+        # torch_gcu routes this op to topsaten, whose kernel contract requires
+        # int32 indices and aborts the process on int64. The result is
+        # index-dtype independent, so only the reference input is downcast.
+        ref_indices = ref_indices.to(torch.int32)
     ref_out = torch.ops.aten.embedding_dense_backward(
         ref_grad_output,
         ref_indices,
