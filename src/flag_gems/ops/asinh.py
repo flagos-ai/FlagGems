@@ -23,56 +23,11 @@ from torch.autograd.graph import increment_version
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.kernel_utils import PreparedLaunch, copy_tensor, strided_offset
 
 
 @triton.jit
-def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
-    offset = tl.full(index.shape, 0, tl.int64)
-    for axis in tl.static_range(len(shape) - 1, -1, -1):
-        offset += index % shape[axis] * strides[axis]
-        index //= shape[axis]
-    return offset
-
-
-@triton.jit
-def _copy_kernel(
-    X,
-    Y,
-    N,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    CONTIGUOUS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if CONTIGUOUS:
-        offset = i
-    else:
-        offset = strided_offset(i, SHAPE, STRIDES)
-    value = tl.load(X + offset, i < N, other=0)
-    tl.store(Y + i, value, i < N)
-
-
-def copy_tensor(x, dtype=None):
-    out = torch.empty(
-        x.shape, dtype=x.dtype if dtype is None else dtype, device=x.device
-    )
-    if x.numel():
-        with torch_device_fn.device(x.device):
-            _copy_kernel[triton.cdiv(x.numel(), 512),](
-                x,
-                out,
-                x.numel(),
-                tuple(x.shape),
-                tuple(x.stride()),
-                x.is_contiguous(),
-                512,
-            )
-    return out
-
-
-@triton.jit
-def unary_derivative(x, g, OP: tl.constexpr, ALPHA: tl.constexpr):
+def _asinh_derivative(x, g):
     dtype: tl.constexpr = x.dtype
     if dtype == tl.float64:
         value = x
@@ -95,7 +50,7 @@ def unary_derivative(x, g, OP: tl.constexpr, ALPHA: tl.constexpr):
 
 
 @triton.jit
-def _unary_backward_kernel(
+def _asinh_backward_kernel(
     X,
     G,
     O,
@@ -105,8 +60,6 @@ def _unary_backward_kernel(
     GS: tl.constexpr,
     XC: tl.constexpr,
     GC: tl.constexpr,
-    OP: tl.constexpr,
-    ALPHA: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -114,15 +67,15 @@ def _unary_backward_kernel(
     go = i if GC else strided_offset(i, SHAPE, GS)
     x = tl.load(X + xo, i < N, other=0)
     g = tl.load(G + go, i < N, other=0)
-    result = unary_derivative(x, g, OP, ALPHA)
+    result = _asinh_derivative(x, g)
     tl.store(O + i, result, i < N)
 
 
-def unary_backward(x, grad, op, alpha=1.0):
+def _asinh_backward(x, grad):
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if x.numel():
         with torch_device_fn.device(x.device):
-            _unary_backward_kernel[triton.cdiv(x.numel(), 512),](
+            _asinh_backward_kernel[triton.cdiv(x.numel(), 512),](
                 x,
                 grad,
                 out,
@@ -132,17 +85,12 @@ def unary_backward(x, grad, op, alpha=1.0):
                 tuple(grad.stride()),
                 x.is_contiguous(),
                 grad.is_contiguous(),
-                op,
-                alpha,
                 512,
             )
     return out
 
 
-_BACKWARD_CODE = {}
-
-
-def _make_unary_plan(x, op, alpha=1.0):
+def _make_asinh_plan(x):
     shape, strides, dtype, device, n = (
         tuple(x.shape),
         tuple(x.stride()),
@@ -151,18 +99,8 @@ def _make_unary_plan(x, op, alpha=1.0):
         x.numel(),
     )
     grid = (triton.cdiv(n, 512), 1, 1)
-    constants = (n, shape, strides, strides, True, True, op, alpha, 512)
-    key = (device, dtype, constants)
-    launch = _BACKWARD_CODE.get(key)
-
-    def compute(saved, grad, out):
-        nonlocal launch
-        if launch is None:
-            compiled = _unary_backward_kernel[grid](saved, grad, out, *constants)
-            launch = compiled[grid]
-            _BACKWARD_CODE[key] = launch
-        else:
-            launch(saved, grad, out, *constants)
+    constants = (n, shape, strides, strides, True, True, 512)
+    launch = PreparedLaunch(_asinh_backward_kernel, grid, constants)
 
     def backward(saved, grad):
         # Hooks can unpack a tensor with another layout. Consume the current
@@ -179,14 +117,14 @@ def _make_unary_plan(x, op, alpha=1.0):
             or saved.device != device
             or grad.device != device
         ):
-            return unary_backward(saved, grad, op, alpha)
+            return _asinh_backward(saved, grad)
         out = torch.empty(shape, dtype=dtype, device=device)
         if n:
             if torch_device_fn.current_device() == device.index:
-                compute(saved, grad, out)
+                launch(saved, grad, out)
             else:
                 with torch_device_fn.device(device):
-                    compute(saved, grad, out)
+                    launch(saved, grad, out)
         return out
 
     return backward
@@ -208,41 +146,37 @@ def check_inplace(x):
         )
 
 
-class UnaryAutograd(torch.autograd.Function):
+class _AsinhInplaceFunction(torch.autograd.Function):
+    """First-order in-place extension with explicit saved-output validation."""
 
     @staticmethod
-    def forward(ctx, x, op, forward, alpha, inplace):
-        saved = copy_tensor(x) if inplace else x
-        ctx.prepared = _make_unary_plan(saved, op, alpha)
+    def forward(ctx, x, forward):
+        saved = copy_tensor(x)
+        ctx.prepared = _make_asinh_plan(saved)
         result = forward(x)
-        if inplace:
-            ctx.save_for_backward(saved, result)
-            ctx.mark_dirty(x)
-        else:
-            ctx.save_for_backward(saved)
+        # The result is saved for its version counter, not derivative values.
+        ctx.save_for_backward(saved, result)
+        ctx.mark_dirty(x)
         return result
 
     @staticmethod
     def backward(ctx, grad):
         if torch.is_grad_enabled():
-            return _unary_once_backward(ctx, grad)
-        saved = ctx.saved_tensors[0]
-        return ctx.prepared(saved, grad), None, None, None, None
+            return _asinh_inplace_once_backward(ctx, grad)
+        return ctx.prepared(ctx.saved_tensors[0], grad), None
 
 
 @once_differentiable
-def _unary_once_backward(ctx, grad):
-    return UnaryAutograd.backward(ctx, grad)
+def _asinh_inplace_once_backward(ctx, grad):
+    return _AsinhInplaceFunction.backward(ctx, grad)
 
 
-def unary_autograd(x, op, forward, alpha=1.0, inplace=False):
-    if inplace:
-        check_inplace(x)
+def _asinh_inplace_autograd(x, forward):
+    check_inplace(x)
     if torch.is_grad_enabled() and x.requires_grad:
-        return UnaryAutograd.apply(x, op, forward, alpha, inplace)
+        return _AsinhInplaceFunction.apply(x, forward)
     result = forward(x)
-    if inplace:
-        increment_version(x)
+    increment_version(x)
     return result
 
 
@@ -266,14 +200,14 @@ def asinh_func(x):
 def asinh_backward_func(x, grad_output, prepared=None):
     if prepared is not None:
         return prepared(x, grad_output)
-    return unary_backward(x, grad_output, "asinh")
+    return _asinh_backward(x, grad_output)
 
 
 class AsinhFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
         ctx.save_for_backward(A)
-        ctx.prepared = _make_unary_plan(A, "asinh")
+        ctx.prepared = _make_asinh_plan(A)
         return asinh_func(A)
 
     @staticmethod

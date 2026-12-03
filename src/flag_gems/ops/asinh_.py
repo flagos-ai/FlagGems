@@ -19,8 +19,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.asinh import copy_tensor, unary_autograd
+from flag_gems.ops.asinh import _asinh_inplace_autograd
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.kernel_utils import copy_tensor
 
 from .copy import copy_
 
@@ -95,4 +96,4 @@ def _asinh_inplace_forward(*args, **kwargs):
 
 
 def asinh_(A):
-    return unary_autograd(A, "asinh", _asinh_inplace_forward, inplace=True)
+    return _asinh_inplace_autograd(A, _asinh_inplace_forward)
