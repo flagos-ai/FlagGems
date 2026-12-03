@@ -19,9 +19,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry, libtuner
-from flag_gems.utils.triton_version_utils import HAS_TLE
 
-from ..bmm.gemm import baddbmm_kernel
+from ..bmm.gemm import SUPPORTS_SHARED_B, baddbmm_kernel
 
 
 def _prune_configs(configs, named_args, **kwargs):
@@ -33,7 +32,7 @@ def _prune_configs(configs, named_args, **kwargs):
         bm, bn, bk = (meta[name] for name in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
         unroll = meta.get("UNROLL", 1)
         stages = config.num_stages
-        if meta.get("STAGE_SHARED", False) and (not HAS_TLE or m < 256):
+        if meta.get("STAGE_SHARED", False) and (not SUPPORTS_SHARED_B.value or m < 256):
             continue
         if unroll >= 4 and (itemsize != 2 or k > 512):
             continue

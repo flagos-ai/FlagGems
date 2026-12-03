@@ -21,6 +21,7 @@ import triton.language as tl
 from triton.runtime import driver
 
 from flag_gems import runtime
+from flag_gems.runtime.flagtune import _flagtune_state_key
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.libentry import LibTunerRunMode
 
@@ -264,7 +265,14 @@ def _splitk_launch_key(tensors, partial_args, finish_args, alpha, beta):
     ):
         return None
     signatures = tuple((t.device, t.dtype, specialize(t, align=True)) for t in tensors)
-    return signatures, partial_args, finish_args, type(alpha), type(beta)
+    return (
+        _flagtune_state_key(),
+        signatures,
+        partial_args,
+        finish_args,
+        type(alpha),
+        type(beta),
+    )
 
 
 @libentry(cache_binding=True)
