@@ -23,7 +23,7 @@ from . import accuracy_utils as utils
 
 
 def compare_gradients(
-    actual_out, expected_out, inputs, refs, dtype, reduce_dim=1, forward_reference=None
+    actual_out, expected_out, inputs, refs, dtype, forward_reference=None
 ):
     utils.gems_assert_close(
         actual_out,
@@ -31,7 +31,7 @@ def compare_gradients(
             expected_out if forward_reference is None else forward_reference
         ),
         dtype,
-        reduce_dim=reduce_dim,
+        reduce_dim=1,
         equal_nan=True,
     )
     grad = torch.randn(
@@ -42,8 +42,17 @@ def compare_gradients(
     for got, want, source in zip(actual, expected, inputs):
         assert got.shape == source.shape
         assert got.dtype == source.dtype
+        reduction = max(1, actual_out.numel() // max(1, source.numel()))
+        # Report the true broadcast reduction length without relaxing the
+        # previous maximum absolute tolerance (15 * 1e-4).
+        per_term_atol = min(1e-4, 15e-4 / reduction)
         utils.gems_assert_close(
-            got, utils.to_reference(want), dtype, reduce_dim=reduce_dim, equal_nan=True
+            got,
+            utils.to_reference(want),
+            dtype,
+            reduce_dim=reduction,
+            atol=per_term_atol,
+            equal_nan=True,
         )
 
 
@@ -83,7 +92,6 @@ def test_atan2_backward(dtype, shapes, needs, strided):
         [x for x in values if x.requires_grad],
         [x for x in refs if x.requires_grad],
         dtype,
-        reduce_dim=15,
     )
 
 
@@ -103,7 +111,10 @@ OPERATORS = ["atan2"]
 def build_case(name):
 
     def rand(shape):
-        return torch.rand(shape, device=flag_gems.device, requires_grad=True)
+        # Dispatch instrumentation uses fp32; numeric tests above cover all dtypes.
+        return torch.rand(
+            shape, device=flag_gems.device, dtype=torch.float32, requires_grad=True
+        )
 
     return ([rand((17,)), rand((17,))], lambda fn, xs: fn(*xs))
 
@@ -133,7 +144,7 @@ def test_backward_real_dispatch(name):
     finally:
         lib._destroy()
     for got, want in zip(actual, expected):
-        torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
+        utils.gems_assert_close(got, utils.to_reference(want), want.dtype, atol=1e-05)
 
 
 class RecordCompute(TorchDispatchMode):
@@ -202,11 +213,14 @@ def test_atan2_backward_bf16_broadcast_rounding(seed, scalar_first):
     expected = torch.autograd.grad(torch.atan2(*references), references, grad)
     actual = torch.autograd.grad(flag_gems.atan2(*values), values, grad)
     for result, reference in zip(actual, expected):
+        reduction = max(1, grad.numel() // max(1, result.numel()))
+        per_term_atol = min(1e-4, 15e-4 / reduction)
         utils.gems_assert_close(
             result,
             utils.to_reference(reference),
             torch.bfloat16,
-            reduce_dim=15,
+            reduce_dim=reduction,
+            atol=per_term_atol,
             equal_nan=True,
         )
 
