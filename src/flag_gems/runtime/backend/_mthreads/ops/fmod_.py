@@ -43,13 +43,15 @@ def _fmod_scalar_kernel(
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if COMPUTE_F32:
+        b = b.to(x_ptr.type.element_ty).to(tl.float32)
     if MASKED:
         mask = offs < n_elements
         x = tl.load(x_ptr + offs, mask=mask)
         if IS_INT:
             r = x % b
         elif COMPUTE_F32:
-            r = _fmod(x.to(tl.float32), b.to(tl.float32)).to(x.dtype)
+            r = _fmod(x.to(tl.float32), b).to(x.dtype)
         else:
             r = _fmod(x, b.to(x.dtype))
         tl.store(x_ptr + offs, r, mask=mask)
@@ -58,7 +60,7 @@ def _fmod_scalar_kernel(
         if IS_INT:
             r = x % b
         elif COMPUTE_F32:
-            r = _fmod(x.to(tl.float32), b.to(tl.float32)).to(x.dtype)
+            r = _fmod(x.to(tl.float32), b).to(x.dtype)
         else:
             r = _fmod(x, b.to(x.dtype))
         tl.store(x_ptr + offs, r)
