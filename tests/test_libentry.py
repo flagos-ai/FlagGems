@@ -99,7 +99,8 @@ def not_raises(ExpectedException):
 def test_flagtune_environment_controls_operator_selection(monkeypatch):
     """Apply global and per-operator selection using each operator's capability."""
     monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
-    monkeypatch.delenv("FLAGTUNE_INCLUDE", raising=False)
+    monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
     monkeypatch.setenv("USE_FLAGTUNE", "0")
 
     assert flagtune_runtime_mod.flagtune_enabled("mm") is False
@@ -210,6 +211,56 @@ def test_tuning_mode_defers_missing_package_handling_to_policy(
     mode = flagtune_runtime_mod.resolve_tuning_mode("mm", supports_cost_model=True)
 
     assert mode.value == expected
+
+
+@pytest.mark.parametrize("source", ["api", "env"])
+@pytest.mark.parametrize(
+    ("include", "selected"),
+    [
+        ("router_gemm", {"router_gemm"}),
+        ("mv", {"mv", "mv_row", "mv_column", "mv_reduce"}),
+        ("mv_column", {"mv_column"}),
+    ],
+)
+def test_flagtune_public_operator_selection(monkeypatch, source, include, selected):
+    monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
+    if source == "api":
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+        flag_gems.flagtune(include=[include])
+        assert os.environ["FLAGTUNE_INCLUDE"] == include
+    else:
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", include)
+
+    # Check the unadapted path as well: this selects the reduce kernel's space
+    # and the fallback space when an adapted kernel cannot use its model.
+    names = ("router_gemm", "mv", "mv_row", "mv_column", "mv_reduce", "mm")
+    assert {
+        name for name in names if flagtune_runtime_mod.flagtune_enabled(name)
+    } == selected
+
+
+def test_flagtune_registered_include_group(monkeypatch):
+    settings = flagtune_runtime_mod
+    monkeypatch.setattr(settings, "_flagtune_op_registry", {})
+    monkeypatch.setattr(settings, "_registry_revision", 0)
+    monkeypatch.setattr(settings, "_include_ops", None)
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+
+    settings.register_flagtune_op("projection")
+    settings.register_flagtune_op("projection_bias")
+    flag_gems.flagtune(include=["projection"])
+    settings.register_flagtune_op("reduce_partials", include_group="projection")
+    assert settings.flagtune_enabled("reduce_partials")
+    assert not settings.flagtune_enabled("projection_bias")
+
+    flag_gems.flagtune(include=["reduce_partials"])
+    assert settings.flagtune_enabled("reduce_partials")
+    assert not settings.flagtune_enabled("projection")
+    with pytest.raises(ValueError, match="Unknown FlagTune include group"):
+        settings.register_flagtune_op("other", include_group="typo")
 
 
 def test_legacy_fallback_honors_operator_include(monkeypatch):
@@ -2463,7 +2514,7 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
     )
     operator = spec.operator_info
     expected = {
-        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 12),
+        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 16),
         "scalar": ({"n_elements": 18}, 280, 9),
     }
     assert set(operator.variants) == set(expected)
@@ -2483,7 +2534,12 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
         _, tuner = libentry_mod.find_flagtune_benchmark_target(
             public_operator, operator.op_id, variant_name
         )
-        assert tuner.fn.__name__ == expected_kernels[variant_name]
+        # Traverse the decorator chain (.fn) until we reach a named callable;
+        # @triton.heuristics wraps the JITFunction and has no __name__ itself.
+        kernel = tuner.fn
+        while hasattr(kernel, "fn") and not hasattr(kernel, "__name__"):
+            kernel = kernel.fn
+        assert kernel.__name__ == expected_kernels[variant_name]
 
 
 @pytest.mark.skipif(
