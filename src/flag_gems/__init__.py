@@ -2315,7 +2315,7 @@ _FULL_CONFIG = (
         "relu",
         relu,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("relu6", relu6),
     ("relu6_", relu6_),

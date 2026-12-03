@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -89,6 +91,33 @@ def test_relu_backward_noncontiguous(dtype):
     inp.requires_grad_()
     (result,) = torch.autograd.grad(flag_gems.relu(inp), inp, grad)
     utils.gems_assert_close(result, ref_grad, dtype)
+
+
+@pytest.mark.relu_backward
+def test_relu_backward_registered_fallthrough():
+    inp = torch.randn((7, 11), device=flag_gems.device, requires_grad=True)
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    (expected,) = torch.autograd.grad(
+        torch.relu(ref_inp), ref_inp, utils.to_reference(grad)
+    )
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        with patch.object(lib, "impl", wraps=lib.impl) as register:
+            flag_gems.only_enable(lib=lib, include=["relu"])
+        register.assert_any_call(
+            "relu", torch.library.fallthrough_kernel, flag_gems.AUTOGRAD_DISPATCH_KEY
+        )
+        out = torch.relu(inp)
+        assert "ReluFunction" in type(out.grad_fn).__name__
+        (result,) = torch.autograd.grad(out, inp, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_equal(result, expected)
 
 
 @pytest.mark.relu_backward
