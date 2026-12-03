@@ -13,10 +13,9 @@
 # limitations under the License.
 
 import importlib.util
+import os as _os
 
 from torch_musa import current_device, get_device_capability
-
-import os as _os
 
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._amp_foreach_non_finite_check_and_unscale_ import (
