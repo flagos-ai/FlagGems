@@ -373,7 +373,7 @@ def test_asin_backward_matches_aten_rounding(dtype):
 
     (result,) = torch.autograd.grad(flag_gems.asin(gem_x), gem_x, grad)
     (expected,) = torch.autograd.grad(torch.asin(ref_x), ref_x, grad)
-    torch.testing.assert_close(result, expected, atol=0, rtol=0, equal_nan=True)
+    utils.gems_assert_equal(result, utils.to_reference(expected), equal_nan=True)
 
 
 @pytest.mark.asin_backward
