@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 
 try:
@@ -30,7 +30,7 @@ except ImportError:
 
 
 def _get_autograd_device_keyset():
-    key = getattr(torch._C.DispatchKey, f"Autograd{runtime.device.dispatch_key}", None)
+    key = getattr(torch._C.DispatchKey, f"Autograd{runtime_device.dispatch_key}", None)
     if key is None:
         return None
     return torch._C.DispatchKeySet(key)
