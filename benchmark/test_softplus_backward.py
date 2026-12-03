@@ -24,15 +24,14 @@ from . import base, consts
 class Backward20Benchmark(base.GenericBenchmark):
 
     def set_shapes(self, shape_file_path=None):
-        _ = self.op_name.removesuffix("_backward")
-        self.shapes = [(257,), (4096,), (1048576,), (16777216,)]
+        super().set_shapes(shape_file_path)
         self.shape_desc = "shape"
 
     def set_more_shapes(self):
         return None
 
 
-def input_fn(op):
+def input_fn():
 
     def generate(shape, dtype, device):
         torch.manual_seed(20261123)
@@ -63,19 +62,12 @@ def test_backward20(op, monkeypatch):
     gems = getattr(flag_gems, "softplus_backward")
     bench = Backward20Benchmark(
         op_name="softplus_backward",
-        input_fn=input_fn("softplus"),
+        input_fn=input_fn(),
         torch_op=native,
         gems_op=gems,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
-
-
-class Backward20OutBenchmark(Backward20Benchmark):
-
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = [(257,), (4096,), (1048576,), (16777216,)]
-        self.shape_desc = "shape"
 
 
 @pytest.mark.softplus
@@ -107,7 +99,7 @@ def test_backward20_out(op):
         torch.testing.assert_close(target, expected, rtol=rtol, atol=atol)
         yield (g, x, {"grad_input": target})
 
-    Backward20OutBenchmark(
+    Backward20Benchmark(
         op_name="softplus_backward_out",
         input_fn=inputs,
         torch_op=native,

@@ -25,7 +25,7 @@ from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 exp = tl_extra_shim.exp
 
 
-def _run(grad, saved, *params, out=None):
+def _run(grad, saved, beta, threshold, out=None):
     if grad.is_complex() or saved.is_complex():
         raise RuntimeError("backward requires real-valued inputs")
     result_dtype = (
@@ -42,7 +42,7 @@ def _run(grad, saved, *params, out=None):
         raise RuntimeError("gradient and saved tensor must be on the same device")
     if torch_device_fn.current_device() != saved.device.index:
         with torch_device_fn.device(saved.device):
-            return _run(grad, saved, *params, out=out)
+            return _run(grad, saved, beta, threshold, out=out)
     if (
         grad.shape == saved.shape
         and grad.is_contiguous()
@@ -58,16 +58,13 @@ def _run(grad, saved, *params, out=None):
         )
         n = target.numel()
         if n:
-            first = params[0] if params else 0.0
-            second = params[1] if len(params) > 1 else 0.0
             _pointwise_flat[triton.cdiv(n, 1024),](
                 grad,
                 saved,
                 target,
                 n,
-                "softplus",
-                first,
-                second,
+                beta,
+                threshold,
                 1024,
                 enable_fp_fusion=False,
             )
@@ -99,8 +96,8 @@ def _run(grad, saved, *params, out=None):
             broadcast_strides(grad),
             broadcast_strides(saved),
             target.stride(),
-            params[0],
-            params[1] if len(params) > 1 else 0.0,
+            beta,
+            threshold,
             256,
             enable_fp_fusion=False,
         )
@@ -116,10 +113,6 @@ def _softplus_value(grad_output, self, beta, threshold):
     z = x * beta
     ez = exp(z)
     return tl.where(z > threshold, g, g * ez / (ez + 1.0))
-
-
-def _softplus_pointwise_softplus_backward(grad_output, self, beta=1.0, threshold=20.0):
-    return _run(grad_output, self, beta, threshold)
 
 
 def _dense(tensor):
@@ -189,9 +182,9 @@ def softplus_backward_out(grad_output, self, beta=1.0, threshold=20.0, *, grad_i
 class PointwiseBackwardFunction(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, x, op, raw, params):
+    def forward(ctx, x, raw, params):
         ctx.save_for_backward(x)
-        ctx.op, ctx.params = ("softplus", params)
+        ctx.params = params
         return raw(x, *params)
 
     @staticmethod
@@ -200,16 +193,15 @@ class PointwiseBackwardFunction(torch.autograd.Function):
             return _once_backward(ctx, grad)
         (x,) = ctx.saved_tensors
         return (
-            _softplus_pointwise_softplus_backward(grad, x, *ctx.params),
-            None,
+            softplus_backward(grad, x, *ctx.params),
             None,
             None,
         )
 
 
-def pointwise_autograd(x, op, raw, *params):
+def pointwise_autograd(x, raw, *params):
     if torch.is_grad_enabled() and x.requires_grad:
-        return PointwiseBackwardFunction.apply(x, "softplus", raw, params)
+        return PointwiseBackwardFunction.apply(x, raw, params)
     return raw(x, *params)
 
 
@@ -219,16 +211,15 @@ def _pointwise_flat(
     X,
     O,
     N: tl.constexpr,
-    OP: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
+    BETA: tl.constexpr,
+    THRESHOLD: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
     g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
     x = tl.load(X + i, live, other=0).to(O.dtype.element_ty)
-    value = _softplus_value(g, x, P0, P1)
+    value = _softplus_value(g, x, BETA, THRESHOLD)
     tl.store(O + i, value, live)
 
 
@@ -247,8 +238,8 @@ def _pointwise_strided(
     GS: tl.constexpr,
     XS: tl.constexpr,
     OS: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
+    BETA: tl.constexpr,
+    THRESHOLD: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -265,7 +256,7 @@ def _pointwise_strided(
     live = i < N
     g = tl.load(G + go, live, other=0).to(O.dtype.element_ty)
     x = tl.load(X + xo, live, other=0).to(O.dtype.element_ty)
-    tl.store(O + oo, _softplus_value(g, x, P0, P1), live)
+    tl.store(O + oo, _softplus_value(g, x, BETA, THRESHOLD), live)
 
 
 logger = logging.getLogger(__name__)
@@ -281,25 +272,12 @@ def softplus_forward(x, beta, threshold):
     return out
 
 
-@pointwise_dynamic(
-    is_tensor=[True, True, False, False], promotion_methods=[(0, 1, "DEFAULT")]
-)
-@triton.jit
-def softplus_backward_kernel(grad_output, x, beta, threshold):
-    x_fp = x.to(tl.float32)
-    z = x_fp * beta
-    # d/dx softplus(x) = sigmoid(beta * x) when z <= threshold, else 1
-    dydx = tl.where(z > threshold, 1.0, tl.sigmoid(z))
-    dx = (grad_output * dydx).to(x.dtype)
-    return dx
-
-
 def softplus(self, beta=1.0, threshold=20.0):
-    return pointwise_autograd(self, "softplus", _softplus_forward_impl, beta, threshold)
+    return pointwise_autograd(self, _softplus_forward_impl, beta, threshold)
 
 
 def softplus_backward(grad_output, self, beta=1.0, threshold=20.0):
-    return _softplus_pointwise_softplus_backward(grad_output, self, beta, threshold)
+    return _run(grad_output, self, beta, threshold)
 
 
 def _softplus_forward_impl(self, beta=1.0, threshold=20.0):
