@@ -74,6 +74,26 @@ def _lu_info_kernel(
     tl.store(INFO + pid_b, info_val.to(tl.int32))
 
 
+def _f64_as_f32_view(t):
+    """Reinterpret a float64 tensor over the same storage as float32.
+
+    This device has no fp64 datapath: the runtime stores a double's payload as
+    a float32 ("GCU not support Double use Float replace") while still telling
+    torch the element size is 8 bytes, and an fp64 Triton kernel aborts inside
+    the compiler. An fp32 view with the same shape and strides reads and writes
+    exactly the values the fp64 tensor holds, so the fp32 kernels can factor an
+    fp64 operand and the diagonal scan can read its U.
+    """
+    view = torch.empty(0, dtype=torch.float32, device=t.device)
+    view.set_(
+        t.untyped_storage(),
+        t.storage_offset(),
+        tuple(t.shape),
+        tuple(t.stride()),
+    )
+    return view
+
+
 def _lu_with_info_impl(input, pivot=True, check_errors=True):
     # Named result tuple scoped to the implementation so it is not a module-level
     # global (reviewer preference: keep per-call state out of module scope).
@@ -103,11 +123,16 @@ def _lu_with_info_impl(input, pivot=True, check_errors=True):
         info = torch.zeros(batch_shape, device=input.device, dtype=torch.int32)
         return LuWithInfoResult(lu, pivots, info)
 
+    # fp64 has no datapath on this device, so it is factored through the float32
+    # payload of its storage; the result is presented with the input dtype.
+    is_f64 = input.dtype == torch.float64
+    operand = _f64_as_f32_view(input) if is_f64 else input
+
     # Core LU factorization is the Triton implementation shared with
     # ``linalg_lu_factor`` (panel-blocked partial-pivoting LU). It produces
     # the compact LU storage and int32 pivots; we then derive the ``info``
     # tensor with a dedicated Triton kernel that scans the U diagonal.
-    lu, pivots = _linalg_lu_factor_impl(input, pivot=pivot)
+    lu, pivots = _linalg_lu_factor_impl(operand, pivot=pivot)
 
     batch = lu.numel() // (m * n)
     # Every batch element is written by _lu_info_kernel, so an uninitialised
@@ -129,6 +154,12 @@ def _lu_with_info_impl(input, pivot=True, check_errors=True):
                 BLOCK=block,
                 num_warps=4,
             )
+    if is_f64:
+        # Present the factorization with the input dtype: the fp32 payload is
+        # bit-identical to what an fp64 tensor holds on this device.
+        lu_f64 = torch.empty(input.shape, dtype=input.dtype, device=input.device)
+        _f64_as_f32_view(lu_f64).copy_(lu)
+        lu = lu_f64
     return LuWithInfoResult(lu, pivots, info)
 
 
