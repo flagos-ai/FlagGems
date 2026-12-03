@@ -34,42 +34,20 @@ class Case:
     candidate: str
     reference: object
     grad_inputs: tuple = (0,)
-    inplace: bool = False
-    select: bool = False
-    stochastic: bool = False
-    grad_nan: bool = False
     reduction_size: int = 1
 
     def call(self, candidate, *args, **kwargs):
-        args = list(args)
-        if self.inplace:
-            args[0] = args[0].clone()
         fn = getattr(flag_gems, self.candidate) if candidate else self.reference
-        result = fn(*args, **kwargs)
-        return result[0] if self.select else result
-
-
-def shape_family(op):
-    return "native_norm"
+        return fn(*args, **kwargs)
 
 
 def accuracy_specs(op):
-    family = shape_family(op)
-    shapes = {
-        "pointwise": [(), (0,), (257,), (5, 7), (2, 3, 5)],
-        "reduction": [(), (0,), (257,), (5, 7), (2, 3, 5)],
-        "native_norm": [(2, 8, 3, 5), (3, 4, 1, 1)],
-        "layer_norm": [(2, 3, 5), (1, 17), (0, 5)],
-        "nll": [(3, 7), (1, 2), (0, 7)],
-        "nll2d": [(2, 5, 3, 4), (1, 3, 1, 1), (0, 5, 3, 4)],
-        "narrow": [(5, 7), (2, 3, 5), (0, 7)],
-        "pixel": [(2, 8, 4, 6), (2, 1, 8, 4, 6), (0, 8, 4, 6)],
-        "ormqr": [(4, 3, 2), (8, 4, 3)],
-    }[family]
-    for shape in shapes:
+    # These are the original batch-norm cases; other operator families are
+    # intentionally absent from this operator-specific suite.
+    for shape in [(2, 8, 3, 5), (3, 4, 1, 1)]:
         for strided in (False, True):
             for variant in (0, 1, 2):
-                yield (shape, strided, variant)
+                yield shape, strided, variant
 
 
 def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
@@ -126,19 +104,10 @@ def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
     reduction = max(1, value.numel() // channels)
     return case(
         args,
-        (
-            _native_group_backward_reference
-            if op == "native_group_norm_backward"
-            else getattr(torch.ops.aten, op)
-        ),
+        torch.ops.aten.native_batch_norm_backward,
         grad_inputs=(),
         reduction_size=reduction,
     )
-
-
-def _native_group_backward_reference(*args):
-    args = tuple((x.contiguous() if isinstance(x, torch.Tensor) else x for x in args))
-    return torch.ops.aten.native_group_norm_backward(*args)
 
 
 def _cpu_float2_reduce(x, g, mean, dtype):
@@ -219,6 +188,8 @@ class RecordCompute(TorchDispatchMode):
         return func(*args, **kwargs or {})
 
 
+# These names are dispatch sentinels that detect accidental native compute;
+# they are not calls to other operators in the batch-norm implementation.
 FORBIDDEN = {
     "aten::" + n
     for n in (
@@ -307,7 +278,7 @@ def assert_tree(actual, expected, reduce_dim=1):
             torch.view_as_real(actual), torch.view_as_real(expected), reduce_dim
         )
     else:
-        torch.testing.assert_close(actual, expected)
+        utils.gems_assert_equal(actual, utils.to_reference(expected))
 
 
 def reference_inputs(op, case, differentiable):
@@ -354,27 +325,9 @@ def reference_output(op, case, refs):
 
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
     case = make_case(op, dtype, shape, strided, variant)
-    differentiable = "direct" != "direct"
-    inputs = clone_inputs(case, differentiable)
-    refs = reference_inputs(op, case, differentiable)
+    inputs = clone_inputs(case, False)
+    refs = reference_inputs(op, case, False)
     expected = reference_output(op, case, refs)
-    expected_forward = expected
-    if differentiable:
-        grad = torch.randn(
-            (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
-        )[..., 1]
-        if variant == 1:
-            grad = torch.randn(
-                (), dtype=expected.dtype, device=flag_gems.device
-            ).expand(expected.shape)
-        if case.grad_nan and grad.numel():
-            grad = torch.full_like(grad, float("nan"))
-        expected_grad = torch.autograd.grad(
-            expected,
-            tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
-            allow_unused=True,
-        )
     lib = None
     try:
         if dispatch:
@@ -383,43 +336,18 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
                 {
                     item[1].__name__
                     for item in flag_gems._FULL_CONFIG
-                    if item[0] in ("native_batch_norm_backward",)
+                    if item[0] == "native_batch_norm_backward"
                 }
             )
             assert implementations, ("native_batch_norm_backward",)
             flag_gems.only_enable(lib=lib, include=implementations)
-            raw = "native_batch_norm_backward".split(".")
-            fn = getattr(torch.ops.aten, raw[0])
-            if len(raw) == 2:
-                fn = getattr(fn, raw[1])
-            case = dataclasses.replace(case, reference=fn)
+            case = dataclasses.replace(
+                case, reference=torch.ops.aten.native_batch_norm_backward
+            )
         recorder = RecordCompute()
-        if differentiable:
+        with recorder if record else torch.no_grad():
             actual = case.call(not dispatch, *inputs, **case.kwargs)
-            if dispatch:
-                assert actual.grad_fn is not None
-                actual_node = type(actual.grad_fn).__name__
-                expected_node = type(expected.grad_fn).__name__
-                assert not actual_node.endswith("Backward0")
-                assert actual_node != expected_node, (
-                    "ATen dispatch retained the native autograd implementation",
-                    actual_node,
-                )
-            if not case.stochastic:
-                assert_tree(actual, expected_forward, case.reduction_size)
-            with recorder if record else torch.enable_grad():
-                actual_grad = torch.autograd.grad(
-                    actual,
-                    tuple((inputs[i] for i in case.grad_inputs)),
-                    grad,
-                    allow_unused=True,
-                )
-            for a, b in zip(actual_grad, expected_grad):
-                assert_tree(a, b, case.reduction_size)
-        else:
-            with recorder if record else torch.no_grad():
-                actual = case.call(not dispatch, *inputs, **case.kwargs)
-            assert_tree(actual, expected, case.reduction_size)
+        assert_tree(actual, expected, case.reduction_size)
         if record:
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
     finally:
@@ -571,7 +499,7 @@ def test_native_batch_norm_backward_single_sample(dtype, shape):
         if want is None:
             assert got is None
         else:
-            torch.testing.assert_close(got, want, rtol=0, atol=0)
+            utils.gems_assert_equal(got, utils.to_reference(want))
 
 
 @pytest.mark.batch_norm

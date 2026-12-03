@@ -22,14 +22,6 @@ import flag_gems
 
 from . import base, consts
 
-OP_SPEC = {
-    "id": "native_batch_norm_backward",
-    "forward": "batch_norm_backward",
-    "schemas": ["native_batch_norm_backward"],
-    "mode": "direct",
-    "dtypes": ["float16", "float32", "bfloat16"],
-}
-
 
 @dataclass
 class Case:
@@ -38,19 +30,11 @@ class Case:
     candidate: str
     reference: object
     grad_inputs: tuple = (0,)
-    inplace: bool = False
-    select: bool = False
-    stochastic: bool = False
-    grad_nan: bool = False
     reduction_size: int = 1
 
     def call(self, candidate, *args, **kwargs):
-        args = list(args)
-        if self.inplace:
-            args[0] = args[0].clone()
         fn = getattr(flag_gems, self.candidate) if candidate else self.reference
-        result = fn(*args, **kwargs)
-        return result[0] if self.select else result
+        return fn(*args, **kwargs)
 
 
 def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
@@ -107,60 +91,29 @@ def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
     reduction = max(1, value.numel() // channels)
     return case(
         args,
-        (
-            _native_group_backward_reference
-            if op == "native_group_norm_backward"
-            else getattr(torch.ops.aten, op)
-        ),
+        torch.ops.aten.native_batch_norm_backward,
         grad_inputs=(),
         reduction_size=reduction,
     )
 
 
-def _native_group_backward_reference(*args):
-    args = tuple((x.contiguous() if isinstance(x, torch.Tensor) else x for x in args))
-    return torch.ops.aten.native_group_norm_backward(*args)
-
-
 class BackwardBenchmark(base.Benchmark):
-
     def __init__(self, op):
         self.task_id = op
-        self.spec = OP_SPEC
-        dtypes = (
-            consts.FLOAT_DTYPES
-            if self.spec["dtypes"] == ["float16", "float32", "bfloat16"]
-            else [getattr(torch, name) for name in self.spec["dtypes"]]
-        )
         super().__init__(
             op_name=op,
             torch_op=lambda *args: None,
             gems_op=lambda *args: None,
-            dtypes=dtypes,
-            is_backward=self.spec["mode"] != "direct",
+            dtypes=consts.FLOAT_DTYPES,
+            is_backward=False,
         )
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
             case = make_case(self.task_id, dtype, tuple(shape), benchmark=True)
-            self.current_case = case
             self.torch_op = lambda *args, **kw: case.call(False, *args, **kw)
             self.gems_op = lambda *args, **kw: case.call(True, *args, **kw)
             yield (*case.args, case.kwargs)
-
-    def unpack_to_args_kwargs(self, values):
-        args, kwargs = super().unpack_to_args_kwargs(values)
-        if self.is_backward:
-            args = [
-                (
-                    x.detach()
-                    if isinstance(x, torch.Tensor)
-                    and i not in self.current_case.grad_inputs
-                    else x
-                )
-                for (i, x) in enumerate(args)
-            ]
-        return (args, kwargs)
 
 
 @pytest.mark.batch_norm_backward
