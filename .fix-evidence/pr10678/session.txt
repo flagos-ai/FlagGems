@@ -1,0 +1,1 @@
+PR=flagos-ai/FlagGems#10678 HEAD=0b47d35ae51eae896685a56cf43ce49d8ad211a1 BASE=a61b4c37cad74f3dc2a8bd1f41103e78d64e1b15 FIX_KIND=comment+check-fail 2026-12-03T03:54:24Z
