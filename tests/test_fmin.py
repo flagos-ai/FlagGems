@@ -99,8 +99,8 @@ def test_fmin_backward_nan_tie_and_strided():
     grad = torch.arange(1, 11, device=flag_gems.device, dtype=a.dtype).reshape(5, 2)
     expected.backward(utils.to_reference(grad))
     actual.backward(grad)
-    torch.testing.assert_close(a.grad, ref_a.grad.to(a.device))
-    torch.testing.assert_close(b.grad, ref_b.grad.to(b.device))
+    utils.gems_assert_close(a.grad, ref_a.grad, a.dtype)
+    utils.gems_assert_close(b.grad, ref_b.grad, b.dtype)
 
 
 @pytest.mark.fmin_backward
@@ -111,7 +111,10 @@ def test_fmin_backward_single_input_and_dispatch():
     b = torch.tensor([1.0, float("nan"), 3.0], device=flag_gems.device)
     result = flag_gems.fmin(a, b)
     result.backward(torch.ones_like(result))
-    torch.testing.assert_close(a.grad, torch.tensor([1.0, 1.0, 0.0], device=a.device))
+    expected_grad = utils.to_reference(
+        torch.tensor([1.0, 1.0, 0.0], dtype=a.dtype, device=a.device)
+    )
+    utils.gems_assert_close(a.grad, expected_grad, a.dtype)
 
     entries = [entry for entry in flag_gems._FULL_CONFIG if entry[0] == "fmin"]
     assert len(entries) == 1
@@ -130,4 +133,5 @@ def test_fmin_nan_forward(dtype):
     b = torch.tensor(
         [2.0, float("nan"), float("nan")], dtype=dtype, device=flag_gems.device
     )
-    torch.testing.assert_close(flag_gems.fmin(a, b), torch.fmin(a, b), equal_nan=True)
+    expected = torch.fmin(utils.to_reference(a), utils.to_reference(b))
+    utils.gems_assert_close(flag_gems.fmin(a, b), expected, dtype, equal_nan=True)
