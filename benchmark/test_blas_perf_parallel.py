@@ -46,6 +46,10 @@ from .consts import (
 )
 from .gemm_shapes import blas_cases, gemm_layouts, input_metadata
 from .test_baddbmm import baddbmm_input_fn
+from .test_mm_w8a8_fp8 import (
+    prepare_cuda_scaled_mm_inputs,
+    record_cuda_scaled_mm_geometry,
+)
 from .test_mv import mv_input_fn
 
 try:
@@ -1023,8 +1027,14 @@ class ParallelMmW8A8Fp8Benchmark(ParallelBlasBenchmark):
     def get_parallel_metric_group_size(self, shape):
         return 1
 
+    def _build_metric_from_input(self, input_item):
+        metric = super()._build_metric_from_input(input_item)
+        return record_cuda_scaled_mm_geometry(metric, input_item)
+
     def get_latency(self, op, *args, **kwargs):
-        if op is not self.torch_op:
+        if op is self.torch_op:
+            args = prepare_cuda_scaled_mm_inputs(*args)
+        else:
             # Populate descriptor, output, and autotune caches
             # before CUDA Graph capture so replay measures the FP8 GEMM only.
             for _ in range(2):
