@@ -100,4 +100,6 @@ def _nested_select_backward(grad, self, dim, index):
             BLOCK_SIZE=BLOCK_SIZE,
         )
 
-    return torch.nested.nested_tensor_from_jagged(out, offsets=offsets)
+    from flag_gems.ops import _nested_view_from_jagged
+
+    return _nested_view_from_jagged(out, offsets, out, ragged_idx=1)
