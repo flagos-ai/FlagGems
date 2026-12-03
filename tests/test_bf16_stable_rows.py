@@ -24,7 +24,7 @@ pytestmark = [
     pytest.mark.sort_stable,
     pytest.mark.skipif(
         os.getenv("FLAG_GEMS_BF16_STABLE_SORT") != "1",
-        reason="requires the optional BF16 stable sorting extension",
+        reason="requires the optional BF16 Triton stable sort",
     ),
 ]
 

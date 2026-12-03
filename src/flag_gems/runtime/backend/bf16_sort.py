@@ -13,11 +13,19 @@
 # limitations under the License.
 
 
-from pathlib import Path
-
 import torch
 
+from flag_gems.ops.stable_radix_sort import bf16_rows
 
+
+@torch.library.custom_op("flag_gems_tle::stable_rows", mutates_args=())
+def stable_rows(
+    input: torch.Tensor, dim: int, descending: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return bf16_rows(input, dim, descending)
+
+
+@stable_rows.register_fake
 def _meta(input, dim, descending):
     shape = input.movedim(dim, -1).shape
     values = input.new_empty(shape)
@@ -44,14 +52,4 @@ def _backward(ctx, grad_values, _):
     )
 
 
-def load_bf16_sort(path):
-    library = Path(path).with_name("libflag_gems_bf16_sort.so")
-    if not library.is_file():
-        return None
-    torch.ops.load_library(str(library))
-    op = "flag_gems_bf16_sort::stable_rows"
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(op, "Meta"):
-        torch.library.register_fake(op, _meta)
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(op, "Autograd"):
-        torch.library.register_autograd(op, _backward, setup_context=_setup)
-    return torch.ops.flag_gems_bf16_sort.stable_rows.default
+stable_rows.register_autograd(_backward, setup_context=_setup)

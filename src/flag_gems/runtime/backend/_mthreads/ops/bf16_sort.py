@@ -15,33 +15,26 @@
 
 import torch
 
-from flag_gems.runtime.backend.bf16_sort import load_bf16_sort
+from flag_gems.runtime.backend.bf16_sort import stable_rows
 
 from .sort import sort_stable as baseline
 
-_sort = load_bf16_sort(__file__)
-_devices = (
-    frozenset(
-        i
-        for i in range(torch.musa.device_count())
-        if torch.musa.get_device_capability(i) == (3, 1)
-    )
-    if _sort
-    else frozenset()
+_devices = frozenset(
+    i
+    for i in range(torch.musa.device_count())
+    if torch.musa.get_device_capability(i) == (3, 1)
 )
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     if (
-        _sort is not None
-        and stable
+        stable
         and inp.dtype == torch.bfloat16
         and inp.ndim
         and -inp.ndim <= dim < inp.ndim
         and inp.device.index in _devices
     ):
         width = inp.shape[dim]
-        rows = inp.numel() // width if width else 0
-        if 0 < rows <= 65535 and (1 < width <= 4096 or 16384 <= width <= 1000000):
-            return _sort(inp, dim, descending)
+        if 1 < width <= 1000000 and 0 < inp.numel() // width <= 65535:
+            return stable_rows(inp, dim, descending)
     return baseline(inp, stable=stable, dim=dim, descending=descending)
