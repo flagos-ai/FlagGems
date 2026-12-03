@@ -14,6 +14,7 @@
 
 name: unit-test
 permissions:
+  actions: read
   contents: read
 
 on:
@@ -48,9 +49,49 @@ jobs:
       - id: changed-files
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
       - id: wait-for-triage
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
         with:
-          workflow: .github/workflows/triage.yaml
+          script: |
+            const changed = (process.env.CHANGED_FILES || "").split(/\s+/).filter(Boolean);
+            if (changed.length && changed.every(path => path.startsWith(".github/"))) {
+              core.info("Workflow-only change: no operator labels are needed.");
+              return;
+            }
+            const sha = context.payload.pull_request.head.sha;
+            const title = `Triage ${sha}`;
+            for (let attempt = 0; attempt < 60; attempt++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: "triage.yaml",
+                event: "workflow_run",
+                created: `>=${new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString()}`,
+                per_page: 100,
+              });
+              // workflow_run uses the default-branch head_sha. The trusted workflow's
+              // run-name carries the originating PR commit instead.
+              const run = runs.find(item => item.display_title === title);
+              if (run && run.status === "completed") {
+                const {data} = await github.rest.actions.listJobsForWorkflowRun({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  run_id: run.id,
+                  per_page: 100,
+                });
+                const triage = data.jobs.find(job => job.name === "triage");
+                if (run.conclusion !== "success" || !triage || triage.conclusion !== "success") {
+                  core.setFailed(`Triage for ${sha} did not succeed: workflow=${run.conclusion}, job=${triage?.conclusion}`);
+                } else {
+                  core.info(`Triage completed: ${run.html_url}`);
+                }
+                return;
+              }
+              if (attempt < 59) await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+            core.setFailed(`Timed out waiting for triage of PR commit ${sha}`);
       - id: get-pr-id
         shell: bash
         run: |
