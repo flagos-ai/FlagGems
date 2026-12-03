@@ -595,3 +595,37 @@ def test_native_batch_norm_backward_saved_statistics_follow_native_dispatch(
             assert got is None
         else:
             utils.gems_assert_close(got, utils.to_reference(want), dtype, reduce_dim=8)
+
+
+@pytest.mark.native_batch_norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("train", [False, True])
+@pytest.mark.parametrize("infinite_saved_invstd", [False, True])
+@pytest.mark.parametrize(
+    "output_mask", [(True, True, True), (True, False, False), (False, True, True)]
+)
+def test_empty_spatial_native_cuda_contract(
+    dtype, train, infinite_saved_invstd, output_mask
+):
+    if flag_gems.vendor_name != "nvidia":
+        pytest.skip(
+            "the CUDA empty-input path has a distinct statistics dtype contract"
+        )
+    storage = torch.empty((2, 8, 0), dtype=dtype, device=flag_gems.device)
+    x = storage[:, ::2]
+    grad = torch.empty_like(x)
+    weight = torch.ones(4, dtype=dtype, device=x.device)
+    # CUDA's empty fused reduction expects running statistics in the input
+    # dtype, while saved moments retain FP32 for low-precision inputs.
+    mean = torch.zeros(4, dtype=dtype, device=x.device)
+    var = torch.ones(4, dtype=dtype, device=x.device)
+    saved_mean = torch.zeros(4, dtype=torch.float32, device=x.device)
+    invstd = torch.full_like(saved_mean, float("inf") if infinite_saved_invstd else 1.0)
+    args = (grad, x, weight, mean, var, saved_mean, invstd, train, 1e-5, output_mask)
+    expected = torch.ops.aten.native_batch_norm_backward(*args)
+    actual = flag_gems.batch_norm_backward(*args)
+    for got, want in zip(actual, expected):
+        if want is None:
+            assert got is None
+        else:
+            utils.gems_assert_equal(got, utils.to_reference(want), equal_nan=True)

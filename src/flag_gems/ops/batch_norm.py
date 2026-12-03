@@ -24,6 +24,13 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
+# Compatibility export: MIOpen/Enflame wrappers still consume this kernel.
+from flag_gems.utils.batch_norm_backward import (
+    batch_norm_backward_kernel as _legacy_batch_norm_backward_kernel,
+)
+
+batch_norm_backward_kernel = _legacy_batch_norm_backward_kernel
+
 
 @triton.jit
 def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
@@ -201,88 +208,6 @@ def fused_backward(
     return (dx, dw, db)
 
 
-@triton.jit
-def _native_pair_sums(
-    X,
-    G,
-    MEAN,
-    DS,
-    DB,
-    N: tl.constexpr,
-    C: tl.constexpr,
-    HW: tl.constexpr,
-    SH: tl.constexpr,
-    XS: tl.constexpr,
-    GS: tl.constexpr,
-    MS: tl.constexpr,
-    TX: tl.constexpr,
-):
-    ch = tl.program_id(0)
-    tid = tl.arange(0, 512)
-    tx, ty = (tid % TX, tid // TX)
-    mean = tl.load(MEAN + ch * MS).to(tl.float32)
-    ds = tl.full((512,), 0, tl.float32)
-    db = tl.full((512,), 0, tl.float32)
-    for nb in range(tl.cdiv(N, 512 // TX)):
-        batch = nb * (512 // TX) + ty
-        for sb in range(tl.cdiv(HW, TX)):
-            spatial = sb * TX + tx
-            valid = (batch < N) & (spatial < HW)
-            logical = (batch * C + ch) * HW + spatial
-            x = tl.load(X + linear_offset(logical, SH, XS), valid, other=0).to(
-                tl.float32
-            )
-            g = tl.load(G + linear_offset(logical, SH, GS), valid, other=0).to(
-                tl.float32
-            )
-            product = (g * (x - mean)).to(X.dtype.element_ty).to(tl.float32)
-            ds += product
-            db += g
-    lane = tid % 32
-    for shift in tl.static_range(5):
-        delta = 16 >> shift
-        partner = tl.where(lane + delta < 32, tid + delta, tid)
-        ds += tl.gather(ds, partner, 0).to(X.dtype.element_ty).to(tl.float32)
-        db += tl.gather(db, partner, 0).to(X.dtype.element_ty).to(tl.float32)
-    leaders = tl.arange(0, 32)
-    ds = tl.where(leaders < 16, tl.gather(ds, leaders % 16 * 32, 0), 0)
-    db = tl.where(leaders < 16, tl.gather(db, leaders % 16 * 32, 0), 0)
-    for shift in tl.static_range(5):
-        delta = 16 >> shift
-        partner = tl.where(leaders + delta < 32, leaders + delta, leaders)
-        ds += tl.gather(ds, partner, 0).to(X.dtype.element_ty).to(tl.float32)
-        db += tl.gather(db, partner, 0).to(X.dtype.element_ty).to(tl.float32)
-    tl.store(DS + ch, tl.sum(tl.where(leaders == 0, ds, 0), 0))
-    tl.store(DB + ch, tl.sum(tl.where(leaders == 0, db, 0), 0))
-
-
-def native_pair_sums(x, grad, mean):
-    n, c = x.shape[:2]
-    hw = x.numel() // (n * c)
-    ds = torch.empty((c,), dtype=torch.float32, device=x.device)
-    db = torch.empty_like(ds)
-    tx = min(512, max(32, triton.next_power_of_2(hw)))
-    with torch_device_fn.device(x.device):
-        _native_pair_sums[c,](
-            x,
-            grad,
-            mean,
-            ds,
-            db,
-            n,
-            c,
-            hw,
-            tuple(x.shape),
-            tuple(x.stride()),
-            tuple(grad.stride()),
-            mean.stride(0),
-            tx,
-            num_warps=16,
-            enable_fp_fusion=False,
-        )
-    return (ds, db)
-
-
 _native_batch_norm_native_batch_norm_rsqrt = tl_extra_shim.rsqrt
 
 
@@ -332,9 +257,6 @@ def _native_batch_norm_native_batch_norm_batch_norm_backward_kernel(
     compute_inv_std: tl.constexpr,
     is_train: tl.constexpr,
     eps,
-    compat_ds,
-    compat_db,
-    USE_COMPAT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -346,42 +268,38 @@ def _native_batch_norm_native_batch_norm_batch_norm_backward_kernel(
         )
     else:
         inv_std = tl.load(feat_pid * inv_std_stride + inv_std_pointer).to(tl.float32)
-    if USE_COMPAT:
-        term1 = tl.load(compat_ds + feat_pid) * inv_std
-        term2 = tl.load(compat_db + feat_pid)
-    else:
-        term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-        for m_step in range(0, tl.cdiv(batch_dim, BLOCK_M)):
-            for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
-                batch_offset = m_step * BLOCK_M + tl.arange(0, BLOCK_M)
-                batch_mask = batch_offset < batch_dim
-                spatial_offset = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
-                spatial_mask = spatial_offset < spatial_dim
-                mask = batch_mask[:, None] & spatial_mask[None, :]
-                curr_output_grad_pointer = (
-                    output_grad_pointer
-                    + output_grad_feat_stride * feat_pid
-                    + output_grad_batch_stride * batch_offset[:, None]
-                    + output_grad_spatial_stride * spatial_offset[None, :]
-                )
-                curr_input_pointer = (
-                    input_pointer
-                    + input_feat_stride * feat_pid
-                    + input_batch_stride * batch_offset[:, None]
-                    + input_spatial_stride * spatial_offset[None, :]
-                )
-                curr_input = tl.load(curr_input_pointer, mask=mask, other=0.0).to(
-                    tl.float32
-                )
-                curr_pre_lin = (curr_input - mean) * inv_std
-                curr_output_grad = tl.load(
-                    curr_output_grad_pointer, mask=mask, other=0.0
-                ).to(tl.float32)
-                term1 += curr_pre_lin * curr_output_grad
-                term2 += curr_output_grad
-        term1 = tl.sum(term1)
-        term2 = tl.sum(term2)
+    term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for m_step in range(0, tl.cdiv(batch_dim, BLOCK_M)):
+        for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
+            batch_offset = m_step * BLOCK_M + tl.arange(0, BLOCK_M)
+            batch_mask = batch_offset < batch_dim
+            spatial_offset = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
+            spatial_mask = spatial_offset < spatial_dim
+            mask = batch_mask[:, None] & spatial_mask[None, :]
+            curr_output_grad_pointer = (
+                output_grad_pointer
+                + output_grad_feat_stride * feat_pid
+                + output_grad_batch_stride * batch_offset[:, None]
+                + output_grad_spatial_stride * spatial_offset[None, :]
+            )
+            curr_input_pointer = (
+                input_pointer
+                + input_feat_stride * feat_pid
+                + input_batch_stride * batch_offset[:, None]
+                + input_spatial_stride * spatial_offset[None, :]
+            )
+            curr_input = tl.load(curr_input_pointer, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            curr_pre_lin = (curr_input - mean) * inv_std
+            curr_output_grad = tl.load(
+                curr_output_grad_pointer, mask=mask, other=0.0
+            ).to(tl.float32)
+            term1 += curr_pre_lin * curr_output_grad
+            term2 += curr_output_grad
+    term1 = tl.sum(term1)
+    term2 = tl.sum(term2)
     count = batch_dim * spatial_dim
     if weight_grad_mask:
         tl.store(feat_pid + weight_grad_pointer, term1)
@@ -447,7 +365,10 @@ def native_batch_norm_backward(
 ):
     if output_mask is None:
         output_mask = (True, True, True)
-    if (
+    # The fused reduction has a positive tile even for an empty spatial axis.
+    # Reusing it avoids a second compatibility reduction and a zero-size tile.
+    empty_spatial = input.numel() == 0 and input.shape[0] > 0 and input.shape[1] > 0
+    if empty_spatial or (
         input.numel()
         and input.dtype in (torch.float16, torch.bfloat16)
         and (input.stride(1) != 1)
@@ -509,10 +430,6 @@ def native_batch_norm_backward(
     kernel_input_grad = input_grad if input_grad is not None else dummy
     kernel_weight_grad = weight_grad if weight_grad is not None else dummy
     kernel_bias_grad = bias_grad if bias_grad is not None else dummy
-    use_compat = input.dtype in (torch.float16, torch.bfloat16) and input.stride(1) != 1
-    compat_ds = compat_db = input
-    if use_compat:
-        compat_ds, compat_db = native_pair_sums(input, grad_out, kernel_mean)
     with torch_device_fn.device(input.device):
         _native_batch_norm_native_batch_norm_batch_norm_backward_kernel[feat_dim,](
             output_grad_3d,
@@ -538,9 +455,6 @@ def native_batch_norm_backward(
             compute_inv_std,
             train,
             eps,
-            compat_ds,
-            compat_db,
-            use_compat,
         )
     return (
         input_grad.view_as(input) if input_grad_mask else None,
@@ -708,144 +622,6 @@ def batch_norm_forward_kernel(
             tl.store(
                 curr_output_pointer,
                 output,
-                mask=batch_mask[:, None] & spatial_mask[None, :],
-            )
-
-
-@libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("batch_norm"),
-    key=["batch_dim", "spatial_dim"],
-)
-@triton.heuristics(runtime.get_heuristic_config("batch_norm"))
-@triton.jit
-def batch_norm_backward_kernel(
-    output_grad_pointer,
-    input_pointer,
-    mean_pointer,
-    inv_std_pointer,
-    weight_pointer,
-    input_grad_pointer,
-    weight_grad_pointer,
-    bias_grad_pointer,
-    batch_dim,
-    spatial_dim,
-    output_grad_batch_stride,
-    output_grad_feat_stride,
-    output_grad_spatial_stride,
-    input_batch_stride,
-    input_feat_stride,
-    input_spatial_stride,
-    input_grad_batch_stride,
-    input_grad_feat_stride,
-    input_grad_spatial_stride,
-    input_grad_mask: tl.constexpr,
-    weight_grad_mask: tl.constexpr,
-    bias_grad_mask: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-):
-    feat_pid = tl.program_id(axis=0)
-
-    mean = tl.load(feat_pid + mean_pointer).to(tl.float32)
-    inv_std = tl.load(feat_pid + inv_std_pointer).to(tl.float32)
-
-    term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-
-    for m_step in range(0, tl.cdiv(batch_dim, BLOCK_M)):
-        for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
-            batch_offset = m_step * BLOCK_M + tl.arange(0, BLOCK_M)
-            batch_mask = batch_offset < batch_dim
-
-            spatial_offset = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
-            spatial_mask = spatial_offset < spatial_dim
-
-            curr_output_grad_pointer = (
-                output_grad_pointer
-                + output_grad_feat_stride * feat_pid
-                + output_grad_batch_stride * batch_offset[:, None]
-                + output_grad_spatial_stride * spatial_offset[None, :]
-            )
-            curr_input_pointer = (
-                input_pointer
-                + input_feat_stride * feat_pid
-                + input_batch_stride * batch_offset[:, None]
-                + input_spatial_stride * spatial_offset[None, :]
-            )
-
-            mask = batch_mask[:, None] & spatial_mask[None, :]
-            curr_input = tl.load(curr_input_pointer, mask=mask).to(tl.float32)
-
-            curr_pre_lin = (curr_input - mean) * inv_std
-            curr_output_grad = tl.load(curr_output_grad_pointer, mask=mask).to(
-                tl.float32
-            )
-
-            term1 += curr_pre_lin * curr_output_grad
-            term2 += curr_output_grad
-
-    term1 = tl.sum(term1)
-    term2 = tl.sum(term2)
-
-    if weight_grad_mask:
-        tl.store(feat_pid + weight_grad_pointer, term1)
-    if bias_grad_mask:
-        tl.store(feat_pid + bias_grad_pointer, term2)
-
-    if not input_grad_mask:
-        return
-
-    if weight_pointer:
-        weight = tl.load(feat_pid + weight_pointer).to(tl.float32)
-    else:
-        weight = 1.0
-
-    count = batch_dim * spatial_dim
-
-    for m_step in range(0, tl.cdiv(batch_dim, BLOCK_M)):
-        for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
-            batch_offset = m_step * BLOCK_M + tl.arange(0, BLOCK_M)
-            batch_mask = batch_offset < batch_dim
-
-            spatial_offset = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
-            spatial_mask = spatial_offset < spatial_dim
-
-            curr_output_grad_pointer = (
-                output_grad_pointer
-                + output_grad_feat_stride * feat_pid
-                + output_grad_batch_stride * batch_offset[:, None]
-                + output_grad_spatial_stride * spatial_offset[None, :]
-            )
-            curr_input_pointer = (
-                input_pointer
-                + input_feat_stride * feat_pid
-                + input_batch_stride * batch_offset[:, None]
-                + input_spatial_stride * spatial_offset[None, :]
-            )
-            curr_input_grad_pointer = (
-                input_grad_pointer
-                + input_grad_feat_stride * feat_pid
-                + input_grad_batch_stride * batch_offset[:, None]
-                + input_grad_spatial_stride * spatial_offset[None, :]
-            )
-
-            curr_input = tl.load(
-                curr_input_pointer, mask=batch_mask[:, None] & spatial_mask[None, :]
-            ).to(tl.float32)
-            curr_pre_lin = (curr_input - mean) * inv_std
-            curr_output_grad = tl.load(
-                curr_output_grad_pointer,
-                mask=batch_mask[:, None] & spatial_mask[None, :],
-            ).to(tl.float32)
-            curr_input_grad = (
-                inv_std
-                * weight
-                * (curr_output_grad - (term1 * curr_pre_lin + term2) / count)
-            )
-            tl.store(
-                curr_input_grad_pointer,
-                curr_input_grad,
                 mask=batch_mask[:, None] & spatial_mask[None, :],
             )
 
@@ -1575,7 +1351,11 @@ def batch_norm_backward(
                 )
             )
         )
-        if input.dtype not in (torch.float16, torch.bfloat16) and contiguous_parameters:
+        if (
+            input.numel()
+            and input.dtype not in (torch.float16, torch.bfloat16)
+            and contiguous_parameters
+        ):
             input_3d = make_3d_for_bn(input)
             output_grad_3d = make_3d_for_bn(grad_out)
             use_saved_mean = save_mean is not None and save_mean.numel() != 0
