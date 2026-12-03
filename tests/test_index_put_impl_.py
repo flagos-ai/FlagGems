@@ -235,7 +235,11 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
     ref_3d = utils.to_reference(inp_3d, upcast=accumulate)
     val_0 = torch.tensor(0.0, dtype=dtype, device=device)
     torch.ops.aten._index_put_impl_.default(
-        ref_3d, [None, utils.to_reference(ids), None], utils.to_reference(val_0, upcast=accumulate), accumulate, False
+        ref_3d,
+        [None, utils.to_reference(ids), None],
+        utils.to_reference(val_0, upcast=accumulate),
+        accumulate,
+        False,
     )
     flag_gems._index_put_impl_(
         inp_3d, [None, ids, None], val_0, accumulate=accumulate, unsafe=False
@@ -259,11 +263,17 @@ def test__index_put_impl__mixed_none_indices(dtype, accumulate):
     utils.gems_assert_close(inp_nc, ref_nc, dtype)
 
     # 2D mixed None + bool mask: x[:, mask] = scalar
-    mask = torch.tensor([False, True, False, False, True], dtype=torch.bool, device=device)
+    mask = torch.tensor(
+        [False, True, False, False, True], dtype=torch.bool, device=device
+    )
     inp_m = torch.randn((3, 5), dtype=dtype, device=device)
     ref_m = utils.to_reference(inp_m, upcast=accumulate)
     torch.ops.aten._index_put_impl_.default(
-        ref_m, [None, utils.to_reference(mask)], utils.to_reference(val_0, upcast=accumulate), accumulate, False
+        ref_m,
+        [None, utils.to_reference(mask)],
+        utils.to_reference(val_0, upcast=accumulate),
+        accumulate,
+        False,
     )
     flag_gems._index_put_impl_(
         inp_m, [None, mask], val_0, accumulate=accumulate, unsafe=False
