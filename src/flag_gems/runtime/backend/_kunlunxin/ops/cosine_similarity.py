@@ -195,7 +195,9 @@ def cosine_similarity(x1, x2, dim=1, eps=1e-8):
         torch.float64,
     ), f"cosine_similarity: unsupported dtype {x1.dtype}"
     if x1.shape != x2.shape:
-        x1, x2 = torch.broadcast_tensors(x1, x2)
+        shape = torch.broadcast_shapes(x1.shape, x2.shape)
+        x1 = x1.expand(shape)
+        x2 = x2.expand(shape)
     ndim = x1.ndim
     dim = dim % ndim if ndim > 0 else 0
 
