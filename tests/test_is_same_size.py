@@ -102,3 +102,53 @@ def test_is_same_size_scalar_tensor(caplog):
     assert res_diff == torch.ops.aten.is_same_size(ref_a, ref_c)
     assert res_same is True
     assert res_diff is False
+
+
+@pytest.mark.is_same_size
+def test_is_same_size_needs_no_device_work(monkeypatch):
+    left = torch.empty((2, 3))
+    right = torch.empty((2, 3))
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("shape comparison must not allocate or launch")
+
+    monkeypatch.setattr(torch, "tensor", forbidden)
+    monkeypatch.setattr(torch, "empty", forbidden)
+    assert flag_gems.is_same_size(left, right)
+    assert not flag_gems.is_same_size(left, right.t())
+
+
+@pytest.mark.is_same_size
+def test_explicit_is_same_size_fullgraph():
+    dynamo_torch = pytest.importorskip("torch._dynamo.variables.torch")
+    handler_owner = getattr(dynamo_torch, "TorchInGraphFunctionVariable", None)
+    if not hasattr(handler_owner, "_get_handlers"):
+        pytest.skip("Torch does not expose the Dynamo handler registry")
+    from flag_gems.runtime.is_same_size_compile import (
+        install_exact_aten_is_same_size_rule,
+    )
+
+    aten = torch.ops.aten.is_same_size.default
+    handlers = handler_owner._get_handlers()
+    if aten in handlers:
+        pytest.skip("Torch already provides an explicit is_same_size trace rule")
+    original = set(handlers)
+
+    def compare(left, right):
+        same = torch.ops.aten.is_same_size.default(self=left, other=right)
+        return left + 1 if same else left - 1, same
+
+    try:
+        assert install_exact_aten_is_same_size_rule()
+        assert not install_exact_aten_is_same_size_rule()
+        assert set(handlers) - original == {aten}
+
+        compiled = torch.compile(compare, backend="eager", fullgraph=True)
+        left = torch.ones(2, 3)
+        for right, expected in ((torch.empty(2, 3), True), (torch.empty(2, 4), False)):
+            output, same = compiled(left, right)
+            assert same is expected
+            torch.testing.assert_close(output, left + 1 if expected else left - 1)
+    finally:
+        handlers.pop(aten, None)
+        torch._dynamo.reset()
