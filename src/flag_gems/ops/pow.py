@@ -141,7 +141,9 @@ def pow_func(x, exponent):
 
 
 def pow_tensor_tensor(A, exponent):
-    return _PowTensorTensor.apply(A, exponent)
+    if torch.is_grad_enabled() and (A.requires_grad or exponent.requires_grad):
+        return _PowTensorTensor.apply(A, exponent)
+    return _pow_tensor_tensor_raw(A, exponent)
 
 
 def pow_tensor_tensor_(A, exponent):
@@ -156,7 +158,9 @@ def pow_func_tensor_scalar(x, exponent):
 
 
 def pow_tensor_scalar(A, exponent):
-    return _PowTensorScalar.apply(A, exponent)
+    if torch.is_grad_enabled() and (A.requires_grad):
+        return _PowTensorScalar.apply(A, exponent)
+    return _pow_tensor_scalar_raw(A, exponent)
 
 
 def pow_tensor_scalar_(A, exponent):
@@ -171,7 +175,9 @@ def pow_func_scalar_tensor(x, exponent):
 
 
 def pow_scalar(A, exponent):
-    return _PowScalarTensor.apply(A, exponent)
+    if torch.is_grad_enabled() and (exponent.requires_grad):
+        return _PowScalarTensor.apply(A, exponent)
+    return _pow_scalar_raw(A, exponent)
 
 
 def _pow_tensor_tensor_raw(A, exponent):
