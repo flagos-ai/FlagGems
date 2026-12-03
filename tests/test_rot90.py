@@ -50,12 +50,12 @@ def test_rot90(shape, dtype, k):
 
 
 @pytest.mark.rot90_backward
-@pytest.mark.parametrize("shape", ROT90_SHAPES_2D)
+@pytest.mark.parametrize("shape", ROT90_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("k", ROT90_K_VALUES)
 def test_rot90_backward(shape, dtype, k):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    out_shape = shape if k % 2 == 0 else (shape[1], shape[0])
+    out_shape = shape if k % 2 == 0 else (shape[1], shape[0], *shape[2:])
     grad = torch.randn(out_shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
     res_inp = inp.detach().requires_grad_()
@@ -112,13 +112,33 @@ def test_rot90_backward_noncontiguous(dtype):
 
 
 @pytest.mark.rot90_backward
-def test_rot90_backward_single_kernel():
+@pytest.mark.parametrize("shape,dims", [((3, 5, 7), (-1, 0)), ((257, 289), (0, 1))])
+@pytest.mark.parametrize("k", [1, 3])
+def test_rot90_backward_nondefault_axes_and_partial_tiles(shape, dims, k):
+    inp = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    expected = torch.rot90(ref_inp, k, dims)
+    output = flag_gems.rot90(inp, k, dims)
+    utils.gems_assert_equal(output, expected)
+
+    grad = torch.randn(expected.shape, device=flag_gems.device)
+    (ref_grad,) = torch.autograd.grad(expected, ref_inp, utils.to_reference(grad))
+    (result,) = torch.autograd.grad(output, inp, grad)
+    utils.gems_assert_equal(result, ref_grad)
+
+
+@pytest.mark.rot90_backward
+@pytest.mark.parametrize("transposed", [False, True])
+def test_rot90_backward_single_kernel(transposed):
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn(
         (64, 96), dtype=torch.float32, device=flag_gems.device, requires_grad=True
     )
-    grad = torch.randn((96, 64), dtype=torch.float32, device=flag_gems.device)
+    if transposed:
+        grad = torch.randn((64, 96), dtype=torch.float32, device=flag_gems.device).t()
+    else:
+        grad = torch.randn((96, 64), dtype=torch.float32, device=flag_gems.device)
     out = flag_gems.rot90(inp, 1, [0, 1])
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:

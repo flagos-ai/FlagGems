@@ -18487,6 +18487,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: rot90_backward
+  description: Computes the input gradient of rot90 by rotating the output
+    gradient in the opposite direction.
+  for:
+  - rot90
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: round
   description: Rounds elements of input to the nearest integer.
   for:
