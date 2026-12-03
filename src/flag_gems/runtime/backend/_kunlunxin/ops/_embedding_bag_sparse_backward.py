@@ -54,6 +54,10 @@ import triton.language as tl
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
+from .sparse_coo_tensor_with_dims_and_tensors import (  # noqa: E402
+    sparse_coo_tensor_with_dims_and_tensors,
+)
+
 logger = logging.getLogger(__name__)
 
 # Lanes per program.  The output is written with exactly one flat store, so the
@@ -199,8 +203,14 @@ def _embedding_bag_sparse_backward(
 
     if nnz == 0:
         sparse_indices = torch.empty((1, 0), device=device, dtype=torch.int64)
-        return torch.sparse_coo_tensor(
-            sparse_indices, values, (num_weights, D), device=device
+        return sparse_coo_tensor_with_dims_and_tensors(
+            1,
+            1,
+            (num_weights, D),
+            sparse_indices,
+            values,
+            dtype=grad_dtype,
+            device=device,
         ).coalesce()
 
     n = nnz * D
@@ -242,8 +252,14 @@ def _embedding_bag_sparse_backward(
     )
 
     sparse_indices = valid_indices.unsqueeze(0)
-    return torch.sparse_coo_tensor(
-        sparse_indices, values, (num_weights, D), device=device
+    return sparse_coo_tensor_with_dims_and_tensors(
+        1,
+        1,
+        (num_weights, D),
+        sparse_indices,
+        values,
+        dtype=grad_dtype,
+        device=device,
     )
 
 
