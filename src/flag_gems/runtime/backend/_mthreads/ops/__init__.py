@@ -21,7 +21,6 @@ from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
 from ._compute_linear_combination import _compute_linear_combination
-from ._conj import _conj
 from ._convolution_double_backward import _convolution_double_backward
 from ._convolution_mode import _convolution_mode
 from ._fake_quantize_learnable_per_tensor_affine import (
@@ -223,8 +222,6 @@ from .layernorm import layer_norm_backward
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
-from .lift_fresh import lift_fresh
-from .lift_out import lift_out
 from .linalg_cholesky import linalg_cholesky
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv_ex import linalg_inv_ex
@@ -283,7 +280,6 @@ from .repeat_interleave import (
 )
 from .replication_pad2d import replication_pad2d
 from .replication_pad3d_backward import replication_pad3d_backward
-from .resolve_conj import resolve_conj
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .round_ import round_
 from .scaled_grouped_mm import scaled_grouped_mm
@@ -335,7 +331,6 @@ __all__ = [
     "_adaptive_avg_pool3d_backward",
     "_amp_foreach_non_finite_check_and_unscale_",
     "_compute_linear_combination",
-    "_conj",
     "_convolution_double_backward",
     "_convolution_mode",
     "_embedding_bag",
@@ -555,8 +550,6 @@ __all__ = [
     "lcm_",
     "ldexp_",
     "ldl_factor_ex",
-    "lift_fresh",
-    "lift_out",
     "linalg_cholesky",
     "linalg_householder_product",
     "linalg_inv_ex",
@@ -624,7 +617,6 @@ __all__ = [
     "repeat_interleave_tensor",
     "replication_pad2d",
     "replication_pad3d_backward",
-    "resolve_conj",
     "rms_norm_w8a16_fp8",
     "round_",
     "scaled_grouped_mm",
@@ -697,9 +689,7 @@ if get_device_capability(current_device())[0] >= 3:
             "_upsample_bilinear2d_aa",
             "ldl_factor_ex",
             "_thnn_fused_lstm_cell_backward_impl",
-            "lift_out",
             "lcm_",
-            "lift_fresh",
             "addmv_",
             "ormqr",
             "cholesky_inverse",
@@ -736,8 +726,6 @@ if get_device_capability(current_device())[0] >= 3:
             "kthvalue",
             "lcm",
             "lcm_",
-            "lift_fresh",
-            "lift_out",
             "ldl_factor_ex",
             "log2_",
             "mvlgamma",

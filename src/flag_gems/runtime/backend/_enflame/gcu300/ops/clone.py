@@ -43,6 +43,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from .copy import copy_
+
 logger = logging.getLogger(__name__)
 
 # 4096 elements per tile keeps the per-CTA DMA request large enough to stay
@@ -152,13 +154,15 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
     # memory-format requests fall back to ``Tensor.copy_`` which handles
     # arbitrary strides natively.
     if inp.is_complex():
-        # Resolve lazy conjugate/negative bits so view_as_real reads the
-        # logical values (same pattern as detach_copy).
-        if inp.is_conj():
-            inp = inp.resolve_conj()
-        is_neg = getattr(inp, "is_neg", None)
-        if is_neg is not None and is_neg():
-            inp = inp.resolve_neg()
+        # ATen resolves lazy bits through clone. Materialize with copy_
+        # directly to avoid re-entering this override.
+        if inp.is_conj() or inp.is_neg():
+            out = (
+                _allocate_preserve_format(inp)
+                if memory_format == torch.preserve_format
+                else torch.empty_like(inp, memory_format=memory_format)
+            )
+            return copy_(out, inp)
 
         if memory_format == torch.preserve_format:
             out = _allocate_preserve_format(inp)

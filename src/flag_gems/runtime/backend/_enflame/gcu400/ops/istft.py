@@ -22,6 +22,8 @@ import triton.language as tl
 from flag_gems import runtime  # noqa: F401
 from flag_gems.utils import libentry
 
+from ..utils.conjugation import materialize_conjugate
+
 logger = logging.getLogger("flag_gems.istft")
 
 
@@ -130,7 +132,8 @@ def istft(
             f"got {input.dtype}"
         )
 
-    inp = torch.view_as_real(input.resolve_conj())
+    input = materialize_conjugate(input)
+    inp = torch.view_as_real(input)
     input_dim = inp.dim()
     n_frames = inp.shape[-2]
     fft_size = inp.shape[-3]
@@ -171,7 +174,7 @@ def istft(
 
     # Frame data as complex (channel, n_frames, fft_size); cuFFT requires
     # contiguous input.
-    frames = input.resolve_conj().transpose(-1, -2)  # (..., n_frames, fft_size)
+    frames = input.transpose(-1, -2)  # (..., n_frames, fft_size)
     if input_dim == 3:
         frames = frames.unsqueeze(0)
     channel = frames.shape[0]

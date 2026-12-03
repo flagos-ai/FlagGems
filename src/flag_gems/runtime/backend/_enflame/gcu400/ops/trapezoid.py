@@ -27,6 +27,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
+from ..utils.conjugation import materialize_conjugate
+
 logger = logging.getLogger(__name__)
 
 
@@ -726,8 +728,8 @@ class _TrapezoidX(torch.autograd.Function):
         # the FlagGems mul kernel (host-function convention: no native compute).
         grad_pair = gems_mul(grad_out.unsqueeze(dim), 0.5)
         if complex_case:
-            grad_lpr_b = gems_mul(grad_pair, dx.conj().resolve_conj())
-            grad_dx_b = gems_mul(grad_pair, lpr.conj().resolve_conj())
+            grad_lpr_b = gems_mul(grad_pair, materialize_conjugate(dx.conj()))
+            grad_dx_b = gems_mul(grad_pair, materialize_conjugate(lpr.conj()))
         else:
             grad_lpr_b = gems_mul(grad_pair, dx)
             grad_dx_b = gems_mul(grad_pair, lpr)

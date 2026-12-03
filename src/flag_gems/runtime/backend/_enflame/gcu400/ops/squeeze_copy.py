@@ -21,6 +21,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from ..utils.conjugation import materialize_conjugate
+
 logger = logging.getLogger(__name__)
 
 # Flat word-based copy tiers, mirroring the measured clone.py tuning for the
@@ -146,8 +148,7 @@ def squeeze_copy(x: torch.Tensor):
         # A raw word move would carry unmaterialized lazy bits through, so
         # resolve them first (metadata-only views), then copy the interleaved
         # (real, imag) pair tensor.
-        if src.is_conj():
-            src = src.resolve_conj()
+        src = materialize_conjugate(src)
         is_neg = getattr(src, "is_neg", None)
         if is_neg is not None and is_neg():
             src = src.resolve_neg()

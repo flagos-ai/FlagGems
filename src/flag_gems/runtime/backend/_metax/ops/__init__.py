@@ -170,7 +170,6 @@ from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
 from .lgamma_ import lgamma, lgamma_
-from .lift_fresh import lift_fresh
 from .linalg_cholesky import linalg_cholesky
 from .linalg_inv_ex import linalg_inv_ex
 from .linalg_ldl_factor import ldl_factor
@@ -237,7 +236,6 @@ from .renorm import renorm, renorm_
 from .repeat import repeat
 from .repeat_interleave import repeat_interleave_self_tensor
 from .replication_pad3d_backward import replication_pad3d_backward
-from .resolve_conj import resolve_conj
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .rnn_tanh import rnn_tanh
 from .router_gemm import router_gemm
@@ -479,7 +477,6 @@ __all__ = [
     "ldl_factor_ex",
     "lgamma",
     "lgamma_",
-    "lift_fresh",
     "linalg_cholesky",
     "linalg_inv_ex",
     "linalg_lstsq",
@@ -550,7 +547,6 @@ __all__ = [
     "repeat",
     "repeat_interleave_self_tensor",
     "replication_pad3d_backward",
-    "resolve_conj",
     "rms_norm_w8a16_fp8",
     "rnn_tanh",
     "router_gemm",

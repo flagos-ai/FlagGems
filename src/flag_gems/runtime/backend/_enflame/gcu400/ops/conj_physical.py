@@ -51,6 +51,7 @@ import flag_gems.ops
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from ..utils.conjugation import materialize_conjugate
 from .copy import copy_ as _flaggems_copy_
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ __all__ = ["conj_physical"]
 # Launch table retuned 2026-11-16 on the official core shapes for this kernel
 # (do_bench(median) w1000/r100, 3 interleaved same-window rounds per band;
 # band crossovers probed at 2^23/2^24/2^25 words -- twin family tiers must not
-# be copied wholesale, ops/resolve_conj.py keeps its own 2^21 boundary):
+# be copied wholesale, utils/conjugation.py keeps its own 2^21 boundary):
 #   n_words <= 16K:   B1024/nw4, 3.1us @512w, 3.3us @4Kw (multi-CTA launch
 #                     floor; B2048/B4096 same-window WITHIN-NOISE);
 #   16K < n < 2^24:   B8192/nw4, 7.3us @1M w, 27.2us @8.4M w, 48.8us @2^24 w
@@ -228,6 +229,8 @@ def conj_physical(input: torch.Tensor) -> torch.Tensor:
         return input
 
     if not _handle_locally(input):
+        if input.device.type == "gcu":
+            input = materialize_conjugate(input)
         return _GENERIC_CONJ_PHYSICAL(input)
 
     # Fold the lazy conj/neg bits into the kernel flags so the logical value

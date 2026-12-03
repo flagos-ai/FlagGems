@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
+"""Materialize lazy conjugate views for GCU400 operator internals."""
 
 import torch
 import triton
@@ -21,8 +21,6 @@ import triton.language as tl
 import flag_gems
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-
-logger = logging.getLogger(__name__)
 
 _MAX_LEAD_RANK = 5
 # Strided (non-contiguous) path keeps its own launch constants: the official
@@ -211,8 +209,7 @@ def _raw_int32_view(t: torch.Tensor, words: int) -> torch.Tensor:
     return view
 
 
-def resolve_conj(A: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME RESOLVE_CONJ")
+def materialize_conjugate(A: torch.Tensor) -> torch.Tensor:
     if not A.is_conj():
         # ATen semantics: resolve_conj on a tensor without the bit returns
         # the input itself, no copy.
@@ -255,13 +252,18 @@ def resolve_conj(A: torch.Tensor) -> torch.Tensor:
             )
         return out
 
-    # Non-contiguous (or beyond the int32 word domain): decompose each
-    # element's flat index over the input's dims/strides. Exotic high-rank
-    # views are densified first; contiguous() keeps the lazy bit on GCU and
-    # copies the raw stream (P21), so the flat pass below stays correct.
+    # Decompose each flat index over the input dimensions and strides. For
+    # high-rank inputs, pack a raw word view before launching the kernel.
     if A.dim() > _MAX_LEAD_RANK:
-        dense = A.contiguous()
-        src = _raw_int32_view(dense, words)
+        raw_strides = tuple(stride * words for stride in A.stride()) + (1,)
+        raw = torch.empty(0, dtype=torch.int32, device=A.device)
+        raw.set_(
+            A.untyped_storage(),
+            A.storage_offset() * words,
+            (*A.shape, words),
+            raw_strides,
+        )
+        src = raw.contiguous().view(-1)
         rank, dims, strides = 1, (n, 1, 1, 1, 1), (words, 0, 0, 0, 0)
     else:
         src = _raw_int32_view(A, words)

@@ -7,6 +7,22 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.clone
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="native CUDA conjugate materialization"
+)
+def test_native_resolve_conj_through_clone():
+    inp = torch.randn((4, 6), dtype=torch.complex64, device=flag_gems.device).T.conj()
+    expected = inp.resolve_conj()
+
+    with flag_gems.use_gems(include=["clone", "copy_"]):
+        actual = torch.resolve_conj(inp)
+
+    assert not actual.is_conj()
+    assert actual.stride() == expected.stride()
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.clone
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_clone(shape, dtype):

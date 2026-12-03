@@ -22,7 +22,6 @@ from . import accuracy_utils as utils
 
 @pytest.mark.conj
 @pytest.mark.parametrize("shape", [(256,), (32, 64), (2, 3, 4)])
-# conj only operates on complex dtypes (FLOAT_DTYPES/INT_DTYPES not applicable)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_conj(shape, dtype):
     # Create complex input
@@ -37,18 +36,18 @@ def test_conj(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
-@pytest.mark.underscore_conj
-@pytest.mark.parametrize("shape", [(256,), (32, 64), (2, 3, 4)])
-# _conj only operates on complex dtypes (FLOAT_DTYPES/INT_DTYPES not applicable)
-@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
-def test__conj(shape, dtype):
-    # Create complex input
-    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    inp = torch.complex(real, imag).to(dtype)
-    ref_inp = utils.to_reference(inp)
+@pytest.mark.conj
+@pytest.mark.parametrize("dtype", [torch.float32, *utils.COMPLEX_DTYPES])
+def test_conj_keeps_lazy_view(dtype):
+    inp = torch.empty((5, 7), dtype=dtype, device=flag_gems.device)[1:, ::2]
 
-    ref_out = torch._conj(ref_inp)
-    res_out = flag_gems._conj(inp)
+    with flag_gems.use_gems(include=["conj"]):
+        result = torch.ops.aten.conj.default(inp)
+        restored = torch.ops.aten.conj.default(result)
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    for view in (result, restored):
+        assert torch._C._is_alias_of(view, inp)
+        assert view.stride() == inp.stride()
+        assert view.storage_offset() == inp.storage_offset()
+    assert result.is_conj() == dtype.is_complex
+    assert not restored.is_conj()

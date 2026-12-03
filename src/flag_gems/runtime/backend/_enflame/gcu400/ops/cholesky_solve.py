@@ -22,6 +22,8 @@ import triton.language as tl
 from flag_gems.utils import libentry
 from flag_gems.utils.triton_lang_extension import program_id
 
+from ..utils.conjugation import materialize_conjugate
+
 logger = logging.getLogger(__name__)
 
 # gcu400 lowers ``tl.gather`` only for a single warp; with more warps the
@@ -3327,10 +3329,10 @@ def _cholesky_solve_complex(B, L, upper, batch_shape, N, nrhs, X=None):
             # Rare fallback for conjugated tensors without an unconjugated
             # base view. The materialized tensor already contains the logical
             # values, so factor loads must no longer conjugate them.
-            L = L.resolve_conj()
+            L = materialize_conjugate(L)
             input_storage_conj = False
     if B.is_conj():
-        B = B.resolve_conj()
+        B = materialize_conjugate(B)
 
     # Complex layout normalization mirrors the real path, with one additional
     # bit of metadata. For a column-major lower factor L, L.mT is a row-major
