@@ -92,6 +92,14 @@ def torch_has_aten_overload(operator, overload):
     return True
 
 
+if vendor_name in ("nvidia", "mthreads"):
+    from flag_gems.ops.quantile_pt2 import quantile_autograd as _quantile_autograd
+
+    _quantile_dispatch = ((f"Autograd{backend_info.dispatch_key}", _quantile_autograd),)
+else:
+    _quantile_dispatch = ()
+
+
 _FULL_CONFIG = (
     ("__and__.Scalar", and_scalar),
     ("__and__.Tensor", and_tensor),
@@ -2218,7 +2226,12 @@ _FULL_CONFIG = (
     ("put", put),
     ("put.out", put_out),
     ("put_", put_),
-    ("quantile", quantile),
+    ("quantile", quantile, None, _quantile_dispatch),
+    *(
+        (("quantile.scalar", quantile, None, _quantile_dispatch),)
+        if _quantile_dispatch and torch_has_aten_overload("quantile", "scalar")
+        else ()
+    ),
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
     ("quantize_per_tensor", quantize_per_tensor),

@@ -19,8 +19,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
+from flag_gems.ops.copy import copy_
+from flag_gems.ops.quantile import quantile as _common_quantile
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
+
+from .sort import sort_stable
 
 logger = logging.getLogger(__name__)
 
@@ -545,21 +550,14 @@ def quantile_q_validate_kernel(
     tl.store(status_ptr, any_bad)
 
 
-def _native_sort_rows(rows):
-    """Sort rows along the last dim via the native out= overload.
-
-    The python-registered flag_gems sort override covers torch.sort's functional
-    form but not its out= form; the out= form reaches the native mudnn radix
-    sort, which is an order of magnitude faster than the python radix sort on
-    this stack. (Same trick as _mthreads/ops/unique.py.)
-    """
-    values = torch.empty_like(rows)
-    indices = torch.empty(rows.shape, dtype=torch.int64, device=rows.device)
-    torch.sort(rows, dim=-1, out=(values, indices))
-    return values
+def _sort_rows(rows):
+    # Keep the fallback in FlagGems; native out= is not a Triton implementation.
+    return sort_stable(rows, stable=True, dim=-1)[0]
 
 
-def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
+def _quantile_specialized(
+    inp, q, dim=None, keepdim=False, interpolation="linear", out=None
+):
     logger.debug("GEMS_MTHREADS QUANTILE")
     assert torch.is_floating_point(inp)
     assert dim is None or isinstance(dim, int)
@@ -596,11 +594,7 @@ def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
             "higher",
             "nearest",
         ):
-            reduce_fn = torch.amin if q == 0.0 else torch.amax
-            if out is not None:
-                reduce_fn(inp, dim=dim, keepdim=keepdim, out=out)
-                return out
-            return reduce_fn(inp, dim=dim, keepdim=keepdim)
+            return _common_quantile(inp, q, dim, keepdim, interpolation, out)
         Q = 1
         q_t = torch.tensor([q], device=inp.device, dtype=inp.dtype)
     else:
@@ -664,7 +658,7 @@ def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
             TILE_N = _pick_tile(BLOCK_M)
             grid = (triton.cdiv(N, TILE_N),)
             inner_arg = N
-        src = inp if contig else inp.contiguous()
+        src = inp if contig else contiguous(inp)
         fused_q_validation = q_needs_validation and (
             grid[0] <= RESIDENT_FUSED_Q_VALIDATE_MAX_PROGRAMS
         )
@@ -703,7 +697,7 @@ def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
             raise RuntimeError("quantile() q values must be in the range [0, 1]")
     elif inp.dtype == torch.float32 and _use_radix_select(M, N, Q, interpolation):
         # ---- large-M radix selection: no sort, no indices, no transpose ----
-        src = inp if contig else inp.contiguous()
+        src = inp if contig else contiguous(inp)
         ranks_per_q = 2 if interpolation in ("linear", "midpoint") else 1
         rank_values = torch.empty(
             (N, Q * ranks_per_q), dtype=inp.dtype, device=inp.device
@@ -744,7 +738,7 @@ def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
                 num_warps=4,
             )
     else:
-        # ---- large-M fallback: native sort + gather/interp ----
+        # ---- large-M fallback: shared Triton sort + gather/interp ----
         BLOCK_Q = triton.next_power_of_2(max(Q, 1))
         if q_needs_validation:
             status = torch.empty(1, dtype=torch.int32, device=inp.device)
@@ -755,10 +749,10 @@ def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
         # The sort needs rows contiguous along the reduction dim; materialize
         # only here (movedim is metadata-only; contiguous is one copy).
         if dim == inp.ndim - 1:
-            rows = inp if contig else inp.contiguous()
+            rows = inp if contig else contiguous(inp)
         else:
-            rows = torch.movedim(inp, dim, -1).contiguous()
-        sorted_vals = _native_sort_rows(rows)
+            rows = contiguous(torch.movedim(inp, dim, -1))
+        sorted_vals = _sort_rows(rows)
         TILE_N = 32
         grid = (triton.cdiv(N, TILE_N),)
         with torch_device_fn.device(inp.device):
@@ -796,6 +790,33 @@ def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
     if out is not None:
         if tuple(out.shape) != tuple(output.shape):
             out.resize_(output.shape)
-        out.copy_(output)
+        copy_(out, output)
         return out
     return output
+
+
+def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
+    if out is None and torch.compiler.is_compiling():
+        from flag_gems.ops.quantile_pt2 import quantile_compiled
+
+        return quantile_compiled(inp, q, dim, keepdim, interpolation)
+    logger.debug("GEMS_MTHREADS QUANTILE")
+    # The measured resident/radix kernels implement scalar fp32 quantiles.
+    # Share vector-q, dtype, shape and out contracts without a host q readback.
+    if (
+        not isinstance(q, float)
+        or q in (0.0, 1.0)
+        or inp.dtype != torch.float32
+        or not inp.ndim
+        or not inp.numel()
+        or dim is None
+        or out is not None
+        or not isinstance(dim, int)
+        or dim < -inp.ndim
+        or dim >= inp.ndim
+        or interpolation not in INTERPOLATION_METHOD
+    ):
+        return _common_quantile(inp, q, dim, keepdim, interpolation, out)
+    if inp.shape[dim] > 1 << 24:
+        return _common_quantile(inp, q, dim, keepdim, interpolation, out)
+    return _quantile_specialized(inp, q, dim, keepdim, interpolation, out)
