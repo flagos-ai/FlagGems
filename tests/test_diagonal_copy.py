@@ -282,7 +282,9 @@ def test_diagonal_copy_broadcast(shapes, dtype, offset):
 
 
 @pytest.mark.diagonal_copy
-@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dispatch coverage")
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend dispatch coverage"
+)
 @pytest.mark.parametrize("offset", [-2, 1, 100])
 def test_diagonal_copy_ascend_strided_dispatch(offset, caplog):
     host = torch.arange(4 * 6 * 11, dtype=torch.float32).reshape(4, 6, 11)

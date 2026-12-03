@@ -34,30 +34,33 @@ def _copy_diagonal_value(value):
     return value
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["size", "shape", "strides", "start"])
 def _diagonal_copy_kernel(
     src,
     dst,
-    N: tl.constexpr,
-    SIZES: tl.constexpr,
-    STRIDES: tl.constexpr,
-    START: tl.constexpr,
+    size,
+    shape,
+    strides,
+    start,
     WIDE_INDEX: tl.constexpr,
+    NEGATIVE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    for block in range(tl.program_id(0), tl.cdiv(N, BLOCK), tl.num_programs(0)):
+    for block in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
         if WIDE_INDEX:
             block = block.to(tl.int64)
         linear = block * BLOCK + tl.arange(0, BLOCK)
-        valid = linear < N
+        valid = linear < size
         remaining = tl.where(valid, linear, 0)
-        source = tl.full((BLOCK,), START, tl.int64 if WIDE_INDEX else tl.int32)
-        for axis in tl.static_range(len(SIZES) - 1, 0, -1):
-            source += (remaining % SIZES[axis]) * STRIDES[axis]
-            remaining = remaining // SIZES[axis]
-        source += remaining * STRIDES[0]
+        source = remaining * 0 + start
+        for axis in tl.static_range(len(shape) - 1, 0, -1):
+            source += (remaining % shape[axis]) * strides[axis]
+            remaining = remaining // shape[axis]
+        source += remaining * strides[0]
 
         values = tl.load(src + source, valid, other=0)
+        if NEGATIVE:
+            values = -values
         tl.store(dst + linear, values, valid)
 
 
@@ -104,15 +107,25 @@ def diagonal_copy(
     block = 128
     # The padded last block also participates in offset arithmetic.
     wide_index = max(size + block, last_source) >= 2**31
-    if self.element_size() == 1 or wide_index:
-        # Byte operands with non-unit strides can be misread by the Ascend
-        # pointwise code generator. Explicit offsets also cover large views.
+    negative = self.is_neg()
+    element_size = self.element_size()
+    if (
+        rank == 3
+        and min(dim1, dim2) == 1
+        and not offset
+        and self.is_contiguous()
+        and element_size in (2, 4)
+        and length * element_size % 32 == 0
+        and not (wide_index or negative)
+    ):
+        source = StridedBuffer(self, shape=shape, strides=copy_strides)
+        _copy_diagonal_value.instantiate(2)(source, out0=output)
+    else:
+        # Interleaved and byte-strided views need explicit address calculation
+        # on Ascend to avoid codegen assumptions about the input layout.
         grid = (min(triton.cdiv(size, block), _MAX_GRID),)
         with torch_device_fn.device(self.device):
             _diagonal_copy_kernel[grid](
-                self, output, size, shape, copy_strides, start, wide_index, block
+                self, output, size, shape, copy_strides, start, wide_index, negative, block
             )
-    else:
-        source = StridedBuffer(self, shape=shape, strides=copy_strides, offset=start)
-        _copy_diagonal_value.instantiate(len(shape))(source, out0=output)
     return output
