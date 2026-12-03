@@ -134,7 +134,6 @@ def test_convolution_mode_3d(input_shape, weight_shape, groups, padding, dtype, 
 
 
 @pytest.mark.convolution_mode
-@pytest.mark.underscore_convolution_mode
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_convolution_mode_invalid_padding(dtype):
     torch.manual_seed(0)
@@ -145,7 +144,6 @@ def test_convolution_mode_invalid_padding(dtype):
 
 
 @pytest.mark.convolution_mode
-@pytest.mark.underscore_convolution_mode
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_convolution_mode_same_strided_raises(dtype):
     torch.manual_seed(0)
