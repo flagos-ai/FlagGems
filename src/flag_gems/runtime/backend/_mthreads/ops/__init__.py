@@ -16,6 +16,8 @@ import importlib.util
 
 from torch_musa import current_device, get_device_capability
 
+import os as _os
+
 from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
@@ -781,3 +783,10 @@ if _HAS_TENSOR_DESCRIPTOR:
     from .scaled_mm import scaled_mm, scaled_mm_out  # noqa: F401
 
     __all__.extend(["scaled_mm", "scaled_mm_out"])
+
+
+if _os.getenv("FLAG_GEMS_BF16_STABLE_SORT") == "1":
+    from .bf16_sort import sort_stable  # noqa: F401, F811
+
+    if "sort_stable" not in __all__:
+        __all__.append("sort_stable")
