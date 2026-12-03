@@ -5,12 +5,17 @@ import torch
 
 import flag_gems
 
-from . import base
+from .generated_operator_utils import OperatorBenchmark
 
 
-class ForeachCopyAuditBenchmark(base.GenericBenchmark):
-    def set_more_shapes(self):
-        self.shapes = [(16, 257), (17, 4097), (32, 65536)]
+class ForeachCopyAuditBenchmark(OperatorBenchmark):
+    DEFAULT_SHAPES = [(16, 257), (17, 4097), (32, 65536)]
+    DEFAULT_SHAPE_DESC = "count, length"
+
+    def set_shapes(self, shape_file_path=None, *, default_shapes=None):
+        if default_shapes is None:
+            default_shapes = self.DEFAULT_SHAPES
+        super().set_shapes(shape_file_path, default_shapes=default_shapes)
 
 
 def inputs(shape, dtype, device):
