@@ -19561,6 +19561,18 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: sgn_backward
+  description: Computes the gradient of sgn through the forward operator's autograd.
+  for:
+  - sgn
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: sgn_out
   description: 'Writes the element-wise sign of the input tensor to the `out` tensor.
 
