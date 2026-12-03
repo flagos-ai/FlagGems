@@ -25,8 +25,6 @@ from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
-from .mm import _blockified
-
 logger = logging.getLogger(__name__)
 
 
@@ -222,7 +220,7 @@ def bmm(A, B):
         batch,
     )
 
-    with torch_device_fn.device(A.device), _blockified():
+    with torch_device_fn.device(A.device):
         bmm_kernel[grid_fn](
             A,
             B,
@@ -394,29 +392,28 @@ def _launch_tiled_gemm(a, b, out, tile, bias=None):
     )
     grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn) * split, batch)
     with torch_device_fn.device(a.device):
-        with _blockified():
-            _tiled_gemm_kernel[grid](
-                a,
-                b,
-                bias_arg,
-                out,
-                partial,
-                batch,
-                m,
-                n,
-                k,
-                not b.is_contiguous(),
-                bias is not None,
-                bm,
-                bn,
-                bk,
-                split,
-                hint,
-                multibuffer=True,
-                unit_flag=True,
-                sync_solver=False,
-                enable_auto_blockify=True,
-            )
+        _tiled_gemm_kernel[grid](
+            a,
+            b,
+            bias_arg,
+            out,
+            partial,
+            batch,
+            m,
+            n,
+            k,
+            not b.is_contiguous(),
+            bias is not None,
+            bm,
+            bn,
+            bk,
+            split,
+            hint,
+            multibuffer=True,
+            unit_flag=True,
+            sync_solver=False,
+            enable_auto_blockify=True,
+        )
         if split > 1:
             _finish_split_gemm[(triton.cdiv(total, 256),)](
                 partial, bias_arg, out, total, split, 256, bias is not None

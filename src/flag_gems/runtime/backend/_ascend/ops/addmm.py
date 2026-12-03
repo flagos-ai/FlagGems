@@ -33,7 +33,7 @@ from .bmm import (
     _use_narrow_pack,
     _use_nt_gemm,
 )
-from .mm import _blockified, _mm_pack_wide_panels_kernel
+from .mm import _mm_pack_wide_panels_kernel
 
 logger = logging.getLogger(__name__)
 _WIDE_ADDMM_PACK_BYTES = 64 * 1024 * 1024
@@ -363,12 +363,21 @@ def _launch_wide_addmm(a, b, bias, out):
         panels, _WIDE_ADDMM_PACK_BYTES // (k * bn * b.element_size())
     )
     packed = torch.empty((panels_per_group, k, bn), device=b.device, dtype=b.dtype)
-    with torch_device_fn.device(a.device), _blockified():
+    with torch_device_fn.device(a.device):
         # Pack and consume each group on the same stream before reusing storage.
         for panel_start in range(0, panels, panels_per_group):
             count = min(panels_per_group, panels - panel_start)
             _mm_pack_wide_panels_kernel[(count * (k // pack_bk),)](
-                b, packed, n, k, bn, pack_bk, panel_start, count, multibuffer=False
+                b,
+                packed,
+                n,
+                k,
+                bn,
+                pack_bk,
+                panel_start,
+                count,
+                multibuffer=False,
+                enable_auto_blockify=True,
             )
             _addmm_wide_panel_kernel[(triton.cdiv(m, bm) * count,)](
                 a,
@@ -386,6 +395,7 @@ def _launch_wide_addmm(a, b, bias, out):
                 multibuffer=True,
                 unit_flag=True,
                 sync_solver=False,
+                enable_auto_blockify=True,
             )
     return out
 
@@ -482,7 +492,7 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
     ):
         partial = torch.empty((M, N), dtype=torch.float32, device=mat1.device)
         bm = 64 if N < 512 else 256
-        with torch_device_fn.device(mat1.device), _blockified():
+        with torch_device_fn.device(mat1.device):
             _addmm_small_mm[(triton.cdiv(M, bm) * triton.cdiv(N, 128),)](
                 mat1,
                 mat2,
@@ -549,7 +559,7 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
         META.get("SPLIT_K", 1),
     )
-    with torch_device_fn.device(mat1.device), _blockified():
+    with torch_device_fn.device(mat1.device):
         addmm_kernel[grid](
             mat1,
             mat2,
