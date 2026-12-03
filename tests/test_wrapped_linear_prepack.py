@@ -26,6 +26,10 @@ from flag_gems.ops._wrapped_linear_prepack import (
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+if IS_KUNLUNXIN:
+    _wrapped_linear_prepack = flag_gems._wrapped_linear_prepack  # noqa: F811
+
 SHAPES = [(4, 8)] if cfg.QUICK_MODE else [(0, 7), (5, 0), (4, 8), (33, 65), (128, 256)]
 
 
