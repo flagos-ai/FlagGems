@@ -267,8 +267,8 @@ jobs:
   # individual jobs) as the required status check in branch protection
   # rules, otherwise skipped jobs block merges forever.
   unittest-required:
-    # cpu-runner is an already-running container; no container: image needed.
-    runs-on: cpu-runner
+    # This gate only reads dependency metadata; do not queue behind device runners.
+    runs-on: ubuntu-latest
     needs:
       - preprocess
       - cpp-op

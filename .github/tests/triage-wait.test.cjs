@@ -67,3 +67,24 @@ test("does not accept a skipped triage job from a failed collector", async () =>
   const result = await execute([[valid]], "tests/test_add.py", "skipped");
   assert.match(result.failures[0], /job=skipped/);
 });
+
+
+const {spawnSync} = require("node:child_process");
+const gate = yaml.split("  unittest-required:\n")[1];
+const gateScript = gate.split("        run: |\n")[1].split("\n").map(line => line.slice(10)).join("\n");
+function aggregate(needs) {
+  const source = gateScript.replaceAll("${{ toJSON(needs) }}", JSON.stringify(needs));
+  return spawnSync("bash", ["-e", "-c", source], {encoding: "utf8"});
+}
+test("metadata gate uses a hosted runner and always checks dependency failures", () => {
+  assert.match(gate, /runs-on: ubuntu-latest/);
+  assert.match(gate, /if: always\(\)/);
+});
+test("metadata gate accepts success and skipped dependencies", () => {
+  assert.equal(aggregate({a: {result: "success"}, b: {result: "skipped"}}).status, 0);
+});
+test("metadata gate rejects failure and cancellation", () => {
+  for (const result of ["failure", "cancelled"]) {
+    assert.notEqual(aggregate({a: {result: "success"}, b: {result}}).status, 0);
+  }
+});
