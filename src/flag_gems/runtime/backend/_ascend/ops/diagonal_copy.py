@@ -55,8 +55,9 @@ def _diagonal_copy_kernel(
     start,
     WIDE_INDEX: tl.constexpr,
     NEGATIVE: tl.constexpr,
-    CONJUGATE: tl.constexpr,
-    SIGN_BIT: tl.constexpr,
+    STORAGE_WORDS: tl.constexpr,
+    SIGN_WORDS: tl.constexpr,
+    SIGN_SHIFT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     for block in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
@@ -72,13 +73,10 @@ def _diagonal_copy_kernel(
         source += remaining * strides[0]
 
         values = tl.load(src + source, valid, other=0)
-        if SIGN_BIT:
-            if CONJUGATE:
-                # Complex storage has the real component in even lanes.
-                flip = (linear % 2 == 0) if NEGATIVE else (linear % 2 != 0)
-                values = tl.where(flip, values ^ SIGN_BIT, values)
-            elif NEGATIVE:
-                values ^= SIGN_BIT
+        if SIGN_WORDS:
+            # The high word of each floating component holds its sign bit.
+            flip = (SIGN_WORDS >> (linear % STORAGE_WORDS).to(tl.int32)) & 1
+            values ^= (flip << SIGN_SHIFT).to(values.dtype)
         elif NEGATIVE:
             values = -values
         tl.store(dst + linear, values, valid)
@@ -154,24 +152,35 @@ def diagonal_copy(
     # Interleaved and byte-strided views need explicit address calculation on
     # Ascend to avoid codegen assumptions about the input layout.
     src, dst = self, output
-    sign_bit = 0
-    conjugate = False
-    if complex_input or self.dtype == torch.float64:
-        # Triton on Ascend can copy these bit patterns through integer
-        # pointers, independently of its FP64 and complex arithmetic support.
-        if complex_input:
-            element_size //= 2
-            shape += (2,)
-            copy_strides = tuple(stride * 2 for stride in copy_strides) + (1,)
-            start *= 2
-            size *= 2
-            last_source = last_source * 2 + 1
+    storage_words, sign_words, sign_shift = 1, 0, 0
+    if (
+        complex_input
+        or self.dtype == torch.float64
+        or (element_size == 1 and self.dtype.is_floating_point)
+    ):
+        # Address storage words directly. This supports copy-only dtypes
+        # without relying on the device to implement their arithmetic.
+        component_size = element_size // 2 if complex_input else element_size
+        word_size = min(component_size, 4)
+        storage_words = element_size // word_size
+        storage_dtype = {1: torch.int8, 2: torch.int16, 4: torch.int32}[word_size]
+        if storage_words > 1:
+            shape += (storage_words,)
+            copy_strides = tuple(stride * storage_words for stride in copy_strides) + (
+                1,
+            )
+            start *= storage_words
+            size *= storage_words
+            last_source = (last_source + 1) * storage_words - 1
             wide_index = max(size + block, last_source) >= 2**31
-            conjugate = self.is_conj()
-        storage_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[element_size]
+        if negative:
+            sign_words |= 1 << (component_size // word_size - 1)
+        if complex_input and negative != self.is_conj():
+            sign_words |= 1 << (storage_words - 1)
+        sign_shift = word_size * 8 - 1
+        negative = False
         src = StridedBuffer(self, dtype=storage_dtype)
         dst = StridedBuffer(output, dtype=storage_dtype)
-        sign_bit = -(1 << (element_size * 8 - 1))
 
     grid = (min(triton.cdiv(size, block), _COPY_CONFIG.max_grid_size[0]),)
     with torch_device_fn.device(self.device):
@@ -184,8 +193,9 @@ def diagonal_copy(
             start,
             wide_index,
             negative,
-            conjugate,
-            sign_bit,
+            storage_words,
+            sign_words,
+            sign_shift,
             block,
         )
     return output
