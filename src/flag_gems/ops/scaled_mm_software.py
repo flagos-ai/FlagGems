@@ -22,7 +22,8 @@ _SOFTWARE_TARGETS = {
     "metax": ("ops",),
     "nvidia": ("ampere", "ops"),
     "thead": ("ops",),
-    "tsingmicro": ("tx81", "ops"),
+    # Keep packed FP8 usable with the pinned compiler's TX81 support.
+    "tsingmicro": ("tx81",),
 }
 
 
