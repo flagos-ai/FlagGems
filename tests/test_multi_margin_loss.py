@@ -132,22 +132,30 @@ def test_multi_margin_loss(shape, dtype, p, reduction, use_weight):
 @pytest.mark.parametrize("reduction", [0, 1, 2])
 @pytest.mark.parametrize("use_weight", [False, True])
 def test_multi_margin_loss_backward(shape, dtype, p, reduction, use_weight):
-    if flag_gems.vendor_name == "nvidia" and shape == (4, 65) and not utils.TO_CPU:
-        pytest.skip(
-            "CUDA native float64 backward is incorrect for 65 classes; CPU reference remains covered"
-        )
     input, target, weight = _make_case(shape, dtype, use_weight)
     margin = 0.7
     output_shape = (shape[0],) if len(shape) == 2 and reduction == 0 else ()
     grad_output = torch.randn(output_shape, dtype=dtype, device=flag_gems.device)
 
+    # The native CUDA FP64 backward has been observed to disagree with the CPU
+    # result for 65 classes. Keep the case covered instead of skipping it, by
+    # computing this reference on CPU in FP64 (the same path --ref cpu uses).
+    cpu_reference = (
+        flag_gems.vendor_name == "nvidia" and shape == (4, 65) and not utils.TO_CPU
+    )
+
+    def _reference_tensor(value, upcast=False):
+        if cpu_reference and value is not None:
+            value = value.detach().cpu()
+        return utils.to_reference(value, upcast)
+
     ref = torch.ops.aten.multi_margin_loss_backward(
-        utils.to_reference(grad_output, True),
-        utils.to_reference(input, True),
-        utils.to_reference(target),
+        _reference_tensor(grad_output, True),
+        _reference_tensor(input, True),
+        _reference_tensor(target),
         p,
         margin,
-        utils.to_reference(weight, True),
+        _reference_tensor(weight, True),
         reduction,
     )
     result = flag_gems.multi_margin_loss_backward(
