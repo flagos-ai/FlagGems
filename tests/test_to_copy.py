@@ -62,6 +62,24 @@ def test_to_copy_backward(shape, src_dtype, dst_dtype):
 @pytest.mark.to_copy_backward
 @_NVIDIA_ONLY
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("transposed", [False, True])
+def test_to_copy_backward_same_dtype_reuses_gradient(dtype, transposed):
+    grad = torch.randn((11, 7), dtype=dtype, device=flag_gems.device)
+    if transposed:
+        grad = grad.t()
+    inp = torch.empty_like(grad).requires_grad_()
+
+    (expected,) = torch.autograd.grad(torch.ops.aten._to_copy(inp), inp, grad)
+    (result,) = torch.autograd.grad(flag_gems.to_copy(inp), inp, grad)
+
+    assert flag_gems.to_copy_backward(grad, dtype) is grad
+    assert result.data_ptr() == expected.data_ptr() == grad.data_ptr()
+    assert result.stride() == expected.stride() == grad.stride()
+
+
+@pytest.mark.to_copy_backward
+@_NVIDIA_ONLY
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_to_copy_backward_registered_dispatch(dtype):
     if utils.TO_CPU:
         pytest.skip("Triton backward suite; skipped under --ref=cpu")

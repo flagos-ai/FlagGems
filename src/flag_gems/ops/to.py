@@ -101,6 +101,10 @@ def to_copy_backward(grad_output: torch.Tensor, input_dtype: torch.dtype):
     if not input_dtype.is_floating_point:
         raise TypeError("to_copy_backward: input_dtype must be floating point")
 
+    # ATen's backward uses to(copy=False), so a matching dtype reuses the gradient.
+    if grad_output.dtype == input_dtype:
+        return grad_output
+
     grad_output = grad_output.contiguous()
     grad_input = torch.empty_like(
         grad_output,
