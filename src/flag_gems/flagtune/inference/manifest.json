@@ -22,6 +22,10 @@
         "1.1.2": {
           "sha256": "ef59c1b84521c7355e240d6104ac53a70bcf5c4e65a5a2a4ca959c400102f252",
           "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-metax-c550_v1.1.2.tar.gz"
+        },
+        "1.1.4": {
+          "sha256": "5b0882b7e9d15fed42281579fb11fc47657ffa295ac187e09affd3704b0a2958",
+          "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-metax-c550_v1.1.4.tar.gz"
         }
       }
     },
