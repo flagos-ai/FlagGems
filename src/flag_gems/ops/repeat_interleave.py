@@ -12,152 +12,199 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import importlib.util
 import logging
 
 import torch
 import triton
-from triton import language as tl
+import triton.language as tl
 
-from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
-from flag_gems.utils.shape_utils import c_contiguous_stride
-from flag_gems.utils.tensor_wrapper import StridedBuffer
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
+from flag_gems.utils.code_cache import code_cache_dir
+from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.indexing_kernels import copy_strided
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(num_inputs=1, promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def copy_func(x):
-    return x
+@libentry()
+@triton.jit(debug=True, do_not_specialize=["count", "total"])
+def _validate_repeats(repeats, prefix, count, total, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    active = i < count
+    value = tl.load(repeats + i, active, 0)
+    tl.device_assert((~active) | (value >= 0), "repeats must be non-negative")
+    actual = tl.load(prefix + count - 1)
+    tl.device_assert(
+        actual == total, "repeat_interleave output_size does not match repeats"
+    )
+
+
+@functools.lru_cache(maxsize=128)
+def _repeat_kernel(rank, dim, kind):
+    code = IndentedBuffer()
+    code.writeline("import triton")
+    code.writeline("import triton.language as tl")
+    code.writeline("from flag_gems.utils import libentry")
+    params = (
+        ["n", "count", "factor"]
+        + [f"s{d}" for d in range(rank)]
+        + [f"st{d}" for d in range(rank)]
+    )
+    code.writeline("@libentry()")
+    code.writeline(f"@triton.jit(do_not_specialize={params!r})")
+    signature = (
+        ["inp", "prefix", "out"]
+        + [f"{p}: tl.int64" for p in params]
+        + ["BLOCK: tl.constexpr"]
+    )
+    code.writeline(f"def kernel({', '.join(signature)}):")
+    with code.indent():
+        code.writeline("start = tl.program_id(0).to(tl.int64) * BLOCK")
+        code.writeline("step = tl.num_programs(0).to(tl.int64) * BLOCK")
+        code.writeline("for offset in range(start, n, step):")
+        with code.indent():
+            code.writeline("i = offset + tl.arange(0, BLOCK).to(tl.int64)")
+            code.writeline("active = i < n")
+            code.writeline("rem = i")
+            for d in reversed(range(rank)):
+                code.writeline(f"c{d} = rem % s{d}")
+                code.writeline(f"rem = rem // s{d}")
+            if kind == "uniform":
+                code.writeline(f"selected = c{dim} // factor")
+            else:
+                code.writeline("low = tl.full((BLOCK,), 0, tl.int64)")
+                code.writeline("high = tl.full((BLOCK,), count, tl.int64)")
+                code.writeline(
+                    "while tl.sum(((low < high) & active).to(tl.int32), 0) > 0:"
+                )
+                with code.indent():
+                    code.writeline("mid = (low + high) // 2")
+                    code.writeline("search = active & (low < high)")
+                    code.writeline(
+                        "end = tl.load(prefix + mid, search & (mid < count), 0)"
+                    )
+                    code.writeline(f"advance = end <= c{dim}")
+                    code.writeline("low = tl.where(search & advance, mid + 1, low)")
+                    code.writeline("high = tl.where(search & (~advance), mid, high)")
+                code.writeline("selected = low")
+            if kind == "indices":
+                code.writeline("value = selected")
+            else:
+                parts = [
+                    f"{'selected' if d == dim else 'c' + str(d)} * st{d}"
+                    for d in range(rank)
+                ]
+                code.writeline(f"source_offset = {' + '.join(parts)}")
+                code.writeline("value = tl.load(inp + source_offset, active, 0)")
+            code.writeline("tl.store(out + i, value, active)")
+    key = f"{rank}_{dim}_{kind}"
+    path = code_cache_dir() / f"repeat_interleave_v1_{key}.py"
+    write_atomic(path, code.getvalue())
+    spec = importlib.util.spec_from_file_location(f"repeat_interleave_v1_{key}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.kernel
+
+
+def _launch(inp, prefix, out, dim, count, factor=1, kind="tensor"):
+    if out.numel():
+        kernel = _repeat_kernel(out.ndim, dim, kind)
+        with torch_device_fn.device(out.device):
+            kernel[(min(triton.cdiv(out.numel(), 256), 65535),)](
+                inp,
+                prefix,
+                out,
+                out.numel(),
+                count,
+                factor,
+                *out.shape,
+                *(inp.stride() if kind != "indices" else [1]),
+                BLOCK=256,
+            )
+    return out
+
+
+def _input_dim(inp, dim):
+    if inp.ndim == 0:
+        inp = inp.reshape(1)
+    if dim is None:
+        if not inp.is_contiguous():
+            flat = torch.empty(inp.numel(), dtype=inp.dtype, device=inp.device)
+            copy_strided(inp, flat.view(inp.shape))
+            inp = flat
+        else:
+            inp = inp.view(-1)
+        dim = 0
+    if not -inp.ndim <= dim < inp.ndim:
+        raise IndexError("repeat_interleave dimension out of range")
+    return inp, dim % inp.ndim
+
+
+def _prefix(repeats, output_size):
+    from flag_gems.ops.cumsum import cumsum
+
+    if repeats.dtype not in (torch.int32, torch.int64):
+        raise RuntimeError("repeats must have int32 or int64 dtype")
+    dense = torch.empty(repeats.shape, dtype=repeats.dtype, device=repeats.device)
+    copy_strided(repeats, dense)
+    if dense.numel() == 0:
+        if output_size not in (None, 0):
+            raise RuntimeError(
+                "repeat_interleave output_size does not match empty repeats"
+            )
+        return dense, 0
+    prefix = cumsum(dense, dim=0, dtype=torch.int64)
+    # Dynamic output shape requires a readback only when the caller omitted it.
+    total = int(prefix[-1].item()) if output_size is None else output_size
+    if total < 0:
+        raise RuntimeError("repeat_interleave output_size must be non-negative")
+    with torch_device_fn.device(repeats.device):
+        _validate_repeats[(triton.cdiv(dense.numel(), 256),)](
+            dense, prefix, dense.numel(), total, BLOCK=256
+        )
+    return prefix, total
 
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_INT")
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-    inp_shape = list(inp.shape)
-    inp_stride = list(inp.stride())
-    output_shape = list(inp.shape)
-
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    output_shape[dim] *= repeats
-
-    if output_size is not None and output_size != output_shape[dim]:
-        raise RuntimeError(
-            "repeat_interleave: Invalid output_size, expected {} but got {}".format(
-                output_shape[dim], output_size
-            )
-        )
-
-    output = torch.empty(output_shape, dtype=inp.dtype, device=inp.device)
-
-    if repeats == 0:
-        return output
-
-    in_view_stride = inp_stride[: dim + 1] + [0] + inp_stride[dim + 1 :]
-    out_view_shape = inp_shape[: dim + 1] + [repeats] + inp_shape[dim + 1 :]
-    out_view_stride = c_contiguous_stride(out_view_shape)
-
-    in_view = StridedBuffer(inp, out_view_shape, in_view_stride)
-    out_view = StridedBuffer(output, out_view_shape, out_view_stride)
-    ndim = len(out_view_shape)
-    copy_func.instantiate(ndim)(in_view, out0=out_view)
-    return output
-
-
-@triton.jit
-def repeat_interleave_tensor_kernel(
-    repeats_ptr, cumsum_ptr, out_ptr, size, BLOCK_SIZE: tl.constexpr
-):
-    pid = ext.program_id(0)
-    mask = pid < size
-    cumsum = tl.load(cumsum_ptr + pid, mask, other=0)
-    repeats = tl.load(repeats_ptr + pid, mask, other=0)
-    out_offset = cumsum - repeats
-
-    tl.device_assert(repeats >= 0, "repeats can not be negative")
-
-    out_ptr += out_offset
-    for start_k in range(0, repeats, BLOCK_SIZE):
-        offsets_k = start_k + tl.arange(0, BLOCK_SIZE)
-        mask_k = offsets_k < repeats
-        tl.store(out_ptr + offsets_k, pid, mask=mask_k)
+    inp, dim = _input_dim(inp, dim)
+    if repeats < 0:
+        raise RuntimeError("repeats must be non-negative")
+    shape = list(inp.shape)
+    shape[dim] *= repeats
+    if output_size is not None and output_size != shape[dim]:
+        raise RuntimeError("repeat_interleave output_size does not match repeats")
+    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    return _launch(inp, inp, out, dim, inp.shape[dim], repeats, "uniform")
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_TENSOR")
-
-    assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
-    repeats = repeats.contiguous()
-    cumsum = repeats.cumsum(axis=0)
-    result_size = cumsum[-1].item()
-
-    assert result_size >= 0, "repeats can not be negative"
-
-    out = torch.empty((result_size,), dtype=repeats.dtype, device=repeats.device)
-    size = repeats.size(0)
-
-    grid = (size,)
-    BLOCK_SIZE = 32
-    repeat_interleave_tensor_kernel[grid](
-        repeats,
-        cumsum,
-        out,
-        size,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=1,
-    )
-    return out
+    if repeats.ndim != 1:
+        raise RuntimeError("repeat_interleave expects a one-dimensional repeats tensor")
+    prefix, total = _prefix(repeats, output_size)
+    out = torch.empty((total,), dtype=repeats.dtype, device=repeats.device)
+    return _launch(repeats, prefix, out, 0, repeats.numel(), kind="indices")
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_TENSOR")
-
-    if repeats.numel() == 0:
-        return inp.clone()
-
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-
-    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
-    elif repeats.ndim > 1:
-        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
-
-    inp_shape = list(inp.shape)
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got \
-                repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
-
-    indices = repeat_interleave_tensor(repeats)
-    res = torch.index_select(inp, dim, indices)
-
-    return res
+    inp, dim = _input_dim(inp, dim)
+    if repeats.ndim > 1:
+        raise RuntimeError("repeats must be a scalar or vector")
+    if repeats.device != inp.device:
+        if repeats.device.type != "cpu":
+            raise RuntimeError("repeats must be on CPU or the input device")
+        repeats = repeats.to(device=inp.device)
+    if repeats.numel() == 1:
+        repeats = repeats.reshape(1).expand(inp.shape[dim])
+    elif repeats.numel() != inp.shape[dim]:
+        raise RuntimeError("repeats length must match the input dimension")
+    prefix, total = _prefix(repeats, output_size)
+    shape = list(inp.shape)
+    shape[dim] = total
+    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    return _launch(inp, prefix, out, dim, inp.shape[dim])

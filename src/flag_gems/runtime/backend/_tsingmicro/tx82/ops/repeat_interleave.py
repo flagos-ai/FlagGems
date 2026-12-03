@@ -120,43 +120,12 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS_TSINGMICRO REPEAT_INTERLEAVE_SELF_TENSOR")
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_self_tensor as common_repeat,
+    )
 
-    if repeats.numel() == 0:
-        return inp.clone()
-
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-
-    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
-    if repeats.ndim > 1:
-        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
-
-    inp_shape = list(inp.shape)
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got "
-            "repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
-
-    indices = _repeat_interleave_tensor(repeats, output_size=output_size)
-    return torch.index_select(inp, dim, indices)
+    return common_repeat(inp, repeats, dim, output_size=output_size)
 
 
 repeat_interleave_tensor = _repeat_interleave_tensor

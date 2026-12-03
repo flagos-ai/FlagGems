@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import logging
-import math
 
 import torch
 import triton
@@ -101,29 +100,12 @@ def repeat_interleave_tensor_kernel(
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
-    logger.debug("GEMS_HYGON REPEAT_INTERLEAVE_TENSOR")
-
-    assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
-    repeats = repeats.contiguous()
-    cumsum = repeats.cumsum(axis=0)
-    result_size = cumsum[-1].item()
-
-    assert result_size >= 0, "repeats can not be negative"
-
-    out = torch.empty((result_size,), dtype=repeats.dtype, device=repeats.device)
-    size = repeats.size(0)
-
-    grid = (size,)
-    BLOCK_SIZE = 32
-    repeat_interleave_tensor_kernel[grid](
-        repeats,
-        cumsum,
-        out,
-        size,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=1,
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_tensor as common_repeat,
     )
-    return out
+
+    return common_repeat(repeats, output_size=output_size)
 
 
 # Copy complete contiguous slices directly instead of materializing indices and
@@ -324,60 +306,9 @@ class _RepeatInterleaveGatherBackward(torch.autograd.Function):
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS_HYGON REPEAT_INTERLEAVE_SELF_TENSOR")
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_self_tensor as common_repeat,
+    )
 
-    if repeats.numel() == 0:
-        return inp.clone()
-
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-
-    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
-    elif repeats.ndim > 1:
-        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
-
-    inp_shape = list(inp.shape)
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got \
-                repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
-
-    if repeats.device != inp.device:
-        raise RuntimeError("repeats and input must be on the same device")
-    if repeats.dtype not in (torch.int32, torch.int64):
-        raise RuntimeError("repeats must have int32 or int64 dtype")
-
-    inner = math.prod(inp_shape[dim + 1 :])
-    if (
-        inp.is_contiguous()
-        and inp.dtype in _REPEAT_COPY_DTYPES
-        and 1 < inp_shape[dim] <= 4096
-        and inner >= 128
-    ):
-        return _repeat_interleave_contiguous(inp, repeats, dim, inner, output_size)
-
-    with torch_device_fn.device(inp.device):
-        indices = repeat_interleave_tensor(repeats)
-    if output_size is not None and output_size != indices.numel():
-        raise RuntimeError(
-            f"repeat_interleave: Invalid output_size, expected {indices.numel()} "
-            f"but got {output_size}"
-        )
-    return _RepeatInterleaveGather.apply(inp, dim, indices)
+    return common_repeat(inp, repeats, dim, output_size=output_size)
