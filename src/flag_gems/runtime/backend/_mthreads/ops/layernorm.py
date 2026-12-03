@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -259,12 +260,12 @@ def layer_norm_backward(
 ):
     logger.debug("GEMS LAYERNORM BACKWARD")
 
-    grad_out = grad_out.contiguous()
-    input = input.contiguous()
-    mean = mean.contiguous()
-    rstd = rstd.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    grad_out = contiguous(grad_out)
+    input = contiguous(input)
+    mean = contiguous(mean)
+    rstd = contiguous(rstd)
+    weight = None if weight is None else contiguous(weight)
+    bias = None if bias is None else contiguous(bias)
 
     # Match LayerNorm semantics when normalized_shape covers only an input suffix.
     N = math.prod(normalized_shape)
