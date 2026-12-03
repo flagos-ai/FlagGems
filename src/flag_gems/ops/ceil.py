@@ -85,23 +85,36 @@ def ceil_func(x):
     return tl.ceil(x.to(tl.float32)).to(x.dtype)
 
 
-def _ceil_forward(A):
-    logger.debug("GEMS CEIL")
-    return ceil_func(A)
+def _ceil_tensor(A, out=None):
+    if (
+        A.is_meta
+        or hasattr(A, "fake_mode")
+        or (out is not None and (out.is_meta or hasattr(out, "fake_mode")))
+    ):
+        # Inductor traces patterns with FakeTensor inputs that have no storage.
+        # The Torch reference records the ceil operation without a device launch.
+        from torch._refs import ceil as reference_ceil
 
-
-def ceil_out(A, *, out=None):
-    logger.debug("GEMS CEIL_OUT")
+        return reference_ceil(A, out=out)
     if out is None:
         return ceil_func(A)
     ceil_func(A, out0=out)
     return out
 
 
+def _ceil_forward(A):
+    logger.debug("GEMS CEIL")
+    return _ceil_tensor(A)
+
+
+def ceil_out(A, *, out=None):
+    logger.debug("GEMS CEIL_OUT")
+    return _ceil_tensor(A, out)
+
+
 def ceil_(A):
     logger.debug("GEMS CEIL_")
-    ceil_func(A, out0=A)
-    return A
+    return _ceil_tensor(A, A)
 
 
 def ceil(A):
