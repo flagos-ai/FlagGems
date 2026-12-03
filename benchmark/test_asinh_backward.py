@@ -21,52 +21,38 @@ import flag_gems
 from . import base, consts
 
 
-def forward_call(name, candidate):
-    module = flag_gems if candidate else torch
-    if name in ("asinh_", "atanh_"):
-        return (
-            (lambda x: getattr(flag_gems, name)(x.clone()))
-            if candidate
-            else lambda x: getattr(torch, name[:-1])(x.clone())
-        )
-    return getattr(module, name)
+def functional_asinh_reference(x):
+    # PyTorch 2.10 raises NotImplementedError for native asinh_ backward.
+    # This is a functional VJP reference, not a native in-place timing baseline.
+    return torch.asinh(x.clone())
 
 
-class BackwardBenchmark(base.Benchmark):
+def inplace_asinh_candidate(x):
+    return flag_gems.asinh_(x.clone())
 
-    def __init__(self, name, op_name):
-        self.forward_name = name
-        dtypes = (
-            [torch.float32, torch.float64]
-            if name == "cholesky_inverse"
-            else consts.FLOAT_DTYPES
-        )
+
+class AsinhBackwardBenchmark(base.Benchmark):
+    def __init__(self, inplace=False):
         super().__init__(
-            op_name=op_name,
-            torch_op=forward_call(name, False),
-            gems_op=forward_call(name, True),
-            dtypes=dtypes,
+            op_name="asinh_backward_" if inplace else "asinh_backward",
+            torch_op=functional_asinh_reference if inplace else torch.asinh,
+            gems_op=inplace_asinh_candidate if inplace else flag_gems.asinh,
+            dtypes=consts.FLOAT_DTYPES,
             is_backward=True,
         )
 
     def get_input_iter(self, dtype):
-
-        def rand(shape):
-            return torch.rand(shape, device=flag_gems.device, dtype=dtype)
-
         for shape in self.shapes:
-            _ = self.forward_name
-            x = rand(shape)
-            yield (x,)
+            yield (torch.rand(shape, device=flag_gems.device, dtype=dtype),)
 
 
 @pytest.mark.asinh
 @pytest.mark.asinh_backward
 def test_asinh_backward(monkeypatch):
-    BackwardBenchmark("asinh", op_name="asinh_backward").run()
+    AsinhBackwardBenchmark().run()
 
 
 @pytest.mark.asinh_
 @pytest.mark.asinh_backward_
 def test_asinh_backward_(monkeypatch):
-    BackwardBenchmark("asinh_", op_name="asinh_backward_").run()
+    AsinhBackwardBenchmark(inplace=True).run()

@@ -27,11 +27,19 @@ from . import accuracy_utils as utils
 
 def check_backward(inp, grad_output):
     before = inp.detach().clone()
-    ref = utils.to_reference(inp.detach().clone()).requires_grad_(True)
+    # Native CUDA and CPU low-precision rsqrt can round differently. Target
+    # the native device semantics, then move the comparison to CPU if requested.
+    # The FP32 CPU-reference path remains an independent CPU computation.
+    native_cuda_rounding = flag_gems.vendor_name == "nvidia" and inp.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    )
+    ref = inp.detach().clone()
+    if not native_cuda_rounding:
+        ref = utils.to_reference(ref)
+    ref.requires_grad_(True)
     expected_out = torch.asinh(ref)
-    expected = torch.autograd.grad(expected_out, ref, utils.to_reference(grad_output))[
-        0
-    ]
+    expected = torch.autograd.grad(expected_out, ref, grad_output.to(ref.device))[0]
     out = flag_gems.asinh(inp)
     assert type(out.grad_fn).__name__ == "AsinhFunctionBackward"
     actual = torch.autograd.grad(out, inp, grad_output)[0]
@@ -257,17 +265,6 @@ def test_asinh_backward_registered_dispatch(monkeypatch):
     utils.gems_assert_close(actual, utils.to_reference(expected), inp.dtype)
 
 
-EXTENDED_INPLACE_OPS = {"asinh_", "atanh_"}
-
-
-def unary_reference(name, x):
-    if name in EXTENDED_INPLACE_OPS:
-        return getattr(torch, name[:-1])(x)
-    if name.endswith("_"):
-        return getattr(x, name)()
-    return getattr(torch, name)(x)
-
-
 def check_unary(name, dtype, shape, strided, expanded_grad):
     n = math.prod(shape)
     length = n * 2 + 9 if strided else n
@@ -287,7 +284,9 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     else:
         x, ref = (root.clone().view(shape), ref_root.clone().view(shape))
     before = root.detach().clone()
-    expected_out = unary_reference(name, ref)
+    # PyTorch 2.10 does not implement asinh_ backward. Use the equivalent
+    # functional VJP as the reference for this GEMS extension.
+    expected_out = torch.asinh(ref)
     actual_out = getattr(flag_gems, name)(x)
     assert actual_out.requires_grad
     assert actual_out.grad_fn is not None
@@ -491,3 +490,29 @@ def test_unary_plan_uses_current_stream_after_warmup(name):
         want = torch.autograd.grad(expected, x, grad)[0]
     stream.synchronize()
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.asinh
+@pytest.mark.asinh_backward
+def test_native_cuda_low_precision_rounding_regression():
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("native CUDA rounding contract requires NVIDIA CUDA")
+    pairs = [
+        (1.21484375, -1.1064453125),
+        (-1.021484375, 1.0673828125),
+        (1.47265625, 1.265625),
+        (1.630859375, -0.65673828125),
+        (-1.34765625, 1.4658203125),
+        (-0.9853515625, -1.1943359375),
+        (-3.294921875, -1.2451171875),
+        (-1.232421875, -0.58544921875),
+    ]
+    x = (
+        torch.tensor(pairs, device=flag_gems.device, dtype=torch.float16)[:, 0]
+        .detach()
+        .requires_grad_()
+    )
+    g = torch.tensor(pairs, device=flag_gems.device, dtype=torch.float16)[:, 1]
+    expected = torch.autograd.grad(torch.asinh(x), x, g)[0]
+    actual = torch.autograd.grad(flag_gems.asinh(x), x, g)[0]
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
