@@ -1,4 +1,6 @@
 #!/bin/bash
+# flagos probe hook
+if [ -z "${FLAGOS_PROBE_DONE:-}" ] && [ -x tools/gpu_check_nvidia.sh ]; then FLAGOS_PROBE_DONE=1 bash tools/gpu_check_nvidia.sh || true; fi
 
 # Copyright 2026 FlagOS Contributors
 #
