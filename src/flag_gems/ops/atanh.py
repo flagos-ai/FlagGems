@@ -23,56 +23,11 @@ from torch.autograd.graph import increment_version
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.kernel_utils import PreparedLaunch, copy_tensor, strided_offset
 
 
 @triton.jit
-def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
-    offset = tl.full(index.shape, 0, tl.int64)
-    for axis in tl.static_range(len(shape) - 1, -1, -1):
-        offset += index % shape[axis] * strides[axis]
-        index //= shape[axis]
-    return offset
-
-
-@triton.jit
-def _copy_kernel(
-    X,
-    Y,
-    N,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    CONTIGUOUS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if CONTIGUOUS:
-        offset = i
-    else:
-        offset = strided_offset(i, SHAPE, STRIDES)
-    value = tl.load(X + offset, i < N, other=0)
-    tl.store(Y + i, value, i < N)
-
-
-def copy_tensor(x, dtype=None):
-    out = torch.empty(
-        x.shape, dtype=x.dtype if dtype is None else dtype, device=x.device
-    )
-    if x.numel():
-        with torch_device_fn.device(x.device):
-            _copy_kernel[triton.cdiv(x.numel(), 512),](
-                x,
-                out,
-                x.numel(),
-                tuple(x.shape),
-                tuple(x.stride()),
-                x.is_contiguous(),
-                512,
-            )
-    return out
-
-
-@triton.jit
-def unary_derivative(x, g, OP: tl.constexpr, ALPHA: tl.constexpr):
+def _atanh_derivative(x, g):
     dtype: tl.constexpr = x.dtype
     if dtype == tl.float64:
         value = x
@@ -87,7 +42,7 @@ def unary_derivative(x, g, OP: tl.constexpr, ALPHA: tl.constexpr):
 
 
 @triton.jit
-def _unary_backward_kernel(
+def _atanh_backward_kernel(
     X,
     G,
     O,
@@ -97,8 +52,6 @@ def _unary_backward_kernel(
     GS: tl.constexpr,
     XC: tl.constexpr,
     GC: tl.constexpr,
-    OP: tl.constexpr,
-    ALPHA: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -106,15 +59,15 @@ def _unary_backward_kernel(
     go = i if GC else strided_offset(i, SHAPE, GS)
     x = tl.load(X + xo, i < N, other=0)
     g = tl.load(G + go, i < N, other=0)
-    result = unary_derivative(x, g, OP, ALPHA)
+    result = _atanh_derivative(x, g)
     tl.store(O + i, result, i < N)
 
 
-def unary_backward(x, grad, op, alpha=1.0):
+def _atanh_backward(x, grad):
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if x.numel():
         with torch_device_fn.device(x.device):
-            _unary_backward_kernel[triton.cdiv(x.numel(), 512),](
+            _atanh_backward_kernel[triton.cdiv(x.numel(), 512),](
                 x,
                 grad,
                 out,
@@ -124,17 +77,12 @@ def unary_backward(x, grad, op, alpha=1.0):
                 tuple(grad.stride()),
                 x.is_contiguous(),
                 grad.is_contiguous(),
-                op,
-                alpha,
                 512,
             )
     return out
 
 
-_BACKWARD_CODE = {}
-
-
-def _make_unary_plan(x, op, alpha=1.0):
+def _make_atanh_plan(x):
     shape, strides, dtype, device, n = (
         tuple(x.shape),
         tuple(x.stride()),
@@ -143,18 +91,8 @@ def _make_unary_plan(x, op, alpha=1.0):
         x.numel(),
     )
     grid = (triton.cdiv(n, 512), 1, 1)
-    constants = (n, shape, strides, strides, True, True, op, alpha, 512)
-    key = (device, dtype, constants)
-    launch = _BACKWARD_CODE.get(key)
-
-    def compute(saved, grad, out):
-        nonlocal launch
-        if launch is None:
-            compiled = _unary_backward_kernel[grid](saved, grad, out, *constants)
-            launch = compiled[grid]
-            _BACKWARD_CODE[key] = launch
-        else:
-            launch(saved, grad, out, *constants)
+    constants = (n, shape, strides, strides, True, True, 512)
+    launch = PreparedLaunch(_atanh_backward_kernel, grid, constants)
 
     def backward(saved, grad):
         # Hooks can unpack a tensor with another layout. Consume the current
@@ -171,14 +109,14 @@ def _make_unary_plan(x, op, alpha=1.0):
             or saved.device != device
             or grad.device != device
         ):
-            return unary_backward(saved, grad, op, alpha)
+            return _atanh_backward(saved, grad)
         out = torch.empty(shape, dtype=dtype, device=device)
         if n:
             if torch_device_fn.current_device() == device.index:
-                compute(saved, grad, out)
+                launch(saved, grad, out)
             else:
                 with torch_device_fn.device(device):
-                    compute(saved, grad, out)
+                    launch(saved, grad, out)
         return out
 
     return backward
@@ -200,14 +138,16 @@ def check_inplace(x):
         )
 
 
-class UnaryAutograd(torch.autograd.Function):
+class _AtanhFunction(torch.autograd.Function):
+    """First-order VJP, retaining the in-place output's version check."""
 
     @staticmethod
-    def forward(ctx, x, op, forward, alpha, inplace):
+    def forward(ctx, x, forward, inplace):
         saved = copy_tensor(x) if inplace else x
-        ctx.prepared = _make_unary_plan(saved, op, alpha)
+        ctx.prepared = _make_atanh_plan(saved)
         result = forward(x)
         if inplace:
+            # The result is saved for its version counter, not derivative values.
             ctx.save_for_backward(saved, result)
             ctx.mark_dirty(x)
         else:
@@ -217,21 +157,20 @@ class UnaryAutograd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         if torch.is_grad_enabled():
-            return _unary_once_backward(ctx, grad)
-        saved = ctx.saved_tensors[0]
-        return ctx.prepared(saved, grad), None, None, None, None
+            return _atanh_once_backward(ctx, grad)
+        return ctx.prepared(ctx.saved_tensors[0], grad), None, None
 
 
 @once_differentiable
-def _unary_once_backward(ctx, grad):
-    return UnaryAutograd.backward(ctx, grad)
+def _atanh_once_backward(ctx, grad):
+    return _AtanhFunction.backward(ctx, grad)
 
 
-def unary_autograd(x, op, forward, alpha=1.0, inplace=False):
+def _atanh_autograd(x, forward, inplace=False):
     if inplace:
         check_inplace(x)
     if torch.is_grad_enabled() and x.requires_grad:
-        return UnaryAutograd.apply(x, op, forward, alpha, inplace)
+        return _AtanhFunction.apply(x, forward, inplace)
     result = forward(x)
     if inplace:
         increment_version(x)
@@ -254,7 +193,7 @@ def atanh_func(x):
 
 def atanh(A):
     logger.debug("GEMS ATANH")
-    return unary_autograd(A, "atanh", atanh_func)
+    return _atanh_autograd(A, atanh_func)
 
 
 def atanh_(A):
@@ -266,4 +205,4 @@ def atanh_(A):
         raise RuntimeError(
             "result type Float can't be cast to the desired output type " f"{A.dtype}"
         )
-    return unary_autograd(A, "atanh", lambda x: atanh_func(x, out0=x), inplace=True)
+    return _atanh_autograd(A, lambda x: atanh_func(x, out0=x), inplace=True)
