@@ -197,6 +197,10 @@ def _dtype_reason(dtype, device_key, output=False):
 
 
 def dtype_reason(dtype, output=False):
+    if flag_gems.vendor_name == "tsingmicro" and flag_gems.device == "txda":
+        # TX81 lacks native FP8 conversions. The packed software cases run
+        # through require_software_e4m3fn independently of this probe.
+        return f"TX81 has no native conversion for {dtype}"
     return _dtype_reason(dtype, _device_key(), output)
 
 
@@ -701,6 +705,16 @@ def test_import_enumerates_all_cases_without_device_calls(modules):
     assert len(benchmark.DTYPES) == 4
     assert 2 * len(benchmark.CASES) * len(benchmark.CORE_SHAPES) == 480
     assert all(p.id == accuracy.case_id(p.values[0]) for p in accuracy.CASES)
+
+
+def test_tx81_native_fp8_capability_does_not_probe(modules):
+    modules.gems.vendor_name = "tsingmicro"
+    modules.gems.device = "txda"
+    dtype = modules.accuracy.torch.float8_e4m3fn
+    assert (
+        modules.accuracy.dtype_reason(dtype)
+        == f"TX81 has no native conversion for {dtype}"
+    )
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fnuz", "float8_e5m2fnuz"])
