@@ -92,10 +92,22 @@ def verify(inputs, p, strided):
     cpu_expected = torch.autograd.grad(cpu_result, cpu_inputs, grad.cpu())
     for a, e, c in zip(actual, expected, cpu_expected):
         rtol, atol = TOL[a.dtype]
-        torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
-        torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(
+            a, utils.to_reference(e), a.dtype, atol=atol, equal_nan=True
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(
+            a.cpu(), utils.to_reference(c), a.cpu().dtype, atol=atol, equal_nan=True
+        )
+        if a.cpu().dtype == torch.float64:
+            torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
     for a, b in zip(inputs, before):
-        torch.testing.assert_close(a, b)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=1e-5, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b)
 
 
 @pytest.mark.select_scatter
@@ -175,7 +187,11 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
 @pytest.mark.select_scatter
@@ -198,13 +214,21 @@ def test_index_autograd(op, dtype, strided):
     refs = [x.detach().requires_grad_() for x in inputs]
     y = gems_forward(inputs, p)
     expected = forward(refs, p)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
+    )
+    if y.dtype == torch.float64:
+        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 _test_select_scatter_prepared_OPS = ["select_scatter"]
@@ -247,7 +271,11 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
         for a, b in zip(got, want):
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(
+                a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+            )
+            if a.dtype == torch.float64:
+                torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.select_scatter
@@ -262,6 +290,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("select_scatter", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -276,9 +306,17 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
         stream.synchronize()
         for a, b in zip(got, want):
-            torch.testing.assert_close(
-                a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
+            utils.gems_assert_close(
+                a,
+                utils.to_reference(b),
+                a.dtype,
+                atol=TOL[torch.float32][1],
+                equal_nan=False,
             )
+            if a.dtype == torch.float64:
+                torch.testing.assert_close(
+                    a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
+                )
     assert len(events) >= 3
 
 
@@ -311,7 +349,11 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, grad)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.select_scatter
@@ -359,3 +401,101 @@ def test_select_scatter_preserves_native_layout(layout, needs_grad):
         actual_grad = torch.autograd.grad(actual, (x, src), grad)
         for got, want in zip(actual_grad, expected_grad):
             utils.gems_assert_equal(got, utils.to_reference(want))
+
+
+@pytest.mark.select_scatter
+@pytest.mark.select_scatter_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["dense", "transpose", "offset_gap", "expanded"])
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("index", [0, -1])
+def test_forward_preserves_storage_layout(dtype, layout, requires_grad, index):
+    if layout == "transpose":
+        x = torch.randn((5, 3), device=flag_gems.device, dtype=dtype).t()
+    elif layout == "offset_gap":
+        x = torch.randn((3, 10), device=flag_gems.device, dtype=dtype)[:, 1::2]
+    elif layout == "expanded":
+        x = torch.randn((1, 5), device=flag_gems.device, dtype=dtype).expand(3, 5)
+    else:
+        x = torch.randn((3, 5), device=flag_gems.device, dtype=dtype)
+    src = torch.randn((3, 2), device=x.device, dtype=dtype)[:, 1]
+    xs = [v.detach().requires_grad_(requires_grad) for v in (x, src)]
+    refs = [v.detach().requires_grad_(requires_grad) for v in (x, src)]
+    before = [v.detach().clone() for v in xs]
+    expected = torch.select_scatter(*refs, dim=-1, index=index)
+    with NoNativeCompute():
+        actual = flag_gems.select_scatter(*xs, dim=-1, index=index)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    assert actual.stride() == expected.stride()
+    assert actual.storage_offset() == expected.storage_offset()
+    assert actual.untyped_storage().nbytes() == expected.untyped_storage().nbytes()
+    if layout == "offset_gap":
+        n = actual.untyped_storage().nbytes() // actual.element_size()
+        a = actual.detach().as_strided((n,), (1,), 0)
+        b = expected.detach().as_strided((n,), (1,), 0)
+        utils.gems_assert_equal(a, utils.to_reference(b))
+    if requires_grad:
+        g = torch.randn_like(actual)
+        want = torch.autograd.grad(expected, refs, g)
+        with NoNativeCompute():
+            got = torch.autograd.grad(actual, xs, g)
+        for a, b in zip(got, want):
+            utils.gems_assert_equal(a, utils.to_reference(b))
+    for a, b in zip(xs, before):
+        utils.gems_assert_equal(a, utils.to_reference(b))
+
+
+@pytest.mark.select_scatter
+@pytest.mark.select_scatter_backward
+def test_select_scatter_operand_device_guard():
+    from flag_gems.runtime import torch_device_fn
+
+    if torch_device_fn.device_count() < 2:
+        pytest.skip("requires two visible devices")
+    target = torch.device(torch.device(flag_gems.device).type, 1)
+    x = torch.randn((3, 5), device=target, requires_grad=True)
+    src = torch.randn((3,), device=target, requires_grad=True)
+    g = torch.randn_like(x)
+    expected = torch.select_scatter(x, src, dim=1, index=-1)
+    want = torch.autograd.grad(expected, (x, src), g)
+    with torch_device_fn.device(torch.device(target.type, 0)):
+        actual = flag_gems.select_scatter(x, src, dim=1, index=-1)
+        got = torch.autograd.grad(actual, (x, src), g)
+        direct = flag_gems.select_scatter_backward(g, x, src, dim=1, index=-1)
+        assert torch_device_fn.current_device() == 0
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    for a, b, c in zip(got, direct, want):
+        utils.gems_assert_equal(a, utils.to_reference(c))
+        utils.gems_assert_equal(b, utils.to_reference(c))
+
+
+@pytest.mark.select_scatter
+@pytest.mark.select_scatter_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("layout", ["dense", "offset_gap", "expanded"])
+def test_output_inplace_mutation_then_backward(dtype, layout):
+    if layout == "offset_gap":
+        x = torch.randn((3, 10), device=flag_gems.device, dtype=dtype)[:, 1::2]
+    elif layout == "expanded":
+        x = torch.randn((1, 5), device=flag_gems.device, dtype=dtype).expand(3, 5)
+    else:
+        x = torch.randn((3, 5), device=flag_gems.device, dtype=dtype)
+    src = torch.randn((3,), device=x.device, dtype=dtype)
+    xs = [v.detach().requires_grad_() for v in (x, src)]
+    refs = [v.detach().clone().requires_grad_() for v in (x, src)]
+    before = [v.detach().clone() for v in xs]
+    kwargs = dict(dim=1, index=2)
+    expected = torch.select_scatter(*refs, **kwargs)
+    with NoNativeCompute():
+        actual = flag_gems.select_scatter(*xs, **kwargs)
+    expected.add_(2)
+    actual.add_(2)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    g = torch.randn_like(actual)
+    want = torch.autograd.grad(expected, refs, g)
+    with NoNativeCompute():
+        got = torch.autograd.grad(actual, xs, g)
+    for a, b in zip(got, want):
+        utils.gems_assert_equal(a, utils.to_reference(b))
+    for a, b in zip(xs, before):
+        utils.gems_assert_equal(a, utils.to_reference(b))
