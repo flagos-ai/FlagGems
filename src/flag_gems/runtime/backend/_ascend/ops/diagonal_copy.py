@@ -55,6 +55,8 @@ def _diagonal_copy_kernel(
     start,
     WIDE_INDEX: tl.constexpr,
     NEGATIVE: tl.constexpr,
+    CONJUGATE: tl.constexpr,
+    SIGN_BIT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     for block in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
@@ -70,7 +72,14 @@ def _diagonal_copy_kernel(
         source += remaining * strides[0]
 
         values = tl.load(src + source, valid, other=0)
-        if NEGATIVE:
+        if SIGN_BIT:
+            if CONJUGATE:
+                # Complex storage has the real component in even lanes.
+                flip = (linear % 2 == 0) if NEGATIVE else (linear % 2 != 0)
+                values = tl.where(flip, values ^ SIGN_BIT, values)
+            elif NEGATIVE:
+                values ^= SIGN_BIT
+        elif NEGATIVE:
             values = -values
         tl.store(dst + linear, values, valid)
 
@@ -119,6 +128,7 @@ def diagonal_copy(
     # The padded last block also participates in offset arithmetic.
     wide_index = max(size + block, last_source) >= 2**31
     negative = self.is_neg()
+    complex_input = self.is_complex()
     element_size = self.element_size()
     if (
         rank == 3
@@ -127,7 +137,7 @@ def diagonal_copy(
         and self.is_contiguous()
         and element_size in (2, 4)
         and length * element_size % 32 == 0
-        and not (wide_index or negative)
+        and not (wide_index or negative or complex_input)
     ):
         # Small outputs need enough independent tiles to occupy the device.
         # For large outputs, 128 elements also reduces strided-transfer time.
@@ -139,20 +149,43 @@ def diagonal_copy(
             tile = 512
         source = StridedBuffer(self, shape=shape, strides=copy_strides)
         _STRIDED_COPIES[tile].instantiate(2)(source, out0=output)
-    else:
-        # Interleaved and byte-strided views need explicit address calculation
-        # on Ascend to avoid codegen assumptions about the input layout.
-        grid = (min(triton.cdiv(size, block), _COPY_CONFIG.max_grid_size[0]),)
-        with torch_device_fn.device(self.device):
-            _diagonal_copy_kernel[grid](
-                self,
-                output,
-                size,
-                shape,
-                copy_strides,
-                start,
-                wide_index,
-                negative,
-                block,
-            )
+        return output
+
+    # Interleaved and byte-strided views need explicit address calculation on
+    # Ascend to avoid codegen assumptions about the input layout.
+    src, dst = self, output
+    sign_bit = 0
+    conjugate = False
+    if complex_input or self.dtype == torch.float64:
+        # Triton on Ascend can copy these bit patterns through integer
+        # pointers, independently of its FP64 and complex arithmetic support.
+        if complex_input:
+            element_size //= 2
+            shape += (2,)
+            copy_strides = tuple(stride * 2 for stride in copy_strides) + (1,)
+            start *= 2
+            size *= 2
+            last_source = last_source * 2 + 1
+            wide_index = max(size + block, last_source) >= 2**31
+            conjugate = self.is_conj()
+        storage_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[element_size]
+        src = StridedBuffer(self, dtype=storage_dtype)
+        dst = StridedBuffer(output, dtype=storage_dtype)
+        sign_bit = -(1 << (element_size * 8 - 1))
+
+    grid = (min(triton.cdiv(size, block), _COPY_CONFIG.max_grid_size[0]),)
+    with torch_device_fn.device(self.device):
+        _diagonal_copy_kernel[grid](
+            src,
+            dst,
+            size,
+            shape,
+            copy_strides,
+            start,
+            wide_index,
+            negative,
+            conjugate,
+            sign_bit,
+            block,
+        )
     return output
