@@ -2299,7 +2299,7 @@ _FULL_CONFIG = (
         "reciprocal",
         reciprocal,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("reciprocal_", reciprocal_),
     ("reflection_pad1d", reflection_pad1d),
