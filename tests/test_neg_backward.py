@@ -376,3 +376,62 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+# Include NVIDIA fp64 bit patterns in addition to the standard floating matrix.
+@pytest.mark.parametrize(
+    "dtype",
+    utils.FLOAT_DTYPES + ([torch.float64] if flag_gems.vendor_name == "nvidia" else []),
+)
+def test_forward_and_backward_match_native_zero_sign_and_nan_bits(dtype):
+    # Compare native bit patterns on the same backend; NaN payload propagation
+    # is backend-specific and floating-point closeness cannot test signed zero.
+    if dtype == torch.float64:
+        integer_dtype, width, nan = torch.int64, 64, 0x7FF8000000000123
+    elif dtype == torch.float32:
+        integer_dtype, width, nan = torch.int32, 32, 0x7FC00123
+    else:
+        integer_dtype, width = torch.int16, 16
+        nan = 0x7E13 if dtype == torch.float16 else 0x7FC3
+    sign = 1 << (width - 1)
+    patterns = [0, sign, nan, nan | sign]
+    signed = [value - (1 << width) if value & sign else value for value in patterns]
+    grad = torch.tensor(signed, device=flag_gems.device, dtype=integer_dtype).view(
+        dtype
+    )
+    inp = torch.ones_like(grad, requires_grad=True)
+    actual = torch.autograd.grad(flag_gems.neg(inp), inp, grad)[0]
+    expected = torch.neg(grad)
+    forward = flag_gems.neg(grad)
+    inplace = grad.clone()
+    result = flag_gems.neg_(inplace)
+    assert result is inplace
+    utils.gems_assert_equal(
+        forward.view(integer_dtype), utils.to_reference(expected.view(integer_dtype))
+    )
+    utils.gems_assert_equal(
+        inplace.view(integer_dtype), utils.to_reference(expected.view(integer_dtype))
+    )
+    utils.gems_assert_equal(
+        torch.signbit(actual), utils.to_reference(torch.signbit(expected))
+    )
+    utils.gems_assert_equal(
+        torch.isnan(actual), utils.to_reference(torch.isnan(expected))
+    )
+    utils.gems_assert_equal(
+        actual.view(integer_dtype), utils.to_reference(expected.view(integer_dtype))
+    )
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_backward_has_gradient_with_respect_to_incoming_gradient(dtype):
+    inp = torch.randn((17,), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    incoming = torch.randn_like(inp, requires_grad=True)
+    first = torch.autograd.grad(flag_gems.neg(inp), inp, incoming, create_graph=True)[0]
+    second = torch.autograd.grad(first, incoming, torch.ones_like(first))[0]
+    utils.gems_assert_equal(first, utils.to_reference(torch.neg(incoming)))
+    utils.gems_assert_equal(second, utils.to_reference(-torch.ones_like(incoming)))
