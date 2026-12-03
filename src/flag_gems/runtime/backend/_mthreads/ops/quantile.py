@@ -808,7 +808,7 @@ def quantile(inp, q, dim=None, keepdim=False, interpolation="linear", out=None):
         or q in (0.0, 1.0)
         or inp.dtype != torch.float32
         or not inp.ndim
-        or not inp.numel()
+        or not 0 < inp.numel() < 2**31
         or dim is None
         or out is not None
         or not isinstance(dim, int)

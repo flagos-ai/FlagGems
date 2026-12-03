@@ -133,7 +133,7 @@ def quantile_bitonic_kernel(
     is_nan = values != values
     sorted_values, _ = argsort(tl.where(is_nan, float("inf"), values), lane, 0, False)
     has_nan = tl.sum(is_nan.to(tl.int32), 0) > 0
-    q_offsets = tl.arange(0, BLOCK_Q)
+    q_offsets = tl.arange(0, BLOCK_Q).to(tl.int64)
     valid_q = q_offsets < Q
     q_value = tl.load(q + q_offsets * Q_STRIDE, valid_q, other=0.0)
     in_range = (q_value >= 0.0) & (q_value <= 1.0)
