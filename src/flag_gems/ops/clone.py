@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,17 @@ def _clone_kernel(src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 class _CloneFunction(torch.autograd.Function):
+    """Autograd node for ``clone``.
+
+    ``clone`` is a pure copy, so its VJP is the identity: ATen implements it
+    with the C++ ``CopyBackwards`` node, which hands ``grad_output`` straight
+    through (no allocation, no kernel) and only converts when the grad's dtype
+    differs from the input's. Wrapping the forward here keeps that contract
+    while letting the Triton copy kernel run for the forward pass, and mirrors
+    what ``torch.clone`` does -- the backward is deliberately *not* a tensor
+    copy, so there is no ``aten::clone_backward`` schema to register.
+    """
+
     @staticmethod
     def forward(ctx, inp, memory_format):
         ctx.memory_format = memory_format
@@ -43,6 +55,9 @@ class _CloneFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
+        # Identity VJP: upstream gradients reuse ``grad_out``'s storage, the
+        # same aliasing ``CopyBackwards`` produces. The autograd engine clones
+        # on accumulation into ``.grad``, so no copy is needed here.
         return grad_out, None
 
 
@@ -92,6 +107,19 @@ def _clone_meta(inp: torch.Tensor, memory_format: torch.memory_format) -> torch.
 
 
 def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
+    # Tensors that live outside the accelerator (e.g. CPU tensors materialised by
+    # a multimodal front-end) must never reach the Triton kernel: the device
+    # guard inside ``_launch_copy`` rejects them on backends such as torch_gcu
+    # ("Expected a gcu device, but got: cpu", FlagGems #8529). A native copy
+    # keeps the requested memory format and dtype without touching the device.
+    if inp.device.type != runtime.device.name:
+        if memory_format == torch.preserve_format:
+            out = _allocate_preserve_format(inp)
+        else:
+            out = torch.empty_like(inp, memory_format=memory_format)
+        out.copy_(inp)
+        return out
+
     if inp.numel() == 0:
         if memory_format == torch.preserve_format:
             return _allocate_preserve_format(inp)

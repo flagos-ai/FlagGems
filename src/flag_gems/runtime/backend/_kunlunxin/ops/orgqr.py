@@ -36,6 +36,10 @@ per (program, reflector) step and R ~ 45-140 ns per additional output column
 reduce.  Sharing one step across BC=4 adjacent output columns cuts the step count
 ~BC-fold and wins on the larger shapes; the two smallest shapes are dominated by
 per-call launch overhead and are faster with BC=1, hence the dispatch below.
+
+Supported shape bound: this single-tile implementation covers m <= 2048.  Larger
+row counts raise NotImplementedError rather than launching an unbounded BLOCK_M
+tile; such shapes are ATen-valid but require a separately validated tiled path.
 """
 
 import logging
