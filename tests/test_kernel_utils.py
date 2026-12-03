@@ -19,6 +19,7 @@ import triton.language as tl
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.indexing import indexed, pack_tensors, unpack_tensors
 from flag_gems.utils.kernel_utils import PreparedLaunch, copy_tensor
 
 from . import accuracy_utils as utils
@@ -119,3 +120,52 @@ def test_prepared_launch_reuses_code_on_current_stream():
             launch(fresh, out)
         torch.cuda.current_stream(source.device).wait_stream(stream)
         utils.gems_assert_equal(out, utils.to_reference(fresh))
+
+
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("mode", [0, 1, 2, 3])
+@pytest.mark.parametrize("strided", [False, True])
+def test_shared_index_modes(dtype, mode, strided):
+    source = torch.arange(30, device=flag_gems.device).to(dtype).reshape(3, 10)[:, ::2]
+    if not strided:
+        source = source.contiguous()
+    index = torch.tensor([-1, 1], device=source.device)
+    indices = [None, index]
+    values = torch.arange(6, device=source.device).to(dtype).reshape(3, 2)
+    mask = torch.tensor([True, False], device=source.device).expand(3, 2)
+    if mode == 0:
+        expected = torch.where(mask, source[:, index], -7)
+        got = indexed(source, source, indices, mode, mask, clamp=1, fill=-7)
+    else:
+        expected = source.clone()
+        rows = torch.arange(3, device=source.device)[:, None].expand(3, 2)[mask]
+        columns = index.expand(3, 2)[mask]
+        if mode == 1:
+            expected.index_put_((rows, columns), values[mask], accumulate=True)
+            got = indexed(values, source, indices, mode, mask, clamp=1, initial=source)
+        elif mode == 2:
+            expected[rows, columns] = 0
+            got = indexed(source, source, indices, mode, mask, clamp=1)
+        else:
+            expected[rows, columns] = values[mask]
+            got = indexed(values, source, indices, mode, mask, clamp=1, initial=source)
+    utils.gems_assert_equal(got, utils.to_reference(expected))
+
+
+def test_shared_index_clamps_before_negative_wrap():
+    source = torch.arange(5, device=flag_gems.device, dtype=torch.float32)
+    index = torch.tensor([-9, -1, 99], device=source.device)
+    got = indexed(source, source, [index], 0, clamp=1)
+    expected = source[torch.tensor([0, 4, 4], device=source.device)]
+    utils.gems_assert_equal(got, utils.to_reference(expected))
+
+
+def test_saved_tensor_packing_keeps_tensor_identity():
+    x = torch.ones(3, device=flag_gems.device)
+    index = torch.arange(3, device=x.device)
+    tensors = []
+    packed = pack_tensors({"mask": x, "indices": [None, index], "dim": -1}, tensors)
+    assert len(tensors) == 2 and tensors[0] is x and tensors[1] is index
+    unpacked = unpack_tensors(packed, tensors)
+    assert unpacked["mask"] is x and unpacked["indices"][1] is index
+    assert unpacked["indices"][0] is None and unpacked["dim"] == -1
