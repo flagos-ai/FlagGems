@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems.ops.argsort import (
     _argsort_before,
+    _argsort_merge_buffers,
     _argsort_partition,
     _argsort_partner,
     _argsort_row_offset,
@@ -158,6 +159,7 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
     tile_warps = 4
     merge_warps = 4
     packed_warps = 1 if inp.element_size() == 2 and n == 65536 else 4
+    merge_passes = (triton.cdiv(n, block) - 1).bit_length()
     pair_merge_kernel = _argsort_merge_dual
     with torch_device_fn.device(inp.device):
         if n <= block:
@@ -185,8 +187,9 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
         elif use_packed:
             bits = inp.element_size() * 8 + index_bits
             key_dtype = torch.int32 if bits <= 32 else torch.int64
-            keys = torch.empty((rows, n), dtype=key_dtype, device=inp.device)
-            next_keys = torch.empty_like(keys)
+            keys, next_keys = _argsort_merge_buffers(
+                out, rows, n, key_dtype, merge_passes
+            )
             _argsort_tiles[rows * triton.cdiv(n, block),](
                 inp,
                 keys,
@@ -232,9 +235,10 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
                 keys, next_keys = (next_keys, keys)
                 run *= 2
         else:
-            values = torch.empty((rows, n), dtype=inp.dtype, device=inp.device)
+            values, values_tmp = _argsort_merge_buffers(
+                out, rows, n, inp.dtype, merge_passes
+            )
             indices = torch.empty((rows, n), dtype=torch.int32, device=inp.device)
-            values_tmp = torch.empty_like(values)
             indices_tmp = torch.empty_like(indices)
             _argsort_tiles[rows * triton.cdiv(n, block),](
                 inp,
