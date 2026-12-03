@@ -93,9 +93,7 @@ def _cosine_similarity_tle_kernel(
     a2 = tle.gpu.alloc(
         [XBLOCK, YBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
     )
-    c_lmem = tle.gpu.alloc(
-        [XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem
-    )
+    c_lmem = tle.gpu.alloc([XBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem)
 
     row_ids = tl.broadcast_to(tl.arange(0, XBLOCK)[:, None], (XBLOCK, YBLOCK))
     col_ids = tl.broadcast_to(tl.arange(0, YBLOCK)[None, :], (XBLOCK, YBLOCK))
