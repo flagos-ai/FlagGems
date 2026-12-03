@@ -36,6 +36,11 @@ def gt_func(x, y):
         return x.to(tl.float64) > y.to(tl.float64)
     elif x.dtype.is_floating() or y.dtype.is_floating():
         return x.to(tl.float32) > y.to(tl.float32)
+    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
+        # Unsigned values above 2**63 flip sign when reinterpreted as int64,
+        # so an int64 compare orders them backwards; uint64 keeps the
+        # magnitude intact. Same for every unsigned width.
+        return x.to(tl.uint64) > y.to(tl.uint64)
     else:
         return x.to(tl.int64) > y.to(tl.int64)
 

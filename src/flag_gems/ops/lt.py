@@ -25,7 +25,22 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func(x, y):
-    return x.to(tl.float32) < y
+    # Compare in a dtype that does not discard information: FP32 represents
+    # fp16/bf16 exactly, but it rounds integers above 2**24 (so distinct ids
+    # can compare in the wrong order) and truncates fp64 values.  Integer
+    # operands must therefore stay in an integer type, and fp64 must stay in
+    # fp64.  Mirrors eq_func in ops/eq.py.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        return x.to(tl.float64) < y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        return x.to(tl.float32) < y.to(tl.float32)
+    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
+        # Unsigned values above 2**63 flip sign when reinterpreted as int64,
+        # so an int64 compare orders them backwards; uint64 keeps the
+        # magnitude intact. Same for every unsigned width.
+        return x.to(tl.uint64) < y.to(tl.uint64)
+    else:
+        return x.to(tl.int64) < y.to(tl.int64)
 
 
 def lt(A, B):
@@ -36,7 +51,14 @@ def lt(A, B):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def lt_func_scalar(x, y):
-    return x.to(tl.float32) < y
+    # A floating-point scalar promotes the comparison to floating point (it
+    # must not be truncated to an integer), while an integer scalar keeps
+    # integer semantics so that large integer values stay exact.
+    if y.dtype.is_floating() or x.dtype.is_floating():
+        if x.dtype.is_fp64() or y.dtype.is_fp64():
+            return x.to(tl.float64) < y.to(tl.float64)
+        return x.to(tl.float32) < y.to(tl.float32)
+    return x.to(tl.int64) < y.to(tl.int64)
 
 
 def lt_scalar(A, B):
