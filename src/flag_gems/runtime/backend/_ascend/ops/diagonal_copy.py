@@ -20,10 +20,18 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
+
+
+@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def _copy_diagonal_value(value):
+    return value
 
 
 @triton.jit
@@ -96,9 +104,15 @@ def diagonal_copy(
     block = 128
     # The padded last block also participates in offset arithmetic.
     wide_index = max(size + block, last_source) >= 2**31
-    grid = (min(triton.cdiv(size, block), _MAX_GRID),)
-    with torch_device_fn.device(self.device):
-        _diagonal_copy_kernel[grid](
-            self, output, size, shape, copy_strides, start, wide_index, block
-        )
+    if self.element_size() == 1 or wide_index:
+        # Byte operands with non-unit strides can be misread by the Ascend
+        # pointwise code generator. Explicit offsets also cover large views.
+        grid = (min(triton.cdiv(size, block), _MAX_GRID),)
+        with torch_device_fn.device(self.device):
+            _diagonal_copy_kernel[grid](
+                self, output, size, shape, copy_strides, start, wide_index, block
+            )
+    else:
+        source = StridedBuffer(self, shape=shape, strides=copy_strides, offset=start)
+        _copy_diagonal_value.instantiate(len(shape))(source, out0=output)
     return output

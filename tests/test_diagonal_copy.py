@@ -279,3 +279,26 @@ def test_diagonal_copy_broadcast(shapes, dtype, offset):
     ref_out = torch.diagonal_copy(ref_inp, offset, 0, 1)
     res_out = flag_gems.diagonal_copy(expanded, offset, 0, 1)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.diagonal_copy
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend dispatch coverage")
+@pytest.mark.parametrize("offset", [-2, 1, 100])
+def test_diagonal_copy_ascend_strided_dispatch(offset, caplog):
+    host = torch.arange(4 * 6 * 11, dtype=torch.float32).reshape(4, 6, 11)
+    device = host.to(flag_gems.device)
+    ref_input = host[1:, ::2, 1::2].permute(2, 0, 1)
+    inp = device[1:, ::2, 1::2].permute(2, 0, 1)
+    ref = torch.diagonal_copy(ref_input, offset, -3, -1)
+
+    implementation = flag_gems.diagonal_copy
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(implementation)):
+        with flag_gems.use_gems(include=["diagonal_copy"]):
+            actual = torch.diagonal_copy(inp, offset, -3, -1)
+    assert "GEMS_ASCEND DIAGONAL_COPY" in caplog.text
+    assert actual.shape == ref.shape
+    assert actual.stride() == ref.stride()
+    assert actual.dtype == ref.dtype
+    if actual.numel():
+        assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+    utils.gems_assert_equal(actual, ref)
