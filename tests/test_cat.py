@@ -172,3 +172,26 @@ def test_cat_multi_tensor(shape, dim, dtype):
     res_out = flag_gems.cat(inp, dim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.cat
+def test_cat_empty_participates_in_promotion():
+    a = torch.empty(0, dtype=torch.float64)
+    b = torch.tensor([1, 2], dtype=torch.float32)
+    expected = torch.cat([a, b])
+    actual = flag_gems.cat([a.to(flag_gems.device), b.to(flag_gems.device)])
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.cat_out
+def test_cat_out_independent_stride_and_cast():
+    a, b = torch.tensor([1, 2]), torch.tensor([3, 4])
+    expected = torch.full((8,), -1.0, dtype=torch.float64)
+    torch.cat([a, b], out=expected[::2])
+    base = torch.full((8,), -1.0, dtype=torch.float64, device=flag_gems.device)
+    view = base[::2]
+    result = flag_gems.cat_out(
+        [a.to(flag_gems.device), b.to(flag_gems.device)], out=view
+    )
+    assert result is view
+    torch.testing.assert_close(base.cpu(), expected)

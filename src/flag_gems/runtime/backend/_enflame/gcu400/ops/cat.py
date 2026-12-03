@@ -265,6 +265,17 @@ def cat_out(
     *,
     out: torch.Tensor,
 ) -> torch.Tensor:
+    if not out.is_contiguous() or any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
     logger.debug("GEMS_ENFLAME CAT_OUT")
     A = list(A)
     from .cat__opt import try_fast_cat_out as _try_fast_cat_out
@@ -325,6 +336,17 @@ def cat_out(
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
+    if any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat as common_cat
+
+        return common_cat(A, dim)
     logger.debug("GEMS_ENFLAME CAT")
     A = list(A)
     from .cat__opt import try_fast_cat as _try_fast_cat

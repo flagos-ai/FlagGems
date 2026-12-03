@@ -19,7 +19,10 @@ from typing import List, Tuple, Union
 import torch
 import triton
 import triton.language as tl
+from torch._refs import cat as refs_cat
+from torch._subclasses.fake_tensor import is_fake
 
+from flag_gems.ops.copy import copy_
 from flag_gems.runtime import torch_device_fn
 
 
@@ -42,7 +45,7 @@ def _copy_kernel(
     CONTIGUOUS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     if CONTIGUOUS:
         offset = i
     else:
@@ -149,8 +152,8 @@ def cat_copy_func_kernel_4(
         dim_offset = tl.cast(dim_offset_d, tl.int64)
         total_elements = tl.cast(total_elements_d, tl.int64)
 
-    block_start = pid_x * BLOCK_X
-    offsets = tl.arange(0, BLOCK_X)
+    block_start = pid_x.to(tl.int64) * BLOCK_X
+    offsets = tl.arange(0, BLOCK_X).to(tl.int64)
     mask = block_start + offsets < total_elements
 
     idx = block_start + offsets
@@ -175,6 +178,16 @@ def _cat_run_kernel(
     out_shape: List[int],
     out: torch.Tensor,
 ):
+    if out.numel() == 0:
+        return
+    if not out.is_contiguous() or any(
+        not t.is_contiguous() or t.dtype != out.dtype for t in A
+    ):
+        offset = 0
+        for tensor in A:
+            copy_(out.narrow(dim, offset, tensor.shape[dim]), tensor)
+            offset += tensor.shape[dim]
+        return
     BLOCK = 1024
     dim_offset = 0
     i = 0
@@ -255,56 +268,33 @@ def _cat_run_kernel(
         i += num_tensors_in_batch
 
 
-def _cat_build_working_list(
-    A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int
-):
-    """Returns (mode, payload) where mode is 'single'|'empty'|'multi'."""
-    if len(A) == 0:
+def _cat_build_working_list(A, dim):
+    if not A:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
-    if len(A) == 1:
-        return "single", A[0]
-
-    device = A[0].device
-    dtype = A[0].dtype
-    A = list(A)
-    for i in range(len(A) - 1, -1, -1):
-        if A[i].shape == torch.Size([0]):
-            A.pop(i)
-    if len(A) == 0:
-        return "empty", torch.tensor([], device=device, dtype=dtype)
-    if len(A) == 1:
-        return "single", A[0]
-
-    assert dim >= -A[0].ndim and dim < A[0].ndim, f"Invalid dim: {dim}"
+    if any(t.ndim == 0 for t in A):
+        raise RuntimeError("zero-dimensional tensor cannot be concatenated")
+    device, dtype = A[0].device, A[0].dtype
+    for t in A:
+        if t.device != device:
+            raise RuntimeError("cat inputs must be on the same device")
+        dtype = torch.promote_types(dtype, t.dtype)
+    # Empty operands participate in promotion before they are omitted from IO.
+    A = [t for t in A if t.shape != torch.Size([0])]
+    if not A:
+        return "empty", torch.empty((0,), device=device, dtype=dtype)
+    if not -A[0].ndim <= dim < A[0].ndim:
+        raise IndexError("cat dimension out of range")
     dim %= A[0].ndim
-
-    inp_shapes = [list(_.shape) for _ in A]
-    inp0_shape = inp_shapes[0]
-    for s in inp_shapes[1:]:
-        if len(s) != len(inp0_shape):
+    shape = list(A[0].shape)
+    for t in A:
+        if t.ndim != len(shape) or any(
+            t.shape[d] != shape[d] for d in range(len(shape)) if d != dim
+        ):
             raise RuntimeError(
-                f"Tensors must have same number of dimensions: got {len(inp0_shape)} and {len(s)}"
+                "cat input sizes must match except in the concatenation dimension"
             )
-    for tensor_idx, inp_shape in enumerate(inp_shapes):
-        for idx, (common_length, length) in enumerate(zip(inp0_shape, inp_shape)):
-            if idx != dim and length != common_length:
-                raise RuntimeError(
-                    f"Sizes of tensors must match except in dimension {dim}. "
-                    f"Expected size {common_length} but got size {length} for tensor number "
-                    f"{tensor_idx} in the list"
-                )
-
-    dtypes = [t.dtype for t in A]
-    dtype = dtypes[0]
-    for dt in dtypes[1:]:
-        dtype = torch.promote_types(dtype, dt)
-    A = [t.to(dtype) if t.dtype != dtype else t for t in A]
-
-    shapes = [t.shape for t in A]
-    cat_dim_sizes = [s[dim] for s in shapes]
-    out_shape = list(shapes[0])
-    out_shape[dim] = sum(cat_dim_sizes)
-    return "multi", (A, dim, out_shape, dtype, A[0].device)
+    shape[dim] = sum(t.shape[dim] for t in A)
+    return "multi", (A, dim, shape, dtype, device)
 
 
 def cat_out(
@@ -315,6 +305,8 @@ def cat_out(
 ) -> torch.Tensor:
     logger.debug("GEMS CAT_OUT")
     A = list(A)
+    if is_fake(out) or any(is_fake(t) for t in A):
+        return refs_cat(A, dim, out=out)
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
@@ -354,8 +346,12 @@ def cat_out(
         out.resize_(t.shape)
         out.copy_(t)
         return out
-    A, dim, out_shape, dtype, _ = payload
-    if out.dtype != dtype:
+    A, dim, out_shape, dtype, device = payload
+    if out.device != device:
+        raise RuntimeError("cat.out device must match inputs")
+    if torch._debug_has_internal_overlap(out) == 1:
+        raise RuntimeError("cat.out has internal overlap")
+    if not torch.can_cast(dtype, out.dtype):
         raise RuntimeError(f"cat.out: expected out dtype {dtype}, got {out.dtype}")
     if list(out.shape) != out_shape:
         out.resize_(out_shape)
@@ -463,6 +459,8 @@ class CatFunction(torch.autograd.Function):
 
 def cat(A, dim=0):
     tensors = tuple(A)
+    if any(is_fake(t) for t in tensors):
+        return refs_cat(tensors, dim)
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
         return CatFunction.apply(dim, *tensors)
     return _cat_forward(tensors, dim)
