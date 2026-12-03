@@ -32,6 +32,10 @@ class TopKBenchmark(base.GenericBenchmark2DOnly):
             (64, 128, 8),
             (64, 1024, 32),
             (64, 8192, 128),
+            (8, 2047, 8),
+            (128, 4096, 128),
+            (64, 16385, 2048),
+            (1, 1000000, 2048),
             (128, 32768, 256),
             ((4, 128, 64), 5),
             ((4, 128, 64), 64),
@@ -113,8 +117,9 @@ def _ascend_input_fn(shape, dtype, device):
 @pytest.mark.topk
 def test_topk():
     if flag_gems.vendor_name == "ascend":
-        from packaging.version import Version
         from torch_npu.npu.utils import get_cann_version
+
+        from packaging.version import Version
 
         if Version(get_cann_version()) < Version("9.1.0"):
             pytest.skip("Ascend DSA topk benchmark requires CANN >= 9.1.0")
