@@ -359,3 +359,38 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.sin
+@pytest.mark.sin_backward
+@pytest.mark.parametrize("mismatch", ["shape", "dtype"])
+def test_prepared_rejects_incompatible_gradient_metadata(mismatch, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.sin")
+    x = torch.randn((3, 5), device=flag_gems.device, dtype=torch.float32)
+    prepared = module.prepare_pointwise(x, module._pointwise_flat)
+    assert prepared is not None
+    grad = torch.randn(
+        (15,) if mismatch == "shape" else (3, 5),
+        device=x.device,
+        dtype=torch.float16 if mismatch == "dtype" else x.dtype,
+    )
+
+    def forbidden_launch(*args, **kwargs):
+        raise AssertionError("incompatible gradient must not launch a prepared kernel")
+
+    monkeypatch.setattr(module.Launch, "__call__", forbidden_launch)
+    assert prepared(x, grad) is None
+
+
+@pytest.mark.sin
+@pytest.mark.sin_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_native_low_precision_cos_rounding(dtype):
+    torch.manual_seed(17)
+    x = (torch.randn((257,), device=flag_gems.device, dtype=dtype) * 2).requires_grad_()
+    grad = torch.randn_like(x)
+    expected = torch.autograd.grad(torch.sin(x), x, grad)[0]
+    actual = flag_gems.sin_backward(grad, x)
+    utils.gems_assert_equal(actual, utils.to_reference(expected), equal_nan=True)

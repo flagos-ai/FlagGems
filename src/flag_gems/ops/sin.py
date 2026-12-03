@@ -19,73 +19,39 @@ import weakref
 import torch
 import triton
 import triton.language as tl
-from triton import knobs
-from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
-_CODE = {}
-
 
 class Launch:
+    """Keep compiled code per graph and use Triton's public stream-aware API."""
 
-    def __init__(self, kernel, grid, constants, key, options=()):
-        self.kernel, self.grid, self.constants = (kernel, grid, constants)
-        self.key = (kernel, grid, constants, key, options)
+    def __init__(self, kernel, grid, constants, options=()):
+        self.kernel = kernel
+        self.grid = (grid, 1, 1)
+        self.constants = constants
         self.options = dict(options)
-        self.run = _CODE.get(self.key)
-        self.device = (
-            key[0][0]
-            if isinstance(key[0], tuple)
-            else key[0] if isinstance(key[0], torch.device) else key[1]
-        )
+        self.compiled = None
 
     def __call__(self, *pointers):
-        if self.run is None:
-            compiled = self.kernel[self.grid,](
+        if self.compiled is None:
+            self.compiled = self.kernel[self.grid](
                 *pointers, *self.constants, num_warps=4, **self.options
             )
-            grid = (self.grid, 1, 1)
-            launch, function, metadata = (
-                compiled.run,
-                compiled.function,
-                compiled.packed_metadata,
-            )
-            device = self.device.index
-            constants = self.constants
-
-            def run(*current):
-                stream = driver.active.get_current_stream(device)
-                info = compiled.launch_metadata(grid, stream, *current, *constants)
-                launch(
-                    *grid,
-                    stream,
-                    function,
-                    metadata,
-                    info,
-                    knobs.runtime.launch_enter_hook,
-                    knobs.runtime.launch_exit_hook,
-                    *current,
-                    *constants,
-                )
-
-            self.run = run
-            _CODE[self.key] = run
         else:
-            self.run(*pointers)
+            self.compiled[self.grid](*pointers, *self.constants)
 
 
-def prepare_pointwise(x, op, kernel):
+def prepare_pointwise(x, kernel):
     if not x.is_contiguous() or x.data_ptr() & 15:
         return None
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    constants = (n, "sin", 0.0, 0.0, 1024)
+    constants = (n, 1024)
     launch = Launch(
         kernel,
         triton.cdiv(n, 1024),
         constants,
-        (dtype, device),
         (("enable_fp_fusion", False),),
     )
     original = weakref.ref(x)
@@ -99,7 +65,13 @@ def prepare_pointwise(x, op, kernel):
             or saved.data_ptr() & 15
         ):
             return None
-        if not grad.is_contiguous() or grad.data_ptr() & 15:
+        if (
+            tuple(grad.shape) != shape
+            or grad.dtype != dtype
+            or grad.device != device
+            or not grad.is_contiguous()
+            or grad.data_ptr() & 15
+        ):
             return None
         out = torch.empty(shape, dtype=dtype, device=device)
         if n:
@@ -116,7 +88,7 @@ def prepare_pointwise(x, op, kernel):
 cos = tl_extra_shim.cos
 
 
-def _run(kernel, grad, saved, *params, out=None):
+def _run(kernel, grad, saved, out=None):
     if grad.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError("backward requires a real floating gradient")
     if saved.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
@@ -125,7 +97,7 @@ def _run(kernel, grad, saved, *params, out=None):
         raise RuntimeError("gradient and saved tensor must be on the same device")
     if torch_device_fn.current_device() != saved.device.index:
         with torch_device_fn.device(saved.device):
-            return _run(kernel, grad, saved, *params, out=out)
+            return _run(kernel, grad, saved, out=out)
     if (
         grad.shape == saved.shape
         and grad.is_contiguous()
@@ -141,28 +113,24 @@ def _run(kernel, grad, saved, *params, out=None):
         )
         n = target.numel()
         if n:
-            first = params[0] if params else 0.0
-            second = params[1] if len(params) > 1 else 0.0
             _pointwise_flat[triton.cdiv(n, 1024),](
                 grad,
                 saved,
                 target,
                 n,
-                "sin",
-                first,
-                second,
                 1024,
                 enable_fp_fusion=False,
             )
         return target
     if out is None:
-        return kernel(grad, saved, *params)
-    return kernel(grad, saved, *params, out0=out)
+        return kernel(grad, saved)
+    return kernel(grad, saved, out0=out)
 
 
 @triton.jit
 def _sin_value(grad_output, self):
     x = self if self.dtype == tl.float64 else self.to(tl.float32)
+    # Match native grad * cos(x): round cos to the input dtype first.
     derivative = cos(x).to(self.dtype)
     return grad_output * derivative
 
@@ -180,11 +148,10 @@ def sin_backward(grad_output, self):
 class PointwiseBackwardFunction(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, x, op, raw, params):
+    def forward(ctx, x, raw):
         ctx.save_for_backward(x)
-        ctx.op, ctx.params = ("sin", params)
-        ctx.prepared = prepare_pointwise(x, "sin", _pointwise_flat)
-        return raw(x, *params)
+        ctx.prepared = prepare_pointwise(x, _pointwise_flat)
+        return raw(x)
 
     @staticmethod
     def backward(ctx, grad):
@@ -194,14 +161,14 @@ class PointwiseBackwardFunction(torch.autograd.Function):
         if ctx.prepared is not None:
             result = ctx.prepared(x, grad)
             if result is not None:
-                return (result, None, None, None)
-        return (sin_backward(grad, x, *ctx.params), None, None, None)
+                return (result, None)
+        return (sin_backward(grad, x), None)
 
 
-def pointwise_autograd(x, op, raw, *params):
+def pointwise_autograd(x, raw):
     if torch.is_grad_enabled() and x.requires_grad:
-        return PointwiseBackwardFunction.apply(x, "sin", raw, params)
-    return raw(x, *params)
+        return PointwiseBackwardFunction.apply(x, raw)
+    return raw(x)
 
 
 @triton.jit
@@ -210,9 +177,6 @@ def _pointwise_flat(
     X,
     O,
     N: tl.constexpr,
-    OP: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -238,7 +202,7 @@ def sin_func(x):
 
 
 def sin(A):
-    return pointwise_autograd(A, "sin", _sin_forward_impl)
+    return pointwise_autograd(A, _sin_forward_impl)
 
 
 def sin_(A):
