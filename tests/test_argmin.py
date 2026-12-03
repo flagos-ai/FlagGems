@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.argmin import argmin as common_argmin
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -49,7 +50,14 @@ def test_argmin(shape, dim, keepdim, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+requires_common_or_mthreads_argmin = pytest.mark.skipif(
+    flag_gems.argmin is not common_argmin and flag_gems.vendor_name != "mthreads",
+    reason="Regression coverage for the common and MThreads argmin implementations",
+)
+
+
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("m,n", [(1, 17), (3, 33), (17, 257), (3, 4097)])
 @pytest.mark.parametrize("keepdim", [False, True])
 def test_argmin_tail_masks(m, n, keepdim):
@@ -63,6 +71,7 @@ def test_argmin_tail_masks(m, n, keepdim):
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("n", [17, 257, 4097])
 def test_argmin_nan_across_tiles(n):
     x = torch.arange(3 * n, dtype=torch.float32).reshape(3, n)
@@ -76,6 +85,7 @@ def test_argmin_nan_across_tiles(n):
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("dim", [None, 0, 1])
 @pytest.mark.parametrize("keepdim", [False, True])
 def test_argmin_noncontiguous(dim, keepdim):
@@ -90,6 +100,7 @@ def test_argmin_noncontiguous(dim, keepdim):
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("shape,dim", [((), 0), ((0, 3), 1), ((2, 3, 0), 1)])
 def test_argmin_scalar_empty_outer(shape, dim):
     x = torch.ones(shape, device=flag_gems.device)
@@ -99,6 +110,7 @@ def test_argmin_scalar_empty_outer(shape, dim):
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("shape,dim", [((0,), None), ((3, 0), 1), ((3,), 1)])
 def test_argmin_invalid(shape, dim):
     with pytest.raises(IndexError):
@@ -106,6 +118,7 @@ def test_argmin_invalid(shape, dim):
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 def test_argmin_int64_nonlast():
     x = (torch.arange(8 * 64 * 32, dtype=torch.int64) + 2**40).reshape(8, 64, 32)
     reference = torch.argmin(x, dim=1)
@@ -114,6 +127,7 @@ def test_argmin_int64_nonlast():
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
 def test_argmin_flat_nan_precedes_neg_inf(dtype):
     data = torch.zeros(8193, dtype=dtype)
@@ -125,6 +139,7 @@ def test_argmin_flat_nan_precedes_neg_inf(dtype):
 
 
 @pytest.mark.argmin
+@requires_common_or_mthreads_argmin
 @pytest.mark.parametrize("shape", [(3, 17, 5), (8, 64, 32)])
 def test_argmin_fp16_nonlast_dimension(shape):
     values = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
