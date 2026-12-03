@@ -18,17 +18,32 @@ import random
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 import flag_gems
 
 from .conftest import QUICK_MODE, TO_CPU
+from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
 
 fp64_is_supported = flag_gems.runtime.device.support_fp64
 bf16_is_supported = flag_gems.runtime.device.support_bf16
 int64_is_supported = flag_gems.runtime.device.support_int64
 fp8_is_supported = flag_gems.runtime.device.support_fp8
 complex_is_supported = flag_gems.runtime.device.support_complex
+
+# The vendor flag says fp8 is advertised, not that the device can compile the
+# kernel: Triton's CUDA backend only lowers fp8e4nv pointers on sm89+, so the
+# shared KernelGen helper adds that arch check on NVIDIA and trusts the vendor
+# flag elsewhere. ``fp8_is_supported`` above stays the plain vendor bool that
+# other test files read directly.
+FP8_DTYPES = (
+    [torch.float8_e4m3fn, torch.float8_e5m2] if _fp8_compiles_on_device() else []
+)
+
+_SKIP_FP64 = pytest.mark.skipif(
+    not fp64_is_supported, reason="FP64 is not supported on this backend"
+)
 
 
 def TestForwardOnly():
@@ -89,6 +104,15 @@ SPECIAL_SHAPES = (
     if QUICK_MODE
     else [(1,), (1024, 1024), (20, 320, 15), (16, 128, 64, 1280), (16, 7, 57, 32, 29)]
 )
+
+# Shapes that ``x.repeat(2, *[1] * (x.ndim - 1))[::2]`` can actually make
+# non-contiguous: a 0-dim tensor has no stride to perturb, and doubling then
+# striding a dim of size 1 collapses back to stride 1. Quick mode shrinks
+# POINTWISE_SHAPES to a single already-suitable entry, so the filtered list
+# stays non-empty there instead of skipping the whole test function.
+POINTWISE_NONCONTIG_SHAPES = [
+    s for s in POINTWISE_SHAPES if s and all(d != 1 for d in s)
+] or [(2, 19, 7)]
 
 FP8_QUANT_SHAPES = {
     "DTYPES": [torch.bfloat16],
@@ -283,6 +307,11 @@ COMPLEX_DTYPES = (
     else []
 )
 
+# Low-precision dtypes: int8/uint8 are always available; float8 only where the
+# device exposes it (see FP8_DTYPES at the top of this module, arch-gated via
+# kernelgen_test_utils.fp8_is_supported).
+BYTE_DTYPES = [torch.int8, torch.uint8]
+
 SCALARS = [0.001, -0.999, 100.001, -111.999]
 STACK_DIM_LIST = [-1, 0] if QUICK_MODE else [-2, -1, 0, 1]
 
@@ -470,7 +499,7 @@ def _vendor_arch_names():
     vendor_dir = backend_dir / f"_{flag_gems.vendor_name}"
     if not vendor_dir.is_dir():
         return set()
-    excluded = ("ops", "fused")
+    excluded = ("ops", "deprecated")
     return {
         p.name
         for p in vendor_dir.iterdir()
