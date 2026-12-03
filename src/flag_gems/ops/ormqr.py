@@ -115,6 +115,9 @@ def ormqr_backward(a, tau, other, grad, left, transpose):
     count = tau.shape[-1]
     order = list(range(count)) if left == transpose else list(range(count - 1, -1, -1))
 
+    # Right application reuses the left-reflector kernel through transposed
+    # logical strides; order above is the forward reflector order, replayed
+    # in reverse by the VJP below.
     def strides(x):
         s = tuple(x.stride())
         return s if left else (*s[:-2], s[-1], s[-2])
@@ -123,7 +126,8 @@ def ormqr_backward(a, tau, other, grad, left, transpose):
     da = zero_gradient(a)
     states = [other]
     with torch_device_fn.device(a.device):
-        for j in order:
+        # Backward needs the input to each reflector, not the final output.
+        for j in order[:-1]:
             y = torch.empty(shape, dtype=other.dtype, device=other.device)
             _reflect[batch,](
                 a,
@@ -153,8 +157,14 @@ def ormqr_backward(a, tau, other, grad, left, transpose):
                 enable_fp_fusion=False,
             )
             states.append(y)
+        # Parameter gradients need the saved forward states. Only the running
+        # gradient can reuse buffers; never overwrite other or the caller's grad.
+        buffers = [
+            torch.empty(shape, dtype=other.dtype, device=other.device)
+            for _ in range(min(count, 2))
+        ]
         for index in range(count - 1, -1, -1):
-            dx = torch.empty(shape, dtype=other.dtype, device=other.device)
+            dx = buffers[(count - 1 - index) % len(buffers)]
             _reflect[batch,](
                 a,
                 tau,
