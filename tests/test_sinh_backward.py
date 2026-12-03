@@ -49,18 +49,34 @@ def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("sinh", xref, **kw), xref, g)[0]
     actual = getattr(flag_gems, "sinh_backward")(g, x, **kw)
-    torch.testing.assert_close(
-        actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
-    )
-    cpu = x.detach().cpu().requires_grad_()
-    expected_cpu = torch.autograd.grad(native("sinh", cpu, **kw), cpu, g.cpu())[0]
-    torch.testing.assert_close(
-        actual.cpu(),
-        expected_cpu,
-        rtol=TOL[x.dtype][0],
+    utils.gems_assert_close(
+        actual,
+        utils.to_reference(expected),
+        actual.dtype,
         atol=TOL[x.dtype][1],
         equal_nan=True,
     )
+    if actual.dtype == torch.float64:
+        torch.testing.assert_close(
+            actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
+        )
+    cpu = x.detach().cpu().requires_grad_()
+    expected_cpu = torch.autograd.grad(native("sinh", cpu, **kw), cpu, g.cpu())[0]
+    utils.gems_assert_close(
+        actual.cpu(),
+        utils.to_reference(expected_cpu),
+        actual.cpu().dtype,
+        atol=TOL[x.dtype][1],
+        equal_nan=True,
+    )
+    if actual.cpu().dtype == torch.float64:
+        torch.testing.assert_close(
+            actual.cpu(),
+            expected_cpu,
+            rtol=TOL[x.dtype][0],
+            atol=TOL[x.dtype][1],
+            equal_nan=True,
+        )
 
 
 @pytest.mark.sinh
@@ -74,8 +90,16 @@ def test_vjp(op, dtype, shape, strided):
     x, g = (value(shape, dtype, strided), value(shape, dtype, strided))
     before = (x.clone(), g.clone())
     check("sinh", x, g)
-    torch.testing.assert_close(x, before[0])
-    torch.testing.assert_close(g, before[1])
+    utils.gems_assert_close(
+        x, utils.to_reference(before[0]), x.dtype, atol=1e-5, equal_nan=False
+    )
+    if x.dtype == torch.float64:
+        torch.testing.assert_close(x, before[0])
+    utils.gems_assert_close(
+        g, utils.to_reference(before[1]), g.dtype, atol=1e-5, equal_nan=False
+    )
+    if g.dtype == torch.float64:
+        torch.testing.assert_close(g, before[1])
 
 
 @pytest.mark.sinh
@@ -92,7 +116,15 @@ def test_backward_input_device_guard():
         expected = flag_gems.sinh_backward(grad, x)
     with torch_device_fn.device(torch.device(kind, 0)):
         actual = flag_gems.sinh_backward(grad, x)
-        torch.testing.assert_close(actual, expected)
+        utils.gems_assert_close(
+            actual,
+            utils.to_reference(expected),
+            actual.dtype,
+            atol=1e-5,
+            equal_nan=False,
+        )
+        if actual.dtype == torch.float64:
+            torch.testing.assert_close(actual, expected)
         assert torch_device_fn.current_device() == 0
 
 
@@ -157,7 +189,11 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
 def make_tensor(shape, dtype, device, strided=False):
@@ -182,12 +218,20 @@ def test_pointwise_autograd(op, dtype, strided):
     ref = x.detach().requires_grad_()
     y = getattr(flag_gems, "sinh")(x)
     expected = native("sinh", ref)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
+    )
+    if y.dtype == torch.float64:
+        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, ref, g)[0]
     with NoNativeCompute():
         got = torch.autograd.grad(y, x, g)[0]
-    torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        got, utils.to_reference(want), got.dtype, atol=TOL[dtype][1], equal_nan=False
+    )
+    if got.dtype == torch.float64:
+        torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 OPS = ["sinh"]
@@ -222,7 +266,11 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
         for a, b in zip(got, want):
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(
+                a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+            )
+            if a.dtype == torch.float64:
+                torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.sinh
@@ -232,6 +280,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     [pytest.param("sinh", marks=getattr(pytest.mark, "sinh_backward")) for op in OPS],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("sinh", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -246,9 +296,17 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
         stream.synchronize()
         for a, b in zip(got, want):
-            torch.testing.assert_close(
-                a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
+            utils.gems_assert_close(
+                a,
+                utils.to_reference(b),
+                a.dtype,
+                atol=TOL[torch.float32][1],
+                equal_nan=False,
             )
+            if a.dtype == torch.float64:
+                torch.testing.assert_close(
+                    a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
+                )
     assert len(events) >= 3
 
 
@@ -276,7 +334,11 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, grad)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.sinh
@@ -299,3 +361,38 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.sinh
+@pytest.mark.sinh_backward
+@pytest.mark.parametrize("mismatch", ["shape", "dtype"])
+def test_prepared_rejects_incompatible_gradient_metadata(mismatch, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.sinh")
+    x = torch.randn((3, 5), device=flag_gems.device, dtype=torch.float32)
+    prepared = module.prepare_pointwise(x, module._pointwise_flat)
+    assert prepared is not None
+    grad = torch.randn(
+        (15,) if mismatch == "shape" else (3, 5),
+        device=x.device,
+        dtype=torch.float16 if mismatch == "dtype" else x.dtype,
+    )
+
+    def forbidden_launch(*args, **kwargs):
+        raise AssertionError("incompatible gradient must not launch a prepared kernel")
+
+    monkeypatch.setattr(module.Launch, "__call__", forbidden_launch)
+    assert prepared(x, grad) is None
+
+
+@pytest.mark.sinh
+@pytest.mark.sinh_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_native_low_precision_cosh_rounding(dtype):
+    torch.manual_seed(17)
+    x = (torch.randn((257,), device=flag_gems.device, dtype=dtype) * 2).requires_grad_()
+    grad = torch.randn_like(x)
+    expected = torch.autograd.grad(torch.sinh(x), x, grad)[0]
+    actual = flag_gems.sinh_backward(grad, x)
+    utils.gems_assert_equal(actual, utils.to_reference(expected), equal_nan=True)
