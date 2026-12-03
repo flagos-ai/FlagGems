@@ -214,13 +214,13 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           # Verify the compiler selected by the image. Its /opt side trees are
           # managed by `compiler` and must remain intact for later CI steps.
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Restore the XTDK LLVM linker
         id: xtdk-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -355,11 +355,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -416,11 +416,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -495,11 +495,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -570,11 +570,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -635,11 +635,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -702,11 +702,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
