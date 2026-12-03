@@ -53,18 +53,34 @@ def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("softplus", xref, **kw), xref, g)[0]
     actual = getattr(flag_gems, "softplus_backward")(g, x, **kw)
-    torch.testing.assert_close(
-        actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
-    )
-    cpu = x.detach().cpu().requires_grad_()
-    expected_cpu = torch.autograd.grad(native("softplus", cpu, **kw), cpu, g.cpu())[0]
-    torch.testing.assert_close(
-        actual.cpu(),
-        expected_cpu,
-        rtol=TOL[x.dtype][0],
+    utils.gems_assert_close(
+        actual,
+        utils.to_reference(expected),
+        actual.dtype,
         atol=TOL[x.dtype][1],
         equal_nan=True,
     )
+    if actual.dtype == torch.float64:
+        torch.testing.assert_close(
+            actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
+        )
+    cpu = x.detach().cpu().requires_grad_()
+    expected_cpu = torch.autograd.grad(native("softplus", cpu, **kw), cpu, g.cpu())[0]
+    utils.gems_assert_close(
+        actual.cpu(),
+        utils.to_reference(expected_cpu),
+        actual.cpu().dtype,
+        atol=TOL[x.dtype][1],
+        equal_nan=True,
+    )
+    if actual.cpu().dtype == torch.float64:
+        torch.testing.assert_close(
+            actual.cpu(),
+            expected_cpu,
+            rtol=TOL[x.dtype][0],
+            atol=TOL[x.dtype][1],
+            equal_nan=True,
+        )
 
 
 @pytest.mark.softplus_backward_out
@@ -79,8 +95,16 @@ def test_vjp(op, dtype, shape, strided):
     x, g = (value(shape, dtype, strided), value(shape, dtype, strided))
     before = (x.clone(), g.clone())
     check("softplus", x, g)
-    torch.testing.assert_close(x, before[0])
-    torch.testing.assert_close(g, before[1])
+    utils.gems_assert_close(
+        x, utils.to_reference(before[0]), x.dtype, atol=1e-5, equal_nan=False
+    )
+    if x.dtype == torch.float64:
+        torch.testing.assert_close(x, before[0])
+    utils.gems_assert_close(
+        g, utils.to_reference(before[1]), g.dtype, atol=1e-5, equal_nan=False
+    )
+    if g.dtype == torch.float64:
+        torch.testing.assert_close(g, before[1])
 
 
 @pytest.mark.softplus_backward_out
@@ -112,7 +136,15 @@ def test_backward_input_device_guard():
         expected = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
     with torch_device_fn.device(torch.device(kind, 0)):
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
-        torch.testing.assert_close(actual, expected)
+        utils.gems_assert_close(
+            actual,
+            utils.to_reference(expected),
+            actual.dtype,
+            atol=1e-5,
+            equal_nan=False,
+        )
+        if actual.dtype == torch.float64:
+            torch.testing.assert_close(actual, expected)
         assert torch_device_fn.current_device() == 0
 
 
@@ -301,7 +333,11 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
 @pytest.mark.softplus_backward_out
@@ -335,7 +371,17 @@ def test_registered_backward_schema(op, out, monkeypatch):
             assert actual is target
     finally:
         lib._destroy()
-    torch.testing.assert_close(actual, want, rtol=TOL[g.dtype][0], atol=TOL[g.dtype][1])
+    utils.gems_assert_close(
+        actual,
+        utils.to_reference(want),
+        actual.dtype,
+        atol=TOL[g.dtype][1],
+        equal_nan=False,
+    )
+    if actual.dtype == torch.float64:
+        torch.testing.assert_close(
+            actual, want, rtol=TOL[g.dtype][0], atol=TOL[g.dtype][1]
+        )
 
 
 @pytest.mark.softplus
@@ -379,12 +425,20 @@ def test_pointwise_autograd(op, dtype, strided):
     ref = x.detach().requires_grad_()
     y = getattr(flag_gems, "softplus")(x)
     expected = native("softplus", ref)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
+    )
+    if y.dtype == torch.float64:
+        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, ref, g)[0]
     with NoNativeCompute():
         got = torch.autograd.grad(y, x, g)[0]
-    torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        got, utils.to_reference(want), got.dtype, atol=TOL[dtype][1], equal_nan=False
+    )
+    if got.dtype == torch.float64:
+        torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.softplus_backward_out
@@ -407,7 +461,17 @@ def test_native_out(op, dtype, target_dtype, layout):
     getattr(torch.ops.aten, "softplus_backward").grad_input(*args, grad_input=expected)
     result = getattr(flag_gems, "softplus_backward_out")(*args, grad_input=target)
     assert result is target
-    torch.testing.assert_close(result, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        result,
+        utils.to_reference(expected),
+        result.dtype,
+        atol=TOL[dtype][1],
+        equal_nan=False,
+    )
+    if result.dtype == torch.float64:
+        torch.testing.assert_close(
+            result, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+        )
 
 
 _MISSING_REGISTRAR = object()
