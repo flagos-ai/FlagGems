@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-
 from flag_gems import _embedding_bag_sparse_backward
 
 from . import base, consts
