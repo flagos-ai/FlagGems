@@ -3,6 +3,8 @@
 
 """Packed E4M3FN scaled GEMM for the Kunlunxin XPU3 P800."""
 
+import sys
+
 import torch
 import triton
 import triton.language as tl
@@ -20,6 +22,8 @@ _PANEL_N = 128
 _VECTOR_WIDTH = 1024
 _GEMV_GRID = (12, 1, 1)
 _gemv_runners = {}
+# FlagTree resolves raw handles through module attributes in strict JIT mode.
+_raw_payloads = sys.modules[__name__]
 
 
 @tle_raw.dialect(
@@ -120,7 +124,9 @@ def _raw_gemv(out, a, b, scale_a, scale_b, pid): ...
 @triton.jit
 def _packed_gemv(a, b, scale_a, scale_b, out):
     raw_call(
-        _raw_gemv, outputs=(out,), inputs=(a, b, scale_a, scale_b, tl.program_id(0))
+        _raw_payloads._raw_gemv,
+        outputs=(out,),
+        inputs=(a, b, scale_a, scale_b, tl.program_id(0)),
     )
 
 

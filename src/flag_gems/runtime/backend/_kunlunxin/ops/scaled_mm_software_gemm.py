@@ -3,6 +3,8 @@
 
 """Dense 128-by-4096 packed E4M3FN GEMM on Kunlunxin XPU3."""
 
+import sys
+
 import torch
 import triton
 import triton.language as tl
@@ -15,6 +17,8 @@ _VECTOR_GRID = (12, 1, 1)
 _MATMUL_GRID = (1, 32, 1)
 _UNPACK_OPTIONS = {**_COMPILER_OPTIONS, "supported_fp8_dtypes": ("fp8e4nv",)}
 _runners = {}
+# Keep the raw handles in a module namespace for FlagTree's strict JIT lookup.
+_raw_payloads = sys.modules[__name__]
 
 
 @raw.dialect(
@@ -216,12 +220,12 @@ def finish_bf16(out, acc, scale_a, scale_b, cluster): ...
 def _unpack_inputs(a, b, a_half, b_half):
     cluster = tl.program_id(0)
     call(
-        unpack_e4m3fn,
+        _raw_payloads.unpack_e4m3fn,
         outputs=(b_half,),
         inputs=(b, cluster, tl.full((), 4096 * 4096, tl.int32)),
     )
     call(
-        unpack_e4m3fn,
+        _raw_payloads.unpack_e4m3fn,
         outputs=(a_half,),
         inputs=(a, cluster, tl.full((), 128 * 4096, tl.int32)),
     )
@@ -229,7 +233,11 @@ def _unpack_inputs(a, b, a_half, b_half):
 
 @triton.jit
 def _finish(acc, scale_a, scale_b, out):
-    call(finish_bf16, outputs=(out,), inputs=(acc, scale_a, scale_b, tl.program_id(0)))
+    call(
+        _raw_payloads.finish_bf16,
+        outputs=(out,),
+        inputs=(acc, scale_a, scale_b, tl.program_id(0)),
+    )
 
 
 class _WorkspaceView:
