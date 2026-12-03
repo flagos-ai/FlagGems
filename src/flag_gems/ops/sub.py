@@ -17,8 +17,11 @@ import logging
 import torch
 import triton
 
-from flag_gems.ops.arithmetic_contracts import normalize_binary_devices, validate_alpha
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 
 logger = logging.getLogger(__name__)

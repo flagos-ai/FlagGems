@@ -227,3 +227,45 @@ def test_sub_complex_int_scalar(shape, complex_dtype):
     res_out = flag_gems.sub(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, complex_dtype)
+
+
+@pytest.mark.sub
+@pytest.mark.sub_
+@pytest.mark.parametrize("alpha", [1.0, 1.5, True, 1 + 0j])
+def test_sub_contract_rejects_integer_alpha_before_writes(alpha):
+    a = torch.tensor([16777217, -3], dtype=torch.int64, device=flag_gems.device)
+    b = torch.ones_like(a)
+    original = a.clone()
+    with pytest.raises(RuntimeError):
+        flag_gems.sub(a, b, alpha=alpha)
+    with pytest.raises(RuntimeError):
+        flag_gems.sub_(a, b, alpha=alpha)
+    torch.testing.assert_close(a, original, rtol=0, atol=0)
+
+
+@pytest.mark.sub
+def test_sub_contract_uses_result_dtype_for_alpha():
+    a = torch.tensor([3, 5], dtype=torch.int64)
+    b = torch.tensor([1, 2], dtype=torch.float32)
+    actual = flag_gems.sub(a.to(flag_gems.device), b.to(flag_gems.device), alpha=0.5)
+    expected = torch.sub(a, b, alpha=0.5)
+    torch.testing.assert_close(actual.cpu(), expected)
+    with pytest.raises(RuntimeError):
+        flag_gems.sub_(a.to(flag_gems.device), b.to(flag_gems.device))
+
+
+@pytest.mark.sub
+def test_sub_contract_allows_only_cpu_scalars_across_devices():
+    a = torch.ones(2, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.sub(a, torch.ones(2))
+    value = torch.tensor(2.0)
+    actual = flag_gems.sub(value, a)
+    torch.testing.assert_close(actual.cpu(), torch.sub(value, torch.ones(2)))
+
+
+@pytest.mark.sub
+def test_sub_contract_rejects_bool_subtraction():
+    a = torch.tensor([True, False], device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.sub(a, a)
