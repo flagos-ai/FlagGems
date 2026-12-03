@@ -62,6 +62,7 @@ from flag_gems.ops.layernorm import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.reduction_helpers import contiguous_cast, fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ PERSISTENT_WIDTH_LIMIT = 16384
 ELEMENTS_PER_WARP_FLOOR = 128
 ELEMENTS_PER_WARP_LIMIT = 2048
 
-SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
 def prune_layer_norm_configs(configs, named_args, **kwargs):
@@ -122,13 +123,20 @@ def _check_arguments(input, normalized_shape, weight, bias):
     ):
         raise ValueError("normalized_shape must match a nonempty suffix of input.shape")
     if input.dtype not in SUPPORTED_DTYPES:
-        raise TypeError("layer_norm supports float16, bfloat16, and float32 inputs")
+        raise TypeError(
+            "layer_norm supports float16, bfloat16, float32, and float64 inputs"
+        )
     for parameter in (weight, bias):
         if parameter is None:
             continue
         if parameter.shape != normalized_shape or parameter.device != input.device:
             raise ValueError("affine parameters must match normalized_shape and device")
-        if parameter.dtype not in (input.dtype, torch.float32):
+        allowed = (
+            (input.dtype, torch.float32)
+            if input.dtype in (torch.float16, torch.bfloat16)
+            else (input.dtype,)
+        )
+        if parameter.dtype not in allowed:
             raise TypeError("affine parameters must have input dtype or float32 dtype")
 
 
@@ -144,21 +152,19 @@ def layer_norm(
     _check_arguments(input, normalized_shape, weight, bias)
 
     width = math.prod(normalized_shape)
-    if width == 0:
-        raise NotImplementedError("zero-sized normalized dimensions are not supported")
-    rows = input.numel() // width
-    if rows == 0:
-        empty_stats = torch.empty(0, dtype=torch.float32, device=input.device)
-        return torch.empty_like(input), empty_stats, empty_stats.clone()
-
-    input = input.contiguous()
-    weight = None if weight is None else weight.contiguous()
-    bias = None if bias is None else bias.contiguous()
+    rows = math.prod(input.shape[: -len(normalized_shape)])
+    input = contiguous_cast(input)
+    weight = None if weight is None else contiguous_cast(weight)
+    bias = None if bias is None else contiguous_cast(bias)
     output = torch.empty_like(input)
-    # ATen exposes FP32 statistics for half-precision inputs; the backward pass
-    # expects them in that precision.
-    mean = torch.empty(rows, dtype=torch.float32, device=input.device)
+    stats_dtype = torch.promote_types(input.dtype, torch.float32)
+    mean = torch.empty(rows, dtype=stats_dtype, device=input.device)
     rstd = torch.empty_like(mean)
+    if rows == 0 or width == 0:
+        if width == 0:
+            fill_scalar_(mean, 0)
+            fill_scalar_(rstd, float("nan"))
+        return output, mean, rstd
 
     with torch_device_fn.device(input.device):
         if width <= PERSISTENT_WIDTH_LIMIT:

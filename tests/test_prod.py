@@ -87,3 +87,20 @@ def test_prod_dim_multi_tile(shape, dim, keepdim):
     res_out = flag_gems.prod_dim(inp, dim=dim, keepdim=keepdim)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.sum
+@pytest.mark.sum_dim
+@pytest.mark.prod
+@pytest.mark.prod_dim
+@pytest.mark.parametrize("name", ["sum", "prod"])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("dim", [None, 1])
+def test_reduction_integer_reductions(name, dtype, dim):
+    values = [[2**30, 2**30]] if name == "sum" else [[16777217, 1]]
+    x = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+    kwargs = {} if dim is None else {"dim": dim}
+    expected = getattr(torch, name)(x.cpu(), **kwargs)
+    actual = getattr(flag_gems, name if dim is None else name + "_dim")(x, **kwargs)
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)

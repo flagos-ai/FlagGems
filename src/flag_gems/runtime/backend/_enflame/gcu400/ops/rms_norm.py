@@ -208,7 +208,7 @@ def rms_norm_kernel(
     SINGLE_BLOCK: tl.constexpr,
     SAVE_INV_RMS: tl.constexpr,
 ):
-    for pid in range(tl.program_id(0), total_programs, tl.num_programs(0)):
+    for pid in range(tl.program_id(0).to(tl.int64), total_programs, tl.num_programs(0)):
         _rms_norm_rows(
             Y,
             INV_RMS,
@@ -331,7 +331,7 @@ def rms_norm_rows_kernel(
     BLOCK 512/1024 with num_warps >= 2, while the 2-D form is verified correct across every
     trigger window of the fused_add_rms_norm row-batch kernel.
     """
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     num_programs = tl.num_programs(0)
     num_tiles = tl.cdiv(M, ROWS)
     cols = tl.arange(0, BLOCK_SIZE)
@@ -414,7 +414,7 @@ def rms_norm_grad_dx_kernel(
     BLOCK_SIZE_M: tl.constexpr,
 ):
     for i in range(BLOCK_SIZE_M):
-        pid = tl.program_id(0) * BLOCK_SIZE_M + i
+        pid = tl.program_id(0).to(tl.int64) * BLOCK_SIZE_M + i
         DX_cur = pid * dx_stride_r + DX
         X_cur = pid * x_stride_r + X
         DY_cur = pid * x_stride_r + DY
@@ -463,8 +463,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE

@@ -334,8 +334,10 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
-    col_pid = tl.program_id(2)
+    row_pid = tl.program_id(0).to(tl.int64) + tl.program_id(1).to(
+        tl.int64
+    ) * tl.num_programs(0)
+    col_pid = tl.program_id(2).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE

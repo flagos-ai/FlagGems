@@ -245,7 +245,9 @@ if HAS_TENSORVIEW:
         # a row count above MAX_CORE_DIM * BLOCK_M overflows coreDim -- the same
         # failure the capped generic launch exists to avoid.
         num_blocks = tl.cdiv(num_rows, BLOCK_M)
-        for row_block in range(tl.program_id(0), num_blocks, tl.num_programs(0)):
+        for row_block in range(
+            tl.program_id(0).to(tl.int64), num_blocks, tl.num_programs(0)
+        ):
             rows = row_block * BLOCK_M + tl.arange(0, BLOCK_M)
             tile = tile_load(
                 x_view, index=(row_block, 0), dst_space=tle_exp.language.dsa.ascend.UB

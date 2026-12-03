@@ -23,6 +23,9 @@ from flag_gems import runtime
 from flag_gems.ops.layernorm import (
     _launch_layer_norm_backward_resident,
     _layer_norm_parallel_units,
+)
+from flag_gems.ops.layernorm import layer_norm_backward as default_layer_norm_backward
+from flag_gems.ops.layernorm import (
     layer_norm_backward_kernel,
     weight_bias_backward_kernel,
 )
@@ -258,6 +261,10 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS LAYERNORM BACKWARD")
+    if input.dtype == torch.float64 or input.numel() == 0:
+        return default_layer_norm_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()

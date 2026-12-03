@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import os
 
 import numpy as np
 import pytest
@@ -297,3 +298,35 @@ def test_rms_norm_ascend_review_weight_gradient(dtype, shape, normalized_shape):
     torch.testing.assert_close(
         x.grad.cpu().float(), x_cpu.grad.float(), rtol=1e-2, atol=3e-5
     )
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("width", [17, 4097])
+def test_operator_contract_rms_norm_forward(width):
+    x = torch.randn((3, width), device=flag_gems.device)
+    w = torch.randn(width, device=flag_gems.device)
+    ref = (
+        x.cpu()
+        * torch.rsqrt(torch.mean(x.cpu() ** 2, dim=-1, keepdim=True) + 1e-5)
+        * w.cpu()
+    )
+    torch.testing.assert_close(
+        flag_gems.rms_norm(x, (width,), w, 1e-5).cpu(), ref, atol=2e-5, rtol=2e-5
+    )
+
+
+@pytest.mark.rms_norm
+@pytest.mark.skipif(
+    os.environ.get("FLAGGEMS_LARGE_TENSOR_TESTS") != "1",
+    reason="explicit opt-in: allocates over 8 GiB for the int32 element boundary",
+)
+def test_operator_contract_rms_norm_crosses_int32_element_offset():
+    width = 1024
+    rows = 2**31 // width + 1
+    x = torch.ones((rows, width), dtype=torch.float16, device=flag_gems.device)
+    w = torch.ones(width, dtype=x.dtype, device=x.device)
+    actual = flag_gems.rms_norm(x, (width,), w, 1e-5)
+    # Independent scalar reference; do not allocate a second full-size FP32 tensor.
+    expected = torch.full((3, width), (1 + 1e-5) ** -0.5, dtype=x.dtype)
+    sample = actual[[0, rows // 2, rows - 1]].cpu()
+    torch.testing.assert_close(sample, expected)

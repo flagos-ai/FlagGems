@@ -216,7 +216,7 @@ def rms_norm_kerne_tile(
     BLOCK_SIZE: tl.constexpr,
     NEED_MASK: tl.constexpr,  # whether N is not a multiple of BLOCK_SIZE
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     Y += pid * y_stride_r
     X += pid * x_stride_r
 
@@ -380,8 +380,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -433,7 +433,7 @@ def rms_norm_grad_kernel(
     eps: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
 
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
