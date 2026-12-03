@@ -399,6 +399,80 @@ def test_scalar_backward_native_cuda_rounding(dtype, exponent):
     )
 
 
+@pytest.mark.pow
+@pytest.mark.pow_backward
+@pytest.mark.parametrize(
+    "signature", ["tensor_tensor", "tensor_scalar", "scalar_tensor"]
+)
+@pytest.mark.parametrize("disabled_grad", [False, True])
+def test_inference_bypasses_autograd_function(signature, disabled_grad, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.pow")
+    value = torch.tensor(
+        [2.0, 4.0], device=flag_gems.device, requires_grad=disabled_grad
+    )
+    exponent = torch.tensor(
+        [2.0, 3.0], device=flag_gems.device, requires_grad=disabled_grad
+    )
+    cls, fn, args = {
+        "tensor_tensor": (
+            module._PowTensorTensor,
+            flag_gems.pow_tensor_tensor,
+            (value, exponent),
+        ),
+        "tensor_scalar": (
+            module._PowTensorScalar,
+            flag_gems.pow_tensor_scalar,
+            (value, 2.0),
+        ),
+        "scalar_tensor": (
+            module._PowScalarTensor,
+            flag_gems.pow_scalar,
+            (2.0, exponent),
+        ),
+    }[signature]
+
+    def forbidden_apply(*args):
+        raise AssertionError("inference must call the existing raw kernel directly")
+
+    monkeypatch.setattr(cls, "apply", forbidden_apply)
+    with torch.set_grad_enabled(not disabled_grad):
+        expected = torch.pow(*args)
+        actual = fn(*args)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    assert actual.grad_fn is None
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "signature", ["tensor_tensor", "tensor_scalar", "scalar_tensor"]
+)
+@pytest.mark.parametrize("base", [-2.0, 0.0])
+def test_backward_zero_and_negative_base(dtype, signature, base):
+    x = torch.full((4,), base, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    e = torch.tensor(
+        [0.0, 0.5, -1.0, 2.0], device=x.device, dtype=dtype, requires_grad=True
+    )
+    rx, re = x.detach().requires_grad_(), e.detach().requires_grad_()
+    if signature == "tensor_tensor":
+        actual, expected = flag_gems.pow_tensor_tensor(x, e), torch.pow(rx, re)
+        inputs, refs = (x, e), (rx, re)
+    elif signature == "tensor_scalar":
+        actual, expected = flag_gems.pow_tensor_scalar(x, 0.5), torch.pow(rx, 0.5)
+        inputs, refs = (x,), (rx,)
+    else:
+        actual, expected = flag_gems.pow_scalar(base, e), torch.pow(base, re)
+        inputs, refs = (e,), (re,)
+    grad = torch.ones_like(actual)
+    got = torch.autograd.grad(actual, inputs, grad)
+    want = torch.autograd.grad(expected, refs, grad)
+    for a, b in zip(got, want):
+        utils.gems_assert_close(a, utils.to_reference(b), dtype, equal_nan=True)
+
+
 _MISSING_REGISTRAR = object()
 
 
