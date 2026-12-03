@@ -21,6 +21,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # LU decomposition requires high precision; float16/bfloat16 lack mantissa bits for pivoting
 SOLVE_EX_DTYPES = [torch.float32]
 if flag_gems.runtime.device.support_fp64:
@@ -39,7 +41,10 @@ SOLVE_EX_SHAPES = [(4, 4), (8, 8), (16, 16), (32, 32)]
 def _make_solve_ex_inputs(shape, k, dtype, device, left=True):
     """Create well-conditioned A and random B for solve_ex test."""
     n = shape[-1]
-    cpu_fixture = flag_gems.vendor_name == "thead" and dtype.is_complex
+    if flag_gems.vendor_name == "kunlunxin":
+        cpu_fixture = dtype.is_complex
+    else:
+        cpu_fixture = flag_gems.vendor_name == "thead" and dtype.is_complex
     fixture_device = "cpu" if cpu_fixture else device
     A = torch.randn(*shape, dtype=dtype, device=fixture_device)
     eye = torch.eye(n, dtype=dtype, device=fixture_device)
@@ -309,12 +314,18 @@ def test__linalg_solve_ex_complex(n, dtype):
     # gems_assert_close asserts against a real-dtype resolution table, so the
     # complex outputs are compared directly here.
     rtol = 1e-3 if dtype == torch.complex64 else 1e-7
-    torch.testing.assert_close(
-        utils.to_cpu(res_out, ref_out), ref_out, rtol=rtol, atol=1e-4 * n
-    )
-    torch.testing.assert_close(
-        utils.to_cpu(res_lu, ref_lu), ref_lu, rtol=rtol, atol=1e-4 * n
-    )
+    if IS_KUNLUNXIN:
+        torch.testing.assert_close(
+            res_out.cpu(), ref_out.cpu(), rtol=rtol, atol=1e-4 * n
+        )
+        torch.testing.assert_close(res_lu.cpu(), ref_lu.cpu(), rtol=rtol, atol=1e-4 * n)
+    else:
+        torch.testing.assert_close(
+            utils.to_cpu(res_out, ref_out), ref_out, rtol=rtol, atol=1e-4 * n
+        )
+        torch.testing.assert_close(
+            utils.to_cpu(res_lu, ref_lu), ref_lu, rtol=rtol, atol=1e-4 * n
+        )
     utils.gems_assert_equal(res_pivots, ref_pivots)
     utils.gems_assert_equal(res_info, ref_info)
 
@@ -338,6 +349,9 @@ def test__linalg_solve_ex_non_contiguous(dtype):
 
 
 @pytest.mark.underscore_linalg_solve_ex
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="FP64 is not supported on this backend"
+)
 def test__linalg_solve_ex_dtype_mismatch():
     """A and B must agree on dtype, as ATen requires."""
     A = torch.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
