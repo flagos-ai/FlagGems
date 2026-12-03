@@ -19,8 +19,10 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.indexing_kernels import clone_strided, copy_strided
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     has_internal_overlapping,
@@ -86,7 +88,7 @@ def generate_scatter_kernel(
     src_stride_vars = ",".join(f"'src_stride_{i}'" for i in range(rank))
     shape_vars = ",".join(f"'shape_{i}'" for i in range(rank))
     code.writeline(
-        f"@triton.jit(do_not_specialize=['N','stride_dim','inp_size_dim',"
+        f"@triton.jit(debug=True, do_not_specialize=['N','stride_dim','inp_size_dim',"
         f"{inp_stride_vars},{index_stride_vars},{src_stride_vars},{shape_vars}])"
     )
 
@@ -171,7 +173,12 @@ def generate_scatter_kernel(
                 code.writeline("cur_index = cur_index.to(tl.int32)")
                 code.writeline("stride_dim = stride_dim.to(tl.int32)")
 
-            code.writeline("# Suppress out-of-bound indices to prevent OOB writes.")
+            code.writeline("cur_index = cur_index.to(tl.int64)")
+            code.writeline("stride_dim = stride_dim.to(tl.int64)")
+            code.writeline(
+                "tl.device_assert((~mask) | ((cur_index >= 0) & (cur_index < inp_size_dim)), "
+                "'scatter index out of bounds')"
+            )
             code.writeline(
                 "mask = mask & (cur_index >= 0) & (cur_index < inp_size_dim)"
             )
@@ -185,19 +192,20 @@ def generate_scatter_kernel(
                 )
             code.writeline("elif IS_MUL: ")
             with code.indent():
-                code.writeline("stop = tl.where(mask, 0, 1).to(tl.int1)")
+                code.writeline("inp_offsets = tl.where(mask, inp_offsets, 0)")
+                code.writeline("stop = ~mask")
                 code.writeline("block_stop = False")
                 code.writeline("while not block_stop:")
                 with code.indent():
                     code.writeline
-                    code.writeline(
-                        "cur_inp = tl.load(out + inp_offsets, mask=mask, other=0)"
-                    )
+                    code.writeline("cur_inp = tl.load(out + inp_offsets)")
                     code.writeline("res = tl.where(stop, cur_inp, cur_inp * cur_src)")
                     code.writeline(
                         "cas_res = tl.atomic_cas(out + inp_offsets, cur_inp, res, sem='relaxed')"
                     )
-                    code.writeline("stop |= cur_inp == cas_res")
+                    code.writeline(
+                        "stop |= (cur_inp == cas_res) | ((cur_inp != cur_inp) & (cas_res != cas_res))"
+                    )
                     code.writeline("block_stop = tl.sum(stop.to(tl.int32)) == BLOCK")
 
             code.writeline("else: ")
@@ -248,7 +256,7 @@ def generate_destination_passing_wrapper(
 
         code.writeline('IS_ADD = reduce == "add"')
         code.writeline('IS_MUL = reduce == "multiply"')
-        code.writeline("int32_offset = int32_offset or True")
+        code.writeline("int32_offset = False")
 
         # kernel launch
         code.writeline("grid = lambda meta: (")
@@ -347,71 +355,92 @@ class ScatterFunction:
 _scatter_func = ScatterFunction()
 
 
+def _validate_scatter(inp, dim, index, src, reduce):
+    ndim = max(inp.ndim, 1)
+    if not -ndim <= dim < ndim:
+        raise IndexError("scatter dimension out of range")
+    dim %= ndim
+    if index.dtype != torch.int64:
+        raise RuntimeError("scatter index must have int64 dtype")
+    if index.device != inp.device or src.device != inp.device:
+        raise RuntimeError("scatter operands must be on the same device")
+    if inp.dtype != src.dtype:
+        raise RuntimeError("scatter source and destination dtypes must match")
+    if inp.ndim != index.ndim or inp.ndim != src.ndim:
+        raise RuntimeError("scatter operands must have the same rank")
+    for axis in range(inp.ndim):
+        if index.shape[axis] > src.shape[axis]:
+            raise RuntimeError("scatter index must not be larger than source")
+        if axis != dim and index.shape[axis] > inp.shape[axis]:
+            raise RuntimeError("scatter index exceeds destination shape")
+    if reduce not in (None, "add", "multiply"):
+        raise RuntimeError("scatter reduce must be add or multiply")
+    return dim
+
+
 def _scatter_launch(inp, dim, index, src, reduce, out):
-    """Launch the generated scatter kernel.
-
-    ``out`` must have the same shape and layout as ``inp``; it is the buffer the
-    kernel writes (and, for reduce, reads) while ``inp`` only provides strides.
-    """
+    if index.numel() == 0:
+        return out
+    result = out
+    if inp.ndim == 0:
+        inp, out, index, src = (t.reshape(1) for t in (inp, out, index, src))
     src_strided = src.as_strided(index.shape, src.stride())
-    inp_restrided = restride_dim(inp, dim, index.shape)
-    dim_size = inp.size(dim)
-    dim_stride = inp.stride(dim)
-    N = index.numel()
-
-    int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
-    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
-    _scatter_func(
-        src_strided,
-        index,
-        inp_restrided,
-        out,
-        dim_size,
-        dim_stride,
-        N,
-        reduce,
-        int32_offset=use_int32_offset,
-    )
-
-    return out
+    # The cloned destination can have different strides from the original view.
+    out_restrided = restride_dim(out, dim, index.shape)
+    with torch_device_fn.device(out.device):
+        _scatter_func(
+            src_strided,
+            index,
+            out_restrided,
+            out,
+            out.size(dim),
+            out.stride(dim),
+            index.numel(),
+            reduce,
+            int32_offset=False,
+        )
+    return result
 
 
-def _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace):
-    """Run a reduce scatter on bfloat16 input through a float32 workspace.
-
-    bfloat16 atomics are not available on every backend, so the reduction is
-    accumulated in float32 (same strategy as ``scatter_add``) and the result is
-    cast back to bfloat16. Numerical kernels are left untouched.
-    See Issue #7828.
-    """
-    work = inp.to(torch.float32)
-    src = src.to(torch.float32)
-    _scatter_launch(work, dim, index, src, reduce, work)
+def _scatter_reduce_workspace(inp, dim, index, src, reduce, inplace):
+    dtype = torch.float32 if inp.dtype.is_floating_point else torch.int32
+    work = clone_strided(inp, dtype=dtype)
+    values = clone_strided(src, dtype=dtype)
+    _scatter_launch(work, dim, index, values, reduce, work)
     if inplace:
-        inp.copy_(work)
+        copy_strided(work, inp)
         return inp
-    return work.to(torch.bfloat16)
+    return clone_strided(work, dtype=inp.dtype)
 
 
 def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS SCATTER")
-    if reduce is not None and inp.dtype == torch.bfloat16:
-        return _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace=False)
-
-    out = inp.clone()
-    if has_internal_overlapping(out) == MemOverlap.Yes:
-        out = out.contiguous()
-
+    dim = _validate_scatter(inp, dim, index, src, reduce)
+    if reduce is not None and inp.dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+    ):
+        return _scatter_reduce_workspace(inp, dim, index, src, reduce, False)
+    out = clone_strided(inp)
     return _scatter_launch(inp, dim, index, src, reduce, out)
 
 
 def scatter_(inp, dim, index, src, reduce=None):
     logger.debug("GEMS SCATTER_")
-    assert (
-        has_internal_overlapping(inp) != MemOverlap.Yes
-    ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
-
-    if reduce is not None and inp.dtype == torch.bfloat16:
-        return _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace=True)
-
+    dim = _validate_scatter(inp, dim, index, src, reduce)
+    if has_internal_overlapping(inp) == MemOverlap.Yes:
+        raise RuntimeError("scatter destination has internal overlap")
+    if reduce is not None and inp.dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.bool,
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+    ):
+        return _scatter_reduce_workspace(inp, dim, index, src, reduce, True)
     return _scatter_launch(inp, dim, index, src, reduce, inp)
