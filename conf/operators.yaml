@@ -17323,6 +17323,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: put_backward
+  description: Computes the input and source gradients of put through the
+    autograd of the forward operator.
+  for:
+  - put
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: put_out
   description: 'A variant of `put()` that writes the result into the `out` tensor.
 

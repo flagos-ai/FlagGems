@@ -258,6 +258,34 @@ def test_put_backward_complex(accumulate):
 
 
 @pytest.mark.put_backward
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_put_backward_across_index_chunks(accumulate):
+    # Cross multiple index chunks and gradient tiles.
+    grad = torch.randn((1031, 3), device=flag_gems.device).t()
+    index = torch.arange(65, device=flag_gems.device) * 47
+    index[-1] = -1
+    ref_grad = utils.to_reference(grad)
+    ref_index = utils.to_reference(index)
+    expected_self = (
+        ref_grad
+        if accumulate
+        else torch.put(
+            ref_grad, ref_index, torch.zeros_like(ref_index, dtype=grad.dtype)
+        )
+    )
+    expected_source = torch.take(ref_grad, ref_index)
+
+    grad_self, grad_source = flag_gems.put_backward(
+        grad, index, index.shape, accumulate, (True, True)
+    )
+
+    if accumulate:
+        assert grad_self is grad
+    utils.gems_assert_equal(grad_self, expected_self)
+    utils.gems_assert_equal(grad_source, expected_source)
+
+
+@pytest.mark.put_backward
 def test_put_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 

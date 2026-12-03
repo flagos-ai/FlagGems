@@ -439,9 +439,8 @@ def put_backward_kernel(
     grad_source_ptr,
     N,
     K,
-    NEED_SELF: tl.constexpr,
+    WRITE_SELF: tl.constexpr,
     NEED_SOURCE: tl.constexpr,
-    ACCUMULATE: tl.constexpr,
     ELEMS_PER_SLOT: tl.constexpr,
     GRAD_SHAPE: tl.constexpr,
     GRAD_STRIDES: tl.constexpr,
@@ -451,7 +450,9 @@ def put_backward_kernel(
 ):
     """Compute both differentiable ``put`` inputs in one fused launch."""
     pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    tile_start = pid * BLOCK_SIZE
+    lanes = tl.arange(0, BLOCK_SIZE)
+    offsets = tile_start + lanes
     if GRAD_CONTIGUOUS:
         grad_offsets = offsets
     else:
@@ -463,28 +464,31 @@ def put_backward_kernel(
             ]
             remaining //= GRAD_SHAPE.value[dim]
 
-    if NEED_SELF:
+    if WRITE_SELF:
         self_mask = offsets < N
         overwritten = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
-        if not ACCUMULATE:
-            for start in tl.range(0, K, INDEX_BLOCK_SIZE):
-                index_offsets = start + tl.arange(0, INDEX_BLOCK_SIZE)
-                index_mask = index_offsets < K
-                raw_index = tl.load(index_ptr + index_offsets, mask=index_mask, other=0)
-                index = tl.where(raw_index < 0, raw_index + N, raw_index)
-                matches = offsets[:, None] == index[None, :]
-                matches &= index_mask[None, :]
-                overwritten |= tl.max(matches, axis=1).to(tl.int32)
+        for start in tl.range(0, K, INDEX_BLOCK_SIZE):
+            index_offsets = start + tl.arange(0, INDEX_BLOCK_SIZE)
+            index_mask = index_offsets < K
+            raw_index = tl.load(index_ptr + index_offsets, mask=index_mask, other=0)
+            index = tl.where(raw_index < 0, raw_index + N, raw_index)
+            local_index = index - tile_start
+            in_tile = index_mask & (local_index >= 0) & (local_index < BLOCK_SIZE)
+            if tl.max(in_tile.to(tl.int32), axis=0) != 0:
+                # Skip the membership matrix when none of the indices affects this tile.
+                matches = lanes[:, None] == local_index.to(tl.int32)[None, :]
+                overwritten |= tl.max(matches & in_tile[None, :], axis=1).to(tl.int32)
 
+        is_overwritten = overwritten != 0
         if ELEMS_PER_SLOT == 1:
             grad = tl.load(grad_ptr + grad_offsets, mask=self_mask, other=0.0)
-            grad = tl.where(overwritten, 0.0, grad)
+            grad = tl.where(is_overwritten, 0.0, grad)
             tl.store(grad_self_ptr + offsets, grad, mask=self_mask)
         else:
             real = tl.load(grad_ptr + 2 * grad_offsets, mask=self_mask, other=0.0)
             imag = tl.load(grad_ptr + 2 * grad_offsets + 1, mask=self_mask, other=0.0)
-            real = tl.where(overwritten, 0.0, real)
-            imag = tl.where(overwritten, 0.0, imag)
+            real = tl.where(is_overwritten, 0.0, real)
+            imag = tl.where(is_overwritten, 0.0, imag)
             tl.store(grad_self_ptr + 2 * offsets, real, mask=self_mask)
             tl.store(grad_self_ptr + 2 * offsets + 1, imag, mask=self_mask)
 
@@ -530,11 +534,11 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
         return None, None
 
     grad = grad_output
-    grad_self = (
-        torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
-        if need_self
-        else None
-    )
+    write_self = need_self and not accumulate
+    # ATen passes the upstream self gradient through in accumulate mode.
+    grad_self = grad if need_self and accumulate else None
+    if write_self:
+        grad_self = torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
     grad_source = (
         torch.empty(source_shape, dtype=grad.dtype, device=grad.device)
         if need_source
@@ -542,12 +546,12 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
     )
     N = grad.numel()
     K = index.numel()
-    work = max(N if need_self else 0, K if need_source else 0)
+    work = max(N if write_self else 0, K if need_source else 0)
     if work == 0:
         return grad_self, grad_source
 
     data = grad
-    self_data = grad_self if need_self else grad
+    self_data = grad_self if write_self else grad
     source_data = grad_source if need_source else grad
     elems_per_slot = 1
     if grad.is_complex():
@@ -557,17 +561,17 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
             torch.complex128: torch.float64,
         }[grad.dtype]
         data = grad.view(real_dtype)
-        if need_self:
-            self_data = grad_self.view(real_dtype)
-        if need_source:
-            source_data = grad_source.view(real_dtype)
+        self_data = grad_self.view(real_dtype) if write_self else data
+        source_data = grad_source.view(real_dtype) if need_source else data
         elems_per_slot = 2
 
-    # The overwrite path uses 256 lanes to keep its membership tile in registers;
-    # accumulate needs no scan and uses a wider bandwidth-oriented tile on H20.
-    # A 16-wide index tile amortizes loop overhead without spilling.
-    BLOCK_SIZE = 1024 if accumulate else 256
-    grid = (triton.cdiv(work, BLOCK_SIZE),)
+    # Wide tiles reduce the number of membership scans for sparse, large inputs.
+    # Keep the regular overwrite tile small to bound the comparison matrix.
+    index_block_size = 16
+    block_size = 1024
+    if write_self:
+        block_size = 512 if K <= index_block_size and N >= 65536 else 256
+    grid = (triton.cdiv(work, block_size),)
     put_backward_kernel[grid](
         data,
         index,
@@ -575,15 +579,14 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
         source_data,
         N,
         K,
-        need_self,
+        write_self,
         need_source,
-        accumulate,
         elems_per_slot,
         tuple(grad.shape),
         tuple(grad.stride()),
         grad.is_contiguous(),
-        BLOCK_SIZE,
-        16,
+        block_size,
+        index_block_size,
         num_warps=4,
     )
     return grad_self, grad_source
