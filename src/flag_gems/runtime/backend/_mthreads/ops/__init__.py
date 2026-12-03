@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import importlib.util
-import os as _os
 
 from torch_musa import current_device, get_device_capability
 
@@ -264,6 +263,7 @@ from .ones_like import ones_like
 from .ormqr import ormqr
 from .pad import constant_pad_nd, pad
 from .permute_copy import permute_copy
+from .platform_topk import topk
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
@@ -652,6 +652,7 @@ __all__ = [
     "special_round_out",
     "square_",
     "tile",
+    "topk",
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
@@ -782,9 +783,3 @@ if _HAS_TENSOR_DESCRIPTOR:
     from .scaled_mm import scaled_mm, scaled_mm_out  # noqa: F401
 
     __all__.extend(["scaled_mm", "scaled_mm_out"])
-
-
-if _os.environ.get("FLAG_GEMS_ENABLE_PLATFORM_TOPK") == "1":
-    from .platform_topk import topk as topk  # noqa: F401
-
-    __all__.append("topk")

@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os as _os
-
 from .cudnn_batch_norm import cudnn_batch_norm, cudnn_batch_norm_out
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .embedding_bag_backward import _embedding_bag_backward
 from .layernorm import layer_norm, native_layer_norm
+from .platform_topk import topk
 
 __all__ = [
     "_embedding_bag_backward",
@@ -26,10 +25,5 @@ __all__ = [
     "cudnn_batch_norm_out",
     "layer_norm",
     "native_layer_norm",
+    "topk",
 ]
-
-
-if _os.environ.get("FLAG_GEMS_ENABLE_PLATFORM_TOPK") == "1":
-    from .platform_topk import topk as topk  # noqa: F401
-
-    __all__.append("topk")

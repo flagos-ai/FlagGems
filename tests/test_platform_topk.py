@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-
 import pytest
 import torch
 
 import flag_gems
 
+_TARGET_CAPABILITY = {"nvidia": (9, 0), "mthreads": (3, 1)}
+_device_api = flag_gems.runtime.torch_device_fn
 pytestmark = [
     pytest.mark.topk,
     pytest.mark.skipif(
-        os.getenv("FLAG_GEMS_ENABLE_PLATFORM_TOPK") != "1",
-        reason="requires the optional SM90 or MP31 Triton row TopK",
+        flag_gems.vendor_name not in _TARGET_CAPABILITY
+        or not _device_api.is_available()
+        or _device_api.get_device_capability()
+        != _TARGET_CAPABILITY[flag_gems.vendor_name],
+        reason="requires an SM90 or MP31 device",
     ),
 ]
 
