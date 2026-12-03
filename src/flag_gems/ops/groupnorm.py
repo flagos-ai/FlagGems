@@ -364,6 +364,8 @@ def _launch(kernel, grid, args, fusion):
 
 
 def _group_hw1_fp64_backward(grad, x, mean, rstd, weight, n, c, groups, mask):
+    # CUDA's HW=1 FP32 dx path uses FP64 intermediates to preserve cancellation
+    # behavior. Affine gradients still use their existing FP32 accumulation.
     dx = torch.empty(x.shape, dtype=x.dtype, device=x.device) if mask[0] else None
     dw = torch.empty((c,), dtype=x.dtype, device=x.device) if mask[1] else None
     bias = torch.empty((c,), dtype=x.dtype, device=x.device) if mask[2] else None

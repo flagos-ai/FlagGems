@@ -287,34 +287,18 @@ def reference_output(op, case, refs):
         result = group_norm_cpu_cuda_precision(refs)
     else:
         result = case.call(False, *refs, **case.kwargs)
-    if refs[1].dtype == torch.float32 and refs[7] == 1 and refs[9][0]:
+    _grad_out, input, _mean, _rstd, _weight, _n, _c, hw, _groups, mask = refs
+    if input.dtype == torch.float32 and hw == 1 and mask[0]:
         result = (group_norm_hw1_fp64_gradient(refs), result[1], result[2])
     return result
 
 
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
     case = make_case(op, dtype, shape, strided, variant)
-    differentiable = "direct" != "direct"
+    differentiable = False
     inputs = clone_inputs(case, differentiable)
     refs = reference_inputs(op, case, differentiable)
     expected = reference_output(op, case, refs)
-    expected_forward = expected
-    if differentiable:
-        grad = torch.randn(
-            (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
-        )[..., 1]
-        if variant == 1:
-            grad = torch.randn(
-                (), dtype=expected.dtype, device=flag_gems.device
-            ).expand(expected.shape)
-        if case.grad_nan and grad.numel():
-            grad = torch.full_like(grad, float("nan"))
-        expected_grad = torch.autograd.grad(
-            expected,
-            tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
-            allow_unused=True,
-        )
     lib = None
     try:
         if dispatch:
@@ -334,32 +318,9 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
                 fn = getattr(fn, raw[1])
             case = dataclasses.replace(case, reference=fn)
         recorder = RecordCompute()
-        if differentiable:
+        with recorder if record else torch.no_grad():
             actual = case.call(not dispatch, *inputs, **case.kwargs)
-            if dispatch:
-                assert actual.grad_fn is not None
-                actual_node = type(actual.grad_fn).__name__
-                expected_node = type(expected.grad_fn).__name__
-                assert not actual_node.endswith("Backward0")
-                assert actual_node != expected_node, (
-                    "ATen dispatch retained the native autograd implementation",
-                    actual_node,
-                )
-            if not case.stochastic:
-                assert_tree(actual, expected_forward, case.reduction_size)
-            with recorder if record else torch.enable_grad():
-                actual_grad = torch.autograd.grad(
-                    actual,
-                    tuple((inputs[i] for i in case.grad_inputs)),
-                    grad,
-                    allow_unused=True,
-                )
-            for a, b in zip(actual_grad, expected_grad):
-                assert_tree(a, b, case.reduction_size)
-        else:
-            with recorder if record else torch.no_grad():
-                actual = case.call(not dispatch, *inputs, **case.kwargs)
-            assert_tree(actual, expected, case.reduction_size)
+        assert_tree(actual, expected, case.reduction_size)
         if record:
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
     finally:
