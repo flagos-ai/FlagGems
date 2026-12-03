@@ -588,12 +588,12 @@ class _ProdFunction(torch.autograd.Function):
         else:
             working = x
         y, nonzero, zeros = reduce_values(working, dim, keepdim, product=True)
-        ctx.save_for_backward(x, y, nonzero, zeros)
+        ctx.save_for_backward(x, y, zeros)
         ctx.dim, ctx.keepdim = (dim, keepdim)
         ctx.product_plan = make_product_plan(x, dim, keepdim)
         return y
 
     @staticmethod
     def backward(ctx, grad):
-        x, y, _, zeros = ctx.saved_tensors
+        x, y, zeros = ctx.saved_tensors
         return (ctx.product_plan(x, grad, y, zeros), None, None, None)
