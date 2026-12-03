@@ -384,6 +384,7 @@ def packed_e4m3fn_operands(m, n, k):
     return a, b.t(), a_device, b_device
 
 
+@pytest.mark.scaled_mm
 @pytest.mark.scaled_mm_out
 @pytest.mark.parametrize("m,n,k", [(1, 4096, 4096), (128, 4096, 4096), (17, 35, 129)])
 def test_scaled_mm_software_packed(m, n, k):
@@ -397,8 +398,7 @@ def test_scaled_mm_software_packed(m, n, k):
         out = torch.empty((m, n), dtype=torch.bfloat16, device=flag_gems.device)
 
     ptr = out.data_ptr()
-    with flag_gems.use_gems(include=["scaled_mm_out"]):
-        actual = torch.ops.aten._scaled_mm.out(a_device, b_device, sa, sb, out=out)
+    actual = flag_gems.scaled_mm_out(a_device, b_device, sa, sb, out=out)
     expected = ((a.float() @ b.float()) * 0.03125).bfloat16()
     assert a_device.element_size() == b_device.element_size() == 1
     assert actual is out and actual.data_ptr() == ptr

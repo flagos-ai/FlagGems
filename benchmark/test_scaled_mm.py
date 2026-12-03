@@ -312,6 +312,7 @@ class SoftwareE4M3FNBf16Benchmark(base.Benchmark):
         }
 
 
+@pytest.mark.scaled_mm
 @pytest.mark.scaled_mm_out
 def test_scaled_mm_software_vs_bf16():
     require_software_e4m3fn()
