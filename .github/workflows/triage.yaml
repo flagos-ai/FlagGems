@@ -49,9 +49,11 @@ jobs:
           pr-number: ${{ steps.pr-metadata.outputs.pr-number }}
       - name: Label PR size
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.pr-metadata.outputs.pr-number }}
         with:
           script: |
-            const prNumber = parseInt('${{ steps.pr-metadata.outputs.pr-number }}', 10);
+            const prNumber = parseInt(process.env.PR_NUMBER, 10);
 
             const { data: files } = await github.rest.pulls.listFiles({
               owner: context.repo.owner,
@@ -89,10 +91,13 @@ jobs:
             });
       - name: Identify PR type
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          PR_TITLE: ${{ steps.pr-metadata.outputs.pr-title }}
+          PR_NUMBER: ${{ steps.pr-metadata.outputs.pr-number }}
         with:
           script: |
-            const prTitle = '${{ steps.pr-metadata.outputs.pr-title }}';
-            const prNumber = parseInt('${{ steps.pr-metadata.outputs.pr-number }}', 10);
+            const prTitle = process.env.PR_TITLE;
+            const prNumber = parseInt(process.env.PR_NUMBER, 10);
 
             const labels = [];
             if (prTitle.includes('FlagGems Operator Development Competition')) {
