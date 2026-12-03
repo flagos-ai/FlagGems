@@ -40,11 +40,11 @@ else:
 )
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
     reason=(
         "enflame torch_gcu aten::outer returns tensors without grad_fn, so the "
-        "reference-side autograd.grad is unsupported; an independent CPU float64 "
-        "analytic gate covers forward and both input gradients"
+        "device-side reference leg cannot be autograd.grad'ed; with a CPU "
+        "reference (--ref cpu) forward and both input gradients are covered"
     ),
 )
 @pytest.mark.skipif(
