@@ -292,6 +292,7 @@ from .fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
 from .gather import gather, gather_backward
 from .gcd import gcd, gcd_out
 from .ge import ge, ge_scalar
+from .geglu import dgeglu, geglu
 from .gelu import gelu, gelu_, gelu_backward
 from .glu import glu, glu_backward
 from .glu_backward_jvp import glu_backward_jvp
@@ -300,6 +301,7 @@ from .greater_equal import (
     greater_equal,
     greater_equal_,
     greater_equal_scalar,
+    greater_equal_scalar_,
     greater_equal_tensor_,
 )
 from .greater_scalar__opt import greater_scalar
@@ -387,7 +389,9 @@ from .masked_fill import masked_fill, masked_fill_
 from .masked_select import masked_select
 from .masked_select_backward import masked_select_backward
 from .max import (
+    evenly_distribute_backward,
     max,
+    max_backward,
     max_dim,
 )
 from .max_pool2d_with_indices import (
@@ -402,7 +406,7 @@ from .minimum import minimum
 from .mm import mm, mm_out, router_gemm
 from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
 from .mse_loss import mse_loss
-from .mul import mul, mul_
+from .mul import mul, mul_, mul_backward
 from .multi_margin_loss_out import multi_margin_loss_out
 from .multinomial import multinomial
 from .multiply_ import multiply_
@@ -436,7 +440,6 @@ from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
 from .pad__opt import pad
-from .per_token_group_quant_fp8 import per_token_group_quant_fp8
 from .poisson__opt import poisson
 from .polar import polar
 from .pow import (
@@ -474,6 +477,7 @@ from .replication_pad2d_backward import (
 from .replication_pad3d import replication_pad3d
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm
+from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8
 from .round import round, round_, round_out
 from .rrelu_with_noise_backward__opt import rrelu_with_noise_backward
@@ -566,7 +570,6 @@ from .var_mean import var_mean
 from .vector_norm import vector_norm
 from .view_copy import view_copy
 from .vstack__opt import vstack
-from .w8a8_block_fp8_matmul import w8a8_block_fp8_matmul
 from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
 from .zero import zero, zero_, zero_out
 from .zeros import zeros
@@ -908,6 +911,13 @@ from ._sparse_softmax_backward_data import (
     _sparse_softmax_backward_data_out,
 )
 from ._sparse_addmm import _sparse_addmm, _sparse_addmm_out
+from ._sparse_sum import (
+    _sparse_sum,
+    _sparse_sum_dim,
+    _sparse_sum_dim_dtype,
+    _sparse_sum_dim_out,
+    _sparse_sum_dtype,
+)
 from ._sparse_sum_backward import _sparse_sum_backward, _sparse_sum_backward_out
 from ._sparse_sparse_matmul import _sparse_sparse_matmul, _sparse_sparse_matmul_out
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl
@@ -973,7 +983,7 @@ from .adaptive_avg_pool3d_backward import (
 from .adaptive_max_pool1d import adaptive_max_pool1d
 from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
-from .addbmm import addbmm, addbmm_
+from .addbmm import addbmm, addbmm_, addbmm_backward
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
 from .addcmul__common import addcmul_
 from .addmm_ import addmm_
@@ -2038,8 +2048,13 @@ __all__ = [
     "_sparse_softmax_out",
     "_sparse_sparse_matmul",
     "_sparse_sparse_matmul_out",
+    "_sparse_sum",
     "_sparse_sum_backward",
     "_sparse_sum_backward_out",
+    "_sparse_sum_dim",
+    "_sparse_sum_dim_dtype",
+    "_sparse_sum_dim_out",
+    "_sparse_sum_dtype",
     "_stack",
     "_thnn_differentiable_gru_cell_backward",
     "_thnn_differentiable_lstm_cell_backward",
@@ -2118,6 +2133,7 @@ __all__ = [
     "add_rms_norm",
     "addbmm",
     "addbmm_",
+    "addbmm_backward",
     "addcdiv",
     "addcdiv_",
     "addcdiv_out",
@@ -2272,7 +2288,6 @@ __all__ = [
     "ccol_indices_copy",
     "ccol_indices_copy_out",
     "cdist",
-    "cdiv",
     "ceil",
     "ceil_",
     "ceil_out",
@@ -2398,6 +2413,7 @@ __all__ = [
     "dequantize",
     "det",
     "detach_copy",
+    "dgeglu",
     "diag",
     "diag_embed",
     "diag_embed_backward",
@@ -2449,6 +2465,7 @@ __all__ = [
     "erfc_",
     "erfinv",
     "erfinv_",
+    "evenly_distribute_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2516,8 +2533,6 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
-    "fp8_mqa_logits",
-    "fp8_paged_mqa_logits",
     "frac",
     "frac_",
     "fractional_max_pool2d",
@@ -2539,6 +2554,7 @@ __all__ = [
     "ge_scalar",
     "ge_scalar_",
     "ge_tensor_",
+    "geglu",
     "gelu",
     "gelu_",
     "gelu_backward",
@@ -2546,12 +2562,6 @@ __all__ = [
     "geometric_",
     "geqrf",
     "ger",
-    "get_num_splits",
-    "get_optimal_block_mn",
-    "get_pack_gqa",
-    "get_paged_mqa_logits_metadata",
-    "get_pagedkv_tma",
-    "get_scheduler_metadata",
     "glu",
     "glu_backward",
     "glu_backward_jvp",
@@ -2562,6 +2572,7 @@ __all__ = [
     "greater_equal",
     "greater_equal_",
     "greater_equal_scalar",
+    "greater_equal_scalar_",
     "greater_equal_tensor_",
     "greater_out",
     "greater_scalar",
@@ -2848,6 +2859,7 @@ __all__ = [
     "matrix_power",
     "matrix_power_out",
     "max",
+    "max_backward",
     "max_dim",
     "max_pool1d",
     "max_pool1d_with_indices",
@@ -2895,6 +2907,7 @@ __all__ = [
     "mT",
     "mul",
     "mul_",
+    "mul_backward",
     "multi_margin_loss",
     "multi_margin_loss_backward",
     "multi_margin_loss_backward_out",
@@ -2983,7 +2996,6 @@ __all__ = [
     "pad_sequence",
     "pairwise_distance",
     "pdist",
-    "per_token_group_quant_fp8",
     "permute_copy",
     "pin_memory",
     "pinverse",
@@ -3078,6 +3090,7 @@ __all__ = [
     "resolve_conj",
     "resolve_neg",
     "rms_norm",
+    "rms_norm_w8a16_fp8",
     "rms_norm_w8a16_int8",
     "rnn_relu",
     "rnn_relu_cell",
@@ -3089,8 +3102,6 @@ __all__ = [
     "round",
     "round_",
     "round_out",
-    "round_up_headdim",
-    "round_up_headdimv",
     "router_gemm",
     "row_indices_copy",
     "row_indices_copy_out",
@@ -3147,7 +3158,6 @@ __all__ = [
     "sgn_",
     "sgn_out",
     "shape_as_tensor",
-    "should_pack_gqa",
     "sigmoid",
     "sigmoid_",
     "sigmoid_backward",
@@ -3369,8 +3379,6 @@ __all__ = [
     "threshold_",
     "threshold_backward",
     "tile",
-    "tile_size_fwd_sm8x",
-    "tile_size_fwd_sm90",
     "to_copy",
     "to_dense_backward",
     "to_dtype",
@@ -3436,7 +3444,6 @@ __all__ = [
     "upsample_nearest3d_backward_grad_input",
     "upsample_trilinear3d",
     "upsample_trilinear3d_backward",
-    "use_one_mma_wg",
     "value_selecting_reduction_backward",
     "values",
     "values_copy",
@@ -3453,7 +3460,6 @@ __all__ = [
     "view_as_real_copy",
     "view_copy",
     "vstack",
-    "w8a8_block_fp8_matmul",
     "weight_int4pack_mm",
     "weight_int8pack_mm",
     "weight_norm",
@@ -3551,22 +3557,6 @@ from .bmm_w8a8_fp8 import bmm_w8a8_fp8
 from .cross_attention import cross_attention
 from .embedding_spmdm import embedding_spmdm
 from .empty import empty
-from .fp8_mqa_logits import fp8_mqa_logits
-from .fp8_paged_mqa_logits import cdiv, fp8_paged_mqa_logits
-from .get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
-from .get_scheduler_metadata import (
-    tile_size_fwd_sm8x,
-    tile_size_fwd_sm90,
-    get_optimal_block_mn,
-    round_up_headdim,
-    round_up_headdimv,
-    get_pagedkv_tma,
-    use_one_mma_wg,
-    should_pack_gqa,
-    get_num_splits,
-    get_pack_gqa,
-    get_scheduler_metadata,
-)
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 
 _install_enflame_fft()

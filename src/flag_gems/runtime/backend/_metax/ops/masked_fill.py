@@ -13,64 +13,71 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import broadcastable_to, pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
 
+# Keep scalar fills for inference dtypes on the single-kernel path.
+_FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, "NO_OPMATH")])
 @triton.jit
-def masked_fill_kernel(inp, expand_mask, value):
-    inp = tl.where(expand_mask == 1, value, inp)
-    return inp
+def masked_fill_kernel(inp, mask, value):
+    return tl.where(mask, value.to(inp.dtype), inp)
+
+
+def _masked_fill(inp, mask, value, *, out=None):
+    if mask.dtype != torch.bool:
+        raise RuntimeError(
+            f"masked_fill only supports boolean masks, but got {mask.dtype}"
+        )
+    if mask.device != inp.device:
+        raise RuntimeError("masked_fill requires input and mask on the same device")
+    if torch.is_tensor(value):
+        if value.ndim != 0:
+            raise RuntimeError("masked_fill only supports a 0-dimensional value tensor")
+        value = value.item()
+
+    if inp.dtype in _FAST_DTYPES and not isinstance(value, complex):
+        value = float(value)
+        if math.isfinite(value) and abs(value) > torch.finfo(inp.dtype).max:
+            raise RuntimeError(
+                f"value cannot be converted to {inp.dtype} without overflow"
+            )
+        if out is None:
+            return masked_fill_kernel(inp, mask, value)
+        return masked_fill_kernel(inp, mask, value, out0=out)
+
+    # Convert the fill before selection. In particular, do not promote untouched
+    # int64 values to float, or pass float64 fills as Triton FP32 scalars.
+    fill = torch.scalar_tensor(value, dtype=inp.dtype, device="cpu")
+    if inp.is_complex():
+        # Triton where operates on the real and imaginary components together.
+        mask = mask.unsqueeze(-1)
+        fill = torch.view_as_real(fill).to(inp.device)
+        real_inp = torch.view_as_real(inp)
+        if out is not None:
+            torch.where(mask, fill, real_inp, out=real_inp)  # allow-torch-compute
+            return out
+        return torch.view_as_complex(
+            torch.where(mask, fill, real_inp)  # allow-torch-compute
+        )
+    return torch.where(mask, fill.to(inp.device), inp, out=out)  # allow-torch-compute
 
 
 def masked_fill(inp, mask, value):
     logger.debug("GEMS_METAX MASKED_FILL")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
-
-    expand_mask = mask.expand(inp.shape)
-    return masked_fill_kernel(inp, expand_mask, value)
+    return _masked_fill(inp, mask, value)
 
 
 def masked_fill_(inp, mask, value):
     logger.debug("GEMS_METAX MASKED_FILL_")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        if mask.item():
-            inp[()] = value
-        return inp
-
-    expand_mask = mask.expand(inp.shape)
-    return masked_fill_kernel(inp, expand_mask, value, out0=inp)
+    return _masked_fill(inp, mask.expand(inp.shape), value, out=inp)
