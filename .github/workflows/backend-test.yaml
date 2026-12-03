@@ -221,15 +221,30 @@ jobs:
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
           pip install .[test]
-      - name: Cache the XTDK LLVM linker
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      - name: Restore the XTDK LLVM linker
+        id: xtdk-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/xtdk-llvm19/llvm-link
           key: xtdk-llvm19-link-6b3606328bc4e511ba703ff23519579ca67dcd0aa3cb5983ef83c272baac505a
       - name: Provide the XTDK LLVM linker for XPU Raw kernels
+        id: xtdk-linker
         shell: bash --login -e -o pipefail {0}
         run: |
-          vendor_bin=$(python3 -c 'from triton.backends.llvm19_toolchain import get_llvm19_bin_dir; print(get_llvm19_bin_dir("xpu"))')
+          work=$(mktemp -d "${RUNNER_TEMP}/xpu-llvm19.XXXXXXXX")
+          # Importing Triton can print runtime diagnostics on stdout.
+          python3 - "$work/vendor-bin" <<'PY'
+          import sys
+          from pathlib import Path
+          from triton.backends.llvm19_toolchain import get_llvm19_bin_dir
+
+          Path(sys.argv[1]).write_text(str(get_llvm19_bin_dir("xpu")))
+          PY
+          vendor_bin=$(cat "$work/vendor-bin")
+          if [ ! -x "$vendor_bin/llc" ]; then
+            echo "::error::FlagTree XPU LLVM 19 llc is unavailable at $vendor_bin/llc"
+            exit 1
+          fi
           if [ -x "$vendor_bin/llvm-link" ]; then
             exit 0
           fi
@@ -263,7 +278,6 @@ jobs:
           fi
           printf '%s  %s\n' "$checksum" "$linker" | sha256sum -c
           chmod +x "$linker"
-          work=$(mktemp -d "${RUNNER_TEMP}/xpu-llvm19.XXXXXXXX")
           mkdir "$work/bin"
           for tool in "$vendor_bin/"*; do
             if [ "${tool##*/}" != llvm-link ]; then
@@ -273,6 +287,13 @@ jobs:
           ln -s "$linker" "$work/bin/llvm-link"
           "$work/bin/llvm-link" --version
           echo "TRITON_LLVM19_BIN_DIR=$work/bin" >> "$GITHUB_ENV"
+          echo "cacheable=true" >> "$GITHUB_OUTPUT"
+      - name: Save the verified XTDK LLVM linker
+        if: steps.xtdk-linker.outputs.cacheable == 'true' && steps.xtdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xtdk-llvm19/llvm-link
+          key: xtdk-llvm19-link-6b3606328bc4e511ba703ff23519579ca67dcd0aa3cb5983ef83c272baac505a
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
