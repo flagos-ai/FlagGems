@@ -561,6 +561,10 @@ def _dtype_block(x, out_numel, small, large):
 
 
 def constant_pad_nd(x, pad, value=0):
+    if not x.dtype.is_floating_point:
+        from flag_gems.ops.pad import constant_pad_nd as common_pad
+
+        return common_pad(x, pad, value)
     logger.debug("GEMS_MTHREADS CONSTANT_PAD_ND")
 
     if not _can_use_triton_kernel(x, pad):
@@ -593,6 +597,10 @@ def constant_pad_nd(x, pad, value=0):
 
 
 def pad(x, pad, mode="constant", value=None):
+    if mode == "circular" and any(amount < 0 for amount in pad):
+        from flag_gems.ops.pad import pad as common_pad
+
+        return common_pad(x, pad, mode, value)
     logger.debug("GEMS_MTHREADS PAD")
 
     if mode == "constant":

@@ -534,6 +534,10 @@ def _constant_pad_fast(self, pad, value):
 
 
 def pad(self, pad, mode="constant", value=None):
+    if mode == "circular" and any(amount < 0 for amount in pad):
+        from flag_gems.ops.pad import pad as common_pad
+
+        return common_pad(self, pad, mode, value)
     logger.debug("GEMS_KUNLUNXIN CONSTANT_PAD_ND")
 
     ndim = self.ndim
@@ -576,4 +580,8 @@ def pad(self, pad, mode="constant", value=None):
 
 
 def constant_pad_nd(self, pad_list, value=0):
+    if not self.dtype.is_floating_point:
+        from flag_gems.ops.pad import constant_pad_nd as common_pad
+
+        return common_pad(self, pad_list, value)
     return pad(self, pad_list, mode="constant", value=value)
