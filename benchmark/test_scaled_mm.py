@@ -41,7 +41,7 @@ from tests.test_scaled_mm import (
     make_inputs,
     packed_e4m3fn_operands,
     require_case,
-    require_hygon_gfx936,
+    require_software_e4m3fn,
 )
 
 from . import base, conftest, consts
@@ -314,7 +314,7 @@ class SoftwareE4M3FNBf16Benchmark(base.Benchmark):
 
 @pytest.mark.scaled_mm_out
 def test_scaled_mm_software_vs_bf16():
-    require_hygon_gfx936()
+    require_software_e4m3fn()
     SoftwareE4M3FNBf16Benchmark().run()
 
 

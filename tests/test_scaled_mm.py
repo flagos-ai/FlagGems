@@ -355,12 +355,18 @@ def test_scaled_mm_schema(case):
     )
 
 
-def require_hygon_gfx936():
-    if flag_gems.vendor_name != "hygon":
-        pytest.skip("Software E4M3FN test requires Hygon gfx936")
-    props = torch_device_fn.get_device_properties()
-    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
-        pytest.skip("Software E4M3FN test requires Hygon gfx936")
+def require_software_e4m3fn():
+    from flag_gems.ops.scaled_mm_software import get_software_launcher
+
+    device = torch.device(flag_gems.device)
+    if (
+        device.type == "cpu"
+        or get_software_launcher(
+            torch.device(device.type, torch_device_fn.current_device())
+        )
+        is None
+    ):
+        pytest.skip("This device has no software E4M3FN kernel")
 
 
 def packed_e4m3fn_operands(m, n, k):
@@ -381,7 +387,7 @@ def packed_e4m3fn_operands(m, n, k):
 @pytest.mark.scaled_mm_out
 @pytest.mark.parametrize("m,n,k", [(1, 4096, 4096), (128, 4096, 4096), (17, 35, 129)])
 def test_scaled_mm_software_packed(m, n, k):
-    require_hygon_gfx936()
+    require_software_e4m3fn()
     a, b, a_device, b_device = packed_e4m3fn_operands(m, n, k)
     sa = torch.tensor([0.5], device=flag_gems.device)
     sb = torch.tensor([0.0625], device=flag_gems.device)
@@ -391,18 +397,23 @@ def test_scaled_mm_software_packed(m, n, k):
         out = torch.empty((m, n), dtype=torch.bfloat16, device=flag_gems.device)
 
     ptr = out.data_ptr()
-    actual = flag_gems.scaled_mm_out(a_device, b_device, sa, sb, out=out)
+    with flag_gems.use_gems(include=["scaled_mm_out"]):
+        actual = torch.ops.aten._scaled_mm.out(a_device, b_device, sa, sb, out=out)
     expected = ((a.float() @ b.float()) * 0.03125).bfloat16()
+    assert a_device.element_size() == b_device.element_size() == 1
     assert actual is out and actual.data_ptr() == ptr
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.scaled_mm
-def test_scaled_mm_software_rowwise_bias():
-    require_hygon_gfx936()
+@pytest.mark.parametrize("rowwise", [False, True])
+def test_scaled_mm_software_bias(rowwise):
+    require_software_e4m3fn()
+    if rowwise and flag_gems.vendor_name not in ("hygon", "nvidia"):
+        pytest.skip("This software E4M3FN kernel implements tensorwise scaling")
     a, b, a_device, b_device = packed_e4m3fn_operands(3, 35, 19)
-    sa = torch.tensor([0.125, 0.25, 0.5]).reshape(-1, 1)
-    sb = torch.full((1, 35), 0.0625)
+    sa = torch.tensor([[0.125], [0.25], [0.5]]) if rowwise else torch.tensor([0.125])
+    sb = torch.full((1, 35) if rowwise else (1,), 0.0625)
     bias = (torch.arange(35) / 32).bfloat16()
     actual = flag_gems.scaled_mm(
         a_device,
@@ -418,7 +429,7 @@ def test_scaled_mm_software_rowwise_bias():
 
 @pytest.mark.scaled_mm
 def test_scaled_mm_software_fp8_saturation_and_ties():
-    require_hygon_gfx936()
+    require_software_e4m3fn()
     dtype = torch.float8_e4m3fn
     a = torch.ones((1, 2)).to(dtype)
     b = torch.tensor(
@@ -438,6 +449,16 @@ def test_scaled_mm_software_fp8_saturation_and_ties():
     expected = torch.tensor([[448.0, -448.0, 1.0, 1.25, float("nan")]])
     actual_cpu = actual.view(torch.uint8).cpu().view(dtype).float()
     torch.testing.assert_close(actual_cpu, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.scaled_mm
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_scaled_mm_software_empty_reduction(dtype):
+    require_software_e4m3fn()
+    _, _, a, b = packed_e4m3fn_operands(3, 35, 0)
+    scale = torch.tensor([float("nan")], device=flag_gems.device)
+    actual = flag_gems.scaled_mm(a, b, scale, scale, out_dtype=dtype)
+    torch.testing.assert_close(actual.cpu(), torch.zeros((3, 35), dtype=dtype))
 
 
 @pytest.mark.scaled_mm

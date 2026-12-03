@@ -17,6 +17,8 @@ import threading
 
 import torch
 
+from flag_gems.ops.scaled_mm_software import get_software_launcher
+
 logger = logging.getLogger(__name__)
 
 _ENABLED = os.environ.get("FG_SCALED_MM_FASTPATH", "1") != "0"
@@ -295,7 +297,10 @@ def scaled_mm(
     use_fast_accum=False,
 ):
     logger.debug("GEMS_KUNLUNXIN SCALED_MM")
-    if not _ENABLED:
+    if not _ENABLED or (
+        self.dtype == mat2.dtype == torch.float8_e4m3fn
+        and get_software_launcher(self.device) is not None
+    ):
         return _load_generic().scaled_mm(
             self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, use_fast_accum
         )
@@ -326,7 +331,10 @@ def scaled_mm_out(
     out,
 ):
     logger.debug("GEMS_KUNLUNXIN SCALED_MM_OUT")
-    if not _ENABLED:
+    if not _ENABLED or (
+        self.dtype == mat2.dtype == torch.float8_e4m3fn
+        and get_software_launcher(self.device) is not None
+    ):
         return _load_generic().scaled_mm_out(
             self,
             mat2,
