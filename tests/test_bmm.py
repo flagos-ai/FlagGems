@@ -296,3 +296,50 @@ def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out
             flag_gems.bmm_out(mat1, mat2, out=out)
         else:
             flag_gems.bmm(mat1, mat2)
+
+
+@pytest.mark.bmm
+def test_bmm_empty_inner_dimension():
+    a = torch.empty((2, 3, 0), device=flag_gems.device)
+    b = torch.empty((2, 0, 5), device=flag_gems.device)
+    actual = flag_gems.bmm(a, b)
+    torch.testing.assert_close(actual.cpu(), torch.bmm(a.cpu(), b.cpu()))
+
+
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("layout", ["resize", "strided", "alias"])
+def test_bmm_out_preserves_selected_storage(layout):
+    values = torch.arange(18, device=flag_gems.device, dtype=torch.float32)
+    a = values.reshape(2, 3, 3) / 8
+    b = a.transpose(-1, -2) + 1
+    expected = torch.bmm(a.cpu(), b.cpu())
+    if layout == "resize":
+        out = torch.empty(0, device=flag_gems.device)
+    elif layout == "alias":
+        out = a
+    else:
+        backing = torch.full((2, 3, 7), 123.0, device=flag_gems.device)
+        out = backing[..., 1::2]
+    actual = flag_gems.bmm_out(a, b, out=out)
+    assert actual is out
+    torch.testing.assert_close(out.cpu(), expected)
+    if layout == "strided":
+        assert torch.all(backing[..., ::2].cpu() == 123)
+
+
+@pytest.mark.bmm_out
+def test_bmm_rejects_out_of_incompatible_dtype():
+    a = torch.ones((2, 2, 2), device=flag_gems.device)
+    out = torch.full((2, 2, 2), 9.0, dtype=torch.float16, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.bmm_out(a, a, out=out)
+    torch.testing.assert_close(out.cpu(), torch.full(out.shape, 9.0, dtype=out.dtype))
+
+
+@pytest.mark.bmm
+@pytest.mark.parametrize("batch", [65535, 65536, 65537])
+def test_bmm_launch_grid_above_z_limit(batch):
+    a = torch.full((batch, 1, 1), 2.0, device=flag_gems.device)
+    b = torch.full((batch, 1, 1), 3.0, device=flag_gems.device)
+    expected = torch.bmm(a.cpu(), b.cpu())
+    torch.testing.assert_close(flag_gems.bmm(a, b).cpu(), expected)
