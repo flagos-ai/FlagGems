@@ -133,6 +133,25 @@ def test_hypot_backward_grad_fn():
 
 
 @pytest.mark.hypot_backward
+def test_hypot_backward_bfloat16_scalar_reduction():
+    # Scalar broadcasting must not round partial gradient sums to bfloat16.
+    grad = torch.tensor(
+        [
+            [0.396484375, -0.56640625, 0.0225830078125],
+            [1.078125, 0.275390625, -1.0703125],
+        ],
+        dtype=torch.bfloat16,
+        device=flag_gems.device,
+    )
+    a = torch.ones((), dtype=grad.dtype, device=grad.device, requires_grad=True)
+    b = torch.zeros_like(grad)
+    ref_a = a.detach().clone().requires_grad_()
+    expected = torch.autograd.grad(torch.hypot(ref_a, b), ref_a, grad)[0]
+    actual = torch.autograd.grad(flag_gems.hypot(a, b), a, grad)[0]
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+
+
+@pytest.mark.hypot_backward
 def test_hypot_backward_single_input_grad():
     a = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
     b = torch.randn(3, device=flag_gems.device)
