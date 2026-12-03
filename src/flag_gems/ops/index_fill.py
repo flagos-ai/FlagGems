@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 _MAX_RANK = 8
 _BLOCK_SIZE = 512
 _COPY_BLOCK_SIZE = 1024
+_LOOKUP_BLOCK_SIZE = 2048
 # Upper bound for a launch's grid.x on the supported backends (Enflame GCU
 # reports 65535 as well). The contiguous fill walks its tile blocks with a
 # grid-stride loop, so capping the launch here is enough to stay legal.
@@ -133,7 +134,14 @@ def index_fill_kernel(
         tl.store(out + out_offsets, fill_value, mask=mask & valid_index)
 
 
-@libentry()
+def _contiguous_entry(kernel):
+    # The direct Triton launcher has lower dispatch overhead on Hygon.
+    if runtime_device.vendor_name == "hygon":
+        return kernel
+    return libentry()(kernel)
+
+
+@_contiguous_entry
 @triton.jit
 def index_fill_contiguous_kernel(
     out,
@@ -189,7 +197,7 @@ def index_fill_contiguous_kernel(
         tl.store(out + out_offsets, fill_value, mask=store_mask)
 
 
-@libentry()
+@_contiguous_entry
 @triton.jit
 def index_fill_copy_kernel(out, inp, N, BLOCK_SIZE: tl.constexpr):
     # Flat copy for the out-of-place fast path. Inside a fully registered
@@ -200,6 +208,103 @@ def index_fill_copy_kernel(out, inp, N, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < N
     tl.store(out + offsets, tl.load(inp + offsets, mask=mask), mask=mask)
+
+
+@triton.jit
+def _index_fill_lookup_kernel(
+    lookup,
+    index,
+    index_len,
+    dim_size,
+    index_stride,
+    BINS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.arange(0, BLOCK)
+    raw = tl.load(index + offsets * index_stride, mask=offsets < index_len, other=0)
+    valid = (offsets < index_len) & (raw >= -dim_size) & (raw < dim_size)
+    normalized = tl.where(raw < 0, raw + dim_size, raw).to(tl.int32)
+    counts = tl.histogram(tl.where(valid, normalized, -1), BINS)
+    bins = tl.arange(0, BINS)
+    tl.store(lookup + bins, counts != 0, mask=bins < dim_size)
+
+
+@triton.jit
+def _index_fill_lookup_apply_kernel(
+    out,
+    inp,
+    lookup,
+    value,
+    n,
+    DIM_SIZE: tl.constexpr,
+    INNER: tl.constexpr,
+    VALUE_IS_TENSOR: tl.constexpr,
+    INPLACE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    selected = tl.load(lookup + (offsets // INNER) % DIM_SIZE, mask=mask, other=0) != 0
+    if VALUE_IS_TENSOR:
+        fill = tl.load(value)
+    else:
+        fill = value
+    if INPLACE:
+        tl.store(out + offsets, fill, mask=mask & selected)
+    else:
+        original = tl.load(inp + offsets, mask=mask & ~selected, other=0)
+        replaced = tl.where(selected, fill.to(original.dtype), original)
+        tl.store(out + offsets, replaced, mask=mask)
+
+
+def _use_index_fill_lookup(inp, dim, index, inplace):
+    if runtime_device.vendor_name != "hygon":
+        return False
+    if inp.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return False
+    dim_size = inp.size(dim)
+    # A contiguous sweep pays off for large fills with many selected indices.
+    # For in-place row fills, the scatter can skip unselected rows entirely.
+    return (
+        0 < dim_size <= 8192
+        and dim_size <= 2 * index.numel() <= 16384
+        and 2**23 <= inp.numel() <= _MAX_GRID * _LOOKUP_BLOCK_SIZE
+        and (not inplace or dim == inp.ndim - 1)
+    )
+
+
+def _index_fill_lookup(out, inp, dim, index, value, value_is_tensor, inplace):
+    dim_size = inp.size(dim)
+    n = inp.numel()
+    inner = 1
+    for size in inp.shape[dim + 1 :]:
+        inner *= size
+    # Build membership once so the second kernel can use coalesced accesses.
+    lookup = torch.empty(dim_size, dtype=torch.uint8, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        _index_fill_lookup_kernel[(1,)](
+            lookup,
+            index,
+            index.numel(),
+            dim_size,
+            index.stride(0),
+            triton.next_power_of_2(dim_size),
+            triton.next_power_of_2(index.numel()),
+            num_warps=8,
+        )
+        _index_fill_lookup_apply_kernel[(triton.cdiv(n, _LOOKUP_BLOCK_SIZE),)](
+            out,
+            inp,
+            lookup,
+            value,
+            n,
+            dim_size,
+            inner,
+            value_is_tensor,
+            inplace,
+            _LOOKUP_BLOCK_SIZE,
+        )
+    return out
 
 
 def _index_fill_contiguous_launch(out, dim, index, value, value_is_tensor, fill_numel):
@@ -345,21 +450,103 @@ def _prepare_tensor_value(inp, value):
     return True, value
 
 
+@triton.jit
+def _index_fill_value_grad_kernel(
+    partials,
+    grad,
+    index,
+    n,
+    dim_size,
+    index_stride,
+    INDEX_LEN: tl.constexpr,
+    INNER: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n
+    rows = offsets // INNER
+    raw = tl.load(index + (rows % INDEX_LEN) * index_stride, mask=mask, other=0)
+    valid = (raw >= -dim_size) & (raw < dim_size)
+    selected = tl.where(raw < 0, raw + dim_size, raw).to(tl.int32)
+    grad_offsets = ((rows // INDEX_LEN) * dim_size + selected) * INNER
+    grad_offsets += offsets % INNER
+    values = tl.load(grad + grad_offsets, mask=mask & valid, other=0).to(tl.float32)
+    tl.store(partials + tl.program_id(0), tl.sum(values, 0))
+
+
+@triton.jit
+def _index_fill_value_grad_reduce_kernel(out, partials, n, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    values = tl.load(partials + offsets, mask=offsets < n, other=0)
+    tl.store(out, tl.sum(values, 0))
+
+
+def _index_fill_value_grad(grad, dim, index):
+    if (
+        runtime_device.vendor_name != "hygon"
+        or grad.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or not grad.is_contiguous()
+        or not index.numel()
+        or index.ndim != 1
+        or (torch.is_grad_enabled() and grad.requires_grad)
+    ):
+        return index_select(grad, dim, index).sum()
+
+    # Gather and reduce in one pass without materializing the selected tensor.
+    dim %= grad.ndim
+    dim_size = grad.size(dim)
+    if dim_size == 0 or grad.numel() >= 2**31:
+        return index_select(grad, dim, index).sum()
+    inner = 1
+    for size in grad.shape[dim + 1 :]:
+        inner *= size
+    n = (grad.numel() // dim_size) * index.numel()
+    if not 0 < n <= 2**22:
+        return index_select(grad, dim, index).sum()
+    block = 2048
+    count = triton.cdiv(n, block)
+    out = torch.empty((), dtype=grad.dtype, device=grad.device)
+    partials = out
+    if count > 1:
+        partials = torch.empty(count, dtype=torch.float32, device=grad.device)
+    with torch_device_fn.device(grad.device):
+        _index_fill_value_grad_kernel[(count,)](
+            partials,
+            grad,
+            index,
+            n,
+            dim_size,
+            index.stride(0),
+            index.numel(),
+            inner,
+            block,
+        )
+        if count > 1:
+            _index_fill_value_grad_reduce_kernel[(1,)](
+                out,
+                partials,
+                count,
+                triton.next_power_of_2(count),
+            )
+    return out
+
+
 class IndexFillOpFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, index, value):
         ctx.dim = dim
-        ctx.index = index
-        ctx.value_is_tensor = isinstance(value, torch.Tensor)
         ctx.save_for_backward(index)
         return _index_fill_forward(inp, dim, index, value)
 
     @staticmethod
     def backward(ctx, grad_output):
         (index,) = ctx.saved_tensors
-        grad_input, grad_value = index_fill_backward(
-            grad_output, ctx.dim, index, ctx.value_is_tensor
-        )
+        grad_input = None
+        grad_value = None
+        if ctx.needs_input_grad[0]:
+            grad_input = index_fill(grad_output, ctx.dim, index, 0)
+        if ctx.needs_input_grad[3]:
+            grad_value = _index_fill_value_grad(grad_output, ctx.dim, index)
         return grad_input, None, None, grad_value
 
 
@@ -373,7 +560,7 @@ def index_fill_backward(grad_output, dim, index, value_is_tensor):
     grad_input = index_fill(grad_output, dim, index, 0)
     grad_value = None
     if value_is_tensor:
-        grad_value = index_select(grad_output, dim, index).sum()
+        grad_value = _index_fill_value_grad(grad_output, dim, index)
     return grad_input, grad_value
 
 
@@ -393,6 +580,10 @@ def _index_fill_forward(inp, dim, index, value):
         # copy kernel instead of cloning (see index_fill_copy_kernel), then
         # fill the selected positions. Any rank works here.
         out = torch.empty_like(inp)
+        if _use_index_fill_lookup(inp, dim, index, inplace=False):
+            return _index_fill_lookup(
+                out, inp, dim, index, value, value_is_tensor, False
+            )
         with torch_device_fn.device(inp.device):
             grid = (triton.cdiv(out.numel(), _COPY_BLOCK_SIZE),)
             index_fill_copy_kernel[grid](
@@ -408,7 +599,11 @@ def index_fill(inp, dim, index, value):
     # dispatcher routes by value type, so a 0-dimensional tensor value arrives
     # as a Tensor and a plain number as a Python scalar.
     logger.debug("GEMS INDEX_FILL")
-    return IndexFillOpFunction.apply(inp, dim, index, value)
+    if torch.is_grad_enabled() and (
+        inp.requires_grad or (isinstance(value, torch.Tensor) and value.requires_grad)
+    ):
+        return IndexFillOpFunction.apply(inp, dim, index, value)
+    return _index_fill_forward(inp, dim, index, value)
 
 
 def index_fill_(inp, dim, index, value):
@@ -419,4 +614,6 @@ def index_fill_(inp, dim, index, value):
         value_is_tensor, value = _prepare_tensor_value(inp, value)
     else:
         value_is_tensor = False
+    if inp.is_contiguous() and _use_index_fill_lookup(inp, dim, index, inplace=True):
+        return _index_fill_lookup(inp, inp, dim, index, value, value_is_tensor, True)
     return _index_fill_impl(inp, dim, index, value, value_is_tensor)
