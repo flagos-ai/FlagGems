@@ -18049,6 +18049,18 @@ ops:
   - Tensor
   stages:
   - stable: '2.1'
+- id: repeat_backward
+  description: Sums the gradients of repeated elements through the autograd
+    of the forward operator.
+  for:
+  - repeat
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: repeat_interleave_self_int
   description: Repeats elements of a tensor. The number of repetitions is specified
     as an integer `repeats`.
