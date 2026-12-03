@@ -63,3 +63,32 @@ def test_var_mean(shape, dim, correction, keepdim, dtype):
 
     utils.gems_assert_close(res_mean, ref_mean, dtype)
     utils.gems_assert_close(res_var, ref_var, dtype)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+def test_operator_contract_var_mean_partial_precision(dtype):
+    values = (
+        [-16.0, 16.0] * 512 if dtype != torch.float64 else [1e10 - 1, 1e10 + 1] * 1025
+    )
+    x_ref = torch.tensor(values, dtype=dtype)
+    expected = torch.var_mean(x_ref)
+    actual = flag_gems.var_mean(x_ref.to(flag_gems.device))
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), ref)
+
+
+@pytest.mark.std
+@pytest.mark.var_mean
+@pytest.mark.parametrize("name", ["std", "var_mean"])
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1]), ((0,), None), ((), None)]
+)
+def test_operator_contract_variance_empty_and_scalar(name, shape, dim):
+    x_ref = torch.ones(shape)
+    expected = getattr(torch, name)(x_ref, dim=dim, keepdim=True)
+    actual = getattr(flag_gems, name)(x_ref.to(flag_gems.device), dim=dim, keepdim=True)
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    actual = actual if isinstance(actual, tuple) else (actual,)
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), ref, equal_nan=True)

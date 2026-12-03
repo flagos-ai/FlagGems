@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -20,8 +21,15 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    compress_dims,
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,12 +37,11 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
     count = count_x + count_y
-    _count = tl.maximum(count, 1)
-    mc_x = mean_x * count_x
-    mc_y = mean_y * count_y
-    mean = (mc_x + mc_y) / _count
-    M = M_x + mc_x * mean_x + M_y + mc_y * mean_y - count * mean * mean
-    return mean, count, M
+    divisor = tl.maximum(count, 1)
+    delta = mean_y - mean_x
+    mean = mean_x + delta * count_y / divisor
+    m2 = M_x + M_y + delta * delta * count_x * count_y / divisor
+    return mean, count, m2
 
 
 @libentry()
@@ -49,27 +56,30 @@ def var_mean_welford_kernel(
     BLOCK_N: tl.constexpr,
 ):
     # One row per program to avoid autotune correctness issues on some backends.
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = ext.program_id(0)
     X = X + pid * N
     Var = Var + pid
     Mean = Mean + pid
 
-    _sum = tl.zeros([BLOCK_N], dtype=tl.float32)
+    _sum = tl.zeros([BLOCK_N], dtype=cdtype)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)
         mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
+        x = tl.load(X + cols, mask, other=0.0).to(cdtype)
         _sum += x
     mean = tl.sum(_sum) / N
 
-    _acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    _acc = tl.zeros([BLOCK_N], dtype=cdtype)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)
         mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
+        x = tl.load(X + cols, mask, other=0.0).to(cdtype)
         diff = tl.where(mask, x - mean, 0.0)
         _acc += diff * diff
-    var = tl.sum(_acc) / (N - correction)
+    var = tl.sum(_acc) / tl.maximum(N - correction, 0.0)
     # Write mean / var
     tl.store(Mean, mean)
     tl.store(Var, var)
@@ -86,6 +96,9 @@ def var_mean_kernel_1(
     BLOCK_N: tl.constexpr,
 ):
     # Map the program id to the row of X it should compute.
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = ext.program_id(0)
     offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
 
@@ -95,11 +108,12 @@ def var_mean_kernel_1(
     Count = Count + pid
     mask = offset < N
 
-    x = tl.load(X, mask, other=0.0).to(tl.float32)
+    x = tl.load(X, mask, other=0.0).to(cdtype)
 
-    count = tl.sum(mask.to(tl.float32))
+    count = tl.sum(mask.to(tl.int64))
     average = tl.sum(x) / count
-    acc = tl.sum(x * x) - count * average * average
+    delta = x - average
+    acc = tl.sum(tl.where(mask, delta * delta, 0.0))
 
     tl.store(Average, average)
     tl.store(Acc, acc)
@@ -120,64 +134,58 @@ def var_mean_kernel_2(
     BLOCK_NUM,
     BLOCK_N: tl.constexpr,
 ):
+    cdtype: tl.constexpr = (
+        tl.float64 if Average.dtype.element_ty == tl.float64 else tl.float32
+    )
     offset = tl.arange(0, BLOCK_N)
     mask = offset < BLOCK_NUM
     Acc = Acc + offset
     Average = Average + offset
     Count = Count + offset
-    acc = tl.load(Acc, mask, other=0.0).to(tl.float32)
-    average = tl.load(Average, mask, other=0.0).to(tl.float32)
-    count = tl.load(Count, mask, other=0.0).to(tl.float32)
+    acc = tl.load(Acc, mask, other=0.0).to(cdtype)
+    average = tl.load(Average, mask, other=0.0).to(cdtype)
+    count = tl.load(Count, mask, other=0)
 
     mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
 
-    var = nvar / (N - correction)
+    var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean)
     tl.store(Var, var)
 
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR_MEAN")
-    if correction is None:
-        correction = 1.0
-
-    if dim is None or len(dim) == x.ndim:
-        dim = list(range(x.ndim))
-        shape = [1] * x.ndim
-        N = x.numel()
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        mean = torch.empty(shape, dtype=x.dtype, device=x.device)
-        BLOCK_N = 1024
-        BLOCK_NUM = triton.cdiv(N, BLOCK_N)
-        acc = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        average = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        count = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-
-        with torch_device_fn.device(x.device):
-            var_mean_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
+    if not x.dtype.is_floating_point:
+        raise RuntimeError("var_mean requires a real floating point input")
+    correction = 1.0 if correction is None else float(correction)
+    dims = normalize_dims(x, dim)
+    shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
+    final_shape = (
+        shape if keepdim else [s for d, s in enumerate(shape) if d not in dims]
+    )
+    var = torch.empty(final_shape, dtype=x.dtype, device=x.device)
+    mean = torch.empty_like(var)
+    N = math.prod(x.shape[d] for d in dims)
+    M = var.numel()
+    if M == 0:
+        return var, mean
+    if N == 0:
+        fill_scalar_(var, float("nan"))
+        fill_scalar_(mean, float("nan"))
+        return var, mean
+    x = compress_dims(x, dims) if len(dims) < x.ndim else contiguous_cast(x)
+    block = 1024
+    with torch_device_fn.device(x.device):
+        if len(dims) == x.ndim:
+            chunks = triton.cdiv(N, block)
+            dtype = accumulation_dtype(x.dtype)
+            acc = torch.empty((chunks,), dtype=dtype, device=x.device)
+            average = torch.empty_like(acc)
+            count = torch.empty((chunks,), dtype=torch.int64, device=x.device)
+            var_mean_kernel_1[(chunks,)](x, acc, average, count, N, BLOCK_N=block)
             var_mean_kernel_2[(1,)](
-                acc, average, count, var, mean, N, correction, BLOCK_NUM
+                acc, average, count, var, mean, N, correction, chunks
             )
-    else:
-        shape = list(x.shape)
-        dim = [d % x.ndim for d in dim]
-        x = dim_compress(x, dim)
-        N = 1
-        for i in dim:
-            N *= shape[i]
-            shape[i] = 1
-        M = x.numel() // N
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        mean = torch.empty(shape, dtype=x.dtype, device=x.device)
-
-        BLOCK_N = 1024
-        grid = (M,)
-        with torch_device_fn.device(x.device):
-            var_mean_welford_kernel[grid](
-                x, var, mean, M, N, correction, BLOCK_N=BLOCK_N
-            )
-
-    if not keepdim:
-        var = var.squeeze(dim=dim)
-        mean = mean.squeeze(dim=dim)
+        else:
+            var_mean_welford_kernel[(M,)](x, var, mean, M, N, correction, BLOCK_N=block)
     return var, mean
