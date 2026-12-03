@@ -286,7 +286,7 @@ def test_diagonal_copy_broadcast(shapes, dtype, offset):
     flag_gems.vendor_name != "ascend", reason="Ascend dispatch coverage"
 )
 @pytest.mark.parametrize("offset", [-2, 1, 100])
-def test_diagonal_copy_ascend_strided_dispatch(offset, caplog):
+def test_diagonal_copy_ascend_strided_copy(offset, caplog):
     host = torch.arange(4 * 6 * 11, dtype=torch.float32).reshape(4, 6, 11)
     device = host.to(flag_gems.device)
     ref_input = host[1:, ::2, 1::2].permute(2, 0, 1)
@@ -295,8 +295,7 @@ def test_diagonal_copy_ascend_strided_dispatch(offset, caplog):
 
     implementation = flag_gems.diagonal_copy
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(implementation)):
-        with flag_gems.use_gems(include=["diagonal_copy"]):
-            actual = torch.diagonal_copy(inp, offset, -3, -1)
+        actual = implementation(inp, offset, -3, -1)
     assert "GEMS_ASCEND DIAGONAL_COPY" in caplog.text
     assert actual.shape == ref.shape
     assert actual.stride() == ref.stride()

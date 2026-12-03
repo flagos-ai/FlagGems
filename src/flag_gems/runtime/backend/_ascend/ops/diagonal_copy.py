@@ -14,6 +14,7 @@
 
 import logging
 import operator
+from dataclasses import replace
 
 import torch
 import triton
@@ -21,17 +22,27 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 logger = logging.getLogger(__name__)
 
-_MAX_GRID = 65535
+_COPY_CONFIG = get_codegen_config()
 
 
-@pointwise_dynamic(is_tensor=[True], promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def _copy_diagonal_value(value):
     return value
+
+
+_STRIDED_COPIES = {
+    tile: pointwise_dynamic(
+        is_tensor=[True],
+        promotion_methods=[(0, "DEFAULT")],
+        config=replace(_COPY_CONFIG, max_tile_size=tile),
+    )(_copy_diagonal_value)
+    for tile in (32, 128, 512)
+}
 
 
 @triton.jit(do_not_specialize=["size", "shape", "strides", "start"])
@@ -118,14 +129,30 @@ def diagonal_copy(
         and length * element_size % 32 == 0
         and not (wide_index or negative)
     ):
+        # Small outputs need enough independent tiles to occupy the device.
+        # For large outputs, 128 elements also reduces strided-transfer time.
+        if size <= 256:
+            tile = 32
+        elif size <= 2048 or size >= 65536:
+            tile = 128
+        else:
+            tile = 512
         source = StridedBuffer(self, shape=shape, strides=copy_strides)
-        _copy_diagonal_value.instantiate(2)(source, out0=output)
+        _STRIDED_COPIES[tile].instantiate(2)(source, out0=output)
     else:
         # Interleaved and byte-strided views need explicit address calculation
         # on Ascend to avoid codegen assumptions about the input layout.
-        grid = (min(triton.cdiv(size, block), _MAX_GRID),)
+        grid = (min(triton.cdiv(size, block), _COPY_CONFIG.max_grid_size[0]),)
         with torch_device_fn.device(self.device):
             _diagonal_copy_kernel[grid](
-                self, output, size, shape, copy_strides, start, wide_index, negative, block
+                self,
+                output,
+                size,
+                shape,
+                copy_strides,
+                start,
+                wide_index,
+                negative,
+                block,
             )
     return output
