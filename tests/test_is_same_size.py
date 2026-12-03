@@ -118,18 +118,21 @@ def test_is_same_size_needs_no_device_work(monkeypatch):
     assert not flag_gems.is_same_size(left, right.t())
 
 
+def _is_same_size_handlers():
+    from flag_gems.runtime.is_same_size_compile import _get_dynamo_handlers
+
+    handlers = _get_dynamo_handlers()
+    if handlers is None:
+        pytest.skip("Torch does not expose the Dynamo handler registry")
+    return handlers
+
+
 @pytest.mark.is_same_size
 def test_explicit_is_same_size_fullgraph():
-    dynamo_torch = pytest.importorskip("torch._dynamo.variables.torch")
-    handler_owner = getattr(dynamo_torch, "TorchInGraphFunctionVariable", None)
-    if not hasattr(handler_owner, "_get_handlers"):
-        pytest.skip("Torch does not expose the Dynamo handler registry")
-    from flag_gems.runtime.is_same_size_compile import (
-        install_exact_aten_is_same_size_rule,
-    )
+    from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 
     aten = torch.ops.aten.is_same_size.default
-    handlers = handler_owner._get_handlers()
+    handlers = _is_same_size_handlers()
     if aten in handlers:
         pytest.skip("Torch already provides an explicit is_same_size trace rule")
     original = set(handlers)
@@ -139,16 +142,52 @@ def test_explicit_is_same_size_fullgraph():
         return left + 1 if same else left - 1, same
 
     try:
-        assert install_exact_aten_is_same_size_rule()
-        assert not install_exact_aten_is_same_size_rule()
-        assert set(handlers) - original == {aten}
-
-        compiled = torch.compile(compare, backend="eager", fullgraph=True)
-        left = torch.ones(2, 3)
-        for right, expected in ((torch.empty(2, 3), True), (torch.empty(2, 4), False)):
-            output, same = compiled(left, right)
-            assert same is expected
-            torch.testing.assert_close(output, left + 1 if expected else left - 1)
+        with _scope_is_same_size_rule(True):
+            assert set(handlers) - original == {aten}
+            compiled = torch.compile(compare, backend="eager", fullgraph=True)
+            left = torch.ones(2, 3)
+            for shape, expected in (((2, 3), True), ((2, 4), False)):
+                output, same = compiled(left, torch.empty(shape))
+                assert same is expected
+                torch.testing.assert_close(output, left + 1 if expected else left - 1)
+        assert set(handlers) == original
     finally:
-        handlers.pop(aten, None)
         torch._dynamo.reset()
+
+
+@pytest.mark.is_same_size
+def test_is_same_size_nested_scopes(monkeypatch):
+    from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
+
+    aten = torch.ops.aten.is_same_size.default
+    handlers = _is_same_size_handlers()
+    monkeypatch.delitem(handlers, aten, raising=False)
+
+    with _scope_is_same_size_rule(True):
+        installed = handlers[aten]
+        with _scope_is_same_size_rule(True):
+            assert handlers[aten] is installed
+        with (
+            pytest.raises(ValueError, match="scope exit"),
+            _scope_is_same_size_rule(False),
+        ):
+            assert aten not in handlers
+            raise ValueError("scope exit")
+        assert handlers[aten] is installed
+    assert aten not in handlers
+
+
+@pytest.mark.is_same_size
+def test_is_same_size_preserves_existing_handler(monkeypatch):
+    from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
+
+    aten = torch.ops.aten.is_same_size.default
+    handlers = _is_same_size_handlers()
+    existing = handlers.get(aten, object())
+    monkeypatch.setitem(handlers, aten, existing)
+
+    with _scope_is_same_size_rule(True):
+        assert handlers[aten] is existing
+        with _scope_is_same_size_rule(False):
+            assert handlers[aten] is existing
+    assert handlers[aten] is existing
