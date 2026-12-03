@@ -19,7 +19,7 @@ with flag_gems.use_gems(include=["topk"]):
 
 FP32 and BF16 inputs up to one million elements along the reduction dimension and K up to 4096 are eligible. The backend moves a non-last reduction axis to the end and restores the output layout. The regular FlagGems implementation handles other shapes and dtypes. Allocate inputs and warm the selected operator/device before capturing a graph.
 
-Small K uses per-warp register selection and a merge of partial results. Short rows with larger K use a block radix sort. Long rows use radix selection and sort the compacted winners. BF16 uses the original 16-bit representation, including a two-digit radix and a block-local histogram for batched short or medium rows. The public operator returns source value bits and int64 indices. At a tied boundary any legal set is allowed by the PyTorch TopK contract.
+Small K uses per-warp register selection and a merge of partial results. Short rows with larger K use a block radix sort. Long rows use radix selection and sort the compacted winners. BF16 uses the original 16-bit representation, including a two-digit radix and a block-local histogram for batched short or medium rows. For MP31 BF16 with moderate K and long rows, tile-local radix selection keeps the scores in registers until compaction. A final block orders the compacted winners. The public operator returns source value bits and int64 indices. At a tied boundary any legal set is allowed by the PyTorch TopK contract.
 
 Run the targeted tests with the extension enabled.
 

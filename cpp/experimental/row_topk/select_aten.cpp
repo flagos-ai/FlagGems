@@ -72,6 +72,9 @@ extern "C" int warp32(
     const void*, const void*, void*, void*, void*, int, int, int, int, int, int, int, void*);
 extern "C" int warp16(
     const void*, const void*, void*, void*, void*, int, int, int, int, int, int, int, void*);
+#ifdef FG_MUSA
+extern "C" int bf_tiles(const void*, void*, void*, void*, int, int, int, bool, void*);
+#endif
 extern "C" int bfrow(const void*, void*, void*, int, int, int, int, void*);
 static int ceiling_pow2(int n) {
   int p = 1;
@@ -121,6 +124,15 @@ static std::tuple<at::Tensor, at::Tensor> run(
   int r = static_cast<int>(rows), rc = 0;
   if (r && k) {
     void* stream = stream_for(x.device().index());
+#ifdef FG_MUSA
+    const int tiles = (n + 4095) / 4096;
+    // Bound temporary storage and the final CTA's radix sort.
+    if (bf16 && n > 32768 && k > 32 && k <= 256 && tiles * k <= 8192) {
+      auto scratch = at::empty({r, tiles * k}, i.options());
+      rc = bf_tiles(
+          x.data_ptr(), scratch.data_ptr(), v.data_ptr(), i.data_ptr(), r, n, k, largest, stream);
+    } else
+#endif
     if (bf16 && r >= 32 && n >= 2048 && n <= 32768 && (n <= 16384 || r >= 64) && k > 32 && k <= 2048) {
       rc = bfrow(x.data_ptr(), v.data_ptr(), i.data_ptr(), r, n, k, largest, stream);
     } else if (k <= 32) {

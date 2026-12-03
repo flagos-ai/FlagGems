@@ -23,3 +23,5 @@ inline auto fg_last_error() {
 #include "warp_topk.inc"
 
 #include "bf_row_select.inc"
+
+#include "bf_tile_candidates.inc"
