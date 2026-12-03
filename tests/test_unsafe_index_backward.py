@@ -105,10 +105,22 @@ def verify(inputs, p, strided):
     cpu_expected = torch.autograd.grad(cpu_result, cpu_inputs, grad.cpu())
     for a, e, c in zip(actual, expected, cpu_expected):
         rtol, atol = TOL[a.dtype]
-        torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
-        torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(
+            a, utils.to_reference(e), a.dtype, atol=atol, equal_nan=True
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(
+            a.cpu(), utils.to_reference(c), a.cpu().dtype, atol=atol, equal_nan=True
+        )
+        if a.cpu().dtype == torch.float64:
+            torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
     for a, b in zip(inputs, before):
-        torch.testing.assert_close(a, b)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=1e-5, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b)
 
 
 @pytest.mark.unsafe_index
@@ -188,7 +200,11 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
 _test_unsafe_index_edges_DTYPES = list(
@@ -197,13 +213,21 @@ _test_unsafe_index_edges_DTYPES = list(
 
 
 def close(a, b, dtype):
-    torch.testing.assert_close(
+    utils.gems_assert_close(
         a.cpu(),
-        b.cpu().to(dtype),
-        rtol=TOL[dtype][0],
+        utils.to_reference(b.cpu().to(dtype)),
+        a.cpu().dtype,
         atol=TOL[dtype][1],
         equal_nan=True,
     )
+    if a.cpu().dtype == torch.float64:
+        torch.testing.assert_close(
+            a.cpu(),
+            b.cpu().to(dtype),
+            rtol=TOL[dtype][0],
+            atol=TOL[dtype][1],
+            equal_nan=True,
+        )
 
 
 @pytest.mark.unsafe_index
@@ -242,13 +266,21 @@ def test_index_autograd(op, dtype, strided):
     refs = [x.detach().requires_grad_() for x in inputs]
     y = gems_forward(inputs, p)
     expected = forward(refs, p)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
+    )
+    if y.dtype == torch.float64:
+        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 _MISSING_REGISTRAR = object()
