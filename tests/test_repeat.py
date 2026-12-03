@@ -42,3 +42,12 @@ def test_repeat(shape, sizes, dtype):
     res_out = flag_gems.repeat(inp, sizes)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.repeat
+def test_scalar_repeat_has_fresh_storage():
+    x = torch.tensor(7.0, device=flag_gems.device)
+    out = flag_gems.repeat(x, ())
+    assert out.shape == ()
+    assert out.data_ptr() != x.data_ptr()
+    torch.testing.assert_close(out.cpu(), torch.tensor(7.0))
