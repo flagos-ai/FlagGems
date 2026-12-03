@@ -183,23 +183,22 @@ def _forward_checked(bias, a, b, beta, alpha, shape, bias_strides):
 
 
 def _bias_gradient(grad, bias_shape, beta):
-    out = torch.empty(bias_shape, device=grad.device, dtype=grad.dtype)
     if grad.numel() == 0:
+        out = grad.new_empty(bias_shape)
         return copy_tensor(out, out, zero=True)
 
     shape = (1,) * (grad.ndim - len(bias_shape)) + bias_shape
     dims = [i for i, (src, dst) in enumerate(zip(grad.shape, shape)) if src != dst]
-    if dims:
-        kept = [i for i in range(grad.ndim) if i not in dims]
-        grad = grad.permute(*kept, *dims)
-        if not grad.is_contiguous():
-            grad = copy_tensor(
-                grad, torch.empty(grad.shape, device=grad.device, dtype=grad.dtype)
-            )
-        rows = grad.view(out.numel(), grad.numel() // out.numel())
-        grad = sum_dim(rows, dim=(1,), dtype=torch.float32)
+    if not dims:
+        return copy_tensor(grad.view(bias_shape), grad.new_empty(bias_shape), beta)
 
-    return copy_tensor(grad.view(bias_shape), out, beta)
+    kept = [i for i in range(grad.ndim) if i not in dims]
+    grad = grad.permute(*kept, *dims)
+    # Match ATen: scale each gradient in its dtype before summing broadcast axes.
+    if beta != 1 or not grad.is_contiguous():
+        grad = copy_tensor(grad, grad.new_empty(grad.shape), beta)
+    rows = grad.view(-1, grad.shape[len(kept) :].numel())
+    return sum_dim(rows, dim=(1,)).view(bias_shape)
 
 
 def _matmul_gradient(a, b, alpha):
