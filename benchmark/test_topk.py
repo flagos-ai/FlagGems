@@ -19,6 +19,46 @@ import flag_gems
 
 from . import base, consts
 
+# (rows, candidates, k). Sparse attention rows are query tokens in a prefill
+# chunk or batch times query tokens per request in decode. Candidates are KV
+# positions. Router rows are tokens and candidates are experts.
+_SERVING_TOPK_SHAPES = {
+    "sparse-indexer-prefill": [
+        (32, 4096, 2048),
+        (128, 16384, 2048),
+        (256, 65536, 2048),
+    ],
+    "sparse-indexer-decode": [
+        (1, 8192, 2048),
+        (8, 32769, 2048),
+        (32, 131072, 2048),
+        (64, 65536, 2048),
+    ],
+    "moe-router-prefill": [
+        (256, 8, 2),
+        (512, 32, 4),
+        (1024, 128, 4),
+        (4096, 256, 8),
+    ],
+    "moe-router-decode": [
+        (1, 8, 2),
+        (8, 32, 4),
+        (32, 128, 4),
+        (128, 256, 8),
+    ],
+}
+
+
+class TopKServingBenchmark(base.GenericBenchmark2DOnly):
+    aggregate_results_by_dtype = True
+
+    def __init__(self, workload, **kwargs):
+        super().__init__(**kwargs)
+        self.workload = workload
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = _SERVING_TOPK_SHAPES[self.workload]
+
 
 class TopKBenchmark(base.GenericBenchmark2DOnly):
     def set_shapes(self, shape_file_path=None):
@@ -141,4 +181,21 @@ def test_topk():
             dtypes=consts.FLOAT_DTYPES,
         )
 
+    bench.run()
+
+
+@pytest.mark.topk
+@pytest.mark.parametrize("workload", _SERVING_TOPK_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend DSA TopK uses the dedicated benchmark above",
+)
+def test_topk_serving(workload):
+    bench = TopKServingBenchmark(
+        workload=workload,
+        op_name="topk",
+        input_fn=_input_fn,
+        torch_op=torch.topk,
+        dtypes=[torch.float32, torch.bfloat16],
+    )
     bench.run()
