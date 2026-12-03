@@ -24,6 +24,8 @@ DTYPES = utils.ALL_FLOAT_DTYPES
 SHAPES = [(1, 4), (2, 17), (8, 64), (33, 129), (513, 129)]
 if QUICK_MODE:
     SHAPES = [(2, 17)]
+elif flag_gems.vendor_name == "kunlunxin":
+    SHAPES = SHAPES + [(8, 256)]
 
 
 # aten::_thnn_fused_gru_cell_backward (and its _out overload) only ships a CUDA
@@ -119,6 +121,8 @@ def _reference(grad_hy, workspace, has_bias):
         pytest.skip("Kunlunxin native GRU backward returns biases when has_bias=False")
     ref_grad_hy = utils.to_reference(grad_hy)
     ref_workspace = utils.to_reference(workspace)
+    if flag_gems.vendor_name == "kunlunxin":
+        return _manual_reference(ref_grad_hy.cpu(), ref_workspace.cpu(), has_bias)
     if ref_grad_hy.device.type == "cpu":
         return _manual_reference(ref_grad_hy, ref_workspace, has_bias)
     return torch.ops.aten._thnn_fused_gru_cell_backward(
