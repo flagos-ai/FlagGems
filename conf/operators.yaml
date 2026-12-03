@@ -18509,6 +18509,18 @@ ops:
   - Math
   stages:
   - beta: '5.3'
+- id: round_backward
+  description: Returns a zero input gradient through the autograd of round.
+  for:
+  - round
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: round_out
   description: A variant of `round` that assigns the output to the specifiec `out`.
   for:
