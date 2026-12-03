@@ -93,11 +93,11 @@ PY
 BACKENDS_YAML="src/flag_gems/backends.yaml"
 
 # ── Validate argument ─────────────────────────────────────────
-UV_PYTHON_BUILD_DATE="20261124"
+UV_PYTHON_BUILD_DATE=""
 
 usage() {
   echo "Usage: $0 [--python-build-date <DATE>] <BACKEND>"
-  echo "  --python-build-date  python-build-standalone release tag (default: ${UV_PYTHON_BUILD_DATE})"
+  echo "  --python-build-date  python-build-standalone release tag (default: 20261124, or 20261009 for Python 3.10)"
 }
 
 while [[ "$#" -gt 0 ]]; do
@@ -165,37 +165,46 @@ fi
 [ -n "${GITHUB_PATH:-}" ] && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
 # ── Install Python via uv ────────────────────────────────────
-# uv's internal download manifest is pinned to a specific build date that
-# may not be present on the mirror.  When UV_PYTHON_BUILD_DATE is set we
-# download the tarball directly and register it with uv, bypassing the
-# manifest entirely.
+# Use the selected release even when uv's bundled manifest is out of sync.
 printf "Installing Python ${PYTHON_VERSION} ..."
 _NJU_BASE="https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone"
-_ARCH="x86_64-unknown-linux-gnu"
+_PBS_BASE="https://github.com/astral-sh/python-build-standalone/releases/download"
+_PYTHON_ARCH=$(uname -m)
+_CPY_TARGET="${_PYTHON_ARCH}-unknown-linux-gnu"
 
-# Discover the exact patch version available on the mirror for the
-# requested minor version and build date.
-_CPY_FILENAME=$(curl -sSf --connect-timeout 10 --max-time 30 "${_NJU_BASE}/${UV_PYTHON_BUILD_DATE}/" 2>/dev/null \
-  | grep -o "cpython-${PYTHON_VERSION//./\\.}[^\"]*${_ARCH}-install_only_stripped\.tar\.gz" \
-  | grep -v '%2B' | head -1)
+# The November release has no 3.10 builds. Pin a published 3.10 release
+# for backends that still require that ABI.
+if [ -z "${UV_PYTHON_BUILD_DATE}" ] && [ "${PYTHON_VERSION}" = "3.10" ]; then
+  UV_PYTHON_BUILD_DATE="20261009"
+  _CPY_FILENAME="cpython-3.10.22+${UV_PYTHON_BUILD_DATE}-${_CPY_TARGET}-install_only_stripped.tar.gz"
+else
+  UV_PYTHON_BUILD_DATE="${UV_PYTHON_BUILD_DATE:-20261124}"
+  _CPY_FILENAME=$(curl -sSf --connect-timeout 10 --max-time 30 "${_NJU_BASE}/${UV_PYTHON_BUILD_DATE}/" 2>/dev/null \
+    | grep -o "cpython-${PYTHON_VERSION//./\\.}[^\"]*${_CPY_TARGET}-install_only_stripped\.tar\.gz" \
+    | grep -v '%2B' | head -1 || true)
+fi
 
 if [ -n "${_CPY_FILENAME}" ]; then
-  _CPY_URL="${_NJU_BASE}/${UV_PYTHON_BUILD_DATE}/${_CPY_FILENAME}"
-  _CPY_TAR="/tmp/${_CPY_FILENAME}"
+  _CPY_ASSET="${UV_PYTHON_BUILD_DATE}/${_CPY_FILENAME}"
   _CPY_VERSION=$(echo "${_CPY_FILENAME}" | sed 's/cpython-//;s/+.*//')
-  _UV_PYTHON_DIR="${HOME}/.local/share/uv/python/cpython-${_CPY_VERSION}-linux-x86_64-gnu"
-  if [ ! -d "${_UV_PYTHON_DIR}" ]; then
-    curl -sSf --connect-timeout 10 --max-time 1800 --retry 3 --retry-delay 5 --retry-all-errors \
-      -C - "${_CPY_URL}" -o "${_CPY_TAR}" || fail
+  _UV_PYTHON_DIR="$(uv python dir)/cpython-${_CPY_VERSION}-linux-${_PYTHON_ARCH}-gnu"
+  if [ ! -x "${_UV_PYTHON_DIR}/bin/python${PYTHON_VERSION}" ]; then
+    _CPY_TAR=$(mktemp)
+    trap 'rm -f "${_CPY_TAR}"' EXIT
+    curl -fsSL --connect-timeout 10 --max-time 1800 --retry 3 "${_NJU_BASE}/${_CPY_ASSET}" -o "${_CPY_TAR}" \
+      || curl -fsSL --connect-timeout 10 --max-time 1800 --retry 3 "${_PBS_BASE}/${_CPY_ASSET}" -o "${_CPY_TAR}" \
+      || fail
     mkdir -p "${_UV_PYTHON_DIR}"
     tar -xf "${_CPY_TAR}" --strip-components=1 -C "${_UV_PYTHON_DIR}" || fail
     rm -f "${_CPY_TAR}"
+    trap - EXIT
   fi
   ok
 else
-  # Fallback: let uv resolve normally (works when the mirror is in sync)
   UV_PYTHON_INSTALL_MIRROR="${_NJU_BASE}" \
-      uv python install "${PYTHON_VERSION}" --python-preference only-managed -q || fail
+    uv python install "${PYTHON_VERSION}" --python-preference only-managed -q \
+    || uv python install "${PYTHON_VERSION}" --python-preference only-managed -q \
+    || fail
   ok
 fi
 
