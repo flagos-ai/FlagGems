@@ -2140,7 +2140,25 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
             _launch_ws_tuned(
                 persistent_fp8_kernel,
                 (min(sms, triton.cdiv(m, bm) * triton.cdiv(n, bn)),),
-                (aa, bb, out, sa, sb, m, n, k, bm, bn, bk, 1, 16, 4, generic_stages, 4, sms),
+                (
+                    aa,
+                    bb,
+                    out,
+                    sa,
+                    sb,
+                    m,
+                    n,
+                    k,
+                    bm,
+                    bn,
+                    bk,
+                    1,
+                    16,
+                    4,
+                    generic_stages,
+                    4,
+                    sms,
+                ),
                 fixed_config={"num_warps": 16, "num_stages": 1},
             )
         return out
