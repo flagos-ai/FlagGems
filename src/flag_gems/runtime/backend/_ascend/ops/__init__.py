@@ -175,6 +175,7 @@ from .foreach_div_scalar_list_ import foreach_div_scalar_list_
 from .foreach_div_tensor_ import foreach_div_tensor_
 from .foreach_erf_ import foreach_erf_
 from .foreach_exp_ import foreach_exp_
+from .foreach_expm1 import foreach_expm1
 from .foreach_expm1_ import foreach_expm1_
 from .foreach_floor_ import foreach_floor_
 from .foreach_lerp import (
@@ -645,6 +646,7 @@ __all__ = [
     "foreach_div_tensor_",
     "foreach_erf_",
     "foreach_exp_",
+    "foreach_expm1",
     "foreach_expm1_",
     "foreach_floor_",
     "foreach_lerp_list",
