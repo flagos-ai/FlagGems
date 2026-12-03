@@ -17,8 +17,8 @@ import torch
 
 import flag_gems
 
-from . import accuracy_utils as utils
-from .conftest import QUICK_MODE
+from .. import accuracy_utils as utils
+from ..conftest import QUICK_MODE
 
 FP8_DTYPES = [torch.float8_e4m3fn] if utils.fp8_is_supported else []
 
