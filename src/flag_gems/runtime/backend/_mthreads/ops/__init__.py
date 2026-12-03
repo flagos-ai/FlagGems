@@ -785,6 +785,6 @@ if _HAS_TENSOR_DESCRIPTOR:
 
 
 if _os.environ.get("FLAG_GEMS_ENABLE_PLATFORM_TOPK") == "1":
-    from .platform_topk import topk as topk
+    from .platform_topk import topk as topk  # noqa: F401
 
     __all__.append("topk")

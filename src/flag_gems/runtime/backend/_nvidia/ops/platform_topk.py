@@ -14,10 +14,7 @@
 
 import torch
 
-from flag_gems.runtime.backend.row_topk import load_row_topk
-
-_select = load_row_topk(__file__)
-
+from flag_gems.runtime.backend.row_topk import select
 
 _devices = frozenset(
     i
@@ -39,7 +36,7 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
             and width <= 1000000
             and 0 < x.numel() // width <= 65535
         ):
-            return _select(x, k, dim, largest, sorted)
+            return select(x, k, dim, largest, sorted)
     from flag_gems.ops.topk import topk as portable_topk
 
     return portable_topk(x, k, dim, largest, sorted)

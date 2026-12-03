@@ -12,11 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from pathlib import Path
-
 import torch
 
+from flag_gems.ops.row_topk import row_topk
 
+
+@torch.library.custom_op("flag_gems_row_topk::select", mutates_args=())
+def select(
+    input: torch.Tensor, k: int, dim: int, largest: bool, sorted: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # A sorted result also satisfies the unordered TopK contract.
+    return row_topk(input, k, dim, largest)
+
+
+@select.register_fake
 def _fake(input, k, dim, largest, sorted):
     shape = list(input.movedim(dim, -1).shape)
     shape[-1] = k
@@ -40,13 +49,4 @@ def _backward(ctx, grad_values, unused_indices):
     return grad_input, None, None, None, None
 
 
-def load_row_topk(module_file):
-    library = Path(module_file).with_name("libflag_gems_row_topk.so")
-    torch.ops.load_library(str(library))
-    name = "flag_gems_row_topk::select"
-    # Backends may import their operator module under both package names.
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(name, "Meta"):
-        torch.library.register_fake(name, _fake)
-    if not torch._C._dispatch_has_kernel_for_dispatch_key(name, "Autograd"):
-        torch.library.register_autograd(name, _backward, setup_context=_setup_context)
-    return torch.ops.flag_gems_row_topk.select.default
+select.register_autograd(_backward, setup_context=_setup_context)

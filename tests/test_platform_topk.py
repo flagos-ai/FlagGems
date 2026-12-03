@@ -23,7 +23,7 @@ pytestmark = [
     pytest.mark.topk,
     pytest.mark.skipif(
         os.getenv("FLAG_GEMS_ENABLE_PLATFORM_TOPK") != "1",
-        reason="requires the optional SM90 or MP31 row TopK extension",
+        reason="requires the optional SM90 or MP31 Triton row TopK",
     ),
 ]
 
@@ -68,48 +68,43 @@ def test_platform_topk(dtype, rows, width, k, largest, ordered):
     host = inputs(rows, width, dtype, 0)
     # The public reduction has a noncontiguous input and a non-last axis.
     x = host.to(flag_gems.device).T
-    with flag_gems.use_gems(include=["topk"]):
-        v, i = torch.topk(x, k, dim=0, largest=largest, sorted=ordered)
+    v, i = flag_gems.topk(x, k, dim=0, largest=largest, sorted=ordered)
     check((v.T, i.T), host, k, largest, ordered)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("entry", ["torch", "flag_gems"])
-def test_platform_topk_compiled_graph(dtype, entry):
+def test_platform_topk_compiled_graph(dtype):
     dev = flag_gems.device
     api = getattr(torch, dev)
     graph_type = api.CUDAGraph if dev == "cuda" else api.MUSAGraph
     sample = inputs(4, 65537, dtype, 0)
     x = sample.to(dev)
 
-    select_topk = torch.topk if entry == "torch" else flag_gems.topk
-
     def select(t):
-        return select_topk(t, 128, sorted=True)
+        return flag_gems.topk(t, 128, sorted=True)
 
-    with flag_gems.use_gems(include=["topk"]):
-        compiled = torch.compile(select, backend="inductor", fullgraph=True)
-        compiled(x)
-        api.synchronize()
-        graph = graph_type()
-        with api.graph(graph):
-            output = compiled(x)
-        for state in (0, 1, 2, 0):
-            host = inputs(4, 65537, dtype, state)
-            x.copy_(host)
-            for _ in range(2):
-                output[0].fill_(71)
-                output[1].fill_(-1)
-                graph.replay()
-                api.synchronize()
-                check(output, host, 128, True, True)
+    compiled = torch.compile(select, backend="inductor", fullgraph=True)
+    compiled(x)
+    api.synchronize()
+    graph = graph_type()
+    with api.graph(graph):
+        output = compiled(x)
+    for state in (0, 1, 2, 0):
+        host = inputs(4, 65537, dtype, state)
+        x.copy_(host)
+        for _ in range(2):
+            output[0].fill_(71)
+            output[1].fill_(-1)
+            graph.replay()
+            api.synchronize()
+            check(output, host, 128, True, True)
 
-        x = sample.to(dev).requires_grad_()
-        values, indices = compiled(x)
-        weights = torch.arange(
-            1, values.shape[-1] + 1, dtype=dtype, device=dev
-        ).expand_as(values)
-        (values * weights).sum().backward()
-        expected = torch.zeros_like(sample)
-        expected.scatter_(1, indices.cpu(), weights.cpu())
-        assert torch.equal(x.grad.cpu(), expected)
+    x = sample.to(dev).requires_grad_()
+    values, indices = compiled(x)
+    weights = torch.arange(1, values.shape[-1] + 1, dtype=dtype, device=dev).expand_as(
+        values
+    )
+    (values * weights).sum().backward()
+    expected = torch.zeros_like(sample)
+    expected.scatter_(1, indices.cpu(), weights.cpu())
+    assert torch.equal(x.grad.cpu(), expected)

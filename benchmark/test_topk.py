@@ -117,9 +117,8 @@ def _ascend_input_fn(shape, dtype, device):
 @pytest.mark.topk
 def test_topk():
     if flag_gems.vendor_name == "ascend":
-        from torch_npu.npu.utils import get_cann_version
-
         from packaging.version import Version
+        from torch_npu.npu.utils import get_cann_version
 
         if Version(get_cann_version()) < Version("9.1.0"):
             pytest.skip("Ascend DSA topk benchmark requires CANN >= 9.1.0")
