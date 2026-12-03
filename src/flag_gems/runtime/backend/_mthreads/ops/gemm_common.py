@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Small kernels shared by the MThreads GEMM-family operators."""
+"""Direct kernels shared by the MThreads GEMM-family operators."""
 
 import triton
 import triton.language as tl
@@ -253,4 +253,97 @@ def small_m_nn_gemv_kernel(
     )
 
 
-__all__ = ["small_m_nn_gemv_kernel", "small_m_nt_gemv_kernel"]
+@triton.jit(do_not_specialize=["alpha", "beta"])
+def strided_gemm_kernel(
+    a,
+    b,
+    bias,
+    out,
+    alpha,
+    beta,
+    stride_ab: tl.constexpr,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_bb: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_bias_b: tl.constexpr,
+    stride_bias_m: tl.constexpr,
+    stride_bias_n: tl.constexpr,
+    stride_out_b: tl.constexpr,
+    stride_out_m: tl.constexpr,
+    stride_out_n: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    FUSE_BIAS: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
+    LINEAR_GRID: tl.constexpr,
+):
+    """Compute an NN or NT tile and optionally apply a bias epilogue."""
+
+    if LINEAR_GRID:
+        num_n = tl.cdiv(N, BLOCK_N)
+        tiles_per_batch = tl.cdiv(M, BLOCK_M) * num_n
+        pid = tl.program_id(0)
+        pid_b = pid // tiles_per_batch
+        tile = pid % tiles_per_batch
+        pid_m = tile // num_n
+        pid_n = tile % num_n
+    else:
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        pid_b = tl.program_id(2)
+
+    batch = pid_b.to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offsets_k = tl.arange(0, BLOCK_K)
+    mask_m = rows < M
+    mask_n = cols < N
+    a_tile = a + batch * stride_ab + rows[:, None] * stride_am
+    b_tile = b + batch * stride_bb + cols[None, :] * stride_bn
+    accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+
+    for k_start in range(0, K, BLOCK_K):
+        k = k_start + offsets_k
+        mask_k = k < K
+        lhs = tl.load(
+            a_tile + k[None, :] * stride_ak,
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+        rhs = tl.load(
+            b_tile + k[:, None] * stride_bk,
+            mask=mask_k[:, None] & mask_n[None, :],
+            other=0.0,
+        )
+        accumulator = tl.dot(lhs, rhs, acc=accumulator, input_precision="ieee")
+
+    output_mask = mask_m[:, None] & mask_n[None, :]
+    if FUSE_BIAS:
+        accumulator *= alpha
+        if not BETA_ZERO:
+            bias_tile = tl.load(
+                bias
+                + batch * stride_bias_b
+                + rows[:, None] * stride_bias_m
+                + cols[None, :] * stride_bias_n,
+                mask=output_mask,
+                other=0.0,
+            ).to(tl.float32)
+            accumulator += beta * bias_tile
+    tl.store(
+        out
+        + batch * stride_out_b
+        + rows[:, None] * stride_out_m
+        + cols[None, :] * stride_out_n,
+        accumulator,
+        mask=output_mask,
+    )
+
+
+__all__ = ["small_m_nn_gemv_kernel", "small_m_nt_gemv_kernel", "strided_gemm_kernel"]
