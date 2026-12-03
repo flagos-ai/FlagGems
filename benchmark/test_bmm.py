@@ -36,17 +36,15 @@ def _input_fn(b, m, n, k, dtype, device, b_column_major):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
-def test_bmm(monkeypatch):
-    from .test_blas_perf_parallel import use_native_cache_flush
-
+def test_bmm():
     bench = base.BlasBenchmark(
         op_name="bmm",
+        hygon_native_cache_flush=True,
         input_fn=_input_fn,
         torch_op=torch.bmm,
         dtypes=consts.FP16_BF16_DTYPES,
     )
 
-    use_native_cache_flush(monkeypatch, bench.op_name)
     bench.run()
 
 

@@ -107,12 +107,16 @@ def _launch(bias, a, b, beta, alpha, out, bias_strides):
         ):
             return out
         algorithm = _algorithm(batch, m, n, k, a.dtype)
+        b_strides = b.stride()
         if algorithm == "packed":
-            packed = torch.empty((batch, n, k), device=b.device, dtype=b.dtype)
-            _pack_b[(triton.cdiv(k, 64), triton.cdiv(n, 64), batch)](
-                b, packed, n, k, *b.stride(), num_warps=4
-            )
-            b = packed.transpose(1, 2)
+            packed_strides = (n * k, 1, k)
+            if b_strides != packed_strides or b.data_ptr() % 16:
+                packed = torch.empty((batch, n, k), device=b.device, dtype=b.dtype)
+                _pack_b[(triton.cdiv(k, 64), triton.cdiv(n, 64), batch)](
+                    b, packed, n, k, *b_strides, num_warps=4
+                )
+                b = packed
+            b_strides = packed_strides
         _TUNERS[algorithm][
             lambda meta: (
                 triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),
@@ -127,7 +131,7 @@ def _launch(bias, a, b, beta, alpha, out, bias_strides):
             n,
             k,
             *a.stride(),
-            *b.stride(),
+            *b_strides,
             *bias_strides,
             *out.stride(),
             alpha,

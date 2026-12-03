@@ -18,10 +18,17 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils.triton_version_utils import HAS_TLE
-
-if HAS_TLE:
+try:
+    import triton.experimental.tle as tle_api
     import triton.experimental.tle.language as tle
+except ImportError:
+    tle_api = None
+    tle = None
+
+SUPPORTS_SHARED_B = tl.constexpr(
+    hasattr(tle_api, "is_tle_supported")
+    and tle_api.is_tle_supported(("gpu.alloc", "gpu.local_ptr"))
+)
 
 
 @triton.jit
@@ -68,7 +75,8 @@ def baddbmm_kernel(
     rk = tl.arange(0, BLOCK_K)
     ap = A + batch * AB + rows[:, None] * AM + rk[None, :] * AK
     bp = B + batch * BB + rk[:, None] * BK + cols[None, :] * BN
-    if STAGE_SHARED:
+    use_shared_b: tl.constexpr = STAGE_SHARED and SUPPORTS_SHARED_B
+    if use_shared_b:
         shared_b = tle.gpu.alloc(
             (BLOCK_K, BLOCK_N), B.dtype.element_ty, scope=tle.gpu.smem
         )
@@ -80,7 +88,7 @@ def baddbmm_kernel(
         km = (K % BLOCK_K == 0) | (rk + ki * BLOCK_K < K)
         a = tl.load(ap, am & km[None, :], 0)
         b = tl.load(bp, bn & km[:, None], 0)
-        if STAGE_SHARED:
+        if use_shared_b:
             tl.store(local_b, b)
             b = tl.load(local_b)
         acc = tl.dot(a, b, acc, input_precision="ieee", out_dtype=tl.float32)
