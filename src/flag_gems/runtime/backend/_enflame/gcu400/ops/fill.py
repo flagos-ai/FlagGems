@@ -465,10 +465,9 @@ def fill_tensor_out(input, value, *, out=None):
     return out
 
 
-def fill_tensor_(self, value):
+def _fill_tensor_inplace(self, value):
     if not value.is_cuda:
-        return fill_scalar_(self, value.item())
-    logger.debug("GEMS_ENFLAME FILL_TENSOR_")
+        return _fill_scalar_inplace(self, value.item())
     if value.ndim != 0:
         raise RuntimeError(
             f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
@@ -483,8 +482,7 @@ def fill_tensor_(self, value):
     return self
 
 
-def fill_scalar_(self, value=0):
-    logger.debug("GEMS_ENFLAME FILL_SCALAR_")
+def _fill_scalar_inplace(self, value=0):
     if _fill_scalar_flat_eligible_into(self, self):
         _fill_scalar_flat(self, value)
         return self
@@ -492,6 +490,34 @@ def fill_scalar_(self, value=0):
         return self
     with torch_device_fn.device(self.device):
         fill_scalar_func(self, value, out0=self)
+    return self
+
+
+def fill_tensor_(self, value):
+    logger.debug("GEMS_ENFLAME FILL_TENSOR_")
+    if value.ndim != 0:
+        raise RuntimeError(
+            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
+        )
+    # The grad check has to come first: the host-value shortcut inside the
+    # helper reads the value through ``.item()``, which would drop its graph
+    # edge (the mixed-dtype and double-backward tests differentiate w.r.t. it).
+    if torch.is_grad_enabled() and (self.requires_grad or value.requires_grad):
+        return _FillTensorInplace.apply(self, value)
+    _fill_tensor_inplace(self, value)
+    # The store bypasses the aten in-place kernel, so the version counter has
+    # to be bumped here; without it a later backward over a saved copy raises
+    # "variable needed for gradient computation has been modified".
+    torch.autograd.graph.increment_version(self)
+    return self
+
+
+def fill_scalar_(self, value=0):
+    logger.debug("GEMS_ENFLAME FILL_SCALAR_")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return _FillScalarInplace.apply(self, value)
+    _fill_scalar_inplace(self, value)
+    torch.autograd.graph.increment_version(self)
     return self
 
 
@@ -572,6 +598,38 @@ class _FillScalar(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         return _zero_grad(grad_output), None
+
+
+class _FillScalarInplace(torch.autograd.Function):
+    """In-place scalar fill that keeps the graph edge on ``input``.
+
+    The write overwrites every element of ``input``, so the gradient w.r.t. it
+    is exactly zero; ``mark_dirty`` makes autograd bump the version counter and
+    return the same storage, matching ``aten::fill_.Scalar``.
+    """
+
+    @staticmethod
+    def forward(ctx, input, value):
+        ctx.mark_dirty(input)
+        return _fill_scalar_inplace(input, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _zero_grad(grad_output), None
+
+
+class _FillTensorInplace(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, value):
+        ctx.value_device = value.device
+        ctx.mark_dirty(input)
+        return _fill_tensor_inplace(input, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[1]:
+            return _zero_grad(grad_output), None
+        return _zero_grad(grad_output), _value_gradient(grad_output, ctx.value_device)
 
 
 class _FillTensor(torch.autograd.Function):
