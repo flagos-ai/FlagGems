@@ -18054,6 +18054,21 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: rms_norm_dynamic_per_token_quant
+  description: Apply weighted RMS normalization and dynamically quantize each token to INT8 or FP8.
+  for:
+  - None
+  name:
+  - rms_norm_dynamic_per_token_quant
+  source:
+  - vllm
+  labels:
+  - Normalization
+  - Quantization
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: rms_norm_w8a16
   description: 'Applies Root Mean Square Layer Normalization to BF16 activations using
 
