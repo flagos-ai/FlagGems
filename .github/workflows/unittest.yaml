@@ -21,7 +21,6 @@ on:
 
   push:
     branches: [ "master" ]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
 
   pull_request:
     branches: [ "master" ]
@@ -29,63 +28,30 @@ on:
 
 jobs:
   preprocess:
-    # Runs on GitHub-hosted ubuntu-latest: this job only computes metadata via
-    # the GitHub API and git (changed files, PR labels, backend matrix), needs
-    # no self-hosted hardware, and avoids the injected-proxy environment where
-    # wait-for-triage's octokit cannot tunnel HTTPS to api.github.com. Downstream
-    # jobs are unaffected — needs/runs-on are decoupled, so they still schedule
-    # onto the self-hosted runners (jiuding, h20, cpu-runner).
+    # Resolve test targets on a GitHub-hosted runner before scheduling device jobs.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     concurrency:
       group: unit-test-${{ (github.event.pull_request && contains(github.event.pull_request.title, 'KernelGen')) && 'kg' || github.run_id }}
       cancel-in-progress: false
     outputs:
-      changed_files: ${{ steps.changed-files.outputs.all_changed_files }}
-      pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
-      labels: ${{ fromJSON(steps.get-labels.outputs.result) }}
+      changed_files: ${{ join(fromJSON(steps.changed-files.outputs.all_changed_files || '[]'), ' ') }}
+      pr_id: ${{ steps.build-backend-matrix.outputs.pr_id }}
+      labels: ${{ steps.build-backend-matrix.outputs.labels }}
       backend_matrix: ${{ steps.build-backend-matrix.outputs.matrix }}
     steps:
       - id: changed-files
+        if: github.event_name == 'pull_request'
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
-      - id: wait-for-triage
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
         with:
-          workflow: .github/workflows/triage.yaml
-      - id: get-pr-id
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" == "pull_request" ]; then
-            PR_ID=${{ github.event.pull_request.number }}
-          elif [ "${{ github.event_name }}" == "push" ]; then
-            PR_NUMBER=$(git log -1 --pretty=format:'%s' | grep -oE '#[0-9]+' | grep -oE '[0-9]+')
-            PR_ID=${PR_NUMBER}
-          fi
-          echo "PR_ID=${PR_ID}" >> "$GITHUB_OUTPUT"
-          # NOTE: Preserve these line for debugging's purpose
-          echo "PR_ID: ${PR_ID}"
-
-      - id: get-labels
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        with:
-          script: |
-            // Determine if the event is a pull request
-            const isPullRequest = context.eventName === 'pull_request';
-            if (!isPullRequest) {
-              return "";
-            }
-
-            const prNumber = context.payload.pull_request.number;
-            const { data: labels } = await github.rest.issues.listLabelsOnIssue({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: prNumber,
-            });
-
-            console.log('Labels:', labels.map(label => label.name));
-            return JSON.stringify(labels.map(label => label.name));
-
+          json: true
+          escape_json: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
           sparse-checkout: |
             .github/backends.json
             src/flag_gems/backends.yaml
@@ -93,13 +59,51 @@ jobs:
 
       - id: build-backend-matrix
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          CHANGED_FILES_JSON: ${{ steps.changed-files.outputs.all_changed_and_modified_files }}
         with:
           script: |
             const fs = require('fs');
             const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
             const backendsYaml = fs.readFileSync('src/flag_gems/backends.yaml', 'utf8');
-            const labels = JSON.parse(${{ steps.get-labels.outputs.result }} || '[]');
-            const filtered = backends.filter(b => b.enabled && labels.includes(b.label));
+            const pr = context.payload.pull_request;
+            const commitTitle = context.payload.head_commit?.message?.split('\n', 1)[0] || '';
+            const prId = pr?.number ?? commitTitle.match(/#(\d+)/)?.[1] ?? '';
+            const labels = new Set();
+            if (pr) {
+              const applied = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: pr.number,
+              });
+              for (const label of applied) labels.add(label.name);
+
+              // The first run must select tests even if repository triage has not labeled the PR.
+              const files = JSON.parse(process.env.CHANGED_FILES_JSON || '[]');
+              const jobPaths = [
+                ['documentation', /^(?:LICENSE$|docs\/|[^/]+\.md$)/],
+                ['ops/cpp', /^(?:\.clang-format$|cpp\/)/],
+                ['examples', /^examples\//],
+                ['ops/alpha', /^(?:src\/flag_gems\/experimental_ops\/|experimental_tests\/)/],
+                ['tests', /^(?:\.coverage\.rc$|\.pre-commit-config\.yaml$|pytest\.ini$|tests\/|benchmark\/|tools\/)/],
+              ];
+              for (const [label, pattern] of jobPaths) {
+                if (files.some(file => pattern.test(file))) labels.add(label);
+              }
+
+              const backendPath = 'src/flag_gems/runtime/backend/';
+              for (const { vendor, label } of backends) {
+                if (vendor && files.some(file => file.startsWith(`${backendPath}_${vendor}/`))) {
+                  labels.add(label);
+                }
+              }
+            }
+
+            console.log('PR_ID:', prId);
+            console.log('Test labels:', [...labels]);
+            core.setOutput('pr_id', prId);
+            core.setOutput('labels', JSON.stringify([...labels]));
+            const filtered = backends.filter(b => b.enabled && labels.has(b.label));
 
             // Look up flagtree version from src/flag_gems/backends.yaml for
             // containerized backends so the version is not duplicated in backends.json.
@@ -135,18 +139,18 @@ jobs:
 
   build-doc:
     needs: preprocess
-    if: (contains(needs.preprocess.outputs.labels, 'documentation') &&
+    if: (contains(fromJSON(needs.preprocess.outputs.labels || '[]'), 'documentation') &&
       github.event.pull_request.merged == true)
     uses: ./.github/workflows/sync-docs.yaml
 
   cpp-op:
     needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'ops/cpp')
+    if: contains(fromJSON(needs.preprocess.outputs.labels || '[]'), 'ops/cpp')
     uses: ./.github/workflows/cpp-op-test.yaml
 
   python-op:
     needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'tests')
+    if: contains(fromJSON(needs.preprocess.outputs.labels || '[]'), 'tests')
     concurrency:
       group: python-op-${{ needs.preprocess.outputs.pr_id }}
       cancel-in-progress: true
@@ -161,13 +165,13 @@ jobs:
 
       - shell: bash
         env:
-          CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+          CHANGED_FILES: ${{ needs.preprocess.outputs.changed_files }}
         run: |
           bash tools/test-op.sh ${{ needs.preprocess.outputs.pr_id }} --kernel-check
 
   examples:
     needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'examples')
+    if: contains(fromJSON(needs.preprocess.outputs.labels || '[]'), 'examples')
     concurrency:
       group: examples-test-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
@@ -182,7 +186,7 @@ jobs:
 
       - shell: bash
         env:
-          CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+          CHANGED_FILES: ${{ needs.preprocess.outputs.changed_files }}
         run: |
           bash tools/test-examples.sh ${{ needs.preprocess.outputs.pr_id }}
 
@@ -197,7 +201,7 @@ jobs:
       backend: ${{ matrix.backend }}
       runner_label: ${{ matrix.runner_label }}
       gpu_check_script: ${{ matrix.gpu_check }}
-      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      changed_files: ${{ needs.preprocess.outputs.changed_files }}
       pr_id: ${{ needs.preprocess.outputs.pr_id }}
       container_image: ${{ matrix.container_image }}
       container_options: ${{ matrix.container_options }}
@@ -210,7 +214,7 @@ jobs:
   # test-op workflow should be fine.
   alpha-ops:
     needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'ops/alpha')
+    if: contains(fromJSON(needs.preprocess.outputs.labels || '[]'), 'ops/alpha')
     uses: ./.github/workflows/backend-test.yaml
     with:
       backend: nvidia-cuda133
@@ -238,9 +242,11 @@ jobs:
     if: always()
     steps:
       - name: Verify required jobs passed
+        env:
+          REQUIRED_JOBS: ${{ toJSON(needs) }}
         run: |
-          echo '${{ toJSON(needs) }}' | jq .
-          failed=$(echo '${{ toJSON(needs) }}' | jq -r \
+          printf '%s\n' "$REQUIRED_JOBS" | jq .
+          failed=$(printf '%s\n' "$REQUIRED_JOBS" | jq -r \
             '[.[] | select(.result != "success" and .result != "skipped")] | length')
           if [ "$failed" != "0" ]; then
             echo "::error::One or more required jobs failed"
