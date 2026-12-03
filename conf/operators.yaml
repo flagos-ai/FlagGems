@@ -18039,6 +18039,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: renorm_backward
+  description: Computes the input gradient of renorm through the autograd of
+    the forward operator.
+  for:
+  - renorm
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: repeat
   description: Repeats this tensor along the specified dimensions.
   for:
