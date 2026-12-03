@@ -99,10 +99,22 @@ def verify(inputs, p, strided):
     cpu_expected = torch.autograd.grad(cpu_result, cpu_inputs, grad.cpu())
     for a, e, c in zip(actual, expected, cpu_expected):
         rtol, atol = TOL[a.dtype]
-        torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
-        torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(
+            a, utils.to_reference(e), a.dtype, atol=atol, equal_nan=True
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(
+            a.cpu(), utils.to_reference(c), a.cpu().dtype, atol=atol, equal_nan=True
+        )
+        if a.cpu().dtype == torch.float64:
+            torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
     for a, b in zip(inputs, before):
-        torch.testing.assert_close(a, b)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=1e-5, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b)
 
 
 @pytest.mark.scatter_reduce
@@ -187,7 +199,11 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
 _test_scatter_reduce_edges_DTYPES = list(
@@ -196,13 +212,21 @@ _test_scatter_reduce_edges_DTYPES = list(
 
 
 def close(a, b, dtype):
-    torch.testing.assert_close(
+    utils.gems_assert_close(
         a.cpu(),
-        b.cpu().to(dtype),
-        rtol=TOL[dtype][0],
+        utils.to_reference(b.cpu().to(dtype)),
+        a.cpu().dtype,
         atol=TOL[dtype][1],
         equal_nan=True,
     )
+    if a.cpu().dtype == torch.float64:
+        torch.testing.assert_close(
+            a.cpu(),
+            b.cpu().to(dtype),
+            rtol=TOL[dtype][0],
+            atol=TOL[dtype][1],
+            equal_nan=True,
+        )
 
 
 @pytest.mark.scatter_reduce
@@ -248,13 +272,21 @@ def test_index_autograd(op, dtype, strided):
     refs = [x.detach().requires_grad_() for x in inputs]
     y = gems_forward(inputs, p)
     expected = forward(refs, p)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(
+        y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
+    )
+    if y.dtype == torch.float64:
+        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 OPS = ["scatter_reduce"]
@@ -297,7 +329,11 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
         for a, b in zip(got, want):
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(
+                a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+            )
+            if a.dtype == torch.float64:
+                torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.scatter_reduce
@@ -326,9 +362,17 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
         stream.synchronize()
         for a, b in zip(got, want):
-            torch.testing.assert_close(
-                a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
+            utils.gems_assert_close(
+                a,
+                utils.to_reference(b),
+                a.dtype,
+                atol=TOL[torch.float32][1],
+                equal_nan=False,
             )
+            if a.dtype == torch.float64:
+                torch.testing.assert_close(
+                    a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
+                )
     assert len(events) >= 3
 
 
@@ -361,7 +405,11 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, grad)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(
+            a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
+        )
+        if a.dtype == torch.float64:
+            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.scatter_reduce
@@ -420,21 +468,45 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
             actual = getattr(torch if registered else flag_gems, "scatter_reduce")(
                 x, dim, index, src, **extra
             )
-            torch.testing.assert_close(
-                actual, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+            utils.gems_assert_close(
+                actual,
+                utils.to_reference(expected),
+                actual.dtype,
+                atol=TOL[dtype][1],
+                equal_nan=False,
             )
+            if actual.dtype == torch.float64:
+                torch.testing.assert_close(
+                    actual, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+                )
             with NoNativeCompute():
                 got = torch.autograd.grad(actual, [x, src], grad)
         finally:
             if lib is not None:
                 lib._destroy()
         for a, b, c in zip(got, want, got_direct):
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
-            torch.testing.assert_close(c, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
-        for a, b in zip(got, cpu_want):
-            torch.testing.assert_close(
-                a.cpu(), b, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+            utils.gems_assert_close(
+                a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
             )
+            if a.dtype == torch.float64:
+                torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(
+                c, utils.to_reference(b), c.dtype, atol=TOL[dtype][1], equal_nan=False
+            )
+            if c.dtype == torch.float64:
+                torch.testing.assert_close(c, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        for a, b in zip(got, cpu_want):
+            utils.gems_assert_close(
+                a.cpu(),
+                utils.to_reference(b),
+                a.cpu().dtype,
+                atol=TOL[dtype][1],
+                equal_nan=False,
+            )
+            if a.cpu().dtype == torch.float64:
+                torch.testing.assert_close(
+                    a.cpu(), b, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+                )
 
 
 @pytest.mark.scatter_reduce
@@ -461,7 +533,15 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         else:
             results.append(torch.autograd.grad(y, x, torch.ones_like(y))[0])
     if results:
-        torch.testing.assert_close(*results, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(
+            results[0],
+            utils.to_reference(results[1]),
+            results[0].dtype,
+            atol=TOL[dtype][1],
+            equal_nan=False,
+        )
+        if results[0].dtype == torch.float64:
+            torch.testing.assert_close(*results, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.scatter_reduce
