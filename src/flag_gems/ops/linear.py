@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -21,6 +22,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to, fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +89,10 @@ def linear_kernel(
         offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
     )
 
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    acc_dtype: tl.constexpr = (
+        tl.float64 if input_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=acc_dtype)
 
     # The m and n side of both masks is loop-invariant; only the k side moves.
     input_mask_m = offs_m < M
@@ -132,6 +137,7 @@ def linear_gemv_kernel(
     input_ptr,
     weight_ptr,
     partial_ptr,
+    bias_ptr,
     N,
     K,
     stride_im,
@@ -142,6 +148,9 @@ def linear_gemv_kernel(
     stride_pn,
     stride_pk,
     K_CHUNK,
+    stride_bn,
+    DIRECT: tl.constexpr,
+    BIAS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
@@ -173,6 +182,8 @@ def linear_gemv_kernel(
                 other=0.0,
             )
             acc += tl.sum(w.to(tl.float32) * x.to(tl.float32)[None, :], axis=1)
+        if DIRECT and BIAS:
+            acc += tl.load(bias_ptr + offs_n * stride_bn, mask=mask_n, other=0)
         tl.store(
             partial_ptr + m * stride_pm + pid_k * stride_pk + offs_n * stride_pn,
             acc,
@@ -288,10 +299,12 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
     split_k = max(1, min(_GEMV_SPLIT_K, triton.cdiv(K, _GEMV_BLOCK_K)))
     k_chunk = triton.cdiv(K, split_k)
 
-    partial = torch.empty(
-        (M, split_k, N), device=input_flat.device, dtype=torch.float32
-    )
     output = torch.empty((M, N), device=input_flat.device, dtype=input_flat.dtype)
+    partial = (
+        output
+        if split_k == 1
+        else torch.empty((M, split_k, N), device=input_flat.device, dtype=torch.float32)
+    )
 
     grid_partial = (triton.cdiv(N, _GEMV_BLOCK_N), split_k)
     grid_reduce = (triton.cdiv(N, _GEMV_BLOCK_N),)
@@ -301,6 +314,7 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
             input_flat,
             weight,
             partial,
+            bias if bias is not None else weight,
             N,
             K,
             input_flat.stride(0),
@@ -309,15 +323,20 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
             weight.stride(1),
             # partial is (M, split_k, N); the kernel wants (pm, pn, pk)
             partial.stride(0),
-            partial.stride(2),
-            partial.stride(1),
+            partial.stride(-1),
+            0 if split_k == 1 else partial.stride(1),
             k_chunk,
+            _bias_stride(bias),
+            DIRECT=split_k == 1,
+            BIAS=bias is not None,
             BLOCK_SIZE_M=M,
             BLOCK_SIZE_N=_GEMV_BLOCK_N,
             BLOCK_SIZE_K=_GEMV_BLOCK_K,
             num_warps=_GEMV_NUM_WARPS,
             num_stages=_GEMV_NUM_STAGES,
         )
+        if split_k == 1:
+            return output
         linear_gemv_reduce_kernel[grid_reduce](
             partial,
             bias if bias is not None else weight,
@@ -342,7 +361,7 @@ def _linear_dot(input_flat, weight, bias, M, N, K, device):
         weight = _transpose_weight(weight)
         stride_wk, stride_wn = weight.stride(0), weight.stride(1)
     else:
-        weight = weight.contiguous()
+        weight = contiguous_cast(weight)
         stride_wk, stride_wn = weight.stride(1), weight.stride(0)
 
     output = torch.empty((M, N), device=device, dtype=input_flat.dtype)
@@ -388,6 +407,14 @@ def linear(input, weight, bias=None):
     """
     logger.debug("GEMS LINEAR")
 
+    if input.ndim < 1 or weight.ndim != 2:
+        raise RuntimeError("linear expects an input of rank >= 1 and a matrix weight")
+    if input.dtype != weight.dtype or input.device != weight.device:
+        raise RuntimeError(
+            "linear input and weight must have the same dtype and device"
+        )
+    if bias is not None and (bias.dtype != input.dtype or bias.device != input.device):
+        raise RuntimeError("linear bias must have the input dtype and device")
     if input.dim() == 1:
         input = input.unsqueeze(0)
         single_1d = True
@@ -399,8 +426,16 @@ def linear(input, weight, bias=None):
     if weight.shape[1] != K:
         raise RuntimeError(f"weight {tuple(weight.shape)} is not an (N, {K}) matrix")
     N = weight.shape[0]
-    input_flat = input.view(-1, K)
-    M = input_flat.shape[0]
+    M = math.prod(batch_dims)
+    input_flat = (contiguous_cast(input) if input.ndim > 2 else input).view(M, K)
+    if M == 0 or N == 0 or K == 0:
+        output = torch.empty((*batch_dims, N), device=input.device, dtype=input.dtype)
+        if output.numel():
+            if bias is None:
+                fill_scalar_(output, 0)
+            else:
+                copy_to(output, bias.expand(output.shape))
+        return output.squeeze(0) if single_1d else output
 
     if input.dtype == torch.float32 and M <= _GEMV_MAX_M:
         output = _linear_gemv(input_flat, weight, bias, M, K, N)
