@@ -22,13 +22,6 @@ import flag_gems
 
 from . import base, consts
 
-OP_SPEC = {
-    "id": "narrow_copy_backward",
-    "forward": "narrow_copy",
-    "schemas": ["narrow_copy"],
-    "mode": "extension",
-    "dtypes": ["float16", "float32", "bfloat16"],
-}
 
 
 @dataclass
@@ -38,19 +31,13 @@ class Case:
     candidate: str
     reference: object
     grad_inputs: tuple = (0,)
-    inplace: bool = False
-    select: bool = False
-    stochastic: bool = False
-    grad_nan: bool = False
     reduction_size: int = 1
 
     def call(self, candidate, *args, **kwargs):
         args = list(args)
-        if self.inplace:
-            args[0] = args[0].clone()
         fn = getattr(flag_gems, self.candidate) if candidate else self.reference
         result = fn(*args, **kwargs)
-        return result[0] if self.select else result
+        return result
 
 
 def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
@@ -97,18 +84,12 @@ class BackwardBenchmark(base.Benchmark):
 
     def __init__(self, op):
         self.task_id = op
-        self.spec = OP_SPEC
-        dtypes = (
-            consts.FLOAT_DTYPES
-            if self.spec["dtypes"] == ["float16", "float32", "bfloat16"]
-            else [getattr(torch, name) for name in self.spec["dtypes"]]
-        )
         super().__init__(
             op_name=op,
             torch_op=lambda *args: None,
             gems_op=lambda *args: None,
-            dtypes=dtypes,
-            is_backward=self.spec["mode"] != "direct",
+            dtypes=consts.FLOAT_DTYPES,
+            is_backward=True,
         )
 
     def get_input_iter(self, dtype):
