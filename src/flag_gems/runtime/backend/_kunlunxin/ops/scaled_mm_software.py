@@ -319,7 +319,8 @@ def launch_scaled_mm(a, b, scale_a, scale_b, bias, out, *, fp8_output):
         return
     current_stream = torch_device_fn.current_stream(a.device.index)
     stream = current_stream.cuda_stream
-    if not stream:
+    # A zero handle selects the XPU default stream.
+    if stream is None:
         raise RuntimeError("FP8 scaled GEMM requires a current XPU stream")
     bf16 = out.dtype == torch.bfloat16
     # The raw kernel uses aligned loads and writes contiguous BF16 storage.
