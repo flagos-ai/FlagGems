@@ -318,3 +318,35 @@ def test_logcumsumexp_backward_use_gems_entry():
     assert type(res_out.grad_fn).__name__ == "LogcumsumexpFunctionBackward"
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
     utils.gems_assert_close(res_grad, ref_grad.to(dtype), dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.logcumsumexp
+@pytest.mark.parametrize(
+    "values",
+    [
+        [0.0, 1000.0],
+        [-float("inf"), -float("inf"), 0.0, float("inf"), float("inf")],
+        [1.0, float("nan"), 2.0],
+    ],
+)
+@pytest.mark.parametrize("dim", [0, 1])
+def test_operator_contract_logcumsumexp_stable_prefix(values, dim):
+    x = torch.tensor(values, device=flag_gems.device).reshape(-1, 1).expand(-1, 2)
+    if dim == 1:
+        x = x.T
+    expected = torch.logcumsumexp(x.cpu(), dim)
+    torch.testing.assert_close(
+        flag_gems.logcumsumexp(x, dim).cpu(), expected, equal_nan=True
+    )
+
+
+@pytest.mark.logcumsumexp_out
+def test_operator_contract_logcumsumexp_long_strided_out():
+    x = torch.linspace(-1000, 1000, 17001, device=flag_gems.device)
+    backing = torch.full((17001, 2), -7.0, device=flag_gems.device)
+    out = backing[:, 1]
+    expected = torch.logcumsumexp(x.cpu(), 0)
+    actual = flag_gems.logcumsumexp_out(x, 0, out=out)
+    assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected, atol=2e-4, rtol=2e-5)
+    assert torch.all(backing[:, 0].cpu() == -7)

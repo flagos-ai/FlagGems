@@ -54,3 +54,34 @@ def test_cumsum_(shape, dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
     assert res_out is inp
+
+
+@pytest.mark.cumsum_
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int64, torch.float64])
+def test_operator_contract_cumsum_inplace_dtype_and_strided_alias(dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    source = torch.arange(24).to(dtype).reshape(4, 6)
+    expected = source.clone()
+    expected[:, ::2].cumsum_(0)
+    backing = source.to(flag_gems.device)
+    view = backing[:, ::2]
+    actual = flag_gems.cumsum_(view, 0)
+    assert actual is view
+    torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.cumsum_
+@pytest.mark.cumsum
+@pytest.mark.parametrize("shape", [(), (0,), (0, 3)])
+def test_operator_contract_cumsum_boolean_shortcuts(shape):
+    source = torch.ones(shape, dtype=torch.bool)
+    expected = source.clone().cumsum_(0)
+    actual = flag_gems.cumsum_(source.to(flag_gems.device), 0)
+    torch.testing.assert_close(actual.cpu(), expected)
+    with pytest.raises(RuntimeError):
+        flag_gems.cumsum(
+            torch.ones(3, dtype=torch.bool, device=flag_gems.device),
+            0,
+            dtype=torch.bool,
+        )
