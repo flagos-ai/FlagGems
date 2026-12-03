@@ -43,8 +43,6 @@ class Case:
         return result
 
 
-
-
 def accuracy_specs(op):
     for shape in [(5, 7), (2, 3, 5), (0, 7)]:
         for strided in (False, True):
@@ -194,10 +192,6 @@ def assert_tree(actual, expected, reduce_dim=1):
         torch.testing.assert_close(actual, expected)
 
 
-
-
-
-
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
     case = make_case(op, dtype, shape, strided, variant)
     differentiable = True
@@ -205,18 +199,33 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
     refs = clone_inputs(case, differentiable, reference=True)
     expected = case.call(False, *refs, **case.kwargs)
     expected_forward = expected
-    grad = torch.randn((*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device)[..., 1]
+    grad = torch.randn(
+        (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
+    )[..., 1]
     if variant == 1:
-        grad = torch.randn((), dtype=expected.dtype, device=flag_gems.device).expand(expected.shape)
-    expected_grad = torch.autograd.grad(expected, tuple((refs[i] for i in case.grad_inputs)), utils.to_reference(grad), allow_unused=True)
+        grad = torch.randn((), dtype=expected.dtype, device=flag_gems.device).expand(
+            expected.shape
+        )
+    expected_grad = torch.autograd.grad(
+        expected,
+        tuple((refs[i] for i in case.grad_inputs)),
+        utils.to_reference(grad),
+        allow_unused=True,
+    )
     lib = None
     try:
         if dispatch:
-            lib = torch.library.Library('aten', 'IMPL')
-            implementations = sorted({item[1].__name__ for item in flag_gems._FULL_CONFIG if item[0] in ('narrow_copy',)})
-            assert implementations, ('narrow_copy',)
+            lib = torch.library.Library("aten", "IMPL")
+            implementations = sorted(
+                {
+                    item[1].__name__
+                    for item in flag_gems._FULL_CONFIG
+                    if item[0] in ("narrow_copy",)
+                }
+            )
+            assert implementations, ("narrow_copy",)
             flag_gems.only_enable(lib=lib, include=implementations)
-            raw = 'narrow_copy'.split('.')
+            raw = "narrow_copy".split(".")
             fn = getattr(torch.ops.aten, raw[0])
             if len(raw) == 2:
                 fn = getattr(fn, raw[1])
@@ -227,12 +236,20 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             assert actual.grad_fn is not None
             actual_node = type(actual.grad_fn).__name__
             expected_node = type(expected.grad_fn).__name__
-            assert not actual_node.endswith('Backward0')
-            assert actual_node != expected_node, ('ATen dispatch retained the native autograd implementation', actual_node)
+            assert not actual_node.endswith("Backward0")
+            assert actual_node != expected_node, (
+                "ATen dispatch retained the native autograd implementation",
+                actual_node,
+            )
         assert_tree(actual, expected_forward, case.reduction_size)
         with recorder if record else torch.enable_grad():
-            actual_grad = torch.autograd.grad(actual, tuple((inputs[i] for i in case.grad_inputs)), grad, allow_unused=True)
-        for (a, b) in zip(actual_grad, expected_grad):
+            actual_grad = torch.autograd.grad(
+                actual,
+                tuple((inputs[i] for i in case.grad_inputs)),
+                grad,
+                allow_unused=True,
+            )
+        for a, b in zip(actual_grad, expected_grad):
             assert_tree(a, b, case.reduction_size)
         if record:
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names

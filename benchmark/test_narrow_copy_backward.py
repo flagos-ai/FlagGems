@@ -23,7 +23,6 @@ import flag_gems
 from . import base, consts
 
 
-
 @dataclass
 class Case:
     args: tuple
