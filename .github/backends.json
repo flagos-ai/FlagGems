@@ -78,7 +78,7 @@
     "enabled": true,
     "containerized": true,
     "container": {
-      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.3.0@sha256:185c1f3d548585f6c643ee125ec2f9e414d070def9e568df829cf52612be884d",
       "options": "--device /dev/xpu0 --device /dev/xpuctrl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "klx-p800",
