@@ -23,19 +23,23 @@ from . import accuracy_utils as utils
 @pytest.mark.rms_norm_dynamic_per_token_quant
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "shape, packed, with_residual",
+    "shape, row_padding, with_residual",
     [
-        ((1280,), False, False),
-        ((129, 1280), True, False),
-        ((2, 3, 127), True, True),
-        ((3, 4099), False, True),
+        ((1280,), 0, False),
+        ((129, 1280), 13, False),
+        # Full grouped tiles and one tail row on P800 with packed QKV stride.
+        ((129, 1280), 512, False),
+        ((2, 3, 127), 13, True),
+        ((3, 4099), 0, True),
     ],
 )
-def test_rms_norm_dynamic_per_token_quant(shape, packed, with_residual, dtype, caplog):
+def test_rms_norm_dynamic_per_token_quant(
+    shape, row_padding, with_residual, dtype, caplog
+):
     if dtype == torch.bfloat16 and not utils.bf16_is_supported:
         pytest.skip("BF16 is unavailable")
     width = shape[-1]
-    storage_shape = (*shape[:-1], width + 13) if packed else shape
+    storage_shape = (*shape[:-1], width + row_padding)
     generator = torch.Generator().manual_seed(42)
     storage = torch.randn(storage_shape, generator=generator).to(dtype)
     weight = torch.randn(width, generator=generator).to(dtype)

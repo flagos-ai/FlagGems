@@ -49,11 +49,16 @@ def _weighted_norm(values, weight_ptr, cols, mask, inv_rms, ROUND: tl.constexpr)
 
 
 @triton.jit
+def _quantize_int8(values, multiplier):
+    bounded = tl.minimum(tl.maximum(values * multiplier, -128.0), 127.0)
+    # FP32 spacing at 1.5 * 2**23 is one, so the addition rounds ties to even.
+    return ((bounded + 12582912.0) - 12582912.0).to(tl.int8)
+
+
+@triton.jit
 def _store_quantized(out_ptr, values, cols, mask, scale, QMAX: tl.constexpr):
     if out_ptr.dtype.element_ty == tl.int8:
-        bounded = tl.minimum(tl.maximum(values * scale, -128.0), 127.0)
-        # FP32 spacing at 1.5 * 2**23 is one, so the addition rounds ties to even.
-        quantized = (bounded + 12582912.0) - 12582912.0
+        quantized = _quantize_int8(values, scale)
     else:
         quantized = tl.minimum(tl.maximum(tl.div_rn(values, scale), -QMAX), QMAX)
     tl.store(out_ptr + cols, quantized.to(out_ptr.dtype.element_ty), mask)
@@ -151,13 +156,28 @@ def rms_norm_dynamic_per_token_quant(
     An optional FP32 scalar tensor caps the pre-quantization FP8 absmax.
     """
     logger.debug("GEMS RMS_NORM_DYNAMIC_PER_TOKEN_QUANT")
-    return _run_rms_norm_dynamic_per_token_quant(
-        input, weight, epsilon, quant_dtype, scale_ub, residual, _round_to_input_dtype
+    rows, output, scales, qmax, min_scale = _prepare_rms_norm_dynamic_per_token_quant(
+        input, weight, quant_dtype, scale_ub, residual
     )
+    if rows.shape[0]:
+        with torch_device_fn.device(input.device):
+            _launch_rms_norm_dynamic_per_token_quant(
+                rows,
+                weight,
+                output,
+                scales,
+                scale_ub,
+                residual,
+                epsilon,
+                qmax,
+                min_scale,
+                _round_to_input_dtype,
+            )
+    return output, scales
 
 
-def _run_rms_norm_dynamic_per_token_quant(
-    input, weight, epsilon, quant_dtype, scale_ub, residual, round_to_input_dtype
+def _prepare_rms_norm_dynamic_per_token_quant(
+    input, weight, quant_dtype, scale_ub, residual
 ):
     if input.ndim == 0 or input.shape[-1] == 0 or input.stride(-1) != 1:
         raise ValueError("input must have a nonempty, contiguous last dimension")
@@ -203,25 +223,37 @@ def _run_rms_norm_dynamic_per_token_quant(
         rows = input.view(-1, width)
     except RuntimeError as exc:
         raise ValueError("input leading dimensions must admit a view as rows") from exc
-    tokens = rows.shape[0]
     output = torch.empty(input.shape, device=input.device, dtype=quant_dtype)
-    scales = torch.empty((tokens, 1), device=input.device, dtype=torch.float32)
-    if tokens:
-        with torch_device_fn.device(input.device):
-            _rms_norm_dynamic_per_token_quant_kernel[(tokens,)](
-                rows,
-                weight,
-                output,
-                scales,
-                scale_ub,
-                residual,
-                epsilon,
-                rows.stride(0),
-                WIDTH=width,
-                BLOCK=min(2048, triton.next_power_of_2(width)),
-                QMAX=qmax,
-                MIN_SCALE=min_scale,
-                ROUND=round_to_input_dtype,
-                enable_fp_fusion=False,
-            )
-    return output, scales
+    scales = torch.empty((rows.shape[0], 1), device=input.device, dtype=torch.float32)
+    return rows, output, scales, qmax, min_scale
+
+
+def _launch_rms_norm_dynamic_per_token_quant(
+    rows,
+    weight,
+    output,
+    scales,
+    scale_ub,
+    residual,
+    epsilon,
+    qmax,
+    min_scale,
+    round_to_input_dtype,
+):
+    tokens, width = rows.shape
+    _rms_norm_dynamic_per_token_quant_kernel[(tokens,)](
+        rows,
+        weight,
+        output,
+        scales,
+        scale_ub,
+        residual,
+        epsilon,
+        rows.stride(0),
+        WIDTH=width,
+        BLOCK=min(2048, triton.next_power_of_2(width)),
+        QMAX=qmax,
+        MIN_SCALE=min_scale,
+        ROUND=round_to_input_dtype,
+        enable_fp_fusion=False,
+    )
