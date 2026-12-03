@@ -44,9 +44,8 @@ def test_bf16_stable_rows(rows, width, descending):
     host[:, 4::11] = torch.inf
     host[:, 5::11] = -torch.inf
     ref = torch.sort(host, dim=-1, stable=True, descending=descending)
-    with flag_gems.use_gems(include=["sort_stable"]):
-        values, indices = torch.sort(
-            host.to(flag_gems.device).T, dim=0, stable=True, descending=descending
-        )
+    values, indices = flag_gems.sort_stable(
+        host.to(flag_gems.device).T, dim=0, stable=True, descending=descending
+    )
     assert torch.equal(indices.T.cpu(), ref.indices)
     assert torch.equal(values.T.cpu().view(torch.int16), ref.values.view(torch.int16))
