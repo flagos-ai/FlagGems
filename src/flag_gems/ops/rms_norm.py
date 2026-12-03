@@ -20,8 +20,16 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    contiguous_cast,
+    copy_to,
+    fill_scalar_,
+    prepare_out,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +61,12 @@ def rms_norm_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
     mask = tl.arange(0, BLOCK_SIZE) < N
-    cols = tl.arange(0, BLOCK_SIZE)
+    cols = tl.arange(0, BLOCK_SIZE).to(tl.int64)
     x = tl.load(in_ptr + cols * x_stride_c, mask, other=0.0).to(cdtype)
 
     var = tl.sum(x * x, axis=0) / N
@@ -98,20 +106,20 @@ def rms_norm_loop_kernel(
     pid = tl.program_id(0).to(tl.int64)
 
     # Pass 1: compute sum(x^2) in chunks
-    acc = tl.zeros((TILE_N,), dtype=tl.float32)
+    acc = tl.zeros((TILE_N,), dtype=cdtype)
     num_steps = tl.cdiv(N, TILE_N)
 
     for step in range(0, num_steps - 1):
         start_n = step * TILE_N
         n_offsets = start_n + tl.arange(0, TILE_N)
-        x = tl.load(in_ptr + pid * N + n_offsets).to(tl.float32)
+        x = tl.load(in_ptr + pid * N + n_offsets).to(cdtype)
         acc += x * x
 
     # last step with mask
     start_n = (num_steps - 1) * TILE_N
     n_offsets = start_n + tl.arange(0, TILE_N)
     mask = n_offsets < N
-    x = tl.load(in_ptr + pid * N + n_offsets, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(in_ptr + pid * N + n_offsets, mask=mask, other=0.0).to(cdtype)
     acc += x * x
 
     var = tl.sum(acc) / N
@@ -166,21 +174,24 @@ def rms_norm_grad_dx_loop_kernel(
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
 ):
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = tl.program_id(0).to(tl.int64)
     DX += pid * dx_stride_r
     X += pid * x_stride_r
     DY += pid * x_stride_r
     INV_RMS += pid
 
-    inv_rms = tl.load(INV_RMS).to(tl.float32)
+    inv_rms = tl.load(INV_RMS).to(cdtype)
 
     # First pass: compute row_sum_stats = sum(x * inv_rms * dy * w)
-    row_sum_stats = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+    row_sum_stats = tl.zeros([BLOCK_SIZE], dtype=cdtype)
     for start_n in range(0, N, BLOCK_SIZE):
         cols = start_n + tl.arange(0, BLOCK_SIZE)
         mask = cols < N
-        x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(tl.float32)
-        dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(tl.float32)
+        x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(cdtype)
+        dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(cdtype)
         w = tl.load(W + cols, mask=mask, other=0.0)
         dy = dy * w
         normalized_buf = x * inv_rms
@@ -192,8 +203,8 @@ def rms_norm_grad_dx_loop_kernel(
     for start_n in range(0, N, BLOCK_SIZE):
         cols = start_n + tl.arange(0, BLOCK_SIZE)
         mask = cols < N
-        x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(tl.float32)
-        dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(tl.float32)
+        x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(cdtype)
+        dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(cdtype)
         w = tl.load(W + cols, mask=mask, other=0.0)
         dy = dy * w
         normalized_buf = x * inv_rms
@@ -218,6 +229,9 @@ def rms_norm_grad_dx_kernel(
     eps,  # epsilon to avoid division by zero
     BLOCK_SIZE: tl.constexpr,
 ):
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
     pid = tl.program_id(0).to(tl.int64)
     DX += pid * dx_stride_r
     X += pid * x_stride_r
@@ -225,10 +239,10 @@ def rms_norm_grad_dx_kernel(
     INV_RMS += pid
 
     mask = tl.arange(0, BLOCK_SIZE) < N
-    cols = tl.arange(0, BLOCK_SIZE)
-    x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(tl.float32)
-    inv_rms = tl.load(INV_RMS).to(tl.float32)
-    dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(tl.float32)
+    cols = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+    x = tl.load(X + cols * x_stride_c, mask, other=0.0).to(cdtype)
+    inv_rms = tl.load(INV_RMS).to(cdtype)
+    dy = tl.load(DY + cols * x_stride_c, mask, other=0.0).to(cdtype)
     w = tl.load(W + tl.arange(0, BLOCK_SIZE), mask=mask, other=0.0)
 
     dy = dy * w
@@ -258,8 +272,11 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    cdtype: tl.constexpr = (
+        tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    )
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -279,13 +296,13 @@ def rms_norm_grad_dw_kernel(
         X + rows[:, None] * x_stride_r + cols[None, :] * x_stride_c,
         row_mask[:, None] & col_mask[None, :],
         other=0.0,
-    ).to(tl.float32)
-    inv_rms = tl.load(INV_RMS + rows, row_mask, other=0.0).to(tl.float32)
+    ).to(cdtype)
+    inv_rms = tl.load(INV_RMS + rows, row_mask, other=0.0).to(cdtype)
     dy = tl.load(
         DY + rows[:, None] * x_stride_r + cols[None, :] * x_stride_c,
         row_mask[:, None] & col_mask[None, :],
         other=0.0,
-    ).to(tl.float32)
+    ).to(cdtype)
 
     d_weight = x * dy * inv_rms[:, None]
     # Sum over rows (axis=0) - masked rows are 0 (from other=0.0 in load), so sum is correct
@@ -301,7 +318,8 @@ def rms_norm_grad_dw_kernel(
 
 def rms_norm_out(result, x, normalized_shape, weight, eps=1e-5):
     y, _ = rms_norm_forward(x, normalized_shape, weight, eps=eps)
-    result.copy_(y)
+    prepare_out(result, x.shape, y.dtype, x.device)
+    copy_to(result, y)
     return result
 
 
@@ -311,10 +329,14 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
-    weight = weight.contiguous()
+    x = contiguous_cast(x)
+    weight = contiguous_cast(weight)
     y = torch.empty_like(x)
-    inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+    inv_rms = torch.empty((M,), device=x.device, dtype=accumulation_dtype(x.dtype))
+    if M == 0 or N == 0:
+        if N == 0:
+            fill_scalar_(inv_rms, float("nan"))
+        return y, inv_rms
 
     with torch_device_fn.device(x.device):
         if N <= 4096:
@@ -332,10 +354,12 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
-    dy = dy.contiguous()
-    weight = weight.contiguous()
+    x = contiguous_cast(x)
+    dy = contiguous_cast(dy)
+    weight = contiguous_cast(weight)
     dx = torch.empty_like(x)
+    if M == 0 or N == 0:
+        return dx, fill_scalar_(torch.empty_like(weight), 0)
 
     with torch_device_fn.device(x.device):
         if N <= 4096:
@@ -355,7 +379,7 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     col_block_num = triton.cdiv(N, COL_BLOCK_SIZE)
 
     partial_buffer = torch.empty(
-        (row_block_num, N), dtype=torch.float32, device=x.device
+        (row_block_num, N), dtype=accumulation_dtype(x.dtype), device=x.device
     )
 
     with torch_device_fn.device(x.device):
@@ -373,11 +397,10 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
             ROW_BLOCK_SIZE,
             COL_BLOCK_SIZE,
         )
-        dw = (
-            torch.sum(partial_buffer, dim=0, dtype=torch.float32)
-            .to(x.dtype)
-            .reshape(-1)
-        )
+        dw = contiguous_cast(
+            sum_dim(partial_buffer, dim=[0], dtype=accumulation_dtype(x.dtype)),
+            weight.dtype,
+        ).reshape(weight.shape)
 
     return dx, dw
 
@@ -401,5 +424,10 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
+    if eps is None:
+        eps = torch.finfo(x.dtype).eps
+    if weight is None:
+        weight = torch.empty(normalized_shape, dtype=x.dtype, device=x.device)
+        fill_scalar_(weight, 1.0)
     return RmsNorm.apply(x, normalized_shape, weight, eps)
