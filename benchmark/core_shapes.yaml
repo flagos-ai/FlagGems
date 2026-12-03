@@ -226,6 +226,18 @@ segment_reduce_backward:
 segment_reduce_backward_out:
   <<: *segment_reduce_shapes
 
+cat_backward:
+  shapes:
+  - - 1
+    - 64
+  - - 64
+    - 64
+  - - 1024
+    - 64
+  - - 8192
+    - 64
+  shape_desc: backward input shape
+
 gelu_backward:
   shapes:
     - [1048576] # 1024 * 1024
@@ -254,6 +266,17 @@ cosh_out:
     - [64, 512, 512]
     - [1024, 65536]
   shape_desc: "(B), M, N"
+
+ceil_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 linalg_matrix_norm:
   shapes:
@@ -294,6 +317,26 @@ log10_out:
     - [1024, 65536]
   shape_desc: "(B), M, N"
 
+baddbmm_backward:
+  shapes:
+  - - 2
+    - 16
+    - 32
+    - 24
+  - - 4
+    - 64
+    - 64
+    - 64
+  - - 4
+    - 128
+    - 256
+    - 128
+  - - 8
+    - 256
+    - 256
+    - 256
+  shape_desc: backward input shape
+
 float_power_:
   shapes:
     - [1048576]
@@ -324,6 +367,28 @@ gcd:
     - [256, 4096]
     - [64, 256, 256]
   shape_desc: "(B), M, N"
+
+celu_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
+celu_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 softmax_backward:
   shapes:
@@ -373,6 +438,17 @@ diag:
     - [256, 1024]
     - [1024, 1024]
 
+nansum_backward:
+  shapes:
+  - - 257
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 reduction input shape
+
 quantile:
   shapes:
     - [1048576] # 1024 * 1024
@@ -380,6 +456,17 @@ quantile:
     - [4096, 256]
     - [64, 512, 128]
     - [20, 8, 10000]
+
+nanmedian_backward:
+  shapes:
+  - - 257
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 reduction input shape
 
 nanmedian:
   shapes:
@@ -507,6 +594,14 @@ BlasBenchmark:
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
 
+addcmul_backward:
+  # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
+
 addbmm_backward:
   # Representative backward cases cover skinny, rectangular and non-aligned
   # GEMMs without the multi-gigabyte gradients of the shared forward BLAS set.
@@ -515,6 +610,18 @@ addbmm_backward:
     - [4, 32, 256, 2048]
     - [8, 65, 127, 1025]
   shape_desc: "B, M, N, K"
+
+nll_loss_backward:
+  shapes:
+  - - 2
+    - 7
+  - - 64
+    - 128
+  - - 512
+    - 1024
+  - - 2048
+    - 1024
+  shape_desc: Frozen backward30 nll input shape
 
 linear:
   # Matched by op_name, which set_shapes() looks up before falling back to
@@ -542,6 +649,18 @@ linear:
     - [16, 8192, 4096, 32]
     - [1, 4096, 14336, 64]
   shape_desc: "B, M, N, K"
+
+nll_loss_forward_backward:
+  shapes:
+  - - 2
+    - 7
+  - - 64
+    - 128
+  - - 512
+    - 1024
+  - - 2048
+    - 1024
+  shape_desc: Frozen backward30 nll input shape
 
 addmm_vector_bias:
   shapes:
@@ -828,6 +947,22 @@ argmin:
     - [64, 64]
     - [512, 512]
     - [64, 64, 64]
+
+softshrink_backward_out:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
+
+softshrink_backward:
+  shapes:
+  - - 257
+  - - 4096
+  - - 1048576
+  - - 16777216
+  shape_desc: Fixed accepted backward input shape
 
 log_softmax:
   shapes:
@@ -1312,6 +1447,18 @@ FractionalMaxPool2dBenchmark:
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
 
+sort_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 pixel_shuffle:
   shapes:
     - [1, 4, 2, 3, 2]
@@ -1421,6 +1568,16 @@ swiglu:
     - [15000, 2048]
   shape_desc: "M, 2H (last dim is split in half)"
 
+amax_backward:
+  # Row, tail, square and batched reductions exercise the fused tie-count path.
+  shapes:
+  - [64, 64]
+  - [65, 129]
+  - [256, 512]
+  - [1024, 1024]
+  - [64, 512, 64]
+  shape_desc: M, N
+
 unique2:
   shapes:
     - [1024]
@@ -1521,10 +1678,27 @@ addmm:
   shape_desc: B, M, N, K
   accuracy_shapes: *id002
   quick_shapes: *id003
+alias_backward:
+  shapes:
+  - [4096]
+  - [1048576]
+  - [64, 64]
+  - [1024, 1024]
+  - [4096, 4096]
+  shape_desc: N
 amin_backward:
   # Row, tail, square and batched reductions exercise the fused tie-count path.
   shapes:
   - [64, 64]
+  - [65, 129]
+  - [256, 512]
+  - [1024, 1024]
+  - [64, 512, 64]
+  shape_desc: M, N
+aminmax_backward:
+  # Global, tail, square and batched reductions exercise both fused gradients.
+  shapes:
+  - [4096]
   - [65, 129]
   - [256, 512]
   - [1024, 1024]
@@ -1701,6 +1875,15 @@ atanh_backward_:
   - - 4096
     - 4096
   shape_desc: backward input shape
+
+as_strided_scatter_backward:
+  shapes:
+  - [8192, 32, 64, 256, 2, 3]
+  - [32768, 64, 128, 512, 2, 1]
+  - [65536, 128, 128, 384, 2, 5]
+  - [262144, 256, 256, 768, 2, 7]
+  - [1048576, 512, 512, 1536, 2, 11]
+  shape_desc: STORAGE_SIZE, ROWS, COLS, ROW_STRIDE, COL_STRIDE, OFFSET
 
 narrow_copy_backward:
   shapes:
