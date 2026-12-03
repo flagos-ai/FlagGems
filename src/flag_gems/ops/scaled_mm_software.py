@@ -58,10 +58,9 @@ def _software_launcher(vendor, index):
     path = _SOFTWARE_TARGETS.get(vendor)
     if path is None or not _is_software_target(vendor, index):
         return None
-    # Keep compiler extensions isolated to the selected backend.
-    module = ".".join(
-        (f"flag_gems.runtime.backend._{vendor}", *path, "scaled_mm_software")
-    )
+    # Share the vendor package already loaded by the backend registrar.
+    package = runtime.backend.get_vendor_module(vendor)
+    module = ".".join((package.__name__, *path, "scaled_mm_software"))
     return import_module(module).launch_scaled_mm
 
 
