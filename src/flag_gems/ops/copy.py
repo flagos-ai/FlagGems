@@ -237,6 +237,14 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         _flat_copy(dst, src, *plan)
         return dst
 
+    # An expanded destination can map several output elements to one address.
+    if torch._debug_has_internal_overlap(dst) == 1:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
+
     if src.shape != dst.shape:
         # Equal shapes always broadcast to themselves, so only a mismatch can fail.
         try:
