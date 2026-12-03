@@ -26,7 +26,7 @@ from flag_gems.utils.triton_lang_extension import div_rn
 exp = tl_extra_shim.exp
 
 
-def _run(kernel, grad, saved, *params, out=None):
+def _run(kernel, grad, saved, out=None):
     if grad.is_complex() or saved.is_complex():
         raise RuntimeError("backward requires real-valued inputs")
     result_dtype = (
@@ -43,7 +43,7 @@ def _run(kernel, grad, saved, *params, out=None):
         raise RuntimeError("gradient and saved tensor must be on the same device")
     if torch_device_fn.current_device() != saved.device.index:
         with torch_device_fn.device(saved.device):
-            return _run(kernel, grad, saved, *params, out=out)
+            return _run(kernel, grad, saved, out=out)
     if (
         grad.shape == saved.shape
         and grad.is_contiguous()
@@ -59,33 +59,30 @@ def _run(kernel, grad, saved, *params, out=None):
         )
         n = target.numel()
         if n:
-            first = params[0] if params else 0.0
-            second = params[1] if len(params) > 1 else 0.0
             _pointwise_flat[triton.cdiv(n, 1024),](
                 grad,
                 saved,
                 target,
                 n,
-                "silu",
-                first,
-                second,
                 1024,
                 enable_fp_fusion=False,
             )
         return target
     if out is None:
-        return kernel(grad, saved, *params)
-    return kernel(grad, saved, *params, out0=out)
+        return kernel(grad, saved)
+    return kernel(grad, saved, out0=out)
 
 
 @triton.jit
 def _silu_value(grad_output, self):
     x = self if self.dtype == tl.float64 else self.to(tl.float32)
     g = grad_output if grad_output.dtype == tl.float64 else grad_output.to(tl.float32)
-    sig = 1.0 / (1.0 + exp(-x))
+    sig = div_rn(tl.full(x.shape, 1.0, x.dtype), 1.0 + exp(-x))
     return g * sig * (1.0 + x * (1.0 - sig))
 
 
+# The grad_input overload computes in the destination dtype. These wrappers
+# cast operands before opmath; input promotion alone does not enforce that.
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def _silu_fp16(grad_output, self):
@@ -154,7 +151,7 @@ def _check_overlap(target, source):
         raise RuntimeError("input and output tensors partially overlap")
 
 
-def _out(kernel, grad, saved, params, target):
+def _out(grad, saved, target):
     from flag_gems.utils.shape_utils import broadcast_shapes
 
     if not isinstance(target, torch.Tensor):
@@ -177,34 +174,106 @@ def _out(kernel, grad, saved, params, target):
     )
     if tuple(target.shape) != shape:
         target.resize_(shape)
-    table = _OUT_KERNELS[kernel]
-    return _run(table[target.dtype], grad, saved, *params, out=target)
+    table = _OUT_KERNELS[_silu_backward_kernel]
+    return _run(table[target.dtype], grad, saved, out=target)
 
 
 def silu_backward_out(grad_output, self, *, grad_input):
-    return _out(_silu_backward_kernel, grad_output, self, (), grad_input)
+    return _out(grad_output, self, grad_input)
 
 
 class PointwiseBackwardFunction(torch.autograd.Function):
-
     @staticmethod
-    def forward(ctx, x, op, raw, params):
+    def forward(ctx, x):
         ctx.save_for_backward(x)
-        ctx.op, ctx.params = ("silu", params)
-        return raw(x, *params)
+        return _silu_forward_impl(x)
 
     @staticmethod
     def backward(ctx, grad):
-        if torch.is_grad_enabled():
-            return _once_backward(ctx, grad)
         (x,) = ctx.saved_tensors
-        return (_silu_pointwise_silu_backward(grad, x, *ctx.params), None, None, None)
+        if torch.is_grad_enabled():
+            return _SiluGradient.apply(grad, x)
+        return _silu_pointwise_silu_backward(grad, x)
 
 
-def pointwise_autograd(x, op, raw, *params):
-    if torch.is_grad_enabled() and x.requires_grad:
-        return PointwiseBackwardFunction.apply(x, "silu", raw, params)
-    return raw(x, *params)
+class _SiluGradient(torch.autograd.Function):
+    """Keep the first derivative differentiable through second order in Triton."""
+
+    @staticmethod
+    def forward(ctx, grad, x):
+        ctx.save_for_backward(grad, x)
+        return _silu_pointwise_silu_backward(grad, x)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_grad):
+        grad, x = ctx.saved_tensors
+        dgrad = torch.empty_like(grad)
+        dx = torch.empty_like(x)
+        n = x.numel()
+        if n:
+            with torch_device_fn.device(x.device):
+                _silu_second_derivative[(triton.cdiv(n, 256),)](
+                    grad_grad,
+                    grad,
+                    x,
+                    dgrad,
+                    dx,
+                    n,
+                    tuple(x.shape),
+                    grad_grad.stride(),
+                    grad.stride(),
+                    x.stride(),
+                    dgrad.stride(),
+                    dx.stride(),
+                    256,
+                    enable_fp_fusion=False,
+                )
+        return dgrad, dx
+
+
+@triton.jit
+def _silu_second_derivative(
+    DD,
+    G,
+    X,
+    DG,
+    DX,
+    N: tl.constexpr,
+    SHAPE: tl.constexpr,
+    DDS: tl.constexpr,
+    GS: tl.constexpr,
+    XS: tl.constexpr,
+    DGS: tl.constexpr,
+    DXS: tl.constexpr,
+    B: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    remaining = i
+    dd_offset = tl.full((B,), 0, tl.int64)
+    g_offset = tl.full((B,), 0, tl.int64)
+    x_offset = tl.full((B,), 0, tl.int64)
+    dg_offset = tl.full((B,), 0, tl.int64)
+    dx_offset = tl.full((B,), 0, tl.int64)
+    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+        coordinate = remaining % SHAPE[d]
+        remaining //= SHAPE[d]
+        dd_offset += coordinate * DDS[d]
+        g_offset += coordinate * GS[d]
+        x_offset += coordinate * XS[d]
+        dg_offset += coordinate * DGS[d]
+        dx_offset += coordinate * DXS[d]
+    x_value = tl.load(X + x_offset, i < N, other=0)
+    g = tl.load(G + g_offset, i < N, other=0)
+    dd = tl.load(DD + dd_offset, i < N, other=0)
+    x = x_value if x_value.dtype == tl.float64 else x_value.to(tl.float32)
+    sig = div_rn(tl.full(x.shape, 1.0, x.dtype), 1.0 + exp(-x))
+    # f'(x)=s(1+x(1-s)); f''(x)=s(1-s)(2+x(1-2s)), s=sigmoid(x).
+    dg = _silu_value(dd, x_value)
+    dx = dd.to(x.dtype) * g.to(x.dtype) * sig * (1.0 - sig)
+    dx *= 2.0 + x * (1.0 - 2.0 * sig)
+    tl.store(DG + dg_offset, dg, i < N)
+    tl.store(DX + dx_offset, dx, i < N)
 
 
 _OUT_KERNELS = {
@@ -223,9 +292,6 @@ def _pointwise_flat(
     X,
     O,
     N: tl.constexpr,
-    OP: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -236,34 +302,24 @@ def _pointwise_flat(
     tl.store(O + i, value, live)
 
 
-@torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad):
-    return PointwiseBackwardFunction.backward(ctx, grad)
-
-
 logger = logging.getLogger(__name__)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def silu_forward(x):
-    x_fp32 = x.to(tl.float32)
-    y = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
-    return y
-
-
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
-@triton.jit
-def silu_backward_kernel(x, dy):
-    dy_fp32 = dy.to(tl.float32)
-    x_fp32 = x.to(tl.float32)
-    sigma = div_rn(1.0, 1.0 + tl.exp(-x_fp32))
-    dx = dy_fp32 * sigma * (1.0 + x_fp32 * (1.0 - sigma))
-    return dx
+    if x.dtype == tl.float64:
+        return x * div_rn(tl.full(x.shape, 1.0, x.dtype), 1.0 + exp(-x))
+    else:
+        x_fp32 = x.to(tl.float32)
+        y = tl.fdiv(x_fp32, (1.0 + tl.exp(-x_fp32)))
+        return y
 
 
 def silu(self):
-    return pointwise_autograd(self, "silu", _silu_forward_impl)
+    if torch.is_grad_enabled() and self.requires_grad:
+        return PointwiseBackwardFunction.apply(self)
+    return _silu_forward_impl(self)
 
 
 def silu_backward(grad_output, self):
