@@ -35,9 +35,15 @@ def _make_args(dimension, device):
     sobolstate = torch.randint(
         0, 2, (dimension, MAXBIT), dtype=torch.long, device=device
     )
-    ltm = torch.randint(
+    ltm_source = torch.randint(
         0, 2, (dimension, MAXBIT, MAXBIT), dtype=torch.long, device=device
-    ).tril()
+    )
+    if flag_gems.vendor_name == "enflame":
+        # aten int64 tril aborts the GCU process (TOPSATEN_STATUS_NOT_SUPPORT),
+        # so the lower-triangular mask is built on CPU and copied to the device.
+        ltm = torch.tril(ltm_source.cpu()).to(device)
+    else:
+        ltm = ltm_source.tril()
     return sobolstate, ltm, dimension
 
 

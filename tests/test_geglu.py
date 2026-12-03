@@ -36,6 +36,20 @@ try:
 except ImportError:
     TE_OP = None
     TORCH_TO_TE_DTYPE = {}
+except RuntimeError as te_import_error:
+    # The installed transformer-engine here is only the PyPI metapackage, so
+    # transformer_engine.common aborts while importing; the pytestmark above
+    # only skips the tests, which cannot happen if collection already died.
+    # The TE reference op has no GCU implementation (torch aten/TE not
+    # supported on this backend), so skip the whole module on enflame.
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: transformer-engine metapackage has no framework "
+            f"extension ({te_import_error}); the TE reference op is not "
+            "supported on this backend (torch aten/TE not supported on GCU)",
+            allow_module_level=True,
+        )
+    raise
 
 
 def _reference_geglu(
@@ -72,7 +86,11 @@ if TE_OP is None:
 def test_geglu(shape, dtype):
     input_tensor = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    if flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name == "enflame":
+        # GCU has no fp64: torch silently promotes Double to Float on the
+        # device, so the fp64 reference must be built on CPU to stay exact.
+        ref_out = _reference_geglu(input_tensor.cpu())
+    elif flag_gems.vendor_name == "kunlunxin":
         ref_out = TE_OP(input_tensor, None, None, TORCH_TO_TE_DTYPE[dtype])
     else:
         ref_out = TE_OP(input_tensor, None)
