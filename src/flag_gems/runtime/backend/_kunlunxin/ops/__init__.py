@@ -560,8 +560,6 @@ from .ge import (
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
-from .get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
-from .get_scheduler_metadata import get_scheduler_metadata
 from .glu import glu, glu_backward
 from .gradient import gradient
 from .greater import greater, greater_out, greater_scalar, greater_scalar_out
@@ -812,7 +810,6 @@ from .pad import constant_pad_nd, pad
 from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .pdist_forward import pdist_forward
-from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .permute_copy import permute_copy
 from .pinverse import pinverse  # noqa: F401
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
@@ -1628,8 +1625,6 @@ __all__ = [
     "geometric",
     "geometric_",
     "geqrf",
-    "get_paged_mqa_logits_metadata",
-    "get_scheduler_metadata",
     "glu",
     "glu_backward",
     "gradient",
@@ -1934,7 +1929,6 @@ __all__ = [
     "pairwise_distance",
     "pdist",
     "pdist_forward",
-    "per_token_group_quant_fp8",
     "permute_copy",
     "pinverse",
     "pixel_unshuffle",
@@ -2167,7 +2161,6 @@ __all__ = [
     "sum_dim",
     "sum_dim_out",
     "sum_out",
-    "SUPPORTED_FP8_DTYPE",
     "t_copy",
     "t_copy_out",
     "take",
