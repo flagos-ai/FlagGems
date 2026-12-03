@@ -296,3 +296,28 @@ def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out
             flag_gems.bmm_out(mat1, mat2, out=out)
         else:
             flag_gems.bmm(mat1, mat2)
+
+
+@pytest.mark.bmm
+@pytest.mark.bmm_out
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX FP64 BMM routes")
+@pytest.mark.parametrize("batch, m, n, k", [(1, 2, 3, 7), (2, 8, 5, 257)])
+def test_metax_bmm_preserves_double_precision(batch, m, n, k):
+    dtype = torch.float64
+    a_cpu = 1 + torch.arange(batch * m * k, dtype=dtype).reshape(batch, m, k) / 2**30
+    b_cpu = 1 - torch.arange(batch * n * k, dtype=dtype).reshape(batch, n, k) / 2**30
+    b_cpu = b_cpu.transpose(1, 2)
+    expected = torch.bmm(a_cpu, b_cpu)
+    a = a_cpu.to(flag_gems.device)
+    b = b_cpu.to(flag_gems.device)
+
+    result = flag_gems.bmm(a, b)
+    assert result.device == a.device
+    torch.testing.assert_close(result.cpu(), expected, rtol=1e-13, atol=1e-13)
+
+    storage = torch.full((batch, m, 2 * n + 1), -3, dtype=dtype, device=a.device)
+    expected_storage = torch.full((batch, m, 2 * n + 1), -3, dtype=dtype)
+    expected_storage[..., 1::2].copy_(expected)
+    out = storage[..., 1::2]
+    assert flag_gems.bmm_out(a, b, out=out) is out
+    torch.testing.assert_close(storage.cpu(), expected_storage, rtol=1e-13, atol=1e-13)
