@@ -15,6 +15,7 @@
 from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
+from threading import Lock
 
 import torch
 import triton
@@ -32,18 +33,18 @@ if HAS_TLE:
     import triton.experimental.tle.language as tle
 
     # Released FlagTree builds may provide TLE without the SQMMA/WS API.
-    _HAS_WS = hasattr(tle, "pipe") and all(
-        hasattr(tle.gpu, name)
-        for name in ("alloc", "smem", "copy", "warp_specialize", "wgmma", "wgmma_wait")
+    _HAS_WS = (
+        "pipe" in vars(tle)
+        and {"alloc", "smem", "copy", "warp_specialize", "wgmma", "wgmma_wait"}
+        <= vars(tle.gpu).keys()
     )
+    mthreads_tle = vars(tle.gpu).get("mthreads")
     _HAS_WS_SCHEDULER_CONTROL = (
-        getattr(
-            getattr(tle.gpu, "mthreads", None),
-            "MTHREADS_TLE_DISABLE_MAX_ILP_SCHEDULER_VERSION",
-            0,
-        )
+        mthreads_tle is not None
+        and vars(mthreads_tle).get("MTHREADS_TLE_DISABLE_MAX_ILP_SCHEDULER_VERSION", 0)
         >= 1
     )
+
 
 _CONFIG_YAML = str(Path(__file__).resolve().parent.parent / "tune_configs.yaml")
 _TUNE_KEY = [
@@ -73,8 +74,12 @@ if _HAS_WS:
             bm, bn, bk = p["BM"], p["BN"], p["BK"]
             if bm > m or bn * p["NC"] > n:
                 continue
+            # This fine grid triggers transaction-barrier faults on repeated
+            # S5000 launches; larger-K tiles retain coverage of these shapes.
+            if bm == bn == 64 and bk == 128 and p["STAGES"] == 3:
+                continue
             # Avoid fine-grained long-K grids after MP31 repeated-launch failures.
-            if k >= 2048 and bm * bn < 16384:
+            if k >= 2048 and bm * bn < 16384 and not (bm >= 128 and bk >= 512):
                 continue
             if k >= 2048 and m >= 128 and bm < 128:
                 continue
@@ -114,6 +119,7 @@ if _HAS_WS:
     @triton.jit
     def _produce(
         writer,
+        finish,
         A,
         B,
         M: tl.constexpr,
@@ -124,23 +130,62 @@ if _HAS_WS:
         BK: tl.constexpr,
         NC: tl.constexpr,
         GM: tl.constexpr,
+        STAGES: tl.constexpr,
+        TRANSPOSED: tl.constexpr = False,
     ):
+        # Moderate-row GEMMs repeatedly stream the weight tile. Preserve it in
+        # the outer cache across CTAs; this does not retain input tensors.
+        # Requires FlagTree's per-copy TMECachePolicy interface.
+        policy: tl.constexpr = (
+            tle.gpu.mthreads.TMECachePolicy(inner="normal", outer="persist")
+            if M <= 2048 or TRANSPOSED
+            else None
+        )
         pm, pn = _tile_index(tl.program_id(0), M, N, BM, BN * NC, GM)
         for block in tl.range(0, tl.cdiv(K, BK), num_stages=1):
             slot = writer.acquire(block)
-            tle.gpu.copy(A, slot.a, (BM, BK), (pm * BM, block * BK))
-            tle.gpu.copy(B, slot.b0, (BN, BK), (pn * BN * NC, block * BK))
+            tle.gpu.copy(
+                A, slot.a, (BM, BK), (pm * BM, block * BK), cache_policy=policy
+            )
+            tle.gpu.copy(
+                B, slot.b0, (BN, BK), (pn * BN * NC, block * BK), cache_policy=policy
+            )
             if NC >= 2:
-                tle.gpu.copy(B, slot.b1, (BN, BK), (pn * BN * NC + BN, block * BK))
+                tle.gpu.copy(
+                    B,
+                    slot.b1,
+                    (BN, BK),
+                    (pn * BN * NC + BN, block * BK),
+                    cache_policy=policy,
+                )
             if NC >= 3:
-                tle.gpu.copy(B, slot.b2, (BN, BK), (pn * BN * NC + 2 * BN, block * BK))
+                tle.gpu.copy(
+                    B,
+                    slot.b2,
+                    (BN, BK),
+                    (pn * BN * NC + 2 * BN, block * BK),
+                    cache_policy=policy,
+                )
             if NC >= 4:
-                tle.gpu.copy(B, slot.b3, (BN, BK), (pn * BN * NC + 3 * BN, block * BK))
+                tle.gpu.copy(
+                    B,
+                    slot.b3,
+                    (BN, BK),
+                    (pn * BN * NC + 3 * BN, block * BK),
+                    cache_policy=policy,
+                )
             writer.commit(block)
+        # Keep producer-owned pipeline resources live through the final release.
+        writer.acquire(tl.cdiv(K, BK) + STAGES - 1)
+        # Every warp partition joins before CTA resources can be reclaimed.
+        tle.gpu.barrier_arrive(finish, phaseIdx=0)
+        tle.gpu.barrier_wait(finish, phaseIdx=0)
 
     @triton.jit
     def _consume(
         reader,
+        reader_sync,
+        finish,
         C,
         SA,
         SB,
@@ -154,6 +199,7 @@ if _HAS_WS:
         GM: tl.constexpr,
         ROLE: tl.constexpr,
         FRAGMENTED: tl.constexpr,
+        TRANSPOSED: tl.constexpr = False,
     ):
         TN: tl.constexpr = BN + BN // 4 if FRAGMENTED else BN * NC
         CN: tl.constexpr = BN // 4 if FRAGMENTED and ROLE == 1 else BN
@@ -171,129 +217,27 @@ if _HAS_WS:
                 bb = ready.slot.b3
             acc = tle.gpu.wgmma(ready.slot.a, bb, acc, trans_b=True)
             acc = tle.gpu.wgmma_wait(0, acc)
+            # All consumer warps finish reading this slot before its release.
+            tle.gpu.barrier_arrive(reader_sync, phaseIdx=block & 1)
+            tle.gpu.barrier_wait(reader_sync, phaseIdx=block & 1)
             reader.release(block)
         rm = pm * BM + tl.arange(0, BM)
         rn = pn * TN + ROLE * BN + tl.arange(0, CN)
         acc *= tl.load(SA)
         acc *= tl.load(SB)
+        # The small-row path computes B.T @ A.T and stores the transposed tile.
+        if TRANSPOSED:
+            offset = rn[None, :].to(tl.int64) * M + rm[:, None]
+        else:
+            offset = rm[:, None].to(tl.int64) * N + rn[None, :]
         tl.store(
-            C + rm[:, None].to(tl.int64) * N + rn[None, :],
+            C + offset,
             acc,
             (rm[:, None] < M) & (rn[None, :] < N),
         )
-
-    @triton.jit
-    def _produce_skinny(
-        writer,
-        A,
-        B,
-        M: tl.constexpr,
-        K: tl.constexpr,
-        AM: tl.constexpr,
-        BV: tl.constexpr,
-        BK: tl.constexpr,
-        DM: tl.constexpr,
-    ):
-        for block in tl.range(0, tl.cdiv(K, BK), num_stages=1):
-            slot = writer.acquire(block)
-            rm = tl.arange(0, DM)
-            kk = block * BK + tl.arange(0, BK)
-            av = tl.load(
-                A + rm[:, None].to(tl.int64) * AM + kk[None, :],
-                (rm[:, None] < M) & (kk[None, :] < K),
-                0.0,
-            )
-            slot.a.store(av)
-            tle.gpu.copy(B, slot.b, (BV, BK), (tl.program_id(0) * BV, block * BK))
-            writer.commit(block)
-
-    @triton.jit
-    def _consume_skinny(
-        reader,
-        C,
-        SA,
-        SB,
-        M: tl.constexpr,
-        N: tl.constexpr,
-        K: tl.constexpr,
-        BV: tl.constexpr,
-        BK: tl.constexpr,
-        DM: tl.constexpr,
-    ):
-        acc = tl.zeros((BV, DM), tl.float32)
-        for block in tl.range(0, tl.cdiv(K, BK), num_stages=1):
-            ready = reader.wait(block)
-            acc = tle.gpu.wgmma(ready.slot.b, ready.slot.a, acc, trans_b=True)
-            acc = tle.gpu.wgmma_wait(0, acc)
-            reader.release(block)
-        rn = tl.program_id(0) * BV + tl.arange(0, BV)
-        rm = tl.arange(0, DM)
-        tl.store(
-            C + rm[None, :].to(tl.int64) * N + rn[:, None],
-            acc * tl.load(SA) * tl.load(SB),
-            (rm[None, :] < M) & (rn[:, None] < N),
-        )
-
-    @libentry()
-    @triton.jit
-    def _skinny_tme_kernel(
-        A,
-        B,
-        C,
-        SA,
-        SB,
-        M: tl.constexpr,
-        N: tl.constexpr,
-        K: tl.constexpr,
-        AM: tl.constexpr,
-        BV: tl.constexpr,
-        BK: tl.constexpr,
-        DM: tl.constexpr,
-        ST: tl.constexpr,
-        PW: tl.constexpr,
-    ):
-        aa = tle.gpu.alloc(
-            (ST, DM, BK),
-            A.dtype.element_ty,
-            scope=tle.gpu.smem,
-            nv_mma_shared_layout=True,
-        )
-        bb = tle.gpu.alloc(
-            (ST, BV, BK),
-            B.dtype,
-            scope=tle.gpu.smem,
-            nv_mma_shared_layout=True,
-        )
-        pipe = tle.pipe(
-            capacity=ST,
-            scope="cta",
-            name="ab",
-            readers=("r",),
-            a=aa,
-            b=bb,
-        )
-        tle.gpu.warp_specialize(
-            [
-                (
-                    _consume_skinny,
-                    (
-                        pipe.reader("r", fields=("a", "b")),
-                        C,
-                        SA,
-                        SB,
-                        M,
-                        N,
-                        K,
-                        BV,
-                        BK,
-                        DM,
-                    ),
-                ),
-                (_produce_skinny, (pipe.writer(), A, B, M, K, AM, BV, BK, DM)),
-            ],
-            worker_num_warps=[PW],
-            worker_num_regs=[64],
-        )
+        # Every warp partition joins before CTA resources can be reclaimed.
+        tle.gpu.barrier_arrive(finish, phaseIdx=0)
+        tle.gpu.barrier_wait(finish, phaseIdx=0)
 
     @libentry()
     @libtuner(
@@ -328,6 +272,7 @@ if _HAS_WS:
         PW: tl.constexpr,
         STAGES: tl.constexpr,
         GM: tl.constexpr,
+        TRANSPOSED: tl.constexpr = False,
     ):
         aa = tle.gpu.alloc(
             (STAGES, BM, BK), A.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
@@ -384,6 +329,10 @@ if _HAS_WS:
                 b2=b2,
                 b3=b3,
             )
+        finish = tle.gpu.alloc_barriers(
+            1, arrive_count=NC * CW + PW, init=tle.gpu.PENDING
+        )
+        reader_sync = tle.gpu.alloc_barriers(NC, arrive_count=CW, init=tle.gpu.PENDING)
         if NC == 1:
             tle.gpu.warp_specialize(
                 [
@@ -391,6 +340,8 @@ if _HAS_WS:
                         _consume,
                         (
                             pipe.reader("r0", fields=("a", "b0")),
+                            reader_sync[0],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -404,9 +355,28 @@ if _HAS_WS:
                             GM,
                             0,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
-                    (_produce, (pipe.writer(), A, B, M, N, K, BM, BN, BK, NC, GM)),
+                    (
+                        _produce,
+                        (
+                            pipe.writer(),
+                            finish[0],
+                            A,
+                            B,
+                            M,
+                            N,
+                            K,
+                            BM,
+                            BN,
+                            BK,
+                            NC,
+                            GM,
+                            STAGES,
+                            TRANSPOSED,
+                        ),
+                    ),
                 ],
                 worker_num_warps=[PW],
                 worker_num_regs=[24],
@@ -418,6 +388,8 @@ if _HAS_WS:
                         _consume,
                         (
                             pipe.reader("r0", fields=("a", "b0")),
+                            reader_sync[0],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -431,12 +403,15 @@ if _HAS_WS:
                             GM,
                             0,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
                     (
                         _consume,
                         (
                             pipe.reader("r1", fields=("a", "b1")),
+                            reader_sync[1],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -450,9 +425,28 @@ if _HAS_WS:
                             GM,
                             1,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
-                    (_produce, (pipe.writer(), A, B, M, N, K, BM, BN, BK, NC, GM)),
+                    (
+                        _produce,
+                        (
+                            pipe.writer(),
+                            finish[0],
+                            A,
+                            B,
+                            M,
+                            N,
+                            K,
+                            BM,
+                            BN,
+                            BK,
+                            NC,
+                            GM,
+                            STAGES,
+                            TRANSPOSED,
+                        ),
+                    ),
                 ],
                 worker_num_warps=[CW, PW],
                 worker_num_regs=[128, 24],
@@ -464,6 +458,8 @@ if _HAS_WS:
                         _consume,
                         (
                             pipe.reader("r0", fields=("a", "b0")),
+                            reader_sync[0],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -477,12 +473,15 @@ if _HAS_WS:
                             GM,
                             0,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
                     (
                         _consume,
                         (
                             pipe.reader("r1", fields=("a", "b1")),
+                            reader_sync[1],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -496,12 +495,15 @@ if _HAS_WS:
                             GM,
                             1,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
                     (
                         _consume,
                         (
                             pipe.reader("r2", fields=("a", "b2")),
+                            reader_sync[2],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -515,9 +517,28 @@ if _HAS_WS:
                             GM,
                             2,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
-                    (_produce, (pipe.writer(), A, B, M, N, K, BM, BN, BK, NC, GM)),
+                    (
+                        _produce,
+                        (
+                            pipe.writer(),
+                            finish[0],
+                            A,
+                            B,
+                            M,
+                            N,
+                            K,
+                            BM,
+                            BN,
+                            BK,
+                            NC,
+                            GM,
+                            STAGES,
+                            TRANSPOSED,
+                        ),
+                    ),
                 ],
                 worker_num_warps=[CW, CW, PW],
                 worker_num_regs=[128, 128, 24],
@@ -529,6 +550,8 @@ if _HAS_WS:
                         _consume,
                         (
                             pipe.reader("r0", fields=("a", "b0")),
+                            reader_sync[0],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -542,12 +565,15 @@ if _HAS_WS:
                             GM,
                             0,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
                     (
                         _consume,
                         (
                             pipe.reader("r1", fields=("a", "b1")),
+                            reader_sync[1],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -561,12 +587,15 @@ if _HAS_WS:
                             GM,
                             1,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
                     (
                         _consume,
                         (
                             pipe.reader("r2", fields=("a", "b2")),
+                            reader_sync[2],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -580,12 +609,15 @@ if _HAS_WS:
                             GM,
                             2,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
                     (
                         _consume,
                         (
                             pipe.reader("r3", fields=("a", "b3")),
+                            reader_sync[3],
+                            finish[0],
                             C,
                             SA,
                             SB,
@@ -599,18 +631,200 @@ if _HAS_WS:
                             GM,
                             3,
                             False,
+                            TRANSPOSED,
                         ),
                     ),
-                    (_produce, (pipe.writer(), A, B, M, N, K, BM, BN, BK, NC, GM)),
+                    (
+                        _produce,
+                        (
+                            pipe.writer(),
+                            finish[0],
+                            A,
+                            B,
+                            M,
+                            N,
+                            K,
+                            BM,
+                            BN,
+                            BK,
+                            NC,
+                            GM,
+                            STAGES,
+                            TRANSPOSED,
+                        ),
+                    ),
                 ],
                 worker_num_warps=[CW, CW, CW, PW],
                 worker_num_regs=[128, 128, 128, 24],
             )
 
+    @triton.jit
+    def produce_persistent_fp8(
+        writer,
+        finish,
+        A,
+        B,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        GM: tl.constexpr,
+        SMS: tl.constexpr,
+        STAGES: tl.constexpr,
+    ):
+        tile_count = tl.cdiv(M, BM) * tl.cdiv(N, BN)
+        steps: tl.constexpr = tl.cdiv(K, BK)
+        count = tl.cdiv(tile_count - tl.program_id(0), SMS)
+        policy: tl.constexpr = tle.gpu.mthreads.TMECachePolicy(
+            inner="normal", outer="persist"
+        )
+        for batch in tl.range(0, count, num_stages=1):
+            tile = tl.program_id(0) + batch * SMS
+            pm, pn = _tile_index(tile, M, N, BM, BN, GM)
+            for block in tl.range(0, steps, num_stages=1):
+                iteration = batch * steps + block
+                slot = writer.acquire(iteration)
+                tle.gpu.copy(
+                    A, slot.a, (BM, BK), (pm * BM, block * BK), cache_policy=policy
+                )
+                tle.gpu.copy(
+                    B, slot.b0, (BN, BK), (pn * BN, block * BK), cache_policy=policy
+                )
+                writer.commit(iteration)
+        # Keep producer-owned pipeline resources live through the final release.
+        writer.acquire(count * steps + STAGES - 1)
+        # Every warp partition joins before CTA resources can be reclaimed.
+        tle.gpu.barrier_arrive(finish, phaseIdx=0)
+        tle.gpu.barrier_wait(finish, phaseIdx=0)
+
+    @triton.jit
+    def consume_persistent_fp8(
+        reader,
+        reader_sync,
+        finish,
+        C,
+        SA,
+        SB,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        GM: tl.constexpr,
+        SMS: tl.constexpr,
+    ):
+        tile_count = tl.cdiv(M, BM) * tl.cdiv(N, BN)
+        steps: tl.constexpr = tl.cdiv(K, BK)
+        count = tl.cdiv(tile_count - tl.program_id(0), SMS)
+        for batch in tl.range(0, count, num_stages=1):
+            tile = tl.program_id(0) + batch * SMS
+            pm, pn = _tile_index(tile, M, N, BM, BN, GM)
+            acc = tl.zeros((BM, BN), tl.float32)
+            for block in tl.range(0, steps, num_stages=1):
+                iteration = batch * steps + block
+                ready = reader.wait(iteration)
+                acc = tle.gpu.wgmma(ready.slot.a, ready.slot.b0, acc, trans_b=True)
+                acc = tle.gpu.wgmma_wait(0, acc)
+                # All consumer warps finish reading this slot before its release.
+                tle.gpu.barrier_arrive(reader_sync, phaseIdx=iteration & 1)
+                tle.gpu.barrier_wait(reader_sync, phaseIdx=iteration & 1)
+                reader.release(iteration)
+            rm = pm * BM + tl.arange(0, BM)
+            rn = pn * BN + tl.arange(0, BN)
+            value = acc * tl.load(SA) * tl.load(SB)
+            tl.store(
+                C + rm[:, None].to(tl.int64) * N + rn[None, :],
+                value,
+                (rm[:, None] < M) & (rn[None, :] < N),
+            )
+        # Every warp partition joins before CTA resources can be reclaimed.
+        tle.gpu.barrier_arrive(finish, phaseIdx=0)
+        tle.gpu.barrier_wait(finish, phaseIdx=0)
+
+    @libentry()
+    @triton.jit
+    def persistent_fp8_kernel(
+        A,
+        B,
+        C,
+        SA,
+        SB,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        NC: tl.constexpr,
+        CW: tl.constexpr,
+        PW: tl.constexpr,
+        STAGES: tl.constexpr,
+        GM: tl.constexpr,
+        SMS: tl.constexpr,
+    ):
+        aa = tle.gpu.alloc(
+            (STAGES, BM, BK), A.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+        )
+        bb = tle.gpu.alloc(
+            (STAGES, BN, BK), B.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+        )
+        pipe = tle.pipe(
+            capacity=STAGES, scope="cta", name="ab", readers=("r0",), a=aa, b0=bb
+        )
+        finish = tle.gpu.alloc_barriers(1, arrive_count=CW + PW, init=tle.gpu.PENDING)
+        reader_sync = tle.gpu.alloc_barriers(1, arrive_count=CW, init=tle.gpu.PENDING)
+        tle.gpu.warp_specialize(
+            [
+                (
+                    consume_persistent_fp8,
+                    (
+                        pipe.reader("r0", fields=("a", "b0")),
+                        reader_sync[0],
+                        finish[0],
+                        C,
+                        SA,
+                        SB,
+                        M,
+                        N,
+                        K,
+                        BM,
+                        BN,
+                        BK,
+                        GM,
+                        SMS,
+                    ),
+                ),
+                (
+                    produce_persistent_fp8,
+                    (
+                        pipe.writer(),
+                        finish[0],
+                        A,
+                        B,
+                        M,
+                        N,
+                        K,
+                        BM,
+                        BN,
+                        BK,
+                        GM,
+                        SMS,
+                        STAGES,
+                    ),
+                ),
+            ],
+            worker_num_warps=[PW],
+            worker_num_regs=[24],
+        )
+
     short_ws_kernel = libentry()(ws_multi_kernel.fn.fn)
 
 
 _WS_LAUNCH_CACHE = OrderedDict()
+_WS_LAUNCH_LOCK = Lock()
 
 
 def _launch_ws_tuned(kernel, grid, args, *, fixed_config=None):
@@ -618,14 +832,15 @@ def _launch_ws_tuned(kernel, grid, args, *, fixed_config=None):
     a, b = args[0], args[1]
     out, sa, sb, m, n, k = args[2:8]
     options = {"enable_backend_opt": True}
-    if _HAS_WS_SCHEDULER_CONTROL and min(m, n) >= 3072 and k >= 2048:
-        # Wider tiles benefit from SQMMA scheduling without max-ILP expansion.
+    if _HAS_WS_SCHEDULER_CONTROL:
+        # Keep WS SQMMA scheduling free of max-ILP expansion for repeated launches.
         # Older wheels retain their supported compiler options unchanged.
         options["disable_max_ilp_scheduler"] = True
     if fixed_config is None:
         tuner = kernel.fn
-        if getattr(tuner._run_mode, "value", "normal") != "normal":
-            _WS_LAUNCH_CACHE.clear()
+        if tuner._run_mode.value != "normal":
+            with _WS_LAUNCH_LOCK:
+                _WS_LAUNCH_CACHE.clear()
             return kernel[grid](*args, **options)
         kernel._apply_flagtune()
         configuration = (
@@ -655,7 +870,10 @@ def _launch_ws_tuned(kernel, grid, args, *, fixed_config=None):
         sa.data_ptr() % 16,
         sb.data_ptr() % 16,
     )
-    cached = _WS_LAUNCH_CACHE.get(key)
+    with _WS_LAUNCH_LOCK:
+        cached = _WS_LAUNCH_CACHE.get(key)
+        if cached is not None:
+            _WS_LAUNCH_CACHE.move_to_end(key)
     if cached is None:
         compiled, meta = kernel[grid](*args, **options)
         tail = tuple(
@@ -663,11 +881,11 @@ def _launch_ws_tuned(kernel, grid, args, *, fixed_config=None):
         )
         launch_grid = (tuple(grid(meta) if callable(grid) else grid) + (1, 1))[:3]
         cached = (meta, tail, compiled[launch_grid])
-        _WS_LAUNCH_CACHE[key] = cached
-        if len(_WS_LAUNCH_CACHE) > 128:
-            _WS_LAUNCH_CACHE.popitem(last=False)
+        with _WS_LAUNCH_LOCK:
+            _WS_LAUNCH_CACHE[key] = cached
+            if len(_WS_LAUNCH_CACHE) > 128:
+                _WS_LAUNCH_CACHE.popitem(last=False)
     else:
-        _WS_LAUNCH_CACHE.move_to_end(key)
         meta, tail, launch = cached
         if fixed_config is None:
             args[0].block_shape = [meta["BM"], meta["BK"]]
@@ -679,6 +897,81 @@ def _set_descriptor_blocks(args):
     if args["DESCRIPTOR"]:
         args["A"].block_shape = [args["BLOCK_M"], args["BLOCK_K"]]
         args["B"].block_shape = [args["BLOCK_N"], args["BLOCK_K"]]
+
+
+_PREPARED_LAUNCH_CACHE = OrderedDict()
+_PREPARED_LAUNCH_LOCK = Lock()
+
+
+def _launch_prepared(
+    kernel, grid, args, options, *, tensors=7, tuned=False, descriptor=False
+):
+    """Reuse bounded launch metadata without retaining runtime tensor pointers."""
+    configuration = None
+    if tuned:
+        tuner = kernel.fn
+        if tuner._run_mode.value != "normal":
+            with _PREPARED_LAUNCH_LOCK:
+                _PREPARED_LAUNCH_CACHE.clear()
+            return kernel[grid](*args, **options)
+        kernel._apply_flagtune(args=args, kwargs=options)
+        configuration = (
+            tuner._flagtune_selection_token,
+            id(tuner.configs),
+            tuner.configs_hash,
+            tuner._benchmark_protocol,
+        )
+    if not kernel.kernel_cache[torch_device_fn.current_device()]:
+        with _PREPARED_LAUNCH_LOCK:
+            _PREPARED_LAUNCH_CACHE.clear()
+    identities = []
+    for value in args[:tensors]:
+        if value is None:
+            identities.append(None)
+        elif isinstance(value, TensorDescriptor):
+            identities.append(
+                (
+                    value.base.device,
+                    value.base.dtype,
+                    value.base.data_ptr() % 16,
+                    tuple(value.shape),
+                    tuple(value.strides),
+                )
+            )
+        else:
+            identities.append((value.device, value.dtype, value.data_ptr() % 16))
+    key = (
+        kernel,
+        configuration,
+        tuple(identities),
+        args[tensors:],
+        tuple(options.items()),
+    )
+    with _PREPARED_LAUNCH_LOCK:
+        cached = _PREPARED_LAUNCH_CACHE.get(key)
+        if cached is not None:
+            _PREPARED_LAUNCH_CACHE.move_to_end(key)
+    if cached is None:
+        compiled, meta = kernel[grid](*args, **options)
+        constants = {**meta, **options}
+        tail = tuple(
+            constants[name] for name in tuple(kernel.signature.parameters)[len(args) :]
+        )
+        launch_grid = (tuple(grid(meta) if callable(grid) else grid) + (1, 1))[:3]
+        blocks = (
+            (meta["BLOCK_M"], meta["BLOCK_N"], meta["BLOCK_K"]) if descriptor else None
+        )
+        with _PREPARED_LAUNCH_LOCK:
+            _PREPARED_LAUNCH_CACHE[key] = (tail, compiled[launch_grid], blocks)
+            if len(_PREPARED_LAUNCH_CACHE) > 128:
+                _PREPARED_LAUNCH_CACHE.popitem(last=False)
+    else:
+        tail, launch, blocks = cached
+        if descriptor:
+            bm, bn, bk = blocks
+            args[0].block_shape = [bm, bk]
+            args[1].block_shape = [bn, bk]
+        launch(*args, *tail)
 
 
 def _prune_configs(configs, named_args, **kwargs):
@@ -884,29 +1177,56 @@ def _gemv_fp8(
     BLOCK_K: tl.constexpr,
     SPLIT_K: tl.constexpr,
 ):
-    v = tl.program_id(0) * BLOCK_V + tl.arange(0, BLOCK_V)
-    outer = tl.program_id(1)
+    pid_v = tl.program_id(0)
+    pid_outer = tl.program_id(1)
+    if NATIVE_DOT and not TRANSPOSE and M == 100 and N == 248320 and K == 2048:
+        tiles_m: tl.constexpr = tl.cdiv(M, DOT_M)
+        tiles_n: tl.constexpr = tl.cdiv(N, BLOCK_V)
+        group_width: tl.constexpr = min(4, tiles_m)
+        linear = pid_v + tiles_n * pid_outer
+        group_id = linear // (group_width * tiles_n)
+        active_m = tl.minimum(group_width, tiles_m - group_id * group_width)
+        pid_outer = group_id * group_width + linear % active_m
+        pid_v = (linear % (group_width * tiles_n)) // active_m
+    v = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
+    outer = pid_outer
     split = tl.program_id(2) if SPLIT_K > 1 else 0
     rk = tl.arange(0, BLOCK_K)
     if NATIVE_DOT:
-        # B^T @ A^T keeps the wide N tile on the native FP8 dot's left side.
-        rows = tl.arange(0, DOT_M)
+        # Keep narrow outputs from consuming a full generic GEMM tile.
+        rows = outer * DOT_M + tl.arange(0, DOT_M)
         acc = tl.zeros((BLOCK_V, DOT_M), tl.float32)
         for block in range(tl.cdiv(K, BLOCK_K * SPLIT_K)):
             kk = (block * SPLIT_K + split) * BLOCK_K + rk
-            aa = tl.load(
-                A + rows[:, None].to(tl.int64) * AM + kk[None, :],
-                (rows[:, None] < M) & (kk[None, :] < K),
-                0.0,
-            )
-            bb = tl.load(
-                B + v[:, None].to(tl.int64) * BN + kk[None, :],
-                (v[:, None] < N) & (kk[None, :] < K),
-                0.0,
-            )
-            acc = tl.dot(bb, tl.trans(aa), acc)
+            if TRANSPOSE:
+                aa = tl.load(
+                    A + v[:, None].to(tl.int64) * AM + kk[None, :],
+                    (v[:, None] < M) & (kk[None, :] < K),
+                    0.0,
+                )
+                bb = tl.load(
+                    B + rows[:, None].to(tl.int64) * BN + kk[None, :],
+                    (rows[:, None] < N) & (kk[None, :] < K),
+                    0.0,
+                )
+                acc = tl.dot(aa, tl.trans(bb), acc)
+            else:
+                aa = tl.load(
+                    A + rows[:, None].to(tl.int64) * AM + kk[None, :],
+                    (rows[:, None] < M) & (kk[None, :] < K),
+                    0.0,
+                )
+                bb = tl.load(
+                    B + v[:, None].to(tl.int64) * BN + kk[None, :],
+                    (v[:, None] < N) & (kk[None, :] < K),
+                    0.0,
+                )
+                acc = tl.dot(bb, tl.trans(aa), acc)
         value = acc
-        rm, rn = rows[None, :], v[:, None]
+        if TRANSPOSE:
+            rm, rn = v[:, None], rows[None, :]
+        else:
+            rm, rn = rows[None, :], v[:, None]
     else:
         acc = tl.zeros((BLOCK_V, BLOCK_K), tl.float32)
         for block in range(tl.cdiv(K, BLOCK_K * SPLIT_K)):
@@ -995,6 +1315,8 @@ def _select_split_k(m, n, k, descriptor):
     if descriptor and m in (496, 512) and n == 256 and k == 2048:
         # Two descriptor partitions beat the WS setup even with FP32 reduction.
         return 2
+    if descriptor and m == 120 and n == 256 and k == 4096:
+        return 1
     if descriptor and 32 <= m < 128 and 512 < n <= 2048 and 4096 <= k < 8192:
         # Two K partitions shorten long TME loops without large reductions.
         return 2
@@ -1030,22 +1352,15 @@ _SKINNY_CONFIGS = {
     (1, 64, 4096): (False, 1, 4096, 16, 16, 1),
     (1, 512, 4096): (False, 2, 4096, 8, 16, 1),
     (1, 4096, 1024): (True, 64, 256, 8, 32, 1),
+    (1, 8192, 1024): (True, 64, 256, 4, 32, 1),
     (2, 64, 4096): (False, 1, 4096, 16, 16, 1),
     (2, 512, 4096): (False, 2, 4096, 4, 16, 1),
     (2, 4096, 1024): (True, 64, 256, 8, 32, 1),
-    (2, 1536, 4096): (True, 64, 256, 8, 32, 4),
+    (2, 1536, 4096): (True, 64, 512, 8, 32, 2),
     (4, 16160, 7168): (True, 64, 256, 4, 16, 1),
     (4, 248320, 2048): (True, 128, 256, 8, 16, 1),
     (8, 16160, 7168): (True, 64, 256, 4, 16, 1),
     (8, 248320, 2048): (True, 128, 256, 8, 16, 1),
-}
-
-
-# Block V, block K, physical dot M, pipe stages, consumer warps.
-# The 16-row mixed-load pipeline can deadlock after repeated launches on MP31.
-# Keep those shapes on the masked FP8 kernel until its barrier lowering is fixed.
-_SKINNY_TME_CONFIGS = {
-    (8, 20480, 7168): (64, 256, 32, 2, 8),
 }
 
 
@@ -1063,19 +1378,12 @@ def _supports_tme_layout(a, b):
 def _finish_split_k(partial, out, bias, sr, split, epilogue):
     if split > 1:
         m, n = out.shape
-        _reduce_split_k[(triton.cdiv(m * n, 512),)](
-            partial,
-            out,
-            bias,
-            sr,
-            m,
-            n,
-            out.stride(0),
-            out.stride(1),
-            SPLIT_K=split,
-            BLOCK=512,
-            **epilogue,
-            num_warps=4,
+        _launch_prepared(
+            _reduce_split_k,
+            (triton.cdiv(m * n, 512),),
+            (partial, out, bias, sr, m, n, out.stride(0), out.stride(1)),
+            dict(SPLIT_K=split, BLOCK=512, **epilogue, num_warps=4),
+            tensors=4,
         )
     return out
 
@@ -1083,8 +1391,29 @@ def _finish_split_k(partial, out, bias, sr, split, epilogue):
 def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     m, k = a.shape
     n = b.shape[1]
-    is_transposed_ws = m == 1 and (n, k) in ((4096, 1024), (8192, 1024), (1536, 4096))
-    is_narrow_ws = (16 <= m <= 128 and n == 16 and k == 2048) or (
+    # Avoid observed repeated-Graph faults in these short-WS families only.
+    prefer_masked_dot = (
+        (
+            (1 <= m <= 128 and n >= 32768 and k == 2048)
+            or (1 <= m < 128 and n >= 8192 and k == 7168)
+            or (m == 112 and n == 7168 and k == 2304)
+            or (m == 64 and n == 9216 and k == 2048)
+            or (m == 64 and n == 16160 and k == 4096)
+        )
+        and _HAS_WS
+        and _supports_tme_layout(a, b)
+        and sa_stride == sb_stride == 0
+        and bias is None
+        and sr is None
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+    )
+    is_transposed_ws = (
+        (m <= 8 and n >= 1024 and k >= 1024 and not (n == 1024 and k == 2048))
+        or (m <= 32 and n >= 32768 and k == 2048)
+        or (m < 64 and n >= 8192 and k >= 4096)
+    )
+    is_narrow_ws = (m >= 1 and n == 16 and k in (2048, 4096)) or (
         64 <= n <= 512
         and (
             (128 <= m <= 1024 and k in (2048, 4096)) or (16 <= m <= 1024 and k == 7168)
@@ -1093,34 +1422,479 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     is_short_ws = (16 <= m < 128 and n >= 64 and 2048 <= k <= 4096) or (
         m <= 2 and n == 1536 and k == 4096
     )
+    is_short_k_dot = (m <= 2048 and n >= 1024 and k == 128) or (
+        m <= 128 and n >= 1024 and k == 256
+    )
+    is_shallow_ws = n >= 1024 and (
+        (16 <= m <= 128 and 256 < k <= 1024) or (16 <= m < 64 and 1024 < k < 2048)
+    )
+    is_tiny_grid_ws = 2 <= m < 16 and 64 <= n <= 1536 and k in (2048, 4096, 7168)
+    is_single_k_ws = 1 <= m <= 8 and n == 1024 and k == 2048
+    is_wide_ws = (64 <= m < 128 and n >= 4096 and 2048 <= k <= 4096) or (
+        32 < m < 64 and n >= 32768 and k == 2048
+    )
+    is_long_k_ws = 16 <= m <= 128 and n >= 1024 and k >= 6144
+    is_medium_grid_ws = 128 <= m <= 1024 and n == 1024 and k == 2048
+    is_tall_narrow_ws = m >= 1024 and 64 <= n <= 128 and k in (2048, 4096)
+    is_small_long_ws = 16 <= m <= 256 and 64 <= n <= 512 and k in (2048, 4096, 7168)
+    is_mid_k_ws = 64 <= m <= 256 and 1024 <= n <= 4096 and k == 1536
+    is_persistent_ws = (
+        (m >= 4096 and n >= 512 and 256 <= k <= 1024)
+        or (m >= 8192 and n >= 1024 and k == 1536)
+        or (128 < m <= 256 and n == 8192 and k == 1536)
+        or (m >= 8192 and n == 2048 and k == 128)
+        or (m, n, k)
+        in (
+            (16384, 1024, 2048),
+            (3080, 7168, 256),
+            (3076, 7168, 256),
+            (3076, 4096, 256),
+        )
+    )
+    family_config = None
+    if (m, n, k) == (64, 7168, 1024):
+        # A wider N tile uses the available parallelism of this shallow-K row.
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif (m, n, k) == (16, 4096, 1024):
+        family_config = (32, 128, 256, 4, 3, 1, False)
+    elif k == 1024 and n == 4096 and m == 100:
+        family_config = (64, 128, 256, 8, 2, 2, False)
+    elif k == 1024 and n == 8192 and m == 100:
+        family_config = (128, 256, 128, 8, 3, 1, False)
+    elif k == 1024 and n == 7168 and 128 < m <= 256:
+        family_config = (128, 256, 128, 8, 3, 2, False)
+    elif k == 1024 and n == 7168 and 256 < m <= 512:
+        family_config = (256, 256, 128, 16, 3, 1, False)
+    elif k == 1024 and n == 4096 and m == 56:
+        family_config = (64, 64, 256, 4, 3, 1, False)
+    elif (m, n, k) == (92, 4096, 1024):
+        family_config = (32, 64, 256, 4, 3, 1, False)
+    elif k == 1024 and n == 4096 and m == 352:
+        family_config = (128, 256, 128, 8, 3, 2, False)
+    elif k == 1024 and n == 4096 and 128 < m <= 256:
+        family_config = (128, 256, 128, 8, 3, 2, False)
+    elif k == 1024 and n == 4096 and 256 < m <= 512:
+        if m <= 384:
+            family_config = (128, 256, 128, 8, 3, 2, False)
+        else:
+            family_config = (256, 256, 64, 16, 3, 1, False)
+    elif (m, n, k) == (4, 256, 2048):
+        # Transpose the tiny M output to expose more TME CTAs on this grid.
+        family_config = (32, 32, 512, 4, 3, 1, True)
+    elif k == 2048 and n == 256 and m in (2, 24):
+        family_config = (32, 32, 512, 4, 3, 1, False)
+    elif k == 2048 and n == 256 and m == 40:
+        family_config = (32, 64, 512, 4, 3, 1, False)
+    elif k == 2048 and n == 256 and m == 96:
+        family_config = (64, 32, 512, 4, 3, 1, False)
+    elif k == 7168 and n == 512 and m == 8:
+        family_config = (32, 32, 512, 4, 3, 1, False)
+    elif k == 128 and n == 2048 and m == 40:
+        family_config = (32, 64, 128, 4, 2, 1, False)
+    elif k == 2048 and n == 16 and m == 368:
+        family_config = (32, 32, 512, 4, 3, 1, False)
+    elif k == 2304 and n == 7168 and m == 4:
+        family_config = (32, 128, 256, 4, 2, 1, False)
+    elif k == 4096 and n == 256 and m == 120:
+        family_config = (32, 64, 512, 4, 3, 1, False)
+    elif (m, n, k) == (4, 2048, 4096):
+        # A compact transposed tile fills the short-M output wave.
+        family_config = (32, 32, 512, 4, 3, 1, True)
+    elif (m, n, k) == (8, 512, 4096):
+        family_config = (32, 64, 512, 4, 3, 1, False)
+    elif k == 4096 and n == 512 and m <= 16:
+        family_config = (32, 32, 512, 4, 3, 1, False)
+    elif k == 4096 and n == 512 and m == 120:
+        family_config = (32, 32, 512, 4, 3, 2, True)
+    elif k == 4096 and n == 512 and m == 240:
+        family_config = (64, 16, 256, 4, 3, 1, True)
+    elif k == 4096 and n == 256 and m == 208:
+        family_config = (64, 32, 512, 4, 3, 1, True)
+    elif (m, n, k) == (272, 2048, 1024):
+        # The 128x128 tile removes the launch overhead that dominates this grid.
+        family_config = (128, 128, 128, 8, 3, 2, False)
+    elif (m, n, k) == (168, 7168, 2048):
+        # A 128x256 output tile cuts the wide-N descriptor launch overhead.
+        family_config = (128, 256, 128, 8, 3, 2, False)
+    elif k == 2048 and n == 1024 and m == 432:
+        family_config = (64, 128, 128, 4, 2, 1, False)
+    elif k == 7168 and m == 64 and n >= 8192:
+        family_config = (128, 64, 128, 4, 4, 1, True)
+    elif k == 7168 and 64 < m <= 128 and n >= 8192:
+        family_config = (128, 128, 128, 8, 3, 4, False)
+    elif k == 2048 and n == 1024 and 416 <= m <= 512:
+        if m in (416, 432, 448, 512):
+            family_config = (128, 128, 128, 4, 2, 2, False)
+        else:
+            family_config = (64, 256, 128, 8, 3, 2, False)
+    elif k == 4096 and n == 2560 and 128 < m <= 256:
+        # A wider M tile improves occupancy and cuts the long-K loop on this grid.
+        family_config = (128, 128, 256, 8, 3, 2, False)
+    elif k == 2048 and n == 2560 and m == 184:
+        # A 256-K reduction tile avoids the short tile loop overhead.
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif k == 2048 and n == 2560 and 128 < m <= 256:
+        if m <= 192:
+            family_config = (128, 128, 128, 4, 2, 2, False)
+        else:
+            family_config = (64, 256, 256, 8, 2, 2, False)
+    elif k == 2048 and n == 16 and m >= 1024:
+        family_config = (32, 128, 256, 8, 3, 2, True)
+    elif k == 7168 and n == 128 and m > 2048:
+        family_config = (64, 128, 256, 8, 3, 2, True)
+    elif (m, n, k) == (24, 3072, 1536):
+        family_config = (64, 64, 256, 4, 3, 1, False)
+    elif k == 1536 and n == 3072 and m == 224:
+        # Two pipeline stages avoid the long-loop barrier stall on this grid.
+        family_config = (128, 128, 128, 8, 3, 2, False)
+    elif k == 1536 and n == 3072 and m == 256:
+        family_config = (128, 128, 128, 8, 3, 2, False)
+    elif k == 1536 and n == 8192 and 64 <= m <= 128:
+        # A 64x128 output tile improves the long-M wave across decode rows.
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif k == 1536 and n == 1536 and 16 <= m <= 64:
+        family_config = (64, 32, 512, 4, 3, 1, False)
+    elif 16 <= m <= 64 and 2048 <= n <= 3072 and (k == 4096 or (k == 2048 and m > 32)):
+        family_config = (64, 64, 256, 4, 3, 1, True)
+    elif k == 2048 and n == 9216 and 32 < m <= 64:
+        family_config = (32, 64, 256, 4, 3, 1, True)
+    elif k == 2048 and 32 < m <= 64 and 4096 <= n <= 16384:
+        # A sparse second wave favors two resident compact CTAs per SM.
+        if 7680 < n <= 11520:
+            family_config = (64, 64, 256, 4, 3, 1, True)
+        else:
+            family_config = (64, 128, 256, 8, 3, 2, False)
+    elif k == 512 and m <= 32 and n >= 1024:
+        family_config = (64, 32, 256, 4, 2, 1, True)
+    elif k == 256 and 128 < m <= 2048 and n >= 1024:
+        family_config = (
+            (128, 64, 256, 8, 1, 2, False)
+            if (m, n) == (512, 7168)
+            else (64, 128, 256, 8, 1, 2, False)
+        )
+    elif (m, n, k) == (48, 2048, 512):
+        # A 32x64 tile avoids wasting a full 64-row tile on this short-M grid.
+        family_config = (32, 64, 256, 4, 2, 1, False)
+    elif k == 512 and 32 < m <= 128 and n >= 1024:
+        family_config = (64, 64, 256, 4, 2, 1, False)
+    elif k == 512 and n == 2048 and m == 464:
+        family_config = (256, 128, 128, 16, 3, 4, False)
+    elif k == 512 and n == 2048 and m == 496:
+        family_config = (128, 256, 128, 8, 3, 4, False)
+    elif (m, n, k) == (1036, 2048, 512):
+        family_config = (128, 128, 128, 8, 3, 2, False)
+    elif k == 512 and 128 < m <= 512 and n >= 1024:
+        family_config = (64, 128, 512, 8, 1, 2, False)
+    elif (m, n, k) == (214, 8192, 1024):
+        # A 256x256 output tile cuts launch work for this moderate-M wide-N case.
+        family_config = (256, 256, 64, 16, 4, 4, False)
+    elif k == 1024 and 128 < m <= 1024 and n >= 4096:
+        # Fill a single SM wave before increasing output reuse per CTA.
+        sms = torch_device_fn.get_device_properties(a.device).multi_processor_count
+        small_tiles = triton.cdiv(m, 128) * triton.cdiv(n, 256)
+        large_tiles = triton.cdiv(m, 256) * triton.cdiv(n, 256)
+        if small_tiles <= sms or (large_tiles > sms and small_tiles <= 2 * sms):
+            family_config = (128, 256, 128, 8, 3, 2, False)
+        else:
+            family_config = (256, 256, 64, 16, 4, 4, False)
+    elif k == 2304 and 128 < m <= 256 and n >= 4096:
+        family_config = (128, 256, 128, 8, 3, 2, False)
+    elif (
+        (k == 2304 and 256 < m <= 512 and n >= 4096)
+        or (k == 1536 and n == 3072 and 256 < m <= 512)
+        or (k == 1536 and n == 8192 and 384 < m <= 512)
+    ):
+        family_config = (256, 128, 256, 16, 2, 2, False)
+    elif k == 1536 and 128 < m <= 256 and n == 1536:
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif (m, n, k) == (248, 3072, 2048):
+        # Two pipeline stages cut barrier overhead on this medium-M long-K grid.
+        family_config = (128, 128, 256, 8, 2, 2, False)
+    elif k == 2048 and 128 < m <= 256 and 3072 <= n < 4096:
+        family_config = (128, 128, 256, 8, 3, 2, False)
+    elif 256 < m <= 512 and (
+        (n == 64 and k in (2048, 7168)) or (n == 256 and k in (4096, 7168))
+    ):
+        family_config = (32, 64, 256, 4, 3, 1, False)
+    elif k == 4096 and n == 512 and 1024 <= m <= 2048:
+        family_config = (128, 128, 128, 8, 3, 2, False)
+    elif k == 4096 and n == 512 and 256 < m <= 512:
+        if 448 < m <= 480:
+            family_config = (32, 64, 256, 4, 3, 1, False)
+        else:
+            family_config = (64, 64, 256, 8, 3, 2, True)
+    elif k == 2048 and n == 256 and 1024 < m <= 2048:
+        family_config = (128, 64, 512, 4, 2, 1, False)
+    elif (m, n, k) == (136, 256, 7168):
+        # A smaller transposed M tile creates more CTAs for this narrow output.
+        family_config = (16, 64, 512, 4, 3, 1, True)
+    elif k == 7168 and n == 256 and 64 <= m <= 96:
+        # A transposed 32x64 tile gives the short output grid enough reuse.
+        family_config = (32, 64, 512, 4, 3, 1, True)
+    elif k == 7168 and n == 384 and 256 <= m <= 512:
+        # Small M tiles fill the narrow output grid; the two-consumer ordering
+        # and pipeline depth are selected by the measured M sub-family.
+        if m <= 312:
+            family_config = (32, 64, 256, 4, 4, 2, True)
+        elif m <= 320:
+            family_config = (32, 64, 256, 4, 4, 2, False)
+        elif m <= 344:
+            family_config = (64, 64, 256, 4, 4, 2, True)
+        elif m <= 352:
+            family_config = (64, 64, 256, 4, 5, 2, False)
+        elif m <= 472:
+            family_config = (64, 64, 256, 4, 5, 2, True)
+        elif m <= 488:
+            family_config = (64, 64, 256, 4, 4, 2, True)
+        else:
+            family_config = (64, 64, 256, 4, 4, 2, False)
+    elif k == 7168 and n == 512 and 200 <= m < 256:
+        # The smaller M wave favors one consumer group with a three-stage pipe.
+        family_config = (64, 64, 256, 4, 3, 1, True)
+    elif k == 7168 and n == 512 and 256 <= m <= 448:
+        if 256 < m <= 416:
+            # Four stages hide long-K TME latency for the larger mid-M wave.
+            family_config = (64, 64, 256, 4, 4, 2, True)
+        else:
+            family_config = (64, 64, 256, 4, 3, 1, True)
+    elif (m, n, k) == (136, 512, 7168):
+        # Preserve the compact transposed tile that wins the M=136 long-K narrow-N row.
+        family_config = (32, 64, 512, 4, 3, 1, True)
+    elif k >= 6144 and 128 < m <= 256 and 1024 <= n <= 4096:
+        family_config = (128, 128, 128, 8, 3, 2, False)
+    elif 8 < m < 16 and n >= 1024 and k == 1024:
+        family_config = (64, 32, 256, 4, 2, 1, True)
+    elif 16 <= m < 64 and 1024 <= n <= 8192 and k == 1536:
+        family_config = (64, 64, 256, 4, 3, 1, False)
+    elif k == 7168 and 16 <= m <= 64 and 1024 <= n < 8192:
+        family_config = (
+            (64, 64, 256, 4, 3, 1, True)
+            if n <= 4096
+            else (64, 128, 256, 8, 3, 2, False)
+        )
+    elif 16 <= m <= 32 and 1024 <= n <= 4096 and k >= 6144:
+        family_config = (64, 64, 256, 4, 3, 1, True)
+    elif 32 < m < 64 and 1024 <= n <= 4096 and k >= 6144:
+        family_config = (64, 64, 256, 4, 4, 1, False)
+    elif 256 < m <= 512 and 1024 <= n <= 2048 and k == 1536:
+        family_config = (128, 128, 128, 8, 4, 2, False)
+    elif (m, n, k) == (136, 256, 2048):
+        # A wider transposed row tile reduces the short-grid launch cost.
+        family_config = (64, 32, 512, 4, 3, 1, True)
+    elif (
+        128 < m <= 256
+        and 64 <= n <= 256
+        and (k in (2048, 4096) or (k == 7168 and m <= 192))
+    ):
+        family_config = (32, 32, 512, 4, 3, 1, True)
+    elif (m, n, k) == (128, 256, 4096):
+        family_config = (32, 32, 1024, 4, 3, 1, True)
+    elif (m, n, k) == (112, 256, 2048):
+        # A compact non-transposed tile avoids the split-K launch penalty at this M.
+        family_config = (32, 32, 256, 4, 3, 1, False)
+    elif k == 2048 and n == 256 and 64 <= m <= 1024:
+        family_config = (32, 64, 512, 4, 3, 1, False)
+    elif (m, n, k) == (16384, 64, 7168):
+        family_config = (64, 64, 256, 4, 3, 1, False)
+    elif k == 7168 and n == 64 and m >= 1024:
+        family_config = (32, 64, 512, 4, 3, 1, False)
+    elif k == 7168 and n == 128 and 256 < m < 2048:
+        family_config = (
+            (32, 32, 512, 4, 3, 1, True) if m <= 512 else (64, 64, 256, 4, 3, 1, True)
+        )
+    elif k == 7168 and n == 128 and m >= 2048:
+        family_config = (128, 64, 256, 8, 3, 2, True)
+    elif k == 7168 and n == 512 and 384 <= m <= 1024:
+        family_config = (128, 64, 256, 8, 3, 2, True)
+    elif (m, n, k) == (16384, 256, 7168):
+        # Let the general workspace selector schedule this tall long-K grid.
+        family_config = None
+    elif k == 7168 and n == 256 and 256 <= m < 384:
+        family_config = (32, 64, 512, 4, 3, 1, False)
+    elif k == 4096 and 16 <= m <= 64 and 1024 <= n <= 2048:
+        family_config = (64, 32, 512, 4, 3, 1, False)
+    elif k == 4096 and n == 1536 and 64 < m <= 128:
+        family_config = (64, 64, 512, 4, 3, 1, False)
+    elif k in (2048, 4096) and 64 < m <= 128 and 1024 <= n < 4096:
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif k == 1024 and n == 2048 and m == 320:
+        family_config = (128, 128, 128, 8, 3, 2, False)
+    elif k == 1024 and n == 2048 and m == 136:
+        family_config = (64, 64, 256, 4, 3, 1, True)
+    elif k == 1024 and n == 2048 and m == 288:
+        family_config = (64, 128, 256, 8, 2, 2, False)
+    elif k == 1024 and 64 < m <= 128 and 1024 <= n <= 2048:
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif (m, n, k) == (112, 4096, 1024):
+        # More CTAs improve occupancy on this short-M wide-N row.
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif k == 1024 and 64 < m <= 128 and n >= 4096:
+        family_config = (128, 128, 256, 8, 3, 2, False)
+    elif k == 2304 and 16 <= m <= 128 and n >= 1024:
+        family_config = (64, 128, 256, 8, 3, 2, False)
+    elif k == 7168 and n == 4608 and 64 <= m <= 128:
+        # Transposing the short M dimension coalesces the N=4608 output wave.
+        family_config = (128, 128, 128, 8, 3, 1, True)
+    elif k >= 6144 and 64 <= m <= 128 and 4096 <= n < 8192:
+        family_config = (128, 128, 128, 4, 4, 2, False)
+    is_transposed_ws = (
+        is_transposed_ws
+        or (is_tall_narrow_ws and m > 2048)
+        or is_small_long_ws
+        or (is_mid_k_ws and m <= 128)
+    )
+    is_narrow_ws = is_narrow_ws or is_tall_narrow_ws
+    if family_config is not None:
+        is_transposed_ws = family_config[-1]
     if (
         _HAS_WS
-        and (is_transposed_ws or is_short_ws or is_narrow_ws)
-        and _supports_tme_layout(a, b)
+        and not prefer_masked_dot
+        and (
+            is_transposed_ws
+            or is_short_ws
+            or is_narrow_ws
+            or is_shallow_ws
+            or is_tiny_grid_ws
+            or is_medium_grid_ws
+            or is_wide_ws
+            or is_single_k_ws
+            or is_long_k_ws
+            or is_mid_k_ws
+            or is_persistent_ws
+            or family_config is not None
+        )
+        and (_supports_tme_layout(a, b) or (m >= 8192 and n == 2048 and k == 128))
         and sa_stride == sb_stride == 0
         and bias is None
         and sr is None
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
     ):
+        if is_persistent_ws:
+            # Reuse TME buffers across output tiles; four slots avoid the
+            # repeated-launch barrier failure seen with three-slot tiles.
+            if (m, n, k) == (16384, 1024, 2048):
+                # A 128x256 persistent tile clears the long-M K=2048 row better.
+                bm, bn, bk = 128, 256, 64
+                persistent_config = (1, 16, 4, 4, 4)
+            elif n == 8192 and k == 1536 and m in (144, 216):
+                # These two row counts favor fewer, wider persistent output tiles.
+                bm, bn, bk = 256, 256, 128
+                persistent_config = (1, 16, 4, 3, 2)
+            elif n == 8192 and k == 1536 and 128 < m <= 256:
+                # Reuse long-K tiles across the wide output; this beats short_ws
+                # for the moderate-M family while keeping a full SM wave.
+                bm, bn, bk = 128, 128, 128
+                persistent_config = (1, 8, 4, 3, 2)
+            elif m >= 8192 and n == 2048 and k == 128:
+                # Shallow-K tall rows favor wide persistent N tiles.
+                bm, bn, bk = 128, 256, 64
+                persistent_config = (1, 16, 4, 4, 4)
+            elif (m, n, k) == (3080, 7168, 256):
+                bm, bn, bk = 256, 128, 128
+                persistent_config = (1, 16, 4, 4, 4)
+            elif (m, n, k) == (3076, 7168, 256):
+                bm, bn, bk = 128, 256, 128
+                persistent_config = (1, 16, 4, 4, 4)
+            elif (m, n, k) == (3076, 4096, 256):
+                bm, bn, bk = 256, 128, 128
+                persistent_config = (1, 16, 4, 4, 4)
+            else:
+                bm, bn, bk = 256, 256, 64
+                persistent_config = (1, 16, 4, 4, 4)
+            sms = torch_device_fn.get_device_properties(a.device).multi_processor_count
+            aa = TensorDescriptor(a, [m, k], list(a.stride()), [bm, bk])
+            bb = TensorDescriptor(b, [n, k], [b.stride(1), b.stride(0)], [bn, bk])
+            _launch_ws_tuned(
+                persistent_fp8_kernel,
+                (min(sms, triton.cdiv(m, bm) * triton.cdiv(n, bn)),),
+                (aa, bb, out, sa, sb, m, n, k, bm, bn, bk, *persistent_config, sms),
+                fixed_config={"num_warps": persistent_config[1], "num_stages": 1},
+            )
+            return out
         # A single pipelined launch avoids split-K's inter-kernel dispatch gap.
+        consumer_warps, pipe_stages, group_m = 4, 2, 1
         if is_transposed_ws:
-            if k == 4096:
+            if n >= 32768 and k == 2048:
+                pipe_stages = 3
+            if is_small_long_ws:
+                bm, bn, bk = 32, 32 if m <= 128 else 64, 512
+                pipe_stages = 3
+            elif is_mid_k_ws:
+                bm, bn, bk = 64, 64, 256
+                pipe_stages = 3
+            elif m < 64 and n >= 8192 and k >= 4096:
+                bm, bn, bk = 128, 64, 128
+                pipe_stages = 4
+            elif is_tall_narrow_ws:
+                bm, bn, bk = 64, 128, 256
+                consumer_warps, pipe_stages, group_m = 8, 3, 2
+            elif m == 1 and n == 1536 and k == 4096:
                 bm, bn, bk = 16, 64, 512
-            elif n == 8192:
+            elif m == 1 and n == 8192 and k == 1024:
                 bm, bn, bk = 32, 32, 256
             else:
                 bm, bn, bk = 64, 32, 256
+            if family_config is not None:
+                bm, bn, bk, consumer_warps, pipe_stages, group_m = family_config[:6]
             rows, cols = n, m
             aa = TensorDescriptor(b, [n, k], [b.stride(1), 1], [bm, bk])
             bb = TensorDescriptor(a, [m, k], list(a.stride()), [bn, bk])
         else:
-            if is_narrow_ws:
+            if is_mid_k_ws:
+                bm, bn, bk = 128, 128, 128
+                consumer_warps, pipe_stages, group_m = 8, 4, 2
+            elif is_single_k_ws:
+                # Keep each TME copy within the 64-KiB barrier transaction limit.
+                bm, bn, bk = 16, 64, 1024
+            elif is_wide_ws:
+                if m >= 64 and n >= 8192 and k == 2048:
+                    bm, bn, bk = 128, 256, 128
+                    consumer_warps, pipe_stages, group_m = 16, 3, 4
+                else:
+                    bm, bn, bk = 64, 128, 256
+                    consumer_warps, pipe_stages, group_m = 8, 3, 2
+            elif is_long_k_ws:
+                if m >= 64 and 4096 <= n < 8192:
+                    bm, bn, bk = 128, 128, 128
+                    consumer_warps, pipe_stages, group_m = 8, 4, 2
+                elif m >= 64 and 1024 <= n < 4096:
+                    bm, bn, bk = 64, 128, 256
+                    consumer_warps, pipe_stages, group_m = 8, 3, 2
+                elif m >= 64 and n >= 4096:
+                    bm, bn, bk = 128, 256, 128
+                    consumer_warps, pipe_stages, group_m = 16, 3, 4
+                else:
+                    bm, bn, bk = 32, 64, 512
+            elif is_shallow_ws:
+                if k <= 512:
+                    bm, bn, bk = 16, 64, 512
+                    pipe_stages = 1
+                elif k <= 1024:
+                    bm, bn, bk = 64, 64, 256
+                else:
+                    bm, bn, bk = 32, 32, 512
+            elif is_tiny_grid_ws:
+                bm, bn, bk = (32, 32, 1024) if k >= 4096 else (16, 64, 512)
+            elif is_medium_grid_ws:
+                bm, bn, bk = (128, 64, 256) if m < 256 else (64, 128, 256)
+                consumer_warps, pipe_stages, group_m = 8, 3, 2
+            elif is_tall_narrow_ws:
+                bm, bn, bk = 32, 64, 512
+            elif is_narrow_ws:
                 # Small-N grids need more independent tiles than the dense
                 # autotune space provides, including the M=128 split-K boundary.
                 if n == 16:
                     # A compact tile keeps the narrow grid in a single launch.
-                    bm, bn, bk = 32, 32, 512
+                    if m <= 128:
+                        bm, bn, bk = 32, 32, 512
+                    elif k == 2048:
+                        bm, bn, bk = 16, 64, 512
+                    else:
+                        bm, bn, bk = 32, 32, 1024
+                elif k == 4096 and m >= 256 and n >= 256:
+                    bm, bn, bk = 64, 64, 512
+                    consumer_warps = 8
                 elif k == 2048:
                     bm, bn, bk = 64, 64, 512
                 elif m >= 512 or (k == 4096 and m >= 256):
@@ -1138,48 +1912,34 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
                     bm, bn, bk = 32, 32, 512
             else:
                 bm, bn, bk = 32, 64, 256
+            if family_config is not None:
+                bm, bn, bk, consumer_warps, pipe_stages, group_m = family_config[:6]
             rows, cols = m, n
             aa = TensorDescriptor(a, [m, k], list(a.stride()), [bm, bk])
             bb = TensorDescriptor(b, [n, k], [b.stride(1), b.stride(0)], [bn, bk])
         _launch_ws_tuned(
             short_ws_kernel,
             (triton.cdiv(rows, bm) * triton.cdiv(cols, bn),),
-            (aa, bb, out, sa, sb, rows, cols, k, bm, bn, bk, 1, 4, 4, 2, 1),
-            fixed_config={"num_warps": 4, "num_stages": 1},
-        )
-        return out
-    tme_config = _SKINNY_TME_CONFIGS.get((m, n, k))
-    if (
-        tme_config is not None
-        and _HAS_WS
-        and _supports_tme_layout(a, b)
-        and sa_stride == sb_stride == 0
-        and bias is None
-        and sr is None
-        and out.dtype == torch.bfloat16
-        and out.is_contiguous()
-    ):
-        bv, bk, dm, stages, warps = tme_config
-        bb = TensorDescriptor(b, [n, k], [b.stride(1), 1], [bv, bk])
-        # Only B uses asynchronous TME; the tiny A tile is explicitly padded.
-        _skinny_tme_kernel[(triton.cdiv(n, bv),)](
-            a,
-            bb,
-            out,
-            sa,
-            sb,
-            m,
-            n,
-            k,
-            a.stride(0),
-            bv,
-            bk,
-            dm,
-            stages,
-            warps,
-            num_warps=warps,
-            num_stages=1,
-            enable_backend_opt=True,
+            (
+                aa,
+                bb,
+                out,
+                sa,
+                sb,
+                rows,
+                cols,
+                k,
+                bm,
+                bn,
+                bk,
+                1,
+                consumer_warps,
+                4,
+                pipe_stages,
+                group_m,
+                is_transposed_ws,
+            ),
+            fixed_config={"num_warps": consumer_warps, "num_stages": 1},
         )
         return out
     epilogue = dict(
@@ -1189,12 +1949,22 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         SR_STRIDE=sr_stride,
     )
     native_dot = (
-        m <= 2
-        and 1024 <= n <= 8192
-        and 256 <= k <= 2048
-        and (m == 2 or (n > 4096 and k > 512))
+        prefer_masked_dot
+        or is_short_k_dot
+        or (n == 1 and ((m >= 1024 and k == 2048) or (m >= 2048 and k == 4096)))
+        or (2 <= n <= 4 and m >= 16 and k >= 256)
+        or (
+            m <= 2
+            and 1024 <= n <= 8192
+            and 256 <= k <= 2048
+            and (m == 2 or (n > 4096 and k > 512))
+        )
     )
     config = _SKINNY_CONFIGS.get((m, n, k))
+    if prefer_masked_dot:
+        # Use one native-FP8 squad, including odd and tail row counts.
+        # Preserve FP32 scaling without a TME pipe or split-K workspace.
+        config = (True, 128, 256, 4, 16, 1) if m <= 16 else (True, 64, 256, 4, 32, 1)
     if config is not None:
         native_dot = config[0]
     if (
@@ -1205,7 +1975,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
             or (m <= 2 and n <= 4)
             or (m == 1 and n <= 4096)
         )
-        and k >= 256
+        and (k >= 256 or is_short_k_dot)
         and a.dtype == b.dtype == torch.float8_e4m3fn
         and a.stride(1) == b.stride(0) == 1
     ):
@@ -1215,17 +1985,34 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         warps = 4
         stages = 1
         dot_m = 16 if k <= 512 else 32
-        if config is not None:
+        if is_short_k_dot:
+            bv, bk = 64, k
+            dot_m = min(32 if k == 256 else 64, max(16, triton.next_power_of_2(m)))
+        elif native_dot and n == 1:
+            bv, bk, dot_m = 64, 512, 16
+        elif native_dot and n <= 4:
+            bv, bk, dot_m = 64, 256, 16
+            split = min(8, max(1, triton.cdiv(k, 4096)))
+        elif config is not None:
             native_dot, bv, bk, warps, dot_m, split = config
         elif native_dot:
-            bv, bk = (64 if k <= 512 else 32), 256
-            stages = 3 if k <= 512 else 1
+            # A full short-K tile removes the redundant software-pipeline stages.
+            bv, bk = (64, 512) if k <= 512 else (32, 256)
         elif m == 1 and 64 <= n <= 512 and 2048 <= k <= 4096:
             # A full-K reduction avoids the partial buffer and second launch.
             bv, bk = (1 if n < 256 else 4), triton.next_power_of_2(k)
             warps = 4 if n < 256 else 8
+        elif m == 1 and 64 <= n <= 512 and k == 7168:
+            # Register reductions avoid both the split workspace and second launch.
+            bv, bk, warps = (1, 4096, 16) if n <= 128 else (2, 4096, 8)
         elif m == 1 and n >= 1024 and k <= 1024:
             bv, bk, warps = 16, min(256, max(128, k // 2)), 8
+        elif n == 1 and k <= 4096:
+            bv, bk = 1, 1024
+            if m >= 2048 and k == 2048:
+                bv, bk = (8, 2048) if m <= 8192 else (4, 1024)
+            elif m >= 1024 and k == 4096:
+                bv, bk, warps = 4, 1024, 8
         elif m * n <= 128:
             bv, bk = 1, 1024 if k >= 8192 else 512
             split = min(16, max(1, triton.cdiv(k, bk)))
@@ -1244,34 +2031,53 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
             else out
         )
         transpose = n <= 4
-        outer = 1 if native_dot else (n if transpose else m)
-        _gemv_fp8[(triton.cdiv(m if transpose else n, bv), outer, split)](
-            a,
-            b,
-            partial,
-            sa,
-            sb,
-            bias,
-            sr,
-            m,
-            n,
-            k,
-            a.stride(0),
-            b.stride(1),
-            out.stride(0),
-            out.stride(1),
-            sa_stride,
-            sb_stride,
-            **epilogue,
-            TRANSPOSE=transpose,
-            NATIVE_DOT=native_dot,
-            DOT_M=dot_m,
-            BLOCK_V=bv,
-            BLOCK_K=bk,
-            SPLIT_K=split,
-            num_warps=warps,
-            num_stages=stages,
-            **({"enable_backend_opt": True} if native_dot else {}),
+        outer = (
+            triton.cdiv(n if transpose else m, dot_m)
+            if native_dot
+            else (n if transpose else m)
+        )
+        _launch_prepared(
+            _gemv_fp8,
+            (triton.cdiv(m if transpose else n, bv), outer, split),
+            (
+                a,
+                b,
+                partial,
+                sa,
+                sb,
+                bias,
+                sr,
+                m,
+                n,
+                k,
+                a.stride(0),
+                b.stride(1),
+                out.stride(0),
+                out.stride(1),
+                sa_stride,
+                sb_stride,
+            ),
+            dict(
+                **epilogue,
+                TRANSPOSE=transpose,
+                NATIVE_DOT=native_dot,
+                DOT_M=dot_m,
+                BLOCK_V=bv,
+                BLOCK_K=bk,
+                SPLIT_K=split,
+                num_warps=warps,
+                num_stages=stages,
+                **({"enable_backend_opt": True} if native_dot else {}),
+                **(
+                    {"disable_max_ilp_scheduler": True}
+                    if native_dot
+                    and _HAS_WS_SCHEDULER_CONTROL
+                    and (
+                        prefer_masked_dot or (m in (4, 8) and n == 248320 and k == 2048)
+                    )
+                    else {}
+                ),
+            ),
         )
         return _finish_split_k(partial, out, bias, sr, split, epilogue)
     # E5M2 descriptor loads fail S5000 accuracy checks. Masked FP8 loads also
@@ -1298,7 +2104,45 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
                 triton.cdiv(m, meta["BM"]) * triton.cdiv(n, meta["BN"] * meta["NC"]),
             )
 
-        _launch_ws_tuned(ws_multi_kernel, ws_grid, (aa, bb, out, sa, sb, m, n, k))
+        if (m, n, k) == (8214, 512, 4096):
+            # Larger K tiles reduce loop and barrier overhead on this tall row.
+            aa.block_shape = [128, 128]
+            bb.block_shape = [256, 128]
+            fixed_args = (aa, bb, out, sa, sb, m, n, k, 128, 256, 128, 1, 16, 4, 3, 2)
+            _launch_ws_tuned(
+                short_ws_kernel,
+                (130,),
+                fixed_args,
+                fixed_config={"num_warps": 16, "num_stages": 1},
+            )
+        elif (m, n, k) == (2048, 2048, 512):
+            # A 256x128 tile improves math reuse while keeping enough CTAs.
+            aa.block_shape = [256, 128]
+            bb.block_shape = [128, 128]
+            fixed_args = (aa, bb, out, sa, sb, m, n, k, 256, 128, 128, 1, 16, 4, 3, 4)
+            _launch_ws_tuned(
+                short_ws_kernel,
+                (128,),
+                fixed_args,
+                fixed_config={"num_warps": 16, "num_stages": 1},
+            )
+        else:
+            # Generic WS cold trials can fault even below K=2048. Reuse the
+            # existing fixed four-slot persistent kernel for every legal grid
+            # reaching this branch; specialized/fixed routes above stay intact.
+            bm, bn, bk = 256, 256, 64
+            generic_stages = 4
+            if (m, n, k) == (16384, 12288, 2048):
+                bk, generic_stages = 128, 2
+            aa.block_shape = [bm, bk]
+            bb.block_shape = [bn, bk]
+            sms = torch_device_fn.get_device_properties(a.device).multi_processor_count
+            _launch_ws_tuned(
+                persistent_fp8_kernel,
+                (min(sms, triton.cdiv(m, bm) * triton.cdiv(n, bn)),),
+                (aa, bb, out, sa, sb, m, n, k, bm, bn, bk, 1, 16, 4, generic_stages, 4, sms),
+                fixed_config={"num_warps": 16, "num_stages": 1},
+            )
         return out
     if descriptor:
         # The config pre-hook installs the actual tile before every launch.
@@ -1328,7 +2172,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         kernel = kernel.fn.fn
         compiler_options.update(_DEFAULT_CONFIGS[0].all_kwargs())
 
-    kernel[grid](
+    args = (
         aa,
         bb,
         partial,
@@ -1346,6 +2190,8 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         out.stride(0),
         out.stride(1),
         num_sms,
+    )
+    options = dict(
         SPLIT_K=split,
         DESCRIPTOR=descriptor,
         SA_STRIDE=sa_stride,
@@ -1353,6 +2199,10 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         **epilogue,
         **compiler_options,
     )
+    if k == 0:
+        kernel[grid](*args, **options)
+    else:
+        _launch_prepared(kernel, grid, args, options, tuned=True, descriptor=descriptor)
     return _finish_split_k(partial, out, bias, sr, split, epilogue)
 
 
@@ -1373,17 +2223,17 @@ def _scale_stride(scale, x, axis, name):
 
 
 def mm_w8a8_fp8(
-    input,
-    mat2,
-    scale_a,
-    scale_b,
-    bias=None,
-    scale_result=None,
-    out_dtype=None,
-    use_fast_accum=False,
+    input: torch.Tensor,
+    mat2: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    scale_result: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    use_fast_accum: bool = False,
     *,
-    out=None,
-):
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
     """FP8 matmul with the torch._scaled_mm interface on MThreads.
 
     scale_a is scalar, (M,), or (M, 1); scale_b is scalar, (N,), or (1, N).
@@ -1405,17 +2255,17 @@ def mm_w8a8_fp8(
 
 
 def mm_w8a8_fp8_out(
-    input,
-    mat2,
-    scale_a,
-    scale_b,
-    bias=None,
-    scale_result=None,
-    out_dtype=None,
-    use_fast_accum=False,
+    input: torch.Tensor,
+    mat2: torch.Tensor,
+    scale_a: torch.Tensor,
+    scale_b: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    scale_result: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    use_fast_accum: bool = False,
     *,
-    out,
-):
+    out: torch.Tensor,
+) -> torch.Tensor:
     """torch._scaled_mm.out-compatible variant with a reusable output."""
     a, b = input, mat2
     if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:

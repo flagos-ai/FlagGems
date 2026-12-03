@@ -97,6 +97,23 @@ mm_w8a8_fp8_musa_ws_default:
     bk: [64]
     stages: [4]
 
+  - &ws_large_k_default
+    <<: *ws_dense_default
+    bk: [128]
+    stages: [3]
+
+  - &ws_medium_long_k
+    <<: *ws_large_default
+    bm: [128]
+    bn: [64]
+    bk: [512]
+    cw: [8]
+    stages: [2]
+  - &ws_medium_balanced
+    <<: *ws_medium_long_k
+    bn: [128]
+    bk: [256]
+
 # Explicit pipe slots are independent of compiler num_stages (kept at 1).
 # Reuse measured coverage tiles instead of a Cartesian WS search.
 mm_w8a8_fp8_musa_ws:
@@ -104,6 +121,9 @@ mm_w8a8_fp8_musa_ws:
   - *ws_short_m_default
   - *ws_large_default
   - *ws_dense_default
+  - *ws_large_k_default
+  - *ws_medium_long_k
+  - *ws_medium_balanced
 
 mm_w8a8_fp8_musa_default:
   - &small
