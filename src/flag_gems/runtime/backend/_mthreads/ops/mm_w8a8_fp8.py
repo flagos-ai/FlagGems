@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 from collections import OrderedDict
 from copy import deepcopy
 from pathlib import Path
@@ -28,6 +29,7 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.triton_version_utils import HAS_TLE
 
 _HAS_WS = False
+_HAS_TME_CACHE_POLICY = False
 _HAS_WS_SCHEDULER_CONTROL = False
 if HAS_TLE:
     import triton.experimental.tle.language as tle
@@ -39,6 +41,11 @@ if HAS_TLE:
         <= vars(tle.gpu).keys()
     )
     mthreads_tle = vars(tle.gpu).get("mthreads")
+    _HAS_TME_CACHE_POLICY = (
+        _HAS_WS
+        and hasattr(mthreads_tle, "TMECachePolicy")
+        and "cache_policy" in inspect.signature(tle.gpu.copy).parameters
+    )
     _HAS_WS_SCHEDULER_CONTROL = (
         mthreads_tle is not None
         and vars(mthreads_tle).get("MTHREADS_TLE_DISABLE_MAX_ILP_SCHEDULER_VERSION", 0)
@@ -116,6 +123,28 @@ if _HAS_WS:
         pn = tile % (GM * grid_n) // group_m
         return pm, pn
 
+    # Older MThreads compilers provide WS but use the original copy signature.
+    if _HAS_TME_CACHE_POLICY:
+
+        @triton.jit
+        def _copy_fp8_tile(
+            src, dst, shape: tl.constexpr, offsets, persist: tl.constexpr
+        ):
+            policy: tl.constexpr = (
+                tle.gpu.mthreads.TMECachePolicy(inner="normal", outer="persist")
+                if persist
+                else None
+            )
+            tle.gpu.copy(src, dst, shape, offsets, cache_policy=policy)
+
+    else:
+
+        @triton.jit
+        def _copy_fp8_tile(
+            src, dst, shape: tl.constexpr, offsets, persist: tl.constexpr
+        ):
+            tle.gpu.copy(src, dst, shape, offsets)
+
     @triton.jit
     def _produce(
         writer,
@@ -135,44 +164,35 @@ if _HAS_WS:
     ):
         # Moderate-row GEMMs repeatedly stream the weight tile. Preserve it in
         # the outer cache across CTAs; this does not retain input tensors.
-        # Requires FlagTree's per-copy TMECachePolicy interface.
-        policy: tl.constexpr = (
-            tle.gpu.mthreads.TMECachePolicy(inner="normal", outer="persist")
-            if M <= 2048 or TRANSPOSED
-            else None
-        )
+        persist: tl.constexpr = M <= 2048 or TRANSPOSED
         pm, pn = _tile_index(tl.program_id(0), M, N, BM, BN * NC, GM)
         for block in tl.range(0, tl.cdiv(K, BK), num_stages=1):
             slot = writer.acquire(block)
-            tle.gpu.copy(
-                A, slot.a, (BM, BK), (pm * BM, block * BK), cache_policy=policy
-            )
-            tle.gpu.copy(
-                B, slot.b0, (BN, BK), (pn * BN * NC, block * BK), cache_policy=policy
-            )
+            _copy_fp8_tile(A, slot.a, (BM, BK), (pm * BM, block * BK), persist)
+            _copy_fp8_tile(B, slot.b0, (BN, BK), (pn * BN * NC, block * BK), persist)
             if NC >= 2:
-                tle.gpu.copy(
+                _copy_fp8_tile(
                     B,
                     slot.b1,
                     (BN, BK),
                     (pn * BN * NC + BN, block * BK),
-                    cache_policy=policy,
+                    persist,
                 )
             if NC >= 3:
-                tle.gpu.copy(
+                _copy_fp8_tile(
                     B,
                     slot.b2,
                     (BN, BK),
                     (pn * BN * NC + 2 * BN, block * BK),
-                    cache_policy=policy,
+                    persist,
                 )
             if NC >= 4:
-                tle.gpu.copy(
+                _copy_fp8_tile(
                     B,
                     slot.b3,
                     (BN, BK),
                     (pn * BN * NC + 3 * BN, block * BK),
-                    cache_policy=policy,
+                    persist,
                 )
             writer.commit(block)
         # Keep producer-owned pipeline resources live through the final release.
@@ -677,21 +697,14 @@ if _HAS_WS:
         tile_count = tl.cdiv(M, BM) * tl.cdiv(N, BN)
         steps: tl.constexpr = tl.cdiv(K, BK)
         count = tl.cdiv(tile_count - tl.program_id(0), SMS)
-        policy: tl.constexpr = tle.gpu.mthreads.TMECachePolicy(
-            inner="normal", outer="persist"
-        )
         for batch in tl.range(0, count, num_stages=1):
             tile = tl.program_id(0) + batch * SMS
             pm, pn = _tile_index(tile, M, N, BM, BN, GM)
             for block in tl.range(0, steps, num_stages=1):
                 iteration = batch * steps + block
                 slot = writer.acquire(iteration)
-                tle.gpu.copy(
-                    A, slot.a, (BM, BK), (pm * BM, block * BK), cache_policy=policy
-                )
-                tle.gpu.copy(
-                    B, slot.b0, (BN, BK), (pn * BN, block * BK), cache_policy=policy
-                )
+                _copy_fp8_tile(A, slot.a, (BM, BK), (pm * BM, block * BK), True)
+                _copy_fp8_tile(B, slot.b0, (BN, BK), (pn * BN, block * BK), True)
                 writer.commit(iteration)
         # Keep producer-owned pipeline resources live through the final release.
         writer.acquire(count * steps + STAGES - 1)
@@ -1398,7 +1411,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
             or (1 <= m < 128 and n >= 8192 and k == 7168)
             or (m == 112 and n == 7168 and k == 2304)
             or (m == 64 and n == 9216 and k == 2048)
-            or (m == 64 and n == 16160 and k == 4096)
+            or (m == 64 and n in (16160, 31040) and k == 4096)
         )
         and _HAS_WS
         and _supports_tme_layout(a, b)
