@@ -1447,6 +1447,18 @@ FractionalMaxPool2dBenchmark:
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
 
+sort_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 pixel_shuffle:
   shapes:
     - [1, 4, 2, 3, 2]
@@ -1678,6 +1690,15 @@ amin_backward:
   # Row, tail, square and batched reductions exercise the fused tie-count path.
   shapes:
   - [64, 64]
+  - [65, 129]
+  - [256, 512]
+  - [1024, 1024]
+  - [64, 512, 64]
+  shape_desc: M, N
+aminmax_backward:
+  # Global, tail, square and batched reductions exercise both fused gradients.
+  shapes:
+  - [4096]
   - [65, 129]
   - [256, 512]
   - [1024, 1024]
