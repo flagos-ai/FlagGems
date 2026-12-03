@@ -21,8 +21,14 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    compress_dims,
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +107,19 @@ def all_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 def all(inp):
     logger.debug("GEMS ALL")
+    inp = contiguous_cast(inp)
     n_elements = inp.numel()
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
 
     if n_elements == 0:
-        return torch.tensor(True, dtype=torch.bool, device=inp.device)
+        return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
 
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
     mid_size = triton.cdiv(n_elements, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
     mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
-    out = torch.empty([], dtype=torch.bool, device=inp.device)
+    out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
         all_kernel_1[(mid_size, 1)](inp, mid, n_elements, mid_size, block_size)
@@ -121,59 +129,32 @@ def all(inp):
 
 
 def all_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS ALL_DIM")
-    shape = list(inp.shape)
-    if dim is None:
-        out = all(inp)
-        if keepdim:
-            out = torch.reshape(out, [1] * inp.ndim)
-    else:
-        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-        dim = dim % inp.ndim
-        inp = dim_compress(inp, dim)
-        N = shape[dim]
-        shape[dim] = 1
-        M = inp.numel() // N
-
-        # Cast to bool to avoid float16/bfloat16 comparison issues in kernel
-        if inp.dtype != torch.bool:
-            inp = inp.bool()
-
-        out = torch.empty(shape, dtype=torch.bool, device=inp.device)
-
-        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
-        with torch_device_fn.device(inp.device):
-            all_kernel_dim[grid](inp, out, M, N)
-        if not keepdim:
-            out = out.squeeze(dim=dim)
-    return out
+    return all_dims(inp, dim=dim, keepdim=keepdim)
 
 
 def all_dims(inp, dim=None, keepdim=False):
     logger.debug("GEMS ALL_DIMS")
-
-    if dim is None or isinstance(dim, int):
-        return all_dim(inp, dim=dim, keepdim=keepdim)
-    assert ((i >= -inp.ndim and i < inp.ndim) for i in dim), "Invalid dim"
-
-    shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
-    inp = dim_compress(inp, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
-
-    # Cast to bool to avoid float16/bfloat16 comparison issues in kernel
-    if inp.dtype != torch.bool:
-        inp = inp.bool()
-
-    out = torch.empty(shape, dtype=torch.bool, device=inp.device)
-
+    if dim is None:
+        result = all(inp)
+        return result.reshape([1] * inp.ndim) if keepdim else result
+    # Unlike sum/mean, all(dim=[]) applies the truth test elementwise.
+    dims = [] if dim == [] or dim == () else normalize_dims(inp, dim)
+    if inp.ndim == 0:
+        return all(inp)
+    shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+    final_shape = (
+        shape if keepdim else [s for d, s in enumerate(shape) if d not in dims]
+    )
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    out = torch.empty(final_shape, dtype=dtype, device=inp.device)
+    N = math.prod(inp.shape[d] for d in dims)
+    M = out.numel()
+    if M == 0:
+        return out
+    if N == 0:
+        return fill_scalar_(out, 1)
+    inp = compress_dims(inp, dims)
     grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
     with torch_device_fn.device(inp.device):
         all_kernel_dim[grid](inp, out, M, N)
-    if not keepdim:
-        out = out.squeeze(dim=dim)
     return out

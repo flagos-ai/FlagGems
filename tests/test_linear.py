@@ -144,3 +144,47 @@ def test_linear_1d_with_bias(dtype, in_features, out_features):
     res_out = flag_gems.linear(input_tensor, weight, bias)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=in_features)
+
+
+@pytest.mark.linear
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_operator_contract_linear_noncontiguous_batches(dtype):
+    x = torch.randn((2, 3, 4), dtype=dtype, device=flag_gems.device).transpose(0, 1)
+    w = torch.randn((5, 4), dtype=dtype, device=flag_gems.device)
+    expected = torch.nn.functional.linear(x.cpu(), w.cpu())
+    actual = flag_gems.linear(x, w)
+    torch.testing.assert_close(actual.cpu(), expected, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.linear
+def test_operator_contract_linear_bias_stride():
+    x = torch.zeros((1, 2), device=flag_gems.device)
+    w = torch.zeros((2, 2), device=flag_gems.device)
+    bias = torch.tensor([1.0, 99.0, 2.0, 99.0], device=flag_gems.device)[::2]
+    expected = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
+    torch.testing.assert_close(flag_gems.linear(x, w, bias).cpu(), expected)
+
+
+@pytest.mark.linear
+@pytest.mark.parametrize("shape", [(0,), (2, 0), (0, 2, 3)])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_operator_contract_linear_empty(shape, has_bias):
+    x = torch.empty(shape, device=flag_gems.device)
+    w = torch.empty((5, shape[-1]), device=flag_gems.device)
+    bias = torch.randn(5, device=flag_gems.device) if has_bias else None
+    expected = torch.nn.functional.linear(
+        x.cpu(), w.cpu(), None if bias is None else bias.cpu()
+    )
+    torch.testing.assert_close(flag_gems.linear(x, w, bias).cpu(), expected)
+
+
+@pytest.mark.linear
+@pytest.mark.parametrize("k", [1, 127, 128, 129])
+def test_operator_contract_linear_single_split_epilogue(k):
+    x = torch.randn((2, k), device=flag_gems.device)
+    w = torch.randn((7, k), device=flag_gems.device)
+    bias = torch.randn(7, device=flag_gems.device)
+    expected = torch.nn.functional.linear(x.cpu(), w.cpu(), bias.cpu())
+    torch.testing.assert_close(
+        flag_gems.linear(x, w, bias).cpu(), expected, rtol=2e-4, atol=2e-4
+    )

@@ -21,9 +21,15 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.all import all_dims as default_all_dims
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 shortname = __name__.split(".")[-1]
 logger = logging.getLogger(__name__)
@@ -60,8 +66,9 @@ def all_kernel_dim_strided(
     out,
     M,
     N,
-    INNER,
-    STRIDE_OUTER,
+    INPUT_SHAPE,
+    INPUT_STRIDES,
+    REDUCE_DIM: tl.constexpr,
     STRIDE_REDUCE,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -71,9 +78,13 @@ def all_kernel_dim_strided(
     rows = rows.to(tl.int64)
     row_mask = rows < M
 
-    outer_idx = rows // INNER
-    inner_idx = rows % INNER
-    base_ptr = inp + outer_idx * STRIDE_OUTER + inner_idx
+    remaining = rows
+    offset = tl.full((BLOCK_M,), 0, tl.int64)
+    for axis in tl.static_range(len(INPUT_SHAPE) - 1, -1, -1):
+        if axis != REDUCE_DIM:
+            offset += (remaining % INPUT_SHAPE[axis]) * INPUT_STRIDES[axis]
+            remaining = remaining // INPUT_SHAPE[axis]
+    base_ptr = inp + offset
 
     acc = tl.full([BLOCK_M, BLOCK_N], value=1, dtype=tl.int1)
     for off in range(0, N, BLOCK_N):
@@ -107,17 +118,23 @@ def triton_all_dim_strided(
 
     stride = inp.stride()
     stride_reduce = stride[dim]
-    stride_outer = stride_reduce * n
-
-    out_flat = torch.empty((m,), dtype=torch.bool, device=inp.device)
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    out_flat = torch.empty((m,), dtype=dtype, device=inp.device)
+    if m == 0 or n == 0:
+        if n == 0:
+            fill_scalar_(out_flat, 1)
+        shape[dim] = 1
+        result = out_flat.view(shape)
+        return result if keepdim else result.squeeze(dim)
     grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]),)
     all_kernel_dim_strided[grid](
         inp,
         out_flat,
         m,
         n,
-        inner,
-        stride_outer,
+        tuple(inp.shape),
+        tuple(inp.stride()),
+        dim,
         stride_reduce,
     )
 
@@ -192,14 +209,18 @@ def all_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 def all(inp):
     logger.debug("GEMS_MTHREADS ALL")
+    inp = contiguous_cast(inp)
     n_elements = inp.numel()
+    dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
+    if n_elements == 0:
+        return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
     block_size = min(block_size * 2, 4096, triton.next_power_of_2(n_elements))
     mid_size = triton.cdiv(n_elements, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
     mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
-    out = torch.empty([], dtype=torch.bool, device=inp.device)
+    out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
         all_kernel_1[(mid_size, 1)](inp, mid, n_elements, mid_size, block_size)
@@ -216,37 +237,19 @@ def all_dim(inp, dim=None, keepdim=False):
             out = torch.reshape(out, [1] * inp.ndim)
         return out
 
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    dim = dim % inp.ndim
+    dims = normalize_dims(inp, dim)
+    if inp.ndim == 0:
+        return all(inp)
+    dim = dims[0]
 
     with torch_device_fn.device(inp.device):
         return triton_all_dim_strided(inp, dim=dim, keepdim=keepdim)
 
 
 def all_dims(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_MTHREADS ALL_DIMS")
-
     if dim is None or isinstance(dim, int):
         return all_dim(inp, dim=dim, keepdim=keepdim)
-    assert ((i >= -inp.ndim and i < inp.ndim) for i in dim), "Invalid dim"
-
-    shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
-    inp = dim_compress(inp, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
-
-    out = torch.empty(shape, dtype=torch.bool, device=inp.device)
-
-    grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
-    with torch_device_fn.device(inp.device):
-        all_kernel_dim[grid](inp, out, M, N)
-    if not keepdim:
-        out = out.squeeze(dim=dim)
-    return out
+    return default_all_dims(inp, dim=dim, keepdim=keepdim)
 
 
 __all__ = ["all", "all_dim", "all_dims"]

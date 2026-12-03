@@ -506,3 +506,25 @@ def test_all_dim_tail_masks_review(
         global_reduce=False,
     )
     assert launches == [True]
+
+
+@pytest.mark.all_dim
+@pytest.mark.parametrize("dtype", [torch.float32, torch.uint8, torch.bool])
+@pytest.mark.parametrize("dim", [0, 1])
+def test_operator_contract_all_transposed(dtype, dim):
+    x = torch.tensor([[1, 0], [1, 1], [1, 1]], dtype=dtype, device=flag_gems.device).T
+    expected = torch.all(x.cpu(), dim=dim)
+    actual = flag_gems.all_dim(x, dim=dim)
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.all_dims
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1]), ((2, 3), []), ((), [0])]
+)
+def test_operator_contract_all_empty_axes(shape, dim):
+    x = torch.ones(shape, dtype=torch.uint8, device=flag_gems.device)
+    expected = torch.all(x.cpu(), dim=dim)
+    actual = flag_gems.all_dims(x, dim=dim)
+    torch.testing.assert_close(actual.cpu(), expected)

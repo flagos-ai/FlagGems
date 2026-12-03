@@ -22,6 +22,7 @@ Reference semantics (torch.nn.functional.linear):
 """
 
 import logging
+import math
 
 import torch
 import triton
@@ -30,6 +31,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_gems.ops.linear import linear as default_linear
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.reduction_helpers import contiguous_cast
 
 # Reuse the warp-specialized GEMM building blocks.  linear is the same GEMM as
 # addmm, but the weight stays in its native [N, K] layout: the consumer asks
@@ -70,6 +72,8 @@ def _linear_kernel(
     stride_wk,
     stride_ym,
     stride_yn,
+    stride_bn,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -91,9 +95,9 @@ def _linear_kernel(
     pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
 
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
+    offs_m = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_K).to(tl.int64)
 
     x_ptrs = x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :] * stride_xk
     # weight is (N, K); load tile as (BLOCK_K, BLOCK_N) for tl.dot
@@ -127,11 +131,9 @@ def _linear_kernel(
         x_ptrs += BLOCK_K * stride_xk
         w_ptrs += BLOCK_K * stride_wk
 
-    if EVEN_N:
-        bias = tl.load(b_ptr + offs_n)
-    else:
-        bias = tl.load(b_ptr + offs_n, mask=offs_n < N, other=0.0)
-    acc = acc + bias[None, :]
+    if HAS_BIAS:
+        bias = tl.load(b_ptr + offs_n * stride_bn, mask=offs_n < N, other=0.0)
+        acc = acc + bias[None, :]
 
     y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn
     if EVEN_M and EVEN_N:
@@ -419,15 +421,21 @@ def linear(input, weight, bias=None):
     ):
         return default_linear(input, weight, bias)
 
+    if bias is not None and (bias.device != input.device or bias.dtype != input.dtype):
+        raise RuntimeError("linear bias must have the input dtype and device")
     in_shape = input.shape
     orig_dim = input.dim()
     x = input
     if orig_dim == 1:
         x = x.reshape(1, -1)
     elif orig_dim > 2:
-        x = x.reshape(-1, x.shape[-1])
+        x = contiguous_cast(x).view(math.prod(x.shape[:-1]), x.shape[-1])
     M, K = x.shape
     N = weight.shape[0]
+    if K != weight.shape[1]:
+        raise RuntimeError("linear input and weight have incompatible dimensions")
+    if M == 0 or N == 0 or K == 0:
+        return default_linear(input, weight, bias)
 
     # Warp-specialized SQMMA fast path.  Keeping the weight in [N, K] layout
     # and using wgmma's trans_b operand avoids the per-call transpose copy.
@@ -473,10 +481,7 @@ def linear(input, weight, bias=None):
     else:
         y = out
 
-    if bias is None:
-        b = torch.zeros(N, device=input.device, dtype=input.dtype)
-    else:
-        b = bias
+    b = weight if bias is None else bias
 
     grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
     _linear_kernel[grid](
@@ -493,6 +498,8 @@ def linear(input, weight, bias=None):
         weight.stride(1),
         y.stride(0),
         y.stride(1),
+        0 if bias is None else bias.stride(-1),
+        HAS_BIAS=bias is not None,
         BLOCK_M=bm,
         BLOCK_N=bn,
         BLOCK_K=bk,
