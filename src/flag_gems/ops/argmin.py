@@ -136,7 +136,7 @@ def argmin_kernel_opt_k1(
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     dtype = inp.type.element_ty
-    acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
+    acc_type = tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
     max_val = get_dtype_max(dtype)
 
     min_vals = tl.full([BLOCK_M], dtype=acc_type, value=max_val)
@@ -190,7 +190,7 @@ def argmin_split_K_kernel_merged(
     k_mask = k < K
     mk_mask = m_mask & k_mask
 
-    compute_dtype = tl.float32 if dtype == tl.bfloat16 else dtype
+    compute_dtype = tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
     max_val = get_dtype_max(compute_dtype)
 
     global_min = tl.full((BLOCK_M, BLOCK_K), max_val, dtype=compute_dtype)
@@ -244,7 +244,7 @@ def argmin_kernel(
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     dtype = inp.type.element_ty
-    acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
+    acc_type = tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
     max_value = get_dtype_max(dtype)
     min_values = tl.full([BLOCK_M], dtype=acc_type, value=max_value)
     argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)

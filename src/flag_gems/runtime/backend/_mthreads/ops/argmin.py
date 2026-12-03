@@ -141,7 +141,7 @@ def argmin_kernel(
     base_ptr = inp + outer_idx * STRIDE_OUTER + inner_idx * STRIDE_INNER
 
     dtype = inp.type.element_ty
-    acc_type = tl.float32 if dtype is tl.bfloat16 else dtype
+    acc_type = tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
     max_value = get_dtype_max(dtype)
     min_values = tl.full([BLOCK_M], dtype=acc_type, value=max_value)
     argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)

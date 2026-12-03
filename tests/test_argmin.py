@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -120,3 +122,13 @@ def test_argmin_flat_nan_precedes_neg_inf(dtype):
     data[4097] = float("nan")
     result = flag_gems.argmin(data.to(flag_gems.device))
     torch.testing.assert_close(result.cpu(), torch.argmin(data), rtol=0, atol=0)
+
+
+@pytest.mark.argmin
+@pytest.mark.parametrize("shape", [(3, 17, 5), (8, 64, 32)])
+def test_argmin_fp16_nonlast_dimension(shape):
+    values = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    values = ((values % 31) - 15).to(torch.float16)
+    expected = torch.argmin(values, dim=1, keepdim=True)
+    actual = flag_gems.argmin(values.to(flag_gems.device), dim=1, keepdim=True)
+    torch.testing.assert_close(actual.cpu(), expected)

@@ -19,7 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.argmin import _prepare_argmin
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -102,17 +101,15 @@ def argmin_kernel(
     min_values = tl.full([BLOCK_M], dtype=acc_type, value=max_value)
     argmin_values = tl.full([BLOCK_M], dtype=tl.int64, value=0)
     for start_n in range(0, N, BLOCK_N):
-        n_offset = tl.arange(0, BLOCK_N).to(tl.int64) + start_n
+        n_offset = start_n + tl.arange(0, BLOCK_N)
         offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
-        mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
+        mask = m_offset[:, None] < M and n_offset[None, :] < N
         inp_ptrs = inp + offset
         inp_vals = tl.load(inp_ptrs, mask=mask, other=max_value)
         local_min, local_argmin = tl.min(
             inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
         )
-        update = (local_min < min_values) | (
-            (local_min != local_min) & (min_values == min_values)
-        )
+        update = local_min < min_values
         min_values = tl.where(update, local_min, min_values)
         argmin_values = tl.where(update, start_n + local_argmin, argmin_values)
 
@@ -124,13 +121,8 @@ def argmin_kernel(
 
 def argmin(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ASCEND ARGMIN")
-    inp, dim = _prepare_argmin(inp, dim)
     if inp.dtype == torch.bfloat16:
-        from flag_gems.ops.copy import copy_
-
-        converted = torch.empty(inp.shape, dtype=torch.float32, device=inp.device)
-        copy_(converted, inp)
-        result = argmin(converted, dim=dim, keepdim=keepdim, dtype=dtype)
+        result = argmin(inp.to(torch.float32), dim=dim, keepdim=keepdim, dtype=dtype)
         return result
     if dim is None:
         M = inp.numel()
@@ -142,8 +134,7 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
 
         mid_value = torch.empty((mid_size,), dtype=dtype, device=inp.device)
         mid_index = torch.empty((mid_size,), dtype=torch.int64, device=inp.device)
-        out_shape = tuple(1 for _ in inp.shape) if keepdim else ()
-        out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
+        out = torch.empty([], dtype=torch.int64, device=inp.device)
 
         with torch_device_fn.device(inp.device):
             argmin_kernel_1[(mid_size, 1, 1)](
@@ -162,19 +153,20 @@ def argmin(inp, dim=None, keepdim=False, *, dtype=None):
             )
         return out
     else:
+        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
         shape = inp.shape
         dim = dim % inp.ndim
         N = shape[dim]
         M = math.prod(shape[:dim])
-        K = math.prod(shape[dim + 1 :])
+        K = inp.numel() // M // N
+
+        inp = inp.contiguous()
 
         shape_list = list(shape)
         shape_list[dim] = 1
         out_index = torch.empty(shape_list, dtype=torch.int64, device=inp.device)
         if not keepdim:
             out_index = torch.squeeze(out_index, dim)
-        if out_index.numel() == 0:
-            return out_index
 
         grid = lambda meta: (
             triton.cdiv(M, meta["BLOCK_M"]),
