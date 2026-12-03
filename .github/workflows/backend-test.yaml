@@ -221,13 +221,48 @@ jobs:
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
           pip install .[test]
-      - name: Provide the LLVM 19 linker for XPU Raw kernels
+      - name: Cache the XTDK LLVM linker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xtdk-llvm19/llvm-link
+          key: xtdk-llvm19-link-6b3606328bc4e511ba703ff23519579ca67dcd0aa3cb5983ef83c272baac505a
+      - name: Provide the XTDK LLVM linker for XPU Raw kernels
         shell: bash --login -e -o pipefail {0}
         run: |
           vendor_bin=$(python3 -c 'from triton.backends.llvm19_toolchain import get_llvm19_bin_dir; print(get_llvm19_bin_dir("xpu"))')
           if [ -x "$vendor_bin/llvm-link" ]; then
             exit 0
           fi
+          # XTDK's LLVM 19 linker understands the xpu_kernel calling convention.
+          # Extract and cache just that binary from the published toolchain.
+          linker="${RUNNER_TEMP}/xtdk-llvm19/llvm-link"
+          checksum="6b3606328bc4e511ba703ff23519579ca67dcd0aa3cb5983ef83c272baac505a"
+          if ! printf '%s  %s\n' "$checksum" "$linker" | sha256sum --status -c; then
+            mkdir -p "$(dirname "$linker")"
+            python3 - "$linker" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          url = (
+              "https://klx-sdk-release-public.su.bcebos.com/v1/triton/flaggems/"
+              "2025_4_season/llvm/20260304/XTDK-llvm19-ubuntu2004_x86_64.tar.gz"
+          )
+          with urlopen(url, timeout=60) as response, tarfile.open(fileobj=response, mode="r|gz", bufsize=1 << 20) as archive:
+              for member in archive:
+                  if member.name == "XTDK-llvm19-ubuntu2004_x86_64/bin/llvm-link":
+                      if not member.isfile() or member.size != 7_945_744:
+                          raise RuntimeError("Unexpected XTDK linker archive member")
+                      with archive.extractfile(member) as source:
+                          Path(sys.argv[1]).write_bytes(source.read())
+                      break
+              else:
+                  raise RuntimeError("LLVM linker is absent from the XTDK archive")
+          PY
+          fi
+          printf '%s  %s\n' "$checksum" "$linker" | sha256sum -c
+          chmod +x "$linker"
           work=$(mktemp -d "${RUNNER_TEMP}/xpu-llvm19.XXXXXXXX")
           mkdir "$work/bin"
           for tool in "$vendor_bin/"*; do
@@ -235,51 +270,7 @@ jobs:
               ln -s "$tool" "$work/bin/"
             fi
           done
-          if linker=$(command -v llvm-link-19); then
-            ln -s "$linker" "$work/bin/llvm-link"
-          else
-            # Use the official Jammy binaries. The wrapper gives only llvm-link
-            # the matching shared library and keeps the vendor tools in place.
-            version='19.1.7~++20250114103320+cd708029e0b2-1~exp1~20250114103432.75'
-            llvm_path=jammy/pool/main/l/llvm-toolchain-19
-            llvm_sources=(https://mirrors.tuna.tsinghua.edu.cn/llvm-apt https://apt.llvm.org)
-            ubuntu_sources=(https://mirrors.tuna.tsinghua.edu.cn/ubuntu https://archive.ubuntu.com/ubuntu)
-            download_deb() {
-              local package=$1 digest=$2 path=$3 base
-              shift 3
-              for base in "$@"; do
-                if curl -fsSL --connect-timeout 10 --max-time 900 --retry 2 \
-                  "$base/$path" -o "$package.deb" \
-                  && printf '%s  %s\n' "$digest" "$package.deb" | sha256sum -c; then
-                  return
-                fi
-              done
-              return 1
-            }
-            (
-              cd "$work"
-              download_deb llvm-19 d21e3078314ffaee5c500f9ae19bf18a2ae0bc69b239880504b0852dc8d321e6 \
-                "$llvm_path/llvm-19_${version}_amd64.deb" "${llvm_sources[@]}"
-              download_deb libllvm19 558fbf3cf29c1d3d742e47901bda6079128ae2202a6aa3957126d6e674d23541 \
-                "$llvm_path/libllvm19_${version}_amd64.deb" "${llvm_sources[@]}"
-              download_deb libedit2 fb8783bdf0a59aaabf4e9b29192170f6cc17aa2eb94bc672c15add37ff39525b \
-                pool/main/libe/libedit/libedit2_3.1-20210910-1build1_amd64.deb "${ubuntu_sources[@]}"
-              download_deb libbsd0 09367acdf59f28ffb71ba7bc36c516cff03b2765930cf9be7bb7ea7273e4c312 \
-                pool/main/libb/libbsd/libbsd0_0.11.5-1_amd64.deb "${ubuntu_sources[@]}"
-              download_deb libmd0 bcdad5e400aeb660f0337a1c5c1a77e3effa91d0803e64ce2d000e9006f67cdb \
-                pool/main/libm/libmd/libmd0_1.0.4-1build1_amd64.deb "${ubuntu_sources[@]}"
-              for deb in llvm-19.deb libllvm19.deb libedit2.deb libbsd0.deb libmd0.deb; do
-                dpkg-deb -x "$deb" root
-                rm "$deb"
-              done
-            )
-            cat > "$work/bin/llvm-link" <<EOF
-          #!/usr/bin/env bash
-          export LD_LIBRARY_PATH="$work/root/usr/lib/x86_64-linux-gnu:\${LD_LIBRARY_PATH:-}"
-          exec "$work/root/usr/lib/llvm-19/bin/llvm-link" "\$@"
-          EOF
-            chmod +x "$work/bin/llvm-link"
-          fi
+          ln -s "$linker" "$work/bin/llvm-link"
           "$work/bin/llvm-link" --version
           echo "TRITON_LLVM19_BIN_DIR=$work/bin" >> "$GITHUB_ENV"
       - name: Check GPU availability
