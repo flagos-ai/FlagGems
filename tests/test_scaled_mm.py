@@ -355,6 +355,91 @@ def test_scaled_mm_schema(case):
     )
 
 
+def require_hygon_gfx936():
+    if flag_gems.vendor_name != "hygon":
+        pytest.skip("Software E4M3FN test requires Hygon gfx936")
+    props = torch_device_fn.get_device_properties()
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx936":
+        pytest.skip("Software E4M3FN test requires Hygon gfx936")
+
+
+def packed_e4m3fn_operands(m, n, k):
+    generator = torch.Generator().manual_seed(2026)
+    dtype = torch.float8_e4m3fn
+    a = (torch.randint(-12, 13, (m, k), generator=generator, dtype=torch.int16) / 8).to(
+        dtype
+    )
+    b = (torch.randint(-12, 13, (n, k), generator=generator, dtype=torch.int16) / 8).to(
+        dtype
+    )
+    # Copy bytes so the fixtures do not use a device FP8 cast.
+    a_device = a.view(torch.uint8).to(flag_gems.device).view(dtype)
+    b_device = b.view(torch.uint8).to(flag_gems.device).view(dtype).t()
+    return a, b.t(), a_device, b_device
+
+
+@pytest.mark.scaled_mm_out
+@pytest.mark.parametrize("m,n,k", [(1, 4096, 4096), (128, 4096, 4096), (17, 35, 129)])
+def test_scaled_mm_software_packed(m, n, k):
+    require_hygon_gfx936()
+    a, b, a_device, b_device = packed_e4m3fn_operands(m, n, k)
+    sa = torch.tensor([0.5], device=flag_gems.device)
+    sb = torch.tensor([0.0625], device=flag_gems.device)
+    if n == 35:
+        out = torch.empty((n, m), dtype=torch.bfloat16, device=flag_gems.device).t()
+    else:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=flag_gems.device)
+
+    ptr = out.data_ptr()
+    actual = flag_gems.scaled_mm_out(a_device, b_device, sa, sb, out=out)
+    expected = ((a.float() @ b.float()) * 0.03125).bfloat16()
+    assert actual is out and actual.data_ptr() == ptr
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.scaled_mm
+def test_scaled_mm_software_rowwise_bias():
+    require_hygon_gfx936()
+    a, b, a_device, b_device = packed_e4m3fn_operands(3, 35, 19)
+    sa = torch.tensor([0.125, 0.25, 0.5]).reshape(-1, 1)
+    sb = torch.full((1, 35), 0.0625)
+    bias = (torch.arange(35) / 32).bfloat16()
+    actual = flag_gems.scaled_mm(
+        a_device,
+        b_device,
+        sa.to(flag_gems.device),
+        sb.to(flag_gems.device),
+        bias=bias.to(flag_gems.device),
+        out_dtype=torch.bfloat16,
+    )
+    expected = ((a.float() @ b.float()) * sa * sb + bias.float()).bfloat16()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.scaled_mm
+def test_scaled_mm_software_fp8_saturation_and_ties():
+    require_hygon_gfx936()
+    dtype = torch.float8_e4m3fn
+    a = torch.ones((1, 2)).to(dtype)
+    b = torch.tensor(
+        [
+            [448.0, -448.0, 1.0, 1.125, float("nan")],
+            [448.0, -448.0, 0.0625, 0.0625, 0.0],
+        ]
+    ).to(dtype)
+    sa = sb = torch.ones(1, device=flag_gems.device)
+    actual = flag_gems.scaled_mm(
+        a.view(torch.uint8).to(flag_gems.device).view(dtype),
+        b.view(torch.uint8).to(flag_gems.device).view(dtype),
+        sa,
+        sb,
+    )
+    # Halfway values 1.0625 and 1.1875 round to the even E4M3FN codes.
+    expected = torch.tensor([[448.0, -448.0, 1.0, 1.25, float("nan")]])
+    actual_cpu = actual.view(torch.uint8).cpu().view(dtype).float()
+    torch.testing.assert_close(actual_cpu, expected, rtol=0, atol=0, equal_nan=True)
+
+
 @pytest.mark.scaled_mm
 def test_scaled_mm_fast_route(monkeypatch):
     import importlib

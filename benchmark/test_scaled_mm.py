@@ -39,7 +39,9 @@ from tests.test_scaled_mm import (
     comparison_tolerance,
     golden,
     make_inputs,
+    packed_e4m3fn_operands,
     require_case,
+    require_hygon_gfx936,
 )
 
 from . import base, conftest, consts
@@ -274,6 +276,46 @@ def test_scaled_mm_benchmark(dtype):
 @pytest.mark.parametrize("dtype", DTYPES, ids=str)
 def test_scaled_mm_out_benchmark(dtype):
     ScaledMMBenchmark(dtype, True).run()
+
+
+class SoftwareE4M3FNBf16Benchmark(base.Benchmark):
+    def __init__(self):
+        super().__init__("scaled_mm_out", self.bf16, dtypes=[torch.float8_e4m3fn])
+        self.set_gems(self.fp8)
+
+    @staticmethod
+    def bf16(a, b, sa, sb, a_bf16, b_bf16, *, out):
+        return torch.mm(a_bf16, b_bf16, out=out)
+
+    @staticmethod
+    def fp8(a, b, sa, sb, a_bf16, b_bf16, *, out):
+        return flag_gems.scaled_mm_out(a, b, sa, sb, out=out)
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1, 4096, 4096), (128, 4096, 4096)]
+        self.shape_desc = "M, N, K"
+
+    def get_input_iter(self, dtype):
+        for m, n, k in self.shapes:
+            a, b, a_device, b_device = packed_e4m3fn_operands(m, n, k)
+            sa = torch.tensor([0.5], device=flag_gems.device)
+            sb = torch.tensor([0.0625], device=flag_gems.device)
+            a_bf16 = (a.float() * 0.5).bfloat16().to(flag_gems.device)
+            b_bf16 = (b.float() * 0.0625).bfloat16().to(flag_gems.device)
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=flag_gems.device)
+            yield a_device, b_device, sa, sb, a_bf16, b_bf16, {"out": out}
+
+    def record_shapes(self, a, b, *args, **kwargs):
+        return {
+            "M_N_K": (a.shape[0], b.shape[1], a.shape[1]),
+            "reference": "BF16 torch.mm.out",
+        }
+
+
+@pytest.mark.scaled_mm_out
+def test_scaled_mm_software_vs_bf16():
+    require_hygon_gfx936()
+    SoftwareE4M3FNBf16Benchmark().run()
 
 
 # Host-only regression checks: no capability probe may run during collection.

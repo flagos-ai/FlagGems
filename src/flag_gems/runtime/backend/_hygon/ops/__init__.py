@@ -363,6 +363,7 @@ from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scalar_tensor import scalar_tensor
+from .scaled_mm import scaled_mm, scaled_mm_out
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
@@ -760,6 +761,8 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_mm",
+    "scaled_mm_out",
     "ScaleDotProductAttention",
     "scatter",
     "scatter_",
