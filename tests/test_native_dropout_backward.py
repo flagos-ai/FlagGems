@@ -378,3 +378,22 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.native_dropout_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "keep,scale", [(True, 1.0), (False, 0.0), (False, float("inf"))]
+)
+@pytest.mark.parametrize("strided", [False, True])
+def test_constant_mask_scale_boundaries(dtype, keep, scale, strided):
+    grad = torch.randn((3, 7, 2), device=flag_gems.device, dtype=dtype)
+    grad = grad[..., 1] if strided else grad[..., 0].contiguous()
+    mask = torch.full_like(grad, keep, dtype=torch.bool)
+    expected = torch.ops.aten.native_dropout_backward(
+        utils.to_reference(grad), utils.to_reference(mask), scale
+    )
+    actual = flag_gems.native_dropout_backward(grad, mask, scale)
+    # Infinite scale is a direct-API stress case, not the scale used by
+    # the native p=1 forward. Preserve the native NaN behavior.
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
