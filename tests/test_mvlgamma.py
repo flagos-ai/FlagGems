@@ -91,6 +91,24 @@ def test_mvlgamma_backward(shape, dtype, p):
 
 
 @pytest.mark.mvlgamma_backward
+@pytest.mark.parametrize("p", [1, 3])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_mvlgamma_backward_digamma_poles_and_reflection(p, dtype):
+    x = torch.tensor(
+        [-3.75, -2.0, -1.75, -0.5, -0.125, -0.0, 0.25, 1.0, 1.25, 3.0, 11.0],
+        device=flag_gems.device,
+        dtype=dtype,
+    )
+    grad = torch.ones_like(x)
+    offsets = torch.arange(1 - p, 1, device=x.device, dtype=dtype) * 0.5
+    expected = torch.digamma(x[:, None] + offsets).sum(dim=-1)
+
+    result = flag_gems.mvlgamma_backward(grad, x, p)
+
+    utils.gems_assert_close(result, utils.to_reference(expected), dtype, equal_nan=True)
+
+
+@pytest.mark.mvlgamma_backward
 def test_mvlgamma_backward_registered_dispatch():
     x = (torch.rand((31, 47), device=flag_gems.device) + 3.0).requires_grad_()
     grad = torch.randn_like(x)

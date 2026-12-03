@@ -55,13 +55,13 @@ def _logical_offset(linear, shape: tl.constexpr, strides: tl.constexpr):
 
 
 @triton.jit
-def _positive_digamma(x):
-    # Vectorized Cephes digamma for the positive domain enforced by mvlgamma.
+def _positive_digamma(x, shifts):
+    # Vectorized Cephes digamma for nonnegative arguments.
     # The recurrence and polynomial match ATen's native digamma_one routine.
     psi_10: tl.constexpr = 2.25175258906672110764
     result = tl.zeros_like(x)
     y = x
-    for _ in range(10):
+    for _ in range(shifts):
         shift = y < 10.0
         result -= tl.where(shift, tl.div_rn(1.0, y), 0.0)
         y = tl.where(shift, y + 1.0, y)
@@ -93,6 +93,21 @@ def _positive_digamma(x):
 
 
 @triton.jit
+def _digamma_with_reflection(x):
+    negative = x < 0.0
+    positive = tl.where(negative, 1.0 - x, x)
+    result = _positive_digamma(positive, 10)
+    # Reduce the angle before evaluating cotangent, especially near a pole.
+    fraction = x - tl.ceil(x)
+    fraction = tl.where(fraction < -0.5, fraction + 1.0, fraction)
+    pi: tl.constexpr = 3.141592653589793
+    cotangent = tl.div_rn(pi, tl_extra_shim.tan(pi * fraction))
+    cotangent = tl.where(tl.abs(fraction) == 0.5, 0.0, cotangent)
+    reflected = tl.where(fraction == 0.0, float("nan"), result - cotangent)
+    return tl.where(negative, reflected, result)
+
+
+@triton.jit
 def mvlgamma_backward_kernel(
     grad_output,
     x,
@@ -115,13 +130,23 @@ def mvlgamma_backward_kernel(
         x_offset = _logical_offset(logical, SHAPE, X_STRIDES)
 
     grad = tl.load(grad_output + grad_offset, mask=mask, other=0.0)
-    value = tl.load(x + x_offset, mask=mask, other=1.0)
+    value = tl.load(x + x_offset, mask=mask, other=float("inf"))
     value_compute = value.to(tl.float32)
+    minimum = tl.min(
+        tl.where(value_compute == value_compute, value_compute, float("inf")), 0
+    )
     derivative = tl.zeros_like(value_compute)
     for k in tl.static_range(P):
         argument = (value_compute - 0.5 * k).to(value.dtype)
-        term = _positive_digamma(argument.to(tl.float32)).to(value.dtype)
-        derivative += term.to(tl.float32)
+        argument = tl.where(argument == 0.0, 0.0, argument.to(tl.float32))
+        minimum_argument = (minimum - 0.5 * k).to(value.dtype).to(tl.float32)
+        if minimum_argument < 0.0:
+            term = _digamma_with_reflection(argument)
+        else:
+            # The smallest argument bounds the number of recurrence steps.
+            shifts = tl.maximum(10.0 - tl.floor(minimum_argument), 0.0).to(tl.int32)
+            term = _positive_digamma(argument, shifts)
+        derivative += term.to(value.dtype).to(tl.float32)
     derivative = derivative.to(value.dtype)
     result = (grad.to(tl.float32) * derivative.to(tl.float32)).to(grad.dtype)
     tl.store(grad_input + logical, result, mask=mask)
