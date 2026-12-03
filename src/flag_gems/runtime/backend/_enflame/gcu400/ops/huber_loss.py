@@ -63,6 +63,13 @@ def _huber_loss_element_kernel(
 
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
+    # Compute the elementwise loss in fp32 and cast on store. The 16-bit
+    # subtract plus the two 16-bit multiplies of 0.5 * diff * diff round three
+    # times at fp16 precision, which reached 1.48x the fp16 gate (rtol 1e-3)
+    # for the (128, 256) / delta=2.0 draw; the reduction kernels below already
+    # accumulate in fp32, so this keeps both paths on the same precision.
+    x = x.to(tl.float32)
+    y = y.to(tl.float32)
     diff = x - y
     absdiff = tl.abs(diff)
 
@@ -72,7 +79,7 @@ def _huber_loss_element_kernel(
     loss_linear = delta * (absdiff - 0.5 * delta)
     loss = tl.where(absdiff <= delta, loss_quad, loss_linear)
 
-    tl.store(out_ptr + offsets, loss, mask=mask)
+    tl.store(out_ptr + offsets, loss.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @libentry()
@@ -320,7 +327,7 @@ def _huber_loss_compute(input, target, reduction, delta, result_dtype):
 
 
 def huber_loss(self: torch.Tensor, target: torch.Tensor, reduction=1, delta=1.0):
-    logger.debug("GEMS_ENFLAME_GCU400 HUBER_LOSS")
+    logger.debug("GEMS_ENFLAME HUBER_LOSS")
     reduction = _normalize_reduction(reduction)
     result_dtype = torch.result_type(self, target)
     return _huber_loss_compute(self, target, reduction, delta, result_dtype)
@@ -334,7 +341,7 @@ def huber_loss_out(
     *,
     out: torch.Tensor,
 ):
-    logger.debug("GEMS_ENFLAME_GCU400 HUBER_LOSS_OUT")
+    logger.debug("GEMS_ENFLAME HUBER_LOSS_OUT")
     reduction = _normalize_reduction(reduction)
     val = _huber_loss_compute(self, target, reduction, delta, out.dtype)
     if reduction == 0:
