@@ -56,12 +56,12 @@ def mul_contiguous_kernel(
             y_ptr,
             output_ptr,
             n_elements,
-            tl.program_id(0),
+            tl.program_id(0).to(tl.int64),
             BLOCK_SIZE,
             EVEN_SIZE,
         )
     else:
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
@@ -115,7 +115,7 @@ def _broadcast_tiled(
     BLOCK_N: tl.constexpr = min(BLOCK_SIZE, TILE_COLS)
     BLOCK_M: tl.constexpr = max(1, BLOCK_SIZE // TILE_COLS)
     COL_TILES: tl.constexpr = tl.cdiv(N, BLOCK_N)
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     rows = (pid // COL_TILES) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = (pid % COL_TILES) * BLOCK_N + tl.arange(0, BLOCK_N)
     row_mask = rows < n_elements // N
@@ -319,14 +319,14 @@ def mul_scalar_kernel(
 ):
     if PACKED:
         offsets = (
-            tl.program_id(0) * BLOCK_SIZE
+            tl.program_id(0).to(tl.int64) * BLOCK_SIZE
             + tl.arange(0, BLOCK_SIZE // 4)[:, None] * 4
             + tl.arange(0, 4)[None, :]
         )
     else:
         offsets = tl.arange(0, BLOCK_SIZE)
         if not SINGLE_BLOCK:
-            offsets += tl.program_id(0) * BLOCK_SIZE
+            offsets += tl.program_id(0).to(tl.int64) * BLOCK_SIZE
     # Exact tiles need no per-element bounds checks. All launchers use ceildiv
     # grids, so only the final partial tile requires a mask.
     if EVEN_SIZE:
@@ -408,7 +408,7 @@ def mul_broadcast_2d_kernel(
             BLOCK_SIZE,
         )
         return
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     row = offsets // n_cols
     col = offsets - row * n_cols

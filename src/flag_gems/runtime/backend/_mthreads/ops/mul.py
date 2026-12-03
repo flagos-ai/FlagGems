@@ -42,8 +42,9 @@ from flag_gems.ops.mul import (
     _mul_,
     _mul_contiguous_tile,
     _prune_contiguous_configs,
-    mul_kernel,
 )
+from flag_gems.ops.mul import mul_broadcast_2d_kernel as _runtime_broadcast_2d_kernel
+from flag_gems.ops.mul import mul_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -81,12 +82,12 @@ def mul_contiguous_kernel(
             y_ptr,
             output_ptr,
             n_elements,
-            tl.program_id(0),
+            tl.program_id(0).to(tl.int64),
             BLOCK_SIZE,
             EVEN_SIZE,
         )
     else:
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
@@ -348,7 +349,7 @@ def _mul_dense_row(
     BLOCK_SIZE: tl.constexpr,
     EVEN_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if EVEN_SIZE:
         scale = tl.load(a_ptr + offsets // N_COLS)
         matrix = tl.load(b_ptr + offsets)
@@ -372,7 +373,7 @@ def _mul_outer_broadcast(
     BLOCK_N: tl.constexpr = min(BLOCK_SIZE, triton.next_power_of_2(N_COLS))
     BLOCK_M: tl.constexpr = max(1, BLOCK_SIZE // BLOCK_N)
     COL_TILES: tl.constexpr = tl.cdiv(N_COLS, BLOCK_N)
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     rows = (pid // COL_TILES) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = (pid % COL_TILES) * BLOCK_N + tl.arange(0, BLOCK_N)
     row_mask = rows < n_elements // N_COLS
@@ -421,7 +422,7 @@ def mul_scalar_kernel(
 ):
     offsets = tl.arange(0, BLOCK_SIZE)
     if not SINGLE_BLOCK:
-        offsets += tl.program_id(0) * BLOCK_SIZE
+        offsets += tl.program_id(0).to(tl.int64) * BLOCK_SIZE
     # Exact tiles need no per-element bounds checks. All launchers use ceildiv
     # grids, so only the final partial tile requires a mask.
     if EVEN_SIZE:
@@ -468,7 +469,6 @@ def mul_broadcast_2d_kernel(
     out_s1: tl.constexpr,
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    IS_BOOL: tl.constexpr,
     EVEN_SIZE: tl.constexpr,
     DENSE_COLS: tl.constexpr = 0,
 ):
@@ -490,14 +490,6 @@ def mul_broadcast_2d_kernel(
     ):
         _mul_outer_broadcast(a_ptr, b_ptr, out_ptr, n_elements, n_cols, BLOCK_SIZE)
         return
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    row = offsets // n_cols
-    col = offsets - row * n_cols
-    a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask)
-    b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask)
-    value = a & b if IS_BOOL else a * b
-    tl.store(out_ptr + row * out_s0 + col * out_s1, value, mask=mask)
 
 
 def _launch_scalar(tensor, scalar, output, dtype):
@@ -551,12 +543,22 @@ def _launch_2d_broadcast(
             triton.cdiv(out_shape[0], max(1, meta["BLOCK_SIZE"] // padded))
             * triton.cdiv(outer_cols, min(meta["BLOCK_SIZE"], padded)),
         )
+    specialized = dense_cols or outer_cols
+    kernel = mul_broadcast_2d_kernel if specialized else _runtime_broadcast_2d_kernel
+    launch = (
+        {"DENSE_COLS": dense_cols} if specialized else {"IS_BOOL": dtype is torch.bool}
+    )
+    aliased = torch._C._is_alias_of(output, a_t) or torch._C._is_alias_of(output, b_t)
+    wide = not specialized and any(
+        (out_shape[0] - 1) * row + (cols - 1) * col >= 2**31
+        for row, col in (a_stride, b_stride, out_stride)
+    )
+    if aliased or wide:
+        # Tuning would repeat writes to aliased inputs or benchmark sparse
+        # views spanning a 64-bit address range. Launch a single tile policy.
+        kernel = kernel.fn.fn
+        launch.update(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
     with torch_device_fn.device(output.device):
-        kernel = mul_broadcast_2d_kernel
-        launch = {}
-        if any(torch._C._is_alias_of(output, x) for x in (a_t, b_t)):
-            kernel = kernel.fn.fn
-            launch = dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
         kernel[grid](
             a_t,
             b_t,
@@ -570,8 +572,6 @@ def _launch_2d_broadcast(
             out_s0=out_stride[0],
             out_s1=out_stride[1],
             dtype=_dtype_name(dtype),
-            IS_BOOL=dtype is torch.bool,
-            DENSE_COLS=dense_cols,
             **launch,
         )
     return output
