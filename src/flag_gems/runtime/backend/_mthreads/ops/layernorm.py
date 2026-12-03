@@ -18,7 +18,6 @@ from functools import lru_cache
 
 import torch
 import triton
-import triton.experimental.tle.language as tle
 import triton.language as tl
 
 from flag_gems import runtime
@@ -37,13 +36,27 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-_ROW_LAYOUT = tle.gpu.BlockEncoding(
-    size_per_thread=[1, 4],
-    threads_per_warp=[1, 32],
-    warps_per_cta=[4, 1],
-    order=[1, 0],
-)
-_WEIGHT_LAYOUT = tle.gpu.SlicedEncoding(0, _ROW_LAYOUT)
+try:
+    import triton.experimental.tle.language as tle
+except ImportError:
+    tle = None
+
+if not all(
+    hasattr(getattr(tle, "gpu", None), name)
+    for name in ("BlockEncoding", "SlicedEncoding", "set_layout")
+):
+    # Older Triton resolves JIT dependencies even in disabled constexpr branches.
+    tle = None
+
+_ROW_LAYOUT = _WEIGHT_LAYOUT = None
+if tle is not None:
+    _ROW_LAYOUT = tle.gpu.BlockEncoding(
+        size_per_thread=[1, 4],
+        threads_per_warp=[1, 32],
+        warps_per_cta=[4, 1],
+        order=[1, 0],
+    )
+    _WEIGHT_LAYOUT = tle.gpu.SlicedEncoding(0, _ROW_LAYOUT)
 
 
 @libentry()
@@ -64,7 +77,7 @@ def _layer_norm_kernel(
     ROW_LAYOUT: tl.constexpr,
     WEIGHT_LAYOUT: tl.constexpr,
 ):
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, BLOCK_N)
     # S5000 profiling: keep affine values out of the wide reductions' live
     # register set. Retain the measured scheduling for other row widths.
@@ -82,14 +95,20 @@ def _layer_norm_kernel(
     offsets = rows[:, None] * N + cols[None, :]
     mask = (rows[:, None] < M) & (cols[None, :] < N)
     x = tl.load(X + offsets, mask, other=0).to(tl.float32)
-    anchor = tl.load(X + rows * N, rows < M, other=0).to(tl.float32)
-    # Translation invariance improves constant / large-offset rows. Restore
-    # the original mean when exporting the statistics used by backward.
-    z = tl.where(cols[None, :] < N, x - anchor[:, None], 0.0)
     if USE_TLE:
-        z = tle.gpu.set_layout(z, ROW_LAYOUT)
-    mean = tl.sum(z, 1) / N
-    centered = tl.where(cols[None, :] < N, z - mean[:, None], 0.0)
+        x = tle.gpu.set_layout(x, ROW_LAYOUT)
+    # A power-of-two scale protects the unshifted sum from overflow without
+    # rounding normal FP32 values before the reduction.
+    mean = tl.div_rn(tl.sum(x * (1.0 / BLOCK_N), 1), N / BLOCK_N)
+    if USE_TLE:
+        centered = x - mean[:, None]
+    else:
+        # Keep deviations accurate for near-constant rows with large offsets.
+        # Save the unshifted mean to avoid cancellation when the anchor is large.
+        anchor = tl.load(X + rows * N, rows < M, other=0).to(tl.float32)
+        shifted = tl.where(cols[None, :] < N, x - anchor[:, None], 0.0)
+        centered = shifted - (tl.sum(shifted, 1) / N)[:, None]
+    centered = tl.where(cols[None, :] < N, centered, 0.0)
     variance = tl.sum(centered * centered, 1) / N
     rstd = tl.rsqrt(variance + eps)
     if LATE_AFFINE:
@@ -107,7 +126,7 @@ def _layer_norm_kernel(
     else:
         y = centered * rstd[:, None] * w[None, :] + b[None, :]
     tl.store(Y + offsets, y, mask)
-    tl.store(Mean + rows, mean + anchor, rows < M)
+    tl.store(Mean + rows, mean, rows < M)
     tl.store(Rstd + rows, rstd, rows < M)
 
 
@@ -139,7 +158,7 @@ def _device_name(index):
 def _select_config(m, n, dtype):
     # S5000 three-output sweep: retain >=5% wins over the stable single-row
     # kernel. Unknown shapes use the baseline; no Y-only tuning table is used.
-    if (m, n) in _TLE_SHAPES.get(dtype, ()):
+    if tle is not None and (m, n) in _TLE_SHAPES.get(dtype, ()):
         return 4, 4, True
     return 1, 4 if n <= 8192 else 16, False
 
@@ -147,26 +166,34 @@ def _select_config(m, n, dtype):
 @libentry()
 @triton.jit(do_not_specialize=["eps"])
 def _layer_norm_loop(X, W, B, Y, Mean, Rstd, N: tl.constexpr, eps, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+    row = ext.program_id(0)
     cols = tl.arange(0, BLOCK)
+    SCALE: tl.constexpr = 1.0 / triton.next_power_of_2(N)
     anchor = tl.load(X + row * N).to(tl.float32)
     sums = tl.zeros((BLOCK,), tl.float32)
+    scaled_sums = tl.zeros((BLOCK,), tl.float32)
+    sum_error = tl.zeros((BLOCK,), tl.float32)
     for start in range(tl.cdiv(N, BLOCK)):
-        idx = start * BLOCK + cols
+        idx = start.to(tl.int64) * BLOCK + cols
         x = tl.load(X + row * N + idx, idx < N, other=0).to(tl.float32)
         sums += tl.where(idx < N, x - anchor, 0.0)
+        # Compensate across tiles so small values still contribute after an outlier.
+        adjusted = x * SCALE - sum_error
+        updated = scaled_sums + adjusted
+        sum_error = (updated - scaled_sums) - adjusted
+        scaled_sums = updated
     mean = tl.sum(sums) / N
     squares = tl.zeros((BLOCK,), tl.float32)
     for start in range(tl.cdiv(N, BLOCK)):
-        idx = start * BLOCK + cols
+        idx = start.to(tl.int64) * BLOCK + cols
         x = tl.load(X + row * N + idx, idx < N, other=0).to(tl.float32)
         centered = tl.where(idx < N, (x - anchor) - mean, 0.0)
         squares += centered * centered
     rstd = tl.rsqrt(tl.sum(squares) / N + eps)
-    tl.store(Mean + row, mean + anchor)
+    tl.store(Mean + row, tl.div_rn(tl.sum(scaled_sums), N * SCALE))
     tl.store(Rstd + row, rstd)
     for start in range(tl.cdiv(N, BLOCK)):
-        idx = start * BLOCK + cols
+        idx = start.to(tl.int64) * BLOCK + cols
         x = tl.load(X + row * N + idx, idx < N, other=0).to(tl.float32)
         y = ((x - anchor) - mean) * rstd
         if W is not None:
@@ -179,10 +206,17 @@ def _layer_norm_loop(X, W, B, Y, Mean, Rstd, N: tl.constexpr, eps, BLOCK: tl.con
 @libentry()
 @triton.jit
 def _layer_norm_partial_stats(
-    X, PartialMean, PartialM2, N: tl.constexpr, PARTS: tl.constexpr, BLOCK: tl.constexpr
+    X,
+    PartialMean,
+    PartialM2,
+    PartialScaledSum,
+    N: tl.constexpr,
+    PARTS: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = ext.program_id(0)
     part = tl.program_id(1)
+    SCALE: tl.constexpr = 1.0 / triton.next_power_of_2(N)
     cols = part * BLOCK + tl.arange(0, BLOCK)
     count = tl.minimum(BLOCK, N - part * BLOCK)
     anchor = tl.load(X + row * N).to(tl.float32)
@@ -193,6 +227,7 @@ def _layer_norm_partial_stats(
     m2 = tl.sum(centered * centered, 0)
     tl.store(PartialMean + row * PARTS + part, mean)
     tl.store(PartialM2 + row * PARTS + part, m2)
+    tl.store(PartialScaledSum + row * PARTS + part, tl.sum(values * SCALE, 0))
 
 
 @libentry()
@@ -206,13 +241,14 @@ def _layer_norm_partition_output(
     Rstd,
     PartialMean,
     PartialM2,
+    PartialScaledSum,
     N: tl.constexpr,
     eps,
     PARTS: tl.constexpr,
     REDUCE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = ext.program_id(0)
     part = tl.program_id(1)
     parts = tl.arange(0, REDUCE)
     counts = tl.where(parts < PARTS, tl.minimum(BLOCK, N - parts * BLOCK), 0)
@@ -233,7 +269,9 @@ def _layer_norm_partition_output(
         output += tl.load(B + cols, cols < N, other=0).to(tl.float32)
     tl.store(Y + row * N + cols, output, cols < N)
     if part == 0:
-        tl.store(Mean + row, mean + anchor)
+        SCALE: tl.constexpr = 1.0 / triton.next_power_of_2(N)
+        scaled_sums = tl.load(PartialScaledSum + row * PARTS + parts, parts < PARTS, 0)
+        tl.store(Mean + row, tl.div_rn(tl.sum(scaled_sums, 0), N * SCALE))
         tl.store(Rstd + row, rstd)
 
 
@@ -300,8 +338,16 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
                     (m, parts), dtype=torch.float32, device=x.device
                 )
                 partial_m2 = torch.empty_like(partial_mean)
+                partial_scaled_sum = torch.empty_like(partial_mean)
                 _layer_norm_partial_stats[(m, parts)](
-                    x, partial_mean, partial_m2, n, parts, 4096, num_warps=4
+                    x,
+                    partial_mean,
+                    partial_m2,
+                    partial_scaled_sum,
+                    n,
+                    parts,
+                    4096,
+                    num_warps=4,
                 )
                 _layer_norm_partition_output[(m, parts)](
                     x,
@@ -312,6 +358,7 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
                     rstd,
                     partial_mean,
                     partial_m2,
+                    partial_scaled_sum,
                     n,
                     eps,
                     parts,

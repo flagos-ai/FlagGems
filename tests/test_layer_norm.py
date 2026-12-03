@@ -166,6 +166,31 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
         utils.gems_assert_close(actual, expected, expected_dtype)
 
 
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [
+        ((2, 4096), torch.float32),
+        ((2, 65537), torch.float32),
+        ((2, 524289), torch.float32),
+        ((4096, 1024), torch.bfloat16),
+    ],
+)
+def test_native_layer_norm_mthreads_outlier_mean(shape, dtype):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("MThreads forward paths only")
+
+    inp = torch.full(shape, 3, dtype=dtype, device=flag_gems.device)
+    inp[:, 0] = 1e8
+    normalized_shape = shape[1:]
+
+    _, ref_mean, _ = torch.ops.aten.native_layer_norm.default(
+        utils.to_reference(inp, True), normalized_shape, None, None, 1e-5
+    )
+    _, mean, _ = flag_gems.native_layer_norm(inp, normalized_shape)
+    utils.gems_assert_close(mean, ref_mean, torch.float32)
+
+
 @pytest.mark.layer_norm_backward
 def test_layer_norm_backward_mthreads_vendor_dispatch():
     if flag_gems.vendor_name != "mthreads":
