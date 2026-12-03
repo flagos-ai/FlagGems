@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.arithmetic_contracts import normalize_binary_devices, validate_alpha
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils.pointwise_dynamic import ComplexMode
@@ -266,8 +267,6 @@ def _add_impl(A, B, *, alpha=1):
             out_real = add_func(Ar, Br, alpha)
             return torch.view_as_complex(out_real).to(torch.result_type(A, B))
     elif isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        if B.device != A.device:
-            B = B.to(A.device)
         return add_func(A, B, alpha)
     elif isinstance(A, torch.Tensor):
         return add_func_tensor_scalar(A, B, alpha)
@@ -279,6 +278,8 @@ def _add_impl(A, B, *, alpha=1):
 
 def add(A, B, *, alpha=1):
     logger.debug("GEMS ADD")
+    validate_alpha(A, B, alpha)
+    A, B = normalize_binary_devices(A, B)
     if (
         torch.is_grad_enabled()
         and isinstance(A, torch.Tensor)
@@ -291,9 +292,9 @@ def add(A, B, *, alpha=1):
 
 def add_(A, B, *, alpha=1):
     logger.debug("GEMS ADD_")
+    validate_alpha(A, B, alpha, inplace=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        if B.device != A.device:
-            B = B.to(A.device)
         return add_func(A, B, alpha, out0=A)
     elif isinstance(A, torch.Tensor):
         return add_func_tensor_scalar(A, B, alpha, out0=A)
