@@ -17,7 +17,10 @@ def _same_shape(self, other):
     # Dynamo guards this flag so a cached trace respects a scope change.
     if not _rule_active:
         return torch.ops.aten.is_same_size.default(self, other)
-    return self.shape == other.shape
+    # Guard the symbolic equality and return the ATen schema's Python bool.
+    if self.shape == other.shape:
+        return True
+    return False
 
 
 def _handle_is_same_size(_variable, tx, /, *args, **kwargs):
