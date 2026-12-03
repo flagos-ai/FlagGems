@@ -13,7 +13,6 @@
 # limitations under the License.
 
 # ruff: noqa: F405
-import os as _os
 import warnings
 
 import torch
@@ -96,23 +95,16 @@ def torch_has_aten_overload(operator, overload):
 if vendor_name in ("nvidia", "mthreads"):
     from flag_gems.ops.quantile_pt2 import quantile_autograd as _quantile_autograd
 
-    # Large-row Triton sorting still has significant latency regressions.
-    # The direct FlagGems entry remains available for explicit callers.
-    if _os.getenv("FLAG_GEMS_ENABLE_TRITON_QUANTILE") == "1":
-        _quantile_dispatch = (
-            (f"Autograd{backend_info.dispatch_key}", _quantile_autograd),
-        )
-        _quantile_config = (
-            ("quantile", quantile, None, _quantile_dispatch),
-            (
-                "quantile.scalar",
-                quantile,
-                lambda: torch_has_aten_overload("quantile", "scalar"),
-                _quantile_dispatch,
-            ),
-        )
-    else:
-        _quantile_config = ()
+    _quantile_dispatch = ((f"Autograd{backend_info.dispatch_key}", _quantile_autograd),)
+    _quantile_config = (
+        ("quantile", quantile, None, _quantile_dispatch),
+        (
+            "quantile.scalar",
+            quantile,
+            lambda: torch_has_aten_overload("quantile", "scalar"),
+            _quantile_dispatch,
+        ),
+    )
 else:
     _quantile_config = (("quantile", quantile),)
 
