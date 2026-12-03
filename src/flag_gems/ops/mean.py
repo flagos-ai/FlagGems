@@ -22,9 +22,16 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    compress_dims,
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +96,8 @@ def _mean_dtype(inp, dtype):
             "mean(): could not infer output dtype. Optional dtype must be either "
             f"a floating point or complex dtype. Got: {dtype}"
         )
+    if dtype.is_complex or inp.is_complex():
+        raise NotImplementedError("complex mean requires a complex kernel")
     return dtype
 
 
@@ -99,15 +108,15 @@ def mean(inp, *, dtype=None):
 
     if M == 0:
         out = torch.empty([], dtype=dtype, device=inp.device)
-        out.fill_(float("nan"))
+        fill_scalar_(out, float("nan"))
         return out
 
-    inp = inp.contiguous()
+    inp = contiguous_cast(inp, dtype)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+    mid = torch.empty((mid_size,), dtype=accumulation_dtype(dtype), device=inp.device)
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
@@ -317,7 +326,8 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     logger.debug("GEMS MEAN_DIM")
     dtype = _mean_dtype(inp, dtype)
 
-    if dim == [] or dim == ():
+    normalize_dims(inp, dim)
+    if dim is None or dim == [] or dim == () or inp.ndim == 0:
         # mean over all elements
         if not keepdim:
             return mean(inp, dtype=dtype)
@@ -327,19 +337,8 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
     shape = list(inp.shape)
 
-    # -------- normalize dim to a list of ints --------
-    if isinstance(dim, int):
-        dim = [dim]
-    else:
-        try:
-            dim = list(dim)
-        except TypeError:
-            raise TypeError(
-                f"dim must be an int, iterable of ints, or [], got {type(dim)}"
-            )
-
-    dim = [d % inp.ndim for d in dim]
-    # -------------------------------------------------
+    dim = normalize_dims(inp, dim)
+    inp = contiguous_cast(inp, dtype)
 
     if len(dim) == 1:
         dim0 = dim[0]
@@ -355,10 +354,10 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
             return out if keepdim else out.squeeze(dim=dim0)
 
         if N == 0:
-            out.fill_(float("nan"))
+            fill_scalar_(out, float("nan"))
             return out if keepdim else out.squeeze(dim=dim0)
 
-        inp = inp.contiguous()
+        inp = contiguous_cast(inp, dtype)
         with torch_device_fn.device(inp.device):
             if K >= 1024:
                 input_dtype = inp.dtype
@@ -416,10 +415,10 @@ def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
             return out if keepdim else out.squeeze(dim=dim)
 
         if N == 0:
-            out.fill_(float("nan"))
+            fill_scalar_(out, float("nan"))
             return out if keepdim else out.squeeze(dim=dim)
 
-        inp = dim_compress(inp, dim)
+        inp = compress_dims(inp, dim)
         grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
         with torch_device_fn.device(inp.device):
             mean_dim_kernel[grid](inp, out, M, N)

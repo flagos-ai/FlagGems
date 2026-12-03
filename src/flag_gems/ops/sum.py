@@ -14,17 +14,25 @@
 
 import logging
 import math
-from functools import reduce
 
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    compress_dims,
+    contiguous_cast,
+    copy_to,
+    fill_scalar_,
+    normalize_dims,
+    prepare_out,
+    reduction_dtype,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,50 +83,30 @@ def sum_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS SUM")
-    inp = inp.contiguous()
+    dtype = reduction_dtype(inp, dtype)
+    inp = contiguous_cast(inp, dtype)
     M = inp.numel()
-
+    out = torch.empty([], dtype=dtype, device=inp.device)
     if M == 0:
-        if dtype is None:
-            dtype = inp.dtype
-        out = torch.zeros([], dtype=dtype, device=inp.device)
-        return out
-
-    if dtype is None:
-        dtype = inp.dtype
-        if dtype is torch.bool:
-            inp = inp.to(torch.int64)
-            dtype = torch.int64
+        return fill_scalar_(out, 0)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
-
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
-    out = torch.empty([], dtype=dtype, device=inp.device)
-
+    mid = torch.empty((mid_size,), dtype=accumulation_dtype(dtype), device=inp.device)
     with torch_device_fn.device(inp.device):
-        sum_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size)
-        sum_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid)
+        sum_kernel_1[(mid_size,)](inp, mid, M, block_size)
+        sum_kernel_2[(1,)](mid, out, mid_size, block_mid)
     return out
 
 
 def sum_out(inp, *, dtype=None, out):
-    logger.debug("GEMS SUM_OUT")
-    M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
-        if dtype is torch.bool:
-            inp = inp.to(torch.int64)
-            dtype = torch.int64
-    block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
-    mid_size = triton.cdiv(M, block_size)
-    block_mid = triton.next_power_of_2(mid_size)
-
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
-    with torch_device_fn.device(inp.device):
-        sum_kernel_1[(mid_size, 1, 1)](inp, mid, M, block_size)
-        sum_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid)
-    return out
+    dtype = out.dtype if dtype is None else dtype
+    if out.dtype != dtype or out.device != inp.device:
+        raise RuntimeError("sum out must match the requested dtype and input device")
+    # Compute first so resizing an aliased output cannot invalidate the input.
+    result = sum(inp, dtype=dtype)
+    prepare_out(out, (), dtype, inp.device)
+    return copy_to(out, result)
 
 
 @libentry()
@@ -260,128 +248,70 @@ def sum_dim_kernel(
 
 
 def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
-    if dtype is None:
-        dtype = inp.dtype
-        if dtype is torch.bool:
-            dtype = torch.int64
-
-    if dim is None:
-        result = torch.sum(inp, dtype=dtype)
+    dtype = reduction_dtype(
+        inp, out.dtype if dtype is None and out is not None else dtype
+    )
+    if out is not None and (out.dtype != dtype or out.device != inp.device):
+        raise RuntimeError("sum out must match the requested dtype and input device")
+    dims = normalize_dims(inp, dim)
+    if len(dims) == inp.ndim:
+        result = sum(inp, dtype=dtype)
         if keepdim:
             result = result.reshape([1] * inp.ndim)
+        if out is not None:
+            prepare_out(out, result.shape, dtype, inp.device)
+            return copy_to(out, result)
         return result
-
-    if dim == [] or dim == ():
-        if not keepdim:
-            return sum(inp, dtype=dtype)
-        else:
-            dim_num = inp.ndim
-            return torch.reshape(sum(inp, dtype=dtype), [1] * dim_num)
-
     shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
-
-    if len(dim) == 1:
-        dim = dim[0]
-        N = inp.shape[dim]
-        M = reduce(lambda x, y: x * y, shape[:dim], 1)
-        inp = inp.contiguous()
-        K = inp.numel() // M // N
-        shape[dim] = 1
-        _out_provided = out is not None
-        if _out_provided:
-            # Resize out to the expected output shape, matching native PyTorch
-            # sum.out behavior. The caller (e.g. logsumexp) may pass a
-            # zero-size placeholder that needs to be resized before use.
-            if keepdim:
-                out.resize_(shape)
-            else:
-                out.resize_(shape[:dim] + shape[dim + 1 :])
-        else:
-            out = torch.empty(shape, dtype=dtype, device=inp.device)
-
-        with torch_device_fn.device(inp.device):
-            if K > 1:
-                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
-                sum_dim_kernel_non_inner[grid](
-                    out,
-                    inp,
-                    M,
-                    N,
-                    K,
-                )
-            else:
-                grid = (M, 1, 1)
-                sum_dim_kernel_inner[grid](
-                    out,
-                    inp,
-                    M,
-                    N,
-                )
-        if not keepdim and not _out_provided:
-            out = out.squeeze(dim=dim)
-        return out
+    for d in dims:
+        shape[d] = 1
+    final_shape = (
+        shape if keepdim else [s for i, s in enumerate(shape) if i not in dims]
+    )
+    # Kernels write a contiguous reduction result. A strided out is copied by a
+    # stride-aware Triton kernel after the complete reduction.
+    direct = (
+        out is not None and out.is_contiguous() and not torch._C._is_alias_of(inp, out)
+    )
+    if direct:
+        prepare_out(out, final_shape, dtype, inp.device)
+        work = out
     else:
-        inp = dim_compress(inp, dim)
-        N = 1
-        for i in dim:
-            N *= shape[i]
-            shape[i] = 1
-        M = inp.numel() // N
-        _out_provided = out is not None
-        if _out_provided:
-            dim_set = set(dim)
-            if keepdim:
-                out.resize_(shape)
-            else:
-                out.resize_([s for i, s in enumerate(shape) if i not in dim_set])
-        else:
-            out = torch.empty(shape, dtype=dtype, device=inp.device)
-
-        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+        if out is not None and (out.dtype != dtype or out.device != inp.device):
+            raise RuntimeError(
+                "sum out must match the requested dtype and input device"
+            )
+        work = torch.empty(final_shape, dtype=dtype, device=inp.device)
+    N = math.prod(inp.shape[d] for d in dims)
+    if work.numel() == 0:
+        pass
+    elif N == 0:
+        fill_scalar_(work, 0)
+    else:
+        inp = contiguous_cast(inp, dtype)
         with torch_device_fn.device(inp.device):
-            sum_dim_kernel[grid](inp, out, M, N)
-        if not keepdim and not _out_provided:
-            for d in sorted(dim, reverse=True):
-                out = out.squeeze(dim=d)
-        return out
+            if len(dims) == 1:
+                d = dims[0]
+                M = math.prod(inp.shape[:d])
+                K = math.prod(inp.shape[d + 1 :])
+                if K == 1:
+                    sum_dim_kernel_inner[(M,)](work, inp, M, N)
+                else:
+                    grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
+                    sum_dim_kernel_non_inner[grid](work, inp, M, N, K)
+            else:
+                inp = compress_dims(inp, dims)
+                M = work.numel()
+                grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]),)
+                sum_dim_kernel[grid](inp, work, M, N)
+    if out is not None and work is not out:
+        prepare_out(out, final_shape, dtype, inp.device)
+        return copy_to(out, work)
+    return work
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS SUM_DIM")
-    # support dim = 0, which are consistent with PyTorch
-    if inp.numel() == 0:
-        if dtype is None:
-            dtype = inp.dtype
-        if dtype is torch.bool:
-            dtype = torch.int64
-
-        out_shape = list(inp.shape)
-        if dim is None:
-            if keepdim:
-                out_shape = [1] * len(out_shape)
-            else:
-                out_shape = []
-        elif isinstance(dim, (list, tuple)) and len(dim) == 0:
-            if keepdim:
-                out_shape = [1] * len(out_shape)
-            else:
-                out_shape = []
-        else:
-            dims_to_reduce = dim if isinstance(dim, (list, tuple)) else [dim]
-            if keepdim:
-                for d in dims_to_reduce:
-                    out_shape[d % inp.ndim] = 1
-            else:
-                sorted_dims_to_remove = sorted(
-                    dims_to_reduce, key=lambda x: x % inp.ndim, reverse=True
-                )
-                for d in sorted_dims_to_remove:
-                    index_to_remove = d % inp.ndim
-                    out_shape.pop(index_to_remove)
-        out = torch.empty(out_shape, dtype=dtype, device=inp.device)
-        zero_(out)
-        return out
     return sum_dim_comm(inp, dim, keepdim, dtype=dtype)
 
 
