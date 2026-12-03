@@ -20,7 +20,43 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+except ImportError:
+    _is_fake_tensor = None
+
+
+def _get_autograd_device_keyset():
+    key = getattr(torch._C.DispatchKey, f"Autograd{runtime.device.dispatch_key}", None)
+    if key is None:
+        return None
+    return torch._C.DispatchKeySet(key)
+
+
+_AUTOGRAD_DEVICE_KEYSET = _get_autograd_device_keyset()
+
+
+def _is_fake_or_meta(inp: torch.Tensor) -> bool:
+    """Whether ``inp`` carries metadata only, with no backing device storage.
+
+    ``aten::cat`` is registered on ``Autograd<Device>``, which sits above
+    ``FakeTensorMode``/``ProxyTorchDispatchMode``/``Meta`` in PyTorch's
+    dispatcher. Under ``torch.export`` and ``torch.compile`` (including
+    AOTAutograd ``FunctionalTensor`` tracing), metadata-only tensors reach this
+    module instead of the native meta/proxy handlers.
+    """
+    if (
+        inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or type(inp).__name__ == "FunctionalTensor"
+    ):
+        return True
+    if _is_fake_tensor is not None:
+        return bool(_is_fake_tensor(inp))
+    return False
 
 
 @triton.jit
@@ -315,6 +351,8 @@ def cat_out(
 ) -> torch.Tensor:
     logger.debug("GEMS CAT_OUT")
     A = list(A)
+    if _is_fake_or_meta(out) or any(_is_fake_or_meta(t) for t in A):
+        return torch.ops.aten.cat.out(A, dim, out=out)  # allow-torch-compute
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
@@ -368,6 +406,15 @@ def _cat_forward(
 ) -> torch.Tensor:
     logger.debug("GEMS CAT")
     A = list(A)
+    if any(_is_fake_or_meta(t) for t in A):
+        # Re-dispatch past Autograd<Device> so FakeTensor/ProxyTensor/Meta
+        # modes record ``aten.cat`` and derive output metadata without touching
+        # data pointers (returning ``torch.empty`` here would silently emit an
+        # uninitialized allocation into Inductor graphs).
+        if _AUTOGRAD_DEVICE_KEYSET is not None:
+            with torch._C._ExcludeDispatchKeyGuard(_AUTOGRAD_DEVICE_KEYSET):
+                return torch.ops.aten.cat.default(A, dim)  # allow-torch-compute
+        return torch.ops.aten.cat.default(A, dim)  # allow-torch-compute
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":

@@ -172,3 +172,48 @@ def test_cat_multi_tensor(shape, dim, dtype):
     res_out = flag_gems.cat(inp, dim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.cat
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cat_under_torch_export_and_compile(dtype):
+    """Regression test for #10763: ``cat`` must trace under ``torch.export``
+    and ``torch.compile`` without accessing FakeTensor/FunctionalTensor data pointers.
+    """
+
+    class RoPECat(torch.nn.Module):
+        def forward(self, q, cos, sin):
+            q1 = q[..., : q.shape[-1] // 2]
+            q2 = q[..., q.shape[-1] // 2 :]
+            rot = torch.cat((-q2, q1), dim=-1)
+            return (q * cos) + (rot * sin)
+
+    m = RoPECat().to(device=flag_gems.device, dtype=dtype)
+    q = torch.randn((2, 8, 128), device=flag_gems.device, dtype=dtype)
+    cos = torch.randn((2, 1, 128), device=flag_gems.device, dtype=dtype)
+    sin = torch.randn((2, 1, 128), device=flag_gems.device, dtype=dtype)
+
+    expected = utils.to_reference(m(q, cos, sin))
+    with flag_gems.use_gems(include=["cat"]):
+        ep = torch.export.export(m, (q, cos, sin))
+        export_out = ep.module()(q, cos, sin)
+        compiled_out = torch.compile(m, dynamic=True, backend="eager")(q, cos, sin)
+
+    utils.gems_assert_equal(export_out, expected)
+    utils.gems_assert_equal(compiled_out, expected)
+
+
+@pytest.mark.cat
+def test_cat_meta_tensor():
+    """``cat`` on meta tensors derives output metadata without launching kernels."""
+    a = torch.empty((2, 4), device="meta", dtype=torch.float32)
+    b = torch.empty((2, 6), device="meta", dtype=torch.float32)
+
+    out = flag_gems.cat([a, b], dim=-1)
+    assert out.is_meta
+    assert out.shape == (2, 10)
+    assert out.dtype == torch.float32
+
+    single = flag_gems.cat([a], dim=-1)
+    assert single.is_meta
+    assert single.shape == (2, 4)
