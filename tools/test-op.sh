@@ -88,9 +88,9 @@ NO_QUICK_CPU_TESTS=(
   "tests/test_cudnn_convolution_transpose.py"
 )
 
-# Benchmark test cases that should not run on generic NVIDIA/CPU environments
-# (vendor-specific or hardware-specific tests)
+# Benchmarks whose native baseline is metadata-only or needs specific hardware.
 NO_KERNEL_CHECK_TESTS=(
+  "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
 )
 
@@ -399,7 +399,6 @@ for marker in "${OPS_MARKERS[@]}"; do
 done
 
 for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
-  # Skip vendor-specific/hardware-specific benchmark tests
   skip_kernel_check=0
   for skip_test in "${NO_KERNEL_CHECK_TESTS[@]}"; do
     if [[ "$item" == "$skip_test" ]]; then
@@ -409,7 +408,7 @@ for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
   done
 
   if [[ $skip_kernel_check -eq 1 ]]; then
-    echo "Skipping kernel-check for ${item} (vendor-specific test)"
+    echo "Skipping kernel-check for ${item}"
     continue
   fi
 
