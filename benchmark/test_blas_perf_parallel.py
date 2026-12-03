@@ -562,21 +562,14 @@ class ParallelBenchmarkMixin:
             if self.gems_op:
                 metric.latency = self.get_latency(self.gems_op, *args, **kwargs)
             else:
-                if self.op_name == "zero_":
-                    with flag_gems.use_gems():
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
-                elif self.op_name in ("mm", "mm_out"):
-                    with flag_gems.use_gems(include=[self.op_name]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                if self.op_name in ("mm", "mm_out"):
+                    dispatch = flag_gems.use_gems(include=[self.op_name])
                 else:
-                    with flag_gems.use_gems(exclude=["zero_"]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                    dispatch = flag_gems.use_gems(
+                        exclude=self._cache_flush_exclusions()
+                    )
+                with dispatch:
+                    metric.latency = self.get_latency(self.torch_op, *args, **kwargs)
         if "speedup" in self.to_bench_metrics:
             metric.speedup = metric.latency_base / metric.latency
         if "gbps" in self.to_bench_metrics:
@@ -1343,22 +1336,6 @@ class ParallelSparseAttentionBenchmark(ParallelBenchmarkMixin, Benchmark):
 # ============================================================================
 
 
-def use_native_cache_flush(monkeypatch, op_name):
-    """Use the same native cache fill for both sides of Hygon BLAS benchmarks."""
-    if flag_gems.vendor_name != "hygon" or op_name not in ("addmm", "bmm", "baddbmm"):
-        return
-
-    original_use_gems = flag_gems.use_gems
-
-    def use_gems_for_blas(*args, **kwargs):
-        # On Hygon, native zero_ redispatches to fill_.Scalar.
-        if kwargs.get("exclude") == ["zero_"]:
-            kwargs["exclude"] = ["zero_", "fill_scalar_", "fill_tensor_"]
-        return original_use_gems(*args, **kwargs)
-
-    monkeypatch.setattr(flag_gems, "use_gems", use_gems_for_blas)
-
-
 @pytest.mark.parametrize(
     "op_name, torch_op, input_fn, bench_cls",
     [
@@ -1392,14 +1369,14 @@ def use_native_cache_flush(monkeypatch, op_name):
         ),
     ],
 )
-def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls, monkeypatch):
+def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
     bench = bench_cls(
         input_fn=input_fn,
         op_name=op_name,
+        hygon_native_cache_flush=op_name in ("addmm", "bmm", "baddbmm"),
         torch_op=torch_op,
         dtypes=consts.FP16_BF16_DTYPES,
     )
-    use_native_cache_flush(monkeypatch, op_name)
     bench.run()
 
 
