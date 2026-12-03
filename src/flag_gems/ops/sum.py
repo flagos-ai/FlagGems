@@ -133,6 +133,7 @@ def sum_dim_kernel_non_inner(
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    USE_INT64_INDEX: tl.constexpr,
 ):
     if tl.constexpr(input_ptr.dtype.element_ty == tl.float16) or tl.constexpr(
         input_ptr.dtype.element_ty == tl.bfloat16
@@ -146,8 +147,14 @@ def sum_dim_kernel_non_inner(
 
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
+    n_range = tl.arange(0, TILE_N)[:, None]
+    if USE_INT64_INDEX:
+        # Widen the row coordinate before multiplying by K. Casting the
+        # resulting pointer offset would only sign-extend an overflow.
+        n_range = n_range.to(tl.int64)
+
     if ONE_TILE_PER_CTA:
-        n_offsets = tl.arange(0, TILE_N)[:, None]
+        n_offsets = n_range
         inp_offset = pid_m * N * K + n_offsets * K + k_offsets
         mask = (n_offsets < N) & (k_offsets < K)
         input_ptrs = input_ptr + inp_offset
@@ -161,7 +168,7 @@ def sum_dim_kernel_non_inner(
 
         # specialization does not improve performance inn this example, as tested
         for start_n in range(0, N, TILE_N):
-            n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
+            n_offsets = start_n + n_range
             inp_offsets = pid_m * N * K + n_offsets * K + k_offsets
             mask = (n_offsets < N) & (k_offsets < K)
             inp = tl.load(input_ptr + inp_offsets, mask=mask, other=0).to(cdtype)
@@ -309,6 +316,7 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                     M,
                     N,
                     K,
+                    USE_INT64_INDEX=N * K > 2**31,
                 )
             else:
                 grid = (M, 1, 1)
