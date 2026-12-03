@@ -32,6 +32,7 @@ __all__ = ["flash_attention_backward"]
 _DTK_FLASH_V2 = tl.constexpr(
     torch.version.git_version == "28498cd684b22c1f420f7f30c4a5e5771147ca77"
 )
+_DTK_FLASH_V1 = torch.version.git_version == "275d08c233b2cf705e4b66d9f98f7590daae5cba"
 
 
 @triton.jit
@@ -1690,9 +1691,11 @@ def _flash_dense_pds(
         else:
             p = tl.full((BM, BN), 0, tl.float32)
             ds = tl.full((BM, BN), 0, tl.float32)
-        rounding: tl.constexpr = "rtne" if q.dtype == tl.bfloat16 else "rtz"
+        rounding: tl.constexpr = (
+            "rtne" if _DTK_FLASH_V2 and q.dtype == tl.bfloat16 else "rtz"
+        )
         off2 = (tl.program_id(2).to(tl.int64) * S + m[:, None]) * (S + PAD) + n[None, :]
-        if q.dtype == tl.bfloat16 and D == 128:
+        if _DTK_FLASH_V2 and q.dtype == tl.bfloat16 and D == 128:
             pl = _hygon_bf16_round_away(p)
             dl = _hygon_bf16_round_away(ds)
         else:
@@ -1772,7 +1775,11 @@ def _flash_band_grad(
         acc = tl.dot(a, b, acc)
     acc = acc * SC
     if TRANS and O.dtype.element_ty == tl.bfloat16:
-        acc = _hygon_bf16_round_away(acc)
+        acc = (
+            _hygon_bf16_round_away(acc)
+            if _DTK_FLASH_V2
+            else acc.to(tl.bfloat16, fp_downcast_rounding="rtz")
+        )
     tl.store(O + ((batch * S + m[:, None]) * H + h) * D + d[None, :], acc)
 
 
@@ -1908,7 +1915,7 @@ def _flash_dense_fast(
 ):
     shape = query.shape
     if not (
-        _DTK_FLASH_V2.value
+        (_DTK_FLASH_V1 or _DTK_FLASH_V2.value)
         and query.ndim == 4
         and query.device.type == "cuda"
         and shape[0] > 0
