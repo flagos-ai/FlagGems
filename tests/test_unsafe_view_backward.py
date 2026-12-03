@@ -21,6 +21,54 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+@pytest.mark.unsafe_view
+@pytest.mark.unsafe_view_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "singleton",
+        "singleton_last",
+        "offset",
+        "transpose_same",
+        "transpose_flat",
+        "empty",
+    ],
+)
+def test_view_stride_inference_matches_native(dtype, layout):
+    base = torch.arange(64, device=flag_gems.device).to(dtype)
+    if layout == "singleton":
+        x, size = base[:24].reshape(2, 3, 4)[:, 1:2, :], (2, 4)
+    elif layout == "singleton_last":
+        x, size = torch.as_strided(base, (3, 1), (2, 11), 1), (3,)
+    elif layout == "offset":
+        x, size = base[3:15].reshape(3, 4), (2, 6)
+    elif layout.startswith("transpose"):
+        x = base[:12].reshape(3, 4).T
+        size = tuple(x.shape) if layout == "transpose_same" else (12,)
+    else:
+        x, size = base[:0].reshape(0, 3), (3, 0)
+    x = x.detach().requires_grad_()
+    ref = x.detach().requires_grad_()
+    if layout == "transpose_flat":
+        with pytest.raises(RuntimeError):
+            torch.ops.aten._unsafe_view(ref, size)
+        with pytest.raises(RuntimeError):
+            flag_gems.unsafe_view(x, size)
+        return
+    expected = torch.ops.aten._unsafe_view(ref, size)
+    actual = flag_gems.unsafe_view(x, size)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    assert actual.stride() == expected.stride()
+    assert actual.storage_offset() == expected.storage_offset()
+    assert actual.data_ptr() == x.data_ptr()
+    grad = torch.randn((*size, 2), device=x.device, dtype=dtype)[..., 1]
+    got = torch.autograd.grad(actual, x, grad)[0]
+    want = torch.autograd.grad(expected, ref, grad)[0]
+    utils.gems_assert_equal(got, utils.to_reference(want))
+
+
 INDEX_OPS = ["unsafe_view"]
 
 

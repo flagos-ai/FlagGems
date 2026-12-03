@@ -16,61 +16,17 @@
 import math
 
 import torch
-import triton
-import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
-
-
-def contiguous_strides(shape):
-    out = []
-    stride = 1
-    for n in reversed(shape):
-        out.append(stride)
-        stride *= max(n, 1)
-    return tuple(reversed(out))
-
-
-@triton.jit
-def offset(linear, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
-    result = tl.full(linear.shape, 0, tl.int64)
-    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
-        result += linear % SHAPE[d] * STRIDES[d]
-        linear = linear // SHAPE[d]
-    return result
-
-
-@triton.jit
-def copy_kernel(
-    G,
-    O,
-    N: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    ZERO: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    if ZERO:
-        value = tl.full((B,), 0, O.dtype.element_ty)
-    else:
-        value = tl.load(G + offset(i, SHAPE, STRIDES), i < N, other=0)
-    tl.store(O + i, value, i < N)
-
-
-def copy_tensor(tensor, shape=None, zero=False, dtype=None):
-    shape = tuple(tensor.shape) if shape is None else tuple(shape)
-    if math.prod(shape) != tensor.numel():
-        raise RuntimeError("incompatible gradient reshape")
-    out = torch.empty(shape, dtype=dtype or tensor.dtype, device=tensor.device)
-    if out.numel():
-        copy_kernel[triton.cdiv(out.numel(), 256),](
-            tensor, out, out.numel(), tuple(tensor.shape), tensor.stride(), zero, 256
-        )
-    return out
+from flag_gems.utils.indexing import contiguous_strides
+from flag_gems.utils.kernel_utils import copy_tensor
+from flag_gems.utils.shape_utils import computeStride
 
 
 def unsafe_view_backward(grad_output, input_shape):
+    """Reshape a contiguous upstream gradient as a view; otherwise copy it.
+
+    The contiguous result aliases grad_output, matching ATen's view derivative.
+    """
     input_shape = tuple(input_shape)
     if math.prod(input_shape) != grad_output.numel():
         raise RuntimeError("invalid backward view shape")
@@ -79,47 +35,6 @@ def unsafe_view_backward(grad_output, input_shape):
             grad_output, input_shape, contiguous_strides(input_shape)
         )
     return copy_tensor(grad_output, input_shape)
-
-
-def prepare_index(op, inputs, p, tensors, result):
-    """Return a guarded fast plan or keep the existing general implementation."""
-    x = inputs[0]
-    shape, _, device, _ = (tuple(x.shape), x.dtype, x.device, x.numel())
-    strides = contiguous_strides(shape)
-
-    def backward(saved, grad):
-        if grad.is_contiguous():
-            return (torch.as_strided(grad, shape, strides),)
-        with torch_device_fn.device(device):
-            return (copy_tensor(grad, shape),)
-
-    return backward
-
-
-def _pack(obj, tensors):
-    if isinstance(obj, torch.Tensor):
-        tensors.append(obj)
-        return ("__saved_tensor__", len(tensors) - 1)
-    if isinstance(obj, dict):
-        return {k: _pack(v, tensors) for (k, v) in obj.items()}
-    if isinstance(obj, list):
-        return [_pack(v, tensors) for v in obj]
-    return obj
-
-
-def _unpack(obj, tensors):
-    if isinstance(obj, tuple) and len(obj) == 2 and (obj[0] == "__saved_tensor__"):
-        return tensors[obj[1]]
-    if isinstance(obj, dict):
-        return {k: _unpack(v, tensors) for (k, v) in obj.items()}
-    if isinstance(obj, list):
-        return [_unpack(v, tensors) for v in obj]
-    return obj
-
-
-def _invoke(op, raw, inputs, p):
-    x = inputs[0]
-    return _view_forward(x, p["size"])
 
 
 def _view_forward(x, size):
@@ -133,41 +48,23 @@ def _view_forward(x, size):
         size[size.index(-1)] = x.numel() // known
     if math.prod(size) != x.numel():
         raise RuntimeError("invalid view shape")
-    scale = x.stride(-1) if x.ndim else 1
-    expected = scale
-    for n, s in reversed(list(zip(x.shape, x.stride()))):
-        if n > 1 and s != expected:
-            raise RuntimeError("unsafe view requires compatible strides")
-        expected *= max(n, 1)
-    strides = tuple((s * scale for s in contiguous_strides(size)))
+    strides = computeStride(x.shape, x.stride(), size)
+    if strides is None:
+        raise RuntimeError("unsafe view requires compatible strides")
     return torch.as_strided(x, tuple(size), strides)
 
 
 class IndexBackwardFunction(torch.autograd.Function):
-
     @staticmethod
-    def forward(ctx, op, raw, p, *inputs):
-        result = _invoke("unsafe_view", raw, inputs, p)
-        tensors = list(inputs)
-        ctx.op = "unsafe_view"
-        ctx.ninputs = len(inputs)
-        extras = dict(p)
-        ctx.packed = _pack(extras, tensors)
-        ctx.prepared = prepare_index("unsafe_view", inputs, p, tensors, result)
-        ctx.save_for_backward(*())
-        return result
+    def forward(ctx, x, size):
+        ctx.input_shape = tuple(x.shape)
+        return _view_forward(x, size)
 
     @staticmethod
     def backward(ctx, grad, *unused):
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad, *unused)
-        return (None, None, None, *ctx.prepared((), grad))
-
-
-def index_autograd(op, raw, inputs, p):
-    if torch.is_grad_enabled() and any((t.requires_grad for t in inputs)):
-        return IndexBackwardFunction.apply("unsafe_view", raw, p, *inputs)
-    return _invoke("unsafe_view", raw, inputs, p)
+        return unsafe_view_backward(grad, ctx.input_shape), None
 
 
 @torch.autograd.function.once_differentiable
@@ -176,7 +73,10 @@ def _once_backward(ctx, grad, *unused):
 
 
 def unsafe_view(self, size):
-    return index_autograd("unsafe_view", None, [self], {"size": tuple(size)})
+    size = tuple(size)
+    if torch.is_grad_enabled() and self.requires_grad:
+        return IndexBackwardFunction.apply(self, size)
+    return _view_forward(self, size)
 
 
 __all__ = ["unsafe_view", "unsafe_view_backward"]
