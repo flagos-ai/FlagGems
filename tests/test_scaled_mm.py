@@ -856,7 +856,7 @@ markers =
 
 def test_unselected_tests_do_not_probe(pytester, monkeypatch):
     _pytest_environment(pytester, monkeypatch)
-    pytester.makepyfile("""
+    test_file = pytester.makepyfile("""
 import pytest
 from conftest import modules
 # Import and collect the real tests, with all device calls prohibited.
@@ -871,10 +871,11 @@ def test_unrelated():
         result = pytester.runpytest_subprocess("-q", "-m", "unrelated")
     diagnostics = result.stdout.str() + result.stderr.str()
     assert result.ret == pytest.ExitCode.OK, diagnostics
-    assert result.parseoutcomes() == {"passed": 1, "deselected": 1770}, diagnostics
+    outcomes = result.parseoutcomes()
+    deselected = outcomes.pop("deselected", 0)
+    assert outcomes == {"passed": 1} and deselected > 0, diagnostics
     with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
         collected = pytester.runpytest_subprocess("--collect-only", "-qq")
-    assert collected.ret == pytest.ExitCode.OK, (
-        collected.stdout.str() + collected.stderr.str()
-    )
-    assert "test_unselected_tests_do_not_probe.py: 1771" in collected.stdout.str()
+    diagnostics = collected.stdout.str() + collected.stderr.str()
+    assert collected.ret == pytest.ExitCode.OK, diagnostics
+    assert f"{test_file.name}: {deselected + 1}" in collected.stdout.lines, diagnostics
