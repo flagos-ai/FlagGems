@@ -17,7 +17,7 @@ import torch
 
 import flag_gems
 
-from . import base
+from .. import base
 
 try:
     from vllm.utils.deep_gemm import (
