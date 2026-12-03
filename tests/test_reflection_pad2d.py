@@ -179,3 +179,26 @@ def test_reflection_pad2d_out_empty_padding():
     flag_gems.reflection_pad2d_out(x, padding, out)
 
     utils.gems_assert_close(out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.reflection_pad2d_out
+@pytest.mark.parametrize("padding", [(0, 0, 0, 0), (1, 2, 2, 1)])
+def test_reflection_pad2d_out_strided_or_resized(padding):
+    if flag_gems.reflection_pad2d_out.__module__ != "flag_gems.ops.reflection_pad2d":
+        pytest.skip("requires the shared reflection_pad2d.out implementation")
+    x = torch.arange(48, dtype=torch.float32, device=flag_gems.device).reshape(2, 4, 6)
+    expected = torch.ops.aten.reflection_pad2d(x.cpu(), padding)
+    backing = torch.full(
+        (*expected.shape[:-1], 2 * expected.shape[-1]), -9.0, device=x.device
+    )
+    view = backing[..., 1::2]
+    assert flag_gems.reflection_pad2d_out(x, padding, view) is view
+    torch.testing.assert_close(view.cpu(), expected, atol=0, rtol=0)
+    torch.testing.assert_close(backing[..., ::2], torch.full_like(view, -9.0))
+
+    out = torch.ones(1, dtype=x.dtype, device=x.device)
+    with pytest.warns(
+        UserWarning, match="An output with one or more elements was resized"
+    ):
+        assert flag_gems.reflection_pad2d_out(x, padding, out) is out
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0)

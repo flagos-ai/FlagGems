@@ -20,6 +20,11 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.reflection_pad1d import (
+    _reflection_pad_return,
+    _reflection_pad_target,
+)
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -127,40 +132,27 @@ def launch_reflection_pad2d(input: torch.Tensor, padding, out: torch.Tensor = No
     leading_shape = x.shape[:-2]
     B = int(math.prod(leading_shape)) if len(leading_shape) > 0 else 1
 
-    # Handle output tensor
-    if out is None:
-        out = torch.empty(
-            (*leading_shape, H_out, W_out), device=x.device, dtype=x.dtype
-        )
-    else:
-        if out.device.type != flag_gems.device:
-            raise ValueError(f"out must be a {flag_gems.device} tensor")
-        expected_shape = (*leading_shape, H_out, W_out)
-        if tuple(out.shape) != expected_shape:
-            raise ValueError(
-                f"out tensor has shape {tuple(out.shape)}, expected {expected_shape}"
-            )
-        if out.dtype != x.dtype:
-            raise ValueError(
-                f"out dtype {out.dtype} does not match input dtype {x.dtype}"
-            )
-        if out.device != x.device:
-            raise ValueError("out must be on the same device as input")
-        out = out.contiguous()
-
-    # No padding: just copy
-    if pad_left == 0 and pad_right == 0 and pad_top == 0 and pad_bottom == 0:
+    target = _reflection_pad_target(x, out, (*leading_shape, H_out, W_out))
+    if B:
         BLOCK_HW = 256
-        grid = (B, triton.cdiv(H_in * W_in, BLOCK_HW))
-        copy_tensor_kernel[grid](x, out, B, H_in, W_in, BLOCK_HW=BLOCK_HW)
-        return out
-
-    BLOCK_HW = 256
-    grid = (B, triton.cdiv(H_out * W_out, BLOCK_HW))
-    reflection_pad2d_kernel[grid](
-        x, out, B, H_in, W_in, pad_left, pad_top, H_out, W_out, BLOCK_HW=BLOCK_HW
-    )
-    return out
+        grid = (B, triton.cdiv(H_out * W_out, BLOCK_HW))
+        with torch_device_fn.device(x.device):
+            if pad_left or pad_right or pad_top or pad_bottom:
+                reflection_pad2d_kernel[grid](
+                    x,
+                    target,
+                    B,
+                    H_in,
+                    W_in,
+                    pad_left,
+                    pad_top,
+                    H_out,
+                    W_out,
+                    BLOCK_HW=BLOCK_HW,
+                )
+            else:
+                copy_tensor_kernel[grid](x, target, B, H_in, W_in, BLOCK_HW=BLOCK_HW)
+    return _reflection_pad_return(out, target)
 
 
 def reflection_pad2d(input: torch.Tensor, padding):
