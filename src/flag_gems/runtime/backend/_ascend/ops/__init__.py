@@ -159,6 +159,7 @@ from .foreach_addcmul_scalar import (
     foreach_addcmul_scalar_list_,
 )
 from .foreach_addcmul_scalar_ import foreach_addcmul_scalar_
+from .foreach_asin_ import foreach_asin_
 from .foreach_atan_ import foreach_atan_
 from .foreach_ceil import foreach_ceil
 from .foreach_clamp_max_scalar_list_ import foreach_clamp_max_scalar_list_
@@ -629,6 +630,7 @@ __all__ = [
     "foreach_addcmul_scalar_",
     "foreach_addcmul_scalar_list",
     "foreach_addcmul_scalar_list_",
+    "foreach_asin_",
     "foreach_atan_",
     "foreach_ceil",
     "foreach_clamp_max_scalar_list_",
