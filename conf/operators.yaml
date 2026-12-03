@@ -17576,6 +17576,19 @@ ops:
   - Math
   stages:
   - alpha: '5.3'
+- id: rad2deg_backward
+  description: Computes the input gradient of rad2deg through the autograd of
+    the forward operator.
+  for:
+  - rad2deg
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: rand
   description: Returns a tensor filled with random numbers from a uniform distribution
     on the interval `[0,1)`.
