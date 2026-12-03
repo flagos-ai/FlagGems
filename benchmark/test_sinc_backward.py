@@ -21,60 +21,38 @@ import flag_gems
 from . import base, consts
 
 
-class Backward20Benchmark(base.GenericBenchmark):
-
-    def set_shapes(self, shape_file_path=None):
-        _ = self.op_name.removesuffix("_backward")
-        self.shapes = [(257,), (4096,), (1048576,), (16777216,)]
-        self.shape_desc = "shape"
-
+class SincBackwardBenchmark(base.GenericBenchmark):
     def set_more_shapes(self):
-        return None
+        return []
 
 
-def _inputs(op, shape, dtype, device, reduce):
-    x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
-    return ([x], {"op": "sinc"})
+def input_fn(shape, dtype, device):
+    torch.manual_seed(20261123)
+    with torch.enable_grad():
+        x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+        native = torch.sinc(x)
+        gems = flag_gems.sinc(x)
+        grad = torch.randn_like(native)
+        plan = {"native": native, "gems": gems, "inputs": [x]}
+        want = torch.autograd.grad(native, [x], grad, retain_graph=True)
+        got = torch.autograd.grad(gems, [x], grad, retain_graph=True)
+        rtol, atol = {
+            torch.float16: (0.002, 0.0005),
+            torch.bfloat16: (0.016, 0.003),
+            torch.float32: (3e-05, 2e-06),
+        }[dtype]
+        for a, b in zip(got, want):
+            torch.testing.assert_close(a, b, rtol=rtol, atol=atol, equal_nan=True)
+    yield x, grad, {"plan": plan}
 
 
-def _native_pointwise(op, x):
-    return getattr(torch, "sinc")(x)
-
-
-def input_fn(op):
-
-    def generate(shape, dtype, device):
-        torch.manual_seed(20261123)
-        for reduce in ["sum"]:
-            with torch.enable_grad():
-                inputs, _ = _inputs("sinc", shape, dtype, device, reduce)
-                native = _native_pointwise("sinc", inputs[0])
-                gems = getattr(flag_gems, "sinc")(inputs[0])
-                grad = torch.randn_like(native)
-                plan = {"native": native, "gems": gems, "inputs": inputs}
-                want = torch.autograd.grad(native, inputs, grad, retain_graph=True)
-                got = torch.autograd.grad(gems, inputs, grad, retain_graph=True)
-                rtol, atol = {
-                    torch.float16: (0.002, 0.0005),
-                    torch.bfloat16: (0.016, 0.003),
-                    torch.float32: (3e-05, 2e-06),
-                }[dtype]
-                for a, b in zip(got, want):
-                    torch.testing.assert_close(
-                        a, b, rtol=rtol, atol=atol, equal_nan=True
-                    )
-            yield (*inputs, grad, {"plan": plan, "reducer": reduce})
-
-    return generate
-
-
-def native_callback(*args, plan, reducer):
+def native_callback(*args, plan):
     return torch.autograd.grad(
         plan["native"], plan["inputs"], args[-1], retain_graph=True
     )
 
 
-def gems_callback(*args, plan, reducer):
+def gems_callback(*args, plan):
     return torch.autograd.grad(
         plan["gems"], plan["inputs"], args[-1], retain_graph=True
     )
@@ -82,20 +60,12 @@ def gems_callback(*args, plan, reducer):
 
 @pytest.mark.sinc
 @pytest.mark.sinc_backward
-@pytest.mark.parametrize(
-    "op",
-    [
-        pytest.param("sinc", marks=getattr(pytest.mark, "sinc_backward"))
-        for op in ("sinc",) + ()
-    ],
-)
-def test_backward20(op, monkeypatch):
-    native, gems = (native_callback, gems_callback)
-    bench = Backward20Benchmark(
+def test_sinc_backward():
+    bench = SincBackwardBenchmark(
         op_name="sinc_backward",
-        input_fn=input_fn("sinc"),
-        torch_op=native,
-        gems_op=gems,
+        input_fn=input_fn,
+        torch_op=native_callback,
+        gems_op=gems_callback,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
