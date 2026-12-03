@@ -58,6 +58,7 @@ def _sort_tiles(
     descending,
     TILE: tl.constexpr,
     FIRST: tl.constexpr,
+    HIST_ONLY: tl.constexpr,
 ):
     tile = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
@@ -78,15 +79,16 @@ def _sort_tiles(
         digit = (rank >> 20) & 255
         packed = (digit << 16) | lane.to(tl.uint32)
 
-    ordered = tl.sort(
-        tl.where(valid, packed, 0xFFFFFFFF).to(tl.uint32), descending=False
-    )
-    if FIRST:
-        intermediate = ordered
-    else:
-        local = (ordered & 65535).to(tl.int32)
-        intermediate = tl.load(data + tile * TILE + local, valid, other=0)
-    tl.store(Ordered + row_base + col, intermediate, valid)
+    if not HIST_ONLY:
+        ordered = tl.sort(
+            tl.where(valid, packed, 0xFFFFFFFF).to(tl.uint32), descending=False
+        )
+        if FIRST:
+            intermediate = ordered
+        else:
+            local = (ordered & 65535).to(tl.int32)
+            intermediate = tl.load(data + tile * TILE + local, valid, other=0)
+        tl.store(Ordered + row_base + col, intermediate, valid)
 
     bins = tl.arange(0, 256)
     counts = tl.histogram(tl.where(valid, digit, 0).to(tl.int32), 256)
@@ -142,6 +144,7 @@ def _scan_groups(
 def _scatter_tiles(
     X,
     Ordered,
+    Source,
     Histogram,
     Prefix,
     GroupPrefix,
@@ -151,12 +154,14 @@ def _scatter_tiles(
     width,
     tiles,
     groups,
+    descending,
     GROUP: tl.constexpr,
     TILE: tl.constexpr,
     FIRST: tl.constexpr,
     SINGLE_GROUP: tl.constexpr,
     USE_TLE: tl.constexpr,
     TLE_SCAN: tl.constexpr,
+    FUSED: tl.constexpr,
 ):
     tile = tl.program_id(0)
     row = tl.program_id(1).to(tl.int64)
@@ -164,9 +169,31 @@ def _scatter_tiles(
     col = tile * TILE + lane
     row_base = row * width
     valid = col < width
-    packed = tl.load(
-        Ordered.to(tl.pointer_type(tl.uint32)) + row_base + col, valid, other=0
-    )
+    if FUSED:
+        # The histogram stage reads the input directly. Reorder within the
+        # scatter CTA and use shared memory for the second pass's local gather.
+        if FIRST:
+            raw = tl.load(
+                Source.to(tl.pointer_type(tl.uint16)) + row_base + col, valid, other=0
+            )
+            rank = _order_bf16(raw, descending)
+            packed = ((rank & 255) << 24) | (lane.to(tl.uint32) << 8) | (rank >> 8)
+            packed = tl.sort(tl.where(valid, packed, 0xFFFFFFFF).to(tl.uint32))
+        else:
+            rank = tl.load(
+                Source.to(tl.pointer_type(tl.uint32)) + row_base + col, valid, other=0
+            )
+            key = (((rank >> 20) & 255) << 16) | lane.to(tl.uint32)
+            sorted_keys = tl.sort(tl.where(valid, key, 0xFFFFFFFF).to(tl.uint32))
+            src_lane = tl.where(valid, sorted_keys & 65535, 0).to(tl.int32)
+            shared = tle.gpu.alloc(
+                (TILE,), tl.uint32, init_value=rank, nv_mma_shared_layout=False
+            )
+            packed = tl.load(tle.gpu.local_ptr(shared, (src_lane,)))
+    else:
+        packed = tl.load(
+            Ordered.to(tl.pointer_type(tl.uint32)) + row_base + col, valid, other=0
+        )
     bins = tl.arange(0, 256)
     if FIRST:
         digit = (packed >> 24).to(tl.int32)
@@ -214,9 +241,18 @@ def _radix_rows(x, descending):
     rows, width = x.shape
     tiles = triton.cdiv(width, tile)
     groups = triton.cdiv(tiles, _GROUP)
+    # At large tile grids, save writing and rereading the locally ordered
+    # workspace. Keep the separate scatter on smaller tile grids.
+    minimum_tiles = 1024 if use_tle else 512
+    fused = (
+        _HAS_TLE
+        and x.device.type in ("cuda", "musa")
+        and tiles >= 2 * _GROUP
+        and rows * tiles >= minimum_tiles
+    )
     dims = (rows, width)
-    ordered = torch.empty(dims, device=x.device, dtype=torch.int32)
-    middle = torch.empty_like(ordered)
+    middle = torch.empty(dims, device=x.device, dtype=torch.int32)
+    ordered = middle if fused else torch.empty_like(middle)
     hist = torch.empty((rows, tiles, 256), device=x.device, dtype=torch.int32)
     prefix = torch.empty_like(hist)
     groups_total = torch.empty((rows, groups, 256), device=x.device, dtype=torch.int32)
@@ -242,6 +278,7 @@ def _radix_rows(x, descending):
                 descending,
                 tile,
                 first,
+                fused,
                 num_warps=4,
             )
             _scan_tiles[(256 // _DIGIT_BLOCK, rows, groups)](
@@ -267,6 +304,7 @@ def _radix_rows(x, descending):
             _scatter_tiles[(tiles, rows)](
                 x,
                 ordered,
+                inputs,
                 hist,
                 prefix,
                 groups_prefix,
@@ -276,12 +314,14 @@ def _radix_rows(x, descending):
                 width,
                 tiles,
                 groups,
+                descending,
                 _GROUP,
                 tile,
                 first,
                 groups == 1,
                 use_tle,
                 use_tle and _HAS_TLE_SCAN,
+                fused,
                 num_warps=4,
             )
             inputs = middle
