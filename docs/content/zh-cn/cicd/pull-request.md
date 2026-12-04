@@ -71,9 +71,7 @@ labels are always in place before label-gated jobs decide whether to run.
 - 根据 diff 大小打上尺寸标签（`size/XSmall` … `size/XLarge`）。
 - 当 PR 标题匹配特定活动时，添加 `competition` 或 `KernelGen` 标签。
 
-`unittest.yaml` 会先等待 `triage-collect.yaml` 执行完毕才读取标签。由于
-`triage.yaml` 由 `triage-collect` 完成事件触发并立即执行，标签会在按标签门控的
-作业判断是否运行之前打好。
+`unittest.yaml` 独立选择测试。预处理作业使用 PR 的变更文件和已经添加的标签。
 
 <!--
 ## 2. `rule-check.yaml` — static rule checks
@@ -203,11 +201,8 @@ matching label:
 `reopened`、`labeled`、`unlabeled`；此外推送到 `master` 分支和手动触发
 （`workflow_dispatch`）也会执行。
 
-这是主要的测试入口。`preprocess` 作业首先等待 `triage-collect.yaml` 执行完毕
-（该工作流会触发 `triage.yaml` 来应用标签），然后计算 PR 的变更文件列表、PR 编号、
-当前标签，以及按后端划分的测试矩阵（来自 `.github/backends.json`，只保留 PR 上
-带有对应 `vendor/*` 标签的后端）。其余所有作业均按**标签门控** —— 只有当 PR 带有
-匹配标签时才会运行：
+`preprocess` 作业合并从变更路径推导的标签和 PR 已有的标签，再从 PR 基线提交的
+`.github/backends.json` 中选择已启用的后端。下游作业根据合并后的标签决定是否运行。
 
 <!--
 | Job | Runs when label is present | What it does |
@@ -219,7 +214,7 @@ matching label:
 | `backend-tests` | any `vendor/*` label | Runs `backend-test.yaml` once per matched backend/runner |
 | `alpha-ops` | `ops/alpha` | Runs the experimental-ops test script on NVIDIA |
 -->
-| 作业 | 触发所需标签 | 功能说明 |
+| 作业 | 匹配标签 | 功能说明 |
 |---|---|---|
 | `build-doc` | `documentation`（且 PR 已合并） | 通过 `sync-docs.yaml` 同步文档 |
 | `cpp-op` | `ops/cpp` | 构建并运行 C++ 扩展测试套件（`cpp-op-test.yaml`） |

@@ -48,10 +48,8 @@ to a trusted `workflow_run` context that has write permissions to apply labels.
 - Adds a `competition` or `KernelGen` label when the PR title matches those
   programs.
 
-`unittest.yaml` waits for `triage-collect.yaml` to finish before reading
-labels. Because `triage.yaml` is triggered by `triage-collect`'s completion and
-runs immediately after, labels are always in place before label-gated jobs
-decide whether to run.
+`unittest.yaml` selects tests independently. Its preprocessing job uses
+the changed files and any labels already applied to the PR.
 
 ## 2. `rule-check.yaml` — static rule checks
 
@@ -117,14 +115,12 @@ secrets).
 `labeled`, `unlabeled`; also `push` to `master` and manual
 `workflow_dispatch`.
 
-This is the main test entrypoint. A `preprocess` job first waits for
-`triage-collect.yaml` to finish (which triggers `triage.yaml` to apply labels),
-then computes the PR's changed files, PR number, current labels, and a
-per-backend test matrix (from `.github/backends.json`, filtered to backends
-whose `vendor/*` label is present on the PR). All other jobs are
-**label-gated** — a job only runs if the PR carries the matching label:
+The `preprocess` job combines labels inferred from changed paths with any
+labels already applied to the PR. It selects enabled backends from
+`.github/backends.json` at the PR base commit. Each downstream job uses
+the resulting labels to decide whether to run.
 
-| Job | Runs when label is present | What it does |
+| Job | Matching label | What it does |
 |---|---|---|
 | `build-doc` | `documentation` (and PR merged) | Syncs docs via `sync-docs.yaml` |
 | `cpp-op` | `ops/cpp` | Builds and runs the C++ extension test suite (`cpp-op-test.yaml`) |
