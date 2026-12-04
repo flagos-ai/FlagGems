@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -22,6 +23,7 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -97,7 +99,8 @@ def not_raises(ExpectedException):
 def test_flagtune_environment_controls_operator_selection(monkeypatch):
     """Apply global and per-operator selection using each operator's capability."""
     monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
-    monkeypatch.delenv("FLAGTUNE_INCLUDE", raising=False)
+    monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
     monkeypatch.setenv("USE_FLAGTUNE", "0")
 
     assert flagtune_runtime_mod.flagtune_enabled("mm") is False
@@ -208,6 +211,56 @@ def test_tuning_mode_defers_missing_package_handling_to_policy(
     mode = flagtune_runtime_mod.resolve_tuning_mode("mm", supports_cost_model=True)
 
     assert mode.value == expected
+
+
+@pytest.mark.parametrize("source", ["api", "env"])
+@pytest.mark.parametrize(
+    ("include", "selected"),
+    [
+        ("router_gemm", {"router_gemm"}),
+        ("mv", {"mv", "mv_row", "mv_column", "mv_reduce"}),
+        ("mv_column", {"mv_column"}),
+    ],
+)
+def test_flagtune_public_operator_selection(monkeypatch, source, include, selected):
+    monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
+    if source == "api":
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+        flag_gems.flagtune(include=[include])
+        assert os.environ["FLAGTUNE_INCLUDE"] == include
+    else:
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", include)
+
+    # Check the unadapted path as well: this selects the reduce kernel's space
+    # and the fallback space when an adapted kernel cannot use its model.
+    names = ("router_gemm", "mv", "mv_row", "mv_column", "mv_reduce", "mm")
+    assert {
+        name for name in names if flagtune_runtime_mod.flagtune_enabled(name)
+    } == selected
+
+
+def test_flagtune_registered_include_group(monkeypatch):
+    settings = flagtune_runtime_mod
+    monkeypatch.setattr(settings, "_flagtune_op_registry", {})
+    monkeypatch.setattr(settings, "_registry_revision", 0)
+    monkeypatch.setattr(settings, "_include_ops", None)
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.setenv("FLAGTUNE_INCLUDE", "")
+
+    settings.register_flagtune_op("projection")
+    settings.register_flagtune_op("projection_bias")
+    flag_gems.flagtune(include=["projection"])
+    settings.register_flagtune_op("reduce_partials", include_group="projection")
+    assert settings.flagtune_enabled("reduce_partials")
+    assert not settings.flagtune_enabled("projection_bias")
+
+    flag_gems.flagtune(include=["reduce_partials"])
+    assert settings.flagtune_enabled("reduce_partials")
+    assert not settings.flagtune_enabled("projection")
+    with pytest.raises(ValueError, match="Unknown FlagTune include group"):
+        settings.register_flagtune_op("other", include_group="typo")
 
 
 def test_legacy_fallback_honors_operator_include(monkeypatch):
@@ -890,6 +943,72 @@ def test_libentry_key_buckets_integers_by_triton_width():
         "f16",
         str,
     )
+
+
+def test_libentry_launch_options_key_selects_compile_options():
+    """Only non-parameter keywords are keyed, independent of their order."""
+    entry = SimpleNamespace(_kernel_params=frozenset({"x", "BLOCK"}))
+    launch = dict(grid=(4,), warmup=False, BLOCK=64, num_warps=4, num_stages=2)
+
+    key = libentry_mod.LibEntry._launch_options_key(entry, launch)
+
+    assert key == (("num_stages", "2"), ("num_warps", "4"))
+    assert key == libentry_mod.LibEntry._launch_options_key(
+        entry, dict(reversed(launch.items()))
+    )
+    assert libentry_mod.LibEntry._launch_options_key(entry, {"grid": (4,)}) == ()
+    hash(libentry_mod.LibEntry._launch_options_key(entry, {"cluster_dims": [1, 1, 1]}))
+
+
+@pytest.mark.parametrize("cache_binding", [False, True])
+def test_libentry_run_separates_compile_options(monkeypatch, cache_binding):
+    """A launch must run a kernel compiled with the options it asked for."""
+
+    @triton.jit
+    def kernel(n, BLOCK: tl.constexpr):
+        pass
+
+    entry = libentry_mod.LibEntry(kernel, cache_binding=cache_binding)
+    monkeypatch.setattr(libentry_mod.torch_device_fn, "current_device", lambda: "cpu")
+    compiled_with = []
+    launched_with = []
+
+    class FakeCompiledKernel:
+        def __init__(self, num_stages):
+            self.num_stages = num_stages
+
+        def __getitem__(self, grid):
+            return lambda *args: launched_with.append(self.num_stages)
+
+    def fake_compile(*args, **kwargs):
+        compiled_with.append(kwargs.get("num_stages"))
+        return FakeCompiledKernel(kwargs.get("num_stages"))
+
+    monkeypatch.setattr(kernel, "run", fake_compile)
+    cached_launches = []
+    run_cached = entry._run_cached
+
+    def spy_run_cached(args, kwargs):
+        result = run_cached(args, kwargs)
+        cached_launches.append(result is not None)
+        return result
+
+    monkeypatch.setattr(entry, "_run_cached", spy_run_cached)
+    for num_stages in (2, 5, 2, 5):
+        entry.run(8, BLOCK=64, grid=(1,), num_stages=num_stages)
+
+    # The first launch of each option compiles through `kernel.run`; the repeats
+    # must hit the entry built with the same option, on either binding path.
+    assert compiled_with == [2, 5]
+    assert launched_with == [2, 5]
+    assert len(entry._cpu_cache) == 2
+    # The cached binder keys entries exactly as the generic path stores them, or
+    # it would miss every launch that carries an option and never engage. Whether
+    # it engages is `entry._cache_binding`, not the `cache_binding` that was
+    # asked for: the binder only exists on the Triton versions whose launch
+    # convention it follows, and `_run_cached` is never called on the others.
+    expected = [False, False, True, True] if entry._cache_binding else []
+    assert cached_launches == expected
 
 
 def test_hash_generation():
@@ -2202,6 +2321,58 @@ def test_benchmark_config_reuses_kernel_context_and_bypasses_caches(
     assert tuner.nargs is None
 
 
+def test_run_holds_tensor_arguments_weakly():
+    """A per-shape tuner must not pin the caller's input storage (issue #9315)."""
+    config = triton.Config({"BLOCK": 16})
+
+    class FakeFn:
+        @staticmethod
+        def run(*args, **kwargs):
+            return None
+
+    class FakeTuner:
+        arg_names = ["x", "M"]
+        configs = [config]
+        fn = FakeFn()
+        best_config = None
+
+    tuner = FakeTuner()
+    tensor = torch.zeros(64)
+    LibTuner.run(tuner, tensor, 64)
+
+    assert isinstance(tuner._last_benchmark_args[0], weakref.ReferenceType)
+    assert (
+        libentry_mod.revive_benchmark_arguments(tuner._last_benchmark_args)[0] is tensor
+    )
+    del tensor
+    gc.collect()
+    assert (
+        libentry_mod.revive_benchmark_arguments(tuner._last_benchmark_args)[0] is None
+    )
+
+
+def test_benchmark_config_rejects_released_tensor_context():
+    """Do not silently benchmark a context whose tensors were already freed."""
+    config = triton.Config({"BLOCK": 16})
+
+    class FakeTuner:
+        arg_names = ["x"]
+        _last_benchmark_meta = {}
+        _benchmark_retries = 10
+        benchmark_protocol = None
+        seen_tuned_metas = {}
+        nargs = None
+
+    tuner = FakeTuner()
+    tensor = torch.zeros(8)
+    tuner._last_benchmark_args = libentry_mod._hold_benchmark_value((tensor,))
+    del tensor
+    gc.collect()
+
+    with pytest.raises(RuntimeError, match="still alive"):
+        LibTuner.benchmark_config(tuner, config, warmup=5, rep=10)
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name != "nvidia" or not HAS_FLAGTREE_FLAGTUNE,
     reason="The config requires NVIDIA Hopper kernels and the optional FlagTree FlagTune package.",
@@ -2343,7 +2514,7 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
     )
     operator = spec.operator_info
     expected = {
-        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 12),
+        "broadcast_2d": ({"n_elements": 4096, "n_cols": 2048}, 280, 16),
         "scalar": ({"n_elements": 18}, 280, 9),
     }
     assert set(operator.variants) == set(expected)
@@ -2363,7 +2534,12 @@ def test_mul_config_compiles_and_binds_runtime_kernels():
         _, tuner = libentry_mod.find_flagtune_benchmark_target(
             public_operator, operator.op_id, variant_name
         )
-        assert tuner.fn.__name__ == expected_kernels[variant_name]
+        # Traverse the decorator chain (.fn) until we reach a named callable;
+        # @triton.heuristics wraps the JITFunction and has no __name__ itself.
+        kernel = tuner.fn
+        while hasattr(kernel, "fn") and not hasattr(kernel, "__name__"):
+            kernel = kernel.fn
+        assert kernel.__name__ == expected_kernels[variant_name]
 
 
 @pytest.mark.skipif(
