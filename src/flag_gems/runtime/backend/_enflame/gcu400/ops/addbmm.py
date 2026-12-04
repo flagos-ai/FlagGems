@@ -13,9 +13,38 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+def _prune_addbmm_configs(configs, named_args, **kwargs):
+    """Trim the autotune space to the candidates that can win for this shape.
+
+    Two regions are trimmed:
+
+    * ``N == 1`` or tiny ``K``: only the 64-wide K tile lowers within the dsm
+      budget (a single output column needs 1.9 MB for a 128/256-wide K tile
+      against the 917504-byte limit), and a K tile far wider than K only adds
+      staging pressure to a loop that runs once.
+    * saturated shapes: a 64-row tile only pays off while it raises the program
+      count, so on big grids it just adds a candidate the tuner can mis-pick.
+    """
+    M = named_args.get("M", 0)
+    N = named_args.get("N", 0)
+    K = named_args.get("K", 0)
+    if N <= 1 or K < 128:
+        narrowed = [config for config in configs if config.kwargs["BLOCK_SIZE_K"] <= 64]
+        return narrowed or configs
+    if M >= 512 and N >= 512:
+        tall = [config for config in configs if config.kwargs["BLOCK_SIZE_M"] >= 128]
+        return tall or configs
+    return configs
+
+
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("addmm"),
+    # Dedicated "addbmm" space: the shared "addmm" list carries 9 candidates,
+    # two of which are unusable here (256x256x256 exceeds the dsm memory limit,
+    # 32x32x32 is up to 65x slower), so reusing it made the tuning pass the
+    # dominant cost of every benchmark case.
+    configs=runtime.get_tuned_config("addbmm"),
+    prune_configs_by={"early_config_prune": _prune_addbmm_configs},
     key=["M", "N", "K"],
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
@@ -104,8 +133,8 @@ def addbmm_kernel(
     tl.store(out_ptrs, out.to(bias_tile.dtype), mask=out_mask)
 
 
-def addbmm(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM")
+def _addbmm_impl(bias, batch1, batch2, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_ENFLAME ADDBMM")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -156,7 +185,7 @@ def addbmm(bias, batch1, batch2, beta=1.0, alpha=1.0):
 
 
 def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM_")
+    logger.debug("GEMS_ENFLAME ADDBMM_")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -203,3 +232,278 @@ def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
         )
 
     return bias
+
+
+# ---------------------------------------------------------------------------
+# Backward
+#
+# ``addbmm`` is differentiable, so both the forward call above and the
+# benchmark's autograd fallthrough need a backward that emits the three input
+# gradients.  All three are produced by one target Triton launch: the program
+# id space is split into a bias segment, a batch1 segment and a batch2 segment,
+# and each segment is skipped at compile time when that input does not need a
+# gradient.  The GEMM tiles reuse the tuned ``addbmm`` space so the backward
+# shares the forward's GCU400 tile selection.
+# ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.autotune(
+    configs=runtime.get_tuned_config("addbmm"),
+    prune_configs_by={"early_config_prune": _prune_addbmm_configs},
+    key=["B", "M", "N", "K"],
+)
+@triton.jit(do_not_specialize=["alpha", "beta"])
+def addbmm_backward_kernel(
+    grad_output_ptr,
+    batch1_ptr,
+    batch2_ptr,
+    grad_bias_ptr,
+    grad_batch1_ptr,
+    grad_batch2_ptr,
+    alpha,
+    beta,
+    B,
+    M,
+    N,
+    K,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    NEED_BIAS: tl.constexpr,
+    NEED_BATCH1: tl.constexpr,
+    NEED_BATCH2: tl.constexpr,
+    IS_FP64: tl.constexpr,
+):
+    """Compute whichever addbmm input gradients are required in one launch."""
+    pid = ext.program_id(0)
+
+    num_m_tiles = tl.cdiv(M, BLOCK_SIZE_M)
+    num_n_tiles = tl.cdiv(N, BLOCK_SIZE_N)
+    num_k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
+    bias_tiles = num_m_tiles * num_n_tiles if NEED_BIAS else 0
+    batch1_tiles_per_batch = num_m_tiles * num_k_tiles
+    batch1_tiles = B * batch1_tiles_per_batch if NEED_BATCH1 else 0
+
+    if NEED_BIAS and pid < bias_tiles:
+        # d/dbias = beta * grad_output, no reduction over the batch dimension.
+        bias_pid_m = pid // num_n_tiles
+        bias_pid_n = pid % num_n_tiles
+        bias_offs_m = bias_pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        bias_offs_n = bias_pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        bias_mask = (bias_offs_m[:, None] < M) & (bias_offs_n[None, :] < N)
+        bias_offsets = bias_offs_m[:, None] * N + bias_offs_n[None, :]
+        bias_grad = tl.load(grad_output_ptr + bias_offsets, mask=bias_mask, other=0.0)
+        tl.store(grad_bias_ptr + bias_offsets, bias_grad * beta, mask=bias_mask)
+    elif NEED_BATCH1 and pid < bias_tiles + batch1_tiles:
+        # d/dbatch1[b] = alpha * grad_output @ batch2[b]^T
+        grad1_local_pid = pid - bias_tiles
+        grad1_batch = grad1_local_pid // batch1_tiles_per_batch
+        grad1_tile_pid = grad1_local_pid % batch1_tiles_per_batch
+        grad1_pid_m = grad1_tile_pid // num_k_tiles
+        grad1_pid_k = grad1_tile_pid % num_k_tiles
+        grad1_offs_m = grad1_pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        grad1_offs_k = grad1_pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+        grad1_offs_n = tl.arange(0, BLOCK_SIZE_N)
+
+        if IS_FP64:
+            grad_batch1_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.float64)
+        else:
+            grad_batch1_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_K), dtype=tl.float32)
+        for n_tile in range(0, num_n_tiles):
+            grad1_current_n = n_tile * BLOCK_SIZE_N + grad1_offs_n
+            grad1_grad_offsets = grad1_offs_m[:, None] * N + grad1_current_n[None, :]
+            grad1_batch2_offsets = (
+                grad1_batch * K * N
+                + grad1_current_n[:, None]
+                + grad1_offs_k[None, :] * N
+            )
+            grad1_grad = tl.load(
+                grad_output_ptr + grad1_grad_offsets,
+                mask=(grad1_offs_m[:, None] < M) & (grad1_current_n[None, :] < N),
+                other=0.0,
+            )
+            grad1_batch2 = tl.load(
+                batch2_ptr + grad1_batch2_offsets,
+                mask=(grad1_current_n[:, None] < N) & (grad1_offs_k[None, :] < K),
+                other=0.0,
+            )
+            if IS_FP64:
+                grad1_grad = grad1_grad.to(tl.float32)
+                grad1_batch2 = grad1_batch2.to(tl.float32)
+            grad_batch1_acc += tl.dot(grad1_grad, grad1_batch2, allow_tf32=False)
+
+        grad1_output_offsets = (
+            grad1_batch * M * K + grad1_offs_m[:, None] * K + grad1_offs_k[None, :]
+        )
+        grad1_output_mask = (grad1_offs_m[:, None] < M) & (grad1_offs_k[None, :] < K)
+        tl.store(
+            grad_batch1_ptr + grad1_output_offsets,
+            grad_batch1_acc * alpha,
+            mask=grad1_output_mask,
+        )
+    elif NEED_BATCH2:
+        # d/dbatch2[b] = alpha * batch1[b]^T @ grad_output
+        grad2_local_pid = pid - bias_tiles - batch1_tiles
+        grad2_tiles_per_batch = num_k_tiles * num_n_tiles
+        grad2_batch = grad2_local_pid // grad2_tiles_per_batch
+        grad2_tile_pid = grad2_local_pid % grad2_tiles_per_batch
+        grad2_pid_k = grad2_tile_pid // num_n_tiles
+        grad2_pid_n = grad2_tile_pid % num_n_tiles
+        grad2_offs_k = grad2_pid_k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+        grad2_offs_n = grad2_pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        grad2_offs_m = tl.arange(0, BLOCK_SIZE_M)
+
+        if IS_FP64:
+            grad_batch2_acc = tl.zeros((BLOCK_SIZE_K, BLOCK_SIZE_N), dtype=tl.float64)
+        else:
+            grad_batch2_acc = tl.zeros((BLOCK_SIZE_K, BLOCK_SIZE_N), dtype=tl.float32)
+        for m_tile in range(0, num_m_tiles):
+            grad2_current_m = m_tile * BLOCK_SIZE_M + grad2_offs_m
+            grad2_batch1_offsets = (
+                grad2_batch * M * K
+                + grad2_offs_k[:, None]
+                + grad2_current_m[None, :] * K
+            )
+            grad2_grad_offsets = grad2_current_m[:, None] * N + grad2_offs_n[None, :]
+            grad2_batch1 = tl.load(
+                batch1_ptr + grad2_batch1_offsets,
+                mask=(grad2_offs_k[:, None] < K) & (grad2_current_m[None, :] < M),
+                other=0.0,
+            )
+            grad2_grad = tl.load(
+                grad_output_ptr + grad2_grad_offsets,
+                mask=(grad2_current_m[:, None] < M) & (grad2_offs_n[None, :] < N),
+                other=0.0,
+            )
+            if IS_FP64:
+                grad2_batch1 = grad2_batch1.to(tl.float32)
+                grad2_grad = grad2_grad.to(tl.float32)
+            grad_batch2_acc += tl.dot(grad2_batch1, grad2_grad, allow_tf32=False)
+
+        grad2_output_offsets = (
+            grad2_batch * K * N + grad2_offs_k[:, None] * N + grad2_offs_n[None, :]
+        )
+        grad2_output_mask = (grad2_offs_k[:, None] < K) & (grad2_offs_n[None, :] < N)
+        tl.store(
+            grad_batch2_ptr + grad2_output_offsets,
+            grad_batch2_acc * alpha,
+            mask=grad2_output_mask,
+        )
+
+
+def addbmm_backward(
+    grad_output,
+    batch1,
+    batch2,
+    beta=1.0,
+    alpha=1.0,
+    needs_input_grad=(True, True, True),
+):
+    logger.debug("GEMS_ENFLAME ADDBMM_BACKWARD")
+    if grad_output.device != batch1.device or grad_output.device != batch2.device:
+        raise ValueError("addbmm_backward inputs must be on one device")
+    if grad_output.dtype != batch1.dtype or grad_output.dtype != batch2.dtype:
+        raise ValueError("addbmm_backward inputs must have the same dtype")
+
+    B, M, K = batch1.shape
+    B2, K2, N = batch2.shape
+    if B != B2 or K != K2 or grad_output.shape != (M, N):
+        raise ValueError("addbmm_backward input shapes are incompatible")
+
+    need_bias, need_batch1, need_batch2 = needs_input_grad
+    grad_output = grad_output.contiguous()
+    batch1 = batch1.contiguous()
+    batch2 = batch2.contiguous()
+    grad_bias = torch.empty_like(grad_output) if need_bias else None
+    grad_batch1 = torch.empty_like(batch1) if need_batch1 else None
+    grad_batch2 = torch.empty_like(batch2) if need_batch2 else None
+    if not any(needs_input_grad):
+        return grad_bias, grad_batch1, grad_batch2
+
+    total_output_elements = (
+        (grad_output.numel() if need_bias else 0)
+        + (batch1.numel() if need_batch1 else 0)
+        + (batch2.numel() if need_batch2 else 0)
+    )
+    if total_output_elements == 0:
+        return grad_bias, grad_batch1, grad_batch2
+
+    # Segments are laid out in the same order the kernel branches on, so the
+    # grid only spans the gradients that are actually requested.
+    dummy = grad_output
+
+    def grid(meta):
+        bias_tiles = (
+            triton.cdiv(M, meta["BLOCK_SIZE_M"]) * triton.cdiv(N, meta["BLOCK_SIZE_N"])
+            if need_bias
+            else 0
+        )
+        batch1_tiles = (
+            B
+            * triton.cdiv(M, meta["BLOCK_SIZE_M"])
+            * triton.cdiv(K, meta["BLOCK_SIZE_K"])
+            if need_batch1
+            else 0
+        )
+        batch2_tiles = (
+            B
+            * triton.cdiv(K, meta["BLOCK_SIZE_K"])
+            * triton.cdiv(N, meta["BLOCK_SIZE_N"])
+            if need_batch2
+            else 0
+        )
+        return (bias_tiles + batch1_tiles + batch2_tiles,)
+
+    with torch_device_fn.device(grad_output.device):
+        addbmm_backward_kernel[grid](
+            grad_output,
+            batch1,
+            batch2,
+            grad_bias if need_bias else dummy,
+            grad_batch1 if need_batch1 else dummy,
+            grad_batch2 if need_batch2 else dummy,
+            alpha,
+            beta,
+            B,
+            M,
+            N,
+            K,
+            NEED_BIAS=need_bias,
+            NEED_BATCH1=need_batch1,
+            NEED_BATCH2=need_batch2,
+            IS_FP64=grad_output.dtype == torch.float64,
+        )
+    return grad_bias, grad_batch1, grad_batch2
+
+
+class AddbmmFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, bias, batch1, batch2, beta, alpha):
+        batch1 = batch1.contiguous()
+        batch2 = batch2.contiguous()
+        ctx.save_for_backward(batch1, batch2)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _addbmm_impl(bias, batch1, batch2, beta=beta, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        batch1, batch2 = ctx.saved_tensors
+        grad_bias, grad_batch1, grad_batch2 = addbmm_backward(
+            grad_output,
+            batch1,
+            batch2,
+            beta=ctx.beta,
+            alpha=ctx.alpha,
+            needs_input_grad=ctx.needs_input_grad[:3],
+        )
+        return grad_bias, grad_batch1, grad_batch2, None, None
+
+
+def addbmm(bias, batch1, batch2, beta=1.0, alpha=1.0):
+    if torch.is_grad_enabled() and (
+        bias.requires_grad or batch1.requires_grad or batch2.requires_grad
+    ):
+        return AddbmmFunction.apply(bias, batch1, batch2, beta, alpha)
+    return _addbmm_impl(bias, batch1, batch2, beta=beta, alpha=alpha)
