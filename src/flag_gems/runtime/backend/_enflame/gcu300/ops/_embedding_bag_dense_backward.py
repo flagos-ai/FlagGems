@@ -24,106 +24,164 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+# GCU300 (flagtree Triton 3.6.0) marks every `tt.atomic_rmw` illegal while
+# lowering `ttgir`, so the shared atomic scatter kernel cannot compile on this
+# target.  Both modes are therefore accumulated without atomics:
+#
+#   * sum/mean: the backend's own non-atomic radix sort groups the samples by
+#     destination row; `start`/`end` delimit each row's contiguous slice of the
+#     permutation, and one program per row runs a deterministic segmented
+#     reduction over that slice.
+#   * max: destination rows are partitioned across programs and the bags are
+#     walked in order inside each program, so every (row, dim) cell is owned by
+#     exactly one program.  Distinct lanes of one bag always write distinct
+#     columns, and successive bags are serialized by the loop.
+_KEY_BLOCK = 256
+_BOUNDS_BLOCK = 256
+_REDUCE_WORKERS = 64
+_REDUCE_BLOCK_D = 64
+_REDUCE_TILE_J = 16
+_MAX_BLOCK_D = 128
+_MAX_ROW_TARGET = 32
+
 
 @libentry()
 @triton.jit
-def _embedding_bag_dense_backward_kernel(
-    grad_ptr,
+def _embedding_bag_keys_kernel(
     indices_ptr,
-    offset2bag_ptr,
-    bag_size_ptr,
-    grad_weight_ptr,
+    keys_ptr,
+    num_samples,
+    mapped_samples,
     num_weights,
     padding_idx,
-    mode,
-    has_per_sample_weights,
-    per_sample_weights_ptr,
-    scale_grad_by_freq,
-    BLOCK_D: tl.constexpr,
-    EMBED_DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    """Kernel for _embedding_bag_dense_backward.
+    """Copy valid indices into an int32 key array; invalid samples become -1.
 
-    Args:
-        grad_ptr: gradient tensor of shape (num_bags, embedding_dim)
-        indices_ptr: indices into embedding table, shape (num_samples,)
-        offset2bag_ptr: maps sample position to bag index, shape (num_samples,)
-        bag_size_ptr: number of samples in each bag, shape (num_bags,)
-        grad_weight_ptr: output gradient for embedding table, shape (num_weights, embedding_dim)
-        num_weights: number of rows in embedding table
-        padding_idx: padding index to ignore
-        mode: 0=mean, 1=sum
-        has_per_sample_weights: whether per_sample_weights are provided
-        per_sample_weights_ptr: optional per-sample weights
-        scale_grad_by_freq: whether to scale by word frequency
-        BLOCK_D: block size for embedding dimension
-        EMBED_DIM: embedding dimension
-
-    Note on scaling:
-        For mode=0 (mean): grad is already scaled by bag_size, so no division needed
-        For mode=1 (sum): grad needs to be divided by bag_size
+    Samples without a sample-to-bag mapping (an optimized SUM forward returns an
+    empty ``offset2bag``) and padding/out-of-range indices must not contribute;
+    -1 sorts ahead of every real key, so they never join a destination segment.
     """
-    pid = tl.program_id(0)
-    pid_d = tl.program_id(1)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_range = offs < num_samples
+    idx = tl.load(indices_ptr + offs, mask=in_range, other=-1).to(tl.int32)
+    valid = (
+        in_range
+        & (offs < mapped_samples)
+        & (idx >= 0)
+        & (idx < num_weights)
+        & (idx != padding_idx)
+    )
+    tl.store(keys_ptr + offs, tl.where(valid, idx, -1), mask=in_range)
 
+
+@libentry()
+@triton.jit
+def _embedding_bag_bounds_kernel(
+    keys_ptr,
+    start_ptr,
+    end_ptr,
+    num_samples,
+    BLOCK: tl.constexpr,
+):
+    """Write each row's [start, end) slice of the sorted permutation.
+
+    A row owns exactly one contiguous segment after sorting, so both scatters
+    have unique destinations and need no atomics.  Rows that never appear keep
+    the zeroed (start == end) defaults.
+    """
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_range = offs < num_samples
+    key = tl.load(keys_ptr + offs, mask=in_range, other=-1).to(tl.int32)
+    prev = tl.load(keys_ptr + tl.maximum(offs - 1, 0), mask=in_range, other=-2).to(
+        tl.int32
+    )
+    nxt = tl.load(
+        keys_ptr + offs + 1, mask=in_range & (offs + 1 < num_samples), other=-2
+    ).to(tl.int32)
+    valid = in_range & (key >= 0)
+    is_start = valid & ((offs == 0) | (prev != key))
+    is_end = valid & ((offs == num_samples - 1) | (nxt != key))
+    tl.store(start_ptr + key, offs, mask=is_start)
+    tl.store(end_ptr + key, offs + 1, mask=is_end)
+
+
+@libentry()
+@triton.jit
+def _embedding_bag_reduce_kernel(
+    perm_ptr,
+    start_ptr,
+    end_ptr,
+    grad_ptr,
+    offset2bag_ptr,
+    bag_size_ptr,
+    per_sample_weights_ptr,
+    grad_weight_ptr,
+    num_weights,
+    stride_gb,
+    stride_gd,
+    MODE: tl.constexpr,
+    HAS_PSW: tl.constexpr,
+    SCALE_FREQ: tl.constexpr,
+    EMBED_DIM: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    TILE_J: tl.constexpr,
+    NUM_WORKERS: tl.constexpr,
+):
+    """Deterministic per-row segmented reduction over the sorted permutation.
+
+    Each row is reduced by a single program: the samples that contribute to it
+    are contiguous in ``perm`` (``start``/``end``), so no cross-program write
+    ever targets the same output element.
+    """
+    worker = tl.program_id(0)
+    pid_d = tl.program_id(1)
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = offs_d < EMBED_DIM
 
-    # Load index and bag for this sample
-    idx = tl.load(indices_ptr + pid).to(tl.int32)
-    bag_idx = tl.load(offset2bag_ptr + pid).to(tl.int32)
-
-    # Check validity
-    valid = (idx != padding_idx) & (idx >= 0) & (idx < num_weights)
-
-    # Load bag size for this bag
-    bag_size = tl.load(bag_size_ptr + bag_idx).to(tl.float32)
-    bag_size = tl.where(bag_size == 0.0, 1.0, bag_size)
-
-    # Load gradient for this bag
-    go_ptrs = grad_ptr + bag_idx * EMBED_DIM + offs_d
-    go = tl.load(go_ptrs, mask=mask_d, other=0.0).to(tl.float32)
-
-    # Compute scale factor based on mode
-    # For mode=0 (mean): grad is already scaled by bag_size from autograd, so scale=1
-    # For mode=1 (sum): grad needs to be divided by bag_size
-    if mode == 0:
-        scale = 1.0
-    else:
-        # Sum mode: divide by bag size
-        scale = 1.0 / bag_size
-
-    # Handle per_sample_weights if provided
-    if has_per_sample_weights:
-        pw = tl.load(per_sample_weights_ptr + pid).to(tl.float32)
-        scale = scale * pw
-
-    # Handle scale_grad_by_freq
-    if scale_grad_by_freq:
-        # Count occurrences of this index in offset2bag
-        n_samples = tl.num_programs(0)
-        cnt = 0
-        for i in range(n_samples):
-            loaded_idx = tl.load(indices_ptr + i).to(tl.int32)
-            cnt = cnt + (loaded_idx == idx)
-        if cnt > 1:
-            scale = scale / tl.cast(cnt, tl.float32)
-
-    # Apply scale to gradient
-    go = go * scale
-
-    # Store to output using atomic add
-    gw_ptrs = grad_weight_ptr + idx * EMBED_DIM + offs_d
-    mask = mask_d & valid
-    tl.atomic_add(gw_ptrs, go, mask=mask)
-
-
-MAX_BLOCK = 1024
+    for weight_idx in range(worker, num_weights, NUM_WORKERS):
+        lo = tl.load(start_ptr + weight_idx)
+        hi = tl.load(end_ptr + weight_idx)
+        # scale_grad_by_freq divides by the row's mini-batch frequency, which is
+        # exactly the number of samples in this segment.
+        freq = tl.maximum(tl.cast(hi - lo, tl.float32), 1.0)
+        acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+        for j in range(lo, hi, TILE_J):
+            offs_j = j + tl.arange(0, TILE_J)
+            mask_j = offs_j < hi
+            sample = tl.load(perm_ptr + offs_j, mask=mask_j, other=0).to(tl.int32)
+            bag = tl.load(offset2bag_ptr + sample, mask=mask_j, other=0).to(tl.int32)
+            if MODE == 0:
+                scale = tl.full([TILE_J], 1.0, tl.float32)
+            else:
+                bag_size = tl.load(bag_size_ptr + bag, mask=mask_j, other=1.0).to(
+                    tl.float32
+                )
+                bag_size = tl.where(bag_size == 0.0, 1.0, bag_size)
+                scale = 1.0 / bag_size
+            if HAS_PSW:
+                pw = tl.load(
+                    per_sample_weights_ptr + sample, mask=mask_j, other=1.0
+                ).to(tl.float32)
+                scale = scale * pw
+            if SCALE_FREQ:
+                scale = scale / freq
+            go = tl.load(
+                grad_ptr + bag[:, None] * stride_gb + offs_d[None, :] * stride_gd,
+                mask=mask_j[:, None] & mask_d[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(go * scale[:, None], axis=0)
+        tl.store(
+            grad_weight_ptr + weight_idx * EMBED_DIM + offs_d,
+            acc,
+            mask=mask_d,
+        )
 
 
 @libentry()
 @triton.jit
-def _embedding_bag_dense_backward_max_kernel(
+def _embedding_bag_max_kernel(
     grad_ptr,
     maximum_indices_ptr,
     grad_weight_ptr,
@@ -134,28 +192,152 @@ def _embedding_bag_dense_backward_max_kernel(
     stride_gd,
     padding_idx,
     EMBED_DIM: tl.constexpr,
-    HAS_PAD: tl.constexpr,
-    BLOCK: tl.constexpr,
+    ROW_BLOCK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
 ):
-    """Max-mode scatter: g[maximum_indices[b, d], d] += grad[b, d].
+    """Max-mode scatter without atomics: g[maximum_indices[b, d], d] += grad[b, d].
 
-    ATen routes each (bag, dim) upstream gradient to the table row that
-    produced the bag maximum; ``maximum_indices`` holds that row per (bag,
-    dim). Padding-row and out-of-range targets are dropped.
+    One program owns a contiguous block of destination rows (and one dim tile),
+    so programs never write the same cell.  Within a program the bags are
+    serialized: each bag writes one column per lane, hence distinct addresses,
+    and successive iterations are ordered by the loop.
     """
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    mask = offs < n_max
-    row = tl.load(maximum_indices_ptr + offs, mask=mask, other=-1).to(tl.int64)
-    d = offs % EMBED_DIM
-    bag = offs // EMBED_DIM
-    live = mask & (bag < num_bags) & (row >= 0) & (row < num_weights)
-    if HAS_PAD:
-        live = live & (row != padding_idx)
-    value = tl.load(
-        grad_ptr + bag * stride_gb + d * stride_gd, mask=live, other=0.0
-    ).to(tl.float32)
-    tl.atomic_add(grad_weight_ptr + row * EMBED_DIM + d, value, mask=live)
+    pid_r = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    row_lo = pid_r * ROW_BLOCK
+    row_hi = tl.minimum(row_lo + ROW_BLOCK, num_weights)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_d = offs_d < EMBED_DIM
+
+    for bag in range(0, num_bags):
+        entry = bag * EMBED_DIM + offs_d
+        mask = mask_d & (entry < n_max)
+        row = tl.load(maximum_indices_ptr + entry, mask=mask, other=-1).to(tl.int32)
+        live = mask & (row >= row_lo) & (row < row_hi) & (row != padding_idx)
+        value = tl.load(
+            grad_ptr + bag * stride_gb + offs_d * stride_gd,
+            mask=live,
+            other=0.0,
+        ).to(tl.float32)
+        dst = grad_weight_ptr + row * EMBED_DIM + offs_d
+        prev = tl.load(dst, mask=live, other=0.0)
+        tl.store(dst, prev + value, mask=live)
+
+
+def _sum_mean_backward(
+    grad,
+    indices,
+    offset2bag,
+    bag_size,
+    per_sample_weights,
+    num_weights,
+    scale_grad_by_freq,
+    mode,
+    padding_idx,
+    mapped_samples,
+):
+    """Sum/mean accumulation: sort samples by destination row, reduce segments."""
+    device = grad.device
+    D = grad.shape[1]
+    num_samples = indices.numel()
+
+    keys = torch.empty(num_samples, device=device, dtype=torch.int32)
+    _embedding_bag_keys_kernel[(triton.cdiv(num_samples, _KEY_BLOCK),)](
+        indices,
+        keys,
+        num_samples,
+        mapped_samples,
+        num_weights,
+        padding_idx,
+        BLOCK=_KEY_BLOCK,
+    )
+
+    # The backend's radix sort is the GCU300 non-atomic grouping primitive (it
+    # is what the registered aten sort uses); it returns int32 arange indices.
+    from .sort import radix_sort
+
+    sorted_keys, perm = radix_sort(keys, k_bits=8)
+
+    start = torch.zeros(num_weights, device=device, dtype=torch.int32)
+    end = torch.zeros(num_weights, device=device, dtype=torch.int32)
+    _embedding_bag_bounds_kernel[(triton.cdiv(num_samples, _BOUNDS_BLOCK),)](
+        sorted_keys,
+        start,
+        end,
+        num_samples,
+        BLOCK=_BOUNDS_BLOCK,
+    )
+
+    grad_weight = torch.empty((num_weights, D), device=device, dtype=torch.float32)
+
+    block_d = min(_REDUCE_BLOCK_D, triton.next_power_of_2(max(D, 1)))
+    grid = (min(num_weights, _REDUCE_WORKERS), triton.cdiv(D, block_d))
+    _embedding_bag_reduce_kernel[grid](
+        perm,
+        start,
+        end,
+        grad,
+        offset2bag,
+        bag_size,
+        per_sample_weights if per_sample_weights is not None else grad,
+        grad_weight,
+        num_weights,
+        grad.stride(0),
+        grad.stride(1) if grad.dim() > 1 else 1,
+        MODE=mode,
+        HAS_PSW=per_sample_weights is not None,
+        SCALE_FREQ=bool(scale_grad_by_freq),
+        EMBED_DIM=D,
+        BLOCK_D=block_d,
+        TILE_J=_REDUCE_TILE_J,
+        NUM_WORKERS=_REDUCE_WORKERS,
+    )
+    return grad_weight
+
+
+def _max_backward(
+    grad,
+    maximum_indices,
+    num_weights,
+    padding_idx,
+    stride_gb,
+    stride_gd,
+):
+    """Max-mode accumulation over row blocks; no destination is shared."""
+    device = grad.device
+    D = grad.shape[1]
+    grad_weight = torch.zeros((num_weights, D), device=device, dtype=torch.float32)
+
+    n_max = maximum_indices.numel()
+    if n_max == 0 or num_weights == 0 or D == 0:
+        return grad_weight
+    if not maximum_indices.is_contiguous():
+        maximum_indices = maximum_indices.contiguous()
+
+    num_bags = min(grad.shape[0], n_max // D)
+    if num_bags == 0:
+        return grad_weight
+
+    row_block = max(
+        256, triton.next_power_of_2(triton.cdiv(num_weights, _MAX_ROW_TARGET))
+    )
+    block_d = min(_MAX_BLOCK_D, triton.next_power_of_2(max(D, 1)))
+    grid = (triton.cdiv(num_weights, row_block), triton.cdiv(D, block_d))
+    _embedding_bag_max_kernel[grid](
+        grad,
+        maximum_indices,
+        grad_weight,
+        n_max,
+        num_bags,
+        num_weights,
+        stride_gb,
+        stride_gd,
+        padding_idx,
+        EMBED_DIM=D,
+        ROW_BLOCK=row_block,
+        BLOCK_D=block_d,
+    )
+    return grad_weight
 
 
 def _embedding_bag_dense_backward(
@@ -217,67 +399,44 @@ def _embedding_bag_dense_backward(
     num_samples = indices.numel()
 
     assert num_bags == bag_size.numel(), "num_bags must match bag_size length"
-    assert num_samples == offset2bag.numel(), "num_samples must match offset2bag length"
-
-    # Initialize output gradient
-    grad_weight = torch.zeros(
-        (num_weights, D), device=device, dtype=torch.float32
-    ).contiguous()
 
     if mode == 2:
         # Max mode never reads offset2bag/bag_size: every (bag, dim) gradient
         # belongs to the single row recorded in maximum_indices.
         if maximum_indices.dtype == torch.int64:
             maximum_indices = maximum_indices.to(torch.int32)
-        n_max = maximum_indices.numel()
-        if n_max > 0:
-            _embedding_bag_dense_backward_max_kernel[(triton.cdiv(n_max, MAX_BLOCK),)](
-                grad,
-                maximum_indices,
-                grad_weight,
-                n_max,
-                num_bags,
-                num_weights,
-                grad.stride(0),
-                grad.stride(1) if grad.dim() > 1 else 1,
-                padding_idx,
-                EMBED_DIM=D,
-                HAS_PAD=0 <= padding_idx < num_weights,
-                BLOCK=MAX_BLOCK,
-            )
+        grad_weight = _max_backward(
+            grad,
+            maximum_indices,
+            num_weights,
+            padding_idx,
+            grad.stride(0),
+            grad.stride(1) if grad.dim() > 1 else 1,
+        )
         if grad.dtype != torch.float32:
             return grad_weight.to(grad.dtype)
         return grad_weight
 
-    # BLOCK_D chosen for optimal occupancy on common GPU architectures
-    BLOCK_D = 128
-    grid = (num_samples, triton.cdiv(D, BLOCK_D))
+    # GCU's aten::_embedding_bag may return an empty offset2bag in SUM mode;
+    # only samples with a sample-to-bag mapping participate (see keys kernel).
+    mapped_samples = min(num_samples, offset2bag.numel())
+    if mapped_samples == 0 or num_weights == 0:
+        return torch.zeros((num_weights, D), device=device, dtype=grad.dtype)
 
-    # Create a dummy tensor for per_sample_weights if not provided
-    # This ensures we always pass a valid tensor pointer to the kernel
     if per_sample_weights is not None:
-        per_sample_weights_input = per_sample_weights.contiguous()
-    else:
-        per_sample_weights_input = torch.ones(
-            num_samples, device=device, dtype=torch.float32
-        )
+        per_sample_weights = per_sample_weights.contiguous()
 
-    # Determine which kernel to use
-    # For simplicity, use the basic version
-    _embedding_bag_dense_backward_kernel[grid](
+    grad_weight = _sum_mean_backward(
         grad,
         indices,
         offset2bag,
         bag_size,
-        grad_weight,
+        per_sample_weights,
         num_weights,
-        padding_idx,
-        mode,
-        per_sample_weights is not None,
-        per_sample_weights_input,
         scale_grad_by_freq,
-        BLOCK_D=BLOCK_D,
-        EMBED_DIM=D,
+        mode,
+        padding_idx,
+        mapped_samples,
     )
 
     if grad.dtype != torch.float32:
