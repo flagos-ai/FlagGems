@@ -95,7 +95,7 @@ jobs:
               ;;
             enflame)
               VENDOR="enflame"
-              BACKEND="enflame-tops1106"
+              BACKEND="enflame-tops1929"
               ;;
             cambricon)
               VENDOR="cambricon"

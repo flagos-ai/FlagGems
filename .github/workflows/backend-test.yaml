@@ -62,7 +62,7 @@ on:
         type: string
         default: ''
       container_image:
-        description: 'Vendor container image, for backends that only have their driver/runtime set up inside a container (enflame-tops1106, hygon-dtk2604, iluvatar-corex450, kunlunxin-xre5371, metax-maca3810, mthreads-musa520). See .github/backends.json.'
+        description: 'Vendor container image, for backends that only have their driver/runtime set up inside a container (enflame-tops1929, hygon-dtk2604, iluvatar-corex450, kunlunxin-xre5371, metax-maca3810, mthreads-musa520). See .github/backends.json.'
         required: false
         type: string
         default: ''
@@ -90,7 +90,7 @@ permissions:
 
 jobs:
   test:
-    if: ${{ inputs.backend != 'enflame-tops1106' && inputs.backend != 'iluvatar-corex450' && inputs.backend != 'kunlunxin-xre5371' && inputs.backend != 'metax-maca3810' && inputs.backend != 'hygon-dtk2604' && inputs.backend != 'mthreads-musa520' && inputs.backend != 'thead-ppu210' }}
+    if: ${{ inputs.backend != 'enflame-tops1929' && inputs.backend != 'iluvatar-corex450' && inputs.backend != 'kunlunxin-xre5371' && inputs.backend != 'metax-maca3810' && inputs.backend != 'hygon-dtk2604' && inputs.backend != 'mthreads-musa520' && inputs.backend != 'thead-ppu210' }}
     runs-on: ${{ inputs.runner_label }}
     # Without an explicit timeout, the runner's default cap cuts daily-mode
     # shards at ~95 min (ascend-op shards all die at exactly 5700 s). 1440
@@ -395,7 +395,7 @@ jobs:
   # up as a clear failure in "Check GPU availability" instead of an opaque
   # driver abort inside the test run.
   test-enflame:
-    if: ${{ inputs.backend == 'enflame-tops1106' }}
+    if: ${{ inputs.backend == 'enflame-tops1929' }}
     runs-on: >-
       ${{ github.repository == 'flagos-ai/FlagGems-vllm'
           && inputs.runs_on_vllm
