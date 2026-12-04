@@ -710,11 +710,9 @@ class LibTuner(triton.runtime.Autotuner):
             ``(configs, strategy)`` ready for :meth:`_set_configs_and_strategy`.
 
         Notes:
-            Cost Model resolves the Expanded + Default runtime space explicitly
-            in :func:`flagtune_policy`; this method remains the single runtime
-            resolver and preserves the same fallback behavior. Expanded falls
-            back to the default configs when the operator has no usable YAML
-            entry, warning once per tuner.
+            Cost Model uses the resolved Expanded space. Its YAML may opt in
+            to including Default configs. Without a usable Expanded entry, the
+            resolver falls back to the default configs and warns once per tuner.
         """
         if mode is not runtime.TuningMode.EXPANDED:
             return self._flagtune_default_configs, self._flagtune_default_strategy
@@ -1118,6 +1116,7 @@ class LibTuner(triton.runtime.Autotuner):
             return LibTuner._select_and_launch(self, *args, **kwargs)
         finally:
             self.nargs = None
+            self._flagtune_retry_configs = None
 
     def _select_and_launch(self, *args, **kwargs):
         self.benchmark_success_count = 0
@@ -1140,6 +1139,7 @@ class LibTuner(triton.runtime.Autotuner):
             )
         run_mode = LibTunerRunMode(getattr(self, "_run_mode", LibTunerRunMode.NORMAL))
         self._flagtune_fallback_cache = None
+        self._flagtune_retry_configs = None
         bypass_config_cache = run_mode is not LibTunerRunMode.NORMAL or retry_cost_model
         exhaustive_collection = run_mode is LibTunerRunMode.EXHAUSTIVE_COLLECTION
         if hasattr(self, "seen_tuned_metas"):
@@ -1151,6 +1151,7 @@ class LibTuner(triton.runtime.Autotuner):
             getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
             is runtime.TuningMode.COST_MODEL
         )
+        has_cached_config = False
         # In CM mode the policy first resolves the actual runtime domain. A
         # singleton Default list says nothing about Expanded's candidate count.
         if len(self.configs) > 1 or bypass_config_cache or cost_model_mode:
@@ -1289,28 +1290,47 @@ class LibTuner(triton.runtime.Autotuner):
                         blocks *= max(1, v)
                 return (getattr(c, "num_stages", 1) or 1, blocks)
 
-            # Honor early_config_prune so the retry never picks a config the
-            # user's prune hook already ruled out; fall back to all configs if
-            # pruning is unset or fails.
-            candidate_configs = self.configs
-            if strict_prune:
-                candidate_configs = self.prune_configs(kwargs)
-            elif getattr(self, "early_config_prune", None) is not None:
-                try:
-                    pruned = self.early_config_prune(self.configs, self.nargs, **kwargs)
-                    if pruned:
-                        candidate_configs = pruned
-                except Exception:
+            # Cost Model and Legacy Fallback can select from a different
+            # space than self.configs. A Cost Model cache hit skips policy,
+            # so resolve its legal runtime candidates only when a retry needs them.
+            candidate_configs = self._flagtune_retry_configs
+            if candidate_configs is None:
+                if cost_model_mode and has_cached_config:
+                    op_name = (
+                        self._flagtune_op_name
+                        or self._flagtune_expand_op_name
+                        or self.__name__
+                    )
+                    candidate_configs = cost_model.runtime_candidates(
+                        self, op_name, kwargs
+                    )
+                elif strict_prune:
+                    candidate_configs = self.prune_configs(kwargs)
+                else:
                     candidate_configs = self.configs
+                    if getattr(self, "early_config_prune", None) is not None:
+                        try:
+                            pruned = self.early_config_prune(
+                                self.configs, self.nargs, **kwargs
+                            )
+                            if pruned:
+                                candidate_configs = pruned
+                        except Exception:
+                            pass
 
             ret = None
+            failed_kwargs = config.all_kwargs()
             for alt in sorted(candidate_configs, key=_cfg_size):
-                if alt is config:
+                alt_kwargs = alt.all_kwargs()
+                if alt_kwargs == failed_kwargs:
                     continue
                 try:
-                    if alt.pre_hook is not None:
-                        alt.pre_hook({**self.nargs, **kwargs, **alt.all_kwargs()})
-                    ret = self.fn.run(*args, **kwargs, **alt.all_kwargs())
+                    pre_hook = (
+                        getattr(self, "shared_config_pre_hook", None) or alt.pre_hook
+                    )
+                    if pre_hook is not None:
+                        pre_hook({**self.nargs, **kwargs, **alt_kwargs})
+                    ret = self.fn.run(*args, **kwargs, **alt_kwargs)
                     config = alt
                     self.best_config = alt
                     break
@@ -1334,6 +1354,7 @@ def _flagtune_legacy_fallback(self, bench_fn, args, kwargs, op_name):
         pruned = list(self.prune_configs(kwargs))
         if not pruned:
             raise RuntimeError(f"legacy fallback has no legal configs for {op_name}")
+        self._flagtune_retry_configs = pruned
         run_mode = LibTunerRunMode(getattr(self, "_run_mode", LibTunerRunMode.NORMAL))
         if run_mode is LibTunerRunMode.NORMAL:
             arguments = {**(self.nargs or {}), **kwargs}

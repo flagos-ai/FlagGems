@@ -247,14 +247,12 @@ def failure_key(tuner: Any, arguments: Dict[str, Any]) -> Tuple[str, str, str, s
 
 
 def runtime_candidates(tuner: Any, op_name: str, kwargs: Dict[str, Any]):
-    """Resolve Cost Model's Expanded + Default runtime candidate domain."""
+    """Resolve and prune the runtime Expanded space used by Cost Model."""
     runtime_configs, _ = tuner._flagtune_configs_for_mode(
         op_name, runtime.TuningMode.EXPANDED
     )
     if not runtime_configs:
-        raise RuntimeError(
-            f"FlagTune runtime Expanded + Default config space is empty for {op_name}"
-        )
+        raise RuntimeError(f"FlagTune runtime config space is empty for {op_name}")
     candidate_configs = list(runtime_configs)
     early_config_prune = getattr(tuner, "early_config_prune", None)
     if early_config_prune is not None:
@@ -494,6 +492,7 @@ def run_policy(
                     result = run_proposer(self, bench_fn, candidates, arguments, loaded)
                 _COST_MODEL_DISABLED_OPS.discard(disabled_key)
                 _COST_MODEL_RETRY_AFTER.pop(disabled_key, None)
+                self._flagtune_retry_configs = candidates
                 return result
             finally:
                 self._flagtune_strict_benchmark = previous_strict
@@ -535,5 +534,6 @@ def run_policy(
     else:
         _COST_MODEL_DISABLED_OPS.discard(disabled_key)
         _COST_MODEL_RETRY_AFTER.pop(disabled_key, None)
+        self._flagtune_retry_configs = candidates
         return default_policy(self, bench_fn, candidates, args, kwargs)
     return legacy_fallback(self, bench_fn, args, kwargs, op_name)

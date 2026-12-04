@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -1778,6 +1779,177 @@ def test_strict_prune_rejects_illegal_launches(monkeypatch, mode):
         assert kernel.run(16) == 8
         assert launches == [16, 8]
     assert kernel.nargs is None
+
+
+@pytest.fixture
+def strict_cost_model_tuner(monkeypatch):
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
+    monkeypatch.delenv("FLAGTUNE_INCLUDE", raising=False)
+    monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
+    monkeypatch.setattr(libentry_mod, "_HAS_FLAGTREE_FLAGTUNE", True)
+    monkeypatch.setattr(libentry_mod, "libcache", defaultdict(dict))
+    expanded = [triton.Config({"BLOCK": block}) for block in (16, 32, 64)]
+    monkeypatch.setattr(
+        libentry_mod.runtime,
+        "get_expand_config",
+        lambda *args, **kwargs: {"strategy": "default"},
+    )
+    monkeypatch.setattr(
+        libentry_mod.runtime, "ops_get_configs", lambda *args, **kwargs: expanded
+    )
+
+    def early_prune(configs, named_args, **kwargs):
+        return [cfg for cfg in configs if cfg.kwargs["BLOCK"] <= named_args["M"]]
+
+    @libtuner(
+        [triton.Config({"BLOCK": block}) for block in (4, 8)],
+        key=["M"],
+        policy="flagtune",
+        flagtune_op_name="mm",
+        flagtune_op_id="flaggems/mm",
+        flagtune_variant="strict_prune_test",
+        prune_configs_by={"early_config_prune": early_prune, "strict": True},
+    )
+    @triton.jit
+    def kernel(M, BLOCK: tl.constexpr):
+        pass
+
+    calls = SimpleNamespace(loads=0, proposals=[], benchmarks=[], launches=[])
+
+    def measure(m, *, config, **kwargs):
+        block = config.kwargs["BLOCK"]
+        assert block <= m
+        calls.benchmarks.append(block)
+        return [float(100 - block)] * 3
+
+    def launch(m, **kwargs):
+        block = kwargs["BLOCK"]
+        calls.launches.append(block)
+        return block
+
+    def propose(_bench, _arguments, candidates, _metadata):
+        calls.proposals.append([cfg["BLOCK"] for cfg in candidates])
+        # Model shortlist excludes the smaller, still legal retry candidate.
+        return [candidates[-1]]
+
+    def load(*args):
+        calls.loads += 1
+        identity = SimpleNamespace(
+            artifact_key="test-identity",
+            op_id="flaggems/mm",
+            variant="strict_prune_test",
+            platform_key="test-platform",
+            dtype_key="test-dtype",
+        )
+        variant = SimpleNamespace(
+            param_names=("BLOCK",),
+            param_space=SimpleNamespace(validate=lambda cfg: True),
+            to_config=lambda cfg: triton.Config({"BLOCK": cfg["BLOCK"]}),
+        )
+        return identity, propose, variant
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+    monkeypatch.setattr(kernel.fn, "run", launch)
+    monkeypatch.setattr(cost_model_mod, "load_model", load)
+    return kernel, calls
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["auto", "required"])
+@pytest.mark.parametrize("m", [8, 16, 32], ids=["empty", "single", "multiple"])
+def test_strict_prune_cost_model_policy(
+    monkeypatch, strict_cost_model_tuner, required, m
+):
+    tuner, calls = strict_cost_model_tuner
+    if required:
+        monkeypatch.setenv("USE_FLAGTUNE_COST_MODEL", "1")
+    tuner.apply_flagtune({"M": m})
+    assert tuner._flagtune_mode is flagtune_runtime_mod.TuningMode.COST_MODEL
+
+    if m == 8:
+        with pytest.raises(cost_model_mod.NoLegalConfigError):
+            tuner.run(m)
+        assert calls.benchmarks == calls.launches == []
+    else:
+        assert tuner.run(m) == m
+        assert calls.benchmarks == calls.launches == [m]
+    assert calls.loads == (1 if m == 32 else 0)
+    assert calls.proposals == ([[16, 32]] if m == 32 else [])
+    assert not cost_model_mod._COST_MODEL_DISABLED_OPS
+    assert not cost_model_mod._COST_MODEL_RETRY_AFTER
+    assert tuner.nargs is tuner._flagtune_retry_configs is None
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["ordinary", "strict"])
+@pytest.mark.parametrize("cached", [False, True], ids=["fresh", "cached"])
+def test_cost_model_retries_pruned_expanded_space(
+    monkeypatch, strict_cost_model_tuner, cached, strict
+):
+    tuner, calls = strict_cost_model_tuner
+    tuner.strict_early_config_prune = strict
+    tuner.apply_flagtune({"M": 32})
+    if cached:
+        tuner.cache[tuner.get_key({"M": 32})] = triton.Config({"BLOCK": 32})
+    launch = tuner.fn.run
+
+    def fail_largest(m, **kwargs):
+        block = launch(m, **kwargs)
+        if block == 32:
+            raise libentry_mod._TritonOutOfResources(2, 1, "test resource")
+        return block
+
+    monkeypatch.setattr(tuner.fn, "run", fail_largest)
+    assert tuner.run(32) == 16
+    assert calls.launches == [32, 16]
+    assert calls.loads == (0 if cached else 1)
+    assert calls.proposals == ([] if cached else [[16, 32]])
+    assert tuner.best_config.kwargs["BLOCK"] == 16
+    assert tuner.nargs is tuner._flagtune_retry_configs is None
+
+
+@pytest.mark.parametrize("expanded", [False, True], ids=["default", "expanded"])
+def test_strict_prune_auto_missing_model_retries_legacy_space(
+    monkeypatch, strict_cost_model_tuner, expanded
+):
+    error = pytest.importorskip("triton.flagtune.runtime.errors").ModelUnavailableError
+    tuner, calls = strict_cost_model_tuner
+    mode = flagtune_runtime_mod.TuningMode
+    legacy_mode = mode.EXPANDED if expanded else mode.DEFAULT
+    winner, retry = (32, 16) if expanded else (8, 4)
+    if expanded:
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", "mm")
+
+    # Legacy selection can reuse a single cached winner while retrying the
+    # other legal candidates from the same legacy space.
+    configs, strategy = tuner._flagtune_configs_for_mode("mm", legacy_mode)
+    tuner._set_configs_and_strategy(configs, strategy, mode=legacy_mode)
+    legacy_cache = tuner.cache
+    key = tuner.get_key({"M": 32})
+    legacy_cache[key] = triton.Config({"BLOCK": winner})
+    tuner.apply_flagtune({"M": 32})
+    launch = tuner.fn.run
+
+    def missing_model(*args):
+        calls.loads += 1
+        raise error("missing model artifact")
+
+    def fail_winner(m, **kwargs):
+        block = launch(m, **kwargs)
+        if block == winner:
+            raise libentry_mod._TritonOutOfResources(2, 1, "test resource")
+        return block
+
+    monkeypatch.setattr(cost_model_mod, "load_model", missing_model)
+    monkeypatch.setattr(tuner.fn, "run", fail_winner)
+    assert tuner.run(32) == retry
+    assert calls.loads == 1
+    assert calls.proposals == []
+    assert calls.benchmarks == [winner]
+    assert calls.launches == [winner, retry]
+    assert cost_model_mod._COST_MODEL_DISABLED_OPS
+    assert tuner._flagtune_mode is mode.COST_MODEL
+    assert tuner.cache == {}
+    assert tuner.nargs is tuner._flagtune_retry_configs is None
 
 
 def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):
