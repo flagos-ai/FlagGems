@@ -49,6 +49,10 @@ _ENFLAME_NAMED_API_MISSING = (
     flag_gems.vendor_name == "enflame" and not _NAMED_TENSOR_API
 )
 _NAMED_VARIANTS = {"std_mean_names_dim", "std_mean_correction_names"}
+_requires_named_tensors = pytest.mark.skipif(
+    not _NAMED_TENSOR_API and not _ENFLAME_NAMED_API_MISSING,
+    reason="this torch build does not expose named tensor APIs",
+)
 
 _STD_MEAN_OVERLOADS = {
     "std_mean": "default",
@@ -350,12 +354,14 @@ def test_std_mean_correction(dtype):
 
 
 @pytest.mark.std_mean_names_dim
+@_requires_named_tensors
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_names_dim"])
 def test_std_mean_names_dim(dtype):
     StdMeanBenchmark("std_mean_names_dim", dtype).run()
 
 
 @pytest.mark.std_mean_correction_names
+@_requires_named_tensors
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_correction_names"])
 def test_std_mean_correction_names(dtype):
     StdMeanBenchmark("std_mean_correction_names", dtype).run()
