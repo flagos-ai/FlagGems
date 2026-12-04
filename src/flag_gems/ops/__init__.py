@@ -957,6 +957,10 @@ from flag_gems.ops.fmax import fmax, fmax_out
 from flag_gems.ops.fmin import fmin, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
+from flag_gems.ops.foreach_maximum_backward import (
+    ForeachMaximumFunction,
+    foreach_maximum_backward,
+)
 from flag_gems.ops.fp8_matmul import fp8_matmul
 from flag_gems.ops.frac_ import frac, frac_
 from flag_gems.ops.fractional_max_pool2d import (
@@ -2725,6 +2729,8 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_maximum_backward",
+    "ForeachMaximumFunction",
     "fp8_matmul",
     "frac",
     "frac_",
