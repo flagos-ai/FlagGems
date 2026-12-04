@@ -11265,7 +11265,6 @@ ops:
 - id: index_add_backward
   description: Backward of index_add. Gathers the output gradient at the scattered indices and scales
     it by alpha.
-  
   for:
   - index_add
   labels:
