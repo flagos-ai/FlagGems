@@ -38,6 +38,8 @@ def arange_start(
     start, end, step=1, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
     logger.debug("GEMS ARANGE")
+    if step == 0:
+        raise RuntimeError("step must be nonzero")
     if dtype is torch.int64:
         start = int(start)
         end = int(end)

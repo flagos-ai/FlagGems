@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -42,6 +43,8 @@ def arange_start(
     start, end, step=1, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
     logger.debug("GEMS_METAX ARANGE")
+    if step == 0:
+        raise RuntimeError("step must be nonzero")
     if dtype is torch.int64:
         sgn = (step > 0) - (step < 0)
         size = int((end - start + step - sgn) // step)
@@ -52,14 +55,17 @@ def arange_start(
     grid = triton.cdiv(size, BLOCK_SIZE)
 
     if dtype is None:
-        dtype = torch.int64
+        integer_args = all(
+            isinstance(v, (int, torch.SymInt)) for v in (start, end, step)
+        )
+        dtype = torch.int64 if integer_args else torch.get_default_dtype()
 
     if pin_memory is None:
         pin_memory = False
 
     if device is None:
         device = (
-            device.name
+            runtime.device.name
         )  # Note(Zhengzekang): Torch default value is CPU, but triton is target to GPU.
 
     result = torch.empty((size,), device=device, dtype=dtype, pin_memory=pin_memory)

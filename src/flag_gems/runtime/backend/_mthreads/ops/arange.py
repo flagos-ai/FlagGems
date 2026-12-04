@@ -61,9 +61,6 @@ def arange_kernel(
     if USE_INT64:
         offsets = offsets.to(tl.int64)
         n_elements = tl.full((1,), n_elements, tl.int64)
-    else:
-        offsets = offsets.to(tl.int32)
-        n_elements = tl.full((1,), n_elements, tl.int32)
     mask = offsets < n_elements
 
     if IS_FLOAT:
@@ -144,7 +141,10 @@ def arange_start(
     step = _normalize_scalar(step)
 
     if dtype is None:
-        dtype = torch.int64
+        integer_args = all(
+            isinstance(v, (int, torch.SymInt)) for v in (start, end, step)
+        )
+        dtype = torch.int64 if integer_args else torch.get_default_dtype()
     if pin_memory is None:
         pin_memory = False
     if device is None:
@@ -165,7 +165,7 @@ def arange_start(
             if step == 0:
                 raise RuntimeError("step must be nonzero")
 
-    is_float_dtype = torch.is_floating_point(torch.tensor(0, dtype=dtype))
+    is_float_dtype = dtype.is_floating_point
     use_int64 = dtype == torch.int64
     size = _compute_size(start, end, step, is_float_dtype)
 
