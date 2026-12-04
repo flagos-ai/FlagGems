@@ -671,6 +671,8 @@ def _min_flat(inp, out, device):
 
 def min(inp):
     logger.debug("GEMS_KUNLUNXIN MIN")
+    # Both reduction paths address the input as a dense, flat buffer.
+    inp = inp.contiguous().view(-1)
     dtype = inp.dtype
     out = torch.empty([], dtype=dtype, device=inp.device)
     # tle.raw fast path first (per-cluster SM min, 12-slot combine), compiler
