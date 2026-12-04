@@ -46,6 +46,7 @@ from .cudnn_convolution import cudnn_convolution
 from .diagonal_scatter import diagonal_scatter
 from .embedding_dense_backward import embedding_dense_backward
 from .erfc import erfc
+from .flash_attention_backward import flash_attention_backward
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .fused_rms_norm_backward import _fused_rms_norm_backward
 from .gcd_ import gcd, gcd_
@@ -168,6 +169,7 @@ __all__ = [
     "diagonal_scatter",
     "embedding_dense_backward",
     "erfc",
+    "flash_attention_backward",
     "fractional_max_pool2d_backward",
     "gcd",
     "gcd_",
