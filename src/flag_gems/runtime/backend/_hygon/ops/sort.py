@@ -18,7 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._sort_utils import normalize_sort_dim, sort_singleton_kernel
+from flag_gems.ops._sort_utils import (
+    SortTuning,
+    normalize_sort_dim,
+    packed_merge_buffers,
+    sort_singleton_kernel,
+    validate_sort_extent,
+)
 from flag_gems.ops.argsort import (
     _argsort_merge_entry,
     _argsort_partner,
@@ -31,6 +37,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+HYGON_SORT_TUNING = SortTuning()
 
 
 @triton.jit
@@ -676,6 +684,8 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
         return values, indices
+    rows = inp.numel() // n
+    validate_sort_extent(n, rows)
     if n == 1:
         values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
@@ -693,7 +703,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 num_warps=4,
             )
         return values, indices
-    rows = inp.numel() // n
     value_bits = inp.element_size() * 8
     index_bits = max(1, (n - 1).bit_length())
     # Prefer radix for wide packed keys or a few long rows; merge dense short rows.
@@ -734,7 +743,20 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     if packed and inp.stride(dim) == 1 and inp.is_contiguous() and n <= 2048:
         block = triton.next_power_of_2(n)
         narrow = inp.element_size() <= 2
-        warps = 1 if block <= 1024 else (2 if narrow else 8)
+        if block <= 1024:
+            warps = HYGON_SORT_TUNING.row_warps_1024
+        elif rows >= HYGON_SORT_TUNING.row_warp_threshold:
+            warps = (
+                HYGON_SORT_TUNING.row_warps_many_narrow
+                if narrow
+                else HYGON_SORT_TUNING.row_warps_many_wide
+            )
+        else:
+            warps = (
+                HYGON_SORT_TUNING.row_warps_few_narrow
+                if narrow
+                else HYGON_SORT_TUNING.row_warps_few_wide
+            )
         row_block = max(1, 128 // block)
         grid = (triton.cdiv(rows, row_block),)
         with torch_device_fn.device(inp.device):
@@ -762,7 +784,20 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         if n <= 2048 or (n <= 4096 and not packed):
             block = triton.next_power_of_2(n)
             narrow = inp.element_size() <= 2
-            warps = 1 if block <= 1024 else (2 if narrow else 8)
+            if block <= 1024:
+                warps = HYGON_SORT_TUNING.row_warps_1024
+            elif rows >= HYGON_SORT_TUNING.row_warp_threshold:
+                warps = (
+                    HYGON_SORT_TUNING.row_warps_many_narrow
+                    if narrow
+                    else HYGON_SORT_TUNING.row_warps_many_wide
+                )
+            else:
+                warps = (
+                    HYGON_SORT_TUNING.row_warps_few_narrow
+                    if narrow
+                    else HYGON_SORT_TUNING.row_warps_few_wide
+                )
             grid = lambda meta: (triton.cdiv(rows, meta["ROW_BLOCK"]),)
             sort_rows_kernel[grid](
                 inp,
@@ -784,20 +819,35 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
             )
         elif packed:
             key_dtype = torch.int32 if value_bits + index_bits <= 32 else torch.int64
-            block = 512
+            block = HYGON_SORT_TUNING.sparse_block
             sm_count = torch.cuda.get_device_properties(
                 inp.device
             ).multi_processor_count
             # Dense grids keep each initial run within one warp.
-            dense = rows * triton.cdiv(n, block) >= 8 * sm_count
+            dense = (
+                rows * triton.cdiv(n, block)
+                >= HYGON_SORT_TUNING.dense_grid_factor * sm_count
+            )
             dense_wide = dense and key_dtype == torch.int64
-            block = 1024 if dense and key_dtype == torch.int32 else 512
-            warps = 1 if dense else 4
+            block = (
+                HYGON_SORT_TUNING.dense_block_32
+                if dense and key_dtype == torch.int32
+                else HYGON_SORT_TUNING.sparse_block
+            )
+            warps = (
+                HYGON_SORT_TUNING.dense_warps
+                if dense
+                else HYGON_SORT_TUNING.sparse_warps
+            )
             # Use smaller tiles when the merge grid cannot supply enough CTAs per SM.
             if not dense:
-                merge_block = 256
+                merge_block = HYGON_SORT_TUNING.sparse_merge_block
             else:
-                merge_block = 1024 if key_dtype == torch.int32 else 512
+                merge_block = (
+                    HYGON_SORT_TUNING.merge_block_32
+                    if key_dtype == torch.int32
+                    else HYGON_SORT_TUNING.merge_block_64
+                )
             # Hygon prefers a wider initial run for few long 64-bit-key rows.
             # This removes one merge pass and keeps enough CTAs resident.
             long_wide = key_dtype == torch.int64 and n > 4096
@@ -805,24 +855,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 block = min(triton.next_power_of_2(n), 2048)
                 warps = 8
                 merge_block = 2048
-            if long_wide:
-                scratch = torch.empty((rows, n), dtype=key_dtype, device=inp.device)
-                merges = 0
-                run = block
-                while run < n:
-                    merges += 1
-                    run *= 2
-                # Keep the output index buffer idle until the final pass, then
-                # use it as the second ping-pong key buffer.
-                if merges % 2:
-                    keys = scratch
-                    next_keys = indices
-                else:
-                    keys = indices
-                    next_keys = scratch
-            else:
-                keys = torch.empty((rows, n), dtype=key_dtype, device=inp.device)
-                next_keys = torch.empty_like(keys)
+            keys, next_keys = packed_merge_buffers(rows, n, key_dtype, indices, block)
             if long_wide:
                 _argsort_tiles[rows * triton.cdiv(n, block),](
                     inp,
@@ -870,7 +903,11 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 merge_tile = (
                     merge_block
                     if long_wide
-                    else (1024 if dense_wide and not final else merge_block)
+                    else (
+                        HYGON_SORT_TUNING.dense_wide_merge_tile
+                        if dense_wide and not final
+                        else merge_block
+                    )
                 )
                 # With few long rows, merge the first whole run pair per CTA
                 # and skip the partition search.

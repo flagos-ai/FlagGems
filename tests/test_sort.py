@@ -119,6 +119,48 @@ def test_sort_singleton_noncontiguous_input(op):
     assert res_value.data_ptr() != inp.data_ptr()
 
 
+@pytest.mark.sort
+@pytest.mark.parametrize(
+    "shape,dim", [((2**31,), -1), ((2**31, 2), 1), ((2**16, 2**15), 1)]
+)
+def test_sort_rejects_oversized_logical_extent(shape, dim):
+    base = torch.empty(1, dtype=torch.float32, device=flag_gems.device)
+    inp = torch.as_strided(base, shape, (0,) * len(shape))
+
+    with pytest.raises(NotImplementedError, match=r"2\*\*31"):
+        flag_gems.sort(inp, dim=dim)
+
+
+@pytest.mark.sort
+def test_packed_merge_reuses_int64_index_buffer():
+    from flag_gems.ops._sort_utils import packed_merge_buffers
+
+    indices = torch.empty((2, 4096), dtype=torch.int64, device=flag_gems.device)
+    keys, next_keys = packed_merge_buffers(2, 4096, torch.int64, indices, 512)
+
+    assert (keys is indices) != (next_keys is indices)
+
+
+@pytest.mark.sort
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("descending", [False, True])
+def test_sort_preserves_signed_zero_bits(dtype, descending):
+    bit_dtype = torch.int16 if dtype == torch.float16 else torch.int32
+    sign_bit = -32768 if dtype == torch.float16 else -(2**31)
+    finite = torch.tensor([-2.0, 2.0], dtype=dtype, device=flag_gems.device)
+    zeros = torch.tensor([0, sign_bit, sign_bit, 0], dtype=bit_dtype).view(dtype)
+    inp = torch.cat([finite, zeros.to(flag_gems.device)])
+    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+
+    res_value, res_index = flag_gems.sort(inp, descending=descending)
+
+    assert torch.equal(res_index, ref_index)
+    assert torch.equal(
+        res_value.view(bit_dtype)[res_value == 0],
+        ref_value.view(bit_dtype)[ref_value == 0],
+    )
+
+
 def _make_nan_payload_input(n, dtype):
     if dtype == torch.float32:
         bit_dtype = torch.int32

@@ -12,10 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from dataclasses import dataclass
+
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.ops.argsort import _argsort_row_offset
+
+MAX_SORT_ROW_LENGTH = 1 << 31
+MAX_SORT_ROWS = 1 << 31
+MAX_SORT_NUMEL = 1 << 31
+
+
+@dataclass(frozen=True)
+class SortTuning:
+    dense_grid_factor: int = 8
+    sparse_block: int = 512
+    dense_block_32: int = 1024
+    sparse_warps: int = 4
+    dense_warps: int = 1
+    sparse_merge_block: int = 256
+    merge_block_32: int = 1024
+    merge_block_64: int = 512
+    dense_wide_merge_tile: int = 1024
+    init_maxnreg: int = 64
+    final_maxnreg: int = 72
+    merge_maxnreg: int = 80
+    row_warps_1024: int = 1
+    row_warp_threshold: int = 256
+    row_warps_many_narrow: int = 2
+    row_warps_few_narrow: int = 2
+    row_warps_many_wide: int = 8
+    row_warps_few_wide: int = 8
 
 
 def normalize_sort_dim(inp, dim):
@@ -27,6 +56,32 @@ def normalize_sort_dim(inp, dim):
             f"[{-rank}, {rank - 1}], but got {dim})"
         )
     return dim % rank
+
+
+def validate_sort_extent(n, rows):
+    """Reject row counts that exceed the kernels' 32-bit index contract."""
+    if n >= MAX_SORT_ROW_LENGTH:
+        raise NotImplementedError("sort supports fewer than 2**31 elements per row")
+    if rows >= MAX_SORT_ROWS:
+        raise NotImplementedError("sort supports fewer than 2**31 rows")
+    if n * rows >= MAX_SORT_NUMEL:
+        raise NotImplementedError("sort supports fewer than 2**31 elements")
+
+
+def packed_merge_buffers(rows, n, key_dtype, indices, block):
+    """Allocate ping-pong keys, reusing int64 indices when keys are int64."""
+    if key_dtype == torch.int64:
+        scratch = torch.empty((rows, n), dtype=key_dtype, device=indices.device)
+        merges = 0
+        run = block
+        while run < n:
+            merges += 1
+            run *= 2
+        if merges % 2:
+            return scratch, indices
+        return indices, scratch
+    keys = torch.empty((rows, n), dtype=key_dtype, device=indices.device)
+    return keys, torch.empty_like(keys)
 
 
 @triton.jit

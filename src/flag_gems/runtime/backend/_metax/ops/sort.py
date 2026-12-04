@@ -18,7 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._sort_utils import normalize_sort_dim, sort_singleton_kernel
+from flag_gems.ops._sort_utils import (
+    SortTuning,
+    normalize_sort_dim,
+    packed_merge_buffers,
+    sort_singleton_kernel,
+    validate_sort_extent,
+)
 from flag_gems.ops.argsort import (
     _argsort_merge_entry,
     _argsort_partner,
@@ -30,6 +36,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+METAX_SORT_TUNING = SortTuning()
 
 
 @triton.jit
@@ -327,7 +335,7 @@ def sort_float64_keys_kernel(
     col = lane % N
     src = _argsort_row_offset(row, SHAPE, STRIDES) + col * AXIS
     value = tl.load(inp + src, lane < NUMEL, other=0)
-    key = _sort_key(value, DESC, False) ^ (tl.full((), 1, tl.uint64) << 63)
+    key = _sort_key(value, DESC) ^ (tl.full((), 1, tl.uint64) << 63)
     dst = _argsort_row_offset(row, SHAPE, OUT_STRIDES) + col * OUT_AXIS
     tl.store(keys + dst, key.to(tl.int64, bitcast=True), lane < NUMEL)
 
@@ -356,7 +364,7 @@ def sort_radix_histogram_kernel(
         ptr = S.to(tl.pointer_type(X.dtype.element_ty))
     value = tl.load(ptr + row.to(tl.int64) * N + offset, offset < N, other=0)
     shift: tl.constexpr = 0 if FIRST else 8
-    digit = ((_sort_key(value, DESC, False) >> shift) & 255).to(tl.int32)
+    digit = ((_sort_key(value, DESC) >> shift) & 255).to(tl.int32)
     counts = tl.histogram(tl.where(offset < N, digit, 0), 256)
     bins = tl.arange(0, 256)
     counts -= tl.where(bins == 0, B - tl.minimum(B, N - tile * B), 0)
@@ -415,7 +423,7 @@ def sort_radix_scatter_kernel(
     base = row.to(tl.int64) * N
     value = tl.load(ptr + base + offset, offset < N, other=0)
     shift: tl.constexpr = 0 if FIRST else 8
-    digit = ((_sort_key(value, DESC, False) >> shift) & 255).to(tl.int32)
+    digit = ((_sort_key(value, DESC) >> shift) & 255).to(tl.int32)
     digit = tl.where(offset < N, digit, 256)
     code = tl.sort((digit << LOG_B) | lane, descending=False)
     permutation = code & (B - 1)
@@ -483,6 +491,8 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
         return values, indices
+    rows = inp.numel() // n
+    validate_sort_extent(n, rows)
     if n == 1:
         values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
@@ -500,7 +510,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 num_warps=4,
             )
         return values, indices
-    rows = inp.numel() // n
     value_bits = inp.element_size() * 8
     index_bits = max(1, (n - 1).bit_length())
     # Prefer radix for wide packed keys or a few long rows; merge dense short rows.
@@ -544,7 +553,20 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         if n <= 2048 or (n <= 4096 and not packed):
             block = triton.next_power_of_2(n)
             narrow = inp.element_size() <= 2
-            warps = 1 if block <= 1024 else (2 if narrow else 8)
+            if block <= 1024:
+                warps = METAX_SORT_TUNING.row_warps_1024
+            elif rows >= METAX_SORT_TUNING.row_warp_threshold:
+                warps = (
+                    METAX_SORT_TUNING.row_warps_many_narrow
+                    if narrow
+                    else METAX_SORT_TUNING.row_warps_many_wide
+                )
+            else:
+                warps = (
+                    METAX_SORT_TUNING.row_warps_few_narrow
+                    if narrow
+                    else METAX_SORT_TUNING.row_warps_few_wide
+                )
             grid = lambda meta: (triton.cdiv(rows, meta["ROW_BLOCK"]),)
             sort_rows_kernel[grid](
                 inp,
@@ -566,22 +588,36 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
             )
         elif packed:
             key_dtype = torch.int32 if value_bits + index_bits <= 32 else torch.int64
-            block = 512
+            block = METAX_SORT_TUNING.sparse_block
             sm_count = torch.cuda.get_device_properties(
                 inp.device
             ).multi_processor_count
             # Dense grids keep each initial run within one warp.
-            dense = rows * triton.cdiv(n, block) >= 8 * sm_count
+            dense = (
+                rows * triton.cdiv(n, block)
+                >= METAX_SORT_TUNING.dense_grid_factor * sm_count
+            )
             dense_wide = dense and key_dtype == torch.int64
-            block = 1024 if dense and key_dtype == torch.int32 else 512
-            warps = 1 if dense else 4
+            block = (
+                METAX_SORT_TUNING.dense_block_32
+                if dense and key_dtype == torch.int32
+                else METAX_SORT_TUNING.sparse_block
+            )
+            warps = (
+                METAX_SORT_TUNING.dense_warps
+                if dense
+                else METAX_SORT_TUNING.sparse_warps
+            )
             # Use smaller tiles when the merge grid cannot supply enough CTAs per SM.
             if not dense:
-                merge_block = 256
+                merge_block = METAX_SORT_TUNING.sparse_merge_block
             else:
-                merge_block = 1024 if key_dtype == torch.int32 else 512
-            keys = torch.empty((rows, n), dtype=key_dtype, device=inp.device)
-            next_keys = torch.empty_like(keys)
+                merge_block = (
+                    METAX_SORT_TUNING.merge_block_32
+                    if key_dtype == torch.int32
+                    else METAX_SORT_TUNING.merge_block_64
+                )
+            keys, next_keys = packed_merge_buffers(rows, n, key_dtype, indices, block)
             sort_rows_kernel[rows * triton.cdiv(n, block),](
                 inp,
                 keys,
@@ -599,13 +635,25 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 INDEX_BITS=index_bits,
                 FINAL=False,
                 num_warps=warps,
-                maxnreg=64 if dense_wide else None,
+                maxnreg=METAX_SORT_TUNING.init_maxnreg if dense_wide else None,
             )
             run = block
             while run < n:
                 final = run * 2 >= n
-                merge_tile = 1024 if dense_wide and not final else merge_block
-                merge_maxnreg = (72 if final else 80) if dense_wide else None
+                merge_tile = (
+                    METAX_SORT_TUNING.dense_wide_merge_tile
+                    if dense_wide and not final
+                    else merge_block
+                )
+                merge_maxnreg = (
+                    (
+                        METAX_SORT_TUNING.final_maxnreg
+                        if final
+                        else METAX_SORT_TUNING.merge_maxnreg
+                    )
+                    if dense_wide
+                    else None
+                )
                 sort_merge_kernel[rows * triton.cdiv(n, merge_tile),](
                     inp,
                     keys,

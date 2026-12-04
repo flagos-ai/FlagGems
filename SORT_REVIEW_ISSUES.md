@@ -45,11 +45,22 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
 - 新增 `src/flag_gems/ops/_sort_utils.py`：
   - `normalize_sort_dim`：按 ATen 规则处理标量 rank、`dim` 范围和负维度归一化。
   - `sort_singleton_kernel`：在 `n == 1` 时复制 values 并初始化全零 indices，避免输出复用输入 storage。
+  - `validate_sort_extent`：统一拒绝 `n >= 2**31`、`rows >= 2**31` 或总元素数 `>= 2**31` 的逻辑超大输入，覆盖扁平 32 位 lane、grid 和中间 index 溢出风险。
+  - `packed_merge_buffers`：int64 packed key 按 merge pass 奇偶性复用最终 indices buffer，减少一个完整 key buffer。
+  - `SortTuning`：集中配置 dense 阈值、block、warps、maxnreg 和行排序策略，便于各后端独立调优。
 - 修改 `_thead`、Hopper、Metax、Mthreads、Hygon 的 `sort.py`：
   - 统一使用共享 `normalize_sort_dim`，非法 `dim` 抛出 `IndexError`；显式处理 0-D 和 zero-sized Tensor。
   - 统一使用共享 `sort_singleton_kernel`，`n == 1` 时复制 values、初始化 indices，修复 Metax 的输入输出 alias。
   - 移除 `NAN_LAST`、`nan_last = not stable and n <= 32` 及短行 NaN 归一化。
   - Row sort、Packed Merge、Radix16/Radix32 全部使用 IEEE-754 raw-bit key。
+  - 计算 `rows` 后统一调用 `validate_sort_extent`，在进入 kernel 前拒绝超出 32 位索引契约的输入。
+  - Packed Merge 统一接入 `packed_merge_buffers`；PPU、Hopper、Metax、Mthreads、Hygon 均复用 int64 index buffer。
+  - 调度参数统一接入 `SortTuning`；默认值保持原有后端行为，PPU 使用独立参数。
+  - 修正 Hopper、Metax、Mthreads 的 Radix/float64 路径中遗留的两参数 `_sort_key` 调用错误。
+- PPU (`_thead`) 调优参数：
+  - `row_warps_many_narrow=1`、`row_warps_few_narrow=8`。
+  - `row_warps_many_wide=2`、`row_warps_few_wide=16`。
+  - `row_warp_threshold=256`。
 - 修改 `src/flag_gems/ops/argsort.py`：
   - 移除 `_argsort_pack_key` 和 `_radix_order_key` 中的 NaN -> `value_mask` 归一化。
   - 新增共享 `_argsort_order_key`，packed key、radix key 和浮点比较路径使用同一套可逆位序编码。
@@ -57,6 +68,7 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
   - `test_sort_stable` 现在实际调用 `flag_gems.sort_stable`。
   - 新增 0-D、empty、非法 `dim` 和 singleton alias 回归测试。
   - 新增覆盖 `n=32/33/2048/2049/8192`、FP16/FP32、升序/降序的 NaN 路径一致性测试。
+  - 新增零-stride 逻辑超大 Tensor 拒绝、int64 packed buffer 复用和 signed zero 位模式保留测试。
 - 修改 `tests/test_argsort.py`：
   - 浮点 extrema 参考改为可逆 IEEE-754 位序，与 packed/radix key 契约一致。
   - 新增 `n=64/2049/8192`、FP16/FP32、升序/降序的 NaN payload 可逆性测试。
@@ -66,8 +78,12 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
 - [x] **R01 - 代码（全后端）**：0-D、empty、非法 `dim` 统一由公共 helper 处理；PPU 已实测，其他后端待实机回归。
 - [x] **R02 - 代码（全局）**：sort 与 argsort 统一使用可逆 IEEE-754 raw-bit key；PPU argsort 已实测，其他后端待实机回归。
 - [x] **R03 - 代码（全后端）**：所有排序路径统一使用 raw-bit NaN key，不再按 row length 或后端分叉；PPU 已实测。
+- [x] **R04 - 代码（全后端）**：入口统一校验 row length、row count 和总元素数，超过 32 位索引契约时显式抛出 `NotImplementedError`；PPU 已完成零-stride 逻辑超大 Tensor 测试。
 - [x] **R05 - 代码（全后端）**：`n == 1` 不再返回输入 Tensor；values 独立分配，indices 初始化为 0；PPU 已实测，Metax 待实机回归。
 - [x] **R06 - 全局测试**：stable 测试已改为调用真实 `stable=True` 路径。
+- [x] **R07 - 代码（全后端）**：Packed Merge 按 pass 奇偶性复用 int64 index buffer；PPU 实测大 shape 正确，峰值 allocated 约 `1.5 GiB`，比双 key buffer 布局降低约 `512 MiB`。
+- [x] **R09 - PPU 调优**：调度参数已配置化；PPU 独立参数已完成代表性 FP16/FP32 benchmark，其他后端保留原默认值。
+- [x] **R10 - PPU 性能数据**：已补齐 PPU 的 FP32 主要 shape、`sort_stable` 和非连续输入数据；其他国产后端仍待对应硬件补测。
 
 ### PPU 验证结果
 
@@ -117,6 +133,56 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 ```
 
 ```bash
+# R04/R07/signed-zero 回归：行长度/行数/总元素数边界、int64 buffer 复用、零符号位保留
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
+  -k 'oversized or packed_merge_reuses or signed_zero'
+# 8 passed
+```
+
+### PPU 性能结果
+
+命令：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src \
+pytest -q benchmark/test_sort.py::test_perf_sort \
+  -s --dtypes float32 --warmup 10 --iter 50
+```
+
+FP32 `sort`：
+
+| Shape | Torch ms | Gems ms | Speedup |
+| --- | ---: | ---: | ---: |
+| 64x64 | 0.017880 | 0.003720 | 4.806 |
+| 256x256 | 0.041760 | 0.008400 | 4.971 |
+| 1024x1024 | 0.077080 | 0.048960 | 1.574 |
+| 4096x4096 | 1.102360 | 0.974300 | 1.131 |
+| 1024x65536 | 8.208280 | 6.084320 | 1.349 |
+| 1024x1 | 0.006880 | 0.001840 | 3.739 |
+| 1024x512 | 0.067640 | 0.022400 | 3.020 |
+| 16x131072 | 0.356360 | 0.281360 | 1.267 |
+| 8x262144 | 0.358560 | 0.309120 | 1.160 |
+
+FP32 `sort_stable`：
+
+| Shape | Torch ms | Gems ms | Speedup |
+| --- | ---: | ---: | ---: |
+| 64x64 | 0.017640 | 0.003720 | 4.742 |
+| 256x256 | 0.041760 | 0.008400 | 4.971 |
+| 1024x1024 | 0.077080 | 0.048880 | 1.577 |
+| 4096x4096 | 1.103400 | 0.973840 | 1.133 |
+| 1024x65536 | 8.202400 | 6.076180 | 1.350 |
+| 1024x1 | 0.006920 | 0.001840 | 3.761 |
+| 1024x512 | 0.067400 | 0.022240 | 3.031 |
+| 16x131072 | 0.356360 | 0.281200 | 1.267 |
+| 8x262144 | 0.358360 | 0.309100 | 1.159 |
+
+- PPU 调优后代表性结果：`(1024, 2048)` FP32 约 `0.179 ms -> 0.131 ms`，`(16, 2048)` FP32 约 `0.0216 ms -> 0.0181 ms`，`(16, 2048)` FP16 约 `0.0460 ms -> 0.0148 ms`。
+- 非连续输入 `(1024, 32768)`、stride `(65536, 2)`、FP32：`sort` 为 `3.1976 ms` 对 Torch `4.3469 ms`（`1.359x`），`sort_stable` 为 `3.1974 ms` 对 Torch `4.3534 ms`（`1.362x`）。
+- `(1024, 65536)` FP32 Packed Merge 峰值 allocated 约 `1.5 GiB`；输出正确且 index 在有效范围内。
+- `benchmark/test_sort.py` 的全 dtype comprehensive 运行较慢；在其他硬件复测时建议先用 `--dtypes float32`，再补 FP16/FP64。
+
+```bash
 # 相关 Python 文件静态编译检查
 python -m py_compile \
   src/flag_gems/ops/_sort_utils.py \
@@ -149,20 +215,24 @@ pre-commit run --files \
 1. **R01/R05 实机回归**：在 Hopper、Metax、Mthreads、Hygon 上运行 0-D、zero-sized、非法 `dim` 和 `n == 1` alias 用例，确认共享 helper 与 singleton kernel 的编译和结果。
 2. **R02/R03 实机回归**：在各后端运行 `nan_ordering` 和 argsort extrema 用例，重点覆盖短行、Packed Merge、Radix32、Hygon long-wide 和 Mthreads FP32 merge 路径。
 3. **R06 测试**：测试改动已经通用；各硬件需要运行 `test_sort_stable`，确认真实 `stable=True` 路径。
-4. **静态编译**：至少运行上节的 `py_compile` 命令；实机环境再执行 `pre-commit` 和对应后端 pytest。
-5. **回归命令**：统一下列命令前缀，并将 `CUDA_VISIBLE_DEVICES` 换为对应平台设备隔离变量。
+4. **R04/R07 实机回归**：运行 oversized、packed buffer 复用和 signed-zero 用例；在大 shape 上确认 int64 key buffer 复用后的结果与峰值显存。
+5. **R09 后端调优**：为 Hopper、Metax、Mthreads、Hygon 分别建立 `SortTuning` 配置，补充 FP16/FP32、dense/sparse、long-row 的代表性 benchmark，不要直接沿用 PPU 参数。
+6. **R10 性能数据**：各后端记录环境、命令、latency、speedup 和结论，至少覆盖主要 shape、dtype、`stable` 开关及非连续输入。
+7. **静态编译**：至少运行上节的 `py_compile` 命令；实机环境再执行 `pre-commit` 和对应后端 pytest。
+8. **回归命令**：统一下列命令前缀，并将 `CUDA_VISIBLE_DEVICES` 换为对应平台设备隔离变量。
 
 ```bash
 PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
-  -k 'scalar or empty or invalid_dim or singleton or nan_ordering or test_sort_stable'
+  -k 'scalar or empty or invalid_dim or singleton or nan_ordering or oversized or packed_merge_reuses or signed_zero or test_sort_stable'
 PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
   -k 'extrema or tiny_rows or strided_3d'
 ```
 
 ### 本次未完成
 
-- R01/R02/R03/R05 的代码已统一，但仅在 PPU 上完成实机验证；Hopper、Metax、Mthreads、Hygon 仍待对应硬件回归。
-- R04、R07、R08、R09、R10 仍待处理。
+- R01/R02/R03/R04/R05/R07 的共享代码已完成，但仍需 Hopper、Metax、Mthreads、Hygon 实机编译与回归。
+- R09/R10 已完成 PPU 的独立参数和性能数据；其他后端仍待各自硬件调优和补测。
+- R08 是五个后端的通用 kernel 大重构，涉及所有算法路径和硬件特化，未纳入本分支的低风险修复范围。
 
 ## 问题清单
 
@@ -171,13 +241,13 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 | R01 | 高 | Hygon / 所有后端 | 输入边界检查不完整 | [x] 全后端代码；PPU 实测 |
 | R02 | 高 | Hygon / argsort 复用路径 | sort 与 argsort 的 NaN key 编码不一致 | [x] 全局代码；PPU 实测 |
 | R03 | 高 | Hygon / 所有排序路径 | 不同路径的 NaN 排序行为不一致 | [x] 全后端代码；PPU 实测 |
-| R04 | 高 | Hygon / 大 Tensor | `int32` 中间量存在溢出和越界风险 | [ ] |
+| R04 | 高 | Hygon / 大 Tensor | `int32` 中间量存在溢出和越界风险 | [x] 全后端代码；PPU 实测 |
 | R05 | 高 | Metax / PPU | `n == 1` 时输出与输入共享 storage | [x] 全后端代码；PPU 实测 |
 | R06 | 高 | 测试 | stable 测试未覆盖 `stable=True` 实现路径 | [x] 已修复 |
-| R07 | 中 | Hopper | Packed Merge 临时 key buffer 显存占用较大 | [ ] |
+| R07 | 中 | Hopper | Packed Merge 临时 key buffer 显存占用较大 | [x] 全后端代码；PPU 实测 |
 | R08 | 中 | 所有后端 | 五份 sort 实现大量重复 | [ ] |
-| R09 | 中 | 所有后端 | 硬件参数疑似未分别调优 | [ ] |
-| R10 | 中 | Metax / PPU / Mthreads / Hygon | 缺少国产后端独立性能数据 | [ ] |
+| R09 | 中 | 所有后端 | 硬件参数疑似未分别调优 | [x] 已配置化；PPU 调优，其他后端待调 |
+| R10 | 中 | Metax / PPU / Mthreads / Hygon | 缺少国产后端独立性能数据 | [x] PPU 已补；其他后端待补 |
 
 ## 详细说明
 
@@ -241,6 +311,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
   - 检查 `rows * num_tiles`、`tile * BLOCK`、`NUMEL` 和 Radix scratch offset 的整数位宽。
   - 不支持的超大 Tensor 应明确报错或进入安全 fallback。
 - **验收项**：增加接近 32 位边界的参数化检查；所有不支持的输入均被显式拒绝或安全处理。
+- **当前状态**：`validate_sort_extent` 已接入五个后端，统一拒绝 `n >= 2**31`、`rows >= 2**31` 和 `rows * n >= 2**31`。其中总元素数保护覆盖 `sort_gather_kernel`、float64 key kernel、copy kernel 等使用扁平 `NUMEL` 的路径；PPU 已用零-stride 逻辑 Tensor 验证三种边界均在启动 kernel 前稳定报错。
+- **剩余工作**：Hopper、Metax、Mthreads、Hygon 实机运行 oversized 用例，并检查各自特化路径是否还有未被共享入口覆盖的额外 scratch offset。
 
 ### R05：Metax/PPU 的 `n == 1` alias 语义风险
 
@@ -271,6 +343,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - **风险**：大 shape 和 64-bit packed key 场景显存开销较大。例如 `(1024, 65536)` FP32 输入仅两个 key buffer 就需要约 1 GiB 额外显存。
 - **修复建议**：参考 Hygon 根据 merge pass 奇偶性复用最终 `int64` index buffer 作为中间 ping-pong key buffer，并保证 FINAL Merge 不从正在写入的 index buffer 读取中间结果。
 - **验收项**：大 shape 峰值显存明显下降，数值结果不变。
+- **当前状态**：公共 `packed_merge_buffers` 已按 merge pass 奇偶性在 scratch buffer 与 `int64 indices` 之间 ping-pong，并接入 PPU、Hopper、Metax、Mthreads、Hygon。PPU `(1024, 65536)` FP32 实测峰值 allocated 约 `1.5 GiB`，较两个完整 key buffer 的布局减少约 `512 MiB`；输出和 index 范围校验通过。
+- **剩余工作**：Hopper、Metax、Mthreads、Hygon 在对应硬件测量峰值显存，并确认最终 pass 不发生读写别名冲突。
 
 ### R08：五个后端的 sort 实现大量重复
 
@@ -292,6 +366,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - **风险**：一套参数可能只针对 Hopper 调优，无法代表其他硬件的性能特征。
 - **修复建议**：针对各后端独立 benchmark，确认或调整阈值、block size、`num_warps` 和 `maxnreg`。
 - **验收项**：文档记录各后端参数来源和 benchmark 结果；参数可通过后端策略覆盖。
+- **当前状态**：五个后端均已改为通过 `SortTuning` 控制 dense 阈值、sparse/dense block、merge block、warps、maxnreg 和行排序策略；默认值保持原行为。PPU 已使用独立配置完成 FP16/FP32 代表性调优，`(1024, 2048)` FP32 约从 `0.179 ms` 降至 `0.131 ms`，`(16, 2048)` FP16 约从 `0.0460 ms` 降至 `0.0148 ms`。
+- **剩余工作**：Hopper、Metax、Mthreads、Hygon 分别建立独立 `SortTuning` 并补 benchmark；不要直接沿用 PPU 参数。
 
 ### R10：缺少国产后端独立性能数据
 
@@ -300,6 +376,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - **当前行为**：PR 中的完整性能数据主要来自 H800。
 - **修复建议**：补充四个国产后端的正确性和性能数据，至少覆盖主要 shape、dtype、`stable` 开关和非连续输入场景。
 - **验收项**：每个后端都有可复现的 benchmark 命令、环境信息、latency、speedup 和是否满足性能门槛的结论。
+- **当前状态**：PPU 已补充环境信息、可复现命令、FP32 主要 shape、`sort_stable` 和非连续输入的 latency/speedup；详见“PPU 性能结果”。
+- **剩余工作**：Metax、Mthreads、Hygon 仍待补对应硬件数据；PPU 的 FP16/FP64 comprehensive 数据也尚未跑全。
 
 ## 建议修复顺序
 
@@ -314,11 +392,11 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - [ ] Hopper、Metax、Mthreads、Hygon：完成上述输入边界回归。
 - [x] PPU：不同 NaN sign/payload 在 stable 和非 stable 路径下行为一致且符合预期。
 - [ ] Hopper、Metax、Mthreads、Hygon：完成 NaN 路径一致性回归。
-- [ ] signed zero 的原始 bit pattern 和排序结果得到保留。
+- [x] PPU：signed zero 的原始 bit pattern 和排序结果得到保留。
 - [x] PPU：`n == 1` 不产生非预期的输入输出 alias。
 - [ ] Metax、Hopper、Mthreads：完成 singleton alias 回归。
 - [x] stable 测试确实覆盖 `stable=True`。
-- [ ] 大 Tensor 的 32 位整数边界有显式保护。
-- [ ] 峰值显存满足大 shape 场景要求。
-- [ ] Hopper、Metax、PPU、Mthreads、Hygon 均有正确性和性能结果。
-- [ ] 静态 CI 检查和相关 pytest 通过。
+- [x] 五个后端：行长度、行数和总元素数的 32 位边界均有显式保护。
+- [x] PPU：Packed Merge 峰值显存满足大 shape 场景要求。
+- [ ] Hopper、Metax、Mthreads、Hygon 补各后端正确性和性能结果。
+- [x] PPU：相关 pytest 和静态 CI 检查通过。
