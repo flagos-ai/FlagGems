@@ -702,3 +702,84 @@ def test_div_mode_scalar_(shape, scalar, rounding_mode, dtype):
         utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=5)
     else:
         utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.div_mode
+@pytest.mark.parametrize(
+    "a_dtype,b_dtype", [(torch.float32, torch.int32), (torch.int32, torch.float32)]
+)
+def test_trunc_division_mixed_tensor_schema(a_dtype, b_dtype):
+    a = torch.tensor([5, -5], dtype=a_dtype)
+    b = torch.tensor([2, 2], dtype=b_dtype)
+    result = flag_gems.div_mode(
+        a.to(flag_gems.device), b.to(flag_gems.device), rounding_mode="trunc"
+    )
+    torch.testing.assert_close(result.cpu(), torch.div(a, b, rounding_mode="trunc"))
+
+
+@pytest.mark.clamp
+@pytest.mark.clamp_min
+@pytest.mark.clamp_max
+@pytest.mark.ge
+@pytest.mark.fmod
+@pytest.mark.div_mode
+def test_fp64_python_scalar_survives_runtime_abi():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor([1.0, 1.00000000000005, 1.0000000000002], dtype=torch.float64)
+    bound = 1.0000000000001
+    x = ref.to(flag_gems.device)
+    for name in ["ne", "gt", "ge", "lt", "le"]:
+        actual = getattr(flag_gems, name + "_scalar")(x, bound)
+        torch.testing.assert_close(actual.cpu(), getattr(torch, name)(ref, bound))
+    for actual, expected in [
+        (flag_gems.clamp(x, 0.0, bound), torch.clamp(ref, 0.0, bound)),
+        (flag_gems.clamp_min(x, bound), torch.clamp_min(ref, bound)),
+        (flag_gems.clamp_max(x, bound), torch.clamp_max(ref, bound)),
+        (flag_gems.fmod_scalar(x, bound), torch.fmod(ref, bound)),
+    ]:
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    for mode in [None, "trunc", "floor"]:
+        for a, b, cpu_a, cpu_b in [(x, bound, ref, bound), (bound, x, bound, ref)]:
+            actual = flag_gems.div_mode(a, b, rounding_mode=mode)
+            expected = torch.div(cpu_a, cpu_b, rounding_mode=mode)
+            torch.testing.assert_close(actual.cpu(), expected, rtol=1e-15, atol=0)
+
+
+@pytest.mark.div_mode_
+@pytest.mark.fmod_scalar_
+def test_inplace_pointwise_rejects_floating_result_for_integer_destination():
+    ref = torch.tensor([5, -5], dtype=torch.int32)
+    x = ref.to(flag_gems.device)
+    for mode in [None, "trunc", "floor"]:
+        with pytest.raises(RuntimeError):
+            ref.clone().div_(2.5, rounding_mode=mode)
+        with pytest.raises(RuntimeError):
+            flag_gems.div_mode_(x, 2.5, rounding_mode=mode)
+    with pytest.raises(RuntimeError):
+        flag_gems.fmod_scalar_(x, 2.5)
+
+
+@pytest.mark.div_mode
+@pytest.mark.fmod
+def test_mixed_scalar_default_float64_keeps_allocation_dtype():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        ref = torch.tensor([2**30 + 1, -(2**30 + 1)], dtype=torch.int64)
+        x = ref.to(flag_gems.device)
+        torch.testing.assert_close(
+            flag_gems.reciprocal(x).cpu(), torch.reciprocal(ref), rtol=1e-15, atol=0
+        )
+        scalar = 3.0000000000001
+        actual = flag_gems.div_mode(x, scalar, rounding_mode="trunc")
+        expected = torch.div(ref, scalar, rounding_mode="trunc")
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        actual = flag_gems.fmod_scalar(x, scalar)
+        torch.testing.assert_close(
+            actual.cpu(), torch.fmod(ref, scalar), rtol=1e-15, atol=0
+        )
+    finally:
+        torch.set_default_dtype(previous)

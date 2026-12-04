@@ -19,7 +19,6 @@ import importlib
 import inspect
 import logging
 import math
-import multiprocessing
 import os
 import sys
 import threading
@@ -1104,196 +1103,215 @@ class LibTuner(triton.runtime.Autotuner):
         raw autotune key plus tensor dtypes and the scoped warmup/repetition
         protocol; ConfigCache continues to use the strategy-normalized key.
         """
-        self.benchmark_success_count = 0
-        self.benchmark_cache_hit_count = 0
-        # Bind this invocation before consulting its model's failure state.
-        self.nargs = dict(zip(self.arg_names, args))
-        retry_cost_model = False
-        # Direct callers must reselect when switching model identities, and
-        # revisit a failed identity before a best-config cache hit bypasses it.
-        if _supports_flagtune_cost_model(self) and cost_model._COST_MODEL_DISABLED_OPS:
-            arguments = {**self.nargs, **kwargs}
-            key = cost_model.failure_key(self, arguments)
-            failure = cost_model.auto_failure_state(*key)
-            if key != getattr(self, "_flagtune_failure_key", None) or failure[0]:
-                self.apply_flagtune(arguments)
-            retry_cost_model = failure == (True, False) and (
-                runtime.resolve_cost_model_intent(supports_cost_model=True)
-                is runtime.CostModelIntent.AUTO
-            )
-        run_mode = LibTunerRunMode(getattr(self, "_run_mode", LibTunerRunMode.NORMAL))
-        self._flagtune_fallback_cache = None
-        bypass_config_cache = run_mode is not LibTunerRunMode.NORMAL or retry_cost_model
-        exhaustive_collection = run_mode is LibTunerRunMode.EXHAUSTIVE_COLLECTION
-        if hasattr(self, "seen_tuned_metas"):
-            self.seen_tuned_metas = {}  # flagtree aabs: deduplicate tuned meta
-        self._last_benchmark_args = _hold_benchmark_value(tuple(args))
-        self._last_benchmark_meta = _hold_benchmark_value(dict(kwargs))
-        used_cached_result = True
-        cost_model_mode = (
-            getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
-            is runtime.TuningMode.COST_MODEL
-        )
-        # In CM mode the policy first resolves the actual runtime domain. A
-        # singleton Default list says nothing about Expanded's candidate count.
-        if len(self.configs) > 1 or bypass_config_cache or cost_model_mode:
-            all_args = {**self.nargs, **kwargs}
-            _args = {k: v for k, v in all_args.items() if k in self.arg_names}
-            config_key = self.get_key(_args)
-            benchmark_key = self.get_benchmark_key(_args)
-            if bypass_config_cache or config_key not in self.cache:
-                cache: BenchmarkCache = libcache[
-                    self.benchmark_table_name, benchmark_key
-                ]
-                # prune configs
-                used_cached_result = False
-                pruned_configs = (
-                    self.configs
-                    if cost_model_mode and not exhaustive_collection
-                    else self.prune_configs(kwargs)
+        try:
+            self.benchmark_success_count = 0
+            self.benchmark_cache_hit_count = 0
+            # Bind this invocation before consulting its model's failure state.
+            self.nargs = dict(zip(self.arg_names, args))
+            retry_cost_model = False
+            # Direct callers must reselect when switching model identities, and
+            # revisit a failed identity before a best-config cache hit bypasses it.
+            if (
+                _supports_flagtune_cost_model(self)
+                and cost_model._COST_MODEL_DISABLED_OPS
+            ):
+                arguments = {**self.nargs, **kwargs}
+                key = cost_model.failure_key(self, arguments)
+                failure = cost_model.auto_failure_state(*key)
+                if key != getattr(self, "_flagtune_failure_key", None) or failure[0]:
+                    self.apply_flagtune(arguments)
+                retry_cost_model = failure == (True, False) and (
+                    runtime.resolve_cost_model_intent(supports_cost_model=True)
+                    is runtime.CostModelIntent.AUTO
                 )
-                bench_start = time.time()
-
-                def bench(config: triton.Config) -> List[float]:
-                    ret = cache.get(config)
-                    if ret is None:
-                        try:
-                            ret = self._bench(*args, config=config, **kwargs)
-                        except (RuntimeError, _TritonOutOfResources) as e:
-                            if getattr(self, "_flagtune_strict_benchmark", False):
-                                raise
-                            # A config whose COMPILE raises a plain RuntimeError
-                            # is outside triton's autotuner catch list
-                            # (OutOfResources / CompileTimeAssertionFailure /
-                            # PTXASError) and would kill the whole process. Some
-                            # backend compilers do this — e.g. cambricon MLU
-                            # AutoTileForTritonPass raises "PassManager::run
-                            # failed" on a tensor.expand_shape it cannot tile.
-                            # Treat such a config as a non-candidate (inf) so
-                            # tuning continues and a working config is selected.
-                            print(f"[libentry] config {config} failed to compile: {e}")
-                            ret = (float("inf"), float("inf"), float("inf"))
-                        # Some Triton backends (e.g. tsingmicro with
-                        # use_cuda_graph=True) return a scalar float from
-                        # _bench instead of the standard (p50, p20, p80) tuple.
-                        # Normalize to a 3-element tuple for compatibility with
-                        # SQLPersistantModel.put_benchmark and other consumers.
-                        if isinstance(ret, (int, float)):
-                            ret = (ret, ret, ret)
-                        if ret and all(math.isfinite(float(value)) for value in ret):
-                            self.benchmark_success_count += 1
-                        cache[config] = tuple(ret)
-                    else:
-                        self.benchmark_cache_hit_count += 1
-                    return list(ret)
-
-                if exhaustive_collection:
-                    best_config, timings = LibTuner.get("default").policy(
-                        self,
-                        bench,
-                        pruned_configs,
-                        args,
-                        kwargs,
+            run_mode = LibTunerRunMode(
+                getattr(self, "_run_mode", LibTunerRunMode.NORMAL)
+            )
+            self._flagtune_fallback_cache = None
+            bypass_config_cache = (
+                run_mode is not LibTunerRunMode.NORMAL or retry_cost_model
+            )
+            exhaustive_collection = run_mode is LibTunerRunMode.EXHAUSTIVE_COLLECTION
+            if hasattr(self, "seen_tuned_metas"):
+                self.seen_tuned_metas = {}  # flagtree aabs: deduplicate tuned meta
+            self._last_benchmark_args = _hold_benchmark_value(tuple(args))
+            self._last_benchmark_meta = _hold_benchmark_value(dict(kwargs))
+            used_cached_result = True
+            cost_model_mode = (
+                getattr(self, "_flagtune_mode", runtime.TuningMode.DEFAULT)
+                is runtime.TuningMode.COST_MODEL
+            )
+            # In CM mode the policy first resolves the actual runtime domain. A
+            # singleton Default list says nothing about Expanded's candidate count.
+            if len(self.configs) > 1 or bypass_config_cache or cost_model_mode:
+                all_args = {**self.nargs, **kwargs}
+                _args = {k: v for k, v in all_args.items() if k in self.arg_names}
+                config_key = self.get_key(_args)
+                benchmark_key = self.get_benchmark_key(_args)
+                if bypass_config_cache or config_key not in self.cache:
+                    cache: BenchmarkCache = libcache[
+                        self.benchmark_table_name, benchmark_key
+                    ]
+                    # prune configs
+                    used_cached_result = False
+                    pruned_configs = (
+                        self.configs
+                        if cost_model_mode and not exhaustive_collection
+                        else self.prune_configs(kwargs)
                     )
+                    bench_start = time.time()
+
+                    def bench(config: triton.Config) -> List[float]:
+                        ret = cache.get(config)
+                        if ret is None:
+                            try:
+                                ret = self._bench(*args, config=config, **kwargs)
+                            except (RuntimeError, _TritonOutOfResources) as e:
+                                if getattr(self, "_flagtune_strict_benchmark", False):
+                                    raise
+                                # A config whose COMPILE raises a plain RuntimeError
+                                # is outside triton's autotuner catch list
+                                # (OutOfResources / CompileTimeAssertionFailure /
+                                # PTXASError) and would kill the whole process. Some
+                                # backend compilers do this — e.g. cambricon MLU
+                                # AutoTileForTritonPass raises "PassManager::run
+                                # failed" on a tensor.expand_shape it cannot tile.
+                                # Treat such a config as a non-candidate (inf) so
+                                # tuning continues and a working config is selected.
+                                print(
+                                    f"[libentry] config {config} failed to compile: {e}"
+                                )
+                                ret = (float("inf"), float("inf"), float("inf"))
+                            # Some Triton backends (e.g. tsingmicro with
+                            # use_cuda_graph=True) return a scalar float from
+                            # _bench instead of the standard (p50, p20, p80) tuple.
+                            # Normalize to a 3-element tuple for compatibility with
+                            # SQLPersistantModel.put_benchmark and other consumers.
+                            if isinstance(ret, (int, float)):
+                                ret = (ret, ret, ret)
+                            if ret and all(
+                                math.isfinite(float(value)) for value in ret
+                            ):
+                                self.benchmark_success_count += 1
+                            cache[config] = tuple(ret)
+                        else:
+                            self.benchmark_cache_hit_count += 1
+                        return list(ret)
+
+                    if exhaustive_collection:
+                        best_config, timings = LibTuner.get("default").policy(
+                            self,
+                            bench,
+                            pruned_configs,
+                            args,
+                            kwargs,
+                        )
+                    else:
+                        best_config, timings = self.policy(
+                            bench,
+                            pruned_configs,
+                            args,
+                            kwargs,
+                        )
+                    bench_end = time.time()
+                    self.bench_time = bench_end - bench_start
+                    config = best_config
+                    if not bypass_config_cache:
+                        if self._flagtune_fallback_cache is None:
+                            self.cache[config_key] = best_config
+                            config = self.cache[config_key]
+                        else:
+                            fallback_cache, fallback_key = self._flagtune_fallback_cache
+                            fallback_cache[fallback_key] = best_config
+                    full_nargs = {
+                        **self.nargs,
+                        **kwargs,
+                        **config.all_kwargs(),
+                    }
+                    self.pre_hook(full_nargs, reset_only=True)
+                    self.configs_timings = timings
                 else:
-                    best_config, timings = self.policy(
-                        bench,
-                        pruned_configs,
-                        args,
-                        kwargs,
-                    )
-                bench_end = time.time()
-                self.bench_time = bench_end - bench_start
-                config = best_config
-                if not bypass_config_cache:
-                    if self._flagtune_fallback_cache is None:
-                        self.cache[config_key] = best_config
-                        config = self.cache[config_key]
-                    else:
-                        fallback_cache, fallback_key = self._flagtune_fallback_cache
-                        fallback_cache[fallback_key] = best_config
-                full_nargs = {
-                    **self.nargs,
+                    config = self.cache[config_key]
+                if config.pre_hook is None:
+                    cached_kwargs = config.all_kwargs()
+                    for original_config in self.configs:
+                        if original_config.all_kwargs() == cached_kwargs:
+                            # Use the original config which has the pre_hook
+                            config = original_config
+                            break
+            else:
+                config = self.configs[0]
+            self.best_config = config
+            if (
+                os.getenv("TRITON_PRINT_AUTOTUNING", None) == "1"
+                and not used_cached_result
+            ):
+                print(
+                    f"Triton autotuning for function {self.base_fn.__name__} finished after "
+                    f"{self.bench_time:.2f}s; config key: {config_key}, "
+                    f"benchmark key: {benchmark_key}, "
+                    f"best config selected: {self.best_config};"
+                )
+            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
+            if (
+                hasattr(self, "shared_config_pre_hook")
+                and self.shared_config_pre_hook is not None
+            ):
+                self.shared_config_pre_hook(full_nargs)
+            elif config.pre_hook is not None:
+                config.pre_hook(full_nargs)
+            try:
+                ret = self.fn.run(
+                    *args,
                     **kwargs,
                     **config.all_kwargs(),
-                }
-                self.pre_hook(full_nargs, reset_only=True)
-                self.configs_timings = timings
-            else:
-                config = self.cache[config_key]
-            if config.pre_hook is None:
-                cached_kwargs = config.all_kwargs()
-                for original_config in self.configs:
-                    if original_config.all_kwargs() == cached_kwargs:
-                        # Use the original config which has the pre_hook
-                        config = original_config
+                )
+            except _TritonOutOfResources:
+                # The selected config exceeds a hardware limit (e.g. LDS/shared
+                # memory) on this device. Some selection paths (single-config, cost
+                # model, cached result) never launch the kernel during tuning, so
+                # the limit only surfaces here. Retry the remaining configs,
+                # smallest first, and keep the first one that fits.
+                def _cfg_size(c):
+                    blocks = 1
+                    for k, v in c.kwargs.items():
+                        if isinstance(v, int) and "BLOCK" in k.upper():
+                            blocks *= max(1, v)
+                    return (getattr(c, "num_stages", 1) or 1, blocks)
+
+                # Honor early_config_prune so the retry never picks a config the
+                # user's prune hook already ruled out; fall back to all configs if
+                # pruning is unset or fails.
+                candidate_configs = self.configs
+                if getattr(self, "early_config_prune", None) is not None:
+                    try:
+                        pruned = self.early_config_prune(
+                            self.configs, self.nargs, **kwargs
+                        )
+                        if pruned:
+                            candidate_configs = pruned
+                    except Exception:
+                        candidate_configs = self.configs
+
+                ret = None
+                for alt in sorted(candidate_configs, key=_cfg_size):
+                    if alt is config:
+                        continue
+                    try:
+                        if alt.pre_hook is not None:
+                            alt.pre_hook({**self.nargs, **kwargs, **alt.all_kwargs()})
+                        ret = self.fn.run(*args, **kwargs, **alt.all_kwargs())
+                        config = alt
+                        self.best_config = alt
                         break
-        else:
-            config = self.configs[0]
-        self.best_config = config
-        if os.getenv("TRITON_PRINT_AUTOTUNING", None) == "1" and not used_cached_result:
-            print(
-                f"Triton autotuning for function {self.base_fn.__name__} finished after "
-                f"{self.bench_time:.2f}s; config key: {config_key}, "
-                f"benchmark key: {benchmark_key}, "
-                f"best config selected: {self.best_config};"
-            )
-        full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
-        if (
-            hasattr(self, "shared_config_pre_hook")
-            and self.shared_config_pre_hook is not None
-        ):
-            self.shared_config_pre_hook(full_nargs)
-        elif config.pre_hook is not None:
-            config.pre_hook(full_nargs)
-        try:
-            ret = self.fn.run(
-                *args,
-                **kwargs,
-                **config.all_kwargs(),
-            )
-        except _TritonOutOfResources:
-            # The selected config exceeds a hardware limit (e.g. LDS/shared
-            # memory) on this device. Some selection paths (single-config, cost
-            # model, cached result) never launch the kernel during tuning, so
-            # the limit only surfaces here. Retry the remaining configs,
-            # smallest first, and keep the first one that fits.
-            def _cfg_size(c):
-                blocks = 1
-                for k, v in c.kwargs.items():
-                    if isinstance(v, int) and "BLOCK" in k.upper():
-                        blocks *= max(1, v)
-                return (getattr(c, "num_stages", 1) or 1, blocks)
-
-            # Honor early_config_prune so the retry never picks a config the
-            # user's prune hook already ruled out; fall back to all configs if
-            # pruning is unset or fails.
-            candidate_configs = self.configs
-            if getattr(self, "early_config_prune", None) is not None:
-                try:
-                    pruned = self.early_config_prune(self.configs, self.nargs, **kwargs)
-                    if pruned:
-                        candidate_configs = pruned
-                except Exception:
-                    candidate_configs = self.configs
-
-            ret = None
-            for alt in sorted(candidate_configs, key=_cfg_size):
-                if alt is config:
-                    continue
-                try:
-                    if alt.pre_hook is not None:
-                        alt.pre_hook({**self.nargs, **kwargs, **alt.all_kwargs()})
-                    ret = self.fn.run(*args, **kwargs, **alt.all_kwargs())
-                    config = alt
-                    self.best_config = alt
-                    break
-                except _TritonOutOfResources:
-                    continue
-            if ret is None:
-                raise
-        self.nargs = None
-        return ret
+                    except _TritonOutOfResources:
+                        continue
+                if ret is None:
+                    raise
+            return ret
+        finally:
+            # Failure must not keep a request tensor alive in a cached tuner.
+            self.nargs = None
 
 
 def _flagtune_legacy_fallback(self, bench_fn, args, kwargs, op_name):
@@ -1564,13 +1582,9 @@ class LibEntry(triton.KernelInterface):
             for p in self.jit_function.params
             if not p.is_constexpr and p.do_not_specialize
         ]
-        if sys.platform == "darwin":
-            # A process-shared semaphore consumes one file descriptor per
-            # decorated kernel and can exhaust macOS's low default limit. The
-            # cache is process-local, so only threads need serialization here.
-            self.lock = threading.Lock()
-        else:
-            self.lock = multiprocessing.Lock()
+        # Kernel caches are process-local; no OS semaphore is needed here.
+        self.lock = threading.Lock()
+        self._lock_pid = os.getpid()
         self.signature = fn.signature
         self._tensor_spec_fn = self._resolve_tensor_spec_fn()
         self._kernel_params = frozenset(p.name for p in self.jit_function.params)
@@ -1704,6 +1718,11 @@ class LibEntry(triton.KernelInterface):
 
     def key(self, spec_args, dns_args, const_args):
         def spec_arg(arg):
+            descriptor_key = _descriptor_cache_key(arg)
+            if descriptor_key is not arg:
+                return (type(descriptor_key), descriptor_key)
+            if isinstance(arg, (tuple, list)):
+                return (type(arg), tuple(spec_arg(value) for value in arg))
             if hasattr(arg, "data_ptr"):
                 base = (arg.dtype, arg.data_ptr() % self.divisibility == 0)
                 if self._tensor_spec_fn is not None:
@@ -1712,6 +1731,12 @@ class LibEntry(triton.KernelInterface):
             return (type(arg), arg)
 
         def dns_arg(arg):
+            descriptor_key = _descriptor_cache_key(arg)
+            if descriptor_key is not arg:
+                return type(descriptor_key)
+            if isinstance(arg, (tuple, list)):
+                # Index metadata can share a structure and use different scalar ABIs.
+                return (type(arg), tuple(dns_arg(value) for value in arg))
             if hasattr(arg, "data_ptr"):
                 return arg.dtype
             # bool must be checked before int: isinstance(True, int) is True,
@@ -1728,8 +1753,8 @@ class LibEntry(triton.KernelInterface):
                 return "u64"
             return "i64"
 
-        spec_key = [spec_arg(_descriptor_cache_key(arg)) for arg in spec_args]
-        dns_key = [dns_arg(_descriptor_cache_key(arg)) for arg in dns_args]
+        spec_key = [spec_arg(arg) for arg in spec_args]
+        dns_key = [dns_arg(arg) for arg in dns_args]
         # const args passed by position
         const_key = [_descriptor_cache_key(arg) for arg in const_args]
         return tuple(spec_key + dns_key + const_key)
@@ -1801,7 +1826,23 @@ class LibEntry(triton.KernelInterface):
         finally:
             knobs_obj.adjust_block_size = previous
 
+    def _ensure_process_lock(self):
+        pid = os.getpid()
+        if self._lock_pid != pid:
+            # A fork can inherit a lock held by a vanished parent thread.
+            # Rebuild only process-local state before consulting launch caches.
+            self.lock = threading.Lock()
+            for cache in self.kernel_cache:
+                cache.clear()
+            self._cpu_cache.clear()
+            plans = getattr(self, "_launch_plans", None)
+            if plans is not None:
+                plans.clear()
+            self._flagtune_state = None
+            self._lock_pid = pid
+
     def run(self, *args, **kwargs):
+        self._ensure_process_lock()
         if self._cache_binding:
             cached = self._run_cached(args, kwargs)
             if cached is not None:

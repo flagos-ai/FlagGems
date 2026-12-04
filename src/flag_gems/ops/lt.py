@@ -14,31 +14,52 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    kernel_dtype,
+    pointwise_output,
+    promoted_dtypes,
+    scalar_payload,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
 @triton.jit
-def lt_func(x, y):
-    return x.to(tl.float32) < y
+def lt_func(x, y, DTYPE: tl.constexpr):
+    return x.to(DTYPE) < y.to(DTYPE)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
+@triton.jit
+def lt_func_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    return x.to(DTYPE) < cast_operand(y, DTYPE, Y_BITS)
 
 
 def lt(A, B):
     logger.debug("GEMS LT")
-    return lt_func(A, B)
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
-@triton.jit
-def lt_func_scalar(x, y):
-    return x.to(tl.float32) < y
+    _, dtype = promoted_dtypes(A, B)
+    out = pointwise_output((A, B), torch.bool)
+    return lt_func(A, B, kernel_dtype(dtype), out0=out)
 
 
 def lt_scalar(A, B):
     logger.debug("GEMS LT_SCALAR")
-    return lt_func_scalar(A, B)
+    _, dtype = promoted_dtypes(A, B)
+    out = pointwise_output((A,), torch.bool)
+    value, is_bits = scalar_payload(B, dtype)
+    return lt_func_scalar(A, value, kernel_dtype(dtype), is_bits, out0=out)

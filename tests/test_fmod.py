@@ -51,7 +51,8 @@ def test_fmod_tensor(shape, dtype):
 def test_fmod_scalar(shape, scalar, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = scalar if scalar != 0 else 1.0
-    ref_inp1 = to_reference(inp1, True)
+    # The input dtype determines how PyTorch converts the scalar.
+    ref_inp1 = to_reference(inp1)
     ref_out = ref_fmod(ref_inp1, inp2)
     res_out = flag_gems.fmod_scalar(inp1, inp2)
     atol = 1e-3 if abs(scalar) < 0.01 else 1e-4
@@ -79,7 +80,7 @@ def test_fmod_tensor_inplace(shape, dtype):
 def test_fmod_scalar_inplace(shape, scalar, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = scalar if scalar != 0 else 1.0
-    ref_inp1 = to_reference(inp1.clone(), True)
+    ref_inp1 = to_reference(inp1.clone())
     ref_out = ref_fmod(ref_inp1, inp2)
     res_out = flag_gems.fmod_scalar_(inp1, inp2)
     atol = 1e-3 if abs(scalar) < 0.01 else 1e-4
@@ -213,3 +214,14 @@ def test_fmod_scalar_broadcast(shapes, dtype):
     ref_out = ref_fmod(ref_inp1, 3.0)
     res_out = flag_gems.fmod_scalar(expanded, 3.0)
     gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
+def test_fmod_preserves_wide_values(dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor([16777217, -16777217, 2**40 + 1], dtype=dtype)
+    rhs = torch.full_like(ref, 3)
+    actual = flag_gems.fmod_tensor(ref.to(flag_gems.device), rhs.to(flag_gems.device))
+    torch.testing.assert_close(actual.cpu(), torch.fmod(ref, rhs), rtol=0, atol=0)
