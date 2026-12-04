@@ -423,3 +423,28 @@ def test_negative_order_autograd_error_and_no_mutation(dtype, order):
         flag_gems.polygamma_(value, order)
     assert value._version == version
     torch.testing.assert_close(value, before, rtol=0, atol=0)
+
+
+@pytest.mark.polygamma
+@pytest.mark.polygamma_
+@pytest.mark.polygamma_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("order", [0, 1, 3])
+@pytest.mark.parametrize("view", [False, True])
+def test_successful_inplace_version_and_nonleaf_view(dtype, order, view):
+    data = torch.rand((7, 2), dtype=dtype, device=flag_gems.device) + 1.0
+    leaf = data.detach().requires_grad_()
+    reference_leaf = data.clone().requires_grad_()
+    base, reference_base = leaf + 0, reference_leaf + 0
+    value = base[:, 1] if view else base
+    reference_value = reference_base[:, 1] if view else reference_base
+    version, reference_version = value._version, reference_value._version
+    output = flag_gems.polygamma_(value, order)
+    reference = reference_value.polygamma_(order)
+    assert output.data_ptr() == value.data_ptr()
+    assert value._version > version
+    assert value._version - version == reference_value._version - reference_version
+    grad = torch.randn_like(reference)
+    actual = torch.autograd.grad(output, leaf, grad)[0]
+    expected = torch.autograd.grad(reference, reference_leaf, grad)[0]
+    utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
