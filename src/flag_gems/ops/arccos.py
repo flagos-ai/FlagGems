@@ -38,5 +38,12 @@ def arccos(x):
 
 def arccos_(x):
     logger.debug("GEMS ARCCOS_")
+    # ATen rejects in-place arccos on integer and bool inputs (the float result
+    # cannot be cast back into the output buffer); mirror that instead of
+    # silently truncating.
+    if not x.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{x.dtype}"
+        )
     arccos_kernel(x, out0=x)
     return x
