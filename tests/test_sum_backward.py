@@ -24,6 +24,8 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape", [(0,), (8,), (7, 9), (3, 4, 5)])
 def test_sum_backward(shape, dtype):
+    # Non-contiguous transposed layouts exercise the stride handling.
+    shape = shape[::-1]
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
 
