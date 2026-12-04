@@ -1,3 +1,5 @@
+import importlib
+
 import pytest
 import torch
 
@@ -183,3 +185,128 @@ def test_convolution_overrideable_out(shape, kernel, groups, dtype):
     assert out.device == inp.device
     assert out.dtype == dtype
     utils.gems_assert_close(out, ref_out, dtype, reduce_dim=reduce_dim)
+
+
+@pytest.mark.convolution_overrideable
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend row-kernel regression"
+)
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_convolution_overrideable_grouped_strided(transposed, dtype):
+    # Both operands and the bias have nontrivial strides. Each group has three
+    # input channels, so the final reduction tile has an inactive lane.
+    inp = torch.randn(1, 6, 5, 14, device=flag_gems.device, dtype=dtype)[..., ::2]
+    channels = (6, 2) if transposed else (4, 3)
+    weight = torch.randn(*channels, 3, 2, device=inp.device, dtype=dtype).transpose(
+        -1, -2
+    )
+    bias = torch.randn(8, device=inp.device, dtype=dtype)[::2]
+    args = ([2, 2], [2, 2], [2, 2], transposed, [1, 0] if transposed else [0, 0], 2)
+    reference = torch.ops.aten.convolution(
+        inp.cpu().double(), weight.cpu().double(), bias.cpu().double(), *args
+    ).to(dtype)
+    actual = flag_gems.convolution_overrideable(inp, weight, bias, *args)
+    utils.gems_assert_close(actual.cpu(), reference, dtype, reduce_dim=18)
+
+
+@pytest.mark.convolution_overrideable
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend strided Cube regression"
+)
+@pytest.mark.parametrize(
+    "channels,out_channels,padding",
+    [(32, 24, 0), (32, 24, 1), (16, 17, 1), (16, 32, 1)],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("with_bias", [False, True])
+def test_convolution_overrideable_strided_cube(
+    channels, out_channels, padding, dtype, with_bias
+):
+    # Non-aligned spatial and channel tails exercise masks in the Cube path.
+    inp = torch.randn(2, channels, 17, 25, device=flag_gems.device, dtype=dtype)
+    weight = torch.randn(out_channels, channels, 3, 3, device=inp.device, dtype=dtype)
+    bias = (
+        torch.randn(2 * out_channels, device=inp.device, dtype=dtype)[::2]
+        if with_bias
+        else None
+    )
+    args = ([2, 2], [padding, padding], [1, 1], False, [0, 0], 1)
+    reference = _reference_convolution(
+        inp.cpu().double(),
+        weight.cpu().double(),
+        bias.cpu().double() if with_bias else None,
+        *args,
+    ).to(dtype)
+    actual = flag_gems.convolution_overrideable(inp, weight, bias, *args)
+    assert actual.is_contiguous()
+    utils.gems_assert_close(actual, reference, dtype, reduce_dim=channels * 3 * 3)
+
+
+@pytest.mark.convolution_overrideable
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend launch grid regression"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_convolution_overrideable_split_launch(dtype, monkeypatch):
+    backend = importlib.import_module(flag_gems.convolution_overrideable.__module__)
+    monkeypatch.setattr(backend, "_MAX_CORE_DIM", 3)
+    inp = torch.randn((2, 6, 385, 7), dtype=dtype, device=flag_gems.device).transpose(
+        -2, -1
+    )
+    weight = torch.randn((4, 6, 3, 3), dtype=dtype, device=flag_gems.device).transpose(
+        -2, -1
+    )
+    bias = torch.randn(4, dtype=dtype, device=flag_gems.device)
+    params = ([1, 1], [1, 1], [1, 1], False, [0, 0], 1)
+    expected = _reference_convolution(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        *params,
+    ).to(dtype)
+    actual = flag_gems.convolution_overrideable(inp, weight, bias, *params)
+    utils.gems_assert_close(actual, expected, dtype, reduce_dim=6 * 9)
+
+
+@pytest.mark.convolution_overrideable
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend short halo regression"
+)
+@pytest.mark.parametrize(
+    "shape,out_channels",
+    [((2, 16, 16, 32), 24), ((2, 32, 24, 24), 32), ((2, 16, 32, 16), 17)],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_convolution_overrideable_small_halo(shape, out_channels, dtype):
+    inp = torch.randn(shape, device=flag_gems.device, dtype=dtype)
+    channels = shape[1]
+    weight = torch.randn(out_channels, channels, 3, 3, device=inp.device, dtype=dtype)
+    args = ([1, 1], [1, 1], [1, 1], False, [0, 0], 1)
+    reference = _reference_convolution(
+        inp.cpu().double(), weight.cpu().double(), None, *args
+    ).to(dtype)
+    actual = flag_gems.convolution_overrideable(inp, weight, None, *args)
+    assert actual.is_contiguous()
+    utils.gems_assert_close(actual, reference, dtype, reduce_dim=channels * 3 * 3)
+
+
+@pytest.mark.convolution_overrideable
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend phase-packed stride-two regression",
+)
+@pytest.mark.parametrize(
+    "shape", [(16, 32, 16, 32), (16, 32, 24, 24), (32, 32, 24, 32)]
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_convolution_overrideable_stride2_phase(shape, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn((24, 32, 3, 3), dtype=dtype, device=inp.device)
+    params = ([2, 2], [1, 1], [1, 1], False, [0, 0], 1)
+    expected = _reference_convolution(
+        inp.cpu().double(), weight.cpu().double(), None, *params
+    ).to(dtype)
+    actual = flag_gems.convolution_overrideable(inp, weight, None, *params)
+    assert actual.is_contiguous()
+    utils.gems_assert_close(actual, expected, dtype, reduce_dim=32 * 9)
