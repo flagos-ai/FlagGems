@@ -2753,6 +2753,7 @@ _FULL_CONFIG = (
     ("vstack", vstack),
     ("where.self", where_self),
     ("where.self_out", where_self_out),
+    ("where_backward", where_backward),
     ("xlogy.OutScalar_Other", xlogy_tensor_scalar_out),
     ("xlogy.OutScalar_Self", xlogy_scalar_tensor_out),
     ("xlogy.OutTensor", xlogy_out),
