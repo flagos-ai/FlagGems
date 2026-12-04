@@ -57,3 +57,40 @@ def test_router_gemm_output_dtype(M, N, K, dtype):
 
     out_fp32 = flag_gems.router_gemm(x, weight)
     assert out_fp32.dtype == torch.float32
+
+
+@pytest.mark.router_gemm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MThreads descriptor base alignment"
+)
+@pytest.mark.parametrize("unaligned", ("input", "weight"))
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+def test_router_gemm_unaligned_base(unaligned, dtype):
+    m, n, k = 16, 256, 2048
+    device = flag_gems.device
+    if unaligned == "input":
+        x = torch.randn(m * k + 1, device=device, dtype=dtype)[1:].view(m, k)
+        weight = torch.randn((n, k), device=device, dtype=dtype)
+    else:
+        x = torch.randn((m, k), device=device, dtype=dtype)
+        weight = torch.randn(n * k + 1, device=device, dtype=dtype)[1:].view(n, k)
+
+    reference = utils.to_reference(x, True) @ utils.to_reference(weight, True).t()
+    actual = flag_gems.router_gemm(x, weight)
+    utils.gems_assert_close(actual, reference, torch.float32, reduce_dim=k)
+
+
+@pytest.mark.router_gemm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MThreads direct weight loads"
+)
+@pytest.mark.parametrize("dtype", GEMM_DTYPES)
+def test_router_gemm_negative_weight_view(dtype):
+    m, n, k = 16, 256, 2048
+    device = flag_gems.device
+    x = torch.randn((m, k), device=device, dtype=dtype)
+    weight = torch.randn((n, k), device=device, dtype=dtype)
+
+    reference = -(utils.to_reference(x, True) @ utils.to_reference(weight, True).t())
+    actual = flag_gems.router_gemm(x, torch._neg_view(weight))
+    utils.gems_assert_close(actual, reference, torch.float32, reduce_dim=k)
