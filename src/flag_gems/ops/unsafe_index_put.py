@@ -23,257 +23,15 @@ from typing import Any, Callable, Mapping, Tuple
 import torch
 import triton
 import triton.language as tl
-from triton import knobs
-from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
-from flag_gems.utils.shape_utils import broadcast_shapes
-
-
-def contiguous_strides(shape):
-    out = []
-    stride = 1
-    for n in reversed(shape):
-        out.append(stride)
-        stride *= max(n, 1)
-    return tuple(reversed(out))
-
-
-@triton.jit
-def offset(linear, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
-    result = tl.full(linear.shape, 0, tl.int64)
-    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
-        result += linear % SHAPE[d] * STRIDES[d]
-        linear = linear // SHAPE[d]
-    return result
-
-
-@triton.jit
-def copy_kernel(
-    G,
-    O,
-    N: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    ZERO: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    if ZERO:
-        value = tl.full((B,), 0, O.dtype.element_ty)
-    else:
-        value = tl.load(G + offset(i, SHAPE, STRIDES), i < N, other=0)
-    tl.store(O + i, value, i < N)
-
-
-def copy_tensor(tensor, shape=None, zero=False, dtype=None):
-    shape = tuple(tensor.shape) if shape is None else tuple(shape)
-    if math.prod(shape) != tensor.numel():
-        raise RuntimeError("incompatible gradient reshape")
-    out = torch.empty(shape, dtype=dtype or tensor.dtype, device=tensor.device)
-    if out.numel():
-        copy_kernel[triton.cdiv(out.numel(), 256),](
-            tensor, out, out.numel(), tuple(tensor.shape), tensor.stride(), zero, 256
-        )
-    return out
-
-
-def _expanded_strides(tensor, shape):
-    padding = len(shape) - tensor.ndim
-    if padding < 0:
-        raise RuntimeError("invalid broadcast rank")
-    for a, b in zip((1,) * padding + tuple(tensor.shape), shape):
-        if a != 1 and a != b:
-            raise RuntimeError("incompatible broadcast dimensions")
-    return (0,) * padding + tuple(
-        (0 if n == 1 else s for (n, s) in zip(tensor.shape, tensor.stride()))
-    )
-
-
-def index_plan(tensor, indices, query_shape=None):
-    if len(indices) > tensor.ndim:
-        raise IndexError("too many indices")
-    indices = list(indices) + [None] * (tensor.ndim - len(indices))
-    dims = [d for (d, index) in enumerate(indices) if index is not None]
-    for d in dims:
-        if indices[d].dtype not in (torch.int64, torch.int32):
-            raise RuntimeError("unsafe indexing requires integer indices")
-        if indices[d].device != tensor.device:
-            raise RuntimeError("indices must be on the input device")
-    bshape = tuple(broadcast_shapes([indices[d].shape for d in dims])) if dims else ()
-    adjacent = not dims or dims[-1] - dims[0] + 1 == len(dims)
-    rest = [d for d in range(tensor.ndim) if d not in dims]
-    insertion = dims[0] if dims and adjacent else 0
-    shape = (
-        tuple((tensor.shape[d] for d in rest[:insertion]))
-        + bshape
-        + tuple((tensor.shape[d] for d in rest[insertion:]))
-    )
-    if not dims:
-        shape = tuple(tensor.shape)
-    query = (
-        tuple(broadcast_shapes([shape, query_shape]))
-        if query_shape is not None
-        else shape
-    )
-    pad = len(query) - len(shape)
-    bpos = tuple(range(pad + insertion, pad + insertion + len(bshape)))
-    rpos = [
-        pad + j if j < insertion else pad + j + len(bshape) for j in range(len(rest))
-    ]
-    mapping = tuple(
-        (rpos[rest.index(d)] if d in rest else -1 for d in range(tensor.ndim))
-    )
-    slots = tuple((dims.index(d) if d in dims else -1 for d in range(tensor.ndim)))
-    istrides = tuple((_expanded_strides(indices[d], bshape) for d in dims))
-    return (query, tuple((indices[d] for d in dims)), bpos, mapping, slots, istrides)
-
-
-@triton.jit
-def index_kernel(
-    G,
-    O,
-    INDICES,
-    MASK,
-    N: tl.constexpr,
-    QUERY: tl.constexpr,
-    XSHAPE: tl.constexpr,
-    XSTRIDES: tl.constexpr,
-    GSTRIDES: tl.constexpr,
-    BPOS: tl.constexpr,
-    MAPPING: tl.constexpr,
-    SLOTS: tl.constexpr,
-    ISTRIDES: tl.constexpr,
-    MSTRIDES: tl.constexpr,
-    MODE: tl.constexpr,
-    MASKED: tl.constexpr,
-    CLAMP: tl.constexpr,
-    FILL: tl.constexpr,
-    B: tl.constexpr,
-):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    live = i < N
-    coords = ()
-    remain = i
-    for d in tl.static_range(len(QUERY) - 1, -1, -1):
-        coords = (remain % QUERY[d],) + coords
-        remain = remain // QUERY[d]
-    active = live
-    if MASKED:
-        moff = tl.full((B,), 0, tl.int64)
-        for d in tl.static_range(len(QUERY)):
-            moff += coords[d] * MSTRIDES[d]
-        active = live & tl.load(MASK + moff, live, other=0)
-    address = tl.full((B,), 0, tl.int64)
-    for d in tl.static_range(len(XSHAPE)):
-        if SLOTS[d] >= 0:
-            ioff = tl.full((B,), 0, tl.int64)
-            for k in tl.static_range(len(BPOS)):
-                ioff += coords[BPOS[k]] * ISTRIDES[SLOTS[d]][k]
-            v = tl.load(INDICES[SLOTS[d]] + ioff, active, other=0).to(tl.int64)
-            if CLAMP == 0:
-                v = tl.minimum(tl.maximum(v, 0), XSHAPE[d] - 1)
-            elif CLAMP == 1:
-                v = tl.minimum(tl.maximum(v, -XSHAPE[d]), XSHAPE[d] - 1)
-            v = tl.where(v < 0, v + XSHAPE[d], v)
-        else:
-            v = coords[MAPPING[d]]
-        address += v * XSTRIDES[d]
-    if MODE == 0:
-        value = tl.load(G + address, active, other=FILL)
-        tl.store(O + i, value, live)
-    elif MODE == 1 or MODE == 3:
-        gaddress = tl.full((B,), 0, tl.int64)
-        for d in tl.static_range(len(QUERY)):
-            gaddress += coords[d] * GSTRIDES[d]
-        value = tl.load(G + gaddress, active, other=0)
-        if MODE == 1:
-            tl.atomic_add(O + address, value, active, sem="relaxed")
-        else:
-            tl.store(O + address, value, active)
-    else:
-        tl.store(O + address, 0, active)
-
-
-def indexed(
-    grad,
-    self,
-    indices,
-    mode,
-    mask=None,
-    clamp=-1,
-    query_shape=None,
-    fill=0,
-    initial=None,
-):
-    if mask is not None:
-        query_shape = (
-            mask.shape
-            if query_shape is None
-            else broadcast_shapes([query_shape, mask.shape])
-        )
-    if mode in (1, 3):
-        query_shape = (
-            grad.shape
-            if query_shape is None
-            else broadcast_shapes([query_shape, grad.shape])
-        )
-    q, ptrs, bpos, mapping, slots, istrides = index_plan(self, indices, query_shape)
-    if mode == 0:
-        out = torch.empty(q, device=grad.device, dtype=grad.dtype)
-        xstrides = grad.stride()
-    elif mode in (1, 3):
-        acc_dtype = (
-            torch.float32
-            if mode == 1 and self.dtype in (torch.float16, torch.bfloat16)
-            else self.dtype
-        )
-        out = (
-            copy_tensor(self, zero=True, dtype=acc_dtype)
-            if initial is None
-            else copy_tensor(initial, dtype=acc_dtype)
-        )
-        xstrides = contiguous_strides(self.shape)
-    else:
-        out = copy_tensor(grad)
-        xstrides = contiguous_strides(self.shape)
-    n = math.prod(q)
-    if n and self.numel():
-        if mode in (1, 3):
-            gstrides = _expanded_strides(grad, q)
-        else:
-            gstrides = (0,) * len(q)
-        mstrides = _expanded_strides(mask, q) if mask is not None else (0,) * len(q)
-        index_kernel[triton.cdiv(n, 256),](
-            grad,
-            out,
-            ptrs,
-            mask if mask is not None else grad,
-            n,
-            q,
-            tuple(self.shape),
-            xstrides,
-            gstrides,
-            bpos,
-            mapping,
-            slots,
-            istrides,
-            mstrides,
-            mode,
-            mask is not None,
-            clamp,
-            fill,
-            256,
-        )
-    elif mode == 0 and n:
-        copy_kernel[triton.cdiv(n, 256),](
-            out, out, n, q, contiguous_strides(q), True, 256
-        )
-    if mode == 1 and out.dtype != self.dtype:
-        return copy_tensor(out, dtype=self.dtype)
-    return out
+from flag_gems.utils.indexing import indexed
+from flag_gems.utils.indexing import pack_tensors as _pack
+from flag_gems.utils.indexing import unpack_tensors as _unpack
+from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
+from flag_gems.utils.kernel_utils import strided_offset as offset
 
 
 @triton.jit
@@ -329,57 +87,6 @@ def unsafe_index_put_backward(grad_output, self, indices, values, accumulate=Fal
     return (dx, reduce_values(dv, values.shape))
 
 
-_CODE = {}
-
-
-class Launch:
-
-    def __init__(self, kernel, grid, constants, key, options=()):
-        self.kernel, self.grid, self.constants = (kernel, grid, constants)
-        self.key = (kernel, grid, constants, key, options)
-        self.options = dict(options)
-        self.run = _CODE.get(self.key)
-        self.device = (
-            key[0][0]
-            if isinstance(key[0], tuple)
-            else key[0] if isinstance(key[0], torch.device) else key[1]
-        )
-
-    def __call__(self, *pointers):
-        if self.run is None:
-            compiled = self.kernel[self.grid,](
-                *pointers, *self.constants, num_warps=4, **self.options
-            )
-            grid = (self.grid, 1, 1)
-            launch, function, metadata = (
-                compiled.run,
-                compiled.function,
-                compiled.packed_metadata,
-            )
-            device = self.device.index
-            constants = self.constants
-
-            def run(*current):
-                stream = driver.active.get_current_stream(device)
-                info = compiled.launch_metadata(grid, stream, *current, *constants)
-                launch(
-                    *grid,
-                    stream,
-                    function,
-                    metadata,
-                    info,
-                    knobs.runtime.launch_enter_hook,
-                    knobs.runtime.launch_exit_hook,
-                    *current,
-                    *constants,
-                )
-
-            self.run = run
-            _CODE[self.key] = run
-        else:
-            self.run(*pointers)
-
-
 @triton.jit
 def _overwrite_rows(
     G,
@@ -410,12 +117,11 @@ def _overwrite_rows(
     tl.store(DV + row * K + k, v, k < K)
 
 
-def prepare_index(op, inputs, p, tensors, result):
+def prepare_index(inputs, p, tensors):
     """Return a guarded fast plan or keep the existing general implementation."""
     x = inputs[0]
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
     slots = {id(t): i for (i, t) in enumerate(tensors)}
-    base = (device, dtype, shape)
     protected = [
         p[k] for k in ("index", "mask") if k in p and isinstance(p[k], torch.Tensor)
     ]
@@ -454,12 +160,7 @@ def prepare_index(op, inputs, p, tensors, result):
             triton.next_power_of_2(d),
             triton.next_power_of_2(k),
         )
-        launch = Launch(
-            _overwrite_rows,
-            shape[0],
-            constants,
-            (base, index.dtype, index.data_ptr() & 15),
-        )
+        launch = Launch(_overwrite_rows, shape[0], constants)
 
         def backward(saved, grad):
             dx = torch.empty(shape, dtype=dtype, device=device)
@@ -495,28 +196,7 @@ def prepare_index(op, inputs, p, tensors, result):
     return guarded
 
 
-def _pack(obj, tensors):
-    if isinstance(obj, torch.Tensor):
-        tensors.append(obj)
-        return ("__saved_tensor__", len(tensors) - 1)
-    if isinstance(obj, dict):
-        return {k: _pack(v, tensors) for (k, v) in obj.items()}
-    if isinstance(obj, list):
-        return [_pack(v, tensors) for v in obj]
-    return obj
-
-
-def _unpack(obj, tensors):
-    if isinstance(obj, tuple) and len(obj) == 2 and (obj[0] == "__saved_tensor__"):
-        return tensors[obj[1]]
-    if isinstance(obj, dict):
-        return {k: _unpack(v, tensors) for (k, v) in obj.items()}
-    if isinstance(obj, list):
-        return [_unpack(v, tensors) for v in obj]
-    return obj
-
-
-def _invoke(op, raw, inputs, p):
+def _invoke(inputs, p):
     x = inputs[0]
     if not any((index is not None for index in p["indices"])):
         raise ValueError("At least one non-None index tensor is required")
@@ -526,21 +206,22 @@ def _invoke(op, raw, inputs, p):
             for index in p["indices"]
         )
     ):
-        return raw(x, p["indices"], inputs[1], p["accumulate"])
+        return _unsafe_index_put_forward_impl(
+            x, p["indices"], inputs[1], p["accumulate"]
+        )
     return indexed(inputs[1], x, p["indices"], 1 if p["accumulate"] else 3, initial=x)
 
 
 class IndexBackwardFunction(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, op, raw, p, *inputs):
-        result = _invoke("unsafe_index_put", raw, inputs, p)
+    def forward(ctx, p, *inputs):
+        result = _invoke(inputs, p)
         tensors = list(inputs)
-        ctx.op = "unsafe_index_put"
         ctx.ninputs = len(inputs)
         extras = dict(p)
         ctx.packed = _pack(extras, tensors)
-        ctx.prepared = prepare_index("unsafe_index_put", inputs, p, tensors, result)
+        ctx.prepared = prepare_index(inputs, p, tensors)
         ctx.save_for_backward(*tensors)
         return result
 
@@ -552,21 +233,20 @@ class IndexBackwardFunction(torch.autograd.Function):
         if ctx.prepared is not None:
             result = ctx.prepared(tensors, grad)
             if result is not None:
-                return (None, None, None, *result)
+                return (None, *result)
         inputs = tensors[: ctx.ninputs]
         p = _unpack(ctx.packed, tensors)
         x = inputs[0]
-        _ = "unsafe_index_put"
         grads = unsafe_index_put_backward(
             grad, x, p["indices"], inputs[1], p["accumulate"]
         )
-        return (None, None, None, *grads)
+        return (None, *grads)
 
 
-def index_autograd(op, raw, inputs, p):
+def index_autograd(inputs, p):
     if torch.is_grad_enabled() and any((t.requires_grad for t in inputs)):
-        return IndexBackwardFunction.apply("unsafe_index_put", raw, p, *inputs)
-    return _invoke("unsafe_index_put", raw, inputs, p)
+        return IndexBackwardFunction.apply(p, *inputs)
+    return _invoke(inputs, p)
 
 
 @torch.autograd.function.once_differentiable
@@ -803,12 +483,7 @@ _unsafe_index_put_func = UnsafeIndexPutFunction()
 
 
 def unsafe_index_put(inp, indices, values, accumulate=False):
-    return index_autograd(
-        "unsafe_index_put",
-        _unsafe_index_put_forward_impl,
-        [inp, values],
-        {"indices": indices, "accumulate": accumulate},
-    )
+    return index_autograd([inp, values], {"indices": indices, "accumulate": accumulate})
 
 
 def unsafe_index_put_impl(inp, indices, values, accumulate=False):
