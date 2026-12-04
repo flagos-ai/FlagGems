@@ -88,10 +88,8 @@ def _maximum(a, b):
 
 
 @libentry()
-@triton.jit
-def _mode_sorted(
-    X, IX, V, out_indices, M: tl.constexpr, N: tl.constexpr, B: tl.constexpr
-):
+@triton.jit(do_not_specialize=["M", "N"])
+def _mode_sorted(X, IX, V, out_indices, M, N, B: tl.constexpr):
     rows_per_core = tl.cdiv(M, tl.num_programs(0))
     begin = tl.program_id(0) * rows_per_core
     for row in range(begin, tl.minimum(begin + rows_per_core, M)):
@@ -136,12 +134,16 @@ def _mode_histogram16(X, H, M: tl.constexpr, N: tl.constexpr, B: tl.constexpr):
         row = tile // nt
         p = tile % nt * B + c
         x = tl.load(X + row * N + p, p < N, other=0)
-        if X.dtype.element_ty.is_floating():
-            x = tl.where(x == 0, 0.0, x).to(X.dtype.element_ty)
         # Mask after promotion: uint16 conversion may sign-extend on Ascend.
         key = convert_to_uint_preverse_order(x, False).to(tl.int32) & 65535
         if X.dtype.element_ty.is_floating():
-            is_nan = x != x
+            # Classify the stored bits to avoid BF16 vector comparisons on CANN 9.0.
+            magnitude = x.to(tl.uint16, bitcast=True).to(tl.int32) & 0x7FFF
+            key = tl.where(magnitude == 0, 0x8000, key)
+            inf_bits: tl.constexpr = (
+                0x7F80 if X.dtype.element_ty == tl.bfloat16 else 0x7C00
+            )
+            is_nan = magnitude > inf_bits
             tl.atomic_add(H + row * 65536 + key, 1, (p < N) & ~is_nan, sem="relaxed")
             # NaNs do not form equal-value runs in the sorting implementation.
             tl.atomic_max(H + row * 65536 + key, 1, (p < N) & is_nan, sem="relaxed")
@@ -179,10 +181,8 @@ def _mode_histogram16_select(H, V, M: tl.constexpr, B: tl.constexpr):
 
 
 @libentry()
-@triton.jit
-def _mode_find_indices_blocked(
-    X, V, IPtr, M: tl.constexpr, N: tl.constexpr, B: tl.constexpr
-):
+@triton.jit(do_not_specialize=["M", "N"])
+def _mode_find_indices_blocked(X, V, IPtr, M, N, B: tl.constexpr):
     per = tl.cdiv(M, tl.num_programs(0))
     c = tl.arange(0, B)
     for row in range(
@@ -208,14 +208,14 @@ def _mode_find_indices_blocked(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "NT", "shift"])
 def _mode_radix_histogram(
     X,
     H,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    NT: tl.constexpr,
-    SHIFT: tl.constexpr,
+    M,
+    N,
+    NT,
+    shift,
     R: tl.constexpr,
     B: tl.constexpr,
 ):
@@ -227,7 +227,7 @@ def _mode_radix_histogram(
         row = tile // NT
         col = (tile - row * NT) * B + tl.arange(0, B)
         x = tl.load(X + row * N + col, col < N, other=0)
-        key = ((convert_to_uint_preverse_order(x, False) >> SHIFT) & (R - 1)).to(
+        key = ((convert_to_uint_preverse_order(x, False) >> shift) & (R - 1)).to(
             tl.int32
         )
         bins = tl.arange(0, R)
@@ -237,8 +237,8 @@ def _mode_radix_histogram(
 
 
 @libentry()
-@triton.jit
-def _mode_radix_prefix(H, P, M: tl.constexpr, S: tl.constexpr, B: tl.constexpr):
+@triton.jit(do_not_specialize=["M", "S"])
+def _mode_radix_prefix(H, P, M, S, B: tl.constexpr):
     per = tl.cdiv(M, tl.num_programs(0))
     c = tl.arange(0, B)
     for row in range(
@@ -258,15 +258,15 @@ def _mode_radix_prefix(H, P, M: tl.constexpr, S: tl.constexpr, B: tl.constexpr):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M", "N", "NT", "shift"])
 def _mode_radix_scatter(
     X,
     Y,
     P,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    NT: tl.constexpr,
-    SHIFT: tl.constexpr,
+    M,
+    N,
+    NT,
+    shift,
     R: tl.constexpr,
     B: tl.constexpr,
 ):
@@ -278,7 +278,7 @@ def _mode_radix_scatter(
         row = tile // NT
         col = (tile - row * NT) * B + tl.arange(0, B)
         x = tl.load(X + row * N + col, col < N, other=0)
-        key = ((convert_to_uint_preverse_order(x, False) >> SHIFT) & (R - 1)).to(
+        key = ((convert_to_uint_preverse_order(x, False) >> shift) & (R - 1)).to(
             tl.int32
         )
         bins = tl.arange(0, R)
@@ -352,6 +352,7 @@ def mode(inp, dim=-1, keepdim=False):
                 source = x
                 target = torch.empty_like(x)
                 scratch = torch.empty_like(x)
+                # Reuse the histogram and scatter kernels across radix passes.
                 for shift in range(0, 32, 4):
                     _mode_radix_histogram[(min(rows * tiles, CORE_NUM),)](
                         source, histogram, rows, n, tiles, shift, bins, block

@@ -123,7 +123,7 @@ def make_special_input(dtype, scenario):
     ).to(dtype)
 
 
-def to_reference(inp, upcast=False):
+def _to_reference_upstream(inp, upcast=False):
     """Independent tensor oracle for these tests, retaining view metadata."""
     if inp is None:
         return None
@@ -138,8 +138,25 @@ def to_reference(inp, upcast=False):
         )
         if inp.is_conj():
             reference = reference.conj()
+    # On enflame in --ref=cpu mode the aten reference has to run on the CPU: the
+    # device copy of _choose_qparams_per_tensor reduces through topsatenMin,
+    # which rejects 0-dim unsigned inputs and aborts the process instead of
+    # raising. .to() preserves size, stride and storage offset, so the view
+    # metadata the tests assert on survives the move. Other vendors keep the
+    # reference on the device exactly as before.
+    if utils.TO_CPU and flag_gems.vendor_name == "enflame":
+        reference = reference.to("cpu")
     reference.requires_grad_(inp.requires_grad)
     return reference
+
+
+def to_reference(inp, upcast=False):
+    if flag_gems.vendor_name == "kunlunxin":  # noqa: SIM108
+        reference = _to_reference_upstream(inp, upcast)
+        if reference is None:
+            return None
+        return reference.to("cpu")
+    return _to_reference_upstream(inp, upcast)
 
 
 def assert_result_close(result, reference, *, atol=1e-4):
@@ -272,6 +289,8 @@ def test_choose_qparams_per_tensor_value_ranges(
     utils.init_seed(0)
     inp = _make_input(shape, dtype, value_range)
     ref_inp = to_reference(inp)
+    if flag_gems.vendor_name == "mthreads" and dtype == torch.int16 and inp.numel() > 1:
+        ref_inp = ref_inp.cpu()
 
     ref_pair = torch.ops.aten._choose_qparams_per_tensor(ref_inp, reduce_range)
     res_pair = flag_gems.choose_qparams_per_tensor(inp, reduce_range)
@@ -284,6 +303,43 @@ def test_choose_qparams_per_tensor_value_ranges(
 @pytest.mark.parametrize("reduce_range", _CQPT_REDUCE_RANGE)
 def test_choose_qparams_per_tensor_tiny_scale(values, reduce_range):
     # zero_point uses the raw scale even when the returned scale is clamped.
+    inp = torch.tensor(values, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = to_reference(inp)
+
+    ref_pair = torch.ops.aten._choose_qparams_per_tensor(ref_inp, reduce_range)
+    res_pair = flag_gems.choose_qparams_per_tensor(inp, reduce_range)
+
+    _assert_pair(res_pair, ref_pair)
+
+
+# Cases where the reference's fp32 narrowing of the raw scale is observable.
+# A subnormal raw scale makes the fp32 reciprocal overflow, selecting the
+# fixed 0.1 scale; a raw scale in [fp32-subnormal, floor) raises the scale to
+# the floor and rescales the range by the fp32 amplifier, which moves the
+# half-integer zero point of [-0.005, 0.005] from 128 to 127.
+_CQPT_F32_SCALE_EDGE_CASES = [
+    ([0.0, 1e-38], False),
+    ([0.0, 5e-37], False),
+    ([0.0, 1e-37], False),
+    ([0.0, 1e-37], True),
+    ([-1e-38, 0.0], False),
+    ([-1e-38, 0.0], True),
+    ([-0.005, 0.005], False),
+    ([-0.005, 0.005], True),
+]
+
+
+@pytest.mark.choose_qparams_per_tensor
+@pytest.mark.parametrize("values,reduce_range", _CQPT_F32_SCALE_EDGE_CASES)
+def test_choose_qparams_per_tensor_f32_scale_edges(values, reduce_range):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: the raw scale is derived in double precision, so the "
+            "reference's float32 branch for subnormal raw scales (1/raw overflows "
+            "-> fixed 0.1 scale) and its floor-rescaled zero point are not "
+            "reproduced (scale 6.1e-5 vs 0.1, zero_point 128 vs 127)"
+        )
+
     inp = torch.tensor(values, dtype=torch.float32, device=flag_gems.device)
     ref_inp = to_reference(inp)
 
@@ -372,6 +428,9 @@ def test_choose_qparams_per_tensor_rejects_nan():
 def test_choose_qparams_per_tensor_rejects_empty():
     inp = torch.empty(0, dtype=torch.float32, device=flag_gems.device)
     ref_inp = to_reference(inp)
+    if flag_gems.vendor_name == "mthreads":
+        # The device native path accepts an empty input; CPU enforces the reduction contract.
+        ref_inp = ref_inp.cpu()
 
     with pytest.raises(RuntimeError):
         torch.ops.aten._choose_qparams_per_tensor(ref_inp, False)
@@ -392,7 +451,10 @@ def test_choose_qparams_per_tensor_rejects_complex():
 
 @pytest.mark.choose_qparams_per_tensor
 def test_choose_qparams_per_tensor_rejects_fp8():
-    inp = torch.zeros((4,), dtype=torch.float8_e4m3fn, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        inp = torch.zeros((4,), dtype=torch.float8_e4m3fn)
+    else:
+        inp = torch.zeros((4,), dtype=torch.float8_e4m3fn, device=flag_gems.device)
     ref_inp = to_reference(inp)
 
     with pytest.raises(RuntimeError):

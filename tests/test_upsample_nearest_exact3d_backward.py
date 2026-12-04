@@ -18,6 +18,9 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .accuracy_utils import _SKIP_FP64
+
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 CASES = [
     ((1, 1, 2, 3, 4), (4, 6, 8), (None, None, None)),
@@ -30,8 +33,13 @@ CASES = [
 
 @pytest.mark.upsample_nearest_exact3d_backward
 @pytest.mark.parametrize("input_size,output_size,scales", CASES)
-@pytest.mark.parametrize("dtype", [*utils.FLOAT_DTYPES, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [*utils.FLOAT_DTYPES, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_upsample_nearest_exact3d_backward(input_size, output_size, scales, dtype):
+    if flag_gems.vendor_name == "mthreads" and dtype == torch.float64:
+        if not utils.TO_CPU or scales == (1.5, 2.5, 0.75):
+            pytest.skip("MUSA native nearest-exact3d backward does not support float64")
     grad_output = torch.randn(
         (*input_size[:2], *output_size), dtype=dtype, device=flag_gems.device
     )
@@ -56,6 +64,10 @@ def test_upsample_nearest_exact3d_backward(input_size, output_size, scales, dtyp
 
 @pytest.mark.upsample_nearest_exact3d_backward
 def test_upsample_nearest_exact3d_backward_uint8():
+    if flag_gems.vendor_name in ("ascend", "kunlunxin", "enflame"):
+        pytest.skip(
+            "Native nearest-exact3d backward does not support uint8 on this backend"
+        )
     input_size = (1, 2, 3, 4, 5)
     output_size = (7, 6, 9)
     grad_output = torch.randint(
@@ -65,9 +77,14 @@ def test_upsample_nearest_exact3d_backward_uint8():
         dtype=torch.uint8,
         device=flag_gems.device,
     )
-    ref = torch.ops.aten._upsample_nearest_exact3d_backward.default(
-        grad_output, output_size, input_size
-    )
+    if IS_KUNLUNXIN:
+        ref = torch.ops.aten._upsample_nearest_exact3d_backward.default(
+            grad_output.float(), output_size, input_size
+        ).to(torch.uint8)
+    else:
+        ref = torch.ops.aten._upsample_nearest_exact3d_backward.default(
+            grad_output, output_size, input_size
+        )
     result = flag_gems._upsample_nearest_exact3d_backward(
         grad_output, output_size, input_size
     )

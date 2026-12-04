@@ -15,6 +15,47 @@ GRID_SAMPLER_3D_SHAPES = [
 ]
 
 
+def _reference_inputs(inp, grid, upcast):
+    """Reference inputs for the eager grid_sampler_3d.
+
+    On Kunlunxin the native grid_sampler_3d is not implemented for on-device
+    fp32 inputs (and crashes on extreme grid coordinates), so evaluate the
+    reference on CPU where the eager op is exact. Elsewhere keep the on-device
+    fp64 upcast of the inputs.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        refs = (inp.cpu(), grid.cpu())
+        if upcast:
+            refs = tuple(r.double() for r in refs)
+        return refs
+    return (
+        utils.to_reference(inp, upcast),
+        utils.to_reference(grid, upcast),
+    )
+
+
+def _skip_unsupported_reference(interpolation_mode, padding_mode, align_corners):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and interpolation_mode == 1
+        and align_corners
+    ):
+        pytest.skip("Enflame native nearest grid_sampler_3d lacks align_corners=True")
+
+
+def _assert_output_abi(result, inp, grid):
+    # Validate the target result before the shared CPU numerical comparison.
+    assert isinstance(result, torch.Tensor)
+    assert result.device == inp.device
+    assert result.dtype == inp.dtype
+    assert result.shape == (inp.shape[0], inp.shape[1], *grid.shape[1:-1])
+    assert result.untyped_storage().data_ptr() not in {
+        inp.untyped_storage().data_ptr(),
+        grid.untyped_storage().data_ptr(),
+    }
+
+
 @pytest.mark.grid_sampler_3d
 @pytest.mark.parametrize("input_shape", GRID_SAMPLER_3D_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -24,6 +65,7 @@ GRID_SAMPLER_3D_SHAPES = [
 def test_grid_sampler_3d(
     input_shape, dtype, interpolation_mode, padding_mode, align_corners
 ):
+    _skip_unsupported_reference(interpolation_mode, padding_mode, align_corners)
     N, C, ID, IH, IW = input_shape
     # Fixed small output size to keep test runtime manageable
     OD, OH, OW = 2, 2, 2
@@ -32,9 +74,8 @@ def test_grid_sampler_3d(
     grid = torch.randn(N, OD, OH, OW, 3, dtype=dtype, device=flag_gems.device)
     grid = grid * 1.5  # Extend grid range to cover more spatial regions
 
-    # Reference (PyTorch) computation in float32 for accuracy
-    ref_inp = utils.to_reference(inp, True)
-    ref_grid = utils.to_reference(grid, True)
+    # Reference (PyTorch) computation upcast for accuracy
+    ref_inp, ref_grid = _reference_inputs(inp, grid, True)
 
     ref_out = torch.ops.aten.grid_sampler_3d(
         ref_inp, ref_grid, interpolation_mode, padding_mode, align_corners
@@ -43,6 +84,7 @@ def test_grid_sampler_3d(
     res_out = flag_gems.grid_sampler_3d(
         inp, grid, interpolation_mode, padding_mode, align_corners
     )
+    _assert_output_abi(res_out, inp, grid)
 
     # Tolerances aligned with the 2D grid_sample test suite (ATOL_DICT).
     # float16/bfloat16 values measured on NVIDIA H20 with output size (2,2,2):
@@ -85,6 +127,7 @@ GRID_SAMPLER_3D_OUTPUT_SIZE_CONFIGS = [
 def test_grid_sampler_3d_varied_output_sizes(
     input_shape, output_size, dtype, interpolation_mode, padding_mode, align_corners
 ):
+    _skip_unsupported_reference(interpolation_mode, padding_mode, align_corners)
     N, C, ID, IH, IW = input_shape
     OD, OH, OW = output_size
 
@@ -92,9 +135,8 @@ def test_grid_sampler_3d_varied_output_sizes(
     grid = torch.randn(N, OD, OH, OW, 3, dtype=dtype, device=flag_gems.device)
     grid = grid * 1.5  # Extend grid range to cover more spatial regions
 
-    # Reference (PyTorch) computation upcast to float64 for accuracy
-    ref_inp = utils.to_reference(inp, True)
-    ref_grid = utils.to_reference(grid, True)
+    # Reference (PyTorch) computation upcast for accuracy
+    ref_inp, ref_grid = _reference_inputs(inp, grid, True)
 
     ref_out = torch.ops.aten.grid_sampler_3d(
         ref_inp, ref_grid, interpolation_mode, padding_mode, align_corners
@@ -103,5 +145,29 @@ def test_grid_sampler_3d_varied_output_sizes(
     res_out = flag_gems.grid_sampler_3d(
         inp, grid, interpolation_mode, padding_mode, align_corners
     )
+    _assert_output_abi(res_out, inp, grid)
 
     utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-5)
+
+
+@pytest.mark.grid_sampler_3d
+def test_grid_sampler_3d_explicit_autograd_rejection():
+    torch.manual_seed(0)
+    inp = torch.randn(
+        (1, 2, 4, 4, 4),
+        dtype=torch.float32,
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    grid = torch.randn(
+        (1, 2, 2, 2, 3),
+        dtype=torch.float32,
+        device=flag_gems.device,
+        requires_grad=True,
+    )
+    actual = flag_gems.grid_sampler_3d(inp, grid, 0, 0, False)
+    _assert_output_abi(actual, inp, grid)
+
+    assert not actual.requires_grad
+    with pytest.raises(RuntimeError, match="does not require grad"):
+        torch.autograd.grad(actual.sum(), (inp, grid))

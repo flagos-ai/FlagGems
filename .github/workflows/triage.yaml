@@ -14,8 +14,9 @@
 
 name: triage
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: ['triage-collect']
+    types: [completed]
 
 permissions:
   contents: read
@@ -25,50 +26,92 @@ permissions:
 jobs:
   triage:
     runs-on: ubuntu-latest
+    if: github.event.workflow_run.conclusion == 'success'
     steps:
+      - name: Download PR metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: pr-metadata
+          path: pr-metadata
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Read PR metadata
+        id: pr-metadata
+        run: |
+          echo "pr-number=$(cat pr-metadata/pr-number)" >> "$GITHUB_OUTPUT"
+          echo "pr-title=$(cat pr-metadata/pr-title)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       - id: labeler
         uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13  # v7.0.0
         with:
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
           sync-labels: true
-      - id: sizer
-        uses: codelytv/pr-size-labeler@095a41fca88b8764fd9e008ad269bcdb82bb38b9  # v1.10.4
-        with:
-          xs_label: 'size/XSmall'
-          xs_max_size: '10'
-          s_label: 'size/Small'
-          s_max_size: '100'
-          m_label: 'size/Medium'
-          m_max_size: '500'
-          l_label: 'size/Large'
-          l_max_size: '1000'
-          xl_label: 'size/XLarge'
-          fail_if_xl: 'false'
-          message_if_xl: >
-            This PR exceeds the recommended size of 1000 lines.
-            Please make sure you are NOT addressing multiple issues with one PR.
-            Note this PR might be rejected due to its size.
-          github_api_url: 'https://api.github.com'
-          files_to_ignore: ''
-      - id: identify-pr-type
+          pr-number: ${{ steps.pr-metadata.outputs.pr-number }}
+      - name: Label PR size
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.pr-metadata.outputs.pr-number }}
         with:
           script: |
-            const prTitle = context.payload.pull_request.title
-            const prNumber = context.payload.pull_request.number;
-            if (prTitle.includes('FlagGems Operator Development Competition')) {
-              await github.rest.issues.addLabels({
-                issue_number: prNumber,
+            const prNumber = parseInt(process.env.PR_NUMBER, 10);
+
+            const { data: files } = await github.rest.pulls.listFiles({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+
+            const totalChanges = files.reduce((sum, file) => sum + file.additions + file.deletions, 0);
+
+            let sizeLabel = '';
+            const labels = [];
+            if (totalChanges <= 10) {
+              sizeLabel = 'size/XSmall';
+            } else if (totalChanges <= 100) {
+              sizeLabel = 'size/Small';
+            } else if (totalChanges <= 500) {
+              sizeLabel = 'size/Medium';
+            } else if (totalChanges <= 1000) {
+              sizeLabel = 'size/Large';
+            } else {
+              sizeLabel = 'size/XLarge';
+              await github.rest.issues.createComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                labels: ['competition']
+                issue_number: prNumber,
+                body: 'This PR exceeds the recommended size of 1000 lines. Please make sure you are NOT addressing multiple issues with one PR. Note this PR might be rejected due to its size.',
               });
             }
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNumber,
+              labels: [sizeLabel],
+            });
+      - name: Identify PR type
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          PR_TITLE: ${{ steps.pr-metadata.outputs.pr-title }}
+          PR_NUMBER: ${{ steps.pr-metadata.outputs.pr-number }}
+        with:
+          script: |
+            const prTitle = process.env.PR_TITLE;
+            const prNumber = parseInt(process.env.PR_NUMBER, 10);
+
+            const labels = [];
+            if (prTitle.includes('FlagGems Operator Development Competition')) {
+              labels.push('competition');
+            }
             if (prTitle.includes('KernelGen')) {
+              labels.push('KernelGen');
+            }
+
+            if (labels.length > 0) {
               await github.rest.issues.addLabels({
                 issue_number: prNumber,
                 owner: context.repo.owner,
                 repo: context.repo.repo,
-                labels: ['KernelGen']
+                labels: labels,
               });
             }

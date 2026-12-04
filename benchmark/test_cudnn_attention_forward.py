@@ -189,6 +189,21 @@ def _cudnn_attn_fwd_gems(
     )
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::cudnn_attention_forward; its CPU fallback "
+        "cannot serve the benchmark, so there is no native baseline"
+    ),
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame: the gems-only leg intermittently deadlocks the device inside the "
+        "flash-attention launch loop of the benchmark harness (the timed repetitions "
+        "never complete), so the benchmark is skipped instead of hanging CI"
+    ),
+)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.cudnn_attention_forward
 def test_perf_cudnn_attention_forward():

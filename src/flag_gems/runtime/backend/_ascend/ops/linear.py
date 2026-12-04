@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.add import add_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -34,9 +35,27 @@ _CUBE_CORES = 20
 _MODERATE_TILES = 64
 _PIN_MODERATE_KWARGS = {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 256}
 _PIN_STARVED_NODIV_KWARGS = {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 128}
+# fp32 doubles the bytes per tile, so a 64-row A tile keeps the DMA footprint
+# down: 4% faster at 384^3, which is this band (N=384 is not a multiple of 256).
+_PIN_STARVED_NODIV_FP32_KWARGS = {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 128}
 _PIN_STARVED_KWARGS = {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 256}
 
+# Deep-K tile: BK=512 halves the K-loop trip count and the 128-wide N tile
+# doubles the program count, which only pays when the 128x256 grid leaves a bad
+# wave remainder on the 20 cube cores (2048^3: 128 tiles -> 91% vs 256 -> 98%).
+# Short K wastes the second (masked) trip and wide-N / narrow-M shapes lose L0B
+# reuse, so gate on all three.
+_PIN_DEEP_K_KWARGS = {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 512}
+_DEEP_K_MIN_K = 2048
+_DEEP_K_MIN_N = 2048
+_DEEP_K_MAX_N = 4096
+
 _PIN_FP32_LARGE_KWARGS = {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 256}
+
+# Very large fp32 grids: the 256-row tile halves the program count and wins ~1.6%
+# at 4096^3; below ~256 tiles the 128-row tile is still better.
+_PIN_FP32_HUGE_KWARGS = {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128}
+_HUGE_TILES = 256
 
 # Skinny-M band: pin the 16-row tile when M <= 16, where the 64/128-row tiles the
 # bands below pin spend their A-tile DMA on masked rows.
@@ -106,18 +125,40 @@ def _prune_configs_by_ub(configs, named_args, **kwargs):
             return pinned
     if starved:
         if N >= 256 and N % 256 != 0:
-            pinned = [c for c in pruned if c.kwargs == _PIN_STARVED_NODIV_KWARGS]
+            want = (
+                _PIN_STARVED_NODIV_FP32_KWARGS
+                if element_size() == 4
+                else _PIN_STARVED_NODIV_KWARGS
+            )
+            pinned = [c for c in pruned if c.kwargs == want]
             if pinned:
                 return pinned
         pinned = [c for c in pruned if c.kwargs == _PIN_STARVED_KWARGS]
         if pinned:
             return pinned
     if element_size() == 4 and ref is not None:
-        want = _PIN_STARVED_KWARGS if ref <= _MODERATE_TILES else _PIN_FP32_LARGE_KWARGS
+        if ref <= _MODERATE_TILES:
+            want = _PIN_STARVED_KWARGS
+        elif ref <= _HUGE_TILES:
+            want = _PIN_FP32_LARGE_KWARGS
+        else:
+            want = _PIN_FP32_HUGE_KWARGS
         pinned = [c for c in pruned if c.kwargs == want]
         if pinned:
             return pinned
     pruned = [c for c in pruned if c.kwargs != _PIN_STARVED_KWARGS]
+    K = _int("K")
+    if (
+        element_size() == 2
+        and ref is not None
+        and _MODERATE_TILES < ref <= 256
+        and K is not None
+        and K >= _DEEP_K_MIN_K
+        and _DEEP_K_MIN_N <= N <= _DEEP_K_MAX_N
+    ):
+        pinned = [c for c in pruned if c.kwargs == _PIN_DEEP_K_KWARGS]
+        if pinned:
+            return pinned
     if ref is not None and ref <= _MODERATE_TILES:
         pinned = [c for c in pruned if c.kwargs == _PIN_MODERATE_KWARGS]
         if pinned:
@@ -160,8 +201,14 @@ def linear_kernel(
 
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-    # A one-trip K loop miscompiles the epilogue, so floor it at 2 (the extra
-    # iteration's mask is all-false).
+    output_ptrs = output_ptr + (ram[:, None] * N + rbn[None, :])
+    output_mask = (ram < M)[:, None] & (rbn < N)[None, :]
+    out_ty = output_ptr.dtype.element_ty
+
+    # A single Cube accumulation followed by an FP32 bias add can be
+    # miscompiled by BiSheng. Keep at least two iterations; the extra masked
+    # iteration contributes zero. Add bias before converting to the output
+    # dtype, so cancellation does not lose the low bits of the accumulator.
     n_iter = tl.cdiv(K, BLOCK_K)
     if n_iter < 2:
         n_iter = 2
@@ -184,15 +231,8 @@ def linear_kernel(
 
     if BIAS:
         bias = tl.load(bias_ptr + rbn, mask=rbn < N, other=0.0).to(tl.float32)
-        accumulator = accumulator + tl.broadcast_to(bias[None, :], (BLOCK_M, BLOCK_N))
-
-    output_ptrs = output_ptr + (ram[:, None] * N + rbn[None, :])
-    output_mask = (ram < M)[:, None] & (rbn < N)[None, :]
-    tl.store(
-        output_ptrs,
-        accumulator.to(output_ptr.dtype.element_ty),
-        mask=output_mask,
-    )
+        accumulator += tl.broadcast_to(bias[None, :], (BLOCK_M, BLOCK_N))
+    tl.store(output_ptrs, accumulator.to(out_ty), mask=output_mask)
 
 
 @libentry()
@@ -307,7 +347,15 @@ def linear(input, weight, bias=None):
 
     weight = weight.contiguous()
 
-    output = torch.empty((M, N), device=input.device, dtype=input.dtype)
+    # Keep cancellation residuals until a broadcast bias has been added.
+    output_dtype = (
+        torch.float32
+        if bias is not None
+        and not bias_is_vector
+        and input.dtype in (torch.float16, torch.bfloat16)
+        else input.dtype
+    )
+    output = torch.empty((M, N), device=input.device, dtype=output_dtype)
     bias_arg = bias if bias_is_vector else weight  # dummy ptr when unfused
 
     if (
@@ -351,7 +399,9 @@ def linear(input, weight, bias=None):
     output = output.view(*batch_dims, N)
 
     if bias is not None and not bias_is_vector:
-        output.add_(bias)
+        add_(output, bias)
+        if output.dtype != input.dtype:
+            output = output.to(input.dtype)
 
     # If original input was 1D, squeeze the batch dim
     if single_1d:

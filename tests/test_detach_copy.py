@@ -26,6 +26,15 @@ SHAPES = [(16,), (1024,), (2, 3, 4), (16, 128, 64, 60)]
 if QUICK_MODE:
     SHAPES = [(2, 3)]
 
+# Complex dtypes are not supported on Kunlunxin: fp64 is silently downgraded to
+# fp32 (so complex128 becomes complex64) and torch.neg on complex64 is not
+# implemented in XDNN.  Complex cases are therefore not collected at all on
+# that backend (rather than skipped).
+_HAS_COMPLEX = flag_gems.vendor_name != "kunlunxin"
+
+# Select every overload and contract case with the operator marker.
+pytestmark = pytest.mark.detach_copy
+
 
 def _gen_input(shape, dtype):
     # Complex dtypes must be generated explicitly: without this branch they
@@ -59,9 +68,11 @@ def _gen_input(shape, dtype):
     utils.FLOAT_DTYPES
     + utils.INT_DTYPES
     + utils.BOOL_TYPES
-    + [torch.complex64, torch.complex128],
+    + ([torch.complex64, torch.complex128] if _HAS_COMPLEX else []),
 )
 def test_accuracy_detach_copy(shape, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex128:
+        pytest.skip("complex128 requires an fp64 datapath; this device has none")
     inp = _gen_input(shape, dtype)
     # Guards the generation branch above: a silent BOOL fallthrough would
     # make this parametrization pass without testing the requested dtype.
@@ -70,6 +81,7 @@ def test_accuracy_detach_copy(shape, dtype):
 
     ref_out = torch.ops.aten.detach_copy(ref_inp)
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     utils.gems_assert_equal(res_out, ref_out)
     assert res_out.shape == inp.shape
@@ -93,6 +105,7 @@ def test_accuracy_detach_copy_non_contiguous(shape):
 
     ref_out = torch.ops.aten.detach_copy(ref_inp)
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     utils.gems_assert_equal(res_out, ref_out)
     assert res_out.shape == inp.shape
@@ -108,6 +121,7 @@ def test_accuracy_detach_copy_empty():
     inp = torch.empty(0, device=flag_gems.device)
     ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     assert res_out.shape == (0,)
     assert res_out.numel() == 0
@@ -124,6 +138,7 @@ def test_accuracy_detach_copy_empty_non_contiguous():
     inp = torch.empty(3, 0, device=flag_gems.device).transpose(0, -1)
     ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     assert res_out.shape == inp.shape
     assert res_out.numel() == 0
@@ -135,6 +150,7 @@ def test_accuracy_detach_copy_zero_dim():
     inp = torch.randn((), device=flag_gems.device)
     ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     assert res_out.shape == ()
     assert res_out.numel() == 1
@@ -147,6 +163,7 @@ def test_accuracy_detach_copy_single_element():
     inp = torch.randn(1, device=flag_gems.device)
     ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     utils.gems_assert_equal(res_out, ref_out)
     assert res_out.data_ptr() != inp.data_ptr()
@@ -166,6 +183,7 @@ def test_accuracy_detach_copy_autograd_contract():
 
     ref_out = torch.ops.aten.detach_copy(ref_inp)
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     assert res_out.data_ptr() != inp.data_ptr()
     assert ref_out.data_ptr() != ref_inp.data_ptr()
@@ -188,12 +206,18 @@ def test_accuracy_detach_copy_dispatch_stability():
     ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
     for _ in range(3):
         res_out = flag_gems.detach_copy(inp)
+        assert res_out.device == inp.device
         assert torch.equal(utils.to_cpu(res_out, ref_out), ref_out)
         assert torch.ops.aten.dim(inp) == 2
     assert res_out.data_ptr() != inp.data_ptr()
 
 
 @pytest.mark.detach_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="native detach_copy keeps an inconsistent lazy neg bit on this "
+    "device (1-D/2-D keep it, 4-D materialises)",
+)
 @pytest.mark.parametrize(
     "make_inp",
     [
@@ -216,6 +240,7 @@ def test_accuracy_detach_copy_neg_view(make_inp):
     assert inp.is_neg()
     ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
     res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
 
     utils.gems_assert_equal(res_out, ref_out)
     assert res_out.dtype == inp.dtype
@@ -229,52 +254,73 @@ def test_accuracy_detach_copy_neg_view(make_inp):
     assert res_out.is_contiguous() == ref_out.is_contiguous()
 
 
-@pytest.mark.detach_copy
-def test_accuracy_detach_copy_neg_view_complex():
-    # The negative bit also rides on complex views; combined neg+conj views
-    # resolve to -conj(x), which must not be confused with raw storage.
-    inp = torch.randn(3, 4, dtype=torch.complex64, device=flag_gems.device)
-    neg_conj = torch._neg_view(inp).conj()
-    assert neg_conj.is_neg() and neg_conj.is_conj()
-    ref_out = torch.ops.aten.detach_copy(utils.to_reference(neg_conj))
-    res_out = flag_gems.detach_copy(neg_conj)
+if _HAS_COMPLEX:
 
-    utils.gems_assert_equal(res_out, ref_out)
-    assert torch.allclose(res_out, (-inp).conj())
-    assert res_out.data_ptr() != inp.data_ptr()
-    assert not res_out.is_neg() and not res_out.is_conj()
+    @pytest.mark.detach_copy
+    def test_accuracy_detach_copy_neg_view_complex():
+        # The negative bit also rides on complex views; combined neg+conj views
+        # resolve to -conj(x), which must not be confused with raw storage.
+        inp = torch.randn(3, 4, dtype=torch.complex64, device=flag_gems.device)
+        neg_conj = torch._neg_view(inp).conj()
+        assert neg_conj.is_neg() and neg_conj.is_conj()
+        ref_out = torch.ops.aten.detach_copy(utils.to_reference(neg_conj))
+        res_out = flag_gems.detach_copy(neg_conj)
+        assert res_out.device == neg_conj.device
 
-
-@pytest.mark.detach_copy
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
-@pytest.mark.parametrize(
-    "make_inp",
-    [
-        lambda s, d: torch.randn(s, dtype=d, device=flag_gems.device),
-        # Transposed complex: view_as_real interleaves the (real, imag) axis,
-        # so the strided kernel must honour a non-contiguous reinterpreting.
-        lambda s, d: torch.randn(s[0], s[1], dtype=d, device=flag_gems.device).t(),
-        lambda s, d: torch.randn((), dtype=d, device=flag_gems.device),
-        lambda s, d: torch.empty(s[0], 0, dtype=d, device=flag_gems.device).t(),
-    ],
-)
-def test_accuracy_detach_copy_complex_layouts(make_inp, dtype):
-    # Complex inputs must stay on the device path (view_as_real -> copy
-    # kernels -> view_as_complex) with the same layout contract as native:
-    # dense contiguous output, even for a non-contiguous complex input.
-    inp = make_inp((4, 6), dtype)
-    ref_inp = utils.to_reference(inp)
-
-    ref_out = torch.ops.aten.detach_copy(ref_inp)
-    res_out = flag_gems.detach_copy(inp)
-
-    utils.gems_assert_equal(res_out, ref_out)
-    assert res_out.dtype == inp.dtype
-    assert res_out.shape == inp.shape
-    if inp.numel() > 0:
-        # Empty CUDA tensors have no backing page (data_ptr() == 0 on both
-        # sides), so the fresh-storage property is only observable here.
+        utils.gems_assert_equal(res_out, ref_out)
+        if flag_gems.vendor_name == "enflame":
+            # Neither aten::neg nor aten::allclose is implemented for complex64
+            # on this device (both abort the process), so the same reference is
+            # assembled from the real view -- negation and conjugation commute,
+            # hence (-x).conj() negates the real part only -- and compared on
+            # host.
+            real_view = torch.view_as_real(inp)
+            expected = torch.view_as_complex(
+                torch.stack([-real_view[..., 0], real_view[..., 1]], dim=-1)
+            )
+            assert torch.allclose(res_out.cpu(), expected.cpu())
+        else:
+            assert torch.allclose(res_out, (-inp).conj())
         assert res_out.data_ptr() != inp.data_ptr()
-    assert res_out.is_contiguous() == ref_out.is_contiguous()
-    assert res_out.stride() == ref_out.stride()
-    assert not res_out.is_conj() and not res_out.is_neg()
+        assert not res_out.is_neg() and not res_out.is_conj()
+
+
+if _HAS_COMPLEX:
+
+    @pytest.mark.detach_copy
+    @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+    @pytest.mark.parametrize(
+        "make_inp",
+        [
+            lambda s, d: torch.randn(s, dtype=d, device=flag_gems.device),
+            # Transposed complex: view_as_real interleaves the (real, imag)
+            # axis, so the strided kernel must honour a non-contiguous
+            # reinterpreting.
+            lambda s, d: torch.randn(s[0], s[1], dtype=d, device=flag_gems.device).t(),
+            lambda s, d: torch.randn((), dtype=d, device=flag_gems.device),
+            lambda s, d: torch.empty(s[0], 0, dtype=d, device=flag_gems.device).t(),
+        ],
+    )
+    def test_accuracy_detach_copy_complex_layouts(make_inp, dtype):
+        # Complex inputs must stay on the device path (view_as_real -> copy
+        # kernels -> view_as_complex) with the same layout contract as native:
+        # dense contiguous output, even for a non-contiguous complex input.
+        if flag_gems.vendor_name == "enflame" and dtype == torch.complex128:
+            pytest.skip("complex128 requires an fp64 datapath; this device has none")
+        inp = make_inp((4, 6), dtype)
+        ref_inp = utils.to_reference(inp)
+
+        ref_out = torch.ops.aten.detach_copy(ref_inp)
+        res_out = flag_gems.detach_copy(inp)
+        assert res_out.device == inp.device
+
+        utils.gems_assert_equal(res_out, ref_out)
+        assert res_out.dtype == inp.dtype
+        assert res_out.shape == inp.shape
+        if inp.numel() > 0:
+            # Empty CUDA tensors have no backing page (data_ptr() == 0 on both
+            # sides), so the fresh-storage property is only observable here.
+            assert res_out.data_ptr() != inp.data_ptr()
+        assert res_out.is_contiguous() == ref_out.is_contiguous()
+        assert res_out.stride() == ref_out.stride()
+        assert not res_out.is_conj() and not res_out.is_neg()
