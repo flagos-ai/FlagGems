@@ -23614,6 +23614,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '5.0'
+- id: triu_backward
+  description: |
+    The backward computation of `triu()`, keeping the incoming gradient inside the band the forward kept.
+    ATen has no `triu_backward` schema, so this is reached through the autograd of the forward operator.
+  for:
+    - triu_backward
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.5.0'
 - id: triu_indices
   description: Returns the row and column coordinates of the upper-triangular part
     of a `row` by `col` matrix in row-major order.

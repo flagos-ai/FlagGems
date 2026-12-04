@@ -2692,6 +2692,7 @@ _FULL_CONFIG = (
     ("triplet_margin_loss", triplet_margin_loss),
     ("triu", triu),
     ("triu_", triu_),
+    ("triu_backward", triu_backward),
     ("triu_indices", triu_indices),
     ("true_divide.out", true_divide_out),
     ("true_divide.Scalar", true_divide),
