@@ -355,7 +355,16 @@ def l0_norm_kernel_2(
     }
 )
 @triton.jit(do_not_specialize=["ord"])
-def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def v_norm_kernel(
+    X,
+    Out,
+    M,
+    N,
+    ord,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEG2: tl.constexpr = False,
+):
     ord = ord.to(tl.float32)
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
@@ -369,9 +378,18 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         mask = row_mask and col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += pow(tl.abs(a), ord)
+        if NEG2:
+            # ord == -2: pow(x, -2) collapses large fp32 sums to 0 on this
+            # backend; use the reciprocal-square form and gate the masked tail.
+            _sum += tl.where(mask, 1.0 / (a * a), 0.0)
+        else:
+            _sum += pow(tl.abs(a), ord)
     sum = tl.sum(_sum, axis=1)
-    out = pow(sum, 1 / ord)[:, None]
+    if NEG2:
+        out = 1.0 / tl.sqrt(sum)
+    else:
+        out = pow(sum, 1 / ord)
+    out = out[:, None]
     tl.store(Out, out, row_mask)
 
 
@@ -802,8 +820,8 @@ def _l2_flat(x, out):
 
 # ---------------------------------------------------------------------------
 # Trailing-dim L2 fast path (ord == 2, the reduced dims are the LAST dims of a
-# contiguous input -- the entry `torch.norm(x, 2, dim, keepdim)` /
-# `torch.linalg.vector_norm(x, 2, dim)` reaches, i.e. the official
+# contiguous input -- the entry aten norm with dim / the linalg vector_norm
+# with dim reaches, i.e. the official
 # norm_scalaropt_dim benchmark).
 #
 # The generic partial-dim path below runs l2_norm_kernel with the unbounded
@@ -1232,7 +1250,14 @@ def _tle_flat(x, out, dtype):
     # phase-1 row width: pick so R = n // ncols lands in ~[1024, 8192] rows
     # (measured: R < 1024 falls into the slow narrow-xb regime, and 2-4
     # iterations per tile already saturate the pipelined copy at ncols=512).
-    ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
+    # At >=4M elements a wider row (8192) keeps xb=256 but halves the program
+    # count to ~8, which measured ~10% faster than ncols=4096 on 16M-element
+    # flat reductions ([4096,4096] / [64,512,512]); smaller tensors keep the
+    # narrower row (with ncols=8192 they would collapse to one program).
+    if n >= 4 * 1024 * 1024 and n % 8192 == 0:
+        ncols = 8192
+    else:
+        ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
     R = n // ncols
     r = n - R * ncols
     plan = _tle_norm_plan(R, ncols, dtype)
@@ -1401,6 +1426,246 @@ def _l2_dim_launch(x, m, n, plan, dtype):
     return out
 
 
+_TLE_TRAIL_MIN_WORK = 4096  # below this the generic tile is launch-bound
+
+
+@functools.lru_cache(maxsize=1024)
+def _tle_norm_geom(m, n, itemsize):
+    """(XBLOCK, YBLOCK) for the trailing-dim row-norm.
+
+    Measured on the official shapes: one program per 2-4 clusters beats one per
+    eight, a 128 KB stage buffer is the sweet spot for wide row blocks, and a
+    256 KB one for many-row/narrow-column blocks. (1024,1024) f16: 256x256
+    11.0us against 512x256 13.3 and 128x1024 16.1; (4096,4096) f16: 512x128
+    32.0 against 512x256 36.7 and 256x256 38.2; (32768,512) f16: 1024x128
+    35.2 against 512x128 40.1; (10000,256) f16: 1024x128 11.2 against 512x128
+    13.5; (10000,65536) f16: 128x512 759us against 128x1024 889; (64,64): one
+    1024-row program 6.3us against 6.9 at 256 rows. YBLOCK stays a power of two
+    (the XPU tile mis-lowering) and the column tail is handled by the kernel's
+    zero-fill epilogue.
+    """
+    row_bytes = n * itemsize
+    if m <= 64:
+        xb, want = 1024, 64
+    elif row_bytes >= 32768:  # long row: buy YBLOCK even at a narrow XBLOCK
+        xb, want = 128, 512
+    elif m >= 8192:  # many short rows: fewer, larger programs
+        xb, want = 1024, 128
+    else:
+        xb = min(512, max(256, 1 << (max(1, -(-m // 8)) - 1).bit_length()))
+        want = 65536 // xb
+    yb = min(
+        1 << (max(1, n) - 1).bit_length(),
+        want,
+        (262144 // itemsize) // xb,
+        1024,
+    )
+    if yb < 64:
+        yb = 64
+    return (xb, yb)
+
+
+def _tle_trailing_launch(x, m, n, dtype):
+    """Row norms of the logical (m, n) view of a contiguous x through the
+    tle.gpu row-reduce; tiles come from `_tle_norm_geom`. The output is exactly
+    (m,): rows past the last full block are clamped away by the result copy,
+    so no padded buffer and no slice are needed."""
+
+    xb, yb = _tle_norm_geom(m, n, x.element_size())
+    out = torch.empty(m, dtype=dtype, device=x.device)
+    xv = x if (x.dim() == 2 and x.shape[0] == m and x.shape[1] == n) else x.view(m, n)
+    a_desc = _tle_desc_cache.get(
+        (xv.data_ptr(), (m, n), (n, 1), dtype, (xb, yb)),
+        lambda: TensorDescriptor.from_tensor(xv, block_shape=[xb, yb]),
+    )
+    c_desc = _tle_desc_cache.get(
+        (out.data_ptr(), (m,), (1,), dtype, (xb,)),
+        lambda: TensorDescriptor.from_tensor(out, block_shape=[xb]),
+    )
+    _tle_norm_row_kernel[(triton.cdiv(m, xb),)](
+        a_desc,
+        c_desc,
+        n,
+        xb,
+        yb,
+        2,
+        _TLE_NORM_DTYPE[dtype],
+        n % yb != 0,
+        isCloseCoreTiling=False,
+    )
+    return out
+
+
+def _tle_trailing_dim(x, m, n, dtype):
+    """Row-norm fast path for a contiguous (m, n) row reduce, or None when the
+    tle path does not apply."""
+    if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE or dtype != x.dtype:
+        return None
+    if n < 2 or m < 1 or m * n < _TLE_TRAIL_MIN_WORK or m * n >= _DIM_MAX_INDEX:
+        return None
+    # The descriptor copy needs a 16-byte-aligned row pitch; an odd row length
+    # (e.g. n=561) faults on a misaligned address instead of falling back.
+    if (n * x.element_size()) % 16:
+        return None
+    return _tle_trailing_launch(x, m, n, dtype)
+
+
+# ---------------------------------------------------------------------------
+# Single middle-axis L2 (sum-of-squares fold). A dim that is neither leading
+# nor trailing cannot use the row path: `dim_compress` would permute it to the
+# end and materialise the whole tensor first (a full read + write before the
+# reduce reads anything). This keeps the (B, N, K) view untouched (N = reduced
+# axis, K = the contiguous tail), folds N into NBLOCK planes with an
+# elementwise [NBLOCK, KBLOCK] accumulator, and writes the partials with the
+# reduction index outermost -- (NBLOCK, B * K) -- so the second fold reads
+# contiguous planes instead of a transpose. Same geometry as the sum fold in
+# sum.py, with the square applied on the load.
+
+_TLE_FOLD_TILE = 16384 if os.environ.get("TRITONXPU_TLE_PIPELINE") == "1" else 32768
+
+
+@triton.jit(
+    do_not_specialize=["N", "K", "kblocks"],
+    do_not_specialize_on_alignment=["a_desc", "c_desc"],
+)
+def _l2_mid_fold_kernel(
+    a_desc,
+    c_desc,
+    N,
+    K,
+    kblocks,
+    NBLOCK: tl.constexpr,
+    KBLOCK: tl.constexpr,
+    IN_DTYPE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    SQRT_OUT: tl.constexpr,
+    SQUARE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    """`c[j, b, k] = sum_i f(a[b, i * NBLOCK + j, k])` over a (B, N, K) input,
+    with `f` the square when SQUARE. K's last block is shifted back to end at K
+    (K is contiguous, so an overhang would read the next row); NBLOCK divides N
+    by contract. Both copies clamp to the descriptor extents."""
+    pid = tl.program_id(0)
+    kb = pid % kblocks
+    b = pid // kblocks
+    k_off = tl.minimum(kb * KBLOCK, K - KBLOCK)
+
+    a_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    c_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    n_ids = tl.broadcast_to(tl.arange(0, NBLOCK)[:, None], (NBLOCK, KBLOCK))
+    k_ids = tl.broadcast_to(tl.arange(0, KBLOCK)[None, :], (NBLOCK, KBLOCK))
+    a_ptrs = tle.gpu.local_ptr(a_lmem, (n_ids, k_ids))
+    c_ptrs = tle.gpu.local_ptr(c_lmem, (n_ids, k_ids))
+
+    acc = tl.zeros([NBLOCK, KBLOCK], tl.float32)
+    for noff in tl.range(0, N, NBLOCK, num_stages=NUM_STAGES):
+        tle.gpu.copy(a_desc, a_lmem, [NBLOCK, KBLOCK], [b * N + noff, k_off])
+        v = tl.load(a_ptrs).to(tl.float32)
+        if SQUARE:
+            v = v * v
+        acc += v
+    if SQRT_OUT:
+        acc = tl.sqrt(acc)
+    tl.store(c_ptrs, acc.to(OUT_DTYPE))
+    tle.gpu.copy(c_lmem, c_desc, [NBLOCK, KBLOCK], [0, b * K + k_off])
+
+
+@functools.lru_cache(maxsize=256)
+def _l2_mid_plan(B, N, K, itemsize):
+    """(kblock, nblock) for the first fold and (kblock2,) for the second, or
+    None when the fold does not apply."""
+    if K < 64 or N < 2 or B < 1:
+        return None
+    kblock = min(triton.next_power_of_2(K), _TLE_FOLD_TILE)
+    while kblock > K:
+        kblock >>= 1
+    nblock = _TLE_FOLD_TILE // kblock
+    while nblock > 1 and (N % nblock or nblock >= N):
+        nblock >>= 1
+    plane = B * K
+    kblock2 = min(triton.next_power_of_2(plane), _TLE_FOLD_TILE)
+    while kblock2 > 1 and (kblock2 > plane or plane // kblock2 < 4):
+        kblock2 >>= 1
+    return (kblock, nblock, kblock2)
+
+
+def _l2_middle_dim(x, dim, keepdim, dtype):
+    """||x||_2 over a single non-trailing dim of a contiguous x, or None."""
+    if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE or dtype != x.dtype:
+        return None
+    if not x.is_contiguous() or len(dim) != 1:
+        return None
+    d = dim[0]
+    if d == 0 or d == x.ndim - 1:
+        return None
+    shape = list(x.shape)
+    B = 1
+    for s in shape[:d]:
+        B *= s
+    N = shape[d]
+    K = 1
+    for s in shape[d + 1 :]:
+        K *= s
+    if B * N * K >= _DIM_MAX_INDEX:
+        return None
+    # Both folds address 2-D descriptors, whose row pitch must be a multiple of
+    # 16 bytes (otherwise the copy faults on a misaligned address).
+    if (K * x.element_size()) % 16 or (B * K * 4) % 16:
+        return None
+    plan = _l2_mid_plan(B, N, K, x.element_size())
+    if plan is None:
+        return None
+    kblock, nblock, kblock2 = plan
+    plane = B * K
+    part = torch.empty_strided(
+        (nblock, plane), (plane, 1), dtype=torch.float32, device=x.device
+    )
+    out = torch.empty_strided((B, K), (K, 1), dtype=dtype, device=x.device)
+    xv = x.view(B * N, K)
+    try:
+        _l2_mid_fold_kernel[(B * triton.cdiv(K, kblock),)](
+            TensorDescriptor.from_tensor(xv, block_shape=[nblock, kblock]),
+            TensorDescriptor.from_tensor(part, block_shape=[nblock, kblock]),
+            N,
+            K,
+            triton.cdiv(K, kblock),
+            nblock,
+            kblock,
+            _TLE_NORM_DTYPE[dtype],
+            tl.float32,
+            False,
+            True,
+            2,
+            isCloseCoreTiling=False,
+        )
+        _l2_mid_fold_kernel[(triton.cdiv(plane, kblock2),)](
+            TensorDescriptor.from_tensor(part, block_shape=[1, kblock2]),
+            TensorDescriptor.from_tensor(out.view(1, plane), block_shape=[1, kblock2]),
+            nblock,
+            plane,
+            triton.cdiv(plane, kblock2),
+            1,
+            kblock2,
+            tl.float32,
+            _TLE_NORM_DTYPE[dtype],
+            True,
+            False,
+            1,
+            isCloseCoreTiling=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    kept = [s for k, s in enumerate(shape) if k != d]
+    if keepdim:
+        kept.insert(d, 1)
+    return out.view(kept)
+
+
 def _l2_trailing_dim(x, dim, keepdim, dtype):
     """||x||_2 over a trailing block of dims of a contiguous x, or None when the
     shape/dims/dtype are not eligible for the fast path. `dim` is already
@@ -1417,10 +1682,12 @@ def _l2_trailing_dim(x, dim, keepdim, dtype):
     m = 1
     for d in range(ndim - len(red)):
         m *= x.shape[d]
-    plan = _l2_dim_plan(m, n, x.dtype in (torch.float16, torch.bfloat16))
-    if plan is None:
-        return None
-    out = _l2_dim_launch(x, m, n, plan, dtype)
+    out = _tle_trailing_dim(x, m, n, dtype)
+    if out is None:
+        plan = _l2_dim_plan(m, n, x.dtype in (torch.float16, torch.bfloat16))
+        if plan is None:
+            return None
+        out = _l2_dim_launch(x, m, n, plan, dtype)
     kept = list(x.shape[: ndim - len(red)])
     if keepdim:
         return out.view(kept + [1] * len(red))
@@ -1455,7 +1722,12 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     with torch_device_fn.device(x.device):
         if len(dim) == x.ndim:
             shape = [1] * x.ndim
-            x = dim_compress(x, dim)
+            # A full reduction is independent of the dimension order, so a
+            # contiguous input is already in a usable flat order: skip the
+            # permute+contiguous view chain of dim_compress (measured ~3.2us of
+            # pure host overhead on the small flat benchmark shapes).
+            if not x.is_contiguous():
+                x = dim_compress(x, dim)
             M = x.numel()
             # Fast flat L2 (ord == 2, all dims, non-empty): mask-free 2D row
             # reduce + exact tail, avoiding the legacy multi-kernel path below.
@@ -1562,6 +1834,8 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
         else:
             if ord == 2:
                 fast = _l2_trailing_dim(x, dim, keepdim, dtype)
+                if fast is None:
+                    fast = _l2_middle_dim(x, dim, keepdim, dtype)
                 if fast is not None:
                     return fast
             shape = list(x.shape)
@@ -1657,7 +1931,9 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                         buffer_size_limit=2048,
                     )
             else:
-                v_norm_kernel[grid](x, out, M, N, ord, isCloseUnrollControl=True)
+                v_norm_kernel[grid](
+                    x, out, M, N, ord, NEG2=(ord == -2), isCloseUnrollControl=True
+                )
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out
