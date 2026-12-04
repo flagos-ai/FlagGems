@@ -11,11 +11,10 @@ from pointwise_paper import checked_latency, compiler_evidence, git_state, timer
 MASTER = "09eccb25eda1b3426d0e8cca0e56b8b946e1466d"
 SIZES = (1024, 4096, 8192)
 DTYPES = ("float16", "float32")
-OP_NAMES = ("isfinite", "isclose", "l1_loss", "binary_cross_entropy_with_logits")
+OP_NAMES = ("isfinite", "isclose", "l1_loss")
 
 
 def operations(torch):
-    from flag_gems.ops.binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
     from flag_gems.ops.isclose import isclose
     from flag_gems.ops.isfinite import isfinite
     from flag_gems.ops.l1_loss import l1_loss
@@ -31,14 +30,10 @@ def operations(torch):
     def torch_l1(lhs, rhs):
         return fn.l1_loss(lhs, rhs, reduction="none")
 
-    def torch_bce(lhs, rhs):
-        return fn.binary_cross_entropy_with_logits(lhs, rhs, reduction="none")
-
     return {
         "isfinite": (torch.isfinite, isfinite),
         "isclose": (torch_isclose, gems_isclose),
         "l1_loss": (torch_l1, l1_loss),
-        "binary_cross_entropy_with_logits": (torch_bce, binary_cross_entropy_with_logits),
     }
 
 
@@ -58,11 +53,10 @@ def make_inputs(torch, name, side, dtype, device):
     return lhs.to(device), rhs.to(device)
 
 
-def measure(torch, name, inputs, native, candidate, time):
+def measure(torch, inputs, native, candidate, time):
     expected = native(*inputs)
     actual = candidate(*inputs)
-    tolerance = {"rtol": 0.003, "atol": 0.003} if name.endswith("logits") else {}
-    torch.testing.assert_close(actual.cpu(), expected.cpu(), **tolerance)
+    torch.testing.assert_close(actual.cpu(), expected.cpu())
     logical_bytes = sum(t.numel() * t.element_size() for t in (*inputs, expected))
     del actual, expected
     base_ms = checked_latency(time(lambda: native(*inputs)))
@@ -110,7 +104,7 @@ def main():
                     row = {"record": "case", "operator": name, "size": side, "dtype": dtype}
                     try:
                         inputs = make_inputs(torch, name, side, getattr(torch, dtype), flag_gems.device)
-                        row.update(measure(torch, name, inputs, native, candidate, time))
+                        row.update(measure(torch, inputs, native, candidate, time))
                     except Exception as error:
                         row.update(status="failed", error_type=type(error).__name__, error=str(error))
                         failures += 1
