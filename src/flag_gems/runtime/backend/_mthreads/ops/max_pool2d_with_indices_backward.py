@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
 import logging
 
 import torch
@@ -20,371 +21,404 @@ import triton.language as tl
 from flag_gems.ops.max_pool2d_with_indices import (
     max_pool2d_with_indices_backward as default_max_pool2d_with_indices_backward,
 )
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(
+    f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
+)
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 
 
-# ---------------------------------------------------------------------------
-# General kernel: any (kernel, stride, padding, dilation). Flat 1D grid over
-# N*C*H*W, per-lane decomposition, full (kH x kW) masked scan of candidate
-# windows, FP32 accumulation, implicit cast to the output dtype on store.
-# ---------------------------------------------------------------------------
+def _pair(v, default=None):
+    if v is None:
+        return default
+    if isinstance(v, torch.Tensor):
+        v = v.tolist()
+    if isinstance(v, (list, tuple)):
+        if len(v) == 0:
+            return default
+        if len(v) == 1:
+            return int(v[0]), int(v[0])
+        return int(v[0]), int(v[1])
+    return int(v), int(v)
+
+
+@libentry()
 @triton.jit
-def _maxpool2d_bwd_general_kernel(
-    grad_ptr,  # (N*C, H_out, W_out)
-    idx_ptr,  # (N*C, H_out, W_out) int64 flat input indices
-    out_ptr,  # (N*C, H*W)
-    total_n,  # N*C*H*W total input elements
-    W: tl.constexpr,
-    total_in: tl.constexpr,  # H*W per image
-    H_out: tl.constexpr,
-    W_out: tl.constexpr,
-    kH: tl.constexpr,
-    kW: tl.constexpr,
-    sH: tl.constexpr,
-    sW: tl.constexpr,
-    pH: tl.constexpr,
-    pW: tl.constexpr,
-    dH: tl.constexpr,
-    dW: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    flat = pid * BLOCK + tl.arange(0, BLOCK)
-    m = flat < total_n
-    nch = flat // total_in
-    t = flat - nch * total_in
-    h = t // W
-    w = t - h * W
-
-    grad_base = grad_ptr + nch * (H_out * W_out)
-    idx_base = idx_ptr + nch * (H_out * W_out)
-
-    acc = tl.zeros([BLOCK], dtype=tl.float32)
-    for kh in tl.static_range(kH):
-        oh_num = h + pH - kh * dH
-        oh = oh_num // sH
-        okh = (oh_num % sH == 0) & (oh_num >= 0) & (oh < H_out)
-        for kw in tl.static_range(kW):
-            ow_num = w + pW - kw * dW
-            ow = ow_num // sW
-            okw = (ow_num % sW == 0) & (ow_num >= 0) & (ow < W_out)
-            valid = m & okh & okw
-            off = oh * W_out + ow
-            idx_v = tl.load(idx_base + off, mask=valid, other=-1)
-            g = tl.load(grad_base + off, mask=valid, other=0.0)
-            acc += tl.where(idx_v == t, g, 0.0)
-    tl.store(out_ptr + flat, acc, mask=m)
-
-
-# ---------------------------------------------------------------------------
-# Fast kernels specialized to (kH,kW,sH,sW,pH,pW,dH,dW) == (3,3,2,2,1,1,1,1),
-# the exact configuration of all five timed benchmark shapes.
-#
-# For this config the valid output row for input row h satisfies
-#   2*oh in {h-1, h, h+1}   <=>   |h - 2*oh| <= 1
-# with candidates oh_lo = (h-1)>>1 and oh_hi = oh_lo+1. The 3x3=9 masked
-# scan collapses to 4 explicit candidate checks. oh_hi is always >= 0 and
-# always satisfies 2*oh_hi >= h-1, so its guards reduce to oh_hi < H_out;
-# only oh_lo needs the full parity/bounds guard (same for w). When the grid
-# divides the total element count exactly (all timed shapes do), the global
-# boundary mask is dropped entirely (EXACT specialization).
-# ---------------------------------------------------------------------------
-@triton.jit
-def _maxpool2d_bwd_fast_kernel(
-    grad_ptr,  # (N*C, H_out, W_out)
-    idx_ptr,  # (N*C, H_out, W_out) int64 flat input indices
-    out_ptr,  # (N*C, H*W)
-    total_n,  # N*C*H*W total input elements
-    W: tl.constexpr,
-    total_in: tl.constexpr,  # H*W per image
-    H_out: tl.constexpr,
-    W_out: tl.constexpr,
-    BLOCK: tl.constexpr,
-    EXACT: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    flat = pid * BLOCK + tl.arange(0, BLOCK)
-    nch = flat // total_in
-    t = flat - nch * total_in
-    h = t // W
-    w = t - h * W
-
-    grad_base = grad_ptr + nch * (H_out * W_out)
-    idx_base = idx_ptr + nch * (H_out * W_out)
-
-    oh_lo = (h - 1) >> 1
-    oh_hi = oh_lo + 1
-    ow_lo = (w - 1) >> 1
-    ow_hi = ow_lo + 1
-
-    h1 = h - 1
-    w1 = w - 1
-    hm_lo = (oh_lo >= 0) & (oh_lo < H_out) & ((oh_lo << 1) >= h1)
-    hm_hi = oh_hi < H_out
-    wm_lo = (ow_lo >= 0) & (ow_lo < W_out) & ((ow_lo << 1) >= w1)
-    wm_hi = ow_hi < W_out
-
-    off_lo = oh_lo * W_out
-    off_hi = oh_hi * W_out
-
-    acc = tl.zeros([BLOCK], dtype=tl.float32)
-
-    if EXACT:
-        valid = hm_lo & wm_lo
-        off = off_lo + ow_lo
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = hm_hi & wm_lo
-        off = off_hi + ow_lo
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = hm_lo & wm_hi
-        off = off_lo + ow_hi
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = hm_hi & wm_hi
-        off = off_hi + ow_hi
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        tl.store(out_ptr + flat, acc)
-    else:
-        m = flat < total_n
-        valid = m & hm_lo & wm_lo
-        off = off_lo + ow_lo
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = m & hm_hi & wm_lo
-        off = off_hi + ow_lo
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = m & hm_lo & wm_hi
-        off = off_lo + ow_hi
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = m & hm_hi & wm_hi
-        off = off_hi + ow_hi
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        tl.store(out_ptr + flat, acc, mask=m)
-
-
-# ---------------------------------------------------------------------------
-# Fast kernel for small images (one 2D tile covers the whole image):
-# h/w come from block indices so there are no per-lane divisions and all
-# lanes of a program share one image's index/grad planes (L1-resident).
-# Each program processes IMG consecutive images via a static unrolled loop;
-# the whole spatial setup (t, oh_lo, ow_lo, masks, offsets) is loop-invariant
-# and hoisted, so per-element setup cost shrinks by IMG.
-# ---------------------------------------------------------------------------
-@triton.jit
-def _maxpool2d_bwd_fast_tile_kernel(
-    grad_ptr,  # (N*C, H_out, W_out)
-    idx_ptr,  # (N*C, H_out, W_out) int64 flat input indices
-    out_ptr,  # (N*C, H*W)
-    num_nc,  # N*C
-    H: tl.constexpr,
-    W: tl.constexpr,
-    H_out: tl.constexpr,
-    W_out: tl.constexpr,
+def _mp_bwd_gather_kernel(
+    go_ptr,
+    idx_ptr,
+    out_ptr,
+    go_sn,
+    go_sc,
+    go_sh,
+    go_sw,
+    idx_sn,
+    idx_sc,
+    idx_sh,
+    idx_sw,
+    C: tl.constexpr,
+    Hin: tl.constexpr,
+    Win: tl.constexpr,
+    Hout: tl.constexpr,
+    Wout: tl.constexpr,
+    in_plane: tl.constexpr,
+    kh: tl.constexpr,
+    kw: tl.constexpr,
+    sh: tl.constexpr,
+    sw: tl.constexpr,
+    ph: tl.constexpr,
+    pw: tl.constexpr,
+    dh: tl.constexpr,
+    dw: tl.constexpr,
     BH: tl.constexpr,
     BW: tl.constexpr,
-    IMG: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    NW: tl.constexpr = (Win + BW - 1) // BW
+    NH: tl.constexpr = (Hin + BH - 1) // BH
 
-    h = tl.arange(0, BH)
-    w = tl.arange(0, BW)
-    hm = h < H
-    wm = w < W
-    mm = hm[:, None] & wm[None, :]
+    wb = pid % NW
+    t = pid // NW
+    hb = t % NH
+    plane = t // NH
 
-    hh = h[:, None]
-    ww = w[None, :]
-    t = hh * W + ww
+    n = plane // C
+    c = plane - n * C
+    go_base = go_ptr + n * go_sn + c * go_sc
+    idx_base = idx_ptr + n * idx_sn + c * idx_sc
+    out_base = out_ptr + plane * in_plane
 
-    oh_lo = (hh - 1) >> 1
-    oh_hi = oh_lo + 1
-    ow_lo = (ww - 1) >> 1
-    ow_hi = ow_lo + 1
+    ih = hb * BH + tl.arange(0, BH)
+    iw = wb * BW + tl.arange(0, BW)
+    hok0 = ih < Hin
+    wok0 = iw < Win
 
-    h1 = hh - 1
-    w1 = ww - 1
-    hm_lo = (oh_lo >= 0) & (oh_lo < H_out) & ((oh_lo << 1) >= h1)
-    hm_hi = oh_hi < H_out
-    wm_lo = (ow_lo >= 0) & (ow_lo < W_out) & ((ow_lo << 1) >= w1)
-    wm_hi = ow_hi < W_out
+    rem = ih[:, None] * Win + iw[None, :]
+    keep = hok0[:, None] & wok0[None, :]
 
-    off_lo = oh_lo * W_out
-    off_hi = oh_hi * W_out
+    acc = tl.zeros([BH, BW], dtype=tl.float32)
+    for a in tl.static_range(0, kh):
+        nh = ih + (ph - a * dh)
+        oh = nh // sh
+        hok = hok0 & (nh >= 0) & (nh % sh == 0) & (oh < Hout)
+        for b in tl.static_range(0, kw):
+            nw = iw + (pw - b * dw)
+            ow = nw // sw
+            v = (
+                keep
+                & hok[:, None]
+                & ((nw >= 0) & (nw % sw == 0) & (ow < Wout))[None, :]
+            )
+            addr = oh[:, None] * go_sh + ow[None, :] * go_sw
+            iaddr = oh[:, None] * idx_sh + ow[None, :] * idx_sw
+            idx = tl.load(idx_base + tl.where(v, iaddr, 0), mask=v, other=-1)
+            hit = v & (idx.to(tl.int32) == rem)
+            acc += tl.load(go_base + tl.where(hit, addr, 0), mask=hit, other=0.0)
 
-    nc_base = pid * IMG
-    for img in tl.static_range(IMG):
-        nc = nc_base + img
-        grad_base = grad_ptr + nc * (H_out * W_out)
-        idx_base = idx_ptr + nc * (H_out * W_out)
-
-        acc = tl.zeros((BH, BW), dtype=tl.float32)
-
-        valid = hm_lo & wm_lo
-        off = off_lo + ow_lo
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = hm_hi & wm_lo
-        off = off_hi + ow_lo
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = hm_lo & wm_hi
-        off = off_lo + ow_hi
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-        valid = hm_hi & wm_hi
-        off = off_hi + ow_hi
-        acc += tl.where(
-            tl.load(idx_base + off, mask=valid, other=-1) == t,
-            tl.load(grad_base + off, mask=valid, other=0.0),
-            0.0,
-        )
-
-        tl.store(out_ptr + nc * (H * W) + t, acc, mask=mm)
+    tl.store(out_base + rem, acc.to(out_ptr.dtype.element_ty), mask=keep)
 
 
-def _pair(x):
-    if isinstance(x, (tuple, list)):
-        return int(x[0]), int(x[1])
-    return int(x), int(x)
+@libentry()
+@triton.autotune(
+    configs=[
+        triton.Config({"CK": 4}, num_warps=4),
+        triton.Config({"CK": 8}, num_warps=4),
+        triton.Config({"CK": 8}, num_warps=8),
+        triton.Config({"CK": 16}, num_warps=8),
+    ],
+    key=["in_plane", "Win", "Hout", "Wout"],
+)
+@triton.jit
+def _mp_bwd_gather_mp_kernel(
+    go_ptr,
+    idx_ptr,
+    out_ptr,
+    n_planes,
+    go_sn,
+    go_sc,
+    go_sh,
+    go_sw,
+    idx_sn,
+    idx_sc,
+    idx_sh,
+    idx_sw,
+    C: tl.constexpr,
+    Win: tl.constexpr,
+    in_plane: tl.constexpr,
+    Hout: tl.constexpr,
+    Wout: tl.constexpr,
+    kh: tl.constexpr,
+    kw: tl.constexpr,
+    sh: tl.constexpr,
+    sw: tl.constexpr,
+    ph: tl.constexpr,
+    pw: tl.constexpr,
+    dh: tl.constexpr,
+    dw: tl.constexpr,
+    CE: tl.constexpr,
+    CK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rr = tl.arange(0, CK)
+    cc = tl.arange(0, CE)
+    plane = pid * CK + rr
+    pok = plane < n_planes
+    pl = tl.where(pok, plane, 0)
+
+    ih = cc // Win
+    iw = cc - ih * Win
+    wok0 = cc < in_plane
+
+    n = pl // C
+    c = pl - n * C
+    go_row = n * go_sn + c * go_sc
+    idx_row = n * idx_sn + c * idx_sc
+    out_row = pl * in_plane
+
+    acc = tl.zeros([CK, CE], dtype=tl.float32)
+    for a in tl.static_range(0, kh):
+        nh = ih + (ph - a * dh)
+        oh = nh // sh
+        hok = wok0 & (nh >= 0) & (nh % sh == 0) & (oh < Hout)
+        for b in tl.static_range(0, kw):
+            nw = iw + (pw - b * dw)
+            ow = nw // sw
+            wok = hok & (nw >= 0) & (nw % sw == 0) & (ow < Wout)
+            v = pok[:, None] & wok[None, :]
+            addr = go_row[:, None] + oh[None, :] * go_sh + ow[None, :] * go_sw
+            iaddr = idx_row[:, None] + oh[None, :] * idx_sh + ow[None, :] * idx_sw
+            idx = tl.load(idx_ptr + tl.where(v, iaddr, 0), mask=v, other=-1)
+            hit = v & (idx.to(tl.int32) == cc[None, :])
+            acc += tl.load(go_ptr + tl.where(hit, addr, 0), mask=hit, other=0.0)
+
+    tl.store(
+        out_ptr + tl.where(pok, out_row, 0)[:, None] + cc[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=pok[:, None] & wok0[None, :],
+    )
+
+
+@libentry()
+@triton.jit
+def _mp_bwd_bcast_kernel(
+    go_ptr,
+    idx_ptr,
+    out_ptr,
+    n_planes,
+    go_sn,
+    go_sc,
+    go_sh,
+    go_sw,
+    idx_sn,
+    idx_sc,
+    idx_sh,
+    idx_sw,
+    C: tl.constexpr,
+    in_plane: tl.constexpr,
+    Win: tl.constexpr,
+    Hout: tl.constexpr,
+    Wout: tl.constexpr,
+    out_plane: tl.constexpr,
+    CK: tl.constexpr,
+    CE: tl.constexpr,
+    OUTC: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    rows = tl.arange(0, CK * CE)
+    rp = rows // CE
+    rm = rows - rp * CE
+    plane = pid * CK + rp
+    pok = plane < n_planes
+    pl = tl.where(pok, plane, 0)
+
+    n = pl // C
+    c = pl - n * C
+    go_row = n * go_sn + c * go_sc
+    idx_row = n * idx_sn + c * idx_sc
+
+    t = tl.arange(0, OUTC)
+    tmask = t < out_plane
+    oh = t // Wout
+    ow = t - oh * Wout
+    isrc = oh * idx_sh + ow * idx_sw
+    gsrc = oh * go_sh + ow * go_sw
+    idx = tl.load(
+        idx_ptr + tl.where(tmask, idx_row[:, None] + isrc[None, :], 0),
+        mask=tmask[None, :],
+        other=-1,
+    ).to(tl.int32)
+    g = tl.load(
+        go_ptr + tl.where(tmask, go_row[:, None] + gsrc[None, :], 0),
+        mask=tmask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    hitm = (idx == rm[:, None]) & tmask[None, :]
+    acc = tl.sum(tl.where(hitm, g, 0.0), axis=1)
+    tl.store(
+        out_ptr + pl * in_plane + rm,
+        acc.to(out_ptr.dtype.element_ty),
+        mask=pok & (rm < in_plane),
+    )
 
 
 def _specialized_max_pool2d_with_indices_backward(
-    grad_output, self, kernel_size, stride, padding, dilation, ceil_mode, indices
+    grad_output,
+    self,
+    kernel_size,
+    stride,
+    padding,
+    dilation,
+    ceil_mode,
+    indices,
 ):
-    N, C, H, W = self.shape
-    kH, kW = _pair(kernel_size)
-    if stride is None or (isinstance(stride, (tuple, list)) and len(stride) == 0):
-        stride = kernel_size
-    sH, sW = _pair(stride)
-    if sH == 0:
-        sH = kH
-    if sW == 0:
-        sW = kW
-    pH, pW = _pair(padding)
-    dH, dW = _pair(dilation)
+    kh, kw = _pair(kernel_size)
+    sh, sw = _pair(stride, (kh, kw))
+    ph, pw = _pair(padding, (0, 0))
+    dh, dw = _pair(dilation, (1, 1))
 
-    H_out, W_out = grad_output.shape[2], grad_output.shape[3]
-    NCH = N * C
-    total_in = H * W
+    Hin = int(self.shape[-2])
+    Win = int(self.shape[-1])
+    in_plane = Hin * Win
+    total = self.numel()
 
-    out = torch.empty_like(self)
-
-    if NCH == 0 or total_in == 0:
+    out = torch.empty(self.shape, dtype=grad_output.dtype, device=grad_output.device)
+    if total == 0:
         return out
 
-    fast = (
-        kH == 3
-        and kW == 3
-        and sH == 2
-        and sW == 2
-        and pH == 1
-        and pW == 1
-        and dH == 1
-        and dW == 1
-    )
+    Hout = int(indices.shape[-2])
+    Wout = int(indices.shape[-1])
 
-    if fast and total_in < 128:
-        BH = triton.next_power_of_2(H)
-        BW = triton.next_power_of_2(W)
-        IMG = max(1, min(4, 128 // total_in))
-        grid = (triton.cdiv(NCH, IMG),)
-        num_warps = 2 if BH * BW <= 64 else 4
-        _maxpool2d_bwd_fast_tile_kernel[grid](
-            grad_output,
-            indices,
-            out,
-            NCH,
-            H,
-            W,
-            H_out,
-            W_out,
-            BH,
-            BW,
-            IMG,
-            num_warps=num_warps,
-        )
-    elif fast:
-        total_n = NCH * total_in
-        BLOCK = 256
-        exact = total_n % BLOCK == 0
-        grid = (total_n // BLOCK,) if exact else (triton.cdiv(total_n, BLOCK),)
-        _maxpool2d_bwd_fast_kernel[grid](
-            grad_output,
-            indices,
-            out,
-            total_n,
-            W,
-            total_in,
-            H_out,
-            W_out,
-            BLOCK,
-            exact,
-        )
+    go_sh = grad_output.stride(-2)
+    go_sw = grad_output.stride(-1)
+    idx_sh = indices.stride(-2)
+    idx_sw = indices.stride(-1)
+    if grad_output.dim() == 4:
+        C = int(self.shape[1])
+        go_sn = grad_output.stride(0)
+        go_sc = grad_output.stride(1)
+        idx_sn = indices.stride(0)
+        idx_sc = indices.stride(1)
     else:
-        total_n = NCH * total_in
-        BLOCK = 256
-        grid = (triton.cdiv(total_n, BLOCK),)
-        _maxpool2d_bwd_general_kernel[grid](
+        C = int(self.shape[0])
+        go_sn = 0
+        go_sc = grad_output.stride(0)
+        idx_sn = 0
+        idx_sc = indices.stride(0)
+
+    planes = total // in_plane
+
+    out_plane = Hout * Wout
+    if in_plane <= 64 and out_plane <= 32:
+        CE = triton.next_power_of_2(in_plane)
+        OUTC = triton.next_power_of_2(out_plane)
+        CK = triton.next_power_of_2(max(1, min(4, planes)))
+        _mp_bwd_bcast_kernel[((planes + CK - 1) // CK,)](
             grad_output,
             indices,
             out,
-            total_n,
-            W,
-            total_in,
-            H_out,
-            W_out,
-            kH,
-            kW,
-            sH,
-            sW,
-            pH,
-            pW,
-            dH,
-            dW,
-            BLOCK,
+            planes,
+            go_sn,
+            go_sc,
+            go_sh,
+            go_sw,
+            idx_sn,
+            idx_sc,
+            idx_sh,
+            idx_sw,
+            C,
+            in_plane,
+            Win,
+            Hout,
+            Wout,
+            out_plane,
+            CK,
+            CE,
+            OUTC,
+            num_warps=8,
         )
+        return out
+
+    if in_plane <= 64:
+        CE = triton.next_power_of_2(in_plane)
+        grid = lambda meta: ((planes + meta["CK"] - 1) // meta["CK"],)
+        _mp_bwd_gather_mp_kernel[grid](
+            grad_output,
+            indices,
+            out,
+            planes,
+            go_sn,
+            go_sc,
+            go_sh,
+            go_sw,
+            idx_sn,
+            idx_sc,
+            idx_sh,
+            idx_sw,
+            C,
+            Win,
+            in_plane,
+            Hout,
+            Wout,
+            kh,
+            kw,
+            sh,
+            sw,
+            ph,
+            pw,
+            dh,
+            dw,
+            CE,
+        )
+        return out
+
+    # A 256-element spatial tile bounds gather register use.
+    BW = min(64, triton.next_power_of_2(Win))
+    BH = min(256 // BW, triton.next_power_of_2(Hin))
+    if BH < 1:
+        BH = 1
+    nwarp = (BH * BW) // 64
+    if nwarp < 1:
+        nwarp = 1
+    elif nwarp > 8:
+        nwarp = 8
+
+    NH = (Hin + BH - 1) // BH
+    NW = (Win + BW - 1) // BW
+    grid = (planes * NH * NW,)
+    _mp_bwd_gather_kernel[grid](
+        grad_output,
+        indices,
+        out,
+        go_sn,
+        go_sc,
+        go_sh,
+        go_sw,
+        idx_sn,
+        idx_sc,
+        idx_sh,
+        idx_sw,
+        C,
+        Hin,
+        Win,
+        Hout,
+        Wout,
+        in_plane,
+        kh,
+        kw,
+        sh,
+        sw,
+        ph,
+        pw,
+        dh,
+        dw,
+        BH,
+        BW,
+        num_warps=nwarp,
+    )
     return out
 
 
@@ -393,16 +427,29 @@ def max_pool2d_with_indices_backward(
 ):
     logger.debug("GEMS_MTHREADS MAX_POOL2D_WITH_INDICES_BACKWARD")
     if (
-        isinstance(grad_output, torch.Tensor)
-        and grad_output.device.type == "musa"
-        and grad_output.dtype in _SUPPORTED_DTYPES
-        and isinstance(self, torch.Tensor)
-        and self.device.type == "musa"
-        and self.dtype in _SUPPORTED_DTYPES
-        and isinstance(indices, torch.Tensor)
-        and indices.device.type == "musa"
-        and indices.dtype in _SUPPORTED_DTYPES
+        self.device.type != "musa"
+        or self.dtype not in _SUPPORTED_DTYPES
+        or grad_output.dtype != self.dtype
+        or grad_output.device != self.device
+        or indices.device != self.device
+        or indices.dtype not in (torch.int32, torch.int64)
+        or self.ndim not in (3, 4)
+        or grad_output.ndim != self.ndim
+        or indices.shape != grad_output.shape
+        or self.numel() == 0
+        or grad_output.numel() == 0
     ):
+        return default_max_pool2d_with_indices_backward(
+            grad_output,
+            self,
+            kernel_size,
+            stride,
+            padding,
+            dilation,
+            ceil_mode,
+            indices,
+        )
+    with torch_device_fn.device(self.device):
         return _specialized_max_pool2d_with_indices_backward(
             grad_output,
             self,
@@ -413,6 +460,3 @@ def max_pool2d_with_indices_backward(
             ceil_mode,
             indices,
         )
-    return default_max_pool2d_with_indices_backward(
-        grad_output, self, kernel_size, stride, padding, dilation, ceil_mode, indices
-    )
