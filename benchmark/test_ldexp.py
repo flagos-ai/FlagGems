@@ -15,8 +15,6 @@
 import pytest
 import torch
 
-import flag_gems
-
 from . import base, consts
 
 
@@ -42,10 +40,6 @@ def ldexp_input_fn(shape, dtype, device):
     yield self, other
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.ldexp
 def test_ldexp():
     bench = LdexpBenchmark(
@@ -64,10 +58,6 @@ def ldexp_out_input_fn(shape, dtype, device):
     yield self, other, {"out": out}
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.ldexp_out
 def test_ldexp_out():
     bench = LdexpBenchmark(
@@ -75,5 +65,23 @@ def test_ldexp_out():
         torch_op=torch.ops.aten.ldexp.out,
         input_fn=ldexp_out_input_fn,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+def _ldexp_backward_input(shape, dtype, device):
+    self = torch.randn(shape, dtype=dtype, device=device)
+    other = torch.randn(shape, dtype=dtype, device=device)
+    yield self, other
+
+
+@pytest.mark.ldexp_backward
+def test_ldexp_backward():
+    bench = base.GenericBenchmark(
+        op_name="ldexp",
+        torch_op=torch.ldexp,
+        input_fn=_ldexp_backward_input,
+        dtypes=[torch.float32],
+        is_backward=True,
     )
     bench.run()

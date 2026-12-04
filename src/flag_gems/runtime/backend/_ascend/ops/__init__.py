@@ -84,6 +84,7 @@ from .block_diag import block_diag
 from .bmm import bmm
 from .bmm_w8a8_int8 import bmm_w8a8_int8
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
+from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .chunk_cat import chunk_cat
@@ -158,6 +159,7 @@ from .foreach_addcmul_scalar import (
     foreach_addcmul_scalar_list_,
 )
 from .foreach_addcmul_scalar_ import foreach_addcmul_scalar_
+from .foreach_asin_ import foreach_asin_
 from .foreach_atan_ import foreach_atan_
 from .foreach_ceil import foreach_ceil
 from .foreach_clamp_max_scalar_list_ import foreach_clamp_max_scalar_list_
@@ -171,9 +173,12 @@ from .foreach_div_scalar import foreach_div_scalar
 from .foreach_div_scalar_ import foreach_div_scalar_
 from .foreach_div_scalar_list import foreach_div_scalar_list
 from .foreach_div_scalar_list_ import foreach_div_scalar_list_
+from .foreach_div_tensor import foreach_div_tensor
 from .foreach_div_tensor_ import foreach_div_tensor_
 from .foreach_erf_ import foreach_erf_
+from .foreach_exp import foreach_exp
 from .foreach_exp_ import foreach_exp_
+from .foreach_expm1 import foreach_expm1
 from .foreach_expm1_ import foreach_expm1_
 from .foreach_floor_ import foreach_floor_
 from .foreach_lerp import (
@@ -195,6 +200,11 @@ from .foreach_mul_tensor_ import foreach_mul_tensor_
 from .foreach_neg_ import foreach_neg_
 from .foreach_pow_list import foreach_pow_list
 from .foreach_pow_list_ import foreach_pow_list_
+from .foreach_pow_scalar import (
+    foreach_pow_scalar,
+    foreach_pow_scalar_and_tensor,
+    foreach_pow_scalar_list,
+)
 from .foreach_pow_scalar_ import foreach_pow_scalar_
 from .foreach_pow_scalar_list_ import foreach_pow_scalar_list_
 from .foreach_reciprocal_ import foreach_reciprocal_
@@ -261,6 +271,7 @@ from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .inner import inner
+from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
 from .isfinite import isfinite
 from .isin import isin
@@ -385,7 +396,9 @@ from .resize import resize
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
 from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8
+from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
+from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .round_out import round_out
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scatter import scatter, scatter_
@@ -447,6 +460,7 @@ from .unsafe_index import unsafe_index
 from .unsafe_index_put import unsafe_index_put
 from .unsafe_masked_index import unsafe_masked_index
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
+from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d
 from .upsample_linear1d_backward import upsample_linear1d_backward
 from .upsample_nearest2d import upsample_nearest2d
@@ -493,6 +507,7 @@ __all__ = [
     "_trilinear_out",
     "_unique2",
     "_upsample_bicubic2d_aa",
+    "_upsample_bicubic2d_aa_backward",
     "_upsample_nearest_exact3d_backward",
     "absolute_",
     "acos_",
@@ -625,6 +640,7 @@ __all__ = [
     "foreach_addcmul_scalar_",
     "foreach_addcmul_scalar_list",
     "foreach_addcmul_scalar_list_",
+    "foreach_asin_",
     "foreach_atan_",
     "foreach_ceil",
     "foreach_clamp_max_scalar_list_",
@@ -638,9 +654,12 @@ __all__ = [
     "foreach_div_scalar_",
     "foreach_div_scalar_list",
     "foreach_div_scalar_list_",
+    "foreach_div_tensor",
     "foreach_div_tensor_",
     "foreach_erf_",
+    "foreach_exp",
     "foreach_exp_",
+    "foreach_expm1",
     "foreach_expm1_",
     "foreach_floor_",
     "foreach_lerp_list",
@@ -660,7 +679,10 @@ __all__ = [
     "foreach_neg_",
     "foreach_pow_list",
     "foreach_pow_list_",
+    "foreach_pow_scalar",
     "foreach_pow_scalar_",
+    "foreach_pow_scalar_and_tensor",
+    "foreach_pow_scalar_list",
     "foreach_pow_scalar_list_",
     "foreach_reciprocal_",
     "foreach_round",
@@ -738,6 +760,8 @@ __all__ = [
     "index_select",
     "index_select_backward",
     "inner",
+    "int_mm",
+    "int_mm_out",
     "inverse",
     "isfinite",
     "isin",

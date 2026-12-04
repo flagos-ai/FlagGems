@@ -40,6 +40,9 @@ class LinalgEigvalsBenchmark(base.Benchmark):
                 yield x,
 
 
+# The same test also covers the ``_linalg_eigvals`` operator id, whose CI
+# marker is ``underscore_linalg_eigvals`` (mirrors tests/test_linalg_eigvals.py).
+@pytest.mark.underscore_linalg_eigvals
 @pytest.mark.linalg_eigvals
 def test_linalg_eigvals():
     bench = LinalgEigvalsBenchmark(
