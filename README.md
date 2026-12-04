@@ -3,9 +3,10 @@
 This branch follows the FlagGems layout. Operator functions live in
 `src/flag_gems/ops`, backend-specific code in
 `src/flag_gems/runtime/backend`, accuracy tests in `tests`, benchmarks in
-`benchmark`, and paper data tools in `tools`. The demo contains the seven selected PointwiseDynamic forward operators
-in the paper: add, multiply, GELU, isclose, isinf, softplus, and binary
-cross entropy with logits. It pins operator sources to FlagGems master
+`benchmark`, and paper data tools in `tools`. The demo contains ten
+selected PointwiseDynamic forward operators: add, multiply, GELU, isclose,
+isinf, softplus, binary cross entropy with logits, masked_fill, ldexp,
+and isfinite. It pins operator sources to FlagGems master
 revision 09eccb25eda1b3426d0e8cca0e56b8b946e1466d.
 
 ## Hardware and compilers
@@ -114,21 +115,28 @@ Select the vendor environment described above. For example, on H100:
     bash tools/run_pointwise.sh h100 "$PWD/results/paper" "$(command -v python)"
 
 The output directory must be new. The script captures the device report,
-17 layout and accuracy tests, and 76 reference-checked operator/layout
-cases. H100 also records Jiterator for add and the nine-case rank and
+17 layout and accuracy tests, and 100 reference-checked operator/layout
+cases. On P800, each size and precision uses a separate benchmark process
+and records a separate JSONL file. The collector verifies each file
+before checking coverage of the full matrix. To reuse a compiled cache
+for the same device and compiler, set `FLAGGEMS_CACHE_DIR` and
+`TRITON_CACHE_DIR` before invoking the runner. H100 also records Jiterator
+for add and the nine-case rank and
 traversal experiment. Each JSONL ends with a count of cases and failures.
-Failed cases carry a reason and do not contribute measurements.
+Failed cases carry a reason, and the paper collector requires the
+entire measured suite to pass.
 
 The operator matrix uses square sides 1024, 2048, 4096, and 8192. It uses
 FP16 and FP32 except for unweighted, unreduced binary cross entropy with
-logits, which is evaluated in FP32. The FP16 master loss did not pass the
-preliminary accuracy comparison at the ordinary tolerance, so this demo
-exposes only the validated FP32 loss path. It uses the master scalar
+logits, which is evaluated in FP32. The loss uses the master scalar
 formula with a portable, compensated log1p. The portable isinf predicate
 implements the master check with an absolute value and an infinity
-comparison. The remaining selected operations follow their scalar
-definitions and operator schemas from master or the device-specific
-PointwiseDynamic forwards in the demo.
+comparison. The ldexp benchmark uses the master's floating-exponent
+path with exponents sampled from -4 to 4 and stored in the same floating
+dtype as the input. T-Head and Kunlunxin lower the same calculation
+with `exp(exponent * ln(2))`. The masked_fill benchmark uses a Boolean mask
+prepared before timing and a fill value of 0.25. The isfinite inputs
+include finite values, positive and negative infinity, and NaN.
 
 The baseline is the corresponding eager PyTorch call on each device, with
 identical input tensors and output allocation conventions. The isclose
@@ -136,8 +144,8 @@ comparison uses the same default tolerances and NaN-equality flag on both
 paths. This includes matching special values and deliberately nearby
 inputs. Timing uses the median of 101 accelerator events after 25 warmup
 calls. Effective bandwidth is logical bytes per event time, counting
-one byte for Boolean outputs and one logical read per result for the
-broadcast operand. The rank experiment calls generated add wrappers
+one byte for Boolean masks and outputs and one logical read per result
+for the broadcast operand. The rank experiment calls generated add wrappers
 with preallocated output and reports host submit time independently.
 It keeps element count and physical strides fixed across the mixed-rank
 sweep, and varies traversal in separate cases.
@@ -145,8 +153,10 @@ sweep, and varies traversal in separate cases.
 ## Rebuild the paper data
 
 The replayable timing, correctness, and provenance inputs are checked in
-under evidence. Only the selected operator matrix and the add layout,
-Jiterator, and rank measurements are included. Run the collector:
+under evidence. The collector generates the per-platform, per-operator
+speedup table for contiguous 8192-by-8192 inputs separately for each
+measured precision, along with the add layout, Jiterator, and rank
+results. Run the collector:
 
     python3 tools/collect_pointwise_paper.py evidence --out results/tables
 
@@ -164,5 +174,8 @@ the FlagGems upstream repository containing the fixed master commit:
       --ref 09eccb25eda1b3426d0e8cca0e56b8b946e1466d > results/master-audit.json
     cmp results/master-audit.json evidence/master-audit.json
 
-The correctness and timing records name the exact measured demo commit.
-The release only adds the collector and the evidence to that source.
+The correctness and timing records name the exact measured demo commit
+for each device, also listed in `evidence/source_revisions.json`. The
+T-Head and Kunlunxin measurements use the revision with their ldexp
+override. The other devices use the unchanged shared kernels from the
+earlier revision. Both measured source revisions are in the release history.

@@ -2,16 +2,20 @@
 
 import argparse
 import ast
+from itertools import cycle
 import json
 import math
 from pathlib import Path
+import re
 import statistics
 import sys
 from xml.etree import ElementTree
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'benchmark'))
-from pointwise_paper import OPERATORS, ADD_LAYOUTS, DTYPES, LOSS, PREDICATES, UNARY, UPSTREAM, case_matrix
+from pointwise_paper import (
+    ADD_LAYOUTS, DTYPES, LOSS, OPERATORS, UPSTREAM, Case, case_matrix, expected_logical_bytes,
+)
 
 CHIPS = {
     'h100': ('NVIDIA H100', 'nvidia', ('H100',)),
@@ -23,6 +27,7 @@ CHIPS = {
     'bw1100': ('Hygon BW1100', 'hygon', ('BW1100', 'BW1101')),
 }
 SIZES = (1024, 2048, 4096, 8192)
+SPEEDUP_SIDE = SIZES[-1]
 CASES = {(c.operator, c.layout, c.size, c.dtype)
          for c in case_matrix(SIZES, OPERATORS, DTYPES)}
 TIMER = {'name': 'torch accelerator events', 'cache': 'warm',
@@ -62,10 +67,8 @@ def read_run(path, chip):
 
 
 def timing_metrics(row):
-    op = row['operator']
-    itemsize = 4 if row['dtype'] == 'float32' else 2
-    input_bytes = itemsize * (1 if op in UNARY else 2)
-    expected = row['size'] ** 2 * (input_bytes + (1 if op in PREDICATES else itemsize))
+    case = Case(row['operator'], row['layout'], row['size'], row['dtype'])
+    expected = expected_logical_bytes(case)
     base, pwd = (float(row[k]) for k in ('baseline_ms', 'flaggems_ms'))
     if row['logical_bytes'] != expected or not all(
         math.isfinite(value) and value > 0 for value in (base, pwd)
@@ -81,27 +84,60 @@ def accuracy_evidence(path):
     ids = sorted(f'{case.attrib["classname"]}.{case.attrib["name"]}' for case in cases)
     if len(ids) != 17 or len(set(ids)) != len(ids):
         raise ValueError(f'{path}: expected 17 distinct accuracy tests')
-    return {'cases': len(cases), 'passed': sum(len(case) == 0 for case in cases),
-            'failed': sum(case.find('failure') is not None or case.find('error') is not None
-                          for case in cases),
-            'skipped': sum(case.find('skipped') is not None for case in cases),
+    failed = sum(case.find('failure') is not None or case.find('error') is not None
+                 for case in cases)
+    skipped = sum(case.find('skipped') is not None for case in cases)
+    if failed or skipped:
+        raise ValueError(f'{path}: {failed} failing and {skipped} skipped accuracy tests')
+    return {'cases': len(cases), 'passed': len(cases),
             'test_ids': ids}
+
+
+def operator_paths(folder):
+    full_run = folder / 'operators.jsonl'
+    return [full_run] if full_run.is_file() else sorted(folder.glob('operators-*.jsonl'))
 
 
 def load_chip(root, chip):
     folder = root / chip
-    env, rows = read_run(folder / 'operators.jsonl', chip)
-    keys = [(r['operator'], r['layout'], r['size'], r['dtype']) for r in rows]
-    if (env.get('upstream') != UPSTREAM or tuple(env['operators']) != OPERATORS
-            or len(keys) != len(CASES) or set(keys) != CASES
-            or env['planned_cases'] != len(CASES)):
-        raise ValueError(f'{folder}: incomplete or duplicate operator cases')
-    indexed = dict(zip(keys, rows))
-    passed = [timing_metrics(r)['speedup'] for r in rows if r['status'] == 'passed']
-    return env, accuracy_evidence(folder / 'accuracy.xml'), indexed, {
-        'planned': len(rows), 'passed': len(passed),
-        'geomean_speedup': statistics.geometric_mean(passed) if passed else None,
-    }
+    common = None
+    indexed = {}
+    inputs = []
+    for path in operator_paths(folder):
+        env, rows = read_run(path, chip)
+        sizes, dtypes = env.get('sizes'), env.get('dtypes')
+        if (not isinstance(sizes, list) or not sizes or len(sizes) != len(set(sizes))
+                or not set(sizes) <= set(SIZES) or not isinstance(dtypes, list)
+                or not dtypes or len(dtypes) != len(set(dtypes)) or not set(dtypes) <= set(DTYPES)):
+            raise ValueError(f'{path}: invalid declared sizes or precisions')
+        declared = {key for key in CASES if key[2] in sizes and key[3] in dtypes}
+        keys = [(r['operator'], r['layout'], r['size'], r['dtype']) for r in rows]
+        if (env.get('upstream') != UPSTREAM or tuple(env['operators']) != OPERATORS
+                or len(keys) != len(declared) or set(keys) != declared
+                or env['planned_cases'] != len(declared)):
+            raise ValueError(f'{path}: incomplete or duplicate declared operator cases')
+        overlap = indexed.keys() & declared
+        if overlap:
+            raise ValueError(f'{path}: operator cases overlap an earlier input: {sorted(overlap)}')
+        normalized = {key: value for key, value in env.items()
+                      if key not in {'sizes', 'dtypes', 'planned_cases'}}
+        if common is None:
+            common = normalized
+        elif normalized != common:
+            differences = sorted(key for key in normalized.keys() | common.keys()
+                                 if normalized.get(key) != common.get(key))
+            raise ValueError(f'{path}: operator input environment differs in {differences}')
+        failed = [key for key, row in zip(keys, rows)
+                  if row['status'] != 'passed' or row.get('jiterator', {}).get('status') == 'failed']
+        if failed:
+            raise ValueError(f'{path}: operator cases did not pass: {failed}')
+        for row in rows:
+            timing_metrics(row)
+        indexed.update(zip(keys, rows))
+        inputs.append({'path': path.name, 'sizes': sizes, 'dtypes': dtypes, 'cases': len(rows)})
+    if indexed.keys() != CASES:
+        raise ValueError(f'{folder}: incomplete operator matrix: have {len(indexed)}/{len(CASES)} cases')
+    return common, accuracy_evidence(folder / 'accuracy.xml'), indexed, inputs
 
 
 def load_rank(root):
@@ -120,6 +156,20 @@ def load_rank(root):
     return env, by_name
 
 
+def measured_revisions(evidence, runs):
+    revisions = {chip: env['source']['commit'] for chip, (env, _, _, _) in runs.items()}
+    if any(not isinstance(commit, str) or not re.fullmatch('[0-9a-f]{40}', commit)
+           for commit in revisions.values()):
+        raise ValueError('operator runs must record full Git commit hashes')
+    manifest = evidence / 'source_revisions.json'
+    if manifest.exists():
+        if json.loads(manifest.read_text()) != revisions:
+            raise ValueError(f'{manifest}: expected the exact measured device-to-commit map')
+    elif len(set(revisions.values())) != 1:
+        raise ValueError('mixed measured demo revisions require an explicit source_revisions.json')
+    return revisions
+
+
 def table(header, rows, columns):
     return ('\\begin{tabular}{@{}' + columns + '@{}}\n\\toprule\n' +
             ' & '.join(header) + r' \\' + '\n\\midrule\n' +
@@ -134,6 +184,10 @@ LABELS = {
 }
 NAMES = {op: op for op in OPERATORS} | {LOSS: 'BCE logits'}
 LAYOUT_NAMES = ('C/C', 'T/T', 'C/T', 'Row broadcast')
+SAMPLE_MACROS = {
+    'isclose': 'Isclose', 'isinf': 'Isinf', 'softplus': 'Softplus', LOSS: 'Bce',
+    'masked_fill': 'MaskedFill', 'ldexp': 'Ldexp', 'isfinite': 'Isfinite',
+}
 
 
 def fmt(values, key, places=0):
@@ -176,6 +230,35 @@ def callpath_rows(audit, runs):
         yield [label, kind, extent, implementation]
 
 
+def operator_speedup_rows(runs):
+    for op in OPERATORS:
+        for dtype in DTYPES:
+            key = (op, 'contiguous', SPEEDUP_SIDE, dtype)
+            if key in CASES:
+                yield {'operator': op, 'label': NAMES[op], 'dtype': dtype,
+                       'speedups': [timing_metrics(indexed[key])['speedup']
+                                    for _, _, indexed, _ in runs.values()]}
+
+
+def latex_operator(label):
+    return label.replace('_', r'\_')
+
+
+def speedup_cell(value):
+    rounded = f'{value:.2f}'
+    return f'\\textbf{{{rounded}}}' if float(rounded) > 1.0 else rounded
+
+
+def paired_speedup_rows(speedups_by_op, platform_count):
+    for op, by_dtype in speedups_by_op.items():
+        row = [latex_operator(NAMES[op])]
+        for column in range(platform_count):
+            values = [speedup_cell(by_dtype[dtype][column]) if dtype in by_dtype else '--'
+                      for dtype in DTYPES]
+            row.append(r'\,/\,'.join(values))
+        yield row
+
+
 def add_plot(values, label, style):
     coords = ' '.join(f'({i},{v})' for i, v in enumerate(values, 1) if v is not None)
     return f'\\addplot[{style}] coordinates {{{coords}}};\n\\addlegendentry{{{label}}}\n'
@@ -183,8 +266,18 @@ def add_plot(values, label, style):
 
 def plots(out, h100, ranks):
     colors = ['blue!77!black', 'orange!90!black', 'teal!80!black', 'violet!83!black',
-              'red!77!black', 'cyan!65!black', 'gray!83!black']
-    markers = ['*', 'square*', 'triangle*', 'diamond*', 'pentagon*', 'x', '+']
+              'red!77!black', 'cyan!65!black', 'gray!83!black', 'brown!85!black',
+              'magenta!75!black', 'green!60!black', 'black']
+    markers = ['*', 'square*', 'triangle*', 'diamond*', 'pentagon*', 'x', '+',
+               'o', 'asterisk', 'star', 'square']
+    h100_speedups = {(op, dtype, size): timing_metrics(row)['speedup']
+                     for (op, layout, size, dtype), row in h100.items()
+                     if layout == 'contiguous'}
+    ymin = min(.10, .8 * min(h100_speedups.values()))
+    ymax = max(18, 1.1 * max(h100_speedups.values()))
+    yticks = [2.0 ** exp for exp in range(math.ceil(math.log2(ymin)), math.ceil(math.log2(ymax)))
+              if .25 <= 2.0 ** exp < ymax]
+    ticks = ','.join(f'{value:g}' for value in yticks)
     opts = 'grid=major,tick label style={font=\\scriptsize},label style={font=\\scriptsize}'
     parts = ['\\begin{tikzpicture}\n']
     for i, dtype in enumerate(DTYPES):
@@ -194,18 +287,18 @@ def plots(out, h100, ranks):
         parts.append(f'\\begin{{semilogyaxis}}[{offset}{legend}{opts},'
                      'width=4.1cm,height=4.4cm,xmin=.8,xmax=4.2,'
                      'xtick={1,2,3,4},xticklabels={1K,2K,4K,8K},xlabel={Side},'
-                     'ytick={0.25,0.5,1,2,4,8,16},yticklabels={0.25,0.5,1,2,4,8,16},'
-                     f'ymin=.10,ymax=18,title={dtype.replace("float", "FP")},title style={{font=\\scriptsize}}]\n')
+                     f'ytick={{{ticks}}},yticklabels={{{ticks}}},'
+                     f'ymin={ymin:g},ymax={ymax:g},title={dtype.replace("float", "FP")},'
+                     'title style={font=\\scriptsize}]\n')
         parts.append('\\addplot[black!55,dashed,forget plot] coordinates {(.8,1) (4.2,1)};\n')
-        for name, color, mark in zip(OPERATORS, colors, markers):
-            if dtype != 'float32' and name == LOSS:
+        for name, color, mark in zip(OPERATORS, cycle(colors), cycle(markers)):
+            label = latex_operator(NAMES[name])
+            if (name, dtype, SPEEDUP_SIDE) not in h100_speedups:
                 if i == 0:
-                    parts.append(f'\\addlegendimage{{{color},mark={mark},thick}}\\addlegendentry{{BCE logits}}\n')
+                    parts.append(f'\\addlegendimage{{{color},mark={mark},thick}}\\addlegendentry{{{label}}}\n')
                 continue
-            points = [round(timing_metrics(h100[name, 'contiguous', size, dtype])['speedup'], 3)
-                      if h100[name, 'contiguous', size, dtype]['status'] == 'passed' else None
-                      for size in SIZES]
-            plot = add_plot(points, NAMES[name], f'{color},mark={mark},mark size=1.6pt,thick')
+            points = [f'{h100_speedups[name, dtype, size]:.6g}' for size in SIZES]
+            plot = add_plot(points, label, f'{color},mark={mark},mark size=1.6pt,thick')
             parts.append(plot if i == 0 else plot.split('\\addlegendentry')[0])
         parts.append('\\end{semilogyaxis}\n')
     parts.append('\\end{tikzpicture}\n')
@@ -241,43 +334,42 @@ def generate(evidence, out):
     if audit['revision'] != UPSTREAM:
         raise ValueError('source audit must match the pinned master revision')
     runs = {chip: load_chip(evidence, chip) for chip in CHIPS
-            if (evidence / chip / 'operators.jsonl').exists()}
+            if operator_paths(evidence / chip)}
     rank_env, rank = load_rank(evidence)
     h100_env, accuracy, h100, _ = runs['h100']
-    if (any(row['status'] != 'passed' for row in h100.values())
-            or rank_env['source'] != h100_env['source']):
+    if rank_env['source'] != h100_env['source']:
         raise ValueError('the H100 operator and rank evidence must come from the same verified source')
-    if any(run[0]['source'] != h100_env['source'] for run in runs.values()):
-        raise ValueError('all primary runs must use the same measured demo revision')
+    revisions = measured_revisions(evidence, runs)
+    for chip, (_, tests, _, _) in runs.items():
+        if tests['test_ids'] != accuracy['test_ids']:
+            raise ValueError(f'{chip}: expected the H100 accuracy test suite')
     policies = list(policy_rows(audit, runs))
     callpaths = list(callpath_rows(audit, runs))
-    vendor_rows = []
+    platforms = [CHIPS[chip][0] for chip in runs]
+    platform_speedups = list(operator_speedup_rows(runs))
+    speedups_by_op = {op: {row['dtype']: row['speedups'] for row in platform_speedups
+                           if row['operator'] == op}
+                      for op in OPERATORS}
+    vendor_rows = [
+        [platform, *(f'{statistics.geometric_mean(values[i] for values in speedups_by_op[op].values()):.2f}'
+                     for op in OPERATORS)]
+        for i, platform in enumerate(platforms)
+    ]
     cross_layout = []
-    samples = []
-    for chip, (_, label_accuracy, indexed, status) in runs.items():
-        label = CHIPS[chip][0]
-        row = [label, f"{label_accuracy['passed']}/{label_accuracy['cases']}",
-               f"{status['passed']}/{status['planned']}"]
-        for op in OPERATORS:
-            subset = [indexed[op, 'contiguous', 8192, dtype] for dtype in DTYPES
-                      if (op, 'contiguous', 8192, dtype) in indexed]
-            verified = all(r['status'] == 'passed' for r in subset)
-            row.append(f"{statistics.geometric_mean(timing_metrics(r)['speedup'] for r in subset):.2f}"
-                       if verified else '--')
-        vendor_rows.append(row)
+    for label, (_, _, indexed, _) in zip(platforms, runs.values()):
         data = [indexed['add', layout, 8192, 'float32'] for layout in ADD_LAYOUTS]
-        cross_layout.append([label, *(f"{timing_metrics(r)['pwd_gbps']:.0f}" if r['status'] == 'passed'
-                                      else '--' for r in data),
-                             fmt(timing_metrics(data[2]) if data[2]['status'] == 'passed' else {}, 'speedup', 2)])
+        cross_layout.append([label, *(fmt(timing_metrics(r), 'pwd_gbps') for r in data),
+                             fmt(timing_metrics(data[2]), 'speedup', 2)])
 
+    samples = {}
     for op in OPERATORS:
         parts = [NAMES[op]]
         for dtype in DTYPES:
-            row = h100.get((op, 'contiguous', 8192, dtype))
+            row = h100.get((op, 'contiguous', SPEEDUP_SIDE, dtype))
             parts += ['--', '--', '--'] if row is None else [
                 f"{row['baseline_ms'] * 1000:.1f}", f"{row['flaggems_ms'] * 1000:.1f}",
                 f"{timing_metrics(row)['speedup']:.2f}"]
-        samples.append(parts)
+        samples[op] = parts
 
     layouts = []
     for size in (1024, 8192):
@@ -304,14 +396,11 @@ def generate(evidence, out):
         'CpNumShared': sum(r[1] == 'shared' for r in callpaths),
         'CpNumFork': sum(r[1] == 'fork' for r in callpaths),
         'CpNumSubclass': sum(r[1] == 'extension' for r in callpaths),
-        'DemoCommit': h100_env['source']['commit'][:9],
-        'DemoDevices': len(runs), 'DemoCases': sum(r[3]['planned'] for r in runs.values()),
-        'DemoPassed': sum(r[3]['passed'] for r in runs.values()), 'DemoAccuracy': accuracy['passed'],
+        'DemoCommit': revisions['h100'][:9],
+        'DemoDevices': len(runs), 'DemoOperators': len(OPERATORS),
+        'DemoCases': len(CASES) * len(runs),
+        'DemoPassed': len(CASES) * len(runs), 'DemoAccuracy': accuracy['passed'],
         'DemoTorch': h100_env['torch'], 'DemoTriton': h100_env['triton'],
-        'IscloseFpHalf': samples[3][3], 'IscloseFpFull': samples[3][6],
-        'IsinfFpHalf': samples[4][3], 'IsinfFpFull': samples[4][6],
-        'SoftplusFpHalf': samples[5][3], 'SoftplusFpFull': samples[5][6],
-        'BceFpFull': samples[6][6],
         'MixedHalfBW': fmt(timing_metrics(fp16_add), 'pwd_gbps'),
         'MixedHalfSpeed': fmt(timing_metrics(fp16_add), 'speedup', 2),
         'BcastHalfBW': fmt(timing_metrics(fp16_bcast), 'pwd_gbps'),
@@ -328,6 +417,16 @@ def generate(evidence, out):
         'ReorderSwap': round(rank['mixed_swapped_iteration']['effective_gbps']),
         'ReorderColumn': round(rank['mixed_column_major_output']['effective_gbps']),
     }
+    if '810e' in revisions:
+        metrics['DemoTHeadCommit'] = revisions['810e'][:9]
+    if 'p800' in revisions:
+        metrics['DemoKunlunxinCommit'] = revisions['p800'][:9]
+    for op, macro in SAMPLE_MACROS.items():
+        if op not in samples:
+            continue
+        for suffix, speedup in zip(('FpHalf', 'FpFull'), samples[op][3::3]):
+            if speedup != '--':
+                metrics[macro + suffix] = speedup
     out.mkdir(parents=True, exist_ok=True)
     (out / 'macros.tex').write_text(''.join(f'\\newcommand{{\\{k}}}{{{v}}}\n' for k, v in metrics.items()))
     policy = table(['Backend', 'Max tile', 'Grid limit', 'Warps', r'\shortstack{Block\\ptr}',
@@ -335,18 +434,29 @@ def generate(evidence, out):
     (out / 'tab_pwd_policy.tex').write_text(r'\setlength{\tabcolsep}{4pt}' + '\n' + policy)
     (out / 'tab_callpath.tex').write_text(table(
         ['Backend', 'Source path', 'Lines', r'Demo \texttt{add}'], callpaths, 'llrl'))
-    (out / 'tab_vendors.tex').write_text(table(
-        ['Device', 'Tests', 'Timed', *NAMES.values()], vendor_rows, 'lrrrrrrrrr'))
+    (out / 'tab_vendors.tex').write_text(r'\setlength{\tabcolsep}{3pt}' + '\n' + table(
+        ['Device', *(latex_operator(NAMES[op]) for op in OPERATORS)],
+        vendor_rows, 'l' + 'r' * len(OPERATORS)))
+    (out / 'tab_platform_operator_speedups.tex').write_text(r'\setlength{\tabcolsep}{4pt}' + '\n' + table(
+        ['Operator', *(platform.split()[-1] for platform in platforms)],
+        paired_speedup_rows(speedups_by_op, len(platforms)), 'l' + 'r' * len(platforms)))
+    sample_rows = ([latex_operator(row[0]), *row[1:]] for row in samples.values())
     (out / 'tab_ops_selected.tex').write_text(r'\setlength{\tabcolsep}{3pt}' + '\n' + table(
         ['Operator', r'\shortstack{FP16\\ATen}', r'\shortstack{FP16\\PWD}', r'$\times$',
-         r'\shortstack{FP32\\ATen}', r'\shortstack{FP32\\PWD}', r'$\times$'], samples, 'lrrrrrr'))
+         r'\shortstack{FP32\\ATen}', r'\shortstack{FP32\\PWD}', r'$\times$'], sample_rows, 'lrrrrrr'))
     (out / 'tab_layout.tex').write_text(table(
         ['Side', 'View', 'Rank', 'GB/s', r'ATen $\times$'], layouts, 'llrrr'))
     (out / 'tab_xgpu.tex').write_text(r'\setlength{\tabcolsep}{3pt}' + '\n' + table(
         ['Device', 'C/C', 'T/T', 'C/T', 'Bcast', r'C/T $\times$'], cross_layout, 'lrrrrr'))
     plots(out, h100, rank)
-    summary = {'metrics': metrics, 'policies': policies, 'callpaths': callpaths, 'vendors': vendor_rows,
-               'h100': samples, 'layout': layouts, 'cross_layout': cross_layout}
+    summary = {
+        'metrics': metrics, 'policies': policies, 'callpaths': callpaths, 'vendors': vendor_rows,
+        'h100': list(samples.values()), 'layout': layouts, 'cross_layout': cross_layout,
+        'platforms': platforms, 'operators': [{'name': op, 'label': NAMES[op]} for op in OPERATORS],
+        'speedup_input_side': SPEEDUP_SIDE, 'platform_operator_speedups': platform_speedups,
+        'source_revisions': revisions,
+        'operator_inputs': {chip: inputs for chip, (_, _, _, inputs) in runs.items()},
+    }
     (out / 'selected-operator-data.json').write_text(json.dumps(summary, indent=2) + '\n')
 
 

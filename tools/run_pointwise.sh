@@ -29,8 +29,8 @@ if [[ "$chip" == h100 ]]; then
   bench_args+=(--jiterator)
 fi
 export FLAGGEMS_DEVICE_VENDOR="$vendor"
-export FLAGGEMS_CACHE_DIR="$out/cache/flaggems"
-export TRITON_CACHE_DIR="$out/cache/triton"
+export FLAGGEMS_CACHE_DIR="${FLAGGEMS_CACHE_DIR:-$out/cache/flaggems}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$out/cache/triton}"
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
 
 "${utility[@]}" > "$out/device.txt" 2>&1
@@ -50,16 +50,29 @@ fi
 status=0
 "${runner[@]}" -m pytest -q --disable-warnings tests --junitxml="$out/accuracy.xml" \
   > "$out/accuracy.log" 2>&1 || status=1
-"${runner[@]}" benchmark/pointwise_paper.py --expect-vendor "$vendor" \
-  --output "$out/operators.jsonl" "${bench_args[@]}" \
-  > "$out/operators.log" 2>&1 || status=1
+operator_run() {
+  local name=$1
+  shift
+  "${runner[@]}" benchmark/pointwise_paper.py --expect-vendor "$vendor" \
+    --output "$out/$name.jsonl" "$@" > "$out/$name.log" 2>&1 || status=1
+}
+if [[ "$chip" == p800 ]]; then
+  # Bound the lifetime of the XPU runtime and its compiled operators per process.
+  for size in 8192 4096 2048 1024; do
+    for dtype in float16 float32; do
+      operator_run "operators-$size-$dtype" --sizes "$size" --dtypes "$dtype"
+    done
+  done
+else
+  operator_run operators "${bench_args[@]}"
+fi
 if [[ "$chip" == h100 ]]; then
   "${runner[@]}" benchmark/pointwise_rank_paper.py --side-log2 12 \
     --output "$out/rank.jsonl" > "$out/rank.log" 2>&1 || status=1
 fi
 
 tail -5 "$out/accuracy.log"
-for artifact in "$out/operators.jsonl" "$out/rank.jsonl"; do
+for artifact in "$out"/operators*.jsonl "$out/rank.jsonl"; do
   if [[ -s "$artifact" ]]; then tail -1 "$artifact"; fi
 done
 exit "$status"
