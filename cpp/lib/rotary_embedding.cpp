@@ -153,9 +153,13 @@ void rotary_embedding_inplace(
 
   int64_t n_tokens = q.size(0);
   int64_t q_heads = q.size(1);
+  int64_t k_heads = k.size(1);
   int64_t head_dim = q.size(2);
 
   int64_t padded_head_dim = std::max(utils::next_power_of_2(head_dim), int64_t(16));
+  int64_t max_block_heads = std::min<int64_t>(8, std::max<int64_t>(1, 1024 / padded_head_dim));
+  int64_t block_q_heads = std::min(utils::next_power_of_2(q_heads), max_block_heads);
+  int64_t block_k_heads = std::min(utils::next_power_of_2(k_heads), max_block_heads);
 
   const TritonJITFunction& f = TritonJITFunction::get_instance(
       std::string(utils::get_flag_gems_src_path() / "deprecated" / "rotary_embedding.py"),
@@ -189,6 +193,8 @@ def apply_rotary_pos_emb_inplace_kernel(
     PADDED_HEAD_DIM: tl.constexpr,
     ROTARY_INTERLEAVED: tl.constexpr,
     MAX_POSITION_EMBEDDINGS: tl.constexpr,
+    BLOCK_Q_HEADS: tl.constexpr,
+    BLOCK_K_HEADS: tl.constexpr,
   ) */
   f(raw_stream,
     n_tokens,
@@ -217,7 +223,9 @@ def apply_rotary_pos_emb_inplace_kernel(
     head_dim,
     padded_head_dim,
     rotary_interleaved,
-    cos.size(0)  // max_seq_len
+    cos.size(0),  // max_seq_len
+    block_q_heads,
+    block_k_heads
   );
 
   // Reshape back to original shapes
