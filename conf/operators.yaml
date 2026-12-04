@@ -12266,7 +12266,6 @@ ops:
 - id: lift_backward
   description: Backward of lift. The operation is value-preserving, so the gradient passes through
     unchanged.
-  
   for:
   - lift
   labels:
