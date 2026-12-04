@@ -95,25 +95,35 @@ def _make_spectrum_input(shape, singular_values, seed=0):
     torch.manual_seed(seed)
     *batch_shape, m, n = shape
     k = min(m, n)
+    device = (
+        "cpu"
+        if flag_gems.vendor_name == "ascend" and utils.TO_CPU
+        else flag_gems.device
+    )
     left, _ = _reference_qr(
-        torch.randn((*batch_shape, m, m), dtype=torch.float32, device=flag_gems.device)
+        torch.randn((*batch_shape, m, m), dtype=torch.float32, device=device)
     )
     right, _ = _reference_qr(
-        torch.randn((*batch_shape, n, n), dtype=torch.float32, device=flag_gems.device)
+        torch.randn((*batch_shape, n, n), dtype=torch.float32, device=device)
     )
-    sigma = torch.zeros(shape, dtype=torch.float32, device=flag_gems.device)
-    diag = torch.as_tensor(
-        singular_values[:k], dtype=torch.float32, device=flag_gems.device
-    )
-    idx = torch.arange(k, device=flag_gems.device)
+    sigma = torch.zeros(shape, dtype=torch.float32, device=device)
+    diag = torch.as_tensor(singular_values[:k], dtype=torch.float32, device=device)
+    idx = torch.arange(k, device=device)
     sigma[..., idx, idx] = diag
-    return left @ sigma @ right.mH
+    return (left @ sigma @ right.mH).to(flag_gems.device)
 
 
 def _reconstruct(u, s, vh):
     # torch.linalg.svd returns (U, S, Vh) with A = U diag(S) Vh
     k = s.shape[-1]
     return u[..., :, :k] @ torch.diag_embed(s).to(u.dtype) @ vh[..., :k, :]
+
+
+def _observed_reconstruction(u, s, vh, reference, inp):
+    if flag_gems.vendor_name == "ascend" and reference.device.type == "cpu":
+        # The factor ABI is checked on the target before reconstruction.
+        return _reconstruct(u.cpu(), s.cpu(), vh.cpu())
+    return _for_comparison(_reconstruct(u, s, vh), reference, inp)
 
 
 def _assert_same_shape(actual, expected):
@@ -125,6 +135,8 @@ def _assert_same_shape(actual, expected):
 def _assert_orthonormal(actual, atol=2e-2):
     if actual.numel() == 0:
         return
+    if flag_gems.vendor_name == "ascend" and utils.TO_CPU:
+        actual = actual.cpu()
     k = actual.shape[-1]
     eye = torch.eye(k, dtype=actual.dtype, device=actual.device)
     gram = actual.mH @ actual
@@ -193,9 +205,9 @@ def test_linalg_svd_full_matrices(shape, dtype):
     utils.gems_assert_close(
         _for_comparison(res_s, ref_s, inp), ref_s, res_s.dtype, atol=SINGULAR_VALUE_ATOL
     )
-    reconstructed = _reconstruct(res_u, res_s, res_vh)
+    reconstructed = _observed_reconstruction(res_u, res_s, res_vh, ref_inp, inp)
     utils.gems_assert_close(
-        _for_comparison(reconstructed, ref_inp, inp),
+        reconstructed,
         ref_inp,
         reconstructed.dtype,
         atol=RECONSTRUCTION_ATOL,
@@ -220,9 +232,9 @@ def test_linalg_svd_reduced(shape, dtype):
     utils.gems_assert_close(
         _for_comparison(res_s, ref_s, inp), ref_s, res_s.dtype, atol=SINGULAR_VALUE_ATOL
     )
-    reconstructed = _reconstruct(res_u, res_s, res_vh)
+    reconstructed = _observed_reconstruction(res_u, res_s, res_vh, ref_inp, inp)
     utils.gems_assert_close(
-        _for_comparison(reconstructed, ref_inp, inp),
+        reconstructed,
         ref_inp,
         reconstructed.dtype,
         atol=RECONSTRUCTION_ATOL,
@@ -247,9 +259,9 @@ def test_linalg_svd_batched(shape, dtype):
     utils.gems_assert_close(
         _for_comparison(res_s, ref_s, inp), ref_s, res_s.dtype, atol=SINGULAR_VALUE_ATOL
     )
-    reconstructed = _reconstruct(res_u, res_s, res_vh)
+    reconstructed = _observed_reconstruction(res_u, res_s, res_vh, ref_inp, inp)
     utils.gems_assert_close(
-        _for_comparison(reconstructed, ref_inp, inp),
+        reconstructed,
         ref_inp,
         reconstructed.dtype,
         atol=RECONSTRUCTION_ATOL,
@@ -287,14 +299,52 @@ def test_linalg_svd_orthonormal(shape, dtype):
     utils.gems_assert_close(
         _for_comparison(res_s, ref_s, inp), ref_s, res_s.dtype, atol=SINGULAR_VALUE_ATOL
     )
-    reconstructed = _reconstruct(res_u, res_s, res_vh)
+    reconstructed = _observed_reconstruction(res_u, res_s, res_vh, ref_inp, inp)
     utils.gems_assert_close(
-        _for_comparison(reconstructed, ref_inp, inp),
+        reconstructed,
         ref_inp,
         reconstructed.dtype,
         atol=RECONSTRUCTION_ATOL,
     )
     _assert_orthonormal(res_vh.mH)
+
+
+@pytest.mark.linalg_svd
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend SVD coverage")
+@pytest.mark.parametrize("full_matrices", [False, True])
+@pytest.mark.parametrize("wide", [False, True])
+def test_linalg_svd_rank_deficient_view(full_matrices, wide):
+    cpu = torch.zeros((2, 10, 6), dtype=torch.float32)
+    cpu[:, 0, 0] = 3.0
+    cpu[:, 2, 2] = -1.0
+    source = cpu.to(flag_gems.device)
+    inp = source[:, ::2, ::2]
+    if wide:
+        inp = inp.mT
+    ref = inp.cpu().double()
+    expected = torch.linalg.svd(ref, full_matrices=full_matrices)
+    u, s, vh = flag_gems.linalg_svd(inp, full_matrices=full_matrices)
+    _assert_target_abi((u, s, vh), expected, inp)
+    utils.gems_assert_close(s.cpu(), expected.S, s.dtype)
+    utils.gems_assert_close(_reconstruct(u.cpu(), s.cpu(), vh.cpu()), ref, u.dtype)
+    utils.gems_assert_equal(source.cpu(), cpu)
+    _assert_orthonormal(u.cpu(), atol=1e-4)
+    _assert_orthonormal(vh.cpu().mT, atol=1e-4)
+
+
+@pytest.mark.linalg_svd
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend SVD coverage")
+def test_linalg_svd_singular_value_gradient():
+    cpu = torch.randn(
+        5, 3, dtype=torch.float32, generator=torch.Generator().manual_seed(7)
+    )
+    cpu.requires_grad_()
+    native = torch.linalg.svd(cpu, full_matrices=False)
+    (expected,) = torch.autograd.grad(native.S.sum(), cpu)
+    inp = cpu.detach().to(flag_gems.device).requires_grad_()
+    _, values, _ = flag_gems.linalg_svd(inp, full_matrices=False)
+    (actual,) = torch.autograd.grad(values.sum(), inp)
+    utils.gems_assert_close(actual.cpu(), expected, torch.float32)
 
 
 # ---------------------------------------------------------------------------
