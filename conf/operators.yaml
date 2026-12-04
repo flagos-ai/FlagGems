@@ -11191,7 +11191,6 @@ ops:
 - id: igammac_backward
   description: First-order autograd rule for igammac. Computes the gradient of the regularized upper
     incomplete gamma function with respect to the input.
-  
   for:
   - igammac
   labels:
