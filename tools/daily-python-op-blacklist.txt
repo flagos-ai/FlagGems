@@ -7,3 +7,9 @@ tests/test_cov.py # A100 CI requires 196608 bytes shared memory; hardware limit 
 # Run 46292991040: SparsePrivateUse1 failures persist on GPU 3 after fixing test registration leaks.
 tests/test_sparse_coo_tensor_unsafe.py # SparsePrivateUse1 dispatch key not supported by PyTorch native op.
 tests/test_sparse_coo_tensor_with_dims_and_tensors.py # SparsePrivateUse1 dispatch key not supported by PyTorch native op.
+# Daily scan 2026-11-30: vLLM FA3 C extension (torch.ops._vllm_fa3_C) not available in this environment.
+tests/deprecated/test_get_scheduler_metadata.py # vllm_fa3_C.get_scheduler_metadata not available; vLLM C ext missing on this runner.
+# Daily scan 2026-11-30: vLLM C extension (vllm._C) missing; vllm_fused_experts_impl cannot execute.
+tests/test_fused_experts_impl.py # vllm._C ops (silu_and_mul etc.) not compiled in this vLLM install.
+# Daily scan 2026-11-30: bfloat16 autograd through cuDNN RNN fails on H800 (CudnnRnnBackward0 bf16 unsupported).
+tests/test_cudnn_rnn_backward.py # _cudnn_rnn_backward bf16 path: autograd engine rejects tensors lacking grad_fn.

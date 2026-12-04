@@ -86,6 +86,7 @@ from ._foreach_log2 import _foreach_log2
 from ._foreach_log2_ import _foreach_log2_
 from ._foreach_log10 import _foreach_log10
 from ._foreach_log10_ import _foreach_log10_
+from ._foreach_max import _foreach_max
 from ._foreach_maximum__List import _foreach_maximum__List
 from ._foreach_maximum__Scalar import _foreach_maximum__Scalar
 from ._foreach_maximum__ScalarList import _foreach_maximum__ScalarList
@@ -108,6 +109,7 @@ from ._foreach_mul_ScalarList import _foreach_mul_ScalarList
 from ._foreach_mul_Tensor import _foreach_mul_Tensor
 from ._foreach_neg import _foreach_neg
 from ._foreach_neg_ import _foreach_neg_
+from ._foreach_norm import _foreach_norm
 from ._foreach_pow__List import _foreach_pow__List
 from ._foreach_pow__Scalar import _foreach_pow__Scalar
 from ._foreach_pow__ScalarList import _foreach_pow__ScalarList
@@ -115,9 +117,11 @@ from ._foreach_pow_ScalarAndTensor import _foreach_pow_ScalarAndTensor
 from ._foreach_reciprocal import _foreach_reciprocal
 from ._foreach_reciprocal_ import _foreach_reciprocal_
 from ._foreach_rsqrt import _foreach_rsqrt
+from ._foreach_rsqrt_ import _foreach_rsqrt_
 from ._foreach_sigmoid import _foreach_sigmoid
 from ._foreach_sigmoid_ import _foreach_sigmoid_
 from ._foreach_sign_ import _foreach_sign_
+from ._foreach_sin import _foreach_sin
 from ._foreach_sin_ import _foreach_sin_
 from ._foreach_sqrt import _foreach_sqrt
 from ._foreach_sqrt_ import _foreach_sqrt_
@@ -146,6 +150,7 @@ from .all import all, all_dim, all_dims
 from .amax import amax
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
+from .arccosh_ import arccosh_
 from .arctan2 import arctan2
 from .arctan2_ import arctan2_
 from .arctan_ import arctan_
@@ -163,6 +168,7 @@ from .channel_shuffle import channel_shuffle
 from .cholesky_inverse import cholesky_inverse
 from .choose_qparams_optimized import choose_qparams_optimized
 from .clip_ import clip_
+from .column_stack import column_stack
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
@@ -262,6 +268,7 @@ from .permute_copy import permute_copy
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantized_max_pool1d_out import quantized_max_pool1d_out
 from .rad2deg_ import rad2deg_
 from .rand import rand
 from .rand_like import rand_like
@@ -294,6 +301,7 @@ from .special_chebyshev_polynomial_w import special_chebyshev_polynomial_w
 from .special_erfcx import special_erfcx
 from .special_gammainc import special_gammainc
 from .special_hermite_polynomial_h import special_hermite_polynomial_h
+from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_modified_bessel_k0 import special_modified_bessel_k0
 from .special_modified_bessel_k0_out import special_modified_bessel_k0_out
 from .special_multigammaln import special_multigammaln
@@ -316,6 +324,7 @@ from .upsample_nearest3d_backward_grad_input import (
     upsample_nearest3d_backward_grad_input,
 )
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
+from .vander import vander
 from .var import var, var_correction, var_dim
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
@@ -394,6 +403,7 @@ __all__ = [
     "_foreach_log1p_",
     "_foreach_log2",
     "_foreach_log2_",
+    "_foreach_max",
     "_foreach_maximum__List",
     "_foreach_maximum__Scalar",
     "_foreach_maximum__ScalarList",
@@ -416,6 +426,7 @@ __all__ = [
     "_foreach_mul_Tensor",
     "_foreach_neg",
     "_foreach_neg_",
+    "_foreach_norm",
     "_foreach_pow__List",
     "_foreach_pow__Scalar",
     "_foreach_pow__ScalarList",
@@ -423,9 +434,11 @@ __all__ = [
     "_foreach_reciprocal",
     "_foreach_reciprocal_",
     "_foreach_rsqrt",
+    "_foreach_rsqrt_",
     "_foreach_sigmoid",
     "_foreach_sigmoid_",
     "_foreach_sign_",
+    "_foreach_sin",
     "_foreach_sin_",
     "_foreach_sqrt",
     "_foreach_sqrt_",
@@ -458,6 +471,7 @@ __all__ = [
     "any_dims",
     "arange",
     "arange_start",
+    "arccosh_",
     "arctan2",
     "arctan2_",
     "arctan_",
@@ -476,6 +490,7 @@ __all__ = [
     "cholesky_inverse",
     "choose_qparams_optimized",
     "clip_",
+    "column_stack",
     "constant_pad_nd",
     "conv1d",
     "conv2d",
@@ -600,6 +615,7 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantized_max_pool1d_out",
     "rad2deg_",
     "rand",
     "rand_like",
@@ -633,6 +649,7 @@ __all__ = [
     "special_erfcx",
     "special_gammainc",
     "special_hermite_polynomial_h",
+    "special_legendre_polynomial_p",
     "special_modified_bessel_k0",
     "special_modified_bessel_k0_out",
     "special_multigammaln",
@@ -655,6 +672,7 @@ __all__ = [
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
     "upsample_trilinear3d_backward",
+    "vander",
     "var",
     "var_correction",
     "var_dim",
@@ -665,9 +683,8 @@ __all__ = [
 
 if _HAS_TENSOR_DESCRIPTOR:
     from .linear import linear  # noqa: F401
-    from .w8a8_block_fp8_matmul import w8a8_block_fp8_matmul  # noqa: F401
 
-    __all__.extend(["linear", "w8a8_block_fp8_matmul"])
+    __all__.extend(["linear"])
 
 
 if get_device_capability(current_device())[0] >= 3:
@@ -743,6 +760,7 @@ if get_device_capability(current_device())[0] >= 3:
         from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
         from .baddbmm import baddbmm, baddbmm_out  # noqa: F401
         from .bmm import bmm, bmm_out  # noqa: F401
+        from .group_mm import group_mm  # noqa: F401
         from .mm import mm, mm_out  # noqa: F401
 
         __all__.extend(
@@ -755,6 +773,7 @@ if get_device_capability(current_device())[0] >= 3:
                 "baddbmm_out",
                 "bmm",
                 "bmm_out",
+                "group_mm",
                 "mm",
                 "mm_out",
             ]
