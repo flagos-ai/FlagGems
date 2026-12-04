@@ -21,6 +21,7 @@ and asymptotic expansions for large |x|.
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -346,8 +347,31 @@ def special_airy_ai_func(x):
     return result.to(x.dtype)
 
 
+class _SpecialAiryAi(torch.autograd.Function):
+    """ATen defines no derivative for special.airy_ai (its output carries no
+    grad_fn), so the backward contributes a zero gradient to the input."""
+
+    @staticmethod
+    def forward(ctx, A):
+        ctx.input_shape = A.shape
+        ctx.input_dtype = A.dtype
+        ctx.input_device = A.device
+        return special_airy_ai_func(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = torch.zeros(
+                ctx.input_shape, dtype=ctx.input_dtype, device=ctx.input_device
+            )
+        return (grad_A,)
+
+
 def special_airy_ai(A):
     logger.debug("GEMS SPECIAL_AIRY_AI")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _SpecialAiryAi.apply(A)
     return special_airy_ai_func(A)
 
 
