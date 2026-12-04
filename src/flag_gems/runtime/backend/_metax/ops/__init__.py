@@ -1,6 +1,7 @@
 from ._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
+from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .addmv_ import addmv_
@@ -21,10 +22,13 @@ from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
 from .convolution_double_backward import _convolution_double_backward
 from .cross_attention import cross_attention
+from .cumprod_backward import cumprod_backward
 from .dequantize import dequantize
+from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .exponential_ import exponential_
+from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
 from .fake_quantize_per_tensor_affine_cachemask_backward import (
     fake_quantize_per_tensor_affine_cachemask_backward,
 )
@@ -144,6 +148,7 @@ from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .full import full
 from .full_like import full_like
 from .gcd_ import gcd_
+from .greater_ import greater_
 from .greater_equal import greater_equal_
 from .grid_sampler_3d import grid_sampler_3d
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
@@ -152,6 +157,7 @@ from .gru import gru, gru_data
 from .gt_scalar_ import gt_scalar_
 from .gt_tensor_ import gt_tensor_
 from .hadamard_transform import hadamard_transform
+from .hash_tensor import hash_tensor
 from .histc import histc
 from .index import index
 from .index_put import index_put, index_put_
@@ -168,6 +174,7 @@ from .ldexp_ import ldexp_
 from .lgamma_ import lgamma, lgamma_
 from .lift_fresh import lift_fresh
 from .linalg_cholesky import linalg_cholesky
+from .linalg_inv_ex import linalg_inv_ex
 from .linalg_ldl_factor import ldl_factor
 from .linalg_ldl_factor_ex import ldl_factor_ex
 from .linalg_lstsq import linalg_lstsq
@@ -193,9 +200,11 @@ from .masked_scatter import masked_scatter, masked_scatter_, masked_scatter_impl
 from .masked_scatter_backward import masked_scatter_backward
 from .masked_select_backward import masked_select_backward
 from .matmul_bf16 import matmul_bf16
+from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .min import min, min_dim
+from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm, mm_out
 
 try:
@@ -215,6 +224,7 @@ from .mv import mv
 from .mvlgamma import mvlgamma
 from .mvlgamma_ import mvlgamma_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .nanquantile import nanquantile
 from .nansum import nansum, nansum_out
 from .new_ones import new_ones
 from .nonzero import nonzero
@@ -244,6 +254,7 @@ from .sigmoid import sigmoid
 from .silu import silu
 from .special_bessel_j0 import special_bessel_j0, special_bessel_j0_out
 from .special_bessel_y0 import special_bessel_y0
+from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_v import special_chebyshev_polynomial_v
 from .special_chebyshev_polynomial_w import (
@@ -253,11 +264,13 @@ from .special_chebyshev_polynomial_w import (
 from .special_gammainc import special_gammainc
 from .special_gammaln import special_gammaln
 from .special_gammaln_out import special_gammaln_out
+from .special_hermite_polynomial_h import special_hermite_polynomial_h
 from .special_hermite_polynomial_he import special_hermite_polynomial_he
 from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_multigammaln import special_multigammaln
 from .special_round import special_round
 from .special_round_out import special_round_out
+from .special_scaled_modified_bessel_k0 import special_scaled_modified_bessel_k0
 from .special_shifted_chebyshev_polynomial_w import (
     special_shifted_chebyshev_polynomial_w,
 )
@@ -266,12 +279,14 @@ from .tanh import tanh
 from .to_copy import to_copy
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 from .triangular_solve import triangular_solve, triangular_solve_out
+from .triplet_margin_loss import triplet_margin_loss
 from .unique import _unique2
 from .unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from .weight_int8pack_mm import weight_int8pack_mm
+from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zero import zero, zero_, zero_out
 from .zeros import zeros
 from .zeros_like import zeros_like
@@ -280,12 +295,15 @@ __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_conv_depthwise2d",
     "_convolution_double_backward",
+    "_embedding_bag",
+    "_embedding_bag_forward_only",
     "_nested_view_from_buffer_copy",
     "_scaled_dot_product_attention_math_for_mps",
     "_thnn_fused_lstm_cell_backward_impl",
     "_unique2",
     "_unsafe_masked_index_put_accumulate",
     "_upsample_nearest_exact2d_backward",
+    "adaptive_max_pool2d_backward",
     "adaptive_max_pool3d_backward",
     "addmm",
     "addmm_dtype",
@@ -312,10 +330,12 @@ __all__ = [
     "conv_transpose1d",
     "conv_transpose1d_output_size",
     "cross_attention",
+    "cumprod_backward",
     "dequantize",
     "erfinv",
     "erfinv_",
     "exponential_",
+    "fake_quantize_per_tensor_affine",
     "fake_quantize_per_tensor_affine_cachemask_backward",
     "flash_attention_backward",
     "float_power_tensor_scalar_",
@@ -434,6 +454,7 @@ __all__ = [
     "full",
     "full_like",
     "gcd_",
+    "greater_",
     "greater_equal_",
     "grid_sampler_3d",
     "group_norm",
@@ -443,6 +464,7 @@ __all__ = [
     "gt_scalar_",
     "gt_tensor_",
     "hadamard_transform",
+    "hash_tensor",
     "histc",
     "index",
     "index_put",
@@ -466,6 +488,7 @@ __all__ = [
     "lgamma_",
     "lift_fresh",
     "linalg_cholesky",
+    "linalg_inv_ex",
     "linalg_lstsq",
     "linalg_matrix_exp",
     "linalg_matrix_exp_out",
@@ -496,10 +519,12 @@ __all__ = [
     "masked_scatter_impl",
     "masked_select_backward",
     "matmul_bf16",
+    "matmul_bias_activation",
     "matmul_int8",
     "max_pool3d_with_indices_backward",
     "min",
     "min_dim",
+    "mixed_dtypes_linear",
     "mm",
     "mm_out",
     "mm_w8a8_int8",
@@ -514,6 +539,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "nanquantile",
     "nansum",
     "nansum_out",
     "new_ones",
@@ -546,6 +572,7 @@ __all__ = [
     "special_bessel_j0",
     "special_bessel_j0_out",
     "special_bessel_y0",
+    "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_v",
     "special_chebyshev_polynomial_w",
@@ -553,11 +580,13 @@ __all__ = [
     "special_gammainc",
     "special_gammaln",
     "special_gammaln_out",
+    "special_hermite_polynomial_h",
     "special_hermite_polynomial_he",
     "special_legendre_polynomial_p",
     "special_multigammaln",
     "special_round",
     "special_round_out",
+    "special_scaled_modified_bessel_k0",
     "special_shifted_chebyshev_polynomial_w",
     "standard_gamma_grad",
     "tanh",
@@ -565,9 +594,11 @@ __all__ = [
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
+    "triplet_margin_loss",
     "upsample_linear1d",
     "upsample_nearest2d",
     "weight_int8pack_mm",
+    "weight_norm_interface_backward",
     "zero",
     "zero_",
     "zero_out",

@@ -19,243 +19,177 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.conv_transpose1d import conv_transpose1d as default_conv_transpose1d
+from flag_gems.ops.conv_transpose1d import (
+    conv_transpose1d_output_size as conv_transpose1d_output_size,
+)
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(
+    f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
+)
 
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 
 
-def conv_transpose1d_output_size(
-    in_size, kernel_size, stride, padding, output_padding, dilation
-):
-    return (
-        (in_size - 1) * stride
-        - 2 * padding
-        + dilation * (kernel_size - 1)
-        + output_padding
-        + 1
-    )
-
-
-# ---------------------------------------------------------------------------
-# Kernel 1: FMA outer-product path (all dtypes; required for fp32 where the
-# MUSA tl.dot is numerically unsafe).  Residue-class decomposition:
-# outputs are split into s classes o = r + m*s; tap activity and input shift
-# are scalars per (k, r); input loads are contiguous in m.
-# ---------------------------------------------------------------------------
+@libentry()
 @triton.jit
-def conv_transpose1d_fma_kernel(
-    input_ptr,
-    weight_ptr,
-    bias_ptr,
-    output_ptr,
-    batch_size,
-    input_width,
-    out_width,
-    in_channels_per_group,
-    out_channels_per_group,
+def _ct1d_dot(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    o_ptr,
+    x_n,
+    x_c,
+    x_l,
+    w_ic,
+    w_oc,
+    w_k,
+    b_s,
+    icpg,
+    ocpg,
+    L_in,
+    L_out,
+    out_c,
     M_BLOCKS: tl.constexpr,
-    groups: tl.constexpr,
-    kernel_width: tl.constexpr,
-    stride_width: tl.constexpr,
-    padding_width: tl.constexpr,
-    dilation_width: tl.constexpr,
-    has_bias: tl.constexpr,
-    tf32_mode: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_OC: tl.constexpr,
-):
-    # Grid: dim0 = s * M_BLOCKS, dim1 = N * ocpg_blocks, dim2 = groups
-    pid0 = tl.program_id(0)
-    pid1 = tl.program_id(1)
-    pid_g = tl.program_id(2)
-
-    s = stride_width
-    ocpg = out_channels_per_group
-
-    r = pid0 // M_BLOCKS
-    mb = pid0 % M_BLOCKS
-    m = mb * BLOCK_M + tl.arange(0, BLOCK_M)
-
-    oc_blocks = tl.cdiv(ocpg, BLOCK_OC)
-    n = pid1 // oc_blocks
-    ocb = pid1 % oc_blocks
-    oc = ocb * BLOCK_OC + tl.arange(0, BLOCK_OC)
-
-    M_r = (out_width - r + s - 1) // s
-    m_valid = m < M_r
-
-    in_channels = in_channels_per_group * groups
-    out_channels = ocpg * groups
-
-    input_base = (
-        input_ptr + (n * in_channels + pid_g * in_channels_per_group) * input_width
-    )
-    weight_base = weight_ptr + (pid_g * in_channels_per_group) * (ocpg * kernel_width)
-
-    accum = tl.zeros((BLOCK_M, BLOCK_OC), dtype=tl.float32)
-
-    for k in range(0, kernel_width):
-        num = r + padding_width - k * dilation_width
-        active = (num % s) == 0
-        if active:
-            shift = num // s
-            i = m + shift
-            i_valid = m_valid & (i >= 0) & (i < input_width)
-            for ic in range(0, in_channels_per_group):
-                xv = tl.load(
-                    input_base + ic * input_width + i,
-                    mask=i_valid,
-                    other=0.0,
-                ).to(tl.float32)
-                wv = tl.load(
-                    weight_base + ic * (ocpg * kernel_width) + oc * kernel_width + k,
-                    mask=oc < ocpg,
-                    other=0.0,
-                ).to(tl.float32)
-                if tf32_mode:
-                    # Match torch_musa conv_transpose1d: operands truncated to
-                    # TF32 (zero the low 13 mantissa bits), fp32 accumulation.
-                    xv = ((xv.to(tl.int32, bitcast=True) >> 13) << 13).to(
-                        tl.float32, bitcast=True
-                    )
-                    wv = ((wv.to(tl.int32, bitcast=True) >> 13) << 13).to(
-                        tl.float32, bitcast=True
-                    )
-                accum += xv[:, None] * wv[None, :]
-
-    if has_bias:
-        bv = tl.load(
-            bias_ptr + pid_g * ocpg + oc,
-            mask=oc < ocpg,
-            other=0.0,
-        ).to(tl.float32)
-        accum += bv[None, :]
-
-    o = r + m * s
-    out_off = (
-        output_ptr
-        + (n * out_channels + pid_g * ocpg)[:, None] * out_width
-        + oc[None, :] * out_width
-        + o[:, None]
-    )
-    out_mask = (oc < ocpg)[None, :] & m_valid[:, None]
-    tl.store(out_off, accum, mask=out_mask)
-
-
-# ---------------------------------------------------------------------------
-# Kernel 2: fp16/bf16-native tl.dot path for large in_channels_per_group
-# (>= BLOCK_IC).  Same residue-class decomposition; each (k, ic-block) is one
-# fp16/bf16 MMA with fp32 accumulation.
-# ---------------------------------------------------------------------------
-@triton.jit
-def conv_transpose1d_dot_kernel(
-    input_ptr,
-    weight_ptr,
-    bias_ptr,
-    output_ptr,
-    batch_size,
-    input_width,
-    out_width,
-    in_channels_per_group,
-    out_channels_per_group,
-    M_BLOCKS: tl.constexpr,
-    groups: tl.constexpr,
-    kernel_width: tl.constexpr,
-    stride_width: tl.constexpr,
-    padding_width: tl.constexpr,
-    dilation_width: tl.constexpr,
-    has_bias: tl.constexpr,
-    tf32_to_fp16: tl.constexpr,
+    OC_BLOCKS: tl.constexpr,
+    K: tl.constexpr,
+    stride: tl.constexpr,
+    padding: tl.constexpr,
+    dilation: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_IC: tl.constexpr,
     BLOCK_OC: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
     pid1 = tl.program_id(1)
-    pid_g = tl.program_id(2)
-
-    s = stride_width
-    ocpg = out_channels_per_group
+    pg = tl.program_id(2)
 
     r = pid0 // M_BLOCKS
-    mb = pid0 % M_BLOCKS
-    m = mb * BLOCK_M + tl.arange(0, BLOCK_M)
+    m = (pid0 % M_BLOCKS) * BLOCK_M + tl.arange(0, BLOCK_M)
 
-    oc_blocks = tl.cdiv(ocpg, BLOCK_OC)
-    n = pid1 // oc_blocks
-    ocb = pid1 % oc_blocks
-    oc = ocb * BLOCK_OC + tl.arange(0, BLOCK_OC)
+    n = pid1 // OC_BLOCKS
+    oc = (pid1 % OC_BLOCKS) * BLOCK_OC + tl.arange(0, BLOCK_OC)
     ic = tl.arange(0, BLOCK_IC)
 
-    M_r = (out_width - r + s - 1) // s
-    m_valid = m < M_r
+    m_r = (L_out - r + stride - 1) // stride
+    m_valid = m < m_r
+    o_pos = r + m * stride
 
-    in_channels = in_channels_per_group * groups
-    out_channels = ocpg * groups
+    mco = oc < ocpg
+    x_base = x_ptr + n * x_n + pg * (icpg * x_c)
+    w_base = w_ptr + pg * (icpg * w_ic) + oc * w_oc
 
-    input_base = (
-        input_ptr + (n * in_channels + pid_g * in_channels_per_group) * input_width
-    )
-    weight_base = weight_ptr + (pid_g * in_channels_per_group) * (ocpg * kernel_width)
+    acc = tl.zeros((BLOCK_OC, BLOCK_M), dtype=tl.float32)
+    ic_blocks = (icpg + BLOCK_IC - 1) // BLOCK_IC
 
-    accum = tl.zeros((BLOCK_M, BLOCK_OC), dtype=tl.float32)
-
-    IC_BLOCKS = (in_channels_per_group + BLOCK_IC - 1) // BLOCK_IC
-    for k in range(0, kernel_width):
-        num = r + padding_width - k * dilation_width
-        active = (num % s) == 0
-        if active:
-            shift = num // s
-            i = m + shift
-            i_valid = m_valid & (i >= 0) & (i < input_width)
-            for icb in range(0, IC_BLOCKS):
-                ic_full = icb * BLOCK_IC + ic
-                xv = tl.load(
-                    input_base + ic_full[None, :] * input_width + i[:, None],
-                    mask=i_valid[:, None] & (ic_full < in_channels_per_group)[None, :],
+    for k in tl.static_range(0, K):
+        num = r + (padding - k * dilation)
+        if num % stride == 0:
+            i = m + num // stride
+            iv = m_valid & (i >= 0) & (i < L_in)
+            for icb in range(0, ic_blocks):
+                icf = icb * BLOCK_IC + ic
+                mico = icf < icpg
+                xt = tl.load(
+                    x_base + icf[:, None] * x_c + i[None, :] * x_l,
+                    mask=mico[:, None] & iv[None, :],
                     other=0.0,
                 )
-                wv = tl.load(
-                    weight_base
-                    + ic_full[:, None] * (ocpg * kernel_width)
-                    + oc[None, :] * kernel_width
-                    + k,
-                    mask=(ic_full < in_channels_per_group)[:, None]
-                    & (oc < ocpg)[None, :],
+                wt = tl.load(
+                    w_base[:, None] + icf[None, :] * w_ic + k * w_k,
+                    mask=mco[:, None] & mico[None, :],
                     other=0.0,
                 )
-                if tf32_to_fp16:
-                    # fp32 -> TF32 (zero low 13 mantissa bits) -> fp16 (exact
-                    # for the truncated values within fp16 range) -> fp16 MMA
-                    # with fp32 accumulation, matching torch_musa numerics.
-                    xv = ((xv.to(tl.int32, bitcast=True) >> 13) << 13).to(
-                        tl.float32, bitcast=True
-                    )
-                    wv = ((wv.to(tl.int32, bitcast=True) >> 13) << 13).to(
-                        tl.float32, bitcast=True
-                    )
-                    xv = xv.to(tl.float16)
-                    wv = wv.to(tl.float16)
-                accum += tl.dot(xv, wv, allow_tf32=False)
+                # Preserve FP32 inputs; narrowing them loses convolution accuracy.
+                acc += tl.dot(wt, xt, allow_tf32=False)
 
-    if has_bias:
-        bv = tl.load(
-            bias_ptr + pid_g * ocpg + oc,
-            mask=oc < ocpg,
-            other=0.0,
-        ).to(tl.float32)
-        accum += bv[None, :]
+    if HAS_BIAS:
+        bv = tl.load(b_ptr + (pg * ocpg + oc) * b_s, mask=mco, other=0.0).to(tl.float32)
+        acc += bv[:, None]
 
-    o = r + m * s
-    out_off = (
-        output_ptr
-        + (n * out_channels + pid_g * ocpg)[:, None] * out_width
-        + oc[None, :] * out_width
-        + o[:, None]
+    off = (n * out_c + pg * ocpg + oc)[:, None] * L_out + o_pos[None, :]
+    tl.store(
+        o_ptr + off,
+        acc.to(o_ptr.dtype.element_ty),
+        mask=mco[:, None] & m_valid[None, :],
     )
-    out_mask = (oc < ocpg)[None, :] & m_valid[:, None]
-    tl.store(out_off, accum, mask=out_mask)
+
+
+@libentry()
+@triton.jit
+def _ct1d_fma(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    o_ptr,
+    x_n,
+    x_c,
+    x_l,
+    w_ic,
+    w_oc,
+    w_k,
+    b_s,
+    icpg,
+    ocpg,
+    L_in,
+    L_out,
+    out_c,
+    M_BLOCKS: tl.constexpr,
+    OC_BLOCKS: tl.constexpr,
+    K: tl.constexpr,
+    stride: tl.constexpr,
+    padding: tl.constexpr,
+    dilation: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_OC: tl.constexpr,
+):
+    pid0 = tl.program_id(0)
+    pid1 = tl.program_id(1)
+    pg = tl.program_id(2)
+
+    r = pid0 // M_BLOCKS
+    m = (pid0 % M_BLOCKS) * BLOCK_M + tl.arange(0, BLOCK_M)
+
+    n = pid1 // OC_BLOCKS
+    oc = (pid1 % OC_BLOCKS) * BLOCK_OC + tl.arange(0, BLOCK_OC)
+
+    m_r = (L_out - r + stride - 1) // stride
+    m_valid = m < m_r
+    o_pos = r + m * stride
+
+    mco = oc < ocpg
+    x_base = x_ptr + n * x_n + pg * (icpg * x_c)
+    w_base = w_ptr + pg * (icpg * w_ic) + oc * w_oc
+
+    acc = tl.zeros((BLOCK_OC, BLOCK_M), dtype=tl.float32)
+
+    for k in tl.static_range(0, K):
+        num = r + (padding - k * dilation)
+        if num % stride == 0:
+            i = m + num // stride
+            iv = m_valid & (i >= 0) & (i < L_in)
+            for ci in range(0, icpg):
+                xv = tl.load(x_base + ci * x_c + i * x_l, mask=iv, other=0.0).to(
+                    tl.float32
+                )
+                wv = tl.load(w_base + ci * w_ic + k * w_k, mask=mco, other=0.0).to(
+                    tl.float32
+                )
+                acc += wv[:, None] * xv[None, :]
+
+    if HAS_BIAS:
+        bv = tl.load(b_ptr + (pg * ocpg + oc) * b_s, mask=mco, other=0.0).to(tl.float32)
+        acc += bv[:, None]
+
+    off = (n * out_c + pg * ocpg + oc)[:, None] * L_out + o_pos[None, :]
+    tl.store(
+        o_ptr + off,
+        acc.to(o_ptr.dtype.element_ty),
+        mask=mco[:, None] & m_valid[None, :],
+    )
 
 
 def conv_transpose1d(
@@ -270,154 +204,175 @@ def conv_transpose1d(
 ):
     logger.debug("GEMS_MTHREADS CONV_TRANSPOSE1D")
     if (
-        not isinstance(input, torch.Tensor)
-        or input.device.type != "musa"
+        input.device.type != "musa"
         or input.dtype not in _SUPPORTED_DTYPES
-        or (bias is not None and bias.dtype != input.dtype)
+        or weight.device != input.device
         or weight.dtype != input.dtype
+        or not input.is_contiguous()
+        or not weight.is_contiguous()
+        or input.numel() == 0
+        or weight.numel() == 0
+        or (
+            bias is not None
+            and (
+                bias.device != input.device
+                or bias.dtype != input.dtype
+                or bias.ndim != 1
+                or not bias.is_contiguous()
+            )
+        )
     ):
         return default_conv_transpose1d(
             input, weight, bias, stride, padding, output_padding, groups, dilation
         )
-    if isinstance(stride, (list, tuple)):
-        stride = stride[0]
-    if isinstance(padding, (list, tuple)):
-        padding = padding[0]
-    if isinstance(output_padding, (list, tuple)):
-        output_padding = output_padding[0]
-    if isinstance(dilation, (list, tuple)):
-        dilation = dilation[0]
+    if type(stride) is not int:
+        stride = int(stride[0])
+    if type(padding) is not int:
+        padding = int(padding[0])
+    if type(output_padding) is not int:
+        output_padding = int(output_padding[0])
+    if type(dilation) is not int:
+        dilation = int(dilation[0])
 
-    batch_size, in_channels, input_width = input.shape
-    in_channels_w, out_channels_per_group, kernel_width = weight.shape
+    if stride <= 0 or dilation <= 0 or padding < 0 or output_padding < 0:
+        return default_conv_transpose1d(
+            input, weight, bias, stride, padding, output_padding, groups, dilation
+        )
 
-    out_channels = out_channels_per_group * groups
-    out_width = (
-        (input_width - 1) * stride
-        - 2 * padding
-        + dilation * (kernel_width - 1)
-        + output_padding
-        + 1
-    )
-
-    input = input.contiguous()
-    weight = weight.contiguous()
-
-    out = torch.empty(
-        (batch_size, out_channels, out_width),
-        device=input.device,
-        dtype=input.dtype,
-    )
-
-    has_bias = bias is not None
-    if has_bias:
-        bias_ptr = bias
+    ndim = input.dim()
+    if ndim == 2:
+        input = input.unsqueeze(0)
+        unbatched = True
+    elif ndim == 3:
+        unbatched = False
     else:
-        bias_ptr = out  # unused when has_bias is False
+        raise RuntimeError(
+            "Expected 2D or 3D input for conv_transpose1d, got %dD" % (ndim,)
+        )
 
-    in_channels_per_group = in_channels // groups
+    N, C_in, L_in = input.shape
+    wsh = weight.shape
+    if len(wsh) != 3:
+        raise RuntimeError("Expected 3D weight for conv_transpose1d")
+    C_in_w, C_out_g, K = wsh
 
-    use_dot = (in_channels_per_group * kernel_width >= 32) and (
-        out_channels_per_group >= 32
+    if groups < 1:
+        raise RuntimeError(
+            "non-positive groups is not supported (groups=%d)" % (groups,)
+        )
+    if C_in % groups:
+        raise RuntimeError(
+            "in_channels %d is not divisible by groups %d" % (C_in, groups)
+        )
+    if C_in_w != C_in:
+        raise RuntimeError(
+            "weight in_channels %d does not match input channels %d" % (C_in_w, C_in)
+        )
+    C_out = C_out_g * groups
+    if bias is not None and bias.numel() != C_out:
+        raise RuntimeError(
+            "bias size %d does not match out_channels %d" % (bias.numel(), C_out)
+        )
+    if output_padding:
+        if output_padding >= stride and output_padding >= dilation:
+            raise RuntimeError(
+                "output_padding must be smaller than either stride or dilation"
+            )
+
+    L_out = conv_transpose1d_output_size(
+        L_in, K, stride, padding, output_padding, dilation
     )
+    if L_out <= 0:
+        raise RuntimeError("calculated output size %d is not positive" % (L_out,))
 
+    icpg = C_in // groups
+    use_dot = icpg >= 16 and C_out_g >= 32
+    # Channel-based tile sizes bound register use and avoid padded output lanes.
     if use_dot:
-        tf32_to_fp16 = input.dtype == torch.float32
-        if tf32_to_fp16:
-            # fp32: TF32-truncated operands are exactly representable in fp16,
-            # so fp16 MMA reproduces the torch_musa reference bitwise.
-            # BLOCK_M=32 is faster for narrower ocpg (probe: fp32 w0
-            # 0.054 -> 0.039ms at ocpg=64), BLOCK_M=64 for wider ocpg.
-            BLOCK_M = 32 if out_channels_per_group <= 64 else 64
-            BLOCK_IC = 16
-            BLOCK_OC = 32
-            num_warps = 2
-            num_stages = 3
-        elif (in_channels_per_group >= 32) and (out_channels_per_group >= 96):
-            # channel-heavy wide-oc workloads (e.g. 48x128 K=5 s=2);
-            # num_stages=2 pipelines the gather loads much better (probe:
-            # 0.091 vs 0.131ms at the default 3 stages).
-            BLOCK_M = 128
-            BLOCK_IC = 16
-            BLOCK_OC = 64
-            num_warps = 8
-            num_stages = 2
-        elif in_channels_per_group >= 32:
-            # channel-heavy narrow-oc workloads (e.g. 64x64 K=3)
-            BLOCK_M = 64
-            BLOCK_IC = 16
-            BLOCK_OC = 32
-            num_warps = 4
-            num_stages = 3
+        if C_out_g >= 96:
+            if icpg >= 32:
+                bm, bic, boc, nw, ns = 128, 16, 64, 8, 2
+            else:
+                bm, bic, boc, nw, ns = 128, 8, 32, 8, 3
         else:
-            # small-ic workloads (e.g. 24x96 K=7): IC=8 dots with 8 warps
-            # are fastest (probe: 0.059 vs 0.083ms at 4 warps)
-            BLOCK_M = 128
-            BLOCK_IC = 8
-            BLOCK_OC = 32
-            num_warps = 8
-            num_stages = 3
-        M_BLOCKS = triton.cdiv(triton.cdiv(out_width, stride), BLOCK_M)
-        grid = (
-            stride * M_BLOCKS,
-            batch_size * triton.cdiv(out_channels_per_group, BLOCK_OC),
-            groups,
-        )
-        conv_transpose1d_dot_kernel[grid](
-            input,
-            weight,
-            bias_ptr,
-            out,
-            batch_size,
-            input_width,
-            out_width,
-            in_channels_per_group,
-            out_channels_per_group,
-            M_BLOCKS=M_BLOCKS,
-            groups=groups,
-            kernel_width=kernel_width,
-            stride_width=stride,
-            padding_width=padding,
-            dilation_width=dilation,
-            has_bias=has_bias,
-            tf32_to_fp16=tf32_to_fp16,
-            BLOCK_M=BLOCK_M,
-            BLOCK_IC=BLOCK_IC,
-            BLOCK_OC=BLOCK_OC,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+            bm, bic, boc, nw, ns = 64, 16, 32, 4, 3
     else:
-        BLOCK_M = 128
-        # Small ocpg workloads waste half the OC lanes at BLOCK_OC=32;
-        # BLOCK_OC=16 measured 20-40% faster on w3/w4.
-        BLOCK_OC = 16 if out_channels_per_group <= 16 else 32
-        M_BLOCKS = triton.cdiv(triton.cdiv(out_width, stride), BLOCK_M)
-        grid = (
-            stride * M_BLOCKS,
-            batch_size * triton.cdiv(out_channels_per_group, BLOCK_OC),
-            groups,
-        )
-        conv_transpose1d_fma_kernel[grid](
-            input,
-            weight,
-            bias_ptr,
-            out,
-            batch_size,
-            input_width,
-            out_width,
-            in_channels_per_group,
-            out_channels_per_group,
-            M_BLOCKS=M_BLOCKS,
-            groups=groups,
-            kernel_width=kernel_width,
-            stride_width=stride,
-            padding_width=padding,
-            dilation_width=dilation,
-            has_bias=has_bias,
-            tf32_mode=(input.dtype == torch.float32),
-            BLOCK_M=BLOCK_M,
-            BLOCK_OC=BLOCK_OC,
-            num_warps=4,
-        )
+        bm, bic, boc, nw, ns = 128, 16, (16 if C_out_g <= 16 else 32), 4, 3
+
+    m_blocks = ((L_out + stride - 1) // stride + bm - 1) // bm
+    oc_blocks = (C_out_g + boc - 1) // boc
+    grid = (stride * m_blocks, N * oc_blocks, groups)
+
+    out = torch.empty((N, C_out, L_out), device=input.device, dtype=input.dtype)
+    sx = input.stride()
+    sw = weight.stride()
+    bs = 0 if bias is None else bias.stride(0)
+    bptr = out if bias is None else bias
+    has_bias = bias is not None
+
+    with torch_device_fn.device(input.device):
+        if use_dot:
+            _ct1d_dot[grid](
+                input,
+                weight,
+                bptr,
+                out,
+                sx[0],
+                sx[1],
+                sx[2],
+                sw[0],
+                sw[1],
+                sw[2],
+                bs,
+                icpg,
+                C_out_g,
+                L_in,
+                L_out,
+                C_out,
+                m_blocks,
+                oc_blocks,
+                K,
+                stride,
+                padding,
+                dilation,
+                has_bias,
+                bm,
+                bic,
+                boc,
+                num_warps=nw,
+                num_stages=ns,
+            )
+        else:
+            _ct1d_fma[grid](
+                input,
+                weight,
+                bptr,
+                out,
+                sx[0],
+                sx[1],
+                sx[2],
+                sw[0],
+                sw[1],
+                sw[2],
+                bs,
+                icpg,
+                C_out_g,
+                L_in,
+                L_out,
+                C_out,
+                m_blocks,
+                oc_blocks,
+                K,
+                stride,
+                padding,
+                dilation,
+                has_bias,
+                bm,
+                boc,
+                num_warps=nw,
+                num_stages=ns,
+            )
+
+    if unbatched:
+        return out.squeeze(0)
     return out
