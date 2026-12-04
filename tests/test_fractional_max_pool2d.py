@@ -99,3 +99,78 @@ def test_fractional_max_pool2d_backward(shape, kernel_size, output_size, dtype):
     )
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.fractional_max_pool2d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend backend regression"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,kernel_size,output_size",
+    [
+        ((2, 13, 9), (3, 2), (6, 4)),
+        ((2, 3, 7, 11), (2, 3), (1, 4)),
+        ((1, 3, 7, 11), (2, 2), (0, 4)),
+        ((0, 3, 7, 11), (2, 2), (3, 4)),
+    ],
+)
+def test_fractional_max_pool2d_ascend_strides(dtype, shape, kernel_size, output_size):
+    source = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(
+        *shape[:-2], shape[-1], shape[-2]
+    )
+    source = (source % 53).to(dtype).transpose(-1, -2)
+    batches = shape[0] if len(shape) == 4 else 1
+    samples = torch.empty((batches + 1, 2, shape[-3]), dtype=dtype)
+    samples[:, 0] = 0.86
+    samples[:, 1] = 0.19
+    samples = samples.transpose(1, 2)
+    aten = torch.ops.aten.fractional_max_pool2d.default
+    expected = aten(source, kernel_size, output_size, samples)
+    inp = source.transpose(-1, -2).to(flag_gems.device).transpose(-1, -2)
+    random_samples = samples.transpose(1, 2).to(flag_gems.device).transpose(1, 2)
+
+    actual = flag_gems.fractional_max_pool2d(
+        inp, kernel_size, output_size, _random_samples=random_samples
+    )
+    for result, ref in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), ref, rtol=0, atol=0)
+
+
+@pytest.mark.fractional_max_pool2d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend backend regression"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_fractional_max_pool2d_ascend_special_values(dtype, caplog):
+    source = torch.tensor(
+        [
+            [
+                [
+                    [float("-inf"), float("-inf"), 3, 3, float("nan"), 1],
+                    [float("-inf"), float("-inf"), 3, 2, 2, float("nan")],
+                ]
+            ]
+        ],
+        dtype=dtype,
+    )
+    samples = torch.zeros((1, 1, 2), dtype=dtype)
+    ref, ref_indices = torch.ops.aten.fractional_max_pool2d.default(
+        source, (2, 2), (1, 3), samples
+    )
+    inp = source.to(flag_gems.device)
+    random_samples = samples.to(flag_gems.device)
+    op = flag_gems.fractional_max_pool2d
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        output, indices = op(inp, 2, output_size=(1, 3), _random_samples=random_samples)
+    assert f"{utils.gems_log_prefix(op)} FRACTIONAL_MAX_POOL2D" in caplog.text
+    torch.testing.assert_close(output.cpu(), ref, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(indices.cpu(), ref_indices, rtol=0, atol=0)
+    values = op(
+        inp,
+        2,
+        output_ratio=(0.5, 0.5),
+        return_indices=False,
+        _random_samples=random_samples,
+    )
+    torch.testing.assert_close(values.cpu(), ref, rtol=0, atol=0, equal_nan=True)
