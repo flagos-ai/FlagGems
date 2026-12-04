@@ -195,6 +195,19 @@ def _launch_impl(x, y, out):
 
 def atan2(input, other):
     logger.debug("GEMS_KUNLUNXIN ATAN2")
+    # The fast single-pass poly kernel assumes equal-shape, equal-dtype float
+    # operands. Broadcast, mixed-dtype (e.g. fp16/fp32) and integer/bool inputs
+    # fall back to the generic pointwise_dynamic kernel in arctan2.py, which
+    # handles promotion and broadcasting. This deliberately gives up the fast
+    # kernel for those cases (correctness over speed).
+    if (
+        input.shape != other.shape
+        or input.dtype != other.dtype
+        or not input.dtype.is_floating_point
+    ):
+        from .arctan2 import _arctan2_kernel
+
+        return _arctan2_kernel(input, other)
     input = input.contiguous()
     other = other.contiguous()
     out = torch.empty_like(input)
@@ -209,6 +222,30 @@ def atan2_(input, other):
     # compute into a contiguous copy then write back, preserving in-place
     # semantics (mirror of arcsin_/acos_ wiring).
     logger.debug("GEMS_KUNLUNXIN ATAN2_")
+    # ATen rejects in-place atan2 on integer/bool inputs (the float result
+    # cannot be cast back into the output buffer); mirror that instead of
+    # silently truncating it in the kernel store. Mixed float dtypes are
+    # allowed by ATen (e.g. fp16.atan2_(fp32)) and keep the fast kernel.
+    if not input.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type "
+            f"{input.dtype}"
+        )
+    if input.shape != other.shape:
+        # ATen allows in-place broadcasting only when the broadcast result keeps
+        # the input's shape (the result must fit back into the input buffer).
+        # The linear fast kernel would read `other` past its storage otherwise,
+        # so route this case through the generic broadcasting kernel.
+        broadcast_shape = torch.broadcast_shapes(input.shape, other.shape)
+        if broadcast_shape != input.shape:
+            raise RuntimeError(
+                f"output with shape {list(input.shape)} doesn't match the "
+                f"broadcast shape {list(broadcast_shape)}"
+            )
+        from .arctan2 import _arctan2_kernel
+
+        _arctan2_kernel(input, other, out0=input)
+        return input
     xc = input.contiguous()
     yc = other.contiguous()
     _launch(xc, yc, xc)
@@ -219,6 +256,29 @@ def atan2_(input, other):
 
 def atan2_out(input, other, out):
     logger.debug("GEMS_KUNLUNXIN ATAN2_OUT")
+    if not out.dtype.is_floating_point:
+        raise RuntimeError("atan2 requires a floating-point output tensor")
+    if out.device != input.device or other.device != input.device:
+        raise RuntimeError("inputs and output must be on the same device")
+    # ATen resizes the out buffer to the broadcast result shape before running,
+    # so do it before the generic fallback (a wrongly shaped out combined with
+    # broadcast/mixed-dtype inputs must not be handed to the kernel as-is).
+    target_shape = (
+        input.shape
+        if input.shape == other.shape
+        else torch.broadcast_shapes(input.shape, other.shape)
+    )
+    if out.shape != target_shape:
+        out.resize_(target_shape)
+    if (
+        input.shape != other.shape
+        or input.dtype != other.dtype
+        or not input.dtype.is_floating_point
+    ):
+        from .arctan2 import _arctan2_kernel
+
+        _arctan2_kernel(input, other, out0=out)
+        return out
     input = input.contiguous()
     other = other.contiguous()
     if out.is_contiguous() and out.dtype == input.dtype and out.shape == input.shape:

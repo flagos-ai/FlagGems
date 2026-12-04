@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.atan2
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -75,6 +77,140 @@ def test_atan2_out_integer_rejects(shape, dtype):
         flag_gems.atan2_out(x, y, out=out)
 
 
+@pytest.mark.atan2_
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="Kunlunxin-specific in-place dtype guard")
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.SMALL_INT_DTYPES + utils.BOOL_TYPES)
+def test_atan2__integer_rejects(shape, dtype):
+    # ATen raises for in-place atan2 on integer/bool inputs; FlagGems mirrors
+    # that instead of silently truncating the float result in the store.
+    x = utils.make_reduction_input(shape, dtype)
+    y = utils.make_reduction_input(shape, dtype)
+    with pytest.raises(RuntimeError):
+        flag_gems.atan2_(x, y)
+
+
+@pytest.mark.atan2_out
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="Kunlunxin-specific broadcast fallback")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_atan2_out_broadcast(dtype):
+    # Broadcast operands take the generic pointwise_dynamic fallback (the fast
+    # kernel only accepts equal shapes); the out buffer carries the result.
+    x = torch.randn((3, 1), dtype=dtype, device=flag_gems.device)
+    y = torch.randn((1, 4), dtype=dtype, device=flag_gems.device)
+
+    ref_x = utils.to_reference(x, True)
+    ref_y = utils.to_reference(y, True)
+    ref_out_buf = torch.empty((3, 4), dtype=ref_x.dtype, device=ref_x.device)
+    ref_out = torch.ops.aten.atan2.out(ref_x, ref_y, out=ref_out_buf)
+
+    res_out_buf = torch.empty((3, 4), dtype=dtype, device=flag_gems.device)
+    res_out = flag_gems.atan2_out(x, y, out=res_out_buf)
+
+    assert res_out.shape == (3, 4)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.atan2_out
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="Kunlunxin-specific mixed-dtype fallback")
+def test_atan2_out_mixed_float_dtypes():
+    # Mixed fp16/fp32 operands promote to fp32, matching ATen; this is another
+    # generic-fallback case for atan2_out.
+    x = torch.randn(64, dtype=torch.float16, device=flag_gems.device)
+    y = torch.randn(64, dtype=torch.float32, device=flag_gems.device)
+
+    ref_out = torch.atan2(utils.to_reference(x, True), utils.to_reference(y, True))
+
+    res_out_buf = torch.empty(64, dtype=torch.float32, device=flag_gems.device)
+    res_out = flag_gems.atan2_out(x, y, out=res_out_buf)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.atan2_out
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific integer-input fallback"
+)
+@pytest.mark.parametrize("dtype", utils.SMALL_INT_DTYPES + utils.BOOL_TYPES)
+def test_atan2_out_integer_inputs(dtype):
+    # Integer/bool operands are promoted to float for a float out buffer (as in
+    # ATen); only the out-buffer dtype must be floating-point.
+    x = utils.make_reduction_input((64,), dtype)
+    y = utils.make_reduction_input((64,), dtype)
+
+    ref_out = torch.atan2(utils.to_reference(x, True), utils.to_reference(y, True))
+
+    out_dtype = utils.promoted_float_dtype(dtype, "atan2")
+    res_out_buf = torch.empty(64, dtype=out_dtype, device=flag_gems.device)
+    res_out = flag_gems.atan2_out(x, y, out=res_out_buf)
+
+    utils.gems_assert_close(res_out, ref_out, out_dtype)
+
+
+@pytest.mark.atan2_
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific in-place broadcast fallback"
+)
+def test_atan2__broadcast():
+    # In-place broadcasting is valid when the broadcast result keeps the input
+    # shape; atan2_ must not read `other` linearly past its storage.
+    x = torch.randn((3, 4), dtype=torch.float32, device=flag_gems.device)
+    y = torch.randn((1, 4), dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.atan2(utils.to_reference(x.clone()), utils.to_reference(y))
+
+    res_out = flag_gems.atan2_(x, y)
+
+    assert res_out is x
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.atan2_
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific in-place broadcast guard"
+)
+@pytest.mark.parametrize("shape_x,shape_y", [((1, 4), (3, 4)), ((2, 3), (3, 2))])
+def test_atan2__rejects_invalid_broadcast(shape_x, shape_y):
+    x = torch.randn(shape_x, dtype=torch.float32, device=flag_gems.device)
+    y = torch.randn(shape_y, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.atan2_(x, y)
+
+
+@pytest.mark.atan2_out
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="Kunlunxin-specific out= resize before broadcast"
+)
+def test_atan2_out_resizes_broadcast():
+    # A wrongly shaped out is resized to the broadcast result shape before the
+    # generic fallback runs.
+    x = torch.randn((3, 1), dtype=torch.float32, device=flag_gems.device)
+    y = torch.randn((1, 4), dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.atan2(utils.to_reference(x.clone()), utils.to_reference(y))
+
+    out = torch.empty(1, dtype=torch.float32, device=flag_gems.device)
+    res_out = flag_gems.atan2_out(x, y, out=out)
+
+    assert res_out.shape == (3, 4)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.atan2_out
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason="Kunlunxin-specific out= resize before mixed-dtype fallback",
+)
+def test_atan2_out_resizes_mixed_dtypes():
+    x = torch.randn(8, dtype=torch.float16, device=flag_gems.device)
+    y = torch.randn(8, dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.atan2(utils.to_reference(x, True), utils.to_reference(y, True))
+
+    out = torch.empty(1, dtype=torch.float32, device=flag_gems.device)
+    res_out = flag_gems.atan2_out(x, y, out=out)
+
+    assert res_out.shape == (8,)
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+=======
 # ---------------------------------------------------------------------------
 # Domain-matrix additions: value-range coverage ([0,1], [-1,0], full domain and
 # the quadrant mix) crossed with shapes and dtypes.

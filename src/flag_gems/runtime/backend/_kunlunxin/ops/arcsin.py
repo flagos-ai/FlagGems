@@ -169,9 +169,16 @@ def arcsin(x, *, out=None):
     logger.debug("GEMS_KUNLUNXIN ARCSIN")
     xc = x.contiguous()
     if out is None:
-        out = torch.empty_like(xc)
+        dtype = xc.dtype if xc.dtype.is_floating_point else torch.get_default_dtype()
+        out = torch.empty_like(xc, dtype=dtype)
         _launch(xc, out)
         return out
+    if not out.dtype.is_floating_point:
+        raise RuntimeError("arcsin requires a floating-point output tensor")
+    if out.device != x.device:
+        raise RuntimeError("input and output must be on the same device")
+    if out.shape != x.shape:
+        out.resize_(x.shape)
     oc = out.contiguous()
     _launch(xc, oc)
     if oc.data_ptr() != out.data_ptr():
@@ -181,6 +188,13 @@ def arcsin(x, *, out=None):
 
 def arcsin_(x):
     logger.debug("GEMS_KUNLUNXIN ARCSIN_")
+    # ATen rejects in-place arcsin on integer/bool inputs (the float result
+    # cannot be cast back into the output buffer); mirror that instead of
+    # silently truncating it in the kernel store.
+    if not x.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{x.dtype}"
+        )
     xc = x.contiguous()
     _launch(xc, xc)
     if xc.data_ptr() != x.data_ptr():
