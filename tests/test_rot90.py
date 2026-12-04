@@ -47,3 +47,109 @@ def test_rot90(shape, dtype, k):
     res_out = flag_gems.rot90(inp, k, [0, 1])
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.rot90_backward
+@pytest.mark.parametrize("shape", ROT90_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("k", ROT90_K_VALUES)
+def test_rot90_backward(shape, dtype, k):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    out_shape = shape if k % 2 == 0 else (shape[1], shape[0], *shape[2:])
+    grad = torch.randn(out_shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    ref_out = torch.rot90(ref_inp, k, [0, 1])
+    res_out = flag_gems.rot90(res_inp, k, [0, 1])
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
+    direct_grad = flag_gems.rot90_backward(grad, k, [0, 1])
+
+    utils.gems_assert_equal(res_grad, ref_grad)
+    utils.gems_assert_equal(direct_grad, ref_grad)
+
+
+@pytest.mark.rot90_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_rot90_backward_registered_dispatch(dtype):
+    inp = torch.randn((7, 11), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    grad = torch.randn((11, 7), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.rot90(ref_inp, 1, [0, 1]), ref_inp, utils.to_reference(grad)
+    )
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["rot90"])
+        out = torch.rot90(inp, 1, [0, 1])
+        assert "Rot90AutogradFunction" in type(out.grad_fn).__name__
+        (res_grad,) = torch.autograd.grad(out, inp, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.rot90_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_rot90_backward_noncontiguous(dtype):
+    inp = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn((7, 5), dtype=dtype, device=flag_gems.device).t()
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    (ref_grad,) = torch.autograd.grad(
+        torch.rot90(ref_inp, 1, [0, 1]), ref_inp, utils.to_reference(grad)
+    )
+    (res_grad,) = torch.autograd.grad(
+        flag_gems.rot90(res_inp, 1, [0, 1]), res_inp, grad
+    )
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.rot90_backward
+@pytest.mark.parametrize("shape,dims", [((3, 5, 7), (-1, 0)), ((257, 289), (0, 1))])
+@pytest.mark.parametrize("k", [1, 3])
+def test_rot90_backward_nondefault_axes_and_partial_tiles(shape, dims, k):
+    inp = torch.randn(shape, device=flag_gems.device, requires_grad=True)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    expected = torch.rot90(ref_inp, k, dims)
+    output = flag_gems.rot90(inp, k, dims)
+    utils.gems_assert_equal(output, expected)
+
+    grad = torch.randn(expected.shape, device=flag_gems.device)
+    (ref_grad,) = torch.autograd.grad(expected, ref_inp, utils.to_reference(grad))
+    (result,) = torch.autograd.grad(output, inp, grad)
+    utils.gems_assert_equal(result, ref_grad)
+
+
+@pytest.mark.rot90_backward
+@pytest.mark.parametrize("transposed", [False, True])
+def test_rot90_backward_single_kernel(transposed):
+    from torch.profiler import ProfilerActivity, profile
+
+    inp = torch.randn(
+        (64, 96), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    )
+    if transposed:
+        grad = torch.randn((64, 96), dtype=torch.float32, device=flag_gems.device).t()
+    else:
+        grad = torch.randn((96, 64), dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.rot90(inp, 1, [0, 1])
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        torch.autograd.grad(out, inp, grad)
+        flag_gems.runtime.torch_device_fn.synchronize()
+
+    launches = [
+        (event.key, event.count)
+        for event in prof.key_averages()
+        if event.device_time_total > 0
+    ]
+    kernels = [item for item in launches if "rot90" in item[0].lower()]
+    assert len(kernels) == 1 and kernels[0][1] == 1, launches
+    assert sum(count for _, count in launches) == 1, launches
