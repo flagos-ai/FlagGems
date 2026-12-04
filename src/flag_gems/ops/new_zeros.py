@@ -40,6 +40,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clone import _is_fake_or_meta
+from flag_gems.ops.fill import _fill_scalar_
+from flag_gems.runtime import device as runtime_device
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+
 logger = logging.getLogger(__name__)
 
 # 8192 bytes per program: 128 threads (4 warps) issue 64 B each, i.e. four
@@ -60,13 +66,13 @@ def _zero_bytes(p, N, BLOCK: tl.constexpr):
     tl.store(p + offs, tl.zeros([BLOCK], tl.uint8), mask=offs < N)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["N", "SHAPE", "STRIDES"])
 def _zero_strided(
     p,
     N,
     NDIM: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
+    SHAPE,
+    STRIDES,
     BLOCK: tl.constexpr,
 ):
     """Zero the ``N`` logical elements of an arbitrary strided view of ``p``.
@@ -95,7 +101,7 @@ def _as_size(size):
     ``torch.empty`` so that the native TypeError / RuntimeError surfaces.
     """
     if isinstance(size, torch.Size):
-        return tuple(int(e) for e in size)
+        return tuple(size)
     if isinstance(size, (list, tuple)):
         out = []
         for e in size:
@@ -123,7 +129,7 @@ def _empty(size_t, dtype, layout, device, pin_memory):
 
 
 def _fill_contiguous(buf):
-    flat = buf.reshape(-1)
+    flat = buf.view(-1)
     byte_view = flat.view(torch.uint8)
     n = byte_view.numel()
     grid = (triton.cdiv(n, _BLOCK_BYTES),)
@@ -152,10 +158,39 @@ def _fill_strided(buf):
     )
 
 
+def _fill_lazy_view(buf):
+    # Drop the view flags without allocating and fill the physical signs that
+    # make the original view read logical +0.
+    negative = buf.is_neg()
+    conjugate = buf.is_conj()
+    storage_view = buf._neg_view() if negative else buf
+    storage_view = storage_view.conj() if conjugate else storage_view
+    if storage_view.is_complex():
+        _fill_scalar_(storage_view.real, -0.0 if negative else 0.0)
+        _fill_scalar_(storage_view.imag, -0.0 if negative != conjugate else 0.0)
+    else:
+        _fill_scalar_(storage_view, -0.0)
+
+
 def _fill_device(buf):
-    """Zero ``buf`` with Triton kernels (device memory or UVA-mapped pinned)."""
     if buf.is_contiguous():
-        _fill_contiguous(buf)
+        if buf.is_neg() or buf.is_conj():
+            _fill_lazy_view(buf)
+        else:
+            _fill_contiguous(buf)
+        return
+
+    overlap = has_internal_overlapping(buf)
+    if overlap is MemOverlap.Yes:
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to "
+            "tensor refers to a single memory location"
+        )
+    if buf.is_neg() or buf.is_conj():
+        _fill_lazy_view(buf)
+    elif overlap is MemOverlap.No:
+        # A non-overlapping dense view covers a single flat storage span.
+        _fill_contiguous(buf.as_strided((buf.numel(),), (1,)))
     else:
         _fill_strided(buf)
 
@@ -164,18 +199,22 @@ def _fill_any(t):
     """Zero one dense strided buffer ``t`` (device or UVA-mapped pinned)."""
     if t.numel() == 0 or t.device.type == "meta":
         return
-    if t.device.type == "cuda" or t.is_pinned():
+    if t.device.type == runtime_device.name:
+        with torch_device_fn.device(t.device):
+            _fill_device(t)
+    elif t.is_pinned():
         _fill_device(t)
+        torch_device_fn.synchronize()
     else:
-        # Pageable host storage cannot be addressed by a CUDA kernel.  The
-        # zeros are still produced by the device kernel; this is only the
-        # transport of an already-computed zero buffer into the host result.
-        scratch = torch.empty(tuple(t.shape), dtype=t.dtype, device="cuda")
+        # Transport initialized data to pageable host storage.
+        scratch = torch.empty(t.shape, dtype=t.dtype, device=runtime_device.name)
         _fill_device(scratch)
         t.copy_(scratch)
 
 
 def _zero_buffer(buf):
+    if _is_fake_or_meta(buf):
+        return
     if buf.layout == torch.sparse_csr or buf.layout == torch.sparse_csc:
         # Sparse compressed factories materialise a structural pointer buffer
         # with nrows+1 / ncols+1 entries.  ``torch.empty`` leaves it
@@ -194,10 +233,37 @@ def _zero_buffer(buf):
     _fill_any(buf)
 
 
+def _prepare_out(out, size):
+    if out.layout == torch.sparse_coo:
+        # Check sparse/dense dimension changes before dropping any entries.
+        out.sparse_resize_(size, len(size), 0)
+        out.sparse_resize_and_clear_(size, len(size), 0)
+        return False
+    if out.layout in (torch.sparse_csr, torch.sparse_csc):
+        if out._nnz():
+            raise RuntimeError(
+                "torch.copy_: only sparse compressed tensors with the same "
+                "number of specified elements are supported."
+            )
+    elif out.layout != torch.strided:
+        raise RuntimeError(f"new_zeros.out does not support layout {out.layout}")
+    if tuple(out.shape) != size:
+        out.resize_(size)
+    return True
+
+
+def _new_zeros_out_impl(out, size, fill=_zero_buffer):
+    if _prepare_out(out, _as_size(size)):
+        fill(out)
+    return out
+
+
 def new_zeros(
     self, size, *, dtype=None, layout=None, device=None, pin_memory=None, out=None
 ):
     logger.debug("GEMS NEW_ZEROS")
+    if out is not None:
+        return _new_zeros_out_impl(out, size)
     size_t = _as_size(size)
 
     if dtype is None:
@@ -212,13 +278,7 @@ def new_zeros(
         except Exception:  # noqa: BLE001 - sparse/meta sources have no pin state
             pin_memory = False
 
-    if out is None:
-        buf = _empty(size_t, dtype, layout, device, pin_memory)
-    else:
-        buf = out
-        if tuple(buf.shape) != size_t:
-            buf = buf.resize_(size_t)
-
+    buf = _empty(size_t, dtype, layout, device, pin_memory)
     _zero_buffer(buf)
     return buf
 
