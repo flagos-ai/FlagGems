@@ -404,7 +404,6 @@ def nanmedian_tie_case(dtype, strided, dim):
     assert_tree(actual_grad, expected_grad)
 
 
-@pytest.mark.nanmedian
 @pytest.mark.nanmedian_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
@@ -414,7 +413,6 @@ def test_backward(dtype, shape, strided, variant):
     check_case("nanmedian_backward", dtype, shape, strided, variant)
 
 
-@pytest.mark.nanmedian
 @pytest.mark.nanmedian_backward
 @pytest.mark.parametrize("dispatch,record", [(True, False), (False, True)])
 def test_dispatch_and_compute(dispatch, record):
@@ -425,20 +423,17 @@ def test_dispatch_and_compute(dispatch, record):
     )
 
 
-@pytest.mark.nanmedian
 @pytest.mark.nanmedian_backward
 @pytest.mark.parametrize("hooks", [False, True])
 def test_saved_hooks_and_fresh_data(hooks):
     check_saved_hooks_and_fresh_data("nanmedian_backward", hooks)
 
 
-@pytest.mark.nanmedian
 @pytest.mark.nanmedian_backward
 def test_nondefault_stream():
     check_stream("nanmedian_backward")
 
 
-@pytest.mark.nanmedian
 @pytest.mark.nanmedian_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("strided", [False, True])
@@ -447,7 +442,6 @@ def test_overload_tie_gradient(dtype, strided, dim):
     nanmedian_tie_case(dtype, strided, dim)
 
 
-@pytest.mark.nanmedian
 @pytest.mark.nanmedian_backward
 @pytest.mark.parametrize(
     "values", [[float("nan")] * 4, [1.0, 2.0, 3.0], [float("inf")] * 3]
