@@ -459,6 +459,15 @@ def test_multilabel_margin_loss_forward_backward(shape, reduction):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
     """Cover every dtype against the device's native autograd formula."""
+    if flag_gems.vendor_name == "enflame" and dtype in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        pytest.skip(
+            "reference leg unavailable: aten::multilabel_margin_loss_forward is "
+            "not implemented for Half/BFloat16 on the enflame backend, so the "
+            "device autograd formula cannot produce a reference gradient"
+        )
     shape = (3, 17)
     values = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     target = _make_target(shape, "middle", flag_gems.device)
