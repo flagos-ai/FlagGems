@@ -31,6 +31,7 @@ from .accuracy_utils import (
 from .conftest import TO_CPU
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+IS_ASCEND = flag_gems.vendor_name == "ascend"
 
 # (batch, input_size, hidden_size)
 SHAPES = (
@@ -149,7 +150,7 @@ def test_accuracy_rnn_relu_cell_zero_sized(batch, input_size, hidden_size):
     if res_out.numel():
         # An empty reduction leaves only the biases, so the result is still
         # well defined and must match the reference.
-        if IS_KUNLUNXIN and input_size == 0:
+        if (IS_KUNLUNXIN or IS_ASCEND) and input_size == 0:
             ref_out = _reference(
                 to_reference(input, True).cpu(),
                 to_reference(hx, True).cpu(),
@@ -221,6 +222,10 @@ def test_accuracy_rnn_relu_cell_invalid_input():
 
 
 @pytest.mark.rnn_relu_cell
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceNormal does not support complex64; tensor creation fails before flag_gems is reached",
+)
 def test_accuracy_rnn_relu_cell_complex_rejected():
     """Complex input is rejected, as it is by ATen."""
     batch, input_size, hidden_size = 4, 8, 8

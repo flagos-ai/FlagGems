@@ -286,6 +286,7 @@ def test__logcumsumexp_complex_special_values(data):
 
     ref_out = torch.ops.aten._logcumsumexp(ref_inp, 0)
     res_out = flag_gems._logcumsumexp(inp, 0)
+    res_out, ref_out = _complex_observation(res_out, ref_out, inp)
 
     utils.gems_assert_close(res_out, ref_out, torch.complex64, equal_nan=True)
     if flag_gems.vendor_name == "enflame":
@@ -424,6 +425,14 @@ def test__logcumsumexp_out_rejects_mismatched_dtype():
     # The reference must stay on the input's device: ATen's CUDA kernel rejects
     # a mismatched dtype, while the CPU kernel silently accepts it (measured),
     # so normalizing the reference to CPU would assert the wrong contract.
+    if flag_gems.vendor_name == "enflame":
+        # enflame: torch_gcu's topsaten `_logcumsumexp` entry silently accepts a
+        # float64 `out` (the Double kernel is replaced by a Float one instead of
+        # raising), so the ATen leg cannot assert the CUDA contract here. The
+        # FlagGems contract is still asserted; other vendors keep both checks.
+        with pytest.raises(RuntimeError):
+            flag_gems._logcumsumexp_out(inp, 1, out=out)
+        return
     with pytest.raises(RuntimeError):
         torch.ops.aten._logcumsumexp.out(inp, 1, out=out)
     with pytest.raises(RuntimeError):
@@ -574,6 +583,15 @@ def test__logcumsumexp_long_row_fp64():
 # ---------------------------------------------------------------------------
 
 
+def _complex_observation(result, reference, inp):
+    assert result.device == inp.device
+    assert result.dtype == inp.dtype
+    assert result.shape == reference.shape
+    if flag_gems.vendor_name == "ascend" or utils.TO_CPU:
+        return result.cpu(), reference.cpu()
+    return result, reference.to(result.device)
+
+
 def _wrap_to_pi(delta):
     """Map an angular difference into (-pi, pi].
 
@@ -695,6 +713,7 @@ def test__logcumsumexp_long_complex_rows_special_values(data):
 
     ref_out = torch.ops.aten._logcumsumexp(ref_x, 0)
     res_out = flag_gems._logcumsumexp(x, 0)
+    res_out, ref_out = _complex_observation(res_out, ref_out, x)
     ref_on_dev = ref_out.to(res_out.device)
 
     # The branch structure is compared exactly; finite prefixes only need fp32
