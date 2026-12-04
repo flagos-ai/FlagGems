@@ -164,8 +164,13 @@ def test_batch_norm_with_update_functional(shape, dtype, affine):
     )
 
     _assert_inputs_preserved(snapshots)
-    # ATen save_mean/save_invstd use the accumulation dtype: FP32 for Half/BFloat16.
-    saved_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    # ATen save_mean/save_invstd use the accumulation dtype: FP32 for
+    # Half/BFloat16, except Kunlunxin, which returns them in the input dtype.
+    saved_dtype = (
+        torch.float32
+        if dtype in (torch.float16, torch.bfloat16) and not IS_KUNLUNXIN
+        else dtype
+    )
     _assert_output_abi(res_out, inp, inp.shape, dtype, snapshots)
     _assert_output_abi(res_save_mean, inp, (C,), saved_dtype, snapshots)
     _assert_output_abi(res_save_invstd, inp, (C,), saved_dtype, snapshots)
