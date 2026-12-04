@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -40,5 +42,19 @@ def test_gt_scalar():
         op_name="gt_scalar",
         torch_op=torch.gt,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.gt_backward
+def test_gt_backward():
+    # The comparison output is a bool tensor; cast it to float so the harness
+    # can build a floating-point upstream gradient for the timed autograd call.
+    bench = base.BinaryPointwiseBenchmark(
+        op_name="gt_backward",
+        torch_op=lambda x, y: torch.gt(x, y).to(torch.float32),
+        gems_op=lambda x, y: flag_gems.gt(x, y).to(torch.float32),
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()
