@@ -33,7 +33,7 @@ jobs:
     # Runs on GitHub-hosted ubuntu-latest: this job only computes metadata via
     # the GitHub API and git (changed files, PR labels, backend matrix), needs
     # no self-hosted hardware, and avoids the injected-proxy environment where
-    # wait-for-triage's API requests cannot tunnel HTTPS to api.github.com. Downstream
+    # wait-for-triage's octokit cannot tunnel HTTPS to api.github.com. Downstream
     # jobs are unaffected — needs/runs-on are decoupled, so they still schedule
     # onto the self-hosted runners (jiuding, h20, cpu-runner).
     runs-on: ubuntu-latest
@@ -43,7 +43,7 @@ jobs:
     outputs:
       changed_files: ${{ steps.changed-files.outputs.all_changed_files }}
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
-      labels: ${{ fromJSON(steps.get-labels.outputs.result || '"[]"') }}
+      labels: ${{ fromJSON(steps.get-labels.outputs.result) }}
       backend_matrix: ${{ steps.build-backend-matrix.outputs.matrix }}
     steps:
       - id: changed-files
@@ -74,7 +74,7 @@ jobs:
             // Determine if the event is a pull request
             const isPullRequest = context.eventName === 'pull_request';
             if (!isPullRequest) {
-              return JSON.stringify([]);
+              return "";
             }
 
             const prNumber = context.payload.pull_request.number;
