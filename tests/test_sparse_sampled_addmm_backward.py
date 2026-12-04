@@ -77,6 +77,36 @@ def test_sparse_sampled_addmm_backward(beta, alpha, dtype):
 
 
 @pytest.mark.sparse_sampled_addmm_backward
+def test_sparse_sampled_addmm_backward_non_contiguous(dtype=torch.float64):
+    # Non-contiguous (transposed) dense operands must produce the same
+    # gradients as their contiguous counterparts.
+    size = (4, 4)
+    s = _make_csr(size, dtype, flag_gems.device, False)
+    mat1 = torch.randn(size, dtype=dtype, device=flag_gems.device).requires_grad_()
+    mat2 = torch.randn(size, dtype=dtype, device=flag_gems.device).requires_grad_()
+    mat1 = mat1.t()
+    mat2 = mat2.t()
+    ref_mat1 = utils.to_reference(mat1.contiguous(), True)
+    ref_mat2 = utils.to_reference(mat2.contiguous(), True)
+    ref_s = _make_csr(size, dtype, torch.device("cpu"), False)
+
+    ref_out = torch.sparse.sampled_addmm(ref_s, ref_mat1, ref_mat2)
+    res_out = flag_gems.sparse_sampled_addmm(s, mat1, mat2)
+    utils.gems_assert_close(res_out.to_dense(), ref_out.to_dense(), dtype)
+
+    out_grad = torch.randn(size, dtype=dtype, device=flag_gems.device)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_g1, ref_g2 = torch.autograd.grad(
+        ref_out.to_dense(), (ref_mat1, ref_mat2), ref_grad
+    )
+    res_g1, res_g2 = torch.autograd.grad(res_out.to_dense(), (mat1, mat2), out_grad)
+
+    utils.gems_assert_close(res_g1, ref_g1, dtype)
+    utils.gems_assert_close(res_g2, ref_g2, dtype)
+
+
+@pytest.mark.sparse_sampled_addmm_backward
 def test_sparse_sampled_addmm_backward_needs_input_grad(dtype=torch.float32):
     size = (3, 3)
     s = _make_csr(size, dtype, flag_gems.device, False)
