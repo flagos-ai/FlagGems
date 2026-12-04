@@ -9197,6 +9197,19 @@ ops:
   - Math
   stages:
   - alpha: '5.3'
+- id: histc_backward
+  description: Backward of histc through autograd. ATen defines no derivative for
+    histc (its output carries no grad_fn), so the backward contributes a zero
+    gradient to the input.
+  for:
+  - histc_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: histogram
   description: 'Compute histogram of a tensor into bins. histogram.bin_ct uses uniform
     bins (integer count), histogram.bins_tensor uses non-uniform bins (Tensor edges).

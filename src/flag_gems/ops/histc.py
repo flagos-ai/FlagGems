@@ -122,6 +122,27 @@ def histc_kernel_simple(
     tl.atomic_add(out_ptr + bin_idx, 1.0, mask=valid_mask, sem="relaxed")
 
 
+class _Histc(torch.autograd.Function):
+    """histc produces bin counts with no autograd derivative in ATen (its output
+    carries no grad_fn), so the backward contributes a zero gradient to the input."""
+
+    @staticmethod
+    def forward(ctx, inp, bins, min, max):
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.input_device = inp.device
+        return _histc_impl(inp, bins=bins, min=min, max=max)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_inp = None
+        if ctx.needs_input_grad[0]:
+            grad_inp = torch.zeros(
+                ctx.input_shape, dtype=ctx.input_dtype, device=ctx.input_device
+            )
+        return grad_inp, None, None, None
+
+
 def histc(inp, bins=100, min=0, max=0):
     """
     Compute the histogram of a tensor.
@@ -136,7 +157,12 @@ def histc(inp, bins=100, min=0, max=0):
         Tensor: Histogram represented as a tensor of shape (bins,)
     """
     logger.debug("GEMS HISTC")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Histc.apply(inp, bins, min, max)
+    return _histc_impl(inp, bins=bins, min=min, max=max)
 
+
+def _histc_impl(inp, bins=100, min=0, max=0):
     # Ensure input is contiguous
     inp = inp.contiguous()
 
