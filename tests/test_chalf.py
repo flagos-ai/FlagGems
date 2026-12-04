@@ -51,3 +51,35 @@ def test_chalf_complex(shape, dtype):
         torch.view_as_real(ref_out),
         torch.float16,
     )
+
+
+@pytest.mark.chalf
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_chalf_real_low_precision(shape, dtype):
+    # Native chalf accepts int8/uint8/fp8 real inputs and always yields
+    # complex32, so the reference path here is the native one.
+    if dtype in utils.BYTE_DTYPES:
+        if dtype == torch.uint8:
+            res_inp = torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
+        else:
+            res_inp = torch.randint(
+                -100, 100, shape, dtype=dtype, device=flag_gems.device
+            )
+    else:
+        res_inp = (
+            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            .clamp(-2, 2)
+            .to(dtype)
+        )
+    ref_inp = utils.to_reference(res_inp)
+
+    ref_out = ref_inp.chalf()
+    res_out = flag_gems.chalf(res_inp)
+
+    assert res_out.dtype == torch.complex32
+    utils.gems_assert_close(
+        torch.view_as_real(res_out),
+        torch.view_as_real(ref_out),
+        torch.float16,
+    )
