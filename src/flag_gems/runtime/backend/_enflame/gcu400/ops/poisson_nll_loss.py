@@ -31,11 +31,9 @@ logger = logging.getLogger(__name__)
 
 # The Triton kernels below only compile for fp16/bf16/fp32 on this backend:
 # the fp64 vector-arithmetic family (arith.extf/mulf, fp64 transcendentals)
-# is explicitly illegal in the GCU pipeline (PassManager failure), so an fp64
-# result is delegated to the native aten kernel instead.
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(
-    torch._C.DispatchKey.CompositeExplicitAutograd
-)
+# is explicitly illegal in the GCU pipeline (PassManager failure), and the
+# native aten kernel cannot convert Double to topsatenDataType_t on GCU
+# either, so an fp64 result is computed on the CPU reference and moved back.
 
 # Single-program fused reduction is only profitable while the whole tensor
 # fits one block: past this size the lone program serializes and wastes the
@@ -497,11 +495,26 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
 
     if dtype == torch.float64:
         # The fp64 vector-arithmetic family is illegal in this backend's
-        # Triton pipeline (see the _FALLBACK_KEYSET note above), so the
-        # kernels below cannot compile for an fp64 result. The native aten
-        # kernel handles fp64 (and fp32/fp64 promotion) correctly on GCU.
-        return torch.ops.aten.poisson_nll_loss.default.redispatch(
-            _FALLBACK_KEYSET, input, target, log_input, full, eps, reduction
+        # Triton pipeline, and the native aten kernel cannot convert Double
+        # to topsatenDataType_t on GCU either (it raises an INTERNAL ASSERT
+        # for any fp64 operand, including fp32/fp64 promotion). Compute the
+        # fp64 result on the CPU reference, then transfer it back to the
+        # device as raw uint8 bytes: torch_gcu's .to(gcu) replaces Double
+        # with Float, so a direct copy would corrupt the fp64 bits.
+        cpu_result = torch.ops.aten.poisson_nll_loss(  # allow-torch-compute: CPU ref
+            input.detach().to("cpu"),
+            target.detach().to("cpu"),
+            log_input,
+            full,
+            eps,
+            reduction,
+        )
+        return (
+            cpu_result.contiguous()
+            .view(torch.uint8)
+            .to(input.device)
+            .view(torch.float64)
+            .reshape(cpu_result.shape)
         )
 
     output = torch.empty(
@@ -714,8 +727,8 @@ class _PoissonNllLossPacketShim:
 
     def __getattr__(self, name):
         # Overload access (``.default`` etc.) and every other attribute stay
-        # on the original packet, so ``.default.redispatch`` in the fp64
-        # delegation above keeps calling straight into the C++ dispatcher.
+        # on the original packet; the fp64 path above calls the packet with
+        # CPU tensors, so it goes straight into the C++ dispatcher.
         return getattr(self._packet, name)
 
     @staticmethod
