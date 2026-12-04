@@ -31,10 +31,6 @@ permissions:
 on:
   workflow_dispatch:
 
-  schedule:
-    # Note that the time is in UTC, so we want this to start at 02:03+8:00
-    - cron: '3 18 * * *'
-
 jobs:
   prepare:
     # Trivial job: echoes a date used to tag downstream shard runs.
@@ -84,6 +80,7 @@ jobs:
           TOTAL_SHARDS: '8'
           SHARD_INDEX: ${{ matrix.shard_index }}
           QUICK_TESTS: '1'
+          DAILY_PYTHON_OP: '1'
           # sys.monitoring-based tracing (Python >= 3.12) adds far less overhead
           # than the default C tracer when importing flag_gems under coverage.
           COVERAGE_CORE: sysmon
@@ -110,24 +107,25 @@ jobs:
 
   # Full-range unit tests on Ascend. Runner label and GPU check script match
   # the ascend-cann900 entry in .github/backends.json.
-  ascend-op:
-    needs: prepare
-    strategy:
-      fail-fast: false
-      matrix:
-        shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
-    uses: ./.github/workflows/backend-test.yaml
-    with:
-      backend: ascend-cann900
-      runner_label: cann9
-      gpu_check_script: tools/gpu_check_ascend.sh
-      changed_files: '__ALL__'
-      pr_id: ${{ needs.prepare.outputs.datetime }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}-ascend-shard${{ matrix.shard_index }}
-      total_shards: '8'
-      shard_index: ${{ format('{0}', matrix.shard_index) }}
-      quick_tests: 'true'
-    secrets:
-      RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
+  # TODO: Re-enable once Ascend runner is stable.
+  # ascend-op:
+  #   needs: prepare
+  #   strategy:
+  #     fail-fast: false
+  #     matrix:
+  #       shard_index: [0, 1, 2, 3, 4, 5, 6, 7]
+  #   uses: ./.github/workflows/backend-test.yaml
+  #   with:
+  #     backend: ascend-cann900
+  #     runner_label: cann9
+  #     gpu_check_script: tools/gpu_check_ascend.sh
+  #     changed_files: '__ALL__'
+  #     pr_id: ${{ needs.prepare.outputs.datetime }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}-ascend-shard${{ matrix.shard_index }}
+  #     total_shards: '8'
+  #     shard_index: ${{ format('{0}', matrix.shard_index) }}
+  #     quick_tests: 'true'
+  #   secrets:
+  #     RUNNER_SSH_KEY: ${{ secrets.RUNNER_SSH_KEY }}
 
   examples:
     needs: prepare

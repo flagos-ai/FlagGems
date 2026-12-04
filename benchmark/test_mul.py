@@ -85,7 +85,8 @@ def test_mul_inplace():
 
 @pytest.mark.mul_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda",
+    (flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda")
+    and flag_gems.vendor_name != "enflame",
     reason="mul_backward is an NVIDIA general-operator implementation",
 )
 def test_mul_backward():
