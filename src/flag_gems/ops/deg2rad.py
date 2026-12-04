@@ -14,24 +14,35 @@
 
 import logging
 import math
+import struct
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 _SCALE = math.pi / 180.0
+_SCALE_F64_BITS = struct.unpack("=q", struct.pack("=d", _SCALE))[0]
 
 
 @triton.jit
-def deg2rad_kernel(x_ptr, y_ptr, n_elements, scale, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(axis=0)
+def deg2rad_kernel(
+    x_ptr, y_ptr, n_elements, scale, scale_f64_bits, BLOCK_SIZE: tl.constexpr
+):
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
-    y = x * scale
+    if x.dtype == tl.float64:
+        # Python float arguments are inferred as fp32 by the Triton launcher.
+        scale_f64 = scale_f64_bits.to(tl.int64).to(tl.float64, bitcast=True)
+        y = x * scale_f64
+    else:
+        y = x * scale
     tl.store(y_ptr + offsets, y, mask=mask)
 
 
@@ -40,7 +51,15 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
     if n_elements == 0:
         return
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    deg2rad_kernel[grid](x_contig, out_contig, n_elements, _SCALE, BLOCK_SIZE=1024)
+    with torch_device_fn.device(x_contig.device):
+        deg2rad_kernel[grid](
+            x_contig,
+            out_contig,
+            n_elements,
+            _SCALE,
+            _SCALE_F64_BITS,
+            BLOCK_SIZE=1024,
+        )
 
 
 def _deg2rad_impl(x: torch.Tensor):
