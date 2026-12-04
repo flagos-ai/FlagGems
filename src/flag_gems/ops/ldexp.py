@@ -31,3 +31,16 @@ def ldexp(input, exponent):
     if input.dtype not in (torch.float16, torch.float32) or input.dtype != exponent.dtype:
         raise TypeError("the demo requires input and exponent with the same FP16 or FP32 dtype")
     return ldexp_floating(input, exponent)
+
+
+@pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
+@triton.jit
+def ldexp_floating_via_exp(x, exponent):
+    return x.to(tl.float32) * tl.exp(exponent.to(tl.float32) * 0.6931471805599453)
+
+
+def ldexp_via_exp(input, exponent):
+    """Use natural exponentiation on targets with an incompatible exp2 lowering."""
+    if input.dtype not in (torch.float16, torch.float32) or input.dtype != exponent.dtype:
+        raise TypeError("the demo requires input and exponent with the same FP16 or FP32 dtype")
+    return ldexp_floating_via_exp(input, exponent)

@@ -11,7 +11,7 @@ _backend_ops = {
     "nvidia": {"gelu"},
     "ascend": {"gelu"},
     "hygon": {"gelu"},
-    "kunlunxin": {"add", "gelu", "mul"},
+    "kunlunxin": {"add", "gelu", "ldexp", "mul"},
     "thead": {"ldexp"},
 }
 
