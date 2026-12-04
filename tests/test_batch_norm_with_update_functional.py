@@ -94,7 +94,12 @@ def test_batch_norm_with_update_functional(shape, dtype, affine):
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     # Saved statistics are float32 for half-precision inputs, as in native CUDA.
-    saved_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    # Kunlunxin returns them in the input dtype.
+    saved_dtype = (
+        torch.float32
+        if dtype in (torch.float16, torch.bfloat16) and not IS_KUNLUNXIN
+        else dtype
+    )
     utils.gems_assert_close(res_save_mean, ref_save_mean, saved_dtype)
     utils.gems_assert_close(res_save_invstd, ref_save_invstd, saved_dtype)
     utils.gems_assert_close(res_running_mean_out, ref_running_mean_out, dtype)
