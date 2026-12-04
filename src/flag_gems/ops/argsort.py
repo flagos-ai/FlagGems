@@ -138,15 +138,49 @@ def _byte_argsort(inp, dim, descending):
 
 
 @triton.jit
+def _argsort_order_key(values, DESC: tl.constexpr):
+    VALUE_BITS: tl.constexpr = values.dtype.primitive_bitwidth
+    if VALUE_BITS == 64:
+        value_mask = ~tl.full((), 0, tl.uint64)
+        sign_bit = tl.full((), 1, tl.uint64) << 63
+        if values.dtype.is_floating():
+            bits = values.to(tl.uint64, bitcast=True)
+        else:
+            bits = values.to(tl.uint64)
+    else:
+        value_mask = tl.full((), (1 << VALUE_BITS) - 1, tl.uint32)
+        sign_bit = tl.full((), 1 << VALUE_BITS - 1, tl.uint32)
+        if values.dtype.is_floating():
+            if VALUE_BITS == 16:
+                bits = values.to(tl.uint16, bitcast=True).to(tl.uint32)
+            else:
+                bits = values.to(tl.uint32, bitcast=True)
+        else:
+            bits = values.to(tl.uint32) & value_mask
+    if values.dtype.is_floating():
+        # Signed zeros compare equal; all other values, including NaNs, use
+        # their reversible IEEE-754 bit ordering.
+        bits = tl.where(values == 0, tl.full((), 0, bits.dtype), bits)
+        key = bits ^ tl.where(bits & sign_bit != 0, value_mask, sign_bit)
+    elif values.dtype.is_int_signed():
+        key = bits ^ sign_bit
+    else:
+        key = bits
+    if DESC:
+        key = key ^ value_mask
+    return key
+
+
+@triton.jit
 def _argsort_before(a, ai, b, bi, DESC: tl.constexpr):
-    before = a > b if DESC else a < b
-    equal = a == b
     if a.dtype.is_floating():
-        an = a != a
-        bn = b != b
-        before = before | an & ~bn if DESC else before | ~an & bn
-        equal = equal | an & bn
-    return before | equal & (ai < bi)
+        ak = _argsort_order_key(a, DESC)
+        bk = _argsort_order_key(b, DESC)
+        before = (ak < bk) | ((ak == bk) & (ai < bi))
+    else:
+        before = a > b if DESC else a < b
+        before = before | ((a == b) & (ai < bi))
+    return before
 
 
 @triton.jit
@@ -192,7 +226,6 @@ def _argsort_pack_key(values, indices, INDEX_BITS: tl.constexpr, DESC: tl.conste
         bits = tl.where(values == 0, tl.full((), 0, tl.uint32), bits)
         flip = tl.where(bits & sign_bit != 0, value_mask, sign_bit)
         key = bits ^ flip
-        key = tl.where(values != values, value_mask, key)
     else:
         key = values.to(tl.uint32) & value_mask
         if values.dtype.is_int_signed():
@@ -643,35 +676,7 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
 
 @triton.jit
 def _radix_order_key(values, DESC: tl.constexpr):
-    VALUE_BITS: tl.constexpr = values.dtype.primitive_bitwidth
-    if VALUE_BITS == 64:
-        value_mask = ~tl.full((), 0, tl.uint64)
-        sign_bit = tl.full((), 1, tl.uint64) << 63
-        if values.dtype.is_floating():
-            bits = values.to(tl.uint64, bitcast=True)
-        else:
-            bits = values.to(tl.uint64)
-    else:
-        value_mask = tl.full((), (1 << VALUE_BITS) - 1, tl.uint32)
-        sign_bit = tl.full((), 1 << VALUE_BITS - 1, tl.uint32)
-        if values.dtype.is_floating():
-            if VALUE_BITS == 16:
-                bits = values.to(tl.uint16, bitcast=True).to(tl.uint32)
-            else:
-                bits = values.to(tl.uint32, bitcast=True)
-        else:
-            bits = values.to(tl.uint32) & value_mask
-    if values.dtype.is_floating():
-        bits = tl.where(values == 0, tl.full((), 0, bits.dtype), bits)
-        key = bits ^ tl.where(bits & sign_bit != 0, value_mask, sign_bit)
-        key = tl.where(values != values, value_mask, key)
-    elif values.dtype.is_int_signed():
-        key = bits ^ sign_bit
-    else:
-        key = bits
-    if DESC:
-        key = key ^ value_mask
-    return key
+    return _argsort_order_key(values, DESC)
 
 
 @libentry()

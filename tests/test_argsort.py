@@ -117,6 +117,37 @@ def _argsort_reference(inp, dim, descending):
     )
 
 
+def _floating_argsort_reference(inp, dim, descending):
+    """Reference the reversible IEEE-754 bit ordering used by packed keys."""
+    if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
+        bits = inp.view(torch.int16).to(torch.int64) & 0xFFFF
+        value_mask = 0xFFFF
+        sign_bit = 0x8000
+    elif inp.dtype == torch.float32:
+        bits = inp.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+        value_mask = 0xFFFFFFFF
+        sign_bit = 0x80000000
+    else:
+        raise TypeError(f"unsupported floating dtype: {inp.dtype}")
+    bits = torch.where(inp == 0, torch.zeros_like(bits), bits)
+    key = bits ^ torch.where((bits & sign_bit) != 0, value_mask, sign_bit)
+    if descending:
+        key = key ^ value_mask
+    return torch.argsort(key, dim=dim, stable=True)
+
+
+def _make_nan_payload_input(n, dtype):
+    if dtype == torch.float32:
+        bit_dtype = torch.int32
+        nan_bits = [0x7FC00001, -4194302, 0x7FC00003, -4194300]
+    else:
+        bit_dtype = torch.int16
+        nan_bits = [0x7E01, -510, 0x7E03, -508]
+    finite = torch.arange(1, n - 3, dtype=torch.float32, device=flag_gems.device)
+    nans = torch.tensor(nan_bits, dtype=bit_dtype, device=flag_gems.device).view(dtype)
+    return torch.cat([finite.to(dtype), nans])
+
+
 @pytest.mark.argsort
 @pytest.mark.parametrize("rows,dtype", SHORT_ROWS_CASES)
 def test_argsort_many_short_rows(rows, dtype):
@@ -246,18 +277,28 @@ def test_argsort_stable_extrema(dtype, length, descending, dim):
     if dim == 0:
         inp = inp.t()
     ref_inp = utils.to_reference(inp)
-    # Native MUSA stable sort separates -0.0 and +0.0. Use CPU semantics for
-    # floating extrema, then restore the configured reference device.
+    # Floating extrema use reversible raw-bit NaN ordering; signed zeros remain
+    # tied and are resolved stably by the original index.
     if dtype.is_floating_point:
-        ref = torch.argsort(
-            ref_inp.cpu(), dim=dim, descending=descending, stable=True
-        ).to(ref_inp.device)
+        ref = _floating_argsort_reference(ref_inp, dim, descending)
     else:
         ref = _argsort_reference(inp, dim, descending)
     result = flag_gems.argsort(inp, dim=dim, descending=descending)
     assert result.dtype == torch.int64
     assert result.shape == inp.shape
     utils.gems_assert_equal(result, ref)
+
+
+@pytest.mark.argsort
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("n", [64, 2049, 8192])
+@pytest.mark.parametrize("descending", [False, True])
+def test_argsort_nan_payload_is_reversible(dtype, n, descending):
+    inp = _make_nan_payload_input(n, dtype)
+    ref_inp = utils.to_reference(inp)
+    expected = _floating_argsort_reference(ref_inp, -1, descending)
+    actual = flag_gems.argsort(inp, dim=-1, descending=descending)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.argsort

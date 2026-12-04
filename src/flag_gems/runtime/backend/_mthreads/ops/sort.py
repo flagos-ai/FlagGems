@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._sort_utils import normalize_sort_dim, sort_singleton_kernel
 from flag_gems.ops.argsort import _argsort_merge_entry as _generic_argsort_merge_entry
 from flag_gems.ops.argsort import (
     _argsort_partner,
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _sort_key(values, DESC: tl.constexpr, NAN_LAST: tl.constexpr):
+def _sort_key(values, DESC: tl.constexpr):
     bits: tl.constexpr = values.dtype.primitive_bitwidth
     uint: tl.constexpr = tl.uint64 if bits == 64 else tl.uint32
     mask = tl.full((), (1 << bits) - 1, uint)
@@ -44,8 +45,6 @@ def _sort_key(values, DESC: tl.constexpr, NAN_LAST: tl.constexpr):
         # CUB treats signed zeros as equal but orders other keys by their bits.
         raw = tl.where(values == 0, 0, raw)
         key = raw ^ tl.where((raw & sign) != 0, mask, sign)
-        if NAN_LAST:
-            key = tl.where(values != values, mask, key)
     else:
         key = values.to(uint) & mask
         if values.dtype.is_int_signed():
@@ -61,9 +60,8 @@ def _sort_pack(
     indices,
     INDEX_BITS: tl.constexpr,
     DESC: tl.constexpr,
-    NAN_LAST: tl.constexpr,
 ):
-    key = _sort_key(values, DESC, NAN_LAST)
+    key = _sort_key(values, DESC)
     if values.dtype.primitive_bitwidth + INDEX_BITS <= 32:
         packed = (key << INDEX_BITS) | indices.to(tl.uint32)
     else:
@@ -72,10 +70,10 @@ def _sort_pack(
 
 
 @triton.jit
-def _sort_before(a, ai, b, bi, DESC: tl.constexpr, NAN_LAST: tl.constexpr):
+def _sort_before(a, ai, b, bi, DESC: tl.constexpr):
     if a.dtype.is_floating():
-        ak = _sort_key(a, DESC, NAN_LAST)
-        bk = _sort_key(b, DESC, NAN_LAST)
+        ak = _sort_key(a, DESC)
+        bk = _sort_key(b, DESC)
         before = (ak < bk) | ((ak == bk) & (ai < bi))
     else:
         before = a > b if DESC else a < b
@@ -132,7 +130,6 @@ def sort_rows_kernel(
     DESC: tl.constexpr,
     PACKED: tl.constexpr,
     INDEX_BITS: tl.constexpr,
-    NAN_LAST: tl.constexpr,
     FINAL: tl.constexpr,
     MINMAX: tl.constexpr,
 ):
@@ -146,7 +143,7 @@ def sort_rows_kernel(
     values = tl.load(inp + base[:, None] + col[None, :] * AXIS, valid, other=0)
     indices = tl.broadcast_to(col[None, :], (ROW_BLOCK, BLOCK))
     if PACKED:
-        key = _sort_pack(values, indices, INDEX_BITS, DESC, NAN_LAST)
+        key = _sort_pack(values, indices, INDEX_BITS, DESC)
         key = tl.where(valid, key, ~tl.full((), 0, key.dtype))
         if BLOCK > 1:
             if MINMAX:
@@ -171,7 +168,7 @@ def sort_rows_kernel(
             for step in tl.static_range(stage - 1, -1, -1):
                 ov = _argsort_partner(values, step)
                 oi = _argsort_partner(indices, step)
-                before = _sort_before(ov, oi, values, indices, DESC, NAN_LAST)
+                before = _sort_before(ov, oi, values, indices, DESC)
                 before = (oi < N) & (before | (indices >= N))
                 forward = (col & (1 << stage)) == 0
                 lower = (col & (1 << step)) == 0
@@ -494,8 +491,30 @@ def sort(inp, dim=-1, descending=False):
 def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     logger.debug("GEMS_MTHREADS SORT")
     rank = inp.ndim
-    dim %= rank
-    n = inp.shape[dim]
+    dim = normalize_sort_dim(inp, dim)
+    n = inp.shape[dim] if inp.ndim else 1
+    numel = inp.numel()
+    if numel == 0:
+        values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+        indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+        return values, indices
+    if n == 1:
+        values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+        indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+        shape = tuple(s for i, s in enumerate(inp.shape) if i != dim)
+        strides = tuple(s for i, s in enumerate(inp.stride()) if i != dim)
+        with torch_device_fn.device(inp.device):
+            sort_singleton_kernel[triton.cdiv(numel, 256),](
+                inp,
+                values,
+                indices,
+                numel,
+                shape,
+                strides,
+                256,
+                num_warps=4,
+            )
+        return values, indices
     rows = inp.numel() // n
     value_bits = inp.element_size() * 8
     index_bits = max(1, (n - 1).bit_length())
@@ -542,8 +561,8 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     axis = inp.stride(dim)
     out_axis = values.stride(dim)
     packed = value_bits < 64
-    # Match CUDA's comparison sort for short unstable rows and radix keys otherwise.
-    nan_last = not stable and n <= 32
+    # Keep IEEE-754 bit ordering for NaNs on every path. Normalizing only
+    # short unstable rows makes NaN placement depend on row length/dispatch.
     with torch_device_fn.device(inp.device):
         use_merge = value_bits == 32 and n >= 128
         if use_merge:
@@ -581,7 +600,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 DESC=descending,
                 PACKED=packed,
                 INDEX_BITS=index_bits,
-                NAN_LAST=nan_last,
                 FINAL=True,
                 num_warps=warps,
             )
@@ -618,7 +636,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 DESC=descending,
                 PACKED=True,
                 INDEX_BITS=index_bits,
-                NAN_LAST=False,
                 FINAL=False,
                 num_warps=warps,
                 maxnreg=64 if dense_wide else None,

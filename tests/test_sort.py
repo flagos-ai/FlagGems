@@ -119,6 +119,50 @@ def test_sort_singleton_noncontiguous_input(op):
     assert res_value.data_ptr() != inp.data_ptr()
 
 
+def _make_nan_payload_input(n, dtype):
+    if dtype == torch.float32:
+        bit_dtype = torch.int32
+        nan_bits = [0x7FC00001, -4194302, 0x7FC00003, -4194300]
+    else:
+        bit_dtype = torch.int16
+        nan_bits = [0x7E01, -510, 0x7E03, -508]
+    finite = torch.arange(1, n - 3, dtype=torch.float32, device=flag_gems.device)
+    nans = torch.tensor(nan_bits, dtype=bit_dtype, device=flag_gems.device).view(dtype)
+    return torch.cat([finite.to(dtype), nans])
+
+
+@pytest.mark.sort
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize(
+    "dtype,n",
+    [
+        (torch.float32, 32),
+        (torch.float32, 33),
+        (torch.float32, 2048),
+        (torch.float32, 2049),
+        (torch.float32, 8192),
+        (torch.float16, 32),
+        (torch.float16, 33),
+        (torch.float16, 8192),
+    ],
+)
+@pytest.mark.parametrize("descending", [False, True])
+def test_sort_nan_ordering_is_path_independent(op, dtype, n, descending):
+    inp = _make_nan_payload_input(n, dtype)
+    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+
+    res_value, res_index = op(inp, descending=descending)
+
+    ref_nan = torch.isnan(ref_value)
+    res_nan = torch.isnan(res_value)
+    bit_dtype = torch.int32 if dtype == torch.float32 else torch.int16
+    assert torch.equal(res_nan, ref_nan)
+    assert torch.equal(
+        res_value.view(bit_dtype)[res_nan], ref_value.view(bit_dtype)[ref_nan]
+    )
+    assert torch.equal(res_index[res_nan], ref_index[ref_nan])
+
+
 @pytest.mark.sort_stable
 @pytest.mark.parametrize("batch_size", [4, 8])
 @pytest.mark.parametrize(

@@ -24,7 +24,7 @@
 
 部分评论虽然定位在 Hygon 文件，但问题可能存在于其他后端的复制实现中。Reviewer 也多次指出 Hygon 已有相对完整的保护或优化实现，例如输入检查、ping-pong key buffer 复用和 singleton kernel，因此修复时应优先抽取公共逻辑，避免只修改单一后端。
 
-## 本次修复进展（PPU）
+## 本次修复进展（全后端代码，PPU 实测）
 
 ### 验证环境
 
@@ -45,18 +45,28 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
 - 新增 `src/flag_gems/ops/_sort_utils.py`：
   - `normalize_sort_dim`：按 ATen 规则处理标量 rank、`dim` 范围和负维度归一化。
   - `sort_singleton_kernel`：在 `n == 1` 时复制 values 并初始化全零 indices，避免输出复用输入 storage。
-- 修改 `src/flag_gems/runtime/backend/_thead/ops/sort.py`：
-  - 使用共享 `normalize_sort_dim`，非法 `dim` 现在抛出 `IndexError`。
-  - 显式处理 0-D Tensor 和 zero-sized Tensor。
-  - `n == 1` 改为 singleton kernel，修复输入输出 alias。
+- 修改 `_thead`、Hopper、Metax、Mthreads、Hygon 的 `sort.py`：
+  - 统一使用共享 `normalize_sort_dim`，非法 `dim` 抛出 `IndexError`；显式处理 0-D 和 zero-sized Tensor。
+  - 统一使用共享 `sort_singleton_kernel`，`n == 1` 时复制 values、初始化 indices，修复 Metax 的输入输出 alias。
+  - 移除 `NAN_LAST`、`nan_last = not stable and n <= 32` 及短行 NaN 归一化。
+  - Row sort、Packed Merge、Radix16/Radix32 全部使用 IEEE-754 raw-bit key。
+- 修改 `src/flag_gems/ops/argsort.py`：
+  - 移除 `_argsort_pack_key` 和 `_radix_order_key` 中的 NaN -> `value_mask` 归一化。
+  - 新增共享 `_argsort_order_key`，packed key、radix key 和浮点比较路径使用同一套可逆位序编码。
 - 修改 `tests/test_sort.py`：
   - `test_sort_stable` 现在实际调用 `flag_gems.sort_stable`。
   - 新增 0-D、empty、非法 `dim` 和 singleton alias 回归测试。
+  - 新增覆盖 `n=32/33/2048/2049/8192`、FP16/FP32、升序/降序的 NaN 路径一致性测试。
+- 修改 `tests/test_argsort.py`：
+  - 浮点 extrema 参考改为可逆 IEEE-754 位序，与 packed/radix key 契约一致。
+  - 新增 `n=64/2049/8192`、FP16/FP32、升序/降序的 NaN payload 可逆性测试。
 
 ### 已完成项
 
-- [x] **R01 - PPU**：0-D、empty、非法 `dim` 行为已修复并与 ATen 对齐。
-- [x] **R05 - PPU**：`n == 1` 不再返回输入 Tensor；values 独立分配，indices 初始化为 0。
+- [x] **R01 - 代码（全后端）**：0-D、empty、非法 `dim` 统一由公共 helper 处理；PPU 已实测，其他后端待实机回归。
+- [x] **R02 - 代码（全局）**：sort 与 argsort 统一使用可逆 IEEE-754 raw-bit key；PPU argsort 已实测，其他后端待实机回归。
+- [x] **R03 - 代码（全后端）**：所有排序路径统一使用 raw-bit NaN key，不再按 row length 或后端分叉；PPU 已实测。
+- [x] **R05 - 代码（全后端）**：`n == 1` 不再返回输入 Tensor；values 独立分配，indices 初始化为 0；PPU 已实测，Metax 待实机回归。
 - [x] **R06 - 全局测试**：stable 测试已改为调用真实 `stable=True` 路径。
 
 ### PPU 验证结果
@@ -86,41 +96,83 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q \
 ```
 
 ```bash
+# R03 NaN 路径一致性：short row / packed merge / radix、FP16/FP32、升序/降序
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
+  -k 'nan_ordering'
+# 32 passed
+```
+
+```bash
+# R02 argsort extrema / tiny rows / strided：覆盖 packed、merge、radix 与非连续输入
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
+  -k 'extrema or tiny_rows or strided_3d'
+# 42 passed
+```
+
+```bash
+# R02 NaN sign/payload 在 tile、merge 路径中的可逆性
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
+  -k 'nan_payload_is_reversible'
+# 12 passed
+```
+
+```bash
+# 相关 Python 文件静态编译检查
+python -m py_compile \
+  src/flag_gems/ops/_sort_utils.py \
+  src/flag_gems/ops/argsort.py \
+  src/flag_gems/runtime/backend/_nvidia/hopper/ops/sort.py \
+  src/flag_gems/runtime/backend/_metax/ops/sort.py \
+  src/flag_gems/runtime/backend/_mthreads/ops/sort.py \
+  src/flag_gems/runtime/backend/_hygon/ops/sort.py \
+  src/flag_gems/runtime/backend/_thead/ops/sort.py
+# passed
+```
+
+```bash
 pre-commit run --files \
   src/flag_gems/ops/_sort_utils.py \
+  src/flag_gems/ops/argsort.py \
   src/flag_gems/runtime/backend/_thead/ops/sort.py \
+  src/flag_gems/runtime/backend/_nvidia/hopper/ops/sort.py \
+  src/flag_gems/runtime/backend/_metax/ops/sort.py \
+  src/flag_gems/runtime/backend/_mthreads/ops/sort.py \
+  src/flag_gems/runtime/backend/_hygon/ops/sort.py \
   tests/test_sort.py \
+  tests/test_argsort.py \
   SORT_REVIEW_ISSUES.md
 # passed
 ```
 
 ### 其他硬件接手步骤
 
-1. **R01 输入校验**：在 Hopper、Metax、Mthreads 的 `sort_stable` 入口中，用 `normalize_sort_dim(inp, dim)` 替换 `dim %= rank`；标量场景使用 `n = inp.shape[dim] if inp.ndim else 1`；在计算 `rows` 前处理 `inp.numel() == 0`。Hygon 已有本地保护，建议迁移到公共 helper 以保持错误语义一致。
-2. **R05 singleton alias**：Metax 当前仍执行 `return inp, torch.zeros_like(...)`，应改为共享 `sort_singleton_kernel`。Hopper 和 Mthreads 当前没有该提前返回，但仍需在对应硬件确认 `n == 1` 的 values 不共享输入 storage。
-3. **R06 测试**：测试改动已经通用，无需按后端复制；在各硬件上运行新增的 `scalar/empty/invalid_dim/singleton` 用例和 `test_sort_stable`。
-4. **回归命令**：统一下列命令前缀，并将 `CUDA_VISIBLE_DEVICES` 换为对应平台设备隔离变量。
+1. **R01/R05 实机回归**：在 Hopper、Metax、Mthreads、Hygon 上运行 0-D、zero-sized、非法 `dim` 和 `n == 1` alias 用例，确认共享 helper 与 singleton kernel 的编译和结果。
+2. **R02/R03 实机回归**：在各后端运行 `nan_ordering` 和 argsort extrema 用例，重点覆盖短行、Packed Merge、Radix32、Hygon long-wide 和 Mthreads FP32 merge 路径。
+3. **R06 测试**：测试改动已经通用；各硬件需要运行 `test_sort_stable`，确认真实 `stable=True` 路径。
+4. **静态编译**：至少运行上节的 `py_compile` 命令；实机环境再执行 `pre-commit` 和对应后端 pytest。
+5. **回归命令**：统一下列命令前缀，并将 `CUDA_VISIBLE_DEVICES` 换为对应平台设备隔离变量。
 
 ```bash
 PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
-  -k 'scalar or empty or invalid_dim or singleton or test_sort_stable'
+  -k 'scalar or empty or invalid_dim or singleton or nan_ordering or test_sort_stable'
+PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
+  -k 'extrema or tiny_rows or strided_3d'
 ```
 
 ### 本次未完成
 
-- R01 尚未在 Hopper、Metax、Mthreads 接入公共 helper；Hygon 尚未迁移到公共 helper。
-- R05 尚未修复 Metax；尚未在 Hopper、Mthreads 实机确认 singleton alias 行为。
-- R02、R03、R04、R07、R08、R09、R10 仍待处理。
+- R01/R02/R03/R05 的代码已统一，但仅在 PPU 上完成实机验证；Hopper、Metax、Mthreads、Hygon 仍待对应硬件回归。
+- R04、R07、R08、R09、R10 仍待处理。
 
 ## 问题清单
 
 | ID | 优先级 | 范围 | 问题 | 状态 |
 | --- | --- | --- | --- | --- |
-| R01 | 高 | Hygon / 所有后端 | 输入边界检查不完整 | [x] PPU；其余后端待接入 |
-| R02 | 高 | Hygon / argsort 复用路径 | sort 与 argsort 的 NaN key 编码不一致 | [ ] |
-| R03 | 高 | Hygon / 所有排序路径 | 不同路径的 NaN 排序行为不一致 | [ ] |
+| R01 | 高 | Hygon / 所有后端 | 输入边界检查不完整 | [x] 全后端代码；PPU 实测 |
+| R02 | 高 | Hygon / argsort 复用路径 | sort 与 argsort 的 NaN key 编码不一致 | [x] 全局代码；PPU 实测 |
+| R03 | 高 | Hygon / 所有排序路径 | 不同路径的 NaN 排序行为不一致 | [x] 全后端代码；PPU 实测 |
 | R04 | 高 | Hygon / 大 Tensor | `int32` 中间量存在溢出和越界风险 | [ ] |
-| R05 | 高 | Metax / PPU | `n == 1` 时输出与输入共享 storage | [x] PPU；Metax 待修 |
+| R05 | 高 | Metax / PPU | `n == 1` 时输出与输入共享 storage | [x] 全后端代码；PPU 实测 |
 | R06 | 高 | 测试 | stable 测试未覆盖 `stable=True` 实现路径 | [x] 已修复 |
 | R07 | 中 | Hopper | Packed Merge 临时 key buffer 显存占用较大 | [ ] |
 | R08 | 中 | 所有后端 | 五份 sort 实现大量重复 | [ ] |
@@ -144,8 +196,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
   - zero-sized Tensor 不触发除零。
   - 非法正负 `dim` 抛出 `IndexError`。
   - 校验逻辑由所有相关后端共用。
-- **PPU 状态**：已通过 `src/flag_gems/ops/_sort_utils.py::normalize_sort_dim` 修复并测试。
-- **剩余工作**：Hopper、Metax、Mthreads 接入公共 helper；Hygon 将本地保护迁移到公共 helper。
+- **当前状态**：五个后端均已接入 `src/flag_gems/ops/_sort_utils.py::normalize_sort_dim`；PPU 已完成实机测试。
+- **剩余工作**：Hopper、Metax、Mthreads、Hygon 在对应硬件运行 0-D、zero-sized 和非法 `dim` 回归。
 
 ### R02：sort 与 argsort 的 NaN key 编码不一致
 
@@ -161,6 +213,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
   - 若需要规范化 NaN，则在 FINAL 阶段像处理 signed zero 一样，根据原始 index 对 NaN 执行 masked gather。
   - 或者使用与最终解码严格对应的可逆编码。
 - **验收项**：覆盖不同 sign、payload 的 NaN，验证输出 values 和 indices 与 ATen 一致。
+- **当前状态**：采用可逆编码。公共 `_argsort_pack_key`、`_radix_order_key` 和 `_argsort_order_key` 均保留 raw IEEE-754 bits；PPU 的 argsort extrema/merge/radix 回归通过。
+- **剩余工作**：Hopper、Metax、Mthreads、Hygon 实机验证 Hygon long-wide 与 Mthreads FP32 merge 路径。
 
 ### R03：不同排序路径的 NaN 行为不一致
 
@@ -173,6 +227,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
 - **风险**：相同输入可能因为 shape、`stable`、算法路径或硬件后端不同，产生不同的 NaN 排序位置和 tie-breaking 行为。
 - **修复建议**：统一所有排序路径的 NaN 比较、编码和 tie-breaking 规则，并明确 unstable sort 中被允许的差异。
 - **验收项**：同一组含 NaN 输入在全部 dispatch 路径和后端组合下行为一致。
+- **当前状态**：五个后端的 row sort、packed merge、radix16/radix32 以及复用 argsort 的路径均统一使用 IEEE-754 raw-bit key；PPU 已新增并通过跨路径回归测试。
+- **剩余工作**：Hopper、Metax、Mthreads、Hygon 在对应硬件运行 `nan_ordering` 回归。
 
 ### R04：int32 中间量的溢出和越界风险
 
@@ -194,8 +250,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
 - **风险**：对于非 in-place `sort`，用户修改输出 values 时可能意外修改原始输入，不符合预期的 alias 语义。
 - **修复建议**：确认 Metax 和 PPU 的接口语义；必要时参考 Hygon 的 singleton kernel，在复制 value 的同时初始化 index 为 0。
 - **验收项**：`n == 1` 时 `values.data_ptr()` 与输入不同；修改输出不影响输入；indices 全为 0。
-- **PPU 状态**：已使用共享 `sort_singleton_kernel` 修复并测试。
-- **剩余工作**：Metax 仍直接返回 `inp`；Hopper、Mthreads 需在对应硬件确认该场景。
+- **当前状态**：五个后端已统一使用共享 `sort_singleton_kernel`；Metax 不再返回输入 Tensor，PPU 已完成 `data_ptr` 与全零 index 测试。
+- **剩余工作**：Metax、Hopper、Mthreads、Hygon 在对应硬件确认 values 不共享输入 storage。
 
 ### R06：stable 测试未覆盖 stable 实现路径
 
@@ -256,7 +312,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
 
 - [x] PPU：`sort` 和 `sort_stable` 的 0-D、zero-sized、非法 `dim` 行为与 ATen 一致。
 - [ ] Hopper、Metax、Mthreads、Hygon：完成上述输入边界回归。
-- [ ] 不同 NaN sign/payload 在 stable 和非 stable 路径下行为一致且符合预期。
+- [x] PPU：不同 NaN sign/payload 在 stable 和非 stable 路径下行为一致且符合预期。
+- [ ] Hopper、Metax、Mthreads、Hygon：完成 NaN 路径一致性回归。
 - [ ] signed zero 的原始 bit pattern 和排序结果得到保留。
 - [x] PPU：`n == 1` 不产生非预期的输入输出 alias。
 - [ ] Metax、Hopper、Mthreads：完成 singleton alias 回归。

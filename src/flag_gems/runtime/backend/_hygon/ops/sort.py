@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._sort_utils import normalize_sort_dim, sort_singleton_kernel
 from flag_gems.ops.argsort import (
     _argsort_merge_entry,
     _argsort_partner,
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _sort_key(values, DESC: tl.constexpr, NAN_LAST: tl.constexpr):
+def _sort_key(values, DESC: tl.constexpr):
     bits: tl.constexpr = values.dtype.primitive_bitwidth
     uint: tl.constexpr = tl.uint64 if bits == 64 else tl.uint32
     mask = tl.full((), (1 << bits) - 1, uint)
@@ -43,8 +44,6 @@ def _sort_key(values, DESC: tl.constexpr, NAN_LAST: tl.constexpr):
         # CUB treats signed zeros as equal but orders other keys by their bits.
         raw = tl.where(values == 0, 0, raw)
         key = raw ^ tl.where((raw & sign) != 0, mask, sign)
-        if NAN_LAST:
-            key = tl.where(values != values, mask, key)
     else:
         key = values.to(uint) & mask
         if values.dtype.is_int_signed():
@@ -60,9 +59,8 @@ def _sort_pack(
     indices,
     INDEX_BITS: tl.constexpr,
     DESC: tl.constexpr,
-    NAN_LAST: tl.constexpr,
 ):
-    key = _sort_key(values, DESC, NAN_LAST)
+    key = _sort_key(values, DESC)
     if values.dtype.primitive_bitwidth + INDEX_BITS <= 32:
         packed = (key << INDEX_BITS) | indices.to(tl.uint32)
     else:
@@ -71,10 +69,10 @@ def _sort_pack(
 
 
 @triton.jit
-def _sort_before(a, ai, b, bi, DESC: tl.constexpr, NAN_LAST: tl.constexpr):
+def _sort_before(a, ai, b, bi, DESC: tl.constexpr):
     if a.dtype.is_floating():
-        ak = _sort_key(a, DESC, NAN_LAST)
-        bk = _sort_key(b, DESC, NAN_LAST)
+        ak = _sort_key(a, DESC)
+        bk = _sort_key(b, DESC)
         before = (ak < bk) | ((ak == bk) & (ai < bi))
     else:
         before = a > b if DESC else a < b
@@ -115,7 +113,6 @@ def sort_rows_packed_kernel(
     ROW_BLOCK: tl.constexpr,
     DESC: tl.constexpr,
     INDEX_BITS: tl.constexpr,
-    NAN_LAST: tl.constexpr,
     MINMAX: tl.constexpr,
 ):
     chunks: tl.constexpr = triton.cdiv(N, BLOCK)
@@ -127,7 +124,7 @@ def sort_rows_packed_kernel(
     valid = (row[:, None] < ROWS) & (col[None, :] < N)
     values = tl.load(inp + base[:, None] + col[None, :], valid, other=0)
     indices = tl.broadcast_to(col[None, :], (ROW_BLOCK, BLOCK))
-    key = _sort_pack(values, indices, INDEX_BITS, DESC, NAN_LAST)
+    key = _sort_pack(values, indices, INDEX_BITS, DESC)
     key = tl.where(valid, key, ~tl.full((), 0, key.dtype))
     if BLOCK > 1:
         if MINMAX:
@@ -148,24 +145,6 @@ def sort_rows_packed_kernel(
     offset = base[:, None] + col[None, :]
     tl.store(values_out + offset, values, valid)
     tl.store(indices_out + offset, indices, valid)
-
-
-@triton.jit
-def sort_singleton_kernel(
-    inp,
-    values_out,
-    indices_out,
-    NUMEL: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < NUMEL
-    source = _argsort_row_offset(offsets, SHAPE, STRIDES)
-    values = tl.load(inp + source, mask, other=0)
-    tl.store(values_out + offsets, values, mask)
-    tl.store(indices_out + offsets, tl.zeros((BLOCK,), tl.int64), mask)
 
 
 @libentry()
@@ -195,7 +174,6 @@ def sort_rows_kernel(
     DESC: tl.constexpr,
     PACKED: tl.constexpr,
     INDEX_BITS: tl.constexpr,
-    NAN_LAST: tl.constexpr,
     FINAL: tl.constexpr,
     MINMAX: tl.constexpr,
 ):
@@ -209,7 +187,7 @@ def sort_rows_kernel(
     values = tl.load(inp + base[:, None] + col[None, :] * AXIS, valid, other=0)
     indices = tl.broadcast_to(col[None, :], (ROW_BLOCK, BLOCK))
     if PACKED:
-        key = _sort_pack(values, indices, INDEX_BITS, DESC, NAN_LAST)
+        key = _sort_pack(values, indices, INDEX_BITS, DESC)
         key = tl.where(valid, key, ~tl.full((), 0, key.dtype))
         if BLOCK > 1:
             if MINMAX:
@@ -234,7 +212,7 @@ def sort_rows_kernel(
             for step in tl.static_range(stage - 1, -1, -1):
                 ov = _argsort_partner(values, step)
                 oi = _argsort_partner(indices, step)
-                before = _sort_before(ov, oi, values, indices, DESC, NAN_LAST)
+                before = _sort_before(ov, oi, values, indices, DESC)
                 before = (oi < N) & (before | (indices >= N))
                 forward = (col & (1 << stage)) == 0
                 lower = (col & (1 << step)) == 0
@@ -395,7 +373,7 @@ def sort_float64_keys_kernel(
     col = lane % N
     src = _argsort_row_offset(row, SHAPE, STRIDES) + col * AXIS
     value = tl.load(inp + src, lane < NUMEL, other=0)
-    key = _sort_key(value, DESC, False) ^ (tl.full((), 1, tl.uint64) << 63)
+    key = _sort_key(value, DESC) ^ (tl.full((), 1, tl.uint64) << 63)
     dst = _argsort_row_offset(row, SHAPE, OUT_STRIDES) + col * OUT_AXIS
     tl.store(keys + dst, key.to(tl.int64, bitcast=True), lane < NUMEL)
 
@@ -424,7 +402,7 @@ def sort_radix_histogram_kernel(
         ptr = S.to(tl.pointer_type(X.dtype.element_ty))
     value = tl.load(ptr + row.to(tl.int64) * N + offset, offset < N, other=0)
     shift: tl.constexpr = 0 if FIRST else 8
-    digit = ((_sort_key(value, DESC, False) >> shift) & 255).to(tl.int32)
+    digit = ((_sort_key(value, DESC) >> shift) & 255).to(tl.int32)
     counts = tl.histogram(tl.where(offset < N, digit, 0), 256)
     bins = tl.arange(0, 256)
     counts -= tl.where(bins == 0, B - tl.minimum(B, N - tile * B), 0)
@@ -483,7 +461,7 @@ def sort_radix_scatter_kernel(
     base = row.to(tl.int64) * N
     value = tl.load(ptr + base + offset, offset < N, other=0)
     shift: tl.constexpr = 0 if FIRST else 8
-    digit = ((_sort_key(value, DESC, False) >> shift) & 255).to(tl.int32)
+    digit = ((_sort_key(value, DESC) >> shift) & 255).to(tl.int32)
     digit = tl.where(offset < N, digit, 256)
     code = tl.sort((digit << LOG_B) | lane, descending=False)
     permutation = code & (B - 1)
@@ -555,7 +533,7 @@ def sort_radix32_histogram_kernel(
     lane = tl.arange(0, B)
     offset = tile * B + lane
     value = tl.load(X + row.to(tl.int64) * N + offset, offset < N, other=0)
-    digit = ((_sort_key(value, DESC, True) >> SHIFT) & 255).to(tl.int32)
+    digit = ((_sort_key(value, DESC) >> SHIFT) & 255).to(tl.int32)
     counts = tl.histogram(tl.where(offset < N, digit, 0), 256)
     bins = tl.arange(0, 256)
     counts -= tl.where(bins == 0, B - tl.minimum(B, N - tile * B), 0)
@@ -609,7 +587,7 @@ def sort_radix32_scatter_kernel(
     offset = tile * B + lane
     base = row.to(tl.int64) * N
     value = tl.load(X + base + offset, offset < N, other=0)
-    digit = ((_sort_key(value, DESC, True) >> SHIFT) & 255).to(tl.int32)
+    digit = ((_sort_key(value, DESC) >> SHIFT) & 255).to(tl.int32)
     digit = tl.where(offset < N, digit, 256)
     code = tl.sort((digit << LOG_B) | lane, descending=False)
     permutation = code & (B - 1)
@@ -636,9 +614,7 @@ def _sort_radix32(x, descending=False):
     block = 512
     prefix_bins = 16
     tiles = triton.cdiv(n, block)
-    histogram = torch.empty(
-        (3 * m * tiles * 256,), device=x.device, dtype=torch.int32
-    )
+    histogram = torch.empty((3 * m * tiles * 256,), device=x.device, dtype=torch.int32)
     values_a = torch.empty_like(x)
     values_b = torch.empty_like(x)
     indices_a = torch.empty(x.shape, device=x.device, dtype=torch.int32)
@@ -653,9 +629,7 @@ def _sort_radix32(x, descending=False):
         final = pass_id == 3
         dst_values = values_a if pass_id % 2 == 0 else values_b
         dst_indices = (
-            indices
-            if final
-            else (indices_a if pass_id % 2 == 0 else indices_b)
+            indices if final else (indices_a if pass_id % 2 == 0 else indices_b)
         )
         sort_radix32_histogram_kernel[grid](
             src_values,
@@ -695,9 +669,7 @@ def sort(inp, dim=-1, descending=False):
 def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     logger.debug("GEMS HYGON SORT")
     rank = inp.ndim
-    if dim < -max(rank, 1) or dim >= max(rank, 1):
-        raise IndexError("Dimension out of range")
-    dim %= max(rank, 1)
+    dim = normalize_sort_dim(inp, dim)
     n = inp.shape[dim] if rank else 1
     numel = inp.numel()
     if numel == 0:
@@ -729,11 +701,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     use_radix = use_radix32
     if value_bits == 16 and n > 4096:
         sm_count = torch.cuda.get_device_properties(inp.device).multi_processor_count
-        use_radix = (
-            use_radix
-            or value_bits + index_bits > 32
-            or rows * 16 <= sm_count
-        )
+        use_radix = use_radix or value_bits + index_bits > 32 or rows * 16 <= sm_count
     if n > 32 and (
         inp.stride(dim) != 1
         or (use_radix and (not inp.is_contiguous() or dim != rank - 1))
@@ -761,8 +729,8 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
     packed = value_bits < 64
-    # Match CUDA's comparison sort for short unstable rows and radix keys otherwise.
-    nan_last = not stable and n <= 32
+    # Keep IEEE-754 bit ordering for NaNs on every path. Normalizing only
+    # short unstable rows makes NaN placement depend on row length/dispatch.
     if packed and inp.stride(dim) == 1 and inp.is_contiguous() and n <= 2048:
         block = triton.next_power_of_2(n)
         narrow = inp.element_size() <= 2
@@ -781,7 +749,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 ROW_BLOCK=row_block,
                 DESC=descending,
                 INDEX_BITS=index_bits,
-                NAN_LAST=nan_last,
                 MINMAX=block >= 2048,
                 num_warps=warps,
             )
@@ -812,7 +779,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 DESC=descending,
                 PACKED=packed,
                 INDEX_BITS=index_bits,
-                NAN_LAST=nan_last,
                 FINAL=True,
                 num_warps=warps,
             )
@@ -895,7 +861,6 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                     DESC=descending,
                     PACKED=True,
                     INDEX_BITS=index_bits,
-                    NAN_LAST=False,
                     FINAL=False,
                     num_warps=warps,
                 )
