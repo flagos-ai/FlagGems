@@ -308,6 +308,7 @@ from .linalg_solve_triangular import (
     linalg_solve_triangular,
     linalg_solve_triangular_out,
 )
+from .linalg_svd import linalg_svd
 from .linalg_tensorinv import linalg_tensorinv
 from .linear import linear
 from .linspace import linspace
@@ -803,6 +804,7 @@ __all__ = [
     "linalg_slogdet",
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
+    "linalg_svd",
     "linalg_tensorinv",
     "linear",
     "linspace",

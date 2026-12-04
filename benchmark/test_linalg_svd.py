@@ -18,10 +18,18 @@ class LinalgSvdBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         self.shapes = LINALG_SVD_SHAPES
 
-    def get_input_iter(self, cur_dtype):
-        for shape in self.shapes:
-            inp = torch.randn(shape, dtype=cur_dtype, device=self.device)
-            yield (inp,)
+    def get_case_iter(self, dtype):
+        for ordinal, shape in enumerate(self.shapes):
+            plan = base.BenchmarkCasePlan(
+                shape={"A": shape},
+                params={"full_matrices": True},
+                builder_args=(shape,),
+            )
+            yield self._case_from_plan(dtype, ordinal, plan)
+
+    def build_inputs(self, case):
+        (shape,) = case.builder_args[0].builder_args
+        return (torch.randn(shape, dtype=case.dtype, device=self.device),)
 
 
 @pytest.mark.linalg_svd
