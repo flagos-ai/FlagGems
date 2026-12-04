@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.std_mean import _std_mean_impl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -138,6 +139,9 @@ def var_mean_kernel_2(
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR_MEAN")
+    if x.numel() == 0:
+        # Empty variance and standard deviation have the same shapes and values.
+        return _std_mean_impl(x, dim, correction, keepdim, op_name="var_mean")
     if correction is None:
         correction = 1.0
 

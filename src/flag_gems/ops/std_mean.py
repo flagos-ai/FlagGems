@@ -39,7 +39,7 @@ _ASCEND_TRITON_BEFORE_3_5 = runtime_device.vendor_name == "ascend" and Version(
     str(triton.__version__).split("+", 1)[0]
 ) < Version("3.5")
 _DOF_WARNING = (
-    "std_mean(): degrees of freedom is <= 0. Correction should be strictly "
+    "degrees of freedom is <= 0. Correction should be strictly "
     "less than the reduction factor (input numel divided by output numel)."
 )
 
@@ -1290,7 +1290,8 @@ def _real_dtype(dtype):
 
 
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    names = getattr(inp, "names", None)
+    return names is not None and any(name is not None for name in names)
 
 
 def _canonical_dim(ndim, dim):
@@ -1753,9 +1754,10 @@ def _std_mean_impl(
     named_dim=False,
     out0=None,
     out1=None,
+    op_name="std_mean",
 ):
     if inp.dtype not in _supported_dtypes():
-        raise RuntimeError("std_mean only support floating point and complex dtypes")
+        raise RuntimeError(f"{op_name} only support floating point and complex dtypes")
 
     effective_correction = 1.0 if correction is None else float(correction)
     names = tuple(inp.names) if _has_names(inp) else None
@@ -1796,7 +1798,7 @@ def _std_mean_impl(
 
     # Native uses a zero reduction factor when there are no output elements.
     if float(N if M else 0) - effective_correction <= 0:
-        warnings.warn(_DOF_WARNING, UserWarning, stacklevel=3)
+        warnings.warn(f"{op_name}(): {_DOF_WARNING}", UserWarning, stacklevel=3)
     denominator = float(N) - effective_correction if effective_correction < N else 0.0
     use_fp64_denominator = std_dtype == torch.float64
     denominator_low_bits, denominator_high_bits = (

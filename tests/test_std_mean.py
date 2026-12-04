@@ -26,13 +26,12 @@ IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 _COMPLEX32_UNSUPPORTED_VENDORS = {"tsingmicro"}
 
-# The named-tensor Python API (Tensor.names / rename / refine_names) exists on
-# torch 2.11 and earlier but is absent from this torch build. A tensor on such a
-# build can never carry names, so stripping and comparing names is a no-op for
-# enflame; only the enflame backend takes that degraded path, every other vendor
-# keeps the original behaviour.
-_ENFLAME_NAMED_API_MISSING = flag_gems.vendor_name == "enflame" and not all(
+# Some PyTorch builds cannot attach names to tensors.
+_HAS_NAMED_TENSOR_API = all(
     hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+_ENFLAME_NAMED_API_MISSING = (
+    flag_gems.vendor_name == "enflame" and not _HAS_NAMED_TENSOR_API
 )
 
 
@@ -171,7 +170,7 @@ def _make_input(shape, dtype, noncontiguous=False):
 
 
 def _reference_input(inp):
-    if not _ENFLAME_NAMED_API_MISSING:
+    if _HAS_NAMED_TENSOR_API:
         inp = inp.rename(None)
     if flag_gems.vendor_name == "ascend" and inp.dtype == getattr(
         torch, "complex32", None
@@ -194,10 +193,7 @@ def _std_dtype(dtype):
 
 
 def _without_names(tensor):
-    if _ENFLAME_NAMED_API_MISSING:
-        # Tensors cannot carry names without the API, so there is nothing to strip.
-        return tensor
-    if any(name is not None for name in tensor.names):
+    if _HAS_NAMED_TENSOR_API and any(name is not None for name in tensor.names):
         return tensor.rename(None)
     return tensor
 
@@ -302,6 +298,10 @@ def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dty
 
 @pytest.mark.std_mean_names_dim
 @pytest.mark.skipif(
+    not _HAS_NAMED_TENSOR_API and not _ENFLAME_NAMED_API_MISSING,
+    reason="the installed PyTorch build does not provide named tensors",
+)
+@pytest.mark.skipif(
     not _has_std_mean_overload("names_dim") and not _ENFLAME_NAMED_API_MISSING,
     reason=_missing_schema_reason("names_dim"),
 )
@@ -358,6 +358,10 @@ def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
 
 
 @pytest.mark.std_mean_correction_names
+@pytest.mark.skipif(
+    not _HAS_NAMED_TENSOR_API and not _ENFLAME_NAMED_API_MISSING,
+    reason="the installed PyTorch build does not provide named tensors",
+)
 @pytest.mark.skipif(
     not _has_std_mean_overload("correction_names") and not _ENFLAME_NAMED_API_MISSING,
     reason=_missing_schema_reason("correction_names"),
