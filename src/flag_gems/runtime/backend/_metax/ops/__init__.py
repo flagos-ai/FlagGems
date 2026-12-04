@@ -199,6 +199,7 @@ from .masked_scatter import masked_scatter, masked_scatter_, masked_scatter_impl
 from .masked_scatter_backward import masked_scatter_backward
 from .masked_select_backward import masked_select_backward
 from .matmul_bf16 import matmul_bf16
+from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .min import min, min_dim
@@ -515,6 +516,7 @@ __all__ = [
     "masked_scatter_impl",
     "masked_select_backward",
     "matmul_bf16",
+    "matmul_bias_activation",
     "matmul_int8",
     "max_pool3d_with_indices_backward",
     "min",
