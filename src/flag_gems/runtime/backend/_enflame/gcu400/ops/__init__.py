@@ -827,7 +827,6 @@ from ._linalg_slogdet import _linalg_slogdet
 from ._linalg_solve_ex import _linalg_solve_ex
 from ._linalg_svd import _linalg_svd
 from ._list_to_tensor import _list_to_tensor
-from ._make_dep_token import _make_dep_token
 from ._masked_scale import _masked_scale
 from ._masked_softmax import _masked_softmax
 from ._masked_softmax_backward import _masked_softmax_backward
@@ -940,7 +939,6 @@ from ._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from ._unpack_dual import _unpack_dual
 from ._unsafe_masked_index import _unsafe_masked_index
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
-from ._unsafe_view import _unsafe_view
 from ._upsample_bilinear2d_aa_backward import _upsample_bilinear2d_aa_backward
 from ._upsample_lanczos2d_aa_backward import (
     upsample_lanczos2d_aa_backward,
@@ -1956,7 +1954,6 @@ __all__ = [
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
-    "_make_dep_token",
     "_make_dual_copy",
     "_make_dual_copy_out",
     "_make_per_channel_quantized_tensor",
@@ -2073,7 +2070,6 @@ __all__ = [
     "_unpack_dual",
     "_unsafe_masked_index",
     "_unsafe_masked_index_put_accumulate",
-    "_unsafe_view",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
     "_upsample_bilinear2d_aa",
