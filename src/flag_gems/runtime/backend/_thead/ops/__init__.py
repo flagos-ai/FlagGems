@@ -102,6 +102,7 @@ from .router_gemm import router_gemm
 from .scatter_reduce_ import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .searchsorted import searchsorted
 from .softplus_backward import softplus_backward
+from .sort import sort, sort_stable
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_w import (
@@ -230,6 +231,8 @@ __all__ = [
     "scatter_reduce_out",
     "searchsorted",
     "softplus_backward",
+    "sort",
+    "sort_stable",
     "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_w",
