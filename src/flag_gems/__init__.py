@@ -1655,7 +1655,14 @@ _FULL_CONFIG = (
         None,
         (SPARSE_CSR_DISPATCH_KEY,),
     ),
-    ("special_airy_ai", special_airy_ai),
+    # Route grad-requiring special_airy_ai calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "special_airy_ai",
+        special_airy_ai,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_airy_ai.out", special_airy_ai_out),
     ("special_bessel_j0", special_bessel_j0),
     ("special_bessel_j1", special_bessel_j1),
