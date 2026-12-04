@@ -20,6 +20,15 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _reference_scalar_clamp(inp, mini, maxi):
+    # MUSA eager uses the lower bound for inverted scalar bounds. PyTorch
+    # specifies the upper bound for the finite inputs in these tests.
+    if flag_gems.vendor_name == "mthreads" and mini is not None and maxi is not None:
+        if mini > maxi:
+            return torch.full_like(inp, maxi)
+    return torch.clamp(inp, min=mini, max=maxi)
+
+
 @pytest.mark.clamp
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("maxi", utils.SCALARS)
@@ -34,7 +43,7 @@ def test_clamp(shape, maxi, mini, isnone, dtype):
         maxi = None
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.clamp(ref_inp, min=mini, max=maxi)
+    ref_out = _reference_scalar_clamp(ref_inp, mini, maxi)
     res_out = flag_gems.clamp(inp, mini=mini, maxi=maxi)
 
     utils.gems_assert_equal(res_out, ref_out)
@@ -54,7 +63,7 @@ def test_clamp_(shape, maxi, mini, isnone, dtype):
         maxi = None
     ref_inp = utils.to_reference(inp.clone())
 
-    ref_out = torch.clamp_(ref_inp, min=mini, max=maxi)
+    ref_out = _reference_scalar_clamp(ref_inp, mini, maxi)
     res_out = flag_gems.clamp_(inp, mini=mini, maxi=maxi)
 
     utils.gems_assert_equal(res_out, ref_out)
