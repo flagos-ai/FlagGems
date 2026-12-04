@@ -12,6 +12,7 @@ _backend_ops = {
     "ascend": {"gelu"},
     "hygon": {"gelu"},
     "kunlunxin": {"add", "gelu", "mul"},
+    "thead": {"ldexp"},
 }
 
 
