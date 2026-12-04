@@ -71,6 +71,7 @@ def main():
     parser.add_argument("--expect-vendor", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--sizes", nargs="+", type=int, default=SIZES)
+    parser.add_argument("--operators", nargs="+", choices=OP_NAMES, default=OP_NAMES)
     args = parser.parse_args()
     if min(args.sizes) <= 0 or len(args.sizes) != len(set(args.sizes)):
         parser.error("--sizes requires distinct positive sides")
@@ -86,7 +87,10 @@ def main():
     if flag_gems.vendor_name != args.expect_vendor or not torch_device_fn.is_available():
         parser.error(f"{args.expect_vendor} does not match the active accelerator")
     time, timing = timer_for(torch_device_fn, SimpleNamespace(warmup=25, samples=101))
-    cases = operations(torch)
+    all_cases = operations(torch)
+    if len(set(args.operators)) != len(args.operators):
+        parser.error("--operators requires distinct names")
+    cases = {name: all_cases[name] for name in args.operators}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     failures = 0
     with args.output.open("x") as stream, torch.inference_mode():
@@ -96,7 +100,7 @@ def main():
             "device_name": torch_device_fn.get_device_name(torch_device_fn.current_device()),
             "compiler": compiler, "python": platform.python_version(),
             "torch": torch.__version__, "timing": timing, "sizes": list(args.sizes),
-            "dtypes": DTYPES, "operators": OP_NAMES, "seed": 42,
+            "dtypes": DTYPES, "operators": list(cases), "seed": 42,
         })
         for side in args.sizes:
             for dtype in DTYPES:

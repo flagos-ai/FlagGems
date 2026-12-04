@@ -200,6 +200,12 @@ python benchmark/pointwise_examples.py --expect-vendor "$FLAGGEMS_DEVICE_VENDOR"
   --output results/revision/h100/examples.jsonl
 ```
 
+The archived runs contain 119 passing timings across seven devices out of
+126 planned cases. The H20 FP32 `isclose` case at side 8192 ran out of
+available device memory. The exploratory P800 L1 case yielded no result.
+Use `--operators isfinite isclose` with the P800 wrapper to reproduce the
+12 archived predicate cases. The other five devices completed all 18 cases.
+
 The `cumsum` comparison is a separate master prefix-scan experiment. It loads
 the scan source from the fixed Git object, tests both axes against native ATen,
 and records only correctness-passing cases as timings. A nonzero exit status
@@ -215,6 +221,7 @@ python benchmark/cumsum_reference.py --upstream-repo /home/hyq/FlagGems \
 To rebuild the original manuscript's tables from the checked-in evidence:
 
 ```bash
+mkdir -p results
 python tools/audit_pointwise_source.py --repo /home/hyq/FlagGems \
   --ref 09eccb25eda1b3426d0e8cca0e56b8b946e1466d \
   > results/master-audit.json
