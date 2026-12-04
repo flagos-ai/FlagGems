@@ -17541,6 +17541,32 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: sparse_mask
+  description: Masks a dense tensor to the sparsity pattern of a sparse mask
+    tensor, returning a sparse tensor holding the dense values at the mask's
+    nonzero positions.
+  for:
+  - sparse_mask
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: sparse_mask_backward
+  description: Backward of sparse_mask through autograd; the dense input's
+    gradient is the upstream gradient gathered at the mask's nonzero
+    positions, matching ATen.
+  for:
+  - sparse_mask_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: sparse_mla_fwd_interface
   description: 'A generic interface for sparse MLA (Multi-head Latent Attention) for
     DeepSeek v3/v3.2.
