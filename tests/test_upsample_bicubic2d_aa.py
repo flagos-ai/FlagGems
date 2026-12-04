@@ -220,12 +220,7 @@ def test_upsample_bicubic2d_aa_noncontiguous(layout, output_size, align_corners,
         before.float(), output_size, align_corners
     ).to(dtype)
     actual = flag_gems._upsample_bicubic2d_aa(value, output_size, align_corners)
-    torch.testing.assert_close(
-        actual.cpu(),
-        expected,
-        atol=2e-5 if dtype == torch.float32 else 0.004,
-        rtol=1e-5 if dtype == torch.float32 else 0.01,
-    )
+    utils.gems_assert_close(actual, expected, dtype)
     torch.testing.assert_close(value.cpu(), before, atol=0, rtol=0)
 
 
@@ -247,4 +242,4 @@ def test_upsample_bicubic2d_aa_position_embedding_views(
         value.cpu(), [target_size, target_size], False
     )
     actual = flag_gems._upsample_bicubic2d_aa(value, [target_size, target_size], False)
-    torch.testing.assert_close(actual.cpu(), expected, atol=2e-5, rtol=1e-5)
+    utils.gems_assert_close(actual, expected, torch.float32)
