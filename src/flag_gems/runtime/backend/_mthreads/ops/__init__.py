@@ -150,6 +150,7 @@ from .all import all, all_dim, all_dims
 from .amax import amax
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
+from .arccosh_ import arccosh_
 from .arctan2 import arctan2
 from .arctan2_ import arctan2_
 from .arctan_ import arctan_
@@ -467,6 +468,7 @@ __all__ = [
     "any_dims",
     "arange",
     "arange_start",
+    "arccosh_",
     "arctan2",
     "arctan2_",
     "arctan_",
