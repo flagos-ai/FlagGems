@@ -12263,6 +12263,19 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: lift_backward
+  description: Backward of lift. The operation is value-preserving, so the gradient passes through
+    unchanged.
+  
+  for:
+  - lift
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: lift_fresh
   description: 'Returns a fresh tensor holding the same values as the input, used
     to
