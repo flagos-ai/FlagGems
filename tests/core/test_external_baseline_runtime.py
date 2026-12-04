@@ -409,7 +409,9 @@ def test_blas_subprocess_forwards_baseline_and_preserves_worker_result(
 
 def test_blas_paired_inputs_match_native_abi_before_timing(monkeypatch, tmp_path):
     blas, config, template, _ = _parallel_blas_fixture(monkeypatch, tmp_path, True)
-    bench = object.__new__(blas.ParallelW8A8BlockFP8DeepGemmBenchmark)
+    from benchmark.deprecated import test_w8a8_block_fp8_matmul_perf_parallel as w8a8
+
+    bench = object.__new__(w8a8.ParallelW8A8BlockFP8DeepGemmBenchmark)
     bench.__dict__.update(template.__dict__)
     native_inputs = next(template.get_input_iter(torch.float32))
     gems_inputs = (torch.ones(9),)
