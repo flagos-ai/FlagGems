@@ -2183,6 +2183,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: atan2_backward
+  description: First-order autograd rule for atan2 implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - atan2
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: atan2_out
   description: 'A variant of `atan2` that allows the output to be saved into `out`.
 
@@ -3121,6 +3133,18 @@ ops:
   stages:
   - stable: '1.0'
   cpp: '4.0'
+- id: bmm_backward
+  description: First-order autograd rule for bmm implemented with Triton kernels or
+    zero-copy gradient views.
+  for:
+  - bmm
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: bmm_out
   description: 'Performs a batch matrix-matrix product of matrices stored in `input`
     and `mat2`.
@@ -4156,6 +4180,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: conj_physical_backward_
+  description: The backward computation of `conj_physical()`, exercised through the
+    autograd of the forward operator.
+  for:
+  - conj_physical
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5.0'
 - id: constant_pad_nd
   description: 'Pads the input tensor boundaries with a constant value.
 
@@ -5892,6 +5928,25 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: div_backward
+  description: |
+    Backward pass of `div` (true division): given the upstream gradient and the
+    two forward operands, produce the input gradients
+    `grad_self = grad / other` and
+    `grad_other = -grad * (self / other) / other`.
+    ATen drives these through the `DivBackward0` autograd node; this Torch build
+    has no standalone `aten::div_backward` schema, so the Triton kernel is
+    exposed as an explicit entry point plus a `torch.autograd.Function`
+    bridge (same pattern as `digamma_backward`).
+  for:
+  - div_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: div_mode
   description: 'Divides each element of the `input` by the corresponding element of
     `other`.
@@ -6010,6 +6065,24 @@ ops:
   - BLAS
   stages:
   - stable: '3.0'
+- id: dot_backward
+  description: |
+    Backward pass of `dot` (1-D dot product): given the upstream gradient and
+    the two forward operands, produce the input gradients
+    `grad_self = grad * tensor` and `grad_tensor = grad * self`.
+    ATen drives these through the `DotBackward0` autograd node; this Torch
+    build has no standalone `aten::dot_backward` schema, so the Triton kernel
+    is exposed as an explicit entry point plus a `torch.autograd.Function`
+    bridge (same pattern as `div_backward`).
+  for:
+  - dot_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: dreglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of
@@ -6513,6 +6586,24 @@ ops:
   - Science
   stages:
   - stable: '2.2'
+- id: erf_backward
+  description: |
+    Backward pass for `erf`: the gradient with respect to the input is
+    `grad_output * 2/sqrt(pi) * exp(-(x*x))`. Each intermediate (x^2, exp,
+    scalar mul, grad mul) is rounded to the storage dtype, matching ATen's
+    per-op rounding order bit-exactly. Exposed through a
+    `torch.autograd.Function` bridge because this Torch build has no
+    standalone `aten::erf_backward` schema.
+  for:
+  - erf_backward
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: erfc
   description: Computes the complementary error function.
   for:
@@ -6559,6 +6650,24 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: erfinv_backward
+  description: |
+    Backward pass for `erfinv`: the gradient with respect to the input is
+    `grad_output * sqrt(pi)/2 * exp(erfinv(x)^2)`. Each intermediate (erfinv,
+    square, exp, scalar mul, grad mul) is rounded to the storage dtype,
+    matching ATen's per-op rounding order bit-exactly. Exposed through a
+    `torch.autograd.Function` bridge because this Torch build has no
+    standalone `aten::erfinv_backward` schema.
+  for:
+  - erfinv_backward
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: euclidean_dist
   description: 'Computes pairwise Euclidean distances between rows of two 2D tensors.
 
@@ -15644,6 +15753,7 @@ ops:
   labels:
   - aten
   - nn.functional
+  - KernelGen
   kind:
   - NeuralNetwork
   stages:
@@ -15769,6 +15879,17 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: neg_backward
+  description: Triton backward implementation and autograd contract for neg.
+  for:
+  - neg
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: neg_view_copy
   description: 'Returns a fresh contiguous tensor holding the element-wise negation
     of `self`, the materialized (copied) counterpart of the `_neg_view` view.
