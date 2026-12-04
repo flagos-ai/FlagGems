@@ -168,6 +168,7 @@ from .channel_shuffle import channel_shuffle
 from .cholesky_inverse import cholesky_inverse
 from .choose_qparams_optimized import choose_qparams_optimized
 from .clip_ import clip_
+from .column_stack import column_stack
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
@@ -487,6 +488,7 @@ __all__ = [
     "cholesky_inverse",
     "choose_qparams_optimized",
     "clip_",
+    "column_stack",
     "constant_pad_nd",
     "conv1d",
     "conv2d",
