@@ -18,7 +18,7 @@ import logging
 
 from flag_gems.utils import broadcastable_to
 
-from .addmm import _launch_addmm
+from .addmm import _addmm_impl
 
 logger = logging.getLogger(__name__)
 
@@ -47,10 +47,10 @@ def addmm_(bias, mat1, mat2, *, beta=1, alpha=1):
 
     # Fast path: bias is already a contiguous (M, N) matrix
     if bias.shape == (M, N) and bias.is_contiguous():
-        return _launch_addmm(mat1, mat2, bias, bias, M, N, K, alpha, beta)
+        return _addmm_impl(bias, mat1, mat2, bias, beta, alpha)
 
     # Fallback: compute into contiguous buffer, then copy back
     bias_contig = bias.broadcast_to((M, N)).contiguous()
-    _launch_addmm(mat1, mat2, bias_contig, bias_contig, M, N, K, alpha, beta)
+    _addmm_impl(bias_contig, mat1, mat2, bias_contig, beta, alpha)
     bias.copy_(bias_contig)
     return bias
