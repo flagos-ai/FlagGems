@@ -60,6 +60,16 @@ from tests.test_grouped_gemm_w8a8 import (
 from . import base, consts
 from .base import Benchmark
 
+GROUPED_GEMM_FP8 = "grouped_gemm_w8a8_fp8" in vars(flag_gems)
+GROUPED_GEMM_OP_NAME = (
+    "grouped_gemm_w8a8_fp8" if GROUPED_GEMM_FP8 else "grouped_gemm_w8a8"
+)
+GROUPED_GEMM_MARK = (
+    pytest.mark.grouped_gemm_w8a8_fp8
+    if GROUPED_GEMM_FP8
+    else pytest.mark.grouped_gemm_w8a8
+)
+
 
 @triton.jit
 def _mctlass_routing(Rows, Segments, Weights, G: tl.constexpr, BLOCK: tl.constexpr):
@@ -335,6 +345,7 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
 
 
 class GroupedGemmBenchmark(Benchmark):
+    DEFAULT_SHAPE_FILES = Path(__file__).resolve().with_name("core_shapes.yaml")
     DEFAULT_SHAPES = [(45, 512, 6144, 257), (45, 6144, 256, 257)]
     DEFAULT_SHAPE_DESC = "M,N,K,E"
 
@@ -393,6 +404,45 @@ class GroupedGemmBenchmark(Benchmark):
         return self.native_inputs[2]
 
 
+def mate_grouped_fp8(a, sa, b, sb, out, m_indices, m_rows):
+    from mate.gemm import ragged_m_moe_gemm_8bit
+
+    ragged_m_moe_gemm_8bit(
+        (a, sa),
+        (b, sb),
+        m_rows,
+        out,
+        gemm_mode="per_expert",
+        backend="mubin",
+    )
+
+
+class GroupedGemmMThreadsFp8Benchmark(GroupedGemmBenchmark):
+    def get_input_iter(self, cur_dtype):
+        for shape in self.shapes:
+            m, n, k, e = shape[:4]
+            lengths = (
+                shape[4]
+                if len(shape) == 5
+                else [m // e + (expert < m % e) for expert in range(e)]
+            )
+            if (
+                len(lengths) != e
+                or sum(lengths) != m
+                or any(length < 0 for length in lengths)
+            ):
+                raise ValueError("expert row lengths must match M and E")
+            yield make_grouped_gemm_case(
+                lengths,
+                n,
+                k,
+                self.device,
+                seed=42,
+                dtype=cur_dtype,
+                block_scaled=True,
+            )
+
+
 _EXPERT_SPAN_CACHE = {}
 
 
@@ -428,18 +478,26 @@ def aten_int8_grouped_gemm_baseline(A, As, B, Bs, C, m_indices, m_rows):
         )
 
 
-@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
     not (
         flag_gems.vendor_name in ("ascend", "enflame", "metax", "thead")
         and "grouped_gemm_w8a8" in vars(flag_gems)
-        or flag_gems.vendor_name == "nvidia"
+        or flag_gems.vendor_name in ("mthreads", "nvidia")
         and "grouped_gemm_w8a8_fp8" in vars(flag_gems)
     ),
     reason="requires a registered grouped GEMM implementation",
 )
+@GROUPED_GEMM_MARK
 def test_grouped_gemm_w8a8():
-    if flag_gems.vendor_name == "metax":
+    if flag_gems.vendor_name == "mthreads":
+        pytest.importorskip("mate.gemm")
+        bench = GroupedGemmMThreadsFp8Benchmark(
+            op_name=GROUPED_GEMM_OP_NAME,
+            torch_op=mate_grouped_fp8,
+            gems_op=flag_gems.grouped_gemm_w8a8_fp8,
+            dtypes=[torch.float8_e4m3fn],
+        )
+    elif flag_gems.vendor_name == "metax":
         bench = GroupedGEMMW8A8Benchmark(
             op_name="grouped_gemm_w8a8",
             torch_op=None,
@@ -462,7 +520,7 @@ def test_grouped_gemm_w8a8():
         else:
             torch_op = get_grouped_gemm_int8_reference()
         bench = GroupedGemmBenchmark(
-            op_name="grouped_gemm_w8a8",
+            op_name=GROUPED_GEMM_OP_NAME,
             torch_op=torch_op,
             gems_op=(
                 flag_gems.grouped_gemm_w8a8_fp8
