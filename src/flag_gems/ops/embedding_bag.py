@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import logging
+import threading
 
 import torch
 import triton
@@ -25,6 +27,67 @@ from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 _USE_DEVICE_ASSERT = runtime_device.vendor_name in ("nvidia", "hygon")
+_error_slots = threading.local()
+
+
+def _acquire_validation_flags(device, blocks):
+    slots = getattr(_error_slots, "slots", None)
+    if slots is None:
+        slots = _error_slots.slots = {}
+    key = (device, blocks)
+    slot = slots.pop(key, None)
+    if slot is None:
+        flags = torch.empty((blocks,), dtype=torch.int32, pin_memory=True, device="cpu")
+        words = (ctypes.c_int32 * blocks).from_address(flags.data_ptr())
+        slot = (flags, words)
+    flags, words = slot
+    ctypes.memset(ctypes.addressof(words), 255, ctypes.sizeof(words))
+    return slots, key, slot
+
+
+def _read_validation_flags(words, device):
+    code = 0
+    for block in range(len(words)):
+        status = words[block]
+        if status < 0:
+            for _ in range(8192):
+                status = words[block]
+                if status >= 0:
+                    break
+            else:
+                torch_device_fn.current_stream(device).synchronize()
+                if min(words) < 0:
+                    raise RuntimeError(
+                        "embedding_bag: device validation did not complete"
+                    )
+                return max(words)
+        code = max(code, status)
+    return code
+
+
+@triton.jit
+def _validation_block(
+    indices,
+    offsets,
+    block,
+    n: tl.constexpr,
+    o: tl.constexpr,
+    v: tl.constexpr,
+    stride_i: tl.constexpr,
+    stride_o: tl.constexpr,
+    include_last: tl.constexpr,
+    block_size: tl.constexpr,
+):
+    pos = block * block_size + tl.arange(0, block_size)
+    idx = tl.load(indices + pos * stride_i, pos < n, other=0)
+    bad_idx = (pos < n) & ((idx < 0) | (idx >= v))
+    off = tl.load(offsets + pos * stride_o, pos < o, other=0)
+    nxt = tl.load(offsets + (pos + 1) * stride_o, pos + 1 < o, other=n)
+    bad_off = (pos < o) & ((off < 0) | (off > nxt) | (off > n))
+    bad_off |= (pos == 0) & (off != 0)
+    if include_last:
+        bad_off |= (pos == o - 1) & (off != n)
+    return tl.max(bad_idx.to(tl.int32) | (2 * bad_off.to(tl.int32)), 0)
 
 
 @libentry()
@@ -63,17 +126,43 @@ def _embedding_bag_forward_kernel(
     key_max: tl.constexpr = False,  # maximum reduction using ordered keys
     reciprocal_mean: tl.constexpr = False,
     skip_pad_scale: tl.constexpr = False,  # skip padding-scale adjustment
+    tiled: tl.constexpr = False,
+    host_error: tl.constexpr = False,
+    validation_blocks: tl.constexpr = 0,
+    validation_block_size: tl.constexpr = 0,
 ):
     pid = tle.program_id(0)
+    if validation_blocks:
+        if pid < validation_blocks:
+            code = _validation_block(
+                indices,
+                offsets,
+                pid,
+                num_indices,
+                num_offsets,
+                num_weights,
+                stride_i,
+                stride_o,
+                num_offsets > num_bags,
+                validation_block_size,
+            )
+            tl.store(error + pid, code)
+        pid -= validation_blocks
     programs = tle.num_programs(0)
     dim_tiles = tl.maximum(tl.cdiv(embedding_dim, block_d), 1)
     acc_dtype: tl.constexpr = (
         tl.float64 if weight.dtype.element_ty == tl.float64 else tl.float32
     )
+    position_dtype: tl.constexpr = tl.int32 if tiled else tl.int64
     rows = tl.arange(0, block_l)
     cols = tl.arange(0, block_d)
     total_work = num_bags * dim_tiles
-    for work in range(pid, total_work, programs):
+    if tiled:
+        tile_count = (pid >= 0).to(tl.int32) if validation_blocks else 1
+    else:
+        tile_count = tl.cdiv(total_work - pid, programs)
+    for tile in range(tile_count):
+        work = pid + tile * programs
         bag = work // dim_tiles
         dim_tile = work % dim_tiles
         dim = dim_tile * block_d + cols
@@ -99,29 +188,42 @@ def _embedding_bag_forward_kernel(
                 ):
                     pos = input_base + index_lane
                     in_bounds = pos < num_indices
-                    idx = tl.load(indices + pos * stride_i, in_bounds, other=0)
-                    invalid = in_bounds & ((idx < 0) | (idx >= num_weights))
-                    code |= tl.max(invalid.to(tl.int32), 0)
-                    low = tl.full((index_block,), 0, tl.int64)
-                    high = tl.full((index_block,), num_bags, tl.int64)
-                    for _ in range(search_steps):
-                        mid = (low + high) // 2
-                        off = tl.load(
-                            offsets + mid * stride_o,
-                            in_bounds & (mid < num_bags),
-                            other=num_indices,
-                        )
-                        right = (mid < num_bags) & (off <= pos)
-                        low = tl.where(right, mid + 1, low)
-                        high = tl.where(right, high, mid)
-                    tl.store(offset_to_bag + pos, tl.maximum(low - 1, 0), in_bounds)
-            if async_assert:
-                tl.device_assert(code == 0, "embedding_bag: invalid index or offset")
-            else:
-                tl.store(error + bag, code)
+                    if not validation_blocks:
+                        idx = tl.load(indices + pos * stride_i, in_bounds, other=0)
+                        invalid = in_bounds & ((idx < 0) | (idx >= num_weights))
+                        code |= tl.max(invalid.to(tl.int32), 0)
+                    owner = tl.full((index_block,), bag, position_dtype)
+                    # A checked regular partition can skip all offset searches.
+                    # The fixed write ranges stay disjoint for malformed offsets.
+                    if not tiled or (
+                        not valid_offsets
+                        or begin != input_base
+                        or end != tl.minimum(input_base + index_block, num_indices)
+                    ):
+                        low = tl.full((index_block,), 0, position_dtype)
+                        high = tl.full((index_block,), num_bags, position_dtype)
+                        for _ in range(search_steps):
+                            mid = (low + high) // 2
+                            off = tl.load(
+                                offsets + mid * stride_o,
+                                in_bounds & (mid < num_bags),
+                                other=num_indices,
+                            )
+                            right = (mid < num_bags) & (off <= pos)
+                            low = tl.where(right, mid + 1, low)
+                            high = tl.where(right, high, mid)
+                        owner = tl.maximum(low - 1, 0)
+                    tl.store(offset_to_bag + pos, owner, in_bounds)
+            if not validation_blocks:
+                if async_assert:
+                    tl.device_assert(
+                        code == 0, "embedding_bag: invalid index or offset"
+                    )
+                else:
+                    tl.store(error + bag, code, (code != 0) if host_error else None)
         end = tl.where(valid_offsets, end, begin)
-        begin = tl.minimum(tl.maximum(begin, 0), num_indices)
-        end = tl.minimum(tl.maximum(end, begin), num_indices)
+        begin = tl.minimum(tl.maximum(begin, 0), num_indices).to(position_dtype)
+        end = tl.minimum(tl.maximum(end, begin), num_indices).to(position_dtype)
         if mode == 2 and serial_max:
             count = tl.full((), 0, tl.int64)
             best = tl.full((block_d,), 0, acc_dtype)
@@ -146,29 +248,43 @@ def _embedding_bag_forward_kernel(
             count = tl.full((), 0, tl.int64)
             if mode == 2:
                 if key_max:
-                    best = tl.full((block_d,), -9223372036854775808, tl.int64)
+                    key_dtype: tl.constexpr = (
+                        tl.int64 if acc_dtype == tl.float64 else tl.int32
+                    )
+                    abs_mask: tl.constexpr = (
+                        0x7FFFFFFFFFFFFFFF if acc_dtype == tl.float64 else 0x7FFFFFFF
+                    )
+                    inf_bits: tl.constexpr = (
+                        0x7FF0000000000000 if acc_dtype == tl.float64 else 0x7F800000
+                    )
+                    min_key: tl.constexpr = -abs_mask - 1
+                    best = tl.full((block_d,), min_key, key_dtype)
                 else:
                     best = tl.full((block_d,), float("-inf"), acc_dtype)
                 best_pos = tl.full(
                     (block_d,),
                     num_indices,
-                    tl.int32 if key_max and num_indices < 2147483647 else tl.int64,
+                    (
+                        tl.int32
+                        if key_max and num_indices < 2147483647
+                        else position_dtype
+                    ),
                 )
-                first = tl.full((), num_indices, tl.int64)
+                first = tl.full((), num_indices, position_dtype)
             else:
                 acc = tl.zeros((block_l, block_d), acc_dtype)
             if num_indices > 0:
                 for base in range(begin, end, block_l):
                     pos = base + rows
                     active = pos < end
-                    idx = tl.load(indices + pos * stride_i, active, other=0).to(
-                        tl.int64
-                    )
+                    idx = tl.load(indices + pos * stride_i, active, other=0)
+                    if not tiled:
+                        idx = idx.to(tl.int64)
                     valid = active & (idx >= 0) & (idx < num_weights) & (idx != padding)
                     if embedding_dim > 0:
                         values = tl.load(
                             weight
-                            + idx[:, None] * stride_w0
+                            + idx[:, None].to(position_dtype) * stride_w0
                             + dim[None, :] * stride_w1,
                             valid[:, None] & (dim[None, :] < embedding_dim),
                             other=0.0,
@@ -181,12 +297,12 @@ def _embedding_bag_forward_kernel(
                             first, tl.min(tl.where(valid, pos, num_indices), 0)
                         )
                         if key_max:
-                            bits = values.to(tl.int64, bitcast=True)
-                            magnitude = bits & 0x7FFFFFFFFFFFFFFF
-                            numeric = valid[:, None] & (magnitude <= 0x7FF0000000000000)
-                            ordered = bits ^ tl.where(bits < 0, 0x7FFFFFFFFFFFFFFF, 0)
+                            bits = values.to(key_dtype, bitcast=True)
+                            magnitude = bits & abs_mask
+                            numeric = valid[:, None] & (magnitude <= inf_bits)
+                            ordered = bits ^ tl.where(bits < 0, abs_mask, 0)
                             ordered = tl.where(magnitude == 0, 0, ordered)
-                            candidate = tl.where(numeric, ordered, -9223372036854775808)
+                            candidate = tl.where(numeric, ordered, min_key)
                             # Ordered IEEE-754 bits permit an integer argmax.
                             # Canonical zero keys preserve the first signed-zero tie;
                             # the original winning value is loaded below.
@@ -194,7 +310,7 @@ def _embedding_bag_forward_kernel(
                                 candidate, 0, return_indices=True
                             )
                             tile_pos = tl.where(
-                                tile_best > -9223372036854775808,
+                                tile_best > min_key,
                                 base + relative,
                                 num_indices,
                             ).to(tl.int32 if num_indices < 2147483647 else tl.int64)
@@ -235,7 +351,9 @@ def _embedding_bag_forward_kernel(
                         indices + first * stride_i, first < num_indices, other=0
                     )
                     first_value = tl.load(
-                        weight + first_idx.to(tl.int64) * stride_w0 + dim * stride_w1,
+                        weight
+                        + first_idx.to(position_dtype) * stride_w0
+                        + dim * stride_w1,
                         (first < num_indices)
                         & (first_idx >= 0)
                         & (first_idx < num_weights)
@@ -243,21 +361,24 @@ def _embedding_bag_forward_kernel(
                         other=0.0,
                     )
                     if key_max:
-                        first_nan = (
-                            first_value.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
-                        ) > 0x7FF0000000000000
+                        first_bits = first_value.to(acc_dtype).to(
+                            key_dtype, bitcast=True
+                        )
+                        first_nan = (first_bits & abs_mask) > inf_bits
                         best_pos = tl.where(
                             first_nan, first.to(best_pos.dtype), best_pos
                         )
                     else:
                         best_pos = tl.where(first_value != first_value, first, best_pos)
                     winner = tl.load(
-                        indices + best_pos.to(tl.int64) * stride_i,
+                        indices + best_pos.to(position_dtype) * stride_i,
                         best_pos < num_indices,
                         other=-1,
                     )
                     result = tl.load(
-                        weight + winner.to(tl.int64) * stride_w0 + dim * stride_w1,
+                        weight
+                        + winner.to(position_dtype) * stride_w0
+                        + dim * stride_w1,
                         (winner >= 0) & (winner < num_weights) & (dim < embedding_dim),
                         other=0.0,
                     )
@@ -295,7 +416,11 @@ def _embedding_bag_forward_kernel(
                     only_offset == 0, "embedding_bag: invalid terminal offset"
                 )
             else:
-                tl.store(error, tl.where(only_offset == 0, 0, 2))
+                tl.store(
+                    error,
+                    tl.where(only_offset == 0, 0, 2),
+                    (only_offset != 0) if host_error else None,
+                )
 
 
 def _embedding_bag_impl(
@@ -315,6 +440,10 @@ def _embedding_bag_impl(
     _launch_kwargs=None,
     _check_error=None,
     _block_config=None,
+    _tiled=False,
+    _tile_config=None,
+    _mapped_error=False,
+    _validation_block=0,
 ):
     """Embedding-bag forward with target ATen auxiliary tensor conventions.
 
@@ -398,12 +527,11 @@ def _embedding_bag_impl(
         )
     with torch_device_fn.device(weight.device):
         error = None
+        slot = None
+        code = 0
+        validation_blocks = 0
         error_blocks = max(bags, 1)
-        if n or o:
-            if not async_assert:
-                error = torch.empty(
-                    (error_blocks,), device=weight.device, dtype=torch.int32
-                )
+        host_error = _mapped_error and error_blocks <= 1024
         if o:
             # One masked feature tile also defines helpers for zero-width weights.
             block_d = min(64, triton.next_power_of_2(max(d, 1)))
@@ -440,62 +568,145 @@ def _embedding_bag_impl(
             index_block = 128
             if _block_config is not None:
                 block_l, block_d, index_block, num_warps = _block_config
-            launch_kwargs = {"debug": True} if async_assert else {}
+            launch_kwargs = {
+                "serial_max": serial_max,
+                "key_max": key_max,
+                "reciprocal_mean": reciprocal_mean,
+            }
+            if async_assert:
+                launch_kwargs["debug"] = True
             if _launch_kwargs is not None:
                 launch_kwargs.update(_launch_kwargs)
-            grid = (min(max(bags * max(triton.cdiv(d, block_d), 1), 1), 65535),)
-            kernel[grid](
-                weight,
-                indices,
-                offsets,
-                per_sample_weights,
-                out,
-                offset2bag,
-                bag_size,
-                max_indices,
-                error,
-                n,
-                o,
-                bags,
-                d,
-                v,
-                weight.stride(0),
-                weight.stride(1),
-                indices.stride(0),
-                offsets.stride(0),
-                per_sample_weights.stride(0) if per_sample_weights is not None else 0,
-                padding_idx,
-                mode,
-                per_sample_weights is not None,
-                block_l,
-                block_d,
-                ascend_abi=ascend_abi,
-                bag_size_b=bag_size_b,
-                # A single bag maps every position to zero. Avoid a redundant
-                # vector gather from one scalar offset on Ascend's compiler.
-                search_steps=bags.bit_length() if bags > 1 else 0,
-                index_block=index_block,
-                async_assert=async_assert,
-                serial_max=serial_max,
-                key_max=key_max,
-                reciprocal_mean=reciprocal_mean,
-                num_warps=num_warps,
-                # Keep assertions enabled even with TRITON_DEBUG=0.
-                **launch_kwargs,
+            average_length = n // max(bags, 1) if _tiled else 0
+            if (
+                _tiled
+                and 0 < bags <= 1024
+                and 0 < d <= 1024
+                and 0 < v < 2**31
+                and 0 < average_length <= 64
+                and n == bags * average_length
+                and average_length == triton.next_power_of_2(average_length)
+                and (v - 1) * weight.stride(0) + (d - 1) * weight.stride(1) < 2**31
+                and n * indices.stride(0) < 2**31
+                and o * offsets.stride(0) < 2**31
+                and (
+                    per_sample_weights is None
+                    or n * per_sample_weights.stride(0) < 2**31
+                )
+            ):
+                kernel = _embedding_bag_forward_kernel
+                index_block = average_length
+                block_l = min(32, average_length)
+                block_d = min(
+                    512 if average_length <= 8 else 128, triton.next_power_of_2(d)
+                )
+                if _tile_config is not None:
+                    block_l, block_d, num_warps = _tile_config
+                launch_kwargs.update(
+                    tiled=True,
+                    serial_max=False,
+                    key_max=mode == 2,
+                )
+                if _validation_block:
+                    validation_block_size = min(
+                        triton.next_power_of_2(max(n, o)), _validation_block
+                    )
+                    validation_blocks = triton.cdiv(max(n, o), validation_block_size)
+                    launch_kwargs.update(
+                        validation_blocks=validation_blocks,
+                        validation_block_size=validation_block_size,
+                    )
+            if validation_blocks:
+                if torch_device_fn.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "embedding_bag: host validation does not support graph capture"
+                    )
+                slots, slot_key, slot = _acquire_validation_flags(
+                    weight.device, validation_blocks
+                )
+                error, words = slot
+            if not validation_blocks and not async_assert:
+                if host_error:
+                    error = torch.zeros(
+                        (error_blocks,),
+                        dtype=torch.int32,
+                        pin_memory=True,
+                        device="cpu",
+                    )
+                else:
+                    error = torch.empty(
+                        (error_blocks,), device=weight.device, dtype=torch.int32
+                    )
+            if host_error and not validation_blocks:
+                launch_kwargs["host_error"] = True
+            grid = (
+                min(max(bags * max(triton.cdiv(d, block_d), 1), 1), 65535)
+                + validation_blocks,
             )
-        if (n or o) and not async_assert and _check_error is not None:
-            _check_error(error, error_blocks)
-        elif (n or o) and not async_assert:
-            code = max(error.tolist())
-            if code & 1:
-                raise RuntimeError(
-                    "embedding_bag: indices must be in [0, weight.size(0))"
+            try:
+                kernel[grid](
+                    weight,
+                    indices,
+                    offsets,
+                    per_sample_weights,
+                    out,
+                    offset2bag,
+                    bag_size,
+                    max_indices,
+                    error,
+                    n,
+                    o,
+                    bags,
+                    d,
+                    v,
+                    weight.stride(0),
+                    weight.stride(1),
+                    indices.stride(0),
+                    offsets.stride(0),
+                    (
+                        per_sample_weights.stride(0)
+                        if per_sample_weights is not None
+                        else 0
+                    ),
+                    padding_idx,
+                    mode,
+                    per_sample_weights is not None,
+                    block_l,
+                    block_d,
+                    ascend_abi=ascend_abi,
+                    bag_size_b=bag_size_b,
+                    # A single bag maps every position to zero. Avoid a redundant
+                    # vector gather from one scalar offset on Ascend's compiler.
+                    search_steps=bags.bit_length() if bags > 1 else 0,
+                    index_block=index_block,
+                    async_assert=async_assert,
+                    num_warps=num_warps,
+                    # Keep assertions enabled even with TRITON_DEBUG=0.
+                    **launch_kwargs,
                 )
-            if code & 2:
-                raise RuntimeError(
-                    "embedding_bag: offsets must start at 0, be nondecreasing and in [0, indices.numel()]; "
-                    "the terminal offset must equal indices.numel() when include_last_offset=True"
-                )
+                if slot is not None:
+                    code = _read_validation_flags(words, weight.device)
+                    # Validator blocks publish once and never touch the mailbox
+                    # again. The output tiles continue on the current stream.
+                    slots[slot_key] = slot
+            except BaseException:
+                if slot is not None:
+                    torch_device_fn.current_stream(weight.device).synchronize()
+                raise
+        if (n or o) and not async_assert and slot is None:
+            if _check_error is not None:
+                _check_error(error, error_blocks)
+            else:
+                if host_error:
+                    torch_device_fn.current_stream(weight.device).synchronize()
+                code = max(error.tolist())
+        if code & 1:
+            raise RuntimeError("embedding_bag: indices must be in [0, weight.size(0))")
+        if code & 2:
+            raise RuntimeError(
+                "embedding_bag: offsets must start at 0, be nondecreasing and in [0, indices.numel()]; "
+                "the terminal offset must equal indices.numel() when include_last_offset=True"
+            )
     return out, offset2bag, bag_size, max_indices
 
 
