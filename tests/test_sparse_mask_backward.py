@@ -19,9 +19,16 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+_SKIP_FP64 = pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="FP64 is not supported on this backend",
+)
+
 
 @pytest.mark.sparse_mask_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_sparse_mask_backward(dtype):
     inp = torch.randn((4, 4), dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
