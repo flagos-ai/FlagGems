@@ -257,7 +257,7 @@ thead-ppu210 = [
     "torchaudio==2.10.0+v0.1.0.ppu2.1.1",
     "torchvision==0.25.0+v0.1.0.ppu2.1.1",
     "triton==3.5.0+v0.2.0.ppu2.1.1",
-    "flagtree==0.7.0+ppu3.6",
+    "flagtree==0.7.1+ppu3.6",
 ]
 
 tsingmicro-tsm260610 = [
