@@ -37,3 +37,19 @@ def test_histc():
         dtypes=[torch.float32],
     )
     bench.run()
+
+
+@pytest.mark.histc_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_histc_backward():
+    bench = base.GenericBenchmark2DOnly(
+        input_fn=_input_fn,
+        op_name="histc_backward",
+        torch_op=torch.histc,
+        gems_op=flag_gems.histc,
+        dtypes=[torch.float32],
+        is_backward=True,
+    )
+    bench.run()
