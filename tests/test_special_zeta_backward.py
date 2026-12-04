@@ -51,6 +51,30 @@ def test_special_zeta_backward(shape, dtype):
 
 
 @pytest.mark.special_zeta_backward
+def test_special_zeta_backward_non_contiguous(dtype=torch.float64):
+    # Non-contiguous (transposed) inputs must produce the same gradients as
+    # their contiguous counterparts.
+    x = torch.rand((4, 5), dtype=dtype, device=flag_gems.device) + 1.0
+    q = (
+        torch.rand((4, 5), dtype=dtype, device=flag_gems.device) + 1.0
+    ).requires_grad_()
+    q = q.transpose(0, -1)
+    ref_q = utils.to_reference(q, True)
+
+    ref_out = torch.special.zeta(2.0, ref_q)
+    res_out = flag_gems.special_zeta(x.t(), q)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_q_grad = torch.autograd.grad(ref_out, ref_q, ref_grad)[0]
+    res_q_grad = torch.autograd.grad(res_out, q, out_grad)[0]
+
+    utils.gems_assert_close(res_q_grad, ref_q_grad, dtype)
+
+
+@pytest.mark.special_zeta_backward
 def test_special_zeta_backward_s_zero_grad(dtype=torch.float64):
     # The s operand receives a zero gradient when it requires grad.
     x = (torch.rand((4,), dtype=dtype, device=flag_gems.device) + 1.0).requires_grad_()
