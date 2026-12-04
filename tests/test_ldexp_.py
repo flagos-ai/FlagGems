@@ -20,10 +20,34 @@ import flag_gems
 from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
+# Kunlunxin's eager ldexp is the implementation this backend override
+# replaces: it loses the sign of zero, flushes subnormal scales, overflows
+# extreme integral exponents, and has no complex int-exponent overload.
+# Compute the reference on CPU there (the same path ``--ref cpu`` takes);
+# other vendors keep their on-device reference.
+_cpu_reference = flag_gems.vendor_name == "kunlunxin"
+
+
+def _to_reference(inp, upcast=False):
+    if not _cpu_reference:
+        return utils.to_reference(inp, upcast)
+    ref_inp = inp.cpu()
+    if upcast:
+        # CPU always has fp64; mirror ``--ref cpu`` and keep the reference
+        # exact even though the device under test cannot represent it.
+        ref_inp = ref_inp.to(
+            torch.complex128 if ref_inp.is_complex() else torch.float64
+        )
+    return ref_inp
+
 
 def _functional_reference(self, other):
+    if flag_gems.vendor_name == "enflame":
+        self, other = self.cpu(), other.cpu()
     # Some supported PyTorch builds assert internally for CPU BF16 ldexp_.
     # The functional overload has the same values before the in-place cast.
+    if _cpu_reference:
+        self, other = self.cpu(), other.cpu()
     return torch.ops.aten.ldexp.Tensor(self, other).to(self.dtype)
 
 
@@ -33,16 +57,19 @@ def _functional_reference(self, other):
 def test_ldexp_(shape, dtype):
     self = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     other = torch.randint(-8, 9, shape, dtype=torch.int32, device=flag_gems.device)
-    ref_self = utils.to_reference(self.clone(), True)
-    ref_other = utils.to_reference(other)
+    ref_self = _to_reference(self.clone(), True)
+    ref_other = _to_reference(other)
     ref_out = _functional_reference(ref_self, ref_other)
 
     ptr = self.data_ptr()
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     assert result is self
     assert result.data_ptr() == ptr
-    utils.gems_assert_close(result, ref_out, dtype)
+    utils.gems_assert_close(result.cpu(), ref_out.cpu(), dtype)
 
 
 @pytest.mark.ldexp_
@@ -60,14 +87,17 @@ def test_ldexp_mixed_dtype_(self_dtype, other_dtype):
         other = torch.randn(shape, dtype=other_dtype, device=flag_gems.device) * 3
     else:
         other = torch.randint(-8, 9, shape, dtype=other_dtype, device=flag_gems.device)
-    ref_self = utils.to_reference(self.clone(), True)
-    ref_other = utils.to_reference(other, True)
+    ref_self = _to_reference(self.clone(), True)
+    ref_other = _to_reference(other, True)
     ref_out = _functional_reference(ref_self, ref_other)
 
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     assert result.dtype == self_dtype
-    utils.gems_assert_close(result, ref_out, self_dtype)
+    utils.gems_assert_close(result.cpu(), ref_out.cpu(), self_dtype)
 
 
 @pytest.mark.ldexp_
@@ -75,15 +105,18 @@ def test_ldexp_broadcast_noncontiguous_and_empty_():
     self = torch.randn((19, 7), device=flag_gems.device).T
     other = torch.randint(-8, 9, (19,), dtype=torch.int64, device=flag_gems.device)
     original_stride = self.stride()
-    ref_self = utils.to_reference(self.clone(), True)
-    ref_other = utils.to_reference(other)
+    ref_self = _to_reference(self.clone(), True)
+    ref_other = _to_reference(other)
     ref_out = _functional_reference(ref_self, ref_other)
 
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     assert result is self
     assert result.stride() == original_stride
-    utils.gems_assert_close(result, ref_out, torch.float32)
+    utils.gems_assert_close(result.cpu(), ref_out.cpu(), torch.float32)
 
     empty = torch.empty((0, 7), device=flag_gems.device)
     empty_other = torch.empty((1, 7), dtype=torch.int32, device=flag_gems.device)
@@ -105,13 +138,16 @@ def test_ldexp_special_values_(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
-    ref_self = utils.to_reference(self.clone(), True)
-    ref_other = utils.to_reference(other, True)
+    ref_self = _to_reference(self.clone(), True)
+    ref_other = _to_reference(other, True)
     ref_out = _functional_reference(ref_self, ref_other)
 
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
-    utils.gems_assert_close(result, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(result.cpu(), ref_out.cpu(), dtype, equal_nan=True)
     result_cpu = result.cpu()
     ref_cpu = ref_out.cpu()
     valid = ~(torch.isnan(result_cpu) | torch.isnan(ref_cpu))
@@ -135,10 +171,13 @@ def test_ldexp_extreme_integral_exponents_():
         [128, 128, -128, -128], dtype=torch.int32, device=flag_gems.device
     )
     ref_out = _functional_reference(
-        utils.to_reference(self.clone(), True), utils.to_reference(other)
+        _to_reference(self.clone(), True), _to_reference(other)
     ).to(torch.float32)
 
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     assert torch.isfinite(result).all()
     utils.gems_assert_equal(result, ref_out)
@@ -154,10 +193,13 @@ def test_ldexp_fp64_exponent_precision_():
         device=flag_gems.device,
     )
     ref_out = _functional_reference(
-        utils.to_reference(self.clone(), True), utils.to_reference(other, True)
+        _to_reference(self.clone(), True), _to_reference(other, True)
     )
 
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     torch.testing.assert_close(result.cpu(), ref_out.cpu(), rtol=1e-12, atol=0.0)
 
@@ -178,14 +220,17 @@ def test_ldexp_fp64_exponent_precision_():
 def test_ldexp_complex_(dtype):
     self = torch.randn((19, 7), dtype=dtype, device=flag_gems.device)
     other = torch.randn((7,), dtype=dtype, device=flag_gems.device)
-    ref_self = utils.to_reference(self.clone(), True)
-    ref_other = utils.to_reference(other, True)
+    ref_self = _to_reference(self.clone(), True)
+    ref_other = _to_reference(other, True)
     ref_out = _functional_reference(ref_self, ref_other)
 
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     assert result is self
-    utils.gems_assert_close(result, ref_out, dtype)
+    utils.gems_assert_close(result.cpu(), ref_out.cpu(), dtype)
 
 
 @pytest.mark.ldexp_
@@ -205,10 +250,13 @@ def test_ldexp_complex128_exponent_precision_():
         device=flag_gems.device,
     )
     ref_out = _functional_reference(
-        utils.to_reference(self.clone(), True), utils.to_reference(other, True)
+        _to_reference(self.clone(), True), _to_reference(other, True)
     )
 
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     torch.testing.assert_close(result.cpu(), ref_out.cpu(), rtol=1e-12, atol=1e-14)
 
@@ -217,7 +265,7 @@ def test_ldexp_complex128_exponent_precision_():
 @pytest.mark.parametrize("overlap", ["exact", "partial"])
 def test_ldexp_overlapping_operands_(overlap):
     storage = torch.tensor([0.25, 0.5, 1.0, 1.5, 2.0], device=flag_gems.device)
-    ref_storage = utils.to_reference(storage.clone(), True)
+    ref_storage = _to_reference(storage.clone(), True)
     if overlap == "exact":
         self, other = storage[1:4], storage[1:4]
         ref_self, ref_other = ref_storage[1:4], ref_storage[1:4]
@@ -226,7 +274,10 @@ def test_ldexp_overlapping_operands_(overlap):
         ref_self, ref_other = ref_storage[1:], ref_storage[:-1]
 
     ref_result = ref_self.ldexp_(ref_other)
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
 
     assert result is self
     utils.gems_assert_close(result, ref_result, torch.float32)
@@ -257,7 +308,13 @@ def test_ldexp_rejects_integer_self_(self_dtype):
 @pytest.mark.ldexp_
 def test_ldexp_rejects_complex_to_real_():
     self = torch.ones((17,), dtype=torch.float32, device=flag_gems.device)
-    other = torch.ones((17,), dtype=torch.complex64, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # torch.ones on the XPU lowers to fill.Scalar, which the CI runtime
+        # does not implement for complex64; the test only checks that ldexp_
+        # raises, so build the tensor on CPU and copy it over.
+        other = torch.ones((17,), dtype=torch.complex64).to(flag_gems.device)
+    else:
+        other = torch.ones((17,), dtype=torch.complex64, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.ldexp_(self, other)
 
@@ -282,10 +339,11 @@ def test_ldexp_mixed_precision_extreme_exponent_():
     other = torch.tensor(
         [128, 128, 1024, -1024], dtype=torch.float64, device=self.device
     )
-    reference = _functional_reference(
-        utils.to_reference(self), utils.to_reference(other)
-    )
+    reference = _functional_reference(_to_reference(self), _to_reference(other))
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
     utils.gems_assert_equal(result, reference, equal_nan=True)
 
 
@@ -297,10 +355,11 @@ def test_ldexp_int64_exponent_outside_int32_range_():
         dtype=torch.int64,
         device=self.device,
     )
-    reference = _functional_reference(
-        utils.to_reference(self), utils.to_reference(other)
-    )
+    reference = _functional_reference(_to_reference(self), _to_reference(other))
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
     utils.gems_assert_equal(result, reference, equal_nan=True)
 
 
@@ -329,10 +388,11 @@ def test_ldexp_complex_integral_extremes_(dtype, conjugated):
     if conjugated:
         self = self.conj()
     other = torch.tensor([128, 0, 0, 128], dtype=torch.int64, device=self.device)
-    reference = _functional_reference(
-        utils.to_reference(self), utils.to_reference(other)
-    )
+    reference = _functional_reference(_to_reference(self), _to_reference(other))
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
     utils.gems_assert_close(result, reference, dtype, equal_nan=True)
 
 
@@ -345,7 +405,10 @@ def test_ldexp_conjugated_complex_exponent_():
     self = torch.randn(17, dtype=torch.complex64, device=flag_gems.device).conj()
     other = torch.randn_like(self).conj()
     reference = _functional_reference(
-        utils.to_reference(self, True), utils.to_reference(other, True)
+        _to_reference(self, True), _to_reference(other, True)
     )
+    expected_device = self.device
     result = flag_gems.ldexp_(self, other)
+    assert result is self and result.device == expected_device
+    assert result.dtype == self.dtype
     utils.gems_assert_close(result, reference, self.dtype, equal_nan=True)

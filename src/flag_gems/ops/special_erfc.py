@@ -10,7 +10,7 @@ from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def _erfc_kernel(x):
     output = tl_extra_shim.erfc(x.to(tl.float32))
@@ -38,4 +38,11 @@ def special_erfc(x):
 
 def erfc_(x):
     logger.debug("GEMS ERFC_")
+    # The kernel promotes integral inputs to float32, so the in-place variant
+    # cannot write the result back -- matching native "result type Float
+    # can't be cast to the desired output type Int".
+    if not torch.is_floating_point(x):
+        raise RuntimeError(
+            f"result type Float can't be cast to the desired output type " f"{x.dtype}"
+        )
     return _erfc_kernel(x, out0=x)

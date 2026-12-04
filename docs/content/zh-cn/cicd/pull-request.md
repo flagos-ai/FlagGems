@@ -49,22 +49,31 @@ write access to labels even for PRs from forks. It:
 `unittest.yaml` waits for `triage.yaml` to finish before reading labels, so
 labels are always in place before label-gated jobs decide whether to run.
 -->
-## 1. `triage.yaml` — PR 打标签
+## 1. `triage-collect.yaml` + `triage.yaml` — PR 打标签
 
-**触发条件：** `pull_request_target` 事件，类型为 `opened`、`synchronize`、
-`reopened`、`ready_for_review`。
+**触发条件：** `triage-collect.yaml` 由 `pull_request` 事件（类型为 `opened`、
+`synchronize`、`reopened`、`ready_for_review`）触发，仅具备只读权限；
+`triage.yaml` 由 `workflow_run` 事件触发，在 `triage-collect` 完成后执行。
 
-`pull_request_target` 运行在基础仓库（base repository）的上下文中，因此即使是来自
-fork 的 PR，它也有权限写入标签。该工作流会：
+这种双工作流模式是 `pull_request_target` 的安全替代方案：不受信任的 PR 上下文
+（可能执行来自 fork 的攻击者控制代码）仅以只读权限运行，只收集 PR 元数据，
+然后移交给具有写权限的受信任 `workflow_run` 上下文来应用标签。
 
+**`triage-collect.yaml`**（`pull_request` 上下文）：
+- 将 PR 编号和标题保存为 artifact。
+- 在不受信任的 PR 代码上运行，仅具备 `contents: read` 权限。
+
+**`triage.yaml`**（`workflow_run` 上下文，在 `triage-collect` 完成后触发）：
+- 从 artifact 下载 PR 元数据。
 - 使用 `actions/labeler` 结合 `.github/labeler.yml` 配置，根据改动路径打上标签
   （例如 `vendor/NVIDIA`、`tests`、`ops/cpp`、`documentation`、`examples`、
   `ops/alpha` —— 其他工作流会依据这些标签决定是否运行）。
 - 根据 diff 大小打上尺寸标签（`size/XSmall` … `size/XLarge`）。
 - 当 PR 标题匹配特定活动时，添加 `competition` 或 `KernelGen` 标签。
 
-`unittest.yaml` 会先等待 `triage.yaml` 执行完毕才读取标签，从而确保按标签
-门控的作业在判断是否运行之前，标签已经打好。
+`unittest.yaml` 会先等待 `triage-collect.yaml` 执行完毕才读取标签。由于
+`triage.yaml` 由 `triage-collect` 完成事件触发并立即执行，标签会在按标签门控的
+作业判断是否运行之前打好。
 
 <!--
 ## 2. `rule-check.yaml` — static rule checks
@@ -194,10 +203,11 @@ matching label:
 `reopened`、`labeled`、`unlabeled`；此外推送到 `master` 分支和手动触发
 （`workflow_dispatch`）也会执行。
 
-这是主要的测试入口。`preprocess` 作业首先等待 `triage.yaml` 执行完毕，
-然后计算 PR 的变更文件列表、PR 编号、当前标签，以及按后端划分的测试矩阵
-（来自 `.github/backends.json`，只保留 PR 上带有对应 `vendor/*` 标签的后端）。
-其余所有作业均按**标签门控** —— 只有当 PR 带有匹配标签时才会运行：
+这是主要的测试入口。`preprocess` 作业首先等待 `triage-collect.yaml` 执行完毕
+（该工作流会触发 `triage.yaml` 来应用标签），然后计算 PR 的变更文件列表、PR 编号、
+当前标签，以及按后端划分的测试矩阵（来自 `.github/backends.json`，只保留 PR 上
+带有对应 `vendor/*` 标签的后端）。其余所有作业均按**标签门控** —— 只有当 PR 带有
+匹配标签时才会运行：
 
 <!--
 | Job | Runs when label is present | What it does |
@@ -222,7 +232,7 @@ matching label:
 
 `python-op` 是验证公版算子正确性与兼容性的核心门禁作业：
 - **硬件基础设施**：该作业部署并运行在标签为 `jiuding` 的专用自托管 Runner 上，底层硬件为配备 **NVIDIA A100-40G** GPU 的高性能服务器；
-- **编译器选型**：在 `python-op` 测试环境中，**默认安装并使用的是官方上游原生 Triton 编译器，而非 FlagTree 编译器**。这一策略用于严格检验所有公版算子实现（位于 `src/flag_gems/ops`、`src/flag_gems/fused` 以及 `src/flag_gems/experimental_ops`）与官方社区 Triton 语义及 NVIDIA Ampere 架构的基线兼容性，防止依赖特定编译器衍生分支的代码合入公版目录。
+- **编译器选型**：在 `python-op` 测试环境中，**默认安装并使用的是官方上游原生 Triton 编译器，而非 FlagTree 编译器**。这一策略用于严格检验所有公版算子实现（位于 `src/flag_gems/ops`、`src/flag_gems/deprecated` 以及 `src/flag_gems/experimental_ops`）与官方社区 Triton 语义及 NVIDIA Ampere 架构的基线兼容性，防止依赖特定编译器衍生分支的代码合入公版目录。
 
 <!--
 `backend-test.yaml` (a reusable `workflow_call` workflow) checks out the PR
