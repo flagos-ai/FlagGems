@@ -248,6 +248,11 @@ def _assert_conv_transpose2d_matches(
         bias = torch.randn((out_channels,), dtype=dtype, device=flag_gems.device)
         ref_bias = utils.to_reference(bias, True)
 
+    if flag_gems.vendor_name == "kunlunxin" and dilation not in (1, (1, 1)):
+        ref_inp = ref_inp.cpu().double()
+        ref_weight = ref_weight.cpu().double()
+        ref_bias = None if ref_bias is None else ref_bias.cpu().double()
+
     torch.backends.cudnn.allow_tf32 = False
     ref_out = torch.nn.functional.conv_transpose2d(
         ref_inp,
