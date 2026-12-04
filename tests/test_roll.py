@@ -117,3 +117,58 @@ def test_roll_with_non_dense_input(shape, dtype):
     res_out = flag_gems.roll(inp, shifts, dims)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.roll
+@pytest.mark.parametrize(
+    "shape,strided,shifts,dims",
+    [
+        ((9, 11), False, (2, -3), (0, -1)),
+        ((9, 11), True, (2, -3), (0, -1)),
+        ((9, 11), True, 2**40 + 1, None),
+        ((9, 11), True, (2, -2), (1, -1)),
+        ((9, 11), False, 0, 1),
+        ((0, 11), False, (1, 3), (0, 1)),
+    ],
+)
+def test_roll_int16_edges(shape, strided, shifts, dims):
+    ref_inp = torch.arange(shape[0] * shape[1], dtype=torch.int16).reshape(shape)
+    if ref_inp.numel():
+        ref_inp[0, 0] = torch.iinfo(torch.int16).min
+        ref_inp[0, 2] = torch.iinfo(torch.int16).max
+    inp = ref_inp.to(flag_gems.device)
+    if strided:
+        ref_inp, inp = ref_inp.t()[::2, :], inp.t()[::2, :]
+    kwargs = {"shifts": shifts}
+    if dims is not None:
+        kwargs["dims"] = dims
+    ref_out = torch.roll(ref_inp, **kwargs)
+    out = flag_gems.roll(inp, **kwargs)
+    utils.gems_assert_equal(out, ref_out)
+    if inp.numel():
+        assert inp.untyped_storage().data_ptr() != out.untyped_storage().data_ptr()
+    utils.gems_assert_equal(inp, ref_inp)
+
+
+@pytest.mark.roll
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend layout regression"
+)
+@pytest.mark.parametrize(
+    "shape,memory_format",
+    [((2, 3, 4, 5), torch.channels_last), ((2, 3, 4, 5, 6), torch.channels_last_3d)],
+)
+def test_roll_ascend_channels_last(shape, memory_format):
+    ref_inp = torch.empty(shape, dtype=torch.int16, memory_format=memory_format)
+    ref_inp.random_(-32768, 32767)
+    inp = ref_inp.to(flag_gems.device)
+    assert inp.is_contiguous(memory_format=memory_format)
+    for shifts, dims in ((1, 1), ((2, 1), (1, -1)), (7, None)):
+        reference = (
+            torch.roll(ref_inp, shifts)
+            if dims is None
+            else torch.roll(ref_inp, shifts, dims)
+        )
+        actual = flag_gems.roll(inp, shifts, dims)
+        utils.gems_assert_equal(actual, reference)
+        assert actual.stride() == reference.stride()
