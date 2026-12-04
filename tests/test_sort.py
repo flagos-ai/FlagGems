@@ -161,6 +161,40 @@ def test_sort_preserves_signed_zero_bits(dtype, descending):
     )
 
 
+@pytest.mark.sort
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="Mthreads merge path")
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("descending", [False, True])
+def test_mthreads_fp32_merge_matches_native_nan_and_signed_zero(op, descending):
+    n = 2049
+    bits = torch.linspace(-100.0, 100.0, n).view(torch.int32).clone()
+    positions = torch.tensor([0, 1, 2, 3, 511, 1023, 1024, 1535, n - 5, n - 2, n - 1])
+    special = torch.tensor(
+        [
+            0,
+            -(2**31),
+            0x7FC00001,
+            -4194302,
+            0x7F800000,
+            -(2**31),
+            0x7FC00003,
+            0,
+            -4194300,
+            0x7FC00005,
+            -4194298,
+        ],
+        dtype=torch.int32,
+    )
+    bits[positions] = special
+    inp = bits.view(torch.float32).to(flag_gems.device)
+    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+
+    res_value, res_index = op(inp, descending=descending)
+
+    assert torch.equal(res_value.view(torch.int32), ref_value.view(torch.int32))
+    assert torch.equal(res_index, ref_index)
+
+
 def _make_nan_payload_input(n, dtype):
     if dtype == torch.float32:
         bit_dtype = torch.int32

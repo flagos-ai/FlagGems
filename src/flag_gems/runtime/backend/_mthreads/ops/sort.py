@@ -39,7 +39,36 @@ from .argsort import _argsort_merge_entry as _mthreads_argsort_merge_entry
 
 logger = logging.getLogger(__name__)
 
-MTHREADS_SORT_TUNING = SortTuning()
+MTHREADS_SORT_TUNING = SortTuning(
+    fp32_merge_min_n=1024,
+    row_warps_256=4,
+    row_warps_512=8,
+    radix32_block=1024,
+)
+
+
+def _row_sort_warps(block, rows, narrow):
+    if block <= 1024 and narrow:
+        return MTHREADS_SORT_TUNING.row_warps_small_narrow
+    if block <= 64:
+        return MTHREADS_SORT_TUNING.row_warps_64
+    if block <= 256:
+        return MTHREADS_SORT_TUNING.row_warps_256
+    if block <= 512:
+        return MTHREADS_SORT_TUNING.row_warps_512
+    if block <= 1024:
+        return MTHREADS_SORT_TUNING.row_warps_1024
+    if rows >= MTHREADS_SORT_TUNING.row_warp_threshold:
+        return (
+            MTHREADS_SORT_TUNING.row_warps_many_narrow
+            if narrow
+            else MTHREADS_SORT_TUNING.row_warps_many_wide
+        )
+    return (
+        MTHREADS_SORT_TUNING.row_warps_few_narrow
+        if narrow
+        else MTHREADS_SORT_TUNING.row_warps_few_wide
+    )
 
 
 @triton.jit
@@ -50,9 +79,10 @@ def _sort_key(values, DESC: tl.constexpr):
     sign = tl.full((), 1, uint) << (bits - 1)
     if values.dtype.is_floating():
         raw = values.to(tl.uint16 if bits == 16 else uint, bitcast=True).to(uint)
-        # CUB treats signed zeros as equal but orders other keys by their bits.
-        raw = tl.where(values == 0, 0, raw)
         key = raw ^ tl.where((raw & sign) != 0, mask, sign)
+        # MUSA ATen keeps signed-zero bit order and groups NaNs after all
+        # finite values (before them for descending sort).
+        key = tl.where(values != values, mask, key)
     else:
         key = values.to(uint) & mask
         if values.dtype.is_int_signed():
@@ -262,7 +292,6 @@ def sort_merge_kernel(
     col = start + lane
     if FINAL:
         index = (key & ((1 << INDEX_BITS) - 1)).to(tl.int32)
-        # Only signed-zero normalization loses bits; other values decode exactly.
         value_bits: tl.constexpr = inp.dtype.element_ty.primitive_bitwidth
         value_mask: tl.constexpr = (1 << value_bits) - 1
         sign: tl.constexpr = 1 << (value_bits - 1)
@@ -274,8 +303,8 @@ def sort_merge_kernel(
             raw_type: tl.constexpr = tl.uint16 if value_bits == 16 else tl.uint32
             values = raw.to(raw_type).to(inp.dtype.element_ty, bitcast=True)
             src = _argsort_row_offset(row, SHAPE, STRIDES) + index.to(tl.int64) * AXIS
-            zero = tl.load(inp + src, (col < N) & (value_key == sign), other=0)
-            values = tl.where(value_key == sign, zero, values)
+            nan = tl.load(inp + src, (col < N) & (value_key == value_mask), other=0)
+            values = tl.where(value_key == value_mask, nan, values)
         else:
             if inp.dtype.element_ty.is_int_signed():
                 value_key ^= sign
@@ -337,6 +366,30 @@ def sort_float64_keys_kernel(
     key = _sort_key(value, DESC) ^ (tl.full((), 1, tl.uint64) << 63)
     dst = _argsort_row_offset(row, SHAPE, OUT_STRIDES) + col * OUT_AXIS
     tl.store(keys + dst, key.to(tl.int64, bitcast=True), lane < NUMEL)
+
+
+@libentry()
+@triton.jit
+def sort_f32_keys_kernel(
+    inp,
+    keys,
+    N: tl.constexpr,
+    NUMEL: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    AXIS: tl.constexpr,
+    OUT_STRIDES: tl.constexpr,
+    OUT_AXIS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lane = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = lane // N
+    col = lane % N
+    src = _argsort_row_offset(row, SHAPE, STRIDES) + col * AXIS
+    value = tl.load(inp + src, lane < NUMEL, other=0)
+    key = _sort_key(value, False) ^ (tl.full((), 1, tl.uint32) << 31)
+    dst = _argsort_row_offset(row, SHAPE, OUT_STRIDES) + col * OUT_AXIS
+    tl.store(keys + dst, key.to(tl.int32, bitcast=True), lane < NUMEL)
 
 
 @libentry()
@@ -430,7 +483,16 @@ def sort_radix_scatter_kernel(
     tl.store(I + destination, index, sorted_digit < 256)
 
 
-def _sort_radix(x, descending=False, block=512, hist_warps=4, scatter_warps=8):
+def _sort_radix(x, descending=False, block=None, hist_warps=None, scatter_warps=None):
+    block = MTHREADS_SORT_TUNING.radix32_block if block is None else block
+    hist_warps = (
+        MTHREADS_SORT_TUNING.radix32_warps if hist_warps is None else hist_warps
+    )
+    scatter_warps = (
+        MTHREADS_SORT_TUNING.radix32_scatter_warps
+        if scatter_warps is None
+        else scatter_warps
+    )
     n = x.shape[-1]
     m = x.numel() // n
     prefix_bins = 16
@@ -522,7 +584,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 shape,
                 strides,
                 256,
-                num_warps=4,
+                num_warps=MTHREADS_SORT_TUNING.singleton_warps,
             )
         return values, indices
     value_bits = inp.element_size() * 8
@@ -560,6 +622,8 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         values, indices = sort_stable(contiguous, stable=stable, descending=descending)
         return values.movedim(-1, dim), indices.movedim(-1, dim)
     if use_radix:
+        if value_bits == 32:
+            radix_block = MTHREADS_SORT_TUNING.radix32_block
         with torch_device_fn.device(inp.device):
             return _sort_radix(inp, descending=descending, block=radix_block)
     values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
@@ -570,12 +634,27 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     axis = inp.stride(dim)
     out_axis = values.stride(dim)
     packed = value_bits < 64
-    # Keep IEEE-754 bit ordering for NaNs on every path. Normalizing only
-    # short unstable rows makes NaN placement depend on row length/dispatch.
     with torch_device_fn.device(inp.device):
-        use_merge = value_bits == 32 and n >= 128
+        use_merge = value_bits == 32 and n >= MTHREADS_SORT_TUNING.fp32_merge_min_n
         if use_merge:
-            indices = _mthreads_argsort_merge_entry(inp, dim, descending)
+            # Encode the sort-specific key as a signed int32 so the existing
+            # argsort merge produces MUSA ATen ordering, then gather the
+            # original values to retain NaN payloads and signed-zero bits.
+            keys = values.view(torch.int32)
+            key_strides = tuple(s for i, s in enumerate(keys.stride()) if i != dim)
+            sort_f32_keys_kernel[triton.cdiv(inp.numel(), 256),](
+                inp,
+                keys,
+                n,
+                inp.numel(),
+                shape,
+                strides,
+                axis,
+                key_strides,
+                keys.stride(dim),
+                256,
+            )
+            indices = _mthreads_argsort_merge_entry(keys, dim, descending)
             sort_gather_kernel[triton.cdiv(inp.numel(), 256),](
                 inp,
                 indices,
@@ -592,20 +671,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         elif n <= 2048 or (n <= 4096 and not packed):
             block = triton.next_power_of_2(n)
             narrow = inp.element_size() <= 2
-            if block <= 1024:
-                warps = MTHREADS_SORT_TUNING.row_warps_1024
-            elif rows >= MTHREADS_SORT_TUNING.row_warp_threshold:
-                warps = (
-                    MTHREADS_SORT_TUNING.row_warps_many_narrow
-                    if narrow
-                    else MTHREADS_SORT_TUNING.row_warps_many_wide
-                )
-            else:
-                warps = (
-                    MTHREADS_SORT_TUNING.row_warps_few_narrow
-                    if narrow
-                    else MTHREADS_SORT_TUNING.row_warps_few_wide
-                )
+            warps = _row_sort_warps(block, rows, narrow)
             grid = lambda meta: (triton.cdiv(rows, meta["ROW_BLOCK"]),)
             sort_rows_kernel[grid](
                 inp,

@@ -36,9 +36,11 @@ class SortTuning:
     merge_block_32: int = 1024
     merge_block_64: int = 512
     dense_wide_merge_tile: int = 1024
+    fp32_merge_min_n: int = 128
     radix32_block: int = 512
     radix32_prefix_bins: int = 16
     radix32_warps: int = 4
+    radix32_scatter_warps: int = 8
     radix32_min_n: int = 128 * 1024
     radix32_max_n: int = 1 << 31
     radix32_max_rows: int = 16
@@ -52,6 +54,7 @@ class SortTuning:
     row_warps_512: int = 1
     row_warps_256: int = 1
     row_warps_64: int = 1
+    row_warps_small_narrow: int = 1
     singleton_warps: int = 4
     row_warp_threshold: int = 256
     row_warps_many_narrow: int = 2
