@@ -19,9 +19,16 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+_SKIP_FP64 = pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="FP64 is not supported on this backend",
+)
+
 
 @pytest.mark.std_mean_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("unbiased", [True, False])
 def test_std_mean_backward(shape=(8,), dtype=torch.float32, unbiased=True):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
@@ -48,7 +55,9 @@ def test_std_mean_backward(shape=(8,), dtype=torch.float32, unbiased=True):
 
 
 @pytest.mark.std_mean_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("dim", [0, 1])
 def test_std_mean_backward_dim(dim, dtype=torch.float32):
     shape = (4, 5)
