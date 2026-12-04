@@ -337,6 +337,60 @@ def randint_in_range(shape, dtype, low=-0x7FFF, high=0x7FFF):
     return torch.randint(low, high, shape, dtype=dtype, device="cpu")
 
 
+# The five standard value ranges for accuracy sweeps. Two-element tuples are
+# inclusive/exclusive like torch.randint; the "dtype_max"/"dtype_min" strings
+# split the dtype's range at zero so signed and unsigned types both stay valid.
+VALUE_RANGES = [
+    (-1, 1),
+    (0, 1),
+    (-1, 0),
+    ("dtype_max",),  # [0, dtype_max]
+    ("dtype_min",),  # [dtype_min, 0)
+]
+
+
+def make_range_input(shape, dtype, value_range):
+    """Build an input on the active device inside the requested value range.
+
+    Supports the five VALUE_RANGES entries for float, int and fp8 dtypes.
+    Float values are drawn in float64 and biased away from the exact range
+    endpoints so fp16 does not overflow to inf; fp8 values are drawn in fp32
+    the same way and encoded afterwards. Integer ranges are clamped to the
+    dtype's own bounds, so ("dtype_max",) covers [0, dtype_max] for both
+    signed and unsigned types.
+    """
+    if dtype in BOOL_TYPES:
+        return torch.randint(0, 2, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+
+    if dtype.is_floating_point:
+        info = torch.finfo(dtype)
+        lo, hi = info.min, info.max
+    else:
+        info = torch.iinfo(dtype)
+        lo, hi = int(info.min), int(info.max)
+
+    if len(value_range) == 2:
+        low, high = value_range
+        low, high = max(low, lo), min(high, hi)
+    elif value_range[0] == "dtype_max":
+        low, high = max(0, lo), hi
+    else:  # "dtype_min": [dtype_min, 0)
+        low, high = lo, max(0, lo) + 1
+
+    if low >= high:
+        high = low + 1
+
+    if dtype.is_floating_point:
+        span = torch.empty(shape, dtype=torch.float64, device="cpu").uniform_()
+        vals = (low + span * (high - low)).to(dtype)
+        return vals.to(flag_gems.device)
+    return torch.randint(low, high, shape, dtype=dtype, device="cpu").to(
+        flag_gems.device
+    )
+
+
 def promoted_float_dtype(dtype, op):
     """Return the dtype ATen produces for a float-valued op applied to `dtype`.
 
