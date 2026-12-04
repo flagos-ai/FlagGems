@@ -23,6 +23,12 @@ from flag_gems.utils.libentry import libentry
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
+# ``minimum_backward`` is imported lazily inside ``_Minimum.backward``. A
+# module-level ``from .minimum_backward import ...`` would be picked up by
+# ``pointwise_dynamic``'s AST scan of the decorated kernel below, which resolves
+# the sibling relative import against the module name instead of the package
+# name (``gcu400.ops.minimum.minimum_backward``) and breaks the generated kernel.
+
 logger = logging.getLogger(__name__)
 device = device.name
 
@@ -120,8 +126,43 @@ def minimum_kernel(X, Y):
     return tl.minimum(X, Y)
 
 
+class _Minimum(torch.autograd.Function):
+    """Autograd wrapper for ``torch.minimum`` on GCU400.
+
+    The backend kernels have no autograd formula, so an input that requires
+    grad is routed through this Function: ``forward`` runs the backend
+    implementation and ``backward`` the GCU400 ``minimum_backward`` kernels
+    (which also reduce the broadcast operands and restore their dtype). The
+    class is named ``_Minimum`` so PyTorch derives the ``_MinimumBackward``
+    grad_fn node name the test expects.
+    """
+
+    @staticmethod
+    def forward(ctx, X, Y):
+        ctx.save_for_backward(X, Y)
+        return _minimum_forward(X, Y)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .minimum_backward import minimum_backward
+
+        X, Y = ctx.saved_tensors
+        return minimum_backward(grad_output, X, Y, ctx.needs_input_grad)
+
+
 def minimum(X, Y):
     logger.debug("GEMS_ENFLAME MINIMUM")
+    if (
+        torch.is_grad_enabled()
+        and (X.requires_grad or Y.requires_grad)
+        and X.is_floating_point()
+        and Y.is_floating_point()
+    ):
+        return _Minimum.apply(X, Y)
+    return _minimum_forward(X, Y)
+
+
+def _minimum_forward(X, Y):
     assert X.device.type == device and Y.device.type == device
     if _use_flat_path(X, Y):
         return _minimum_flat(X, Y)
