@@ -23,9 +23,10 @@ class Case:
 
 UPSTREAM = '09eccb25eda1b3426d0e8cca0e56b8b946e1466d'
 LOSS = 'binary_cross_entropy_with_logits'
-OPERATORS = ('add', 'mul', 'gelu', 'isclose', 'isinf', 'softplus', LOSS)
-UNARY = ('gelu', 'isinf', 'softplus')
-PREDICATES = ('isclose', 'isinf')
+OPERATORS = ('add', 'mul', 'gelu', 'isclose', 'isinf', 'softplus', LOSS,
+             'masked_fill', 'ldexp', 'isfinite')
+UNARY = ('gelu', 'isinf', 'softplus', 'isfinite')
+PREDICATES = ('isclose', 'isinf', 'isfinite')
 ADD_LAYOUTS = ('contiguous', 'both_transposed', 'one_transposed', 'row_broadcast')
 DTYPES = ('float16', 'float32')
 NVIDIA_TRITON = '3.6.0'
@@ -37,11 +38,24 @@ def case_matrix(sizes, operators, dtypes):
     for size in sizes:
         for dtype in dtypes:
             for op in operators:
-                if op == LOSS and dtype != 'float32':
+                if dtype not in operator_dtypes(op):
                     continue
                 layouts = ADD_LAYOUTS if op == 'add' else ('contiguous',)
                 for layout in layouts:
                     yield Case(op, layout, size, dtype)
+
+
+def operator_dtypes(operator):
+    return ('float32',) if operator == LOSS else DTYPES
+
+
+def expected_logical_bytes(case):
+    data_bytes = {'float16': 2, 'float32': 4}[case.dtype]
+    output_bytes = 1 if case.operator in PREDICATES else data_bytes
+    input_bytes = data_bytes
+    if case.operator not in UNARY:
+        input_bytes += 1 if case.operator == 'masked_fill' else data_bytes
+    return case.size**2 * (input_bytes + output_bytes)
 
 
 def make_args(torch, case, device, seed):
@@ -54,7 +68,7 @@ def make_args(torch, case, device, seed):
         return torch.rand(tensor_shape, dtype=dtype, generator=generator)
 
     lhs = tensor(shape)
-    if case.operator in ('softplus', LOSS, *PREDICATES):
+    if case.operator in ('softplus', 'ldexp', 'masked_fill', LOSS, *PREDICATES):
         lhs.mul_(16).sub_(8)
     if case.operator in PREDICATES:
         lhs[0, :3] = torch.tensor([float('nan'), float('inf'), -float('inf')], dtype=dtype)
@@ -62,6 +76,10 @@ def make_args(torch, case, device, seed):
         return (lhs.to(device),)
     rhs_shape = (1, case.size) if case.layout == 'row_broadcast' else shape
     rhs = tensor(rhs_shape)
+    if case.operator == 'masked_fill':
+        return lhs.to(device), (rhs > 0.65).to(device), 0.25
+    if case.operator == 'ldexp':
+        rhs.mul_(9).floor_().sub_(4)
     if case.operator == 'isclose':
         rhs[0, :3] = lhs[0, :3]
         if case.size >= 3:
@@ -147,16 +165,15 @@ def run_case(torch, case, operations, implementations, time, device, seed,
     expected = operation(*inputs)
     actual = candidate(*inputs)
     assert_correct(torch, actual, expected, case.operator)
-    itemsize = expected.element_size()
-    numel = expected.numel()
     del actual
     native_ms = checked_latency(time(lambda: operation(*inputs)))
     candidate_ms = checked_latency(time(lambda: candidate(*inputs)))
 
     # Effective traffic assumes one logical read per input and one output write.
-    logical_bytes = numel * (itemsize + sum(tensor.element_size() for tensor in inputs))
+    logical_bytes = expected_logical_bytes(case)
+    strides = [list(tensor.stride()) for tensor in inputs if torch.is_tensor(tensor)]
     result = {'status': 'passed', 'shape': [case.size, case.size],
-              'input_strides': [list(tensor.stride()) for tensor in inputs],
+              'input_strides': strides,
               'baseline_ms': native_ms, 'flaggems_ms': candidate_ms,
               'speedup': native_ms / candidate_ms, 'logical_bytes': logical_bytes,
               'baseline_gbps': logical_bytes / (native_ms * 1e6),
@@ -267,6 +284,7 @@ def main():
         'isclose': partial(torch.isclose, equal_nan=True), 'isinf': torch.isinf,
         'softplus': functional.softplus,
         LOSS: partial(functional.binary_cross_entropy_with_logits, reduction='none'),
+        'masked_fill': torch.masked_fill, 'ldexp': torch.ldexp, 'isfinite': torch.isfinite,
     }
     cases = list(case_matrix(args.sizes, args.operators, args.dtypes))
     if not cases:

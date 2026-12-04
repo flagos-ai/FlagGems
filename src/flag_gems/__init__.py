@@ -27,11 +27,14 @@ add = _load_op("add")
 gelu = _load_op("gelu")
 mul = _load_op("mul")
 isclose = _load_op("isclose")
+isfinite = _load_op("isfinite")
 isinf = _load_op("isinf")
+ldexp = _load_op("ldexp")
+masked_fill = _load_op("masked_fill")
 softplus = _load_op("softplus")
 binary_cross_entropy_with_logits = _load_op("binary_cross_entropy_with_logits")
 
 __all__ = [
-    "device", "vendor_name", "runtime", "add", "gelu", "mul", "isclose", "isinf",
-    "softplus", "binary_cross_entropy_with_logits",
+    "device", "vendor_name", "runtime", "add", "gelu", "mul", "isclose", "isfinite",
+    "isinf", "ldexp", "masked_fill", "softplus", "binary_cross_entropy_with_logits",
 ]
