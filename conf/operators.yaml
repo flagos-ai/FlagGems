@@ -12100,6 +12100,17 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: leaky_relu_backward_
+  description: The in-place version of leaky_relu_backward. Writes the gradient into grad_output.
+  for:
+  - leaky_relu_backward_
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.3'
 - id: leaky_relu_out
   description: A variant of `leaky_relu()`.
   for:
