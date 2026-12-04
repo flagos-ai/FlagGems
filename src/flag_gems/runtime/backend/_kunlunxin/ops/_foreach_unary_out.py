@@ -14,11 +14,11 @@
 
 """XPU override for the out-of-place unary foreach ops.
 
-Covers ``aten::_foreach_abs``, ``_foreach_frac``, ``_foreach_reciprocal`` and
-``_foreach_trunc`` -- the four unary rows of the shared executor that had no
-XPU override yet.  The in-place ``_foreach_abs_`` already runs through the
-direct-pointer kernel in ``_foreach_direct``; its out-of-place sibling, and the
-other three, still went through ``foreach_unary``.
+Covers ``aten::_foreach_abs`` and ``_foreach_reciprocal`` -- unary rows of the
+shared executor that had no XPU override yet.  The in-place ``_foreach_abs_``
+already runs through the direct-pointer kernel in ``_foreach_direct``; its
+out-of-place sibling, and ``_foreach_reciprocal``, still went through
+``foreach_unary``.
 
 The shared executor masks every load and store with a runtime ``idx <
 n_elements`` guard and reloads the tensor pointers from a device-side metadata
@@ -42,11 +42,9 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._foreach_unary import _foreach_abs as _generic_foreach_abs
-from flag_gems.ops._foreach_unary import _foreach_frac as _generic_foreach_frac
 from flag_gems.ops._foreach_unary import (
     _foreach_reciprocal as _generic_foreach_reciprocal,
 )
-from flag_gems.ops._foreach_unary import _foreach_trunc as _generic_foreach_trunc
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.foreach import (
     check_tensor_list,
@@ -54,7 +52,6 @@ from flag_gems.utils.foreach import (
     is_flat_addressable,
     tl_dtype,
 )
-from flag_gems.utils.triton_lang_extension import trunc as _trunc
 
 from ._foreach_direct import MAX_DIRECT, _pick_block, _select_ptr
 
@@ -63,26 +60,19 @@ logger = logging.getLogger(__name__)
 _FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 _OP_ABS = 0
-_OP_FRAC = 1
-_OP_RECIPROCAL = 2
-_OP_TRUNC = 3
+_OP_RECIPROCAL = 1
 
 
 @triton.jit
 def _unary_math(x, OP: tl.constexpr):
     """Per-element math, identical to the generic unary table.
 
-    ``abs`` keeps the native dtype; the other three compute in fp32 and cast
-    back, which is what ``frac_``/``reciprocal``/``trunc_`` do.
+    ``abs`` keeps the native dtype; ``reciprocal`` computes in fp32 and casts
+    back, which is what ``reciprocal_`` does.
     """
     if OP == 0:
         return tl.abs(x)
-    xf = x.to(tl.float32)
-    if OP == 1:
-        return (xf - _trunc(xf)).to(x.dtype)
-    if OP == 2:
-        return (1.0 / xf).to(x.dtype)
-    return _trunc(xf).to(x.dtype)
+    return (1.0 / x.to(tl.float32)).to(x.dtype)
 
 
 @triton.jit
@@ -195,15 +185,6 @@ def _foreach_abs(self):
     return _generic_foreach_abs(tensors)
 
 
-def _foreach_frac(self):
-    logger.debug("GEMS_KUNLUNXIN _FOREACH_FRAC")
-    tensors = check_tensor_list(self)
-    outs = _try_fast(tensors, _OP_FRAC)
-    if outs is not None:
-        return outs
-    return _generic_foreach_frac(tensors)
-
-
 def _foreach_reciprocal(self):
     logger.debug("GEMS_KUNLUNXIN _FOREACH_RECIPROCAL")
     tensors = check_tensor_list(self)
@@ -211,12 +192,3 @@ def _foreach_reciprocal(self):
     if outs is not None:
         return outs
     return _generic_foreach_reciprocal(tensors)
-
-
-def _foreach_trunc(self):
-    logger.debug("GEMS_KUNLUNXIN _FOREACH_TRUNC")
-    tensors = check_tensor_list(self)
-    outs = _try_fast(tensors, _OP_TRUNC)
-    if outs is not None:
-        return outs
-    return _generic_foreach_trunc(tensors)
