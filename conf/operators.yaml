@@ -11289,6 +11289,19 @@ ops:
   - Tensor
   stages:
   - beta: '5.3'
+- id: index_copy_backward
+  description: Backward of index_copy. Scatters the source gradient back to the indexed positions and
+    zeroes the input gradient there.
+  
+  for:
+  - index_copy
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: index_fill
   description: 'Fills elements of the input tensor with a scalar or 0-dimensional
     tensor value
