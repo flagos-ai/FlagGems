@@ -18,11 +18,138 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems.ops.argsort import argsort
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _offset(position, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
+    offset = tl.full(position.shape, 0, tl.int64)
+    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+        offset += (position % SHAPE[axis]) * STRIDES[axis]
+        position //= SHAPE[axis]
+    return offset
+
+
+@triton.jit
+def _index_put_keys(
+    Indices,
+    Keys,
+    COUNT,
+    INDEX_SHAPE: tl.constexpr,
+    INDEX_STRIDES: tl.constexpr,
+    OUT_SHAPE: tl.constexpr,
+    OUT_STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    for tile in range(tl.program_id(0), tl.cdiv(COUNT, BLOCK), tl.num_programs(0)):
+        position = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        key = tl.full((BLOCK,), 0, tl.int64)
+        valid = position < COUNT
+        for axis in tl.static_range(len(OUT_SHAPE)):
+            cursor = position
+            offset = tl.full((BLOCK,), 0, tl.int64)
+            for dim in tl.static_range(len(INDEX_SHAPE) - 1, -1, -1):
+                offset += (cursor % INDEX_SHAPE[dim]) * INDEX_STRIDES[axis][dim]
+                cursor //= INDEX_SHAPE[dim]
+            index = tl.load(Indices[axis] + offset, position < COUNT, 0).to(tl.int64)
+            index = tl.where(index < 0, index + OUT_SHAPE[axis], index)
+            valid &= (index >= 0) & (index < OUT_SHAPE[axis])
+            key += index * OUT_STRIDES[axis]
+        tl.store(Keys + position, tl.where(valid, key, -1), position < COUNT)
+
+
+@triton.jit
+def _index_put_ordered_kernel(
+    Out,
+    Values,
+    Keys,
+    Order,
+    COUNT,
+    SLICE_SIZE,
+    SLICE_TILES,
+    INDEX_SHAPE: tl.constexpr,
+    SLICE_SHAPE: tl.constexpr,
+    OUT_STRIDES: tl.constexpr,
+    VALUE_INDEX_STRIDES: tl.constexpr,
+    VALUE_SLICE_STRIDES: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    for tile in range(
+        tl.program_id(0).to(tl.int64),
+        COUNT.to(tl.int64) * SLICE_TILES,
+        tl.num_programs(0),
+    ):
+        start = tile // SLICE_TILES
+        position = tl.load(Order + start).to(tl.int64)
+        key = tl.load(Keys + position)
+        previous_position = tl.load(Order + start - 1, start > 0, 0).to(tl.int64)
+        previous = tl.load(Keys + previous_position, start > 0, -1)
+        if (key >= 0) & (key != previous):
+            col = (tile % SLICE_TILES) * BLOCK + tl.arange(0, BLOCK)
+            dest = key + _offset(col, SLICE_SHAPE, OUT_STRIDES)
+            value_col = _offset(col, SLICE_SHAPE, VALUE_SLICE_STRIDES)
+            valid = col < SLICE_SIZE
+            acc = tl.load(Out + dest, valid, 0).to(ACC_DTYPE)
+            row = start
+            row_key = key
+            while (row < COUNT) & (row_key == key):
+                value_row = _offset(position, INDEX_SHAPE, VALUE_INDEX_STRIDES)
+                acc += tl.load(Values + value_row + value_col, valid, 0).to(ACC_DTYPE)
+                row += 1
+                position = tl.load(Order + row, row < COUNT, 0).to(tl.int64)
+                row_key = tl.load(Keys + position, row < COUNT, -1)
+            tl.store(Out + dest, acc, valid)
+
+
+def _index_put_ordered(inp, indices, values):
+    indexed_dims = len(indices)
+    index_shape = tuple(indices[0].shape)
+    slice_shape = tuple(inp.shape[indexed_dims:])
+    count = indices[0].numel()
+    slice_size = values.numel() // count
+    keys = torch.empty(count, dtype=torch.int64, device=inp.device)
+    block = min(128, triton.next_power_of_2(slice_size))
+    slice_tiles = triton.cdiv(slice_size, block)
+    with torch_device_fn.device(inp.device):
+        _index_put_keys[(min(triton.cdiv(count, 256), 65535),)](
+            tuple(indices),
+            keys,
+            count,
+            index_shape,
+            tuple(index.stride() for index in indices),
+            tuple(inp.shape[:indexed_dims]),
+            inp.stride()[:indexed_dims],
+            256,
+        )
+        # The merge argsort orders equal keys by their original positions.
+        order = argsort(keys)
+        _index_put_ordered_kernel[(min(count * slice_tiles, 65535),)](
+            inp,
+            values,
+            keys,
+            order,
+            count,
+            slice_size,
+            slice_tiles,
+            index_shape,
+            slice_shape,
+            inp.stride()[indexed_dims:],
+            values.stride()[: len(index_shape)],
+            values.stride()[len(index_shape) :],
+            tl.float64 if inp.dtype == torch.float64 else tl.float32,
+            block,
+            num_warps=1,
+        )
+    return inp
 
 
 def get_max_rank_shape(indices: List[torch.Tensor]) -> List[int]:
@@ -110,14 +237,16 @@ def generate_index_put_kernel(
     with code.indent():
         # Flatten the 2-D tile space into one grid axis. Several backends cap
         # grid.x at 65535; each program walks the remaining tiles in strides.
-        code.writeline("num_n_tiles = tl.cdiv(N, BLOCK_SIZE1)")
-        code.writeline("num_tiles = tl.cdiv(M, BLOCK_SIZE0) * num_n_tiles")
+        code.writeline("tiles0 = tl.cdiv(M, BLOCK_SIZE0)")
+        code.writeline("tiles1 = tl.cdiv(N, BLOCK_SIZE1)")
+        code.writeline("num_tiles = tiles0.to(tl.int64) * tiles1")
+        code.writeline("first_tile = ext.program_id(axis=0).to(tl.int64)")
         code.writeline(
-            "for tile in range(ext.program_id(axis=0), num_tiles, ext.num_programs(axis=0)):"
+            "for tile in range(first_tile, num_tiles, ext.num_programs(axis=0)):"
         )
         with code.indent():
-            code.writeline("pid0 = tile // num_n_tiles")
-            code.writeline("pid1 = tile % num_n_tiles")
+            code.writeline("pid0 = tile // tiles1")
+            code.writeline("pid1 = tile % tiles1")
             # Address arithmetic must stay in int64. With int32 indices,
             # `index * input_stride` can exceed 2**31 on large strided tensors and
             # wrap before it reaches the store, silently redirecting the write to a
@@ -160,6 +289,10 @@ def generate_index_put_kernel(
                     f"cur_index{i} = tl.load("
                     f"indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0"
                     ").to(tl.int64)"
+                )
+                code.writeline(
+                    f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                    f"cur_index{i} + input_shape{i}, cur_index{i})"
                 )
             code.newline()
             index_mask = [
@@ -214,10 +347,10 @@ def generate_index_put_wrapper(
         for i in range(indices_len):
             code.writeline(f"indices{i}_shape = indices[{i}].shape")
             code.writeline(f"indices{i}_stride = indices[{i}].stride()")
-        code.writeline("values_shape = values.shape")
         code.writeline("values_stride = values.stride()")
         code.writeline("M = indices[0].numel()")
         code.writeline(f"N = volume(input_shape[{indices_len}: ])")
+        code.writeline("block_size1 = min(triton.next_power_of_2(N), 2048)")
         code.newline()
         code.writeline("grid = lambda meta: (")
         with code.indent():
@@ -242,7 +375,7 @@ def generate_index_put_wrapper(
                 f"values_stride[{i}],"
                 for i in range(index_rank + inp_rank - indices_len)
             ]
-            args += ["M,", "N,", "accumulate==True,"]
+            args += ["M,", "N,", "accumulate==True,", "BLOCK_SIZE1=block_size1,"]
             code.writelines(args)
         code.writeline(")")
         code.writeline("return input")
@@ -279,6 +412,20 @@ class IndexPutFunction:
 
     def __call__(self, *args, **kwargs):
         inp, tensor_indices, values, accumulate = args
+        if values.numel() == 0:
+            return inp
+        if (
+            accumulate
+            and device.vendor_name == "hygon"
+            and (
+                inp.dtype in (torch.float16, torch.bfloat16)
+                or (
+                    inp.is_floating_point()
+                    and torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads a runtime flag
+                )
+            )
+        ):
+            return _index_put_ordered(inp, tensor_indices, values)
         full_args = (inp, tensor_indices, values)
 
         key = self.arg_key(*full_args)
@@ -336,6 +483,11 @@ def index_put_(inp, indices, values, accumulate=False):
 
     if not indices:
         raise ValueError("At least one index tensor is required")
+    if values.dtype != inp.dtype:
+        raise RuntimeError(
+            f"Index put requires the source and destination dtypes to match, "
+            f"got {values.dtype} and {inp.dtype}"
+        )
 
     indices = [
         (
@@ -350,10 +502,15 @@ def index_put_(inp, indices, values, accumulate=False):
     for idx in indices:
         if idx is None:
             processed_indices.append(None)
-        elif idx.dtype in (torch.bool, torch.int8):
+        elif idx.dtype in (torch.bool, torch.uint8):
+            axis = len(processed_indices)
+            if idx.ndim and idx.shape != inp.shape[axis : axis + idx.ndim]:
+                raise IndexError(
+                    "The shape of the mask must match the indexed dimensions"
+                )
             # Expand bool masks into explicit integer indices
             processed_indices.extend(idx.nonzero(as_tuple=True))
-        elif torch.is_tensor(idx):
+        elif idx.dtype in (torch.int32, torch.int64):
             processed_indices.append(idx)
         else:
             raise TypeError(
@@ -375,9 +532,8 @@ def index_put_(inp, indices, values, accumulate=False):
 
     tensor_indices = [indices[i] for i in tensor_pos]
     if len(tensor_indices) > 1:
-        broadcasted = torch.broadcast_tensors(*tensor_indices)
-        for i, pos in enumerate(tensor_pos):
-            indices[pos] = broadcasted[i]
+        broadcast_shape = torch.broadcast_shapes(*(idx.shape for idx in tensor_indices))
+        broadcast_indices(indices, broadcast_shape)
 
     # Step 3: Transpose
     is_contiguous = (tensor_pos[-1] - tensor_pos[0] + 1) == len(tensor_pos)
@@ -427,51 +583,4 @@ def index_put_(inp, indices, values, accumulate=False):
 
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     logger.debug("GEMS _INDEX_PUT_IMPL_")
-
-    # The `unsafe` parameter is a hint to PyTorch for bounds checking.
-    # Our implementation always performs bounds checking, so we ignore this parameter.
-    # This is consistent with how PyTorch handles it internally.
-
-    indices = list(indices)
-    if len(indices) == 1 and indices[0].dtype == torch.bool:
-        mask = indices[0]
-
-        if mask.device != inp.device:
-            mask = mask.to(inp.device)
-
-        indices = list(torch.where(mask))
-
-        K = indices[0].numel()
-        target_shape = (K,) + inp.shape[len(indices) :]
-
-        if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
-        elif values.numel() == K:
-            values = values.reshape((K,)).expand(target_shape)
-
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
-
-    target_shape = get_max_rank_shape(indices)
-    broadcast_indices(indices, target_shape)
-    target_shape += inp.shape[len(indices) :]
-    # Filter out None values for kernel call (only tensor indices)
-    # Must be done AFTER broadcast_indices, as broadcast may create new tensors
-    tensor_indices = [idx for idx in indices if idx is not None]
-    if not tensor_indices:
-        raise ValueError("At least one non-None index tensor is required")
-
-    if values.device != inp.device:
-        values = values.to(inp.device)
-    values = torch.broadcast_to(values, target_shape)
-
-    _index_put_func(inp, tensor_indices, values, accumulate)
-    return inp
+    return index_put_(inp, indices, values, accumulate)
