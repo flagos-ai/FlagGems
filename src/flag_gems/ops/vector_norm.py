@@ -32,12 +32,12 @@ logger = logging.getLogger(__name__)
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
 def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    inp_dtype = X.dtype.element_ty
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -52,20 +52,23 @@ def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         _sum += a * a
     sum = tl.sum(_sum, axis=1)
 
-    out = tl.sqrt(sum)[:, None]
+    if acc_dtype == tl.float64:
+        out = tl_extra_shim.sqrt(sum)[:, None]
+    else:
+        out = tl.sqrt(sum)[:, None]
     tl.store(Out, out, row_mask)
 
 
 @libentry()
 @triton.jit
 def l2_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
+    inp_dtype = X.dtype.element_ty
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     X = X + offset
     Mid = Mid + pid
     mask = offset < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -78,16 +81,19 @@ def l2_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
 @libentry()
 @triton.jit
 def l2_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
+    inp_dtype = Mid.dtype.element_ty
     offset = tl.arange(0, BLOCK_MID)
     Mid = Mid + offset
     mask = offset < MID_SIZE
-    inp_dtype = Mid.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
         acc_dtype = tl.float32
     mid = tl.load(Mid, mask=mask, other=0.0).to(acc_dtype)
-    out = tl.sqrt(tl.sum(mid))
+    if acc_dtype == tl.float64:
+        out = tl_extra_shim.sqrt(tl.sum(mid))
+    else:
+        out = tl.sqrt(tl.sum(mid))
     tl.store(Out, out)
 
 
@@ -356,7 +362,38 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
             dtype = torch.float32
     else:
         dtype = x.dtype
-    if dtype not in [torch.float16, torch.float32, torch.bfloat16, torch.float64]:
+
+    if x.is_complex():
+        complex_to_real = {
+            torch.complex32: torch.float16,
+            torch.complex64: torch.float32,
+            torch.complex128: torch.float64,
+        }
+        if dtype in complex_to_real:
+            dtype = complex_to_real[dtype]
+        if dtype not in [torch.float16, torch.float32, torch.bfloat16, torch.float64]:
+            raise NotImplementedError(f"vector_norm not implemented for {dtype}")
+        from flag_gems.ops.abs import complex_abs_func
+
+        # Conjugation does not change the magnitude.
+        parts = torch.view_as_real(torch.conj(x) if x.is_conj() else x)
+        real = parts[..., 0]
+        imag = parts[..., 1]
+        if dtype == torch.float64 and real.dtype != torch.float64:
+            real = real.to(torch.float64)
+            imag = imag.to(torch.float64)
+        if real.dtype == torch.float64:
+            # Avoid FP32-precision hypot paths on backends whose libdevice hypot
+            # downcasts; compute scaled Euclidean magnitude in FP64.
+            abs_r = real.abs()
+            abs_i = imag.abs()
+            mx = torch.maximum(abs_r, abs_i)
+            mn = torch.minimum(abs_r, abs_i)
+            ratio = torch.where(mx > 0, mn / torch.where(mx > 0, mx, torch.ones_like(mx)), torch.zeros_like(mx))
+            x = mx * torch.sqrt(1.0 + ratio * ratio)
+        else:
+            x = complex_abs_func(real, imag)
+    elif dtype not in [torch.float16, torch.float32, torch.bfloat16, torch.float64]:
         raise NotImplementedError(f"vector_norm not implemented for {dtype}")
 
     with torch_device_fn.device(x.device):
