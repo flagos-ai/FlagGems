@@ -96,7 +96,7 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
 - [x] **R05 - 代码（全后端）**：`n == 1` 不再返回输入 Tensor；values 独立分配，indices 初始化为 0；PPU、Hygon、Mthreads、Metax 已实测，Hopper 待实机回归。
 - [x] **R06 - 全局测试**：stable 测试已改为调用真实 `stable=True` 路径。
 - [x] **R07 - 代码（全后端）**：Packed Merge 按 pass 奇偶性复用 int64 index buffer；PPU、Hygon、Metax 实测大 shape 正确，峰值 allocated 约 `1.5 GiB`，比双 key buffer 布局降低约 `512 MiB`；Mthreads FP32 merge 复用 values 输出作为 key 临时区，`1024x65536` 峰值从 `2.75 GiB` 降至 `2.5 GiB`。
-- [x] **R08 - 代码（全后端）**：公共 `_sort_impl.py` 已承接五个后端的共享排序算法与 kernel；后端仅保留配置、阈值和必要的语义/硬件特化。MetaX、Mthreads 已完成完整 `test_sort.py`/`test_argsort.py` 回归和 benchmark；Hopper、PPU、Hygon 仍需各自实机回归。
+- [x] **R08 - 代码（全后端）**：公共 `_sort_impl.py` 已承接五个后端的共享排序算法与 kernel；后端仅保留配置、阈值和必要的语义/硬件特化。MetaX、Mthreads、PPU 已完成重构后完整 `test_sort.py`/`test_argsort.py` 回归和 benchmark；MetaX 另用四套策略配置验证共享实现；Hopper、Hygon 仍需在重构后版本上完成实机回归。
 - [x] **R09 - PPU / Hygon / Mthreads / Metax 调优**：调度参数已配置化；PPU、Hygon、Mthreads、Metax 独立参数已完成代表性 benchmark，Hopper 仍待调优。
 - [x] **R10 - PPU / Hygon / Mthreads / Metax 性能数据**：benchmark 套件支持的 FP16/FP32/BF16/int16/int32、`sort`/`sort_stable` 主要 shape 全部通过；非连续输入和峰值显存数据也已补齐。
 
@@ -153,6 +153,37 @@ CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_sort.py \
   -k 'oversized or packed_merge_reuses or signed_zero'
 # 8 passed
 ```
+
+### PPU 共享实现重构回归
+
+在提交 `4a3ff4bddc`（`refactor(sort): share sort implementation across backends`）之后重新执行完整回归：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_sort.py
+# 702 passed, 24 skipped in 1195.30s
+
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py
+# 143 passed, 1 skipped in 682.50s
+```
+
+benchmark 覆盖 FP16/FP32/BF16/int16/int32，`sort` 和 `sort_stable` 各 45 组，共 90 组全部 `SUCCESS`：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src \
+pytest -q benchmark/test_sort.py::test_perf_sort -s \
+  --dtypes float16 --dtypes float32 --dtypes bfloat16 --dtypes int16 --dtypes int32 \
+  --warmup 10 --iter 50
+
+CUDA_VISIBLE_DEVICES=0 PYTHONPATH=$PWD/src \
+pytest -q benchmark/test_sort.py::test_perf_sort_stable -s \
+  --dtypes float16 --dtypes float32 --dtypes bfloat16 --dtypes int16 --dtypes int32 \
+  --warmup 10 --iter 50
+```
+
+- FP32 `sort` / `sort_stable` 的 speedup 与重构前一致，代表性范围为 `1.11x-5.23x`。
+- BF16 `64x64 sort_stable` 首轮出现一次 `0.0485 ms` 异常点；单独用 `warmup=20, iter=100` 复测恢复为 `0.00324 ms`，判定为首轮测量噪声，非实现回归。
+- 非连续输入 `(1024, 32768)`、stride `(65536, 2)`、FP32：`sort` 为 `3.2017 ms` 对 Torch `4.3471 ms`（`1.358x`），`sort_stable` 为 `3.2018 ms` 对 Torch `4.3459 ms`（`1.357x`）。
+- `(1024, 65536)` FP32 独立进程实测峰值 allocated 为 `1.500 GiB`，与重构前一致；index 范围校验通过。
 
 ### PPU 性能结果
 
@@ -653,7 +684,7 @@ python -m pytest -q tests/test_argsort.py
 
 另外使用 MetaX 直接驱动共享实现中的 Hopper、PPU、Hygon、Mthreads 四套策略，覆盖 row sort、merge、Radix16、Radix32、long-wide、row-packed 和 FP32 merge；代表性 shape `(2, 131072)` FP32/INT32 与 `(16, 8192)` FP32 的升序、降序结果均为 `True`。FP32 benchmark 全部 `SUCCESS`，`4096x4096`、`1024x65536`、`1024x512` 的 Gems latency 与重构前基本一致（分别约 `1.2937 ms`、`8.3971 ms`、`0.0412 ms`）。
 
-MetaX 和 Mthreads 已完成公共实现实机回归、完整 pytest 和 90 组 benchmark；Hopper、PPU、Hygon 仍需在对应硬件上执行完整 pytest、benchmark 和静态检查。
+MetaX、Mthreads 和 PPU 已完成公共实现实机回归、完整 pytest 和 90 组 benchmark；MetaX 另完成四套策略模拟；Hopper、Hygon 仍需在重构后版本上执行完整 pytest、benchmark 和静态检查。
 
 ### 其他硬件接手步骤
 
@@ -677,7 +708,7 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 
 - R01/R02/R03/R04/R05/R07 的共享代码已完成，PPU、Hygon、Mthreads 和 Metax 已实机验证；Hopper 仍待实机编译与回归。
 - R09/R10 已完成 PPU、Hygon、Mthreads 和 Metax 的独立参数、正确性与性能数据；Hopper 仍待补测。
-- R08 公共实现已完成；MetaX、Mthreads 已实机跑完整回归和 benchmark。Hopper、PPU、Hygon 仍需补测。
+- R08 公共实现已完成；MetaX、Mthreads、PPU 已跑完整回归和 benchmark，MetaX 另完成四套策略模拟；Hopper、Hygon 仍需在重构后版本上完成实机回归。
 - Hygon Radix32 在 FP32/INT32 的 `16x131072`、`8x262144` 仍约为 PyTorch 的 `0.85x-1.0x`，singleton/部分小 shape 也低于 `1x`。
 
 ## 问题清单
@@ -691,7 +722,7 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 | R05 | 高 | Metax / PPU | `n == 1` 时输出与输入共享 storage | [x] 全后端代码；PPU、Hygon、Mthreads、Metax 实测 |
 | R06 | 高 | 测试 | stable 测试未覆盖 `stable=True` 实现路径 | [x] 已修复 |
 | R07 | 中 | Hopper | Packed Merge 临时 key buffer 显存占用较大 | [x] 全后端代码；PPU、Hygon、Mthreads、Metax 实测 |
-| R08 | 中 | 所有后端 | 五份 sort 实现大量重复 | [x] 公共实现；MetaX 完整回归+四套策略模拟 |
+| R08 | 中 | 所有后端 | 五份 sort 实现大量重复 | [x] 公共实现；MetaX+PPU 完整回归，MetaX 四套策略模拟 |
 | R09 | 中 | 所有后端 | 硬件参数疑似未分别调优 | [x] 已配置化；PPU、Hygon、Mthreads、Metax 已调优，Hopper 待调 |
 | R10 | 中 | Metax / PPU / Mthreads / Hygon | 缺少国产后端独立性能数据 | [x] PPU、Hygon、Mthreads、Metax 已补 |
 
@@ -801,7 +832,7 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - **风险**：修复需要重复修改多份代码，容易产生语义漂移和后端行为不一致。
 - **修复建议**：将通用排序算法和 kernel 抽取到公共算子模块，通过 `constexpr`、后端配置和 dispatch 处理硬件差异。BLOCK_SIZE、`num_warps`、`maxnreg`、Radix pass 数量和算法阈值应保留为后端策略。
 - **验收项**：公共算法只有一份实现；后端只维护配置、阈值和必要的特化路径。
-- **当前状态**：已完成代码抽取。`src/flag_gems/ops/_sort_impl.py` 统一实现 key/pack、row sort、packed merge、merge-path gather、Float64/F32 key、Radix16 和 Radix32；`SortTuning` 补齐 Radix16 block/large-block/warps/passes 与 Radix32 passes。Hopper、PPU、Metax、Mthreads、Hygon 的 `sort.py` 仅保留 `SortTuning`、`SortImplOptions` 和入口 wrapper。MetaX 已完成完整 `test_sort.py`（710 passed, 16 skipped）、`test_argsort.py`（143 passed, 1 skipped）回归，并验证四套后端策略的升序/降序、FP32 Radix、long-wide、row-packed 和 FP32 merge 路径；Mthreads 已完成全量 `test_sort.py`（706 passed, 20 skipped）、`test_argsort.py`（143 passed, 1 skipped）和 90 组 benchmark 回归。Hopper、PPU、Hygon 仍需实机回归。
+- **当前状态**：已完成代码抽取。`src/flag_gems/ops/_sort_impl.py` 统一实现 key/pack、row sort、packed merge、merge-path gather、Float64/F32 key、Radix16 和 Radix32；`SortTuning` 补齐 Radix16 block/large-block/warps/passes 与 Radix32 passes。Hopper、PPU、Metax、Mthreads、Hygon 的 `sort.py` 仅保留 `SortTuning`、`SortImplOptions` 和入口 wrapper。MetaX 已完成完整 `test_sort.py`（710 passed, 16 skipped）、`test_argsort.py`（143 passed, 1 skipped）回归，并验证四套后端策略的升序/降序、FP32 Radix、long-wide、row-packed 和 FP32 merge 路径。Mthreads 已完成全量 `test_sort.py`（706 passed, 20 skipped）、`test_argsort.py`（143 passed, 1 skipped）和 90 组 benchmark 回归。PPU 在重构后版本完成完整 `test_sort.py`（702 passed, 24 skipped）、`test_argsort.py`（143 passed, 1 skipped）和 90 组 benchmark 回归；Hopper、Hygon 仍需实机回归。
 
 ### R09：硬件参数疑似未分别调优
 
