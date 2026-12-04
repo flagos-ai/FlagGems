@@ -44,14 +44,9 @@ def _launch_zero_kernel(tensor: torch.Tensor):
     assert isinstance(tensor, torch.Tensor), "Expected a torch.Tensor"
     if tensor.device.type != flag_gems.device:
         raise ValueError(f"Tensor must be on {flag_gems.device} device")
-    assert tensor.is_contiguous(), "Tensor must be contiguous"
-    assert tensor.numel() >= 0
-    n_elements = tensor.numel()
-    if n_elements == 0:
-        return tensor
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    zero_kernel[grid](tensor, n_elements, BLOCK_SIZE=1024)
-    return tensor
+    from flag_gems.ops.zeros import zero_
+
+    return zero_(tensor)
 
 
 def zero(*args, **kwargs):
