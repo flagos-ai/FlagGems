@@ -50,9 +50,22 @@ def test_accuracy_fake_quantize_per_tensor_affine_cachemask_boundaries(scale):
         dtype=torch.float32,
         device=flag_gems.device,
     )
+    # Kunlunxin XPU native reports non-finite inputs (NaN / +/-inf) as zero,
+    # while aten (CPU/CUDA) clamps them into [quant_min, quant_max] (NaN lands
+    # on quant_min).  The kunlunxin vendor kernel follows aten, so build the
+    # oracle on CPU to keep the comparison on aten semantics.
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_input = input.cpu()
+    else:
+        ref_input = utils.to_reference(input)
     ref_output, ref_mask = torch.ops.aten.fake_quantize_per_tensor_affine_cachemask(
-        utils.to_reference(input), scale, 0, -2, 2
+        ref_input, scale, 0, -2, 2
     )
+    if flag_gems.vendor_name == "kunlunxin" and not utils.TO_CPU:
+        # Locate the oracle with the kernel output; under --ref cpu the
+        # comparison moves the kernel result to CPU, so keep the oracle there.
+        ref_output = ref_output.to(input.device)
+        ref_mask = ref_mask.to(input.device)
 
     output, cachemask = flag_gems.fake_quantize_per_tensor_affine_cachemask(
         input, scale, 0, -2, 2
