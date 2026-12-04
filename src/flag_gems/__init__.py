@@ -1079,7 +1079,12 @@ _FULL_CONFIG = (
     ("adaptive_max_pool2d_backward", adaptive_max_pool2d_backward),
     ("adaptive_max_pool3d", adaptive_max_pool3d),
     ("adaptive_max_pool3d_backward", adaptive_max_pool3d_backward),
-    ("add.Tensor", add),
+    (
+        "add.Tensor",
+        add,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("add_.Tensor", add_),
     (
         "addbmm",
@@ -1138,7 +1143,12 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("aminmax", aminmax),
+    (
+        "aminmax",
+        aminmax,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("angle", angle),
     ("any", any),
     ("any.dim", any_dim),
@@ -1345,9 +1355,9 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("clamp_max_", clamp_max_),
-    # Autograd fallthrough: the ClampMinFunction wrapper owns
-    # the differentiable path. Without it the device-key override drops ATen's
-    # autograd formula and the backward falls back to the native kernel.
+    # Autograd fallthrough: the ClampMinFunction wrapper owns the
+    # differentiable path. Without it the device-key override drops ATen's
+    # autograd formula and torch.clamp_min() takes the native backward.
     (
         "clamp_min",
         clamp_min,
@@ -1415,7 +1425,7 @@ _FULL_CONFIG = (
     ("copysign.out", copysign_out),
     # Autograd fallthrough: the CopysignFunction wrapper owns the
     # differentiable path. Without it the device-key override drops ATen's
-    # autograd formula and the backward falls back to the native kernel.
+    # autograd formula and torch.copysign() takes the native backward.
     (
         "copysign.Scalar",
         copysign,
@@ -1471,6 +1481,7 @@ _FULL_CONFIG = (
     ("cudnn_convolution", cudnn_convolution),
     ("cudnn_convolution_add_relu", cudnn_convolution_add_relu),
     ("cudnn_convolution_add_relu.out", cudnn_convolution_add_relu_out),
+    ("cudnn_convolution_backward", cudnn_convolution_backward),
     ("cudnn_convolution_relu", cudnn_convolution_relu),
     ("cudnn_convolution_relu.out", cudnn_convolution_relu_out),
     ("cudnn_convolution_transpose", cudnn_convolution_transpose),
@@ -1853,7 +1864,12 @@ _FULL_CONFIG = (
     ("less_equal.Tensor", less_equal),
     ("less_equal_.Scalar", less_equal_scalar_),
     ("less_equal_.Tensor", less_equal_),
-    ("lgamma", lgamma),
+    (
+        "lgamma",
+        lgamma,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("lgamma_", lgamma_),
     ("lift", lift),
     ("lift.out", lift_out),
@@ -2434,8 +2450,8 @@ _FULL_CONFIG = (
     ("softshrink.out", softshrink_out),
     ("softshrink_backward", softshrink_backward),
     ("softshrink_backward.grad_input", softshrink_backward_out),
-    ("sort", sort),
-    ("sort.stable", sort_stable),
+    ("sort", sort, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("sort.stable", sort_stable, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("sparse_bsc_tensor.ccol_row_value", sparse_bsc_tensor),
     ("sparse_bsc_tensor.ccol_row_value_size", sparse_bsc_tensor),
     ("sparse_bsr_tensor.crow_col_value", sparse_bsr_tensor),
