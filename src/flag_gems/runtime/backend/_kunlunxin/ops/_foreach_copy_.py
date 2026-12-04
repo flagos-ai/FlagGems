@@ -116,6 +116,7 @@ def _flat_copy(dst, src):
 
 
 def _foreach_copy_(self, src, non_blocking=False):
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_COPY_")
     # Shared checked copy path keeps pointer metadata in kernel arguments,
     # including across graph capture/replay and tensor-list shape changes.
     from flag_gems.ops._foreach_copy import foreach_copy_
