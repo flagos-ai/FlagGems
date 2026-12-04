@@ -11188,6 +11188,19 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: igammac_backward
+  description: First-order autograd rule for igammac. Computes the gradient of the regularized upper
+    incomplete gamma function with respect to the input.
+  
+  for:
+  - igammac
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: igammac_out
   description: Out-of-place variant of igammac that writes the result to the out tensor.
   for:
