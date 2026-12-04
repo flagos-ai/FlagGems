@@ -36,6 +36,26 @@ vendor_info = VendorDescriptor(
     tle_enabled=True,
 )
 
-CUSTOMIZED_UNUSED_OPS = ()
+# Keep these eager-path ops on native ATen to avoid compiling Triton variants
+# for the changing shapes of attention and sampler metadata.
+CUSTOMIZED_UNUSED_OPS = (
+    "add",
+    "sub",
+    "index",
+    "copy_",
+    "to_copy",
+    "eq",
+    "eq_scalar",
+    "floor_divide",
+    "remainder",
+    "where_self",
+    "cumsum",
+    "full",
+    "full_like",
+    "fill_scalar_",
+    "zeros",
+    "zeros_like",
+    "zero_",
+)
 
 __all__ = ["*"]

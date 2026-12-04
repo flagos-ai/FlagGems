@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -22,6 +23,7 @@ from triton.ops.matmul_perf_model import early_config_prune, estimate_matmul_tim
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._iluvatar.tuner_strategies import align32_geometric
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -51,6 +53,8 @@ def _to_tl_type(ty):
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K"],
+    # Bucket the runtime token count so adjacent prefills reuse tuned configs.
+    strategy=[align32_geometric, "align32", "align32"],
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
@@ -203,8 +207,88 @@ def mm_kernel(
         tl.atomic_add(C, acc, mask=mask)
 
 
+# Fixed BI-V150 tiles for the MiniCPM5-2B projections at small token counts.
+# Set FLAGGEMS_ILUVATAR_MM_SKINNY=0 to use the autotuned path.
+# Keyed by (N, K); values are (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, warps, stages).
+_SKINNY_MM_LE32 = {
+    (2560, 2048): (64, 128, 64, 1, 8, 2),  # qkv
+    (2048, 2048): (32, 64, 128, 1, 4, 2),  # o_proj
+    (12288, 2048): (32, 256, 64, 1, 8, 1),  # gate_up
+    (2048, 6144): (32, 64, 128, 1, 8, 2),  # down
+}
+
+# Fixed tiles for 33 <= M <= 64. Gate-up keeps the autotuned path.
+_SKINNY_MM_LE64 = {
+    (2560, 2048): (64, 128, 64, 1, 8, 2),  # qkv
+    (2048, 2048): (64, 64, 128, 1, 8, 2),  # o_proj
+    (2048, 6144): (64, 128, 64, 4, 8, 1),  # down
+}
+
+
+def _skinny_mm_enabled() -> bool:
+    return os.getenv("FLAGGEMS_ILUVATAR_MM_SKINNY", "1") != "0"
+
+
+def _skinny_mm_le64_enabled() -> bool:
+    return os.getenv("FLAGGEMS_ILUVATAR_MM_SKINNY_LE64", "1") != "0"
+
+
+def _pick_skinny_mm_cfg(M: int, N: int, K: int):
+    if not _skinny_mm_enabled():
+        return None
+    if M <= 32:
+        return _SKINNY_MM_LE32.get((N, K))
+    if M <= 64 and _skinny_mm_le64_enabled():
+        return _SKINNY_MM_LE64.get((N, K))
+    return None
+
+
+def _launch_mm_fixed(a, b, c, M, N, K, cfg):
+    block_m, block_n, block_k, split_k, num_warps, num_stages = cfg
+    ab_dtype_tl = _to_tl_type(get_higher_dtype(a.dtype, b.dtype))
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n), split_k)
+    with torch_device_fn.device(a.device):
+        if split_k > 1:
+            c.zero_()
+        mm_kernel.jit_function[grid](
+            a,
+            b,
+            c,
+            M,
+            N,
+            K,
+            a.stride(0),
+            a.stride(1),
+            b.stride(0),
+            b.stride(1),
+            c.stride(0),
+            c.stride(1),
+            acc_dtype=tl.float32,
+            input_precision=None,
+            fp8_fast_accum=True,
+            GROUP_M=8,
+            AB_DTYPE=ab_dtype_tl,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            SPLIT_K=split_k,
+            EVEN_K=(K % (block_k * split_k) == 0),
+            UPGRADE=False,
+            UPGRADE_A_OFFS=False,
+            UPGRADE_B_OFFS=False,
+            UPGRADE_C_OFFS=False,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+    return c
+
+
 def _launch_mm(a, b, c, M, N, K):
     """Launch Triton matmul _kernel; c must be pre-allocated."""
+    cfg = _pick_skinny_mm_cfg(M, N, K)
+    if cfg is not None:
+        return _launch_mm_fixed(a, b, c, M, N, K, cfg)
+
     ab_dtype = get_higher_dtype(a.dtype, b.dtype)
     acc_dtype_tl = tl.float32
     ab_dtype_tl = _to_tl_type(ab_dtype)
