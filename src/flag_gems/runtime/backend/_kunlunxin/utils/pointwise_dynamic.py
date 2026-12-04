@@ -858,9 +858,7 @@ class WrapperGenerator:
                 " mis-lowering only appears for gather (broadcast/strided)"
                 " operands, so only those need the small-tile fallback."
             )
-            code.writeline(
-                "_need_safe_tile = not _pw_dense(out0.shape, out0.stride())"
-            )
+            code.writeline("_need_safe_tile = not _pw_dense(out0.shape, out0.stride())")
             for i in range(self.fx.num_input_tensors()):
                 code.writeline(
                     f"if not _need_safe_tile: _need_safe_tile = not _pw_dense("
@@ -900,9 +898,7 @@ class WrapperGenerator:
                     code.writeline("if tile_size > max_tile_size:")
                     with code.indent():
                         code.writeline("tile_size = max_tile_size")
-                        code.writeline(
-                            "num_tiles = triton.cdiv(num_tasks, tile_size)"
-                        )
+                        code.writeline("num_tiles = triton.cdiv(num_tasks, tile_size)")
                         code.writeline("num_ctas = num_tiles")
                 code.writeline(
                     f"elif tile_size == {_LEGACY_BAD_TILE_SIZE_1D}:"
