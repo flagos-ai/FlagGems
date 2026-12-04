@@ -15,6 +15,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if [[ ${1:-} == --ascend-conv2d ]]; then
+  shift
+  tools_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  exec bash "$tools_dir/test-ascend-conv2d.sh" "$@"
+fi
+
 PR_ID=$1
 RUN_KERNEL_CHECK=0
 while [[ $# -gt 0 ]]; do
