@@ -59,6 +59,40 @@ def test_special_airy_ai_backward(shape, dtype):
 
 
 @pytest.mark.special_airy_ai_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_special_airy_ai_backward_non_contiguous(dtype):
+    # Non-contiguous (transposed) inputs must produce the same gradients as
+    # their contiguous counterparts.
+    inp = torch.randn((4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
+    inp = inp.transpose(0, -1)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.special.airy_ai(ref_inp)
+    res_out = flag_gems.special_airy_ai(inp)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    weights = torch.randn((4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
+    ref_weights = utils.to_reference(weights, True)
+
+    ref_out2 = ref_out * ref_weights
+    res_out2 = res_out * weights
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_in_grad, _ = torch.autograd.grad(
+        ref_out2, (ref_inp, ref_weights), ref_grad, allow_unused=True,
+        materialize_grads=True,
+    )
+    res_in_grad, _ = torch.autograd.grad(
+        res_out2, (inp, weights), out_grad, allow_unused=True, materialize_grads=True
+    )
+
+    utils.gems_assert_equal(res_in_grad, torch.zeros_like(inp))
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.special_airy_ai_backward
 def test_special_airy_ai_backward_empty(dtype=torch.float32):
     inp = torch.empty(
         (0,), dtype=torch.float32, device=flag_gems.device
