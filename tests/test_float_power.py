@@ -176,7 +176,7 @@ def _assert_out_inputs_unchanged(snapshots):
     for tensor, metadata, values in snapshots:
         assert _out_metadata(tensor) == metadata
         observed = _out_raw_cpu(tensor).contiguous().reshape(-1).view(torch.uint8)
-        assert torch.equal(observed, values)
+        utils.gems_assert_equal(observed, values)
 
 
 def _out_buffer(operator, shape):
