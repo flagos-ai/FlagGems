@@ -11926,6 +11926,19 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: kthvalue_backward
+  description: Backward of kthvalue. Routes the output gradient to the k-th smallest element of the
+    input through its index.
+  
+  for:
+  - kthvalue
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: l1_loss
   description: 'Compute the L1 loss between input and target tensors, i.e. the element-wise
 
