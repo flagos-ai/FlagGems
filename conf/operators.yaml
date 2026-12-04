@@ -22663,6 +22663,19 @@ ops:
   - Reduction
   stages:
   - alpha: '5.5'
+- id: std_mean_backward
+  description: Backward of std_mean through autograd; the std gradient is
+    grad * (x - mean) / ((N - correction) * std) and the mean gradient is
+    grad / N, each reduced over the reduced dims.
+  for:
+  - std_mean_backward
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.4'
 - id: std_mean_correction
   description: 'Calculates the standard deviation and mean over selected dimensions,
     using an optional degrees-of-freedom correction.
