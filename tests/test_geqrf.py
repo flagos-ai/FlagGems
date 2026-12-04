@@ -194,6 +194,7 @@ def test_geqrf_zero_and_tiny_sizes():
 # with gradcheck (central finite differences on float64).
 # ---------------------------------------------------------------------------
 @pytest.mark.geqrf_backward
+@_SKIP_FP64
 @pytest.mark.parametrize(
     "shape", [(4, 3), (3, 3), (8, 3), (3, 8), (1, 1), (2, 1), (1, 8), (8, 1)]
 )
@@ -207,6 +208,7 @@ def test_geqrf_backward(shape):
 
 
 @pytest.mark.geqrf_backward
+@_SKIP_FP64
 def test_geqrf_backward_batched():
     torch.manual_seed(0)
     shape = (3, 4, 5)
@@ -218,6 +220,43 @@ def test_geqrf_backward_batched():
 
 
 @pytest.mark.geqrf_backward
+@_SKIP_FP64
+@pytest.mark.parametrize("batched", [False, True])
+def test_geqrf_backward_non_contiguous(batched):
+    # Non-contiguous inputs (transposed views) must produce the same gradients
+    # as their contiguous counterparts.
+    torch.manual_seed(0)
+    if batched:
+        A = _well_conditioned((3, 5, 4), torch.float64, DEVICE)
+        A_nc = A.transpose(1, 2).detach().requires_grad_()  # (3, 4, 5)
+        A_c = A_nc.detach().contiguous().requires_grad_()
+    else:
+        A = _well_conditioned((5, 4), torch.float64, DEVICE)
+        A_nc = A.t().detach().requires_grad_()  # (4, 5)
+        A_c = A_nc.detach().contiguous().requires_grad_()
+
+    assert torch.autograd.gradcheck(
+        lambda x: flag_gems.geqrf(x), (A_nc,), eps=1e-6, atol=1e-5, rtol=1e-4
+    )
+
+    res_a, res_tau = flag_gems.geqrf(A_nc)
+    ref_a, ref_tau = flag_gems.geqrf(A_c)
+    utils.gems_assert_close(res_a, ref_a, torch.float64)
+    utils.gems_assert_close(res_tau, ref_tau, torch.float64)
+
+    out_grad_a = torch.randn_like(res_a)
+    out_grad_tau = torch.randn_like(res_tau)
+    (nc_grad,) = torch.autograd.grad(
+        (res_a, res_tau), (A_nc,), (out_grad_a, out_grad_tau)
+    )
+    (c_grad,) = torch.autograd.grad(
+        (ref_a, ref_tau), (A_c,), (out_grad_a, out_grad_tau)
+    )
+    utils.gems_assert_close(nc_grad, c_grad, torch.float64)
+
+
+@pytest.mark.geqrf_backward
+@_SKIP_FP64
 def test_geqrf_backward_dtypes_and_tau_only():
     # fp32 chain against the fp64 adjoint applied to the upcast input
     torch.manual_seed(0)
