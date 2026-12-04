@@ -38,6 +38,10 @@ composition is reproduced here. See Q&A.md.
 of four columns the `choice` bit keeps either the first two or the last two.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_semi_structured_linear"

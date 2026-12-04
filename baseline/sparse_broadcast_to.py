@@ -28,6 +28,10 @@ The input is a coalesced COO tensor at 30% density, built as
 (randn * (rand < density)).to_sparse().coalesce().
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_broadcast_to"

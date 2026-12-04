@@ -27,6 +27,10 @@ the index in every dimension -- scatter_add only requires src to be at least
 as large as index, so the padding is deliberate slack.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "scatter_add"

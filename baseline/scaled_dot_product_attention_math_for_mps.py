@@ -32,6 +32,10 @@ reproduced verbatim below, and it returns (output, attn_weights). The measured
 work is therefore several kernels, not one. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "scaled_dot_product_attention_math_for_mps"

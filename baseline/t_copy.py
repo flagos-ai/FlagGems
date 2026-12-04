@@ -25,6 +25,10 @@ whose rank is not 2. Of the five core shapes only (64, 64) and (4096, 4096)
 qualify, which is why the grid has two bindings.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "t_copy"

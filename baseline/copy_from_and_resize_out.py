@@ -31,6 +31,10 @@ is reproduced here verbatim. The measured latency is therefore three
 resize/copy operations, not one fused kernel. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "copy_from_and_resize_out"

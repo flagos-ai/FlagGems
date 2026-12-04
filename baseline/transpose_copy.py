@@ -5,12 +5,9 @@
 # aten: aten::transpose_copy.int(Tensor self, int dim0, int dim1) -> Tensor
 
 import json
-import os
-import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _recon  # noqa: E402
 
 OP_NAME = "transpose_copy"

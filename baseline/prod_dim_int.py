@@ -27,6 +27,10 @@ dim 0 and dim -1, and a rank >= 3 shape adds dim 1. The grid below expands that
 per shape.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "prod_dim_int"

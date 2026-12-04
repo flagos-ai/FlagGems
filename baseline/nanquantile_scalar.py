@@ -29,6 +29,10 @@ The class overrides set_shapes with its own list and only extends it at
 nanquantile. The scalar overload takes q as a Python float (0.37) and dim -1.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "nanquantile_scalar"

@@ -37,6 +37,10 @@ in-place operator as out-of-place. IS_INPLACE is True here so the collector
 restores the destination outside every timed interval. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "index_copy_"

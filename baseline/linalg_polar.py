@@ -31,6 +31,10 @@ substituting the composite, so a missing operator is visible instead of being
 silently measured as something else. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_polar"

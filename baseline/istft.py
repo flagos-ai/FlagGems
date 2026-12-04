@@ -34,6 +34,10 @@ float32 only: cuFFT accepts complex64/complex128 spectra, and the
 fp16/complex32 path through torch.stft is experimental and much slower.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "istft"

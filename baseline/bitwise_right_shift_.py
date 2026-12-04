@@ -27,6 +27,10 @@ randint(0, 8) on the CPU and moved to the device, matching the benchmark's
 get_input_iter.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "bitwise_right_shift_"

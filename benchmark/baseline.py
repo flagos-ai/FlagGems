@@ -53,6 +53,19 @@ def describe_call(args, kwargs):
 
 def _matches(expected, actual):
     if isinstance(expected, dict):
+        if set(expected) == {"repeat", "value"} and type(expected["repeat"]) is int:
+            # A tensor list whose entries are all alike, written once instead of
+            # N times: foreach_* operators take lists of 16 identical tensors,
+            # and spelling each one out made those records 42% of the whole
+            # baseline file. The length still has to match exactly and every
+            # entry is still compared field by field, so this is purely a
+            # shorter spelling of the same condition. A plain list is still
+            # accepted, so records collected before this still match.
+            return (
+                isinstance(actual, (list, tuple))
+                and len(actual) == expected["repeat"]
+                and all(_matches(expected["value"], item) for item in actual)
+            )
         if "scalar" in expected:
             return _matches(expected["scalar"], actual)
         if not isinstance(actual, dict):

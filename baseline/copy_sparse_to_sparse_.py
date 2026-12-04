@@ -26,6 +26,10 @@ is not consulted. Each size builds a coalesced COO source and a preallocated
 COO destination with matching nnz (indices are arange, so nnz == size).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "copy_sparse_to_sparse_"

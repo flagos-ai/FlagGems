@@ -33,6 +33,10 @@ which is why four bindings remain. unsupported_reason() keeps the rule visible.
 The COMPREHENSIVE-only 2**8..2**12 square sweep is not part of this grid.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "eye_m"

@@ -26,6 +26,10 @@ get_input_iter yields (inp, target, 1, 1.0): reduction 1 is mean and beta is
 1.0.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "smooth_l1_loss"

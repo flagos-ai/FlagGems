@@ -24,6 +24,10 @@ norm_scalaropt_dim_input_fn yields (inp, 2, -1, False) -- an L2 norm
 reduced over the last dimension without keepdim.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "norm_scalaropt_dim"

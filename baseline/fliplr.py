@@ -24,6 +24,10 @@ consulted. get_input_iter yields (inp, {}) -- the trailing empty dict is an
 empty kwargs marker, so the call is op(inp).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fliplr"

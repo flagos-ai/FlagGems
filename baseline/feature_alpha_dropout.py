@@ -24,6 +24,10 @@ The class overrides set_shapes with its own list, so core_shapes.yaml is not
 consulted. The input_fn yields (input, 0.5, True) -- p and train are fixed.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "feature_alpha_dropout"

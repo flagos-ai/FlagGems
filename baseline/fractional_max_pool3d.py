@@ -30,6 +30,10 @@ torch.nn.functional.fractional_max_pool3d draws its own random samples when
 none are supplied, which is what the benchmark relies on.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fractional_max_pool3d"

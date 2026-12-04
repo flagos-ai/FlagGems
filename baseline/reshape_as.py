@@ -26,6 +26,10 @@ A 1-D source would be stride-expressible as any same-numel shape and would only
 measure dispatch, which is why the benchmark excludes rank 1 and transposes.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "reshape_as"

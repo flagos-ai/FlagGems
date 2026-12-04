@@ -24,6 +24,10 @@ Mirrors benchmark/test_igammac_.py (base.BinaryPointwiseBenchmark):
 igammac_cuda has no Half/BFloat16 support.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "igammac_"

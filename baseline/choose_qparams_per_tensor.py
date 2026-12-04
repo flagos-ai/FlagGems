@@ -30,6 +30,10 @@ _build_inputs_fn passes it as a keyword, so every shape yields two collection
 points: op(input, reduce_range=...).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "choose_qparams_per_tensor"

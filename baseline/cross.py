@@ -26,6 +26,10 @@ kernel-launch overhead: broadcasting pairs, a non-trailing dim=1 case and
 trailing dim=-1 cases. dim is passed as a keyword.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "cross"

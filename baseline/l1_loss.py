@@ -24,6 +24,10 @@ Mirrors benchmark/test_l1_loss.py (L1LossBenchmark, a base.Benchmark subclass):
 get_input_iter yields (inp, target, 1): reduction 1 is mean.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "l1_loss"

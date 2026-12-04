@@ -32,6 +32,10 @@ Inputs are built as torch.nested jagged tensors from per-batch components, as
 the benchmark builds them.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "nested_tensor_softmax_with_shape"

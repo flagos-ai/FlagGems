@@ -25,6 +25,10 @@ None from set_more_shapes, so core_shapes.yaml is not consulted. The padding is
 [left, right, top, bottom] and the last entry uses an asymmetric (1, 2, 3, 4).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "replication_pad2d"

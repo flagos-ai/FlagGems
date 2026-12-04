@@ -30,6 +30,10 @@ reduction's early-exit path is not hit at element 0.
 _is_any_true accepts bool tensors only.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "is_any_true"

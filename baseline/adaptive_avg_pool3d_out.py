@@ -27,6 +27,10 @@ output_size of (7, 7, 7); the (1,1,1)/(2,2,2)/(4,4,4) sizes are
 COMPREHENSIVE-only and are therefore not part of this grid.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "adaptive_avg_pool3d_out"

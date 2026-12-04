@@ -31,6 +31,10 @@ read as zero in the kernel's validity check. That construction is reproduced
 verbatim.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "to_sparse_semi_structured"

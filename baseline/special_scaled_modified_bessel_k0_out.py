@@ -35,6 +35,10 @@ flag_gems.runtime.device.support_fp64 is true, and the NVIDIA backend
 reports fp64_enabled=True.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_scaled_modified_bessel_k0_out"

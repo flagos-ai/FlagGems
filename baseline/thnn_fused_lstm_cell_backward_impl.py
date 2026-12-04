@@ -34,6 +34,10 @@ float32 only: the underlying ATen operator supports neither Half nor BFloat16.
 This calls the ATen backward kernel directly; it is not an autograd benchmark.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "thnn_fused_lstm_cell_backward_impl"

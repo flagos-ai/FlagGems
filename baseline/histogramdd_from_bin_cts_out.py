@@ -39,6 +39,10 @@ dtype, calls the .out overload on the CPU and copies the result back to the
 input's device.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "histogramdd_from_bin_cts_out"

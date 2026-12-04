@@ -24,6 +24,10 @@ input_fn yields (inp, values, indices, 1): the operator writes its results into
 the preallocated `values` and `indices` buffers, so both are mutated.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "cummax_helper"

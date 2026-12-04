@@ -35,6 +35,10 @@ fp16/bf16 speedups as "kernel vs upcast-aten" and the fp32 row as the
 like-for-like comparison. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import weakref
 
 import torch

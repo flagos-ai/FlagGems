@@ -24,6 +24,10 @@ Mirrors benchmark/test_special_gammainc.py (base.BinaryPointwiseBenchmark):
 The gammainc series expansion is unstable below float32.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_gammainc"

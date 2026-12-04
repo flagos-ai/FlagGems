@@ -26,6 +26,10 @@ the aten logit_backward kernel is called directly on freshly allocated
 grad/self tensors.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "logit_backward"

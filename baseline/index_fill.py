@@ -35,6 +35,10 @@ The index is randperm(dim_size)[:index_len]; the fill value is 3.14159 for the
 float dtypes in use.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import math
 
 import torch

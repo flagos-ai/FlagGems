@@ -30,6 +30,10 @@ grid carries them as explicit named cases rather than as plain shapes.
 _cast_Double casts to torch.float64.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "cast_Double"

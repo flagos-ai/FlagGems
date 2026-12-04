@@ -23,6 +23,10 @@ Mirrors benchmark/test_or_scalar.py (base.GenericBenchmark):
 The scalar is 0x00FF for every dtype, bool included.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "or_scalar"

@@ -28,6 +28,10 @@ float32 only: the affine_grid kernel accumulates in float32 and Half inputs
 mismatch the reference.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "affine_grid_generator"

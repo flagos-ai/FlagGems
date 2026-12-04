@@ -27,6 +27,10 @@ not consulted and the long comprehensive list is not part of this grid.
 The input is a plain randn matrix; the operator's tolerance defaults are used.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_matrix_rank"
