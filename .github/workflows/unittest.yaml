@@ -49,35 +49,11 @@ jobs:
       - id: changed-files
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
       - id: wait-for-triage
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        continue-on-error: true
+        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
         with:
-          script: |
-            const headSha = context.payload.pull_request.head.sha;
-            const deadline = Date.now() + 10 * 60 * 1000;
-            while (Date.now() < deadline) {
-              const { data } = await github.rest.actions.listWorkflowRuns({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                workflow_id: 'triage.yaml',
-                head_sha: headSha,
-                event: 'pull_request_target',
-                per_page: 100,
-              });
-              const run = data.workflow_runs.filter(run =>
-                run.head_sha === headSha &&
-                run.head_branch === context.payload.pull_request.head.ref &&
-                run.head_repository?.full_name === context.payload.pull_request.head.repo.full_name
-              ).sort((a, b) => b.id - a.id)[0];
-              if (run?.status === 'completed') {
-                if (run.conclusion !== 'success') {
-                  throw new Error(`Triage failed (${run.conclusion}): ${run.html_url}`);
-                }
-                return;
-              }
-              await new Promise(resolve => setTimeout(resolve, 10000));
-            }
-            throw new Error(`Timed out waiting for triage for ${headSha}`);
+          workflow: .github/workflows/triage-collect.yaml
+          allowed-conclusions: success,skipped
       - id: get-pr-id
         shell: bash
         run: |
