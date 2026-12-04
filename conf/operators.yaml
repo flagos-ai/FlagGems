@@ -22811,6 +22811,18 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: sum_backward
+  description: Backward of sum through autograd; the input gradient is the upstream
+    gradient expanded to the input shape.
+  for:
+  - sum_backward
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: sum_dim
   description: 'Returns the sum of each row of the `input` tensor in the given dimension
     `dim`.

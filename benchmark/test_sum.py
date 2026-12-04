@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts, utils
 
 
@@ -57,5 +59,17 @@ def test_sum_out():
         torch_op=torch.ops.aten.sum.out,
         input_fn=sum_out_input_fn,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.sum_backward
+def test_sum_backward():
+    bench = base.UnaryReductionBenchmark(
+        op_name="sum_backward",
+        torch_op=torch.sum,
+        gems_op=flag_gems.sum,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()
