@@ -364,6 +364,7 @@ from .block_diag import block_diag  # noqa: F401
 from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
+from .cast_Float import cast_Float  # noqa: F401
 from .cat import cat, cat_out
 from .cauchy import cauchy, cauchy_  # noqa: F401
 from .ccol_indices_copy import ccol_indices_copy, ccol_indices_copy_out  # noqa: F401
@@ -1446,6 +1447,7 @@ __all__ = [
     "bmm_out",
     "bucketize",
     "cast_Byte",
+    "cast_Float",
     "cat",
     "cat_out",
     "cauchy",
