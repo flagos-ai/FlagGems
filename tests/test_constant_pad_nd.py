@@ -102,3 +102,11 @@ def test_constant_pad_nd_partial_dims(shape, dtype):
     res_out = flag_gems.constant_pad_nd(inp, pad, value)
 
     gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.constant_pad_nd
+def test_integer_padding_scalar_is_exact():
+    x = torch.tensor([1], dtype=torch.int64)
+    expected = torch.constant_pad_nd(x, (1, 2), 2**53 + 1)
+    result = flag_gems.constant_pad_nd(x.to(flag_gems.device), (1, 2), 2**53 + 1)
+    torch.testing.assert_close(result.cpu(), expected)

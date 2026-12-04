@@ -166,6 +166,9 @@ def generate_destination_passing_padding_wrapper(
         code.writeline("grid = (triton.cdiv(out0.numel(), BLOCK_SIZE), 1, 1)")
         code.newline()
 
+        code.writeline("if out0.numel() == 0:")
+        with code.indent():
+            code.writeline("return out0")
         code.writeline("x_shape = in0.shape")
         code.writeline("in_strides0 = in0.stride()")
         code.writeline("out_strides = out0.stride()")
@@ -387,12 +390,13 @@ def generate_pad_kernel(
         with code.indent():
             # use explicit comparison and bitwise-and for non-scalar masks
             code.writeline(
-                "x_val = tl.load(in0_ptr + src_offset, mask=((if_pad == 0) & load_cond), other=value)"
+                "x_val = tl.load(in0_ptr + src_offset, "
+                "mask=((if_pad == 0) & load_cond & (offset < out_elem_cnt)), other=value)"
             )
         code.writeline("else: ")
         with code.indent():
             code.writeline(
-                "x_val = tl.load(in0_ptr + src_offset, mask=load_cond, other=0)"
+                "x_val = tl.load(in0_ptr + src_offset, mask=(load_cond & (offset < out_elem_cnt)), other=0)"
             )
         code.writeline("tl.store(out0_ptr + offset, x_val, mask=offset < out_elem_cnt)")
 
@@ -478,6 +482,12 @@ def pad(self, pad, mode="constant", value=None):
     logger.debug("GEMS CONSTANT_PAD_ND")
 
     ndim = self.ndim
+    if len(pad) % 2 or len(pad) > 2 * ndim:
+        raise RuntimeError("padding length must be even and at most twice input rank")
+    for i in range(len(pad) // 2):
+        size = self.shape[ndim - 1 - i]
+        if size + min(pad[2 * i], 0) + min(pad[2 * i + 1], 0) < 0:
+            raise RuntimeError("negative padding exceeds the input dimension")
 
     if value is None:
         value = 0.0
@@ -501,7 +511,32 @@ def pad(self, pad, mode="constant", value=None):
                 pad_l <= input_size and pad_r <= input_size
             ), "Padding value causes wrapping around more than once."
 
-    out = _pad_func(self, pad, mode, float(value))
+    if len(pad) % 2 or len(pad) > 2 * ndim:
+        raise RuntimeError(
+            "padding length must be even and at most twice the input rank"
+        )
+    if mode not in ("constant", "reflect", "replicate", "circular"):
+        raise NotImplementedError(f"unsupported padding mode: {mode}")
+    if ndim == 0:
+        from flag_gems.ops.indexing_utils import clone_strided
+
+        return clone_strided(self)
+    if mode == "circular" and any(amount < 0 for amount in pad):
+        pad = list(pad)
+        for i in range(len(pad) // 2):
+            axis = ndim - 1 - i
+            left, right = pad[2 * i : 2 * i + 2]
+            start = max(-left, 0)
+            size = self.shape[axis] - start - max(-right, 0)
+            if size < 0:
+                raise RuntimeError("negative padding exceeds the input dimension")
+            if max(left, right) > size:
+                raise RuntimeError(
+                    "circular padding exceeds the cropped input dimension"
+                )
+            self = self.narrow(axis, start, size)
+            pad[2 * i : 2 * i + 2] = [max(left, 0), max(right, 0)]
+    out = _pad_func(self, pad, mode, value)
     return out
 
 

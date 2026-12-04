@@ -89,3 +89,12 @@ def test_pad(shape, dtype, pad_mode, contiguous):
         ref_out = ref_out.to(res_out.dtype)
 
     gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.pad
+@pytest.mark.parametrize("pads", [(-2, 1), (1, -2), (-1, -1)])
+def test_circular_padding_uses_cropped_region(pads):
+    x = torch.arange(4).reshape(1, 4)
+    expected = torch.nn.functional.pad(x, pads, mode="circular")
+    result = flag_gems.pad(x.to(flag_gems.device), pads, mode="circular")
+    torch.testing.assert_close(result.cpu(), expected)
