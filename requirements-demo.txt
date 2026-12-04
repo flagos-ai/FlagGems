@@ -1,32 +1,3 @@
-# Shared test tooling for the standalone demo.
-# Install exactly one backend block below in a fresh, vendor-configured environment.
-# The vendor wheels, drivers, compiler runtimes, and SDKs are provided by each vendor
-# and are intentionally not installed from this file.
-
-# Common
-pytest>=8.0
-
-# NVIDIA H100 / H20 (same CUDA backend; the H100 demo was measured with these)
-# torch==2.11.0+cu128
-# triton==3.6.0
-
-# Iluvatar V150 (CoreX 4.5; install vendor Torch from the Iluvatar wheel index)
-# torch==2.10.0+corex.4.5.0.20260804
-# numpy<2
-
-# T-Head 810E (PPU SDK 2.0+; install vendor Torch and compiler runtime)
-# torch==2.10.0+v0.1.0.ppu2.1.1
-
-# Ascend 910B4 (CANN 8.5 + torch-npu; install wheels matching the installed CANN)
-# torch==2.9.0+cpu
-# torch-npu==2.9.0
-# decorator==5.1.1
-# attrs==24.2.0
-# psutil==6.1.0
-
-# Kunlunxin P800 (XRE 5371; install vendor Torch/plugin/compiler stack)
-# torch==2.9.0+cu129
-# torch_plugin==0.1.0
-
-# Hygon BW1100 (DTK 2604; install vendor Torch and compiler runtime)
-# torch==2.9.0+das.opt1.dtk2604
+# Install the PyTorch and Triton packages for the target device first.
+# See README.md for the compiler distributions used in the paper.
+pytest>=7.2

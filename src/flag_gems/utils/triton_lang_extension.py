@@ -10,5 +10,10 @@ def program_id(axis: tl.constexpr):
 
 
 @triton.jit
+def num_programs(axis: tl.constexpr):
+    return tl.num_programs(axis).to(tl.int64)
+
+
+@triton.jit
 def div_rn(x, y):
     return x / y

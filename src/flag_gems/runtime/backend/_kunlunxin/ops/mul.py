@@ -17,7 +17,7 @@ import logging
 import torch
 import triton
 
-from ..utils.pointwise_dynamic import pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 

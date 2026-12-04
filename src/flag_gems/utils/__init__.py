@@ -27,9 +27,21 @@ def _erf(value):
     return tl.math.erf(value.to(tl.float32))
 
 
+@triton.jit
+def _erf_ppu(value):
+    # Abramowitz and Stegun 7.1.26. The installed PPU SDK cannot link the
+    # vendor wheel's CUDA libdevice routines.
+    x = value.to(tl.float32)
+    t = 1.0 / (1.0 + 0.3275911 * tl.abs(x))
+    poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+             - 0.284496736) * t + 0.254829592) * t
+    magnitude = 1.0 - poly * tl.exp(-x * x)
+    return tl.where(x < 0, -magnitude, magnitude)
+
+
 def _libdevice():
     extra = {
-        "ascend": "ascend",
+        "ascend": "cann",
         "hygon": "hip",
         "kunlunxin": "xpu",
     }.get(device.vendor_name, "cuda")
@@ -47,10 +59,14 @@ class _TritonMathShim:
 
     def __getattr__(self, name):
         if name == "erf":
+            if device.vendor_name == "thead":
+                return _erf_ppu
             return getattr(self.libdevice, name, _erf)
         if name == "pow":
             return _pow
         if name == "tanh":
+            if device.vendor_name == "thead":
+                return _tanh
             return getattr(self.libdevice, name, _tanh)
         return getattr(getattr(tl, "math", tl), name)
 

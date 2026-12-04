@@ -1,4 +1,5 @@
 import importlib
+from pathlib import Path
 
 import pytest
 import torch
@@ -11,6 +12,12 @@ from flag_gems.utils import pointwise_dynamic
 
 DEVICE = flag_gems.device
 FLOAT_DTYPES = (torch.float16, torch.float32)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def verify_demo_import():
+    source = Path(__file__).resolve().parents[1] / "src" / "flag_gems"
+    assert Path(flag_gems.__file__).resolve().is_relative_to(source)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])

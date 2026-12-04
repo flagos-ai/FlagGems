@@ -15,6 +15,7 @@ PACKAGE = Path('src/flag_gems')
 OPERATOR_DIRS = ('ops', 'fused', 'experimental_ops')
 GENERATOR = PACKAGE / 'utils/pointwise_dynamic.py'
 POLICIES = PACKAGE / 'utils/codegen_config_utils.py'
+BACKENDS = PACKAGE / 'runtime/backend'
 
 
 def git(repo, *args, **kwargs):
@@ -23,7 +24,7 @@ def git(repo, *args, **kwargs):
 
 def load_sources(repo, ref):
     scopes = [PACKAGE / directory for directory in OPERATOR_DIRS]
-    scopes += [GENERATOR, POLICIES]
+    scopes += [GENERATOR, POLICIES, BACKENDS]
     if ref:
         commit = git(repo, 'rev-parse', '--verify', f'{ref}^{{commit}}', check=True)
         revision = commit.stdout.decode().strip()
@@ -37,13 +38,17 @@ def load_sources(repo, ref):
         with tarfile.open(fileobj=io.BytesIO(archive.stdout), mode='r:') as tar:
             sources = {}
             for member in tar:
-                if member.isfile() and member.name.endswith('.py'):
+                if member.isfile() and member.name.endswith('.py') and (
+                    not member.name.startswith(f'{BACKENDS}/')
+                    or member.name.endswith('/pointwise_dynamic.py')
+                ):
                     with tar.extractfile(member) as source:
                         sources[Path(member.name)] = source.read()
         return revision, sources
 
-    files = [path for scope in scopes for path in (repo / scope).rglob('*.py')]
+    files = [path for scope in scopes[:3] for path in (repo / scope).rglob('*.py')]
     files += [repo / path for path in (GENERATOR, POLICIES) if (repo / path).is_file()]
+    files.extend((repo / BACKENDS).rglob('pointwise_dynamic.py'))
     return None, {path.relative_to(repo): path.read_bytes() for path in files}
 
 
@@ -84,7 +89,21 @@ def policy_declarations(source):
             if isinstance(target, ast.Name) and target.id in {'CODEGEN_COFIGS', 'HEURISTICS_CONFIG'}:
                 tables[target.id] = {ast.unparse(key): ast.unparse(value)
                                      for key, value in zip(node.value.keys, node.value.values)}
-    return {'fields': fields, 'declared_policy': tables.get('CODEGEN_COFIGS', {}),
+    policies = tables.get('CODEGEN_COFIGS', {})
+    bounds = {}
+    for backend, declaration in policies.items():
+        record = ast.parse(declaration, mode='eval').body
+        call = record.body if isinstance(record, ast.IfExp) else record
+        tile, grid, warps, block_pointer = call.args[:4]
+        bounds[backend.removeprefix('vendors.').lower()] = {
+            'tile': (ast.literal_eval(tile.left) * ast.literal_eval(tile.right)
+                     if isinstance(tile, ast.BinOp) and isinstance(tile.op, ast.Mult)
+                     else ast.literal_eval(tile)),
+            'grid': ast.unparse(grid),
+            'warps': ast.literal_eval(warps),
+            'block_pointer_declared': ast.literal_eval(block_pointer),
+        }
+    return {'fields': fields, 'declared_policy': policies, 'bounds': bounds,
             'warp_heuristic': tables.get('HEURISTICS_CONFIG', {})}
 
 
@@ -94,6 +113,14 @@ def audit(repo, ref):
         raise ValueError(f'{GENERATOR} is missing from {repo}')
     generator = sources.pop(GENERATOR)
     policies = sources.pop(POLICIES, None)
+    overrides = []
+    for path in sorted(list(sources)):
+        if path.is_relative_to(BACKENDS):
+            data = sources.pop(path)
+            tree = ast.parse(data, path.as_posix())
+            classes = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
+            overrides.append({'path': path.as_posix(), 'lines': len(data.splitlines()),
+                              'classes': classes})
     rows = []
     for path, source in sorted(sources.items()):
         name = path.as_posix()
@@ -101,6 +128,15 @@ def audit(repo, ref):
         sites = sorted(definition_sites(source, name), key=lambda site: site['line'])
         rows.extend({'path': name, **site, 'directory': directory} for site in sites)
     site_counts = Counter(row['directory'] for row in rows)
+    promotions = Counter()
+    for row in rows:
+        if row['promotion'] is not None:
+            tree = ast.parse(row['promotion'], mode='eval')
+            promotions.update(node.value for node in ast.walk(tree)
+                              if isinstance(node, ast.Constant)
+                              and isinstance(node.value, str))
+    emitters = [node.name for node in ast.walk(ast.parse(generator))
+                if isinstance(node, ast.FunctionDef) and node.name.startswith('gen_body_')]
     return {
         'revision': revision,
         'operator_dirs': OPERATOR_DIRS,
@@ -109,8 +145,11 @@ def audit(repo, ref):
         'files_with_definitions': len({row['path'] for row in rows}),
         'definition_count_by_directory': {name: site_counts[name] for name in OPERATOR_DIRS},
         'generator': {'path': GENERATOR.as_posix(), 'lines': len(generator.splitlines()),
+                      'body_emitters': sorted(emitters),
                       'sha256': hashlib.sha256(generator).hexdigest()},
         'policy_source': policy_declarations(policies) if policies is not None else None,
+        'promotion_counts': dict(promotions),
+        'backend_generator_files': overrides,
         'definitions': rows,
     }
 
