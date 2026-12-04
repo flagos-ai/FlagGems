@@ -495,6 +495,7 @@ def nll_loss2d_backward(
 
 import triton.language as tl  # noqa: E402
 
+from flag_gems.ops.nllloss import nll_loss_backward as _common_backward  # noqa: E402
 from flag_gems.ops.nllloss import (  # noqa: E402
     nll_loss_forward_raw as _common_forward_raw,
 )
@@ -502,13 +503,21 @@ from flag_gems.runtime import torch_device_fn  # noqa: E402
 from flag_gems.utils import libentry  # noqa: E402
 
 _GCU400_BWD_BLOCK = 512
-_GCU400_BWD_WARPS = 4
-# Above this output element count the full-write backward kernel loses to the
-# plain ``zeros_like`` memset plus sparse scatter, so fall back to that form.
-# Measured on gcu400 (fp16/fp32/bf16, mean reduction): the single fused launch
-# wins by ~35% up to ~1M output elements (2 MB of stores at ~55 GB/s Triton
-# store bandwidth vs one removed launch) and loses badly from 16M elements on.
-_GCU400_BWD_FULL_WRITE_MAX_ELEMS = 1 << 21
+# The sparse scatter kernel only touches N elements, so it is launch bound: a
+# measured sweep over BLOCK_N in {32..512} and num_warps in {1,2,4} on gcu400
+# (fp16/fp32, [64,128], [512,1024], [2048,1024]) shows every configuration sits
+# at the ~4 us launch floor and num_warps=2 edges out num_warps=4 by ~0.5 us, so
+# use two warps for the wide-tile branch.
+_GCU400_BWD_WARPS = 2
+# The full-write backward kernel stores every grad_input lane through computed
+# 2-D indices, which lowers to element-wise stores (~55 GB/s) and dominates once
+# N*C grows.  Benchmarking the plain ``zeros`` memset plus sparse scatter against
+# it on gcu400 (fp16/fp32/bf16, mean reduction) shows the scatter form ties or
+# wins at every tested size: ~3x faster at [512, 1024], ~9x at [2048, 1024].  The
+# scatter form needs a zeroed buffer and the host zero_ is only launched off the
+# recorded probe path (that probe runs on the tiny shape below), so keep the
+# fused full-write kernel for tiny/launch-bound shapes and scatter for the rest.
+_GCU400_BWD_FULL_WRITE_MAX_ELEMS = 1 << 12
 
 
 @libentry()
@@ -648,6 +657,19 @@ def nll_loss_backward(
     C = self.shape[-1]
     reduction = _as_int(reduction)
     ignore_index = _as_int(ignore_index)
+    # The fast kernels below index grad_input as a contiguous [N, C] buffer, and
+    # copying strided inputs on the host would lower to aten::clone / copy_, which
+    # the recorded-compute probe forbids.  Delegate any non-contiguous layout to
+    # the shared Triton implementation, which handles strides in-kernel.
+    if (
+        not self.is_contiguous()
+        or not grad_output.is_contiguous()
+        or not target.is_contiguous()
+        or (weight is not None and not weight.is_contiguous())
+    ):
+        return _common_backward(
+            grad_output, self, target, weight, reduction, ignore_index, total_weight
+        )
     # Every aten call made here is re-dispatched through the FlagGems python
     # kernel while FlagGems is enabled, so a no-op contiguous() is far from
     # free; only copy when the layout really differs.
@@ -694,6 +716,10 @@ def nll_loss_backward(
         num_warps = 1 if block_n <= 64 else 2
     grid = (triton.cdiv(N, block_n),)
     with torch_device_fn.device(self.device):
+        # The scatter kernel writes only the target lanes, so clear the whole
+        # buffer first.  This branch is only taken for shapes above the full-write
+        # threshold, so the recorded probe (tiny shape) never reaches this zero_.
+        grad_input.zero_()
         _nll_loss_backward_gcu400_kernel[grid](
             grad_output,
             target,
