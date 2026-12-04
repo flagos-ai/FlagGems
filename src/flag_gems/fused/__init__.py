@@ -25,11 +25,13 @@ from flag_gems.fused.fused_deepseek_v4_qnorm_rope_kv_rope_insert import (
 )
 from flag_gems.fused.geglu import dgeglu, geglu
 from flag_gems.fused.gelu_and_mul import gelu_and_mul
+from flag_gems.fused.gumbel_max_sample import gumbel_max_sample
 from flag_gems.fused.instance_norm import instance_norm
 from flag_gems.fused.matmul_bias_activation import matmul_bias_activation
 from flag_gems.fused.matmuladd import matmuladd
 from flag_gems.fused.moe_load_balance_loss import moe_load_balance_loss
 from flag_gems.fused.outer import outer
+from flag_gems.fused.paged_decode_attention import paged_decode_attention
 from flag_gems.fused.post_layer_norm_residual import post_layer_norm_residual
 from flag_gems.fused.reglu import dreglu, reglu
 from flag_gems.fused.reshape_and_cache_flash import reshape_and_cache_flash
@@ -39,11 +41,13 @@ from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
     stage_deepseek_v4_mega_moe_inputs,
 )
 from flag_gems.fused.swiglu import dswiglu, swiglu
+from flag_gems.fused.top_k_top_p import apply_top_k_top_p
 from flag_gems.fused.weight_norm import weight_norm
 
 __all__ = [
     "act_quant_triton",
     "add_rms_norm",
+    "apply_top_k_top_p",
     "beam_search_score",
     "beam_search_score_",
     "bf16_paged_mqa_logits",
@@ -57,11 +61,13 @@ __all__ = [
     "fused_deepseek_v4_qnorm_rope_kv_rope_insert",
     "geglu",
     "gelu_and_mul",
+    "gumbel_max_sample",
     "instance_norm",
     "matmul_bias_activation",
     "matmuladd",
     "moe_load_balance_loss",
     "outer",
+    "paged_decode_attention",
     "post_layer_norm_residual",
     "reglu",
     "reshape_and_cache_flash",
