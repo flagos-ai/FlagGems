@@ -124,7 +124,11 @@ def _environment():
     exec(compile(data['benchmark/utils.py'], '<baseline:utils>', 'exec'), env)
     env['utils'] = types.SimpleNamespace(**{k:env[k] for k in ['generate_tensor_input','binary_input_fn','unary_input_fn']})
     exec(compile(data['benchmark/gemm_shapes.py'], '<baseline:gemm_shapes>', 'exec'), env)
-    base = types.SimpleNamespace(Benchmark=Benchmark, Config=env['Config'], BenchmarkCasePlan=env['BenchmarkCasePlan'], BenchmarkCaseSpec=env['BenchmarkCaseSpec'])
+    # benchmark/base.py defines these alongside the classes, and 21 operator
+    # snapshots call them as base.generate_tensor_input(...); without them the
+    # pre-check raised AttributeError and the operator was skipped.
+    base = types.SimpleNamespace(Benchmark=Benchmark, Config=env['Config'], BenchmarkCasePlan=env['BenchmarkCasePlan'], BenchmarkCaseSpec=env['BenchmarkCaseSpec'],
+                                 generate_tensor_input=env['generate_tensor_input'], binary_input_fn=env['binary_input_fn'], unary_input_fn=env['unary_input_fn'])
     failures = {}
     for code in data['base_classes']:
         name = ast.parse(code).body[0].name
