@@ -11265,7 +11265,6 @@ ops:
 - id: index_backward
   description: Backward of index. Accumulates the output gradient at the indexed positions into the
     input gradient.
-  
   for:
   - index
   labels:
@@ -11305,7 +11304,6 @@ ops:
 - id: index_copy_backward
   description: Backward of index_copy. Scatters the source gradient back to the indexed positions and
     zeroes the input gradient there.
-  
   for:
   - index_copy
   labels:
@@ -11345,7 +11343,6 @@ ops:
 - id: index_fill_backward
   description: Backward of index_fill. Zeroes the output gradient at the filled indices and returns it
     as the input gradient.
-  
   for:
   - index_fill
   labels:
@@ -11383,7 +11380,6 @@ ops:
 - id: index_put_backward
   description: Backward of index_put. Gathers the output gradient at the indices as the values
     gradient; without accumulation the input gradient zeroes the assigned positions.
-  
   for:
   - index_put
   labels:
@@ -11491,7 +11487,6 @@ ops:
 - id: indices_backward
   description: Backward contract of indices. The accessor returns a zero-copy int64 alias, so the
     output is non-differentiable.
-  
   for:
   - indices
   labels:
@@ -12092,7 +12087,6 @@ ops:
 - id: ldexp_backward
   description: Backward of ldexp. The self gradient scales the output gradient by 2**other; a
     floating-point exponent also receives an x * 2**other * ln(2) gradient.
-  
   for:
   - ldexp
   labels:
