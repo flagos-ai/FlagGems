@@ -40,6 +40,7 @@ def _embedding_bag_metadata(
     stride_o: tl.constexpr,  # offsets stride
     index_block: tl.constexpr,
     search_steps: tl.constexpr,
+    exact_partition: tl.constexpr,
 ):
     lane = tl.arange(0, index_block)
     if num_indices > 0:
@@ -53,12 +54,21 @@ def _embedding_bag_metadata(
             idx = tl.load(indices + pos * stride_i, in_bounds, other=0)
             invalid = in_bounds & ((idx < 0) | (idx >= num_weights))
             code |= tl.max(invalid.to(tl.int32), 0)
-            own_bag = valid_offsets & (pos >= begin) & (pos < end)
-            if tl.sum((in_bounds & ~own_bag).to(tl.int32), 0) == 0:
+            if exact_partition:
+                owns_partition = (
+                    valid_offsets
+                    & (base == begin)
+                    & (tl.minimum(base + index_block, num_indices) == end)
+                )
+            else:
+                own_bag = valid_offsets & (pos >= begin) & (pos < end)
+                owns_partition = tl.sum((in_bounds & ~own_bag).to(tl.int32), 0) == 0
+            if owns_partition:
                 tl.store(offset_to_bag + pos, bag, in_bounds)
             else:
-                low = tl.full((index_block,), 0, tl.int64)
-                high = tl.full((index_block,), num_bags, tl.int64)
+                search_dtype: tl.constexpr = tl.int32 if exact_partition else tl.int64
+                low = tl.full((index_block,), 0, search_dtype)
+                high = tl.full((index_block,), num_bags, search_dtype)
                 for _ in range(search_steps):
                     mid = (low + high) // 2
                     off = tl.load(
@@ -110,6 +120,7 @@ def _embedding_bag_forward_mthreads(
     reciprocal_mean: tl.constexpr = False,
     skip_pad_scale: tl.constexpr = False,  # skip padding-scale adjustment
     mapping_hint: tl.constexpr = False,
+    narrow_addresses: tl.constexpr = False,
 ):
     pid = tle.program_id(0)
     programs = tle.num_programs(0)
@@ -117,10 +128,11 @@ def _embedding_bag_forward_mthreads(
     acc_dtype: tl.constexpr = (
         tl.float64 if weight.dtype.element_ty == tl.float64 else tl.float32
     )
+    address_dtype: tl.constexpr = tl.int32 if narrow_addresses else tl.int64
     rows = tl.arange(0, block_l)
     cols = tl.arange(0, block_d)
     total_work = num_bags * dim_tiles
-    for work in range(pid, total_work, programs):
+    for work in range(pid, pid + 1 if narrow_addresses else total_work, programs):
         bag = work // dim_tiles
         dim_tile = work % dim_tiles
         dim = dim_tile * block_d + cols
@@ -152,6 +164,7 @@ def _embedding_bag_forward_mthreads(
                     stride_o,
                     index_block,
                     search_steps,
+                    narrow_addresses,
                 )
             else:
                 index_lane = tl.arange(0, index_block)
@@ -186,8 +199,8 @@ def _embedding_bag_forward_mthreads(
             else:
                 tl.store(error + bag, code)
         end = tl.where(valid_offsets, end, begin)
-        begin = tl.minimum(tl.maximum(begin, 0), num_indices)
-        end = tl.minimum(tl.maximum(end, begin), num_indices)
+        begin = tl.minimum(tl.maximum(begin, 0), num_indices).to(address_dtype)
+        end = tl.minimum(tl.maximum(end, begin), num_indices).to(address_dtype)
         if mode == 2 and serial_max:
             count = tl.full((), 0, tl.int64)
             best = tl.full((block_d,), 0, acc_dtype)
@@ -241,7 +254,17 @@ def _embedding_bag_forward_mthreads(
             count = tl.full((), 0, tl.int64)
             if mode == 2:
                 if key_max:
-                    best = tl.full((block_d,), -9223372036854775808, tl.int64)
+                    key_dtype: tl.constexpr = (
+                        tl.int64 if acc_dtype == tl.float64 else tl.int32
+                    )
+                    abs_mask: tl.constexpr = (
+                        0x7FFFFFFFFFFFFFFF if acc_dtype == tl.float64 else 0x7FFFFFFF
+                    )
+                    inf_bits: tl.constexpr = (
+                        0x7FF0000000000000 if acc_dtype == tl.float64 else 0x7F800000
+                    )
+                    min_key: tl.constexpr = -abs_mask - 1
+                    best = tl.full((block_d,), min_key, key_dtype)
                 else:
                     best = tl.full((block_d,), float("-inf"), acc_dtype)
                 # Position values never exceed the N sentinel. Pointer arithmetic
@@ -264,7 +287,7 @@ def _embedding_bag_forward_mthreads(
                     if embedding_dim > 0:
                         values = tl.load(
                             weight
-                            + idx[:, None] * stride_w0
+                            + idx[:, None].to(address_dtype) * stride_w0
                             + dim[None, :] * stride_w1,
                             valid[:, None] & (dim[None, :] < embedding_dim),
                             other=0.0,
@@ -278,12 +301,12 @@ def _embedding_bag_forward_mthreads(
                             first, tl.min(tl.where(valid, position, num_indices), 0)
                         )
                         if key_max:
-                            bits = values.to(tl.int64, bitcast=True)
-                            magnitude = bits & 0x7FFFFFFFFFFFFFFF
-                            numeric = valid[:, None] & (magnitude <= 0x7FF0000000000000)
-                            ordered = bits ^ tl.where(bits < 0, 0x7FFFFFFFFFFFFFFF, 0)
+                            bits = values.to(key_dtype, bitcast=True)
+                            magnitude = bits & abs_mask
+                            numeric = valid[:, None] & (magnitude <= inf_bits)
+                            ordered = bits ^ tl.where(bits < 0, abs_mask, 0)
                             ordered = tl.where(magnitude == 0, 0, ordered)
-                            candidate = tl.where(numeric, ordered, -9223372036854775808)
+                            candidate = tl.where(numeric, ordered, min_key)
                             # Ordered IEEE-754 bits permit an integer argmax.
                             # Canonical zero keys preserve the first signed-zero tie;
                             # the original winning value is loaded below.
@@ -291,7 +314,7 @@ def _embedding_bag_forward_mthreads(
                                 candidate, 0, return_indices=True
                             )
                             tile_pos = tl.where(
-                                tile_best > -9223372036854775808,
+                                tile_best > min_key,
                                 base + relative,
                                 num_indices,
                             ).to(tl.int32 if num_indices < 2147483647 else tl.int64)
@@ -329,12 +352,14 @@ def _embedding_bag_forward_mthreads(
                     result = tl.zeros((block_d,), acc_dtype)
                 else:
                     first_idx = tl.load(
-                        indices + first.to(tl.int64) * stride_i,
+                        indices + first.to(address_dtype) * stride_i,
                         first < num_indices,
                         other=0,
                     )
                     first_value = tl.load(
-                        weight + first_idx.to(tl.int64) * stride_w0 + dim * stride_w1,
+                        weight
+                        + first_idx.to(address_dtype) * stride_w0
+                        + dim * stride_w1,
                         (first < num_indices)
                         & (first_idx >= 0)
                         & (first_idx < num_weights)
@@ -342,21 +367,22 @@ def _embedding_bag_forward_mthreads(
                         other=0.0,
                     )
                     if key_max:
-                        first_nan = (
-                            first_value.to(tl.int64, bitcast=True) & 0x7FFFFFFFFFFFFFFF
-                        ) > 0x7FF0000000000000
+                        first_bits = first_value.to(acc_dtype).to(
+                            key_dtype, bitcast=True
+                        )
+                        first_nan = (first_bits & abs_mask) > inf_bits
                         best_pos = tl.where(
                             first_nan, first.to(best_pos.dtype), best_pos
                         )
                     else:
                         best_pos = tl.where(first_value != first_value, first, best_pos)
                     winner = tl.load(
-                        indices + best_pos.to(tl.int64) * stride_i,
+                        indices + best_pos.to(address_dtype) * stride_i,
                         best_pos < num_indices,
                         other=-1,
                     )
                     result = tl.load(
-                        weight + winner.to(tl.int64) * stride_w0 + dim * stride_w1,
+                        weight + winner.to(address_dtype) * stride_w0 + dim * stride_w1,
                         (winner >= 0) & (winner < num_weights) & (dim < embedding_dim),
                         other=0.0,
                     )
@@ -419,19 +445,24 @@ def _embedding_bag_check_flags(
 def _check_error(error, count):
     # Keeping assertions out of the gather/reduction kernel avoids the MUSA
     # compiler's large valid-input slowdown while retaining device validation.
-    _embedding_bag_check_flags[(1,)](error, count, 128, debug=True)
+    block = min(1024, triton.next_power_of_2(count)) if count >= 512 else 128
+    _embedding_bag_check_flags[(1,)](error, count, block, debug=True)
 
 
 class _ReductionKernel:
-    def __init__(self, serial, hint=False):
+    def __init__(self, serial, hint=False, narrow_addresses=False):
         self.serial = serial
         self.hint = hint
+        self.narrow_addresses = narrow_addresses
         self.entry = libentry()(_embedding_bag_forward_mthreads.jit_function)
 
     def __getitem__(self, grid):
         def run(*args, **kwargs):
             kwargs["serial_max"] = self.serial
             kwargs["mapping_hint"] = self.hint
+            if self.narrow_addresses:
+                kwargs["key_max"] = True
+                kwargs["narrow_addresses"] = True
             return self.entry[grid](*args, **kwargs)
 
         return run
@@ -442,20 +473,49 @@ _KERNELS = {
     for serial in (False, True)
     for hint in (False, True)
 }
+_LONG_BAG_KERNEL = _ReductionKernel(serial=False, hint=True, narrow_addresses=True)
 
 
-def _embedding_bag(
+def _use_long_bag_kernel(weight, indices, offsets, per_sample_weights, bags):
+    if (
+        weight.ndim != 2
+        or indices.ndim != 1
+        or offsets.ndim != 1
+        or not 0 < bags <= 1024
+        or indices.numel() != bags * 64
+    ):
+        return False
+
+    rows, dim = weight.shape
+    return (
+        0 < rows < 2**31
+        and 0 < dim <= 128
+        and (rows - 1) * weight.stride(0) + (dim - 1) * weight.stride(1) < 2**31
+        and indices.numel() * indices.stride(0) < 2**31
+        and offsets.numel() * offsets.stride(0) < 2**31
+        and (
+            per_sample_weights is None
+            or (
+                per_sample_weights.ndim == 1
+                and indices.numel() * per_sample_weights.stride(0) < 2**31
+            )
+        )
+    )
+
+
+def _launch_embedding_bag(
     weight,
     indices,
     offsets,
-    scale_grad_by_freq=False,
-    mode=0,
-    sparse=False,
-    per_sample_weights=None,
-    include_last_offset=False,
-    padding_idx=-1,
+    scale_grad_by_freq,
+    mode,
+    sparse,
+    per_sample_weights,
+    include_last_offset,
+    padding_idx,
+    *,
+    forward_only=False,
 ):
-    logger.debug("GEMS_MTHREADS _EMBEDDING_BAG")
     bags = offsets.numel() - int(include_last_offset)
     wide = (
         weight.ndim == 2
@@ -520,6 +580,21 @@ def _embedding_bag(
                 triton.next_power_of_2(max(average, 1)),
                 4,
             )
+    kernel = (
+        _KERNELS[(mode == 2 if wide or medium else False, mapping_hint)]
+        if mode == 2 or mapping_hint
+        else None
+    )
+    if _use_long_bag_kernel(weight, indices, offsets, per_sample_weights, bags):
+        # Use one program per bag when the addresses fit into 32 bits.
+        # The metadata kernel still checks the actual offsets before mapping.
+        kernel = _LONG_BAG_KERNEL
+        block_config = (
+            32 if mode == 2 else 16,
+            triton.next_power_of_2(weight.shape[1]),
+            64,
+            4 if mode == 2 else 2,
+        )
     return _embedding_bag_impl(
         weight,
         indices,
@@ -530,15 +605,39 @@ def _embedding_bag(
         per_sample_weights,
         include_last_offset,
         padding_idx,
-        _kernel=(
-            _KERNELS[(mode == 2 if wide or medium else False, mapping_hint)]
-            if mode == 2 or mapping_hint
-            else None
-        ),
+        forward_only=forward_only,
+        _kernel=kernel,
         _block_config=block_config,
         _async_assert=False,
-        _launch_kwargs={"skip_pad_scale": True},
+        # Forward-only ATen preserves NaN from zero padding times a nonfinite
+        # sample weight, unlike MUSA's training entry point.
+        _launch_kwargs={"skip_pad_scale": not forward_only},
         _check_error=_check_error,
+    )
+
+
+def _embedding_bag(
+    weight,
+    indices,
+    offsets,
+    scale_grad_by_freq=False,
+    mode=0,
+    sparse=False,
+    per_sample_weights=None,
+    include_last_offset=False,
+    padding_idx=-1,
+):
+    logger.debug("GEMS_MTHREADS _EMBEDDING_BAG")
+    return _launch_embedding_bag(
+        weight,
+        indices,
+        offsets,
+        scale_grad_by_freq,
+        mode,
+        sparse,
+        per_sample_weights,
+        include_last_offset,
+        padding_idx,
     )
 
 
@@ -554,7 +653,7 @@ def _embedding_bag_forward_only(
     padding_idx=-1,
 ):
     logger.debug("GEMS_MTHREADS _EMBEDDING_BAG_FORWARD_ONLY")
-    return _embedding_bag_impl(
+    return _launch_embedding_bag(
         weight,
         indices,
         offsets,
@@ -565,6 +664,4 @@ def _embedding_bag_forward_only(
         include_last_offset,
         padding_idx,
         forward_only=True,
-        _async_assert=False,
-        _check_error=_check_error,
     )
