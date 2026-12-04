@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.amax import amax_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -273,7 +274,7 @@ def _amax_strided_launch(inp, out, I, K, J):  # noqa: E741
         )
 
 
-def amax(inp, dim=None, keepdim=False):
+def _amax_forward(inp, dim=None, keepdim=False):
     logger.debug("GEMS_ENFLAME AMAX")
     if isinstance(dim, int):
         dim = [dim]
@@ -351,3 +352,37 @@ def amax(inp, dim=None, keepdim=False):
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out
+
+
+class AmaxFunction(torch.autograd.Function):
+    """Autograd wrapper for ``torch.amax`` on GCU400.
+
+    The backend reduction in :func:`_amax_forward` has no autograd formula of
+    its own, so an input that requires grad is routed through this Function:
+    ``forward`` runs the specialized reduction, ``backward`` the tie-aware
+    ``amax_backward`` kernel shared with the generic implementation.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        output = _amax_forward(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(inp, output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        inp, output = ctx.saved_tensors
+        return (
+            amax_backward(grad_output, inp, output, ctx.dim, ctx.keepdim),
+            None,
+            None,
+        )
+
+
+def amax(inp, dim=None, keepdim=False):
+    logger.debug("GEMS_ENFLAME AMAX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return AmaxFunction.apply(inp, dim, keepdim)
+    return _amax_forward(inp, dim=dim, keepdim=keepdim)

@@ -227,7 +227,6 @@ from .normal import (
 from .ones import ones
 from .ones_like import ones_like
 from .pad import constant_pad_nd, pad
-from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .poisson import poisson
 from .pow import (
     pow_scalar,
@@ -625,7 +624,6 @@ __all__ = [
     "ones",
     "ones_like",
     "pad",
-    "per_token_group_quant_fp8",
     "poisson",
     "pow_scalar",
     "pow_tensor_scalar",
@@ -729,7 +727,6 @@ __all__ = [
     "sum_dim",
     "sum_dim_out",
     "sum_out",
-    "SUPPORTED_FP8_DTYPE",
     "svd",
     "tan",
     "tan_",

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -216,6 +218,73 @@ def test_fused_rms_norm_backward(shape, dtype, output_mask):
         utils.gems_assert_close(res_dw, ref_dw, dtype, reduce_dim=N)
     else:
         assert res_dw is None
+
+
+@pytest.mark.fused_rms_norm_backward
+@pytest.mark.parametrize(
+    "shape", [(2, 16, 16), (4096, 16, 16)]
+)  # M*N 512 (small path) / 1M (fused path)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("output_mask", [(True, True), (True, False), (False, True)])
+def test_fused_rms_norm_backward_multidim(shape, dtype, output_mask):
+    """Multi-dim normalized_shape: dw must come back shaped like
+    normalized_shape (aten::_fused_rms_norm_backward semantics), not flat."""
+    normalized_shape = [16, 16]
+    N = math.prod(normalized_shape)
+    eps = 1e-5
+
+    np.random.seed(0)
+    np_inp = np.random.uniform(-0.1, 0.1, shape).astype(np.float32)
+    np_grad = np.random.uniform(-0.01, 0.01, shape).astype(np.float32)
+    np_weight = np.random.uniform(-0.1, 0.1, normalized_shape).astype(np.float32)
+
+    inp = torch.tensor(np_inp, dtype=dtype, device=flag_gems.device)
+    grad = torch.tensor(np_grad, dtype=dtype, device=flag_gems.device)
+    weight = torch.tensor(np_weight, dtype=dtype, device=flag_gems.device)
+    rstd = torch.rsqrt(inp.to(torch.float32).pow(2).mean(dim=(-2, -1)) + eps).reshape(
+        -1
+    )
+
+    ref_dx, ref_dw = _torch_rms_norm_backward(
+        utils.to_reference(grad),
+        utils.to_reference(inp),
+        normalized_shape,
+        utils.to_reference(rstd),
+        utils.to_reference(weight),
+        output_mask,
+    )
+
+    res_dx, res_dw = flag_gems._fused_rms_norm_backward(
+        grad, inp, normalized_shape, rstd, weight, list(output_mask)
+    )
+
+    for actual, expected in zip((res_dx, res_dw), (ref_dx, ref_dw)):
+        if expected is not None:
+            assert actual.device == inp.device
+            assert actual.dtype == dtype
+            assert actual.shape == expected.shape
+    if output_mask[0]:
+        utils.gems_assert_close(res_dx, ref_dx, dtype)
+    else:
+        assert res_dx is None
+    if output_mask[1]:
+        utils.gems_assert_close(res_dw, ref_dw, dtype, reduce_dim=N)
+    else:
+        assert res_dw is None
+
+
+@pytest.mark.fused_rms_norm
+def test_fused_rms_norm_multidim_autograd():
+    """Autograd path with a multi-dim weight: dw flows back as the weight
+    gradient, so its shape must be normalized_shape (a flat gradient raises)."""
+    torch.manual_seed(0)
+    inp = torch.randn(1024, 16, 16, dtype=torch.float32, device=flag_gems.device)
+    weight = torch.randn(16, 16, dtype=torch.float32, device=flag_gems.device)
+    weight.requires_grad_(True)
+    out, _ = flag_gems._fused_rms_norm(inp, [16, 16], weight)
+    out.sum().backward()
+    assert weight.grad is not None
+    assert weight.grad.shape == (16, 16)
 
 
 @pytest.mark.fused_rms_norm_backward

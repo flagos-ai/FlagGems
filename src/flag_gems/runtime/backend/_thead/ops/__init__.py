@@ -32,6 +32,8 @@ from .baddbmm import baddbmm, baddbmm_out
 from .baddbmm_ import baddbmm_
 from .bmm import bmm, bmm_out
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
+from .cat import cat, cat_out
+from .cauchy import cauchy_
 from .cholesky_inverse import cholesky_inverse
 from .compute_linear_combination import _compute_linear_combination
 from .conv2d import conv2d
@@ -44,12 +46,26 @@ from .cudnn_convolution import cudnn_convolution
 from .diagonal_scatter import diagonal_scatter
 from .embedding_dense_backward import embedding_dense_backward
 from .erfc import erfc
+from .flash_attention_backward import flash_attention_backward
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .fused_rms_norm_backward import _fused_rms_norm_backward
 from .gcd_ import gcd, gcd_
+from .geometric import geometric_
 from .greater_ import greater_
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
-from .grouped_gemm_w8a8 import grouped_gemm_w8a8
+
+try:
+    from .grouped_gemm_w8a8 import grouped_gemm_w8a8
+except ImportError as _grouped_gemm_w8a8_err:
+    # triton.experimental.tle is an optional PPU extension.  Letting the
+    # import escape would make ``_import_module_safe`` treat the whole
+    # ``_thead.ops`` package as missing and disable every thead override.
+    grouped_gemm_w8a8 = None
+    print(
+        "[Warning] _thead.ops.grouped_gemm_w8a8 unavailable: "
+        f"{_grouped_gemm_w8a8_err}"
+    )
+
 from .gru import gru
 from .igamma import igamma
 from .index_copy_ import index_copy, index_copy_
@@ -84,6 +100,7 @@ from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .router_gemm import router_gemm
 from .scatter_reduce_ import scatter_reduce, scatter_reduce_, scatter_reduce_out
+from .searchsorted import searchsorted
 from .softplus_backward import softplus_backward
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
@@ -137,6 +154,9 @@ __all__ = [
     "bmm",
     "bmm_out",
     "bmm_w8a8",
+    "cat",
+    "cat_out",
+    "cauchy_",
     "cholesky_inverse",
     "conv2d",
     "conv_tbc_backward",
@@ -149,9 +169,11 @@ __all__ = [
     "diagonal_scatter",
     "embedding_dense_backward",
     "erfc",
+    "flash_attention_backward",
     "fractional_max_pool2d_backward",
     "gcd",
     "gcd_",
+    "geometric_",
     "greater_",
     "grid_sampler_3d_backward",
     "grouped_gemm_w8a8",
@@ -206,6 +228,7 @@ __all__ = [
     "scatter_reduce",
     "scatter_reduce_",
     "scatter_reduce_out",
+    "searchsorted",
     "softplus_backward",
     "special_chebyshev_polynomial_t",
     "special_chebyshev_polynomial_u",
