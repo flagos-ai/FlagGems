@@ -296,7 +296,13 @@ def _resolve_kernel_tensor(tensor):
     # Pointer kernels access physical storage, not the lazy-negative value.
     if tensor.is_neg():
         # Apply the sign once without re-entering the registered resolve_neg.
-        tensor = neg(torch._neg_view(tensor))
+        # Integer payloads take the arithmetic path: the neg kernel's
+        # sign-bit flip is float-only, and Triton type-checks the dormant
+        # bitcast branches even when their guard is false.
+        if not tensor.is_floating_point():
+            tensor = -torch._neg_view(tensor)
+        else:
+            tensor = neg(torch._neg_view(tensor))
     return tensor.contiguous()
 
 
