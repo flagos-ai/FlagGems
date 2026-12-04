@@ -17,6 +17,7 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from .accuracy_utils import (
     FLOAT_DTYPES,
     gems_assert_close,
@@ -70,12 +71,19 @@ def test_feature_dropout(shape, p, dtype):
                     if use_cpu_scale
                     else channel_inp * scale
                 )
-                assert torch.allclose(channel_out, expected, rtol=1e-4, atol=1e-5) or (
-                    rounded_scale is not None
-                    and torch.allclose(
-                        channel_out, channel_inp * rounded_scale, rtol=1e-4, atol=1e-5
+                try:
+                    utils.gems_assert_close(
+                        channel_out.cpu(), expected.cpu(), dtype, atol=1e-5
                     )
-                )
+                except AssertionError:
+                    if rounded_scale is None:
+                        raise
+                    utils.gems_assert_close(
+                        channel_out.cpu(),
+                        (channel_inp * rounded_scale).cpu(),
+                        dtype,
+                        atol=1e-5,
+                    )
     out_by_channel = res_out.view(batch_size, num_channels, -1)
     dropped = sum(
         1
@@ -149,11 +157,19 @@ def test_feature_dropout_inplace(shape, p, dtype):
             channel_out = out_reshaped[b, c]
             channel_inp = inp_reshaped[b, c]
             if not torch.all(channel_out == 0).item():
-                assert torch.allclose(
-                    channel_out, channel_inp * scale, rtol=1e-4, atol=1e-5
-                ) or (
-                    rounded_scale is not None
-                    and torch.allclose(
-                        channel_out, channel_inp * rounded_scale, rtol=1e-4, atol=1e-5
+                try:
+                    utils.gems_assert_close(
+                        channel_out.cpu(),
+                        (channel_inp * scale).cpu(),
+                        dtype,
+                        atol=1e-5,
                     )
-                )
+                except AssertionError:
+                    if rounded_scale is None:
+                        raise
+                    utils.gems_assert_close(
+                        channel_out.cpu(),
+                        (channel_inp * rounded_scale).cpu(),
+                        dtype,
+                        atol=1e-5,
+                    )
