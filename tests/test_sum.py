@@ -96,6 +96,91 @@ def test_sum_ascend_grid_stride(monkeypatch):
     torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-3)
 
 
+SCALAR_DTYPES = [
+    torch.bool,
+    torch.int32,
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+]
+if flag_gems.runtime.device.support_int64:
+    SCALAR_DTYPES.append(torch.int64)
+if flag_gems.runtime.device.support_fp64:
+    SCALAR_DTYPES.append(torch.float64)
+
+
+@pytest.mark.sum_dim
+@pytest.mark.parametrize("dim", [[0], [-1], (0,), (-1,), None, [], ()])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("dtype", SCALAR_DTYPES)
+@pytest.mark.parametrize("output_dtype", [None, torch.float32])
+def test_sum_dim_scalar(dim, keepdim, dtype, output_dtype, caplog):
+    value = 2**40 + 3 if dtype == torch.int64 else 3.5
+    inp_cpu = torch.tensor(value, dtype=dtype)
+    inp = inp_cpu.to(flag_gems.device)
+    expected = torch.sum(inp_cpu, dim=dim, keepdim=keepdim, dtype=output_dtype)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.sum_dim)):
+        result = flag_gems.sum_dim(inp, dim=dim, keepdim=keepdim, dtype=output_dtype)
+    assert f"{utils.gems_log_prefix(flag_gems.sum_dim)} SUM_DIM" in caplog.text
+    assert result.shape == expected.shape == ()
+    assert result.dtype == expected.dtype and result.device == inp.device
+    assert result.data_ptr() != inp.data_ptr()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.sum_dim_out
+@pytest.mark.parametrize("dim", [[0], [-1], None, []])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("dtype", SCALAR_DTYPES)
+@pytest.mark.parametrize("explicit_dtype", [False, True])
+@pytest.mark.parametrize("out_shape", [(0,), (2, 3)])
+def test_sum_dim_out_scalar(dim, keepdim, dtype, explicit_dtype, out_shape, caplog):
+    inp_cpu = torch.tensor(3.5, dtype=dtype)
+    inp = inp_cpu.to(flag_gems.device)
+    out = torch.empty(out_shape, dtype=torch.float32, device=inp.device)
+    output_dtype = out.dtype if explicit_dtype else None
+    expected = torch.sum(inp_cpu, dim=dim, keepdim=keepdim, dtype=out.dtype)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.sum_dim_out)):
+        result = flag_gems.sum_dim_out(
+            inp, dim=dim, keepdim=keepdim, dtype=output_dtype, out=out
+        )
+    assert f"{utils.gems_log_prefix(flag_gems.sum_dim_out)} SUM_DIM_OUT" in caplog.text
+    assert result is out
+    assert result.shape == expected.shape == ()
+    assert result.dtype == expected.dtype and result.device == inp.device
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.sum_dim
+@pytest.mark.sum_dim_out
+@pytest.mark.parametrize("dim", [[1], [-2], [0, 1], [0, 0], [0, -1]])
+@pytest.mark.parametrize("use_out", [False, True])
+def test_sum_scalar_invalid_dim(dim, use_out):
+    inp_cpu = torch.tensor(3.0)
+    inp = inp_cpu.to(flag_gems.device)
+    error = IndexError if any(d not in (0, -1) for d in dim) else RuntimeError
+    with pytest.raises(error):
+        torch.sum(inp_cpu, dim=dim)
+    with pytest.raises(error):
+        if use_out:
+            flag_gems.sum_dim_out(inp, dim=dim, out=torch.empty_like(inp))
+        else:
+            flag_gems.sum_dim(inp, dim=dim)
+
+
+@pytest.mark.sum_dim_out
+@pytest.mark.parametrize("dim", [[0], None])
+def test_sum_dim_out_scalar_dtype_mismatch(dim):
+    inp_cpu = torch.tensor(3.0)
+    inp = inp_cpu.to(flag_gems.device)
+    with pytest.raises(RuntimeError):
+        torch.sum(inp_cpu, dim=dim, dtype=torch.int64, out=torch.empty_like(inp_cpu))
+    with pytest.raises(RuntimeError):
+        flag_gems.sum_dim_out(
+            inp, dim=dim, dtype=torch.int64, out=torch.empty_like(inp)
+        )
+
+
 INCLUDE_0_SHAPES = [(1, 0, 128, 512), (4096, 1, 256, 0), (200, 10, 0, 3)]
 
 
