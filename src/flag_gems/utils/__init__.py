@@ -39,6 +39,19 @@ def _erf_ppu(value):
     return tl.where(x < 0, -magnitude, magnitude)
 
 
+@triton.jit
+def _isfinite(value):
+    return tl.abs(value) < float("inf")
+
+
+@triton.jit
+def _log1p(value):
+    # Preserve small inputs when adding one would round them away.
+    shifted = 1.0 + value
+    delta = shifted - 1.0
+    return tl.where(delta == 0.0, value, tl.log(shifted) * (value / delta))
+
+
 def _libdevice():
     extra = {
         "ascend": "cann",
@@ -68,6 +81,12 @@ class _TritonMathShim:
             if device.vendor_name == "thead":
                 return _tanh
             return getattr(self.libdevice, name, _tanh)
+        if name in {"finitef", "isfinited"}:
+            return _isfinite
+        if name == "log1p":
+            if device.vendor_name in {"nvidia", "hygon"}:
+                return getattr(self.libdevice, name, _log1p)
+            return _log1p
         return getattr(getattr(tl, "math", tl), name)
 
 
