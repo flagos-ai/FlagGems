@@ -24,6 +24,7 @@ import triton
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -374,17 +375,24 @@ def check_stream(op):
     launches = []
 
     def observed(self, *args, **kwargs):
-        launches.append((int(args[3]), torch.cuda.current_stream().cuda_stream))
+        launches.append(
+            (
+                int(args[3]),
+                triton.runtime.driver.active.get_current_stream(
+                    torch_device_fn.current_device()
+                ),
+            )
+        )
         return original(self, *args, **kwargs)
 
     with patch.object(launcher, "__call__", observed):
         check_case(op, torch.float32, shape, False, 0)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
+        stream = torch_device_fn.Stream()
+        stream.wait_stream(torch_device_fn.current_stream())
         launches.clear()
-        with torch.cuda.stream(stream):
+        with torch_device_fn.stream(stream):
             check_case(op, torch.float32, shape, False, 0)
-        torch.cuda.current_stream().wait_stream(stream)
+        torch_device_fn.current_stream().wait_stream(stream)
         assert all((actual == expected for (actual, expected) in launches)), launches
 
 
