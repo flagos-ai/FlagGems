@@ -716,6 +716,10 @@ _SCATTER_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.bo
 
 
 def scatter(inp, dim, index, src, reduce=None):
+    if not all(t.is_contiguous() for t in (inp, index, src)) or inp.numel() >= 2**31:
+        from flag_gems.ops.scatter import scatter as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ASCEND SCATTER")
     if reduce in LEGACY_REDUCTIONS and inp.dtype in _SCATTER_REDUCE_DTYPES:
         return _scatter_reduce_with_segments(
@@ -737,6 +741,10 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
+    if not all(t.is_contiguous() for t in (inp, index, src)) or inp.numel() >= 2**31:
+        from flag_gems.ops.scatter import scatter_ as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ASCEND SCATTER_")
     out_contiguous = inp.is_contiguous()
     if not out_contiguous:

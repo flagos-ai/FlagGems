@@ -304,3 +304,44 @@ def test_scatter_src_(src_shape, inp_shape, dim, dtype):
     res_out = flag_gems.scatter_(inp.clone(), dim, index, src)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.scatter
+def test_scatter_cloned_stride_is_independent():
+    cpu = torch.arange(8, dtype=torch.float32)
+    index, source = torch.tensor([3]), torch.tensor([99.0])
+    expected = cpu[::2].scatter(0, index, source)
+    base = cpu.to(flag_gems.device)
+    actual = flag_gems.scatter(
+        base[::2], 0, index.to(flag_gems.device), source.to(flag_gems.device)
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
+    torch.testing.assert_close(base.cpu(), cpu)
+
+
+@pytest.mark.scatter_add_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.int16])
+@pytest.mark.parametrize("strided", [False, True])
+def test_scatter_add_updates_original_nonlast_dimension(dtype, strided):
+    shape = (2, 4) if strided else (2, 2)
+    expected = torch.zeros(shape, dtype=dtype)
+    idx = torch.tensor([[0, 0], [1, 1]])
+    src = torch.ones((2, 2), dtype=dtype)
+    ref_view = expected[:, ::2] if strided else expected
+    ref_view.scatter_add_(0, idx, src)
+    base = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
+    view = base[:, ::2] if strided else base
+    result = flag_gems.scatter_add_(
+        view, 0, idx.to(flag_gems.device), src.to(flag_gems.device)
+    )
+    assert result is view
+    torch.testing.assert_close(base.cpu(), expected)
+
+
+@pytest.mark.scatter_
+def test_scatter_empty_is_identity():
+    x = torch.ones(3, device=flag_gems.device)
+    idx = torch.empty(0, dtype=torch.int64, device=flag_gems.device)
+    src = torch.empty(0, device=flag_gems.device)
+    assert flag_gems.scatter_(x, 0, idx, src) is x
+    torch.testing.assert_close(x.cpu(), torch.ones(3))

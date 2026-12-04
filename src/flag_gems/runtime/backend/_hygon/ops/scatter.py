@@ -400,6 +400,10 @@ _scatter_func = ScatterFunction()
 
 
 def scatter(inp, dim, index, src, reduce=None):
+    if not all(t.is_contiguous() for t in (inp, index, src)) or inp.numel() >= 2**31:
+        from flag_gems.ops.scatter import scatter as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_HYGON SCATTER")
     if reduce is not None and inp.dtype == torch.bfloat16:
         if reduce not in LEGACY_REDUCTIONS:
@@ -437,6 +441,10 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
+    if not all(t.is_contiguous() for t in (inp, index, src)) or inp.numel() >= 2**31:
+        from flag_gems.ops.scatter import scatter_ as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_HYGON SCATTER_")
     out = inp
 
