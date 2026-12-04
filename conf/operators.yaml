@@ -11262,6 +11262,19 @@ ops:
   - Tensor
   stages:
   - stable: '4.0'
+- id: index_backward
+  description: Backward of index. Accumulates the output gradient at the indexed positions into the
+    input gradient.
+  
+  for:
+  - index
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.4'
 - id: index_copy
   description: 'Copies the elements from `source` into `input` at the positions specified
     by
@@ -11289,6 +11302,19 @@ ops:
   - Tensor
   stages:
   - beta: '5.3'
+- id: index_copy_backward
+  description: Backward of index_copy. Scatters the source gradient back to the indexed positions and
+    zeroes the input gradient there.
+  
+  for:
+  - index_copy
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: index_fill
   description: 'Fills elements of the input tensor with a scalar or 0-dimensional
     tensor value
@@ -11312,6 +11338,19 @@ ops:
   - index_fill_.int_Tensor
   labels:
   - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
+- id: index_fill_backward
+  description: Backward of index_fill. Zeroes the output gradient at the filled indices and returns it
+    as the input gradient.
+  
+  for:
+  - index_fill
+  labels:
+  - aten
+  - KernelGen
   kind:
   - Tensor
   stages:
@@ -11341,6 +11380,19 @@ ops:
   - Tensor
   stages:
   - stable: '3.0'
+- id: index_put_backward
+  description: Backward of index_put. Gathers the output gradient at the indices as the values
+    gradient; without accumulation the input gradient zeroes the assigned positions.
+  
+  for:
+  - index_put
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: index_put_impl_
   description: An internal C++ function that handles the heavy lifting for placing
     values into a tensor at specific indices.
@@ -11427,6 +11479,19 @@ ops:
 - id: indices
   description: Returns the coordinate (indices) tensor of a coalesced sparse COO tensor
     as a zero-copy alias of the internal indices storage, shaped (sparse_dim, nnz).
+  for:
+  - indices
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Sparse
+  stages:
+  - alpha: '5.5'
+- id: indices_backward
+  description: Backward contract of indices. The accessor returns a zero-copy int64 alias, so the
+    output is non-differentiable.
+  
   for:
   - indices
   labels:
@@ -11747,6 +11812,17 @@ ops:
   - Math
   stages:
   - stable: '2.0'
+- id: isnan_backward
+  description: Backward contract of isnan. The predicate output is boolean and non-differentiable.
+  for:
+  - isnan
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - stable: '2.0'
 - id: isneginf
   description: Tests if each element of `input` is negative infinity or not.
   for:
@@ -12013,6 +12089,20 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: ldexp_backward
+  description: Backward of ldexp. The self gradient scales the output gradient by 2**other; a
+    floating-point exponent also receives an x * 2**other * ln(2) gradient.
+  
+  for:
+  - ldexp
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Pointwise
+  stages:
+  - alpha: '5.5'
 - id: ldexp_out
   description: A variant of ldexp() that assigns the output to the out tensor.
   for:
@@ -12047,6 +12137,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: le_backward
+  description: Backward contract of le. The comparison output is boolean and non-differentiable.
+  for:
+  - le
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - stable: '2.0'
 - id: le_scalar
   description: The scalar version of `le()`.
   for:
@@ -12240,6 +12341,17 @@ ops:
   description: In-place version of lgamma().
   for:
   - lgamma_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: lgamma_backward
+  description: Backward of lgamma. Computes the gradient as digamma(x) times the output gradient.
+  for:
+  - lgamma
   labels:
   - aten
   - KernelGen
