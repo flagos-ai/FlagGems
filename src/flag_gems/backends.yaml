@@ -372,7 +372,7 @@ backends:
       TORCH_COMPILE_DISABLE: "1"
 
     deps:
-      - flagcx==0.14.0+tsm260610
+      - flagcx==0.14.1+tsm260610
       - numpy==1.26.4
       - torch==2.11.0+cpu
       - torchvision==0.26.0+cpu

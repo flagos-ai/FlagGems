@@ -22,6 +22,7 @@ from flag_gems.deprecated.cutlass_scaled_mm import (
     _scaled_mm_fp8_kernel as scaled_mm_kernel,
 )
 from flag_gems.deprecated.cutlass_scaled_mm import cutlass_scaled_mm_fp8 as _csmm
+from flag_gems.ops.scaled_mm_software import try_software_scaled_mm
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -145,6 +146,10 @@ def _scaled_mm_impl(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype,
     if M == 0 or N == 0:
         return out
     with torch_device_fn.device(self.device):
+        if try_software_scaled_mm(
+            self, mat2, scale_a, scale_b, bias, out, row_a=row_a, row_b=row_b
+        ):
+            return out
         if _can_use_cutlass_scaled_mm(self, mat2, scale_a, scale_b, bias, out):
             _csmm(out, self, mat2, scale_a, scale_b, bias)
         else:
