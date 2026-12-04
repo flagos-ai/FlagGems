@@ -2618,7 +2618,14 @@ _FULL_CONFIG = (
     ("squeeze_copy", squeeze_copy),
     ("sspaddmm", sspaddmm, None, (SPARSE_DISPATCH_KEY,)),
     ("sspaddmm.out", sspaddmm_out, None, (SPARSE_DISPATCH_KEY,)),
-    ("stack", stack),
+    # Route grad-requiring stack calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "stack",
+        stack,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("std.correction", std),
     (
         "std_mean",
