@@ -33,6 +33,9 @@ from . import accuracy_utils as utils
     ],
 )
 def test_sub_backward(shape_a, shape_b, dtype):
+    # Non-contiguous transposed views exercise the broadcast/stride handling.
+    shape_a = shape_a[::-1]
+    shape_b = shape_b[::-1]
     inp1 = torch.randn(shape_a, dtype=dtype, device=flag_gems.device).requires_grad_()
     inp2 = torch.randn(shape_b, dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp1 = utils.to_reference(inp1, True)
