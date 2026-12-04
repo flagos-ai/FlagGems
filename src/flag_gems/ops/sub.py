@@ -55,6 +55,47 @@ sub_func_scalar_tensor.register_complex(
 )
 
 
+def _reduce_to_shape(grad, shape):
+    """Reduce a broadcast gradient down to the original operand shape."""
+    extra = grad.ndim - len(shape)
+    if extra > 0:
+        grad = grad.sum(dim=tuple(range(extra)))
+    dims = [i for i, s in enumerate(shape) if s == 1 and grad.shape[i] != 1]
+    if dims:
+        grad = grad.sum(dim=tuple(dims), keepdim=True)
+    return grad.reshape(shape)
+
+
+class _Sub(torch.autograd.Function):
+    """sub backward: d/dA = grad, d/dB = -alpha * grad (each reduced to the
+    operand's shape for broadcast inputs), matching ATen."""
+
+    @staticmethod
+    def forward(ctx, A, B, alpha):
+        ctx.alpha = alpha
+        ctx.save_for_backward(*[t for t in (A, B) if isinstance(t, torch.Tensor)])
+        ctx.a_is_tensor = isinstance(A, torch.Tensor)
+        ctx.b_is_tensor = isinstance(B, torch.Tensor)
+        if ctx.a_is_tensor and ctx.b_is_tensor:
+            ctx.a_shape, ctx.b_shape = A.shape, B.shape
+            return sub_func(A, B, alpha)
+        elif ctx.a_is_tensor:
+            ctx.a_shape = A.shape
+            return sub_func_tensor_scalar(A, B, alpha)
+        else:
+            ctx.b_shape = B.shape
+            return sub_func_scalar_tensor(A, B, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_A = grad_B = None
+        if ctx.a_is_tensor and ctx.needs_input_grad[0]:
+            grad_A = _reduce_to_shape(grad_output, ctx.a_shape)
+        if ctx.b_is_tensor and ctx.needs_input_grad[1]:
+            grad_B = -ctx.alpha * _reduce_to_shape(grad_output, ctx.b_shape)
+        return grad_A, grad_B, None
+
+
 def sub(A, B, *, alpha=1):
     logger.debug("GEMS SUB")
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
@@ -96,6 +137,8 @@ def sub(A, B, *, alpha=1):
             out_real = sub_func(Ar, Br, alpha)
             return torch.view_as_complex(out_real).to(torch.result_type(A, B))
     elif isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+            return _Sub.apply(A, B, alpha)
         return sub_func(A, B, alpha)
     elif isinstance(A, torch.Tensor):
         return sub_func_tensor_scalar(A, B, alpha)

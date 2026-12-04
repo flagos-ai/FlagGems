@@ -18993,6 +18993,18 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: sub_backward
+  description: Backward of sub through autograd; d/dA = grad, d/dB = -alpha*grad,
+    each reduced to the operand shape for broadcast inputs.
+  for:
+  - sub_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: subtract
   description: Subtracts `other`, scaled by `alpha`, from `input`.
   for:

@@ -1783,7 +1783,14 @@ _FULL_CONFIG = (
         std_mean_names_dim,
         lambda: torch_has_aten_overload("std_mean", "names_dim"),
     ),
-    ("sub.Tensor", sub),
+    # Route grad-requiring sub calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "sub.Tensor",
+        sub,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("sub_.Tensor", sub_),
     ("subtract.Tensor", subtract),
     ("subtract_.Tensor", subtract_),
