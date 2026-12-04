@@ -150,6 +150,7 @@ from .all import all, all_dim, all_dims
 from .amax import amax
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
+from .arccosh_ import arccosh_
 from .arctan2 import arctan2
 from .arctan2_ import arctan2_
 from .arctan_ import arctan_
@@ -167,9 +168,12 @@ from .channel_shuffle import channel_shuffle
 from .cholesky_inverse import cholesky_inverse
 from .choose_qparams_optimized import choose_qparams_optimized
 from .clip_ import clip_
+from .column_stack import column_stack
+from .column_stack_out import column_stack_out
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
+from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
@@ -254,6 +258,7 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .new_zeros import new_zeros
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -295,10 +300,12 @@ from .special_bessel_j0 import special_bessel_j0
 from .special_bessel_j1 import special_bessel_j1
 from .special_bessel_y0 import special_bessel_y0
 from .special_bessel_y1 import special_bessel_y1
+from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_w import special_chebyshev_polynomial_w
 from .special_erfcx import special_erfcx
 from .special_gammainc import special_gammainc
 from .special_hermite_polynomial_h import special_hermite_polynomial_h
+from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_modified_bessel_k0 import special_modified_bessel_k0
 from .special_modified_bessel_k0_out import special_modified_bessel_k0_out
 from .special_multigammaln import special_multigammaln
@@ -321,6 +328,7 @@ from .upsample_nearest3d_backward_grad_input import (
     upsample_nearest3d_backward_grad_input,
 )
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
+from .vander import vander
 from .var import var, var_correction, var_dim
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
@@ -467,6 +475,7 @@ __all__ = [
     "any_dims",
     "arange",
     "arange_start",
+    "arccosh_",
     "arctan2",
     "arctan2_",
     "arctan_",
@@ -485,10 +494,13 @@ __all__ = [
     "cholesky_inverse",
     "choose_qparams_optimized",
     "clip_",
+    "column_stack",
+    "column_stack_out",
     "constant_pad_nd",
     "conv1d",
     "conv2d",
     "conv_tbc",
+    "conv_tbc_backward",
     "conv_transpose1d",
     "conv_transpose1d_output_size",
     "conv_transpose2d",
@@ -594,6 +606,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "new_zeros",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -639,10 +652,12 @@ __all__ = [
     "special_bessel_j1",
     "special_bessel_y0",
     "special_bessel_y1",
+    "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_w",
     "special_erfcx",
     "special_gammainc",
     "special_hermite_polynomial_h",
+    "special_legendre_polynomial_p",
     "special_modified_bessel_k0",
     "special_modified_bessel_k0_out",
     "special_multigammaln",
@@ -665,6 +680,7 @@ __all__ = [
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
     "upsample_trilinear3d_backward",
+    "vander",
     "var",
     "var_correction",
     "var_dim",
@@ -675,9 +691,8 @@ __all__ = [
 
 if _HAS_TENSOR_DESCRIPTOR:
     from .linear import linear  # noqa: F401
-    from .w8a8_block_fp8_matmul import w8a8_block_fp8_matmul  # noqa: F401
 
-    __all__.extend(["linear", "w8a8_block_fp8_matmul"])
+    __all__.extend(["linear"])
 
 
 if get_device_capability(current_device())[0] >= 3:
