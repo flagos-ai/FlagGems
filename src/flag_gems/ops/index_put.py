@@ -48,11 +48,9 @@ def _prepare(inp, indices, values):
         values = values.to(device=inp.device)
     view, axes, tensors, shape = normalize_indices(inp, list(indices))
     if not axes:
-        raise RuntimeError("at least one tensor index is required")
+        raise ValueError("At least one non-None index tensor is required")
     # Scalar values remain zero-stride views; never materialize them with item().
     values = values.expand(shape)
-    if torch._debug_has_internal_overlap(inp) == 1:
-        raise RuntimeError("index_put destination has internal overlap")
     return view, axes, tensors, values
 
 
@@ -67,6 +65,8 @@ def index_put(inp, indices, values, accumulate=False):
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT_")
     view, axes, tensors, values = _prepare(inp, indices, values)
+    if torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("index_put destination has internal overlap")
     # Wider atomic workspaces cover storage dtypes without portable atomics.
     dtype = view.dtype
     workspace_dtype = None
