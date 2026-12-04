@@ -127,7 +127,10 @@ def test_sparse_compressed_tensor_with_dims_fill_matches_validated():
     values = torch.randn(4, device=flag_gems.device)
     size = (4, 4)
 
-    ref = torch.sparse_csr_tensor(crow, col, values, size, device=values.device)
+    ref_crow = utils.to_reference(crow, False)
+    ref_col = utils.to_reference(col, False)
+    ref_values = utils.to_reference(values, False)
+
     shell = flag_gems.sparse_compressed_tensor_with_dims(
         4,
         0,
@@ -143,6 +146,6 @@ def test_sparse_compressed_tensor_with_dims_fill_matches_validated():
     shell.col_indices().copy_(col)
     shell.values().copy_(values)
 
-    utils.gems_assert_equal(shell.crow_indices(), ref.crow_indices())
-    utils.gems_assert_equal(shell.col_indices(), ref.col_indices())
-    utils.gems_assert_equal(shell.values(), ref.values())
+    utils.gems_assert_equal(shell.crow_indices(), ref_crow)
+    utils.gems_assert_equal(shell.col_indices(), ref_col)
+    utils.gems_assert_equal(shell.values(), ref_values)
