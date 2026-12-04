@@ -269,9 +269,12 @@ def test_tril_out_noncontiguous_out(diagonal, dtype):
     assert not out.is_contiguous()
 
     ref_inp = utils.to_reference(inp)
-    ref_out_base = torch.empty((2, 7, 5), dtype=dtype, device=ref_inp.device)
-    ref_out = ref_out_base.transpose(-2, -1)
-    torch.tril(ref_inp, diagonal, out=ref_out)
+    if vendor_name == "kunlunxin":
+        ref_out = torch.tril(ref_inp.cpu(), diagonal)
+    else:
+        ref_out_base = torch.empty((2, 7, 5), dtype=dtype, device=ref_inp.device)
+        ref_out = ref_out_base.transpose(-2, -1)
+        torch.tril(ref_inp, diagonal, out=ref_out)
 
     original_data_ptr = out.data_ptr()
     original_stride = out.stride()
@@ -301,9 +304,12 @@ def test_tril_out_sliced_leading_batch_out(diagonal, dtype):
     assert not out.is_contiguous()
 
     ref_inp = utils.to_reference(inp)
-    ref_out_base = torch.empty((4, 5, 7), dtype=dtype, device=ref_inp.device)
-    ref_out = ref_out_base[::2]
-    torch.tril(ref_inp, diagonal, out=ref_out)
+    if vendor_name == "kunlunxin":
+        ref_out = torch.tril(ref_inp.cpu(), diagonal)
+    else:
+        ref_out_base = torch.empty((4, 5, 7), dtype=dtype, device=ref_inp.device)
+        ref_out = ref_out_base[::2]
+        torch.tril(ref_inp, diagonal, out=ref_out)
 
     original_data_ptr = out.data_ptr()
     original_stride = out.stride()
@@ -332,9 +338,12 @@ def test_tril_out_extreme_diagonal_noncontiguous_out(diagonal, dtype):
     out = out_base.transpose(-2, -1)
 
     ref_inp = utils.to_reference(inp)
-    ref_out_base = torch.empty((2, 7, 5), dtype=dtype, device=ref_inp.device)
-    ref_out = ref_out_base.transpose(-2, -1)
-    torch.tril(ref_inp, diagonal, out=ref_out)
+    if vendor_name == "kunlunxin":
+        ref_out = torch.tril(ref_inp.cpu(), diagonal)
+    else:
+        ref_out_base = torch.empty((2, 7, 5), dtype=dtype, device=ref_inp.device)
+        ref_out = ref_out_base.transpose(-2, -1)
+        torch.tril(ref_inp, diagonal, out=ref_out)
 
     original_data_ptr = out.data_ptr()
     original_stride = out.stride()
@@ -420,7 +429,10 @@ def test_tril_inplace_expanded_view(diagonal, dtype):
     ref_base = utils.to_reference(base.clone())
     inp_base = base.clone()
 
-    ref = ref_base.expand(3, 4)
+    if vendor_name == "kunlunxin":
+        ref = ref_base.cpu().expand(3, 4)
+    else:
+        ref = ref_base.expand(3, 4)
     inp = inp_base.expand(3, 4)
     ref.tril_(diagonal)
 
@@ -449,7 +461,10 @@ def test_tril_inplace_overlapping_as_strided_view(diagonal, dtype):
     ref_base = utils.to_reference(base.clone())
     inp_base = base.clone()
 
-    ref = torch.as_strided(ref_base, (3, 3), (1, 1))
+    if vendor_name == "kunlunxin":
+        ref = torch.as_strided(ref_base.cpu(), (3, 3), (1, 1))
+    else:
+        ref = torch.as_strided(ref_base, (3, 3), (1, 1))
     inp = torch.as_strided(inp_base, (3, 3), (1, 1))
     ref.tril_(diagonal)
 
