@@ -9,10 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mul import MulFunction, _contiguous_configs, _dtype_name
+from flag_gems.ops.mul import _launch_2d_broadcast as _launch_runtime_2d_broadcast
 from flag_gems.ops.mul import (
-    MulFunction,
-    _contiguous_configs,
-    _dtype_name,
     _mul,
     _mul_contiguous_tile,
     mul_backward,
@@ -111,7 +110,9 @@ def mul_contiguous_kernel(
         # NUM_SMS is nonzero only for the validated Hopper BF16 launch policy.
         if NUM_SMS > 0 and tl.cdiv(n_elements, BLOCK_SIZE) > NUM_SMS * 8:
             for block in range(
-                tl.program_id(0), tl.cdiv(n_elements, BLOCK_SIZE), tl.num_programs(0)
+                tl.program_id(0).to(tl.int64),
+                tl.cdiv(n_elements, BLOCK_SIZE),
+                tl.num_programs(0),
             ):
                 _mul_contiguous_tile(
                     x_ptr, y_ptr, output_ptr, n_elements, block, BLOCK_SIZE, EVEN_SIZE
@@ -122,12 +123,12 @@ def mul_contiguous_kernel(
                 y_ptr,
                 output_ptr,
                 n_elements,
-                tl.program_id(0),
+                tl.program_id(0).to(tl.int64),
                 BLOCK_SIZE,
                 EVEN_SIZE,
             )
     else:
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
@@ -224,11 +225,14 @@ def _launch_2d_broadcast(
         and not (dtype == torch.float32 and n_elements <= 65536)
     )
 
+    if not tiled:
+        return _launch_runtime_2d_broadcast(
+            a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
+        )
+
     def grid(meta):
         block = meta["BLOCK_SIZE"]
-        if not tiled or (
-            b_stride[0] == 0 and cols & (cols - 1) and n_elements <= 1048576
-        ):
+        if b_stride[0] == 0 and cols & (cols - 1) and n_elements <= 1048576:
             return (triton.cdiv(n_elements, block),)
         block_n = min(block, _next_power_of_2(cols))
         block_m = max(1, block // block_n)
@@ -253,7 +257,6 @@ def _launch_2d_broadcast(
             out_s0=out_stride[0],
             out_s1=out_stride[1],
             dtype=_dtype_name(dtype),
-            IS_BOOL=dtype is torch.bool,
             **launch,
         )
     return output
@@ -380,7 +383,7 @@ def mul_scalar_kernel(
     IS_BOOL: tl.constexpr,
     EVEN_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
         if dtype == "float32" or dtype == "bfloat16":
@@ -433,7 +436,6 @@ def mul_broadcast_2d_kernel(
     out_s1: tl.constexpr,
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    IS_BOOL: tl.constexpr,
     TILED: tl.constexpr,
     SMALL_OUTER: tl.constexpr,
 ):
@@ -449,7 +451,9 @@ def mul_broadcast_2d_kernel(
     ):
         # Small non-power-of-two outer products avoid padding each row to a tile.
         if b_s0 == 0 and n_cols & (n_cols - 1) and SMALL_OUTER:
-            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(
+                0, BLOCK_SIZE
+            )
             mask = offsets < n_elements
             a = tl.load(a_ptr + offsets // n_cols, mask, other=0).to(tl.float32)
             b = tl.load(b_ptr + offsets % n_cols, mask, other=0).to(tl.float32)
@@ -458,7 +462,7 @@ def mul_broadcast_2d_kernel(
             block_n: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(n_cols))
             block_m: tl.constexpr = max(1, BLOCK_SIZE // block_n)
             col_tiles: tl.constexpr = tl.cdiv(n_cols, block_n)
-            pid = tl.program_id(0)
+            pid = tl.program_id(0).to(tl.int64)
             rows = (pid // col_tiles) * block_m + tl.arange(0, block_m)
             cols = (pid % col_tiles) * block_n + tl.arange(0, block_n)
             mask = (rows[:, None] < n_elements // n_cols) & (cols[None, :] < n_cols)
@@ -474,15 +478,6 @@ def mul_broadcast_2d_kernel(
                 ).to(tl.float32)
                 value = a[:, None] * b
             tl.store(out_ptr + rows[:, None] * n_cols + cols[None, :], value, mask)
-    else:
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
-        row = offsets // n_cols
-        col = offsets % n_cols
-        a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask, other=0)
-        b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask, other=0)
-        value = a & b if IS_BOOL else a * b
-        tl.store(out_ptr + row * out_s0 + col * out_s1, value, mask)
 
 
 # Reuse common validation and fallbacks with this backend's launch policies.
