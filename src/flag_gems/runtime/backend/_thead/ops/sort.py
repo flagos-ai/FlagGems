@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._sort_utils import normalize_sort_dim, sort_singleton_kernel
 from flag_gems.ops.argsort import (
     _argsort_merge_entry,
     _argsort_partner,
@@ -479,10 +480,30 @@ def sort(inp, dim=-1, descending=False):
 def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     logger.debug("GEMS THEAD SORT")
     rank = inp.ndim
-    dim %= rank
-    n = inp.shape[dim]
+    dim = normalize_sort_dim(inp, dim)
+    n = inp.shape[dim] if inp.ndim else 1
+    numel = inp.numel()
+    if numel == 0:
+        values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+        indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+        return values, indices
     if n == 1:
-        return inp, torch.zeros_like(inp, dtype=torch.int64)
+        values = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+        indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
+        shape = tuple(s for i, s in enumerate(inp.shape) if i != dim)
+        strides = tuple(s for i, s in enumerate(inp.stride()) if i != dim)
+        with torch_device_fn.device(inp.device):
+            sort_singleton_kernel[triton.cdiv(numel, 256),](
+                inp,
+                values,
+                indices,
+                numel,
+                shape,
+                strides,
+                256,
+                num_warps=4,
+            )
+        return values, indices
     rows = inp.numel() // n
     value_bits = inp.element_size() * 8
     index_bits = max(1, (n - 1).bit_length())

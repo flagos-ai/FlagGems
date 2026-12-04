@@ -53,6 +53,72 @@ def test_sort(batch_size, hiddensize, descending, dtype, dim):
     utils.gems_assert_equal(res_index, ref_index)
 
 
+@pytest.mark.sort
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+def test_sort_scalar(op):
+    inp = torch.tensor(3.0, device=flag_gems.device)
+    ref_value, ref_index = torch.sort(inp)
+
+    res_value, res_index = op(inp)
+
+    assert torch.equal(res_value, ref_value)
+    assert torch.equal(res_index, ref_index)
+
+
+@pytest.mark.sort
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("shape,dim", [((4, 0), -1), ((4, 0), 0), ((0, 4), 0)])
+def test_sort_empty(op, shape, dim):
+    inp = torch.empty(shape, device=flag_gems.device)
+    ref_value, ref_index = torch.sort(inp, dim=dim)
+
+    res_value, res_index = op(inp, dim=dim)
+
+    assert torch.equal(res_value, ref_value)
+    assert torch.equal(res_index, ref_index)
+
+
+@pytest.mark.sort
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("dim", [2, -3])
+def test_sort_invalid_dim(op, dim):
+    inp = torch.empty((2, 2), device=flag_gems.device)
+
+    with pytest.raises(IndexError, match="Dimension out of range"):
+        op(inp, dim=dim)
+
+
+@pytest.mark.sort_stable
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("shape,dim", [((), -1), ((1,), 0), ((4, 1), -1), ((1, 4), 0)])
+def test_sort_singleton_does_not_alias_input(op, shape, dim):
+    inp = torch.empty(shape, device=flag_gems.device).fill_(7)
+    original = inp.clone()
+
+    res_value, res_index = op(inp, dim=dim)
+
+    assert res_value.data_ptr() != inp.data_ptr()
+    assert torch.equal(res_index, torch.zeros_like(res_index))
+    res_value.fill_(99)
+    assert torch.equal(inp, original)
+
+
+@pytest.mark.sort_stable
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+def test_sort_singleton_noncontiguous_input(op):
+    base = torch.arange(6, device=flag_gems.device, dtype=torch.float32).reshape(
+        2, 1, 3
+    )
+    inp = base.transpose(0, 2)
+    ref_value, ref_index = torch.sort(inp, dim=1, stable=True)
+
+    res_value, res_index = op(inp, dim=1)
+
+    assert torch.equal(res_value, ref_value)
+    assert torch.equal(res_index, ref_index)
+    assert res_value.data_ptr() != inp.data_ptr()
+
+
 @pytest.mark.sort_stable
 @pytest.mark.parametrize("batch_size", [4, 8])
 @pytest.mark.parametrize(
@@ -79,7 +145,7 @@ def test_sort_stable(batch_size, hiddensize, descending, dtype, dim):
         ref_y, dim=dim, stable=True, descending=descending
     )
 
-    res_value, res_index = flag_gems.sort(y, dim=dim, descending=descending)
+    res_value, res_index = flag_gems.sort_stable(y, dim=dim, descending=descending)
 
     utils.gems_assert_close(res_value, ref_value, dtype)
     utils.gems_assert_equal(res_index, ref_index)
