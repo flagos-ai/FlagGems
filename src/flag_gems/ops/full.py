@@ -14,6 +14,7 @@
 
 import logging
 import math
+import struct
 
 import torch
 import triton
@@ -28,7 +29,7 @@ ALL_INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64)
 ALL_FLOAT_DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
 
 
-def check_dtype(fill_value, dtype, device):
+def _validate_fill_value(fill_value, dtype):
     if isinstance(fill_value, bool):
         if dtype != torch.bool:
             fill_value = int(fill_value)
@@ -45,10 +46,14 @@ def check_dtype(fill_value, dtype, device):
             f"value cannot be converted to type {dtype} without overflow"
         )
 
-    if dtype == torch.float64:
-        fill_value = torch.tensor(fill_value, dtype=dtype, device=device)
-
     return fill_value
+
+
+def check_dtype(fill_value, dtype, device):
+    value = _validate_fill_value(fill_value, dtype)
+    if dtype == torch.float64:
+        return torch.tensor(value, dtype=dtype, device=device)
+    return value
 
 
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, "DEFAULT")])
@@ -63,6 +68,13 @@ def full_func_scalar(out, fill_value):
     return tl.full(out.shape, fill_value, out.dtype)
 
 
+@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def full_func_fp64(out, bits):
+    value = tl.cast(bits, tl.int64).to(tl.float64, bitcast=True)
+    return tl.full(out.shape, value, tl.float64)
+
+
 def full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=None):
     logger.debug("GEMS FULL")
     if device is None:
@@ -74,12 +86,15 @@ def full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=N
             dtype = torch.int64
         else:
             dtype = torch.get_default_dtype()
-    else:
-        fill_value = check_dtype(fill_value, dtype, device)
+    fill_value = _validate_fill_value(fill_value, dtype)
 
     out = torch.empty(size, device=device, dtype=dtype)
 
     if isinstance(fill_value, torch.Tensor):
+        if dtype == torch.float64:
+            fill_value = fill_value.to(dtype=dtype, device=device)
         return full_func(out, fill_value, out0=out)
-    else:
-        return full_func_scalar(out, fill_value, out0=out)
+    if dtype == torch.float64:
+        bits = struct.unpack("q", struct.pack("d", float(fill_value)))[0]
+        return full_func_fp64(out, bits, out0=out)
+    return full_func_scalar(out, fill_value, out0=out)
