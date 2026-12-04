@@ -12,13 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from flag_gems.ops.cauchy import sample_cauchy_
+from flag_gems.ops.cauchy import sample_cauchy_, zero_autograd
 
 
-def cauchy_(self, median=0, sigma=1, *, generator=None):
+def _cauchy_forward(self, median=0, sigma=1, *, generator=None):
     # Keep short draws distributed across SMs without increasing register pressure.
     if self.numel() <= 65536:
         block = 128
     else:
         block = 512 if self.element_size() >= 4 else 1024
     return sample_cauchy_(self, median, sigma, generator, block, 4, "evict_first")
+
+
+def cauchy_(self, median=0, sigma=1, *, generator=None):
+    return zero_autograd(
+        self,
+        lambda value: _cauchy_forward(value, median, sigma, generator=generator),
+        inplace=True,
+    )
