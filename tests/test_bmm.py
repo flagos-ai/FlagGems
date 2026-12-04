@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import itertools
 import random
 
@@ -343,3 +344,22 @@ def test_bmm_launch_grid_above_z_limit(batch):
     b = torch.full((batch, 1, 1), 3.0, device=flag_gems.device)
     expected = torch.bmm(a.cpu(), b.cpu())
     torch.testing.assert_close(flag_gems.bmm(a, b).cpu(), expected)
+
+
+@pytest.mark.bmm
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("with_out", [False, True])
+def test_bmm_preserves_backend_keyword_arguments(with_out):
+    a = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+    b = torch.arange(18, dtype=torch.float32).reshape(2, 3, 3)
+    expected = torch.bmm(a, b)
+    function = flag_gems.bmm_out if with_out else flag_gems.bmm
+    operands = tuple(inspect.signature(function).parameters)[:2]
+    arguments = dict(zip(operands, (a.to(flag_gems.device), b.to(flag_gems.device))))
+    if with_out:
+        out = torch.empty_like(expected, device=flag_gems.device)
+        arguments["out"] = out
+    actual = function(**arguments)
+    if with_out:
+        assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected)
