@@ -1385,7 +1385,7 @@ from flag_gems.ops.pad import constant_pad_nd, pad
 from flag_gems.ops.pad_sequence import pad_sequence
 from flag_gems.ops.padded_dense_to_jagged_forward import _padded_dense_to_jagged_forward
 from flag_gems.ops.pairwise_distance import pairwise_distance
-from flag_gems.ops.pdist import pdist
+from flag_gems.ops.pdist import pdist, pdist_backward
 from flag_gems.ops.permute_copy import permute_copy
 from flag_gems.ops.pin_memory import pin_memory
 from flag_gems.ops.pinverse import pinverse
@@ -3193,6 +3193,7 @@ __all__ = [
     "pad_sequence",
     "pairwise_distance",
     "pdist",
+    "pdist_backward",
     "permute_copy",
     "pin_memory",
     "pinverse",

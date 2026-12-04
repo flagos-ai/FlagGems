@@ -17081,6 +17081,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: pdist_forward_backward
+  description: The backward computation of `pdist()`, exercised through the
+    autograd of the forward operator.
+  for:
+  - pdist
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.4'
 - id: permute_copy
   description: Creates and returns a copy of x with permuted dimensions.
   for:
