@@ -11262,6 +11262,19 @@ ops:
   - Tensor
   stages:
   - stable: '4.0'
+- id: index_add_backward
+  description: Backward of index_add. Gathers the output gradient at the scattered indices and scales
+    it by alpha.
+  
+  for:
+  - index_add
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: index_copy
   description: 'Copies the elements from `source` into `input` at the positions specified
     by
