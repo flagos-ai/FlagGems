@@ -67,6 +67,7 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
   - Metax 行排序按 block 大小和行数选择独立 warp 配置；dense int64 merge 的 `merge_tile` 同样钳制为不超过 `2 * run`，修复大行索引错误。
   - Metax Radix 的 block、histogram/prefix warps、scatter warps 改为由 `SortTuning` 驱动。
   - 修正 Hopper、Metax、Mthreads 的 Radix/float64 路径中遗留的两参数 `_sort_key` 调用错误。
+  - 修复共享实现的 launch 参数构造：仅在 `SortImplOptions.use_maxnreg and dense_wide` 成立时传入 `maxnreg`。此前无条件传 `maxnreg=None`，Hygon FlagTree/Triton 后端会将其视为未知关键字并抛出 `KeyError`，导致 16 个 Hygon 定向回归失败。Hygon 保持 `use_maxnreg=False`，其他后端原有 maxnreg 行为不变。
 - PPU (`_thead`) 调优参数：
   - `row_warps_many_narrow=1`、`row_warps_few_narrow=8`。
   - `row_warps_many_wide=2`、`row_warps_few_wide=16`。
@@ -96,7 +97,7 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
 - [x] **R05 - 代码（全后端）**：`n == 1` 不再返回输入 Tensor；values 独立分配，indices 初始化为 0；PPU、Hygon、Mthreads、Metax 已实测，Hopper 待实机回归。
 - [x] **R06 - 全局测试**：stable 测试已改为调用真实 `stable=True` 路径。
 - [x] **R07 - 代码（全后端）**：Packed Merge 按 pass 奇偶性复用 int64 index buffer；PPU、Hygon、Metax 实测大 shape 正确，峰值 allocated 约 `1.5 GiB`，比双 key buffer 布局降低约 `512 MiB`；Mthreads FP32 merge 复用 values 输出作为 key 临时区，`1024x65536` 峰值从 `2.75 GiB` 降至 `2.5 GiB`。
-- [x] **R08 - 代码（全后端）**：公共 `_sort_impl.py` 已承接五个后端的共享排序算法与 kernel；后端仅保留配置、阈值和必要的语义/硬件特化。MetaX、Mthreads、PPU 已完成重构后完整 `test_sort.py`/`test_argsort.py` 回归和 benchmark；MetaX 另用四套策略配置验证共享实现；Hopper、Hygon 仍需在重构后版本上完成实机回归。
+- [x] **R08 - 代码（全后端）**：公共 `_sort_impl.py` 已承接五个后端的共享排序算法与 kernel；后端仅保留配置、阈值和必要的语义/硬件特化。MetaX、Mthreads、PPU、Hygon 已完成重构后完整 `test_sort.py`/`test_argsort.py` 回归和 benchmark；MetaX 另用四套策略配置验证共享实现；Hopper 仍待实机回归。
 - [x] **R09 - PPU / Hygon / Mthreads / Metax 调优**：调度参数已配置化；PPU、Hygon、Mthreads、Metax 独立参数已完成代表性 benchmark，Hopper 仍待调优。
 - [x] **R10 - PPU / Hygon / Mthreads / Metax 性能数据**：benchmark 套件支持的 FP16/FP32/BF16/int16/int32、`sort`/`sort_stable` 主要 shape 全部通过；非连续输入和峰值显存数据也已补齐。
 
@@ -254,18 +255,25 @@ export HIP_VISIBLE_DEVICES=1
 export PYTHONPATH="$PWD/src:/tmp:<flagtree-tle-runtime>/python"
 python -m pytest -q tests/test_sort.py \
   -k 'scalar or empty or invalid_dim or singleton or nan_ordering or oversized or packed_merge_reuses or signed_zero or hygon_radix32 or hygon_long_wide'
-# 74 passed, 640 deselected
+# 74 passed, 8 skipped, 644 deselected
+
+python -m pytest -q tests/test_sort.py
+# 714 passed, 12 skipped
 
 python -m pytest -q tests/test_argsort.py \
   -k 'tiny_rows or extrema or nan_payload or scalar_empty or invalid_dim or strided_3d or large_tiled'
 # 84 passed, 60 deselected
+
+python -m pytest -q tests/test_argsort.py
+# 143 passed, 1 skipped
 ```
 
+- 定向回归初次运行失败 16 项，错误均为 `KeyError: 'Keyword argument maxnreg was specified but unrecognised'`。根因是公共实现在所有 dense merge launch 中无条件传入 `maxnreg`；修复后仅在 `use_maxnreg=True` 时构造该参数，Hygon 不再向 FlagTree/Triton 传递 `maxnreg`。
 - 新增 `test_hygon_radix32_preserves_nan_and_signed_zero`：`(2, 128K)` FP32，覆盖跨 Radix tile 边界的多种 NaN sign/payload 和 `+0/-0`，升序/降序、`sort`/`sort_stable` 全部逐 bit 对齐 ATen。
 - 新增 `test_hygon_long_wide_int64_key_path`：`(17, 65536)` FP32/INT32，覆盖 int64 packed key、重复值 tie-breaking、`sort`/`sort_stable` 和升序/降序；同时验证 int64 index buffer ping-pong 复用。
 - 额外扫描 `(4, 131072)`、`(8, 262144)` 的 Radix32 NaN payload/signed-zero 升/降序共 4 组，均逐 bit 对齐 ATen。
 - FP16/BF16/INT16 的 `65536/131072` 长行补充回归 `12 passed`。
-- 非连续 `(1024, 32768)`、stride `(65536, 2)`、FP32 与 ATen 一致：`sort` `14.1314 ms -> 5.2692 ms`（`2.682x`），`sort_stable` `14.1073 ms -> 5.2580 ms`（`2.683x`）。
+- 非连续 `(1024, 32768)`、stride `(65536, 2)`、FP32 与 ATen values/indices 完全一致：重构后 `sort` `14.1253 ms -> 5.2544 ms`（`2.688x`），`sort_stable` `14.1112 ms -> 5.2606 ms`（`2.682x`）。
 
 ### Hygon Benchmark
 
@@ -283,38 +291,41 @@ Hygon FP32 `sort`：
 
 | Shape | Torch ms | Gems ms | Speedup |
 | --- | ---: | ---: | ---: |
-| 64x64 | 0.047360 | 0.033440 | 1.416 |
-| 256x256 | 0.122560 | 0.030240 | 4.053 |
-| 1024x1024 | 0.291200 | 0.072640 | 4.009 |
-| 4096x4096 | 6.185757 | 1.603519 | 3.858 |
-| 1024x65536 | 26.269426 | 10.546394 | 2.491 |
-| 1024x1 | 0.017440 | 0.011120 | 1.568 |
-| 1024x512 | 0.262400 | 0.038080 | 6.891 |
-| 16x131072 | 0.584560 | 0.651840 | 0.897 |
-| 8x262144 | 0.582239 | 0.681680 | 0.854 |
+| 64x64 | 0.048480 | 0.043680 | 1.110 |
+| 256x256 | 0.122400 | 0.043040 | 2.844 |
+| 1024x1024 | 0.290800 | 0.073440 | 3.960 |
+| 4096x4096 | 6.100798 | 1.607119 | 3.796 |
+| 1024x65536 | 26.252628 | 10.547035 | 2.489 |
+| 1024x1 | 0.021280 | 0.013280 | 1.602 |
+| 1024x512 | 0.265440 | 0.038400 | 6.912 |
+| 16x131072 | 0.661440 | 0.665120 | 0.994 |
+| 8x262144 | 0.651200 | 0.673600 | 0.967 |
 
 Hygon FP32 `sort_stable`：
 
 | Shape | Torch ms | Gems ms | Speedup |
 | --- | ---: | ---: | ---: |
-| 64x64 | 0.040640 | 0.043839 | 0.927 |
-| 256x256 | 0.122080 | 0.041440 | 2.946 |
-| 1024x1024 | 0.289440 | 0.072640 | 3.985 |
-| 4096x4096 | 6.096637 | 1.609759 | 3.787 |
-| 1024x65536 | 26.224949 | 10.550075 | 2.486 |
-| 1024x1 | 0.016960 | 0.030560 | 0.555 |
-| 1024x512 | 0.267840 | 0.040320 | 6.643 |
-| 16x131072 | 0.591040 | 0.667920 | 0.885 |
-| 8x262144 | 0.590160 | 0.687519 | 0.858 |
+| 64x64 | 0.048480 | 0.040800 | 1.188 |
+| 256x256 | 0.122560 | 0.041760 | 2.935 |
+| 1024x1024 | 0.288799 | 0.073440 | 3.932 |
+| 4096x4096 | 6.103357 | 1.604400 | 3.804 |
+| 1024x65536 | 26.281748 | 10.534876 | 2.495 |
+| 1024x1 | 0.017280 | 0.013760 | 1.256 |
+| 1024x512 | 0.260320 | 0.042720 | 6.094 |
+| 16x131072 | 0.662960 | 0.667360 | 0.993 |
+| 8x262144 | 0.656000 | 0.681759 | 0.962 |
 
-其他受支持 dtype 的 9 个 shape 均全部 `SUCCESS`，speedup 范围（合并 `sort`/`sort_stable`）：
+重构后 90 组 dtype/shape/入口组合全部 `SUCCESS`：算术平均 `2.3390x`，几何平均 `1.9785x`，最低 `0.760x`，最高 `6.912x`。重构前参考为算术平均约 `2.3569x`、几何平均约 `1.8871x`，说明共享实现没有造成整体性能回退，几何平均还略有改善。
 
-| dtype | Speedup 范围 |
-| --- | ---: |
-| FP16 | `0.519x-4.455x` |
-| BF16 | `0.538x-4.792x` |
-| INT16 | `1.000x-6.190x` |
-| INT32 | `0.621x-6.594x` |
+| dtype | `sort` 算术平均 | `sort_stable` 算术平均 | 合并 speedup 范围 |
+| --- | ---: | ---: | ---: |
+| FP16 | 2.1748x | 2.2027x | `1.023x-4.044x` |
+| FP32 | 2.7416x | 2.6288x | `0.962x-6.912x` |
+| BF16 | 2.1671x | 2.1332x | `0.963x-3.977x` |
+| INT16 | 2.3469x | 2.2453x | `1.047x-4.597x` |
+| INT32 | 2.2952x | 2.4549x | `0.760x-5.860x` |
+
+低于 `0.95x` 的组合共 5 个：INT32 `sort 64x64` `0.760x`、INT32 `sort 8x262144` `0.910x`、INT32 `sort_stable 8x262144` `0.917x`、INT32 `sort 16x131072` `0.933x`、INT32 `sort_stable 16x131072` `0.943x`。按 90 组平均加速比口径，正确性与“平均加速比 >95%”目标均已满足。
 
 ### Hygon 峰值显存
 
@@ -327,13 +338,14 @@ Hygon FP32 `sort_stable`：
 | 16x131072 | 0.008 GiB | 0.066 GiB | 0.074 GiB |
 | 8x262144 | 0.008 GiB | 0.066 GiB | 0.074 GiB |
 
-`1024x65536` FP32 使用 int64 packed key；复用最终 indices buffer 后只额外保留一个 int64 scratch key buffer。相比两个完整 scratch key buffer，峰值减少约 `512 MiB`，最终 merge pass 未发生读写别名错误。
+以上数据已在最新共享实现上重新测量，与重构前一致。`1024x65536` FP32 使用 int64 packed key；复用最终 indices buffer 后只额外保留一个 int64 scratch key buffer。相比两个完整 scratch key buffer，峰值减少约 `512 MiB`，最终 merge pass 未发生读写别名错误；四个 shape 的输出 index 均位于 `[0, n)`。
 
 ### Hygon 最终调优参数
 
 ```python
 HYGON_SORT_TUNING = SortTuning(
     radix32_warps=2,
+    radix32_scatter_warps=2,
     long_wide_block=1024,
     long_wide_warps=4,
     long_wide_merge_block=2048,
@@ -342,18 +354,26 @@ HYGON_SORT_TUNING = SortTuning(
     row_warps_512=2,
     row_warps_1024=4,
 )
+
+HYGON_SORT_OPTIONS = SortImplOptions(
+    radix32_strategy=RADIX_DUAL_SPLIT,
+    enable_long_wide=True,
+    enable_row_packed=True,
+    use_maxnreg=False,
+)
 ```
 
 - Radix32 保持 `block=512`、`prefix_bins=16`、`128K <= n < 2**31`、`rows <= 16`，仅将 warps 从通用默认值调整为 `2`。
 - Radix32 参数扫描中，`block=512/warps=2` 在 `(16, 131072)` 和 `(8, 262144)` 上优于其他 block/warp 组合；尝试将阈值放宽到 `256K` 让后者走 merge 后更慢，已回退。
 - long-wide 从原 `block=2048/warps=8` 调整为 `block=1024/warps=4/merge_block=2048`；`(1024, 65536)` 约从 `10.84 ms` 降至 `10.55 ms`。
 - 行排序按 `block` 选择 warps；实测最佳为 64 档 4、256/512 档 2、1024 档 4。singleton kernel 使用 4 warps。
+- Hygon 继续关闭 `maxnreg` 特化；当前 FlagTree/Triton 后端不接受该 launch 关键字，公共实现已保证值为 `None` 时也不会传入。
 
 ### Hygon 剩余问题
 
 - Hopper 仍需实机补 R01/R02/R03/R04/R05/R07 回归和独立 benchmark。
-- Radix32 在 FP32/INT32 的 `16x131072`、`8x262144` 仍约为 PyTorch 的 `0.85x-1.0x`；未达到稳定加速，但正确性通过。
-- 部分 singleton/小 shape（如 `1024x1`、`64x64`）受 launch 开销影响低于 `1x`。
+- Radix32 在 FP32 的 `16x131072`、`8x262144` 已达到 `0.962x-0.994x`；INT32 对应 shape 仍为 `0.910x-0.943x`，未达到稳定加速，但正确性通过。
+- INT32 `64x64` 受 launch 开销影响为 `0.760x`；部分 BF16/小 shape 也接近 `1x`。
 - `benchmark/test_sort.py` 的受支持 dtype 不包含 FP64。
 
 ### Mthreads 验证环境
@@ -684,7 +704,7 @@ python -m pytest -q tests/test_argsort.py
 
 另外使用 MetaX 直接驱动共享实现中的 Hopper、PPU、Hygon、Mthreads 四套策略，覆盖 row sort、merge、Radix16、Radix32、long-wide、row-packed 和 FP32 merge；代表性 shape `(2, 131072)` FP32/INT32 与 `(16, 8192)` FP32 的升序、降序结果均为 `True`。FP32 benchmark 全部 `SUCCESS`，`4096x4096`、`1024x65536`、`1024x512` 的 Gems latency 与重构前基本一致（分别约 `1.2937 ms`、`8.3971 ms`、`0.0412 ms`）。
 
-MetaX、Mthreads 和 PPU 已完成公共实现实机回归、完整 pytest 和 90 组 benchmark；MetaX 另完成四套策略模拟；Hopper、Hygon 仍需在重构后版本上执行完整 pytest、benchmark 和静态检查。
+MetaX、Mthreads、PPU 和 Hygon 均已完成公共实现实机回归、完整 pytest 和 90 组 benchmark；MetaX 另完成四套策略模拟。Hygon 还补测了峰值显存和非连续输入；Hopper 仍待执行完整 pytest、benchmark 和静态检查。
 
 ### 其他硬件接手步骤
 
@@ -708,8 +728,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 
 - R01/R02/R03/R04/R05/R07 的共享代码已完成，PPU、Hygon、Mthreads 和 Metax 已实机验证；Hopper 仍待实机编译与回归。
 - R09/R10 已完成 PPU、Hygon、Mthreads 和 Metax 的独立参数、正确性与性能数据；Hopper 仍待补测。
-- R08 公共实现已完成；MetaX、Mthreads、PPU 已跑完整回归和 benchmark，MetaX 另完成四套策略模拟；Hopper、Hygon 仍需在重构后版本上完成实机回归。
-- Hygon Radix32 在 FP32/INT32 的 `16x131072`、`8x262144` 仍约为 PyTorch 的 `0.85x-1.0x`，singleton/部分小 shape 也低于 `1x`。
+- R08 公共实现已完成；MetaX、Mthreads、PPU 和 Hygon 已完成完整回归与 benchmark，MetaX 另完成四套策略模拟；Hopper 仍待实机验证。
+- Hygon Radix32 的 FP32 `16x131072`、`8x262144` 已达到 `0.962x-0.994x`，INT32 对应 shape 仍为 `0.910x-0.943x`；INT32 `64x64` 为 `0.760x`。
 
 ## 问题清单
 
@@ -722,7 +742,7 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 | R05 | 高 | Metax / PPU | `n == 1` 时输出与输入共享 storage | [x] 全后端代码；PPU、Hygon、Mthreads、Metax 实测 |
 | R06 | 高 | 测试 | stable 测试未覆盖 `stable=True` 实现路径 | [x] 已修复 |
 | R07 | 中 | Hopper | Packed Merge 临时 key buffer 显存占用较大 | [x] 全后端代码；PPU、Hygon、Mthreads、Metax 实测 |
-| R08 | 中 | 所有后端 | 五份 sort 实现大量重复 | [x] 公共实现；MetaX+PPU 完整回归，MetaX 四套策略模拟 |
+| R08 | 中 | 所有后端 | 五份 sort 实现大量重复 | [x] 公共实现；MetaX、Mthreads、PPU、Hygon 完整回归，MetaX 四套策略模拟 |
 | R09 | 中 | 所有后端 | 硬件参数疑似未分别调优 | [x] 已配置化；PPU、Hygon、Mthreads、Metax 已调优，Hopper 待调 |
 | R10 | 中 | Metax / PPU / Mthreads / Hygon | 缺少国产后端独立性能数据 | [x] PPU、Hygon、Mthreads、Metax 已补 |
 
@@ -832,7 +852,7 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - **风险**：修复需要重复修改多份代码，容易产生语义漂移和后端行为不一致。
 - **修复建议**：将通用排序算法和 kernel 抽取到公共算子模块，通过 `constexpr`、后端配置和 dispatch 处理硬件差异。BLOCK_SIZE、`num_warps`、`maxnreg`、Radix pass 数量和算法阈值应保留为后端策略。
 - **验收项**：公共算法只有一份实现；后端只维护配置、阈值和必要的特化路径。
-- **当前状态**：已完成代码抽取。`src/flag_gems/ops/_sort_impl.py` 统一实现 key/pack、row sort、packed merge、merge-path gather、Float64/F32 key、Radix16 和 Radix32；`SortTuning` 补齐 Radix16 block/large-block/warps/passes 与 Radix32 passes。Hopper、PPU、Metax、Mthreads、Hygon 的 `sort.py` 仅保留 `SortTuning`、`SortImplOptions` 和入口 wrapper。MetaX 已完成完整 `test_sort.py`（710 passed, 16 skipped）、`test_argsort.py`（143 passed, 1 skipped）回归，并验证四套后端策略的升序/降序、FP32 Radix、long-wide、row-packed 和 FP32 merge 路径。Mthreads 已完成全量 `test_sort.py`（706 passed, 20 skipped）、`test_argsort.py`（143 passed, 1 skipped）和 90 组 benchmark 回归。PPU 在重构后版本完成完整 `test_sort.py`（702 passed, 24 skipped）、`test_argsort.py`（143 passed, 1 skipped）和 90 组 benchmark 回归；Hopper、Hygon 仍需实机回归。
+- **当前状态**：已完成代码抽取。`src/flag_gems/ops/_sort_impl.py` 统一实现 key/pack、row sort、packed merge、merge-path gather、Float64/F32 key、Radix16 和 Radix32；`SortTuning` 补齐 Radix16 block/large-block/warps/passes 与 Radix32 passes。Hopper、PPU、Metax、Mthreads、Hygon 的 `sort.py` 仅保留 `SortTuning`、`SortImplOptions` 和入口 wrapper。MetaX 已完成完整 `test_sort.py`（710 passed, 16 skipped）、`test_argsort.py`（143 passed, 1 skipped）回归，并验证四套后端策略的升序/降序、FP32 Radix、long-wide、row-packed 和 FP32 merge 路径。Mthreads 已完成全量 `test_sort.py`（706 passed, 20 skipped）、`test_argsort.py`（143 passed, 1 skipped）和 90 组 benchmark 回归。PPU 在重构后版本完成完整 `test_sort.py`（702 passed, 24 skipped）、`test_argsort.py`（143 passed, 1 skipped）和 90 组 benchmark 回归。Hygon 在最新共享实现上完成 `test_sort.py`（714 passed, 12 skipped）、`test_argsort.py`（143 passed, 1 skipped）、90 组 benchmark、峰值显存和非连续输入实测；期间修复了 Hygon 不接受 `maxnreg=None` launch 关键字的问题。Hopper 仍待实机回归。
 
 ### R09：硬件参数疑似未分别调优
 
@@ -854,7 +874,7 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - **当前行为**：PR 中的完整性能数据主要来自 H800。
 - **修复建议**：补充四个国产后端的正确性和性能数据，至少覆盖主要 shape、dtype、`stable` 开关和非连续输入场景。
 - **验收项**：每个后端都有可复现的 benchmark 命令、环境信息、latency、speedup 和是否满足性能门槛的结论。
-- **当前状态**：PPU、Hygon、Mthreads、Metax 已补充环境信息、可复现命令、全部受支持 dtype、`sort_stable`、非连续输入和峰值显存；Metax 的 90 组全部 `SUCCESS`，speedup 范围 `1.627x-5.404x`。详见“PPU 性能结果”、“Hygon Benchmark”、“Mthreads Benchmark”和“Metax Benchmark”。
+- **当前状态**：PPU、Hygon、Mthreads、Metax 已补充环境信息、可复现命令、全部受支持 dtype、`sort_stable`、非连续输入和峰值显存。Metax 的 90 组全部 `SUCCESS`，speedup 范围 `1.627x-5.404x`；Hygon 最新共享实现的 90 组全部 `SUCCESS`，算术平均 `2.3390x`、几何平均 `1.9785x`、范围 `0.760x-6.912x`。详见“PPU 性能结果”、“Hygon Benchmark”、“Mthreads Benchmark”和“Metax Benchmark”。
 - **剩余工作**：Hopper 仍待补对应硬件数据。benchmark 套件本身不包含 FP64。
 
 ## 建议修复顺序

@@ -1051,6 +1051,9 @@ def sort_stable_impl(
                     num_warps=warps,
                 )
             else:
+                init_launch_kwargs = {"num_warps": warps}
+                if options.use_maxnreg and dense_wide:
+                    init_launch_kwargs["maxnreg"] = tuning.init_maxnreg
                 sort_rows_kernel[rows * triton.cdiv(n, block),](
                     inp,
                     keys,
@@ -1068,12 +1071,7 @@ def sort_stable_impl(
                     INDEX_BITS=index_bits,
                     KEY_MODE=options.key_mode,
                     FINAL=False,
-                    num_warps=warps,
-                    maxnreg=(
-                        tuning.init_maxnreg
-                        if options.use_maxnreg and dense_wide
-                        else None
-                    ),
+                    **init_launch_kwargs,
                 )
             run = block
             while run < n:
@@ -1089,11 +1087,11 @@ def sort_stable_impl(
                 if long_wide and rows <= 16 and run == block:
                     merge_tile = 2 * run
                 merge_tile = min(merge_tile, 2 * run)
-                merge_maxnreg = (
-                    (tuning.final_maxnreg if final else tuning.merge_maxnreg)
-                    if options.use_maxnreg and dense_wide
-                    else None
-                )
+                merge_launch_kwargs = {"num_warps": 1}
+                if options.use_maxnreg and dense_wide:
+                    merge_launch_kwargs["maxnreg"] = (
+                        tuning.final_maxnreg if final else tuning.merge_maxnreg
+                    )
                 sort_merge_kernel[rows * triton.cdiv(n, merge_tile),](
                     inp,
                     keys,
@@ -1113,8 +1111,7 @@ def sort_stable_impl(
                     FINAL=final,
                     DESC=descending,
                     BITONIC_64=options.bitonic_64,
-                    num_warps=1,
-                    maxnreg=merge_maxnreg,
+                    **merge_launch_kwargs,
                 )
                 keys, next_keys = next_keys, keys
                 run *= 2
