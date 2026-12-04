@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import re
+from importlib.metadata import PackageNotFoundError, version
 
 import torch
 import triton
@@ -29,6 +31,18 @@ from flag_gems.utils.scalar_promotion import (
 from flag_gems.utils.triton_lang_extension import fmod as _fmod
 
 logger = logging.getLogger(__name__)
+
+
+def _musa_fmod_uses_wide_scalar():
+    # torch_musa 2.9.1 stopped rounding vector scalars to the storage dtype.
+    try:
+        release = re.match(r"(\d+)\.(\d+)\.(\d+)", version("torch-musa"))
+    except PackageNotFoundError:
+        return False
+    return release is not None and tuple(map(int, release.groups())) >= (2, 9, 1)
+
+
+_MUSA_FMOD_WIDE_SCALAR = _musa_fmod_uses_wide_scalar()
 
 
 @pointwise_dynamic(
@@ -73,10 +87,13 @@ def _fmod_impl(A, B, out=None):
     output = pointwise_output((A, B), result, out)
     if isinstance(B, torch.Tensor):
         return fmod_func(A, B, kernel_dtype(result), out0=output)
-    # MUSA eager functional FP16 fmod uses FP32 for a Python scalar.
-    # Its in-place path rounds the scalar to FP16 before computing.
     scalar_dtype = result
-    if out is None and A.device.type == "musa" and result == torch.float16:
+    # Older MUSA uses a wide scalar for the singleton kernel only.
+    if (
+        A.device.type == "musa"
+        and result in (torch.float16, torch.bfloat16)
+        and (_MUSA_FMOD_WIDE_SCALAR or A.numel() == 1)
+    ):
         scalar_dtype = torch.float32
     scalar, is_bits = scalar_payload(B, scalar_dtype)
     return fmod_func_tensor_scalar(

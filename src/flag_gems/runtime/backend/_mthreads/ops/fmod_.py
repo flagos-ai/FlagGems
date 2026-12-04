@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.fmod import _MUSA_FMOD_WIDE_SCALAR
 from flag_gems.ops.fmod import fmod_scalar_ as default_fmod_scalar_
 from flag_gems.ops.fmod import fmod_tensor_ as default_fmod_tensor_
 from flag_gems.utils import tl_extra_shim
@@ -40,11 +41,14 @@ def _fmod_scalar_kernel(
     MASKED: tl.constexpr,
     COMPUTE_F32: tl.constexpr,
     IS_INT: tl.constexpr,
+    ROUND_SCALAR: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     if COMPUTE_F32:
-        b = b.to(x_ptr.type.element_ty).to(tl.float32)
+        if ROUND_SCALAR:
+            b = b.to(x_ptr.type.element_ty)
+        b = b.to(tl.float32)
     if MASKED:
         mask = offs < n_elements
         x = tl.load(x_ptr + offs, mask=mask)
@@ -216,6 +220,7 @@ def fmod_scalar_(A, B):
             MASKED=masked,
             COMPUTE_F32=compute_f32,
             IS_INT=is_int,
+            ROUND_SCALAR=compute_f32 and not _MUSA_FMOD_WIDE_SCALAR and n != 1,
             num_warps=nw,
         )
         return A
