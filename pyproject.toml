@@ -297,6 +297,8 @@ mthreads = [
 ]
 
 thead = [
+    # Benchmark provider for optest SDK 2.2.1 and its native Torch 2.13.0 stack.
+    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v1.1.0.ppu2.2.1/deep_gemm-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=e42a871992a434fe102e0a3a8a72b4da4b3b9be1197368cfbc990c635a751404",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
