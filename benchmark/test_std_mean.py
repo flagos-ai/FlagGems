@@ -39,6 +39,21 @@ pytestmark = pytest.mark.skipif(
 )
 
 _COMPLEX32_UNSUPPORTED_VENDORS = {"tsingmicro"}
+
+# Builds without the named-tensor API also lack the names_dim/correction_names
+# schemas; on enflame the named variants then run through their int form.
+_NAMED_TENSOR_API = all(
+    hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+_ENFLAME_NAMED_API_MISSING = (
+    flag_gems.vendor_name == "enflame" and not _NAMED_TENSOR_API
+)
+_NAMED_VARIANTS = {"std_mean_names_dim", "std_mean_correction_names"}
+_requires_named_tensors = pytest.mark.skipif(
+    not _NAMED_TENSOR_API and not _ENFLAME_NAMED_API_MISSING,
+    reason="this torch build does not expose named tensor APIs",
+)
+
 _STD_MEAN_OVERLOADS = {
     "std_mean": "default",
     "std_mean_dim": "dim",
@@ -77,6 +92,19 @@ def _dtype_parameters(variant, *, named=False):
                     flag_gems.vendor_name == "ascend",
                     reason=(
                         "the Ascend native std_mean baseline rejects complex tensors"
+                    ),
+                )
+            )
+            # The enflame GCU aten std_mean kernels reject complex outputs
+            # ("Complex output is not supported yet"), so the native baseline
+            # of this benchmark cannot be timed for any complex dtype. Skip the
+            # case instead of reporting a failure that no kernel change can fix.
+            parameter_marks.append(
+                pytest.mark.skipif(
+                    flag_gems.vendor_name == "enflame",
+                    reason=(
+                        "the enflame native std_mean baseline cannot produce "
+                        "complex output"
                     ),
                 )
             )
@@ -198,7 +226,9 @@ class StdMeanBenchmark(base.UnaryReductionBenchmark):
 
     def __init__(self, variant, dtype):
         schema_op = _STD_MEAN_OPS[variant]
-        if schema_op is None:
+        if schema_op is None and not (
+            variant in _NAMED_VARIANTS and _ENFLAME_NAMED_API_MISSING
+        ):
             pytest.skip(
                 f"aten::std_mean.{_STD_MEAN_OVERLOADS[variant]} is not "
                 f"available in torch {torch.__version__}"
@@ -249,6 +279,10 @@ class StdMeanBenchmark(base.UnaryReductionBenchmark):
             elif self.variant == "std_mean_correction":
                 yield inp, [], {"correction": 0.5, "keepdim": False}
             elif self.variant == "std_mean_names_dim":
+                if _ENFLAME_NAMED_API_MISSING:
+                    # Degraded build: Dimname is passed positionally as an int.
+                    yield inp, [-1], True, False
+                    continue
                 names = tuple(f"dim_{index}" for index in range(inp.ndim))
                 with warnings.catch_warnings():
                     warnings.filterwarnings(
@@ -262,6 +296,12 @@ class StdMeanBenchmark(base.UnaryReductionBenchmark):
                     named_inp = inp.refine_names(*names)
                 yield named_inp, [names[-1]], True, False
             elif self.variant == "std_mean_correction_names":
+                if _ENFLAME_NAMED_API_MISSING:
+                    yield inp, [-1], {
+                        "correction": -0.5,
+                        "keepdim": False,
+                    }
+                    continue
                 names = tuple(f"dim_{index}" for index in range(inp.ndim))
                 with warnings.catch_warnings():
                     warnings.filterwarnings(
@@ -314,12 +354,14 @@ def test_std_mean_correction(dtype):
 
 
 @pytest.mark.std_mean_names_dim
+@_requires_named_tensors
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_names_dim"])
 def test_std_mean_names_dim(dtype):
     StdMeanBenchmark("std_mean_names_dim", dtype).run()
 
 
 @pytest.mark.std_mean_correction_names
+@_requires_named_tensors
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_correction_names"])
 def test_std_mean_correction_names(dtype):
     StdMeanBenchmark("std_mean_correction_names", dtype).run()

@@ -17,13 +17,19 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
+from torch.autograd.graph import increment_version
 
+from flag_gems.ops.celu import _make_celu_gradient, check_inplace
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
+GRID_CAP = NUM_SIPS * 2
+SMALL_MAX = 65536
+MID_MAX = 1 << 25
 
 
 @libentry()
@@ -56,34 +62,84 @@ def celu_kernel_alpha1(x_ptr, out_ptr, N_total, BLOCK: tl.constexpr):
         tl.store(out_ptr + off, out, mask=mask)
 
 
-def _launch_celu(inp, out, N_total, alpha):
-    is_fp32 = inp.dtype == torch.float32
-    if alpha == 1.0:
-        if N_total <= 65536:
-            BLOCK = triton.next_power_of_2(N_total)
-            if BLOCK < 1024:
-                BLOCK = 1024
-        else:
-            BLOCK = 65536 if is_fp32 else 131072
-        NUM_BLOCKS = triton.cdiv(N_total, BLOCK)
-        grid_size = min(NUM_BLOCKS, NUM_SIPS * 2)
+@libentry()
+@triton.jit(do_not_specialize=["N_total"])
+def celu_kernel_alpha1_nomask(x_ptr, out_ptr, N_total, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    arange = tl.arange(0, BLOCK)
+    num_blocks = N_total // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        off = block_id * BLOCK + arange
+        x = tl.load(x_ptr + off).to(tl.float32)
+        out = tl.where(x > 0.0, x, tl.exp(x) - 1.0)
+        tl.store(out_ptr + off, out)
+
+
+def _launch_celu_alpha1(inp, out, N_total):
+    if N_total <= SMALL_MAX:
+        BLOCK = max(256, triton.next_power_of_2((N_total + 3) // 4))
+        grid_size = triton.cdiv(N_total, BLOCK)
+        kernel = celu_kernel_alpha1
+        if N_total % BLOCK == 0:
+            kernel = celu_kernel_alpha1_nomask
         with torch_device_fn.device(inp.device):
-            celu_kernel_alpha1[(grid_size,)](
+            kernel[(min(grid_size, GRID_CAP),)](
                 inp, out, N_total, BLOCK=BLOCK, num_warps=2
             )
+        return
+    is_fp32 = inp.dtype == torch.float32
+    if N_total <= MID_MAX:
+        BLOCK = 32768 if is_fp32 else 65536
+        num_warps = 2 if is_fp32 else 4
     else:
-        if N_total <= 65536:
-            BLOCK = triton.next_power_of_2(N_total)
-            if BLOCK < 1024:
-                BLOCK = 1024
-        else:
-            BLOCK = 65536
-        NUM_BLOCKS = triton.cdiv(N_total, BLOCK)
-        grid_size = min(NUM_BLOCKS, NUM_SIPS * 2)
-        with torch_device_fn.device(inp.device):
-            celu_kernel[(grid_size,)](
-                inp, out, N_total, alpha, BLOCK=BLOCK, num_warps=2
-            )
+        BLOCK = 131072
+        num_warps = 4
+    grid_size = min(triton.cdiv(N_total, BLOCK), GRID_CAP)
+    kernel = celu_kernel_alpha1
+    if N_total % BLOCK == 0:
+        kernel = celu_kernel_alpha1_nomask
+    with torch_device_fn.device(inp.device):
+        kernel[(grid_size,)](inp, out, N_total, BLOCK=BLOCK, num_warps=num_warps)
+
+
+def _launch_celu(inp, out, N_total, alpha):
+    if alpha == 1.0:
+        _launch_celu_alpha1(inp, out, N_total)
+        return
+    if N_total <= 65536:
+        BLOCK = triton.next_power_of_2(N_total)
+        if BLOCK < 1024:
+            BLOCK = 1024
+    else:
+        BLOCK = 65536
+    NUM_BLOCKS = triton.cdiv(N_total, BLOCK)
+    grid_size = min(NUM_BLOCKS, NUM_SIPS * 2)
+    with torch_device_fn.device(inp.device):
+        celu_kernel[(grid_size,)](inp, out, N_total, alpha, BLOCK=BLOCK, num_warps=2)
+
+
+class _CeluAutograd(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, alpha):
+        ctx.gradient_factory = _make_celu_gradient(
+            x.shape, x.dtype, x.device, x.numel(), alpha, True
+        )
+        _launch_celu(x, x, x.numel(), alpha)
+        ctx.save_for_backward(x)
+        ctx.mark_dirty(x)
+        return x
+
+    @staticmethod
+    def backward(ctx, grad):
+        if torch.is_grad_enabled():
+            return _CeluAutograd._backward_once(ctx, grad)
+        return ctx.gradient_factory(ctx.saved_tensors[0], grad), None
+
+    @staticmethod
+    @once_differentiable
+    def _backward_once(ctx, grad):
+        return ctx.gradient_factory(ctx.saved_tensors[0], grad), None
 
 
 def celu(A, alpha=1.0):
@@ -96,6 +152,13 @@ def celu(A, alpha=1.0):
 
 def celu_(A, alpha=1.0):
     logger.debug("GEMS_ENFLAME CELU_")
-    inp = A.contiguous()
-    _launch_celu(inp, inp, inp.numel(), alpha)
+    if not A.is_contiguous():
+        from flag_gems.ops.celu import celu_ as _generic_celu_
+
+        return _generic_celu_(A, alpha)
+    check_inplace(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _CeluAutograd.apply(A, alpha)
+    _launch_celu(A, A, A.numel(), alpha)
+    increment_version(A)
     return A
