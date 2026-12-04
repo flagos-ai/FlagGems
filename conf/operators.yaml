@@ -12047,6 +12047,19 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: le_backward_
+  description: The in-place backward contract of le. The comparison output is boolean and
+    non-differentiable.
+  
+  for:
+  - le
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - stable: '2.0'
 - id: le_scalar
   description: The scalar version of `le()`.
   for:
