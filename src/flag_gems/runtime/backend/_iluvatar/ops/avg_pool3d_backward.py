@@ -958,6 +958,11 @@ def avg_pool3d_backward(
             bool(count_include_pad),
             divisor_override,
         )
+    if input.ndim == 4 and grad_output.ndim != 4:
+        raise ValueError(
+            "avg_pool3d_backward expects a 4D grad_output when the input "
+            f"is unbatched, but got {grad_output.ndim}D"
+        )
     return _backward(
         grad_output,
         tuple(input.shape),
