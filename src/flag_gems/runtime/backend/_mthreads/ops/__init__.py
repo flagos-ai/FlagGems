@@ -169,9 +169,11 @@ from .cholesky_inverse import cholesky_inverse
 from .choose_qparams_optimized import choose_qparams_optimized
 from .clip_ import clip_
 from .column_stack import column_stack
+from .column_stack_out import column_stack_out
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
+from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
@@ -256,6 +258,7 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .new_zeros import new_zeros
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -297,6 +300,7 @@ from .special_bessel_j0 import special_bessel_j0
 from .special_bessel_j1 import special_bessel_j1
 from .special_bessel_y0 import special_bessel_y0
 from .special_bessel_y1 import special_bessel_y1
+from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_w import special_chebyshev_polynomial_w
 from .special_erfcx import special_erfcx
 from .special_gammainc import special_gammainc
@@ -491,10 +495,12 @@ __all__ = [
     "choose_qparams_optimized",
     "clip_",
     "column_stack",
+    "column_stack_out",
     "constant_pad_nd",
     "conv1d",
     "conv2d",
     "conv_tbc",
+    "conv_tbc_backward",
     "conv_transpose1d",
     "conv_transpose1d_output_size",
     "conv_transpose2d",
@@ -600,6 +606,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "new_zeros",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -645,6 +652,7 @@ __all__ = [
     "special_bessel_j1",
     "special_bessel_y0",
     "special_bessel_y1",
+    "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_w",
     "special_erfcx",
     "special_gammainc",
