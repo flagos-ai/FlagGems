@@ -12,7 +12,8 @@ Use a single idle accelerator. On H100 and H20, activate Conda in the SSH job.
 On the five other machines, enter the existing development container with
 `docker exec -it huangyiqun_1 /bin/bash`. Keep device visibility settings in
 the experiment shell. Choose the IDs for your machine after checking the
-device utility.
+device utility. The recorded runs used device index 0 on each platform
+except P800, which used index 1.
 
 | Run ID | Device | PyTorch stack | Triton distribution |
 | --- | --- | --- | --- |
@@ -22,13 +23,14 @@ device utility.
 | `810e` | T-Head PPU-ZW810E | Python 3.12, PPU SDK, PyTorch 2.10.0 | `triton==3.7.1+v0.1.0.ppu2.2.0` |
 | `910b4` | Ascend 910B4 | Python 3.11, CANN 9.0.0, PyTorch 2.9.0+cpu, torch-npu 2.9.0.post2 | `triton==3.5.0`, then `triton-ascend==3.2.1` |
 | `p800` | Kunlunxin P800 OAM | Python 3.10, PyTorch 2.9.0+cu129 and torch-plugin 0.1.0 | `triton==3.6.0+gitcd2d6c1b` |
-| `bw1100` | Hygon BW1100 series, enumerated as BW1101 | Python 3.10, DTK 26.04, PyTorch 2.10.0+das.opt1.dtk2604 | `triton==3.5.1+das.opt1.dtk2604.torch290` |
+| `bw1100` | Hygon BW1100 series, enumerated as BW1101 | Python 3.10, DTK 26.04, PyTorch 2.10.0+das.opt1.dtk2604.20260325.g6b060a | `triton==3.5.1+das.opt1.dtk2604.torch290` |
 
 ### NVIDIA
 
 In a Conda environment with the corresponding CUDA-enabled PyTorch build,
 install upstream [Triton 3.6.0 from PyPI](https://pypi.org/project/triton/3.6.0/).
-The benchmark checks both the imported package and its owning distribution.
+The runner checks the imported package and its owning distribution before
+accuracy tests, and the benchmark repeats the check for its own process.
 Use the SHA-256 on the PyPI release page if downloading the wheel via a mirror.
 
 ```bash
@@ -39,6 +41,23 @@ export CUDA_VISIBLE_DEVICES=0
 # Set PYTHONPATH before benchmarking if the image injected a compiler checkout.
 export PYTHONPATH="$PWD/src"
 ```
+
+On the H20 CUDA 13 image, make CUDA 12.8 runtime libraries available to
+Triton 3.6.0 for a cold compilation. Use a clean environment that exposes the
+CUDA PyTorch packages and the upstream Triton wheel. The default image can
+inject its own Triton from `/opt/flagtree`. The recorded run used the
+Conda-derived `upstream-only` environment with the following CUDA runtime:
+
+```bash
+python -m pip install --no-deps 'nvidia-cuda-runtime-cu12==12.8.90'
+cuda12="$(python -c 'from importlib.metadata import distribution; print(distribution("nvidia-cuda-runtime-cu12").locate_file("nvidia/cuda_runtime/lib"))')"
+export LD_LIBRARY_PATH="$cuda12${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+On jobs with automatic shell setup, invoke the runner with
+`env -u BASH_ENV -u ENV bash --noprofile --norc tools/run_pointwise.sh` and
+the arguments below. Set `PYTHONPATH="$PWD/src"` in the calling shell after
+activating Conda.
 
 ### Vendor containers
 
@@ -117,8 +136,8 @@ to host submission.
 
 The rank ablation directly calls the generated wrappers with preallocated
 outputs. It splits the outer dimension of a fixed 4096-by-4096 mixed-layout
-buffer through rank 6. The contiguous reference measures both automatic rank 1
-and forced rank 2. Further cases swap traversal through transposed views or
+buffer through rank 6. The contiguous reference measures the rank-1 wrapper
+on flat views and the forced rank-2 wrapper. Further cases swap traversal through transposed views or
 allocate column-major output. The JSONL records emitted module line counts,
 hashes, device event time, and median host submission over 31 calls.
 
@@ -134,7 +153,8 @@ python tools/collect_pointwise_paper.py evidence --out results/verify-paper
 
 Use the historical FlagGems source revision pinned by the paper. The H100 study
 repository already contains the Git object. A separate full upstream checkout
-containing that revision also works with `--repo`. This audit scans the shared
+containing that revision also works with `--repo`. The packaged repository
+includes the Git object on its `paper-source-audit` ref. This audit scans the shared
 operator definition directories and emits declared policies and backend
 generator evidence. Run the extractor from the demo checkout with the seven
 result directories present.

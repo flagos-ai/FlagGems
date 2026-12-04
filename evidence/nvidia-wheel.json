@@ -1,0 +1,10 @@
+{
+  "release": "https://pypi.org/project/triton/3.6.0/",
+  "wheel": "triton-3.6.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+  "sha256": "74caf5e34b66d9f3a429af689c1c7128daba1d8208df60e81106b115c00d6fca",
+  "record_hashes": {
+    "triton/__init__.py": "sha256=luaBksq13RH6MNXcldVsKc7s2lNHf8Ovjze-4Ca3oCE",
+    "triton/_C/libtriton.so": "sha256=KNqqcKkE5Pit11TlGFM-imm5SrixZDHOd9RfHyUoK4c",
+    "triton/backends/nvidia/bin/ptxas": "sha256=yWCk8jixfVxdPAGtK7wevSxa7MRZy00iO_8QtF-bj8o"
+  }
+}

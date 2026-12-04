@@ -34,6 +34,19 @@ export TRITON_CACHE_DIR="$out/cache/triton"
 export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
 
 "${utility[@]}" > "$out/device.txt" 2>&1
+if [[ "$vendor" == nvidia ]]; then
+  "${runner[@]}" - <<'PY' | tee "$out/compiler.json"
+import json
+import sys
+
+import triton
+
+sys.path.insert(0, 'benchmark')
+from pointwise_paper import compiler_evidence
+
+print(json.dumps(compiler_evidence(triton, 'nvidia'), indent=2))
+PY
+fi
 status=0
 "${runner[@]}" -m pytest -q --disable-warnings tests --junitxml="$out/accuracy.xml" \
   > "$out/accuracy.log" 2>&1 || status=1
