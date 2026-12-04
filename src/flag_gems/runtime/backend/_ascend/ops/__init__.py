@@ -96,6 +96,7 @@ from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
 from .conv_tbc import conv_tbc, conv_tbc_out
+from .conv_transpose3d import conv_transpose3d
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
 from .cosh_ import cosh_
@@ -575,6 +576,7 @@ __all__ = [
     "concatenate",
     "conv_tbc",
     "conv_tbc_out",
+    "conv_transpose3d",
     "convolution_backward",
     "convolution_backward_out",
     "copy",
