@@ -14,6 +14,7 @@
 
 import importlib
 
+from . import quant_gemm as _quant_gemm  # noqa: F401
 from ..utils.pointwise_dynamic import ModuleGenerator
 from ._ctc_loss import _ctc_loss
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
