@@ -353,6 +353,16 @@ def check_stream(op):
     "shape,strided,variant", list(accuracy_specs("nll_loss_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if flag_gems.vendor_name == "enflame" and variant == 2:
+        pytest.skip(
+            "enflame GCU: native aten nll_loss_forward SIP-asserts "
+            "(nllloss_general.tops: invalid target) on all-ignore targets"
+        )
+    if flag_gems.vendor_name == "enflame" and shape[0] == 0:
+        pytest.skip(
+            "enflame GCU: native aten nll_loss_forward/backward aborts "
+            "(fatal SIP assert) on an empty (N==0) batch"
+        )
     check_case("nll_loss_backward", dtype, shape, strided, variant)
 
 

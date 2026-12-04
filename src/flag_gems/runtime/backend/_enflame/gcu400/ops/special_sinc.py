@@ -84,7 +84,7 @@ def _fast_path_allowed(A):
     )
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_sinc_func(x):
     # Compute normalized special_sinc: sin(pi * x) / (pi * x)

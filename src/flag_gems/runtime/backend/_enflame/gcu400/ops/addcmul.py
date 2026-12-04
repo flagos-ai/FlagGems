@@ -19,6 +19,8 @@ import torch  # noqa: E402
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 
+from flag_gems.ops.addcmul import addcmul_backward  # noqa: E402
+
 from ..utils.pointwise_dynamic import pointwise_dynamic  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -55,19 +57,49 @@ _FAST_MAX = 65536
 _BLOCK = 4096
 
 
+def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
+    # Must import inside the function: pointwise_dynamic's codegen copies top-level
+    # ``from .xxx import`` statements verbatim into generated code, where a relative import resolves to
+    # ``gcu400.ops.addcmul.addcmul__common`` and raises ImportError.
+    from .addcmul__common import try_addcmul_flat
+
+    flat_out = try_addcmul_flat(inp, tensor1, tensor2, value)
+    if flat_out is not None:
+        return flat_out
+    return addcmul_forward(inp, tensor1, tensor2, value)
+
+
+class AddcmulFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, tensor1, tensor2, value):
+        ctx.save_for_backward(tensor1, tensor2)
+        ctx.value = value
+        return _addcmul_impl(inp, tensor1, tensor2, value=value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        tensor1, tensor2 = ctx.saved_tensors
+        grad_self, grad_tensor1, grad_tensor2 = addcmul_backward(
+            grad_output, tensor1, tensor2, value=ctx.value
+        )
+        return grad_self, grad_tensor1, grad_tensor2, None
+
+
 def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
     logger.debug("GEMS_ENFLAME ADDCMUL")
+    if out is None:
+        if torch.is_grad_enabled() and (
+            inp.requires_grad or tensor1.requires_grad or tensor2.requires_grad
+        ):
+            return AddcmulFunction.apply(inp, tensor1, tensor2, value)
+        return _addcmul_impl(inp, tensor1, tensor2, value=value)
+
     logger.debug("GEMS_ENFLAME ADDCMUL_OUT")
     # Must import inside the function: pointwise_dynamic's codegen copies top-level
     # ``from .xxx import`` statements verbatim into generated code, where a relative import resolves to
     # ``gcu400.ops.addcmul.addcmul__common`` and raises ImportError.
     from .addcmul__common import try_addcmul_flat
 
-    if out is None:
-        flat_out = try_addcmul_flat(inp, tensor1, tensor2, value)
-        if flat_out is not None:
-            return flat_out
-        return addcmul_forward(inp, tensor1, tensor2, value)
     broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
     if list(out.shape) != list(broadcast_shape):
         out.resize_(broadcast_shape)
