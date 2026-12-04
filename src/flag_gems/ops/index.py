@@ -76,12 +76,26 @@ def _shape_bucket(index_len, suffix_size):
     return (_bucket(index_len, index_step), _bucket(suffix_size, suffix_step))
 
 
+def _index_len_bucket(index_len):
+    """Bucket of an index length for the adjacent-index code cache.
+
+    Powers of two up to 32, then the 32/131072-element steps of
+    _shape_bucket, so the <=16 / <=128 / <=256 thresholds of
+    _index_candidate_configs never split a bucket.
+    """
+    index_len = int(index_len)
+    if index_len <= 32:
+        return _next_power_of_2(index_len)
+    return _shape_bucket(index_len, 1)[0]
+
+
 def _index_candidate_configs(
-    inp, start_dim, indices_len, tensor_indices, suffix_size=None
+    inp, start_dim, indices_len, tensor_indices, suffix_size=None, index_len=None
 ):
     """Select adjacent-index candidates from backend YAML configs."""
 
-    index_len = int(tensor_indices[0].numel())
+    if index_len is None:
+        index_len = int(tensor_indices[0].numel())
     if suffix_size is None:
         suffix_size = _volume(inp.shape[start_dim + indices_len :])
 
@@ -417,21 +431,20 @@ _index_func = IndexFunction()
 
 
 def generate_index_linearized_kernel(
-    inp_shape,
-    start_dim,
+    suffix_size,
     indices_len,
     configs,
     kernel_name: str,
     code: IndentedBuffer,
 ):
-    """Generate a kernel for contiguous input with adjacent tensor indices."""
+    """Generate a kernel for contiguous input with adjacent tensor indices.
 
-    indexed_dims = [int(dim) for dim in inp_shape[start_dim : start_dim + indices_len]]
-    indexed_volume = _volume(indexed_dims)
-    indexed_strides = [
-        _volume(indexed_dims[pos + 1 :]) for pos in range(len(indexed_dims))
-    ]
-    suffix_size = _volume(inp_shape[start_dim + indices_len :])
+    Only the suffix size (the contiguous row copied per index) is baked into
+    the source.  The sizes of the indexed dimensions (D*), their row-major
+    strides (S*) and their volume (V) are runtime arguments, so one generated
+    kernel serves every leading shape; baking them in made every new token or
+    request count generate, compile and autotune a new kernel while serving.
+    """
 
     code.writeline("@libentry()")
     code.writeline("@libtuner(")
@@ -447,10 +460,11 @@ def generate_index_linearized_kernel(
     with code.indent():
         args = ["input_ptr,"]
         args += [f"indices{i}_ptr," for i in range(indices_len)]
+        args += ["out_ptr,", "M,", "N,"]
+        args += [f"D{i}," for i in range(indices_len)]
+        args += [f"S{i}," for i in range(indices_len)]
         args += [
-            "out_ptr,",
-            "M,",
-            "N,",
+            "V,",
             "BLOCK_SIZE0: tl.constexpr,",
             "BLOCK_SIZE1: tl.constexpr,",
             "INT32_OFFSET: tl.constexpr,",
@@ -481,31 +495,27 @@ def generate_index_linearized_kernel(
         code.writeline("index_mask = index_offsets < M")
         code.newline()
 
-        for i, dim in enumerate(indexed_dims):
+        for i in range(indices_len):
             code.writeline(
                 f"raw{i} = tl.load(indices{i}_ptr + index_offsets, mask=index_mask, other=0)"
             )
-            # raw + dim and idx * stride overflow int32 for large element
-            # ranges; promote before any arithmetic when int64 is required.
+            # raw + D and idx * stride overflow int32 for large element ranges;
+            # promote before any arithmetic when int64 is required.
             code.writeline("if not INT32_OFFSET:")
             with code.indent():
                 code.writeline(f"raw{i} = raw{i}.to(tl.int64)")
-            code.writeline(f"idx{i} = tl.where(raw{i} < 0, raw{i} + {dim}, raw{i})")
+            code.writeline(f"idx{i} = tl.where(raw{i} < 0, raw{i} + D{i}, raw{i})")
         code.newline()
 
-        linear_terms = [f"idx{i} * {indexed_strides[i]}" for i in range(indices_len)]
-        valid_terms = [
-            f"(idx{i} >= 0) & (idx{i} < {indexed_dims[i]})" for i in range(indices_len)
-        ]
+        linear_terms = [f"idx{i} * S{i}" for i in range(indices_len)]
+        valid_terms = [f"(idx{i} >= 0) & (idx{i} < D{i})" for i in range(indices_len)]
         code.writeline(f"linear_index = {' + '.join(linear_terms)}")
         code.writeline(f"valid_index = {' & '.join(valid_terms)}")
         code.newline()
 
         code.writeline("src_offsets = (")
         with code.indent():
-            code.writeline(
-                f"(pid_p * {indexed_volume} + linear_index[:, None]) * {suffix_size}"
-            )
+            code.writeline(f"(pid_p * V + linear_index[:, None]) * {suffix_size}")
             code.writeline("+ suffix_offsets[None, :]")
         code.writeline(")")
         code.writeline("out_offsets = (")
@@ -528,26 +538,29 @@ def generate_index_linearized_kernel(
 
 
 def generate_index_linearized_wrapper(
-    inp_shape,
-    start_dim,
     indices_len,
     wrapper_name: str,
     kernel_name: str,
     code: IndentedBuffer,
 ):
-    prefix_size = _volume(inp_shape[:start_dim])
-    suffix_size = _volume(inp_shape[start_dim + indices_len :])
-    # raw + dim stays below 2**31 only for indexed dims < 2**30.
-    int32_dims_ok = all(
-        2 * int(dim) <= 2**31 - 1
-        for dim in inp_shape[start_dim : start_dim + indices_len]
-    )
-
     code.writeline(f"def {wrapper_name}(input, start_dim, indices, out):")
     with code.indent():
+        code.writeline("shape = input.shape")
         code.writeline("M = indices[0].numel()")
-        code.writeline(f"P = {prefix_size}")
-        code.writeline(f"N = {suffix_size}")
+        code.writeline("P = 1")
+        code.writeline("for dim in shape[:start_dim]:")
+        with code.indent():
+            code.writeline("P *= dim")
+        code.writeline("N = 1")
+        code.writeline(f"for dim in shape[start_dim + {indices_len}:]:")
+        with code.indent():
+            code.writeline("N *= dim")
+        for i in range(indices_len):
+            code.writeline(f"D{i} = shape[start_dim + {i}]")
+        code.writeline(f"S{indices_len - 1} = 1")
+        for i in range(indices_len - 2, -1, -1):
+            code.writeline(f"S{i} = S{i + 1} * D{i + 1}")
+        code.writeline("V = D0 * S0")
         code.newline()
         # Match the kernel axes: prefix, flattened index elements, suffix.
         code.writeline("grid = lambda meta: (")
@@ -557,22 +570,29 @@ def generate_index_linearized_wrapper(
             code.writeline("triton.cdiv(N, meta['BLOCK_SIZE1']),")
         code.writeline(")")
         code.newline()
-        # int32 offsets are safe only when every provable bound stays
-        # within int32: element ranges of input, indices and out.
-        if int32_dims_ok:
-            code.writeline(
-                "int32_offset = can_use_int32_index(input) "
-                "and all(can_use_int32_index(i) for i in indices) "
-                "and can_use_int32_index(out)"
-            )
-        else:
-            code.writeline("int32_offset = False")
+        # int32 offsets are safe only when every provable bound stays within
+        # int32: the element ranges of input/indices/out, and -- since the
+        # indexed dims are runtime values now -- raw + D{i} per indexed dim
+        # (raw + D stays below 2**31 only while 2 * D <= 2**31 - 1).
+        dim_guards = "".join(
+            f" and (D{i} * 2 <= 2147483647)" for i in range(indices_len)
+        )
+        code.writeline(
+            "int32_offset = ("
+            "can_use_int32_index(input) "
+            "and all(can_use_int32_index(i) for i in indices) "
+            "and can_use_int32_index(out)"
+            f"{dim_guards})"
+        )
         code.newline()
         code.writeline(f"{kernel_name}[grid](")
         with code.indent():
             args = ["input,"]
             args += [f"indices[{i}]," for i in range(indices_len)]
             args += ["out,", "M,", "N,"]
+            args += [f"D{i}," for i in range(indices_len)]
+            args += [f"S{i}," for i in range(indices_len)]
+            args += ["V,"]
             code.writelines(args)
             code.writeline("INT32_OFFSET=int32_offset,")
         code.writeline(")")
@@ -591,22 +611,32 @@ def generate_linearized_code(
     inp = inputs[0]
     start_dim = int(inputs[1])
     tensor_indices = inputs[2]
+    index_len_bucket = int(inputs[3])
     indices_len = len(tensor_indices)
     if indices_len == 0:
         raise ValueError("At least one non-None index tensor is required")
-    configs = _index_candidate_configs(inp, start_dim, indices_len, tensor_indices)
+    suffix_size = _volume(inp.shape[start_dim + indices_len :])
+    # Pick the candidates for the bucket, not for the first length that
+    # reached it, so every length of a bucket runs the same kernel.
+    configs = _index_candidate_configs(
+        inp,
+        start_dim,
+        indices_len,
+        tensor_indices,
+        suffix_size=suffix_size,
+        index_len=index_len_bucket,
+    ) or _index_candidate_configs(
+        inp, start_dim, indices_len, tensor_indices, suffix_size=suffix_size
+    )
     code = generate_imports(code)
     generate_index_linearized_kernel(
-        tuple(inp.shape),
-        start_dim,
+        suffix_size,
         indices_len,
         configs,
         kernel_name,
         code,
     )
     generate_index_linearized_wrapper(
-        tuple(inp.shape),
-        start_dim,
         indices_len,
         wrapper_name,
         kernel_name,
@@ -626,13 +656,13 @@ class LinearizedAdjacentIndexFunction:
         inp, start_dim, tensor_indices, out = args
         full_args = (inp, start_dim, tensor_indices)
 
-        key = self.arg_key(*full_args)
+        key, index_len_bucket = self.arg_key(*full_args)
         if key in self.overloads:
             overload = self.overloads[key]
         else:
             code = IndentedBuffer()
             code = generate_linearized_code(
-                full_args,
+                full_args + (index_len_bucket,),
                 "_index_linearized_wrapper",
                 "_index_linearized_jit_function",
                 code,
@@ -655,18 +685,26 @@ class LinearizedAdjacentIndexFunction:
         return overload(*args)
 
     def arg_key(self, *args, **kwargs):
+        """Cache key and index-length bucket of one call.
+
+        The generated kernel depends only on the start dim, the number of
+        index tensors, the dtype, the suffix size it bakes in and the
+        index-length bucket its candidate configs are picked for -- not on
+        the sizes of the leading or indexed dimensions, which it takes at
+        runtime.
+        """
         inp, start_dim, tensor_indices = args[0], int(args[1]), args[2]
-        inp_shape = "_".join(str(int(dim)) for dim in inp.shape)
         indices_len = len(tensor_indices)
         index_len = int(tensor_indices[0].numel()) if tensor_indices else 0
         suffix_size = _volume(inp.shape[start_dim + indices_len :])
-        index_bucket, suffix_bucket = _shape_bucket(index_len, suffix_size)
-        return (
-            f"inp_shape_{inp_shape}_start_dim_{start_dim}_"
+        index_len_bucket = _index_len_bucket(index_len)
+        key = (
+            f"start_dim_{start_dim}_"
             f"indices_len_{indices_len}_"
             f"dtype_{str(inp.dtype).replace('.', '_')}_"
-            f"m_{index_bucket}_n_{suffix_bucket}"
+            f"m_{index_len_bucket}_suffix_{suffix_size}"
         )
+        return key, index_len_bucket
 
 
 _linearized_adjacent_index_func = LinearizedAdjacentIndexFunction()

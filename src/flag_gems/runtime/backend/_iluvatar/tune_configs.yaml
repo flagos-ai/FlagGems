@@ -202,6 +202,234 @@ mm:
   stages:
   - 1
   - 2
+# Pinned mm_kernel_pinned configs per (N, K, M bucket) for the MiniCPM5-2B
+# dense layers (bf16; A row-major, B = weight.T).  The bucket is
+# _mm_tune_m_bucket(M) in ops/mm.py; buckets that are not listed keep the
+# autotuned mm_kernel.  Measured on BI-V150 (16 SMs) against the autotuned
+# mm_kernel at the listed M (L2 flushed, median of 15-30 reps).
+# SWIZZLE: 0 row-major, 1 GROUP_M grouped, 2 column-major program order.
+mm_pinned:
+# qkv_proj  N=2560 K=2048
+#   M=2048/1985: 0.282 ms vs 0.309 ms autotuned (x1.10)
+- META: {N: 2560, K: 2048, M_BUCKET: 2048, BLOCK_M: 128, BLOCK_N: 128, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 8
+  num_stages: 2
+#   M=1792: 0.273 ms vs 0.303 ms autotuned (x1.11)
+- META: {N: 2560, K: 2048, M_BUCKET: 1792, BLOCK_M: 128, BLOCK_N: 128, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 8
+  num_stages: 2
+#   M=1536: 0.207 ms vs 0.244 ms autotuned (x1.18)
+- META: {N: 2560, K: 2048, M_BUCKET: 1536, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M=1280: 0.207 ms vs 0.268 ms autotuned (x1.30)
+- META: {N: 2560, K: 2048, M_BUCKET: 1280, BLOCK_M: 128, BLOCK_N: 128, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 8
+  num_stages: 2
+#   M=1024: 0.167 ms vs 0.208 ms autotuned (x1.24)
+- META: {N: 2560, K: 2048, M_BUCKET: 1024, BLOCK_M: 128, BLOCK_N: 128, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 8
+  num_stages: 2
+#   M=768: 0.120 ms vs 0.173 ms autotuned (x1.45)
+- META: {N: 2560, K: 2048, M_BUCKET: 768, BLOCK_M: 128, BLOCK_N: 128, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 8
+  num_stages: 2
+# o_proj  N=2048 K=2048
+#   M=2048/1985: 0.198 ms vs 0.247 ms autotuned (x1.25)
+- META: {N: 2048, K: 2048, M_BUCKET: 2048, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M=1792: 0.198 ms vs 0.231 ms autotuned (x1.17)
+- META: {N: 2048, K: 2048, M_BUCKET: 1792, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M=1536: 0.174 ms vs 0.229 ms autotuned (x1.32)
+- META: {N: 2048, K: 2048, M_BUCKET: 1536, BLOCK_M: 128, BLOCK_N: 128, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M=1280: 0.197 ms vs 0.202 ms autotuned (x1.03)
+- META: {N: 2048, K: 2048, M_BUCKET: 1280, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M=1024: 0.103 ms vs 0.175 ms autotuned (x1.69)
+- META: {N: 2048, K: 2048, M_BUCKET: 1024, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M=768: 0.102 ms vs 0.179 ms autotuned (x1.76)
+- META: {N: 2048, K: 2048, M_BUCKET: 768, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M=512: 0.084 ms vs 0.093 ms autotuned (x1.11)
+- META: {N: 2048, K: 2048, M_BUCKET: 512, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+# gate_up_proj  N=12288 K=2048
+#   M=2048/1985: 1.170 ms vs 1.402 ms autotuned (x1.20)
+- META: {N: 12288, K: 2048, M_BUCKET: 2048, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+#   M=1792: 1.059 ms vs 1.252 ms autotuned (x1.18)
+- META: {N: 12288, K: 2048, M_BUCKET: 1792, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 16
+  num_stages: 2
+#   M=1536: 0.876 ms vs 1.047 ms autotuned (x1.19)
+- META: {N: 12288, K: 2048, M_BUCKET: 1536, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 16
+  num_stages: 2
+#   M=1280: 0.767 ms vs 0.900 ms autotuned (x1.17)
+- META: {N: 12288, K: 2048, M_BUCKET: 1280, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 16
+  num_stages: 2
+#   M=1024: 0.580 ms vs 0.694 ms autotuned (x1.20)
+- META: {N: 12288, K: 2048, M_BUCKET: 1024, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 16
+  num_stages: 2
+#   M=768: 0.484 ms vs 0.551 ms autotuned (x1.14)
+- META: {N: 12288, K: 2048, M_BUCKET: 768, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, SWIZZLE: 2}
+  num_warps: 16
+  num_stages: 2
+#   M=512: 0.330 ms vs 0.431 ms autotuned (x1.31)
+- META: {N: 12288, K: 2048, M_BUCKET: 512, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 8, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+# down_proj  N=2048 K=6144
+#   M=2048/1985: 0.555 ms vs 0.727 ms autotuned (x1.31)
+- META: {N: 2048, K: 6144, M_BUCKET: 2048, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+#   M=1792: 0.554 ms vs 0.690 ms autotuned (x1.25)
+- META: {N: 2048, K: 6144, M_BUCKET: 1792, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+#   M=1536: 0.485 ms vs 0.710 ms autotuned (x1.46)
+- META: {N: 2048, K: 6144, M_BUCKET: 1536, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M=1280: 0.552 ms vs 0.624 ms autotuned (x1.13)
+- META: {N: 2048, K: 6144, M_BUCKET: 1280, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+#   M=1024: 0.280 ms vs 0.564 ms autotuned (x2.01)
+- META: {N: 2048, K: 6144, M_BUCKET: 1024, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+#   M=768: 0.281 ms vs 0.586 ms autotuned (x2.09)
+- META: {N: 2048, K: 6144, M_BUCKET: 768, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+#   M=512: 0.210 ms vs 0.271 ms autotuned (x1.29)
+- META: {N: 2048, K: 6144, M_BUCKET: 512, BLOCK_M: 256, BLOCK_N: 256, BLOCK_K: 32, GROUP_M: 4, SWIZZLE: 1}
+  num_warps: 16
+  num_stages: 2
+#
+# --- decode-step M buckets (M <= 64) ------------------------------------
+# One row of tokens per running sequence, so these are pure weight-streaming
+# GEMMs: the only thing that matters is reading the N*K weight slab once at
+# full HBM rate.  The autotuned mm_kernel picks prefill-shaped tiles here
+# (BLOCK_M 128-256 over an M of 8-64), which read B once but leave most of
+# each tile idle; for down_proj at M<=16 it is 1.9x off.  These tiles use
+# BLOCK_M = 32 (buckets 8-32) or 64 (buckets 40-64) so one M tile covers the
+# whole batch, with BLOCK_N / BLOCK_K sized to keep >= 2 CTA waves on the 16
+# SMs and >= 8 KiB of B in flight per load.
+# Each number below is us per call, median of a CUDA-graph replay of 42
+# launches with 42 distinct weights (per-call synchronize() timing is invalid
+# at this size on BI-V150), vs the autotuned mm_kernel in the same process.
+# gate_up_proj (N=12288) is NOT pinned for these buckets: it already streams
+# at 541-566 GB/s against a ~550 GB/s ceiling and every candidate tile lost.
+# down_proj is pinned only at the two buckets where the autotuned tile is far
+# off; at buckets 20-64 it is already at 449-518 GB/s and the tiles tie.
+#
+# qkv_proj  N=2560 K=2048  (10.0 MiB of weights)
+#   M bucket 8:  25.6 us vs 39.8 autotuned (x1.55)
+- META: {N: 2560, K: 2048, M_BUCKET: 8, BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 4
+  num_stages: 2
+#   M bucket 16: 25.7 us vs 45.2 autotuned (x1.76)
+- META: {N: 2560, K: 2048, M_BUCKET: 16, BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 4
+  num_stages: 2
+#   M bucket 20: 25.9 us vs 29.1 autotuned (x1.12)
+- META: {N: 2560, K: 2048, M_BUCKET: 20, BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 4
+  num_stages: 2
+#   M bucket 24: 25.7 us vs 29.1 autotuned (x1.13)
+- META: {N: 2560, K: 2048, M_BUCKET: 24, BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 4
+  num_stages: 2
+#   M bucket 28: 25.8 us vs 29.0 autotuned (x1.13)
+- META: {N: 2560, K: 2048, M_BUCKET: 28, BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 4
+  num_stages: 2
+#   M bucket 32 (16k case decodes at 29-31 rows): 25.7 us vs 29.1 (x1.13)
+- META: {N: 2560, K: 2048, M_BUCKET: 32, BLOCK_M: 32, BLOCK_N: 32, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 4
+  num_stages: 2
+#   M bucket 40: 29.6 us vs 34.7 autotuned (x1.17)
+- META: {N: 2560, K: 2048, M_BUCKET: 40, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 48: 29.4 us vs 34.6 autotuned (x1.18)
+- META: {N: 2560, K: 2048, M_BUCKET: 48, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 56: 29.6 us vs 34.6 autotuned (x1.17)
+- META: {N: 2560, K: 2048, M_BUCKET: 56, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 64 (4k case decodes at 62-64 rows): 29.6 us vs 34.7 (x1.17)
+- META: {N: 2560, K: 2048, M_BUCKET: 64, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 64, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+# o_proj  N=2048 K=2048  (8.0 MiB of weights)
+#   M bucket 8:  19.0 us vs 34.6 autotuned (x1.82)
+- META: {N: 2048, K: 2048, M_BUCKET: 8, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 16: 19.2 us vs 32.5 autotuned (x1.69)
+- META: {N: 2048, K: 2048, M_BUCKET: 16, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 20: 18.9 us vs 25.1 autotuned (x1.33)
+- META: {N: 2048, K: 2048, M_BUCKET: 20, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 24: 19.1 us vs 25.1 autotuned (x1.32)
+- META: {N: 2048, K: 2048, M_BUCKET: 24, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 28: 19.3 us vs 25.1 autotuned (x1.30)
+- META: {N: 2048, K: 2048, M_BUCKET: 28, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 32: 19.3 us vs 25.0 autotuned (x1.30)
+- META: {N: 2048, K: 2048, M_BUCKET: 32, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 40: 20.2 us vs 26.2 autotuned (x1.29)
+- META: {N: 2048, K: 2048, M_BUCKET: 40, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M bucket 48: 20.5 us vs 26.2 autotuned (x1.28)
+- META: {N: 2048, K: 2048, M_BUCKET: 48, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M bucket 56: 20.5 us vs 26.3 autotuned (x1.28)
+- META: {N: 2048, K: 2048, M_BUCKET: 56, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+#   M bucket 64: 20.2 us vs 26.2 autotuned (x1.30)
+- META: {N: 2048, K: 2048, M_BUCKET: 64, BLOCK_M: 64, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 16
+  num_stages: 2
+# down_proj  N=2048 K=6144  (24.0 MiB of weights)
+#   M bucket 8:  48.1 us vs 89.3 autotuned (x1.86)
+- META: {N: 2048, K: 6144, M_BUCKET: 8, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
+#   M bucket 16: 48.6 us vs 92.9 autotuned (x1.91)
+- META: {N: 2048, K: 6144, M_BUCKET: 16, BLOCK_M: 32, BLOCK_N: 64, BLOCK_K: 128, SWIZZLE: 0}
+  num_warps: 8
+  num_stages: 2
 linear:
 - META:
     BLOCK_M: 256
