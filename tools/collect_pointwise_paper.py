@@ -40,6 +40,10 @@ def read_run(path, chip):
         raise ValueError(f'{path}: invalid environment for {label}')
     if not any(name in env['device_name'].upper() for name in names):
         raise ValueError(f'{path}: unexpected device {env["device_name"]!r}')
+    if chip == 'p800':
+        device_report = (path.parent / 'device.txt').read_text()
+        if env['triton_target']['backend'] != 'xpu' or 'P800 OAM' not in device_report:
+            raise ValueError(f'{path}: missing physical P800 and Triton XPU evidence')
     compiler = env['compiler']
     if vendor == 'nvidia' and (
         compiler['version'] != '3.6.0' or compiler['flagtree_detected']
@@ -73,8 +77,8 @@ def accuracy_evidence(path):
     xml = ElementTree.parse(path)
     cases = xml.findall('.//testcase')
     ids = sorted(f'{case.attrib["classname"]}.{case.attrib["name"]}' for case in cases)
-    if len(ids) != 18 or len(set(ids)) != len(ids):
-        raise ValueError(f'{path}: expected 18 distinct accuracy tests')
+    if len(ids) != 19 or len(set(ids)) != len(ids):
+        raise ValueError(f'{path}: expected 19 distinct accuracy tests')
     return {'cases': len(cases), 'passed': sum(len(case) == 0 for case in cases),
             'failed': sum(case.find('failure') is not None or case.find('error') is not None
                           for case in cases),
@@ -237,6 +241,15 @@ def generate(root, out, allowed_missing):
     macros['DemoMixedBW'] = fmt(measure(h100, 'add', 'one_transposed', 'float32'), 'pwd_gbps')
     macros['DemoBroadcastBW'] = fmt(measure(h100, 'add', 'row_broadcast', 'float32'), 'pwd_gbps')
     macros['DemoBroadcastSpeedup'] = fmt(measure(h100, 'add', 'row_broadcast', 'float32'), 'speedup', 2)
+    for size, suffix in ((1024, 'Small'), (8192, 'Large')):
+        speedups = [timing_metrics(row)['speedup'] for row in h100.values()
+                    if row['size'] == size and row['status'] == 'passed']
+        if len(speedups) != 14:
+            raise ValueError(f'H100 operator sweep at {size} lacks a successful complete matrix.')
+        macros[f'DemoHone{suffix}Geo'] = f'{statistics.geometric_mean(speedups):.2f}'
+    if 'p800' in run:
+        mixed_stats = measure(run['p800'][2], 'add', 'one_transposed', 'float32')
+        macros['DemoKunlunMixedSpeedup'] = fmt(mixed_stats, 'speedup', 2)
 
     files = {
         'demo_results.tex': ''.join(f'\\newcommand{{\\{key}}}{{{value}}}\n'

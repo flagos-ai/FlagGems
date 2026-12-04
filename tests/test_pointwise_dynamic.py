@@ -91,6 +91,13 @@ def test_broadcast_and_noncontiguous_dynamic_inputs():
     assert_matches(add_for_test(x, y), x + y)
 
 
+def test_matched_transposed_operands_follow_allocated_output_layout():
+    lhs = torch.arange(35, dtype=torch.float32, device=DEVICE).reshape(5, 7).t()
+    rhs = torch.full((5, 7), 0.5, device=DEVICE).t()
+    assert_matches(add_for_test(lhs, rhs), lhs + rhs)
+    assert_matches(flag_gems.add(lhs, rhs), torch.add(lhs, rhs))
+
+
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_backend_mul(dtype):
     x = torch.randn((7, 1, 17), device=DEVICE, dtype=dtype)

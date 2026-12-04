@@ -1675,7 +1675,9 @@ class PointwiseDynamicFunction:
         INT32_MAX = torch.iinfo(torch.int32).max
         if tensors[0].numel() > INT32_MAX:
             self.config.prefer_block_pointer = False
-        if self.use_fast_path(tensors):  # dimension collapse & use physical ordering
+        allocated_outputs = None
+        use_fast_path = self.use_fast_path(tensors)
+        if use_fast_path:
             allocated_outputs = [
                 self._alloc_output(
                     tensors[0].shape,
@@ -1685,6 +1687,11 @@ class PointwiseDynamicFunction:
                 )
                 for dtype in outputs_dtypes_for_allocation
             ]
+            # Some backends return contiguous storage for empty_like on a
+            # dense transposed view. Include the actual outputs in the check.
+            use_fast_path = all_the_same_stride([tensors[0], *allocated_outputs])
+
+        if use_fast_path:  # dimension collapse & use physical ordering
             task_shape = (tensors[0].numel(),)
             strides = (1,)
             ndim = 1
@@ -1725,28 +1732,25 @@ class PointwiseDynamicFunction:
                         )
 
             ndim = len(task_shape)
-            for item in tensors:
-                if item.shape == task_shape:
+            if allocated_outputs is None:
+                for item in tensors:
+                    if item.shape == task_shape:
+                        allocated_outputs = [
+                            self._alloc_output(
+                                item.shape,
+                                dtype,
+                                item.device,
+                                like_tensor=item,
+                            )
+                            for dtype in outputs_dtypes_for_allocation
+                        ]
+                        break
+                else:
+                    device = tensors[0].device
                     allocated_outputs = [
-                        self._alloc_output(
-                            item.shape,
-                            dtype,
-                            item.device,
-                            like_tensor=item,
-                        )
+                        self._alloc_output(task_shape, dtype, device)
                         for dtype in outputs_dtypes_for_allocation
                     ]
-                    break
-            else:  # nobreak
-                device = tensors[0].device
-                allocated_outputs = [
-                    self._alloc_output(
-                        task_shape,
-                        dtype,
-                        device,
-                    )
-                    for dtype in outputs_dtypes_for_allocation
-                ]
             args = tuple(
                 (
                     StridedBuffer(

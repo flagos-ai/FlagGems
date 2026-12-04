@@ -96,7 +96,7 @@ tools/run_pointwise.sh h100 "$PWD/results/paper" "$(command -v python)"
 ```
 
 Repeat on each machine with its run ID and compiler environment. The script
-captures the device utility output, 18 accuracy tests in JUnit XML, and the
+captures the device utility output, 19 accuracy tests in JUnit XML, and the
 56-case operator matrix in JSONL. H100 also runs the CUDA Jiterator comparison
 and the nine-case rank and traversal ablation. Save each chip's output
 directory and copy those directories to the same results root on H100. The
@@ -123,6 +123,14 @@ allocate column-major output. The JSONL records emitted module line counts,
 hashes, device event time, and median host submission over 31 calls.
 
 ## Regenerate the paper tables
+
+The branch includes the recorded seven-device inputs under `evidence/`.
+Verify the published data without an accelerator by running the collector on
+that directory.
+
+```bash
+python tools/collect_pointwise_paper.py evidence --out results/verify-paper
+```
 
 Use the historical FlagGems source revision pinned by the paper. The H100 study
 repository already contains the Git object. A separate full upstream checkout
