@@ -26,8 +26,9 @@ from .accuracy_utils import _SKIP_FP64
 # never construct their own reference.  Gate them on that backend only; other
 # vendors keep their previous behaviour.
 _skip_if_kunlunxin_no_fp64 = pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin" and not flag_gems.runtime.device.support_fp64,
-    reason="Kunlunxin does not support FP64",
+    flag_gems.vendor_name in ("kunlunxin", "enflame")
+    and not flag_gems.runtime.device.support_fp64,
+    reason="Kunlunxin and Enflame does not support FP64",
 )
 
 # Kunlunxin's eager ldexp is the implementation this backend override
@@ -35,7 +36,7 @@ _skip_if_kunlunxin_no_fp64 = pytest.mark.skipif(
 # extreme integral exponents, and its real->complex / fp16 ``out=`` overloads
 # are missing or write garbage.  Compute the reference on CPU there (the same
 # path ``--ref cpu`` takes); other vendors keep their on-device reference.
-_cpu_reference = flag_gems.vendor_name == "kunlunxin"
+_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "enflame")
 
 
 def _to_reference(inp, upcast=False):
@@ -159,6 +160,15 @@ def test_ldexp(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+def _promotion_reference(inp, exponent):
+    if flag_gems.vendor_name == "iluvatar" and exponent.dtype in (
+        torch.float64,
+        torch.complex128,
+    ):
+        return torch.ops.aten.ldexp.Tensor(inp.cpu(), exponent.cpu())
+    return torch.ops.aten.ldexp.Tensor(_to_reference(inp), _to_reference(exponent))
+
+
 @pytest.mark.ldexp
 @pytest.mark.parametrize(
     "self_dtype,other_dtype,expected_dtype",
@@ -194,15 +204,15 @@ def test_ldexp_dtype_promotion(self_dtype, other_dtype, expected_dtype):
     else:
         other = torch.randint(-8, 9, shape, dtype=other_dtype, device=flag_gems.device)
 
-    ref_self = _to_reference(self)
-    ref_other = _to_reference(other)
-    ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
+    ref_out = _promotion_reference(self, other)
 
     res_out = flag_gems.ldexp(self, other)
 
     assert ref_out.dtype == expected_dtype
     assert res_out.dtype == ref_out.dtype
-    utils.gems_assert_close(res_out, ref_out, expected_dtype)
+    assert res_out.device == self.device
+    compared = res_out.cpu() if ref_out.device.type == "cpu" else res_out
+    utils.gems_assert_close(compared, ref_out, expected_dtype)
 
 
 @pytest.mark.ldexp
@@ -224,15 +234,15 @@ def test_ldexp_zero_dim_promotion(self_dtype, other_dtype, expected_dtype):
         pytest.skip("The backend does not support complex tensors")
     self = torch.randn((17,), dtype=self_dtype, device=flag_gems.device)
     other = torch.randn((), dtype=other_dtype, device=flag_gems.device)
-    ref_self = _to_reference(self)
-    ref_other = _to_reference(other)
 
-    ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
+    ref_out = _promotion_reference(self, other)
     res_out = flag_gems.ldexp(self, other)
 
     assert ref_out.dtype == expected_dtype
     assert res_out.dtype == ref_out.dtype
-    utils.gems_assert_close(res_out, ref_out, expected_dtype)
+    assert res_out.device == self.device
+    compared = res_out.cpu() if ref_out.device.type == "cpu" else res_out
+    utils.gems_assert_close(compared, ref_out, expected_dtype)
 
 
 @pytest.mark.ldexp
@@ -266,13 +276,20 @@ def test_ldexp_special_values(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
-    ref_self = _to_reference(self, True)
-    ref_other = _to_reference(other, True)
-    ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
+    if flag_gems.vendor_name == "iluvatar" and dtype == torch.float32:
+        # The device exp2 path stays finite at the FP32 overflow boundary.
+        ref_out = torch.ops.aten.ldexp.Tensor(
+            self.cpu().double(), other.cpu().double()
+        ).to(dtype)
+    else:
+        ref_self = _to_reference(self, True)
+        ref_other = _to_reference(other, True)
+        ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
 
     res_out = flag_gems.ldexp(self, other)
-
-    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    assert res_out.device == self.device
+    compared = res_out.cpu() if ref_out.device.type == "cpu" else res_out
+    utils.gems_assert_close(compared, ref_out, dtype, equal_nan=True)
     res_cpu = res_out.cpu()
     ref_cpu = ref_out.cpu()
     valid = ~(torch.isnan(res_cpu) | torch.isnan(ref_cpu))
@@ -414,3 +431,60 @@ def test_ldexp_out_rejects_invalid_dtype():
     out = torch.empty((17,), dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.ldexp_out(self, other, out=out)
+
+
+_LDEXP_BACKWARD_DTYPES = [torch.float32] + (
+    [torch.float64] if utils.fp64_is_supported else []
+)
+
+
+@pytest.mark.ldexp_backward
+@pytest.mark.parametrize("dtype", _LDEXP_BACKWARD_DTYPES)
+def test_ldexp_backward_int_exponent(dtype):
+    self = torch.randn(1024, dtype=dtype, device=flag_gems.device)
+    other = torch.randint(0, 4, (1024,), device=flag_gems.device)
+    self.requires_grad_(True)
+
+    res_out = flag_gems.ldexp(self, other)
+    out_grad = torch.randn_like(res_out)
+    (res_dself,) = torch.autograd.grad(res_out, self, out_grad)
+
+    ref_self = utils.to_reference(self, False).double().requires_grad_(True)
+    ref_other = utils.to_reference(other, False)
+    ref_out = torch.ldexp(ref_self, ref_other)
+    (ref_dself,) = torch.autograd.grad(
+        ref_out, ref_self, utils.to_reference(out_grad, True).double()
+    )
+    utils.gems_assert_close(res_dself, ref_dself, dtype)
+
+    res_d, res_o = flag_gems.ldexp_backward(out_grad, self.detach(), other)
+    utils.gems_assert_close(res_d, ref_dself, dtype)
+    assert res_o is None
+
+
+@pytest.mark.ldexp_backward
+@pytest.mark.parametrize("dtype", _LDEXP_BACKWARD_DTYPES)
+def test_ldexp_backward_float_exponent(dtype):
+    self = torch.randn(1024, dtype=dtype, device=flag_gems.device)
+    other = torch.randn(1024, dtype=dtype, device=flag_gems.device)
+    self.requires_grad_(True)
+    other.requires_grad_(True)
+
+    res_out = flag_gems.ldexp(self, other)
+    out_grad = torch.randn_like(res_out)
+    res_dself, res_dother = torch.autograd.grad(res_out, (self, other), out_grad)
+
+    ref_self = utils.to_reference(self, False).double().requires_grad_(True)
+    ref_other = utils.to_reference(other, False).double().requires_grad_(True)
+    ref_out = torch.ldexp(ref_self, ref_other)
+    ref_dself, ref_dother = torch.autograd.grad(
+        ref_out,
+        (ref_self, ref_other),
+        utils.to_reference(out_grad, True).double(),
+    )
+    utils.gems_assert_close(res_dself, ref_dself, dtype)
+    utils.gems_assert_close(res_dother, ref_dother, dtype)
+
+    res_d, res_o = flag_gems.ldexp_backward(out_grad, self.detach(), other.detach())
+    utils.gems_assert_close(res_d, ref_dself, dtype)
+    utils.gems_assert_close(res_o, ref_dother, dtype)
