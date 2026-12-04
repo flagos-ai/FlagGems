@@ -366,14 +366,21 @@ def test_add_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_fused_kernel_count(dtype):
     """Identity self-grad plus the scaled other-grad use one Triton launch."""
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    activities = supported_activities()
+    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+    if activity not in activities:
+        activity = getattr(ProfilerActivity, "PrivateUse1", None)
+    if activity not in activities:
+        pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
 
     inp = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()
     other = torch.randn_like(inp, requires_grad=True)
     out = flag_gems.add(inp, other, alpha=0.5)
     grad = torch.randn_like(out)
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with profile(activities=[activity]) as prof:
         torch.autograd.grad(out, (inp, other), grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 
@@ -385,3 +392,38 @@ def test_add_backward_fused_kernel_count(dtype):
     backward = [(name, count) for name, count in launches if "add_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize("alpha", [1.0, 1.5, True, 1 + 0j])
+def test_add_contract_rejects_integer_alpha_before_writes(alpha):
+    a = torch.tensor([16777217, -3], dtype=torch.int64, device=flag_gems.device)
+    b = torch.ones_like(a)
+    original = a.clone()
+    with pytest.raises(RuntimeError):
+        flag_gems.add(a, b, alpha=alpha)
+    with pytest.raises(RuntimeError):
+        flag_gems.add_(a, b, alpha=alpha)
+    torch.testing.assert_close(a, original, rtol=0, atol=0)
+
+
+@pytest.mark.add
+def test_add_contract_uses_result_dtype_for_alpha():
+    a = torch.tensor([3, 5], dtype=torch.int64)
+    b = torch.tensor([1, 2], dtype=torch.float32)
+    actual = flag_gems.add(a.to(flag_gems.device), b.to(flag_gems.device), alpha=0.5)
+    expected = torch.add(a, b, alpha=0.5)
+    torch.testing.assert_close(actual.cpu(), expected)
+    with pytest.raises(RuntimeError):
+        flag_gems.add_(a.to(flag_gems.device), b.to(flag_gems.device))
+
+
+@pytest.mark.add
+def test_add_contract_allows_only_cpu_scalars_across_devices():
+    a = torch.ones(2, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.add(a, torch.ones(2))
+    value = torch.tensor(2.0)
+    actual = flag_gems.add(value, a)
+    torch.testing.assert_close(actual.cpu(), torch.add(value, torch.ones(2)))
