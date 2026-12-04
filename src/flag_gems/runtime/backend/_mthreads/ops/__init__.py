@@ -173,6 +173,7 @@ from .column_stack_out import column_stack_out
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
+from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
@@ -498,6 +499,7 @@ __all__ = [
     "conv1d",
     "conv2d",
     "conv_tbc",
+    "conv_tbc_backward",
     "conv_transpose1d",
     "conv_transpose1d_output_size",
     "conv_transpose2d",
