@@ -150,6 +150,7 @@ from .all import all, all_dim, all_dims
 from .amax import amax
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
+from .arccosh_ import arccosh_
 from .arctan2 import arctan2
 from .arctan2_ import arctan2_
 from .arctan_ import arctan_
@@ -167,6 +168,7 @@ from .channel_shuffle import channel_shuffle
 from .cholesky_inverse import cholesky_inverse
 from .choose_qparams_optimized import choose_qparams_optimized
 from .clip_ import clip_
+from .column_stack import column_stack
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
@@ -321,6 +323,7 @@ from .upsample_nearest3d_backward_grad_input import (
     upsample_nearest3d_backward_grad_input,
 )
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
+from .vander import vander
 from .var import var, var_correction, var_dim
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
@@ -467,6 +470,7 @@ __all__ = [
     "any_dims",
     "arange",
     "arange_start",
+    "arccosh_",
     "arctan2",
     "arctan2_",
     "arctan_",
@@ -485,6 +489,7 @@ __all__ = [
     "cholesky_inverse",
     "choose_qparams_optimized",
     "clip_",
+    "column_stack",
     "constant_pad_nd",
     "conv1d",
     "conv2d",
@@ -665,6 +670,7 @@ __all__ = [
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
     "upsample_trilinear3d_backward",
+    "vander",
     "var",
     "var_correction",
     "var_dim",
