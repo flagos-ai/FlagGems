@@ -161,6 +161,7 @@ def _launch_row_tiles(a, b, out, rows_per_launch, full):
     for start in range(0, full, rows_per_launch):
         count = min(rows_per_launch, full - start)
         dst = out[start : start + count]
+        # Reuse the 64-row plan. Retuning for count could change K partitioning.
         kernel[_launch_grid(count, n, splits, meta)](
             a[start : start + count],
             b,

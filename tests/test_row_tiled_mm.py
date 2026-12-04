@@ -5,6 +5,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 pytestmark = [
     pytest.mark.row_tiled_mm,
     pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX row-tiled MM"),
@@ -36,14 +38,16 @@ def test_graph_matches_reference(m, n, k, pad):
     x.normal_()
     ref = reference(x, b)
     a = flag_gems.row_tiled_mm(x, b)
-    assert torch.equal(a.view(torch.int16), ref.view(torch.int16))
+    utils.gems_assert_equal(a.view(torch.int16), ref.view(torch.int16))
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = flag_gems.row_tiled_mm(x, b)
     for _ in range(3):
         x.normal_()
         graph.replay()
-        assert torch.equal(out.view(torch.int16), reference(x, b).view(torch.int16))
+        utils.gems_assert_equal(
+            out.view(torch.int16), reference(x, b).view(torch.int16)
+        )
 
 
 def test_empty_and_rejection():
@@ -51,11 +55,8 @@ def test_empty_and_rejection():
         x = torch.empty((m, k), device="cuda", dtype=torch.bfloat16)
         b = torch.empty((n, k), device="cuda", dtype=x.dtype).t()
         out = flag_gems.row_tiled_mm(x, b)
-        assert (
-            out.shape == (m, n)
-            and out.dtype == x.dtype
-            and not torch.count_nonzero(out)
-        )
+        assert out.shape == (m, n) and out.dtype == x.dtype
+        utils.gems_assert_equal(out, torch.zeros_like(out))
     x = torch.zeros((128, 64), dtype=torch.bfloat16, device="cuda")
     b = torch.zeros((32, 64), dtype=x.dtype, device=x.device).t()
     for bad in [0, -64, 63, 129]:
@@ -78,10 +79,8 @@ def test_stream_isolation():
         with torch.cuda.stream(s):
             outputs.append(flag_gems.row_tiled_mm(x, b))
     torch.cuda.synchronize()
-    assert all(
-        torch.equal(x.view(torch.int16), y.view(torch.int16))
-        for x, y in zip(refs, outputs)
-    )
+    for x, y in zip(refs, outputs):
+        utils.gems_assert_equal(x.view(torch.int16), y.view(torch.int16))
 
 
 @pytest.mark.parametrize("rows_per_launch", [64, 128, 256, 512])
@@ -92,23 +91,22 @@ def test_dyadic_cpu_reference(rows_per_launch):
     a, b = x.cuda(), w.cuda().t()
     actual = flag_gems.row_tiled_mm(a, b, rows_per_launch=rows_per_launch)
     native = reference(a, b)
-    assert torch.equal(actual.view(torch.int16), native.view(torch.int16))
+    utils.gems_assert_equal(actual.view(torch.int16), native.view(torch.int16))
 
-    # Bound FP32 reduction error independently, including cancellation at zero.
-    # BF16 products are exactly representable in FP32. Apply final BF16
-    # rounding to the endpoints of the standard dot-product error interval.
-    exact = x.double() @ w.double().t()
-    ku = x.size(1) * (2.0**-24)
-    error = (ku / (1.0 - ku)) * (x.double().abs() @ w.double().abs().t())
-    lower, upper = (exact - error).bfloat16(), (exact + error).bfloat16()
-    cpu = actual.cpu()
-    assert torch.all((lower <= cpu) & (cpu <= upper))
+    # Dyadic products are multiples of 1/64. Use FP32 comparisons so
+    # the library rtol (1.3e-6) cannot hide a BF16 neighbor at nonzero
+    # results. At zero allow 2^-20 for native FP32 cancellation residuals,
+    # well below the smallest nonzero BF16 spacing here (2^-14).
+    exact = (x.double() @ w.double().t()).bfloat16()
+    utils.gems_assert_close(
+        actual.cpu().float(), exact.float(), torch.float32, atol=2**-20
+    )
 
 
 def test_shared_input_storage_and_one_column():
     x = torch.randn(192, 64, device="cuda", dtype=torch.bfloat16)
     for rhs in (x[64:128].t(), torch.randn(1, 64, device="cuda", dtype=x.dtype).t()):
-        assert torch.equal(
+        utils.gems_assert_equal(
             flag_gems.row_tiled_mm(x, rhs).view(torch.int16),
             reference(x, rhs).view(torch.int16),
         )
@@ -125,4 +123,4 @@ def test_column_selection_matches_cpu_exactly():
     w = torch.zeros(4, 64, dtype=torch.bfloat16)
     w[torch.arange(4), columns] = 1
     actual = flag_gems.row_tiled_mm(x.cuda(), w.cuda().t())
-    assert torch.equal(actual.cpu(), x[:, columns])
+    utils.gems_assert_equal(actual.cpu(), x[:, columns])

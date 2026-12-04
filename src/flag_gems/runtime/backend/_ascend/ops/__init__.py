@@ -159,6 +159,7 @@ from .foreach_addcmul_scalar import (
     foreach_addcmul_scalar_list_,
 )
 from .foreach_addcmul_scalar_ import foreach_addcmul_scalar_
+from .foreach_asin_ import foreach_asin_
 from .foreach_atan_ import foreach_atan_
 from .foreach_ceil import foreach_ceil
 from .foreach_clamp_max_scalar_list_ import foreach_clamp_max_scalar_list_
@@ -172,9 +173,12 @@ from .foreach_div_scalar import foreach_div_scalar
 from .foreach_div_scalar_ import foreach_div_scalar_
 from .foreach_div_scalar_list import foreach_div_scalar_list
 from .foreach_div_scalar_list_ import foreach_div_scalar_list_
+from .foreach_div_tensor import foreach_div_tensor
 from .foreach_div_tensor_ import foreach_div_tensor_
 from .foreach_erf_ import foreach_erf_
+from .foreach_exp import foreach_exp
 from .foreach_exp_ import foreach_exp_
+from .foreach_expm1 import foreach_expm1
 from .foreach_expm1_ import foreach_expm1_
 from .foreach_floor_ import foreach_floor_
 from .foreach_lerp import (
@@ -196,6 +200,11 @@ from .foreach_mul_tensor_ import foreach_mul_tensor_
 from .foreach_neg_ import foreach_neg_
 from .foreach_pow_list import foreach_pow_list
 from .foreach_pow_list_ import foreach_pow_list_
+from .foreach_pow_scalar import (
+    foreach_pow_scalar,
+    foreach_pow_scalar_and_tensor,
+    foreach_pow_scalar_list,
+)
 from .foreach_pow_scalar_ import foreach_pow_scalar_
 from .foreach_pow_scalar_list_ import foreach_pow_scalar_list_
 from .foreach_reciprocal_ import foreach_reciprocal_
@@ -451,6 +460,7 @@ from .unsafe_index import unsafe_index
 from .unsafe_index_put import unsafe_index_put
 from .unsafe_masked_index import unsafe_masked_index
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
+from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d
 from .upsample_linear1d_backward import upsample_linear1d_backward
 from .upsample_nearest2d import upsample_nearest2d
@@ -497,6 +507,7 @@ __all__ = [
     "_trilinear_out",
     "_unique2",
     "_upsample_bicubic2d_aa",
+    "_upsample_bicubic2d_aa_backward",
     "_upsample_nearest_exact3d_backward",
     "absolute_",
     "acos_",
@@ -629,6 +640,7 @@ __all__ = [
     "foreach_addcmul_scalar_",
     "foreach_addcmul_scalar_list",
     "foreach_addcmul_scalar_list_",
+    "foreach_asin_",
     "foreach_atan_",
     "foreach_ceil",
     "foreach_clamp_max_scalar_list_",
@@ -642,9 +654,12 @@ __all__ = [
     "foreach_div_scalar_",
     "foreach_div_scalar_list",
     "foreach_div_scalar_list_",
+    "foreach_div_tensor",
     "foreach_div_tensor_",
     "foreach_erf_",
+    "foreach_exp",
     "foreach_exp_",
+    "foreach_expm1",
     "foreach_expm1_",
     "foreach_floor_",
     "foreach_lerp_list",
@@ -664,7 +679,10 @@ __all__ = [
     "foreach_neg_",
     "foreach_pow_list",
     "foreach_pow_list_",
+    "foreach_pow_scalar",
     "foreach_pow_scalar_",
+    "foreach_pow_scalar_and_tensor",
+    "foreach_pow_scalar_list",
     "foreach_pow_scalar_list_",
     "foreach_reciprocal_",
     "foreach_round",
