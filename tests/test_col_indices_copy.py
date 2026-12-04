@@ -21,6 +21,9 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# Select every overload and contract case with the operator marker.
+pytestmark = pytest.mark.col_indices_copy
+
 # col_indices_copy returns an independent, contiguous copy of sparse indices.
 # Prefill out buffers with -1 so missing writes cannot match valid indices.
 # The dtype and case lists mirror the KernelGen acceptance suite so the
@@ -327,10 +330,6 @@ def test_col_indices_copy_out_index_layouts(
 @pytest.mark.parametrize("case", _COLS_CASES)
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype)
     ref_inp = utils.to_reference(inp)
@@ -345,10 +344,6 @@ def test_col_indices_copy(case, dtype):
 @pytest.mark.parametrize("case", _COLS_CASES)
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy_out(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype)
     ref_inp = utils.to_reference(inp)
@@ -369,10 +364,6 @@ def test_col_indices_copy_out(case, dtype):
 @pytest.mark.parametrize("case", _SHAPE_CASES)
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy_spec_shapes(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype)
     ref_inp = utils.to_reference(inp)
@@ -387,10 +378,6 @@ def test_col_indices_copy_spec_shapes(case, dtype):
 @pytest.mark.parametrize("case", _SHAPE_CASES)
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy_out_spec_shapes(case, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype)
     ref_inp = utils.to_reference(inp)
@@ -406,15 +393,25 @@ def test_col_indices_copy_out_spec_shapes(case, dtype):
     _assert_copy_semantics(out, ref_out, inp, ref_inp)
 
 
+# Only indices are copied; one ordinary values range per dtype is sufficient.
+# uint8 keeps nonzero samples when available to detect unintended values writes.
+_VALUE_DTYPE_RANGE_CASES = [
+    (
+        dtype,
+        (
+            ["0", "max"]
+            if dtype == torch.uint8 and ["0", "max"] in _VALUE_RANGES
+            else _VALUE_RANGES[0]
+        ),
+    )
+    for dtype in _VALUE_RANGE_DTYPES
+]
+
+
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("case", _COLS_RANGE_CASES)
-@pytest.mark.parametrize("value_range", _VALUE_RANGES)
-@pytest.mark.parametrize("dtype", _VALUE_RANGE_DTYPES)
+@pytest.mark.parametrize("dtype, value_range", _VALUE_DTYPE_RANGE_CASES)
 def test_col_indices_copy_value_ranges(case, value_range, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype, value_range=value_range)
     ref_inp = utils.to_reference(inp)
@@ -427,13 +424,8 @@ def test_col_indices_copy_value_ranges(case, value_range, dtype):
 
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("case", _COLS_RANGE_CASES)
-@pytest.mark.parametrize("value_range", _VALUE_RANGES)
-@pytest.mark.parametrize("dtype", _VALUE_RANGE_DTYPES)
+@pytest.mark.parametrize("dtype, value_range", _VALUE_DTYPE_RANGE_CASES)
 def test_col_indices_copy_out_value_ranges(case, value_range, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     layout, size, nnz, blocks = case
     inp = _make_input(layout, size, nnz, blocks, dtype, value_range=value_range)
     ref_inp = utils.to_reference(inp)
@@ -452,10 +444,6 @@ def test_col_indices_copy_out_value_ranges(case, value_range, dtype):
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy_empty_bsr(dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _make_input("bsr", (4, 6), 0, (2, 2), dtype)
     ref_inp = utils.to_reference(inp)
 
@@ -468,10 +456,6 @@ def test_col_indices_copy_empty_bsr(dtype):
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy_out_empty_bsr(dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _make_input("bsr", (4, 6), 0, (2, 2), dtype)
     ref_inp = utils.to_reference(inp)
     out = torch.full((0,), -1, dtype=torch.long, device=inp.device)
@@ -497,10 +481,6 @@ def _uncoalesced_csr(dtype):
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy_unchecked_uncoalesced(dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _uncoalesced_csr(dtype)
     ref_inp = utils.to_reference(inp)
 
@@ -513,10 +493,6 @@ def test_col_indices_copy_unchecked_uncoalesced(dtype):
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("dtype", _COLS_DTYPES)
 def test_col_indices_copy_out_unchecked_uncoalesced(dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _uncoalesced_csr(dtype)
     ref_inp = utils.to_reference(inp)
     out = torch.full((5,), -1, dtype=torch.long, device=inp.device)
@@ -565,10 +541,6 @@ def _special_csr(dtype, scenario):
 @pytest.mark.col_indices_copy
 @pytest.mark.parametrize("dtype,scenario", _special_value_cases(_COLS_DTYPES))
 def test_col_indices_copy_nan_inf_values(dtype, scenario):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _special_csr(dtype, scenario)
     ref_inp = utils.to_reference(inp)
 
@@ -580,10 +552,6 @@ def test_col_indices_copy_nan_inf_values(dtype, scenario):
 
 @pytest.mark.col_indices_copy
 def test_col_indices_copy_negative_dense():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = torch.randn(3, 4, device=flag_gems.device)
     with pytest.raises((RuntimeError, TypeError)):
         torch.ops.aten.col_indices_copy(utils.to_reference(inp))
@@ -593,10 +561,6 @@ def test_col_indices_copy_negative_dense():
 
 @pytest.mark.col_indices_copy
 def test_col_indices_copy_negative_csc():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     ccol_indices = torch.tensor([0, 2, 4], dtype=torch.long, device=flag_gems.device)
     row_indices = torch.tensor([0, 1, 2, 3], dtype=torch.long, device=flag_gems.device)
     values = torch.randn(4, device=flag_gems.device)
@@ -611,10 +575,6 @@ def test_col_indices_copy_negative_csc():
 
 @pytest.mark.col_indices_copy
 def test_col_indices_copy_negative_coo():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     indices = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
     values = torch.ones(2, dtype=torch.float32)
     inp = torch.sparse_coo_tensor(indices, values, (3, 3), device=flag_gems.device)
@@ -626,10 +586,6 @@ def test_col_indices_copy_negative_coo():
 
 @pytest.mark.col_indices_copy
 def test_col_indices_copy_negative_non_tensor():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     with pytest.raises(RuntimeError):
         torch.ops.aten.col_indices_copy(3.14)
     with pytest.raises((TypeError, ValueError, RuntimeError)):
@@ -638,10 +594,6 @@ def test_col_indices_copy_negative_non_tensor():
 
 @pytest.mark.col_indices_copy
 def test_col_indices_copy_out_negative_dense():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = torch.randn(3, 4, device=flag_gems.device)
     out = torch.empty(5, dtype=torch.long, device=flag_gems.device)
     with pytest.raises((RuntimeError, TypeError)):
@@ -652,10 +604,6 @@ def test_col_indices_copy_out_negative_dense():
 
 @pytest.mark.col_indices_copy
 def test_col_indices_copy_out_negative_coo():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     indices = torch.tensor([[0, 1], [1, 2]], dtype=torch.long)
     values = torch.ones(2, dtype=torch.float32)
     inp = torch.sparse_coo_tensor(indices, values, (3, 3), device=flag_gems.device)
@@ -668,10 +616,6 @@ def test_col_indices_copy_out_negative_coo():
 
 @pytest.mark.col_indices_copy
 def test_col_indices_copy_out_negative_wrong_dtype():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     inp = _make_input("csr", (5, 4), 6, None, torch.float32)
     ref_inp = utils.to_reference(inp)
     out = torch.empty(6, dtype=torch.float32, device=inp.device)
