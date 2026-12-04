@@ -2596,7 +2596,14 @@ _FULL_CONFIG = (
     ("special_spherical_bessel_j0", special_spherical_bessel_j0),
     ("special_xlog1py", special_xlog1py),
     ("special_xlogy", special_xlogy),
-    ("special_zeta", special_zeta),
+    # Route grad-requiring special_zeta calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "special_zeta",
+        special_zeta,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_zeta.other_scalar", special_zeta_tensor_scalar),
     ("special_zeta.other_scalar_out", special_zeta_tensor_scalar_out),
     ("special_zeta.out", special_zeta_out),

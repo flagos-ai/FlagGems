@@ -22336,6 +22336,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: special_zeta_backward
+  description: Backward of special.zeta through autograd. The s operand is
+    non-differentiable in ATen (zero gradient); d/dq zeta(s, q) = -s * zeta(s+1, q).
+  for:
+  - special_zeta_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: special_zeta_out
   description: Tensor/tensor variant of `special_zeta` that writes to `out`.
   for:
