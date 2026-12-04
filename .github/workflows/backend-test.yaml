@@ -206,18 +206,18 @@ jobs:
       - name: Install FlagGems (kunlunxin, reconcile deps with image)
         shell: bash --login -e -o pipefail {0}
         run: |
+          # The image keeps FlagTree in /opt/flagtree. Select the requested
+          # version through its own compiler helper before reconciling packages;
+          # a venv pip install cannot replace this side directory.
+          flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print(cfg["flagtree"].split("==", 1)[1])' "${{ inputs.backend }}")
+          compiler flagtree "$flagtree_pin"
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
           pip install --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
-          # The runtime image bakes flagtree OUTSIDE the venv (e.g. /opt/flagtree)
-          # and ahead of it on sys.path. reconcile reinstalls the backends.yaml pin
-          # INTO the venv but pip cannot uninstall the baked copy, so the stale
-          # version still wins at runtime. enforce_pinned_compiler deletes any copy
-          # that is both stale (!= pin) and outside the venv, then hard-verifies the
-          # pinned version resolves — failing the job instead of testing the wrong
-          # compiler build. Mirrors ops-test.yaml's reconcile+enforce pair.
+          # Verify the compiler selected by the image. Its /opt side trees are
+          # managed by `compiler` and must remain intact for later CI steps.
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
           pip install .[test]
@@ -274,6 +274,11 @@ jobs:
       - name: Install FlagGems (metax, reconcile deps with image)
         shell: bash --login -e -o pipefail {0}
         run: |
+          # The image keeps FlagTree in /opt/flagtree. Select the pinned version
+          # through its own compiler helper before reconciling packages; a venv
+          # pip install cannot replace this side directory.
+          flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print((cfg.get("flagtree") or "").partition("==")[2])' "${{ inputs.backend }}")
+          if [ -n "$flagtree_pin" ]; then compiler flagtree "$flagtree_pin"; fi
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
@@ -409,6 +414,11 @@ jobs:
       - name: Install FlagGems (enflame, reconcile deps with image)
         shell: bash --login -e -o pipefail {0}
         run: |
+          # The image keeps FlagTree in /opt/flagtree. Select the pinned version
+          # through its own compiler helper before reconciling packages; a venv
+          # pip install cannot replace this side directory.
+          flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print((cfg.get("flagtree") or "").partition("==")[2])' "${{ inputs.backend }}")
+          if [ -n "$flagtree_pin" ]; then compiler flagtree "$flagtree_pin"; fi
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
@@ -469,24 +479,23 @@ jobs:
       # Do NOT use setup-flaggems here: it runs setup.sh, which builds a fresh
       # .venv and reinstalls flagtree + heavy deps from the network (flaky — a
       # pip fetch timeout on fsspec already failed this job once). On the runtime
-      # image flagtree/torch/flash_attn are preinstalled, so instead we:
-      #   1. install the PR's FlagGems code with --no-deps (test the checkout,
-      #      not the image's baked-in flag_gems, without perturbing deps), then
-      #   2. reconcile the backend's pinned deps against what the image ships —
-      #      matching versions are left in place, only mismatches are reinstalled
-      #      at the backends.yaml version (single source of truth), then
-      #   3. add the pure test tooling (coverage/pytest/…; no flagtree/torch).
+      # image flagtree/torch/flash_attn are preinstalled. Reconcile their
+      # pins before installing the PR checkout and test dependencies together.
       - name: Install FlagGems (hygon, reconcile deps with image)
         shell: bash --login -e -o pipefail {0}
         run: |
+          # The image keeps FlagTree in /opt/flagtree. Select the pinned version
+          # through its own compiler helper before reconciling packages; a venv
+          # pip install cannot replace this side directory.
+          flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print((cfg.get("flagtree") or "").partition("==")[2])' "${{ inputs.backend }}")
+          if [ -n "$flagtree_pin" ]; then compiler flagtree "$flagtree_pin"; fi
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
+          pip install ".[test]"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -505,7 +514,33 @@ jobs:
         env:
           CHANGED_FILES: ${{ inputs.changed_files }}
         run: |
-          tools/test-op.sh ${{ inputs.pr_id }}
+          flash_backward_changed=false
+          flash_backward_only=true
+          for file in $CHANGED_FILES; do
+            case "$file" in
+              src/flag_gems/runtime/backend/_hygon/gfx936/ops/flash_attention_backward.py)
+                flash_backward_changed=true ;;
+              src/flag_gems/runtime/backend/*/ops/flash_attention_backward.py|\
+              src/flag_gems/runtime/backend/_thead/ops/__init__.py|\
+              tests/test_flash_attention_backward.py|benchmark/test_flash_attention_backward.py|\
+              .github/workflows/backend-test.yaml)
+                ;;
+              *) flash_backward_only=false; break ;;
+            esac
+          done
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+             $flash_backward_changed && $flash_backward_only; then
+            # The shared files also cover other ATen operators. Keep the full
+            # matrix for the changed operator and cap its CPU oracle threads.
+            export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+            PYTHONUNBUFFERED=1 timeout "${TEST_BATCH_TIMEOUT:-3600}" \
+              python3 -m coverage run -m pytest -s -v -x -m flash_attention_backward \
+                tests/test_flash_attention_backward.py
+            python3 -m pytest -s --level core --record log --warmup 200 -m flash_attention_backward \
+              benchmark/test_flash_attention_backward.py
+          else
+            tools/test-op.sh ${{ inputs.pr_id }}
+          fi
 
   # MooreThreads runs inside a container on whichever mthreads-s5000-* server
   # this repo has access to, mirroring the iluvatar setup below.
@@ -539,6 +574,11 @@ jobs:
       - name: Install FlagGems (mthreads, reconcile deps with image)
         shell: bash --login -e -o pipefail {0}
         run: |
+          # The image keeps FlagTree in /opt/flagtree. Select the pinned version
+          # through its own compiler helper before reconciling packages; a venv
+          # pip install cannot replace this side directory.
+          flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print((cfg.get("flagtree") or "").partition("==")[2])' "${{ inputs.backend }}")
+          if [ -n "$flagtree_pin" ]; then compiler flagtree "$flagtree_pin"; fi
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
@@ -601,6 +641,11 @@ jobs:
       - name: Install FlagGems (iluvatar, reconcile deps with image)
         shell: bash --login -e -o pipefail {0}
         run: |
+          # The image keeps FlagTree in /opt/flagtree. Select the pinned version
+          # through its own compiler helper before reconciling packages; a venv
+          # pip install cannot replace this side directory.
+          flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print((cfg.get("flagtree") or "").partition("==")[2])' "${{ inputs.backend }}")
+          if [ -n "$flagtree_pin" ]; then compiler flagtree "$flagtree_pin"; fi
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
