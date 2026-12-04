@@ -70,6 +70,7 @@ from .attention import (
     scaled_dot_product_attention_backward,
     scaled_dot_product_attention_forward,
 )
+from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
@@ -538,6 +539,7 @@ __all__ = [
     "asin",
     "asin_",
     "atan2_",
+    "avg_pool3d_backward",
     "baddbmm",
     "bilinear",
     "binary_cross_entropy_with_logits",
