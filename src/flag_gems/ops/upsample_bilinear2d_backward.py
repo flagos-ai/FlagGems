@@ -306,6 +306,15 @@ def _upsample_bilinear2d_backward_scalar_kernel(
         tl.store(GradInput + n * IS0 + c * IS1 + y * IS2 + x * IS3, result)
 
 
+def _bilinear_backward_ascend_grid(tiles, device):
+    if _CANN_VERSION == "9.2.1":
+        properties = triton.runtime.driver.active.utils.get_device_properties(
+            device.index
+        )
+        tiles = min(tiles, properties.get("num_vectorcore", 40))
+    return (tiles,)
+
+
 def _bilinear_backward_fill_or_copy(source, destination, zero):
     n, c, h, w = destination.shape
     is_ascend = runtime_device.vendor_name == "ascend"
@@ -1083,12 +1092,23 @@ def upsample_bilinear2d_backward(
     # Ascend cannot legalize the disjoint kernel's multiple masked stores.
     disjoint = disjoint and not is_ascend
     disjoint = disjoint and n * c * ih * iw >= 65536 and oh * ow > 1
+    # Keep the FP64 and clamped-tail fallbacks. Tiled gathers form signed
+    # 32-bit inverse coordinates before masking positions outside the patch.
+    ascend_tiled = _CANN_VERSION == "9.0.0" or (
+        _CANN_VERSION == "9.2.1"
+        and grad_output.dtype != torch.float64
+        and (
+            copy
+            or (last_h < ih and last_w < iw and ih <= sh * 2**30 and iw <= sw * 2**30)
+        )
+    )
     with torch_device_fn.device(grad_output.device):
-        if copy and _CANN_VERSION == "9.0.0":
+        if copy and ascend_tiled:
             # Identity backward: every output pixel maps to exactly one input pixel.
             # Use a direct device copy when layouts are compatible.
             if (
-                grad_output.is_contiguous()
+                _CANN_VERSION == "9.0.0"
+                and grad_output.is_contiguous()
                 and grad_input.is_contiguous()
                 and grad_output.dtype == grad_input.dtype
             ):
@@ -1103,7 +1123,8 @@ def upsample_bilinear2d_backward(
                 )
             ):
                 programs = triton.cdiv(n * c * ih * iw, 4096)
-                _upsample_bilinear2d_backward_ascend_copy[(programs,)](
+                grid = _bilinear_backward_ascend_grid(programs, grad_output.device)
+                _upsample_bilinear2d_backward_ascend_copy[grid](
                     grad_output, grad_input, n * c * ih * iw, 4096
                 )
                 return grad_input
@@ -1295,7 +1316,7 @@ def upsample_bilinear2d_backward(
             )
             return grad_input
         if (
-            _CANN_VERSION == "9.0.0"
+            ascend_tiled
             and not index64
             and grad_output.dtype != torch.float64
             and grad_output.is_contiguous()
@@ -1304,9 +1325,10 @@ def upsample_bilinear2d_backward(
             if exact_down and ow <= 512:
                 # The four quarter-weight taps occupy disjoint input tiles.
                 rows = min(8, 512 // triton.next_power_of_2(ow))
-                _upsample_bilinear2d_backward_ascend_down2[
-                    (n * c * triton.cdiv(oh, rows),)
-                ](
+                grid = _bilinear_backward_ascend_grid(
+                    n * c * triton.cdiv(oh, rows), grad_output.device
+                )
+                _upsample_bilinear2d_backward_ascend_down2[grid](
                     grad_output,
                     grad_input,
                     n * c,
@@ -1326,16 +1348,18 @@ def upsample_bilinear2d_backward(
             fractional = ih < oh and iw < ow and 0.5 <= sh <= 0.75 and 0.5 <= sw <= 0.75
             if (
                 (double or fractional)
+                and (align_corners or (scales_h is None and scales_w is None))
                 and n * c * ih * iw >= 4096
                 and max(oh, ow) <= 256
                 and min(ih, iw) >= 24
             ):
-                rows = 4
+                rows = 8 if double and _CANN_VERSION == "9.2.1" else 4
                 taps_h, taps_w = (5, 5) if double else (kh, kw)
                 patch_rows = min(oh, math.ceil((rows - 1) / sh) + taps_h + 2)
-                _upsample_bilinear2d_backward_ascend_fused[
-                    (n * c * triton.cdiv(ih, rows),)
-                ](
+                grid = _bilinear_backward_ascend_grid(
+                    n * c * triton.cdiv(ih, rows), grad_output.device
+                )
+                _upsample_bilinear2d_backward_ascend_fused[grid](
                     grad_output,
                     grad_input,
                     n * c,
@@ -1412,7 +1436,7 @@ def upsample_bilinear2d_backward(
             )
             return grad_input
         if (
-            _CANN_VERSION == "9.0.0"
+            ascend_tiled
             and not copy
             and not index64
             and sh > 0
@@ -1506,7 +1530,10 @@ def upsample_bilinear2d_backward(
                         programs = (n if channels_last else n * c) * triton.cdiv(
                             h, rows
                         )
-                        _upsample_bilinear2d_backward_ascend_axis[(programs,)](
+                        grid = _bilinear_backward_ascend_grid(
+                            programs, grad_output.device
+                        )
+                        _upsample_bilinear2d_backward_ascend_axis[grid](
                             source,
                             destination,
                             n,
@@ -1533,7 +1560,7 @@ def upsample_bilinear2d_backward(
                         _bilinear_backward_fill_or_copy(axis_output, grad_input, False)
                     return grad_input
         if (
-            _CANN_VERSION == "9.0.0"
+            ascend_tiled
             and not copy
             and not index64
             and sh > 0
@@ -1569,7 +1596,8 @@ def upsample_bilinear2d_backward(
                         input_size, dtype=grad_input.dtype, device=grad_input.device
                     )
                 programs = n * c * triton.cdiv(ih, rows)
-                _upsample_bilinear2d_backward_ascend_rows[(programs,)](
+                grid = _bilinear_backward_ascend_grid(programs, grad_output.device)
+                _upsample_bilinear2d_backward_ascend_rows[grid](
                     source,
                     destination,
                     n * c,
