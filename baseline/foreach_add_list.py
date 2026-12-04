@@ -102,7 +102,10 @@ def key_shape(binding):
 def config(binding, dtype):
     shape = list(binding["shape"])
     dt = str(dtype)
-    tensors = [{"shape": shape, "dtype": dt} for _ in range(_LIST_LENGTH)]
+    # One entry standing for _LIST_LENGTH identical tensors; see
+    # benchmark/baseline.py::_matches. Spelling all 16 out made the
+    # foreach_* records 42% of the published baseline file.
+    tensors = {"repeat": _LIST_LENGTH, "value": {"shape": shape, "dtype": dt}}
     return {
         "inputs": {"args": [tensors, tensors], "kwargs": {}},
         "outputs": {"out": tensors},
