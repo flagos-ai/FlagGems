@@ -180,8 +180,11 @@ def _cat_run_kernel(
 ):
     if out.numel() == 0:
         return
-    if not out.is_contiguous() or any(
-        not t.is_contiguous() or t.dtype != out.dtype for t in A
+    # The Ascend compiler cannot select between distinct input pointers.
+    if (
+        out.device.type == "npu"
+        or not out.is_contiguous()
+        or any(not t.is_contiguous() or t.dtype != out.dtype for t in A)
     ):
         offset = 0
         for tensor in A:

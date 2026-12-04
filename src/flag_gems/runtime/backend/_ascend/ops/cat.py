@@ -155,7 +155,6 @@ def cat(
 ):
     if any(
         t.ndim == 0
-        or t.numel() == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
         or t.dtype != A[0].dtype
@@ -195,7 +194,6 @@ def cat_out(
 ):
     if not out.is_contiguous() or any(
         t.ndim == 0
-        or t.numel() == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
         or t.dtype != A[0].dtype
