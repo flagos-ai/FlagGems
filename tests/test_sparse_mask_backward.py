@@ -49,6 +49,28 @@ def test_sparse_mask_backward(dtype):
 
 
 @pytest.mark.sparse_mask_backward
+def test_sparse_mask_backward_non_contiguous(dtype=torch.float64):
+    # Non-contiguous (transposed) dense input must produce the same gradients
+    # as its contiguous counterpart.
+    inp = torch.randn((4, 4), dtype=dtype, device=flag_gems.device).requires_grad_()
+    inp_nc = inp.t().requires_grad_()  # (4, 4) non-contiguous
+    mask = torch.eye(4, dtype=dtype, device=flag_gems.device).to_sparse()
+
+    ref_inp = utils.to_reference(inp_nc.contiguous(), True)
+    ref_out = torch.ops.aten.sparse_mask(ref_inp, mask)
+    res_out = flag_gems.sparse_mask(inp_nc, mask)
+    utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense())
+
+    out_grad = torch.randn_like(ref_out.to_dense())
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_in_grad = torch.autograd.grad(ref_out.to_dense(), ref_inp, ref_grad)[0]
+    res_in_grad = torch.autograd.grad(res_out.to_dense(), inp_nc, out_grad)[0]
+
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.sparse_mask_backward
 def test_sparse_mask_backward_needs_input_grad(dtype=torch.float32):
     inp = torch.randn((4, 4), dtype=dtype, device=flag_gems.device).requires_grad_()
     mask = torch.eye(4, dtype=dtype, device=flag_gems.device).to_sparse()
