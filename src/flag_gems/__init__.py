@@ -1648,7 +1648,15 @@ _FULL_CONFIG = (
     ("softshrink_backward", softshrink_backward),
     ("sort", sort),
     ("sort.stable", sort_stable),
-    ("sparse_sampled_addmm", sparse_sampled_addmm, None, (SPARSE_CSR_DISPATCH_KEY,)),
+    (
+        "sparse_sampled_addmm",
+        sparse_sampled_addmm,
+        None,
+        (
+            SPARSE_CSR_DISPATCH_KEY,
+            (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ),
+    ),
     (
         "sparse_sampled_addmm.out",
         sparse_sampled_addmm_out,

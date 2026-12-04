@@ -163,3 +163,29 @@ def test_sparse_sampled_addmm_out(monkeypatch):
     )
 
     bench.run()
+
+
+def sampled_addmm_backward_input_fn(shape, dtype, device):
+    s = torch.eye(shape[0], dtype=dtype, device=device).to_sparse_csr()
+    mat1 = torch.randn(shape, dtype=dtype, device=device)
+    mat2 = torch.randn(shape, dtype=dtype, device=device)
+    yield s, mat1, mat2
+
+
+@pytest.mark.sparse_sampled_addmm_backward
+def test_sparse_sampled_addmm_backward():
+    def torch_op(s, mat1, mat2):
+        return torch.sparse.sampled_addmm(s, mat1, mat2).to_dense()
+
+    def gems_op(s, mat1, mat2):
+        return flag_gems.sparse_sampled_addmm(s, mat1, mat2).to_dense()
+
+    bench = base.GenericBenchmark(
+        input_fn=sampled_addmm_backward_input_fn,
+        op_name="sparse_sampled_addmm_backward",
+        torch_op=torch_op,
+        gems_op=gems_op,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

@@ -17573,6 +17573,19 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: sparse_sampled_addmm_backward
+  description: Backward of sparse_sampled_addmm through autograd; the sparse input's
+    values receive beta * grad_output.values() and the dense mat1/mat2 receive
+    alpha * (grad_output masked to the input sparsity) @ other.T, matching ATen.
+  for:
+  - sparse_sampled_addmm_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: sparse_sampled_addmm_out
   description: 'A variant of sparse_sampled_addmm that assigns the result to the provided
     sparse CSR out tensor.
