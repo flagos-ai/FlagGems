@@ -17,6 +17,7 @@ import logging
 
 import torch
 
+import flag_gems
 from flag_gems.ops.max_pool3d_with_indices import max_pool3d_with_indices
 from flag_gems.ops.max_pool3d_with_indices_backward import (
     max_pool3d_with_indices_backward,
@@ -95,7 +96,10 @@ class _MaxPool3DFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         input, indices = ctx.saved_tensors
         kernel_size, stride, padding, dilation, ceil_mode = ctx.pool_params
-        grad_input = max_pool3d_with_indices_backward(
+        backward = max_pool3d_with_indices_backward
+        if input.device.type == "npu":
+            backward = flag_gems.max_pool3d_with_indices_backward
+        grad_input = backward(
             grad_output,
             input,
             kernel_size,
