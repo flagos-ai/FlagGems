@@ -54,6 +54,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -192,6 +193,14 @@ def _sspm_emit(
 def _sparse_sparse_matmul(self, other):
     logger.debug("GEMS _SPARSE_SPARSE_MATMUL")
 
+    if torch.is_grad_enabled() and (
+        (self.requires_grad and self.is_sparse)
+        or (other.requires_grad and other.is_sparse)
+    ):
+        # Only attach the custom node when a gradient is actually requested:
+        # the eager path below stays allocation-identical for inference.
+        return _SparseSparseMatmulFunction.apply(self, other)
+
     if not self.is_sparse or not other.is_sparse:
         raise RuntimeError(
             "_sparse_sparse_matmul: expected sparse tensors for both operands"
@@ -311,3 +320,145 @@ def _sparse_sparse_matmul_out(self, other, *, out):
             f"got {tuple(out.shape)}"
         )
     return out.copy_(result)
+
+
+# ---------------------------------------------------------------------------
+# Backward: ``aten::_sparse_sparse_matmul`` autograd
+# ---------------------------------------------------------------------------
+#
+# There is no ``aten::_sparse_sparse_matmul_backward`` schema.  PyTorch derives
+# the gradient in ``torch/csrc/autograd/FunctionsManual.cpp``
+# (``sparse_sparse_matmul_backward``), which for each requested operand does one
+# SpGEMM against the transposed other operand and then projects the product
+# back onto the saved operand's stored support:
+#
+#     a_grad = sparse_mask_like_grad(a, spgemm(grad, b.t()), False)
+#     b_grad = sparse_mask_like_grad(b, spgemm(a.t(), grad), False)
+#
+# ``sparse_mask_like_grad`` is *not* a single operation: it picks between
+# ``_sparse_mask_projection(gx, x)`` (result keeps the product's stored entries,
+# zeroing the values whose coordinate ``x`` lacks) and ``gx.sparse_mask(x)``
+# (result keeps ``x``'s stored entries) by comparing ``_nnz()``, because the two
+# searches have different costs.  The two not only differ in cost but produce
+# different stored supports, so the choice below follows ATen branch for branch.
+# Both kernels already exist in this package; the backward reuses them instead
+# of duplicating the intersection logic.
+
+
+@libentry()
+@triton.jit
+def _mask_coalesced_2d(
+    X,
+    G,
+    V,
+    OUT,
+    NX: tl.constexpr,
+    NG: tl.constexpr,
+    XS0: tl.constexpr,
+    XS1: tl.constexpr,
+    GS0: tl.constexpr,
+    GS1: tl.constexpr,
+    VS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < NX
+    row = tl.load(X + i * XS1, mask=valid, other=0)
+    col = tl.load(X + XS0 + i * XS1, mask=valid, other=0)
+    lo = tl.full((BLOCK,), 0, tl.int64)
+    hi = tl.full((BLOCK,), NG, tl.int64)
+    while tl.sum(tl.cast(valid & (lo < hi), tl.int32), 0) > 0:
+        active = valid & (lo < hi)
+        mid = (lo + hi) // 2
+        r = tl.load(G + mid * GS1, mask=active, other=0)
+        c = tl.load(G + GS0 + mid * GS1, mask=active, other=0)
+        less = (r < row) | ((r == row) & (c < col))
+        lo = tl.where(active & less, mid + 1, lo)
+        hi = tl.where(active & ~less, mid, hi)
+    match = valid & (lo < NG)
+    r = tl.load(G + lo * GS1, mask=match, other=-1)
+    c = tl.load(G + GS0 + lo * GS1, mask=match, other=-1)
+    value = tl.load(V + lo * VS, mask=match & (r == row) & (c == col), other=0)
+    tl.store(OUT + i, value, mask=valid)
+
+
+def _mask_coalesced_fast(x, gx):
+    nnz = x._nnz()
+    values = torch.empty(nnz, dtype=gx.dtype, device=gx.device)
+    if nnz:
+        xi, gi, gv = x._indices(), gx._indices(), gx._values()
+        with torch_device_fn.device(x.device):
+            _mask_coalesced_2d[(triton.cdiv(nnz, 128),)](
+                xi,
+                gi,
+                gv,
+                values,
+                nnz,
+                gx._nnz(),
+                *xi.stride(),
+                *gi.stride(),
+                gv.stride(0),
+                128,
+            )
+    # COO construction only attaches the existing index and value buffers;
+    # all numerical work above is performed by the Triton kernel.
+    return torch.sparse_coo_tensor(  # allow-torch-compute
+        x._indices(), values, x.shape, device=x.device, is_coalesced=True
+    )
+
+
+def _mask_like_grad(x, gx):
+    """Mirror ATen ``sparse_mask_like_grad(x, gx, accumulate_matches=False)``."""
+    from flag_gems.ops._sparse_mask_projection import _sparse_mask_projection
+    from flag_gems.ops.sparse_mask import sparse_mask
+
+    if x.is_coalesced() and gx.is_coalesced():
+        if x._nnz() >= gx._nnz():
+            return _sparse_mask_projection(gx, x, False)
+        if x.device.type == "cuda" and x.sparse_dim() == 2 and x.dense_dim() == 0:
+            return _mask_coalesced_fast(x, gx)
+        return sparse_mask(gx, x)
+    if x.is_coalesced():
+        return sparse_mask(gx, x)
+    if gx.is_coalesced():
+        return _sparse_mask_projection(gx, x, False)
+    if x._nnz() >= gx._nnz():
+        return _sparse_mask_projection(gx.coalesce(), x, False)
+    return sparse_mask(gx, x.coalesce())
+
+
+class _SparseSparseMatmulFunction(torch.autograd.Function):
+    """First-order autograd entry for ``_sparse_sparse_matmul``.
+
+    ``_sparse_sparse_matmul`` is a pure function of its two operands, so the
+    saved tensors are reused for both gradient orders.  ATen itself cannot
+    differentiate the result twice, and this wrapper keeps the same first-order
+    contract rather than inventing a second-order one.
+    """
+
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        return _sparse_sparse_matmul(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self, other = ctx.saved_tensors
+        return sparse_sparse_matmul_backward(
+            grad_output, self, other, ctx.needs_input_grad
+        )
+
+
+def sparse_sparse_matmul_backward(
+    grad_output, self, other, needs_input_grad=(True, True)
+):
+    """Return first-order sparse gradients on the two input supports."""
+    needs_self, needs_other = needs_input_grad
+    grad_self = grad_other = None
+    if needs_self:
+        grad_self = _mask_like_grad(self, _sparse_sparse_matmul(grad_output, other.t()))
+    if needs_other:
+        grad_other = _mask_like_grad(
+            other, _sparse_sparse_matmul(self.t(), grad_output)
+        )
+    return grad_self, grad_other
