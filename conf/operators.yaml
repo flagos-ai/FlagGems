@@ -11341,6 +11341,18 @@ ops:
   - Tensor
   stages:
   - stable: '3.0'
+- id: index_put_backward
+  description: Backward of index_put. Gathers the output gradient at the indices as the values
+    gradient; without accumulation the input gradient zeroes the assigned positions.
+  for:
+  - index_put
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.4'
 - id: index_put_impl_
   description: An internal C++ function that handles the heavy lifting for placing
     values into a tensor at specific indices.
