@@ -28,7 +28,8 @@ def _cdist_backward_w_kernel(
 
     g = tl.load(grad_ptr + base + off, mask=mask, other=0.0).to(tl.float32)
     c = tl.load(cdist_ptr + base + off, mask=mask, other=1.0).to(tl.float32)
-    w = g / (c + 1e-12)
+    safe_c = tl.where(c == 0.0, 1.0, c)
+    w = tl.where(c == 0.0, 0.0, g / safe_c)
 
     tl.store(w_ptr + base + off, w, mask=mask)
     s = tl.sum(w, axis=0)
@@ -104,6 +105,7 @@ def _cdist_backward_serial_kernel(
     n2,
     dim,
     BLOCK_DIM: tl.constexpr,
+    P: tl.constexpr,
 ):
     pid_b = tl.program_id(0)
     pid_n1 = tl.program_id(1)
@@ -120,14 +122,34 @@ def _cdist_backward_serial_kernel(
     grad_base = pid_b * n1 * n2 + pid_n1 * n2
     x2_base = pid_b * n2 * dim
 
-    eps = 1e-12
     for j in range(0, n2):
         gj = tl.load(grad_ptr + grad_base + j).to(tl.float32)
         cj = tl.load(cdist_ptr + grad_base + j).to(tl.float32)
         x2j = tl.load(
             x2_ptr + x2_base + j * dim + off_dim, mask=mask_dim, other=0.0
         ).to(tl.float32)
-        grad_x1_acc += gj * (x1 - x2j) / (cj + eps)
+        diff = x1 - x2j
+        absolute = tl.abs(diff)
+        sign = tl.where(diff > 0.0, 1.0, tl.where(diff < 0.0, -1.0, 0.0))
+        zero = (absolute == 0.0) | (cj == 0.0)
+        safe_c = tl.where(cj == 0.0, 1.0, cj)
+        if P == 0.0:
+            contribution = tl.full((BLOCK_DIM,), 0.0, tl.float32)
+        elif P == 1.0:
+            contribution = gj * sign
+        elif P == 2.0:
+            contribution = gj * diff / safe_c
+        elif P == float("inf"):
+            contribution = tl.where(absolute == cj, gj * sign, 0.0)
+        else:
+            safe_abs = tl.where(zero, 1.0, absolute)
+            contribution = (
+                gj
+                * sign
+                * tl.exp((P - 1.0) * tl.log(safe_abs))
+                / tl.exp((P - 1.0) * tl.log(safe_c))
+            )
+        grad_x1_acc += tl.where(zero, 0.0, contribution)
 
     tl.store(grad_x1_ptr + x1_offset, grad_x1_acc, mask=mask_dim)
 
@@ -157,7 +179,7 @@ def _cdist_backward(grad, x1, x2, p, cdist):
         grad_x1_fp32 = torch.empty_like(x1)
 
     with torch_device_fn.device(x1.device):
-        if n2 <= _BN2:
+        if p == 2.0 and n2 <= _BN2:
             w = torch.empty(batch_size, n1, n2, dtype=torch.float32, device=x1.device)
             s = torch.empty(batch_size, n1, dtype=torch.float32, device=x1.device)
             _cdist_backward_w_kernel[(batch_size, n1)](
@@ -189,6 +211,7 @@ def _cdist_backward(grad, x1, x2, p, cdist):
                 n2,
                 dim,
                 BLOCK_DIM=_BK,
+                P=float(p),
             )
 
     if x1.dtype in (torch.float16, torch.bfloat16):

@@ -93,12 +93,15 @@ tests/test_fft.py  # input must be on CUDA
 tests/test__linalg_det.py  # Torch not compiled with CUDA enabled
 tests/test_nested_to_padded_tensor.py  # aten::to_padded_tensor not on NestedTensornpu
 tests/test_nested_from_padded_and_nested_example.py  # aten::_nested_from_padded_and_nested_example not on NestedTensornpu
+tests/test_nested_tensor_storage_offsets.py  # aten::_nested_tensor_storage_offsets not on NestedTensornpu backend
 tests/test_dequantize.py  # aten::empty_quantized not on Quantizednpu
 tests/test_empty_per_channel_affine_quantized.py  # aten::_empty_per_channel_affine_quantized not on Quantizednpu
 tests/test_fused_marlin_moe.py  # Torch not compiled with CUDA enabled
 tests/test_concat_and_cache_mla.py  # Torch not compiled with CUDA enabled
 tests/test_slice_copy.py  # aten::_copy_from not on CPU
 tests/test_cudnn_rnn_flatten_weight.py  # aten::_cudnn_rnn_flatten_weight not on CPU
+tests/test__sparse_semi_structured_apply_dense.py  # aten::_sparse_semi_structured_apply_dense CUDA-only; not on CPU reference either
+tests/test_diag_embed_backward.py  # NPU 507035: AclrtSynchronizeStreamWithTimeout stream sync error
 
 # --- BF16 accuracy / deeper kernel bugs ---
 tests/test_addcmul.py  # expected dtype Float but got dtype BFloat16
