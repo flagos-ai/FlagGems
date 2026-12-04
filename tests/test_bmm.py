@@ -280,16 +280,16 @@ def test_bmm_out_empty_dimensions(batch, M, N, K, dtype, strided):
 @pytest.mark.bmm_out
 @pytest.mark.parametrize("use_out", [False, True])
 @pytest.mark.parametrize(
-    "a_shape, b_shape, message",
+    "a_shape, b_shape",
     [
-        ((0, 0, 4), (2, 4, 5), "Batch dim mismatch"),
-        ((2, 0, 4), (2, 3, 5), "K dim mismatch"),
+        ((0, 0, 4), (2, 4, 5)),
+        ((2, 0, 4), (2, 3, 5)),
     ],
 )
-def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out):
+def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, use_out):
     mat1 = torch.empty(a_shape, device=flag_gems.device)
     mat2 = torch.empty(b_shape, device=flag_gems.device)
-    with pytest.raises(AssertionError, match=message):
+    with pytest.raises(RuntimeError, match="incompatible matrix dimensions"):
         if use_out:
             out = torch.empty(
                 (a_shape[0], a_shape[1], b_shape[2]), device=flag_gems.device
