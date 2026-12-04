@@ -56,6 +56,30 @@ def test_take_backward(input_shape, index_shape, dtype):
 
 
 @pytest.mark.take_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_take_backward_non_contiguous(dtype):
+    # Non-contiguous (transposed) input must produce the same gradients as its
+    # contiguous counterpart: take flattens in row-major order, so the
+    # transposed view is materialized first.
+    inp = torch.randn((5, 4), dtype=dtype, device=flag_gems.device).requires_grad_()
+    inp_nc = inp.t().requires_grad_()  # (4, 5) non-contiguous
+    index = torch.randint(0, 20, (6,), device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp_nc.contiguous(), True)
+    ref_out = torch.take(ref_inp, index)
+    res_out = flag_gems.take(inp_nc, index)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
+    res_in_grad = torch.autograd.grad(res_out, inp_nc, out_grad)[0]
+
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.take_backward
 def test_take_backward_repeated_indices(dtype=torch.float32):
     # Repeated indices scatter-add: the gradient accumulates at the position.
     inp = torch.randn((4,), dtype=dtype, device=flag_gems.device).requires_grad_()
