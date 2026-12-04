@@ -24,6 +24,7 @@ from .convolution_double_backward import _convolution_double_backward
 from .cross_attention import cross_attention
 from .cumprod_backward import cumprod_backward
 from .dequantize import dequantize
+from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .exponential_ import exponential_
@@ -294,6 +295,8 @@ __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_conv_depthwise2d",
     "_convolution_double_backward",
+    "_embedding_bag",
+    "_embedding_bag_forward_only",
     "_nested_view_from_buffer_copy",
     "_scaled_dot_product_attention_math_for_mps",
     "_thnn_fused_lstm_cell_backward_impl",
