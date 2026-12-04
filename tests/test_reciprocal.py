@@ -20,6 +20,33 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+@pytest.fixture
+def registered_reciprocal():
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=library, include=["reciprocal"])
+        yield
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.reciprocal
+def test_reciprocal_dispatch_and_autograd(caplog, registered_reciprocal):
+    """Register the device kernel and the separate Autograd fallthrough pair."""
+    reference = torch.tensor([-2.0, -0.5, 0.5, 2.0], requires_grad=True)
+    expected = torch.reciprocal(reference)
+    expected.sum().backward()
+    inp = reference.detach().to(flag_gems.device).requires_grad_()
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.reciprocal)):
+        result = torch.reciprocal(inp)
+    assert "GEMS RECIPROCAL" in caplog.text
+    result.sum().backward()
+    torch.testing.assert_close(result.cpu(), expected.detach())
+    torch.testing.assert_close(inp.grad.cpu(), reference.grad)
+
+
 @pytest.mark.reciprocal
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
