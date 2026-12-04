@@ -134,7 +134,7 @@ enflame-tops1106 = [
     "flash-attn==2.7.2+torch.2.11.0.gcu.3.8.20260706",
     "tops-extension==3.6.20260529+torch.2.11.0",
     "topstx==1.10.6",
-    "flagtree==0.7.0+enflame3.6",
+    "flagtree==0.7.1+enflame3.6",
 ]
 
 enflame-tops1910 = [
@@ -165,19 +165,23 @@ kunlunxin-xre5371 = [
     "apex==0.1",
     "benchflow==1.0.0",
     "colorama==0.4.6",
-    "flash_attn==2.4.2+7e2dd4d",
+    "flagcx==0.14.1+xre5.37.1",
+    "flash_attn==2.4.2+2b2086c",
     "hydrax==0.1.0",
     "hyperparameter==0.5.6",
+    "numpy==1.26.4",
+    "proteus==0.1.0",
     "psutil==6.1.0",
     "regex==2026.4.4",
     "torch==2.9.0+cu129",
     "torchaudio==2.9.0+cu129",
     "torchvision==0.24.0+cu129",
     "torch_plugin==0.1.0",
-    "torch_xray==2.0.4",
-    "xformers==0.0.29+1e7a8ec.d20260114",
+    "torch_xray==2.0.7",
+    "xflashinfer_ops==0.2.669+463a571c",
+    "xformers==0.0.29+f02edb4.d20260401",
     "xmlir==1.0.0.1",
-    "flagtree==0.7.1a1+xpu3.6",
+    "flagtree==0.7.1+xpu3.6",
 ]
 
 metax-maca3720 = [
