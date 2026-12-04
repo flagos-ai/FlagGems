@@ -50,7 +50,28 @@ def test_tanh_(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_tanh_backward(shape, dtype):
-    res_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.tanh(ref_inp)
+    res_out = flag_gems.tanh(inp)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
+    res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
+
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.tanh_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_tanh_backward_standalone_op(dtype):
+    # The standalone tanh_backward(grad_output, output) kernel: compare directly
+    # against the ATen op.
+    res_out = torch.randn((5, 7), dtype=dtype, device=flag_gems.device)
     res_grad = torch.randn_like(res_out)
 
     ref_out = utils.to_reference(res_out, True)
