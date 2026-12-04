@@ -1036,6 +1036,7 @@ from .cast_Char import cast_Char
 from .cast_Double import cast_Double
 from .cast_Float import cast_Float
 from .cast_Half import cast_Half
+from .cast_Int import cast_Int
 from .cast_Long import cast_Long
 from .cast_Short import cast_Short
 from .ccol_indices import ccol_indices
@@ -2278,6 +2279,7 @@ __all__ = [
     "cast_Double",
     "cast_Float",
     "cast_Half",
+    "cast_Int",
     "cast_Long",
     "cast_Short",
     "cat",

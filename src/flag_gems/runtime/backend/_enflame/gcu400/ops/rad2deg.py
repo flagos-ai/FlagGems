@@ -49,11 +49,11 @@ def rad2deg_flat_kernel(x_ptr, out_ptr, N_total, BLOCK: tl.constexpr):
         tl.store(out_ptr + off, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def rad2deg_func(x):
     # 180.0 / pi
-    return (x.to(tl.float32) * 57.29577951308232).to(x.dtype)
+    return x.to(tl.float32) * 57.29577951308232
 
 
 def _choose_block(N_total, itemsize):
@@ -107,7 +107,11 @@ def rad2deg(A):
     logger.debug("GEMS_ENFLAME RAD2DEG")
     if not A.is_contiguous():
         return rad2deg_func(A)
-    out = torch.empty_like(A)
+    # ATen promotes integral (and bool) inputs to the default floating dtype
+    # (float32); the flat kernel already computes fp32 lanes, so allocate the
+    # output with the promoted dtype instead of the input dtype.
+    out_dtype = A.dtype if A.dtype.is_floating_point else torch.float32
+    out = torch.empty_like(A, dtype=out_dtype)
     if out.numel() == 0:
         return out
     _launch_flat(A, out)
