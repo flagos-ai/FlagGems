@@ -17541,6 +17541,31 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: sparse_compressed_tensor
+  description: Constructs a sparse CSR/CSC/BSR tensor from compressed indices,
+    plain indices, values and size.
+  for:
+  - sparse_compressed_tensor
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
+- id: sparse_compressed_tensor_backward
+  description: Backward of sparse_compressed_tensor through autograd; the values
+    tensor receives the gradient of the output's values and the integer index
+    tensors are non-differentiable, matching ATen.
+  for:
+  - sparse_compressed_tensor_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: sparse_mla_fwd_interface
   description: 'A generic interface for sparse MLA (Multi-head Latent Attention) for
     DeepSeek v3/v3.2.
