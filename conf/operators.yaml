@@ -11292,7 +11292,6 @@ ops:
 - id: index_copy_backward
   description: Backward of index_copy. Scatters the source gradient back to the indexed positions and
     zeroes the input gradient there.
-  
   for:
   - index_copy
   labels:
