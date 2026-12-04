@@ -1,0 +1,7 @@
+#include <pybind11/pybind11.h>
+#include <stdexcept>
+namespace py = pybind11;
+
+void iluvatar_addmm(py::object bias, py::object a, py::object b, py::object out) {
+    throw std::runtime_error("Iluvatar addmm kernel not implemented yet");
+}
