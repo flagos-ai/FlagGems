@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -46,6 +48,10 @@ def embedding_backward_input_fn(shape, dtype, device):
         input = forward_args[0]["input"]
         weight = forward_args[0]["weight"]
 
+        if flag_gems.vendor_name == "enflame":
+            # The aten baseline only accepts int32 indices; the gathered gradient
+            # does not depend on the index dtype.
+            input = input.to(torch.int32)
         weight.requires_grad_(True)
         # import pudb; pudb.set_trace()
         # output = torch.nn.functional.embedding(input, weight)

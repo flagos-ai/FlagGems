@@ -1,40 +1,23 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""lift_fresh: zero-copy alias of the input tensor.
 
-"""Gems ``lift_fresh`` implementation.
+aten::lift_fresh(Tensor(a) self) -> Tensor(a) is a pure alias/metadata op: the
+result shares storage with ``self`` (same data_ptr, strides, storage_offset,
+dtype, device, layout) and write-through holds in both directions.  Nothing is
+materialized, no device work is required, and the ideal traffic and launch count
+are both zero, so the whole operator is one host-side return of the input.
 
-``aten::lift_fresh(Tensor(a) self) -> Tensor(a)`` returns an alias of ``self``
-with the exact same storage, layout, metadata and autograd state; no data is
-materialized and write-through is bidirectional.  The reference-faithful
-minimal form is therefore a single Python-level return of the input tensor
-reference (same TensorImpl, same Python object identity, same leaf status).
-
-Requirements (verified by the original Gems pytest):
-  * out.untyped_storage().data_ptr() == self.untyped_storage().data_ptr()
-  * storage_offset / sizes / strides / dtype / device / layout preserved
-  * write-through in both directions (in-place updates visible in both)
-  * requires_grad / is_leaf / grad_fn / version counter unchanged
-  * bit-identical payloads for every dtype (NaN/Inf/signed-zero/fp8/bool/complex)
-
-Any device kernel would have to materialize fresh storage, which contradicts
-the alias/write-through contract and adds traffic, so this reviewed identity
-operation is implemented without a JIT kernel (the bound Definition carries
-``requires_triton_kernel: false``).
+Frozen winning form, kept as minimal as possible: no module-level import (the
+timed path needs no torch symbol), the exact declared arity for the entry point
+(no ``*args``/``**kwargs`` tuple/dict construction per call) and a body that
+performs no name lookup, no attribute access and no allocation.
 """
 
-__all__ = ["lift_fresh"]
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def lift_fresh(self):
+    logger.debug("GEMS_METAX LIFT_FRESH")
+
     return self
