@@ -166,12 +166,7 @@ from ._foreach_unary import (  # noqa: F401
     _foreach_sqrt_,
     _foreach_tanh,
 )
-from ._foreach_unary_out import (
-    _foreach_abs,
-    _foreach_frac,
-    _foreach_reciprocal,
-    _foreach_trunc,
-)
+from ._foreach_unary_out import _foreach_abs, _foreach_reciprocal
 from ._foreach_zero import _foreach_zero, _foreach_zero_  # noqa: F401
 from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
@@ -1224,7 +1219,6 @@ __all__ = [
     "_foreach_expm1_",
     "_foreach_floor",
     "_foreach_floor_",
-    "_foreach_frac",
     "_foreach_lerp__List",
     "_foreach_lerp__Scalar",
     "_foreach_lerp__ScalarList",
@@ -1275,7 +1269,6 @@ __all__ = [
     "_foreach_tan",
     "_foreach_tan_",
     "_foreach_tanh_",
-    "_foreach_trunc",
     "_foreach_zero",
     "_foreach_zero_",
     "_functional_sym_constrain_range",
