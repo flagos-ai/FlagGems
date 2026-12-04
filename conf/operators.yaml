@@ -19287,6 +19287,17 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '4.1'
+- id: tan_backward
+  description: Backward of tan through autograd; d/dx tan(x) = grad * (1 + tan(x)^2).
+  for:
+  - tan_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.4'
 - id: tanh
   description: Returns a new tensor with the hyperbolic tangent of the elements of
     `input`.
