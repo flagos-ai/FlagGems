@@ -377,3 +377,19 @@ def test_argsort_large_tiled_launch_boundary(shape, dtype):
     expected = torch.argsort(inp.cpu(), dim=-1, stable=True)
     actual = flag_gems.argsort(inp, dim=-1)
     utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.argsort
+@pytest.mark.parametrize("n", [1025, 2049, 4097])
+@pytest.mark.parametrize("dtype", [torch.int16, torch.float32, torch.int64])
+def test_argsort_merge_buffer_parity(n, dtype):
+    # Non-last-axis writes expose any overlap with the final pass input.
+    host = torch.arange(n * 3, dtype=torch.int64).reshape(n, 3).flip(0)
+    if dtype == torch.int64:
+        host += 2**48
+    host = host.to(dtype)
+    inp = host.to(flag_gems.device)
+    expected = torch.argsort(host, dim=0, descending=True)
+    with flag_gems.use_gems(include=["argsort"]):
+        actual = torch.argsort(inp, dim=0, descending=True)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
