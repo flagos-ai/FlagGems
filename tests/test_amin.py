@@ -221,6 +221,21 @@ def test_amin_backward_ties(dtype):
 
 
 @pytest.mark.amin_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_amin_backward_zero_minimum_with_tail(dtype):
+    """Masked reduction lanes must not count as extra zero-valued minima."""
+    inp = torch.tensor([0.0, 1.0, 2.0], dtype=dtype, device=flag_gems.device)
+    grad = torch.ones((), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
+    expected = torch.autograd.grad(
+        torch.amin(ref_inp, dim=0), ref_inp, utils.to_reference(grad, False)
+    )[0]
+    output = flag_gems.amin(inp, dim=0)
+    result = flag_gems.amin_backward(grad, inp, output, dim=0)
+    utils.gems_assert_close(result, expected, dtype)
+
+
+@pytest.mark.amin_backward
 def test_amin_backward_registered_dispatch():
     dtype = utils.FLOAT_DTYPES[0]
     inp = torch.randn(
