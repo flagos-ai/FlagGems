@@ -384,6 +384,7 @@ from .pow import (
 from .prod import prod, prod_dim
 from .rad2deg_ import rad2deg_
 from .randperm import randperm
+from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out
 from .relu6_ import relu6_
 from .renorm import renorm
 from .renorm_ import renorm_
@@ -900,6 +901,8 @@ __all__ = [
     "prod_dim",
     "rad2deg_",
     "randperm",
+    "reflection_pad3d",
+    "reflection_pad3d_out",
     "relu6_",
     "renorm",
     "renorm_",
