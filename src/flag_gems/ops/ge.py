@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -28,15 +29,57 @@ def ge_func(x, y):
     return x.to(tl.float32) >= y
 
 
-def ge(A, B):
-    logger.debug("GEMS GE")
-    return ge_func(A, B)
-
-
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ge_func_scalar(x, y):
     return x.to(tl.float32) >= y
+
+
+def _ge_forward(A, B):
+    if isinstance(B, torch.Tensor):
+        return ge_func(A, B)
+    return ge_func_scalar(A, B)
+
+
+class _Ge(torch.autograd.Function):
+    """Comparison produces a bool tensor, which is non-differentiable in ATen.
+
+    The backward therefore contributes zero gradients to both operands, matching
+    the native autograd behavior where comparisons have no derivative.
+    """
+
+    @staticmethod
+    def forward(ctx, A, B, other_is_tensor):
+        ctx.self_shape = A.shape
+        ctx.self_dtype = A.dtype
+        ctx.self_device = A.device
+        ctx.other_is_tensor = other_is_tensor
+        if other_is_tensor:
+            ctx.other_shape = B.shape
+            ctx.other_dtype = B.dtype
+            ctx.other_device = B.device
+        return _ge_forward(A, B)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = torch.zeros(
+                ctx.self_shape, dtype=ctx.self_dtype, device=ctx.self_device
+            )
+        grad_B = None
+        if ctx.other_is_tensor and ctx.needs_input_grad[1]:
+            grad_B = torch.zeros(
+                ctx.other_shape, device=ctx.other_device, dtype=ctx.other_dtype
+            )
+        return grad_A, grad_B, None
+
+
+def ge(A, B):
+    logger.debug("GEMS GE")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Ge.apply(A, B, isinstance(B, torch.Tensor))
+    return _ge_forward(A, B)
 
 
 def ge_scalar(A, B):

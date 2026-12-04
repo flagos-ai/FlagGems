@@ -50,3 +50,20 @@ def test_ge_scalar():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+@pytest.mark.ge_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_ge_backward():
+    # The comparison output is a bool tensor; cast it to float so the harness
+    # can build a floating-point upstream gradient for the timed autograd call.
+    bench = base.BinaryPointwiseBenchmark(
+        op_name="ge_backward",
+        torch_op=lambda x, y: torch.ge(x, y).to(torch.float32),
+        gems_op=lambda x, y: flag_gems.ge(x, y).to(torch.float32),
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()
