@@ -1289,10 +1289,6 @@ def _real_dtype(dtype):
     return dtype
 
 
-def _has_names(inp):
-    return any(name is not None for name in inp.names)
-
-
 def _canonical_dim(ndim, dim):
     lower = -1 if ndim == 0 else -ndim
     upper = 0 if ndim == 0 else ndim - 1
@@ -1759,7 +1755,9 @@ def _std_mean_impl(
         raise RuntimeError(f"{op_name} only support floating point and complex dtypes")
 
     effective_correction = 1.0 if correction is None else float(correction)
-    names = tuple(inp.names) if _has_names(inp) else None
+    names = getattr(inp, "names", None)
+    if names is not None and all(name is None for name in names):
+        names = None
     dims = (
         _normalize_named_dims(inp, dim) if named_dim else _normalize_dims(dim, inp.ndim)
     )

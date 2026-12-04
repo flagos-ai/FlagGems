@@ -111,3 +111,26 @@ def test_var_mean_empty_reduction_rejects_integral_dtype():
     x = torch.empty((0, 3), dtype=torch.int64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="var_mean only support floating point"):
         flag_gems.var_mean(x, [0])
+
+
+@pytest.mark.var_mean
+def test_var_mean_empty_reduction_without_named_tensors(monkeypatch):
+    if flag_gems.var_mean.__module__ != "flag_gems.ops.var_mean":
+        pytest.skip("requires the shared var_mean implementation")
+
+    x = torch.empty((0, 3), dtype=torch.float32, device=flag_gems.device)
+
+    def missing_names(tensor):
+        raise AttributeError("Tensor.names is unavailable")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(torch.Tensor, "names", property(missing_names), raising=False)
+        with pytest.warns(UserWarning, match=r"var_mean\(\): degrees of freedom"):
+            actual = flag_gems.var_mean(x, [0])
+
+    expected = torch.full((3,), float("nan"), dtype=x.dtype)
+    for result in actual:
+        assert result.device == x.device
+        torch.testing.assert_close(
+            result.cpu(), expected, equal_nan=True, atol=0, rtol=0
+        )
