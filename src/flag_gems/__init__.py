@@ -1743,7 +1743,9 @@ _FULL_CONFIG = (
     ("special_zeta.self_scalar_out", special_zeta_scalar_tensor_out),
     ("split_with_sizes", split_with_sizes),
     ("split_with_sizes_copy", split_with_sizes_copy),
-    ("sqrt", sqrt),
+    # Route grad-requiring sqrt calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    ("sqrt", sqrt, None, ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)),
     ("sqrt_", sqrt_),
     ("square", square),
     ("square.out", square_out),

@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -28,8 +29,28 @@ def sqrt_func(x):
     return tl.sqrt(x.to(tl.float32))
 
 
+class _Sqrt(torch.autograd.Function):
+    """sqrt backward: d/dx sqrt(x) = grad / (2 * sqrt(x)), matching ATen exactly
+    (including the inf gradient at x = 0)."""
+
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return sqrt_func(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = 0.5 * grad_output / sqrt_func(A)
+        return (grad_A,)
+
+
 def sqrt(A):
     logger.debug("GEMS SQRT")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Sqrt.apply(A)
     return sqrt_func(A)
 
 
