@@ -73,9 +73,14 @@ def _fmod_impl(A, B, out=None):
     output = pointwise_output((A, B), result, out)
     if isinstance(B, torch.Tensor):
         return fmod_func(A, B, kernel_dtype(result), out0=output)
-    scalar, is_bits = scalar_payload(B, result)
+    # MUSA eager functional FP16 fmod uses FP32 for a Python scalar.
+    # Its in-place path rounds the scalar to FP16 before computing.
+    scalar_dtype = result
+    if out is None and A.device.type == "musa" and result == torch.float16:
+        scalar_dtype = torch.float32
+    scalar, is_bits = scalar_payload(B, scalar_dtype)
     return fmod_func_tensor_scalar(
-        A, scalar, kernel_dtype(result), is_bits, out0=output
+        A, scalar, kernel_dtype(scalar_dtype), is_bits, out0=output
     )
 
 
