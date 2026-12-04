@@ -3,8 +3,10 @@
 This branch follows the FlagGems layout. Operator functions live in
 `src/flag_gems/ops`, backend-specific code in
 `src/flag_gems/runtime/backend`, accuracy tests in `tests`, benchmarks in
-`benchmark`, and paper data tools in `tools`. The demo exercises the
-PointwiseDynamic implementations of add, multiply, GELU, and SiLU.
+`benchmark`, and paper data tools in `tools`. The demo contains the seven selected PointwiseDynamic forward operators
+in the paper: add, multiply, GELU, isclose, isinf, softplus, and binary
+cross entropy with logits. It pins operator sources to FlagGems master
+revision 09eccb25eda1b3426d0e8cca0e56b8b946e1466d.
 
 ## Hardware and compilers
 
@@ -106,132 +108,61 @@ in addition to the usual SDK environment.
 
 ## Reproduce the measurements
 
-Check out the measured revision named in the paper with a clean tracked
-working tree. From the root, give the run ID, a new result root, and optionally
-the path to the Python executable prepared above. Example on H100:
+From a clean Git checkout, run the benchmark for the matching accelerator.
+Select the vendor environment described above. For example, on H100:
 
-```bash
-tools/run_pointwise.sh h100 "$PWD/results/paper" "$(command -v python)"
-```
+    bash tools/run_pointwise.sh h100 "$PWD/results/paper" "$(command -v python)"
 
-Repeat on each machine with its run ID and compiler environment. The script
-captures the device utility output, 19 accuracy tests in JUnit XML, and the
-56-case operator matrix in JSONL. H100 also runs the CUDA Jiterator comparison
-and the nine-case rank and traversal ablation. Save each chip's output
-directory and copy those directories to the same results root on H100. The
-`cache/` directories can be left on the machines. A finalized JSONL starts
-with environment and source metadata and ends with an `end` record. Failed
-cases carry a reason and contribute to the run's nonzero exit status.
+The output directory must be new. The script captures the device report,
+17 layout and accuracy tests, and 76 reference-checked operator/layout
+cases. H100 also records Jiterator for add and the nine-case rank and
+traversal experiment. Each JSONL ends with a count of cases and failures.
+Failed cases carry a reason and do not contribute measurements.
 
-The operator sweep uses square tensors with sides 1024, 2048, 4096, and 8192
-and seed 42. At each size it runs FP16 and FP32 contiguous add, multiply, GELU
-and SiLU, plus both-transposed, one-transposed and row-broadcast add. It checks
-generated outputs against the same device's eager PyTorch operations before
-timing. Speedup is ATen milliseconds divided by PointwiseDynamic milliseconds.
-Effective GB/s is logical bytes divided by event time, including logical reads
-of broadcast elements. Each reported latency is the median of 101 accelerator
-event samples after 25 warmup calls. Inputs and output allocation follow the
-operator's natural interface. For small shapes, eager event time is sensitive
-to host submission.
+The operator matrix uses square sides 1024, 2048, 4096, and 8192. It uses
+FP16 and FP32 except for unweighted, unreduced binary cross entropy with
+logits, which is evaluated in FP32. The FP16 master loss did not pass the
+preliminary accuracy comparison at the ordinary tolerance, so this demo
+exposes only the validated FP32 loss path. It uses the master scalar
+formula with a portable, compensated log1p. The portable isinf predicate
+implements the master check with an absolute value and an infinity
+comparison. The remaining selected operations follow their scalar
+definitions and operator schemas from master or the device-specific
+PointwiseDynamic forwards in the demo.
 
-The rank ablation directly calls the generated wrappers with preallocated
-outputs. It splits the outer dimension of a fixed 4096-by-4096 mixed-layout
-buffer through rank 6. The contiguous reference measures the rank-1 wrapper
-on flat views and the forced rank-2 wrapper. Further cases swap traversal through transposed views or
-allocate column-major output. The JSONL records emitted module line counts,
-hashes, device event time, and median host submission over 31 calls.
+The baseline is the corresponding eager PyTorch call on each device, with
+identical input tensors and output allocation conventions. The isclose
+comparison uses the same default tolerances and NaN-equality flag on both
+paths. This includes matching special values and deliberately nearby
+inputs. Timing uses the median of 101 accelerator events after 25 warmup
+calls. Effective bandwidth is logical bytes per event time, counting
+one byte for Boolean outputs and one logical read per result for the
+broadcast operand. The rank experiment calls generated add wrappers
+with preallocated output and reports host submit time independently.
+It keeps element count and physical strides fixed across the mixed-rank
+sweep, and varies traversal in separate cases.
 
-## Regenerate the paper tables
+## Rebuild the paper data
 
-The branch includes the recorded seven-device inputs under `evidence/`.
-Verify the published data without an accelerator by running the collector on
-that directory.
+The replayable timing, correctness, and provenance inputs are checked in
+under evidence. Only the selected operator matrix and the add layout,
+Jiterator, and rank measurements are included. Run the collector:
 
-```bash
-python tools/collect_pointwise_paper.py evidence --out results/verify-paper
-```
+    python3 tools/collect_pointwise_paper.py evidence --out results/tables
 
-Use the historical FlagGems source revision pinned by the paper. The H100 study
-repository already contains the Git object. A separate full upstream checkout
-containing that revision also works with `--repo`. The packaged repository
-includes the Git object on its `paper-source-audit` ref. This audit scans the shared
-operator definition directories and emits declared policies and backend
-generator evidence. Run the extractor from the demo checkout with the seven
-result directories present.
+The accompanying FlagGems-paper checkout can regenerate its tables and
+figures and build the PDF with pdflatex and BibTeX:
 
-```bash
-python tools/audit_pointwise_source.py --repo /home/hyq/FlagGems \
-  --ref ff7102e53df794a4d3371f48e517151e0c370ae5 \
-  > results/paper/upstream-audit.json
-python tools/collect_pointwise_paper.py results/paper \
-  --out /home/hyq/FlagGems-paper/paper/generated
-cd /home/hyq/FlagGems-paper/paper
-bash build.sh
-```
+    cd ../FlagGems-paper/paper
+    bash build.sh --tables
 
-The extractor checks the common case matrix, source revision, device identity,
-and NVIDIA compiler provenance. It emits the paper macros, policy and
-measurement tables, and a machine-readable data summary. The device support
-table counts passes over all planned tests and cases. Its speedup column is
-the geometric mean over successfully timed cases.
+To verify the upstream source metadata independently, use a checkout of
+the FlagGems upstream repository containing the fixed master commit:
 
-## Revision of the original manuscript
+    mkdir -p results
+    python3 tools/audit_pointwise_source.py --repo /path/to/upstream/FlagGems \
+      --ref 09eccb25eda1b3426d0e8cca0e56b8b946e1466d > results/master-audit.json
+    cmp results/master-audit.json evidence/master-audit.json
 
-The H100 operator-performance table uses the master-derived PointwiseDynamic
-kernels for `isfinite`, `isclose`, and `l1_loss` with no reduction. The
-benchmark compares each to the corresponding PyTorch eager operation. Its
-three matrix sizes and two dtypes are fixed before timing. The paper reports
-the largest size, and the raw data includes the smaller cases at which some
-operators are slower. The kernels are taken from FlagGems master revision
-`09eccb25eda1b3426d0e8cca0e56b8b946e1466d`. The demo supplies a
-portable finite-value predicate for the predicate kernels and retains only
-the elementwise L1 path.
-
-After preparing the device environment above, set its vendor explicitly and
-run the example suite with the same Python interpreter as the layout suite.
-For P800, prepend the documented `-S tools/kunlunxin_python.py` wrapper.
-For H20, use the isolated upstream Triton environment and clear any startup
-script that inserts the image's compiler into `PYTHONPATH`.
-
-```bash
-export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
-export FLAGGEMS_DEVICE_VENDOR=nvidia   # Replace with the target vendor.
-python benchmark/pointwise_examples.py --expect-vendor "$FLAGGEMS_DEVICE_VENDOR" \
-  --output results/revision/h100/examples.jsonl
-```
-
-The archived runs contain 119 passing timings across seven devices out of
-126 planned cases. The H20 FP32 `isclose` case at side 8192 ran out of
-available device memory. The exploratory P800 L1 case yielded no result.
-Use `--operators isfinite isclose` with the P800 wrapper to reproduce the
-12 archived predicate cases. The other five devices completed all 18 cases.
-
-The `cumsum` comparison is a separate master prefix-scan experiment. It loads
-the scan source from the fixed Git object, tests both axes against native ATen,
-and records only correctness-passing cases as timings. A nonzero exit status
-indicates at least one failed scan case. The paper reports the pass count and
-the passing fp32 comparison at side 1024.
-
-```bash
-# On H100, with the same NVIDIA environment.
-python benchmark/cumsum_reference.py --upstream-repo /home/hyq/FlagGems \
-  --output results/revision/h100/cumsum.jsonl
-```
-
-To rebuild the original manuscript's tables from the checked-in evidence:
-
-```bash
-mkdir -p results
-python tools/audit_pointwise_source.py --repo /home/hyq/FlagGems \
-  --ref 09eccb25eda1b3426d0e8cca0e56b8b946e1466d \
-  > results/master-audit.json
-cmp results/master-audit.json evidence/revision/master-audit.json
-python tools/refresh_paper_revision.py evidence --out results/revision-tables
-```
-
-The original layout, Jiterator, and rank experiments remain under the
-per-device evidence directories. The revision's source audit, elementwise
-examples, and scan comparison are under `evidence/revision/`. Table 1 shows
-the master policy declarations at Triton major version 3 and uses the
-recorded add configuration for backends measured in the demo. `C` denotes a
-core-count-dependent limit for an unmeasured backend.
+The correctness and timing records name the exact measured demo commit.
+The release only adds the collector and the evidence to that source.
