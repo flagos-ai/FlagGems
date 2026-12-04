@@ -17,7 +17,9 @@ import logging
 
 import torch
 
+from flag_gems.ops.scatter import scatter
 from flag_gems.ops.topk import topk as gems_topk
+from flag_gems.ops.zeros import zeros
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +54,12 @@ def kthvalue_backward(grad_values, indices, input_size, dim=-1, keepdim=False):
     d = dim % len(input_size)
     idx = indices if keepdim else indices.unsqueeze(d)
     grad = grad_values if keepdim else grad_values.unsqueeze(d)
-    grad_input = torch.zeros(
-        input_size, dtype=grad_values.dtype, device=grad_values.device
+    return scatter(
+        zeros(tuple(input_size), dtype=grad_values.dtype, device=grad_values.device),
+        d,
+        idx,
+        grad,
     )
-    grad_input.scatter_(d, idx, grad)
-    return grad_input
 
 
 def kthvalue(inp, k, dim=-1, keepdim=False):
