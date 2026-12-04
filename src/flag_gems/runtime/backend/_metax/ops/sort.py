@@ -37,7 +37,40 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-METAX_SORT_TUNING = SortTuning()
+METAX_SORT_TUNING = SortTuning(
+    merge_block_64=1024,
+    dense_wide_merge_tile=2048,
+    radix32_block=512,
+    radix32_warps=2,
+    radix32_scatter_warps=4,
+    row_warps_many_narrow=1,
+    row_warps_many_wide=1,
+    row_warps_few_narrow=8,
+)
+
+
+def _row_sort_warps(block, rows, narrow):
+    if block <= 1024 and narrow:
+        return METAX_SORT_TUNING.row_warps_small_narrow
+    if block <= 64:
+        return METAX_SORT_TUNING.row_warps_64
+    if block <= 256:
+        return METAX_SORT_TUNING.row_warps_256
+    if block <= 512:
+        return METAX_SORT_TUNING.row_warps_512
+    if block <= 1024:
+        return METAX_SORT_TUNING.row_warps_1024
+    if rows >= METAX_SORT_TUNING.row_warp_threshold:
+        return (
+            METAX_SORT_TUNING.row_warps_many_narrow
+            if narrow
+            else METAX_SORT_TUNING.row_warps_many_wide
+        )
+    return (
+        METAX_SORT_TUNING.row_warps_few_narrow
+        if narrow
+        else METAX_SORT_TUNING.row_warps_few_wide
+    )
 
 
 @triton.jit
@@ -455,8 +488,8 @@ def sort_radix_scatter_kernel(
 def _sort_radix(x, descending=False):
     n = x.shape[-1]
     m = x.numel() // n
-    block = 512
-    prefix_bins = 16
+    block = METAX_SORT_TUNING.radix32_block
+    prefix_bins = METAX_SORT_TUNING.radix32_prefix_bins
     tiles = triton.cdiv(n, block)
     words = triton.cdiv(m * n, 2) + m * n + 3 * m * tiles * 256
     scratch = torch.empty((words,), device=x.device, dtype=torch.int32)
@@ -466,13 +499,34 @@ def _sort_radix(x, descending=False):
     prefix_grid = (256 // prefix_bins * m,)
     for first in (True, False):
         sort_radix_histogram_kernel[grid](
-            x, scratch, n, m, block, first, descending, num_warps=4
+            x,
+            scratch,
+            n,
+            m,
+            block,
+            first,
+            descending,
+            num_warps=METAX_SORT_TUNING.radix32_warps,
         )
         sort_radix_prefix_kernel[prefix_grid](
-            scratch, n, m, block, prefix_bins, num_warps=4
+            scratch,
+            n,
+            m,
+            block,
+            prefix_bins,
+            num_warps=METAX_SORT_TUNING.radix32_warps,
         )
         sort_radix_scatter_kernel[grid](
-            x, scratch, values, indices, n, m, block, first, descending, num_warps=8
+            x,
+            scratch,
+            values,
+            indices,
+            n,
+            m,
+            block,
+            first,
+            descending,
+            num_warps=METAX_SORT_TUNING.radix32_scatter_warps,
         )
     return values, indices
 
@@ -553,20 +607,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         if n <= 2048 or (n <= 4096 and not packed):
             block = triton.next_power_of_2(n)
             narrow = inp.element_size() <= 2
-            if block <= 1024:
-                warps = METAX_SORT_TUNING.row_warps_1024
-            elif rows >= METAX_SORT_TUNING.row_warp_threshold:
-                warps = (
-                    METAX_SORT_TUNING.row_warps_many_narrow
-                    if narrow
-                    else METAX_SORT_TUNING.row_warps_many_wide
-                )
-            else:
-                warps = (
-                    METAX_SORT_TUNING.row_warps_few_narrow
-                    if narrow
-                    else METAX_SORT_TUNING.row_warps_few_wide
-                )
+            warps = _row_sort_warps(block, rows, narrow)
             grid = lambda meta: (triton.cdiv(rows, meta["ROW_BLOCK"]),)
             sort_rows_kernel[grid](
                 inp,
@@ -645,6 +686,8 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                     if dense_wide and not final
                     else merge_block
                 )
+                if dense_wide and not final:
+                    merge_tile = min(merge_tile, 2 * run)
                 merge_maxnreg = (
                     (
                         METAX_SORT_TUNING.final_maxnreg

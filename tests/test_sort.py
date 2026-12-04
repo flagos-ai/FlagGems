@@ -297,6 +297,74 @@ def test_hygon_radix32_preserves_nan_and_signed_zero(op, descending):
     assert torch.equal(res_index, ref_index)
 
 
+def _make_metax_radix_input():
+    n = 128 * 1024
+    special_bits = torch.tensor(
+        [
+            0,
+            -32768,
+            0x7E01,
+            -510,
+            0x7E03,
+            -508,
+            0,
+            -32768,
+            0x7E05,
+            -506,
+            0,
+            -32768,
+        ],
+        dtype=torch.int16,
+    )
+    positions = torch.tensor(
+        [0, 1, 511, 512, 513, 1023, n // 2, n // 2 + 1, n - 4, n - 3, n - 2, n - 1]
+    )
+    rows = []
+    for row_idx in range(2):
+        finite = torch.linspace(
+            -1000.0 - row_idx, 1000.0 + row_idx, n, dtype=torch.float16
+        )
+        bits = finite.view(torch.int16).clone()
+        bits[positions] = torch.roll(special_bits, row_idx * 3)
+        rows.append(bits.view(torch.float16))
+    return torch.stack(rows).to(flag_gems.device)
+
+
+@pytest.mark.sort
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="Metax Radix path")
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("descending", [False, True])
+def test_metax_radix_preserves_nan_and_signed_zero(op, descending):
+    inp = _make_metax_radix_input()
+    input_bits = inp.view(torch.int16)
+    assert torch.isnan(inp).any()
+    assert (input_bits == 0).any()
+    assert (input_bits == -32768).any()
+
+    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+    res_value, res_index = op(inp, descending=descending)
+
+    assert torch.equal(res_value.view(torch.int16), ref_value.view(torch.int16))
+    assert torch.equal(res_index, ref_index)
+
+
+@pytest.mark.sort
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="Metax dense int64 merge")
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("descending", [False, True])
+def test_metax_dense_int64_merge_large_row_ties(op, descending):
+    n = 8192
+    rows = 1024
+    base = (torch.arange(n, dtype=torch.int32) % 257) - 128
+    inp = base.to(torch.float32).repeat(rows, 1).to(flag_gems.device)
+
+    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+    res_value, res_index = op(inp, descending=descending)
+
+    assert torch.equal(res_value, ref_value)
+    assert torch.equal(res_index, ref_index)
+
+
 @pytest.mark.sort
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon long-wide path")
 @pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
