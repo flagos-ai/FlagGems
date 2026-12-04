@@ -1757,11 +1757,13 @@ _FULL_CONFIG = (
         "std_mean",
         std_mean,
         lambda: torch_has_aten_overload("std_mean", "default"),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "std_mean.correction",
         std_mean_correction,
         lambda: torch_has_aten_overload("std_mean", "correction"),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "std_mean.correction_names",
@@ -1777,6 +1779,7 @@ _FULL_CONFIG = (
         "std_mean.dim",
         std_mean_dim,
         lambda: torch_has_aten_overload("std_mean", "dim"),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "std_mean.names_dim",
