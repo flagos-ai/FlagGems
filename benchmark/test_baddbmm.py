@@ -69,6 +69,7 @@ def baddbmm_input_fn(b, m, n, k, dtype, device, b_column_major):
 def test_baddbmm():
     bench = BaddbmmBenchmark(
         op_name="baddbmm",
+        hygon_native_cache_flush=True,
         input_fn=baddbmm_input_fn,
         torch_op=torch.baddbmm,
         dtypes=consts.FP16_BF16_DTYPES,
