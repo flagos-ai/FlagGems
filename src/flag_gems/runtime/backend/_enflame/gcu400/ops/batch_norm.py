@@ -355,7 +355,7 @@ def batch_norm(
     momentum=0.1,
     eps=1e-05,
 ):
-    logger.debug("GEMS_ENFLAME_GCU400 BATCHNORM_FORWARD")
+    logger.debug("GEMS_ENFLAME BATCHNORM_FORWARD")
 
     input_3d = make_3d_for_bn(input)
 
@@ -403,7 +403,7 @@ def batch_norm_backward(
     eps=1e-05,
     output_mask=None,
 ):
-    logger.debug("GEMS_ENFLAME_GCU400 BATCHNORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD")
     input_3d = make_3d_for_bn(input)
     output_grad_3d = make_3d_for_bn(grad_out)
 
@@ -447,4 +447,195 @@ def batch_norm_backward(
         input_grad.view_as(input),
         weight_grad,
         bias_grad,
+    )
+
+
+@libentry()
+@triton.autotune(
+    configs=runtime.get_tuned_config("batch_norm"),
+    key=["batch_dim", "spatial_dim"],
+)
+@triton.heuristics(runtime.get_heuristic_config("batch_norm"))
+@triton.jit
+def batch_norm_backward_eval_kernel(
+    output_grad_pointer,
+    input_pointer,
+    mean_pointer,
+    var_pointer,
+    weight_pointer,
+    input_grad_pointer,
+    weight_grad_pointer,
+    bias_grad_pointer,
+    batch_dim,
+    spatial_dim,
+    output_grad_batch_stride,
+    output_grad_feat_stride,
+    output_grad_spatial_stride,
+    input_batch_stride,
+    input_feat_stride,
+    input_spatial_stride,
+    input_grad_batch_stride,
+    input_grad_feat_stride,
+    input_grad_spatial_stride,
+    eps,
+    input_grad_mask: tl.constexpr,
+    weight_grad_mask: tl.constexpr,
+    bias_grad_mask: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Inference-mode (train=False) backward of batch normalization.
+
+    The normalisation statistics are the running estimates, so
+
+        inv_std     = rsqrt(var + eps)
+        grad_input  = grad_output * weight * inv_std
+        grad_weight = sum_{B,S} grad_output * (input - mean) * inv_std
+        grad_bias   = sum_{B,S} grad_output
+
+    Everything is accumulated in float32 in one pass over the feature channel,
+    which keeps the kernel free of the float64 partial scratch the generic
+    implementation allocates for wide inputs.
+    """
+    feat_pid = tl.program_id(axis=0)
+
+    mean = tl.load(feat_pid + mean_pointer).to(tl.float32)
+    var = tl.load(feat_pid + var_pointer).to(tl.float32)
+    inv_std = rsqrt(var + eps)
+
+    if weight_pointer:
+        weight = tl.load(feat_pid + weight_pointer).to(tl.float32)
+    else:
+        weight = 1.0
+
+    term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+
+    for m_step in range(0, tl.cdiv(batch_dim, BLOCK_M)):
+        for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
+            batch_offset = m_step * BLOCK_M + tl.arange(0, BLOCK_M)
+            batch_mask = batch_offset < batch_dim
+
+            spatial_offset = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
+            spatial_mask = spatial_offset < spatial_dim
+
+            mask = batch_mask[:, None] & spatial_mask[None, :]
+
+            curr_output_grad = tl.load(
+                output_grad_pointer
+                + output_grad_feat_stride * feat_pid
+                + output_grad_batch_stride * batch_offset[:, None]
+                + output_grad_spatial_stride * spatial_offset[None, :],
+                mask=mask,
+            ).to(tl.float32)
+            curr_input = tl.load(
+                input_pointer
+                + input_feat_stride * feat_pid
+                + input_batch_stride * batch_offset[:, None]
+                + input_spatial_stride * spatial_offset[None, :],
+                mask=mask,
+            ).to(tl.float32)
+
+            curr_pre_lin = (curr_input - mean) * inv_std
+            term1 += curr_pre_lin * curr_output_grad
+            term2 += curr_output_grad
+
+            if input_grad_mask:
+                tl.store(
+                    input_grad_pointer
+                    + input_grad_feat_stride * feat_pid
+                    + input_grad_batch_stride * batch_offset[:, None]
+                    + input_grad_spatial_stride * spatial_offset[None, :],
+                    curr_output_grad * inv_std * weight,
+                    mask=mask,
+                )
+
+    if weight_grad_mask:
+        tl.store(feat_pid + weight_grad_pointer, tl.sum(term1))
+    if bias_grad_mask:
+        tl.store(feat_pid + bias_grad_pointer, tl.sum(term2))
+
+
+def _batch_norm_backward_eval(
+    input: Tensor,
+    input_3d: Tensor,
+    output_grad_3d: Tensor,
+    weight,
+    mean,
+    var,
+    saved_inv_std,
+    output_mask,
+    eps,
+):
+    """Triton backward of the inference-mode (train=False) batch normalization.
+
+    ``mean`` and ``var`` are the running estimates. ``saved_inv_std`` must stay
+    False: this mode has no saved batch statistics, so the inverse standard
+    deviation is always derived from ``var``. All gradients are accumulated in
+    float32, so wide inputs do not need a float64 partial buffer.
+    """
+    logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD_EVAL")
+    assert not saved_inv_std, (
+        "GEMS_ENFLAME inference batch norm has no saved inverse std, "
+        "the running variance must be used instead"
+    )
+
+    n_batch, n_chan, spatial = input_3d.shape
+    dt = input.dtype
+    device = input.device
+    has_w = weight is not None
+    need_gi = bool(output_mask[0])
+    need_gw = has_w and bool(output_mask[1])
+    need_gb = has_w and bool(output_mask[2])
+
+    grad_input = (
+        torch.empty(input_3d.shape, dtype=dt, device=device) if need_gi else None
+    )
+    if n_batch == 0 or spatial == 0:
+        return (
+            None if grad_input is None else grad_input.view_as(input),
+            torch.zeros((n_chan,), dtype=dt, device=device) if need_gw else None,
+            torch.zeros((n_chan,), dtype=dt, device=device) if need_gb else None,
+        )
+
+    grad_weight = torch.empty((n_chan,), dtype=dt, device=device) if need_gw else None
+    grad_bias = torch.empty((n_chan,), dtype=dt, device=device) if need_gb else None
+
+    # The kernel always loads a mean/var pair; fall back to the input storage
+    # when the caller passes no running statistics (the values are then never
+    # used for a meaningful normalisation, matching the ATen train=False path).
+    mean = input if mean is None else mean
+    var = input if var is None else var
+
+    # Pointers for the branches that a constexpr masks out still have to be
+    # valid, so reuse a live allocation instead of passing None.
+    fallback = grad_input if need_gi else output_grad_3d
+    w_out = grad_weight if need_gw else fallback
+    b_out = grad_bias if need_gb else fallback
+
+    with torch_device_fn.device(device):
+        batch_norm_backward_eval_kernel[(n_chan,)](
+            output_grad_3d,
+            input_3d,
+            mean,
+            var,
+            weight,
+            fallback,
+            w_out,
+            b_out,
+            n_batch,
+            spatial,
+            *output_grad_3d.stride(),
+            *input_3d.stride(),
+            *fallback.stride(),
+            eps,
+            need_gi,
+            need_gw,
+            need_gb,
+        )
+
+    return (
+        None if grad_input is None else grad_input.view_as(input),
+        grad_weight,
+        grad_bias,
     )
