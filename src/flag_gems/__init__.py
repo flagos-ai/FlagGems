@@ -2674,7 +2674,9 @@ _FULL_CONFIG = (
     ("sym_size.int", sym_size_int),
     ("t_copy", t_copy),
     ("t_copy.out", t_copy_out),
-    ("take", take),
+    # Route grad-requiring take calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    ("take", take, None, ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)),
     ("take.out", take_out),
     ("take_along_dim", take_along_dim),
     ("take_along_dim.out", take_along_dim_out),

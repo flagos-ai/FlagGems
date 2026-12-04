@@ -23005,6 +23005,19 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: take_backward
+  description: Backward of take through autograd; the input gradient is the
+    upstream gradient scatter-added into the flattened input at the index
+    positions.
+  for:
+  - take_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.4'
 - id: take_along_dim
   description: 'Selects values from `input` at the 1-dimensional `indices` along the
 
