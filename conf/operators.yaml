@@ -11223,7 +11223,6 @@ ops:
 - id: im2col_backward
   description: Backward of im2col. Scatters the column blocks back into the input tensor, the gradient
     of col2im.
-  
   for:
   - im2col_backward
   labels:
