@@ -19,9 +19,16 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+_SKIP_FP64 = pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="FP64 is not supported on this backend",
+)
+
 
 @pytest.mark.sparse_compressed_tensor_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_sparse_compressed_tensor_backward(dtype):
     crow = torch.tensor([0, 2, 4], dtype=torch.int64, device=flag_gems.device)
     col = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=flag_gems.device)
