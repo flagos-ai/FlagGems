@@ -205,6 +205,94 @@ def test_sort_nan_ordering_is_path_independent(op, dtype, n, descending):
     assert torch.equal(res_index[res_nan], ref_index[ref_nan])
 
 
+def _make_hygon_radix32_input():
+    n = 128 * 1024
+    special_bits = torch.tensor(
+        [
+            0,
+            -(2**31),
+            0x7FC00001,
+            -4194302,
+            0x7FC00003,
+            -4194300,
+            0,
+            -(2**31),
+            0x7FC00005,
+            -4194298,
+            0,
+            -(2**31),
+        ],
+        dtype=torch.int32,
+    )
+    positions = torch.tensor(
+        [0, 1, 511, 512, 513, 1023, n // 2, n // 2 + 1, n - 4, n - 3, n - 2, n - 1]
+    )
+    rows = []
+    for row_idx in range(2):
+        finite = torch.linspace(
+            -1000.0 - row_idx, 1000.0 + row_idx, n, dtype=torch.float32
+        )
+        bits = finite.view(torch.int32).clone()
+        bits[positions] = torch.roll(special_bits, row_idx * 3)
+        rows.append(bits.view(torch.float32))
+    return torch.stack(rows).to(flag_gems.device)
+
+
+@pytest.mark.sort
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon Radix32 path")
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("descending", [False, True])
+def test_hygon_radix32_preserves_nan_and_signed_zero(op, descending):
+    from flag_gems.runtime.backend._hygon.ops.sort import HYGON_SORT_TUNING
+
+    inp = _make_hygon_radix32_input()
+    n = inp.shape[-1]
+    rows = inp.numel() // n
+    tuning = HYGON_SORT_TUNING
+    assert tuning.radix32_min_n <= n < tuning.radix32_max_n
+    assert rows <= tuning.radix32_max_rows
+    input_bits = inp.view(torch.int32)
+    assert torch.isnan(inp).any()
+    assert (input_bits == 0).any()
+    assert (input_bits == -(2**31)).any()
+
+    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+    res_value, res_index = op(inp, descending=descending)
+
+    assert torch.equal(res_value.view(torch.int32), ref_value.view(torch.int32))
+    assert torch.equal(res_index, ref_index)
+
+
+@pytest.mark.sort
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon long-wide path")
+@pytest.mark.parametrize("op", [flag_gems.sort, flag_gems.sort_stable])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.parametrize("descending", [False, True])
+def test_hygon_long_wide_int64_key_path(op, dtype, descending):
+    from flag_gems.ops._sort_utils import packed_merge_buffers
+    from flag_gems.runtime.backend._hygon.ops.sort import HYGON_SORT_TUNING
+
+    n = 65536
+    rows = 17
+    base = (torch.arange(n, dtype=torch.int32) % 257) - 128
+    inp = base.to(dtype).repeat(rows, 1).to(flag_gems.device)
+    index_bits = (n - 1).bit_length()
+    assert inp.element_size() * 8 + index_bits > 32
+
+    tuning = HYGON_SORT_TUNING
+    indices = torch.empty((rows, n), dtype=torch.int64, device=flag_gems.device)
+    keys, next_keys = packed_merge_buffers(
+        rows, n, torch.int64, indices, tuning.long_wide_block
+    )
+    assert (keys is indices) != (next_keys is indices)
+
+    ref_value, ref_index = torch.sort(inp, stable=True, descending=descending)
+    res_value, res_index = op(inp, descending=descending)
+
+    assert torch.equal(res_value, ref_value)
+    assert torch.equal(res_index, ref_index)
+
+
 @pytest.mark.sort_stable
 @pytest.mark.parametrize("batch_size", [4, 8])
 @pytest.mark.parametrize(

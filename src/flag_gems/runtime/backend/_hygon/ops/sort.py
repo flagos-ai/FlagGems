@@ -38,7 +38,38 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-HYGON_SORT_TUNING = SortTuning()
+HYGON_SORT_TUNING = SortTuning(
+    radix32_warps=2,
+    long_wide_block=1024,
+    long_wide_warps=4,
+    long_wide_merge_block=2048,
+    row_warps_64=4,
+    row_warps_256=2,
+    row_warps_512=2,
+    row_warps_1024=4,
+)
+
+
+def _row_sort_warps(block, rows, narrow):
+    if block <= 64:
+        return HYGON_SORT_TUNING.row_warps_64
+    if block <= 256:
+        return HYGON_SORT_TUNING.row_warps_256
+    if block <= 512:
+        return HYGON_SORT_TUNING.row_warps_512
+    if block <= 1024:
+        return HYGON_SORT_TUNING.row_warps_1024
+    if rows >= HYGON_SORT_TUNING.row_warp_threshold:
+        return (
+            HYGON_SORT_TUNING.row_warps_many_narrow
+            if narrow
+            else HYGON_SORT_TUNING.row_warps_many_wide
+        )
+    return (
+        HYGON_SORT_TUNING.row_warps_few_narrow
+        if narrow
+        else HYGON_SORT_TUNING.row_warps_few_wide
+    )
 
 
 @triton.jit
@@ -619,8 +650,9 @@ def sort_radix32_scatter_kernel(
 def _sort_radix32(x, descending=False):
     n = x.shape[-1]
     m = x.numel() // n
-    block = 512
-    prefix_bins = 16
+    block = HYGON_SORT_TUNING.radix32_block
+    prefix_bins = HYGON_SORT_TUNING.radix32_prefix_bins
+    warps = HYGON_SORT_TUNING.radix32_warps
     tiles = triton.cdiv(n, block)
     histogram = torch.empty((3 * m * tiles * 256,), device=x.device, dtype=torch.int32)
     values_a = torch.empty_like(x)
@@ -647,10 +679,10 @@ def _sort_radix32(x, descending=False):
             block,
             pass_id * 8,
             descending,
-            num_warps=4,
+            num_warps=warps,
         )
         sort_radix32_prefix_kernel[prefix_grid](
-            histogram, n, m, block, prefix_bins, num_warps=4
+            histogram, n, m, block, prefix_bins, num_warps=warps
         )
         sort_radix32_scatter_kernel[grid](
             src_values,
@@ -664,7 +696,7 @@ def _sort_radix32(x, descending=False):
             pass_id * 8,
             first,
             descending,
-            num_warps=4,
+            num_warps=warps,
         )
         src_values, src_indices = dst_values, dst_indices
     return src_values, indices
@@ -700,13 +732,17 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 shape,
                 strides,
                 256,
-                num_warps=4,
+                num_warps=HYGON_SORT_TUNING.singleton_warps,
             )
         return values, indices
     value_bits = inp.element_size() * 8
     index_bits = max(1, (n - 1).bit_length())
     # Prefer radix for wide packed keys or a few long rows; merge dense short rows.
-    use_radix32 = value_bits == 32 and n >= 128 * 1024 and rows <= 16
+    use_radix32 = (
+        value_bits == 32
+        and HYGON_SORT_TUNING.radix32_min_n <= n < HYGON_SORT_TUNING.radix32_max_n
+        and rows <= HYGON_SORT_TUNING.radix32_max_rows
+    )
     use_radix = use_radix32
     if value_bits == 16 and n > 4096:
         sm_count = torch.cuda.get_device_properties(inp.device).multi_processor_count
@@ -743,20 +779,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
     if packed and inp.stride(dim) == 1 and inp.is_contiguous() and n <= 2048:
         block = triton.next_power_of_2(n)
         narrow = inp.element_size() <= 2
-        if block <= 1024:
-            warps = HYGON_SORT_TUNING.row_warps_1024
-        elif rows >= HYGON_SORT_TUNING.row_warp_threshold:
-            warps = (
-                HYGON_SORT_TUNING.row_warps_many_narrow
-                if narrow
-                else HYGON_SORT_TUNING.row_warps_many_wide
-            )
-        else:
-            warps = (
-                HYGON_SORT_TUNING.row_warps_few_narrow
-                if narrow
-                else HYGON_SORT_TUNING.row_warps_few_wide
-            )
+        warps = _row_sort_warps(block, rows, narrow)
         row_block = max(1, 128 // block)
         grid = (triton.cdiv(rows, row_block),)
         with torch_device_fn.device(inp.device):
@@ -784,20 +807,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         if n <= 2048 or (n <= 4096 and not packed):
             block = triton.next_power_of_2(n)
             narrow = inp.element_size() <= 2
-            if block <= 1024:
-                warps = HYGON_SORT_TUNING.row_warps_1024
-            elif rows >= HYGON_SORT_TUNING.row_warp_threshold:
-                warps = (
-                    HYGON_SORT_TUNING.row_warps_many_narrow
-                    if narrow
-                    else HYGON_SORT_TUNING.row_warps_many_wide
-                )
-            else:
-                warps = (
-                    HYGON_SORT_TUNING.row_warps_few_narrow
-                    if narrow
-                    else HYGON_SORT_TUNING.row_warps_few_wide
-                )
+            warps = _row_sort_warps(block, rows, narrow)
             grid = lambda meta: (triton.cdiv(rows, meta["ROW_BLOCK"]),)
             sort_rows_kernel[grid](
                 inp,
@@ -852,9 +862,11 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
             # This removes one merge pass and keeps enough CTAs resident.
             long_wide = key_dtype == torch.int64 and n > 4096
             if long_wide:
-                block = min(triton.next_power_of_2(n), 2048)
-                warps = 8
-                merge_block = 2048
+                block = min(
+                    triton.next_power_of_2(n), HYGON_SORT_TUNING.long_wide_block
+                )
+                warps = HYGON_SORT_TUNING.long_wide_warps
+                merge_block = HYGON_SORT_TUNING.long_wide_merge_block
             keys, next_keys = packed_merge_buffers(rows, n, key_dtype, indices, block)
             if long_wide:
                 _argsort_tiles[rows * triton.cdiv(n, block),](
@@ -913,6 +925,7 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
                 # and skip the partition search.
                 if long_wide and rows <= 16 and run == block:
                     merge_tile = 2 * run
+                merge_tile = min(merge_tile, 2 * run)
                 sort_merge_kernel[rows * triton.cdiv(n, merge_tile),](
                     inp,
                     keys,
