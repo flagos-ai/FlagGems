@@ -1,0 +1,3 @@
+# Install the PyTorch and Triton packages for the target device first.
+# See README.md for the compiler distributions used in the paper.
+pytest>=7.2

@@ -17,9 +17,7 @@ import logging
 import triton
 import triton.language as tl
 
-from flag_gems.utils import tl_extra_shim
-
-from ..utils.pointwise_dynamic import pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 erf = tl_extra_shim.erf

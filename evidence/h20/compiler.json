@@ -1,0 +1,12 @@
+{
+  "version": "3.6.0",
+  "module_path": "/home/huangyiqun/pointwise-paper-env/run/lib/python3.12/site-packages/triton/__init__.py",
+  "distributions": [
+    {
+      "name": "triton",
+      "version": "3.6.0",
+      "owns_import": true
+    }
+  ],
+  "flagtree_detected": false
+}

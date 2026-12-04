@@ -1,0 +1,2565 @@
+{
+  "backend_generator_files": [
+    {
+      "classes": [
+        "FunctionSchema",
+        "KernelGenerator",
+        "WrapperGenerator",
+        "ModuleGenerator",
+        "KernelInfo",
+        "ComplexMode",
+        "ComplexStrategy",
+        "PointwiseDynamicFunction"
+      ],
+      "lines": 2195,
+      "path": "src/flag_gems/runtime/backend/_cambricon/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "FunctionSchema",
+        "KernelGenerator",
+        "WrapperGenerator",
+        "ModuleGenerator",
+        "PointwiseDynamicFunction"
+      ],
+      "lines": 1745,
+      "path": "src/flag_gems/runtime/backend/_enflame/gcu300/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "FunctionSchema",
+        "KernelGenerator",
+        "WrapperGenerator",
+        "ModuleGenerator",
+        "PointwiseDynamicFunction"
+      ],
+      "lines": 1553,
+      "path": "src/flag_gems/runtime/backend/_enflame/gcu400/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "FunctionSchema",
+        "KernelGenerator",
+        "WrapperGenerator",
+        "ModuleGenerator",
+        "PointwiseDynamicFunction"
+      ],
+      "lines": 1369,
+      "path": "src/flag_gems/runtime/backend/_hygon/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "KernelGenerator",
+        "ModuleGenerator"
+      ],
+      "lines": 93,
+      "path": "src/flag_gems/runtime/backend/_iluvatar/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "FunctionSchema",
+        "KernelGenerator",
+        "WrapperGenerator",
+        "ModuleGenerator",
+        "PointwiseDynamicFunction"
+      ],
+      "lines": 1378,
+      "path": "src/flag_gems/runtime/backend/_kunlunxin/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "KernelGenerator",
+        "SpacemitModuleGenerator"
+      ],
+      "lines": 162,
+      "path": "src/flag_gems/runtime/backend/_spacemit/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "FunctionSchema",
+        "KernelGenerator",
+        "WrapperGenerator",
+        "ModuleGenerator",
+        "KernelInfo",
+        "PointwiseDynamicFunction"
+      ],
+      "lines": 1785,
+      "path": "src/flag_gems/runtime/backend/_tsingmicro/tx81/utils/pointwise_dynamic.py"
+    },
+    {
+      "classes": [
+        "FunctionSchema",
+        "KernelGenerator",
+        "WrapperGenerator",
+        "ModuleGenerator",
+        "KernelInfo",
+        "PointwiseDynamicFunction"
+      ],
+      "lines": 1785,
+      "path": "src/flag_gems/runtime/backend/_tsingmicro/tx82/utils/pointwise_dynamic.py"
+    }
+  ],
+  "definition_count": 332,
+  "definition_count_by_directory": {
+    "experimental_ops": 0,
+    "fused": 5,
+    "ops": 327
+  },
+  "definitions": [
+    {
+      "directory": "fused",
+      "function": "beam_search_score_kernel",
+      "line": 28,
+      "path": "src/flag_gems/fused/beam_search_score.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "fused",
+      "function": "gelu_none_and_mul_kernel",
+      "line": 29,
+      "path": "src/flag_gems/fused/gelu_and_mul.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "fused",
+      "function": "gelu_none_and_mul_grad_kernel",
+      "line": 38,
+      "path": "src/flag_gems/fused/gelu_and_mul.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "fused",
+      "function": "gelu_tanh_and_mul_kernel",
+      "line": 65,
+      "path": "src/flag_gems/fused/gelu_and_mul.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "fused",
+      "function": "gelu_tanh_and_mul_grad_kernel",
+      "line": 80,
+      "path": "src/flag_gems/fused/gelu_and_mul.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ilshift_kernel",
+      "line": 25,
+      "path": "src/flag_gems/ops/__ilshift__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "irshift_kernel",
+      "line": 12,
+      "path": "src/flag_gems/ops/__irshift__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_lshift_tensor_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/__lshift__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_lshift_scalar_kernel",
+      "line": 32,
+      "path": "src/flag_gems/ops/__lshift__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_rshift_tensor_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/__rshift__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_rshift_scalar_kernel",
+      "line": 32,
+      "path": "src/flag_gems/ops/__rshift__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "xor_func",
+      "line": 11,
+      "path": "src/flag_gems/ops/__xor__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "xor_func_scalar",
+      "line": 27,
+      "path": "src/flag_gems/ops/__xor__.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "add_relu_func",
+      "line": 13,
+      "path": "src/flag_gems/ops/_add_relu.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "add_relu_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/_add_relu_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_dirichlet_grad_func",
+      "line": 492,
+      "path": "src/flag_gems/ops/_dirichlet_grad.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fake_quantize_learnable_per_channel_affine_forward_kernel",
+      "line": 28,
+      "path": "src/flag_gems/ops/_fake_quantize_learnable_per_channel_affine.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_masked_scale_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/_masked_scale.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_prelu_kernel_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/_prelu_kernel.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_resize_output_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/_resize_output.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "saturate_weight_to_fp16_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/_saturate_weight_to_fp16.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_standard_gamma_grad_func",
+      "line": 132,
+      "path": "src/flag_gems/ops/_standard_gamma_grad.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "abs_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/abs.py",
+      "promotion": "[(0, 'COMPLEX_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "acos_kernel",
+      "line": 29,
+      "path": "src/flag_gems/ops/acos.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "acos_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/acos_.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "acosh_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/acosh.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "add_func",
+      "line": 29,
+      "path": "src/flag_gems/ops/add.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "add_func_tensor_scalar",
+      "line": 35,
+      "path": "src/flag_gems/ops/add.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "add_func_scalar_tensor",
+      "line": 43,
+      "path": "src/flag_gems/ops/add.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "addcdiv_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/addcdiv.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_addcmul_kernel",
+      "line": 29,
+      "path": "src/flag_gems/ops/addcmul.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "addcmul_backward_kernel",
+      "line": 37,
+      "path": "src/flag_gems/ops/addcmul.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "alias_backward_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/alias.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "angle_func",
+      "line": 29,
+      "path": "src/flag_gems/ops/angle.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "angle_float_and_int",
+      "line": 41,
+      "path": "src/flag_gems/ops/angle.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "arccos_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/arccos.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "arccosh_func",
+      "line": 52,
+      "path": "src/flag_gems/ops/arccosh_.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "arcsin_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/arcsin.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "arctan2_kernel",
+      "line": 14,
+      "path": "src/flag_gems/ops/arctan2.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "arctan_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/arctan_.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_as_strided_copy_kernel",
+      "line": 35,
+      "path": "src/flag_gems/ops/as_strided_copy.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "asin_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/asin.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "asinh_func",
+      "line": 30,
+      "path": "src/flag_gems/ops/asinh.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "atan_kernel",
+      "line": 138,
+      "path": "src/flag_gems/ops/atan.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "atan2_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/atan2.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "atanh_func",
+      "line": 32,
+      "path": "src/flag_gems/ops/atanh.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bce_backward_kernel_no_weight",
+      "line": 12,
+      "path": "src/flag_gems/ops/binary_cross_entropy_backward.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bce_backward_kernel_weight",
+      "line": 28,
+      "path": "src/flag_gems/ops/binary_cross_entropy_backward.py",
+      "promotion": "[(0, 1, 2, 3, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "binary_cross_entropy_with_logits_kernel",
+      "line": 58,
+      "path": "src/flag_gems/ops/binary_cross_entropy_with_logits.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "binary_cross_entropy_with_logits_weight_kernel",
+      "line": 67,
+      "path": "src/flag_gems/ops/binary_cross_entropy_with_logits.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "binary_cross_entropy_with_logits_pos_weight_kernel",
+      "line": 73,
+      "path": "src/flag_gems/ops/binary_cross_entropy_with_logits.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "binary_cross_entropy_with_logits_weight_pos_weight_kernel",
+      "line": 79,
+      "path": "src/flag_gems/ops/binary_cross_entropy_with_logits.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_and_func",
+      "line": 24,
+      "path": "src/flag_gems/ops/bitwise_and.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_and_func_scalar",
+      "line": 40,
+      "path": "src/flag_gems/ops/bitwise_and.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_left_shift_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/bitwise_left_shift.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_left_shift_scalar_kernel",
+      "line": 32,
+      "path": "src/flag_gems/ops/bitwise_left_shift.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_left_shift_scalar_tensor_kernel",
+      "line": 38,
+      "path": "src/flag_gems/ops/bitwise_left_shift.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_not_func",
+      "line": 24,
+      "path": "src/flag_gems/ops/bitwise_not.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_or_func",
+      "line": 24,
+      "path": "src/flag_gems/ops/bitwise_or.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_or_func_scalar",
+      "line": 40,
+      "path": "src/flag_gems/ops/bitwise_or.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_right_shift_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/bitwise_right_shift.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_right_shift_ts_kernel",
+      "line": 32,
+      "path": "src/flag_gems/ops/bitwise_right_shift.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_right_shift_st_kernel",
+      "line": 38,
+      "path": "src/flag_gems/ops/bitwise_right_shift.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_xor_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/bitwise_xor.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "bitwise_xor_func_scalar",
+      "line": 41,
+      "path": "src/flag_gems/ops/bitwise_xor.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ceil_func",
+      "line": 82,
+      "path": "src/flag_gems/ops/ceil.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "celu_forward_kernel",
+      "line": 150,
+      "path": "src/flag_gems/ops/celu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clamp_func_tensor",
+      "line": 26,
+      "path": "src/flag_gems/ops/clamp.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clamp_func_min_tensor",
+      "line": 32,
+      "path": "src/flag_gems/ops/clamp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clamp_func_max_tensor",
+      "line": 38,
+      "path": "src/flag_gems/ops/clamp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clamp_func",
+      "line": 68,
+      "path": "src/flag_gems/ops/clamp.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clamp_func_min",
+      "line": 76,
+      "path": "src/flag_gems/ops/clamp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clamp_func_max",
+      "line": 82,
+      "path": "src/flag_gems/ops/clamp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clamp_max_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/clamp_max.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clip_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/clip.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clip_func_min",
+      "line": 33,
+      "path": "src/flag_gems/ops/clip.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "clip_func_max",
+      "line": 39,
+      "path": "src/flag_gems/ops/clip.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_copy_kernel",
+      "line": 43,
+      "path": "src/flag_gems/ops/copy.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_copy_to_bool_kernel",
+      "line": 49,
+      "path": "src/flag_gems/ops/copy.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_copy_to_narrow_int_kernel",
+      "line": 55,
+      "path": "src/flag_gems/ops/copy.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copysign_func",
+      "line": 42,
+      "path": "src/flag_gems/ops/copysign.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copysign_func_scalar",
+      "line": 56,
+      "path": "src/flag_gems/ops/copysign.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "cos_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/cos.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "cosh_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/cosh.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "relu_epi_func",
+      "line": 53,
+      "path": "src/flag_gems/ops/cudnn_convolution_relu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copy_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/diag_embed.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copy_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/diagonal.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copy_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/diagonal_copy.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "div_complex_kernel",
+      "line": 29,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 2, 3, 'INT_TO_FLOAT'), (0, 1, 2, 3, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "true_div_func",
+      "line": 61,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "true_div_func_tensor_scalar",
+      "line": 67,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "true_div_func_scalar_tensor",
+      "line": 73,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trunc_div_func",
+      "line": 123,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trunc_div_func_tensor_scalar",
+      "line": 133,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trunc_div_func_scalar_tensor",
+      "line": 139,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trunc_div_int_func",
+      "line": 146,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trunc_div_int_func_tensor_scalar",
+      "line": 152,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trunc_div_int_func_scalar_tensor",
+      "line": 158,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "floor_div_func",
+      "line": 281,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "floor_div_func_tensor_scalar",
+      "line": 290,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "floor_div_func_scalar_tensor",
+      "line": 299,
+      "path": "src/flag_gems/ops/div.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "elu_forward_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/elu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "elu_backward_kernel_with_self",
+      "line": 38,
+      "path": "src/flag_gems/ops/elu.py",
+      "promotion": "[(0, 4, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "elu_backward_kernel_with_result",
+      "line": 52,
+      "path": "src/flag_gems/ops/elu.py",
+      "promotion": "[(0, 4, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "elu_backward_grad_input_kernel_with_self",
+      "line": 181,
+      "path": "src/flag_gems/ops/elu.py",
+      "promotion": "[(0, 4, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "elu_backward_grad_input_kernel_with_result",
+      "line": 196,
+      "path": "src/flag_gems/ops/elu.py",
+      "promotion": "[(0, 4, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "eq_func",
+      "line": 29,
+      "path": "src/flag_gems/ops/eq.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "eq_func_scalar",
+      "line": 54,
+      "path": "src/flag_gems/ops/eq.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "eq_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/eq_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "eq_func_scalar",
+      "line": 38,
+      "path": "src/flag_gems/ops/eq_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "erf_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/erf.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "erfinv_func",
+      "line": 29,
+      "path": "src/flag_gems/ops/erfinv_.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "exp_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/exp.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "exp2_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/exp2.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "expm1_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/expm1.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fill_scalar_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/fill.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fill_tensor_func",
+      "line": 36,
+      "path": "src/flag_gems/ops/fill.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copy_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/flip.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "float_power_func",
+      "line": 14,
+      "path": "src/flag_gems/ops/float_power_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "float_power_func_tensor_scalar",
+      "line": 35,
+      "path": "src/flag_gems/ops/float_power_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "float_power_tensor_tensor_func",
+      "line": 52,
+      "path": "src/flag_gems/ops/float_power_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "float_power_tensor_scalar_func",
+      "line": 58,
+      "path": "src/flag_gems/ops/float_power_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "float_power_scalar_tensor_func",
+      "line": 64,
+      "path": "src/flag_gems/ops/float_power_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "floor_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/floor.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fmod_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/fmod.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fmod_func_tensor_scalar",
+      "line": 37,
+      "path": "src/flag_gems/ops/fmod.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fmod_tt",
+      "line": 41,
+      "path": "src/flag_gems/ops/fmod_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fmod_ts",
+      "line": 48,
+      "path": "src/flag_gems/ops/fmod_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "fmod_st",
+      "line": 55,
+      "path": "src/flag_gems/ops/fmod_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "frac_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/frac_.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_frexp_func",
+      "line": 37,
+      "path": "src/flag_gems/ops/frexp.py",
+      "promotion": "[(0, 'DEFAULT'), (0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "full_func",
+      "line": 54,
+      "path": "src/flag_gems/ops/full.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "full_func_scalar",
+      "line": 60,
+      "path": "src/flag_gems/ops/full.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ge_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/ge.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ge_func_scalar",
+      "line": 36,
+      "path": "src/flag_gems/ops/ge.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "gelu_none",
+      "line": 31,
+      "path": "src/flag_gems/ops/gelu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "gelu_tanh",
+      "line": 39,
+      "path": "src/flag_gems/ops/gelu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "gelu_backward_none",
+      "line": 49,
+      "path": "src/flag_gems/ops/gelu.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "gelu_backward_tanh",
+      "line": 64,
+      "path": "src/flag_gems/ops/gelu.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "glu_kernel",
+      "line": 54,
+      "path": "src/flag_gems/ops/glu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "glu_backward_kernel",
+      "line": 363,
+      "path": "src/flag_gems/ops/glu.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "greater_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/greater.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "greater_func_scalar",
+      "line": 44,
+      "path": "src/flag_gems/ops/greater.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "greater__inplace_func",
+      "line": 36,
+      "path": "src/flag_gems/ops/greater_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "greater__scalar_inplace_func",
+      "line": 42,
+      "path": "src/flag_gems/ops/greater_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "gt_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/gt.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "gt_func_scalar",
+      "line": 37,
+      "path": "src/flag_gems/ops/gt.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "hardswish_backward_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/hardswish_backward.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "heaviside_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/heaviside.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "igammac_func",
+      "line": 34,
+      "path": "src/flag_gems/ops/igammac_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "infinitely_differentiable_gelu_backward_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/infinitely_differentiable_gelu_backward.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "is_nonzero_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/is_nonzero.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "isclose_func",
+      "line": 32,
+      "path": "src/flag_gems/ops/isclose.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "isfinite_func",
+      "line": 31,
+      "path": "src/flag_gems/ops/isfinite.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "isinf_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/isinf.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "isnan_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/isnan.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "isneginf_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/isneginf.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "isposinf_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/isposinf.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_l1_loss_elementwise_kernel",
+      "line": 28,
+      "path": "src/flag_gems/ops/l1_loss.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_func",
+      "line": 53,
+      "path": "src/flag_gems/ops/ldexp.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_fp64_func",
+      "line": 62,
+      "path": "src/flag_gems/ops/ldexp.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_integral_func",
+      "line": 71,
+      "path": "src/flag_gems/ops/ldexp.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_integral_fp64_func",
+      "line": 82,
+      "path": "src/flag_gems/ops/ldexp.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_complex_func",
+      "line": 93,
+      "path": "src/flag_gems/ops/ldexp.py",
+      "promotion": "[(0, 1, 2, 3, 'INT_TO_FLOAT'), (0, 1, 2, 3, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_complex_fp64_func",
+      "line": 116,
+      "path": "src/flag_gems/ops/ldexp.py",
+      "promotion": "[(0, 1, 2, 3, 'INT_TO_FLOAT'), (0, 1, 2, 3, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_func",
+      "line": 43,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_fp64_func",
+      "line": 56,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_integral_func",
+      "line": 62,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_integral_fp64_func",
+      "line": 71,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_complex_func",
+      "line": 80,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 2, 3, 'INT_TO_FLOAT'), (0, 1, 2, 3, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_complex_fp64_func",
+      "line": 103,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 2, 3, 'INT_TO_FLOAT'), (0, 1, 2, 3, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_complex_integral_func",
+      "line": 126,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ldexp_inplace_complex_integral_fp64_func",
+      "line": 142,
+      "path": "src/flag_gems/ops/ldexp_.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "le_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/le.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "le_func_scalar",
+      "line": 36,
+      "path": "src/flag_gems/ops/le.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "le_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/le_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "le_func_scalar",
+      "line": 38,
+      "path": "src/flag_gems/ops/le_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lerp_tensor_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/lerp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lerp_scalar_kernel_head",
+      "line": 36,
+      "path": "src/flag_gems/ops/lerp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lerp_scalar_kernel_tail",
+      "line": 46,
+      "path": "src/flag_gems/ops/lerp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "less_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/less_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "less_func_scalar",
+      "line": 38,
+      "path": "src/flag_gems/ops/less_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "less_equal_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/less_equal.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "less_equal_func_scalar",
+      "line": 37,
+      "path": "src/flag_gems/ops/less_equal.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "less_equal_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/less_equal_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "less_equal_func_scalar",
+      "line": 47,
+      "path": "src/flag_gems/ops/less_equal_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lgamma_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/lgamma_.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_scale_rows_kernel",
+      "line": 31,
+      "path": "src/flag_gems/ops/linalg_polar.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_symmetrize_kernel",
+      "line": 37,
+      "path": "src/flag_gems/ops/linalg_polar.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_copy_kernel",
+      "line": 43,
+      "path": "src/flag_gems/ops/linalg_polar.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/log.py",
+      "promotion": "[(0, 'COMPLEX_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log10_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/log10.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log1p_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/log1p.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log2_func",
+      "line": 52,
+      "path": "src/flag_gems/ops/log2.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log2_backward_strided",
+      "line": 114,
+      "path": "src/flag_gems/ops/log2.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log_sigmoid_forward",
+      "line": 25,
+      "path": "src/flag_gems/ops/log_sigmoid.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log_sigmoid_backward_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/log_sigmoid_backward.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "log_sigmoid_backward_buffer_kernel",
+      "line": 36,
+      "path": "src/flag_gems/ops/log_sigmoid_backward.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logaddexp_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/logaddexp.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logaddexp2_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/logaddexp2.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logaddexp2_backward_func",
+      "line": 110,
+      "path": "src/flag_gems/ops/logaddexp2.py",
+      "promotion": "[(0, 1, 'DEFAULT'), (0, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logaddexp2_backward_self_func",
+      "line": 127,
+      "path": "src/flag_gems/ops/logaddexp2.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logaddexp2_backward_other_func",
+      "line": 136,
+      "path": "src/flag_gems/ops/logaddexp2.py",
+      "promotion": "[(0, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logical_and_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/logical_and.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logical_and_func_",
+      "line": 36,
+      "path": "src/flag_gems/ops/logical_and.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logical_not_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/logical_not.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logical_or_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/logical_or.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logical_xor_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/logical_xor.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "logical_xor_func_",
+      "line": 27,
+      "path": "src/flag_gems/ops/logical_xor_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lt_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/lt.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lt_func_scalar",
+      "line": 36,
+      "path": "src/flag_gems/ops/lt.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lt_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/lt_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "lt_func_scalar",
+      "line": 38,
+      "path": "src/flag_gems/ops/lt_.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "masked_fill_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/masked_fill.py",
+      "promotion": "[(0, 'NO_OPMATH')]"
+    },
+    {
+      "directory": "ops",
+      "function": "maximum_kernel",
+      "line": 36,
+      "path": "src/flag_gems/ops/maximum.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "maximum_kernel_tensor_scalar",
+      "line": 42,
+      "path": "src/flag_gems/ops/maximum.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "maximum_backward_kernel",
+      "line": 71,
+      "path": "src/flag_gems/ops/maximum.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT'), (0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "maximum_backward_self_kernel",
+      "line": 81,
+      "path": "src/flag_gems/ops/maximum.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "maximum_backward_other_kernel",
+      "line": 87,
+      "path": "src/flag_gems/ops/maximum.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "minimum_kernel",
+      "line": 44,
+      "path": "src/flag_gems/ops/minimum.py",
+      "promotion": "[(0, 0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "minimum_backward_self_kernel",
+      "line": 53,
+      "path": "src/flag_gems/ops/minimum.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "minimum_backward_other_kernel",
+      "line": 66,
+      "path": "src/flag_gems/ops/minimum.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "mish_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/mish.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "mish_backward_kernel",
+      "line": 14,
+      "path": "src/flag_gems/ops/mish_backward.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "func",
+      "line": 63,
+      "path": "src/flag_gems/ops/mse_loss.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "nan_to_num_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/nan_to_num.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_masked_parts",
+      "line": 372,
+      "path": "src/flag_gems/ops/nanmean.py",
+      "promotion": "[(0, 1, 'DEFAULT')] * 3"
+    },
+    {
+      "directory": "ops",
+      "function": "_mean_divide",
+      "line": 398,
+      "path": "src/flag_gems/ops/nanmean.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_mean_backward",
+      "line": 404,
+      "path": "src/flag_gems/ops/nanmean.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ne_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/ne.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ne_func_scalar",
+      "line": 36,
+      "path": "src/flag_gems/ops/ne.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "neg_func",
+      "line": 24,
+      "path": "src/flag_gems/ops/neg.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "nextafter_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/nextafter.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "nextafter_kernel",
+      "line": 44,
+      "path": "src/flag_gems/ops/nextafter_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "nextafter_kernel_tensor_scalar",
+      "line": 88,
+      "path": "src/flag_gems/ops/nextafter_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "nextafter_kernel_scalar_tensor",
+      "line": 130,
+      "path": "src/flag_gems/ops/nextafter_.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copy_tensor",
+      "line": 27,
+      "path": "src/flag_gems/ops/nllloss.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "transform_func_tensor_tensor",
+      "line": 30,
+      "path": "src/flag_gems/ops/normal.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "transform_func_tensor_float",
+      "line": 38,
+      "path": "src/flag_gems/ops/normal.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "transform_func_float_tensor",
+      "line": 46,
+      "path": "src/flag_gems/ops/normal.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "transform_func_float_float",
+      "line": 54,
+      "path": "src/flag_gems/ops/normal.py",
+      "promotion": "[(0, 1, 2, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "not_equal_func",
+      "line": 29,
+      "path": "src/flag_gems/ops/not_equal.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "not_equal_func_scalar",
+      "line": 35,
+      "path": "src/flag_gems/ops/not_equal.py",
+      "promotion": "[(0, 1, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_complex_loss",
+      "line": 231,
+      "path": "src/flag_gems/ops/poisson_nll_loss.py",
+      "promotion": "[(0, 1, 2, 3, 'DEFAULT')] * 2"
+    },
+    {
+      "directory": "ops",
+      "function": "_divide_count",
+      "line": 274,
+      "path": "src/flag_gems/ops/poisson_nll_loss.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "polar_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/polar.py",
+      "promotion": "[((0, 1), 'DEFAULT'), ((0, 1), 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "digamma_func",
+      "line": 203,
+      "path": "src/flag_gems/ops/polygamma.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trigamma_func",
+      "line": 209,
+      "path": "src/flag_gems/ops/polygamma.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "polygamma_zeta_func",
+      "line": 215,
+      "path": "src/flag_gems/ops/polygamma.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "pow_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/pow.py",
+      "promotion": "[(0, 1, 'BOOL_TO_LONG')]"
+    },
+    {
+      "directory": "ops",
+      "function": "pow_func_tensor_scalar",
+      "line": 42,
+      "path": "src/flag_gems/ops/pow.py",
+      "promotion": "[(0, 1, 'BOOL_TO_LONG')]"
+    },
+    {
+      "directory": "ops",
+      "function": "pow_func_scalar_tensor",
+      "line": 58,
+      "path": "src/flag_gems/ops/pow.py",
+      "promotion": "[(0, 1, 'BOOL_TO_LONG')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rad2deg_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/rad2deg.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "reciprocal_func",
+      "line": 29,
+      "path": "src/flag_gems/ops/reciprocal.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "relu_forward",
+      "line": 25,
+      "path": "src/flag_gems/ops/relu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "relu_backward",
+      "line": 31,
+      "path": "src/flag_gems/ops/relu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "relu6_forward",
+      "line": 26,
+      "path": "src/flag_gems/ops/relu6_.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rem_tt",
+      "line": 35,
+      "path": "src/flag_gems/ops/remainder.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rem_ts",
+      "line": 41,
+      "path": "src/flag_gems/ops/remainder.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rem_st",
+      "line": 47,
+      "path": "src/flag_gems/ops/remainder.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "copy_func",
+      "line": 29,
+      "path": "src/flag_gems/ops/repeat_interleave.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_resize_as_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/resize_as.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rrelu_forward",
+      "line": 28,
+      "path": "src/flag_gems/ops/rrelu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rrelu_with_noise_forward",
+      "line": 35,
+      "path": "src/flag_gems/ops/rrelu.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_rrelu_with_noise_train",
+      "line": 48,
+      "path": "src/flag_gems/ops/rrelu_with_noise.py",
+      "promotion": "[(0, 1, 'DEFAULT'), (0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_rrelu_with_noise_eval",
+      "line": 64,
+      "path": "src/flag_gems/ops/rrelu_with_noise.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rrelu_with_noise_forward",
+      "line": 27,
+      "path": "src/flag_gems/ops/rrelu_with_noise_functional.py",
+      "promotion": "[(0, 1, 'DEFAULT'), (0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rsqrt_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/rsqrt.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rsub_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/rsub.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "rsub_func_tensor_scalar",
+      "line": 31,
+      "path": "src/flag_gems/ops/rsub.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sigmoid_forward",
+      "line": 26,
+      "path": "src/flag_gems/ops/sigmoid.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sigmoid_backward_kernel",
+      "line": 36,
+      "path": "src/flag_gems/ops/sigmoid.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "signbit_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/signbit.py",
+      "promotion": "[(0, 'ALWAYS_BOOL')]"
+    },
+    {
+      "directory": "ops",
+      "function": "silu_forward",
+      "line": 26,
+      "path": "src/flag_gems/ops/silu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "silu_backward_kernel",
+      "line": 34,
+      "path": "src/flag_gems/ops/silu.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sin_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/sin.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sinc_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/sinc.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sinh_kernel",
+      "line": 26,
+      "path": "src/flag_gems/ops/sinh.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "softplus_forward",
+      "line": 25,
+      "path": "src/flag_gems/ops/softplus.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "softplus_backward_kernel",
+      "line": 35,
+      "path": "src/flag_gems/ops/softplus.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "softshrink_backward_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/softshrink_backward.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_airy_ai_func",
+      "line": 32,
+      "path": "src/flag_gems/ops/special_airy_ai.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "j1_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_bessel_j1.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_bessel_y1_func",
+      "line": 140,
+      "path": "src/flag_gems/ops/special_bessel_y1.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_chebyshev_polynomial_u_kernel",
+      "line": 38,
+      "path": "src/flag_gems/ops/special_chebyshev_polynomial_u.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "chebyshev_polynomial_v_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_chebyshev_polynomial_v.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_entr_func",
+      "line": 12,
+      "path": "src/flag_gems/ops/special_entr.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_erfc_kernel",
+      "line": 13,
+      "path": "src/flag_gems/ops/special_erfc.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_erfcx_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_erfcx.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_expit_forward",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_expit.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_gammainc_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/special_gammainc.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_gammaln_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_gammaln.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "hermite_he_func",
+      "line": 66,
+      "path": "src/flag_gems/ops/special_hermite_polynomial_he.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "hermite_he_func_fp64",
+      "line": 72,
+      "path": "src/flag_gems/ops/special_hermite_polynomial_he.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "hermite_he_func_scalar_n",
+      "line": 78,
+      "path": "src/flag_gems/ops/special_hermite_polynomial_he.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "hermite_he_func_scalar_n_fp64",
+      "line": 84,
+      "path": "src/flag_gems/ops/special_hermite_polynomial_he.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "hermite_he_func_scalar_x",
+      "line": 90,
+      "path": "src/flag_gems/ops/special_hermite_polynomial_he.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "hermite_he_func_scalar_x_fp64",
+      "line": 96,
+      "path": "src/flag_gems/ops/special_hermite_polynomial_he.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_legendre_polynomial_p_forward",
+      "line": 28,
+      "path": "src/flag_gems/ops/special_legendre_polynomial_p.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_log1p_func",
+      "line": 28,
+      "path": "src/flag_gems/ops/special_log1p.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_log_ndtr_func",
+      "line": 31,
+      "path": "src/flag_gems/ops/special_log_ndtr.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_modified_bessel_k1_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_modified_bessel_k1.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "ndtr_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_ndtr.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "shifted_chebyshev_polynomial_t_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/special_shifted_chebyshev_polynomial_t.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "shifted_chebyshev_polynomial_t_kernel_scalar_n",
+      "line": 48,
+      "path": "src/flag_gems/ops/special_shifted_chebyshev_polynomial_t.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "shifted_chebyshev_polynomial_u_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/special_shifted_chebyshev_polynomial_u.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "shifted_chebyshev_polynomial_u_kernel_scalar_n",
+      "line": 76,
+      "path": "src/flag_gems/ops/special_shifted_chebyshev_polynomial_u.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "shifted_chebyshev_polynomial_v_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/special_shifted_chebyshev_polynomial_v.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "shifted_chebyshev_polynomial_v_func_scalar_n",
+      "line": 100,
+      "path": "src/flag_gems/ops/special_shifted_chebyshev_polynomial_v.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "shifted_chebyshev_polynomial_w_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/special_shifted_chebyshev_polynomial_w.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_sinc_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/special_sinc.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "spherical_bessel_j0_func",
+      "line": 27,
+      "path": "src/flag_gems/ops/special_spherical_bessel_j0.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "xlog1py_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_xlog1py.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "special_xlogy_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/special_xlogy.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sqrt_func",
+      "line": 25,
+      "path": "src/flag_gems/ops/sqrt.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "square_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/square.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "square_func_hp",
+      "line": 32,
+      "path": "src/flag_gems/ops/square.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sub_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/sub.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sub_func_tensor_scalar",
+      "line": 32,
+      "path": "src/flag_gems/ops/sub.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "sub_func_scalar_tensor",
+      "line": 40,
+      "path": "src/flag_gems/ops/sub.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "tan_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/tan.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "tanh_kernel",
+      "line": 27,
+      "path": "src/flag_gems/ops/tanh.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "tanh_backward_kernel",
+      "line": 33,
+      "path": "src/flag_gems/ops/tanh.py",
+      "promotion": "[(0, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "threshold_kernel",
+      "line": 25,
+      "path": "src/flag_gems/ops/threshold.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "threshold_backward_kernel",
+      "line": 31,
+      "path": "src/flag_gems/ops/threshold.py",
+      "promotion": "[(0, 1, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "threshold_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/threshold_.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "_to_copy_func",
+      "line": 33,
+      "path": "src/flag_gems/ops/to.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "trunc_func",
+      "line": 26,
+      "path": "src/flag_gems/ops/trunc_.py",
+      "promotion": "[(0, 'DEFAULT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "where_inner",
+      "line": 26,
+      "path": "src/flag_gems/ops/where.py",
+      "promotion": "[(1, 2, 'NO_OPMATH')]"
+    },
+    {
+      "directory": "ops",
+      "function": "xlogy_func",
+      "line": 37,
+      "path": "src/flag_gems/ops/xlogy.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "xlogy_func_tensor_scalar",
+      "line": 43,
+      "path": "src/flag_gems/ops/xlogy.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    },
+    {
+      "directory": "ops",
+      "function": "xlogy_func_scalar_tensor",
+      "line": 49,
+      "path": "src/flag_gems/ops/xlogy.py",
+      "promotion": "[(0, 1, 'INT_TO_FLOAT')]"
+    }
+  ],
+  "files_with_definitions": 193,
+  "generator": {
+    "body_emitters": [
+      "gen_body_for_0d",
+      "gen_body_gsl_1d_tile",
+      "gen_body_gsl_with_bptr",
+      "gen_body_gsl_without_bptr",
+      "gen_body_one_tile_per_cta_1d_tile",
+      "gen_body_one_tile_per_cta_with_bptr",
+      "gen_body_one_tile_per_cta_without_bptr"
+    ],
+    "lines": 1974,
+    "path": "src/flag_gems/utils/pointwise_dynamic.py",
+    "sha256": "9b7c97fdb9014524764a9d0a4278db7c281d62d8b674e06441de11a4a4a6cd55"
+  },
+  "operator_dirs": [
+    "ops",
+    "fused",
+    "experimental_ops"
+  ],
+  "operator_python_files_scanned": 1172,
+  "policy_source": {
+    "bounds": {
+      "ascend": {
+        "block_pointer_declared": false,
+        "grid": "tuple([_state.vendor_module.CORE_NUM, 1, 1])",
+        "tile": 512,
+        "warps": 32
+      },
+      "cambricon": {
+        "block_pointer_declared": true,
+        "grid": "tuple([_state.vendor_module.TOTAL_CORE_NUM, 1, 1])",
+        "tile": 8192,
+        "warps": 32
+      },
+      "enflame": {
+        "block_pointer_declared": true,
+        "grid": "(12, 1, 1)",
+        "tile": 4096,
+        "warps": 4
+      },
+      "hygon": {
+        "block_pointer_declared": true,
+        "grid": "(65536, 65536, 65536)",
+        "tile": 2048,
+        "warps": 16
+      },
+      "iluvatar": {
+        "block_pointer_declared": false,
+        "grid": "(65536, 65536, 65536)",
+        "tile": 1024,
+        "warps": 32
+      },
+      "kunlunxin": {
+        "block_pointer_declared": true,
+        "grid": "(65536, 65536, 65536)",
+        "tile": 512,
+        "warps": 32
+      },
+      "metax": {
+        "block_pointer_declared": true,
+        "grid": "(65536, 65536, 65536)",
+        "tile": 2048,
+        "warps": 8
+      },
+      "mthreads": {
+        "block_pointer_declared": true,
+        "grid": "(2147483647, 2147483647, 2147483647)",
+        "tile": 1024,
+        "warps": 32
+      },
+      "nvidia": {
+        "block_pointer_declared": true,
+        "grid": "(65536, 65536, 65536)",
+        "tile": 512,
+        "warps": 32
+      },
+      "spacemit": {
+        "block_pointer_declared": true,
+        "grid": "(8, 512, 512)",
+        "tile": 512,
+        "warps": 16
+      },
+      "tsingmicro": {
+        "block_pointer_declared": true,
+        "grid": "(16, 16, 16)",
+        "tile": 4096,
+        "warps": 1
+      }
+    },
+    "declared_policy": {
+      "vendors.ASCEND": "CodeGenConfig(512, tuple([_state.vendor_module.CORE_NUM, 1, 1]), 32, False, prefer_1d_tile=int(triton.__version__[0]) < 3) if _state.vendor_module.vendor_info.vendor_name == 'ascend' else None",
+      "vendors.CAMBRICON": "CodeGenConfig(8192, tuple([_state.vendor_module.TOTAL_CORE_NUM, 1, 1]), 32, True, prefer_1d_tile=int(triton.__version__[0]) < 3) if _state.vendor_module.vendor_info.vendor_name == 'cambricon' else None",
+      "vendors.ENFLAME": "CodeGenConfig(512 * 8, (12, 1, 1), 4, True, prefer_1d_tile=int(triton.__version__[0]) < 3)",
+      "vendors.HYGON": "CodeGenConfig(2048, (65536, 65536, 65536), 16, True, prefer_1d_tile=int(triton.__version__[0]) < 3)",
+      "vendors.ILUVATAR": "CodeGenConfig(1024, (65536, 65536, 65536), 32, False, prefer_1d_tile=True)",
+      "vendors.KUNLUNXIN": "CodeGenConfig(512, (65536, 65536, 65536), 32, True, prefer_1d_tile=True)",
+      "vendors.METAX": "CodeGenConfig(2048, (65536, 65536, 65536), 8, True, prefer_1d_tile=int(triton.__version__[0]) < 3)",
+      "vendors.MTHREADS": "CodeGenConfig(1024, (2147483647, 2147483647, 2147483647), 32, True, prefer_1d_tile=int(triton.__version__[0]) < 3)",
+      "vendors.NVIDIA": "CodeGenConfig(512, (65536, 65536, 65536), 32, True, prefer_1d_tile=int(triton.__version__[0]) < 3)",
+      "vendors.SPACEMIT": "CodeGenConfig(512, (8, 512, 512), 16, True, prefer_1d_tile=True)",
+      "vendors.TSINGMICRO": "CodeGenConfig(4096, (16, 16, 16), 1, True, prefer_1d_tile=int(triton.__version__[0]) < 3)"
+    },
+    "fields": [
+      "max_tile_size",
+      "max_grid_size",
+      "max_num_warps_per_cta",
+      "prefer_block_pointer",
+      "prefer_1d_tile",
+      "balance_grid"
+    ],
+    "warp_heuristic": {
+      "vendors.CAMBRICON": "cambricon_heuristics_for_num_warps",
+      "vendors.ENFLAME": "enflame_heuristics_for_num_warps",
+      "vendors.HYGON": "hygon_heuristics_for_num_warps",
+      "vendors.METAX": "metax_heuristics_for_num_warps",
+      "vendors.MTHREADS": "mthreads_heuristics_for_num_warps",
+      "vendors.NVIDIA": "default_heuristics_for_num_warps",
+      "vendors.SUNRISE": "sunrise_heuristics_for_num_warps",
+      "vendors.TSINGMICRO": "tsingmicro_heuristics_for_num_warps"
+    }
+  },
+  "promotion_counts": {
+    "ALWAYS_BOOL": 44,
+    "BOOL_TO_LONG": 3,
+    "COMPLEX_TO_FLOAT": 2,
+    "DEFAULT": 226,
+    "INT_TO_FLOAT": 73,
+    "NO_OPMATH": 2
+  },
+  "revision": "09eccb25eda1b3426d0e8cca0e56b8b946e1466d"
+}

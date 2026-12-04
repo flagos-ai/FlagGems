@@ -31,7 +31,8 @@ tanh = tl_extra_shim.tanh
 @triton.jit
 def gelu_none(x):
     scale: tl.constexpr = 0.7071067811  # 1 / math.sqrt(2)
-    output = 0.5 * x * (1 + erf(x * scale))
+    x_fp32 = x.to(tl.float32)
+    output = 0.5 * x_fp32 * (1 + erf(x_fp32 * scale))
     return output
 
 
@@ -97,5 +98,4 @@ class Gelu(torch.autograd.Function):
 
 
 def gelu(A, *, approximate="none"):
-    print("\n.......test for mutibackend specific gelu........\n")
     return Gelu.apply(A, approximate)

@@ -17,9 +17,7 @@ import logging
 import triton
 import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
-
-_isinf = tl_extra_shim.isinf
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +25,7 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "ALWAYS_BOOL")])
 @triton.jit
 def isinf_func(x):
-    return _isinf(x.to(tl.float32))
+    return tl.abs(x.to(tl.float32)) == float("inf")
 
 
 def isinf(A):

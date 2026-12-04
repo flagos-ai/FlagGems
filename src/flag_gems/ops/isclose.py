@@ -18,7 +18,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.all import all
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 try:
@@ -84,14 +83,3 @@ def isclose(
         )
     zero_tol = (rtol == 0) and (atol == 0)
     return isclose_func(A, B, rtol, atol, equal_nan, zero_tol)
-
-
-def allclose(
-    A: torch.Tensor,
-    B: torch.Tensor,
-    rtol=1e-05,
-    atol=1e-08,
-    equal_nan: bool = False,
-) -> bool:
-    logger.debug("GEMS ALLCLOSE")
-    return all(isclose(A, B, rtol, atol, equal_nan)).item()

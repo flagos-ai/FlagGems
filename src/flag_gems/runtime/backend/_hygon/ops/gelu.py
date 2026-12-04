@@ -14,22 +14,15 @@
 
 import logging
 
-import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 erf = tl_extra_shim.erf
 exp = tl_extra_shim.exp
 tanh = tl_extra_shim.tanh
-
-_CONTIGUOUS_BLOCK_SIZE = 2048
-_CONTIGUOUS_NUM_WARPS = 8
-_INT32_MAX = torch.iinfo(torch.int32).max
-
 
 @triton.jit
 def _gelu_none(x):
@@ -66,44 +59,6 @@ def _gelu_backward_tanh(x, dy):
     return dydx * dy
 
 
-@triton.jit
-def _gelu_forward_contiguous_kernel(
-    input_ptr,
-    output_ptr,
-    n_elements,
-    use_tanh: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    x = tl.load(input_ptr + offsets, mask=mask)
-    if use_tanh:
-        output = _gelu_tanh(x)
-    else:
-        output = _gelu_none(x)
-    tl.store(output_ptr + offsets, output, mask=mask)
-
-
-@triton.jit
-def _gelu_backward_contiguous_kernel(
-    input_ptr,
-    grad_output_ptr,
-    grad_input_ptr,
-    n_elements,
-    use_tanh: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    x = tl.load(input_ptr + offsets, mask=mask)
-    grad_output = tl.load(grad_output_ptr + offsets, mask=mask)
-    if use_tanh:
-        grad_input = _gelu_backward_tanh(x, grad_output)
-    else:
-        grad_input = _gelu_backward_none(x, grad_output)
-    tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
-
-
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def gelu_none(x):
@@ -128,73 +83,17 @@ def gelu_backward_tanh(x, dy):
     return _gelu_backward_tanh(x, dy)
 
 
-def _can_use_contiguous_path(tensor):
-    return tensor.is_contiguous() and tensor.numel() <= _INT32_MAX
-
-
-def _launch_contiguous_forward(A, output, approximate):
-    n_elements = A.numel()
-    if n_elements == 0:
-        return output
-    grid = (triton.cdiv(n_elements, _CONTIGUOUS_BLOCK_SIZE),)
-    with torch_device_fn.device(A.device.index):
-        _gelu_forward_contiguous_kernel[grid](
-            A,
-            output,
-            n_elements,
-            use_tanh=approximate == "tanh",
-            BLOCK_SIZE=_CONTIGUOUS_BLOCK_SIZE,
-            num_warps=_CONTIGUOUS_NUM_WARPS,
-        )
-    return output
-
-
-def _launch_contiguous_backward(self, grad_output, approximate):
-    grad_input = torch.empty_like(self)
-    n_elements = self.numel()
-    if n_elements == 0:
-        return grad_input
-    grid = (triton.cdiv(n_elements, _CONTIGUOUS_BLOCK_SIZE),)
-    with torch_device_fn.device(self.device.index):
-        _gelu_backward_contiguous_kernel[grid](
-            self,
-            grad_output,
-            grad_input,
-            n_elements,
-            use_tanh=approximate == "tanh",
-            BLOCK_SIZE=_CONTIGUOUS_BLOCK_SIZE,
-            num_warps=_CONTIGUOUS_NUM_WARPS,
-        )
-    return grad_input
-
-
 def gelu(A, *, approximate="none"):
     logger.debug("GEMS_HYGON GELU")
-    if _can_use_contiguous_path(A):
-        return _launch_contiguous_forward(A, torch.empty_like(A), approximate)
-    if approximate == "tanh":
-        return gelu_tanh(A)
-    return gelu_none(A)
+    kernel = gelu_tanh if approximate == "tanh" else gelu_none
+    return kernel(A)
 
 
 def gelu_backward(grad_output, self, *, approximate="none"):
-    logger.debug("GEMS_HYGON GELU_BACKWARD")
-    if (
-        _can_use_contiguous_path(self)
-        and grad_output.is_contiguous()
-        and grad_output.shape == self.shape
-        and grad_output.dtype == self.dtype
-    ):
-        return _launch_contiguous_backward(self, grad_output, approximate)
-    if approximate == "tanh":
-        return gelu_backward_tanh(self, grad_output)
-    return gelu_backward_none(self, grad_output)
+    kernel = gelu_backward_tanh if approximate == "tanh" else gelu_backward_none
+    return kernel(self, grad_output)
 
 
 def gelu_(A, *, approximate="none"):
-    logger.debug("GEMS_HYGON GELU_")
-    if _can_use_contiguous_path(A):
-        return _launch_contiguous_forward(A, A, approximate)
-    if approximate == "tanh":
-        return gelu_tanh(A, out0=A)
-    return gelu_none(A, out0=A)
+    kernel = gelu_tanh if approximate == "tanh" else gelu_none
+    return kernel(A, out0=A)

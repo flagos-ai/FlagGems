@@ -20,11 +20,8 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
-try:
-    _isfinited = tl_extra_shim.isfinited
-    _finitef = tl_extra_shim.finitef
-except Exception:
-    pass
+_isfinited = tl_extra_shim.isfinited
+_finitef = tl_extra_shim.finitef
 logger = logging.getLogger(__name__)
 
 

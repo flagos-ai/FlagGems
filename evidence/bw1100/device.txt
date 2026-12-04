@@ -1,0 +1,34 @@
+
+================================= System Management Interface ==================================
+================================================================================================
+Driver Version: 6.4.0-V1.7.0c
+================================================================================================
+================================================================================================
+HCU[0]		: Card Series:		 BW1101
+HCU[0]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+HCU[1]		: Card Series:		 BW1101
+HCU[1]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+HCU[2]		: Card Series:		 BW1101
+HCU[2]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+HCU[3]		: Card Series:		 BW1101
+HCU[3]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+HCU[4]		: Card Series:		 BW1101
+HCU[4]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+HCU[5]		: Card Series:		 BW1101
+HCU[5]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+HCU[6]		: Card Series:		 BW1101
+HCU[6]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+HCU[7]		: Card Series:		 BW1101
+HCU[7]		: Card Vendor:		 C-3000 IC Design Co., Ltd.
+================================================================================================
+================================================================================================
+HCU[0]		: HCU use (%): 0.0
+HCU[1]		: HCU use (%): 0.0
+HCU[2]		: HCU use (%): 0.0
+HCU[3]		: HCU use (%): 0.0
+HCU[4]		: HCU use (%): 0.0
+HCU[5]		: HCU use (%): 0.0
+HCU[6]		: HCU use (%): 0.0
+HCU[7]		: HCU use (%): 0.0
+================================================================================================
+======================================== End of SMI Log ========================================
