@@ -321,6 +321,7 @@ from .upsample_nearest3d_backward_grad_input import (
     upsample_nearest3d_backward_grad_input,
 )
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
+from .vander import vander
 from .var import var, var_correction, var_dim
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
@@ -665,6 +666,7 @@ __all__ = [
     "upsample_nearest3d_backward",
     "upsample_nearest3d_backward_grad_input",
     "upsample_trilinear3d_backward",
+    "vander",
     "var",
     "var_correction",
     "var_dim",
