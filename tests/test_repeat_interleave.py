@@ -109,3 +109,51 @@ def test_repeat_interleave_self_tensor(shape, dim, dtype):
     res_out = flag_gems.repeat_interleave_self_tensor(inp, repeats, dim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.repeat_interleave
+@pytest.mark.parametrize("dim", [0, 1, None])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_repeat_interleave_output_size_and_strides(dim, scalar):
+    x = torch.arange(9).reshape(3, 3).T
+    repeats = torch.tensor(2) if scalar else torch.tensor([0, 2, 1])
+    if dim is None and not scalar:
+        repeats = torch.tensor([0, 2, 1] * 3)
+    expected = torch.repeat_interleave(x, repeats, dim)
+    output_size = expected.numel() if dim is None else expected.shape[dim]
+    actual = flag_gems.repeat_interleave_self_tensor(
+        x.to(flag_gems.device),
+        repeats.to(flag_gems.device),
+        dim,
+        output_size=output_size,
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.repeat_interleave
+def test_repeat_interleave_empty_overloads():
+    repeats = torch.empty(0, dtype=torch.int64, device=flag_gems.device)
+    assert flag_gems.repeat_interleave_tensor(repeats, output_size=0).shape == (0,)
+    x = torch.empty(0, 3, device=flag_gems.device)
+    assert flag_gems.repeat_interleave_self_tensor(x, repeats).shape == (0,)
+    assert flag_gems.repeat_interleave_self_int(x, 0, 1).shape == (0, 0)
+
+
+@pytest.mark.repeat_interleave
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA graph API")
+def test_repeat_interleave_graph_consumes_new_counts():
+    x = torch.tensor([10.0, 20.0, 30.0], device=flag_gems.device)
+    counts = torch.tensor([1, 2, 0], device=flag_gems.device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            flag_gems.repeat_interleave_self_tensor(x, counts, output_size=3)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        out = flag_gems.repeat_interleave_self_tensor(x, counts, output_size=3)
+    counts.copy_(torch.tensor([0, 1, 2], device=counts.device))
+    out.fill_(-1)
+    graph.replay()
+    torch.testing.assert_close(out.cpu(), torch.tensor([20.0, 30.0, 30.0]))
