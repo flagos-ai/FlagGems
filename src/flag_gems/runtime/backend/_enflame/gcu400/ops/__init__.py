@@ -624,7 +624,6 @@ from ._foreach_pow_scalarlist import _foreach_pow_ScalarList
 from ._foreach_unary import _foreach_round, _foreach_trunc
 from .as_strided_scatter import as_strided_scatter
 from .ctc_loss import ctc_loss
-from .cudnn_ctc_loss import cudnn_ctc_loss
 
 # The following ops still point to the common implementation in _FULL_CONFIG; their common implementations have been
 # copied into this directory
@@ -1037,6 +1036,7 @@ from .cast_Char import cast_Char
 from .cast_Double import cast_Double
 from .cast_Float import cast_Float
 from .cast_Half import cast_Half
+from .cast_Int import cast_Int
 from .cast_Long import cast_Long
 from .cast_Short import cast_Short
 from .ccol_indices import ccol_indices
@@ -1257,7 +1257,7 @@ from .kl_div import kl_div
 from .kthvalue import kthvalue
 from .l1_loss import l1_loss
 from .lcm import lcm, lcm_
-from .ldexp import ldexp, ldexp_backward, ldexp_out
+from .ldexp import ldexp, ldexp_out
 from .ldl_factor_ex import ldl_factor_ex
 from .le_ import le_, le_scalar_
 from .leaky_relu__common import leaky_relu_backward
@@ -2279,6 +2279,7 @@ __all__ = [
     "cast_Double",
     "cast_Float",
     "cast_Half",
+    "cast_Int",
     "cast_Long",
     "cast_Short",
     "cat",
@@ -2387,7 +2388,6 @@ __all__ = [
     "cudnn_convolution_relu",
     "cudnn_convolution_relu_out",
     "cudnn_convolution_transpose",
-    "cudnn_ctc_loss",
     "cudnn_grid_sampler",
     "cudnn_grid_sampler_backward",
     "cudnn_grid_sampler_backward_out",
@@ -2700,7 +2700,6 @@ __all__ = [
     "lcm_",
     "ldexp",
     "ldexp_",
-    "ldexp_backward",
     "ldexp_out",
     "ldl_factor",
     "ldl_factor_ex",
@@ -3578,7 +3577,6 @@ _flag_gems_ops_for_ctc._ctc_loss = _ctc_loss
 _flag_gems_ops_for_ctc._ctc_loss_out = _ctc_loss_out
 _flag_gems_ops_for_ctc._ctc_loss_backward = _ctc_loss_backward
 _flag_gems_ops_for_ctc._ctc_loss_backward_out = _ctc_loss_backward_out
-_flag_gems_ops_for_ctc.cudnn_ctc_loss = cudnn_ctc_loss
 del _flag_gems_ops_for_ctc
 
 # histogram tests / benchmarks call the submodule attribute directly via `from flag_gems.ops.histogram import ...`

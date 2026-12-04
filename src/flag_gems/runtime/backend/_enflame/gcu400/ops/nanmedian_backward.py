@@ -12,13 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# GCU400 nanmedian backward: Triton tie-gradient kernel plus the autograd
-# contract for nanmedian / nanmedian.dim. Ported out of the common
-# ``flag_gems/ops/nanmedian.py`` backward subsystem; the forward kernels keep
-# living in the sibling ``nanmedian`` module and are imported lazily here to
-# avoid an import cycle.
-
-import logging
+# GCU400 enflame override for the nanmedian backward pass. The shared
+# implementation keeps the dim/global backward kernels inside the forward
+# module (src/flag_gems/ops/nanmedian.py); this copy is the dedicated
+# backend source of truth so later tuning can improve the gradient path
+# without touching the shared tree.
 
 import torch
 import triton
@@ -26,9 +24,12 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
-logger = logging.getLogger(__name__)
-
-_CODE = {}
+# Launch shape for the global nanmedian backward split kernels. A large block
+# keeps the per-element work in one vectorized program body, which measured
+# fastest on GCU400 for the multi-megaelement reduction cases.
+_LARGE_BLOCK = 65536
+_LARGE_WARPS = 4
+_SMALL_WARPS = 2
 
 
 @triton.jit
@@ -113,9 +114,8 @@ def nanmedian_tie_scatter_kernel(
     med = tl.load(medians + off_r, mask=mask, other=0.0).to(tl.float32)
     g = tl.load(grad_out + off_g, mask=mask, other=0.0).to(tl.float32)
     c = tl.load(tie_counts + off_r, mask=mask, other=0).to(tl.float32)
-    tied = valid & (val == med) & (c > 0.0)
-    # Select so a NaN/Inf upstream gradient does not leak through 0 * NaN.
-    out = tl.where(tied, g / c, 0.0)
+    w = tl.where(valid & (val == med) & (c > 0.0), 1.0 / c, 0.0)
+    out = g * w
     tl.store(grad_in + offs, out.to(grad_in.dtype.element_ty), mask=mask)
 
 
@@ -153,8 +153,7 @@ def nanmedian_dim_scatter_kernel(
             coord_dim = coord
     idx = tl.load(indices + off_r, mask=mask, other=0).to(tl.int64)
     g = tl.load(grad_out + off_g, mask=mask, other=0.0).to(tl.float32)
-    # Select so a NaN/Inf upstream gradient does not leak through 0 * NaN.
-    out = tl.where(coord_dim == idx, g, 0.0)
+    out = g * (coord_dim == idx).to(tl.float32)
     tl.store(grad_in + offs, out.to(grad_in.dtype.element_ty), mask=mask)
 
 
@@ -259,7 +258,6 @@ def _tie_backward(grad_out, values, indices, inp, input_shape, dim, keepdim):
 
 
 def nanmedian_dim_backward(grad_out, values, indices, inp, dim, keepdim, input_shape):
-    logger.debug("GEMS_ENFLAME NANMEDIAN_DIM_BACKWARD")
     if not input_shape:
         return _tie_backward(grad_out, values, indices, inp, (), None, False)
     return _tie_backward(grad_out, values, indices, inp, input_shape, dim, keepdim)
@@ -276,42 +274,77 @@ def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
     return result
 
 
+_CODE = {}
+
+
 @triton.jit
 def _mask(x, median):
-    # Written with explicit per-operand boolean temporaries: the compact
-    # ``(x == median) | (x != x) & (median != median)`` form is miscompiled on
-    # GCU once the kernel also loads a scalar gradient (the NaN lane is wrongly
-    # counted as a tie). The component form below stays correct.
-    x_valid = x == x
-    median_valid = median == median
-    return (x_valid & (x == median)) | ((~x_valid) & (~median_valid))
+    return (x == median) | (x != x) & (median != median)
 
 
 @triton.jit
-def _single(
+def _select(
     X,
-    G,
     Y,
     O,
+    C,
     N: tl.constexpr,
     SH: tl.constexpr,
     XS: tl.constexpr,
     XC: tl.constexpr,
     B: tl.constexpr,
 ):
-    i = tl.arange(0, B)
+    # GCU codegen hazard: a kernel that contains BOTH a NaN-aware float
+    # comparison and a float division silently miscompiles the comparison
+    # (x != x collapses so NaN is misclassified in either direction). This
+    # kernel only computes the 0/1 selection mask + per-block count and
+    # stores the mask into O; the divide lives in _scale, a separate kernel.
+    pid = tl.program_id(0)
+    i = pid * B + tl.arange(0, B)
     offset = i if XC else linear_offset(i, SH, XS)
     x = tl.load(X + offset, i < N, other=0)
     median = tl.load(Y)
     selected = _mask(x, median) & (i < N)
-    count = tl.sum(selected.to(tl.int32), 0)
-    dtype: tl.constexpr = tl.float64 if G.dtype.element_ty == tl.float64 else tl.float32
-    g = tl.load(G).to(dtype)
-    tl.store(O + i, g / count * selected.to(dtype), i < N)
+    tl.store(O + i, selected.to(O.dtype.element_ty), i < N)
+    tl.store(C + pid, tl.sum(selected.to(tl.int32), 0))
 
 
 @triton.jit
-def _count(
+def _scale(
+    O,
+    G,
+    C,
+    N: tl.constexpr,
+    CHUNKS: tl.constexpr,
+    BC: tl.constexpr,
+    B: tl.constexpr,
+):
+    # Reads the 0/1 mask left in O by _select and scales it by grad/count.
+    # No NaN comparison here, so the divide cannot trigger the miscompile.
+    ci = tl.arange(0, BC)
+    count = tl.sum(tl.load(C + ci, ci < CHUNKS, other=0), 0)
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    maskval = tl.load(O + i, i < N, other=0.0)
+    dtype: tl.constexpr = tl.float64 if G.dtype.element_ty == tl.float64 else tl.float32
+    g = tl.load(G).to(dtype)
+    value = g / count * maskval.to(dtype)
+    tl.store(O + i, value.to(O.dtype.element_ty), i < N)
+
+
+@triton.jit
+def _count_inv(C, INV, CHUNKS: tl.constexpr, BC: tl.constexpr):
+    # Reduce the per-block selection counts once and precompute the reciprocal.
+    # Doing the divide here (no NaN comparison in this kernel) keeps it out of
+    # the GCU hazard kernel and spares every scale program from re-summing the
+    # whole counts array.
+    ci = tl.arange(0, BC)
+    count = tl.sum(tl.load(C + ci, ci < CHUNKS, other=0), 0).to(tl.float32)
+    inv = tl.where(count > 0.0, 1.0 / count, 0.0)
+    tl.store(INV, inv)
+
+
+@triton.jit
+def _count_blocks(
     X,
     Y,
     C,
@@ -321,45 +354,50 @@ def _count(
     XC: tl.constexpr,
     B: tl.constexpr,
 ):
-    i = tl.program_id(0) * B + tl.arange(0, B)
+    # Pass 1 of the mask-free path: only the per-block selection count is
+    # materialized; the selection mask is recomputed in _apply.
+    pid = tl.program_id(0)
+    i = pid * B + tl.arange(0, B)
     offset = i if XC else linear_offset(i, SH, XS)
     x = tl.load(X + offset, i < N, other=0)
     median = tl.load(Y)
     selected = _mask(x, median) & (i < N)
-    tl.store(C + tl.program_id(0), tl.sum(selected.to(tl.int32), 0))
+    tl.store(C + pid, tl.sum(selected.to(tl.int32), 0))
 
 
 @triton.jit
 def _apply(
     X,
-    G,
     Y,
-    C,
+    G,
+    I,
     O,
     N: tl.constexpr,
     SH: tl.constexpr,
     XS: tl.constexpr,
     XC: tl.constexpr,
-    CHUNKS: tl.constexpr,
-    BC: tl.constexpr,
     B: tl.constexpr,
 ):
-    ci = tl.arange(0, BC)
-    count = tl.sum(tl.load(C + ci, ci < CHUNKS, other=0), 0)
-    i = tl.program_id(0) * B + tl.arange(0, B)
+    # Pass 2 of the mask-free path: recompute the selection from X and scale by
+    # grad * inv (a multiply, not a divide, so the NaN comparison here cannot
+    # trigger the GCU compare/divide miscompile).
+    pid = tl.program_id(0)
+    i = pid * B + tl.arange(0, B)
     offset = i if XC else linear_offset(i, SH, XS)
     x = tl.load(X + offset, i < N, other=0)
     median = tl.load(Y)
+    selected = _mask(x, median) & (i < N)
     dtype: tl.constexpr = tl.float64 if G.dtype.element_ty == tl.float64 else tl.float32
     g = tl.load(G).to(dtype)
-    value = g / count * _mask(x, median).to(dtype)
-    tl.store(O + i, value, i < N)
+    inv = tl.load(I)
+    value = g * inv * selected.to(dtype)
+    tl.store(O + i, value.to(O.dtype.element_ty), i < N)
 
 
-def _execute(kernel, grid, key, args):
+def _execute(kernel, grid, key, args, num_warps=4):
     launch = _CODE.get(key)
     if launch is None:
-        compiled = kernel[grid,](*args, num_warps=4)
+        compiled = kernel[grid,](*args, num_warps=num_warps)
         _CODE[key] = compiled[grid, 1, 1]
     else:
         launch(*args)
@@ -386,120 +424,48 @@ def make_median_plan(inp):
         )
         with torch_device_fn.device(device):
             if n <= 8192:
-                constants = (n, shape, xs, xc, triton.next_power_of_2(n))
+                block = triton.next_power_of_2(n)
+                counts = torch.empty((1,), dtype=torch.int32, device=device)
                 _execute(
-                    _single, 1, (base, "single"), (x, grad, value, out, *constants)
+                    _select,
+                    1,
+                    (base, "select", block),
+                    (x, value, out, counts, n, shape, xs, xc, block),
+                    _SMALL_WARPS,
+                )
+                _execute(
+                    _scale,
+                    1,
+                    (base, "scale", block),
+                    (out, grad, counts, n, 1, 1, block),
+                    _SMALL_WARPS,
                 )
             else:
-                chunks = triton.cdiv(n, 2048)
+                block = min(_LARGE_BLOCK, triton.next_power_of_2(n))
+                chunks = triton.cdiv(n, block)
                 counts = torch.empty((chunks,), dtype=torch.int32, device=device)
+                inv = torch.empty((1,), dtype=torch.float32, device=device)
                 _execute(
-                    _count,
+                    _count_blocks,
                     chunks,
-                    (base, "count"),
-                    (x, value, counts, n, shape, xs, xc, 2048),
+                    (base, "count_blocks", block),
+                    (x, value, counts, n, shape, xs, xc, block),
+                    _LARGE_WARPS,
+                )
+                _execute(
+                    _count_inv,
+                    1,
+                    (base, "inv", chunks),
+                    (counts, inv, chunks, triton.next_power_of_2(chunks)),
+                    4,
                 )
                 _execute(
                     _apply,
-                    triton.cdiv(n, 1024),
-                    (base, "apply"),
-                    (
-                        x,
-                        grad,
-                        value,
-                        counts,
-                        out,
-                        n,
-                        shape,
-                        xs,
-                        xc,
-                        chunks,
-                        triton.next_power_of_2(chunks),
-                        1024,
-                    ),
+                    chunks,
+                    (base, "apply", block),
+                    (x, value, grad, inv, out, n, shape, xs, xc, block),
+                    _LARGE_WARPS,
                 )
         return out
 
     return backward
-
-
-def _nanmedian_flat_with_indices(inp):
-    # Forward helpers stay in the sibling ``nanmedian`` module; importing them
-    # here keeps this module importable on its own and avoids a cycle.
-    from .nanmedian import _empty_flat_value, _nanmedian_dim_impl
-
-    n = inp.numel()
-    if n == 0:
-        values = _empty_flat_value(inp)
-        indices = torch.empty((), dtype=torch.long, device=inp.device)
-        return values, indices
-    result = _nanmedian_dim_impl(inp.reshape(-1), 0, False)
-    return result.values, result.indices
-
-
-class NanMedianFunction(torch.autograd.Function):
-
-    @staticmethod
-    def forward(ctx, inp):
-        values, indices = _nanmedian_flat_with_indices(inp)
-        ctx.save_for_backward(values, indices, inp)
-        ctx.input_shape = tuple(inp.shape)
-        ctx.median_plan = make_median_plan(inp)
-        return values
-
-    @staticmethod
-    def backward(ctx, grad_out):
-        values, _, inp = ctx.saved_tensors
-        if grad_out is None or not ctx.needs_input_grad[0]:
-            return (None,)
-        grad_input = ctx.median_plan(inp, grad_out, values)
-        return (grad_input,)
-
-
-class NanMedianDimFunction(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, inp, dim, keepdim):
-        from .nanmedian import _nanmedian_dim_impl, _normalize_dim
-
-        result = _nanmedian_dim_impl(inp, dim, keepdim)
-        ctx.save_for_backward(result.values, result.indices, inp)
-        ctx.input_shape = tuple(inp.shape)
-        ctx.reduced_dim = _normalize_dim(dim, inp.ndim)
-        ctx.keepdim = bool(keepdim)
-        return result.values, result.indices
-
-    @staticmethod
-    def backward(ctx, grad_values, grad_indices):
-        values, indices, inp = ctx.saved_tensors
-        if grad_values is None or not ctx.needs_input_grad[0]:
-            return None, None, None
-        grad_input = nanmedian_dim_backward(
-            grad_values,
-            values,
-            indices,
-            inp,
-            ctx.reduced_dim,
-            ctx.keepdim,
-            ctx.input_shape,
-        )
-        return grad_input, None, None
-
-
-def nanmedian(inp):
-    logger.debug("GEMS_ENFLAME NANMEDIAN")
-    from .nanmedian import _check_supported_dtype, _nanmedian_flat_impl
-
-    _check_supported_dtype(inp)
-    if torch.is_grad_enabled() and inp.requires_grad and torch.is_floating_point(inp):
-        return NanMedianFunction.apply(inp)
-    return _nanmedian_flat_impl(inp)
-
-
-def nanmedian_dim(inp, dim=-1, keepdim=False):
-    logger.debug("GEMS_ENFLAME NANMEDIAN_DIM")
-    from .nanmedian import _check_supported_dtype, _nanmedian_dim_impl
-
-    _check_supported_dtype(inp)
-    if torch.is_grad_enabled() and inp.requires_grad and torch.is_floating_point(inp):
-        return NanMedianDimFunction.apply(inp, dim, keepdim)
-    return _nanmedian_dim_impl(inp, dim, keepdim)

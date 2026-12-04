@@ -92,7 +92,11 @@ def test_cast_Int_strided(dtype, layout):
 @pytest.mark.parametrize("layout", ["contiguous", "transpose", "slice"])
 def test_cast_Int_dense_extra(dtype, layout):
     if flag_gems.vendor_name == "enflame" and dtype == torch.complex64:
-        pytest.skip("native aten._cast_Int reference aborts on complex64 on GCU")
+        pytest.skip(
+            "aten::_cast_Int on complex64 SIGABRTs on enflame GCU "
+            "(torch_gcu to(int32)/copy_ Check failed); native reference is "
+            "unavailable, so --ref cpu cannot avoid it"
+        )
     x = torch.randn((3, 4, 5), device=flag_gems.device, dtype=dtype)
     if layout == "transpose":
         x = x.transpose(0, 2)

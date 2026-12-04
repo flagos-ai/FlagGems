@@ -27,6 +27,7 @@ from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
 from flag_gems.utils.shape_utils import c_contiguous_stride
 
+from .nanmedian_backward import make_median_plan, nanmedian_dim_backward
 from .topk import _get_finfo_val
 
 logger = logging.getLogger(__name__)
@@ -132,10 +133,9 @@ def nanmedian_select_kernel(
     mask = offsets < N
     dtype = inp.dtype.element_ty
     if dtype.is_floating():
-        # Use +inf (not the largest finite value) as the inactive filler: a
-        # finite sentinel would be smaller than genuine +inf data and the
-        # min-based selection would then pick the sentinel instead of the
-        # median for inputs that contain +inf.
+        # Use +inf (not the dtype max) as the inactive-lane sentinel: a real
+        # +inf element compares greater than the dtype max, so the dtype-max
+        # sentinel would beat it in tl.min and return ~FLT_MAX instead of inf.
         max_value = float("inf")
         fallback_value = _get_finfo_val(dtype, return_max=False)
     else:
@@ -623,9 +623,67 @@ def _nanmedian_flat_impl(inp, out=None):
     return out
 
 
+def _nanmedian_flat_with_indices(inp):
+    n = inp.numel()
+    if n == 0:
+        values = _empty_flat_value(inp)
+        indices = torch.empty((), dtype=torch.long, device=inp.device)
+        return values, indices
+    result = _nanmedian_dim_impl(inp.reshape(-1), 0, False)
+    return result.values, result.indices
+
+
+class NanMedianFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, inp):
+        values, indices = _nanmedian_flat_with_indices(inp)
+        ctx.save_for_backward(values, indices, inp)
+        ctx.input_shape = tuple(inp.shape)
+        ctx.median_plan = make_median_plan(inp)
+        return values
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        values, _, inp = ctx.saved_tensors
+        if grad_out is None or not ctx.needs_input_grad[0]:
+            return (None,)
+        grad_input = ctx.median_plan(inp, grad_out, values)
+        return (grad_input,)
+
+
+class NanMedianDimFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        result = _nanmedian_dim_impl(inp, dim, keepdim)
+        ctx.save_for_backward(result.values, result.indices, inp)
+        ctx.input_shape = tuple(inp.shape)
+        ctx.reduced_dim = _normalize_dim(dim, inp.ndim)
+        ctx.keepdim = bool(keepdim)
+        return result.values, result.indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        values, indices, inp = ctx.saved_tensors
+        if grad_values is None or not ctx.needs_input_grad[0]:
+            return None, None, None
+        grad_input = nanmedian_dim_backward(
+            grad_values,
+            values,
+            indices,
+            inp,
+            ctx.reduced_dim,
+            ctx.keepdim,
+            ctx.input_shape,
+        )
+        return grad_input, None, None
+
+
 def nanmedian(inp):
     logger.debug("GEMS_ENFLAME NANMEDIAN")
     _check_supported_dtype(inp)
+    if torch.is_grad_enabled() and inp.requires_grad and torch.is_floating_point(inp):
+        return NanMedianFunction.apply(inp)
     return _nanmedian_flat_impl(inp)
 
 
@@ -638,6 +696,8 @@ def nanmedian_out(inp, *, out):
 def nanmedian_dim(inp, dim=-1, keepdim=False):
     logger.debug("GEMS_ENFLAME NANMEDIAN_DIM")
     _check_supported_dtype(inp)
+    if torch.is_grad_enabled() and inp.requires_grad and torch.is_floating_point(inp):
+        return NanMedianDimFunction.apply(inp, dim, keepdim)
     return _nanmedian_dim_impl(inp, dim, keepdim)
 
 
