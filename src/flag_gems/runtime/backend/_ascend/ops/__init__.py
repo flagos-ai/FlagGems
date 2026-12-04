@@ -264,6 +264,7 @@ from .index_select_backward import index_select_backward
 from .inner import inner
 from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
+from .is_same_size import is_same_size
 from .isfinite import isfinite
 from .isin import isin
 from .isposinf import isposinf
@@ -745,6 +746,7 @@ __all__ = [
     "int_mm",
     "int_mm_out",
     "inverse",
+    "is_same_size",
     "isfinite",
     "isin",
     "isposinf",
