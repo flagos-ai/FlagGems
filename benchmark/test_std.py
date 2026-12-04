@@ -29,3 +29,15 @@ def test_std():
         op_name="std", torch_op=torch.std, dtypes=consts.FLOAT_DTYPES
     )
     bench.run()
+
+
+@pytest.mark.std_backward
+def test_std_backward():
+    bench = base.UnaryReductionBenchmark(
+        op_name="std_backward",
+        torch_op=torch.std,
+        gems_op=flag_gems.std,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()
