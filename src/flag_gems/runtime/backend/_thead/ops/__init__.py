@@ -49,6 +49,7 @@ from .erfc import erfc
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .fused_rms_norm_backward import _fused_rms_norm_backward
 from .gcd_ import gcd, gcd_
+from .geometric import geometric_
 from .greater_ import greater_
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
 
@@ -169,6 +170,7 @@ __all__ = [
     "fractional_max_pool2d_backward",
     "gcd",
     "gcd_",
+    "geometric_",
     "greater_",
     "grid_sampler_3d_backward",
     "grouped_gemm_w8a8",
