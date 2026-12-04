@@ -74,7 +74,14 @@ class FusedDropoutBenchmark(base.GenericBenchmark):
         self.shape_desc = "input, layout, keep probability"
 
 
+# Optest selects fused_dropout but reads the result under the registered ATen ID.
+_fused_dropout_result_mark = pytest.MarkDecorator(
+    pytest.Mark("_fused_dropout", (), {}, _ispytest=True), _ispytest=True
+)
+
+
 @pytest.mark.fused_dropout
+@_fused_dropout_result_mark
 @pytest.mark.skip_native(
     vendors=["enflame"],
     reason=(

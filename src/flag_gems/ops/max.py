@@ -30,6 +30,20 @@ from flag_gems.utils.limits import get_dtype_min
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _maximum_with_nan(a, b):
+    return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@triton.jit
+def _reduce_max_with_nan(x):
+    if x.dtype.is_floating():
+        if x.dtype.primitive_bitwidth < 32:
+            x = x.to(tl.float32)
+        return tl.reduce(x, 0, _maximum_with_nan)
+    return tl.max(x, 0)
+
+
 @libentry()
 @triton.jit
 def max_kernel_1(
@@ -44,7 +58,7 @@ def max_kernel_1(
     mask = offset < M
     min_value = get_dtype_min(inp.type.element_ty)
     inp_val = tl.load(inp_ptrs, mask=mask, other=min_value)
-    max_val = tl.max(inp_val)
+    max_val = _reduce_max_with_nan(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, max_val)
 
@@ -57,7 +71,7 @@ def max_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     mask = offset < mid_size
     min_value = get_dtype_min(mid.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=min_value)
-    max_val = tl.max(mid_val)
+    max_val = _reduce_max_with_nan(mid_val)
     tl.store(out, max_val)
 
 
