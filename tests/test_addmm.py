@@ -49,6 +49,7 @@ _ADDMM_LAYOUT_BIAS_VENDORS = (
     "thead",
     "mthreads",
     "metax",
+    "iluvatar",
 )
 _ADDMM_BETA_ZERO_VENDORS = (
     "ascend",
@@ -58,6 +59,7 @@ _ADDMM_BETA_ZERO_VENDORS = (
     "thead",
     "mthreads",
     "metax",
+    "iluvatar",
 )
 
 if IS_KUNLUNXIN:
