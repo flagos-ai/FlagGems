@@ -269,6 +269,10 @@ tsingmicro-tsm260610 = [
 # --- END auto-generated from backends.yaml ---
 
 # Test packages group for flagos-ai/flagos-optest
+nvidia = [
+    "deep-gemm==2.8.2+5081f85",  # Grouped FP8 GEMM reference in the H800 OPTest image.
+]
+
 ascend = [
     "decorator==5.2.1",  # used for gru operator test
     "numpy>=1.26.4,<2.0",
