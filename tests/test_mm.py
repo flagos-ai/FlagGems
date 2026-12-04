@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import random
 
 import numpy as np
@@ -564,3 +565,14 @@ def test_mm_rejects_out_of_incompatible_dtype():
     with pytest.raises(RuntimeError):
         flag_gems.mm_out(a, a, out=out)
     torch.testing.assert_close(out.cpu(), torch.full(out.shape, 9.0, dtype=out.dtype))
+
+
+@pytest.mark.mm
+def test_mm_preserves_keyword_arguments():
+    a = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    b = torch.arange(3, dtype=torch.float32).reshape(3, 1)
+    expected = torch.mm(a, b)
+    operands = tuple(inspect.signature(flag_gems.mm).parameters)[:2]
+    arguments = dict(zip(operands, (a.to(flag_gems.device), b.to(flag_gems.device))))
+    actual = flag_gems.mm(**arguments)
+    torch.testing.assert_close(actual.cpu(), expected)

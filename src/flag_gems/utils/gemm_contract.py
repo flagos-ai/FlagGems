@@ -15,6 +15,7 @@
 """Output metadata checks shared by mm and bmm."""
 
 import functools
+import inspect
 
 import torch
 
@@ -38,8 +39,20 @@ def matrix_contract(rank, *, out=False, contiguous_out=False):
     """Validate GEMM metadata before launch; preserve out identity and aliases."""
 
     def decorate(fn):
+        signature = inspect.signature(fn)
+        operands = tuple(signature.parameters)[:2]
+
         @functools.wraps(fn)
-        def checked(a, b, *args, **kwargs):
+        def checked(*args, **kwargs):
+            if len(args) == 2 and (
+                not kwargs or (out and len(kwargs) == 1 and "out" in kwargs)
+            ):
+                a, b = args
+                result = kwargs.get("out")
+            else:
+                arguments = signature.bind(*args, **kwargs).arguments
+                a, b = (arguments[name] for name in operands)
+                result = arguments.get("out")
             if a.ndim != rank or b.ndim != rank:
                 raise RuntimeError(f"expected two {rank}-D tensors")
             if a.dtype != b.dtype or a.device != b.device:
@@ -48,7 +61,6 @@ def matrix_contract(rank, *, out=False, contiguous_out=False):
                 raise RuntimeError("incompatible matrix dimensions")
             shape = (*a.shape[:-1], b.shape[-1])
             if out:
-                result = kwargs.pop("out", args[0] if args else None)
                 if result is None:
                     raise TypeError("out is required")
                 # An alias must be read completely before resizing or writing it.
@@ -67,7 +79,7 @@ def matrix_contract(rank, *, out=False, contiguous_out=False):
                         else result
                     )
             else:
-                result = target = None
+                target = None
             if a.shape[-1] == 0 or any(size == 0 for size in shape):
                 if target is None:
                     target = torch.empty(shape, dtype=a.dtype, device=a.device)
@@ -76,7 +88,7 @@ def matrix_contract(rank, *, out=False, contiguous_out=False):
             elif out:
                 fn(a, b, out=target)
             else:
-                return fn(a, b, **kwargs)
+                return fn(a, b)
             if out:
                 if target is not result:
                     prepare_out(result, shape, a.dtype, a.device)
