@@ -201,6 +201,7 @@ from .matmul_bf16 import matmul_bf16
 from .matmul_int8 import matmul_int8
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .min import min, min_dim
+from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm, mm_out
 
 try:
@@ -220,6 +221,7 @@ from .mv import mv
 from .mvlgamma import mvlgamma
 from .mvlgamma_ import mvlgamma_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .nanquantile import nanquantile
 from .nansum import nansum, nansum_out
 from .new_ones import new_ones
 from .nonzero import nonzero
@@ -514,6 +516,7 @@ __all__ = [
     "max_pool3d_with_indices_backward",
     "min",
     "min_dim",
+    "mixed_dtypes_linear",
     "mm",
     "mm_out",
     "mm_w8a8_int8",
@@ -528,6 +531,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "nanquantile",
     "nansum",
     "nansum_out",
     "new_ones",
