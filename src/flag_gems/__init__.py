@@ -2747,6 +2747,7 @@ _FULL_CONFIG = (
     ("var.dim", var_dim),
     ("var_mean.correction", var_mean),
     ("vdot", vdot),
+    ("vdot_backward", vdot_backward),
     ("view_as_complex_copy", view_as_complex_copy),
     ("view_as_real_copy", view_as_real_copy),
     ("view_copy", view_copy),
