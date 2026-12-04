@@ -1,4 +1,6 @@
 __pycache__/
 .pytest_cache/
-results/smoke.json
-results/smoke.tex
+.cache/
+.venv/
+*.egg-info/
+results/

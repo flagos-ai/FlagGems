@@ -23,12 +23,17 @@ def _dynamic_kernels(module):
     return [
         value
         for value in vars(module).values()
-        if callable(getattr(value, "materialize", None))
+        if callable(getattr(value, "instantiate", None))
+        and hasattr(value, "overloads")
     ]
 
 
 def _was_dispatched(kernel):
     return bool(kernel.overloads)
+
+
+def assert_matches(result, expected, **kwargs):
+    torch.testing.assert_close(result.cpu(), expected.cpu(), **kwargs)
 
 
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -37,9 +42,9 @@ def test_dynamic_generator_and_shared_add(dtype, shape):
     x = torch.randn(shape, dtype=dtype, device=DEVICE)
     y = torch.randn(shape, dtype=dtype, device=DEVICE)
 
-    torch.testing.assert_close(add_for_test(x, y), x + y)
+    assert_matches(add_for_test(x, y), x + y)
     assert _was_dispatched(add_for_test)
-    torch.testing.assert_close(flag_gems.add(x, y, alpha=0.25), torch.add(x, y, alpha=0.25))
+    assert_matches(flag_gems.add(x, y, alpha=0.25), torch.add(x, y, alpha=0.25))
     assert any(
         _was_dispatched(kernel)
         for kernel in _dynamic_kernels(importlib.import_module(flag_gems.add.__module__))
@@ -52,7 +57,7 @@ def test_gelu_backend_override(dtype, approximate):
     x = torch.randn((19, 23), dtype=dtype, device=DEVICE).t()
     result = flag_gems.gelu(x, approximate=approximate)
     expected = torch.nn.functional.gelu(x, approximate=approximate)
-    torch.testing.assert_close(result, expected, rtol=2e-3, atol=2e-3)
+    assert_matches(result, expected, rtol=2e-3, atol=2e-3)
 
     module = importlib.import_module(flag_gems.gelu.__module__)
     kernels = _dynamic_kernels(module)
@@ -65,7 +70,7 @@ def test_silu_backend_override(dtype):
     x = torch.randn((11, 17), dtype=dtype, device=DEVICE)
     result = flag_gems.silu(x)
     expected = torch.nn.functional.silu(x)
-    torch.testing.assert_close(result, expected, rtol=2e-3, atol=2e-3)
+    assert_matches(result, expected, rtol=2e-3, atol=2e-3)
 
     module = importlib.import_module(flag_gems.silu.__module__)
     kernels = _dynamic_kernels(module)
@@ -76,14 +81,31 @@ def test_silu_backend_override(dtype):
 def test_broadcast_and_noncontiguous_dynamic_inputs():
     x = torch.randn((5, 1, 17), device=DEVICE)
     y = torch.randn((1, 17, 11), device=DEVICE).transpose(1, 2)
-    torch.testing.assert_close(add_for_test(x, y), x + y)
+    assert_matches(add_for_test(x, y), x + y)
 
 
-@pytest.mark.skipif(flag_gems.mul is None, reason="no PointwiseDynamic Mul in this backend")
-def test_backend_mul():
-    x = torch.randn((7, 1, 17), device=DEVICE)
-    y = torch.randn((1, 11, 17), device=DEVICE)
-    torch.testing.assert_close(flag_gems.mul(x, y), x * y)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_backend_mul(dtype):
+    x = torch.randn((7, 1, 17), device=DEVICE, dtype=dtype)
+    y = torch.randn((1, 11, 17), device=DEVICE, dtype=dtype)
+    assert_matches(flag_gems.mul(x, y), x * y)
+
+
+def test_explicit_output_and_inplace_alias():
+    lhs = torch.randn((5, 7), device=DEVICE)
+    rhs = torch.randn((5, 7), device=DEVICE)
+    expected = lhs + rhs
+    out = torch.empty_like(lhs.t()).contiguous().t()
+    assert_matches(add_for_test(lhs, rhs, out0=out), expected)
+    assert_matches(out, expected)
+    assert_matches(add_for_test(lhs, rhs, out0=lhs), expected)
+    assert_matches(lhs, expected)
+
+
+def test_mixed_dtype_promotion():
+    lhs = torch.randn((11, 17), device=DEVICE, dtype=torch.float16)
+    rhs = torch.randn((11, 17), device=DEVICE, dtype=torch.float32)
+    assert_matches(add_for_test(lhs, rhs), lhs + rhs)
 
 
 def test_active_backend_policy_is_selected():

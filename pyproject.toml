@@ -7,7 +7,10 @@ name = "pointwise-dynamic-demo"
 version = "0.1.0"
 description = "FlagGems-shaped PointwiseDynamic operator demo"
 requires-python = ">=3.10"
-dependencies = ["torch", "triton==3.6.0"]
+dependencies = ["torch"]
+
+[project.optional-dependencies]
+nvidia = ["triton==3.6.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

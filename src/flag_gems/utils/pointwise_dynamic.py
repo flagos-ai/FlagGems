@@ -22,7 +22,7 @@ import torch
 import triton
 from triton.runtime.jit import JITFunction
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig, get_codegen_config
@@ -1808,11 +1808,14 @@ class PointwiseDynamicFunction:
 
         return kernel_name, wrapper_name, file_path
 
+    def _overload_key(self, ndim):
+        return f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
+
     def instantiate(self, ndim):
         # NOTE: manually instantiated overload does not have `prepare_args` as
         # preprocessing, so you have to manually allocate output and make sure that
         # the inputs & ouputs actually fits the manually instantiated overload
-        key = f"{ndim}_{self.config.prefer_block_pointer}"
+        key = self._overload_key(ndim)
         if key in self.overloads:
             return self.overloads[key]
 
@@ -1821,7 +1824,14 @@ class PointwiseDynamicFunction:
         # Use helper to compute names (single source of truth)
         kernel_name, wrapper_name, file_path = self._compute_kernel_names(ndim)
 
-        module_gen = ModuleGenerator(
+        generator = ModuleGenerator
+        if device.vendor_name == "iluvatar":
+            from flag_gems.runtime.backend._iluvatar.utils.pointwise_dynamic import (
+                ModuleGenerator as IluvatarModuleGenerator,
+            )
+
+            generator = IluvatarModuleGenerator
+        module_gen = generator(
             self.fx,
             self._scalar_fn,
             ndim,
@@ -1918,7 +1928,7 @@ class PointwiseDynamicFunction:
         accepted, so different token counts reuse the same materialization.
         """
 
-        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
+        key = self._overload_key(ndim)
         if key not in self._materialization_cache:
             self.instantiate(ndim)
         return self._materialization_cache[key]
@@ -1937,7 +1947,7 @@ class PointwiseDynamicFunction:
         Returns:
             KernelInfo with file_path, kernel_name, wrapper_name, and ndim
         """
-        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
+        key = self._overload_key(ndim)
 
         # Ensure the kernel is instantiated
         if key not in self._kernel_info_cache:

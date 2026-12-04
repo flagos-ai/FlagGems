@@ -19,32 +19,32 @@ def _detect_vendor() -> str:
     configured = os.getenv("FLAGGEMS_DEVICE_VENDOR")
     if configured:
         return configured.lower()
-    try:
-        if hasattr(torch, "npu") and torch.npu.is_available():
-            return "ascend"
-    except Exception:
-        pass
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        return "ascend"
+    if hasattr(torch, "corex") and torch.cuda.is_available():
+        return "iluvatar"
     if getattr(torch.version, "hip", None) and torch.cuda.is_available():
         return "hygon"
-    if torch.cuda.is_available():
-        return "nvidia"
-    for name in ("xpu", "musa"):
-        module = getattr(torch, name, None)
-        if module is not None and getattr(module, "is_available", lambda: False)():
-            return {"xpu": "kunlunxin", "musa": "mthreads"}[name]
     return "nvidia"
 
 
 _vendor_name = _detect_vendor()
-_vendor_key = vendors.get_all_vendors().get(_vendor_name, vendors.NVIDIA)
 _device_names = {
     "nvidia": "cuda",
     "iluvatar": "cuda",
     "hygon": "cuda",
-    "thead": "ppu",
+    "thead": "cuda",
     "ascend": "npu",
-    "kunlunxin": "xpu",
+    "kunlunxin": "cuda",
 }
-_device_name = os.getenv("FLAGGEMS_DEVICE_NAME", _device_names.get(_vendor_name, _vendor_name))
+if _vendor_name not in _device_names:
+    raise ValueError(f"Unsupported PointwiseDynamic demo vendor: {_vendor_name}")
+if _vendor_name == "ascend":
+    import torch_npu  # noqa: F401
+elif _vendor_name == "kunlunxin":
+    import torch_plugin  # noqa: F401
+
+_vendor_key = vendors.get_all_vendors()[_vendor_name]
+_device_name = _device_names[_vendor_name]
 device = Device(name=_device_name, vendor_name=_vendor_name, vendor=_vendor_key)
-torch_device_fn = getattr(torch, _device_name, torch.cuda)
+torch_device_fn = getattr(torch, _device_name)

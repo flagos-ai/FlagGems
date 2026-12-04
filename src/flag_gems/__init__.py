@@ -23,16 +23,9 @@ def _load_op(name):
     return getattr(module, name)
 
 
-def _load_optional_op(name):
-    try:
-        return _load_op(name)
-    except (ImportError, AttributeError):
-        return None
-
-
 add = _load_op("add")
 gelu = _load_op("gelu")
-mul = _load_optional_op("mul")
+mul = _load_op("mul")
 silu = _load_op("silu")
 
 __all__ = ["device", "vendor_name", "runtime", "add", "gelu", "mul", "silu"]
