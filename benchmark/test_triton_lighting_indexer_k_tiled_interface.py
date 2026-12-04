@@ -19,7 +19,7 @@ import flag_gems
 from flag_gems.deprecated.DSA.indexer_k_tiled import (
     triton_lighting_indexer_k_tiled_interface,
 )
-from tests.deprecated.test_DSA.test_indexer_k_tiled import (
+from tests.test_DSA.test_indexer_k_tiled import (
     make_lighting_indexer_input,
     reference_lighting_indexer_implementation,
 )
