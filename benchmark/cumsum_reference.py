@@ -35,6 +35,7 @@ def main():
     time, timing = timer_for(torch_device_fn, SimpleNamespace(warmup=25, samples=101))
     utils.get_device_properties = torch_device_fn.get_device_properties
     args.output.parent.mkdir(parents=True, exist_ok=True)
+    failures = 0
     with tempfile.TemporaryDirectory() as directory, args.output.open("x") as stream, torch.inference_mode():
         path = Path(directory) / "cumsum_master.py"
         path.write_bytes(source)
@@ -53,17 +54,24 @@ def main():
                 inp = torch.randint(0, 4, (side, side), generator=generator).to(
                     dtype=getattr(torch, dtype), device=flag_gems.device)
                 for dim in (-1, 0):
-                    expected = torch.cumsum(inp, dim)
-                    actual = scan.cumsum(inp, dim)
-                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-                    del actual, expected
-                    base_ms = checked_latency(time(lambda: torch.cumsum(inp, dim)))
-                    scan_ms = checked_latency(time(lambda: scan.cumsum(inp, dim)))
-                    write_jsonl(stream, {"record": "case", "size": side, "dtype": dtype,
-                                         "dim": dim, "native_ms": base_ms, "scan_ms": scan_ms,
-                                         "speedup": base_ms / scan_ms})
-        write_jsonl(stream, {"record": "end", "cases": len(SIZES) * len(DTYPES) * 2, "failed": 0})
+                    row = {"record": "case", "size": side, "dtype": dtype, "dim": dim}
+                    try:
+                        expected = torch.cumsum(inp, dim)
+                        actual = scan.cumsum(inp, dim)
+                        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                        base_ms = checked_latency(time(lambda: torch.cumsum(inp, dim)))
+                        scan_ms = checked_latency(time(lambda: scan.cumsum(inp, dim)))
+                        row.update(status="passed", native_ms=base_ms, scan_ms=scan_ms,
+                                   speedup=base_ms / scan_ms)
+                    except Exception as error:
+                        row.update(status="failed", error_type=type(error).__name__, error=str(error))
+                        failures += 1
+                    write_jsonl(stream, row)
+        write_jsonl(stream, {"record": "end", "cases": len(SIZES) * len(DTYPES) * 2,
+                             "failed": failures})
+    return int(failures != 0)
+
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

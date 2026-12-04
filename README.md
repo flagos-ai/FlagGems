@@ -174,3 +174,57 @@ and NVIDIA compiler provenance. It emits the paper macros, policy and
 measurement tables, and a machine-readable data summary. The device support
 table counts passes over all planned tests and cases. Its speedup column is
 the geometric mean over successfully timed cases.
+
+## Revision of the original manuscript
+
+The H100 operator-performance table uses the master-derived PointwiseDynamic
+kernels for `isfinite`, `isclose`, and `l1_loss` with no reduction. The
+benchmark compares each to the corresponding PyTorch eager operation. Its
+three matrix sizes and two dtypes are fixed before timing. The paper reports
+the largest size, and the raw data includes the smaller cases at which some
+operators are slower. The kernels are taken from FlagGems master revision
+`09eccb25eda1b3426d0e8cca0e56b8b946e1466d`. The demo supplies a
+portable finite-value predicate for the predicate kernels and retains only
+the elementwise L1 path.
+
+After preparing the device environment above, set its vendor explicitly and
+run the example suite with the same Python interpreter as the layout suite.
+For P800, prepend the documented `-S tools/kunlunxin_python.py` wrapper.
+For H20, use the isolated upstream Triton environment and clear any startup
+script that inserts the image's compiler into `PYTHONPATH`.
+
+```bash
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export FLAGGEMS_DEVICE_VENDOR=nvidia   # Replace with the target vendor.
+python benchmark/pointwise_examples.py --expect-vendor "$FLAGGEMS_DEVICE_VENDOR" \
+  --output results/revision/h100/examples.jsonl
+```
+
+The `cumsum` comparison is a separate master prefix-scan experiment. It loads
+the scan source from the fixed Git object, tests both axes against native ATen,
+and records only correctness-passing cases as timings. A nonzero exit status
+indicates at least one failed scan case. The paper reports the pass count and
+the passing fp32 comparison at side 1024.
+
+```bash
+# On H100, with the same NVIDIA environment.
+python benchmark/cumsum_reference.py --upstream-repo /home/hyq/FlagGems \
+  --output results/revision/h100/cumsum.jsonl
+```
+
+To rebuild the original manuscript's tables from the checked-in evidence:
+
+```bash
+python tools/audit_pointwise_source.py --repo /home/hyq/FlagGems \
+  --ref 09eccb25eda1b3426d0e8cca0e56b8b946e1466d \
+  > results/master-audit.json
+cmp results/master-audit.json evidence/revision/master-audit.json
+python tools/refresh_paper_revision.py evidence --out results/revision-tables
+```
+
+The original layout, Jiterator, and rank experiments remain under the
+per-device evidence directories. The revision's source audit, elementwise
+examples, and scan comparison are under `evidence/revision/`. Table 1 shows
+the master policy declarations at Triton major version 3 and uses the
+recorded add configuration for backends measured in the demo. `C` denotes a
+core-count-dependent limit for an unmeasured backend.
