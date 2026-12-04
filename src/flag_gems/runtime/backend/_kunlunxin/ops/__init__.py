@@ -154,6 +154,7 @@ from ._foreach_ternary_scalar import (  # noqa: F401
     _foreach_lerp_Scalar,
     _foreach_lerp_ScalarList,
 )
+from ._foreach_trunc_ import _foreach_trunc_  # noqa: F401
 from ._foreach_unary import (  # noqa: F401
     _foreach_cos,
     _foreach_cos_,
@@ -1266,6 +1267,7 @@ __all__ = [
     "_foreach_tan",
     "_foreach_tan_",
     "_foreach_tanh_",
+    "_foreach_trunc_",
     "_foreach_zero",
     "_foreach_zero_",
     "_functional_sym_constrain_range",
