@@ -239,6 +239,7 @@ from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_
 from .greater_ import greater_
 from .greater_equal_ import greater_equal_
+from .grid_sampler_3d_backward import grid_sampler_3d_backward
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
@@ -721,6 +722,7 @@ __all__ = [
     "geometric_",
     "greater_",
     "greater_equal_",
+    "grid_sampler_3d_backward",
     "group_norm",
     "group_norm_backward",
     "grouped_gemm_w8a8",
