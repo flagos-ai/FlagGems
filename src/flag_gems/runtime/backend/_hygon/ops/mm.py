@@ -78,6 +78,8 @@ def mm_kernel(
     # contiguous aligned offsets (ram/rbn → offs_am/offs_bn)
     offs_am_cont = tl.max_contiguous(tl.multiple_of(offs_am % M, BLOCK_M), BLOCK_M)
     offs_bn_cont = tl.max_contiguous(tl.multiple_of(offs_bn % N, BLOCK_N), BLOCK_N)
+    offs_am_64 = offs_am_cont.to(tl.int64)
+    offs_bn_64 = offs_bn_cont.to(tl.int64)
 
     # previous K multiple
     # prev_k_mult = prev_multiple_of(K, BLOCK_K)
@@ -93,13 +95,13 @@ def mm_kernel(
     # main K loop
     # --------------------------
     for start_k in range(0, prev_k_mult, BLOCK_K):
-        rk = start_k + offs_k
+        rk = (start_k + offs_k).to(tl.int64)
 
         a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak)
+            a_ptr + (offs_am_64[:, None] * stride_am + rk[None, :] * stride_ak)
         )
         b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn)
+            b_ptr + (rk[:, None] * stride_bk + offs_bn_64[None, :] * stride_bn)
         )
 
         if a.dtype != b.dtype:
@@ -116,27 +118,18 @@ def mm_kernel(
     # --------------------------
     rk = prev_k_mult + offs_k
     mask_k = rk < K
+    rk_64 = rk.to(tl.int64)
 
-    if IS_FP64:
-        a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
-            mask=mask_k[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
-            mask=mask_k[:, None],
-            other=0.0,
-        )
-    else:
-        a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
-            mask=mask_k[None, :],
-        )
-        b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
-            mask=mask_k[:, None],
-        )
+    a = tl.load(
+        a_ptr + (offs_am_64[:, None] * stride_am + rk_64[None, :] * stride_ak),
+        mask=mask_k[None, :],
+        other=0.0,
+    )
+    b = tl.load(
+        b_ptr + (rk_64[:, None] * stride_bk + offs_bn_64[None, :] * stride_bn),
+        mask=mask_k[:, None],
+        other=0.0,
+    )
 
     if a.dtype != b.dtype:
         a = a.to(c_ptr.dtype.element_ty)
@@ -157,7 +150,10 @@ def mm_kernel(
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    c_ptr = c_ptr + (offs_cm[:, None] * stride_cm + offs_cn[None, :] * stride_cn)
+    c_ptr = c_ptr + (
+        offs_cm.to(tl.int64)[:, None] * stride_cm
+        + offs_cn.to(tl.int64)[None, :] * stride_cn
+    )
     mask_store = (offs_cm < M)[:, None] & (offs_cn < N)[None, :]
 
     tl.store(c_ptr, accumulator, mask=mask_store)
