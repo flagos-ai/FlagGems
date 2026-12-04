@@ -1,3 +1,5 @@
+import os
+
 import pytest
 import torch
 
@@ -135,3 +137,22 @@ def test_clone_under_torch_compile(memory_format, transpose):
 
     utils.gems_assert_equal(actual, expected)
     assert actual.stride() == expected.stride()
+
+
+@pytest.mark.clone
+@pytest.mark.skipif(
+    os.getenv("FLAGGEMS_AUDIT_LARGE_MEMORY") != "1",
+    reason="requires more than 4 GiB for the input and clone",
+)
+def test_clone_wide_flat_offsets():
+    boundary = 2**31
+    inp = torch.full((boundary + 1,), 17, dtype=torch.uint8, device=flag_gems.device)
+    inp[0] = 23
+    inp[boundary - 1] = 31
+    inp[boundary] = 47
+    actual = flag_gems.clone(inp)
+    assert actual.shape == inp.shape
+    assert actual.data_ptr() != inp.data_ptr()
+    assert actual[0].item() == 23
+    assert actual[boundary - 1].item() == 31
+    assert actual[boundary].item() == 47

@@ -1215,3 +1215,13 @@ def test_copy_ascend_review_component_capped_offsets(copy_ops, wide):
     expected = torch.full((2 * n,), 7, dtype=src.dtype)
     expected[::2] = -src_cpu
     torch.testing.assert_close(base.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.copy_
+def test_copy_rejects_expanded_destination():
+    backing = torch.full((1,), -19, dtype=torch.int32, device=flag_gems.device)
+    dst = backing.expand(8)
+    src = torch.arange(8, dtype=torch.int32, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        flag_gems.copy_(dst, src)
+    assert backing.item() == -19
