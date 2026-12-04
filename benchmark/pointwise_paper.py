@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import asdict, dataclass
+from functools import partial
 import importlib
 from importlib import metadata as importlib_metadata
 import json
@@ -20,7 +21,11 @@ class Case:
     dtype: str
 
 
-OPERATORS = ('add', 'mul', 'gelu', 'silu')
+UPSTREAM = '09eccb25eda1b3426d0e8cca0e56b8b946e1466d'
+LOSS = 'binary_cross_entropy_with_logits'
+OPERATORS = ('add', 'mul', 'gelu', 'isclose', 'isinf', 'softplus', LOSS)
+UNARY = ('gelu', 'isinf', 'softplus')
+PREDICATES = ('isclose', 'isinf')
 ADD_LAYOUTS = ('contiguous', 'both_transposed', 'one_transposed', 'row_broadcast')
 DTYPES = ('float16', 'float32')
 NVIDIA_TRITON = '3.6.0'
@@ -32,6 +37,8 @@ def case_matrix(sizes, operators, dtypes):
     for size in sizes:
         for dtype in dtypes:
             for op in operators:
+                if op == LOSS and dtype != 'float32':
+                    continue
                 layouts = ADD_LAYOUTS if op == 'add' else ('contiguous',)
                 for layout in layouts:
                     yield Case(op, layout, size, dtype)
@@ -44,18 +51,27 @@ def make_args(torch, case, device, seed):
     dtype = getattr(torch, case.dtype)
 
     def tensor(tensor_shape):
-        return torch.rand(tensor_shape, dtype=dtype, generator=generator).to(device)
+        return torch.rand(tensor_shape, dtype=dtype, generator=generator)
 
     lhs = tensor(shape)
-    if case.operator in {'gelu', 'silu'}:
-        return (lhs,)
+    if case.operator in ('softplus', LOSS, *PREDICATES):
+        lhs.mul_(16).sub_(8)
+    if case.operator in PREDICATES:
+        lhs[0, :3] = torch.tensor([float('nan'), float('inf'), -float('inf')], dtype=dtype)
+    if case.operator in UNARY:
+        return (lhs.to(device),)
     rhs_shape = (1, case.size) if case.layout == 'row_broadcast' else shape
     rhs = tensor(rhs_shape)
+    if case.operator == 'isclose':
+        rhs[0, :3] = lhs[0, :3]
+        if case.size >= 3:
+            rhs[1].copy_(lhs[1])
+            rhs[2].copy_(lhs[2] * 1.000004)
     if case.layout in {'both_transposed', 'one_transposed'}:
         rhs = rhs.t()
     if case.layout == 'both_transposed':
         lhs = lhs.t()
-    return lhs, rhs
+    return lhs.to(device), rhs.to(device)
 
 
 def timer_for(device_module, args):
@@ -138,7 +154,7 @@ def run_case(torch, case, operations, implementations, time, device, seed,
     candidate_ms = checked_latency(time(lambda: candidate(*inputs)))
 
     # Effective traffic assumes one logical read per input and one output write.
-    logical_bytes = numel * itemsize * (len(inputs) + 1)
+    logical_bytes = numel * (itemsize + sum(tensor.element_size() for tensor in inputs))
     result = {'status': 'passed', 'shape': [case.size, case.size],
               'input_strides': [list(tensor.stride()) for tensor in inputs],
               'baseline_ms': native_ms, 'flaggems_ms': candidate_ms,
@@ -160,7 +176,7 @@ def run_case(torch, case, operations, implementations, time, device, seed,
 
 
 def assert_correct(torch, actual, expected, operator):
-    options = {'rtol': 2e-3, 'atol': 2e-3} if operator in {'gelu', 'silu'} else {}
+    options = {'rtol': 2e-3, 'atol': 2e-3} if operator == 'gelu' else {}
     torch.testing.assert_close(actual.cpu(), expected.cpu(), **options)
 
 
@@ -211,6 +227,8 @@ def main():
     args = parser.parse_args()
     if min(*args.sizes, args.warmup, args.samples) <= 0:
         parser.error('tensor sizes, warmup calls, and sample count must be positive')
+    if any(name in PREDICATES for name in args.operators) and min(args.sizes) < 3:
+        parser.error('predicate coverage requires at least three elements per row')
     for values in (args.sizes, args.operators, args.dtypes):
         if len(values) != len(set(values)):
             parser.error('case selectors must not contain duplicates')
@@ -238,12 +256,21 @@ def main():
         parser.error(f'{vendor} device {device!r} is unavailable')
     target = triton.runtime.driver.active.get_current_target()
     timing, timing_config = timer_for(torch_device_fn, args)
-    implementations = {name: getattr(flag_gems, name) for name in OPERATORS}
+    implementations = {name: getattr(flag_gems, name) for name in args.operators}
+    if 'isclose' in implementations:
+        implementations['isclose'] = partial(flag_gems.isclose, equal_nan=True)
     add_func = importlib.import_module(flag_gems.add.__module__).add_func
     jiterator = jiterator_add() if args.jiterator else None
-    operations = {'add': torch.add, 'mul': torch.mul,
-                  'gelu': torch.nn.functional.gelu, 'silu': torch.nn.functional.silu}
+    functional = torch.nn.functional
+    operations = {
+        'add': torch.add, 'mul': torch.mul, 'gelu': functional.gelu,
+        'isclose': partial(torch.isclose, equal_nan=True), 'isinf': torch.isinf,
+        'softplus': functional.softplus,
+        LOSS: partial(functional.binary_cross_entropy_with_logits, reduction='none'),
+    }
     cases = list(case_matrix(args.sizes, args.operators, args.dtypes))
+    if not cases:
+        parser.error('no operator supports the requested precisions')
     metadata = {'record': 'environment', 'schema_version': 1, 'vendor': vendor,
                 'torch_device': str(device), 'device_name': get_name(torch_device_fn.current_device()) if get_name else None,
                 'platform': platform.platform(), 'python': platform.python_version(),
@@ -257,7 +284,9 @@ def main():
                 'torch_cuda': getattr(torch.version, 'cuda', None),
                 'torch_hip': getattr(torch.version, 'hip', None),
                 'source': git_state(flag_gems.__file__),
-                'implementation_modules': {name: fn.__module__ for name, fn in implementations.items()},
+                'upstream': UPSTREAM,
+                'implementation_modules': {name: getattr(flag_gems, name).__module__
+                                           for name in implementations},
                 'sizes': args.sizes, 'dtypes': args.dtypes, 'operators': args.operators,
                 'seed': args.seed, 'timing': timing_config, 'planned_cases': len(cases),
                 'jiterator': args.jiterator,

@@ -9,9 +9,9 @@ vendor_name = runtime.device.vendor_name
 
 _backend_ops = {
     "nvidia": {"gelu"},
-    "ascend": {"gelu", "silu"},
-    "hygon": {"gelu", "silu"},
-    "kunlunxin": {"add", "gelu", "mul", "silu"},
+    "ascend": {"gelu"},
+    "hygon": {"gelu"},
+    "kunlunxin": {"add", "gelu", "mul"},
 }
 
 
@@ -26,6 +26,12 @@ def _load_op(name):
 add = _load_op("add")
 gelu = _load_op("gelu")
 mul = _load_op("mul")
-silu = _load_op("silu")
+isclose = _load_op("isclose")
+isinf = _load_op("isinf")
+softplus = _load_op("softplus")
+binary_cross_entropy_with_logits = _load_op("binary_cross_entropy_with_logits")
 
-__all__ = ["device", "vendor_name", "runtime", "add", "gelu", "mul", "silu"]
+__all__ = [
+    "device", "vendor_name", "runtime", "add", "gelu", "mul", "isclose", "isinf",
+    "softplus", "binary_cross_entropy_with_logits",
+]

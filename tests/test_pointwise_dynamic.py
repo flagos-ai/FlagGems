@@ -72,19 +72,6 @@ def test_gelu_backend_override(dtype, approximate):
     assert any(_was_dispatched(kernel) for kernel in kernels)
 
 
-@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-def test_silu_backend_override(dtype):
-    x = torch.randn((11, 17), dtype=dtype, device=DEVICE)
-    result = flag_gems.silu(x)
-    expected = torch.nn.functional.silu(x)
-    assert_matches(result, expected, rtol=2e-3, atol=2e-3)
-
-    module = importlib.import_module(flag_gems.silu.__module__)
-    kernels = _dynamic_kernels(module)
-    assert kernels, f"{module.__name__} did not define PointwiseDynamic kernels"
-    assert any(_was_dispatched(kernel) for kernel in kernels)
-
-
 def test_broadcast_and_noncontiguous_dynamic_inputs():
     x = torch.randn((5, 1, 17), device=DEVICE)
     y = torch.randn((1, 17, 11), device=DEVICE).transpose(1, 2)
