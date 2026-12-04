@@ -854,6 +854,7 @@ from .resize_output import _resize_output, _resize_output_  # noqa: F401
 from .resolve_conj import resolve_conj
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
+from .rms_norm_dynamic_per_token_quant import rms_norm_dynamic_per_token_quant
 from .rnn_relu import rnn_relu
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
@@ -1973,6 +1974,7 @@ __all__ = [
     "resolve_neg",
     "rms_norm",
     "rms_norm_backward",
+    "rms_norm_dynamic_per_token_quant",
     "rms_norm_forward",
     "rnn_relu",
     "rnn_relu_cell",

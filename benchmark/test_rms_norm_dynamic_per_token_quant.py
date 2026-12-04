@@ -30,10 +30,11 @@ def test_rms_norm_dynamic_per_token_quant():
     def reference(input, weight, epsilon, quant_dtype):
         values = input.float()
         inv_rms = (values.square().mean(-1, keepdim=True) + epsilon).rsqrt()
-        normalized = (values * inv_rms).to(input.dtype)
-        weighted = (normalized * weight).float()
-        scales = (weighted.abs().amax(-1, keepdim=True) / 127).clamp_min(2**-23)
-        output = (weighted * scales.reciprocal()).round().clamp(-128, 127)
+        weighted = (values * inv_rms * weight.float()).to(input.dtype).float()
+        absmax = weighted.abs().amax(-1, keepdim=True)
+        scales = absmax / 127
+        multiplier = torch.where(absmax > 0, absmax, 1.0).reciprocal() * 127.0
+        output = (weighted * multiplier).round().clamp(-127, 127)
         return output.to(quant_dtype), scales
 
     bench = base.GenericBenchmark2DOnly(

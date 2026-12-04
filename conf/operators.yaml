@@ -18055,7 +18055,7 @@ ops:
   - stable: '2.0'
   cpp: '4.0'
 - id: rms_norm_dynamic_per_token_quant
-  description: Apply weighted RMS normalization and dynamically quantize each token to INT8 or FP8.
+  description: Apply weighted RMS normalization and dynamically quantize each token to INT8 or FP8, optionally returning normalized values and raw row peaks.
   for:
   - None
   name:
