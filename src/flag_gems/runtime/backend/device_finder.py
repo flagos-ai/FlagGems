@@ -15,6 +15,7 @@
 import os
 import shlex
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import torch  # noqa: F401
@@ -29,6 +30,24 @@ def _privateuse1_backend_name():
         return str(torch._C._get_privateuse1_backend_name())
     except Exception:
         return None
+
+
+def get_torch_fl_ascend_device():
+    """Return Torch-FL's registered device module for an Ascend build."""
+    # Torch-FL can load FlagGems while starting up. Inspect the module that
+    # registered PrivateUse1 so discovery also works during that import.
+    torch_fl = sys.modules.get("torch_fl")
+    if torch_fl is None or _privateuse1_backend_name() != "flagos":
+        return None
+
+    flagos = getattr(torch, "flagos", None)
+    if flagos is None or flagos is not getattr(torch_fl, "flagos", None):
+        return None
+
+    build_accelerator = getattr(torch_fl, "_build_accelerator", None)
+    if build_accelerator is not None and build_accelerator() == "ascend":
+        return flagos
+    return None
 
 
 def resolve_guard_device_name(declared_name: str) -> str:
@@ -50,6 +69,9 @@ def resolve_guard_device_name(declared_name: str) -> str:
     )
     if override:
         return override.strip().lower()
+
+    if declared_name == "npu" and get_torch_fl_ascend_device() is not None:
+        return "flagos"
 
     module = getattr(torch, declared_name, None)
     if module is not None:
@@ -111,11 +133,14 @@ class DeviceDetector:
             self.support_complex = self.info.complex_enabled
 
     def get_vendor(self, vendor_name=None) -> tuple:
-        # Try to get the vendor name from a quick special command like 'torch.mlu'.
         vendor_from_env = self._get_vendor_from_env()
         if vendor_from_env:
             return backend.get_vendor_info(vendor_from_env)
 
+        if get_torch_fl_ascend_device() is not None:
+            return backend.get_vendor_info("ascend")
+
+        # Try to get the vendor name from a quick special command like 'torch.mlu'.
         vendor_name = self._get_vendor_from_quick_cmd()
         if vendor_name:
             return backend.get_vendor_info(vendor_name)

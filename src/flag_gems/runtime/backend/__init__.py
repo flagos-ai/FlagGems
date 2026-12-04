@@ -379,6 +379,14 @@ def gen_torch_device_object(vendor_name=None):
     if _state.torch_device_object is not None:
         return _state.torch_device_object
     _state.device_name = _state.device_name or get_vendor_info(vendor_name).device_name
+    if _state.device_name == "npu":
+        from .device_finder import get_torch_fl_ascend_device
+
+        torch_device_object = get_torch_fl_ascend_device()
+        if torch_device_object is not None:
+            _state.torch_device_object = torch_device_object
+            return torch_device_object
+
     code = f"""
 import torch
 fn = torch.{_state.device_name}
