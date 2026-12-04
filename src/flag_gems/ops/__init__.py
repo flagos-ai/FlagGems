@@ -725,6 +725,7 @@ from flag_gems.ops.concatenate import concatenate
 from flag_gems.ops.conj import conj
 from flag_gems.ops.conj_physical import conj_physical
 from flag_gems.ops.conj_physical_ import conj_physical_
+from flag_gems.ops.conj_physical_backward_ import conj_physical_backward_
 from flag_gems.ops.constant_pad_nd_backward import constant_pad_nd_backward
 from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.conv1d import conv1d
@@ -848,8 +849,10 @@ from flag_gems.ops.div import (
     floor_divide_,
     true_divide_out,
 )
+from flag_gems.ops.div_backward import div_backward
 from flag_gems.ops.divide import divide
 from flag_gems.ops.dot import dot
+from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward
 from flag_gems.ops.dropout_ import dropout_
 from flag_gems.ops.dstack import run as dstack
@@ -878,7 +881,9 @@ from flag_gems.ops.empty_permuted import empty_permuted
 from flag_gems.ops.eq import eq, eq_scalar, equal
 from flag_gems.ops.eq_ import eq_, eq_scalar_
 from flag_gems.ops.erf import erf, erf_
+from flag_gems.ops.erf_backward import erf_backward
 from flag_gems.ops.erfinv_ import erfinv, erfinv_
+from flag_gems.ops.erfinv_backward import erfinv_backward
 from flag_gems.ops.exp import exp, exp_, exp_out
 from flag_gems.ops.exp2 import exp2, exp2_
 from flag_gems.ops.expand_copy import expand_copy
@@ -2509,6 +2514,7 @@ __all__ = [
     "conj",
     "conj_physical",
     "conj_physical_",
+    "conj_physical_backward_",
     "constant_pad_nd",
     "constant_pad_nd_backward",
     "contiguous",
@@ -2613,10 +2619,12 @@ __all__ = [
     "dim_arange",
     "dimV",
     "dist",
+    "div_backward",
     "div_mode",
     "div_mode_",
     "divide",
     "dot",
+    "dot_backward",
     "dropout",
     "dropout_",
     "dropout_backward",
@@ -2643,10 +2651,12 @@ __all__ = [
     "equal",
     "erf",
     "erf_",
+    "erf_backward",
     "erfc",
     "erfc_",
     "erfinv",
     "erfinv_",
+    "erfinv_backward",
     "exp",
     "exp2",
     "exp2_",
