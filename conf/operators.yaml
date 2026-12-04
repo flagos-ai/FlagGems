@@ -12050,7 +12050,6 @@ ops:
 - id: le_backward_
   description: The in-place backward contract of le. The comparison output is boolean and
     non-differentiable.
-  
   for:
   - le
   labels:
