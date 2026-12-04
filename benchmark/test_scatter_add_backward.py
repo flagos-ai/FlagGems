@@ -34,10 +34,8 @@ def gems_forward(inputs, p):
 
 
 class Backward20Benchmark(base.GenericBenchmark):
-
     def set_shapes(self, shape_file_path=None):
-        _ = self.op_name.removesuffix("_backward")
-        self.shapes = [(4, 16), (16, 32), (64, 64), (128, 128)]
+        super().set_shapes(shape_file_path)
         self.shape_desc = "shape"
 
     def set_more_shapes(self):
