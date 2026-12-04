@@ -490,6 +490,10 @@ def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
 
 
 @pytest.mark.multilabel_margin_loss_forward_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 def test_multilabel_margin_loss_forward_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 

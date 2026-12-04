@@ -50,6 +50,11 @@ def _num_vectorcore():
 
 
 def acosh_(A):
+    # ATen rejects in-place acosh on integer/bool inputs; mirror that check.
+    if not A.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{A.dtype}"
+        )
     numel = A.numel()
     if numel == 0:
         return A

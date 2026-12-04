@@ -232,6 +232,9 @@ def test_addbmm_backward_noncontiguous(dtype):
 
 
 @pytest.mark.addbmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend", reason="This test uses the CUDA profiler"
+)
 def test_addbmm_backward_fused_kernel_count():
     """All three gradients are emitted by one target Triton kernel."""
     from torch.profiler import ProfilerActivity, profile

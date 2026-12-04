@@ -135,6 +135,7 @@ jobs:
         shell: bash
         env:
           CHANGED_FILES: ${{ inputs.changed_files }}
+          BACKEND: ${{ inputs.backend }}
           TOTAL_SHARDS: ${{ inputs.total_shards }}
           SHARD_INDEX: ${{ inputs.shard_index }}
           QUICK_TESTS: ${{ inputs.quick_tests }}

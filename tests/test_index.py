@@ -340,7 +340,10 @@ def test_index_int32_offset_overflow():
         # The GCU cuda-shim rejects a device object here; query the current one.
         free_bytes, _ = torch.cuda.mem_get_info()
     else:
-        free_bytes, _ = torch.cuda.mem_get_info(flag_gems.device)
+        mem_get_info = getattr(flag_gems.runtime.torch_device_fn, "mem_get_info", None)
+        if mem_get_info is None:
+            pytest.skip("cannot query device free memory on this vendor")
+        free_bytes, _ = mem_get_info()
     if free_bytes < 3 * 2**30:
         pytest.skip("not enough free device memory for the int32-offset case")
 

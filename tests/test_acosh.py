@@ -192,6 +192,10 @@ def test_acosh_(shape, dtype, value_range):
 @pytest.mark.parametrize("shape", ACOSH_SHAPES)
 @pytest.mark.parametrize("dtype", FP8_DTYPES)
 @pytest.mark.parametrize("value_range", ACOSH_VALUE_RANGES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="NPU aclnnInplaceCopy does not support fp8 dtypes (error 561103)",
+)
 def test_acosh__fp8(shape, dtype, value_range):
     # The in-place kernel accepts fp8 as well; the reference is the float32
     # upcast, compared at fp8 resolution.
@@ -353,6 +357,10 @@ def test_acosh_backward_empty(dtype):
 
 
 @pytest.mark.acosh_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_acosh_backward_fused_kernel_count(dtype):
     """The backward replaces ATen's four-kernel formula with one fused kernel."""

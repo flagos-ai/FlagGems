@@ -31,7 +31,6 @@ from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from ._upsample_nearest_exact3d_backward import _upsample_nearest_exact3d_backward
 from .absolute_ import absolute_
 from .acos_ import acos_
-from .acosh import acosh
 from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
@@ -302,7 +301,6 @@ from .linalg_solve_triangular import (
 from .linalg_tensorinv import linalg_tensorinv
 from .linear import linear
 from .linspace import linspace
-from .log1p import log1p
 from .log2 import log2
 from .log2_ import log2_
 from .log_ import log_
@@ -500,7 +498,6 @@ __all__ = [
     "_upsample_nearest_exact3d_backward",
     "absolute_",
     "acos_",
-    "acosh",
     "acosh_",
     "adaptive_avg_pool2d",
     "adaptive_avg_pool3d_backward_grad_input",
@@ -788,7 +785,6 @@ __all__ = [
     "linalg_tensorinv",
     "linear",
     "linspace",
-    "log1p",
     "log2",
     "log2_",
     "log_",

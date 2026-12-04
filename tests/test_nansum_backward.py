@@ -402,6 +402,9 @@ def test_saved_hooks_and_fresh_data(hooks):
 
 
 @pytest.mark.nansum_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend", reason="This test inspects the CUDA stream"
+)
 def test_nondefault_stream():
     check_stream("nansum_backward")
 
