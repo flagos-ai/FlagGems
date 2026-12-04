@@ -83,7 +83,7 @@ PPU 当前映射到 T-Head (`_thead`) 后端，仓库中不存在独立的 `_ppu
 - [x] **R06 - 全局测试**：stable 测试已改为调用真实 `stable=True` 路径。
 - [x] **R07 - 代码（全后端）**：Packed Merge 按 pass 奇偶性复用 int64 index buffer；PPU 实测大 shape 正确，峰值 allocated 约 `1.5 GiB`，比双 key buffer 布局降低约 `512 MiB`。
 - [x] **R09 - PPU 调优**：调度参数已配置化；PPU 独立参数已完成代表性 FP16/FP32 benchmark，其他后端保留原默认值。
-- [x] **R10 - PPU 性能数据**：已补齐 PPU 的 FP32 主要 shape、`sort_stable` 和非连续输入数据；其他国产后端仍待对应硬件补测。
+- [x] **R10 - PPU 性能数据**：benchmark 套件支持的 FP16/FP32/BF16/int16/int32、`sort`/`sort_stable` 主要 shape 全部通过；非连续输入数据也已补齐。其他国产后端仍待对应硬件补测。
 
 ### PPU 验证结果
 
@@ -178,9 +178,10 @@ FP32 `sort_stable`：
 | 8x262144 | 0.358360 | 0.309100 | 1.159 |
 
 - PPU 调优后代表性结果：`(1024, 2048)` FP32 约 `0.179 ms -> 0.131 ms`，`(16, 2048)` FP32 约 `0.0216 ms -> 0.0181 ms`，`(16, 2048)` FP16 约 `0.0460 ms -> 0.0148 ms`。
+- benchmark 套件支持的其他 dtype 也已完成全部 9 个 shape：FP16 speedup `1.218x-5.108x`，BF16 `1.208x-5.089x`，int16 `1.255x-5.099x`，int32 `1.136x-5.235x`（合并 `sort`/`sort_stable` 范围）。共 90 组 dtype/shape/入口组合全部 `SUCCESS`。
 - 非连续输入 `(1024, 32768)`、stride `(65536, 2)`、FP32：`sort` 为 `3.1976 ms` 对 Torch `4.3469 ms`（`1.359x`），`sort_stable` 为 `3.1974 ms` 对 Torch `4.3534 ms`（`1.362x`）。
 - `(1024, 65536)` FP32 Packed Merge 峰值 allocated 约 `1.5 GiB`；输出正确且 index 在有效范围内。
-- `benchmark/test_sort.py` 的全 dtype comprehensive 运行较慢；在其他硬件复测时建议先用 `--dtypes float32`，再补 FP16/FP64。
+- `benchmark/test_sort.py` 当前支持 FP16/FP32/BF16/int16/int32，不包含 FP64；在其他硬件复测时建议先用 `--dtypes float32`，再逐步补齐其余 dtype。
 
 ```bash
 # 相关 Python 文件静态编译检查
@@ -376,8 +377,8 @@ PYTHONPATH=$PWD/src pytest -q tests/test_argsort.py \
 - **当前行为**：PR 中的完整性能数据主要来自 H800。
 - **修复建议**：补充四个国产后端的正确性和性能数据，至少覆盖主要 shape、dtype、`stable` 开关和非连续输入场景。
 - **验收项**：每个后端都有可复现的 benchmark 命令、环境信息、latency、speedup 和是否满足性能门槛的结论。
-- **当前状态**：PPU 已补充环境信息、可复现命令、FP32 主要 shape、`sort_stable` 和非连续输入的 latency/speedup；详见“PPU 性能结果”。
-- **剩余工作**：Metax、Mthreads、Hygon 仍待补对应硬件数据；PPU 的 FP16/FP64 comprehensive 数据也尚未跑全。
+- **当前状态**：PPU 已补充环境信息、可复现命令、全部受支持 dtype、`sort_stable` 和非连续输入的 latency/speedup；详见“PPU 性能结果”。
+- **剩余工作**：Metax、Mthreads、Hygon 仍待补对应硬件数据。PPU benchmark 套件支持的 dtype 已全部跑完，套件本身不包含 FP64。
 
 ## 建议修复顺序
 
