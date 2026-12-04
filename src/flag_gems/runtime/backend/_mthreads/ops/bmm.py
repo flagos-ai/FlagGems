@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 # Reuse the warp-specialized mm building blocks: the TLE tile pipeline, the
 # column-panel rasterization helper and the tuned 256x256x64 tile shape are
@@ -161,20 +162,22 @@ def bmm_kernel(
     IS_FP64: tl.constexpr = False,
 ):
     # batch offsets
-    pid_b = ext.program_id(2)
+    gridx = tl.cdiv(M, TILE_M)
+    gridy = tl.cdiv(N, TILE_N)
+    flat_pid = ext.program_id(0)
+    pid_b = flat_pid // (gridx * gridy)
+    tile_pid = flat_pid % (gridx * gridy)
     A += pid_b * M * K
     B += pid_b * K * N
     O += pid_b * M * N
 
-    pidx = ext.program_id(0)
-    pidy = ext.program_id(1)
+    pidx = tile_pid % gridx
+    pidy = tile_pid // gridx
 
     if GROUP_M == 1:
         pid_m, pid_n = pidx, pidy
     else:
         # reorder CTAs
-        gridx = ext.num_programs(0)
-        gridy = ext.num_programs(1)
         pid = pidx + pidy * gridx
 
         num_CTA_per_group = gridy * GROUP_M
@@ -257,9 +260,9 @@ def bmm_fma(A, B, C=None):
         out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
 
     grid_fn = lambda meta: (
-        triton.cdiv(meta["M"], meta["TILE_M"]),
-        triton.cdiv(meta["N"], meta["TILE_N"]),
-        batch,
+        triton.cdiv(meta["M"], meta["TILE_M"])
+        * triton.cdiv(meta["N"], meta["TILE_N"])
+        * batch,
     )
     with torch_device_fn.device(A.device):
         bmm_kernel[grid_fn](A, B, out, M, N, K, IS_FP64=A.dtype == torch.float64)
@@ -846,6 +849,7 @@ def _try_bmm_fast_path(a, b, out=None):
     return None
 
 
+@matrix_contract(3)
 def bmm(a, b):
     a_dtype = a.dtype
     batch, M, K = a.shape
@@ -861,6 +865,7 @@ def bmm(a, b):
         return bmm_fma(a, b)
 
 
+@matrix_contract(3, out=True, contiguous_out=True)
 def bmm_out(a, b, *, out):
     logger.debug("GEMS_MTHREADS BMM_OUT")
     batch, M, K = a.shape
