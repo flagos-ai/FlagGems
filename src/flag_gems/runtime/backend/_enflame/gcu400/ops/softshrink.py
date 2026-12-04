@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.softshrink import pointwise_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -161,13 +162,17 @@ def _launch_softshrink_kernel(x: torch.Tensor, out: torch.Tensor, lambd: float):
             logger.warning("softshrink kernel launch failed (attempt %d)", attempt + 1)
 
 
-def softshrink(input: torch.Tensor, lambd: float = 0.5):
+def _softshrink_forward_impl(input: torch.Tensor, lambd: float = 0.5):
     logger.debug("GEMS_ENFLAME SOFTSHRINK")
     _check_supported_dtype(input)
     x = input.contiguous()
     out = torch.empty_like(x)
     _launch_softshrink_kernel(x, out, lambd)
     return out.reshape_as(input)
+
+
+def softshrink(input: torch.Tensor, lambd: float = 0.5):
+    return pointwise_autograd(input, "softshrink", _softshrink_forward_impl, lambd)
 
 
 def softshrink_out(input: torch.Tensor, lambd: float = 0.5, out: torch.Tensor = None):
