@@ -66,3 +66,150 @@ def test_argmax(shape, dim, keepdim, dtype):
     res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+# --- Kunlunxin P800 NaN index regression -----------------------------------
+_P800_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="P800/Kunlunxin-specific NaN index regression",
+)
+_NAN = float("nan")
+_FULL_VOCAB = 248320
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+@pytest.mark.parametrize("M", [1, 2, 3, 4, 7, 8])
+def test_argmax_all_nan_full_vocab(M):
+    inp = torch.randn(M, _FULL_VOCAB, dtype=torch.float32, device=flag_gems.device)
+    inp = inp.to(torch.bfloat16).float()
+    inp[0].fill_(_NAN)
+    if M > 2:
+        inp[2].fill_(_NAN)
+
+    out = flag_gems.argmax(inp, dim=-1)
+
+    assert bool(((out >= 0) & (out < _FULL_VOCAB)).all()), f"OOV index: {out}"
+    assert out[0].item() == 0
+    if M > 2:
+        assert out[2].item() == 0
+
+    ref_inp = utils.to_reference(inp).cpu()
+    ref = torch.argmax(ref_inp, dim=-1)
+    finite = ~torch.isnan(ref_inp).any(dim=-1)
+    utils.gems_assert_equal(out[finite.to(out.device)], ref[finite])
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+@pytest.mark.parametrize("N", [8193, 131072])
+def test_argmax_all_nan_mid_vocab(N):
+    inp = torch.full((4, N), _NAN, dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.argmax(inp, dim=-1)
+    assert bool(((out >= 0) & (out < N)).all())
+    assert out[0].item() == 0
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+def test_argmax_partial_nan_is_in_range():
+    inp = torch.randn(4, 8193, dtype=torch.float32, device=flag_gems.device)
+    inp[0, 4000] = _NAN
+    out = flag_gems.argmax(inp, dim=-1)
+    assert bool(((out >= 0) & (out < 8193)).all())
+
+
+@pytest.mark.argmax
+@_P800_ONLY
+def test_argmax_small_n_all_nan_is_in_range():
+    inp = torch.full((4, 255), _NAN, dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.argmax(inp, dim=-1)
+    assert bool(((out >= 0) & (out < 255)).all())
+
+
+@pytest.mark.argmax
+@pytest.mark.parametrize(
+    "dtype",
+    utils.ALL_FLOAT_DTYPES
+    + [torch.int32]
+    + ([torch.int64] if utils.int64_is_supported else []),
+)
+@pytest.mark.parametrize(
+    "shape,dim,strided",
+    [
+        ((3, 160), -1, False),
+        ((2, 65537), -1, False),
+        ((2, 160, 3), 1, False),
+        ((1, 4097, 17), 1, False),
+        ((2, 4097), None, False),
+        ((3, 321), -1, True),
+    ],
+)
+@pytest.mark.parametrize(
+    "mode", ["ties", "minimum", "random", "all_nan", "mixed_nan", "infinity"]
+)
+def test_argmax_valid_lane_and_nan_contract(dtype, shape, dim, strided, mode):
+    if not dtype.is_floating_point and mode in ("all_nan", "mixed_nan", "infinity"):
+        pytest.skip("Non-finite values require a floating dtype")
+    rng = torch.Generator().manual_seed(42)
+    x = torch.randint(-20, 20, shape, generator=rng, dtype=torch.int64).to(dtype)
+    axis = x.ndim - 1 if dim is None else dim % x.ndim
+    if mode == "ties":
+        x.zero_()
+    elif mode == "minimum":
+        x.fill_(-float("inf") if dtype.is_floating_point else torch.iinfo(dtype).min)
+    elif mode == "all_nan":
+        x.fill_(float("nan"))
+    elif mode in ("mixed_nan", "infinity"):
+        x.zero_()
+        selector = [slice(None)] * x.ndim
+        positions = (2, shape[axis] - 3) if strided else (1, shape[axis] - 2)
+        for position in positions:
+            selector[axis] = position
+            x[tuple(selector)] = float("nan") if mode == "mixed_nan" else float("inf")
+    if strided:
+        x = x[..., ::2]
+    expected = torch.argmax(x, dim=dim, keepdim=True)
+    gpu = x.to(device=flag_gems.device)
+    if strided:
+        backing = torch.empty(
+            (*x.shape[:-1], x.shape[-1] * 2), dtype=dtype, device=flag_gems.device
+        )
+        backing[..., ::2].copy_(gpu)
+        gpu = backing[..., ::2]
+    actual = flag_gems.argmax(gpu, dim=dim, keepdim=True)
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.argmax
+@pytest.mark.parametrize(
+    "dtype", [torch.float32] + ([torch.bfloat16] if utils.bf16_is_supported else [])
+)
+def test_argmax_changing_graph_masked_last_block(dtype):
+    device_api = flag_gems.runtime.torch_device_fn
+    graph_type = next(
+        (
+            getattr(device_api, name)
+            for name in ("CUDAGraph", "MUSAGraph", "NPUGraph")
+            if callable(getattr(device_api, name, None))
+        ),
+        None,
+    )
+    if graph_type is None or not callable(getattr(device_api, "graph", None)):
+        pytest.skip(f"{flag_gems.device} has no graph capture API")
+    x = torch.zeros(2, 4097, device=flag_gems.device, dtype=dtype)
+    flag_gems.argmax(x, dim=None, keepdim=True)
+    flag_gems.argmax(x, dim=None, keepdim=True)
+    device_api.synchronize()
+    graph = graph_type()
+    with device_api.graph(graph):
+        output = flag_gems.argmax(x, dim=None, keepdim=True)
+    for mode in ["minimum", "last", "nan"]:
+        x.fill_(-float("inf"))
+        if mode == "last":
+            x[-1, -1] = 10
+        elif mode == "nan":
+            x[0, 17] = float("nan")
+        graph.replay()
+        expected = torch.argmax(x.cpu(), dim=None, keepdim=True)
+        utils.gems_assert_equal(output.cpu(), expected)
