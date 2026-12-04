@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -32,5 +34,29 @@ def test_hash_tensor():
         op_name="hash_tensor",
         torch_op=torch.ops.aten.hash_tensor,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+def hash_tensor_backward_input_fn(shape, dtype, device):
+    inp = torch.randn(shape, dtype=dtype, device=device)
+    yield inp, [-1]
+
+
+@pytest.mark.hash_tensor_backward
+def test_hash_tensor_backward():
+    def torch_hash_to_float(inp, dim):
+        return torch.ops.aten.hash_tensor(inp, dim).to(torch.float32)
+
+    def gems_hash_to_float(inp, dim):
+        return flag_gems.hash_tensor(inp, dim).to(torch.float32)
+
+    bench = base.GenericBenchmark2DOnly(
+        input_fn=hash_tensor_backward_input_fn,
+        op_name="hash_tensor_backward",
+        torch_op=torch_hash_to_float,
+        gems_op=gems_hash_to_float,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()
