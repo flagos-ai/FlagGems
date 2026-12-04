@@ -258,6 +258,7 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .new_zeros import new_zeros
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -329,6 +330,7 @@ from .upsample_nearest3d_backward_grad_input import (
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .vander import vander
 from .var import var, var_correction, var_dim
+from .weight_int8pack_mm import weight_int8pack_mm
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
@@ -605,6 +607,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "new_zeros",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -682,6 +685,7 @@ __all__ = [
     "var",
     "var_correction",
     "var_dim",
+    "weight_int8pack_mm",
     "zero_",
     "zeros",
     "zeros_like",

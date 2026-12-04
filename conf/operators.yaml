@@ -7672,6 +7672,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: fmod_backward
+  description: First-order gradient for tensor and scalar fmod with truncation-toward-zero quotient and broadcast reduction.
+  for:
+  - fmod.Tensor
+  - fmod.Scalar
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: fmod_scalar
   description: 'Computes the element-wise remainder of division of input by a scalar
     divisor.
@@ -11060,6 +11072,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: hypot_backward
+  description: First-order gradient of hypot using grad times input divided by the result, with broadcast reduction.
+  for:
+  - hypot
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: hypot_out
   description: 'Given the legs of a right triangle, return its hypotenuse.
 
@@ -20622,6 +20645,22 @@ ops:
   for:
   - sparse_compressed_tensor.comp_plain_value
   - sparse_compressed_tensor.comp_plain_value_size
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: sparse_compressed_tensor_unsafe
+  description: 'Assembles a sparse compressed (CSR/CSC/BSR/BSC) tensor from its stored
+    components without validating the compressed indices; the payload dtype conversion
+    requested via the dtype argument runs in a Triton kernel before the native
+    assembly.
+
+    '
+  for:
+  - _sparse_compressed_tensor_unsafe
   labels:
   - aten
   - KernelGen
