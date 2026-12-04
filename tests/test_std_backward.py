@@ -19,9 +19,16 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+_SKIP_FP64 = pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="FP64 is not supported on this backend",
+)
+
 
 @pytest.mark.std_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("unbiased", [True, False])
 @pytest.mark.parametrize("shape", [(8,), (4, 5)])
 def test_std_backward(shape, unbiased, dtype):
@@ -42,7 +49,9 @@ def test_std_backward(shape, unbiased, dtype):
 
 
 @pytest.mark.std_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("correction", [0, 1])
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize("keepdim", [False, True])
