@@ -1132,7 +1132,12 @@ class ParallelMulBenchmark(ParallelBenchmarkMixin, Benchmark):
 
 class ParallelRouterGemmBenchmark(ParallelBenchmarkMixin, RouterGemmBenchmark):
     # NVIDIA and Cambricon report through the dedicated Router GEMM benchmark.
-    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name == "thead"
+    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name in (
+        "thead",
+        "mthreads",
+        "ascend",
+        "hygon",
+    )
 
     def get_parallel_metric_group_size(self, shape):
         return len(
