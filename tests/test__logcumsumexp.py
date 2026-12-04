@@ -53,6 +53,26 @@ def _complex_scan_observations(result, reference, inp):
     return result.detach().cpu(), reference.detach().cpu()
 
 
+def _host_complex_masks(tensor):
+    """NaN/±Inf branch masks of a complex tensor, evaluated on the host.
+
+    ``torch.isnan`` and ``torch.isinf`` abort the process on a complex GCU
+    tensor (TOPSATEN reports them as unsupported), so the masks are built after
+    moving the tensor to the CPU; the comparison itself is unchanged.
+    """
+    host = tensor.cpu() if tensor.device.type != "cpu" else tensor
+    return torch.isnan(host), torch.isinf(host.real), torch.isinf(host.imag)
+
+
+def _complex_observation(result, reference, inp):
+    assert result.device == inp.device
+    assert result.dtype == inp.dtype
+    assert result.shape == reference.shape
+    if flag_gems.vendor_name == "ascend" or utils.TO_CPU:
+        return result.cpu(), reference.cpu()
+    return result, reference.to(result.device)
+
+
 def _complex_logcumsumexp_reference(inp, dim):
     try:
         return torch.ops.aten._logcumsumexp(inp, dim)
@@ -301,9 +321,19 @@ def test__logcumsumexp_complex_special_values(data):
     res_out = flag_gems._logcumsumexp(inp, 0)
     observed, expected = _complex_scan_observations(res_out, ref_out, inp)
     utils.gems_assert_close(observed, expected, torch.complex64, equal_nan=True)
-    assert torch.isnan(observed).equal(torch.isnan(expected))
-    assert torch.isinf(observed.real).equal(torch.isinf(expected.real))
-    assert torch.isinf(observed.imag).equal(torch.isinf(expected.imag))
+    if flag_gems.vendor_name == "enflame":
+        # Preserve master's Enflame path: torch.isnan/isinf abort on a complex
+        # GCU tensor, so the branch masks are built on the host.
+        obs_res, obs_ref = _complex_observation(res_out, ref_out, inp)
+        res_nan, res_real_inf, res_imag_inf = _host_complex_masks(obs_res)
+        ref_nan, ref_real_inf, ref_imag_inf = _host_complex_masks(obs_ref)
+        assert res_nan.equal(ref_nan)
+        assert res_real_inf.equal(ref_real_inf)
+        assert res_imag_inf.equal(ref_imag_inf)
+    else:
+        assert torch.isnan(observed).equal(torch.isnan(expected))
+        assert torch.isinf(observed.real).equal(torch.isinf(expected.real))
+        assert torch.isinf(observed.imag).equal(torch.isinf(expected.imag))
 
 
 # ---------------------------------------------------------------------------
@@ -708,8 +738,18 @@ def test__logcumsumexp_long_complex_rows_special_values(data):
 
     # The branch structure is compared exactly; finite prefixes only need fp32
     # rounding agreement.
-    assert torch.isnan(observed).equal(torch.isnan(expected))
-    assert torch.isinf(observed.real).equal(torch.isinf(expected.real))
-    assert torch.isinf(observed.imag).equal(torch.isinf(expected.imag))
+    if flag_gems.vendor_name == "enflame":
+        # Preserve master's Enflame path: torch.isnan/isinf abort on a complex
+        # GCU tensor, so the masks are built on the host.
+        obs_res, obs_ref = _complex_observation(res_out, ref_out, x)
+        res_nan, res_real_inf, res_imag_inf = _host_complex_masks(obs_res)
+        ref_nan, ref_real_inf, ref_imag_inf = _host_complex_masks(obs_ref)
+        assert res_nan.equal(ref_nan)
+        assert res_real_inf.equal(ref_real_inf)
+        assert res_imag_inf.equal(ref_imag_inf)
+    else:
+        assert torch.isnan(observed).equal(torch.isnan(expected))
+        assert torch.isinf(observed.real).equal(torch.isinf(expected.real))
+        assert torch.isinf(observed.imag).equal(torch.isinf(expected.imag))
     if not utils.TO_CPU:
         _assert_complex_scan_close(observed, expected)
