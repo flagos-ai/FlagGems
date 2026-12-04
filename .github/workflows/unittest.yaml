@@ -14,7 +14,6 @@
 
 name: unit-test
 permissions:
-  actions: read
   contents: read
 
 on:
