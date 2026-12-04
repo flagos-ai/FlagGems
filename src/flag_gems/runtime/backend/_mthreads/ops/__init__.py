@@ -330,6 +330,7 @@ from .upsample_nearest3d_backward_grad_input import (
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .vander import vander
 from .var import var, var_correction, var_dim
+from .weight_int8pack_mm import weight_int8pack_mm
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
@@ -684,6 +685,7 @@ __all__ = [
     "var",
     "var_correction",
     "var_dim",
+    "weight_int8pack_mm",
     "zero_",
     "zeros",
     "zeros_like",
