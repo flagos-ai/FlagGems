@@ -107,3 +107,69 @@ def test_logical_xor_noncontiguous():
 
     utils.gems_assert_equal(res_out, ref_out)
     utils.gems_assert_equal(inp_t, ref_inp)
+
+
+# The full value-range sweep on the truthiness space. int8/uint8 inputs are
+# built inside their dtype bounds (the (-1, x) ranges clamp), so both byte
+# dtypes contribute genuinely different truthiness patterns.
+LOGICAL_XOR_RANGE_DTYPES = (
+    utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES + utils.BOOL_TYPES
+)
+
+
+@pytest.mark.logical_xor_
+@pytest.mark.parametrize("dtype", LOGICAL_XOR_RANGE_DTYPES)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
+def test_logical_xor__value_ranges(shape, dtype, value_range):
+    torch.manual_seed(0)
+    inp1 = utils.make_range_input(shape, dtype, value_range)
+    inp2 = utils.make_range_input(shape, dtype, value_range)
+    ref_inp1 = utils.to_reference(inp1.clone())
+    ref_inp2 = utils.to_reference(inp2)
+    ref_out = ref_inp1.logical_xor_(ref_inp2)
+    res_out = flag_gems.logical_xor_(inp1, inp2)
+
+    assert res_out is inp1
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+# Broadcast sweeps: a 1-D operand of each range stretched along the last dim,
+# and a multi-dim operand broadcast against a leading-ones view, both over the
+# truthiness patterns the value ranges produce.
+BROADCAST_SHAPES = [
+    ((1024, 1024), (1024,)),
+    ((20, 320, 15), (20, 1, 1)),
+    ((16, 128, 64, 60), (1, 128, 1, 1)),
+    ((16, 7, 57, 32, 29), (16, 1, 1, 1, 1)),
+]
+
+
+@pytest.mark.logical_xor_
+@pytest.mark.parametrize("shape, other_shape", BROADCAST_SHAPES)
+@pytest.mark.parametrize("dtype", LOGICAL_XOR_RANGE_DTYPES)
+def test_logical_xor__broadcast_1d(shape, other_shape, dtype):
+    torch.manual_seed(0)
+    inp1 = utils.make_range_input(shape, dtype, (-1, 1))
+    inp2 = utils.make_range_input(other_shape, dtype, (-1, 1))
+    ref_inp1 = utils.to_reference(inp1.clone())
+    ref_out = ref_inp1.logical_xor_(utils.to_reference(inp2))
+    res_out = flag_gems.logical_xor_(inp1, inp2)
+
+    assert res_out is inp1
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.logical_xor_
+@pytest.mark.parametrize("shape, other_shape", BROADCAST_SHAPES)
+@pytest.mark.parametrize("dtype", LOGICAL_XOR_RANGE_DTYPES)
+def test_logical_xor__broadcast_multi(shape, other_shape, dtype):
+    torch.manual_seed(0)
+    inp1 = utils.make_range_input(shape, dtype, (0, 1))
+    inp2 = utils.make_range_input(other_shape, dtype, ("dtype_max",))
+    ref_inp1 = utils.to_reference(inp1.clone())
+    ref_out = ref_inp1.logical_xor_(utils.to_reference(inp2))
+    res_out = flag_gems.logical_xor_(inp1, inp2)
+
+    assert res_out is inp1
+    utils.gems_assert_equal(res_out, ref_out)
