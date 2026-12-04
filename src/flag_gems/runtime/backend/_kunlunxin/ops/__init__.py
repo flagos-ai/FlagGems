@@ -272,6 +272,7 @@ from .addmv import addmv, addmv_, addmv_out  # noqa: F401
 from .addr import addr
 from .addr_ import addr_
 from .affine_grid_generator import affine_grid_generator  # noqa: F401
+from .affine_grid_generator_backward import affine_grid_generator_backward  # noqa: F401
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout  # noqa: F401
@@ -456,6 +457,7 @@ from .div import (
 from .dot import dot
 from .dropout import dropout, dropout_backward
 from .dropout_ import dropout_  # noqa: F401
+from .dstack import dstack  # noqa: F401
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .empty import empty  # noqa: F401
@@ -532,6 +534,8 @@ from .foreach_div import (  # noqa: F401
 from .foreach_erf import _foreach_erf, _foreach_erf_  # noqa: F401
 from .foreach_log1p import _foreach_log1p, _foreach_log1p_  # noqa: F401
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
+from .fractional_max_pool3d import fractional_max_pool3d
+from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
 from .frexp import frexp
 from .full import full
 from .full_like import full_like
@@ -550,8 +554,6 @@ from .ge import ge, ge_scalar, greater_equal_
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
-from .get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
-from .get_scheduler_metadata import get_scheduler_metadata
 from .glu import glu, glu_backward
 from .gradient import gradient
 from .greater import greater, greater_out, greater_scalar, greater_scalar_out
@@ -802,7 +804,6 @@ from .pad import constant_pad_nd, pad
 from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .pdist_forward import pdist_forward
-from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .permute_copy import permute_copy
 from .pinverse import pinverse  # noqa: F401
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
@@ -1359,6 +1360,7 @@ __all__ = [
     "addmv_out",
     "addr",
     "addr_",
+    "affine_grid_generator_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -1527,6 +1529,7 @@ __all__ = [
     "dot",
     "dropout",
     "dropout_backward",
+    "dstack",
     "efficient_attention_backward",
     "elu",
     "elu_",
@@ -1596,6 +1599,8 @@ __all__ = [
     "fmod_tensor_",
     "fractional_max_pool2d",
     "fractional_max_pool2d_backward",
+    "fractional_max_pool3d",
+    "fractional_max_pool3d_backward",
     "frexp",
     "full",
     "full_like",
@@ -1614,8 +1619,6 @@ __all__ = [
     "geometric",
     "geometric_",
     "geqrf",
-    "get_paged_mqa_logits_metadata",
-    "get_scheduler_metadata",
     "glu",
     "glu_backward",
     "gradient",
@@ -1918,7 +1921,6 @@ __all__ = [
     "pairwise_distance",
     "pdist",
     "pdist_forward",
-    "per_token_group_quant_fp8",
     "permute_copy",
     "pinverse",
     "pixel_unshuffle",
@@ -2151,7 +2153,6 @@ __all__ = [
     "sum_dim",
     "sum_dim_out",
     "sum_out",
-    "SUPPORTED_FP8_DTYPE",
     "t_copy",
     "t_copy_out",
     "take",
@@ -2396,3 +2397,31 @@ def _patch_sobol_engine_ff_ops_module():
 
 
 _patch_sobol_engine_ff_ops_module()
+
+# --- Route flag_gems.ops._fused_rms_norm_backward to the vendor kernel ---------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``; the
+# benchmark / tests that call the ops submodule directly
+# (``flag_gems.ops._fused_rms_norm_backward``, e.g.
+# ``benchmark/test_fused_rms_norm.py``) would otherwise hit the generic
+# implementation, whose 2D axis-0 ``tl.sum`` in the dw kernel does not legalize
+# on the current XPU triton (``TritonXPUUnrollControl`` pipeline failure).  The
+# ``setattr`` is process-global and idempotent; same pattern as
+# ``_patch_sobol_engine_ff_ops_module``.
+_fused_rms_norm_backward_ops_patched = False
+
+
+def _patch_fused_rms_norm_backward_ops_module():
+    global _fused_rms_norm_backward_ops_patched
+    if _fused_rms_norm_backward_ops_patched:
+        return
+    _fused_rms_norm_backward_ops_patched = True
+
+    import flag_gems
+
+    # Guard against an unusual import order where flag_gems.ops is not yet
+    # bound; in that case the SpecOpRegistrar top-level swap still applies.
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "_fused_rms_norm_backward", _fused_rms_norm_backward)
+
+
+_patch_fused_rms_norm_backward_ops_module()

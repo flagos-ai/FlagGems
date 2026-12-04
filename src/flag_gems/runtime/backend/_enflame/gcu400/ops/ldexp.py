@@ -457,7 +457,7 @@ def _ldexp_impl(self, other, out=None):
 
     # On GCU400, pointwise_dynamic misindexes the tail of a non-contiguous operand when the two inputs have mismatched
     # strides
-    # (measured: when broadcasting (7,19)/stride(1,7) with (19,), the last 3 columns — 18 elements in total — read
+    # (measured: when broadcasting (7,19)/stride(1,7) with (19,), the last 3 columns - 18 elements in total - read
     # wrong source elements; identical input strides are correct). Therefore the non-contiguous operand is materialized
     # as a contiguous
     # tensor here. Elementwise semantics and the result layout are unchanged; non-contiguous inputs just incur one extra
@@ -490,9 +490,52 @@ def _ldexp_impl(self, other, out=None):
     return _copy_result(out, result)
 
 
+@pointwise_dynamic(
+    config=CodeGenConfig(4096, (12, 1, 1), 4, False, False, False),
+    is_tensor=[True, True],
+    promotion_methods=[(0, 1, "INT_TO_FLOAT")],
+)
+@triton.jit
+def _ldexp_bwd_exponent_func(grad_self, self):
+    # d/dy (x * 2**y) = x * 2**y * ln(2) = grad_self * x * ln(2); grad_self is
+    # already grad_output * 2**y, so no separate scale factor is needed here.
+    return grad_self * self * 0.6931471805599453
+
+
+def ldexp_backward(grad_output, self, other):
+    """Backward of ``ldexp`` for the GCU400 forward override.
+
+    ``d/dx ldexp(x, y) = 2**y`` and ``ldexp`` with a floating-point exponent
+    computes ``x * 2**y``, so ``ldexp(grad_output, other)`` is exactly
+    ``grad_output * 2**y`` (kept as one Triton launch instead of a separate
+    scale tensor and host multiply). Integer exponents are not differentiable
+    and return ``None``; complex ``self`` only supports the ``self`` gradient.
+    """
+    logger.debug("GEMS_ENFLAME LDEXP_BACKWARD")
+    grad_self = _ldexp_impl(grad_output, other)
+    if other.is_floating_point() and not self.is_complex():
+        grad_other = _ldexp_bwd_exponent_func(grad_self, self)
+        return grad_self, grad_other
+    return grad_self, None
+
+
+class LdexpFunction(torch.autograd.Function):
+    """Autograd wrapper so ``flag_gems.ldexp`` is differentiable on GCU400."""
+
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        return _ldexp_impl(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self, other = ctx.saved_tensors
+        return ldexp_backward(grad_output, self, other)
+
+
 def ldexp(self, other):
     logger.debug("GEMS_ENFLAME LDEXP")
-    return _ldexp_impl(self, other)
+    return LdexpFunction.apply(self, other)
 
 
 def ldexp_out(self, other, *, out):

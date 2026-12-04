@@ -199,11 +199,16 @@ def copysign_func(input, other):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def copysign_func_scalar(input, other):
+    # Scalar `other` arrives with its own type (bool -> i1, int -> i32,
+    # float -> fp32); a bitcast needs matching widths, so narrow it to the
+    # (promoted) input dtype first. Sign survives any rounding, including
+    # subnormal flush and overflow to inf, so this matches aten scalar
+    # semantics for fp16/bf16 inputs.
     abs_val = tl.abs(input)
     num_bits: tl.constexpr = input.dtype.primitive_bitwidth
     uint_dtype = _get_uint_dtype(num_bits)
     sign_bit_mask: tl.constexpr = _get_sign_bit_mask(num_bits)
-    other_u = other.to(uint_dtype, bitcast=True)
+    other_u = other.to(input.dtype).to(uint_dtype, bitcast=True)
     return tl.where((other_u & sign_bit_mask) != 0, -abs_val, abs_val)
 
 
