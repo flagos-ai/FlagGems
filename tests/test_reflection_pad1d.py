@@ -78,7 +78,8 @@ def test_reflection_pad1d_out_strided_or_resized(padding):
     view = backing[:, 1::2]
     assert flag_gems.reflection_pad1d_out(x, padding, view) is view
     utils.gems_assert_close(view, expected, x.dtype, atol=0)
-    utils.gems_assert_equal(backing[:, ::2], torch.full_like(view, -9.0))
+    sentinel = torch.full(view.shape, -9.0, dtype=x.dtype, device="cpu")
+    utils.gems_assert_equal(backing[:, ::2], sentinel)
 
     out = torch.empty(0, dtype=x.dtype, device=x.device)
     assert flag_gems.reflection_pad1d_out(x, padding, out) is out
