@@ -34,6 +34,7 @@ from .acos_ import acos_
 from .acosh import acosh
 from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
+from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .affine_grid_generator import affine_grid_generator
@@ -504,6 +505,7 @@ __all__ = [
     "acosh_",
     "adaptive_avg_pool2d",
     "adaptive_avg_pool3d_backward_grad_input",
+    "adaptive_max_pool2d",
     "adaptive_max_pool3d",
     "addmm",
     "addmm_dtype",
