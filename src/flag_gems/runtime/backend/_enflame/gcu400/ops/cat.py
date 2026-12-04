@@ -110,7 +110,7 @@ def cat_copy_func_kernel_4(
     post_idx = idx % dim_prod_post
 
     out_idx = (
-        pre_idx * dim_size_out * dim_prod_post
+        pre_idx.to(tl.int64) * dim_size_out * dim_prod_post
         + (dim_idx + dim_offset) * dim_prod_post
         + post_idx
     )
@@ -322,7 +322,7 @@ def cat_out(
     return out
 
 
-def cat(
+def _cat_forward(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME CAT")
@@ -335,7 +335,15 @@ def cat(
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
-            return payload.view(original_dtype)
+            t = payload.view(original_dtype)
+            out = torch.empty(t.shape, dtype=original_dtype, device=t.device)
+            _cat_run_kernel(
+                [payload],
+                dim % payload.ndim,
+                list(payload.shape),
+                out.view(torch.uint8),
+            )
+            return out
         if mode == "empty":
             return payload.view(original_dtype)
 
@@ -346,7 +354,10 @@ def cat(
 
     mode, payload = _cat_build_working_list(A, dim)
     if mode == "single":
-        return payload
+        # A single-tensor cat must return a fresh tensor, never alias the input.
+        out = torch.empty(payload.shape, dtype=payload.dtype, device=payload.device)
+        _cat_run_kernel([payload], dim % payload.ndim, list(payload.shape), out)
+        return out
     if mode == "empty":
         return payload
 
@@ -354,3 +365,80 @@ def cat(
     out = torch.empty(out_shape, dtype=dtype, device=device)
     _cat_run_kernel(A, dim, out_shape, out)
     return out
+
+
+class CatFunction(torch.autograd.Function):
+    """Autograd wrapper mirroring the common cat implementation.
+
+    The forward reuses the enflame Triton kernels via ``_cat_forward``; the
+    backward returns narrow views of the incoming gradient so higher-order
+    gradients and storage aliasing hold (matching ``torch.cat``).
+    """
+
+    @staticmethod
+    def forward(ctx, dim, *tensors):
+        output = _cat_forward(tensors, dim)
+        ctx.dim = dim % output.ndim
+        ctx.shapes = [x.shape for x in tensors]
+        ctx.dtypes = [x.dtype for x in tensors]
+        ctx.two_split = None
+        if (
+            len(tensors) == 2
+            and tensors[0].dtype == tensors[1].dtype == output.dtype
+            and (tensors[0].ndim == tensors[1].ndim)
+            and (tensors[0].shape[ctx.dim] > 0)
+            and (tensors[1].shape[ctx.dim] > 0)
+        ):
+            ctx.two_split = (
+                ctx.dim,
+                tensors[0].shape[ctx.dim],
+                tensors[1].shape[ctx.dim],
+            )
+            ctx.two_dtype = output.dtype
+        return output
+
+    @staticmethod
+    def backward(ctx, grad):
+        if ctx.two_split is not None and grad.dtype == ctx.two_dtype:
+            dim, size0, size1 = ctx.two_split
+            needs = ctx.needs_input_grad
+            return (
+                None,
+                grad.narrow(dim, 0, size0) if needs[1] else None,
+                grad.narrow(dim, size0, size1) if needs[2] else None,
+            )
+        return CatFunction._backward_once(ctx, grad)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def _backward_once(ctx, grad):
+        outputs = []
+        start = 0
+        for shape, dtype, needed in zip(
+            ctx.shapes, ctx.dtypes, ctx.needs_input_grad[1:]
+        ):
+            if len(shape) == 1 and shape[0] == 0:
+                result = (
+                    torch.empty(shape, dtype=dtype, device=grad.device)
+                    if needed
+                    else None
+                )
+            else:
+                size = shape[ctx.dim]
+                result = grad.narrow(ctx.dim, start, size) if needed else None
+                start += size
+                if result is not None and result.dtype != dtype:
+                    from flag_gems.ops.cat import copy_tensor
+
+                    result = copy_tensor(result, dtype)
+            outputs.append(result)
+        return (None, *outputs)
+
+
+def cat(
+    A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
+) -> torch.Tensor:
+    tensors = tuple(A)
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return CatFunction.apply(dim, *tensors)
+    return _cat_forward(tensors, dim)
