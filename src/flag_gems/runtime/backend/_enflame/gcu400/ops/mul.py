@@ -68,6 +68,20 @@ def mul_broadcast_get_configs():
     ]
 
 
+def mul_nd_get_configs():
+    # The generic ND kernels compute int64 offset vectors inside a static_range
+    # loop. On GCU400 the triton backend miscompiles the 32768-wide tile for that
+    # pattern (only the first 2048 lanes of each 8192-element sub-tile are
+    # correct), so the ND kernels cap their tile at 8192. The 2-D broadcast
+    # kernel uses the wider configs because its int32 row/col arithmetic does not
+    # hit the same code path.
+    return [
+        triton.Config({"BLOCK_SIZE": 512}, num_warps=4, num_stages=4),
+        triton.Config({"BLOCK_SIZE": 1024}, num_warps=4, num_stages=4),
+        triton.Config({"BLOCK_SIZE": 8192}, num_warps=4, num_stages=4),
+    ]
+
+
 @libentry()
 @libtuner(
     configs=mul_get_configs(),
@@ -180,7 +194,7 @@ def mul_broadcast_2d_kernel(
 
 @libentry()
 @libtuner(
-    configs=mul_broadcast_get_configs(),
+    configs=mul_nd_get_configs(),
     key=["n_elements", "dtype"],
     strategy=["align32", "default"],
     warmup=5,
@@ -231,7 +245,7 @@ def mul_generic_nd_kernel(
 
 @libentry()
 @libtuner(
-    configs=mul_broadcast_get_configs(),
+    configs=mul_nd_get_configs(),
     key=["n_elements", "dtype"],
     strategy=["align32", "default"],
     warmup=5,
@@ -283,7 +297,7 @@ def mul_generic_nd_runtime_meta_kernel(
 
 @libentry()
 @libtuner(
-    configs=mul_broadcast_get_configs(),
+    configs=mul_nd_get_configs(),
     key=["n_elements", "dtype"],
     strategy=["align32", "default"],
     warmup=5,
@@ -356,7 +370,7 @@ def mul_complex_generic_nd_kernel(
 
 @libentry()
 @libtuner(
-    configs=mul_broadcast_get_configs(),
+    configs=mul_nd_get_configs(),
     key=["n_elements", "dtype"],
     strategy=["align32", "default"],
     warmup=5,
