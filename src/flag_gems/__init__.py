@@ -30,6 +30,9 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
+    HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
+)
 from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
@@ -708,13 +711,13 @@ _FULL_CONFIG = (
     (
         "_sparse_coo_tensor_with_dims_and_tensors",
         sparse_coo_tensor_with_dims_and_tensors,
-        None,
+        lambda: _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
         (SPARSE_DISPATCH_KEY,),
     ),
     (
         "_sparse_coo_tensor_with_dims_and_tensors.out",
         sparse_coo_tensor_with_dims_and_tensors_out,
-        None,
+        lambda: _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
         (SPARSE_DISPATCH_KEY,),
     ),
     ("_sparse_csc_tensor_unsafe", sparse_csc_tensor_unsafe),
@@ -1079,7 +1082,12 @@ _FULL_CONFIG = (
     ("adaptive_max_pool2d_backward", adaptive_max_pool2d_backward),
     ("adaptive_max_pool3d", adaptive_max_pool3d),
     ("adaptive_max_pool3d_backward", adaptive_max_pool3d_backward),
-    ("add.Tensor", add),
+    (
+        "add.Tensor",
+        add,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("add_.Tensor", add_),
     (
         "addbmm",
@@ -1138,7 +1146,12 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("aminmax", aminmax),
+    (
+        "aminmax",
+        aminmax,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("angle", angle),
     ("any", any),
     ("any.dim", any_dim),
@@ -1182,7 +1195,7 @@ _FULL_CONFIG = (
     ("asinh.out", asinh_out),
     ("asinh_", asinh_),
     ("atan", atan, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("atan2", atan2),
+    ("atan2", atan2, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2.out", atan2_out),
     ("atan2_", atan2_),
     ("atan_", atan_),
@@ -1260,7 +1273,7 @@ _FULL_CONFIG = (
     ("blackman_window", blackman_window),
     ("blackman_window.periodic", blackman_window_periodic),
     ("block_diag", block_diag),
-    ("bmm", bmm),
+    ("bmm", bmm, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("bmm.out", bmm_out),
     ("bucketize.Tensor", bucketize),
     ("can_cast", can_cast, None, ["CompositeImplicitAutograd"]),
@@ -1345,9 +1358,9 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("clamp_max_", clamp_max_),
-    # Autograd fallthrough: the ClampMinFunction wrapper owns
-    # the differentiable path. Without it the device-key override drops ATen's
-    # autograd formula and the backward falls back to the native kernel.
+    # Autograd fallthrough: the ClampMinFunction wrapper owns the
+    # differentiable path. Without it the device-key override drops ATen's
+    # autograd formula and torch.clamp_min() takes the native backward.
     (
         "clamp_min",
         clamp_min,
@@ -1374,7 +1387,15 @@ _FULL_CONFIG = (
     ("concat", concat),
     ("concatenate", concatenate),
     ("conj", conj),
-    ("conj_physical", conj_physical),
+    # Autograd fallthrough: the ConjPhysicalFunction wrapper owns the
+    # differentiable path. Without it the device-key override drops ATen's
+    # autograd formula and torch.conj_physical() takes the native backward.
+    (
+        "conj_physical",
+        conj_physical,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("conj_physical_", conj_physical_),
     # Autograd fallthrough: the _ConstantPadNdFunction wrapper owns the
     # differentiable path. Without it the device-key override drops ATen's
@@ -1415,7 +1436,7 @@ _FULL_CONFIG = (
     ("copysign.out", copysign_out),
     # Autograd fallthrough: the CopysignFunction wrapper owns the
     # differentiable path. Without it the device-key override drops ATen's
-    # autograd formula and the backward falls back to the native kernel.
+    # autograd formula and torch.copysign() takes the native backward.
     (
         "copysign.Scalar",
         copysign,
@@ -1471,6 +1492,7 @@ _FULL_CONFIG = (
     ("cudnn_convolution", cudnn_convolution),
     ("cudnn_convolution_add_relu", cudnn_convolution_add_relu),
     ("cudnn_convolution_add_relu.out", cudnn_convolution_add_relu_out),
+    ("cudnn_convolution_backward", cudnn_convolution_backward),
     ("cudnn_convolution_relu", cudnn_convolution_relu),
     ("cudnn_convolution_relu.out", cudnn_convolution_relu_out),
     ("cudnn_convolution_transpose", cudnn_convolution_transpose),
@@ -1853,7 +1875,12 @@ _FULL_CONFIG = (
     ("less_equal.Tensor", less_equal),
     ("less_equal_.Scalar", less_equal_scalar_),
     ("less_equal_.Tensor", less_equal_),
-    ("lgamma", lgamma),
+    (
+        "lgamma",
+        lgamma,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("lgamma_", lgamma_),
     ("lift", lift),
     ("lift.out", lift_out),
@@ -2126,7 +2153,7 @@ _FULL_CONFIG = (
     ("ne.Tensor", ne),
     ("ne_.Scalar", ne_scalar_),
     ("ne_.Tensor", ne_),
-    ("neg", neg),
+    ("neg", neg, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("neg_", neg_),
     ("negative", negative),
     ("negative_", negative_),
@@ -2434,8 +2461,8 @@ _FULL_CONFIG = (
     ("softshrink.out", softshrink_out),
     ("softshrink_backward", softshrink_backward),
     ("softshrink_backward.grad_input", softshrink_backward_out),
-    ("sort", sort),
-    ("sort.stable", sort_stable),
+    ("sort", sort, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("sort.stable", sort_stable, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("sparse_bsc_tensor.ccol_row_value", sparse_bsc_tensor),
     ("sparse_bsc_tensor.ccol_row_value_size", sparse_bsc_tensor),
     ("sparse_bsr_tensor.crow_col_value", sparse_bsr_tensor),

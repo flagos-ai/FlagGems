@@ -22,6 +22,7 @@ from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
 from .convolution_double_backward import _convolution_double_backward
 from .cross_attention import cross_attention
+from .cumprod_backward import cumprod_backward
 from .dequantize import dequantize
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
@@ -198,6 +199,7 @@ from .masked_scatter import masked_scatter, masked_scatter_, masked_scatter_impl
 from .masked_scatter_backward import masked_scatter_backward
 from .masked_select_backward import masked_select_backward
 from .matmul_bf16 import matmul_bf16
+from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .min import min, min_dim
@@ -221,6 +223,7 @@ from .mv import mv
 from .mvlgamma import mvlgamma
 from .mvlgamma_ import mvlgamma_
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .nanquantile import nanquantile
 from .nansum import nansum, nansum_out
 from .new_ones import new_ones
 from .nonzero import nonzero
@@ -282,6 +285,7 @@ from .upsample_linear1d import upsample_linear1d
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest_exact2d_backward import _upsample_nearest_exact2d_backward
 from .weight_int8pack_mm import weight_int8pack_mm
+from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zero import zero, zero_, zero_out
 from .zeros import zeros
 from .zeros_like import zeros_like
@@ -323,6 +327,7 @@ __all__ = [
     "conv_transpose1d",
     "conv_transpose1d_output_size",
     "cross_attention",
+    "cumprod_backward",
     "dequantize",
     "erfinv",
     "erfinv_",
@@ -511,6 +516,7 @@ __all__ = [
     "masked_scatter_impl",
     "masked_select_backward",
     "matmul_bf16",
+    "matmul_bias_activation",
     "matmul_int8",
     "max_pool3d_with_indices_backward",
     "min",
@@ -530,6 +536,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "nanquantile",
     "nansum",
     "nansum_out",
     "new_ones",
@@ -588,6 +595,7 @@ __all__ = [
     "upsample_linear1d",
     "upsample_nearest2d",
     "weight_int8pack_mm",
+    "weight_norm_interface_backward",
     "zero",
     "zero_",
     "zero_out",
