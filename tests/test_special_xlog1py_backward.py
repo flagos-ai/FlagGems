@@ -75,6 +75,32 @@ def test_special_xlog1py_backward_edge(dtype):
 
 
 @pytest.mark.special_xlog1py_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_special_xlog1py_backward_non_contiguous(dtype):
+    # Non-contiguous (transposed) inputs must produce the same gradients as
+    # their contiguous counterparts.
+    inp1 = torch.randn((4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
+    inp2 = torch.randn((4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
+    inp1 = inp1.transpose(0, -1)
+    inp2 = inp2.transpose(0, -1)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = torch.special.xlog1py(ref_inp1, ref_inp2)
+    res_out = flag_gems.special_xlog1py(inp1, inp2)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad, True)
+
+    ref_g1, ref_g2 = torch.autograd.grad(ref_out, (ref_inp1, ref_inp2), ref_grad)
+    res_g1, res_g2 = torch.autograd.grad(res_out, (inp1, inp2), out_grad)
+
+    utils.gems_assert_close(res_g1, ref_g1, dtype, equal_nan=True)
+    utils.gems_assert_close(res_g2, ref_g2, dtype, equal_nan=True)
+
+
+@pytest.mark.special_xlog1py_backward
 def test_special_xlog1py_backward_needs_input_grad(dtype=torch.float32):
     inp1 = torch.randn((4,), dtype=dtype, device=flag_gems.device).requires_grad_()
     inp2 = torch.randn((4,), dtype=dtype, device=flag_gems.device)
