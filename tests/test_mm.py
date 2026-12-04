@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -70,6 +72,31 @@ def test_mm(M, N, K, dtype, b_column_major):
     res_out = flag_gems.mm(mat1, mat2)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.mm_out
+@pytest.mark.parametrize("vendor, expected", [("hygon", False), ("nvidia", True)])
+def test_cluster_remote_mm_requires_nvidia(vendor, expected, monkeypatch):
+    mm_ops = importlib.import_module("flag_gems.ops.mm")
+    monkeypatch.setattr(mm_ops.runtime, "device", SimpleNamespace(vendor_name=vendor))
+    monkeypatch.setattr(mm_ops, "HAS_TLE", True)
+    monkeypatch.setattr(mm_ops, "BLOCK_CLUSTER_MESH", object())
+    monkeypatch.setattr(mm_ops, "get_device_capability", lambda: (9, 0))
+    tensor = SimpleNamespace(
+        is_cuda=True, dtype=torch.float16, is_contiguous=lambda: True
+    )
+    assert (
+        mm_ops.cluster_remote_mm_scenario(
+            tensor,
+            tensor,
+            tensor,
+            mm_ops.TLE_REMOTE_BM,
+            mm_ops.TLE_REMOTE_BN,
+            mm_ops.TLE_REMOTE_BK,
+        )
+        is expected
+    )
 
 
 @pytest.mark.mm
