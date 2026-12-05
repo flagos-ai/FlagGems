@@ -29,7 +29,6 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.testing.reference import validate_ref_as_candidate_options
 
 from . import consts
-from .baseline import BaselineData
 from .profile_hook import ProfileHooks
 from .reference import reference_report, validate_reference_options
 
@@ -142,7 +141,6 @@ class BenchConfig:
         self.override_unused = []
         self.skip_native = False
         self.native_baseline_skip_reason = None
-        self.base_data = None
         # Model profiling YAML loaded from --model-profile; None means disabled.
         # When set, each op's profiling.prefill/decode metadata is attached to
         # BenchmarkMetrics.time_share so it appears as an extra column.
@@ -240,12 +238,6 @@ def _deactivate_inactive_native_marker(item, current_vendor):
 
 
 def pytest_addoption(parser):
-    parser.addoption(
-        "--base-data",
-        default=None,
-        metavar="FILE",
-        help="Optional ops-baseline JSON for external NVIDIA speedup comparison.",
-    )
     parser.addoption(
         "--speedup-source",
         action="store",
@@ -551,7 +543,6 @@ def pytest_configure(config):
 
     shape_file_str = config.getoption("--shape_file")
     Config.shape_file = shape_file_str
-    Config.base_data = BaselineData.load(config.getoption("--base-data"))
     Config.speedup_source = config.getoption("--speedup-source")
 
     # --model-profile: load profiling YAML and force --shape_file to it so

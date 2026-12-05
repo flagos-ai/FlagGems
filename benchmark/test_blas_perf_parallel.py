@@ -596,12 +596,7 @@ class ParallelBenchmarkMixin:
             current_shape = next(expected_shapes, None)
             metric = BenchmarkMetrics()
             try:
-                args, kwargs = self.unpack_to_args_kwargs(
-                    self._baseline_input(input_item)
-                )
-                context = self._capture_external_baseline(args, kwargs)
                 metric = self._build_metric_from_input(input_item)
-                self._apply_external_baseline(metric, dtype, context)
             except Exception as e:
                 metric.error_msg = str(e)
                 self._record_failed_shape(current_shape)
@@ -786,8 +781,6 @@ class ParallelBenchmarkMixin:
             "--shape_file",
             tmp_shape_path,
         ]
-        if Config.base_data is not None:
-            cmd.extend(["--base-data", str(Path(Config.base_data.source).resolve())])
         if self.should_forward_parallel_dtype(dtype_name):
             cmd.extend(["--dtypes", dtype_name])
         if Config.user_desired_metrics:

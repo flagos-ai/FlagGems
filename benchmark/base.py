@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import gc
-import inspect
 import math
 import os
 import time
@@ -35,7 +34,6 @@ from flag_gems.testing.reference import (
 from flag_gems.utils import shape_utils
 
 from . import consts
-from .baseline import describe_call
 from .conftest import Config, emit_record_logger, update_case_list, update_result
 from .consts import (
     MAX_BACKWARD_ELEMENTS,
@@ -822,41 +820,6 @@ class Benchmark:
         Config.executed_case_ids.update(executed)
         return executed
 
-    def _capture_external_baseline(self, args, kwargs):
-        """Capture reference inputs before timing can mutate them."""
-        base_data = getattr(Config, "base_data", None)
-        if base_data is None:
-            return None
-        call = describe_call(args, kwargs)
-        named_call = None
-        try:
-            bound = inspect.signature(self.torch_op).bind(*args, **kwargs)
-            bound.apply_defaults()
-            named_call = describe_call((), bound.arguments)["kwargs"]
-        except (TypeError, ValueError):
-            pass
-        return base_data, call, named_call
-
-    def _apply_external_baseline(self, metric, dtype, context):
-        """Share comparison semantics with benchmark suites using custom timers."""
-        if context is None:
-            return
-        base_data, call, named_call = context
-        try:
-            chip = torch_device_fn.get_device_name()
-        except (AttributeError, RuntimeError, TypeError):
-            chip = ""
-        base_data.apply(
-            metric,
-            self.op_name,
-            dtype,
-            call,
-            named_call,
-            vendor_name,
-            chip,
-            target_device=self.device,
-        )
-
     @staticmethod
     def _profile_invokes_kernel(fn):
         """Profile *fn* once and return whether any device kernel was launched.
@@ -1050,7 +1013,6 @@ class Benchmark:
             args, kwargs = self.unpack_to_args_kwargs(input)
             metric.shape_detail = self.record_shapes(*args, **kwargs)
             metric.case_metadata = input_metadata(self.op_name, args)
-            baseline_context = self._capture_external_baseline(args, kwargs)
             if "latency_base" in self.to_bench_metrics and not Config.skip_native:
                 # A failing native baseline must not discard the candidate
                 # measurement: leave latency_base unset so speedup falls back
@@ -1097,8 +1059,6 @@ class Benchmark:
                     metric.speedup = (metric.latency_base + self.EPS) / (
                         metric.latency + self.EPS
                     )
-
-            self._apply_external_baseline(metric, dtype, baseline_context)
 
             # `speedup` is the native on-machine gems-vs-torch ratio and stays
             # None when no reference ran here; `compared_speedup` is the
