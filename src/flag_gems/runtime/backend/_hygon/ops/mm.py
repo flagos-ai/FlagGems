@@ -27,6 +27,17 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
+try:
+    from ..arch import is_hygon_mmac_arch as _is_hygon_mmac_arch
+except ImportError:
+    _HYGON_MMAC_ARCHS = ("gfx936", "gfx938")
+
+    def _is_hygon_mmac_arch():
+        arch = str(triton.runtime.driver.active.get_current_target().arch).split(
+            ":", 1
+        )[0]
+        return arch in _HYGON_MMAC_ARCHS
+
 
 @lru_cache(maxsize=1)
 def _latency_hints_supported():
@@ -466,7 +477,7 @@ def mm(a, b):
                 partial, c, m * n, split, 1024, num_warps=4
             )
         elif kind == "swizzle_split":
-            if triton.runtime.driver.active.get_current_target().arch != "gfx936":
+            if not _is_hygon_mmac_arch():
                 return _mm_default(a, b)
             from .mm_split_kernels import swizzle_split
 
@@ -501,7 +512,7 @@ def mm(a, b):
                 partial, c, m * n, split, 256, num_warps=4
             )
         elif kind == "bank_tail":
-            if triton.runtime.driver.active.get_current_target().arch != "gfx936":
+            if not _is_hygon_mmac_arch():
                 return _mm_default(a, b)
             from .mm_bank_tail_kernels import mmac_banked_tail
 
@@ -548,7 +559,7 @@ def mm(a, b):
                 **_get_launch_options(cfg),
             )
         elif kind == "banked":
-            if triton.runtime.driver.active.get_current_target().arch != "gfx936":
+            if not _is_hygon_mmac_arch():
                 return _mm_default(a, b)
             from .mm_bank_kernels import mmac_banked
 
@@ -593,7 +604,7 @@ def mm(a, b):
                 **_get_launch_options(cfg),
             )
         elif kind == "native_fp32":
-            if triton.runtime.driver.active.get_current_target().arch != "gfx936":
+            if not _is_hygon_mmac_arch():
                 return _mm_default(a, b)
             from .mm_native_fp32_kernels import mmac_tiled
 
@@ -621,7 +632,7 @@ def mm(a, b):
                 num_stages=1,
             )
         elif kind == "swizzle":
-            if triton.runtime.driver.active.get_current_target().arch != "gfx936":
+            if not _is_hygon_mmac_arch():
                 return _mm_default(a, b)
             from .mm_mmac_swizzle import mmac_tiled
 
@@ -687,7 +698,7 @@ def mm(a, b):
             else:
                 from .mm_mmac_operands import mmac_tiled
 
-            if triton.runtime.driver.active.get_current_target().arch != "gfx936":
+            if not _is_hygon_mmac_arch():
                 return _mm_default(a, b)
             tm, tn, wm, warps = cfg["tm"], cfg["tn"], cfg["wm"], cfg["warps"]
             split = cfg.get("split", 1)

@@ -1491,6 +1491,36 @@ def select_config(a, b):
         return {"kind": "small", "block": 256, "warps": 4}
     if (m <= 8 or n <= 16) and k <= 2048:
         return {"kind": "reduce", "bo": 4, "warps": 4}
+    if (
+        str(a.dtype) == "torch.float64"
+        and a.stride() == (k, 1)
+        and b.stride() == (n, 1)
+        and m >= 32
+        and n >= 32
+        and k >= 32
+    ):
+        if k >= 4096 and m * n <= 131072:
+            return {
+                "kind": "swizzle_split",
+                "tm": 2,
+                "tn": 2,
+                "wm": 2,
+                "warps": 4,
+                "prefetch": 4,
+                "split": 16,
+            }
+        return {
+            "kind": "swizzle",
+            "tm": 2,
+            "tn": 2,
+            "wm": 2,
+            "warps": 4,
+            "prefetch": 4,
+            "group": 4,
+            "pipe": True,
+            "swizzle": True,
+            "store": 2,
+        }
     return None
 
 
