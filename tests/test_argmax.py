@@ -125,3 +125,93 @@ def test_argmax_small_n_all_nan_is_in_range():
     inp = torch.full((4, 255), _NAN, dtype=torch.float32, device=flag_gems.device)
     out = flag_gems.argmax(inp, dim=-1)
     assert bool(((out >= 0) & (out < 255)).all())
+
+
+# --- PPU global strided regression ------------------------------------------
+_PPU_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "thead", reason="PPU strided argmax regression"
+)
+
+
+@pytest.mark.argmax
+@_PPU_ONLY
+def test_argmax_ppu_global_strided_views():
+    cases = []
+    transposed = torch.randn(
+        (2048, 1024), dtype=torch.float32, device=flag_gems.device
+    ).t()
+    cases.append(transposed)
+    sliced = torch.randn((2048, 2048), dtype=torch.float32, device=flag_gems.device)[
+        :, 1::2
+    ]
+    cases.append(sliced)
+    broadcast = torch.arange(6.0, dtype=torch.float32, device=flag_gems.device).reshape(
+        2, 1, 3
+    )
+    cases.append(broadcast.expand(2, 4, 3))
+
+    for inp in cases:
+        ref = torch.argmax(inp.cpu())
+        res = flag_gems.argmax(inp)
+        utils.gems_assert_equal(res, ref)
+
+
+@pytest.mark.argmax
+@_PPU_ONLY
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int32])
+def test_argmax_ppu_global_strided_dtypes(dtype):
+    if dtype.is_floating_point:
+        inp = torch.randn((1024, 512), dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(
+            -1024, 1024, (1024, 512), dtype=dtype, device=flag_gems.device
+        )
+    inp = inp.t()
+
+    ref = torch.argmax(inp.cpu())
+    res = flag_gems.argmax(inp)
+    utils.gems_assert_equal(res, ref)
+
+
+@pytest.mark.argmax
+@_PPU_ONLY
+def test_argmax_ppu_global_strided_nan_and_ties():
+    inp = torch.zeros((257, 128), dtype=torch.float32, device=flag_gems.device)
+    inp[17, 41] = _NAN
+    inp = inp.t()
+
+    ref = torch.argmax(inp.cpu())
+    res = flag_gems.argmax(inp)
+    utils.gems_assert_equal(res, ref)
+
+
+@pytest.mark.argmax
+@_PPU_ONLY
+def test_argmax_ppu_global_strided_index64_broadcast():
+    inp = torch.tensor(7.0, device=flag_gems.device).expand(65536, 65536)
+    assert inp.numel() > 0x7FFFFFFF
+
+    out = flag_gems.argmax(inp)
+    assert out.item() == 0
+
+
+@pytest.mark.argmax
+@_PPU_ONLY
+def test_argmax_ppu_argument_validation():
+    inp = torch.empty((4, 8), device=flag_gems.device)
+    for dim in (2, -3):
+        with pytest.raises(IndexError):
+            torch.argmax(inp.cpu(), dim=dim)
+        with pytest.raises(IndexError):
+            flag_gems.argmax(inp, dim=dim)
+
+    scalar = torch.tensor(3.0, device=flag_gems.device)
+    for dim in (0, -1):
+        assert flag_gems.argmax(scalar, dim=dim).item() == 0
+        assert flag_gems.argmax(scalar, dim=None).item() == 0
+
+    empty = torch.empty((0,), device=flag_gems.device)
+    with pytest.raises(IndexError):
+        torch.argmax(empty.cpu())
+    with pytest.raises(IndexError):
+        flag_gems.argmax(empty)
