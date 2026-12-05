@@ -138,6 +138,7 @@ from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
 from ._fused_moving_avg_obs_fq_helper import _fused_moving_avg_obs_fq_helper
+from ._fused_rms_norm_backward import _fused_rms_norm_backward
 from ._masked_scale import _masked_scale
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from ._upsample_bilinear2d_aa import _upsample_bilinear2d_aa
@@ -209,6 +210,7 @@ from .grid_sampler_3d import grid_sampler_3d
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
 from .hardtanh_backward import hardtanh_backward
 from .histc import histc
+from .hspmm import hspmm
 from .igamma import igamma
 from .im2col import im2col
 from .index_add import index_add, index_add_
@@ -258,6 +260,7 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .new_zeros import new_zeros
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -329,6 +332,7 @@ from .upsample_nearest3d_backward_grad_input import (
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .vander import vander
 from .var import var, var_correction, var_dim
+from .weight_int8pack_mm import weight_int8pack_mm
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
@@ -456,6 +460,7 @@ __all__ = [
     "_foreach_trunc_",
     "_functional_sym_constrain_range_for_size",
     "_fused_moving_avg_obs_fq_helper",
+    "_fused_rms_norm_backward",
     "_index_put_impl_",
     "_masked_scale",
     "_thnn_fused_lstm_cell_backward_impl",
@@ -542,6 +547,7 @@ __all__ = [
     "grid_sampler_3d_backward",
     "hardtanh_backward",
     "histc",
+    "hspmm",
     "igamma",
     "im2col",
     "index_add",
@@ -605,6 +611,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "new_zeros",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -682,6 +689,7 @@ __all__ = [
     "var",
     "var_correction",
     "var_dim",
+    "weight_int8pack_mm",
     "zero_",
     "zeros",
     "zeros_like",

@@ -695,6 +695,7 @@ _FULL_CONFIG = (
     ),
     ("_sparse_bsc_tensor_unsafe", sparse_bsc_tensor_unsafe),
     ("_sparse_bsr_tensor_unsafe", sparse_bsr_tensor_unsafe),
+    ("_sparse_compressed_tensor_unsafe", sparse_compressed_tensor_unsafe),
     ("_sparse_coo_tensor_unsafe", sparse_coo_tensor_unsafe),
     (
         "_sparse_coo_tensor_with_dims",
@@ -1662,8 +1663,18 @@ _FULL_CONFIG = (
     ("fmax.out", fmax_out),
     ("fmin", fmin),
     ("fmin.out", fmin_out),
-    ("fmod.Scalar", fmod_scalar),
-    ("fmod.Tensor", fmod_tensor),
+    (
+        "fmod.Scalar",
+        fmod_scalar,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "fmod.Tensor",
+        fmod_tensor,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("fmod_.Scalar", fmod_scalar_),
     ("fmod_.Tensor", fmod_tensor_),
     (
@@ -1770,7 +1781,12 @@ _FULL_CONFIG = (
     ("hstack", hstack),
     ("huber_loss", huber_loss),
     ("huber_loss.out", huber_loss_out),
-    ("hypot", hypot),
+    (
+        "hypot",
+        hypot,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("hypot.out", hypot_out),
     ("hypot_", hypot_),
     (
@@ -2310,7 +2326,7 @@ _FULL_CONFIG = (
         "reciprocal",
         reciprocal,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("reciprocal_", reciprocal_),
     ("reflection_pad1d", reflection_pad1d),
