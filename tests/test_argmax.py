@@ -215,3 +215,69 @@ def test_argmax_ppu_argument_validation():
         torch.argmax(empty.cpu())
     with pytest.raises(IndexError):
         flag_gems.argmax(empty)
+
+
+# --- MThreads NaN/Inf reduction regressions --------------------------------
+_MTHREADS_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MTT argmax regression"
+)
+
+
+@pytest.mark.argmax
+@_MTHREADS_ONLY
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "shape, dim",
+    [
+        ((4, 8), -1),
+        ((4, 4100), -1),
+        ((3, 7, 8), 1),
+        ((2, 3, 4100), 1),
+        ((256, 257, 256), 1),
+    ],
+)
+def test_argmax_mthreads_nan_inf_reductions(shape, dim, dtype):
+    inp = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
+    reduced_dim = dim % len(shape)
+    n = shape[reduced_dim]
+    nan_pos = n // 2
+    inf_pos = min(nan_pos + 1, n - 1)
+    out_shape = shape[:reduced_dim] + shape[reduced_dim + 1 :]
+
+    first_prefix = [0] * len(out_shape)
+    first = first_prefix[:reduced_dim] + [nan_pos] + first_prefix[reduced_dim:]
+    inp[tuple(first)] = _NAN
+    first = first_prefix[:reduced_dim] + [inf_pos] + first_prefix[reduced_dim:]
+    inp[tuple(first)] = torch.inf
+
+    all_nan_prefix = [min(1, size - 1) for size in out_shape]
+    all_nan = (
+        all_nan_prefix[:reduced_dim] + [slice(None)] + all_nan_prefix[reduced_dim:]
+    )
+    inp[tuple(all_nan)] = _NAN
+
+    inf_prefix = [0] * len(out_shape)
+    inf_prefix[-1] = min(2, out_shape[-1] - 1)
+    inf_before_nan = inf_prefix[:reduced_dim] + [0] + inf_prefix[reduced_dim:]
+    inp[tuple(inf_before_nan)] = torch.inf
+    inf_before_nan = (
+        inf_prefix[:reduced_dim] + [min(1, n - 1)] + inf_prefix[reduced_dim:]
+    )
+    inp[tuple(inf_before_nan)] = _NAN
+
+    ref = torch.argmax(inp.cpu(), dim=dim)
+    out = flag_gems.argmax(inp, dim=dim)
+    utils.gems_assert_equal(out, ref)
+    assert out[tuple(all_nan_prefix)].item() == 0
+
+
+@pytest.mark.argmax
+@_MTHREADS_ONLY
+def test_argmax_mthreads_nan_inf_transposed():
+    inp = torch.zeros((8, 64), dtype=torch.float32, device=flag_gems.device).t()
+    inp[3, 2] = _NAN
+    inp[5, 2] = torch.inf
+
+    ref = torch.argmax(inp.cpu())
+    out = flag_gems.argmax(inp)
+    utils.gems_assert_equal(out, ref)

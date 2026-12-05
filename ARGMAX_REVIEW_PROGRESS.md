@@ -4,7 +4,7 @@
 - Reviewer: `Vincent-Xiao`
 - Base branch: `lutao/hopper/argmax` (`ba02cf8c8c`)
 - Work branch: `fix/argmax-review`
-- Current platform: PPU / T-Head Zhenwu 810E
+- Current platform: PPU / T-Head Zhenwu 810E; MThreads MTT S5000
 - Last updated: 2026-12-05
 
 ## Status Legend
@@ -20,10 +20,10 @@
 | RV-1 | Validate `dim`, scalar tensors, empty tensors, and zero-length reduction dimensions | NVIDIA Hopper | Pending | PPU, Metax, MThreads, and Hygon already contain checks. Hopper still needs the common validation path. |
 | RV-2 | Handle global argmax on non-contiguous inputs without losing logical flatten indices or reading broadcast views out of bounds | Hygon | Done | Hygon now uses the shared multi-CTA strided partial/finalize path for `dim=None`. |
 | RV-3 | Replace the single-CTA PPU global strided scan with a multi-CTA implementation | PPU | Done | PPU uses the shared partial/finalize kernels with an SM- and size-aware split budget; the 2^30-element global case is now faster than ATen. |
-| RV-4 | Avoid the unconditional MThreads NaN-fix kernel and its extra full-row scan | MThreads | Pending | Keep the correctness constraint while folding NaN repair into the main reduction. |
+| RV-4 | Avoid the unconditional MThreads NaN-fix kernel and its extra full-row scan | MThreads | Done | The repair launch and temporary max-value buffer are removed. Half dtypes encode `+inf`/NaN in the primary max reduction; fp32 repairs only rows with an infinite candidate inside the primary kernel. |
 | RV-5 | Audit intermediate INT32 arithmetic and padding-tile address overflow | NVIDIA Hopper | Pending | Hopper still needs a full expression-range audit. The new PPU strided path uses INT64 physical offsets and width-aware logical indices. |
 | RV-6 | Extract duplicated Argmax kernels and backend-specific policy | All backends | Partial | Shared `argmax_pair`, `argmax_reduce`, `argmax_maximum_nan`, and strided partial/finalize kernels are in place; PPU and Hygon consume them. Full common kernels and dispatch-policy extraction remain. |
-| RV-7 | Add performance data for non-NVIDIA backends | All non-NVIDIA backends | Partial | PPU and Hygon results are recorded below. Hopper, Metax, and MThreads results remain. |
+| RV-7 | Add performance data for non-NVIDIA backends | All non-NVIDIA backends | Partial | PPU, Hygon, and MThreads results are recorded below. Hopper and Metax results remain. |
 
 ## Platform Progress
 
@@ -75,9 +75,16 @@ Implementation details:
 
 ### MThreads
 
-- [ ] Remove the unconditional NaN-fix launch while preserving NaN/positive-Inf correctness.
-- [ ] Evaluate folding the fix-up into the primary block/row reduction.
-- [ ] Add review-ready MThreads performance data.
+- [x] Remove the unconditional NaN-fix launch while preserving NaN/positive-Inf correctness.
+- [x] Fold NaN handling into the primary block/row reduction, eliminating the temporary max-value buffer.
+- [x] Add review-ready MThreads performance data.
+
+Implementation details:
+
+- `fp16`/`bf16` map original `+inf` to the dtype's largest finite value and NaN to `+inf` before the max reduction. The generic block path performs this after promotion to fp32; the native path uses dtype-specific fp16/bf16 maxima. One `tl.max` then preserves first-NaN ordering, positive-Inf ordering, and lowest-index ties.
+- `fp32` has no finite value above `+inf`, so MUSA's NaN-ignoring `tl.max` is followed by an in-kernel, data-dependent first-NaN repair only for rows whose result is infinite. Finite-only inputs take no extra row scan.
+- Large half-precision row batches use the native 32x256 block layout, avoiding the previously slower generic 64x128 FP16 path.
+- The dedicated NaN-fix kernels, their unconditional launches, and the fp32 temporary `max_values` allocation are removed.
 
 ### Hygon
 
@@ -195,4 +202,55 @@ Static checks:
 
 - Backend imports: passed.
 - Operator marker coverage: passed.
+- Pre-commit (format, lint, fullwidth punctuation, no torch compute calls): passed.
+
+## MThreads Validation
+
+Environment:
+
+- Device: `MTT S5000` (8 devices)
+- PyTorch: `2.9.1+musa5.2.0`
+- Triton: `3.6.0`
+- Vendor: `mthreads`
+
+Commands:
+
+```bash
+MUSA_VISIBLE_DEVICES=0 PYTHONPATH=/workspace/FlagGems/src:/opt/flagtree \
+  python -m pytest tests/test_argmax.py -q
+MUSA_VISIBLE_DEVICES=0 PYTHONPATH=/workspace/FlagGems/src:/opt/flagtree \
+  python -m pytest benchmark/test_argmax.py -s -q
+python tools/ci_checks/check_backend_imports.py --backend _mthreads
+python tools/ci_checks/check_operator_markers.py --operators '["argmax"]'
+python tools/ci_checks/check_aten_operators.py --operators '["argmax"]'
+pre-commit run --files src/flag_gems/runtime/backend/_mthreads/ops/argmax.py tests/test_argmax.py
+```
+
+Accuracy result:
+
+- `tests/test_argmax.py`: `142 passed, 16 skipped`.
+- The skips are the existing Kunlunxin P800 and PPU-only cases.
+- Added MThreads regressions for small/large contiguous reductions, non-inner reductions, transposed global input, all-NaN rows, NaN/Inf precedence, lowest-index ties, and the `m >= 65536` native half-precision block path.
+
+Standard benchmark result (`benchmark/test_argmax.py`, kernel mode, float16/float32/bfloat16):
+
+| Measurements | Min | Max | Geometric mean | Speedup >= 0.95x |
+| ---: | ---: | ---: | ---: | ---: |
+| 51 | 0.951x | 4.753x | 1.359x | 51 / 51 |
+
+Representative cases:
+
+| Case | PyTorch (ms) | FlagGems (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| FP16 `(1024, 1024, 1024)`, dim=1 | 3.5389 | 3.6327 | 0.974x |
+| BF16 `(1024, 1024, 1024)`, dim=1 | 3.5390 | 3.3801 | 1.047x |
+| FP32 `(1024, 1024, 1024)`, dim=1 | 3.1719 | 3.2428 | 0.978x |
+| FP16 `(1024, 1048576)`, dim=1 | 3.0639 | 2.2546 | 1.359x |
+| BF16 `(64, 4096, 64)`, dim=1 | 0.2134 | 0.0836 | 2.552x |
+
+Static checks:
+
+- Backend imports: passed.
+- Operator marker coverage: passed.
+- ATen operator names: passed.
 - Pre-commit (format, lint, fullwidth punctuation, no torch compute calls): passed.
