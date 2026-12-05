@@ -217,10 +217,10 @@ def test_linalg_matrix_rank_hermitian():
 
     if IS_ASCEND:
         # torch.linalg.matrix_rank(hermitian=True) falls back to the CPU on
-        # Ascend (aten::_linalg_eigh.eigenvalues has no NPU kernel). Use a
-        # baseline composed of native NPU ops instead, mirroring the
-        # cholesky_solve benchmark.
-        torch_op = _composed_matrix_rank
+        # Ascend (aten::_linalg_eigh.eigenvalues has no NPU kernel). Do not
+        # pass a composed torch reference; leave torch_op=None and use
+        # --base-data for compared_speedup.
+        torch_op = None
     else:
         torch_op = torch.linalg.matrix_rank
 
