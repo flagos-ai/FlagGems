@@ -272,7 +272,15 @@ def _new_zeros_with_same_feature_meta(self, other, *, self_num_batch_dims=0):
     # is exact and the buffer/as_strided bookkeeping can be skipped.  Shapes
     # containing a zero-sized dim are excluded because torch's own stride
     # convention for them is not the ATen rule the buffer path reproduces.
-    if offset == 0 and 0 not in shape and tuple(src_strides) == _empty_strides(shape):
+    # `other` must also span its whole storage: a view such as other[0] or
+    # other[0, 0] is contiguous with offset 0 while its backing storage is
+    # larger, and ATen sizes the result from that storage, not from the view.
+    if (
+        offset == 0
+        and 0 not in shape
+        and snum == math.prod(other_shape)
+        and tuple(src_strides) == _empty_strides(shape)
+    ):
         return _zero(torch.empty(shape, dtype=other.dtype, device=other.device))
 
     need = math.prod(batch) * snum
