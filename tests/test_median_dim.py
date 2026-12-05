@@ -73,7 +73,7 @@ def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize(
-    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_INT_DTYPES
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 )
 def test_median_dim(dim, keepdim, dtype):
     inp = _unique_input((9, 7), dim, dtype)
@@ -185,6 +185,13 @@ def test_median_dim_empty_but_nonzero_reduction(shape, dim):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 def test_median_dim_named_dim_preserves_names(keepdim):
     """``dim`` may be given as a name, and the surviving names are kept."""
+    if flag_gems.vendor_name == "enflame" and not all(
+        hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")
+    ):
+        pytest.skip(
+            "enflame: this torch build removes the named-tensor API "
+            "(Tensor.names/rename/refine_names), so named cases cannot run"
+        )
     inp = torch.randn((32, 7), dtype=torch.float32, device=flag_gems.device)
     with warnings.catch_warnings():
         warnings.filterwarnings(
