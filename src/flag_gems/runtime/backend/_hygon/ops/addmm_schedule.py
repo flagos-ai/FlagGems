@@ -163,7 +163,7 @@ def _compile(kernel, m, n, k, target, device, attributes):
 
 def launch(kernel, a, b, bias, out):
     target = triton.runtime.driver.active.get_current_target()
-    if target.backend != "hip" or target.arch != "gfx936":
+    if target.backend != "hip" or str(target.arch).split(":", 1)[0] not in ("gfx936", "gfx938"):
         return False
     tensors = (a, b, bias, out)
     attributes = tuple(

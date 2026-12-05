@@ -13,6 +13,195 @@ from flag_gems.runtime import torch_device_fn
 from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
 
+from flag_gems.utils import libentry, libtuner
+
+try:
+    from ..arch import is_hygon_mmac_arch as _is_hygon_mmac_arch
+except ImportError:
+    _HYGON_MMAC_ARCHS = ("gfx936", "gfx938")
+
+    def _is_hygon_mmac_arch():
+        arch = str(triton.runtime.driver.active.get_current_target().arch).split(
+            ":", 1
+        )[0]
+        return arch in _HYGON_MMAC_ARCHS
+
+
+@libentry()
+@libtuner(
+    configs=[
+        triton.Config({"BM": 128, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 1}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 2}, num_warps=8, num_stages=2),
+        triton.Config({"BM": 128, "BN": 256, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BM": 128, "BN": 256, "BK": 64, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BM": 256, "BN": 128, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BM": 256, "BN": 128, "BK": 64, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BM": 256, "BN": 256, "BK": 32, "GROUP": 8, "UNROLL": 1}, num_warps=8, num_stages=2),
+    ],
+    key=["M", "N", "K", "AK", "BK_S"],
+    strategy=["align32", "align32", "align32", "align32", "align32"],
+    warmup=5,
+    rep=10,
+)
+@triton.jit
+def _bf16_mmac_addmm(
+    A,
+    B,
+    I,
+    O,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_S,
+    BN_S,
+    IM,
+    IN,
+    OM,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP: tl.constexpr,
+    UNROLL: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nm = tl.cdiv(M, BM)
+    nn = tl.cdiv(N, BN)
+    num_pid_in_group = GROUP * nn
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP
+    group_size_m = min(nm - first_pid_m, GROUP)
+    pm = first_pid_m + (pid % num_pid_in_group) % group_size_m
+    pn = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pm * BM + tl.arange(0, BM)
+    offs_n = pn * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BM), BM)
+    rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BN), BN)
+    a_ptrs = A + rm[:, None] * AM + offs_k[None, :] * AK
+    b_ptrs = B + offs_k[:, None] * BK_S + rn[None, :] * BN_S
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    even_k = (K % BK) == 0
+    for k_step in tl.range(0, tl.cdiv(K, BK), loop_unroll_factor=UNROLL):
+        if even_k:
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+        else:
+            k_rem = K - k_step * BK
+            a = tl.load(a_ptrs, mask=offs_k[None, :] < k_rem, other=0.0)
+            b = tl.load(b_ptrs, mask=offs_k[:, None] < k_rem, other=0.0)
+        acc = tl.dot(a, b, acc, allow_tf32=False)
+        a_ptrs += BK * AK
+        b_ptrs += BK * BK_S
+
+    val = acc * ALPHA
+    if BETA != 0:
+        bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        bias = tl.load(
+            I + offs_m[:, None] * IM + offs_n[None, :] * IN,
+            mask=bias_mask,
+            other=0.0,
+        ).to(tl.float32)
+        val += bias * BETA
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    tl.store(
+        O + offs_m[:, None] * OM + offs_n[None, :] * ON,
+        val.to(O.dtype.element_ty),
+        mask=out_mask,
+    )
+
+
+@libentry()
+@libtuner(
+    configs=[
+        triton.Config({"BM": 64, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 64, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 128, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BM": 128, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=8, num_stages=2),
+        triton.Config({"BM": 64, "BN": 128, "BK": 32, "GROUP": 4}, num_warps=8, num_stages=2),
+    ],
+    key=["M", "N", "K", "AK", "BK_S"],
+    strategy=["align32", "align32", "align32", "align32", "align32"],
+    warmup=5,
+    rep=10,
+)
+@triton.jit
+def _fp32_mmac_addmm(
+    A,
+    B,
+    I,
+    O,
+    M,
+    N,
+    K,
+    AM,
+    AK,
+    BK_S,
+    BN_S,
+    IM,
+    IN,
+    OM,
+    ON,
+    ALPHA: tl.constexpr,
+    BETA: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nm = tl.cdiv(M, BM)
+    nn = tl.cdiv(N, BN)
+    num_pid_in_group = GROUP * nn
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP
+    group_size_m = min(nm - first_pid_m, GROUP)
+    pm = first_pid_m + (pid % num_pid_in_group) % group_size_m
+    pn = (pid % num_pid_in_group) // group_size_m
+
+    offs_m = pm * BM + tl.arange(0, BM)
+    offs_n = pn * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    rm = tl.max_contiguous(tl.multiple_of(offs_m % M, BM), BM)
+    rn = tl.max_contiguous(tl.multiple_of(offs_n % N, BN), BN)
+    a_ptrs = A + rm[:, None] * AM + offs_k[None, :] * AK
+    b_ptrs = B + offs_k[:, None] * BK_S + rn[None, :] * BN_S
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    even_k = (K % BK) == 0
+    for k_step in range(0, tl.cdiv(K, BK)):
+        if even_k:
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+        else:
+            k_rem = K - k_step * BK
+            a = tl.load(a_ptrs, mask=offs_k[None, :] < k_rem, other=0.0)
+            b = tl.load(b_ptrs, mask=offs_k[:, None] < k_rem, other=0.0)
+        acc = tl.dot(a, b, acc, allow_tf32=False)
+        a_ptrs += BK * AK
+        b_ptrs += BK * BK_S
+
+    val = acc * ALPHA
+    if BETA != 0:
+        bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        bias = tl.load(
+            I + offs_m[:, None] * IM + offs_n[None, :] * IN,
+            mask=bias_mask,
+            other=0.0,
+        )
+        val += bias * BETA
+    out_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    tl.store(O + offs_m[:, None] * OM + offs_n[None, :] * ON, val, mask=out_mask)
+
 
 @triton.jit
 def _gemv(
@@ -327,10 +516,7 @@ def _eligible(a, b, alpha=1, beta=1):
     # compilers can spill these accumulators heavily; retain the established
     # generic implementation instead of selecting an unsupported fast path.
     if a.dtype == torch.bfloat16 and m >= 1024 and n >= 256:
-        target = triton.runtime.driver.active.get_current_target()
-        # FlagTree can expose gfx936 through the HIP backend as well as HCU.
-        # The backend label alone does not identify the spilling schedule.
-        if target.backend == "hcu" or str(target.arch) == "gfx936":
+        if not _is_hygon_mmac_arch():
             return False
     # Preserve the precise path for non-default scalar arithmetic, including
     # beta=0 reductions, where generic FP32 accumulation loses accuracy.
@@ -625,30 +811,65 @@ def _launch(bias, a, b, out, alpha, beta):
                 kpack=1,
                 UNROLL=1,
             )
-        elif _use_dual_bf16(bias, a, b, out, alpha, beta):
-            single = k == 2048
-            if not single:
-                from .addmm_schedule import launch
+        elif (
+            a.dtype == b.dtype == out.dtype == torch.bfloat16
+            and m >= 1024
+            and n >= 256
+            and k >= 256
+            and _is_hygon_mmac_arch()
+        ):
 
-                if launch(_dual_bf16_addmm, a, b, bias, out):
-                    return out
-            kernel = _single_bf16_addmm if single else _dual_bf16_addmm
-            kernel[(triton.cdiv(m, 256) * triton.cdiv(n, 256),)](
+            def _bf16_grid(META):
+                return (triton.cdiv(m, META["BM"]) * triton.cdiv(n, META["BN"]),)
+
+            _bf16_mmac_addmm[_bf16_grid](
                 a,
                 b,
-                bias,
+                bias_view,
                 out,
                 m,
                 n,
                 k,
-                256,
-                256,
-                32,
-                num_warps=8 if single else 16,
-                num_stages=1 if single else 2,
+                *a.stride(),
+                *b.stride(),
+                *bias_view.stride(),
+                *out.stride(),
+                ALPHA=alpha,
+                BETA=beta,
                 matrix_instr_nonkdim=16,
                 kpack=2,
-                optimize_epilogue=False,
+                num_ldmatrixes=1,
+            )
+        elif (
+            a.dtype == b.dtype == out.dtype == torch.float32
+            and m >= 256
+            and n >= 512
+            and 1024 <= k <= 2048
+            and alpha == 1
+            and beta == 1
+            and _is_hygon_mmac_arch()
+        ):
+
+            def _fp32_grid(META):
+                return (triton.cdiv(m, META["BM"]) * triton.cdiv(n, META["BN"]),)
+
+            _fp32_mmac_addmm[_fp32_grid](
+                a,
+                b,
+                bias_view,
+                out,
+                m,
+                n,
+                k,
+                *a.stride(),
+                *b.stride(),
+                *bias_view.stride(),
+                *out.stride(),
+                ALPHA=alpha,
+                BETA=beta,
+                matrix_instr_nonkdim=16,
+                kpack=1,
+                num_ldmatrixes=1,
             )
         elif (m <= 8 and n <= 256 and k <= 4096) or _small_fp32(a, b):
             bo = 8 if m > 8 else 4
