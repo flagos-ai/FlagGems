@@ -22,129 +22,19 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.argmax_utils import argmax_pair, argmax_reduce
+from flag_gems.utils.argmax_utils import (
+    argmax_chunk_kernel,
+    argmax_column_finalize_kernel,
+    argmax_column_kernel,
+    argmax_global_strided,
+    argmax_pair,
+    argmax_row_finalize_kernel,
+    argmax_row_kernel,
+    argmax_zero_kernel,
+)
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
 
 logger = logging.getLogger(__name__)
-
-
-@libentry()
-@triton.jit
-def argmax_row_kernel(
-    inp,
-    out,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    SM: tl.constexpr,
-    SN: tl.constexpr,
-    SK: tl.constexpr,
-    B: tl.constexpr,
-    R: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if M > 2147483647:
-        pid = pid.to(tl.int64)
-    row = pid * R + tl.arange(0, R)
-    col = tl.arange(0, B)
-    offset = (row // K).to(tl.int64) * SM + (row % K).to(tl.int64) * SK
-    minimum = get_dtype_min(inp.dtype.element_ty)
-    values = tl.load(
-        inp + offset[:, None] + col[None, :].to(tl.int64) * SN,
-        (row[:, None] < M) & (col[None, :] < N),
-        other=minimum,
-    )
-    if values.dtype == tl.float16 or values.dtype == tl.bfloat16:
-        values = values.to(tl.float32)
-    indices = tl.broadcast_to(tl.where(col < N, col, 2147483647)[None, :], (R, B))
-    # A joint reduction keeps large row tiles within the register budget.
-    if B >= 32768:
-        _, index = tl.reduce((values, indices), 1, argmax_pair)
-    else:
-        _, index = argmax_reduce(values, indices, 1)
-    tl.store(out + row, index, row < M)
-
-
-@libentry()
-@triton.jit
-def argmax_chunk_kernel(
-    inp,
-    values_ptr,
-    indices_ptr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    SM: tl.constexpr,
-    SN: tl.constexpr,
-    SK: tl.constexpr,
-    B: tl.constexpr,
-    S: tl.constexpr,
-    CHUNK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    chunk = tl.program_id(1)
-    lane = tl.arange(0, B)
-    offset = (row // K).to(tl.int64) * SM + (row % K).to(tl.int64) * SK
-    dtype: tl.constexpr = inp.dtype.element_ty
-    if dtype == tl.float16 or dtype == tl.bfloat16:
-        dtype = tl.float32
-    minimum = get_dtype_min(dtype)
-    if N > 2147483647:
-        chunk = chunk.to(tl.int64)
-    col = chunk * CHUNK + lane
-    index_max = get_dtype_max(col.dtype)
-    values = tl.load(inp + offset + col.to(tl.int64) * SN, col < N, other=minimum).to(
-        dtype
-    )
-    indices = tl.where(col < N, col, index_max)
-    for start in range(1, tl.cdiv(CHUNK, B)):
-        col = chunk * CHUNK + start * B + lane
-        x = tl.load(inp + offset + col.to(tl.int64) * SN, col < N, other=minimum).to(
-            dtype
-        )
-        current = tl.where(col < N, col, index_max)
-        # Each lane visits increasing indices, so an equal value keeps its index.
-        replace = x > values
-        if dtype.is_floating():
-            replace = replace | ((x != x) & (values == values))
-        values = tl.where(replace, x, values)
-        indices = tl.where(replace, current, indices)
-    value, index = argmax_reduce(values, indices, 0)
-    if S > 1:
-        tl.store(values_ptr + row.to(tl.int64) * S + chunk, value)
-        tl.store(indices_ptr + row.to(tl.int64) * S + chunk, index)
-    else:
-        tl.store(indices_ptr + row, index)
-
-
-@libentry()
-@triton.jit
-def argmax_row_finalize_kernel(
-    values_ptr,
-    indices_ptr,
-    out,
-    M: tl.constexpr,
-    S: tl.constexpr,
-    B: tl.constexpr,
-    R: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if M > 2147483647:
-        pid = pid.to(tl.int64)
-    rows = pid * R + tl.arange(0, R)
-    col = tl.arange(0, B)
-    mask = (rows[:, None] < M) & (col[None, :] < S)
-    values = tl.load(
-        values_ptr + rows[:, None].to(tl.int64) * S + col[None, :],
-        mask,
-        other=get_dtype_min(values_ptr.dtype.element_ty),
-    )
-    indices = tl.load(
-        indices_ptr + rows[:, None].to(tl.int64) * S + col[None, :],
-        mask,
-        other=get_dtype_max(indices_ptr.dtype.element_ty),
-    )
-    _, index = argmax_reduce(values, indices, 1)
-    tl.store(out + rows, index, rows < M)
 
 
 @libentry()
@@ -347,238 +237,10 @@ def argmax_rows(inp, out, rows, n, k, stride_m, stride_n, stride_k):
         )
 
 
-@libentry()
-@triton.jit
-def argmax_column_kernel(
-    inp,
-    values_ptr,
-    indices_ptr,
-    out,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    SPLIT: tl.constexpr,
-    SM: tl.constexpr,
-    SN: tl.constexpr,
-    SK: tl.constexpr,
-    CHUNK: tl.constexpr,
-    INDEX64: tl.constexpr,
-    OFFSET64: tl.constexpr,
-):
-    # A flat grid avoids CUDA's 65535 limit on grid Y and Z.
-    pid = tl.program_id(0)
-    m = pid % M
-    tile = pid // M
-    block_k = tile % triton.cdiv(K, BK)
-    if K > 2147483647:
-        block_k = block_k.to(tl.int64)
-    kk = block_k * BK + tl.arange(0, BK)
-    s = tile // triton.cdiv(K, BK)
-    start = s.to(tl.int64) * CHUNK if INDEX64 else s * CHUNK
-    index_dtype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
-    sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INDEX64 else 0x7FFFFFFF
-    value_dtype: tl.constexpr = inp.dtype.element_ty
-    if value_dtype == tl.float16 or value_dtype == tl.bfloat16:
-        value_dtype = tl.float32
-    minimum = get_dtype_min(value_dtype)
-    nn = start + tl.arange(0, BN)
-    if OFFSET64:
-        base_offset = m.to(tl.int64) * SM + kk[None, :].to(tl.int64) * SK
-        offset = base_offset + nn[:, None].to(tl.int64) * SN
-    else:
-        base_offset = m * SM + kk[None, :] * SK
-        offset = base_offset + nn[:, None] * SN
-    values = tl.load(
-        inp + offset, (nn[:, None] < N) & (kk[None, :] < K), other=minimum
-    ).to(value_dtype)
-    indices = tl.broadcast_to(
-        tl.where(nn[:, None] < N, nn[:, None], sentinel), (BN, BK)
-    ).to(index_dtype)
-    for tile in range(1, triton.cdiv(CHUNK, BN)):
-        nn = start + tile * BN + tl.arange(0, BN)
-        if OFFSET64:
-            offset = base_offset + nn[:, None].to(tl.int64) * SN
-        else:
-            offset = base_offset + nn[:, None] * SN
-        val = tl.load(
-            inp + offset, (nn[:, None] < N) & (kk[None, :] < K), other=minimum
-        ).to(value_dtype)
-        # Later tiles have larger indices, so equal values retain the prior winner.
-        replace = val > values
-        if value_dtype.is_floating():
-            replace = replace | ((val != val) & (values == values))
-        values = tl.where(replace, val, values)
-        indices = tl.where(replace, nn[:, None], indices)
-    value, index = tl.reduce((values, indices), 0, argmax_pair)
-    if SPLIT == 1:
-        tl.store(out + m.to(tl.int64) * K + kk, index, kk < K)
-    else:
-        offset = (m.to(tl.int64) * SPLIT + s) * K + kk
-        tl.store(values_ptr + offset, value, kk < K)
-        tl.store(indices_ptr + offset, index, kk < K)
-
-
-@libentry()
-@triton.jit
-def argmax_column_finalize_kernel(
-    values_ptr,
-    indices_ptr,
-    out,
-    M: tl.constexpr,
-    K: tl.constexpr,
-    SPLIT: tl.constexpr,
-    BS: tl.constexpr,
-    BK: tl.constexpr,
-    INDEX64: tl.constexpr,
-):
-    # A flat grid avoids CUDA's 65535 limit on grid Y and Z.
-    pid = tl.program_id(0)
-    m = pid % M
-    block_k = pid // M
-    if K > 2147483647:
-        block_k = block_k.to(tl.int64)
-    k = block_k * BK + tl.arange(0, BK)
-    s = tl.arange(0, BS)
-    mask = (s[:, None] < SPLIT) & (k[None, :] < K)
-    offset = (m.to(tl.int64) * SPLIT + s[:, None]) * K + k[None, :]
-    value = tl.load(
-        values_ptr + offset, mask, other=get_dtype_min(values_ptr.dtype.element_ty)
-    )
-    sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INDEX64 else 0x7FFFFFFF
-    index = tl.load(indices_ptr + offset, mask, other=sentinel)
-    _, ids = tl.reduce((value, index), 0, argmax_pair)
-    tl.store(out + m.to(tl.int64) * K + k, ids, k < K)
-
-
-@libentry()
-@triton.jit
-def argmax_zero_kernel(out, size, BLOCK: tl.constexpr):
-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(out + offsets, 0, offsets < size)
-
-
-@libentry()
-@triton.jit
-def argmax_strided_partial_kernel(
-    inp,
-    values,
-    indices,
-    size: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    LOGICAL_STRIDES: tl.constexpr,
-    DENSE: tl.constexpr,
-    BLOCK: tl.constexpr,
-    CHUNK: tl.constexpr,
-    SPLIT: tl.constexpr,
-    INT64: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if INT64:
-        pid = pid.to(tl.int64)
-    index_dtype: tl.constexpr = tl.int64 if INT64 else tl.int32
-    sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INT64 else 0x7FFFFFFF
-    value_dtype: tl.constexpr = inp.dtype.element_ty
-    if value_dtype == tl.float16 or value_dtype == tl.bfloat16:
-        value_dtype = tl.float32
-    minimum = get_dtype_min(value_dtype)
-    best_values = tl.full((BLOCK,), minimum, value_dtype)
-    best_indices = tl.full((BLOCK,), sentinel, index_dtype)
-    lane = tl.arange(0, BLOCK)
-    for tile in range(triton.cdiv(CHUNK, BLOCK)):
-        scan = pid * CHUNK + tile * BLOCK + lane
-        remaining = scan
-        logical = tl.full((BLOCK,), 0, index_dtype)
-        physical = tl.full((BLOCK,), 0, index_dtype)
-        for d in tl.static_range(len(SHAPE) - 1, -1, -1):
-            coord = remaining % SHAPE[d]
-            remaining = remaining // SHAPE[d]
-            logical += coord * LOGICAL_STRIDES[d]
-            if not DENSE:
-                physical += coord * STRIDES[d]
-        if DENSE:
-            physical = scan
-        value = tl.load(inp + physical, scan < size, other=minimum).to(value_dtype)
-        logical = tl.where(scan < size, logical, sentinel)
-        if CHUNK == BLOCK:
-            best_values, best_indices = value, logical
-        else:
-            best_values, best_indices = argmax_pair(
-                best_values, best_indices, value, logical
-            )
-    value, index = tl.reduce((best_values, best_indices), 0, argmax_pair)
-    tl.store(indices + pid, index)
-    if SPLIT > 1:
-        tl.store(values + pid, value)
-
-
-@libentry()
-@triton.jit
-def argmax_strided_finalize_kernel(
-    values, indices, out, size: tl.constexpr, BLOCK: tl.constexpr, INT64: tl.constexpr
-):
-    offsets = tl.arange(0, BLOCK)
-    sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INT64 else 0x7FFFFFFF
-    value = tl.load(
-        values + offsets, offsets < size, other=get_dtype_min(values.dtype.element_ty)
-    )
-    index = tl.load(indices + offsets, offsets < size, other=sentinel)
-    _, best_index = tl.reduce((value, index), 0, argmax_pair)
-    tl.store(out, best_index)
-
-
-def argmax_global_strided(inp, out):
-    # Scan the fastest physical axis first while retaining logical flatten indices.
-    # Broadcast axes repeat each value; coordinate zero wins every index tie.
-    dims = [d for d in range(inp.ndim) if inp.shape[d] > 1 and inp.stride(d) != 0]
-    dims.sort(key=lambda d: inp.stride(d), reverse=True)
-    shape = tuple(inp.shape[d] for d in dims)
-    strides = tuple(inp.stride(d) for d in dims)
-    logical_strides = tuple(math.prod(inp.shape[d + 1 :]) for d in dims)
-    dense = all(strides[d] == math.prod(shape[d + 1 :]) for d in range(len(shape)))
-    size = math.prod(shape)
+def _argmax_global_strided_config(inp):
+    size = inp.numel()
     block = min(4096, triton.next_power_of_2(size))
-    # Bound the final reduction, including views with billions of input elements.
-    chunk = triton.cdiv(size, block * 4096) * block
-    split = triton.cdiv(size, chunk)
-    max_offset = sum((s - 1) * st for s, st in zip(inp.shape, inp.stride()))
-    use_int64 = max(inp.numel(), max_offset) > 0x7FFFFFFF
-    if split > 1:
-        value_dtype = (
-            torch.float32 if inp.dtype in (torch.float16, torch.bfloat16) else inp.dtype
-        )
-        index_dtype = torch.int64 if use_int64 else torch.int32
-        values = torch.empty((split,), dtype=value_dtype, device=inp.device)
-        indices = torch.empty((split,), dtype=index_dtype, device=inp.device)
-    else:
-        values = indices = out
-    argmax_strided_partial_kernel[(split,)](
-        inp,
-        values,
-        indices,
-        size,
-        shape,
-        strides,
-        logical_strides,
-        dense,
-        block,
-        chunk,
-        split,
-        use_int64,
-        num_warps=4,
-    )
-    if split > 1:
-        argmax_strided_finalize_kernel[(1,)](
-            values,
-            indices,
-            out,
-            split,
-            triton.next_power_of_2(split),
-            use_int64,
-            num_warps=4,
-        )
+    return min(4096, triton.cdiv(size, block)), block
 
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
@@ -677,7 +339,14 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
             )
         elif dim is None and not inp.is_contiguous():
             # The strided global implementation preserves logical flatten indices.
-            argmax_global_strided(inp, out)
+            target_splits, block = _argmax_global_strided_config(inp)
+            argmax_global_strided(
+                inp,
+                out,
+                target_splits=target_splits,
+                block=block,
+                max_grid=4096,
+            )
         elif inp.is_contiguous() and k > 1 and n <= 256 and inp.numel() <= 2_000_000:
             grid = lambda meta: (m, triton.cdiv(k, meta["TILE_K"]))
             argmax_small_non_inner_kernel[grid](inp, out, m, n, k)

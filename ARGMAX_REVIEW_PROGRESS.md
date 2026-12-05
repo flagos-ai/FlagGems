@@ -22,7 +22,7 @@
 | RV-3 | Replace the single-CTA PPU global strided scan with a multi-CTA implementation | PPU | Done | PPU uses the shared partial/finalize kernels with an SM- and size-aware split budget; the 2^30-element global case is now faster than ATen. |
 | RV-4 | Avoid the unconditional MThreads NaN-fix kernel and its extra full-row scan | MThreads | Done | The repair launch and temporary max-value buffer are removed. Half dtypes encode `+inf`/NaN in the primary max reduction; fp32 repairs only rows with an infinite candidate inside the primary kernel. |
 | RV-5 | Audit intermediate INT32 arithmetic and padding-tile address overflow | NVIDIA Hopper | Pending | Hopper still needs a full expression-range audit. The new PPU strided path uses INT64 physical offsets and width-aware logical indices. |
-| RV-6 | Extract duplicated Argmax kernels and backend-specific policy | All backends | Partial | Shared `argmax_pair`, `argmax_reduce`, `argmax_maximum_nan`, and strided partial/finalize kernels are in place; PPU and Hygon consume them. Full common kernels and dispatch-policy extraction remain. |
+| RV-6 | Extract duplicated Argmax kernels and backend-specific policy | All backends | Done | The shared comparator/reduction, row/chunk/finalize, column/finalize, zero, strided partial/finalize, and global strided kernels now live in `argmax_utils.py`. Hopper and Metax retain only dispatch policy and unique fast paths. |
 | RV-7 | Add performance data for non-NVIDIA backends | All non-NVIDIA backends | Partial | PPU, Hygon, and MThreads results are recorded below. Hopper and Metax results remain. |
 
 ## Platform Progress
@@ -44,7 +44,7 @@
 - [x] Validate PPU strided views, dtypes, NaN/ties, and argument handling with external reproducers.
 - [x] Record PPU accuracy and performance results.
 - [x] Add a stride-aware implementation for non-contiguous tensors with an explicit reduction dimension.
-- [ ] Complete the full cross-backend kernel/common-dispatch extraction (shared work, not PPU-specific).
+- [x] Complete the full cross-backend kernel/common-dispatch extraction (shared work, not PPU-specific).
 
 Implementation details:
 
@@ -63,19 +63,25 @@ Implementation details:
 
 - [ ] Add PyTorch-compatible input validation.
 - [ ] Audit all padding-tile and intermediate address expressions for INT32 overflow.
-- [ ] Migrate to the shared comparator helper.
-- [ ] Extract common row/column/strided kernels and retain only backend policy.
+- [x] Migrate to the shared comparator helper.
+- [x] Extract common row/column/strided kernels and retain only backend policy.
 - [ ] Add review-ready Hopper performance data after the fixes.
+
+Implementation details:
+
+- Hopper now imports the common row, chunk, row-finalize, column, column-finalize, zero, and global strided kernels from `src/flag_gems/utils/argmax_utils.py`; its local copies were removed.
+- Global non-contiguous argmax uses the shared implementation with a Hopper-specific 4096-element block cap and 4096-partial limit.
 
 ### Metax
 
 - [x] Migrate to the shared `argmax_pair`/`argmax_reduce` helpers.
-- [ ] Extract common row/column/strided kernels and retain only backend policy.
+- [x] Extract common row/column/strided kernels and retain only backend policy.
 - [ ] Add review-ready Metax performance data.
 
 Implementation details:
 
 - The MetaX argmax backend now imports `argmax_pair` and `argmax_reduce` from `src/flag_gems/utils/argmax_utils.py`; the backend-local duplicate kernels were removed.
+- The shared module also owns MetaX's row, chunk, row-finalize, column, column-finalize, zero, and global strided kernels. MetaX retains only its row split policy and its unique small-column/contiguous-copy fast paths.
 - Validated on MetaX C550 (`torch 2.10.0+metax3.8.1.0`, Triton 3.6.0): `tests/test_argmax.py` passed with `126 passed, 16 skipped`; the backend-import and operator static checks passed.
 
 ### MThreads
@@ -178,6 +184,8 @@ Accuracy result:
 - The skips are the existing Kunlunxin P800-only cases.
 - `tests/test_argmax.py` was intentionally left unchanged. PPU fixes were validated with external standalone reproducers and randomized fuzzing covering transpose, step-slice, broadcast, float16, int32, NaN, ties, scalar, invalid `dim`, empty input, and a >INT32 logical-index broadcast case.
 - Randomized PPU fuzzing passed: 180 mixed shape/dtype/dim/keepdim cases, 120 non-contiguous explicit-dim cases, and 140 non-contiguous global cases, all with zero mismatches.
+- The shared global strided path was externally validated with the Hopper/Metax split policy on transpose, slice, 3D permute, int8, NaN/tie, and >INT32 logical-index broadcast cases; all 7 checks passed.
+- The shared row, chunk, row-finalize, and column kernels were launched directly and matched `torch.argmax` in 3 additional checks.
 
 Standard benchmark result (`benchmark/test_argmax.py`, kernel mode, float16/float32/bfloat16):
 
