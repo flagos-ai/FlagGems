@@ -49,7 +49,8 @@ def _nonzero_kernel(rank):
         with code.indent():
             code.writeline("i = offset + tl.arange(0, BLOCK).to(tl.int64)")
             code.writeline("valid = i < n")
-            code.writeline("selected = tl.load(mask + i, valid, 0)")
+            # Some backends load torch.bool storage as an integer.
+            code.writeline("selected = tl.load(mask + i, valid, 0) != 0")
             code.writeline("row = tl.load(prefix + i, valid, 0) - 1")
             code.writeline("rem = i")
             for d in reversed(range(rank)):
