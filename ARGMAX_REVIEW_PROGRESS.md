@@ -69,9 +69,14 @@ Implementation details:
 
 ### Metax
 
-- [ ] Migrate to the shared comparator helper.
+- [x] Migrate to the shared `argmax_pair`/`argmax_reduce` helpers.
 - [ ] Extract common row/column/strided kernels and retain only backend policy.
 - [ ] Add review-ready Metax performance data.
+
+Implementation details:
+
+- The MetaX argmax backend now imports `argmax_pair` and `argmax_reduce` from `src/flag_gems/utils/argmax_utils.py`; the backend-local duplicate kernels were removed.
+- Validated on MetaX C550 (`torch 2.10.0+metax3.8.1.0`, Triton 3.6.0): `tests/test_argmax.py` passed with `126 passed, 16 skipped`; the backend-import and operator static checks passed.
 
 ### MThreads
 
