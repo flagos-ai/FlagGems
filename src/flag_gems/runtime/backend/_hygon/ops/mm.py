@@ -51,6 +51,7 @@ def mm_kernel(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     IS_FP64: tl.constexpr = False,
+    A_COL_MAJOR: tl.constexpr = False,
 ):
     pid = ext.program_id(0)
 
@@ -95,9 +96,15 @@ def mm_kernel(
     for start_k in range(0, prev_k_mult, BLOCK_K):
         rk = start_k + offs_k
 
-        a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak)
-        )
+        if A_COL_MAJOR:
+            a = tl.load(
+                a_ptr + (rk[:, None] * stride_ak + offs_am_cont[None, :] * stride_am)
+            )
+            a = tl.trans(a)
+        else:
+            a = tl.load(
+                a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak)
+            )
         b = tl.load(
             b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn)
         )
@@ -117,26 +124,24 @@ def mm_kernel(
     rk = prev_k_mult + offs_k
     mask_k = rk < K
 
-    if IS_FP64:
+    if A_COL_MAJOR:
         a = tl.load(
-            a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
-            mask=mask_k[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
+            a_ptr + (rk[:, None] * stride_ak + offs_am_cont[None, :] * stride_am),
             mask=mask_k[:, None],
             other=0.0,
         )
+        a = tl.trans(a)
     else:
         a = tl.load(
             a_ptr + (offs_am_cont[:, None] * stride_am + rk[None, :] * stride_ak),
             mask=mask_k[None, :],
+            other=0.0,
         )
-        b = tl.load(
-            b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
-            mask=mask_k[:, None],
-        )
+    b = tl.load(
+        b_ptr + (rk[:, None] * stride_bk + offs_bn_cont[None, :] * stride_bn),
+        mask=mask_k[:, None],
+        other=0.0,
+    )
 
     if a.dtype != b.dtype:
         a = a.to(c_ptr.dtype.element_ty)
@@ -199,6 +204,15 @@ def mm(a, b):
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
     )
+    is_lowp = a.dtype in (torch.float16, torch.bfloat16) and b.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    )
+    if is_lowp and M >= 128 and N >= 128 and K >= 256:
+        block_m, block_n, block_k, num_stages = 128, 128, 64, 2
+    else:
+        block_m, block_n, block_k, num_stages = 64, 64, 32, 1
+    a_col_major = a.stride(0) == 1 and a.stride(1) > 1
     with torch_device_fn.device(a.device):
         mm_kernel[grid](
             a,
@@ -213,14 +227,15 @@ def mm(a, b):
             b.stride(1),
             c.stride(0),
             c.stride(1),
-            BLOCK_M=64,
-            BLOCK_N=64,
-            BLOCK_K=32,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
             GROUP_M=8,
-            num_stages=1,
+            num_stages=num_stages,
             num_warps=4,
             num_ldmatrixes=0,
             IS_FP64=a.dtype == torch.float64,
+            A_COL_MAJOR=a_col_major,
         )
     return c
 
@@ -242,6 +257,15 @@ def mm_out(a, b, *, out):
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
     )
+    is_lowp = a.dtype in (torch.float16, torch.bfloat16) and b.dtype in (
+        torch.float16,
+        torch.bfloat16,
+    )
+    if is_lowp and M >= 128 and N >= 128 and K >= 256:
+        block_m, block_n, block_k, num_stages = 128, 128, 64, 2
+    else:
+        block_m, block_n, block_k, num_stages = 64, 64, 32, 1
+    a_col_major = a.stride(0) == 1 and a.stride(1) > 1
     with torch_device_fn.device(a.device):
         mm_kernel[grid](
             a,
@@ -256,13 +280,14 @@ def mm_out(a, b, *, out):
             b.stride(1),
             c.stride(0),
             c.stride(1),
-            BLOCK_M=64,
-            BLOCK_N=64,
-            BLOCK_K=32,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
             GROUP_M=8,
-            num_stages=1,
+            num_stages=num_stages,
             num_warps=4,
             num_ldmatrixes=0,
             IS_FP64=a.dtype == torch.float64,
+            A_COL_MAJOR=a_col_major,
         )
     return c
