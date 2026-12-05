@@ -113,12 +113,14 @@ def conv2d_forward_kernel(
     BLOCK_CO: tl.constexpr,
     ACCUM_DTYPE: tl.constexpr,
 ):
-    pid_ni_ho_wo = tl.program_id(0)
-    pid_co = tl.program_id(1)
-    pid_group = tl.program_id(2)
+    pid_ni_ho_wo = tl.program_id(0).to(tl.int64)
+    pid_co = tl.program_id(1).to(tl.int64)
+    pid_group = tl.program_id(2).to(tl.int64)
 
     # caculate in_n out_height out_weight value in kernel
-    ni_ho_wo_offset = pid_ni_ho_wo * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO)
+    ni_ho_wo_offset = pid_ni_ho_wo * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO).to(
+        tl.int64
+    )
     ni_ho_offset = ni_ho_wo_offset // out_width
     in_n_point_value = ni_ho_offset // out_height
     output_height_point_value = ni_ho_offset % out_height
@@ -127,7 +129,7 @@ def conv2d_forward_kernel(
     # Load the input and weight pointers. input and weight are of shape
     # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
     out_per_group_c = out_c // groups
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
+    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO).to(tl.int64)
     input_pointer += (
         input_n_stride * in_n_point_value + input_c_stride * pid_group * weight_c
     )[:, None]
@@ -144,7 +146,7 @@ def conv2d_forward_kernel(
         h = hw // weight_width
         w = hw % weight_width
 
-        input_c_offset = c + tl.arange(0, BLOCK_CI)
+        input_c_offset = c + tl.arange(0, BLOCK_CI).to(tl.int64)
         input_height_offset = (
             h * dilation_height
             - padding_height
@@ -266,19 +268,21 @@ def conv2d_backward_kernel_weight(
     # load input n (groups ci)  hi wi
 
     # init pid and offset 0 for ci*hk*wk, 1 for groups, 2 for co.
-    pid_ci_hk_wk = tl.program_id(0)
-    pid_groups = tl.program_id(1)
-    pid_co = tl.program_id(2)
+    pid_ci_hk_wk = tl.program_id(0).to(tl.int64)
+    pid_groups = tl.program_id(1).to(tl.int64)
+    pid_co = tl.program_id(2).to(tl.int64)
 
     # caculate ci weight_height weight_weight value in kernel
-    ci_hk_wk_offset = pid_ci_hk_wk * BLOCK_CI_HK_WK + tl.arange(0, BLOCK_CI_HK_WK)
+    ci_hk_wk_offset = pid_ci_hk_wk * BLOCK_CI_HK_WK + tl.arange(0, BLOCK_CI_HK_WK).to(
+        tl.int64
+    )
     ci_hk_offset = ci_hk_wk_offset // weight_width
     ci_point_value = ci_hk_offset // weight_height
     weight_height_point_value = ci_hk_offset % weight_height
     weight_width_point_value = ci_hk_wk_offset % weight_width
 
     # caculate init pointer info of tensors
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
+    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO).to(tl.int64)
     out_grad_pointer += (output_c_offset * output_c_stride)[None, :] + (
         pid_groups[None] * output_c_stride * out_c
     )[:, None]
@@ -302,7 +306,7 @@ def conv2d_backward_kernel_weight(
     for h in range(0, out_height):
         for w in range(0, out_width):
             for n in range(0, in_n, BLOCK_NO):
-                output_n_offset = n + tl.arange(0, BLOCK_NO)
+                output_n_offset = n + tl.arange(0, BLOCK_NO).to(tl.int64)
 
                 # caculate input pointer to [cin*kh*kw, *] out_grad pointer to [*, out_c], N*hout*wout as reduce dim
                 curr_out_grad_pointer = (
@@ -549,11 +553,7 @@ class Conv2d(torch.autograd.Function):
 
         # copy out_grad to new_out
         if stride_height > 1 or stride_width > 1:
-            for i in range(out_grad.shape[2]):
-                for j in range(out_grad.shape[3]):
-                    new_out[:, :, i * (stride_height), j * (stride_width)] = out_grad[
-                        :, :, i, j
-                    ]
+            new_out[:, :, ::stride_height, ::stride_width] = out_grad
         else:
             new_out = out_grad
 
