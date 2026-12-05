@@ -545,37 +545,8 @@ def _copy_pair(dst, src):
 
 
 def foreach_copy_(self, src, non_blocking=False):
-    if len(self) != len(src):
-        raise RuntimeError(
-            "Tensor lists must have the same number of tensors, got {} and {}".format(
-                len(self), len(src)
-            )
-        )
-    groups = {}
-    for dst, s in zip(self, src):
-        if dst is s:
-            continue
-        n = dst.numel()
-        if n == 0:
-            continue
-        code = _DT_CODE.get(dst.dtype) if dst.dtype is s.dtype else None
-        if (
-            code is not None
-            and dst.shape == s.shape
-            and dst.is_contiguous()
-            and s.is_contiguous()
-        ):
-            groups.setdefault((code, n, dst.element_size()), []).append((dst, s))
-        else:
-            _copy_pair(dst, s)
-    for (code, n, itemsize), pairs in groups.items():
-        if len(pairs) > 1 and len(pairs) * 2 * n * itemsize > _MAX_GROUPED_BYTES:
-            # Large buckets: pipelined per-pair launches hide their host cost
-            # behind device work, which one grouped launch cannot do.
-            for dst, s in pairs:
-                _flat_copy(dst, s, n)
-        elif len(pairs) == 1:
-            _flat_copy(pairs[0][0], pairs[0][1], n)
-        else:
-            _grouped_flat_copy(pairs, n, code, itemsize)
-    return None
+    # Shared checked copy path keeps pointer metadata in kernel arguments,
+    # including across graph capture/replay and tensor-list shape changes.
+    from flag_gems.ops._foreach_copy import foreach_copy_
+
+    return foreach_copy_(self, src, non_blocking=non_blocking)
