@@ -42,6 +42,8 @@ from .consts import (
     BenchmarkMetrics,
     BenchmarkResult,
     OperationAttribute,
+    lookup_base_record_ex,
+    lookup_scaling_factor,
     model_shapes,
 )
 from .gemm_shapes import blas_cases, gemm_layouts, input_metadata
@@ -597,6 +599,46 @@ class ParallelBenchmarkMixin:
             metric = BenchmarkMetrics()
             try:
                 metric = self._build_metric_from_input(input_item)
+                if Config.base_data is not None and metric.latency:
+                    base_rec, miss_reason = lookup_base_record_ex(
+                        Config.base_data,
+                        self.op_name,
+                        dtype,
+                        metric.shape_detail,
+                        self.base_variant,
+                    )
+                    base_ms = base_rec.get("latency_ms") if base_rec else None
+                    if base_ms is not None:
+                        # Both baseline (latency_ms) and metric.latency are in
+                        # milliseconds, so the raw ratio is dimensionless.
+                        speedup = base_ms / metric.latency
+                        # Normalize away the hardware peak gap: divide by this
+                        # vendor's scaling factor for the baseline's bottleneck
+                        # resource. factor = vendor_peak / H800_peak, so a
+                        # weaker chip (factor<1) is credited accordingly; the
+                        # result is "achievement vs the chip's due share",
+                        # 1.0 meaning it hits its hardware potential. Missing
+                        # factor -> keep the raw ratio.
+                        factor = lookup_scaling_factor(
+                            Config.base_data,
+                            flag_gems.vendor_name,
+                            base_rec.get("bottle_neck_unit"),
+                            dtype,
+                        )
+                        if factor:
+                            speedup /= factor
+                        metric.compared_speedup = speedup
+                        print(
+                            f"[vs Base] {self.op_name} shape={metric.shape_detail} "
+                            f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
+                            f"factor={factor} vs_base={speedup:.3f}"
+                        )
+                    else:
+                        # No baseline match: record and print the precise
+                        # reason (op / shape / dtype missing) so it can be
+                        # aggregated later.
+                        metric.base_miss_reason = miss_reason
+                        print(f"[vs Base][MISS] {miss_reason}")
             except Exception as e:
                 metric.error_msg = str(e)
                 self._record_failed_shape(current_shape)
@@ -781,6 +823,8 @@ class ParallelBenchmarkMixin:
             "--shape_file",
             tmp_shape_path,
         ]
+        if Config.base_data is not None and Config.base_data_path:
+            cmd.extend(["--base-data", str(Path(Config.base_data_path).resolve())])
         if self.should_forward_parallel_dtype(dtype_name):
             cmd.extend(["--dtypes", dtype_name])
         if Config.user_desired_metrics:
