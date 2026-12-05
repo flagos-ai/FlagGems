@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import math
 from contextlib import nullcontext
 
@@ -22,9 +23,31 @@ import triton.language as tl
 from flag_gems.ops.argmax import argmax as _generic_argmax
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-
+from flag_gems.utils.argmax_utils import argmax_global_strided as _argmax_global_strided
 
 _ZERO_LAUNCH_CONFIGS = {}
+_HYGON_SM_FALLBACK = 64
+_HYGON_TARGET_CTAS_PER_SM = 4
+_HYGON_MAX_STRIDED_SPLITS = 4096
+
+
+@functools.lru_cache(maxsize=8)
+def _cached_num_sms(device_index):
+    try:
+        props = torch_device_fn.get_device_properties(device_index)
+        return max(1, int(props.multi_processor_count))
+    except Exception:
+        return _HYGON_SM_FALLBACK
+
+
+def _global_strided_splits(device):
+    device_index = (
+        device.index if device.index is not None else torch_device_fn.current_device()
+    )
+    return min(
+        _HYGON_MAX_STRIDED_SPLITS,
+        max(1, _HYGON_TARGET_CTAS_PER_SM * _cached_num_sms(device_index)),
+    )
 
 
 def _device_context(device):
@@ -88,9 +111,7 @@ def argmax_short_lastdim_kernel(
     valid = col < N
     values = tl.load(inp + row.to(tl.int64) * N + col, mask=valid, other=0.0)
     key = _ordered_key(values, valid)
-    _, index = tl.max(
-        key, 0, return_indices=True, return_indices_tie_break_left=True
-    )
+    _, index = tl.max(key, 0, return_indices=True, return_indices_tie_break_left=True)
     tl.store(out + row, index)
 
 
@@ -117,9 +138,7 @@ def argmax_lastdim_kernel(
         )
         key = _ordered_key(values, valid)
         block_key = tl.max(key, 0)
-        block_index = tl.min(
-            tl.where((key == block_key) & valid, col, sentinel), 0
-        )
+        block_index = tl.min(tl.where((key == block_key) & valid, col, sentinel), 0)
         take = (block_key > max_key) | (
             (block_key == max_key) & (block_index < max_index)
         )
@@ -166,12 +185,8 @@ def argmax_global_block_kernel(inp, mid, N, BLOCK: tl.constexpr):
     key = tl.where(mask, key, 0)
     key = tl.where(mask & (values != values), 0xFFFFFFFF, key)
     block_key = tl.max(key, 0)
-    block_index = tl.min(
-        tl.where((key == block_key) & mask, offsets, 0x7FFFFFFF), 0
-    )
-    packed = (block_key.to(tl.uint64) << 32) | (
-        0xFFFFFFFF - block_index.to(tl.uint64)
-    )
+    block_index = tl.min(tl.where((key == block_key) & mask, offsets, 0x7FFFFFFF), 0)
+    packed = (block_key.to(tl.uint64) << 32) | (0xFFFFFFFF - block_index.to(tl.uint64))
     tl.store(mid + pid, packed)
 
 
@@ -220,6 +235,16 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
         out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
         with _device_context(inp.device):
             return _zero_output(out, numel)
+
+    if dim is None and not inp.is_contiguous():
+        out_shape = [1] * rank if keepdim else []
+        out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
+        _argmax_global_strided(
+            inp,
+            out,
+            target_splits=_global_strided_splits(inp.device),
+        )
+        return out
 
     fast_dtype = inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
     if not fast_dtype:

@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.ops.argmax import argmax as _generic_argmax
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.argmax_utils import argmax_global_strided as _argmax_global_strided
 from flag_gems.utils.argmax_utils import argmax_pair as _argmax_pair
 from flag_gems.utils.limits import get_dtype_min
 
@@ -40,12 +41,10 @@ _SUPPORTED_DTYPES = (
     torch.float32,
 )
 _PPU_SM_FALLBACK = 64
-_PPU_MAX_GRID = 65535
 _PPU_TARGET_CTAS_PER_SM = 4
 _PPU_MAX_STRIDED_SPLITS = 4096
 _ROW_MIN_N = 256
 _BLOCK_MIN_N = 128
-_STRIDED_BLOCK = 1024
 
 
 @functools.lru_cache(maxsize=8)
@@ -59,14 +58,6 @@ def _cached_num_sms(device_index):
 
 def _num_sms(device):
     return _cached_num_sms(device.index if device.index is not None else 0)
-
-
-def _partial_dtype(dtype):
-    if dtype in (torch.float16, torch.bfloat16):
-        return torch.float32
-    if dtype in (torch.bool, torch.uint8, torch.int8, torch.int16):
-        return torch.int32
-    return dtype
 
 
 @libentry()
@@ -151,147 +142,6 @@ def _argmax_block_kernel(
     tl.store(out + rows, best_indices, row_mask)
 
 
-@libentry()
-@triton.jit
-def _argmax_strided_partial_kernel(
-    inp,
-    partial_values,
-    partial_indices,
-    out,
-    size,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    LOGICAL_STRIDES: tl.constexpr,
-    CHUNK: tl.constexpr,
-    HAS_SPLIT: tl.constexpr,
-    INDEX64: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if INDEX64:
-        pid = pid.to(tl.int64)
-    start = pid * CHUNK
-    lane = tl.arange(0, BLOCK).to(tl.int64)
-    value_dtype: tl.constexpr = inp.dtype.element_ty
-    if value_dtype == tl.float16 or value_dtype == tl.bfloat16:
-        value_dtype = tl.float32
-    if (
-        value_dtype == tl.int1
-        or value_dtype == tl.uint8
-        or value_dtype == tl.int8
-        or value_dtype == tl.int16
-    ):
-        value_dtype = tl.int32
-    index_dtype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
-    sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INDEX64 else 0x7FFFFFFF
-    minimum = get_dtype_min(value_dtype)
-    best_values = tl.full([BLOCK], minimum, value_dtype)
-    best_indices = tl.full([BLOCK], sentinel, index_dtype)
-
-    for tile in tl.range(0, CHUNK, BLOCK):
-        scan = start + tile + lane
-        remaining = scan
-        logical = tl.zeros([BLOCK], index_dtype)
-        physical = tl.zeros([BLOCK], tl.int64)
-        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            coordinate = remaining % SHAPE[axis]
-            remaining = remaining // SHAPE[axis]
-            logical += coordinate * LOGICAL_STRIDES[axis]
-            physical += coordinate * STRIDES[axis]
-        mask = scan < size
-        values = tl.load(inp + physical, mask=mask, other=minimum).to(value_dtype)
-        indices = tl.where(mask, logical, sentinel).to(index_dtype)
-        best_values, best_indices = _argmax_pair(
-            best_values, best_indices, values, indices
-        )
-
-    value, index = tl.reduce((best_values, best_indices), 0, _argmax_pair)
-    if HAS_SPLIT:
-        tl.store(partial_values + pid, value)
-        tl.store(partial_indices + pid, index)
-    else:
-        tl.store(out, index)
-
-
-@libentry()
-@triton.jit
-def _argmax_strided_finalize_kernel(
-    partial_values,
-    partial_indices,
-    out,
-    size,
-    INDEX64: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offsets = tl.arange(0, BLOCK)
-    sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INDEX64 else 0x7FFFFFFF
-    values = tl.load(
-        partial_values + offsets,
-        offsets < size,
-        other=get_dtype_min(partial_values.dtype.element_ty),
-    )
-    indices = tl.load(partial_indices + offsets, offsets < size, other=sentinel)
-    _, index = tl.reduce((values, indices), 0, _argmax_pair)
-    tl.store(out, index)
-
-
-def _argmax_global_strided(inp, out):
-    dims = [d for d in range(inp.ndim) if inp.shape[d] > 1 and inp.stride(d) != 0]
-    dims.sort(key=lambda d: inp.stride(d), reverse=True)
-    shape = tuple(inp.shape[d] for d in dims)
-    strides = tuple(inp.stride(d) for d in dims)
-    logical_strides = tuple(math.prod(inp.shape[d + 1 :]) for d in dims)
-    size = math.prod(shape) if shape else 1
-    block = min(_STRIDED_BLOCK, max(32, triton.next_power_of_2(size)))
-    target_splits = min(
-        _PPU_MAX_STRIDED_SPLITS,
-        max(1, _PPU_TARGET_CTAS_PER_SM * _num_sms(inp.device)),
-    )
-    splits = min(target_splits, triton.cdiv(size, block))
-    chunk = triton.cdiv(size, block * splits) * block
-    splits = triton.cdiv(size, chunk)
-    index64 = inp.numel() > 0x7FFFFFFF
-
-    if splits > 1:
-        partial_values = torch.empty(
-            (splits,), dtype=_partial_dtype(inp.dtype), device=inp.device
-        )
-        partial_indices = torch.empty(
-            (splits,),
-            dtype=torch.int64 if index64 else torch.int32,
-            device=inp.device,
-        )
-    else:
-        partial_values = partial_indices = out
-
-    with torch_device_fn.device(inp.device):
-        _argmax_strided_partial_kernel[(min(splits, _PPU_MAX_GRID),)](
-            inp,
-            partial_values,
-            partial_indices,
-            out,
-            size,
-            shape,
-            strides,
-            logical_strides,
-            CHUNK=chunk,
-            HAS_SPLIT=splits > 1,
-            INDEX64=index64,
-            BLOCK=block,
-            num_warps=4,
-        )
-        if splits > 1:
-            _argmax_strided_finalize_kernel[(1,)](
-                partial_values,
-                partial_indices,
-                out,
-                splits,
-                INDEX64=index64,
-                BLOCK=triton.next_power_of_2(splits),
-                num_warps=4,
-            )
-
-
 def _output_shape(inp, dim, keepdim):
     if dim is None:
         return [1] * inp.ndim if keepdim else []
@@ -349,7 +199,11 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
         if dim is not None:
             return _generic_argmax(inp, dim=dim, keepdim=keepdim, dtype=dtype)
         out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
-        _argmax_global_strided(inp, out)
+        target_splits = min(
+            _PPU_MAX_STRIDED_SPLITS,
+            max(1, _PPU_TARGET_CTAS_PER_SM * _num_sms(inp.device)),
+        )
+        _argmax_global_strided(inp, out, target_splits=target_splits)
         return out
 
     if dim is None:
