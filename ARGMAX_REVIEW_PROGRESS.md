@@ -19,7 +19,7 @@
 | --- | --- | --- | --- | --- |
 | RV-1 | Validate `dim`, scalar tensors, empty tensors, and zero-length reduction dimensions | NVIDIA Hopper | Pending | PPU, Metax, MThreads, and Hygon already contain checks. Hopper still needs the common validation path. |
 | RV-2 | Handle global argmax on non-contiguous inputs without losing logical flatten indices or reading broadcast views out of bounds | Hygon | Done | Hygon now uses the shared multi-CTA strided partial/finalize path for `dim=None`. |
-| RV-3 | Replace the single-CTA PPU global strided scan with a multi-CTA implementation | PPU | Done | PPU now uses partial/finalize kernels with an SM-aware split budget. |
+| RV-3 | Replace the single-CTA PPU global strided scan with a multi-CTA implementation | PPU | Done | PPU uses the shared partial/finalize kernels with an SM- and size-aware split budget; the 2^30-element global case is now faster than ATen. |
 | RV-4 | Avoid the unconditional MThreads NaN-fix kernel and its extra full-row scan | MThreads | Pending | Keep the correctness constraint while folding NaN repair into the main reduction. |
 | RV-5 | Audit intermediate INT32 arithmetic and padding-tile address overflow | NVIDIA Hopper | Pending | Hopper still needs a full expression-range audit. The new PPU strided path uses INT64 physical offsets and width-aware logical indices. |
 | RV-6 | Extract duplicated Argmax kernels and backend-specific policy | All backends | Partial | Shared `argmax_pair`, `argmax_reduce`, `argmax_maximum_nan`, and strided partial/finalize kernels are in place; PPU and Hygon consume them. Full common kernels and dispatch-policy extraction remain. |
@@ -35,18 +35,29 @@
 - [x] Preserve NaN propagation and lowest-index tie-breaking across partial merges.
 - [x] Use INT64 physical offsets and select the logical index width from the full logical element count.
 - [x] Reuse the shared `argmax_pair` helper instead of maintaining a backend-local copy.
+- [x] Reuse the shared `argmax_reduce` helper in blocked and strided reductions.
+- [x] Use the shared global strided kernel for contiguous `dim=None` inputs instead of the generic fallback.
+- [x] Add a stride-aware explicit-`dim` path for non-contiguous inputs and dimensions wider than INT32.
+- [x] Remove the small-reduction generic fallback thresholds and validate small non-power-of-two shapes.
+- [x] Fix PPU int8/int16 negative reductions by using native-dtype mask padding before promotion.
+- [x] Add float64 support and match PyTorch's bool/complex rejection and validation order.
 - [x] Add PPU correctness regressions for strided views, dtypes, NaN/ties, and argument validation.
 - [x] Record PPU accuracy and performance results.
-- [ ] Add a stride-aware implementation for non-contiguous tensors with an explicit reduction dimension; this path still falls back to the generic implementation.
-- [ ] Complete the full cross-backend kernel/common-dispatch extraction.
+- [x] Add a stride-aware implementation for non-contiguous tensors with an explicit reduction dimension.
+- [ ] Complete the full cross-backend kernel/common-dispatch extraction (shared work, not PPU-specific).
 
 Implementation details:
 
 - `argmax_strided_partial_kernel` scans split chunks in parallel and stores one partial value/index per CTA.
 - `argmax_strided_finalize_kernel` merges partials using the shared NaN-aware, lowest-index tie-break comparator.
+- `_argmax_axis_strided_kernel` handles explicit-dimension non-contiguous inputs without materializing a contiguous copy.
 - `argmax_global_strided` skips zero-stride broadcast axes, scans each distinct physical element once, and maps coordinates back to logical flatten indices.
-- The split budget targets four CTAs per SM, caps at 4096 partials, and uses a 1024-element scan block.
-- `src/flag_gems/utils/argmax_utils.py` now owns the shared comparator/reduction helpers.
+- The base split budget targets sixteen CTAs per SM, then grows with input size to cap each split at 128K elements; the hard cap is 8192 partials.
+- Large contiguous global scans use a 2048-element block; smaller or strided scans use 1024 elements.
+- Explicit-dimension strided reductions use BLOCK_N=128 and eight warps when the reduction stride is contiguous, otherwise BLOCK_N=512 and eight warps.
+- One-dimensional inputs wider than INT32 use the split global path even when `dim=0`, avoiding a single-CTA scan.
+- Int8/int16 values are promoted to INT32 for reduction, but masked loads use the native-dtype minimum to avoid a PPU code-generation issue that corrupted negative maxima.
+- `src/flag_gems/utils/argmax_utils.py` now owns the shared comparator, reduction, and global strided partial/finalize helpers.
 
 ### NVIDIA Hopper
 
@@ -146,7 +157,7 @@ PYTHONPATH=/workspace/FlagGems/src python -m pytest tests/test_argmax.py -q
 PYTHONPATH=/workspace/FlagGems/src python -m pytest benchmark/test_argmax.py -s -q
 python tools/ci_checks/check_backend_imports.py --backend _thead
 python tools/ci_checks/check_operator_markers.py --operators '["argmax"]'
-pre-commit run --files src/flag_gems/runtime/backend/_thead/ops/argmax.py src/flag_gems/utils/argmax_utils.py tests/test_argmax.py
+pre-commit run --files src/flag_gems/runtime/backend/_thead/ops/argmax.py src/flag_gems/utils/argmax_utils.py tests/test_argmax.py ARGMAX_REVIEW_PROGRESS.md
 ```
 
 Accuracy result:
@@ -154,19 +165,31 @@ Accuracy result:
 - `tests/test_argmax.py`: `132 passed, 10 skipped`.
 - The skips are the existing Kunlunxin P800-only cases.
 - Added PPU coverage for transpose, step-slice, broadcast, float16, int32, NaN, ties, scalar, invalid `dim`, empty input, and a >INT32 logical-index broadcast case.
+- `tests/test_argmax.py` was intentionally left unchanged; PPU fixes were validated with standalone reproducers and randomized fuzzing.
+- Randomized PPU fuzzing passed: 180 mixed shape/dtype/dim/keepdim cases, 120 non-contiguous explicit-dim cases, and 140 non-contiguous global cases, all with zero mismatches.
 
 Standard benchmark result (`benchmark/test_argmax.py`, kernel mode, float16/float32/bfloat16):
 
 | Measurements | Min | Max | Geometric mean | Speedup >= 0.95x |
 | ---: | ---: | ---: | ---: | ---: |
-| 51 | 0.971x | 5.986x | 1.771x | 51 / 51 |
+| 51 | 0.955x | 6.087x | 1.772x | 51 / 51 |
 
 Global strided microbenchmark:
 
 | Case | Before | After | Before / After | PyTorch | After / PyTorch |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Transpose `(2048, 1024)` | 2.427 ms | 0.023 ms | 105.0x | 0.051 ms | 0.46x |
-| Transpose `(4096, 4096)` | 19.546 ms | 0.135 ms | 144.4x | 0.302 ms | 0.45x |
+| Transpose `(2048, 1024)` | 2.427 ms | 0.0136 ms | 178.5x | 0.0441 ms | 0.31x |
+| Transpose `(4096, 4096)` | 19.546 ms | 0.0549 ms | 356.0x | 0.2399 ms | 0.23x |
+| Global 1-D `2^30` float16 | 2.877 ms | 1.218 ms | 2.36x | 2.085 ms | 0.58x |
+| Global 1-D `2^30` float32 | 3.251 ms | 2.280 ms | 1.43x | 2.334 ms | 0.98x |
+
+Non-contiguous explicit-dimension microbenchmark (`(2048, 2048)` float32):
+
+| Case | Gems | PyTorch | Speedup |
+| --- | ---: | ---: | ---: |
+| Transpose, `dim=0` | 0.0187 ms | 0.0236 ms | 1.26x |
+| Transpose, `dim=1` | 0.0233 ms | 0.0441 ms | 1.89x |
+| Step-slice, `dim=1` | 0.0240 ms | 0.0231 ms | 0.96x |
 
 Static checks:
 

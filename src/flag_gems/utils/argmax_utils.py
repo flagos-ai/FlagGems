@@ -74,6 +74,7 @@ def argmax_strided_partial_kernel(
     SHAPE: tl.constexpr,
     STRIDES: tl.constexpr,
     LOGICAL_STRIDES: tl.constexpr,
+    DENSE: tl.constexpr,
     CHUNK: tl.constexpr,
     HAS_SPLIT: tl.constexpr,
     INDEX64: tl.constexpr,
@@ -84,7 +85,9 @@ def argmax_strided_partial_kernel(
         pid = pid.to(tl.int64)
     start = pid * CHUNK
     lane = tl.arange(0, BLOCK).to(tl.int64)
-    value_dtype: tl.constexpr = inp.dtype.element_ty
+    native_dtype: tl.constexpr = inp.dtype.element_ty
+    value_dtype: tl.constexpr = native_dtype
+    native_minimum = get_dtype_min(native_dtype)
     if value_dtype == tl.float16 or value_dtype == tl.bfloat16:
         value_dtype = tl.float32
     if (
@@ -96,22 +99,27 @@ def argmax_strided_partial_kernel(
         value_dtype = tl.int32
     index_dtype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
     sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INDEX64 else 0x7FFFFFFF
-    minimum = get_dtype_min(value_dtype)
-    best_values = tl.full([BLOCK], minimum, value_dtype)
+    best_values = tl.full([BLOCK], native_minimum, native_dtype).to(value_dtype)
     best_indices = tl.full([BLOCK], sentinel, index_dtype)
 
     for tile in tl.range(0, CHUNK, BLOCK):
         scan = start + tile + lane
-        remaining = scan
-        logical = tl.zeros([BLOCK], index_dtype)
-        physical = tl.zeros([BLOCK], tl.int64)
-        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-            coordinate = remaining % SHAPE[axis]
-            remaining = remaining // SHAPE[axis]
-            logical += coordinate * LOGICAL_STRIDES[axis]
-            physical += coordinate.to(tl.int64) * STRIDES[axis]
+        if DENSE:
+            logical = scan
+            physical = scan
+        else:
+            remaining = scan
+            logical = tl.zeros([BLOCK], index_dtype)
+            physical = tl.zeros([BLOCK], tl.int64)
+            for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+                coordinate = remaining % SHAPE[axis]
+                remaining = remaining // SHAPE[axis]
+                logical += coordinate * LOGICAL_STRIDES[axis]
+                physical += coordinate.to(tl.int64) * STRIDES[axis]
         mask = scan < size
-        values = tl.load(inp + physical, mask=mask, other=minimum).to(value_dtype)
+        values = tl.load(inp + physical, mask=mask, other=native_minimum).to(
+            value_dtype
+        )
         indices = tl.where(mask, logical, sentinel).to(index_dtype)
         best_values, best_indices = argmax_pair(
             best_values, best_indices, values, indices
@@ -160,6 +168,7 @@ def argmax_global_strided(
     shape = tuple(inp.shape[d] for d in dims)
     strides = tuple(inp.stride(d) for d in dims)
     logical_strides = tuple(math.prod(inp.shape[d + 1 :]) for d in dims)
+    dense = inp.is_contiguous()
     size = math.prod(shape) if shape else 1
     block = min(block, max(32, triton.next_power_of_2(size)))
     splits = min(max(1, target_splits), max_grid, triton.cdiv(size, block))
@@ -189,6 +198,7 @@ def argmax_global_strided(
             shape,
             strides,
             logical_strides,
+            DENSE=dense,
             CHUNK=chunk,
             HAS_SPLIT=splits > 1,
             INDEX64=index64,
