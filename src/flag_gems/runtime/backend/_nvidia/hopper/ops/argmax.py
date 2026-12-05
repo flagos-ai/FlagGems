@@ -1,0 +1,299 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import logging
+import math
+
+import torch
+import triton
+
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.argmax_utils import (
+    argmax_chunk_kernel,
+    argmax_column_finalize_kernel,
+    argmax_column_kernel,
+    argmax_global_strided,
+    argmax_row_finalize_kernel,
+    argmax_row_kernel,
+    argmax_validate_dim,
+    argmax_zero_kernel,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def argmax_rows(inp, out, rows, n, k, stride_m, stride_n, stride_k):
+    """rows = M*K; offset(row) = (row//K)*stride_m+(row%K)*stride_k."""
+    if n <= 65536 or (n <= 131072 and rows >= 16):
+        block = triton.next_power_of_2(n)
+        block_rows = 16 if n <= 32 else (4 if n <= 1024 else 1)
+        warps = 4 if n <= 8192 else (8 if n <= 16384 else (16 if n <= 65536 else 32))
+        argmax_row_kernel[(triton.cdiv(rows, block_rows),)](
+            inp,
+            out,
+            rows,
+            n,
+            k,
+            stride_m,
+            stride_n,
+            stride_k,
+            block,
+            block_rows,
+            num_warps=warps,
+        )
+        return
+    num_sms = torch_device_fn.get_device_properties(inp.device).multi_processor_count
+    chunk_warps = 4
+    if rows == 1 and n > 2097152:
+        half = inp.dtype in (torch.float16, torch.bfloat16)
+        block = 4096 if half else 8192
+        chunk_warps = 4 if half else 8
+        splits = min(triton.cdiv(n, block), 16384, 128 * num_sms)
+    # Treat a nearly complete CTA wave as full across Hopper SM-count variants.
+    elif 32 * rows < 31 * num_sms:
+        block = 1024 if n <= 131072 and rows <= 4 else (4096 if n <= 2097152 else 2048)
+        splits = min(
+            triton.cdiv(n, block),
+            max(1, triton.cdiv(512 if rows <= 32 else 8 * num_sms, rows)),
+        )
+        if n >= 67108864:
+            splits = min(2048, 16 * num_sms)
+    else:
+        block = 2048
+        waves = 8 if 8 * rows < 9 * num_sms else (24 if rows >= 3 * num_sms else 16)
+        splits = min(
+            16,
+            triton.cdiv(n, 8192),
+            max(triton.cdiv(n, 65536), triton.cdiv(waves * num_sms, rows)),
+        )
+    chunk = triton.cdiv(n, block * splits) * block
+    splits = triton.cdiv(n, chunk)
+    if splits == 1:
+        argmax_chunk_kernel[(rows, 1)](
+            inp,
+            out,
+            out,
+            n,
+            k,
+            stride_m,
+            stride_n,
+            stride_k,
+            block,
+            splits,
+            chunk,
+            num_warps=chunk_warps,
+        )
+    else:
+        dtype = (
+            torch.float32 if inp.dtype in (torch.float16, torch.bfloat16) else inp.dtype
+        )
+        values = torch.empty((rows, splits), device=inp.device, dtype=dtype)
+        index_dtype = torch.int64 if n > 2147483647 else torch.int32
+        indices = torch.empty((rows, splits), device=inp.device, dtype=index_dtype)
+        argmax_chunk_kernel[(rows, splits)](
+            inp,
+            values,
+            indices,
+            n,
+            k,
+            stride_m,
+            stride_n,
+            stride_k,
+            block,
+            splits,
+            chunk,
+            num_warps=chunk_warps,
+        )
+        finish_rows = 1 if rows == 1 else 4
+        argmax_row_finalize_kernel[(triton.cdiv(rows, finish_rows),)](
+            values,
+            indices,
+            out,
+            rows,
+            splits,
+            triton.next_power_of_2(splits),
+            finish_rows,
+            num_warps=8 if rows == 1 and splits > 4096 else 4,
+        )
+
+
+def _argmax_global_strided_config(inp):
+    size = inp.numel()
+    block = min(4096, triton.next_power_of_2(size))
+    return min(4096, triton.cdiv(size, block)), block
+
+
+def argmax(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS_NVIDIA ARGMAX")
+    dim = argmax_validate_dim(inp, dim)
+    if inp.ndim == 0:
+        return torch.zeros((), dtype=torch.int64, device=inp.device)
+    if dim is None:
+        n = inp.numel()
+        out_shape = [1] * inp.ndim if keepdim else []
+        m, k, stride_m, stride_n, stride_k = 1, 1, n, 1, 1
+        inner = True
+    else:
+        n = inp.shape[dim]
+        out_shape = list(inp.shape)
+        if keepdim:
+            out_shape[dim] = 1
+        else:
+            del out_shape[dim]
+        m = math.prod(inp.shape[:dim])
+        k = math.prod(inp.shape[dim + 1 :])
+        stride_m, stride_n, stride_k = n * k, k, 1
+        inner = k == 1
+        if not inp.is_contiguous():
+            # Collapse only adjacent output axes that share one linear stride.
+            # Their logical order is retained, including broadcast and slice views.
+            groups = []
+            for axis in reversed(range(inp.ndim)):
+                if axis == dim or inp.shape[axis] == 1:
+                    continue
+                size, stride = inp.shape[axis], inp.stride(axis)
+                if groups and stride == groups[-1][0] * groups[-1][1]:
+                    groups[-1] = (size * groups[-1][0], groups[-1][1])
+                else:
+                    groups.append((size, stride))
+            groups.reverse()
+            stride_n = inp.stride(dim)
+            if len(groups) <= 1:
+                size, stride = groups[0] if groups else (1, 1)
+                if stride_n <= stride or stride == 0:
+                    m, k, stride_m, stride_k = size, 1, stride, 1
+                    inner = True
+                else:
+                    m, k, stride_m, stride_k = 1, size, 0, stride
+                    inner = False
+            elif len(groups) == 2:
+                (m, stride_m), (k, stride_k) = groups
+                inner = stride_n <= stride_k
+            else:
+                inp = inp.contiguous()
+                stride_m, stride_n, stride_k = n * k, k, 1
+
+    out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
+    if out.numel() == 0:
+        return out
+    with torch_device_fn.device(inp.device):
+        if n == 1 or stride_n == 0:
+            argmax_zero_kernel[(triton.cdiv(out.numel(), 512),)](
+                out, out.numel(), 512, num_warps=4
+            )
+        elif dim is None and not inp.is_contiguous():
+            # The strided global implementation preserves logical flatten indices.
+            target_splits, block = _argmax_global_strided_config(inp)
+            argmax_global_strided(
+                inp,
+                out,
+                target_splits=target_splits,
+                block=block,
+                max_grid=4096,
+            )
+        elif inner or (n > 65536 and k <= 4 and m * k < 16):
+            # Few narrow columns share the stride-aware row path and its cheaper launches.
+            argmax_rows(inp, out, m * k, n, k, stride_m, stride_n, stride_k)
+        else:
+            num_sms = torch_device_fn.get_device_properties(
+                inp.device
+            ).multi_processor_count
+            split_cap = 512
+            if k <= 4:
+                tile_n = (
+                    triton.next_power_of_2(n)
+                    if m >= 128 and n <= 8192
+                    else min(triton.next_power_of_2(n), 1024)
+                )
+                tile_k = triton.next_power_of_2(k)
+            elif k >= 65536 and 32 < n <= 512:
+                # Wide outputs already fill the GPU; stream N without partials.
+                tile_n = 16
+                tile_k = min(
+                    256,
+                    max(64, triton.next_power_of_2(triton.cdiv(m * k, 8 * num_sms))),
+                )
+                split_cap = 1
+            elif n > 256 and k >= 256 and m * triton.cdiv(k, 128) >= 16 * num_sms:
+                tile_n, tile_k, split_cap = 32, 128, 1
+            elif n <= 256:
+                tile_n = triton.next_power_of_2(n)
+                tile_k = 16 if k < 1024 else 64
+                if n <= 32 and k >= 65536:
+                    tile_k = min(1024, max(64, 4096 // tile_n))
+            elif m >= 64 and k <= 128:
+                tile_n, tile_k = 512, min(triton.next_power_of_2(k), 64)
+            else:
+                tile_n = 256
+                tile_k = 32 if m * triton.cdiv(k, 32) >= triton.cdiv(num_sms, 2) else 16
+            # Looping large tiles increases live registers and reduces occupancy.
+            column_ctas = m * triton.cdiv(k, tile_k)
+            if tile_n * tile_k <= 8192:
+                split_cap = min(split_cap, triton.cdiv(16 * num_sms, column_ctas))
+            # Bound workspace and the final reduction for very long columns.
+            chunk = triton.cdiv(n, tile_n * split_cap) * tile_n
+            split = triton.cdiv(n, chunk)
+            index64 = n > 0x7FFFFFFF
+            max_offset = (m - 1) * stride_m + (n - 1) * stride_n + (k - 1) * stride_k
+            offset64 = max_offset > 0x7FFFFFFF
+            if split > 1:
+                value_dtype = (
+                    torch.float32
+                    if inp.dtype in (torch.float16, torch.bfloat16)
+                    else inp.dtype
+                )
+                values = torch.empty(
+                    (m, split, k), dtype=value_dtype, device=inp.device
+                )
+                indices = torch.empty(
+                    (m, split, k),
+                    dtype=torch.int64 if index64 else torch.int32,
+                    device=inp.device,
+                )
+            else:
+                values = indices = out
+            argmax_column_kernel[(m * triton.cdiv(k, tile_k) * split,)](
+                inp,
+                values,
+                indices,
+                out,
+                m,
+                n,
+                k,
+                tile_n,
+                tile_k,
+                split,
+                stride_m,
+                stride_n,
+                stride_k,
+                chunk,
+                index64,
+                offset64,
+                num_warps=4,
+            )
+            if split > 1:
+                final_tile_k = 32 if split <= 64 else min(16, triton.next_power_of_2(k))
+                argmax_column_finalize_kernel[(m * triton.cdiv(k, final_tile_k),)](
+                    values,
+                    indices,
+                    out,
+                    m,
+                    k,
+                    split,
+                    triton.next_power_of_2(split),
+                    final_tile_k,
+                    index64,
+                    num_warps=4,
+                )
+    return out
