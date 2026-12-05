@@ -17,11 +17,11 @@
 
 | ID | Review focus | Main platform | Status | Evidence / next action |
 | --- | --- | --- | --- | --- |
-| RV-1 | Validate `dim`, scalar tensors, empty tensors, and zero-length reduction dimensions | NVIDIA Hopper | Pending | PPU, Metax, MThreads, and Hygon already contain checks. Hopper still needs the common validation path. |
+| RV-1 | Validate `dim`, scalar tensors, empty tensors, and zero-length reduction dimensions | NVIDIA Hopper | Done | Shared `argmax_validate_dim` now normalizes valid dimensions and raises PyTorch-compatible `IndexError` messages for scalar, empty, and zero-length reduction cases. Hopper and Metax use the common path; 13/13 external cases matched PyTorch exactly. |
 | RV-2 | Handle global argmax on non-contiguous inputs without losing logical flatten indices or reading broadcast views out of bounds | Hygon | Done | Hygon now uses the shared multi-CTA strided partial/finalize path for `dim=None`. |
 | RV-3 | Replace the single-CTA PPU global strided scan with a multi-CTA implementation | PPU | Done | PPU uses the shared partial/finalize kernels with an SM- and size-aware split budget; the 2^30-element global case is now faster than ATen. |
 | RV-4 | Avoid the unconditional MThreads NaN-fix kernel and its extra full-row scan | MThreads | Done | The repair launch and temporary max-value buffer are removed. Half dtypes encode `+inf`/NaN in the primary max reduction; fp32 repairs only rows with an infinite candidate inside the primary kernel. |
-| RV-5 | Audit intermediate INT32 arithmetic and padding-tile address overflow | NVIDIA Hopper | Pending | Hopper still needs a full expression-range audit. The new PPU strided path uses INT64 physical offsets and width-aware logical indices. |
+| RV-5 | Audit intermediate INT32 arithmetic and padding-tile address overflow | NVIDIA Hopper | Done | Shared row/chunk/column/finalize kernels now promote logical indices before multiply/add when the constexpr range can cross INT32, choose the reduction sentinel and index dtype from the full width, and let the row/chunk tail masks operate on widened coordinates. All five widened kernel branches compile through Triton on PPU. |
 | RV-6 | Extract duplicated Argmax kernels and backend-specific policy | All backends | Done | The shared comparator/reduction, row/chunk/finalize, column/finalize, zero, strided partial/finalize, and global strided kernels now live in `argmax_utils.py`. Hopper and Metax retain only dispatch policy and unique fast paths. |
 | RV-7 | Add performance data for non-NVIDIA backends | All non-NVIDIA backends | Partial | PPU, Hygon, MThreads, and Metax results are recorded below. Hopper results remain. |
 
@@ -61,8 +61,8 @@ Implementation details:
 
 ### NVIDIA Hopper
 
-- [ ] Add PyTorch-compatible input validation.
-- [ ] Audit all padding-tile and intermediate address expressions for INT32 overflow.
+- [x] Add PyTorch-compatible input validation.
+- [x] Audit all padding-tile and intermediate address expressions for INT32 overflow.
 - [x] Migrate to the shared comparator helper.
 - [x] Extract common row/column/strided kernels and retain only backend policy.
 - [ ] Add review-ready Hopper performance data after the fixes.
@@ -71,6 +71,9 @@ Implementation details:
 
 - Hopper now imports the common row, chunk, row-finalize, column, column-finalize, zero, and global strided kernels from `src/flag_gems/utils/argmax_utils.py`; its local copies were removed.
 - Global non-contiguous argmax uses the shared implementation with a Hopper-specific 4096-element block cap and 4096-partial limit.
+- `argmax_validate_dim` is the single validation path for Hopper and Metax. It preserves scalar `dim=None/0/-1` behavior and matches PyTorch's invalid-dimension, empty-input, and zero-length reduction messages.
+- Row, chunk, column, and finalize kernels widen row, column, lane, and scan coordinates before any multiply/add that can reach INT32, including the padding tile. Reduction sentinels and partial-index dtypes are selected from the full logical width instead of being computed in INT32 first.
+- External validation passed for all 13 validation cases. The INT64 row, chunk, row-finalize, column, and column-finalize branches each compiled successfully through Triton on PPU; Hopper hardware execution remains part of the pending performance run.
 
 ### Metax
 
@@ -184,8 +187,10 @@ Accuracy result:
 - The skips are the existing Kunlunxin P800-only cases.
 - `tests/test_argmax.py` was intentionally left unchanged. PPU fixes were validated with external standalone reproducers and randomized fuzzing covering transpose, step-slice, broadcast, float16, int32, NaN, ties, scalar, invalid `dim`, empty input, and a >INT32 logical-index broadcast case.
 - Randomized PPU fuzzing passed: 180 mixed shape/dtype/dim/keepdim cases, 120 non-contiguous explicit-dim cases, and 140 non-contiguous global cases, all with zero mismatches.
+- `argmax_validate_dim` matched PyTorch's exception type, exact message, and normalized dimension in all 13 external cases, including scalar, empty, zero-length reduction, and invalid positive/negative dimensions.
 - The shared global strided path was externally validated with the Hopper/Metax split policy on transpose, slice, 3D permute, int8, NaN/tie, and >INT32 logical-index broadcast cases; all 7 checks passed.
-- The shared row, chunk, row-finalize, and column kernels were launched directly and matched `torch.argmax` in 3 additional checks.
+- The shared row, chunk, row-finalize, column, and column-finalize kernels were launched directly and matched `torch.argmax` in 3/3 checks.
+- The INT64 branches of all five shared kernels compiled successfully through Triton warmup (`5/5`).
 
 Standard benchmark result (`benchmark/test_argmax.py`, kernel mode, float16/float32/bfloat16):
 

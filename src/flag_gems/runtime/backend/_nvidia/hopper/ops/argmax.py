@@ -26,6 +26,7 @@ from flag_gems.utils.argmax_utils import (
     argmax_global_strided,
     argmax_row_finalize_kernel,
     argmax_row_kernel,
+    argmax_validate_dim,
     argmax_zero_kernel,
 )
 
@@ -135,13 +136,15 @@ def _argmax_global_strided_config(inp):
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_NVIDIA ARGMAX")
+    dim = argmax_validate_dim(inp, dim)
+    if inp.ndim == 0:
+        return torch.zeros((), dtype=torch.int64, device=inp.device)
     if dim is None:
         n = inp.numel()
         out_shape = [1] * inp.ndim if keepdim else []
         m, k, stride_m, stride_n, stride_k = 1, 1, n, 1, 1
         inner = True
     else:
-        dim %= inp.ndim
         n = inp.shape[dim]
         out_shape = list(inp.shape)
         if keepdim:

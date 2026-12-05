@@ -30,6 +30,7 @@ from flag_gems.utils.argmax_utils import (
     argmax_pair,
     argmax_row_finalize_kernel,
     argmax_row_kernel,
+    argmax_validate_dim,
     argmax_zero_kernel,
 )
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
@@ -245,51 +246,32 @@ def _argmax_global_strided_config(inp):
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_METAX ARGMAX")
+    dim = argmax_validate_dim(inp, dim)
     if inp.ndim == 0:
-        if dim not in (None, 0, -1):
-            raise IndexError(
-                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
-            )
         out = torch.empty((), dtype=torch.int64, device=inp.device)
         with torch_device_fn.device(inp.device):
             argmax_zero_kernel[(1,)](out, 1, 512, num_warps=4)
         return out
-    if dim is None:
-        if inp.numel() == 0:
-            raise IndexError(
-                "argmax(): Expected reduction dim to be specified for input.numel() == 0."
-            )
-    else:
-        if dim < -inp.ndim or dim >= inp.ndim:
-            raise IndexError(
-                f"Dimension out of range (expected to be in range of [{-inp.ndim}, {inp.ndim - 1}], but got {dim})"
-            )
-        dim %= inp.ndim
-        if inp.shape[dim] == 0:
-            raise IndexError(
-                f"argmax(): Expected reduction dim {dim} to have non-zero size."
-            )
-        if inp.shape[dim] == 1:
-            out_shape = list(inp.shape)
-            if keepdim:
-                out_shape[dim] = 1
-            else:
-                del out_shape[dim]
-            out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
-            if out.numel() == 0:
-                return out
-            with torch_device_fn.device(inp.device):
-                argmax_zero_kernel[(triton.cdiv(out.numel(), 512),)](
-                    out, out.numel(), 512, num_warps=4
-                )
+    if dim is not None and inp.shape[dim] == 1:
+        out_shape = list(inp.shape)
+        if keepdim:
+            out_shape[dim] = 1
+        else:
+            del out_shape[dim]
+        out = torch.empty(out_shape, dtype=torch.int64, device=inp.device)
+        if out.numel() == 0:
             return out
+        with torch_device_fn.device(inp.device):
+            argmax_zero_kernel[(triton.cdiv(out.numel(), 512),)](
+                out, out.numel(), 512, num_warps=4
+            )
+        return out
     if dim is None:
         n = inp.numel()
         out_shape = [1] * inp.ndim if keepdim else []
         m, k, stride_m, stride_n, stride_k = 1, 1, n, 1, 1
         inner = True
     else:
-        dim %= inp.ndim
         n = inp.shape[dim]
         out_shape = list(inp.shape)
         if keepdim:

@@ -26,6 +26,35 @@ _STRIDED_BLOCK = 1024
 _MAX_STRIDED_GRID = 65535
 
 
+def argmax_validate_dim(inp, dim):
+    if dim is None:
+        if inp.numel() == 0:
+            raise IndexError(
+                "argmax(): Expected reduction dim to be specified for input.numel() == 0."
+            )
+        return None
+
+    ndim = inp.ndim
+    if ndim == 0:
+        if dim not in (0, -1):
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [-1, 0], "
+                f"but got {dim})"
+            )
+        return 0
+    if dim < -ndim or dim >= ndim:
+        raise IndexError(
+            "Dimension out of range (expected to be in range of "
+            f"[{-ndim}, {ndim - 1}], but got {dim})"
+        )
+    dim %= ndim
+    if inp.shape[dim] == 0:
+        raise IndexError(
+            f"argmax(): Expected reduction dim {dim} to have non-zero size."
+        )
+    return dim
+
+
 @triton.jit
 def argmax_maximum_nan(a, b):
     return tl.maximum(a, b, tl.PropagateNan.ALL)
@@ -70,10 +99,13 @@ def argmax_row_kernel(
     R: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if M > 2147483647:
+    if M > 0x7FFFFFFF - R:
         pid = pid.to(tl.int64)
     row = pid * R + tl.arange(0, R)
-    col = tl.arange(0, B)
+    if N > 0x7FFFFFFF - B:
+        col = tl.arange(0, B).to(tl.int64)
+    else:
+        col = tl.arange(0, B)
     offset = (row // K).to(tl.int64) * SM + (row % K).to(tl.int64) * SK
     minimum = get_dtype_min(inp.dtype.element_ty)
     values = tl.load(
@@ -83,7 +115,11 @@ def argmax_row_kernel(
     )
     if values.dtype == tl.float16 or values.dtype == tl.bfloat16:
         values = values.to(tl.float32)
-    indices = tl.broadcast_to(tl.where(col < N, col, 2147483647)[None, :], (R, B))
+    index_dtype: tl.constexpr = tl.int64 if N > 0x7FFFFFFF else tl.int32
+    index_max: tl.constexpr = 0x7FFFFFFFFFFFFFFF if N > 0x7FFFFFFF else 0x7FFFFFFF
+    indices = tl.broadcast_to(tl.where(col < N, col, index_max)[None, :], (R, B)).to(
+        index_dtype
+    )
     # A joint reduction keeps large row tiles within the register budget.
     if B >= 32768:
         _, index = tl.reduce((values, indices), 1, argmax_pair)
@@ -115,20 +151,22 @@ def argmax_chunk_kernel(
     if dtype == tl.float16 or dtype == tl.bfloat16:
         dtype = tl.float32
     minimum = get_dtype_min(dtype)
-    if N > 2147483647:
+    if N > 0x7FFFFFFF - CHUNK - B:
         chunk = chunk.to(tl.int64)
+        lane = lane.to(tl.int64)
     col = chunk * CHUNK + lane
-    index_max = get_dtype_max(col.dtype)
+    index_dtype: tl.constexpr = tl.int64 if N > 0x7FFFFFFF else tl.int32
+    index_max: tl.constexpr = 0x7FFFFFFFFFFFFFFF if N > 0x7FFFFFFF else 0x7FFFFFFF
     values = tl.load(inp + offset + col.to(tl.int64) * SN, col < N, other=minimum).to(
         dtype
     )
-    indices = tl.where(col < N, col, index_max)
+    indices = tl.where(col < N, col, index_max).to(index_dtype)
     for start in range(1, tl.cdiv(CHUNK, B)):
         col = chunk * CHUNK + start * B + lane
         x = tl.load(inp + offset + col.to(tl.int64) * SN, col < N, other=minimum).to(
             dtype
         )
-        current = tl.where(col < N, col, index_max)
+        current = tl.where(col < N, col, index_max).to(index_dtype)
         # Each lane visits increasing indices, so an equal value keeps its index.
         replace = x > values
         if dtype.is_floating():
@@ -155,7 +193,7 @@ def argmax_row_finalize_kernel(
     R: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    if M > 2147483647:
+    if M > 0x7FFFFFFF - R:
         pid = pid.to(tl.int64)
     rows = pid * R + tl.arange(0, R)
     col = tl.arange(0, B)
@@ -199,18 +237,26 @@ def argmax_column_kernel(
     m = pid % M
     tile = pid // M
     block_k = tile % triton.cdiv(K, BK)
-    if K > 2147483647:
+    if K > 0x7FFFFFFF - BK:
         block_k = block_k.to(tl.int64)
-    kk = block_k * BK + tl.arange(0, BK)
+        k_lane = tl.arange(0, BK).to(tl.int64)
+    else:
+        k_lane = tl.arange(0, BK)
+    kk = block_k * BK + k_lane
     s = tile // triton.cdiv(K, BK)
-    start = s.to(tl.int64) * CHUNK if INDEX64 else s * CHUNK
+    if N > 0x7FFFFFFF - CHUNK - BN:
+        start = s.to(tl.int64) * CHUNK
+        scan_lane = tl.arange(0, BN).to(tl.int64)
+    else:
+        start = s * CHUNK
+        scan_lane = tl.arange(0, BN)
     index_dtype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
     sentinel: tl.constexpr = 0x7FFFFFFFFFFFFFFF if INDEX64 else 0x7FFFFFFF
     value_dtype: tl.constexpr = inp.dtype.element_ty
     if value_dtype == tl.float16 or value_dtype == tl.bfloat16:
         value_dtype = tl.float32
     minimum = get_dtype_min(value_dtype)
-    nn = start + tl.arange(0, BN)
+    nn = start + scan_lane
     if OFFSET64:
         base_offset = m.to(tl.int64) * SM + kk[None, :].to(tl.int64) * SK
         offset = base_offset + nn[:, None].to(tl.int64) * SN
@@ -224,7 +270,7 @@ def argmax_column_kernel(
         tl.where(nn[:, None] < N, nn[:, None], sentinel), (BN, BK)
     ).to(index_dtype)
     for tile in range(1, triton.cdiv(CHUNK, BN)):
-        nn = start + tile * BN + tl.arange(0, BN)
+        nn = start + tile * BN + scan_lane
         if OFFSET64:
             offset = base_offset + nn[:, None].to(tl.int64) * SN
         else:
@@ -264,9 +310,12 @@ def argmax_column_finalize_kernel(
     pid = tl.program_id(0)
     m = pid % M
     block_k = pid // M
-    if K > 2147483647:
+    if K > 0x7FFFFFFF - BK:
         block_k = block_k.to(tl.int64)
-    k = block_k * BK + tl.arange(0, BK)
+        k_lane = tl.arange(0, BK).to(tl.int64)
+    else:
+        k_lane = tl.arange(0, BK)
+    k = block_k * BK + k_lane
     s = tl.arange(0, BS)
     mask = (s[:, None] < SPLIT) & (k[None, :] < K)
     offset = (m.to(tl.int64) * SPLIT + s[:, None]) * K + k[None, :]
@@ -460,5 +509,6 @@ __all__ = [
     "argmax_row_kernel",
     "argmax_strided_finalize_kernel",
     "argmax_strided_partial_kernel",
+    "argmax_validate_dim",
     "argmax_zero_kernel",
 ]
