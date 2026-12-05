@@ -4,7 +4,7 @@
 - Reviewer: `Vincent-Xiao`
 - Base branch: `lutao/hopper/argmax` (`ba02cf8c8c`)
 - Work branch: `fix/argmax-review`
-- Current platform: PPU / T-Head Zhenwu 810E; MThreads MTT S5000
+- Current platform: PPU / T-Head Zhenwu 810E; MThreads MTT S5000; MetaX C550
 - Last updated: 2026-12-05
 
 ## Status Legend
@@ -23,7 +23,7 @@
 | RV-4 | Avoid the unconditional MThreads NaN-fix kernel and its extra full-row scan | MThreads | Done | The repair launch and temporary max-value buffer are removed. Half dtypes encode `+inf`/NaN in the primary max reduction; fp32 repairs only rows with an infinite candidate inside the primary kernel. |
 | RV-5 | Audit intermediate INT32 arithmetic and padding-tile address overflow | NVIDIA Hopper | Pending | Hopper still needs a full expression-range audit. The new PPU strided path uses INT64 physical offsets and width-aware logical indices. |
 | RV-6 | Extract duplicated Argmax kernels and backend-specific policy | All backends | Done | The shared comparator/reduction, row/chunk/finalize, column/finalize, zero, strided partial/finalize, and global strided kernels now live in `argmax_utils.py`. Hopper and Metax retain only dispatch policy and unique fast paths. |
-| RV-7 | Add performance data for non-NVIDIA backends | All non-NVIDIA backends | Partial | PPU, Hygon, and MThreads results are recorded below. Hopper and Metax results remain. |
+| RV-7 | Add performance data for non-NVIDIA backends | All non-NVIDIA backends | Partial | PPU, Hygon, MThreads, and Metax results are recorded below. Hopper results remain. |
 
 ## Platform Progress
 
@@ -76,13 +76,13 @@ Implementation details:
 
 - [x] Migrate to the shared `argmax_pair`/`argmax_reduce` helpers.
 - [x] Extract common row/column/strided kernels and retain only backend policy.
-- [ ] Add review-ready Metax performance data.
+- [x] Add review-ready Metax performance data.
 
 Implementation details:
 
 - The MetaX argmax backend now imports `argmax_pair` and `argmax_reduce` from `src/flag_gems/utils/argmax_utils.py`; the backend-local duplicate kernels were removed.
 - The shared module also owns MetaX's row, chunk, row-finalize, column, column-finalize, zero, and global strided kernels. MetaX retains only its row split policy and its unique small-column/contiguous-copy fast paths.
-- Validated on MetaX C550 (`torch 2.10.0+metax3.8.1.0`, Triton 3.6.0): `tests/test_argmax.py` passed with `126 passed, 16 skipped`; the backend-import and operator static checks passed.
+- Validated on MetaX C550 (`torch 2.10.0+metax3.8.1.0`, Triton 3.6.0): `tests/test_argmax.py` passed with `126 passed, 10 skipped`; the backend-import and operator static checks passed.
 
 ### MThreads
 
@@ -264,3 +264,64 @@ Static checks:
 - Operator marker coverage: passed.
 - ATen operator names: passed.
 - Pre-commit (format, lint, fullwidth punctuation, no torch compute calls): passed.
+
+## MetaX Validation
+
+Environment:
+
+- Device: `MetaX C550`, 104 SMs
+- PyTorch: `2.10.0+metax3.8.1.0`
+- Triton: `3.6.0`
+- Vendor: `metax`
+
+Commands:
+
+```bash
+PYTHONPATH=/workspace/FlagGems/src:/opt/flagtree \
+  python -m pytest tests/test_argmax.py -q
+PYTHONPATH=/workspace/FlagGems/src:/opt/flagtree \
+  python -m pytest benchmark/test_argmax.py -s -q
+python tools/ci_checks/check_backend_imports.py --backend _metax
+python tools/ci_checks/check_operator_markers.py --operators '["argmax"]'
+python tools/ci_checks/check_aten_operators.py --operators '["argmax"]'
+```
+
+Accuracy result:
+
+- `tests/test_argmax.py`: `126 passed, 10 skipped`. All skips are the existing P800/Kunlunxin-only NaN index regressions.
+- The non-contiguous global benchmark inputs were first checked against `torch.argmax`; transpose, slice, diagonal, and float16/float32 cases all matched.
+- Benchmarks used `PYTHONPATH=/workspace/FlagGems/src:/opt/flagtree`, so imports resolved to the current working tree rather than the installed package.
+
+Standard benchmark result (`benchmark/test_argmax.py`, kernel mode, float16/float32/bfloat16):
+
+| Measurements | Min | Max | Geometric mean | Speedup >= 0.95x |
+| ---: | ---: | ---: | ---: | ---: |
+| 51 | 1.061x | 2.432x | 1.467x | 51 / 51 |
+
+All 51 measurements were faster than PyTorch. Representative cases:
+
+| Case | PyTorch (ms) | FlagGems (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| FP16 `(1024, 1024, 1024)`, dim=1 | 2.2807 | 1.3719 | 1.662x |
+| BF16 `(1024, 1024, 1024)`, dim=1 | 2.2838 | 1.3655 | 1.672x |
+| FP32 `(1024, 1024, 1024)`, dim=1 | 2.8234 | 2.6610 | 1.061x |
+| FP16 1-D `2^30`, dim=None | 2.0625 | 1.3742 | 1.501x |
+| FP32 1-D `2^30`, dim=None | 2.7663 | 2.6007 | 1.064x |
+| BF16 `(64, 4096, 64)`, dim=1 | 0.0945 | 0.0637 | 1.482x |
+
+Global strided microbenchmark (`triton.testing.do_bench`, warmup 50, rep 200):
+
+| Case | FlagGems | PyTorch | FlagGems / PyTorch |
+| --- | ---: | ---: | ---: |
+| Transpose `(2048, 1024)` float32 | 0.0286 ms | 0.0633 ms | 0.452x |
+| Transpose `(4096, 4096)` float32 | 0.0752 ms | 0.1942 ms | 0.387x |
+| Slice `(2048, 2048)[:, 1::2]` float32 | 0.0338 ms | 0.0733 ms | 0.461x |
+| Diagonal `(4096, 4096)` offset 3 float32 | 0.0256 ms | 0.0302 ms | 0.847x |
+| Transpose `(2048, 1024)` float16 | 0.0267 ms | 0.0544 ms | 0.491x |
+
+Static checks:
+
+- Backend imports (`_metax`): passed.
+- Operator marker coverage: passed.
+- ATen operator names: passed.
+- Formatting: `black --check` and `isort --check-only` passed.
