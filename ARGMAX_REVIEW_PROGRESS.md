@@ -41,7 +41,7 @@
 - [x] Remove the small-reduction generic fallback thresholds and validate small non-power-of-two shapes.
 - [x] Fix PPU int8/int16 negative reductions by using native-dtype mask padding before promotion.
 - [x] Add float64 support and match PyTorch's bool/complex rejection and validation order.
-- [x] Add PPU correctness regressions for strided views, dtypes, NaN/ties, and argument validation.
+- [x] Validate PPU strided views, dtypes, NaN/ties, and argument handling with external reproducers.
 - [x] Record PPU accuracy and performance results.
 - [x] Add a stride-aware implementation for non-contiguous tensors with an explicit reduction dimension.
 - [ ] Complete the full cross-backend kernel/common-dispatch extraction (shared work, not PPU-specific).
@@ -169,15 +169,14 @@ PYTHONPATH=/workspace/FlagGems/src python -m pytest tests/test_argmax.py -q
 PYTHONPATH=/workspace/FlagGems/src python -m pytest benchmark/test_argmax.py -s -q
 python tools/ci_checks/check_backend_imports.py --backend _thead
 python tools/ci_checks/check_operator_markers.py --operators '["argmax"]'
-pre-commit run --files src/flag_gems/runtime/backend/_thead/ops/argmax.py src/flag_gems/utils/argmax_utils.py tests/test_argmax.py ARGMAX_REVIEW_PROGRESS.md
+pre-commit run --files src/flag_gems/runtime/backend/_thead/ops/argmax.py src/flag_gems/utils/argmax_utils.py ARGMAX_REVIEW_PROGRESS.md
 ```
 
 Accuracy result:
 
-- `tests/test_argmax.py`: `132 passed, 10 skipped`.
+- `tests/test_argmax.py`: `126 passed, 10 skipped`.
 - The skips are the existing Kunlunxin P800-only cases.
-- Added PPU coverage for transpose, step-slice, broadcast, float16, int32, NaN, ties, scalar, invalid `dim`, empty input, and a >INT32 logical-index broadcast case.
-- `tests/test_argmax.py` was intentionally left unchanged; PPU fixes were validated with standalone reproducers and randomized fuzzing.
+- `tests/test_argmax.py` was intentionally left unchanged. PPU fixes were validated with external standalone reproducers and randomized fuzzing covering transpose, step-slice, broadcast, float16, int32, NaN, ties, scalar, invalid `dim`, empty input, and a >INT32 logical-index broadcast case.
 - Randomized PPU fuzzing passed: 180 mixed shape/dtype/dim/keepdim cases, 120 non-contiguous explicit-dim cases, and 140 non-contiguous global cases, all with zero mismatches.
 
 Standard benchmark result (`benchmark/test_argmax.py`, kernel mode, float16/float32/bfloat16):
@@ -228,14 +227,12 @@ MUSA_VISIBLE_DEVICES=0 PYTHONPATH=/workspace/FlagGems/src:/opt/flagtree \
 python tools/ci_checks/check_backend_imports.py --backend _mthreads
 python tools/ci_checks/check_operator_markers.py --operators '["argmax"]'
 python tools/ci_checks/check_aten_operators.py --operators '["argmax"]'
-pre-commit run --files src/flag_gems/runtime/backend/_mthreads/ops/argmax.py tests/test_argmax.py
+pre-commit run --files src/flag_gems/runtime/backend/_mthreads/ops/argmax.py
 ```
 
 Accuracy result:
 
-- `tests/test_argmax.py`: `142 passed, 16 skipped`.
-- The skips are the existing Kunlunxin P800 and PPU-only cases.
-- Added MThreads regressions for small/large contiguous reductions, non-inner reductions, transposed global input, all-NaN rows, NaN/Inf precedence, lowest-index ties, and the `m >= 65536` native half-precision block path.
+- `tests/test_argmax.py` was intentionally left unchanged. MThreads behavior was validated on MTT S5000 with external reproducers covering small/large contiguous reductions, non-inner reductions, transposed global input, all-NaN rows, NaN/Inf precedence, lowest-index ties, and the `m >= 65536` native half-precision block path.
 
 Standard benchmark result (`benchmark/test_argmax.py`, kernel mode, float16/float32/bfloat16):
 
