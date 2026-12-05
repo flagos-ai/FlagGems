@@ -188,7 +188,12 @@ def _cat_run_kernel(
     ):
         offset = 0
         for tensor in A:
-            copy_(out.narrow(dim, offset, tensor.shape[dim]), tensor)
+            dest = out.narrow(dim, offset, tensor.shape[dim])
+            if out.device.type == "npu" and tensor.dtype != out.dtype:
+                # Keep promotion out of the Ascend pointwise copy kernel.
+                dest.copy_(tensor.to(dtype=out.dtype))
+            else:
+                copy_(dest, tensor)
             offset += tensor.shape[dim]
         return
     BLOCK = 1024
