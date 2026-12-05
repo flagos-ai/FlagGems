@@ -53,13 +53,14 @@ class DistBenchmark(base.GenericBenchmark):
 
 @pytest.mark.dist
 def test_dist():
-    safe_dist = torch.dist
     if base.vendor_name == "ascend":
-        safe_dist = composed_dist
+        torch_op = None
+    else:
+        torch_op = torch.dist
     bench = DistBenchmark(
         op_name="dist",
         input_fn=dist_input_fn,
-        torch_op=safe_dist,
+        torch_op=torch_op,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.set_gems(flag_gems.dist)

@@ -215,9 +215,13 @@ class LinalgLuBenchmark(base.Benchmark):
 )
 @pytest.mark.linalg_lu
 def test_linalg_lu():
+    if VENDOR in ("ascend", "enflame"):
+        torch_op = None
+    else:
+        torch_op = _torch_lu
     bench = LinalgLuBenchmark(
         op_name="linalg_lu",
-        torch_op=_torch_lu,
+        torch_op=torch_op,
         gems_op=flag_gems.linalg_lu,
         dtypes=_TEST_DTYPES,
     )
@@ -264,9 +268,13 @@ class LinalgLuOutBenchmark(base.Benchmark):
 )
 @pytest.mark.linalg_lu_out
 def test_linalg_lu_out():
+    if VENDOR in ("ascend", "enflame"):
+        torch_op = None
+    else:
+        torch_op = _torch_lu
     bench = LinalgLuOutBenchmark(
         op_name="linalg_lu_out",
-        torch_op=_torch_lu,
+        torch_op=torch_op,
         dtypes=_TEST_DTYPES,
     )
     # The candidate implementation must be given explicitly: the base class
