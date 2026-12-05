@@ -52,7 +52,15 @@ def _clamp_tensor_kernel(x_ptr, lo_ptr, hi_ptr, out_ptr, N, BLOCK: tl.constexpr)
     x = _to_compute_dtype(tl.load(x_ptr + offs, mask=mask))
     lo = _to_compute_dtype(tl.load(lo_ptr + offs, mask=mask))
     hi = _to_compute_dtype(tl.load(hi_ptr + offs, mask=mask))
-    tl.store(out_ptr + offs, tl.minimum(hi, tl.maximum(lo, x)), mask=mask)
+    tl.store(
+        out_ptr + offs,
+        tl.minimum(
+            hi,
+            tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL),
+            propagate_nan=tl.PropagateNan.ALL,
+        ),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -62,7 +70,11 @@ def _clamp_min_tensor_kernel(x_ptr, lo_ptr, out_ptr, N, BLOCK: tl.constexpr):
     mask = offs < N
     x = _to_compute_dtype(tl.load(x_ptr + offs, mask=mask))
     lo = _to_compute_dtype(tl.load(lo_ptr + offs, mask=mask))
-    tl.store(out_ptr + offs, tl.maximum(lo, x), mask=mask)
+    tl.store(
+        out_ptr + offs,
+        tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -72,7 +84,11 @@ def _clamp_max_tensor_kernel(x_ptr, hi_ptr, out_ptr, N, BLOCK: tl.constexpr):
     mask = offs < N
     x = _to_compute_dtype(tl.load(x_ptr + offs, mask=mask))
     hi = _to_compute_dtype(tl.load(hi_ptr + offs, mask=mask))
-    tl.store(out_ptr + offs, tl.minimum(hi, x), mask=mask)
+    tl.store(
+        out_ptr + offs,
+        tl.minimum(hi, x, propagate_nan=tl.PropagateNan.ALL),
+        mask=mask,
+    )
 
 
 def _clamp_fast_path_ok(*tensors):
@@ -104,19 +120,23 @@ def _launch_clamp(kernel, out, *ins):
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def clamp_func_tensor(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 def clamp_tensor(A, mini=None, maxi=None):
@@ -162,19 +182,23 @@ def clamp_tensor_(A, mini=None, maxi=None):
 )
 @triton.jit
 def clamp_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 def clamp_min(A, mini):
