@@ -21,6 +21,7 @@ import triton
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to
 
+from ...arch import supports_hygon_inline_asm
 from ..bmm.bmm import check_out_autograd, copy_tensor
 from ..bmm.splitk import launch_small_splitk
 from .kernels import (
@@ -267,7 +268,7 @@ def _select_addmm_kernel(bias, mat1, mat2):
 
 
 def _use_ring_addmm(bias, mat1, mat2, out):
-    """Use the gfx936 ring for supported row-major GEMMs with a full bias matrix."""
+    """Use the Hygon MMAC ring for supported row-major GEMMs with a full bias matrix."""
     m, k = mat1.shape
     n = mat2.shape[1]
     if (
@@ -292,8 +293,7 @@ def _use_ring_addmm(bias, mat1, mat2, out):
         return False
     if max(m * k, k * n, gm * 256 * n) * 2 >= 2**31:
         return False
-    arch = getattr(torch.cuda.get_device_properties(mat1.device), "gcnArchName", "")
-    return arch.split(":", 1)[0] == "gfx936"
+    return supports_hygon_inline_asm(mat1.device)
 
 
 def _launch_addmm(bias, mat1, mat2, out, *, beta=1, alpha=1):

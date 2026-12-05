@@ -30,6 +30,7 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import LibTuner
 
+from ...arch import supports_hygon_inline_asm
 from . import regular, ring
 from .splitk import launch_small_splitk, launch_splitk
 
@@ -100,8 +101,7 @@ def select_kernel(dtype, batch, m, n, k):
 
 
 def supports_isa(a):
-    props = torch.cuda.get_device_properties(a.device)
-    return getattr(props, "gcnArchName", "").split(":", 1)[0] == "gfx936"
+    return supports_hygon_inline_asm(a.device)
 
 
 def supports_vector_layout(a, b, out):
