@@ -13,34 +13,24 @@
 # limitations under the License.
 
 
-"""Moore Threads specialization of ``aten::_foreach_copy_``.
-
-Strategy
---------
-* One launch per call covers up to ``_SLOTS`` contiguous tensors.  The second
-  grid axis selects the slot and a comparison chain resolves that slot's
-  pointers, so every operand is still passed as a typed pointer argument -- a
-  pointer loaded from a metadata table loses the vectorized access on this
-  target.
-* The first call compiling a given variant goes through the ordinary subscript
-  launch; the resulting ``CompiledKernel`` is captured with the device
-  and replayed on the current stream afterwards, which skips Triton's per-call argument binding,
-  specialization refinement and cache lookup.  That host cost -- tens of
-  microseconds -- dominates a 16-tensor list whose device work is microseconds.
-* Lists longer than ``_SLOTS`` are chunked.  Non-contiguous tensors take a
-  per-tensor shape/stride kernel in which each operand carries its own strides,
-  and unsupported dtypes or devices fall back to the generic executor.
-"""
+"""Moore Threads tile selection and strided kernels for aten::_foreach_copy_."""
 
 import logging
 
 import torch
 import triton
 import triton.language as tl
-from triton.runtime import driver as _driver
+from torch.autograd.graph import increment_version
 
-from flag_gems.ops._foreach_binary import _foreach_copy_ as default_foreach_copy_
+from flag_gems.ops._foreach_copy import (
+    _copy_validated_pairs,
+    _has_inter_pair_alias,
+    _launch_group,
+    _try_dense_copy,
+    _validate_pairs,
+)
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(
     f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
@@ -59,125 +49,8 @@ _WIDE_NUMEL = 1 << 18
 _NUM_WARPS = 4
 _MAX_RANK = 8
 
-# (device, variant key) -> compiled kernel; streams are resolved per launch.
-_FAST = {}
 
-
-@triton.jit
-def _apply(x, y):
-    """MUSA body: fp32 opmath, rounded once back to the storage dtype."""
-    return y.to(x.dtype)
-
-
-@triton.jit
-def _fused(
-    y0,
-    o0,
-    n0,
-    y1,
-    o1,
-    n1,
-    y2,
-    o2,
-    n2,
-    y3,
-    o3,
-    n3,
-    y4,
-    o4,
-    n4,
-    y5,
-    o5,
-    n5,
-    y6,
-    o6,
-    n6,
-    y7,
-    o7,
-    n7,
-    y8,
-    o8,
-    n8,
-    y9,
-    o9,
-    n9,
-    y10,
-    o10,
-    n10,
-    y11,
-    o11,
-    n11,
-    y12,
-    o12,
-    n12,
-    y13,
-    o13,
-    n13,
-    y14,
-    o14,
-    n14,
-    y15,
-    o15,
-    n15,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    slot = tl.program_id(1)
-
-    py = y0
-    po = o0
-    np = n0
-    py = tl.where(slot == 1, y1, py)
-    po = tl.where(slot == 1, o1, po)
-    np = tl.where(slot == 1, n1, np)
-    py = tl.where(slot == 2, y2, py)
-    po = tl.where(slot == 2, o2, po)
-    np = tl.where(slot == 2, n2, np)
-    py = tl.where(slot == 3, y3, py)
-    po = tl.where(slot == 3, o3, po)
-    np = tl.where(slot == 3, n3, np)
-    py = tl.where(slot == 4, y4, py)
-    po = tl.where(slot == 4, o4, po)
-    np = tl.where(slot == 4, n4, np)
-    py = tl.where(slot == 5, y5, py)
-    po = tl.where(slot == 5, o5, po)
-    np = tl.where(slot == 5, n5, np)
-    py = tl.where(slot == 6, y6, py)
-    po = tl.where(slot == 6, o6, po)
-    np = tl.where(slot == 6, n6, np)
-    py = tl.where(slot == 7, y7, py)
-    po = tl.where(slot == 7, o7, po)
-    np = tl.where(slot == 7, n7, np)
-    py = tl.where(slot == 8, y8, py)
-    po = tl.where(slot == 8, o8, po)
-    np = tl.where(slot == 8, n8, np)
-    py = tl.where(slot == 9, y9, py)
-    po = tl.where(slot == 9, o9, po)
-    np = tl.where(slot == 9, n9, np)
-    py = tl.where(slot == 10, y10, py)
-    po = tl.where(slot == 10, o10, po)
-    np = tl.where(slot == 10, n10, np)
-    py = tl.where(slot == 11, y11, py)
-    po = tl.where(slot == 11, o11, po)
-    np = tl.where(slot == 11, n11, np)
-    py = tl.where(slot == 12, y12, py)
-    po = tl.where(slot == 12, o12, po)
-    np = tl.where(slot == 12, n12, np)
-    py = tl.where(slot == 13, y13, py)
-    po = tl.where(slot == 13, o13, po)
-    np = tl.where(slot == 13, n13, np)
-    py = tl.where(slot == 14, y14, py)
-    po = tl.where(slot == 14, o14, po)
-    np = tl.where(slot == 14, n14, np)
-    py = tl.where(slot == 15, y15, py)
-    po = tl.where(slot == 15, o15, po)
-    np = tl.where(slot == 15, n15, np)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < np
-    y = tl.load(py + offs, mask=mask, other=0.0)
-    tl.store(po + offs, y, mask=mask)
-
-
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "n",
@@ -238,8 +111,8 @@ def _strided(
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
     mask = offs < n
     rem = offs
     b_off = offs * 0
@@ -287,65 +160,6 @@ def _strided(
 
 def _config(numel):
     return _BLOCK_WIDE if numel >= _WIDE_NUMEL else _BLOCK
-
-
-def _dispatch(args, k, n_blocks, block, key):
-    """Launch the fused kernel, replaying the compiled variant once it exists."""
-    drv = _driver.active
-    device = drv.get_current_device()
-    key = (device, key)
-    entry = _FAST.get(key)
-    if entry is not None:
-        compiled = entry
-        stream = drv.get_current_stream(device)
-        try:
-            compiled.run(
-                n_blocks,
-                k,
-                1,
-                stream,
-                compiled.function,
-                compiled.packed_metadata,
-                None,
-                None,
-                None,
-                *args,
-                block,
-            )
-            return
-        except Exception:
-            # A stale handle (driver reload, changed hook set) must not break
-            # the call: drop it and take the ordinary launch path instead.
-            _FAST.pop(key, None)
-
-    compiled = _fused[(n_blocks, k)](*args, BLOCK=block, num_warps=_NUM_WARPS)
-    try:
-        _FAST[key] = compiled
-    except Exception:
-        _FAST.pop(key, None)
-
-
-def _launch_chunk(chunk, dtype):
-    """One launch for up to ``_SLOTS`` contiguous rows."""
-    k = len(chunk)
-    rows = list(chunk) + [chunk[0]] * (_SLOTS - k)
-    args = []
-    for s in range(_SLOTS):
-        y, o, numel = rows[s]
-        args += [y, o, numel if s < k else 0]
-
-    numel_max = max(r[2] for r in chunk)
-    block = _config(numel_max)
-    n_blocks = (numel_max + block - 1) // block
-    key = (
-        dtype,
-        block,
-        (n_blocks, k),
-        tuple(r[2] for r in chunk),
-        tuple(p.data_ptr() & 15 for r in chunk for p in r[:2]),
-    )
-
-    _dispatch(args, k, n_blocks, block, key)
 
 
 def _squeeze_dims(shape):
@@ -434,36 +248,34 @@ def _use_triton_kernel(t):
 
 def _foreach_copy_(self, src, non_blocking=False):
     logger.debug("GEMS_MTHREADS _FOREACH_COPY_")
+    if _try_dense_copy(self, src, block_for_size=_config):
+        return None
+    pairs = _validate_pairs(self, src)
+    if _has_inter_pair_alias(pairs) or any(
+        torch._C._is_alias_of(t, o) for t, o in pairs
+    ):
+        return _copy_validated_pairs(pairs, non_blocking)
 
-    if not isinstance(self, (list, tuple)) or not isinstance(src, (list, tuple)):
-        return default_foreach_copy_(self, src, non_blocking)
-    nt = len(self)
-    if nt != len(src):
-        raise RuntimeError(
-            "Tensor list must have same number of elements as tensor list."
-        )
-    if nt == 0:
-        raise RuntimeError("Tensor list must have at least one tensor.")
-
-    tensors = list(self)
-    others = list(src)
-    for t, o in zip(tensors, others):
-        if not isinstance(t, torch.Tensor) or not _use_triton_kernel(t):
-            return default_foreach_copy_(self, src, non_blocking)
-        if not isinstance(o, torch.Tensor) or not _use_triton_kernel(o):
-            return default_foreach_copy_(self, src, non_blocking)
-        if t.shape != o.shape:
-            # Broadcasting needs the generic pairing rules.
-            return default_foreach_copy_(self, src, non_blocking)
-
+    tensors, others = zip(*pairs)
     device = tensors[0].device
-    operands = tensors + others
-    if any(t.device != device for t in operands):
-        return default_foreach_copy_(self, src, non_blocking)
+    for t, o in pairs:
+        if (
+            t.device != device
+            or o.device != device
+            or not _use_triton_kernel(t)
+            or not _use_triton_kernel(o)
+            or t.shape != o.shape
+            or t.is_conj()
+            or o.is_conj()
+            or t.is_neg()
+            or o.is_neg()
+            or t._is_zerotensor()
+            or o._is_zerotensor()
+        ):
+            return _copy_validated_pairs(pairs, non_blocking)
 
     outs = tensors
 
-    device = tensors[0].device
     chunk = []
     dtype = None
     with torch_device_fn.device(device):
@@ -473,20 +285,21 @@ def _foreach_copy_(self, src, non_blocking=False):
                 continue
             if not (o.is_contiguous() and out.is_contiguous()):
                 if chunk:
-                    _launch_chunk(chunk, dtype)
+                    _launch_group(chunk, _config)
                     chunk = []
                 _launch_strided(o, out, numel)
+                increment_version(out)
                 continue
             if dtype is not None and (t.dtype, o.dtype) != dtype:
                 if chunk:
-                    _launch_chunk(chunk, dtype)
+                    _launch_group(chunk, _config)
                     chunk = []
             dtype = (t.dtype, o.dtype)
-            chunk.append((o, out, numel))
+            chunk.append((out, o, numel))
             if len(chunk) == _SLOTS:
-                _launch_chunk(chunk, dtype)
+                _launch_group(chunk, _config)
                 chunk = []
         if chunk:
-            _launch_chunk(chunk, dtype)
+            _launch_group(chunk, _config)
 
     return None
