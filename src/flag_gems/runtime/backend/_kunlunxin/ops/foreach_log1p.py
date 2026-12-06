@@ -504,6 +504,23 @@ def _one(x):
     raise RuntimeError("log1p: unsupported layout for tensors with more than 4 dims")
 
 
+def _candidate_layout_ok(x):
+    """Whether ``_one`` can address ``x`` without narrowing the op contract.
+
+    ``_one`` covers contiguous tensors, dense permutations and <=4-D strided
+    views.  A non-contiguous view with more than four dimensions cannot be
+    expressed by either candidate kernel, so the caller falls back to the
+    previous vendor implementation instead of raising where master succeeded.
+    """
+    return x.is_contiguous() or _is_dense_perm(x) or x.ndim <= 4
+
+
+def _one_list(items):
+    if all(_candidate_layout_ok(x) for x in items):
+        return [_one(x) for x in items]
+    return _fast(items, inplace=False)
+
+
 def _candidate_run(self):
     items = self
     n_items = len(items)
@@ -521,7 +538,7 @@ def _candidate_run(self):
                 or x.shape != shape0
                 or not x.is_contiguous()
             ):
-                return [_one(x) for x in items]
+                return _one_list(items)
         outs = [torch.empty_like(x) for x in items]
         n = shape0.numel()
         if n:
@@ -533,7 +550,7 @@ def _candidate_run(self):
                         items[start : start + _MAX_T], outs[start : start + _MAX_T], n
                     )
         return outs
-    return [_one(x) for x in items]
+    return _one_list(items)
 
 
 def _foreach_log1p(self):
