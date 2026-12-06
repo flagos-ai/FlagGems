@@ -16,9 +16,12 @@
 #
 # Kunlunxin (XPU) override of blackman_window / blackman_window_periodic.
 # Candidate frozen from KernelGen generation166 (sha256 2848d9a8...). The
-# kernel body below is the supplied candidate verbatim; the public wrappers
+# fp16/bf16/fp32 kernels below are the supplied candidate; the public wrappers
 # restore the generic operator's argument validation/defaults so the vendor
-# entry point keeps the master contract.
+# entry point keeps the master contract. Dtypes the candidate does not
+# specialise (notably fp64) are delegated to the generic FlagGems
+# implementation so they keep native-dtype precision instead of being silently
+# computed in fp32.
 
 import logging
 
@@ -104,18 +107,6 @@ def _blackman_window_kernel(out_ptr, n_elem, step, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _blackman_window_kernel_f64(out_ptr, n_elem, step, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elem
-    theta = offs.to(tl.float32) * step
-    c1 = tl.cos(theta)
-    c2 = tl.cos(theta + theta)
-    val = 0.42 - 0.5 * c1 + 0.08 * c2
-    tl.store(out_ptr + offs, val.to(tl.float64), mask=mask)
-
-
-@triton.jit
 def _ones_kernel(out_ptr, BLOCK: tl.constexpr):
     offs = tl.arange(0, BLOCK)
     tl.store(
@@ -155,12 +146,7 @@ def _run_candidate(
 
     denom = n if periodic else (n - 1)
     step = _TWO_PI / float(denom)
-    if out.dtype == torch.float64:
-        grid = (triton.cdiv(n, _BLOCK),)
-        _blackman_window_kernel_f64[grid](
-            out, n, step, BLOCK=_BLOCK, num_warps=_NUM_WARPS
-        )
-    elif out.dtype == torch.float32 and n <= _SHORT_WINDOW:
+    if out.dtype == torch.float32 and n <= _SHORT_WINDOW:
         # Short float32 windows are launch-latency bound and their tolerance
         # (atol=1e-4) does not need the correctly rounded cosine, so the small
         # block geometry wins there; long windows stream and need the wide one.
@@ -199,6 +185,26 @@ def blackman_window(
 
     if device is None:
         device = torch.device(runtime.device.name)
+
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        # The candidate only implements the fp16/bf16/fp32 streams. Any other
+        # floating dtype (notably fp64) must keep the generic operator's
+        # native-dtype precision instead of being silently computed in fp32, so
+        # delegate to the existing generic FlagGems implementation. This is the
+        # same device Triton path master dispatches on platforms without an
+        # override, not a CPU or torch-core fallback.
+        from flag_gems.ops.blackman_window import (
+            blackman_window as _generic_blackman_window,
+        )
+
+        return _generic_blackman_window(
+            window_length,
+            periodic,
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            pin_memory=pin_memory,
+        )
 
     return _run_candidate(
         window_length,
