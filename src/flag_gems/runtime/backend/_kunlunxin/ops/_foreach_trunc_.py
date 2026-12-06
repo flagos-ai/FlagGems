@@ -30,21 +30,32 @@ a ``MODE`` constexpr:
 * MODE 2 (float16): the same masking on the 16-bit exponent field.
 * MODE 3 (float16, large tensors): two halves ride in one int32 lane, removed by
   a zero-copy ``view(torch.int32)``.
-* MODE 0 (bfloat16): ``libdevice.trunc`` in fp32, cast back to bf16.
+* MODE 0 (bfloat16): widen to fp32 (exact), mask the fp32 exponent field, then
+  narrow back to bf16.
 
-Both masking modes are bit-exact against ``torch.trunc`` for every finite input,
-including ``+-0.0``, subnormals, ``|x| >= 2**23`` and Inf; NaN payloads are
-preserved.  ``MODE 0`` is exact for bfloat16 because every bf16 value is exactly
-representable in fp32.
+Every mode is bit-exact against ``torch.trunc`` for all inputs, including
+``+-0.0``, subnormals, ``|x| >= 2**23``, ``+-Inf`` and NaN.  bfloat16 in
+particular cannot use ``libdevice.trunc`` here: on this backend the truncf
+extern silently re-lowers its argument as an integer conversion when that
+argument derives from a bf16 load, turning ``+Inf`` into ``0x4eff0000``
+(2139095040.0), ``-Inf``/NaN into ``-2**31`` and dropping the sign of ``-0.0``.
+Widening first does not help -- the defect follows the bf16-derived value -- so
+MODE 0 uses the same integer mask as the other dtypes.  A 16-bit bitcast of the
+bf16 word is not an option on this backend: its lowering rejects
+``bitcast 32 -> 16``.  The fp32 widen/narrow pair around the mask is exact
+because every bf16 value is exactly representable in fp32.
 
 Everything the fast path does not cover -- other dtypes (including the integral
 dtypes the master table also accepts), mixed dtypes/numerics/devices, views that
 are not flat-addressable, tensors with internal overlap, and empty lists --
-delegates to the generic executor unchanged, so validation and error messages
-stay identical to the master implementation.  The fast path is gated here rather
-than in the kernel because the master executor is the reference for every
-contract the fast path does not implement; in particular, the integral/fp64
-table rows and the staged strided copy are handled there.
+delegates to the master executor unchanged, so validation, grouping, staged
+writeback and error messages stay identical to the master implementation.  A
+bf16-only list that is not homogeneous-contiguous is still served by the fused
+bf16 body: a contiguous tensor is launched in place, and a strided one is staged
+through a dense copy and written back, exactly the staging the master executor
+does.  Lists that mix bf16 with another dtype keep the master executor
+unchanged and therefore keep its pre-existing bf16 behaviour (the libdevice
+defect above is not introduced by this override).
 """
 
 import logging
@@ -52,7 +63,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
 
 from flag_gems.ops._foreach_unary import apply_unary
 from flag_gems.utils.foreach import check_tensor_list, has_internal_overlap
@@ -74,6 +84,23 @@ def _pick_block(n):
     work on the launch-bound tiny shapes, while the large shapes want more
     elements per program to amortize per-program staging."""
     return BLOCK_LARGE if n >= LARGE_NUMEL else BLOCK
+
+
+@triton.jit
+def _trunc_fp32_mask(u):
+    """Round an fp32 bit pattern towards zero, preserving every special value.
+
+    ``e`` is the biased exponent.  For ``e >= 127`` the low ``150 - e`` mantissa
+    bits are the sub-unit fraction; clearing them truncates.  For ``e < 127`` the
+    magnitude is < 1 and only the sign bit survives (``+-0.0``, and subnormals).
+    ``e == 255`` (Inf/NaN) clears nothing, because ``150 - 255 < 0`` clamps to
+    zero.  ``-1 << c`` equals ``~((1 << c) - 1)``, so one shift replaces
+    shift/subtract/not; the clamp only keeps the shift in range.
+    """
+    e = (u >> 23) & 0xFF
+    c = tl.minimum(tl.maximum(150 - e, 0), 31)
+    r = u & (-1 << c)
+    return tl.where(e < 127, u & (-2147483648), r)
 
 
 @triton.jit
@@ -137,15 +164,9 @@ def _trunc_fused16(
     else:
         x = tl.load(p + offs, mask=offs < n, other=0.0)
     if MODE == 1:
-        # fraction bits = 150 - e. -1 << c equals ~((1 << c) - 1), so one shift
-        # replaces shift/subtract/not; the clamp only has to keep the shift in
-        # range. Below exponent field 127 the magnitude is < 1, so the result is
-        # +-0.0 and only the sign bit survives.
+        # fraction bits = 150 - e; see _trunc_fp32_mask.
         u = x.to(tl.int32, bitcast=True)
-        e = (u >> 23) & 0xFF
-        c = tl.minimum(tl.maximum(150 - e, 0), 31)
-        r = u & (-1 << c)
-        y = tl.where(e < 127, u & (-2147483648), r).to(tl.float32, bitcast=True)
+        y = _trunc_fp32_mask(u).to(tl.float32, bitcast=True)
     elif MODE == 2:
         # float16 exponent field 15, 10 mantissa bits, same construction:
         # fraction bits = 25 - e, result is +-0.0 below exponent field 15.
@@ -176,7 +197,10 @@ def _trunc_fused16(
         rh = tl.where(ehi < 15, hi & 0x8000, rh)
         y = rl | (rh << 16)
     else:
-        y = libdevice.trunc(x.to(tl.float32))
+        # bfloat16: widen exactly, mask the fp32 exponent field, narrow back.
+        # A 16-bit bf16 bitcast is rejected by this backend's lowering.
+        u = x.to(tl.float32).to(tl.int32, bitcast=True)
+        y = _trunc_fp32_mask(u).to(tl.float32, bitcast=True).to(tl.bfloat16)
     if EVEN:
         tl.store(p + offs, y.to(x.dtype))
     else:
@@ -186,7 +210,7 @@ def _trunc_fused16(
 def _fast_path_ok(tensors):
     """Preconditions the fused launch (and only it) is allowed to assume.
 
-    A mismatch here falls back to the master executor rather than to any of the
+    A mismatch here falls back to the generic executor rather than to any of the
     candidate's experimental general paths: in-place must never silently leave a
     tensor unwritten.
     """
@@ -251,11 +275,45 @@ def _run_fast(tensors):
         _trunc_fused16[(nblk, m)](*pad, n, mode, even, BLOCK=blk, num_warps=8)
 
 
+def _run_bf16(tensors):
+    """Fused bf16 body for any layout of a homogeneous-device bf16 list.
+
+    ``_run_fast`` needs homogeneous contiguous tensors.  Here every tensor is
+    served on its own: a contiguous one is launched in place, and a strided one
+    is staged through a dense copy and written back -- the same staging the
+    master executor performs.  Internal overlap gets the executor's exact error
+    message.  This is the bf16 case the master generic body cannot serve
+    correctly (see the module docstring); other dtype fallbacks still use the
+    master executor unchanged.
+    """
+    for t in tensors:
+        if t.numel() == 0:
+            continue
+        if has_internal_overlap(t):
+            raise RuntimeError(
+                "unsupported operation: more than one element of the "
+                "written-to tensor refers to a single memory location. "
+                "Please clone() the tensor before performing the operation."
+            )
+        if t.is_contiguous():
+            _run_fast([t])
+            continue
+        staged = t.contiguous()
+        _run_fast([staged])
+        t.copy_(staged)
+
+
 def _foreach_trunc_(self):
     tensors = check_tensor_list(self)
     logger.debug("GEMS_KUNLUNXIN _FOREACH_TRUNC_")
     if _fast_path_ok(tensors):
         _run_fast(tensors)
+    elif (
+        tensors
+        and all(t.dtype is torch.bfloat16 for t in tensors)
+        and len({t.device for t in tensors}) == 1
+    ):
+        _run_bf16(tensors)
     else:
         apply_unary("trunc", tensors, inplace=True)
     # The in-place schema is ``-> ()``; returning the list makes the dispatcher
