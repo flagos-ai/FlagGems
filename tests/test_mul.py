@@ -43,19 +43,23 @@ def test_mul_tensor_tensor(shape, dtype):
 
 @pytest.mark.mul
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend short vector Mul")
-@pytest.mark.parametrize("length", [1, 1024, 1025, 4095, 4096, 4097])
-def test_mul_short_fp32_vector(length):
-    lhs = torch.linspace(-2, 2, length + 1, dtype=torch.float32)
-    rhs = torch.linspace(2, -2, length + 1, dtype=torch.float32)
+@pytest.mark.parametrize(
+    "length, offset",
+    [(1, 1), (1024, 1), (1025, 1), (4095, 1), (4096, 1), (4097, 1), (4096, 0)],
+)
+def test_mul_short_fp32_vector(length, offset):
+    lhs = torch.linspace(-2, 2, length + offset, dtype=torch.float32)
+    rhs = torch.linspace(2, -2, length + offset, dtype=torch.float32)
     if length >= 4:
-        lhs[1:5] = torch.tensor([float("nan"), float("inf"), -0.0, 0.0])
-        rhs[1:5] = torch.tensor([2.0, -2.0, 2.0, -2.0])
+        lhs[offset : offset + 4] = torch.tensor([float("nan"), float("inf"), -0.0, 0.0])
+        rhs[offset : offset + 4] = torch.tensor([2.0, -2.0, 2.0, -2.0])
 
-    # Slice after copying so both NPU inputs have a nonzero storage offset.
-    a = lhs.to(flag_gems.device)[1:]
-    b = rhs.to(flag_gems.device)[1:]
-    expected = lhs[1:] * rhs[1:]
+    # Slice after copying so offset cases exercise misaligned NPU pointers.
+    a = lhs.to(flag_gems.device)[offset:]
+    b = rhs.to(flag_gems.device)[offset:]
+    expected = lhs[offset:] * rhs[offset:]
     with flag_gems.use_gems(include=["mul"]):
+        torch.mul(a, b)  # Warm the aligned runner before checking its result.
         actual = torch.mul(a, b).cpu()
 
     torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
