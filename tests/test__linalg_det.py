@@ -283,3 +283,48 @@ def test_accuracy_linalg_det_backward_singular(dtype, matrix, cofactors):
     )
 
     torch.testing.assert_close(got, expected, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.linalg_det_backward
+@pytest.mark.parametrize("case", ["pivoted", "singular", "underflow", "noncontiguous"])
+def test_linalg_det_backward_128_special_cases(case):
+    # Check the specialized path against a CPU float64 adjugate / inverse.
+    n = 128
+    cpu = torch.eye(n, dtype=torch.float64)
+    if case == "pivoted":
+        cpu[[0, 90]] = cpu[[90, 0]]
+        cpu[30, 10] = 0.25
+        cpu[90, 55] = -0.5
+    elif case == "singular":
+        cpu[-1, -1] = 0.0
+    elif case == "underflow":
+        cpu[0, 0] = 1.0e-25
+        cpu[1, 1] = 1.0e-25
+    else:
+        cpu[2, 7] = 0.75
+
+    inp = cpu.float().to(flag_gems.device)
+    if case == "noncontiguous":
+        inp = inp.t()
+        cpu = cpu.t()
+        assert not inp.is_contiguous()
+    inp = inp.detach().requires_grad_(True)
+    result, lu, pivots = flag_gems.ops._linalg_det(inp)
+    (actual,) = torch.autograd.grad(result, inp, torch.ones_like(result))
+    if case == "singular":
+        expected = torch.zeros_like(cpu)
+        expected[-1, -1] = 1.0
+    else:
+        expected = torch.linalg.det(cpu) * torch.linalg.inv(cpu).t()
+    atol = 1e-36 if case == "underflow" else 1e-6
+    torch.testing.assert_close(actual.cpu().double(), expected, atol=atol, rtol=1e-4)
+
+    # Verify the exported LU really reconstructs P @ A after later pivot swaps.
+    permuted = inp.detach().cpu().clone()
+    for row, pivot in enumerate(pivots.cpu().tolist()):
+        other = pivot - 1
+        permuted[[row, other]] = permuted[[other, row]]
+    lu_cpu = lu.cpu()
+    lower = torch.tril(lu_cpu, diagonal=-1) + torch.eye(n)
+    upper = torch.triu(lu_cpu)
+    torch.testing.assert_close(lower @ upper, permuted, atol=1e-5, rtol=1e-5)

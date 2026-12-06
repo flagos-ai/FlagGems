@@ -198,6 +198,7 @@ def _det_panel_kernel(
     N,
     PANEL: tl.constexpr,
     BLOCK: tl.constexpr,
+    COMPLETE_LU: tl.constexpr,
 ):
     pid = tle.program_id(0)
     base = pid * N * N
@@ -220,7 +221,10 @@ def _det_panel_kernel(
                 best_val = tl.where(is_better, tile_max, best_val)
             best_row = tl.where(best_val <= 0.0, k, best_row)
 
-            for j0 in range(k0, N, BLOCK):
+            # Previously computed L columns must follow later pivot swaps when
+            # the exported LU is used by the 128x128 backward solve.
+            first_col = 0 if COMPLETE_LU else k0
+            for j0 in range(first_col, N, BLOCK):
                 cols = j0 + tl.arange(0, BLOCK)
                 cmask = cols < N
                 row_k = tl.load(A + base + k * N + cols, mask=cmask, other=0.0)
@@ -406,7 +410,15 @@ def _linalg_det(A):
                 A_work, out, LU, pivots, n, BLOCK_N=block_n, num_warps=num_warps
             )
         elif use_panel:
-            _det_panel_kernel[grid](A_work, out, LU, pivots, n, **panel_kwargs)
+            _det_panel_kernel[grid](
+                A_work,
+                out,
+                LU,
+                pivots,
+                n,
+                COMPLETE_LU=(A.ndim == 2 and n == 128 and A.dtype == torch.float32),
+                **panel_kwargs,
+            )
         else:
             block = min(64, max(8, triton.next_power_of_2(n)))
             num_warps = min(4, max(1, (block * block * 8) // 4096))
@@ -577,6 +589,54 @@ def _det_backward_kernel(
         )
 
 
+@libentry()
+@triton.jit
+def _det_backward_lu_128(LU, PIVOTS, DET, GRAD, OUT):
+    # One program solves one column of A^{-T}; P A = L U.
+    # First solve U^T y = e_col, then L^T z = y, and scatter P^T z.
+    col = tle.program_id(0)
+    rows = tl.arange(0, 128)
+    det = tl.load(DET)
+    if det != 0.0:
+        v = (rows == col).to(tl.float32)
+        for k in range(128):
+            x = tl.sum(tl.where(rows == k, v, 0.0), 0)
+            x = x / tl.load(LU + k * 128 + k)
+            coefficients = tl.load(LU + k * 128 + rows)
+            v = tl.where(rows > k, v - coefficients * x, v)
+            v = tl.where(rows == k, x, v)
+        for step in range(128):
+            k = 127 - step
+            x = tl.sum(tl.where(rows == k, v, 0.0), 0)
+            coefficients = tl.load(LU + k * 128 + rows)
+            v = tl.where(rows < k, v - coefficients * x, v)
+        # Applying the pivot swaps in reverse maps each source row to its
+        # output row. No cross-program communication is needed.
+        pos = rows
+        for step in range(128):
+            k = 127 - step
+            pivot = tl.load(PIVOTS + k) - 1
+            pos = tl.where(pos == k, pivot, tl.where(pos == pivot, k, pos))
+        tl.store(OUT + pos * 128 + col, v * (det * tl.load(GRAD)))
+
+
+@libentry()
+@triton.jit
+def _det_backward_singular_128(A, DET, GRAD, OUT):
+    # Preserve the original adjugate route for singular matrices and for a
+    # determinant that underflows to zero despite a full-rank input.
+    if tl.load(DET) == 0.0:
+        rows = tl.arange(0, 128)
+        # The float32 determinant can underflow even when its cofactors are
+        # representable. Keep the rare adjugate path's product in float64.
+        w = tl.load(A + rows[None, :] * 128 + rows[:, None]).to(tl.float64)
+        pos, adjugate = _det_singular_adjugate(w, rows, 128)
+        tl.store(
+            OUT + pos[:, None] * 128 + rows[None, :],
+            tl.load(GRAD) * adjugate,
+        )
+
+
 # The sweep keeps two live n x n register tiles, so the fused path stops at the
 # largest default benchmark matrix.  Bigger matrices need a blocked variant.
 _DET_BACKWARD_MAX_N = 128
@@ -595,13 +655,32 @@ class _LinalgDetFunction(torch.autograd.Function):
         # autograd.Function.forward runs with grad disabled, so the public entry
         # below takes its plain (non-recursive) implementation path.
         result, LU, pivots = _linalg_det(A)
-        ctx.save_for_backward(A, result)
+        ctx.use_lu_128 = (
+            A.ndim == 2 and A.shape == (128, 128) and A.dtype == torch.float32
+        )
+        if ctx.use_lu_128:
+            ctx.save_for_backward(A, result, LU, pivots)
+        else:
+            ctx.save_for_backward(A, result)
         # Mirror ATen's output_differentiability [True, False, False].
         ctx.mark_non_differentiable(LU, pivots)
         return result, LU, pivots
 
     @staticmethod
     def backward(ctx, grad_result, grad_LU, grad_pivots):
+        if ctx.use_lu_128:
+            A, det, LU, pivots = ctx.saved_tensors
+            if grad_result is None:
+                return None
+            out = torch.empty_like(A, memory_format=torch.contiguous_format)
+            with torch_device_fn.device(A.device):
+                _det_backward_lu_128[(128,)](
+                    LU, pivots, det, grad_result, out, num_warps=4
+                )
+                _det_backward_singular_128[(1,)](
+                    A.contiguous(), det, grad_result, out, num_warps=8, num_stages=1
+                )
+            return out
         A, det = ctx.saved_tensors
         return linalg_det_backward(grad_result, A, det)
 
