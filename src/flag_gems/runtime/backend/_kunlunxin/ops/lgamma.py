@@ -154,7 +154,7 @@ def _p80_lgam_stirling(zz):
 @triton.jit
 def _p80_lgam_shift(z):
     """Two-step recurrence shift: L(z) = L(z+2) - log(z(z+1))."""
-    return z + 2.0, z * (z + 1.0)
+    return z + 2.0
 
 
 @triton.jit
@@ -162,7 +162,7 @@ def _p80_lgamma_f32(x):
     """log|Gamma(x)| in float32 for arbitrary real x."""
     refl = x < 0.5
     z = tl.where(refl, 1.0 - x, x)
-    zz, cp = _p80_lgam_shift(z)
+    zz = _p80_lgam_shift(z)
     logst = _p80_lgam_stirling(zz)
 
     # D(u) = sin(pi r) / (pi r), u = r^2 in [0, 0.25]; truncation ~1e-6.
@@ -176,9 +176,12 @@ def _p80_lgamma_f32(x):
     # |sin(pi x)| = pi * s_abs, so log(pi) cancels in the reflection term.
     s_abs = tl.abs(r) * d
 
-    w = tl.where(refl, cp / s_abs, cp)
+    # Keep log(z(z+1)) in the log domain: forming z*(z+1) in fp32 overflows
+    # for |z| > ~1.8e19 and turns a finite lgamma into -inf.
+    logcp = tl.log(z) + tl.log(z + 1.0)
+    logw = tl.where(refl, logcp - tl.log(s_abs), logcp)
     sgn = tl.where(refl, -1.0, 1.0)
-    res = sgn * (logst - tl.log(w))
+    res = sgn * (logst - logw)
 
     res = tl.where(tl.abs(x) == float("inf"), float("inf"), res)
     return res
