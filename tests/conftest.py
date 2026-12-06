@@ -183,6 +183,8 @@ def pytest_configure(config):
         )
 
         print(f"{'=' * 70}\n")
+    if flag_gems.vendor_name == "kunlunxin":
+        config.pluginmanager.set_blocked("repeat")
 
 
 def pytest_runtest_teardown(item, nextitem):
