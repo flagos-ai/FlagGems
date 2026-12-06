@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -20,6 +22,7 @@ from flag_gems import bmm_w8a8_fp8
 from flag_gems.ops.bmm import bmm_out as triton_bmm_out
 
 from . import base, consts
+from .test_blas_perf_parallel import ParallelBenchmarkMixin
 
 
 def _input_fn(b, m, n, k, dtype, device, b_column_major):
@@ -220,10 +223,72 @@ class BmmW8A8Fp8Benchmark(base.Benchmark):
             yield A, B, A_fp8, B_fp8, A_scale, B_scale, out, 128, 128, 128
 
 
+def is_hopper_channel_fp8_bmm() -> bool:
+    return (
+        flag_gems.vendor_name == "nvidia"
+        and flag_gems.bmm_w8a8_fp8.__module__.endswith("hopper.ops.bmm_w8a8_fp8")
+    )
+
+
+def native_channel_fp8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    row_scale: torch.Tensor,
+    col_scale: torch.Tensor,
+) -> torch.Tensor:
+    parts = [
+        torch._scaled_mm(
+            activation[idx],
+            weight[idx],
+            row_scale[idx],
+            col_scale[idx],
+            out_dtype=torch.bfloat16,
+        )
+        for idx in range(activation.shape[0])
+    ]
+    return parts[0].unsqueeze(0) if len(parts) == 1 else torch.stack(parts)
+
+
+def gems_channel_fp8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    row_scale: torch.Tensor,
+    col_scale: torch.Tensor,
+) -> torch.Tensor:
+    return flag_gems.bmm_w8a8_fp8(
+        activation, weight, row_scale, col_scale, block_size=(1, 1, activation.shape[2])
+    )
+
+
+class ChannelFp8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+    DEFAULT_SHAPE_DESC = "B, M, N, K"
+    RECORD_PARALLEL_RESULTS = True
+    SHAPE_COST_OP_NAME = "bmm"
+
+    def should_forward_parallel_dtype(self, dtype_name):
+        # Workers use FP8 directly, which is outside the shared CLI dtype choices.
+        return False
+
+    def get_input_iter(self, dtype):
+        for batch, rows, cols, reduction in self.shapes:
+            activation = torch.randn(batch, rows, reduction, device=self.device).to(
+                dtype
+            )
+            weight = (
+                torch.randn(batch, cols, reduction, device=self.device)
+                .to(dtype)
+                .transpose(1, 2)
+            )
+            row_scale = torch.rand(batch, rows, 1, device=self.device)
+            col_scale = torch.rand(batch, 1, cols, device=self.device)
+            yield activation, weight, row_scale, col_scale
+
+
 @pytest.mark.bmm_w8a8_fp8
 @pytest.mark.skipif(
     not _is_fp8e4nv_supported(),
-    reason="FP8 BMM W8A8 block-scale requires CUDA fp8e4nv support",
+    reason="FP8 BMM W8A8 requires CUDA fp8e4nv support",
 )
 @pytest.mark.skip_native(
     vendors=["enflame"],
@@ -233,10 +298,19 @@ class BmmW8A8Fp8Benchmark(base.Benchmark):
     ),
 )
 def test_bmm_w8a8_fp8_vs_triton_bf16():
-    bench = BmmW8A8Fp8Benchmark(
-        op_name="bmm_w8a8_fp8",
-        torch_op=_triton_bmm_bf16_block_scale_baseline,
-        dtypes=[torch.bfloat16],
-    )
-    bench.set_gems(_gems_bmm_w8a8_fp8)
+    # Keep a single benchmark entry per marker so non-Hopper skips cannot overwrite results.
+    if is_hopper_channel_fp8_bmm():
+        bench = ChannelFp8BmmBenchmark(
+            op_name="bmm_w8a8_fp8",
+            torch_op=native_channel_fp8_bmm,
+            dtypes=[torch.float8_e4m3fn],
+        )
+        bench.set_gems(gems_channel_fp8_bmm)
+    else:
+        bench = BmmW8A8Fp8Benchmark(
+            op_name="bmm_w8a8_fp8",
+            torch_op=_triton_bmm_bf16_block_scale_baseline,
+            dtypes=[torch.bfloat16],
+        )
+        bench.set_gems(_gems_bmm_w8a8_fp8)
     bench.run()

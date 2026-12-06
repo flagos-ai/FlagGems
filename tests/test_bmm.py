@@ -296,3 +296,117 @@ def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out
             flag_gems.bmm_out(mat1, mat2, out=out)
         else:
             flag_gems.bmm(mat1, mat2)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia"
+    or not flag_gems.bmm_w8a8_fp8.__module__.endswith("hopper.ops.bmm_w8a8_fp8"),
+    reason="requires registered Hopper channel-wise FP8 BMM backend",
+)
+@pytest.mark.parametrize(
+    "batch,m,n,k",
+    [
+        (1, 1, 64, 4096),
+        (2, 33, 65, 129),
+        (4, 128, 128, 1280),
+        (1, 448, 1024, 256),
+        (1, 1025, 144, 256),
+        (2, 3, 16, 0),
+        (0, 3, 16, 32),
+    ],
+)
+@pytest.mark.parametrize("use_out", [False, True])
+@pytest.mark.parametrize(
+    "act_dtype,weight_dtype",
+    [
+        (torch.float8_e4m3fn, torch.float8_e4m3fn),
+        (torch.float8_e4m3fn, torch.float8_e5m2),
+        (torch.float8_e5m2, torch.float8_e5m2),
+    ],
+)
+def test_bmm_w8a8_fp8_channel(batch, m, n, k, use_out, act_dtype, weight_dtype):
+    torch.manual_seed(0)
+    device = flag_gems.device
+    activation = torch.randn(batch, m, k, device=device).to(act_dtype)
+    weight = torch.randn(batch, n, k, device=device).to(weight_dtype).transpose(1, 2)
+    # Exercise column/row-major weights and strided channel scales.
+    if use_out:
+        weight = weight.contiguous()
+    row_scale = torch.rand(batch, 2 * m, 1, device=device)[:, ::2]
+    col_scale = torch.rand(batch, 1, 2 * n, device=device)[:, :, ::2]
+    out_dtype = torch.float16 if act_dtype == torch.float8_e5m2 else torch.bfloat16
+    out = (
+        torch.empty(batch, n, m, device=device, dtype=out_dtype).transpose(1, 2)
+        if use_out
+        else None
+    )
+    actual = flag_gems.bmm_w8a8_fp8(
+        activation,
+        weight,
+        row_scale,
+        col_scale,
+        block_size=(1, 1, k),
+        out_dtype=out_dtype,
+        out=out,
+    )
+    ref = (
+        torch.bmm(activation.cpu().float(), weight.cpu().float())
+        * row_scale.cpu()
+        * col_scale.cpu()
+    ).to(out_dtype)
+    if use_out:
+        assert actual is out
+    utils.gems_assert_close(actual.cpu(), ref, out_dtype, reduce_dim=k)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia"
+    or not flag_gems.bmm_w8a8_fp8.__module__.endswith("hopper.ops.bmm_w8a8_fp8"),
+    reason="requires registered Hopper channel-wise FP8 BMM backend",
+)
+@pytest.mark.parametrize(
+    "batch,m,n,k",
+    [
+        (1, 1024, 1024, 1024),
+        (1, 1028, 1024, 1024),
+        (1, 2048, 1024, 1024),
+        (1, 3076, 1024, 1024),
+        (2, 1025, 1024, 1024),
+        (2, 1028, 1024, 1024),
+        (1, 2048, 2112, 512),
+        (2, 2049, 2112, 512),
+    ],
+)
+def test_bmm_w8a8_fp8_channel_cooperative(batch, m, n, k):
+    torch.manual_seed(0)
+    device = flag_gems.device
+    activation = torch.randn(batch, m, k, device=device).to(torch.float8_e4m3fn)
+    weight = (
+        torch.randn(batch, n, k, device=device).to(torch.float8_e4m3fn).transpose(1, 2)
+    )
+    row_scale = torch.rand(batch, m, 1, device=device)
+    col_scale = torch.rand(batch, 1, n, device=device)
+    actual = flag_gems.bmm_w8a8_fp8(
+        activation,
+        weight,
+        row_scale,
+        col_scale,
+        block_size=(1, 1, k),
+        out_dtype=torch.bfloat16,
+    )
+    # Clone scale slices to preserve 16-byte alignment for cuBLASLt when M % 4 != 0.
+    ref = torch.stack(
+        [
+            torch._scaled_mm(
+                activation[idx],
+                weight[idx],
+                row_scale[idx].clone(),
+                col_scale[idx].clone(),
+                out_dtype=torch.bfloat16,
+            )
+            for idx in range(batch)
+        ]
+    )
+    utils.gems_assert_close(actual, ref, torch.bfloat16, reduce_dim=k)
