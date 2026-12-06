@@ -13,15 +13,25 @@
 # limitations under the License.
 #
 # KernelGen candidate integrated unchanged (p80 screening, original sha256
-# c0cab73fa9bfa51fe397df888e1d24e290b20ba205cdc00646ae134be785dfbc).
+# c0cab73fa9bfa51fe397df888e1d24e290b20ba205cdc00646ae134be785dfbc),
+# with the following review fixes applied on top of the original body:
+#   * host metadata checks now mirror the repository's generic validator
+#     (layout, strides, pinning, meta, index-width overflow);
+#   * batched coordinate decoding is general-rank and uses the correct
+#     innermost-first mixed-radix order (no 8-dimension truncation, no
+#     reversed modulo for non-uniform batch shapes);
+#   * the per-row ordering check is skipped when the compressed dimension is
+#     zero, matching ATen (whose compressed-index iterator is then empty), so a
+#     valid rows==0/nnz>0 description is not rejected; bounds are still checked.
 """Structural validator for a CSR (compressed sparse row) description.
 
 ``aten::_validate_sparse_csr_tensor_args`` validates the *description* of a CSR
 tensor and returns ``None``:
 
 * host metadata checks on ``crow_indices``, ``col_indices`` and ``values``
-  (tensor-ness, index dtype, device, per-batch contiguity, ranks and extents)
-  plus the requested ``size``;
+  (tensor-ness, layout, index dtype, device, per-batch contiguity, ranks and
+  extents, memory pinning and index-width overflow) plus the requested
+  ``size``;
 * the index *value* invariants, which only the data itself can answer.
 
 A metadata violation raises ``RuntimeError`` (``TypeError`` when an argument is
@@ -37,7 +47,9 @@ program per block of positions and no data-dependent loop anywhere:
    first offset 0, last offset ``nnz``; the same pass scatters the row starts
    into a scratch map;
 2. stored entries: ``0 <= col_indices < ncols`` and, for every entry that does
-   not start a row, a strictly larger column than its predecessor.
+   not start a row, a strictly larger column than its predecessor.  This
+   ordering check is disabled when there are no rows, because ATen then has no
+   compressed segment to order.
 
 Each pass writes only when an invariant is violated, into its own flag slot; the
 host reads the flags once, so a rejection is reported by the calling thread
@@ -47,6 +59,8 @@ The host pass reads only tensor metadata. The single allocation is the small
 scratch/flags block, no input is mutated and no tensor storage crosses the host
 boundary.
 """
+
+import operator
 
 import torch
 import triton
@@ -88,6 +102,7 @@ def _mark_body(
     foff,
     rows,
     nnz,
+    cols,
     off,
     BLOCK: tl.constexpr,
 ):
@@ -96,7 +111,7 @@ def _mark_body(
     mr = idx < rows
     start = tl.load(crow_ptr + coff + idx, mask=mr, other=0)
     stop = tl.load(crow_ptr + coff + idx + 1, mask=mr, other=0)
-    mono = tl.max(((start > stop) | (stop > nnz)).to(_I32))
+    mono = tl.max(((start > stop) | (stop > nnz) | (stop - start > cols)).to(_I32))
     head = tl.max(tl.where(idx == 0, (start != 0).to(_I32), 0))
     tail = tl.max(tl.where(idx == rows - 1, (stop != nnz).to(_I32), 0))
     # Mark every row start; clamped so a corrupt offset cannot write elsewhere.
@@ -120,6 +135,7 @@ def _col_body(
     nnz,
     cols,
     off,
+    CHECK_ORDER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Stored-entry invariants of one block: bounds and per-row ordering."""
@@ -131,7 +147,10 @@ def _col_body(
     prv = tl.load(col_ptr + poff + idx - 1, mask=mp, other=0)
     fall = (cur <= prv) & mp
     mark = tl.load(buf_ptr + moff + idx, mask=mc, other=0)
-    unordered = tl.max((fall & (mark == 0)).to(_I32))
+    if CHECK_ORDER:
+        unordered = tl.max((fall & (mark == 0)).to(_I32))
+    else:
+        unordered = 0
     if bounds != 0:
         tl.store(buf_ptr + foff + 3, 1)
     if unordered != 0:
@@ -144,11 +163,21 @@ def _mark_flat(
     buf_ptr,
     rows,
     nnz,
+    cols,
     foff,
     BLOCK: tl.constexpr,
 ):
     _mark_body(
-        crow_ptr, buf_ptr, 0, 0, foff, rows, nnz, tl.program_id(0) * BLOCK, BLOCK
+        crow_ptr,
+        buf_ptr,
+        0,
+        0,
+        foff,
+        rows,
+        nnz,
+        cols,
+        tl.program_id(0) * BLOCK,
+        BLOCK,
     )
 
 
@@ -159,9 +188,21 @@ def _col_flat(
     nnz,
     cols,
     foff,
+    CHECK_ORDER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    _col_body(col_ptr, buf_ptr, 0, 0, foff, nnz, cols, tl.program_id(0) * BLOCK, BLOCK)
+    _col_body(
+        col_ptr,
+        buf_ptr,
+        0,
+        0,
+        foff,
+        nnz,
+        cols,
+        tl.program_id(0) * BLOCK,
+        CHECK_ORDER,
+        BLOCK,
+    )
 
 
 @triton.jit
@@ -170,69 +211,31 @@ def _mark_batched(
     buf_ptr,
     rows,
     nnz,
+    cols,
     foff,
-    stride,
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
-    ct0,
-    ct1,
-    ct2,
-    ct3,
-    ct4,
-    ct5,
-    ct6,
-    ct7,
+    span,
+    BATCH_SHAPE: tl.constexpr,
+    BATCH_STRIDES: tl.constexpr,
     BLOCK: tl.constexpr,
-    BATCH: tl.constexpr,
 ):
     bidx = tl.program_id(1)
-    coff = 0
-    rem = bidx
-    if BATCH > 0:
-        i0 = rem % s0
-        coff += i0 * ct0
-        rem = rem // s0
-    if BATCH > 1:
-        i1 = rem % s1
-        coff += i1 * ct1
-        rem = rem // s1
-    if BATCH > 2:
-        i2 = rem % s2
-        coff += i2 * ct2
-        rem = rem // s2
-    if BATCH > 3:
-        i3 = rem % s3
-        coff += i3 * ct3
-        rem = rem // s3
-    if BATCH > 4:
-        i4 = rem % s4
-        coff += i4 * ct4
-        rem = rem // s4
-    if BATCH > 5:
-        i5 = rem % s5
-        coff += i5 * ct5
-        rem = rem // s5
-    if BATCH > 6:
-        i6 = rem % s6
-        coff += i6 * ct6
-        rem = rem // s6
-    if BATCH > 7:
-        i7 = rem % s7
-        coff += i7 * ct7
+    # Innermost-first mixed-radix decode of the flattened batch index.  Every
+    # batch dimension is consumed, for any rank.
+    coff = tl.full((), 0, tl.int64)
+    rem = bidx.to(tl.int64)
+    for d in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
+        coord = rem % BATCH_SHAPE[d]
+        rem = rem // BATCH_SHAPE[d]
+        coff += coord * BATCH_STRIDES[d]
     _mark_body(
         crow_ptr,
         buf_ptr,
         coff,
-        bidx * stride,
+        bidx.to(tl.int64) * span,
         foff,
         rows,
         nnz,
+        cols,
         tl.program_id(0) * BLOCK,
         BLOCK,
     )
@@ -245,223 +248,197 @@ def _col_batched(
     nnz,
     cols,
     foff,
-    stride,
-    s0,
-    s1,
-    s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
-    pt0,
-    pt1,
-    pt2,
-    pt3,
-    pt4,
-    pt5,
-    pt6,
-    pt7,
+    span,
+    BATCH_SHAPE: tl.constexpr,
+    BATCH_STRIDES: tl.constexpr,
+    CHECK_ORDER: tl.constexpr,
     BLOCK: tl.constexpr,
-    BATCH: tl.constexpr,
 ):
     bidx = tl.program_id(1)
-    poff = 0
-    rem = bidx
-    if BATCH > 0:
-        i0 = rem % s0
-        poff += i0 * pt0
-        rem = rem // s0
-    if BATCH > 1:
-        i1 = rem % s1
-        poff += i1 * pt1
-        rem = rem // s1
-    if BATCH > 2:
-        i2 = rem % s2
-        poff += i2 * pt2
-        rem = rem // s2
-    if BATCH > 3:
-        i3 = rem % s3
-        poff += i3 * pt3
-        rem = rem // s3
-    if BATCH > 4:
-        i4 = rem % s4
-        poff += i4 * pt4
-        rem = rem // s4
-    if BATCH > 5:
-        i5 = rem % s5
-        poff += i5 * pt5
-        rem = rem // s5
-    if BATCH > 6:
-        i6 = rem % s6
-        poff += i6 * pt6
-        rem = rem // s6
-    if BATCH > 7:
-        i7 = rem % s7
-        poff += i7 * pt7
+    poff = tl.full((), 0, tl.int64)
+    rem = bidx.to(tl.int64)
+    for d in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
+        coord = rem % BATCH_SHAPE[d]
+        rem = rem // BATCH_SHAPE[d]
+        poff += coord * BATCH_STRIDES[d]
     _col_body(
         col_ptr,
         buf_ptr,
         poff,
-        bidx * stride,
+        bidx.to(tl.int64) * span,
         foff,
         nnz,
         cols,
         tl.program_id(0) * BLOCK,
+        CHECK_ORDER,
         BLOCK,
     )
 
 
-_ONES = (1, 1, 1, 1, 1, 1, 1, 1)
-_ZEROS = (0, 0, 0, 0, 0, 0, 0, 0)
+def _flatten_batches(value, ndim):
+    """Flatten the leading ``ndim`` (batch) levels of a nested tolist()."""
+    if ndim == 0:
+        return [value]
+    flat = []
+    for item in value:
+        flat.extend(_flatten_batches(item, ndim - 1))
+    return flat
 
 
-def _host_value_check(crow_indices, col_indices, ncols, nnz, shape):
-    """Value invariants for non-CUDA operands, where the data is host resident."""
-    crow_rows = crow_indices.reshape(-1, shape[-1]).tolist()
-    col_rows = col_indices.reshape(-1, nnz).tolist() if nnz else [[] for _ in crow_rows]
+def _host_value_check(crow_indices, col_indices, ncols, nnz, batch_ndim):
+    """Value invariants for host-resident operands.
+
+    Mirrors ATen's CPU implementation: plain-index bounds are checked for every
+    stored entry; the compressed checks only exist when there is at least one
+    row (ATen's compressed-index iterator is empty for ``rows == 0``).
+    """
+    crow_rows = _flatten_batches(crow_indices.tolist(), batch_ndim)
+    col_rows = _flatten_batches(col_indices.tolist(), batch_ndim)
     for crow_row, col_row in zip(crow_rows, col_rows):
+        for col in col_row:
+            if col < 0 or col >= ncols:
+                raise RuntimeError(_E_BOUNDS)
+        if len(crow_row) == 1:
+            continue
         if crow_row[0] != 0:
             raise RuntimeError(_E_HEAD)
+        if crow_row[-1] != nnz:
+            raise RuntimeError(_E_TAIL)
         for row in range(len(crow_row) - 1):
             start = crow_row[row]
             end = crow_row[row + 1]
-            if start > end:
+            if start > end or end > nnz or end - start > ncols:
                 raise RuntimeError(_E_MONO)
-            if end > nnz:
-                raise RuntimeError(_E_TAIL)
             prev = -1
             for col in col_row[start:end]:
-                if col < 0 or col >= ncols:
-                    raise RuntimeError(_E_BOUNDS)
                 if col <= prev:
                     raise RuntimeError(_E_SORTED)
                 prev = col
-        if crow_row[-1] != nnz:
-            raise RuntimeError(_E_TAIL)
 
 
 def run(crow_indices, col_indices, values, size, check_pinning=None):
-    if not (
-        isinstance(crow_indices, _Tensor)
-        and isinstance(col_indices, _Tensor)
-        and isinstance(values, _Tensor)
+    for tensor, name in (
+        (crow_indices, "crow_indices"),
+        (col_indices, "col_indices"),
+        (values, "values"),
     ):
-        raise TypeError(
-            "run() expected crow_indices, col_indices and values to be Tensor"
+        if not isinstance(tensor, _Tensor):
+            raise TypeError(f"{name} must be a Tensor")
+        if tensor.layout != torch.strided:
+            raise RuntimeError(f"expected {name} to be a strided tensor")
+
+    batch_ndim = crow_indices.ndim - 1
+    dense_ndim = values.ndim - batch_ndim - 1
+    if batch_ndim < 0:
+        raise RuntimeError("crow_indices must have dimensionality >= 1")
+    if crow_indices.ndim != col_indices.ndim:
+        raise RuntimeError(
+            "crow_indices and col_indices dimensionalities must be equal but got "
+            f"{crow_indices.ndim} and {col_indices.ndim}, respectively"
+        )
+    if dense_ndim < 0:
+        raise RuntimeError(
+            "values must have dimensionality > sum of batch and block "
+            f"dimensionalities (={batch_ndim} + 0) but got {values.ndim}"
         )
 
-    # Index dtype: both index tensors must be Int or Long and share the dtype.
+    # Compressed indices must retain unit last stride; the plain indices check
+    # is skipped only when they have no elements (repository generic contract).
+    if col_indices.numel() != 0 and col_indices.stride(-1) != 1:
+        raise RuntimeError("expected col_indices to be a contiguous tensor per batch")
+    if crow_indices.stride(-1) != 1:
+        raise RuntimeError("expected crow_indices to be a contiguous tensor per batch")
+
+    size = tuple(operator.index(extent) for extent in size)
+    if len(size) != batch_ndim + 2 + dense_ndim:
+        raise RuntimeError(
+            "tensor dimensionality must be sum of batch, base, and dense "
+            f"dimensionalities (={batch_ndim} + 2 + {dense_ndim}) but got {len(size)}"
+        )
+
+    batch_shape = size[:batch_ndim]
+    if any(
+        tensor.shape[:batch_ndim] != batch_shape
+        for tensor in (crow_indices, col_indices, values)
+    ):
+        raise RuntimeError(
+            "all batch dimensions must be equal to tensor batch dimensions"
+        )
+
+    rows, cols = size[batch_ndim : batch_ndim + 2]
+    if rows < 0 or cols < 0:
+        raise RuntimeError(
+            "tensor shape must be nonnegative and divisible by the values blocksize"
+        )
+    nnz = values.shape[batch_ndim]
+    if crow_indices.shape[-1] != rows + 1:
+        raise RuntimeError(
+            "crow_indices.shape[-1] must be equal to the number of rows + 1 "
+            f"(={rows + 1}), but got {crow_indices.shape[-1]}"
+        )
+    if col_indices.shape[-1] != nnz:
+        raise RuntimeError(
+            "col_indices.shape[-1] must be equal to nnz "
+            f"(={nnz}) as defined by values.shape[{batch_ndim}], but got "
+            f"{col_indices.shape[-1]}"
+        )
+
     cdtype = crow_indices.dtype
-    if cdtype is not col_indices.dtype:
+    if cdtype != col_indices.dtype:
         raise RuntimeError(
             "crow_indices and col_indices must have the same dtype, but got "
             f"{cdtype} and {col_indices.dtype}, respectively"
         )
-    if cdtype is not _INT64 and cdtype is not _INT32:
+    if cdtype not in (_INT32, _INT64):
         raise RuntimeError(
             f"crow_indices and col_indices dtype must be Int or Long, but got {cdtype}"
         )
 
-    # Every operand must live on the same device.
     cdev = crow_indices.device
-    vdev = values.device
-    if cdev != vdev:
+    if cdev != values.device:
         raise RuntimeError(
-            f"device of crow_indices (={cdev}) must match device of values (={vdev})"
+            f"device of crow_indices (={cdev}) must match device of values "
+            f"(={values.device})"
         )
-    pdev = col_indices.device
-    if cdev != pdev:
+    if cdev != col_indices.device:
         raise RuntimeError(
-            f"device of crow_indices (={cdev}) must match device of col_indices (={pdev})"
-        )
-
-    # Index tensors must be contiguous per batch: every per-batch slice of the
-    # trailing (sparse) dimension is dense.  ``values`` layout is unconstrained.
-    if not crow_indices.is_contiguous() and crow_indices.stride(-1) != 1:
-        raise RuntimeError("expected crow_indices to be a contiguous tensor per batch")
-    if not col_indices.is_contiguous() and col_indices.stride(-1) != 1:
-        raise RuntimeError("expected col_indices to be a contiguous tensor per batch")
-
-    cshape = crow_indices.shape
-    ndim = len(cshape)
-    if ndim < 1:
-        raise RuntimeError(f"crow_indices must have dimensionality >= 1 but got {ndim}")
-    pshape = col_indices.shape
-    pndim = len(pshape)
-    if pndim != ndim:
-        raise RuntimeError(
-            "crow_indices and col_indices dimensionalities must be equal but got "
-            f"{ndim} and {pndim}, respectively"
+            f"device of crow_indices (={cdev}) must match device of col_indices "
+            f"(={col_indices.device})"
         )
 
-    vshape = values.shape
-    vdim = len(vshape)
-    batch_ndim = ndim - 1
-    dense_ndim = vdim - batch_ndim - 1
-    if dense_ndim < 1:
-        if vdim <= batch_ndim:
-            raise RuntimeError(
-                "values must have dimensionality > sum of batch and block "
-                f"dimensionalities (={batch_ndim} + 0) but got {vdim}"
-            )
-        dense_ndim = 0
-    elif vdim <= batch_ndim + dense_ndim:
-        raise RuntimeError(
-            "values must have dimensionality > sum of batch and block "
-            f"dimensionalities (={batch_ndim} + {dense_ndim}) but got {vdim}"
-        )
-
-    size_rank = len(size)
-    if size_rank != batch_ndim + 2 + dense_ndim:
-        raise RuntimeError(
-            "tensor dimensionality must be sum of batch, base, and dense "
-            f"dimensionalities (={batch_ndim} + 2 + {dense_ndim}) but got {size_rank}"
-        )
-
-    rows = size[batch_ndim]
-    if cshape[-1] != rows + 1:
-        raise RuntimeError(
-            "crow_indices.shape[-1] must be equal to the number of rows + 1 "
-            f"(={rows + 1}), but got {cshape[-1]}"
-        )
-
-    nnz = vshape[batch_ndim]
-    if pshape[-1] != nnz:
-        raise RuntimeError(
-            "col_indices.shape[-1] must be equal to nnz "
-            f"(={nnz}) as defined by values.shape[{batch_ndim}], but got {pshape[-1]}"
-        )
-
-    if batch_ndim:
-        cbatch = cshape[:batch_ndim]
+    if check_pinning is not False:
         if (
-            cbatch != pshape[:batch_ndim]
-            or cbatch != vshape[:batch_ndim]
-            or cbatch != tuple(size[:batch_ndim])
+            crow_indices.is_pinned() != col_indices.is_pinned()
+            or crow_indices.is_pinned() != values.is_pinned()
         ):
             raise RuntimeError(
-                "all batch dimensions of crow_indices "
-                f"(={list(cbatch)}), col_indices (={list(pshape[:batch_ndim])}), "
-                f"and values (={list(vshape[:batch_ndim])}) must be equal to "
-                f"tensor batch dimensions (={list(size[:batch_ndim])})"
+                "memory pinning of indices must match memory pinning of values"
             )
 
-    if dense_ndim and vshape[batch_ndim + 1 :] != tuple(size[batch_ndim + 2 :]):
-        raise RuntimeError(
-            "values.shape must match the dense dimensions of size: "
-            f"{list(vshape[batch_ndim + 1 :])} vs {list(size[batch_ndim + 2 :])}"
-        )
+    if crow_indices.is_meta:
+        if nnz:
+            raise RuntimeError("expected nnz to be 0 for sparse csr meta tensor")
+        return None
+
+    # Catch overflow before the index values are interpreted in index dtype.
+    limit = torch.iinfo(cdtype)
+    for name, value in (
+        ("plain dimension", cols),
+        ("compressed dimension", rows),
+        ("nnz", nnz),
+    ):
+        if not limit.min <= value <= limit.max:
+            raise RuntimeError(f"{limit.bits}-bit integer overflow in {name} = {value}")
 
     # --- index value invariants
-    ncols = size[batch_ndim + 1]
+    ncols = cols
     if cdev.type != "cuda":
-        _host_value_check(crow_indices, col_indices, ncols, nnz, cshape)
+        _host_value_check(crow_indices, col_indices, ncols, nnz, batch_ndim)
         return None
 
     nb = 1
     if batch_ndim:
-        for extent in cshape[:batch_ndim]:
+        for extent in batch_shape:
             nb *= extent
         if not nb:
             return None
@@ -472,36 +449,22 @@ def run(crow_indices, col_indices, values, size, check_pinning=None):
     col_blocks = (nnz + _BLOCK - 1) // _BLOCK
     if col_blocks < 1:
         col_blocks = 1
+    check_order = rows > 0
 
     if batch_ndim:
-        bshape = tuple(cshape[:batch_ndim]) + _ONES[0 : 8 - batch_ndim]
-        cstride = crow_indices.stride()[:batch_ndim] + _ZEROS[0 : 8 - batch_ndim]
-        pstride = col_indices.stride()[:batch_ndim] + _ZEROS[0 : 8 - batch_ndim]
+        cstride = tuple(crow_indices.stride()[:batch_ndim])
+        pstride = tuple(col_indices.stride()[:batch_ndim])
         _mark_batched[(mark_blocks, nb)](
             crow_indices,
             buf,
             rows,
             nnz,
+            ncols,
             foff,
             span,
-            bshape[0],
-            bshape[1],
-            bshape[2],
-            bshape[3],
-            bshape[4],
-            bshape[5],
-            bshape[6],
-            bshape[7],
-            cstride[0],
-            cstride[1],
-            cstride[2],
-            cstride[3],
-            cstride[4],
-            cstride[5],
-            cstride[6],
-            cstride[7],
+            BATCH_SHAPE=batch_shape,
+            BATCH_STRIDES=cstride,
             BLOCK=_BLOCK,
-            BATCH=batch_ndim,
             num_warps=1,
         )
         _col_batched[(col_blocks, nb)](
@@ -511,24 +474,10 @@ def run(crow_indices, col_indices, values, size, check_pinning=None):
             ncols,
             foff,
             span,
-            bshape[0],
-            bshape[1],
-            bshape[2],
-            bshape[3],
-            bshape[4],
-            bshape[5],
-            bshape[6],
-            bshape[7],
-            pstride[0],
-            pstride[1],
-            pstride[2],
-            pstride[3],
-            pstride[4],
-            pstride[5],
-            pstride[6],
-            pstride[7],
+            BATCH_SHAPE=batch_shape,
+            BATCH_STRIDES=pstride,
+            CHECK_ORDER=check_order,
             BLOCK=_BLOCK,
-            BATCH=batch_ndim,
             num_warps=1,
         )
     else:
@@ -537,6 +486,7 @@ def run(crow_indices, col_indices, values, size, check_pinning=None):
             buf,
             rows,
             nnz,
+            ncols,
             foff,
             BLOCK=_BLOCK,
             num_warps=1,
@@ -547,6 +497,7 @@ def run(crow_indices, col_indices, values, size, check_pinning=None):
             nnz,
             ncols,
             foff,
+            CHECK_ORDER=check_order,
             BLOCK=_BLOCK,
             num_warps=1,
         )
