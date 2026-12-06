@@ -23,8 +23,9 @@ Dispatch:
   * heterogeneous numels are grouped by numel so that each launch has exactly one
     size scalar (one mask).
 
-The elementwise selection is the minimal form that is bit-identical to this
-backend's torch.maximum: (x < y) ? y : x.
+The elementwise selection uses ``tl.maximum``, the same op as the shared
+generic executor, so fast-path numeric semantics (including NaN and signed
+zero) match the existing FlagGems implementation.
 """
 
 import logging
@@ -52,7 +53,7 @@ def _one(a, b, n, idx, MASKED: tl.constexpr):
     else:
         x = tl.load(a + idx)
         y = tl.load(b + idx)
-    r = tl.where(x < y, y, x)
+    r = tl.maximum(x, y)
     if MASKED:
         tl.store(a + idx, r, mask=m)
     else:
@@ -166,7 +167,7 @@ def _pair_full(a, b, BLOCK: tl.constexpr):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     x = tl.load(a + idx)
     y = tl.load(b + idx)
-    r = tl.where(x < y, y, x)
+    r = tl.maximum(x, y)
     tl.store(a + idx, r)
 
 
@@ -176,7 +177,7 @@ def _pair_masked(a, b, n, BLOCK: tl.constexpr):
     m = idx < n
     x = tl.load(a + idx, mask=m)
     y = tl.load(b + idx, mask=m)
-    r = tl.where(x < y, y, x)
+    r = tl.maximum(x, y)
     tl.store(a + idx, r, mask=m)
 
 
@@ -185,7 +186,7 @@ def _pair_kernel_scalar(a, val, n, BLOCK: tl.constexpr):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     m = idx < n
     x = tl.load(a + idx, mask=m)
-    r = tl.where(x < val, val, x)
+    r = tl.maximum(x, val)
     tl.store(a + idx, r, mask=m)
 
 
