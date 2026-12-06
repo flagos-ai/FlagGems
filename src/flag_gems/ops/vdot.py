@@ -300,7 +300,7 @@ def vdot(input: Tensor, other: Tensor):
         num_blocks = triton.cdiv(n_elements, block_size)
         grid_size = min(num_blocks, 1024)
 
-        grid = (num_blocks,)
+        grid = (grid_size,)
         partial_sums = torch.empty(grid_size, dtype=torch.float32, device=inp.device)
         dot_kernel[grid](
             inp,
@@ -316,7 +316,7 @@ def vdot(input: Tensor, other: Tensor):
         reduce_kernel[(1,)](
             partial_sums,
             output,
-            num_blocks,
+            grid_size,
             BLOCK_SIZE=reduce_bs,
         )
         return output
