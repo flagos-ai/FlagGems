@@ -283,16 +283,14 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
     if len(dim) == 1:
         dim = dim[0]
-        N = inp.shape[dim]
-        M = reduce(lambda x, y: x * y, shape[:dim], 1)
-        inp = inp.contiguous()
-        K = inp.numel() // M // N
+        N = shape[dim]
+        M = math.prod(shape[:dim]) if dim > 0 else 1
+        if not inp.is_contiguous():
+            inp = inp.contiguous()
+        K = inp.numel() // (M * N)
         shape[dim] = 1
         _out_provided = out is not None
         if _out_provided:
-            # Resize out to the expected output shape, matching native PyTorch
-            # sum.out behavior. The caller (e.g. logsumexp) may pass a
-            # zero-size placeholder that needs to be resized before use.
             if keepdim:
                 out.resize_(shape)
             else:
@@ -302,7 +300,10 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
 
         with torch_device_fn.device(inp.device):
             if K > 1:
-                grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
+                if K <= 16:
+                    grid = (M, 1, 1)
+                else:
+                    grid = lambda meta: (M, (K + meta["TILE_K"] - 1) // meta["TILE_K"], 1)
                 sum_dim_kernel_non_inner[grid](
                     out,
                     inp,
@@ -311,8 +312,7 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                     K,
                 )
             else:
-                grid = (M, 1, 1)
-                sum_dim_kernel_inner[grid](
+                sum_dim_kernel_inner[(M, 1, 1)](
                     out,
                     inp,
                     M,
