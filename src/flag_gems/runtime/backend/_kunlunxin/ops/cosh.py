@@ -32,7 +32,9 @@
 #   A raw-Triton flat kernel (contiguous self+out) plus an 8-D-decoded strided
 #   kernel, evaluating libdevice cosh.  Tile selection is numel-only.  This is
 #   the only path for aten::cosh.out; cosh / cosh_ keep the tuned
-#   pointwise_dynamic kernel above.
+#   pointwise_dynamic kernel above.  Calls the fast kernels cannot represent
+#   (non-floating input without an out dtype, mismatched out shape, or more than
+#   8 joint dims) fall back to the same tuned pointwise_dynamic kernel.
 import logging
 
 import torch
@@ -225,7 +227,9 @@ def _collapse_pair(shape, xs, os):
     if not merged:
         merged = [(1, 0, 0)]
     if len(merged) > _MAX_DIMS:
-        raise RuntimeError("cosh_out: unsupported tensor rank for strided path")
+        # More than _MAX_DIMS joint dims cannot be passed to the strided kernel;
+        # the caller falls back to the tuned pointwise_dynamic implementation.
+        return None
     pad = _MAX_DIMS - len(merged)
     sizes = [1] * pad + [m[0] for m in merged]
     xst = [0] * pad + [m[1] for m in merged]
@@ -255,6 +259,12 @@ def _cosh_out_run(self, out):
         raise RuntimeError("cosh_out: out and self element counts differ")
     if n == 0:
         return out
+    if out.shape != self.shape:
+        # A mismatched (non-broadcast) out shape is not a contract of the fast
+        # kernels; defer to the tuned pointwise_dynamic implementation, which
+        # keeps the pre-existing shape/stride validation behavior.
+        cosh_func(self, out0=out)
+        return out
     acc64 = self.dtype == torch.float64
     long_idx = n > 2147483647
     block = _pick_block(n)
@@ -271,7 +281,13 @@ def _cosh_out_run(self, out):
             num_warps=_NUM_WARPS,
         )
         return out
-    sizes, xst, ost = _collapse_pair(self.shape, self.stride(), out.stride())
+    collapsed = _collapse_pair(self.shape, self.stride(), out.stride())
+    if collapsed is None:
+        # Joint dims exceed the _MAX_DIMS constexpr slots; use the tuned
+        # pointwise_dynamic kernel (the pre-existing master implementation).
+        cosh_func(self, out0=out)
+        return out
+    sizes, xst, ost = collapsed
     _cosh_strided_kernel[grid](
         self,
         out,
@@ -310,5 +326,9 @@ def _cosh_out_run(self, out):
 def cosh_out(x, *, out=None):
     logger.debug("GEMS_KUNLUNXIN COSH_OUT")
     if out is None:
+        if not x.is_floating_point():
+            # Preserve the pre-existing INT_TO_FLOAT promotion when no out
+            # tensor fixes the result dtype.
+            return cosh_func(x)
         out = torch.empty_like(x)
     return _cosh_out_run(x, out)
