@@ -1230,8 +1230,41 @@ def mul_complex_broadcast_func(a, b, out=None):
     )
 
 
+@triton.jit(do_not_specialize=["n_elements"])
+def mul_short_contiguous_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = idx < n_elements
+    x = tl.load(x_ptr + idx, valid)
+    y = tl.load(y_ptr + idx, valid)
+    tl.store(out_ptr + idx, x * y, valid)
+
+
 def mul(A, B, *, out=None):
     logger.debug("GEMS_ASCEND MUL")
+    if (
+        out is None
+        and type(A) is torch.Tensor
+        and type(B) is torch.Tensor
+        and A.dtype == B.dtype == torch.float32
+        and A.ndim == 1
+        and A.shape == B.shape
+        and 0 < A.numel() <= 4096
+        and A.device.type == _DEVICE_NAME
+        and A.device == B.device
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and not (A.requires_grad or B.requires_grad or A.is_neg() or B.is_neg())
+    ):
+        # This small vector does not need broadcast handling or runtime tuning.
+        result = torch.empty_like(A)
+        n_elements = A.numel()
+        block = 1024
+        launch_grid = (triton.cdiv(n_elements, block),)
+        with torch_device_fn.device(A.device):
+            mul_short_contiguous_kernel[launch_grid](
+                A, B, result, n_elements, block, num_warps=4, num_stages=1
+            )
+        return result
     if isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor):
         if (
             (isinstance(A, torch.Tensor) and A.is_complex())
