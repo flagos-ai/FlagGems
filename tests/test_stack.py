@@ -148,7 +148,10 @@ def test__stack_complex(shape, dim, dtype):
         inp = [torch.randn(s, dtype=dtype, device=flag_gems.device) for s in shape]
 
     ref_inp = [utils.to_reference(_) for _ in inp]
-    ref_out = _private_stack_reference(ref_inp, dim)
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_out = _private_stack_reference([x.cpu() for x in ref_inp], dim)
+    else:
+        ref_out = _private_stack_reference(ref_inp, dim)
 
     expected_device, expected_dtype = inp[0].device, inp[0].dtype
     expected_shape = list(inp[0].shape)
