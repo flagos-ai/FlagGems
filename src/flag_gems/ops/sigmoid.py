@@ -20,25 +20,32 @@ import triton.language as tl
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
+exp = tl_extra_shim.exp
 exp2 = tl_extra_shim.exp2
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sigmoid_forward(x):
-    # log2e: tl.constexpr = math.log2(math.e)
-    # triton 3.0.0 disallow calling non-jitted function inside jitted function, even if it is in
-    # the rhs of an assignment to a constexpr, so we use numeric literal instead to work around this.
-    log2e: tl.constexpr = 1.4426950408889634
-    return 1 / (1 + exp2(-x.to(tl.float32) * log2e))
+    if tl.constexpr(x.dtype == tl.float64):
+        denominator = 1.0 + exp(-x)
+    else:
+        # log2(e), written as a literal for older Triton versions.
+        log2e: tl.constexpr = 1.4426950408889634
+        denominator = 1 + exp2(-x.to(tl.float32) * log2e)
+    return 1 / denominator
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sigmoid_backward_kernel(dy, y):
-    y_f32 = y.to(tl.float32)
-    dy_f32 = dy.to(tl.float32)
-    return dy_f32 * (1.0 - y_f32) * y_f32
+    if dy.dtype == tl.float64 or y.dtype == tl.float64:
+        compute_dtype = tl.float64
+    else:
+        compute_dtype = tl.float32
+    y = y.to(compute_dtype)
+    dy = dy.to(compute_dtype)
+    return dy * (1.0 - y) * y
 
 
 def sigmoid(self):

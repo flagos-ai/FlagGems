@@ -60,3 +60,41 @@ def test_sigmoid_backward(shape, dtype):
     res_in_grad = flag_gems.sigmoid_backward(res_grad, res_out)
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.sigmoid
+@pytest.mark.sigmoid_
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("nvidia", "mthreads"),
+    reason="Exercises the common FP64 kernel on CUDA and MUSA",
+)
+@pytest.mark.parametrize("name", ["sigmoid", "sigmoid_"])
+def test_sigmoid_fp64(name):
+    x = torch.tensor(
+        [1.0, 1.0 + 2**-30, -1.3, -float("inf"), float("inf"), float("nan")],
+        dtype=torch.float64,
+    )
+    expected = torch.sigmoid(x)
+    inp = x.to(flag_gems.device)
+    actual = getattr(flag_gems, name)(inp)
+    if name == "sigmoid_":
+        assert actual is inp
+    assert actual[0].item() != actual[1].item()
+    torch.testing.assert_close(
+        actual.cpu(), expected, rtol=1e-15, atol=0, equal_nan=True
+    )
+
+
+@pytest.mark.sigmoid_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("nvidia", "mthreads"),
+    reason="Exercises the common FP64 kernel on CUDA and MUSA",
+)
+def test_sigmoid_backward_fp64():
+    output = torch.tensor([0.25, 0.25 + 2**-35, 0.65 + 2**-33], dtype=torch.float64)
+    grad = torch.tensor([0.9, 0.9 + 2**-34, -0.7 + 2**-32], dtype=torch.float64)
+    expected = torch.ops.aten.sigmoid_backward.default(grad, output)
+    actual = flag_gems.sigmoid_backward(
+        grad.to(flag_gems.device), output.to(flag_gems.device)
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-15, atol=0)
