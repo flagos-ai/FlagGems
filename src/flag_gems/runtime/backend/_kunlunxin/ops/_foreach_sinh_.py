@@ -46,22 +46,20 @@ _OVERLAP_MSG = (
 
 @triton.jit
 def _sinh_f32(x):
-    """sinh(x) in fp32, finite over the whole fp32-representable range.
+    """sinh(x) in fp32 over the whole representable range, from two exps.
 
-    For moderate ``|x|`` the two exponentials are both finite and accurate:
-    ``0.5 * (exp(x) - exp(-x))``.  Computing ``1/exp(x)`` instead is not
-    equivalent on this target: ``exp(-88)`` is subnormal and the reciprocal
-    overflows (or is flushed), while sinh(-88) is a finite -8.26e37.
+    ``0.5*exp(x)`` and ``0.5*exp(-x)`` are exactly ``exp(x - ln2)`` and
+    ``exp(-x - ln2)``; computing them in that pre-halved form keeps a finite
+    result for |x| up to ~89.4, where plain ``exp(|x|)`` would overflow before
+    the halving.  Both exponentials are finite or underflow to zero on the
+    other side, so no branch or magnitude test is needed.
 
-    For ``|x| > 20`` the ``exp(-|x|)`` tail is below fp32 resolution and
-    ``exp(|x|)`` itself overflows above |x| ~ 88 even though sinh is still
-    representable up to ~89.4.  ``exp(|x| - ln2)`` is exactly the half-sized
-    magnitude and only overflows where sinh does.
+    Computing ``1/exp(x)`` instead is not equivalent on this target: for
+    x = -88, ``exp(x)`` is subnormal and its reciprocal becomes ``-inf`` while
+    sinh(-88) is the finite -8.26e37.  The small-|x| cancellation here is the
+    same one the repository's ``sinh_kernel`` has.
     """
-    ax = tl.abs(x)
-    small = (tl.exp(x) - tl.exp(-x)) * 0.5
-    large = tl.exp(ax - 0.6931471805599453)
-    return tl.where(ax > 20.0, tl.where(x < 0.0, -large, large), small)
+    return tl.exp(x - 0.6931471805599453) - tl.exp(-x - 0.6931471805599453)
 
 
 @triton.jit
