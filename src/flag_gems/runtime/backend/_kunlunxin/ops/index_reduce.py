@@ -348,6 +348,51 @@ _IDENTITY = {
 
 
 @triton.jit
+def _index_range_kernel(
+    idx_ptr,
+    err_ptr,
+    N,
+    K,
+    idx_ss,
+    BLOCK: tl.constexpr,
+):
+    """Set ``err_ptr`` when any index entry is outside [-K, K).
+
+    ATen raises ``IndexError: index out of range in self`` for such entries.
+    The candidate scatter masks them instead, which would silently drop source
+    contributions, so the range is checked before any mutation.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N
+    kv = tl.load(idx_ptr + offs.to(tl.int64) * idx_ss, mask=mask, other=0).to(tl.int64)
+    bad = mask & ((kv < 0) | (kv >= K))
+    n_bad = tl.sum(bad.to(tl.int32), axis=0)
+    if n_bad > 0:
+        tl.store(err_ptr, 1)
+
+
+def _check_index_range(index, K):
+    n = index.numel()
+    if n == 0:
+        return
+    err = torch.zeros(1, dtype=torch.int32, device=index.device)
+    block = 256
+    with torch_device_fn.device(index.device):
+        _index_range_kernel[(triton.cdiv(n, block),)](
+            index,
+            err,
+            n,
+            K,
+            index.stride(0),
+            BLOCK=block,
+            num_warps=1,
+        )
+    if int(err.item()) != 0:
+        raise IndexError("index out of range in self")
+
+
+@triton.jit
 def _flags_kernel(
     idx_ptr,
     first_ptr,
@@ -560,46 +605,19 @@ def _collapse(shape, strides, d):
     return so, si
 
 
-def _norm_dim(dim, nd):
-    if dim < -nd or dim >= nd:
-        raise IndexError(
-            "index_reduce_(): Dimension out of range (expected to be in range of "
-            f"[-{nd}, {nd - 1}], but got {dim})"
-        )
-    return dim % nd
-
-
-def _validate_candidate(self, index, source, d):
-    if self.dim() == 0:
-        raise RuntimeError(
-            "index_reduce_(): Expected self to have non-zero dimensionality"
-        )
-    if not self.is_floating_point():
-        raise RuntimeError("index_reduce_(): Expected self to be floating point")
-    if index.dim() != 1:
-        raise RuntimeError("index_reduce_(): Expected index to be a vector")
-    if index.dtype not in (torch.int32, torch.int64):
-        raise RuntimeError("index_reduce_(): Expected dtype int32/int64 for index")
-    if source.dim() != self.dim():
-        raise RuntimeError(
-            "index_reduce_(): Expected self and source to have the same number of "
-            "dimensions"
-        )
-    if source.dtype != self.dtype:
-        raise RuntimeError(
-            "index_reduce_(): Expected self and source to have the same dtype"
-        )
-    if index.numel() != source.size(d):
-        raise RuntimeError(
-            "index_reduce_(): The dimth dimension of source must have the same size "
-            "as the length of index"
-        )
-    for j in range(self.dim()):
-        if j != d and source.size(j) != self.size(j):
-            raise RuntimeError(
-                "index_reduce_(): source.size(d) == self.size(d) for all dimensions "
-                "d != dim"
-            )
+def _run_inplace_legacy(self, d, index, source, reduce, include_self):
+    """Existing FlagGems implementation for cases the tiled candidate cannot
+    represent faithfully: fp64 (its carry buffers are fp32 and would downcast)
+    and non-collapsible layouts.  This is the exact sequence the previous
+    in-place path used."""
+    if index.numel() == 0:
+        return self
+    inp_c = self.contiguous()
+    source_c = source.contiguous()
+    index_c = index.contiguous()
+    result = _compute(inp_c, d, index_c, source_c, reduce, include_self)
+    self.copy_(result)
+    return self
 
 
 def _pick_block(rest):
@@ -620,15 +638,16 @@ def _pick_block(rest):
 
 
 def _run_inplace_candidate(self, dim, index, source, reduce, include_self=True):
-    mode = _REDUCE_MAP.get(reduce)
-    if mode is None:
-        raise RuntimeError(
-            "index_reduce(): Expected reduce to be one of prod, mean, amax or amin "
-            f"but got {reduce}."
-        )
+    # Keep the original FlagGems validation contract (assertions and messages)
+    # instead of the candidate's separate RuntimeError checks.
+    _validate_args(self, dim, index, source, reduce)
+    mode = _REDUCE_MAP[reduce]
     nd = self.dim()
-    d = _norm_dim(dim, nd)
-    _validate_candidate(self, index, source, d)
+    d = dim % nd
+    _check_index_range(index, self.shape[d])
+
+    if self.dtype == torch.float64:
+        return _run_inplace_legacy(self, d, index, source, reduce, include_self)
 
     shape = self.shape
     K = shape[d]
@@ -644,7 +663,7 @@ def _run_inplace_candidate(self, dim, index, source, reduce, include_self=True):
     cs = _collapse(shape, self.stride(), d)
     ct = _collapse(source.shape, source.stride(), d)
     if cs is None or ct is None:
-        raise RuntimeError("index_reduce_(): unsupported non-collapsible tensor layout")
+        return _run_inplace_legacy(self, d, index, source, reduce, include_self)
     so_s, si_s = cs
     so_t, si_t = ct
     sk_s = self.stride(d)
