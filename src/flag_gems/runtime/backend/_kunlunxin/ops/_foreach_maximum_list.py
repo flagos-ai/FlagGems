@@ -385,6 +385,9 @@ def _fused_uniform(self, other, out, start, count):
 
 
 def run(self, other):
+    if len(self) == 0:
+        # Same precondition and wording as ATen / the generic executor.
+        raise RuntimeError("Tensor list must have at least one tensor.")
     if len(self) != len(other):
         # Match ATen's ``.List`` contract instead of failing with an
         # IndexError from the pairing loop.
