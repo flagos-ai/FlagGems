@@ -22,10 +22,13 @@ dominant cost.  This override fuses up to 16 tensors into a single unmasked
 arguments by ``tl.program_id(1)``.
 
 The kernel body is the generation-166 candidate.  Everything it cannot express
--- non-float dtypes, non-contiguous or mismatched lists, more than 16 tensors,
-zero-element tensors -- falls back to the shared ``apply_unary("frac", ...)``
-executor, so ATen's dtype rejection, overlap rejection and strided staging
-semantics are unchanged.
+-- fp64/other dtypes, non-contiguous or mismatched lists, more than 16 tensors,
+zero-element tensors, element counts beyond int32 flat indexing -- falls back
+to the shared ``apply_unary("frac", ...)`` executor, so ATen's dtype rejection,
+overlap rejection and strided staging semantics are unchanged.  The fp64
+exclusion follows the sibling direct-pointer overrides: fp64 device tensors
+silently degrade to fp32 on this backend, so a fused fp64 write would not
+preserve ATen's dtype contract.
 """
 
 import logging
@@ -35,11 +38,22 @@ import triton
 import triton.language as tl
 from flag_gems.utils.foreach import check_tensor_list
 
-from ._foreach_unary import FLOAT_ONLY, apply_unary
+from ._foreach_unary import apply_unary
 
 logger = logging.getLogger(__name__)
 
 _MAX_FUSED = 16
+
+# The kernel indexes with Triton's default int32 program ids and element
+# offsets, so a tensor that could push ``tile * BLOCK + arange`` past INT32_MAX
+# goes back to the shared executor.  ``_pick_block`` never returns more than
+# 16384, hence the margin.
+_MAX_FLAT_ELEMS = 2**31 - 1 - 16384
+
+# The sibling direct-pointer overrides (_foreach_direct / _foreach_floor_)
+# restrict to these dtypes.  fp64 device tensors silently degrade to fp32 on
+# this backend, so fusing an fp64 write would not preserve the ATen contract.
+_FAST_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 @triton.jit
@@ -133,10 +147,10 @@ def _fused_ok(tensors):
     if not 1 <= len(tensors) <= _MAX_FUSED:
         return False
     first = tensors[0]
-    if first.dtype not in FLOAT_ONLY or not first.is_cuda:
+    if first.dtype not in _FAST_DTYPES or not first.is_cuda:
         return False
     n = first.numel()
-    if n == 0:
+    if n == 0 or n > _MAX_FLAT_ELEMS:
         return False
     dtype = first.dtype
     device = first.device
