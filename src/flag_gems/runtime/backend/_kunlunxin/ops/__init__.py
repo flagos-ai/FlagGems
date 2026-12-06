@@ -525,6 +525,7 @@ from .fmax import fmax, fmax_out
 from .fmin import fmin, fmin_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .foreach_acos import _foreach_acos, _foreach_acos_  # noqa: F401
+from .foreach_clamp_max_list_ import _foreach_clamp_max__List  # noqa: F401
 from .foreach_div import (  # noqa: F401
     _foreach_div__List,
     _foreach_div__Tensor,
