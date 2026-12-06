@@ -1,29 +1,23 @@
 # Kunlunxin (XPU) in-place foreach-sinh override, registered by exporting
 # _foreach_sinh_ from _kunlunxin/ops/__init__.py (SpecOpRegistrar).
 #
-# Formal integration of the frozen generation candidate
+# Integrated from the frozen generation candidate
 #   sha256 63d7911a4df80b01885b35e7c307dee0091c4ca50838eed12ad912ba3a4d761c
-# Master's generic _foreach_sinh_ routes sinh_kernel through the shared
-# foreach executor; the vendor single-tensor sinh.py override is not used by
-# the foreach path.  The candidate keeps a fused multi-tensor launch and an
-# exp-reciprocal fp32 body.
-#
-# Candidate kernel/helper bodies are unchanged.  The wrapper and logger are
-# the only additions (the logger is required by the master registration
-# liveness test; the wrapper restores the ATen ``-> ()`` list contract).
-#
-# SCREENING NOTE (not repaired here): _collapse_runs merges a run when
-# runs[-1][1] == step*size instead of step == inner_size*inner_step, so an
-# ordinary non-square transposed view (e.g. (2,3).t()) computes unmasked
-# out-of-storage offsets.  Master tests do not exercise sinh's strided path;
-# the diagnostic evidence for this defect is recorded separately.
+# whose fused multi-tensor launch and flat/strided kernels are kept.  The
+# screening run found two correctness defects in that frozen body, repaired
+# here: ``_collapse_runs`` merged incompatible dimensions (an ordinary
+# transposed view produced out-of-storage offsets), and the reciprocal
+# exponential form overflowed for large negative fp32 inputs.  The fused path
+# now also refuses aliased storages, and layouts beyond the eight-run strided
+# kernel are staged through a dense copy instead of raising.
 """In-place foreach sinh on a list of tensors (Triton).
 
-Contract reproduced (from the bound FlagGems definition and its pytest):
+Contract reproduced from the bound FlagGems definition and its pytest:
   * every list element is mutated in place, keeping dtype / shape / strides /
-    storage;
-  * the call returns ``None``;
-  * a non-floating (e.g. int32) element and an empty list raise ``RuntimeError``.
+    storage; the call returns ``None``;
+  * a non-floating (e.g. int32) element and an empty list raise ``RuntimeError``;
+  * an internally overlapping view (``expand``) raises like ATen;
+  * aliased/repeated list elements are applied sequentially, in list order.
 """
 
 import logging
@@ -31,6 +25,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.utils.foreach import has_internal_overlap, is_flat_addressable
 
 _BLOCK = 32768
 _NUM_WARPS = 32
@@ -41,18 +37,31 @@ _FUSE_MAX_TENSORS = 16
 
 _FLOAT_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 
+_OVERLAP_MSG = (
+    "unsupported operation: more than one element of the written-to tensor "
+    "refers to a single memory location. Please clone() the tensor before "
+    "performing the operation."
+)
+
 
 @triton.jit
 def _sinh_f32(x):
-    """sinh via one exponential plus a reciprocal: 0.5*(t - 1/t), t = exp(x).
+    """sinh(x) in fp32, finite over the whole fp32-representable range.
 
-    Debug-verified against an fp64 reference on this target: max relative error
-    3.1e-7 in fp32 / 5.1e-7 when fed fp16 inputs, i.e. the same ULP class as the
-    two-exponential form and far inside the pytest gate (atol 1e-4, rtol 1e-3
-    for fp16/bf16 and 1.3e-6 for fp32).
+    For moderate ``|x|`` the two exponentials are both finite and accurate:
+    ``0.5 * (exp(x) - exp(-x))``.  Computing ``1/exp(x)`` instead is not
+    equivalent on this target: ``exp(-88)`` is subnormal and the reciprocal
+    overflows (or is flushed), while sinh(-88) is a finite -8.26e37.
+
+    For ``|x| > 20`` the ``exp(-|x|)`` tail is below fp32 resolution and
+    ``exp(|x|)`` itself overflows above |x| ~ 88 even though sinh is still
+    representable up to ~89.4.  ``exp(|x| - ln2)`` is exactly the half-sized
+    magnitude and only overflows where sinh does.
     """
-    t = tl.exp(x)
-    return 0.5 * (t - 1.0 / t)
+    ax = tl.abs(x)
+    small = (tl.exp(x) - tl.exp(-x)) * 0.5
+    large = tl.exp(ax - 0.6931471805599453)
+    return tl.where(ax > 20.0, tl.where(x < 0.0, -large, large), small)
 
 
 @triton.jit
@@ -202,12 +211,21 @@ def _sinh_strided_kernel(
 
 
 def _collapse_runs(shape, stride):
-    """Collapse adjacent dimensions, innermost run first (metadata only)."""
+    """Collapse adjacent dimensions, innermost run first (metadata only).
+
+    A run ``(inner_size, inner_step)`` covers ``inner_size`` consecutive
+    multiples of ``inner_step``.  The next (outer) dimension can join it only
+    when its own stride continues that sequence exactly, i.e. when
+    ``step == inner_size * inner_step``; otherwise it is a new run.  The
+    previous screening predicate compared the inner stride with ``step*size``,
+    which merged a transposed view into one dense run and read/wrote past the
+    storage.
+    """
     runs = []
     for size, step in zip(reversed(shape), reversed(stride)):
         if size == 1:
             continue
-        if runs and runs[-1][1] == step * size:
+        if runs and step == runs[-1][0] * runs[-1][1]:
             inner_size, inner_step = runs[-1]
             runs[-1] = (inner_size * size, inner_step)
         else:
@@ -225,18 +243,10 @@ def _launch_flat(tensor):
     )
 
 
-def _launch_strided(tensor):
+def _launch_strided(tensor, runs):
     n = tensor.numel()
-    if n == 0:
+    if n == 0 or not runs:
         return
-    runs = _collapse_runs(tensor.shape, tensor.stride())
-    ndim = len(runs)
-    if ndim == 0:
-        return
-    if ndim > 8:
-        raise RuntimeError(
-            "foreach_sinh_: unsupported non-contiguous layout (>8 index runs)"
-        )
     sizes = [1] * 8
     steps = [0] * 8
     for i, (size, step) in enumerate(runs):
@@ -261,15 +271,25 @@ def _launch_strided(tensor):
         steps[5],
         steps[6],
         steps[7],
-        NDIM=ndim,
+        NDIM=len(runs),
         BLOCK=_BLOCK,
         num_warps=_NUM_WARPS,
     )
 
 
+def _launch_staged(tensor):
+    """Rare layouts with more than eight index runs: compute on a dense copy
+    and scatter the result back through the view."""
+    if tensor.numel() == 0:
+        return
+    staged = tensor.contiguous()
+    _launch_flat(staged)
+    tensor.copy_(staged)
+
+
 def _launch_fused(tensors, n):
     """One launch for a whole homogeneous tensor list; the caller has already
-    verified uniform dtype, numel, contiguity and device and a small payload."""
+    verified uniform dtype, numel, contiguity, device and disjoint storages."""
     count = len(tensors)
     block = 1 << (n - 1).bit_length()
     if block > _FUSE_BLOCK:
@@ -303,59 +323,82 @@ def _launch_fused(tensors, n):
     )
 
 
-def _dispatch_one(tensor):
+def _validate_one(tensor):
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError("argument 'self' must be tuple of Tensors")
     if tensor.dtype not in _FLOAT_DTYPES:
         raise RuntimeError(
             "foreach_sinh_: only float16/float32/bfloat16 tensors are supported"
         )
-    if tensor.is_contiguous():
+
+
+def _dispatch_one(tensor):
+    _validate_one(tensor)
+    # Flat addressable (contiguous, transposed-dense, offset slice, permute):
+    # the elements are exactly [data_ptr, data_ptr + numel), so in-place
+    # memory-order traversal is correct and fastest.
+    if is_flat_addressable(tensor):
         _launch_flat(tensor)
-    else:
-        _launch_strided(tensor)
+        return
+    if has_internal_overlap(tensor):
+        raise RuntimeError(_OVERLAP_MSG)
+    runs = _collapse_runs(tensor.shape, tensor.stride())
+    if len(runs) > 8:
+        _launch_staged(tensor)
+        return
+    _launch_strided(tensor, runs)
+
+
+def _fusable(tensors):
+    """Homogeneous small contiguous list with pairwise-distinct storages.
+
+    Repeated/aliased members are applied sequentially on the fallback path so
+    the observable ordering matches the reference; a fused launch would let
+    programs for two aliases race.
+    """
+    count = len(tensors)
+    if count < 2 or count > _FUSE_MAX_TENSORS:
+        return False
+    first = tensors[0]
+    n = first.numel()
+    if not (_FUSE_BLOCK <= n <= _FUSE_MAX_ELEMS) or not first.is_contiguous():
+        return False
+    dtype = first.dtype
+    device = first.device
+    storages = set()
+    for tensor in tensors:
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError("argument 'self' must be tuple of Tensors")
+        if (
+            tensor.dtype is not dtype
+            or tensor.numel() != n
+            or not tensor.is_contiguous()
+            or tensor.device != device
+        ):
+            return False
+        storage = tensor.untyped_storage().data_ptr()
+        if storage in storages:
+            return False
+        storages.add(storage)
+    return True
 
 
 def run(self):
-    """Mutate every list element in place and return None.
-
-    One decision pass feeds the fused launch (homogeneous small-payload list) and
-    only the fallback path pays per-element validation and dispatch, because host
-    cost dominates the launch-bound list-length-16 workloads.
-    """
+    """Mutate every list element in place and return None."""
     tensors = self if isinstance(self, (list, tuple)) else list(self)
     count = len(tensors)
     if count == 0:
         raise RuntimeError("Tensor list must have at least one tensor.")
-    first = tensors[0]
-    dtype = first.dtype
-    if dtype not in _FLOAT_DTYPES:
-        raise RuntimeError(
-            "foreach_sinh_: only float16/float32/bfloat16 tensors are supported"
-        )
-    if count > 1:
-        if count <= _FUSE_MAX_TENSORS:
-            n = first.numel()
-            if _FUSE_BLOCK <= n <= _FUSE_MAX_ELEMS and first.is_contiguous():
-                device = first.device
-                uniform = True
-                for tensor in tensors:
-                    if (
-                        tensor.dtype is not dtype
-                        or tensor.numel() != n
-                        or not tensor.is_contiguous()
-                        or tensor.device != device
-                    ):
-                        uniform = False
-                        break
-                if uniform:
-                    _launch_fused(tensors, n)
-                    return None
-        for tensor in tensors:
-            _dispatch_one(tensor)
+    _validate_one(tensors[0])
+    if _fusable(tensors):
+        _launch_fused(tensors, tensors[0].numel())
         return None
-    if first.is_contiguous():
-        _launch_flat(first)
-    else:
-        _launch_strided(first)
+    # Validate the whole list before mutating any element: ATen is
+    # all-or-nothing on a rejected TensorList.
+    for tensor in tensors:
+        _validate_one(tensor)
+    for tensor in tensors:
+        _dispatch_one(tensor)
     return None
 
 
