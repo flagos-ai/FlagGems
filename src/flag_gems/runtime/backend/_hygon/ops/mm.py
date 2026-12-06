@@ -184,10 +184,14 @@ def mm(a, b):
     logger.debug("GEMS_HYGON MM")
     device = a.device
     # handle non-contiguous inputs if necessary
-    if a.stride(0) > 1 and a.stride(1) > 1:
+    s_a0, s_a1 = a.stride(0), a.stride(1)
+    if s_a0 > 1 and s_a1 > 1:
         a = a.contiguous()
-    if b.stride(0) > 1 and b.stride(1) > 1:
+        s_a0, s_a1 = a.stride(0), a.stride(1)
+    s_b0, s_b1 = b.stride(0), b.stride(1)
+    if s_b0 > 1 and s_b1 > 1:
         b = b.contiguous()
+        s_b0, s_b1 = b.stride(0), b.stride(1)
     # checks constraints
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
@@ -196,9 +200,7 @@ def mm(a, b):
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
     # launch kernel
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-    )
+    grid = (((M + 63) // 64) * ((N + 63) // 64),)
     with torch_device_fn.device(a.device):
         mm_kernel[grid](
             a,
@@ -207,12 +209,12 @@ def mm(a, b):
             M,
             N,
             K,
-            a.stride(0),
-            a.stride(1),
-            b.stride(0),
-            b.stride(1),
-            c.stride(0),
-            c.stride(1),
+            s_a0,
+            s_a1,
+            s_b0,
+            s_b1,
+            N,
+            1,
             BLOCK_M=64,
             BLOCK_N=64,
             BLOCK_K=32,
