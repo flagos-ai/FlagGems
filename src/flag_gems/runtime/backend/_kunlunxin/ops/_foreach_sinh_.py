@@ -8,8 +8,8 @@
 # here: ``_collapse_runs`` merged incompatible dimensions (an ordinary
 # transposed view produced out-of-storage offsets), and the reciprocal
 # exponential form overflowed for large negative fp32 inputs.  The fused path
-# now also refuses aliased storages, and layouts beyond the eight-run strided
-# kernel are staged through a dense copy instead of raising.
+# now also refuses aliased storages, and the strided kernel covers up to
+# sixteen collapsed index runs.
 """In-place foreach sinh on a list of tensors (Triton).
 
 Contract reproduced from the bound FlagGems definition and its pytest:
@@ -167,6 +167,14 @@ def _sinh_strided_kernel(
     s5,
     s6,
     s7,
+    s8,
+    s9,
+    s10,
+    s11,
+    s12,
+    s13,
+    s14,
+    s15,
     t0,
     t1,
     t2,
@@ -175,6 +183,14 @@ def _sinh_strided_kernel(
     t5,
     t6,
     t7,
+    t8,
+    t9,
+    t10,
+    t11,
+    t12,
+    t13,
+    t14,
+    t15,
     NDIM: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -206,6 +222,30 @@ def _sinh_strided_kernel(
         rem = rem // s6
     if NDIM > 7:
         off += (rem % s7) * t7
+        rem = rem // s7
+    if NDIM > 8:
+        off += (rem % s8) * t8
+        rem = rem // s8
+    if NDIM > 9:
+        off += (rem % s9) * t9
+        rem = rem // s9
+    if NDIM > 10:
+        off += (rem % s10) * t10
+        rem = rem // s10
+    if NDIM > 11:
+        off += (rem % s11) * t11
+        rem = rem // s11
+    if NDIM > 12:
+        off += (rem % s12) * t12
+        rem = rem // s12
+    if NDIM > 13:
+        off += (rem % s13) * t13
+        rem = rem // s13
+    if NDIM > 14:
+        off += (rem % s14) * t14
+        rem = rem // s14
+    if NDIM > 15:
+        off += (rem % s15) * t15
     x = tl.load(x_ptr + off, mask=mask, other=0.0).to(tl.float32)
     tl.store(x_ptr + off, _sinh_f32(x).to(x_ptr.dtype.element_ty), mask=mask)
 
@@ -247,8 +287,8 @@ def _launch_strided(tensor, runs):
     n = tensor.numel()
     if n == 0 or not runs:
         return
-    sizes = [1] * 8
-    steps = [0] * 8
+    sizes = [1] * 16
+    steps = [0] * 16
     for i, (size, step) in enumerate(runs):
         sizes[i] = size
         steps[i] = step
@@ -263,6 +303,14 @@ def _launch_strided(tensor, runs):
         sizes[5],
         sizes[6],
         sizes[7],
+        sizes[8],
+        sizes[9],
+        sizes[10],
+        sizes[11],
+        sizes[12],
+        sizes[13],
+        sizes[14],
+        sizes[15],
         steps[0],
         steps[1],
         steps[2],
@@ -271,20 +319,18 @@ def _launch_strided(tensor, runs):
         steps[5],
         steps[6],
         steps[7],
+        steps[8],
+        steps[9],
+        steps[10],
+        steps[11],
+        steps[12],
+        steps[13],
+        steps[14],
+        steps[15],
         NDIM=len(runs),
         BLOCK=_BLOCK,
         num_warps=_NUM_WARPS,
     )
-
-
-def _launch_staged(tensor):
-    """Rare layouts with more than eight index runs: compute on a dense copy
-    and scatter the result back through the view."""
-    if tensor.numel() == 0:
-        return
-    staged = tensor.contiguous()
-    _launch_flat(staged)
-    tensor.copy_(staged)
 
 
 def _launch_fused(tensors, n):
@@ -343,9 +389,10 @@ def _dispatch_one(tensor):
     if has_internal_overlap(tensor):
         raise RuntimeError(_OVERLAP_MSG)
     runs = _collapse_runs(tensor.shape, tensor.stride())
-    if len(runs) > 8:
-        _launch_staged(tensor)
-        return
+    if len(runs) > 16:
+        raise RuntimeError(
+            "foreach_sinh_: unsupported non-contiguous layout (>16 index runs)"
+        )
     _launch_strided(tensor, runs)
 
 
