@@ -376,7 +376,6 @@ def nansum_infinite_case(dtype, strided, reduction, upstream):
     assert_tree(actual_grad, expected_grad)
 
 
-@pytest.mark.nansum
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(

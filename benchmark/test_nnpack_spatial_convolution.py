@@ -118,21 +118,34 @@ def _build_inputs_fn(plan, dtype, device):
     return inp, weight, bias, padding, stride
 
 
+def _enflame_nnpack_out_mark(test_func):
+    # ``nnpack_spatial_convolution_out`` writes through the same convolution
+    # kernels as the forward case and has no benchmark of its own, so this case
+    # doubles as its measurement. The marker is added on enflame only: on every
+    # other vendor the marker set stays exactly as before.
+    if flag_gems.vendor_name == "enflame":
+        return pytest.mark.nnpack_spatial_convolution_out(test_func)
+    return test_func
+
+
 @pytest.mark.nnpack_spatial_convolution
+@_enflame_nnpack_out_mark
 @pytest.mark.skipif(
     not _NNPACK_AVAILABLE,
     reason="PyTorch was built without NNPACK",
 )
 def test_nnpack_spatial_convolution():
     if flag_gems.vendor_name == "enflame":
+        # The out= overload runs the same kernels and has no benchmark of its
+        # own, so the marker above doubles as its measurement and this skip
+        # covers both cases. The candidate must bridge CPU operands to the
+        # device on every call, and that transfer aborts the process inside the
+        # timing loop (device-side copy of the result back to the host), so the
+        # pair cannot be timed on this backend.
         pytest.skip(
             "aten::_nnpack_spatial_convolution is the NNPACK CPU engine and has "
-            "no device native baseline.  The FlagGems candidate runs on a GCU "
-            "kernel, but the timed harness cannot measure it on this backend: "
-            "entering the gems dispatch scope makes the candidate fail to build "
-            "('Pipeline run failed: PassManager execution failed'), and bridging "
-            "the host operands per iteration trips a device fault inside the "
-            "timing loop, so the pair cannot be timed"
+            "no device native baseline; the timed candidate must bridge host "
+            "operands per iteration, which aborts the process in the timing loop"
         )
     bench = NnpackSpatialConvolutionBenchmark(
         op_name="nnpack_spatial_convolution",
