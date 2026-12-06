@@ -226,6 +226,10 @@ def _handled_by_fused(t):
         return False
     if t.is_contiguous():
         return True
+    if t.numel() >= (1 << 31):
+        # _log2_strided computes the flat offset in 32 bits; the contiguous
+        # path chunks at this size instead.  Leave giant views to the executor.
+        return False
     if torch._debug_has_internal_overlap(t) == 1:
         return False
     return _decompose(t) is not None
