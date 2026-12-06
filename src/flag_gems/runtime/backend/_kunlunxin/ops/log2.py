@@ -24,6 +24,7 @@
 # ones -- no _install_register_config_patch entry needed (unlike atanh_).
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
@@ -59,8 +60,30 @@ def log2_func(x):
     return tl.log(x.to(tl.float32)) * 1.4426950408889634
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=config_)
+@triton.jit
+def log2_grad_func(grad, x):
+    denominator = (x.to(tl.float32) * 0.6931471805599453).to(x.dtype)
+    return grad.to(tl.float32) / denominator.to(tl.float32)
+
+
+class _Log2Function(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return log2_func(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return log2_grad_func(grad, x)
+
+
 def log2(A, *, out=None):
     logger.debug("GEMS_KUNLUNXIN LOG2")
+    if out is None and A.requires_grad and torch.is_grad_enabled():
+        if not A.is_complex():
+            return _Log2Function.apply(A)
     if out is None:
         return log2_func(A)
     log2_func(A, out0=out)

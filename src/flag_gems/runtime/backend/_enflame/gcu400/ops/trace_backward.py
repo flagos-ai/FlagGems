@@ -68,12 +68,13 @@ def trace_backward(grad, sizes):
         return out
 
     # aten::trace_backward scatters `grad` into the flat positions
-    # arange(0, N * M, M + 1), matching the gradient of trace() which sums the
-    # main diagonal of a contiguous (N, M) tensor (element (d, d) lives at the
-    # flat offset d * M + d = d * (M + 1)). The number of such positions is
-    # ceil(N * M / (M + 1)).
+    # arange(0, diag_size * (M + 1), M + 1), matching the gradient of trace()
+    # which sums the main diagonal of a contiguous (N, M) tensor (element (d, d)
+    # lives at the flat offset d * M + d = d * (M + 1)). The number of such
+    # positions is min(N, M): for a tall matrix (N > M) the diagonal stops at
+    # column M - 1, and for a wide one (M > N) it stops at row N - 1.
     diag_stride = M + 1
-    num_diag = triton.cdiv(numel, diag_stride)
+    num_diag = min(N, M)
 
     BLOCK_SIZE = 1024
     grid = (triton.cdiv(num_diag, BLOCK_SIZE),)

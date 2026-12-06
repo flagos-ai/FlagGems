@@ -109,7 +109,11 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         path = Path(shape_file_path or base.Config.shape_file)
         default = Path(__file__).with_name("core_shapes.yaml")
-        if path.resolve() == default.resolve():
+        # A captured export is a JSON file, while the per-backend shape tables
+        # selected through Config.shape_file (for example the enflame one) are
+        # YAML; only JSON exports may be parsed with json.loads.
+        is_yaml = path.suffix.lower() in (".yaml", ".yml")
+        if path.resolve() == default.resolve() or is_yaml:
             super().set_shapes(str(path))
             self.dataset = self._default_dataset(self.shapes)
         else:
@@ -223,6 +227,19 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
                 ],
                 dtype=torch.int32,
                 device="cuda",
+            )
+            output = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+            return a, sa[:, None], b, sb[:, :, None], output, indices, lengths
+        if flag_gems.vendor_name == "enflame":
+            # The enflame native leg is the per-expert aten INT8 GEMM
+            # (aten_int8_grouped_gemm_baseline), which only needs the plain
+            # contiguous operands plus a caller-owned output; the mctlass
+            # workspace / tile-prefix adapter below is MetaX-only.
+            lengths = torch.tensor(row["lengths"], dtype=torch.int32, device="cuda")
+            indices = torch.repeat_interleave(
+                torch.arange(g, dtype=torch.int32, device="cuda"),
+                lengths,
+                output_size=m,
             )
             output = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
             return a, sa[:, None], b, sb[:, :, None], output, indices, lengths
@@ -435,7 +452,7 @@ def test_grouped_gemm_w8a8():
             op_name="grouped_gemm_w8a8",
             torch_op=aten_int8_grouped_gemm_baseline,
             gems_op=flag_gems.grouped_gemm_w8a8,
-            dtypes=[torch.bfloat16],
+            dtypes=[torch.int8],
         )
     else:
         block_scaled = flag_gems.vendor_name == "nvidia"

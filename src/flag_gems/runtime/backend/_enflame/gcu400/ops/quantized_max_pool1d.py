@@ -21,7 +21,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.utils import libentry
 
-from ._quantized_tensor_gcu import set_per_tensor_qparams
+from ._quantized_tensor_gcu import set_per_tensor_qparams, wrap_int_tensor
 
 logger = logging.getLogger(__name__)
 
@@ -31,27 +31,29 @@ _QUANT_TO_INT_DTYPE = {
     torch.qint32: torch.int32,
 }
 
-_INT_TO_QUANT_DTYPE = {v: k for k, v in _QUANT_TO_INT_DTYPE.items()}
-
 
 # ---------------------------------------------------------------------------
-# GCU quantized-tensor carrier (torch_gcu has no Quantizedgcu kernels).
+# GCU quantized-tensor plumbing (torch_gcu has no Quantizedgcu kernels).
 #
-# torch_gcu registers none of the aten primitives that mint a quantized tensor
-# on the GCU (``empty_quantized`` / ``_empty_affine_quantized`` /
-# ``quantize_per_tensor`` / ``quantize_per_channel`` /
-# ``_make_per_tensor_quantized_tensor`` / a quantized ``.to("gcu")`` all raise
-# "Could not run ... with arguments from the 'Quantizedgcu' backend"), so
-# ``aten::quantized_max_pool1d`` cannot even be fed on this backend.  The
-# workaround mirrors the P21 ``quantized_max_pool3d`` delivery: represent a GCU
-# quantized tensor as a CPU-built QuantizedCPU tensor whose storage has been
-# swapped (``Tensor.set_``) onto a plain GCU integer buffer.  All metadata
-# (dtype / scale / zero_point / qscheme / sizes / strides / offset) stays on
-# the tensor, while the data path goes through plain integer views (``uint8``
-# / ``int8`` / ``int32``), which GCU fully supports.  Every interception below
-# is restricted to the quantized + gcu domain, which natively fails 100% of
-# the time today, so there is no behaviour to fall back over; everything else
-# is forwarded to the original primitives untouched.
+# A quantized tensor can be materialised on the GCU (the backend's
+# ``quantize_per_tensor`` platform allocates with ``_empty_affine_quantized``
+# and copies the integer payload), but torch_gcu registers no ``as_strided``
+# for the quantized dispatch key.  View operators therefore fall back to the
+# CPU, silently materialising a compacted copy, so ``transpose`` / ``permute``
+# return a contiguous tensor instead of a strided view.  The shims below keep
+# the ATen contract for the quantized + GCU domain only:
+#
+#   * ``to``        - the native cross-device translation, with an
+#                     integer-payload fallback for builds that cannot
+#                     translate quantized tensors themselves;
+#   * ``int_repr``  - aliases the storage with the tensor's own strides
+#                     instead of a CPU round trip;
+#   * ``transpose`` / ``permute`` - restride through the integer view and
+#                     rewrap the result as a ``QuantizedGcuTensor`` view.
+#
+# Everything outside that domain is forwarded to the original primitive
+# untouched, and no layout is ever rebuilt through a cross-device
+# ``Tensor.set_`` (torch >= 2.11 rejects one).
 _QSHIM_ATTR = "_flaggems_gcu_quantized_shim"
 
 
@@ -68,15 +70,6 @@ _QSHIM_SHARED = _get_qshim_shared()
 
 def _is_gcu_quantized(t):
     return isinstance(t, torch.Tensor) and t.is_quantized and t.device.type == "gcu"
-
-
-def _is_gcu_device(device):
-    if device is None:
-        return False
-    try:
-        return torch.device(device).type == "gcu"
-    except (TypeError, ValueError):
-        return False
 
 
 def _int_view(t, device=None):
@@ -117,36 +110,8 @@ def _set_q_storage(q, storage, offset, shape, stride):
         raise RuntimeError("quantized tensor storage swap failed")
 
 
-def _franken_from_cpu(cpu_q, device):
-    """Return ``cpu_q``'s clone re-homed on a GCU integer storage."""
-    q = cpu_q.clone()
-    gcu_int = q.int_repr().to(device)
-    _set_q_storage(
-        q,
-        gcu_int.untyped_storage(),
-        gcu_int.storage_offset(),
-        gcu_int.shape,
-        gcu_int.stride(),
-    )
-    return q
-
-
-def _franken_empty(cpu_q, device):
-    """Re-home a freshly (uninitialized) allocated CPU quantized tensor."""
-    numel = cpu_q.untyped_storage().size() // cpu_q.element_size()
-    holder = torch.empty(numel, dtype=_QUANT_TO_INT_DTYPE[cpu_q.dtype], device=device)
-    _set_q_storage(
-        cpu_q,
-        holder.untyped_storage(),
-        cpu_q.storage_offset(),
-        cpu_q.shape,
-        cpu_q.stride(),
-    )
-    return cpu_q
-
-
 def _q_to_cpu(q):
-    """Move a GCU-quantized carrier to the CPU keeping sizes/strides/offset."""
+    """Move a GCU-quantized tensor to the CPU keeping sizes/strides/offset."""
     numel = q.untyped_storage().size() // q.element_size()
     gcu_flat = torch.empty(0, dtype=_QUANT_TO_INT_DTYPE[q.dtype], device=q.device).set_(
         q.untyped_storage(), 0, (numel,), (1,)
@@ -168,117 +133,23 @@ def _q_to_cpu(q):
 def _q_to_gcu(q, target):
     """Move a CPU-quantized tensor to the GCU keeping sizes/strides/offset.
 
-    The whole underlying storage travels as one plain integer buffer, so a
-    view taken later (slice / transpose / offset) behaves exactly as it would
-    on the CPU tensor it was built from.
+    The whole underlying storage travels as one plain integer buffer, so the
+    result can be re-strided to the source's exact layout without a
+    cross-device ``Tensor.set_``.  The returned tensor is a
+    ``QuantizedGcuTensor`` view, which keeps view operators working.
     """
     numel = q.untyped_storage().size() // q.element_size()
     cpu_flat = torch.empty(0, dtype=_QUANT_TO_INT_DTYPE[q.dtype], device="cpu").set_(
         q.untyped_storage(), 0, (numel,), (1,)
     )
     gcu_flat = cpu_flat.to(target)
-    out = _QSHIM_SHARED["orig_empty_affine"](
-        (0,),
-        scale=q.q_scale(),
-        zero_point=q.q_zero_point(),
-        dtype=q.dtype,
-        device="cpu",
+    gcu_view = torch.empty(0, dtype=gcu_flat.dtype, device=gcu_flat.device).set_(
+        gcu_flat.untyped_storage(),
+        q.storage_offset(),
+        tuple(q.shape),
+        tuple(q.stride()),
     )
-    _set_q_storage(
-        out, gcu_flat.untyped_storage(), q.storage_offset(), q.shape, q.stride()
-    )
-    return out
-
-
-def _qpt_shim(x, *args, **kwargs):
-    scale = kwargs.get("scale")
-    zero_point = kwargs.get("zero_point")
-    dtype = kwargs.get("dtype")
-    if scale is None and len(args) >= 1:
-        scale = args[0]
-    if zero_point is None and len(args) >= 2:
-        zero_point = args[1]
-    if dtype is None and len(args) >= 3:
-        dtype = args[2]
-    if not (
-        isinstance(x, torch.Tensor)
-        and not x.is_quantized
-        and x.device.type == "gcu"
-        and isinstance(scale, (int, float))
-        and isinstance(zero_point, int)
-        and dtype in _QUANT_TO_INT_DTYPE
-    ):
-        return _QSHIM_SHARED["orig_quantize_per_tensor"](x, *args, **kwargs)
-    cpu_q = _QSHIM_SHARED["orig_quantize_per_tensor"](
-        x.detach().to("cpu"), scale, zero_point, dtype
-    )
-    return _franken_from_cpu(cpu_q, x.device)
-
-
-def _qpc_shim(x, scales, zero_points, axis, dtype):
-    if not (isinstance(x, torch.Tensor) and x.device.type == "gcu"):
-        return _QSHIM_SHARED["orig_quantize_per_channel"](
-            x, scales, zero_points, axis, dtype
-        )
-    scales_cpu = (
-        scales.detach().to("cpu") if isinstance(scales, torch.Tensor) else scales
-    )
-    zero_points_cpu = (
-        zero_points.detach().to("cpu")
-        if isinstance(zero_points, torch.Tensor)
-        else zero_points
-    )
-    cpu_q = _QSHIM_SHARED["orig_quantize_per_channel"](
-        x.detach().to("cpu"), scales_cpu, zero_points_cpu, axis, dtype
-    )
-    return _franken_from_cpu(cpu_q, x.device)
-
-
-def _eqaf_shim(*args, **kwargs):
-    if not _is_gcu_device(kwargs.get("device")):
-        return _QSHIM_SHARED["orig_empty_affine"](*args, **kwargs)
-    cpu_kwargs = dict(kwargs)
-    cpu_kwargs["device"] = "cpu"
-    cpu_q = _QSHIM_SHARED["orig_empty_affine"](*args, **cpu_kwargs)
-    return _franken_empty(cpu_q, kwargs["device"])
-
-
-def _mkpt_shim(self, *args, **kwargs):
-    scale = kwargs.get("scale")
-    zero_point = kwargs.get("zero_point")
-    if scale is None and len(args) >= 1:
-        scale = args[0]
-    if zero_point is None and len(args) >= 2:
-        zero_point = args[1]
-    if not (
-        isinstance(self, torch.Tensor)
-        and not self.is_quantized
-        and self.device.type == "gcu"
-        and self.dtype in _INT_TO_QUANT_DTYPE
-        and isinstance(scale, (int, float))
-        and isinstance(zero_point, int)
-    ):
-        return _QSHIM_SHARED["orig_make_per_tensor_quantized_tensor"](
-            self, *args, **kwargs
-        )
-    # ATen materialises a compacted copy of a non-contiguous source; a
-    # contiguous one is wrapped in place, which is byte-identical.
-    payload = self if self.is_contiguous() else self.contiguous()
-    out = _QSHIM_SHARED["orig_empty_affine"](
-        (0,),
-        scale=float(scale),
-        zero_point=int(zero_point),
-        dtype=_INT_TO_QUANT_DTYPE[self.dtype],
-        device="cpu",
-    )
-    _set_q_storage(
-        out,
-        payload.untyped_storage(),
-        payload.storage_offset(),
-        payload.shape,
-        payload.stride(),
-    )
-    return out
+    return wrap_int_tensor(gcu_view, q.q_scale(), q.q_zero_point())
 
 
 def _to_shim(self, *args, **kwargs):
@@ -301,11 +172,19 @@ def _to_shim(self, *args, **kwargs):
         target_type = torch.device(target).type if target is not None else None
     except (TypeError, ValueError):
         return _QSHIM_SHARED["orig_to"](self, *args, **kwargs)
-    if self.device.type == "gcu" and target_type == "cpu":
-        return _q_to_cpu(self)
-    if self.device.type == "cpu" and target_type == "gcu":
-        return _q_to_gcu(self, target)
-    return _QSHIM_SHARED["orig_to"](self, *args, **kwargs)
+    # Current torch_gcu implements a native quantized ``.to`` across the
+    # CPU/GCU boundary, while torch 2.13 rejects the cross-device ``set_`` the
+    # older carrier relied on ("the devices must match"). The native
+    # translation therefore runs first and the integer-payload helpers are only
+    # a fallback for builds whose quantized ``.to`` is still unimplemented.
+    try:
+        return _QSHIM_SHARED["orig_to"](self, *args, **kwargs)
+    except RuntimeError:
+        if self.device.type == "gcu" and target_type == "cpu":
+            return _q_to_cpu(self)
+        if self.device.type == "cpu" and target_type == "gcu":
+            return _q_to_gcu(self, target)
+        raise
 
 
 def _int_repr_shim(self):
@@ -316,42 +195,43 @@ def _int_repr_shim(self):
     return _int_view(self).clone()
 
 
-def _contiguous_shim(self, memory_format=torch.contiguous_format):
-    if not _is_gcu_quantized(self) or self.qscheme() != torch.per_tensor_affine:
-        return _QSHIM_SHARED["orig_contiguous"](self, memory_format=memory_format)
-    if self.is_contiguous(memory_format=memory_format):
-        return self
-    iv = _int_view(self).contiguous(memory_format=memory_format)
-    out = _QSHIM_SHARED["orig_empty_affine"](
-        (0,),
-        scale=self.q_scale(),
-        zero_point=self.q_zero_point(),
-        dtype=self.dtype,
-        device="cpu",
-    )
-    _set_q_storage(out, iv.untyped_storage(), 0, iv.shape, iv.stride())
-    return out
+def _is_restridable(self):
+    return _is_gcu_quantized(self) and self.qscheme() == torch.per_tensor_affine
+
+
+def _restride(self, view):
+    """Rewrap an integer view of ``self``'s storage as a quantized view."""
+    return wrap_int_tensor(view, self.q_scale(), self.q_zero_point())
+
+
+def _transpose_shim(self, dim0, dim1):
+    # ``as_strided`` is not registered for the quantized dispatch key, so the
+    # native ``transpose`` silently falls back to the CPU and returns a
+    # compacted copy.  Restriding the integer view keeps the ATen view
+    # semantics (shared storage, swapped strides).
+    if not _is_restridable(self):
+        return _QSHIM_SHARED["orig_transpose"](self, dim0, dim1)
+    return _restride(self, _int_view(self).transpose(dim0, dim1))
+
+
+def _permute_shim(self, *dims):
+    if not _is_restridable(self):
+        return _QSHIM_SHARED["orig_permute"](self, *dims)
+    return _restride(self, _int_view(self).permute(*dims))
 
 
 def _install_quantized_gcu_shims():
     if _QSHIM_SHARED.get("installed"):
         return
-    _QSHIM_SHARED["orig_quantize_per_tensor"] = torch.quantize_per_tensor
-    _QSHIM_SHARED["orig_quantize_per_channel"] = torch.quantize_per_channel
     _QSHIM_SHARED["orig_empty_affine"] = torch._empty_affine_quantized
-    _QSHIM_SHARED["orig_make_per_tensor_quantized_tensor"] = (
-        torch._make_per_tensor_quantized_tensor
-    )
     _QSHIM_SHARED["orig_to"] = torch.Tensor.to
     _QSHIM_SHARED["orig_int_repr"] = torch.Tensor.int_repr
-    _QSHIM_SHARED["orig_contiguous"] = torch.Tensor.contiguous
-    torch.quantize_per_tensor = _qpt_shim
-    torch.quantize_per_channel = _qpc_shim
-    torch._empty_affine_quantized = _eqaf_shim
-    torch._make_per_tensor_quantized_tensor = _mkpt_shim
+    _QSHIM_SHARED["orig_transpose"] = torch.Tensor.transpose
+    _QSHIM_SHARED["orig_permute"] = torch.Tensor.permute
     torch.Tensor.to = _to_shim
     torch.Tensor.int_repr = _int_repr_shim
-    torch.Tensor.contiguous = _contiguous_shim
+    torch.Tensor.transpose = _transpose_shim
+    torch.Tensor.permute = _permute_shim
     _QSHIM_SHARED["installed"] = True
 
 

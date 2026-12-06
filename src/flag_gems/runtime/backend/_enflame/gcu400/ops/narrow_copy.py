@@ -252,6 +252,13 @@ def _launch_dim0(out, inp, n, src_offset, inp_numel):
 
 def narrow_copy(inp, dim, start, length):
     logger.debug("GEMS_ENFLAME NARROW_COPY")
+    # The structure-aware copies below are inference only: they return a plain
+    # tensor with no autograd node attached. Differentiable calls must use the
+    # shared NarrowCopyFunction so backward reaches the Triton narrow gradient.
+    if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
+        from flag_gems.ops.narrow_copy import narrow_copy as _shared_narrow_copy
+
+        return _shared_narrow_copy(inp, dim, start, length)
     assert (
         dim >= -inp.ndim and dim < inp.ndim
     ), f"Invalid dim: {dim} for tensor with {inp.ndim} dimensions"

@@ -233,23 +233,57 @@ def _linear_alias(tensor, dtype, shift):
     return alias
 
 
-def _plain_int_alias(tensor, dtype):
-    """Plain (non-quantized) integer alias of ``tensor``'s storage.
+def _peel_view(tensor, index, shape, stride):
+    """Rank-(N-1) sub-view of ``tensor`` at ``index`` along the leading dim.
 
-    ``_int_view`` keeps the quantized flag when ``Tensor.view(dtype)``
-    succeeds, which is harmless for a Triton kernel (it only reads the data
-    pointer) but routes a subsequent ATen copy through the quantized dispatch
-    keys.  Building the alias with ``set_`` on an empty plain tensor drops the
-    flag, so the copy runs on the ordinary integer kernels.
+    Pure metadata (no device work): the storage offset moves by one leading
+    stride and the remaining sizes/strides are kept, so the sub-view addresses
+    exactly the elements of that slice.
     """
-    alias = torch.empty(0, dtype=dtype, device=tensor.device)
-    alias.set_(
+    sub = torch.empty(0, dtype=tensor.dtype, device=tensor.device)
+    sub.set_(
         tensor.untyped_storage(),
-        tensor.storage_offset(),
-        tensor.size(),
-        tensor.stride(),
+        tensor.storage_offset() + index * stride[0],
+        tuple(shape[1:]),
+        tuple(stride[1:]),
     )
-    return alias
+    return sub
+
+
+def _copy_strided(in_view, out, shape, stride):
+    """Copy a possibly non-dense span with the Triton kernels.
+
+    ``_int_repr_strided_kernel`` decomposes a fixed number of dimensions, so an
+    input taller than ``_MAX_RANK`` would spill its extra sizes/strides into the
+    kernel's trailing positional arguments and fail before launching.  Such a
+    rank is peeled one leading dimension at a time on the host and each slice is
+    copied by the same kernel, so every element is still moved by Triton and no
+    part of the copy is delegated to a native implementation.
+    """
+    if len(shape) > _MAX_RANK:
+        out_stride = out.stride()
+        for index in range(shape[0]):
+            _copy_strided(
+                _peel_view(in_view, index, shape, stride),
+                _peel_view(out, index, shape, out_stride),
+                shape[1:],
+                stride[1:],
+            )
+        return
+
+    slice_numel = 1
+    for extent in shape:
+        slice_numel *= extent
+    if slice_numel == 0:
+        return
+
+    sizes = _padded(_MAX_RANK, shape, 1)
+    istrides = _padded(_MAX_RANK, stride, 0)
+    ostrides = _padded(_MAX_RANK, out.stride(), 0)
+    grid = (triton.cdiv(slice_numel, _BLOCK),)
+    _int_repr_strided_kernel[grid](
+        in_view, out, slice_numel, *sizes, *istrides, *ostrides, BLOCK=_BLOCK
+    )
 
 
 def _is_storage_dense(numel, shape, stride):
@@ -430,21 +464,5 @@ def int_repr(self, out=None):
                 )
         return out
 
-    if len(shape) > _MAX_RANK:
-        # The strided kernel decomposes a fixed number of dimensions, so a
-        # taller input would spill its extra sizes/strides into the kernel's
-        # trailing positional arguments and fail before launching.  ATen's
-        # integer copy is rank-agnostic and handles every non-dense layout
-        # (stepped slices, zero-stride expand, mismatched out strides), so
-        # hand the whole copy over to it on plain integer aliases.
-        _plain_int_alias(out, out_dtype).copy_(_plain_int_alias(self, out_dtype))
-        return out
-
-    sizes = _padded(_MAX_RANK, shape, 1)
-    istrides = _padded(_MAX_RANK, stride, 0)
-    ostrides = _padded(_MAX_RANK, out.stride(), 0)
-    grid = (triton.cdiv(numel, _BLOCK),)
-    _int_repr_strided_kernel[grid](
-        in_view, out, numel, *sizes, *istrides, *ostrides, BLOCK=_BLOCK
-    )
+    _copy_strided(in_view, out, shape, stride)
     return out
