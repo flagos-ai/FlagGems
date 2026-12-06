@@ -46,6 +46,17 @@ _ELEM_VIEW = {
     torch.float64: (torch.int64, -9223372036854775808),
 }
 
+# dtype -> (in-kernel pointer reinterpret kind, sign mask on the element).
+# The strided path cannot use a host ``Tensor.view(dtype)`` (that requires a
+# contiguous last dimension), so it reinterprets the pointer inside the kernel
+# instead: 1 -> int16, 2 -> int32, 3 -> int64.
+_ELEM_KIND = {
+    torch.float16: (1, -32768),  # 0x8000
+    torch.bfloat16: (1, -32768),  # 0x8000
+    torch.float32: (2, -2147483648),  # 0x80000000
+    torch.float64: (3, -9223372036854775808),  # 0x8000000000000000
+}
+
 _SUPPORTED_DTYPES = frozenset(
     (
         torch.int8,
@@ -116,14 +127,22 @@ def _neg_flat_kernel(
 
 
 # --------------------------------------------------------------------------- #
-# Generic strided path: up to 4 jointly-collapsed logical dimensions.
-#   linear = ((i0*s1 + i1)*s2 + i2)*s3 + i3          (i3 innermost / fastest)
+# Generic strided path: up to 8 jointly-collapsed logical dimensions.
+#   linear = ((((i0*s1 + i1)*s2 + i2)*s3 + i3)*s4 + i4)... + i7
+#   (i7 innermost / fastest)
+# Unused dimensions are padded at the front with size 1 / stride 0, and the
+# kernel reinterprets the pointer for the float sign-bit XOR path, so no host
+# ``Tensor.view(dtype)`` is needed for non-contiguous tensors.
 # --------------------------------------------------------------------------- #
 @triton.jit
 def _neg_nd_kernel(
     in_ptr,
     out_ptr,
     n,
+    s7,
+    s6,
+    s5,
+    s4,
     s3,
     s2,
     s1,
@@ -131,51 +150,76 @@ def _neg_nd_kernel(
     a1,
     a2,
     a3,
+    a4,
+    a5,
+    a6,
+    a7,
     b0,
     b1,
     b2,
     b3,
+    b4,
+    b5,
+    b6,
+    b7,
     OP: tl.constexpr,
     MASK: tl.constexpr,
-    NDIM: tl.constexpr,
+    KIND: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     lo = offs < n
 
-    if NDIM == 1:
-        i0 = 0
-        i1 = 0
-        i2 = 0
-        i3 = offs
-    else:
-        i3 = offs % s3
-        t = offs // s3
-        if NDIM == 2:
-            i0 = 0
-            i1 = 0
-            i2 = t
-        elif NDIM == 3:
-            i0 = 0
-            i1 = t // s2
-            i2 = t % s2
-        else:
-            i2 = t % s2
-            t2 = t // s2
-            i1 = t2 % s1
-            i0 = t2 // s1
+    # C-order decomposition, innermost dimension first.  For padded slots the
+    # size is 1, so the quotient/remainder pair is a no-op.
+    rest = offs
+    i7 = rest % s7
+    rest = rest // s7
+    i6 = rest % s6
+    rest = rest // s6
+    i5 = rest % s5
+    rest = rest // s5
+    i4 = rest % s4
+    rest = rest // s4
+    i3 = rest % s3
+    rest = rest // s3
+    i2 = rest % s2
+    rest = rest // s2
+    i1 = rest % s1
+    i0 = rest // s1
 
-    in_off = i0 * a0 + i1 * a1 + i2 * a2 + i3 * a3
-    out_off = i0 * b0 + i1 * b1 + i2 * b2 + i3 * b3
-    x = tl.load(in_ptr + in_off, mask=lo)
-    if OP == 0:
-        y = x
-    elif OP == 1:
-        y = -x
+    in_off = (
+        i0 * a0 + i1 * a1 + i2 * a2 + i3 * a3 + i4 * a4 + i5 * a5 + i6 * a6 + i7 * a7
+    )
+    out_off = (
+        i0 * b0 + i1 * b1 + i2 * b2 + i3 * b3 + i4 * b4 + i5 * b5 + i6 * b6 + i7 * b7
+    )
+
+    if KIND == 1:
+        ip = in_ptr.to(tl.pointer_type(tl.int16))
+        op = out_ptr.to(tl.pointer_type(tl.int16))
+        x = tl.load(ip + in_off, mask=lo)
+        tl.store(op + out_off, x ^ MASK, mask=lo)
+    elif KIND == 2:
+        ip = in_ptr.to(tl.pointer_type(tl.int32))
+        op = out_ptr.to(tl.pointer_type(tl.int32))
+        x = tl.load(ip + in_off, mask=lo)
+        tl.store(op + out_off, x ^ MASK, mask=lo)
+    elif KIND == 3:
+        ip = in_ptr.to(tl.pointer_type(tl.int64))
+        op = out_ptr.to(tl.pointer_type(tl.int64))
+        x = tl.load(ip + in_off, mask=lo)
+        tl.store(op + out_off, x ^ MASK, mask=lo)
     else:
-        y = x ^ MASK
-    tl.store(out_ptr + out_off, y, mask=lo)
+        x = tl.load(in_ptr + in_off, mask=lo)
+        if OP == 0:
+            y = x
+        elif OP == 1:
+            y = -x
+        else:
+            y = x ^ MASK
+        tl.store(out_ptr + out_off, y, mask=lo)
 
 
 def _collapse_joint(shape, istrides, ostrides):
@@ -197,12 +241,12 @@ def _collapse_joint(shape, istrides, ostrides):
     return merged
 
 
-def _run_elem(in_arg, out_arg, mask, op):
+def _run_elem(in_arg, out_arg, mask, op, kind=0):
     """Element-granularity launch; also the strided and odd-tail path."""
     n = in_arg.numel()
     if n == 0:
         return
-    if in_arg.is_contiguous() and out_arg.is_contiguous():
+    if kind == 0 and in_arg.is_contiguous() and out_arg.is_contiguous():
         grid = (max(1, triton.cdiv(n, _BLOCK)),)
         _neg_flat_kernel[grid](
             in_arg, out_arg, n, OP=op, MASK=mask, BLOCK=_BLOCK, num_warps=_WARPS
@@ -210,12 +254,12 @@ def _run_elem(in_arg, out_arg, mask, op):
         return
 
     dims = _collapse_joint(in_arg.shape, in_arg.stride(), out_arg.stride())
-    if len(dims) > 4:
+    if len(dims) > 8:
         raise ValueError("neg_view_copy: unsupported tensor rank")
-    pad = 4 - len(dims)
-    sizes = [1, 1, 1, 1]
-    istr = [0, 0, 0, 0]
-    ostr = [0, 0, 0, 0]
+    pad = 8 - len(dims)
+    sizes = [1] * 8
+    istr = [0] * 8
+    ostr = [0] * 8
     for i, (sz, sa, sb) in enumerate(dims):
         j = pad + i
         sizes[j] = sz
@@ -227,6 +271,10 @@ def _run_elem(in_arg, out_arg, mask, op):
         in_arg,
         out_arg,
         n,
+        sizes[7],
+        sizes[6],
+        sizes[5],
+        sizes[4],
         sizes[3],
         sizes[2],
         sizes[1],
@@ -234,13 +282,21 @@ def _run_elem(in_arg, out_arg, mask, op):
         istr[1],
         istr[2],
         istr[3],
+        istr[4],
+        istr[5],
+        istr[6],
+        istr[7],
         ostr[0],
         ostr[1],
         ostr[2],
         ostr[3],
+        ostr[4],
+        ostr[5],
+        ostr[6],
+        ostr[7],
         OP=op,
         MASK=mask,
-        NDIM=len(dims),
+        KIND=kind,
         BLOCK=_BLOCK,
         num_warps=_WARPS,
     )
@@ -277,8 +333,16 @@ def _launch(src, dst):
 
     elem = _ELEM_VIEW.get(src.dtype)
     if elem is not None:
-        itype, mask = elem
-        _run_elem(src.view(itype), dst.view(itype), mask, _OP_XOR)
+        if src.is_contiguous() and dst.is_contiguous():
+            itype, mask = elem
+            _run_elem(src.view(itype), dst.view(itype), mask, _OP_XOR)
+        else:
+            # ``Tensor.view(dtype)`` needs a contiguous last dimension, so a
+            # non-contiguous float tensor cannot use the host-view XOR path.
+            # Reinterpret the pointer in the kernel instead; the sign flip
+            # stays an exact integer XOR for every float dtype.
+            kind, mask = _ELEM_KIND[src.dtype]
+            _run_elem(src, dst, mask, _OP_XOR, kind=kind)
         return
 
     _run_elem(src, dst, 0, _OP_NEG)
@@ -334,8 +398,22 @@ def run(self, out=None):
         if self.requires_grad and torch.is_grad_enabled():
             return _NegViewCopy.apply(self)
         out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-    elif not isinstance(out, torch.Tensor):
-        raise TypeError("_neg_view_copy: out must be a torch.Tensor")
+    else:
+        # Match the generic master ``_neg_view_copy.out`` contract: the caller
+        # buffer must be a tensor of the input dtype on the same device, and a
+        # shape mismatch is resized (as ATen out= operators do).
+        if not isinstance(out, torch.Tensor):
+            raise TypeError("_neg_view_copy: out must be a torch.Tensor")
+        if out.dtype != self.dtype:
+            raise RuntimeError(
+                "_neg_view_copy.out: dtype of input and output must match."
+            )
+        if out.device != self.device:
+            raise RuntimeError(
+                "_neg_view_copy.out: input and output must be on the same device."
+            )
+        if out.shape != self.shape:
+            out.resize_(self.shape)
 
     _launch(self, out)
     return out

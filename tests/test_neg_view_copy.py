@@ -223,6 +223,46 @@ def test_neg_view_copy_out_value_ranges(shape, dtype, value_range):
     _assert_copy_semantics(res_ret, ref_out, inp, ref_inp)
 
 
+@pytest.mark.neg_view_copy_out
+@pytest.mark.parametrize("out_shape", [(0,), (5, 5)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+def test_neg_view_copy_out_resizes_mismatched_buffer(out_shape, dtype):
+    """The .out overload resizes a caller buffer whose shape does not match.
+
+    The generic master implementation resizes ``out`` to the input shape, and
+    ATen out= operators follow the same contract.
+    """
+    shape = (12, 13)
+    inp = _make_input(dtype, shape, ["-1", "1"])
+    ref_inp = utils.to_reference(inp)
+    ref_out = _reference_copy(ref_inp)
+
+    out = torch.empty(out_shape, dtype=dtype, device=flag_gems.device)
+    res_ret = flag_gems._neg_view_copy(inp, out=out)
+
+    assert res_ret is out
+    assert out.shape == inp.shape
+    _assert_copy_semantics(res_ret, ref_out, inp, ref_inp)
+
+
+@pytest.mark.neg_view_copy_out
+def test_neg_view_copy_out_rejects_mismatched_contract():
+    """The .out overload validates the caller buffer dtype/device/type."""
+    inp = torch.randn(8, 8, device=flag_gems.device)
+
+    bad_dtype = torch.empty(inp.shape, dtype=torch.float16, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems._neg_view_copy(inp, out=bad_dtype)
+
+    if flag_gems.device != "cpu":
+        host_out = torch.empty(inp.shape, dtype=inp.dtype)
+        with pytest.raises(RuntimeError):
+            flag_gems._neg_view_copy(inp, out=host_out)
+
+    with pytest.raises(TypeError):
+        flag_gems._neg_view_copy(inp, out=object())
+
+
 _SPECIAL_PAYLOADS = {
     "nan": [float("nan"), 0.0, -0.0, 1.0, -1.0],
     "inf": [float("inf"), float("-inf"), 0.0, -0.0, 1.0],
