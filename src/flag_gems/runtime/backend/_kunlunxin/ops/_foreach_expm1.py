@@ -157,7 +157,6 @@ def _promoted(tensors, allowed):
     ]
 
 
-
 _STRIDED_BLOCK = 512
 _STRIDED_WARPS = 4
 
@@ -231,11 +230,41 @@ def _pick16(t, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, 
 
 @triton.jit
 def _expm1_fused_small(
-    x0, x1, x2, x3, x4, x5, x6, x7,
-    x8, x9, x10, x11, x12, x13, x14, x15,
-    y0, y1, y2, y3, y4, y5, y6, y7,
-    y8, y9, y10, y11, y12, y13, y14, y15,
-    n, BLOCK: tl.constexpr, DT: tl.constexpr,
+    x0,
+    x1,
+    x2,
+    x3,
+    x4,
+    x5,
+    x6,
+    x7,
+    x8,
+    x9,
+    x10,
+    x11,
+    x12,
+    x13,
+    x14,
+    x15,
+    y0,
+    y1,
+    y2,
+    y3,
+    y4,
+    y5,
+    y6,
+    y7,
+    y8,
+    y9,
+    y10,
+    y11,
+    y12,
+    y13,
+    y14,
+    y15,
+    n,
+    BLOCK: tl.constexpr,
+    DT: tl.constexpr,
 ):
     """One launch for a group of equal-size contiguous tensors.
 
@@ -323,14 +352,10 @@ def _launch_flat(src, dst, n):
     if n >= _LARGE_MIN_N:
         block = _LARGE_BLOCK_WIDE if src.dtype in _WIDE_DTYPES else _LARGE_BLOCK
         grid = ((n + block - 1) // block,)
-        _expm1_flat_large[grid](
-            src, dst, n, BLOCK=block, num_warps=_LARGE_WARPS
-        )
+        _expm1_flat_large[grid](src, dst, n, BLOCK=block, num_warps=_LARGE_WARPS)
     else:
         grid = ((n + _SMALL_BLOCK - 1) // _SMALL_BLOCK,)
-        _expm1_flat_small[grid](
-            src, dst, n, BLOCK=_SMALL_BLOCK, num_warps=_SMALL_WARPS
-        )
+        _expm1_flat_small[grid](src, dst, n, BLOCK=_SMALL_BLOCK, num_warps=_SMALL_WARPS)
 
 
 def _launch_strided(src, dst, n):
