@@ -23,13 +23,25 @@ reproduces native ``_cast_Long``'s allocation exactly: a broadcast input
 other input yields the dense layout whose dimension order follows the input's
 ascending strides (for a non-overlapping-and-dense input that is the input's own
 stride tuple).  Verified against the device reference on 21 views.
+
+Two portability guards keep the kernel selection correct on inputs the master
+suite does not exercise: the row grid is flattened to one dimension so a view
+with more than 65535 leading rows does not exceed the CUDA/XPU grid-Y limit,
+and float8 sources are delegated to the established generic Triton
+implementation because this target's direct ``fp8 -> i64`` conversion is not
+reliable.
 """
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.cast_Long import _FP8_DTYPES as _GENERIC_FP8_DTYPES
+from flag_gems.ops.cast_Long import cast_Long as _generic_cast_Long
+
 _MAX_LEAD = 4
+# Maximum extent of a single grid dimension (CUDA/XPU x dimension).
+_MAX_GRID_X = 2**31 - 1
 
 
 @triton.jit
@@ -209,9 +221,14 @@ def _cast_rows_kernel(
     BOOL_IN: tl.constexpr,
     BLOCK_N: tl.constexpr,
     EVEN_N: tl.constexpr,
+    N_COL_BLOCKS: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    row = tl.program_id(1)
+    # The grid is one-dimensional: row * N_COL_BLOCKS + column-block.  A 2-D
+    # grid would put the row count in program_id(1), whose CUDA/XPU limit is
+    # 65535, so any view with more leading rows than that could not launch.
+    flat_pid = tl.program_id(0)
+    row = flat_pid // N_COL_BLOCKS
+    pid = flat_pid % N_COL_BLOCKS
 
     in_base = 0
     out_base = 0
@@ -340,7 +357,14 @@ def _launch_rows(out, in_t, bool_in):
 
     block_n = min(1024, max(32, triton.next_power_of_2(n_last)))
     even_n = n_last == block_n
-    grid = ((n_last + block_n - 1) // block_n, rows)
+    n_col_blocks = (n_last + block_n - 1) // block_n
+    total_programs = n_col_blocks * rows
+    if total_programs > _MAX_GRID_X:
+        # Cannot happen for an addressable tensor on this target, but keep the
+        # launch inside the 1-D grid limit by splitting a leading dimension.
+        _launch_rows_split(out, in_t, bool_in, n_col_blocks, rows, shape)
+        return
+    grid = (total_programs,)
     _cast_rows_kernel[grid](
         out,
         in_t,
@@ -352,8 +376,25 @@ def _launch_rows(out, in_t, bool_in):
         BOOL_IN=bool_in,
         BLOCK_N=block_n,
         EVEN_N=even_n,
+        N_COL_BLOCKS=n_col_blocks,
         num_warps=max(1, min(8, block_n // 512)),
     )
+
+
+def _launch_rows_split(out, in_t, bool_in, n_col_blocks, rows, shape):
+    """Split a leading extent so each launch stays under the 1-D grid limit."""
+    for d in range(len(shape) - 1):
+        if shape[d] <= 1:
+            continue
+        per_slice = rows // shape[d]
+        chunk = max(1, _MAX_GRID_X // (n_col_blocks * per_slice))
+        if chunk < shape[d]:
+            for i in range(0, shape[d], chunk):
+                index = [slice(None)] * len(shape)
+                index[d] = slice(i, i + chunk)
+                _launch_rows(out[tuple(index)], in_t[tuple(index)], bool_in)
+            return
+    raise RuntimeError("_cast_Long: single launch exceeds the grid limit")
 
 
 def _try_pair(out, in_t, bool_in, n, shape, strides):
@@ -439,6 +480,12 @@ def run(self, non_blocking=False):
     if src.dtype == torch.int64:
         # native short-circuits the no-op cast and returns the very same tensor
         return src
+    if src.dtype in _GENERIC_FP8_DTYPES:
+        # The candidate kernels convert fp8 sources with a direct element
+        # conversion; this target's compiler is not reliable for that path.
+        # Reuse the established generic Triton implementation, which widens
+        # fp8 through float32 with an integer-safe masked load.
+        return _generic_cast_Long(src, non_blocking)
 
     n = src.numel()
     if n == 0:
