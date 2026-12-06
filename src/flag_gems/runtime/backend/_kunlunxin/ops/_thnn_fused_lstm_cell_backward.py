@@ -42,9 +42,15 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
+from .clone import clone
+
 logger = logging.getLogger(__name__)
 
 _tanh = tl_extra_shim.tanh
+
+
+def _as_contiguous(x):
+    return x if x.is_contiguous() else clone(x, memory_format=torch.contiguous_format)
 
 
 @libentry()
@@ -199,11 +205,11 @@ def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
     hidden_ws = gate_width // 4
     is_fp64 = workspace.dtype == torch.float64
 
-    workspace_c = workspace.contiguous()
-    cx_c = cx.contiguous()
-    cy_c = cy.contiguous()
-    grad_hy_c = grad_hy.contiguous() if grad_hy is not None else cx_c
-    grad_cy_c = grad_cy.contiguous() if grad_cy is not None else cx_c
+    workspace_c = _as_contiguous(workspace)
+    cx_c = _as_contiguous(cx)
+    cy_c = _as_contiguous(cy)
+    grad_hy_c = _as_contiguous(grad_hy) if grad_hy is not None else cx_c
+    grad_cy_c = _as_contiguous(grad_cy) if grad_cy is not None else cx_c
 
     grad_gates = torch.empty_like(workspace_c, memory_format=torch.contiguous_format)
     grad_cx = torch.empty_like(cx_c, memory_format=torch.contiguous_format)
