@@ -246,7 +246,9 @@ def _dt_of(dtype):
 def _is_dense_stride(stride, shape):
     """True when ``stride``/``shape`` cover exactly ``numel`` contiguous words."""
     r = 1
-    for st, sz in sorted(zip(stride, shape), reverse=True):
+    # Ascending order walks from the innermost (stride 1) dimension outwards;
+    # the running product must equal each next stride for a dense layout.
+    for st, sz in sorted(zip(stride, shape)):
         if sz != 1:
             if st != r:
                 return False
@@ -395,6 +397,8 @@ def run(*args, **kwargs):
         if x is None:
             raise TypeError("run() missing required argument 'self'")
     if out is not None:
+        if out.shape != x.shape or out.dtype != x.dtype or out.device != x.device:
+            raise ValueError("out tensor must match input shape, dtype and device")
         _dispatch(x, out, _MODE_FLOOR)
         return out
     if x.requires_grad and torch.is_grad_enabled():
