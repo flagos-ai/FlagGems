@@ -202,6 +202,124 @@ def _flip_generic_kernel(
     tl.store(out_ptr + offs, val, mask=mask)
 
 
+@triton.jit
+def _flip_nd_kernel(
+    in_ptr,
+    out_ptr,
+    N,
+    C0,
+    meta_ptr,
+    BLOCK: tl.constexpr,
+    NDIM: tl.constexpr,
+):
+    """Arbitrary-rank flip: per-axis (coeff, size, div) come from ``meta_ptr``.
+
+    ``NDIM`` is a constexpr, so the loop is unrolled at compile time and every
+    metadata access is a constant-offset scalar load.  This keeps the existing
+    eight-axis fast kernel untouched while covering tensors with more than
+    ``_MAX_AXES`` dimensions.  Address arithmetic is 64-bit because a high-rank
+    view can have a large storage offset even when ``numel`` is small.
+    """
+    pid = tl.program_id(0)
+    offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    src = tl.zeros((BLOCK,), dtype=tl.int64) + C0
+    for d in tl.static_range(NDIM):
+        c = tl.load(meta_ptr + 3 * d)
+        sz = tl.load(meta_ptr + 3 * d + 1)
+        dv = tl.load(meta_ptr + 3 * d + 2)
+        src += c * ((offs // dv) % sz)
+    mask = offs < N
+    val = tl.load(in_ptr + src, mask=mask, other=0)
+    tl.store(out_ptr + offs, val, mask=mask)
+
+
+def _max_rel_offset(shape, strides):
+    """Largest element offset reachable from the first element of the view."""
+    total = 0
+    for sz, st in zip(shape, strides):
+        if sz > 1:
+            total += (sz - 1) * abs(int(st))
+    return total
+
+
+def _build_nd_meta(t, flip, ndim):
+    """(coeff, size, div) triples and the flipped base offset for the ND kernel."""
+    shape = [int(x) for x in t.shape]
+    strides = [int(x) for x in t.stride()]
+    divs = [1] * ndim
+    div = 1
+    for d in range(ndim - 1, -1, -1):
+        divs[d] = div if div > 0 else 1
+        div *= shape[d]
+    coeffs = [0] * ndim
+    sizes = [1] * ndim
+    c0 = 0
+    for d in range(ndim):
+        st = strides[d]
+        sz = shape[d] if shape[d] > 0 else 1
+        if flip[d]:
+            coeffs[d] = -st
+            c0 += (sz - 1) * st
+        else:
+            coeffs[d] = st
+        sizes[d] = sz
+    meta = []
+    for d in range(ndim):
+        meta.extend((coeffs[d], sizes[d], divs[d]))
+    return meta, c0
+
+
+def _launch_nd(t, out, numel, flip, block=_RUN_BLOCK):
+    """Uncached arbitrary-rank launch (used by the >_MAX_AXES safety net)."""
+    ndim = t.dim()
+    meta_list, c0 = _build_nd_meta(t, flip, ndim)
+    meta = torch.tensor(meta_list, dtype=torch.int64, device=t.device)
+    grid = (max(1, (numel + block - 1) // block),)
+    _flip_nd_kernel[grid](t, out, numel, c0, meta, BLOCK=block, NDIM=ndim, num_warps=4)
+    return out
+
+
+_HIGH_NDIM_CACHE = {}
+_HIGH_NDIM_CACHE_LIMIT = 64
+
+
+def _flip_high_ndim(t, dims):
+    """Correct arbitrary-rank path for tensors with more than _MAX_AXES dims.
+
+    The eight-axis fast kernel cannot represent more axes (and truncating them
+    would silently drop flips).  ``aten::flip`` is defined for arbitrary rank,
+    so route those tensors through the metadata-driven kernel instead.  The
+    plan cache key includes the device because the metadata tensor and the
+    compiled kernel handle are device-bound.
+    """
+    ndim = t.dim()
+    flip = _normalize_dims(ndim, dims)
+    ds = dims if dims.__class__ is tuple else tuple(dims)
+    key = (tuple(t.shape), tuple(t.stride()), t.dtype, t.device, ds)
+    entry = _HIGH_NDIM_CACHE.get(key)
+    if entry is None:
+        numel = 1
+        for x in t.shape:
+            numel *= int(x)
+        if numel == 0:
+            entry = (None, 0, 0, ndim, _RUN_BLOCK, (1,))
+        else:
+            meta_list, c0 = _build_nd_meta(t, flip, ndim)
+            meta = torch.tensor(meta_list, dtype=torch.int64, device=t.device)
+            block = _RUN_BLOCK
+            grid = (max(1, (numel + block - 1) // block),)
+            entry = (meta, numel, c0, ndim, block, grid)
+            if len(_HIGH_NDIM_CACHE) >= _HIGH_NDIM_CACHE_LIMIT:
+                _HIGH_NDIM_CACHE.clear()
+        _HIGH_NDIM_CACHE[key] = entry
+    out = torch.empty(t.shape, dtype=t.dtype, device=t.device)
+    meta, numel, c0, nd, block, grid = entry
+    if meta is None:
+        return out
+    _flip_nd_kernel[grid](t, out, numel, c0, meta, BLOCK=block, NDIM=nd, num_warps=4)
+    return out
+
+
 def _normalize_dims(ndim, dims):
     flip = [False] * ndim
     for raw in dims:
@@ -212,7 +330,12 @@ def _normalize_dims(ndim, dims):
                 "Dimension out of range (expected to be in range of "
                 "[{}, {}], but got {})".format(-ndim, ndim - 1, d)
             )
-        # repeated dims are idempotent for aten::flip
+        # aten::flip (and the generic FlagGems implementation) reject a dim
+        # repeated in the list; keep that contract instead of silently
+        # treating the repetition as idempotent.
+        assert not flip[i], "dim {} appears multiple times in the list of dims".format(
+            d
+        )
         flip[i] = True
     return flip
 
@@ -243,6 +366,10 @@ def _merge_groups(shape, strides, flip, ndim):
 
 def _launch_generic(t, out, numel, flip, block=_RUN_BLOCK):
     ndim = t.dim()
+    if ndim > _MAX_AXES:
+        # Safety net: the public entry points intercept this above, but never
+        # truncate axes if an internal caller reaches here.
+        return _launch_nd(t, out, numel, flip, block)
     shape = [int(x) for x in t.shape]
     strides = [int(x) for x in t.stride()]
     coeffs = [0] * _MAX_AXES
@@ -265,7 +392,10 @@ def _launch_generic(t, out, numel, flip, block=_RUN_BLOCK):
             coeffs[d] = st
         sizes[d] = sz
 
-    idx64 = numel >= 2**31
+    # int32 address arithmetic is safe while the largest reachable source
+    # offset fits; a small slice of a huge-stride view can overflow even when
+    # numel is far below 2**31, so use the real offset bound, not numel alone.
+    idx64 = numel >= 2**31 or _max_rel_offset(shape, strides) >= 2**31
     grid = (max(1, (numel + block - 1) // block),)
     _flip_generic_kernel[grid](
         t,
@@ -450,13 +580,18 @@ def _execute(t, plan):
             num_warps=_FAST_WARPS,
         )
     elif kind == _WORD16:
-        # Whole-run copies as 8-byte words through the validated flat kernel:
-        # torch's dtype view enforces every alignment the word granularity
-        # needs, and any refusal falls back to the element launch.
-        try:
-            tin = t.view(torch.int64)
-            tout = out.view(torch.int64)
-        except Exception:
+        # Whole-run copies as 8-byte words through the validated flat kernel.
+        # The dtype view covers contiguity and storage-offset alignment; the
+        # explicit pointer check also rejects a base address that is not
+        # 8-byte aligned.  Any doubt falls back to the element launch.
+        tin = tout = None
+        if t.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0:
+            try:
+                tin = t.view(torch.int64)
+                tout = out.view(torch.int64)
+            except Exception:
+                tin = tout = None
+        if tin is None:
             if t.element_size() % 4:
                 _launch_generic(t, out, plan[1], plan[2], _GEN16_BLOCK)
             else:
@@ -473,12 +608,18 @@ def _execute(t, plan):
         else:
             _launch_generic(tin, tout, tin.numel(), plan[2], _WORD_BLOCK)
     elif kind == _REVW:
-        # Word-granularity reversal: torch's dtype view enforces the alignment
-        # word granularity needs; any refusal falls back to the element form.
-        try:
-            tin = t.view(torch.int64)
-            tout = out.view(torch.int64)
-        except Exception:
+        # Word-granularity reversal.  The dtype view covers contiguity and
+        # storage-offset alignment; the explicit pointer check also rejects a
+        # base address that is not 8-byte aligned.  Any doubt falls back to the
+        # element form.
+        tin = tout = None
+        if t.data_ptr() % 8 == 0 and out.data_ptr() % 8 == 0:
+            try:
+                tin = t.view(torch.int64)
+                tout = out.view(torch.int64)
+            except Exception:
+                tin = tout = None
+        if tin is None:
             block = plan[7]
             _flip_rev_kernel[((plan[5] + block - 1) // block,)](
                 t, out, plan[5], plan[6], BLOCK=block, num_warps=plan[8]
@@ -501,7 +642,12 @@ def _execute(t, plan):
 
 def _flip_forward(self, dims):
     ds = dims if dims.__class__ is tuple else tuple(dims)
-    key = (self.shape, self.stride(), self.dtype, ds)
+    if self.dim() > _MAX_AXES:
+        return _flip_high_ndim(self, ds)
+    # The cached plan carries a device-bound compiled kernel handle, so the
+    # device must be part of the key (a shape/stride/dtype tuple alone can
+    # repeat across devices).
+    key = (self.shape, self.stride(), self.dtype, self.device, ds)
     plan = _PLAN_CACHE.get(key)
     if plan is None:
         plan = _build_plan(self, ds)
