@@ -114,6 +114,14 @@ def _vsrb_scatter_gen(
 
 
 def run(grad, dim, indices, sizes, keepdim):
+    # The scatter pass indexes grad/indices linearly, so non-contiguous views
+    # must be materialized to keep aten's layout-independent contract. This is
+    # a no-op (no copy) for the contiguous inputs produced by autograd.
+    if not grad.is_contiguous():
+        grad = grad.contiguous()
+    if not indices.is_contiguous():
+        indices = indices.contiguous()
+
     nd = len(sizes)
     d = dim % nd
     outer = 1
