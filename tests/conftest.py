@@ -152,6 +152,9 @@ def pytest_configure(config):
         except AttributeError:
             pass
 
+    if flag_gems.vendor_name == "kunlunxin":
+        config.pluginmanager.set_blocked("repeat")
+
     if RECORD_JSON:
         report_file = config.getoption("--output")
         if report_file:
