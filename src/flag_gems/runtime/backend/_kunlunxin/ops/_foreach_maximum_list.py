@@ -27,6 +27,39 @@ _FLOAT_DTYPES = (
     torch.float64,
 )
 
+# ATen resolves a mixed-dtype ``.List`` pair through TensorIterator's common
+# dtype; the flat/strided kernels therefore cast both loaded operands to the
+# output dtype before combining, exactly like the generic foreach executor does.
+_TL_DTYPE = {
+    torch.float16: tl.float16,
+    torch.bfloat16: tl.bfloat16,
+    torch.float32: tl.float32,
+    torch.float64: tl.float64,
+    torch.int8: tl.int8,
+    torch.int16: tl.int16,
+    torch.int32: tl.int32,
+    torch.int64: tl.int64,
+    torch.uint8: tl.uint8,
+    torch.bool: tl.int1,
+}
+
+
+def _promote(a, b):
+    """ATen result dtype for one pair (zero-dimensional operands are weak)."""
+    if a.dtype is b.dtype:
+        return a.dtype
+    probe_a = (
+        torch.empty((), dtype=a.dtype, device="meta")
+        if a.dim() == 0
+        else torch.empty(0, dtype=a.dtype, device="meta")
+    )
+    probe_b = (
+        torch.empty((), dtype=b.dtype, device="meta")
+        if b.dim() == 0
+        else torch.empty(0, dtype=b.dtype, device="meta")
+    )
+    return torch.result_type(probe_a, probe_b)
+
 
 @triton.jit
 def _combine(a, b, IS_FLOAT: tl.constexpr, IS_BOOL: tl.constexpr):
@@ -45,6 +78,7 @@ def _maximum_flat(
     o_ptr,
     n_elem,
     BLOCK: tl.constexpr,
+    OUT_DT: tl.constexpr,
     IS_FLOAT: tl.constexpr,
     IS_BOOL: tl.constexpr,
     EVEN: tl.constexpr,
@@ -52,13 +86,13 @@ def _maximum_flat(
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     if EVEN:
-        a = tl.load(a_ptr + offs)
-        b = tl.load(b_ptr + offs)
+        a = tl.load(a_ptr + offs).to(OUT_DT)
+        b = tl.load(b_ptr + offs).to(OUT_DT)
         tl.store(o_ptr + offs, _combine(a, b, IS_FLOAT, IS_BOOL))
     else:
         mask = offs < n_elem
-        a = tl.load(a_ptr + offs, mask=mask, other=0)
-        b = tl.load(b_ptr + offs, mask=mask, other=0)
+        a = tl.load(a_ptr + offs, mask=mask, other=0).to(OUT_DT)
+        b = tl.load(b_ptr + offs, mask=mask, other=0).to(OUT_DT)
         tl.store(o_ptr + offs, _combine(a, b, IS_FLOAT, IS_BOOL), mask=mask)
 
 
@@ -186,6 +220,7 @@ def _maximum_strided(
     d2,
     d3,
     BLOCK: tl.constexpr,
+    OUT_DT: tl.constexpr,
     IS_FLOAT: tl.constexpr,
     IS_BOOL: tl.constexpr,
 ):
@@ -201,12 +236,12 @@ def _maximum_strided(
     i0 = rem // d1
     off_a = i0 * s0a + i1 * s1a + i2 * s2a + i3 * s3a
     off_b = i0 * s0b + i1 * s1b + i2 * s2b + i3 * s3b
-    a = tl.load(a_ptr + off_a, mask=mask, other=0)
-    b = tl.load(b_ptr + off_b, mask=mask, other=0)
+    a = tl.load(a_ptr + off_a, mask=mask, other=0).to(OUT_DT)
+    b = tl.load(b_ptr + off_b, mask=mask, other=0).to(OUT_DT)
     tl.store(o_ptr + offs, _combine(a, b, IS_FLOAT, IS_BOOL), mask=mask)
 
 
-def _launch_flat(a, b, out, n_elem, is_float, is_bool):
+def _launch_flat(a, b, out, n_elem, out_dtype):
     block = _PAIR_BLOCK
     grid = ((n_elem + block - 1) // block,)
     _maximum_flat[grid](
@@ -215,8 +250,9 @@ def _launch_flat(a, b, out, n_elem, is_float, is_bool):
         out,
         n_elem,
         BLOCK=block,
-        IS_FLOAT=is_float,
-        IS_BOOL=is_bool,
+        OUT_DT=_TL_DTYPE[out_dtype],
+        IS_FLOAT=out_dtype in _FLOAT_DTYPES,
+        IS_BOOL=out_dtype == torch.bool,
         EVEN=(n_elem % block) == 0,
         num_warps=_NUM_WARPS,
     )
@@ -230,7 +266,7 @@ def _pad_stride4(values):
     return list(values) + [0] * (4 - len(values))
 
 
-def _launch_strided(a, b, out, n_elem, shape, is_float, is_bool):
+def _launch_strided(a, b, out, n_elem, shape, out_dtype):
     block = _BLOCK
     grid = ((n_elem + block - 1) // block,)
     dims = _pad4(shape)
@@ -254,41 +290,40 @@ def _launch_strided(a, b, out, n_elem, shape, is_float, is_bool):
         dims[2],
         dims[3],
         BLOCK=block,
-        IS_FLOAT=is_float,
-        IS_BOOL=is_bool,
+        OUT_DT=_TL_DTYPE[out_dtype],
+        IS_FLOAT=out_dtype in _FLOAT_DTYPES,
+        IS_BOOL=out_dtype == torch.bool,
         num_warps=_NUM_WARPS,
     )
 
 
 def _pair_maximum(a, b):
-    dtype = a.dtype
-    is_float = dtype in _FLOAT_DTYPES
-    is_bool = dtype == torch.bool
-    if a.shape == b.shape:
-        out = torch.empty_like(a)
-        n_elem = a.numel()
-        if n_elem == 0:
-            return out
-        if a.is_contiguous() and b.is_contiguous():
-            _launch_flat(a, b, out, n_elem, is_float, is_bool)
-            return out
-        _launch_strided(a, b, out, n_elem, a.shape, is_float, is_bool)
-        return out
-
+    out_dtype = _promote(a, b)
     shape = torch.broadcast_shapes(a.shape, b.shape)
-    out = torch.empty(shape, dtype=dtype, device=a.device)
+    # ATen returns a dense, contiguous result even when an operand is a
+    # non-contiguous view. Allocating with ``empty_like(a)`` used to preserve a
+    # transposed operand's strides while the kernels store by flat offset, which
+    # wrote the wrong elements.
+    out = torch.empty(shape, dtype=out_dtype, device=a.device)
     n_elem = out.numel()
     if n_elem == 0:
         return out
     ea = a.expand(shape)
     eb = b.expand(shape)
     if ea.is_contiguous() and eb.is_contiguous():
-        _launch_flat(ea, eb, out, n_elem, is_float, is_bool)
+        _launch_flat(ea, eb, out, n_elem, out_dtype)
         return out
-    if len(shape) > 4:
-        _launch_strided(ea, eb, out, n_elem, shape[-4:], is_float, is_bool)
+    if ea.dim() <= 4:
+        _launch_strided(ea, eb, out, n_elem, shape, out_dtype)
         return out
-    _launch_strided(ea, eb, out, n_elem, shape, is_float, is_bool)
+    # The strided kernel addresses at most four dimensions; for a higher-rank
+    # broadcast, materialise the expanded operands (which also resolves the
+    # zero-stride broadcast dims) and use the flat kernel. Previously the
+    # rank>4 shape was truncated to its last four dims while ``n_elem`` still
+    # covered every element, so the tail of the output was wrong.
+    ea = ea.contiguous()
+    eb = eb.contiguous()
+    _launch_flat(ea, eb, out, n_elem, out_dtype)
     return out
 
 
@@ -350,6 +385,13 @@ def _fused_uniform(self, other, out, start, count):
 
 
 def run(self, other):
+    if len(self) != len(other):
+        # Match ATen's ``.List`` contract instead of failing with an
+        # IndexError from the pairing loop.
+        raise RuntimeError(
+            "Tensor lists must have the same number of tensors, "
+            f"got {len(self)} and {len(other)}"
+        )
     n_pairs = len(self)
     out = [None] * n_pairs
     i = 0
@@ -367,8 +409,10 @@ def run(self, other):
 
 # ---------------------------------------------------------------------------
 # Formal Kunlunxin backend registration wrapper for aten::_foreach_maximum.List.
-# The candidate body above is kept verbatim (frozen SHA 45274b61...); this
-# wrapper only supplies the registered entry point and its debug record.
+# The generated candidate (frozen SHA 45274b61...) supplies the kernel; the
+# repair pass fixed its output-layout, rank>4, mixed-dtype and list-length
+# contracts to match ATen, and this wrapper supplies the registered entry point
+# and its debug record.
 # ---------------------------------------------------------------------------
 def _foreach_maximum_List(self, other):
     """Registered out-of-place ``aten::_foreach_maximum.List`` entry point."""
