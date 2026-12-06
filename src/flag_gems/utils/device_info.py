@@ -17,7 +17,7 @@ import warnings
 from dataclasses import dataclass
 from functools import lru_cache
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device as runtime_device, torch_device_fn
 
 
 @dataclass(frozen=True)
@@ -28,7 +28,7 @@ class DeviceInfo:
 
 
 def _is_metax_env() -> bool:
-    return "MACA_PATH" in os.environ or os.path.exists("/opt/maca")
+    return getattr(runtime_device, "vendor_name", None) == "metax"
 
 
 @dataclass(frozen=True)
