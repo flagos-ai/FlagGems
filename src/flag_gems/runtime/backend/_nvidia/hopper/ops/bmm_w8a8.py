@@ -25,17 +25,32 @@ from flag_gems.ops.bmm_w8a8 import bmm_w8a8 as generic_bmm_w8a8
 from flag_gems.ops.bmm_w8a8 import validate_inputs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.device_info import get_sm_count
+from flag_gems.utils.triton_version_utils import has_triton_tle
+
+if has_triton_tle(3, 6, 0):
+    try:
+        import triton.experimental.tle.language as tle
+
+        _HAS_TLE_WGMMA = hasattr(tle.gpu, "alloc_barriers") and hasattr(
+            tle.gpu, "wgmma"
+        )
+    except ImportError:
+        tle = None
+        _HAS_TLE_WGMMA = False
+else:
+    tle = None
+    _HAS_TLE_WGMMA = False
 
 logger = logging.getLogger(__name__)
 
 _TMA_ALIGN_BYTES = 16
-_INT32_PACK_SIZE = 4
 _MAX_WORKSPACE_ENTRIES = 16
 _MAX_LAUNCH_CACHE_ENTRIES = 256
 _MAX_SPLITK_PARTIAL_ELEMS = 16 * 1024 * 1024
-_DP4A_MAX_BATCH_ROWS = 4
-_DP4A_MIN_COLS = 256
-_DP4A_MIN_REDUCTION = 512
+_GEMV_MAX_BATCH_ROWS = 2
+_GEMV_MIN_COLS = 256
+_GEMV_MIN_REDUCTION = 512
+_TLE_M8_STAGES = 4
 _INT32_MAX = 0x7FFFFFFF
 _UINT32_MAX = 0xFFFFFFFF
 
@@ -132,29 +147,16 @@ def _is_tma_aligned(
     )
 
 
-def _can_use_dp4a_gemv(
-    act_ptr: int,
-    a_sb: int,
-    a_sm: int,
-    weight_ptr: int,
-    b_sb: int,
-    b_sn: int,
+def _can_use_gemv(
     batch: int,
     rows: int,
     cols: int,
     reduction: int,
 ) -> bool:
     return (
-        batch * rows <= _DP4A_MAX_BATCH_ROWS
-        and cols >= _DP4A_MIN_COLS
-        and reduction >= _DP4A_MIN_REDUCTION
-        and (reduction & (_INT32_PACK_SIZE - 1)) == 0
-        and (act_ptr & (_INT32_PACK_SIZE - 1)) == 0
-        and (weight_ptr & (_INT32_PACK_SIZE - 1)) == 0
-        and (a_sb & (_INT32_PACK_SIZE - 1)) == 0
-        and (a_sm & (_INT32_PACK_SIZE - 1)) == 0
-        and (b_sb & (_INT32_PACK_SIZE - 1)) == 0
-        and (b_sn & (_INT32_PACK_SIZE - 1)) == 0
+        batch * rows <= _GEMV_MAX_BATCH_ROWS
+        and cols >= _GEMV_MIN_COLS
+        and reduction >= _GEMV_MIN_REDUCTION
     )
 
 
@@ -181,39 +183,21 @@ def _select_split_k(
 
 
 @triton.jit
-def _dp4a_s8(weight_packed, act_packed, acc):
-    # dp4a fuses 4 signed INT8 MACs per instruction without widening to INT32.
-    return tl.inline_asm_elementwise(
-        asm="dp4a.s32.s32 $0, $1, $2, $3;",
-        constraints="=r,r,r,r",
-        args=[weight_packed, act_packed[None, :], acc],
-        dtype=tl.int32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def _store_scaled_row(
+def _store_scaled_scalar(
     acc,
     sa_batch,
     out_batch,
     row_idx,
+    col_i64,
     stride_sam,
     stride_cm,
     stride_cn,
-    col_offs,
-    col_mask,
     sb,
 ):
     row_i64 = row_idx.to(tl.int64)
     sa = tl.load(sa_batch + row_i64 * stride_sam).to(tl.float32)
-    scaled = (tl.sum(acc, axis=1).to(tl.float32) * sa) * sb
-    tl.store(
-        out_batch + row_i64 * stride_cm + col_offs.to(tl.int64) * stride_cn,
-        scaled,
-        mask=col_mask,
-    )
+    scaled = (tl.sum(acc, axis=0).to(tl.float32) * sa) * sb
+    tl.store(out_batch + row_i64 * stride_cm + col_i64 * stride_cn, scaled)
 
 
 @triton.jit
@@ -264,15 +248,86 @@ def _store_scaled_tile(
 
 
 @triton.jit
-def bmm_w8a8_dp4a_kernel(
-    act_i32_ptr,
-    weight_i32_ptr,
+def _store_splitk_tile(
+    acc_mn,
+    partial_ptr,
+    locks_ptr,
+    act_scale_ptr,
+    weight_scale_ptr,
+    out_ptr,
+    batch_i64,
+    pid_mn,
+    pid_k,
+    num_m,
+    num_n,
+    offs_m,
+    offs_n,
+    rows,
+    cols,
+    stride_sab,
+    stride_sam,
+    stride_sbb,
+    stride_sbn,
+    stride_cb,
+    stride_cm,
+    stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    tile_id = batch_i64 * (num_m * num_n) + pid_mn
+    tile_stride = BLOCK_M * BLOCK_N
+    tile_offs = (
+        tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+    )
+    slot_base = partial_ptr + tile_id * SPLIT_K * tile_stride
+    # Bypass L1 (.cg) so the winning CTA reads fresh partial sums across graph replays.
+    tl.store(
+        slot_base + pid_k.to(tl.int64) * tile_stride + tile_offs,
+        acc_mn,
+        cache_modifier=".cg",
+    )
+    # Ensure all CTA lanes finish partial stores before thread 0 signals arrival.
+    tl.debug_barrier()
+    arrived = tl.atomic_add(locks_ptr + tile_id, 1, sem="acq_rel", scope="gpu")
+    if arrived == SPLIT_K - 1:
+        total = tl.load(slot_base + tile_offs, cache_modifier=".cg")
+        for slot in tl.static_range(1, SPLIT_K):
+            total += tl.load(
+                slot_base + slot * tile_stride + tile_offs, cache_modifier=".cg"
+            )
+        tl.store(locks_ptr + tile_id, 0, cache_modifier=".cg")
+        _store_scaled_tile(
+            total,
+            act_scale_ptr,
+            weight_scale_ptr,
+            out_ptr,
+            batch_i64,
+            offs_m,
+            offs_n,
+            rows,
+            cols,
+            stride_sab,
+            stride_sam,
+            stride_sbb,
+            stride_sbn,
+            stride_cb,
+            stride_cm,
+            stride_cn,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+        )
+
+
+@triton.jit
+def bmm_w8a8_gemv_kernel(
+    act_ptr,
+    weight_ptr,
     act_scale_ptr,
     weight_scale_ptr,
     out_ptr,
     rows,
-    cols,
-    reduction_i32,
+    reduction,
     stride_ab,
     stride_am,
     stride_bb,
@@ -285,109 +340,262 @@ def bmm_w8a8_dp4a_kernel(
     stride_cm,
     stride_cn,
     BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_K32: tl.constexpr,
+    BLOCK_K: tl.constexpr,
     EVEN_K: tl.constexpr,
 ):
-    pid_n = tl.program_id(0)
+    # 1D wide-K layout maps BLOCK_K=2048 across 128 threads for 128-bit LDG.E.128 loads.
+    col_i64 = tl.program_id(0).to(tl.int64)
     pid_m = tl.program_id(1)
     batch = tl.program_id(2).to(tl.int64)
-    col_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    k_offs = tl.arange(0, BLOCK_K32)
-    col_mask = col_offs < cols
+    k_offs = tl.arange(0, BLOCK_K)
     row_base = pid_m * BLOCK_M
-    num_k = tl.cdiv(reduction_i32, BLOCK_K32)
+    num_k = tl.cdiv(reduction, BLOCK_K)
 
-    weight_ptr = (
-        weight_i32_ptr
-        + batch * stride_bb
-        + col_offs[:, None].to(tl.int64) * stride_bn
-        + k_offs[None, :]
-    )
-    act_batch = act_i32_ptr + batch * stride_ab
+    w_ptr = weight_ptr + batch * stride_bb + col_i64 * stride_bn + k_offs
+    act_batch = act_ptr + batch * stride_ab
     sa_batch = act_scale_ptr + batch * stride_sab
     out_batch = out_ptr + batch * stride_cb
-    sb = tl.load(
-        weight_scale_ptr + batch * stride_sbb + col_offs.to(tl.int64) * stride_sbn,
-        mask=col_mask,
-        other=0.0,
-    ).to(tl.float32)
+    sb = tl.load(weight_scale_ptr + batch * stride_sbb + col_i64 * stride_sbn).to(
+        tl.float32
+    )
 
     if BLOCK_M == 1:
-        acc0 = tl.zeros((BLOCK_N, BLOCK_K32), dtype=tl.int32)
+        acc0 = tl.zeros((BLOCK_K,), dtype=tl.int32)
         a_ptr0 = act_batch + row_base.to(tl.int64) * stride_am + k_offs
         for ki in range(0, num_k):
             if EVEN_K:
-                b_val = tl.load(weight_ptr, mask=col_mask[:, None], other=0)
-                a_val0 = tl.load(a_ptr0)
+                b_val = tl.load(w_ptr).to(tl.int32)
+                a_val0 = tl.load(a_ptr0).to(tl.int32)
             else:
-                k_mask = (ki * BLOCK_K32 + k_offs) < reduction_i32
-                b_val = tl.load(
-                    weight_ptr, mask=col_mask[:, None] & k_mask[None, :], other=0
-                )
-                a_val0 = tl.load(a_ptr0, mask=k_mask, other=0)
-            acc0 = _dp4a_s8(b_val, a_val0, acc0)
-            a_ptr0 += BLOCK_K32
-            weight_ptr += BLOCK_K32
-        _store_scaled_row(
+                k_mask = (ki * BLOCK_K + k_offs) < reduction
+                b_val = tl.load(w_ptr, mask=k_mask, other=0).to(tl.int32)
+                a_val0 = tl.load(a_ptr0, mask=k_mask, other=0).to(tl.int32)
+            acc0 += b_val * a_val0
+            a_ptr0 += BLOCK_K
+            w_ptr += BLOCK_K
+        _store_scaled_scalar(
             acc0,
             sa_batch,
             out_batch,
             row_base,
+            col_i64,
             stride_sam,
             stride_cm,
             stride_cn,
-            col_offs,
-            col_mask,
             sb,
         )
     else:
-        acc0 = tl.zeros((BLOCK_N, BLOCK_K32), dtype=tl.int32)
-        acc1 = tl.zeros((BLOCK_N, BLOCK_K32), dtype=tl.int32)
+        acc0 = tl.zeros((BLOCK_K,), dtype=tl.int32)
+        acc1 = tl.zeros((BLOCK_K,), dtype=tl.int32)
         valid1 = (row_base + 1) < rows
         a_ptr0 = act_batch + row_base.to(tl.int64) * stride_am + k_offs
         a_ptr1 = act_batch + (row_base + 1).to(tl.int64) * stride_am + k_offs
         for ki in range(0, num_k):
             if EVEN_K:
-                b_val = tl.load(weight_ptr, mask=col_mask[:, None], other=0)
-                a_val0 = tl.load(a_ptr0)
-                a_val1 = tl.load(a_ptr1, mask=valid1, other=0)
+                b_val = tl.load(w_ptr).to(tl.int32)
+                a_val0 = tl.load(a_ptr0).to(tl.int32)
+                a_val1 = tl.load(a_ptr1, mask=valid1, other=0).to(tl.int32)
             else:
-                k_mask = (ki * BLOCK_K32 + k_offs) < reduction_i32
-                b_val = tl.load(
-                    weight_ptr, mask=col_mask[:, None] & k_mask[None, :], other=0
-                )
-                a_val0 = tl.load(a_ptr0, mask=k_mask, other=0)
-                a_val1 = tl.load(a_ptr1, mask=k_mask & valid1, other=0)
-            acc0 = _dp4a_s8(b_val, a_val0, acc0)
-            acc1 = _dp4a_s8(b_val, a_val1, acc1)
-            a_ptr0 += BLOCK_K32
-            a_ptr1 += BLOCK_K32
-            weight_ptr += BLOCK_K32
-        _store_scaled_row(
+                k_mask = (ki * BLOCK_K + k_offs) < reduction
+                b_val = tl.load(w_ptr, mask=k_mask, other=0).to(tl.int32)
+                a_val0 = tl.load(a_ptr0, mask=k_mask, other=0).to(tl.int32)
+                a_val1 = tl.load(a_ptr1, mask=k_mask & valid1, other=0).to(tl.int32)
+            acc0 += b_val * a_val0
+            acc1 += b_val * a_val1
+            a_ptr0 += BLOCK_K
+            a_ptr1 += BLOCK_K
+            w_ptr += BLOCK_K
+        _store_scaled_scalar(
             acc0,
             sa_batch,
             out_batch,
             row_base,
+            col_i64,
             stride_sam,
             stride_cm,
             stride_cn,
-            col_offs,
-            col_mask,
             sb,
         )
         if valid1:
-            _store_scaled_row(
+            _store_scaled_scalar(
                 acc1,
                 sa_batch,
                 out_batch,
                 row_base + 1,
+                col_i64,
                 stride_sam,
                 stride_cm,
                 stride_cn,
-                col_offs,
-                col_mask,
                 sb,
+            )
+
+
+if _HAS_TLE_WGMMA:
+
+    @triton.jit
+    def bmm_w8a8_tle_m8_kernel(
+        act_desc,
+        weight_desc,
+        act_scale_ptr,
+        weight_scale_ptr,
+        out_ptr,
+        partial_ptr,
+        locks_ptr,
+        rows,
+        cols,
+        reduction,
+        stride_sab,
+        stride_sam,
+        stride_sbb,
+        stride_sbn,
+        stride_cb,
+        stride_cm,
+        stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        STAGES: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+    ):
+        # TLE exposes native Hopper INT8 m64n8k32 WGMMA (tl.dot requires N >= 16).
+        pid_mn = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        batch = tl.program_id(2)
+        batch_i64 = batch.to(tl.int64)
+        num_m = tl.cdiv(rows, BLOCK_M)
+        num_n = tl.cdiv(cols, BLOCK_N)
+        pid_m = pid_mn // num_n
+        pid_n = pid_mn % num_n
+        offs_m = pid_m * BLOCK_M
+        offs_n = pid_n * BLOCK_N
+
+        total_k_tiles = tl.cdiv(reduction, BLOCK_K)
+        if SPLIT_K == 1:
+            k_start = 0
+            n_iters = total_k_tiles
+        else:
+            tiles_per_split = tl.cdiv(total_k_tiles, SPLIT_K)
+            k_start = pid_k * tiles_per_split
+            k_end = tl.minimum(k_start + tiles_per_split, total_k_tiles)
+            n_iters = tl.maximum(k_end - k_start, 0)
+
+        a_smem = tle.gpu.alloc(
+            [STAGES, 1, BLOCK_M, BLOCK_K],
+            dtype=tl.int8,
+            layout=None,
+            scope=tle.gpu.smem,
+        )
+        b_smem = tle.gpu.alloc(
+            [STAGES, 1, BLOCK_N, BLOCK_K],
+            dtype=tl.int8,
+            layout=None,
+            scope=tle.gpu.smem,
+        )
+        full_a = tle.gpu.alloc_barriers(
+            num_barriers=STAGES, arrive_count=1, expect_bytes=BLOCK_M * BLOCK_K
+        )
+        full_b = tle.gpu.alloc_barriers(
+            num_barriers=STAGES, arrive_count=1, expect_bytes=BLOCK_N * BLOCK_K
+        )
+        for p in tl.static_range(0, STAGES):
+            if p < n_iters:
+                kp = (k_start + p) * BLOCK_K
+                tle.gpu.copy(
+                    act_desc,
+                    a_smem.slot(p),
+                    [1, BLOCK_M, BLOCK_K],
+                    [batch, offs_m, kp],
+                    barrier=full_a[p],
+                )
+                tle.gpu.copy(
+                    weight_desc,
+                    b_smem.slot(p),
+                    [1, BLOCK_N, BLOCK_K],
+                    [batch, offs_n, kp],
+                    barrier=full_b[p],
+                )
+
+        acc = tl.zeros((BLOCK_N, BLOCK_M), dtype=tl.int32)
+        for i in range(0, n_iters):
+            slot = i % STAGES
+            phase = i // STAGES
+            tle.gpu.barrier_wait(full_a[slot], phaseIdx=phase)
+            tle.gpu.barrier_wait(full_b[slot], phaseIdx=phase)
+            acc = tle.gpu.wgmma(
+                b_smem.slot(slot).slot(0),
+                a_smem.slot(slot).slot(0),
+                acc=acc,
+                out_dtype=tl.int32,
+                trans_b=True,
+            )
+            acc = tle.gpu.wgmma_wait(0, acc)
+            nxt = i + STAGES
+            if nxt < n_iters:
+                kn = (k_start + nxt) * BLOCK_K
+                tle.gpu.copy(
+                    act_desc,
+                    a_smem.slot(slot),
+                    [1, BLOCK_M, BLOCK_K],
+                    [batch, offs_m, kn],
+                    barrier=full_a[slot],
+                )
+                tle.gpu.copy(
+                    weight_desc,
+                    b_smem.slot(slot),
+                    [1, BLOCK_N, BLOCK_K],
+                    [batch, offs_n, kn],
+                    barrier=full_b[slot],
+                )
+
+        acc_mn = tl.trans(acc)
+        if SPLIT_K == 1:
+            _store_scaled_tile(
+                acc_mn,
+                act_scale_ptr,
+                weight_scale_ptr,
+                out_ptr,
+                batch_i64,
+                offs_m,
+                offs_n,
+                rows,
+                cols,
+                stride_sab,
+                stride_sam,
+                stride_sbb,
+                stride_sbn,
+                stride_cb,
+                stride_cm,
+                stride_cn,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+            )
+        else:
+            _store_splitk_tile(
+                acc_mn,
+                partial_ptr,
+                locks_ptr,
+                act_scale_ptr,
+                weight_scale_ptr,
+                out_ptr,
+                batch_i64,
+                pid_mn,
+                pid_k,
+                num_m,
+                num_n,
+                offs_m,
+                offs_n,
+                rows,
+                cols,
+                stride_sab,
+                stride_sam,
+                stride_sbb,
+                stride_sbn,
+                stride_cb,
+                stride_cm,
+                stride_cn,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                SPLIT_K=SPLIT_K,
             )
 
 
@@ -488,48 +696,33 @@ def bmm_w8a8_tma_kernel(
             else:
                 acc = tl.dot(a_tile, tl.trans(b_tile), acc, out_dtype=tl.int32)
         acc_mn = tl.trans(acc) if SWAP_AB else acc
-        tile_id = batch_i64 * (num_m * num_n) + pid_mn
-        tile_stride = BLOCK_M * BLOCK_N
-        tile_offs = (
-            tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
-        )
-        slot_base = partial_ptr + tile_id * SPLIT_K * tile_stride
-        # Bypass L1 (.cg) so the winning CTA reads fresh partial sums across graph replays.
-        tl.store(
-            slot_base + pid_k.to(tl.int64) * tile_stride + tile_offs,
+        _store_splitk_tile(
             acc_mn,
-            cache_modifier=".cg",
+            partial_ptr,
+            locks_ptr,
+            act_scale_ptr,
+            weight_scale_ptr,
+            out_ptr,
+            batch_i64,
+            pid_mn,
+            pid_k,
+            num_m,
+            num_n,
+            offs_m,
+            offs_n,
+            rows,
+            cols,
+            stride_sab,
+            stride_sam,
+            stride_sbb,
+            stride_sbn,
+            stride_cb,
+            stride_cm,
+            stride_cn,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            SPLIT_K=SPLIT_K,
         )
-        # Ensure all CTA lanes finish partial stores before thread 0 signals arrival.
-        tl.debug_barrier()
-        arrived = tl.atomic_add(locks_ptr + tile_id, 1, sem="acq_rel", scope="gpu")
-        if arrived == SPLIT_K - 1:
-            total = tl.load(slot_base + tile_offs, cache_modifier=".cg")
-            for slot in tl.static_range(1, SPLIT_K):
-                total += tl.load(
-                    slot_base + slot * tile_stride + tile_offs, cache_modifier=".cg"
-                )
-            tl.store(locks_ptr + tile_id, 0, cache_modifier=".cg")
-            _store_scaled_tile(
-                total,
-                act_scale_ptr,
-                weight_scale_ptr,
-                out_ptr,
-                batch_i64,
-                offs_m,
-                offs_n,
-                rows,
-                cols,
-                stride_sab,
-                stride_sam,
-                stride_sbb,
-                stride_sbn,
-                stride_cb,
-                stride_cm,
-                stride_cn,
-                BLOCK_M=BLOCK_M,
-                BLOCK_N=BLOCK_N,
-            )
 
 
 @triton.jit
@@ -667,10 +860,14 @@ def bmm_w8a8_nt_tail_kernel(
     )
 
 
-def _launch_dp4a_gemv(
+def _launch_gemv(
     device_index: int,
     activation: torch.Tensor,
+    a_sb: int,
+    a_sm: int,
     weight: torch.Tensor,
+    b_sb: int,
+    b_sn: int,
     activation_scale: torch.Tensor,
     weight_scale: torch.Tensor,
     out: torch.Tensor,
@@ -686,18 +883,18 @@ def _launch_dp4a_gemv(
     out_sm: int,
     out_sn: int,
 ) -> None:
-    act_i32 = activation.view(torch.int32)
-    weight_i32 = weight.transpose(1, 2).view(torch.int32)
-    a_sb, a_sm, _ = act_i32.stride()
-    b_sb, b_sn, _ = weight_i32.stride()
-    reduction_i32 = reduction // _INT32_PACK_SIZE
-    block_m, block_n = (1, 2) if rows == 1 else (2, 4)
-    block_k32 = 256 if reduction_i32 >= 256 else 128
-    even_k = reduction_i32 % block_k32 == 0
-    grid = (triton.cdiv(cols, block_n), triton.cdiv(rows, block_m), batch)
+    block_m = 1 if rows == 1 else 2
+    if reduction >= 2048:
+        block_k, stages = 2048, 2
+    elif reduction >= 1024:
+        block_k, stages = 1024, 3
+    else:
+        block_k, stages = 512, 3
+    even_k = reduction % block_k == 0
+    grid = (cols, triton.cdiv(rows, block_m), batch)
     ptr_mask = (
-        ((act_i32.data_ptr() & 15) == 0)
-        | (((weight_i32.data_ptr() & 15) == 0) << 1)
+        ((activation.data_ptr() & 15) == 0)
+        | (((weight.data_ptr() & 15) == 0) << 1)
         | (((activation_scale.data_ptr() & 15) == 0) << 2)
         | (((weight_scale.data_ptr() & 15) == 0) << 3)
         | (((out.data_ptr() & 15) == 0) << 4)
@@ -710,8 +907,7 @@ def _launch_dp4a_gemv(
         weight_scale.dtype,
         ptr_mask,
         _int_spec(rows),
-        _int_spec(cols),
-        _int_spec(reduction_i32),
+        _int_spec(reduction),
         _int_spec(a_sb),
         _int_spec(a_sm),
         _int_spec(b_sb),
@@ -724,19 +920,18 @@ def _launch_dp4a_gemv(
         _int_spec(out_sm),
         _int_spec(out_sn),
         block_m,
-        block_n,
-        block_k32,
+        block_k,
         even_k,
+        stages,
     )
     args = (
-        act_i32,
-        weight_i32,
+        activation,
+        weight,
         activation_scale,
         weight_scale,
         out,
         rows,
-        cols,
-        reduction_i32,
+        reduction,
         a_sb,
         a_sm,
         b_sb,
@@ -749,16 +944,137 @@ def _launch_dp4a_gemv(
         out_sm,
         out_sn,
     )
-    tail = (block_m, block_n, block_k32, even_k)
+    tail = (block_m, block_k, even_k)
+    kwargs = {
+        "BLOCK_M": block_m,
+        "BLOCK_K": block_k,
+        "EVEN_K": even_k,
+        "num_warps": 4,
+        "num_stages": stages,
+    }
+    _run_cached(bmm_w8a8_gemv_kernel, cache_key, grid, args, kwargs, tail)
+
+
+def _launch_tle_m8(
+    device_index: int,
+    activation: torch.Tensor,
+    a_stride: tuple[int, int, int],
+    weight: torch.Tensor,
+    b_sb: int,
+    b_sn: int,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out: torch.Tensor,
+    out_dtype: torch.dtype,
+    batch: int,
+    rows: int,
+    cols: int,
+    reduction: int,
+    sa_sb: int,
+    sa_sm: int,
+    sb_sb: int,
+    sb_sn: int,
+    out_sb: int,
+    out_sm: int,
+    out_sn: int,
+) -> None:
+    sm_count = _get_sm_count(device_index)
+    block_m, block_n = 8, 64
+    block_k = 256 if reduction >= 512 else (128 if reduction >= 128 else 64)
+    num_tiles_batch = triton.cdiv(rows, block_m) * triton.cdiv(cols, block_n)
+    total_tiles = batch * num_tiles_batch
+    split_k = _select_split_k(
+        total_tiles,
+        triton.cdiv(reduction, block_k),
+        block_m,
+        block_n,
+        sm_count,
+        4,
+    )
+    if split_k > 1:
+        partial_elems = total_tiles * split_k * block_m * block_n
+        partial_ptr, locks_ptr = _get_splitk_workspace(
+            activation.device, device_index, partial_elems, total_tiles
+        )
+    else:
+        partial_ptr, locks_ptr = out, out
+    act_desc = TensorDescriptor(
+        activation, (batch, rows, reduction), a_stride, (1, block_m, block_k)
+    )
+    weight_desc = TensorDescriptor(
+        weight, (batch, cols, reduction), (b_sb, b_sn, 1), (1, block_n, block_k)
+    )
+    ptr_mask = (
+        ((activation_scale.data_ptr() & 15) == 0)
+        | (((weight_scale.data_ptr() & 15) == 0) << 1)
+        | (((out.data_ptr() & 15) == 0) << 2)
+        | (((partial_ptr.data_ptr() & 15) == 0) << 3)
+        | (((locks_ptr.data_ptr() & 15) == 0) << 4)
+    )
+    desc_spec = (
+        batch == 1,
+        _int_spec(a_stride[0]),
+        _int_spec(a_stride[1]),
+        _int_spec(b_sb),
+        _int_spec(b_sn),
+    )
+    cache_key = (
+        4,
+        device_index,
+        out_dtype,
+        activation_scale.dtype,
+        weight_scale.dtype,
+        ptr_mask,
+        desc_spec,
+        _int_spec(rows),
+        _int_spec(cols),
+        _int_spec(reduction),
+        _int_spec(sa_sb),
+        _int_spec(sa_sm),
+        _int_spec(sb_sb),
+        _int_spec(sb_sn),
+        _int_spec(out_sb),
+        _int_spec(out_sm),
+        _int_spec(out_sn),
+        block_k,
+        split_k,
+    )
+    args = (
+        act_desc,
+        weight_desc,
+        activation_scale,
+        weight_scale,
+        out,
+        partial_ptr,
+        locks_ptr,
+        rows,
+        cols,
+        reduction,
+        sa_sb,
+        sa_sm,
+        sb_sb,
+        sb_sn,
+        out_sb,
+        out_sm,
+        out_sn,
+    )
+    tail = (block_m, block_n, block_k, _TLE_M8_STAGES, split_k)
     kwargs = {
         "BLOCK_M": block_m,
         "BLOCK_N": block_n,
-        "BLOCK_K32": block_k32,
-        "EVEN_K": even_k,
+        "BLOCK_K": block_k,
+        "STAGES": _TLE_M8_STAGES,
+        "SPLIT_K": split_k,
         "num_warps": 4,
-        "num_stages": 3,
     }
-    _run_cached(bmm_w8a8_dp4a_kernel, cache_key, grid, args, kwargs, tail)
+    _run_cached(
+        bmm_w8a8_tle_m8_kernel,
+        cache_key,
+        (num_tiles_batch, split_k, batch),
+        args,
+        kwargs,
+        tail,
+    )
 
 
 def _select_tma_config(
@@ -1138,13 +1454,15 @@ def _dispatch_nt(
     weight_ptr = weight.data_ptr()
     a_sb, a_sm, _ = a_stride
 
-    if _can_use_dp4a_gemv(
-        act_ptr, a_sb, a_sm, weight_ptr, b_sb, b_sn, batch, rows, cols, reduction
-    ):
-        _launch_dp4a_gemv(
+    if _can_use_gemv(batch, rows, cols, reduction):
+        _launch_gemv(
             device_index,
             activation,
+            a_sb,
+            a_sm,
             weight,
+            b_sb,
+            b_sn,
             activation_scale,
             weight_scale,
             out,
@@ -1168,6 +1486,31 @@ def _dispatch_nt(
         and _is_tma_aligned(act_ptr, 1, a_sb, a_sm, 1)
         and _is_tma_aligned(weight_ptr, 1, b_sb, b_sn, 1)
     ):
+        if _HAS_TLE_WGMMA and rows <= 8 and cols >= 64:
+            _launch_tle_m8(
+                device_index,
+                activation,
+                a_stride,
+                weight,
+                b_sb,
+                b_sn,
+                activation_scale,
+                weight_scale,
+                out,
+                out_dtype,
+                batch,
+                rows,
+                cols,
+                reduction,
+                sa_sb,
+                sa_sm,
+                sb_sb,
+                sb_sn,
+                out_sb,
+                out_sm,
+                out_sn,
+            )
+            return
         _launch_tma_gemm(
             device_index,
             activation,
