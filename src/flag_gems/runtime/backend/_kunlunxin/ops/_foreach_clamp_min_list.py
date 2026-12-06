@@ -8,11 +8,18 @@ lists dominate the foreach benchmark, so one launch instead of the generic
 executor's per-group launches is the measured win.
 
 The vendor wrapper delegates dtypes/layouts the candidate does not implement
-(float64, bool, complex, and rank>4 non-contiguous) to the generic
+(float64, bool, complex, int64, and rank>4 non-contiguous) to the generic
 ``flag_gems.ops._foreach_binary`` wrapper, exactly as ``_foreach_add_list.py``
-does.  NaN semantics: this kernel propagates NaN from either operand; ATen's
-clamp_min returns ``self`` when the *bound* is NaN.  Master tests do not feed
-NaN, and this is recorded as a candidate limitation, not a test change.
+does.  int64 is delegated because this KLX compiler rejects the 4096-element
+int64 range in the grouped kernel (OutOfResources: ``tt.make_range``); the
+generic path handles int64 correctly, so the override must not regress it.
+
+NaN semantics: the kernel requests ``propagate_nan=ALL``, but on this KLX
+build ``tl.maximum`` yields the non-NaN operand, which matches the generic
+``_foreach_binary`` clamp_min (``tl.maximum`` without propagation).  Measured
+device ATen differs only for NaN in ``self`` (it propagates); master tests do
+not feed NaN, and this pre-existing Gems behaviour is not introduced by this
+override.
 """
 
 import logging
@@ -30,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 # Dtypes the candidate has a dedicated or generic-int path for.  float64 is
 # delegated: the KLX compiler has no fp64 lane for this kernel family.
+# int64 is delegated too: the grouped kernel's 4096-element int64 range fails
+# to compile (OutOfResources in tt.make_range), while the generic
+# ``_foreach_binary`` implementation returns correct int64 values.  The
+# wrapper must not turn a working dtype into a compile error.
 _SUPPORTED_DTYPES = frozenset(
     (
         torch.float16,
@@ -39,7 +50,6 @@ _SUPPORTED_DTYPES = frozenset(
         torch.uint8,
         torch.int16,
         torch.int32,
-        torch.int64,
     )
 )
 
