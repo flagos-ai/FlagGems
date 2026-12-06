@@ -36,6 +36,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems.utils.foreach import check_tensor_list
 
 from ._foreach_unary import apply_unary
