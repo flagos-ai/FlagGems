@@ -2582,7 +2582,7 @@ ops:
   description: Applies training-mode Batch Normalization using batch statistics and
     updates running_mean/running_var in place.
   for:
-  - _batch_norm_with_update_backward
+  - _batch_norm_with_update
   labels:
   - KernelGen
   - aten
