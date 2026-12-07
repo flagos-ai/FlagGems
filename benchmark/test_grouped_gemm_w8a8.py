@@ -82,7 +82,7 @@ class HygonLightOpReference:
         experts, n, k = b.shape
         geometry = {"gate_up": (512, 6144), "down": (6144, 256)}
         if experts != 257 or geometry.get(stage) != (n, k):
-            raise ValueError(f"No Hygon LightOp configuration for {stage}, {b.shape}")
+            pytest.skip(f"No Hygon LightOp configuration for {stage}, {b.shape}")
 
         m = a.shape[0]
         properties = torch.cuda.get_device_properties(a.device)
@@ -101,7 +101,7 @@ class HygonLightOpReference:
             "int8",
         )
         if not supported:
-            raise ValueError(f"LightOp does not support {stage}, {a.shape}, {b.shape}")
+            pytest.skip(f"LightOp does not support {stage}, {a.shape}, {b.shape}")
 
         self.gemm = lightop.moe_gemm_marlin_w8a8
         self.align = routing.moe_align_block_size

@@ -735,16 +735,27 @@ class TestHygonGroupedGEMM:
         assert flag_gems.grouped_gemm_w8a8(*args) is None
         gems_assert_equal(args[4].cpu(), expected)
 
-    @pytest.mark.parametrize("invalid", ["dtype", "layout"])
+    @pytest.mark.parametrize(
+        "invalid", ["dtype", "layout", "k_bound", "overlap", "empty_experts"]
+    )
     @pytest.mark.grouped_gemm_w8a8
     def test_grouped_gemm_w8a8_rejects_bad_input(self, invalid):
-        args = list(make_grouped_gemm_case([1, 1], 64, 128, flag_gems.device))
+        k = 131072 if invalid == "k_bound" else 128
+        args = list(make_grouped_gemm_case([1, 1], 64, k, flag_gems.device))
         if invalid == "dtype":
             args[0] = args[0].float()
             error, message = TypeError, "signed INT8"
-        else:
+        elif invalid == "layout":
             args[2] = args[2].transpose(1, 2)
             error, message = ValueError, "contiguous"
+        elif invalid == "k_bound":
+            error, message = ValueError, "K <= 131071"
+        elif invalid == "overlap":
+            args[4] = args[0].view(torch.bfloat16)
+            error, message = ValueError, "C must not overlap an input"
+        else:
+            args[2], args[3], args[6] = args[2][:0], args[3][:0], args[6][:0]
+            error, message = ValueError, "nonempty input requires at least one expert"
         with pytest.raises(error, match=message):
             flag_gems.grouped_gemm_w8a8(*args)
 
