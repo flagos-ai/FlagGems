@@ -141,6 +141,7 @@ from .erfc_ import erfc_
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .euclidean_dist import euclidean_dist
+from .exp_out import exp_out
 from .expand_copy import expand_copy
 from .exponential import exponential
 from .exponential_ import exponential_
@@ -635,6 +636,7 @@ __all__ = [
     "erfinv",
     "erfinv_",
     "euclidean_dist",
+    "exp_out",
     "expand_copy",
     "exponential",
     "exponential_",
