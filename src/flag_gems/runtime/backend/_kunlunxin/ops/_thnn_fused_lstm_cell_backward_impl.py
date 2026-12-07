@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -259,11 +260,16 @@ def _thnn_fused_lstm_cell_backward_impl(
 
     batch_size, hidden_size = cx.shape
 
-    grad_hy = grad_hy.contiguous()
-    grad_cy = grad_cy.contiguous()
-    cx = cx.contiguous()
-    cy = cy.contiguous()
-    workspace = workspace.contiguous()
+    if not grad_hy.is_contiguous():
+        grad_hy = contiguous(grad_hy)
+    if not grad_cy.is_contiguous():
+        grad_cy = contiguous(grad_cy)
+    if not cx.is_contiguous():
+        cx = contiguous(cx)
+    if not cy.is_contiguous():
+        cy = contiguous(cy)
+    if not workspace.is_contiguous():
+        workspace = contiguous(workspace)
 
     N = batch_size * hidden_size
     bias_width = 4 * hidden_size
