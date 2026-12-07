@@ -62,13 +62,17 @@ def test_sigmoid_backward(shape, dtype):
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 
-@pytest.mark.sigmoid
-@pytest.mark.sigmoid_
 @pytest.mark.skipif(
     flag_gems.vendor_name not in ("nvidia", "mthreads"),
     reason="Exercises the common FP64 kernel on CUDA and MUSA",
 )
-@pytest.mark.parametrize("name", ["sigmoid", "sigmoid_"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("sigmoid", marks=pytest.mark.sigmoid),
+        pytest.param("sigmoid_", marks=pytest.mark.sigmoid_),
+    ],
+)
 def test_sigmoid_fp64(name):
     x = torch.tensor(
         [1.0, 1.0 + 2**-30, -1.3, -float("inf"), float("inf"), float("nan")],
