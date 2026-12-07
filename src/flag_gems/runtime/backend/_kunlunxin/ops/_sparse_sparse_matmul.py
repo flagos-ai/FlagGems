@@ -480,7 +480,12 @@ def _sparse_sparse_matmul(self, other):
         if nnz > 0:
             indices[0] = orows[:nnz]
             indices[1] = ocols[:nnz]
-        out = torch.sparse_coo_tensor(indices, ovals[:nnz], (M, N), device=dev)
+        # Construction of the COO metadata container only: the indices and
+        # values are already produced by the Triton kernels above (same
+        # construction-only use as sspaddmm.py / copy_sparse_to_sparse_.py).
+        out = torch.sparse_coo_tensor(  # allow-torch-compute: construction only
+            indices, ovals[:nnz], (M, N), device=dev
+        )
         # The emit kernel writes each (row, col) exactly once in ascending
         # row-major order, so the returned COO is genuinely coalesced.
         out._coalesced_(True)
