@@ -743,11 +743,41 @@ def _launch_autotuned(a, b, out):
     return True
 
 
+def _dispatch_bmm_complex(A, B, out):
+    batch, M, K = A.shape
+    N = B.shape[2]
+    if batch == 0 or M == 0 or N == 0:
+        return out
+    if K == 0:
+        out.zero_()
+        return out
+    a_ri = torch.view_as_real(A.resolve_conj())
+    b_ri = torch.view_as_real(B.resolve_conj())
+    ar, ai = a_ri[..., 0], a_ri[..., 1]
+    br, bi = b_ri[..., 0], b_ri[..., 1]
+    real_dtype = ar.dtype
+    out_r = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    out_i = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    tmp = torch.empty((batch, M, N), dtype=real_dtype, device=A.device)
+    _dispatch_bmm(ar, br, out_r)
+    _dispatch_bmm(ai, bi, tmp)
+    out_r.sub_(tmp)
+    _dispatch_bmm(ar, bi, out_i)
+    _dispatch_bmm(ai, br, tmp)
+    out_i.add_(tmp)
+    out_ri = torch.view_as_real(out)
+    out_ri[..., 0].copy_(out_r)
+    out_ri[..., 1].copy_(out_i)
+    return out
+
+
 def _dispatch_bmm(A, B, out):
     batch, M, K = A.shape
     N = B.shape[2]
     if batch == 0 or M == 0 or N == 0:
         return out
+    if A.is_complex():
+        return _dispatch_bmm_complex(A, B, out)
     with torch_device_fn.device(A.device):
         if launch_small_splitk(A, B, out):
             return out
@@ -772,7 +802,14 @@ def _validate_inputs(A, B):
         raise RuntimeError("bmm input batch or reduction dimensions do not match")
     if A.dtype != B.dtype or A.device != B.device:
         raise RuntimeError("bmm inputs must have the same dtype and device")
-    if A.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+    if A.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.complex64,
+        torch.complex128,
+    ):
         raise RuntimeError(f"bmm does not support {A.dtype}")
 
 
@@ -820,6 +857,15 @@ def _copy_scale(
 def copy_tensor(src, dst, scale=1.0, *, zero=False):
     """Copy/scale up to three dimensions, including strides and dtype conversion."""
     if src.numel() == 0:
+        return dst
+    if src.is_complex() or dst.is_complex():
+        if zero:
+            dst.zero_()
+            return dst
+        if scale == 1.0:
+            dst.copy_(src)
+            return dst
+        dst.copy_(src * scale)
         return dst
     shape = (1,) * (3 - src.ndim) + tuple(src.shape)
     ss = (0,) * (3 - src.ndim) + src.stride()
