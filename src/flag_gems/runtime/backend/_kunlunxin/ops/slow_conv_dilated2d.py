@@ -165,7 +165,6 @@ def _scd2d_gemm_kernel(
     b_ptr,
     t_ptr,
     ND,
-    K_TOT,
     K_PAD: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -179,11 +178,7 @@ def _scd2d_gemm_kernel(
     offs_k = tl.arange(0, K_PAD)
 
     b = tl.load(b_ptr + offs_n[:, None] * K_PAD + offs_k[None, :])
-    a = tl.load(
-        a_ptr + offs_k[:, None] * ND + offs_m[None, :],
-        mask=(offs_k < K_TOT)[:, None],
-        other=0.0,
-    )
+    a = tl.load(a_ptr + offs_k[:, None] * ND + offs_m[None, :])
     if IEEE:
         acc = tl.dot(b, a, input_precision="ieee")
     else:
@@ -401,7 +396,7 @@ def _launch(x, weight, bias, out, dims):
     c_pad = triton.cdiv(c_out, _GEMM_BLOCK_N) * _GEMM_BLOCK_N
     m_total = n * m_pad
 
-    col = torch.empty((k_pad, m_total), dtype=x.dtype, device=x.device)
+    col = torch.zeros((k_pad, m_total), dtype=x.dtype, device=x.device)
     packed_w = torch.empty((c_pad, k_pad), dtype=x.dtype, device=x.device)
     acc = torch.empty((c_pad, m_total), dtype=torch.float32, device=x.device)
 
@@ -458,7 +453,6 @@ def _launch(x, weight, bias, out, dims):
         packed_w,
         acc,
         m_total,
-        k_tot,
         K_PAD=k_pad,
         BLOCK_M=_GEMM_BLOCK_M,
         BLOCK_N=_GEMM_BLOCK_N,
