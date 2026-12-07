@@ -240,7 +240,7 @@ def test_sub_contract_rejects_integer_alpha_before_writes(alpha):
         flag_gems.sub(a, b, alpha=alpha)
     with pytest.raises(RuntimeError):
         flag_gems.sub_(a, b, alpha=alpha)
-    torch.testing.assert_close(a, original, rtol=0, atol=0)
+    utils.gems_assert_equal(a, original)
 
 
 @pytest.mark.sub
@@ -249,7 +249,7 @@ def test_sub_contract_uses_result_dtype_for_alpha():
     b = torch.tensor([1, 2], dtype=torch.float32)
     actual = flag_gems.sub(a.to(flag_gems.device), b.to(flag_gems.device), alpha=0.5)
     expected = torch.sub(a, b, alpha=0.5)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
     with pytest.raises(RuntimeError):
         flag_gems.sub_(a.to(flag_gems.device), b.to(flag_gems.device))
 
@@ -261,7 +261,7 @@ def test_sub_contract_allows_only_cpu_scalars_across_devices():
         flag_gems.sub(a, torch.ones(2))
     value = torch.tensor(2.0)
     actual = flag_gems.sub(value, a)
-    torch.testing.assert_close(actual.cpu(), torch.sub(value, torch.ones(2)))
+    utils.gems_assert_equal(actual.cpu(), torch.sub(value, torch.ones(2)))
 
 
 @pytest.mark.sub
@@ -298,7 +298,7 @@ def test_sub_integral_alpha_range_before_writes(shape, dtype, alpha):
         flag_gems.sub(a, b, alpha=alpha)
     with pytest.raises((RuntimeError, OverflowError), match="overflow"):
         flag_gems.sub_(a, b, alpha=alpha)
-    torch.testing.assert_close(a.cpu(), source, rtol=0, atol=0)
+    utils.gems_assert_equal(a.cpu(), source)
 
 
 @pytest.mark.sub
@@ -321,11 +321,11 @@ def test_sub_integral_alpha_range_boundary(dtype, alpha):
     backing = source.to(flag_gems.device)
     view = backing[:, ::2]
     result = flag_gems.sub(view, view, alpha=alpha)
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(result.cpu(), expected)
     actual = flag_gems.sub_(view, view, alpha=alpha)
     assert actual is view
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(backing[:, 1::2].cpu(), source[:, 1::2])
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(backing[:, 1::2].cpu(), source[:, 1::2])
 
 
 @pytest.mark.sub
@@ -338,7 +338,7 @@ def test_sub_integral_alpha_uses_promoted_dtype_for_inplace():
     actual = flag_gems.sub_(x, y, alpha=300)
     assert actual is x
     assert actual.dtype == torch.int8
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.sub
@@ -355,4 +355,14 @@ def test_sub_integral_alpha_scalar_abi_before_dispatch(shape, dtype, alpha):
         flag_gems.sub(source, source, alpha=alpha)
     with pytest.raises(OverflowError, match="ATen Scalar integer range"):
         flag_gems.sub_(source, source, alpha=alpha)
-    torch.testing.assert_close(source, torch.ones_like(source), rtol=0, atol=0)
+    utils.gems_assert_equal(source, torch.ones_like(source))
+
+
+@pytest.mark.sub_
+def test_sub_inplace_cpu_scalar_destination_stays_on_cpu():
+    destination = torch.tensor(3.0)
+    other = torch.ones((), device=flag_gems.device)
+    # This is the repaired host device guard, before any kernel or write.
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.sub_(destination, other)
+    utils.gems_assert_equal(destination, torch.tensor(3.0))
