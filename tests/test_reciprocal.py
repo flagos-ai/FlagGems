@@ -136,11 +136,21 @@ def test_reciprocal_backward_noncontiguous(dtype):
 
 @pytest.mark.reciprocal_backward
 def test_reciprocal_backward_single_kernel():
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    if (
+        flag_gems.vendor_name != "nvidia"
+        or ProfilerActivity.CUDA not in supported_activities()
+    ):
+        pytest.skip("This kernel-count probe requires the NVIDIA CUDA profiler")
 
     inp = _reciprocal_input((64, 129), torch.float32).requires_grad_()
     grad = torch.randn_like(inp)
     out = flag_gems.reciprocal(inp)
+
+    # Compile the backward before counting launches in the measured call.
+    torch.autograd.grad(out, inp, grad, retain_graph=True)
+    flag_gems.runtime.torch_device_fn.synchronize()
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, inp, grad)
