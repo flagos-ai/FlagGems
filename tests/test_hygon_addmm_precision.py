@@ -9,6 +9,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 pytestmark = [
     pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon kernels"),
 ]
@@ -51,7 +53,7 @@ def test_hygon_addmm_issue_precision(case, seed, specs):
     actual = flag_gems.addmm(*device).cpu()
     # Round an independently verified FP64 reference once, keeping the default
     # FP32 tolerances for the final comparison.
-    torch.testing.assert_close(actual, expected64.float())
+    utils.gems_assert_close(actual, expected64, torch.float32, atol=1e-5)
 
 
 @pytest.mark.parametrize(
