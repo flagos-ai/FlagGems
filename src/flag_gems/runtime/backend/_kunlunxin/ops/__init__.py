@@ -710,10 +710,7 @@ from .matmul_int8 import matmul_int8
 from .matmuladd import matmuladd
 from .matrix_power import matrix_power, matrix_power_out
 from .max import max, max_dim
-from .max_pool1d_with_indices import (  # noqa: F401
-    max_pool1d,
-    max_pool1d_with_indices,
-)
+from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
     max_pool2d_with_indices,
@@ -783,6 +780,7 @@ from .nllloss import (
     nll_loss_nd_backward,
     nll_loss_nd_forward,
 )
+from .nnpack_spatial_convolution import nnpack_spatial_convolution  # noqa: F401
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nonzero_static import nonzero_static, nonzero_static_out  # noqa: F401
@@ -1899,6 +1897,7 @@ __all__ = [
     "nll_loss_forward",
     "nll_loss_nd_backward",
     "nll_loss_nd_forward",
+    "nnpack_spatial_convolution",
     "nonzero",
     "nonzero_numpy",
     "norm",
