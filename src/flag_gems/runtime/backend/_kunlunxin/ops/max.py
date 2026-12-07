@@ -23,6 +23,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous as _contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -429,6 +430,9 @@ def _reduce_mid(mid, out, device):
     out[()] = tmp_v[0]
 
 
+_orig_max_backward = None
+
+
 def _generic_ops_module():
     """The generic ``flag_gems.ops.max`` module.
 
@@ -454,7 +458,7 @@ def _generic_evenly_distribute_backward(*args):
 
 
 class MaxFunction(torch.autograd.Function):
-    """Autograd wrapper for ``torch.max(inp)`` (full reduction)."""
+    """Autograd wrapper for the full ``torch.max`` reduction."""
 
     @staticmethod
     def forward(ctx, inp):
@@ -471,7 +475,7 @@ class MaxFunction(torch.autograd.Function):
 
 
 class MaxDimFunction(torch.autograd.Function):
-    """Autograd wrapper for ``torch.max(inp, dim, keepdim)``."""
+    """Autograd wrapper for the ``torch.max`` dim overload."""
 
     @staticmethod
     def forward(ctx, inp, dim, keepdim):
@@ -717,7 +721,7 @@ def max_dim(inp, dim=None, keepdim=False):
 
 
 # ---------------------------------------------------------------------------
-# Gradient of a full reduction (``torch.max(x)``): every position that holds
+# Gradient of a full reduction (the full ``torch.max`` overload): every position that holds
 # the maximum receives ``grad_output / count``.  The backend entry counts the
 # maxima in one branch-free pass and then writes the scaled slab in a second
 # pass.
@@ -795,13 +799,13 @@ def _evenly_fill_kernel(
 def evenly_distribute_backward(grad_output, self, result):
     """Vendor override of ``flag_gems.ops.max.evenly_distribute_backward``."""
     logger.debug("GEMS_KUNLUNXIN EVENLY_DISTRIBUTE_BACKWARD")
-    inp = self.contiguous()
+    inp = _contiguous(self)
     n_elements = inp.numel()
     out = torch.empty_like(inp)
     if n_elements == 0:
         return out
-    grad = grad_output.contiguous().reshape(())
-    value = result.contiguous().reshape(())
+    grad = _contiguous(grad_output).reshape(())
+    value = _contiguous(result).reshape(())
     block = _EVENLY_BLOCK
     n_partials = triton.cdiv(n_elements, block)
     padded = triton.cdiv(n_partials, _EVENLY_PARTIALS_BLOCK) * _EVENLY_PARTIALS_BLOCK
@@ -818,15 +822,101 @@ def evenly_distribute_backward(grad_output, self, result):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Gradient of the ``torch.max`` dim overload: zero the slab, then scatter the upstream
+# gradient onto the argmax position saved by the forward.
+def _backward_geometry(inp, dim):
+    ndim = inp.ndim
+    dim = dim + ndim if dim < 0 else dim
+    assert 0 <= dim < ndim, f"Invalid dim {dim} for a {ndim}-D tensor"
+    shape = inp.shape
+    outer = math.prod(shape[:dim])
+    reduction = shape[dim]
+    inner = math.prod(shape[dim + 1 :])
+    return outer, reduction, inner
+
+
+@libentry()
+@triton.jit
+def _max_backward_scatter_lastdim_kernel(
+    grad_ptr,
+    index_ptr,
+    out_ptr,
+    reduction,
+    BLOCK: tl.constexpr,
+):
+    # The launcher only takes this path when ``outer`` is a multiple of BLOCK,
+    # so no lane ever leaves the index tensor or the output slab.
+    pid = ext.program_id(0)
+    rows = pid * BLOCK + tl.arange(0, BLOCK)
+    idx = tl.load(index_ptr + rows)
+    grad = tl.load(grad_ptr + rows)
+    tl.store(out_ptr + rows.to(tl.int64) * reduction + idx, grad)
+
+
+@libentry()
+@triton.jit
+def _max_backward_scatter_tile_kernel(
+    grad_ptr,
+    index_ptr,
+    out_ptr,
+    reduction,
+    inner,
+    BLOCK: tl.constexpr,
+):
+    # Launched only when ``inner`` is a multiple of BLOCK.
+    pid_o = ext.program_id(0)
+    pid_j = ext.program_id(1)
+    cols = pid_j * BLOCK + tl.arange(0, BLOCK)
+    base = pid_o.to(tl.int64) * inner
+    idx = tl.load(index_ptr + base + cols)
+    grad = tl.load(grad_ptr + base + cols)
+    dst = out_ptr + pid_o.to(tl.int64) * (reduction * inner) + idx * inner + cols
+    tl.store(dst, grad)
+
+
+def max_backward(grad_output, self, result, indices, dim):
+    """Vendor override of ``flag_gems.ops.max.max_backward``."""
+    logger.debug("GEMS_KUNLUNXIN MAX_BACKWARD")
+    outer, reduction, inner = _backward_geometry(self, dim)
+    grad = _contiguous(grad_output)
+    index = _contiguous(indices)
+    if inner == 1:
+        block = 1024
+        aligned = outer % block == 0
+    else:
+        block = builtins.min(triton.next_power_of_2(inner), 1024)
+        aligned = inner % block == 0
+    if not aligned:
+        fallback = _orig_max_backward or _generic_max_backward
+        return fallback(grad_output, self, result, indices, dim)
+    out = torch.zeros_like(self)
+    if out.numel() == 0:
+        return out
+    with torch_device_fn.device(self.device):
+        if inner == 1:
+            _max_backward_scatter_lastdim_kernel[(outer // block,)](
+                grad, index, out, reduction, block
+            )
+        else:
+            _max_backward_scatter_tile_kernel[
+                (outer, inner // block)
+            ](grad, index, out, reduction, inner, block)
+    return out
+
+
 # The generic backward helpers are imported directly by tests, so route its
 # module attributes to the vendor implementation (the generic source stays
 # untouched and other vendors keep their implementation).
 def _patch_generic_backward():
+    global _orig_max_backward
     try:
         module = _generic_ops_module()
     except ImportError:
         return
+    _orig_max_backward = module.max_backward
     module.evenly_distribute_backward = evenly_distribute_backward
+    module.max_backward = max_backward
 
 
 _patch_generic_backward()
