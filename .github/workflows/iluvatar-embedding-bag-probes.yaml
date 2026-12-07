@@ -35,13 +35,11 @@ jobs:
     container:
       image: harbor.baai.ac.cn/flagos-app/vllm0.24.0-mthreads-musa5.2.0:2.2.0-0.3.0
       options: --device /dev/mtgpu.0 --device /dev/mtgpu.1 --device /dev/mtgpu.2 --device /dev/mtgpu.3 --device /dev/mtgpu.4 --device /dev/mtgpu.5 --device /dev/mtgpu.6 --device /dev/mtgpu.7 --device /dev/dri --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
-      volumes:
-        - /usr/bin/mthreads-gmi:/usr/bin/mthreads-gmi:ro
     defaults:
       run:
         shell: bash --login -e -o pipefail {0}
     env:
-      CANDIDATE: 652f5e5f673342b088011a277f57415b2fd53f11
+      CANDIDATE: fc77c9258be895dee68b963e30b2335dca6f0224
       BASELINE: 4d7de526f2423dde2070e278c05a6e74fc149672
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       FLAGTREE_BACKEND: mthreads
@@ -81,6 +79,7 @@ jobs:
           export PYTHONPATH="$PWD/compiler:/opt/flagtree"
           uv pip install --python /flagos/bin/python3 --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
             ./optest -e './candidate[test,mthreads]'
+          export PATH="/usr/local/musa/bin:$PATH"
           mthreads-gmi
           bash candidate/tools/gpu_check_mthreads.sh | tee evidence/devices.log
           gpu=$(awk '/Available GPUs:/ {split($3,ids,","); print ids[1]}' evidence/devices.log)
@@ -91,7 +90,7 @@ jobs:
           root="$PWD"
           out="$root/evidence"
           exec > >(tee "$out/run.log") 2>&1
-          export PATH="/flagos/bin:$PATH" MUSA_VISIBLE_DEVICES="$GPU"
+          export PATH="/flagos/bin:/usr/local/musa/bin:$PATH" MUSA_VISIBLE_DEVICES="$GPU"
           failure=0
           for run in candidate-1 baseline-1 candidate-2 candidate-3; do
             tree="${run%-*}"
