@@ -23,7 +23,6 @@ from ._op_spec_utils import (
     SPEC_SCALAR_PARAMS,
     SPEC_SHAPES,
     SPEC_VALUE_RANGES,
-    spec_bool_input,
     spec_float_input,
     spec_int_input,
 )
