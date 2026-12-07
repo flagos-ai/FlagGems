@@ -87,6 +87,7 @@ from .bmm_w8a8_int8 import bmm_w8a8_int8
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
+from .ceil_out import ceil_out
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
@@ -565,6 +566,7 @@ __all__ = [
     "bmm_w8a8_int8",
     "cat",
     "cat_out",
+    "ceil_out",
     "cholesky_solve",
     "cholesky_solve_out",
     "chunk_cat",
