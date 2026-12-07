@@ -64,6 +64,22 @@ _FALLBACK_KEYSET = torch._C.DispatchKeySet(
 )
 
 
+def _next_power_of_2(n):
+    """Round a positive size up without relying on a mutable Triton global."""
+    n = n - 1
+    n = n | (n >> 1)
+    n = n | (n >> 2)
+    n = n | (n >> 4)
+    n = n | (n >> 8)
+    n = n | (n >> 16)
+    n = n | (n >> 32)
+    return n + 1
+
+
+if hasattr(triton, "constexpr_function"):
+    _next_power_of_2 = triton.constexpr_function(_next_power_of_2)
+
+
 def mul_get_configs():
     return [
         triton.Config({"BLOCK_SIZE": 1024}, num_warps=4, num_stages=3),
