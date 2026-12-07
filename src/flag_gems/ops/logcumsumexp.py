@@ -75,7 +75,7 @@ def logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
         raise TypeError("scan dim must be an integer")
     dims = normalize_dims(inp, dim)
     shape = inp.shape
-    dtype = (out.dtype if out is not None else inp.dtype) if dtype is None else dtype
+    dtype = inp.dtype if dtype is None else dtype
     if not dtype.is_floating_point or inp.is_complex():
         raise RuntimeError("logcumsumexp requires a real floating point dtype")
     if out is not None and (out.dtype != dtype or out.device != inp.device):
