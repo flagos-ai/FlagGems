@@ -76,6 +76,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Record runner and requested revisions
         run: |
@@ -86,13 +87,13 @@ jobs:
           repository: siliconflow/FlagGems
           ref: ${{ env.CANDIDATE }}
           path: candidate
+          fetch-depth: 2
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: flagos-ai/FlagGems
-          ref: ${{ env.PARENT }}
-          path: parent
-          persist-credentials: false
+      - name: Create the baseline checkout from the candidate parent
+        if: matrix.vendor != 'ascend'
+        run: |
+          git config --global --add safe.directory "$PWD/candidate"
+          git -C candidate worktree add --detach "$PWD/parent" "$PARENT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: flagos-ai/optest
@@ -103,6 +104,7 @@ jobs:
         run: |
           exec > >(tee "$OUT/setup.stdout") 2> >(tee "$OUT/setup.stderr" >&2)
           for dir in candidate parent optest; do
+            if [[ $dir == parent && $VENDOR == ascend ]]; then continue; fi
             git config --global --add safe.directory "$PWD/$dir"
             test "$(git -C "$dir" rev-parse HEAD)" = "$(printenv "${dir^^}")"
           done
@@ -115,12 +117,19 @@ jobs:
             mthreads) mthreads-gmi; extras=test,mthreads; echo "FLAGTREE_BACKEND=mthreads" >> "$GITHUB_ENV"; echo "MUSA_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
             ascend) npu-smi info; package=flagtree; pin=0.7.2a1+ascend3.5; repo=hosted; extras=test,ascend; echo "ASCEND_RT_VISIBLE_DEVICES=0" >> "$GITHUB_ENV"; echo "NPU_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
           esac
-          unset UV_INDEX
-          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
-          uv pip install --python /flagos/bin/python3 ./optest
+          unset UV_INDEX UV_INDEX_URL UV_EXTRA_INDEX_URL UV_DEFAULT_INDEX
+          install() {
+            local index
+            for index in https://pypi.tuna.tsinghua.edu.cn/simple https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/ https://pypi.org/simple; do
+              echo "Installing from $index"
+              if uv pip install --python /flagos/bin/python3 --index-url "$index" "$@"; then return 0; fi
+            done
+            return 1
+          }
+          install ./optest
           uv pip install --python /flagos/bin/python3 --target "$TREE_DIR" --no-deps \
             --index-url "https://resource.flagos.net/repository/flagos-pypi-$repo/simple" "$package==$pin"
-          uv pip install --python /flagos/bin/python3 --editable "./candidate[$extras]"
+          install --editable "./candidate[$extras]"
           echo "TREE_PACKAGE=$package" >> "$GITHUB_ENV"
           echo /flagos/bin >> "$GITHUB_PATH"
           /flagos/bin/flagos-gpu-check --format json > "$OUT/devices.json"
@@ -145,6 +154,7 @@ jobs:
             log="$OUT/$phase"
             mkdir -p "$log"
             cache="$RUNNER_TEMP/fa-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$phase"
+            export TORCH_EXTENSIONS_DIR="$cache/extensions"
             export TRITON_CACHE_DIR="$cache/probe-t" FLAGGEMS_CACHE_DIR="$cache/probe-g"
             if [[ $phase == "$rev" ]]; then
               rc=0
