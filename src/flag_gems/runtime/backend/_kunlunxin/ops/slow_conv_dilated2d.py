@@ -45,10 +45,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.slow_conv_dilated2d import (
-    _as_pair,
-    _validate,
-)
+from flag_gems.ops.slow_conv_dilated2d import _validate
 
 logger = logging.getLogger(__name__)
 
@@ -454,7 +451,9 @@ def _launch(x, weight, bias, out, dims):
         BLOCK_K=k_pad,
         num_warps=4,
     )
-    _scd2d_gemm_kernel[(triton.cdiv(m_total, _GEMM_BLOCK_M), triton.cdiv(c_pad, _GEMM_BLOCK_N))](
+    _scd2d_gemm_kernel[
+        (triton.cdiv(m_total, _GEMM_BLOCK_M), triton.cdiv(c_pad, _GEMM_BLOCK_N))
+    ](
         col,
         packed_w,
         acc,
