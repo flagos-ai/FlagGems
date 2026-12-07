@@ -91,7 +91,7 @@ def _check(cpu, device, storage, device_storage, memory_format):
     assert actual.shape == expected.shape and actual.stride() == expected.stride()
     if device.numel():
         assert not torch._C._is_alias_of(actual, device)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual, expected)
     assert torch.equal(
         device_storage.cpu().view(torch.uint8), storage.view(torch.uint8)
     )
@@ -120,7 +120,7 @@ def test_to_copy_bool_scalar_and_empty(dtype, shape):
     actual = to_copy(device, dtype=torch.bool)
     expected = cpu.to(dtype=torch.bool, copy=True)
     assert actual is not device and actual.shape == expected.shape
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.to_copy
