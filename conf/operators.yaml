@@ -6739,7 +6739,10 @@ ops:
   description: >-
     Backward of the onesided real-to-complex FFT (aten::_fft_r2c, used by
     torch.fft.rfft), computed as the real part of the inverse c2c transform of
-    the zero-padded complex grad_output.
+    the zero-padded complex grad_output. Exposed as an explicit entry point
+    (flag_gems.fft_r2c_backward); this Torch build has no standalone
+    aten::fft_r2c_backward schema, so torch.fft.rfft keeps ATen's manual
+    backward.
   for:
   - fft_r2c_backward
   labels:
