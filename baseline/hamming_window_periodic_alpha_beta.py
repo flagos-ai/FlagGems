@@ -29,6 +29,10 @@ coefficients.
 All arguments are passed as keywords, as the input_fn yields them.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import math
 
 import torch

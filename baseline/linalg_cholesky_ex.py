@@ -30,6 +30,10 @@ The input is made symmetric positive definite the way the benchmark makes it:
 raw @ raw^T + 2.0 * I. upper and check_errors=False are passed as keywords.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_cholesky_ex"

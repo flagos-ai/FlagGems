@@ -27,6 +27,10 @@ not remapped into [-1, 1]: it is a plain randn draw.
 float32 only: this special.* CUDA kernel supports no other dtype.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_legendre_polynomial_p"

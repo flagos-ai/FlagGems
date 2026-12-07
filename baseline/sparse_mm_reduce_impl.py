@@ -35,6 +35,10 @@ That wrapper is reproduced verbatim. See Q&A.md.
 `reduce` defaults to "sum".
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_mm_reduce_impl"

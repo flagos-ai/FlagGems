@@ -26,6 +26,10 @@ the functional overload, so it returns a new tensor rather than filling the
 input.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "normal_functional"

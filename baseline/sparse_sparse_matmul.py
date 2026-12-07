@@ -29,6 +29,10 @@ shapes. Both operands are COO tensors at 5% density, built with a seeded CPU
 generator (seed i for A, i + 1 for B) -- so the grid carries that index.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_sparse_matmul"

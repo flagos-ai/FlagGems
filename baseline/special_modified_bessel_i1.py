@@ -24,6 +24,10 @@ Mirrors benchmark/test_special_modified_bessel_i1.py (base.UnaryPointwiseBenchma
 modified_bessel_i1 CUDA is float32-only.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "special_modified_bessel_i1"

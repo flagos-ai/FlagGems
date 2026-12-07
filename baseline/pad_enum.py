@@ -26,6 +26,10 @@ constant value is 1.5. Mode 3 is constant in the aten padding_mode enum
 because constant padding is valid for any rank and shape.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "pad_enum"

@@ -33,6 +33,10 @@ integers from randint(-100, 101), and the float dtypes from randn with every
 2-D, so all four are in the grid. dim is -1 and the outputs are shape[:-1].
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "nanmedian_dim_values"

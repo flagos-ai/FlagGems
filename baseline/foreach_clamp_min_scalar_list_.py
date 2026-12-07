@@ -27,6 +27,10 @@ ATen key `_foreach_clamp_min_.ScalarList`; each shape becomes a
 TensorList of 16 tensors.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "foreach_clamp_min_scalar_list_"
@@ -98,7 +102,10 @@ def key_shape(binding):
 def config(binding, dtype):
     shape = list(binding["shape"])
     dt = str(dtype)
-    tensors = [{"shape": shape, "dtype": dt} for _ in range(_LIST_LENGTH)]
+    # One entry standing for _LIST_LENGTH identical tensors; see
+    # benchmark/baseline.py::_matches. Spelling all 16 out made the
+    # foreach_* records 42% of the published baseline file.
+    tensors = {"repeat": _LIST_LENGTH, "value": {"shape": shape, "dtype": dt}}
     return {
         "inputs": {"args": [tensors, [0.5] * _LIST_LENGTH], "kwargs": {}},
         "outputs": {"out": "same as input (written in place)"},

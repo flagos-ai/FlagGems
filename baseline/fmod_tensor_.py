@@ -32,6 +32,10 @@ True here so the collector restores the mutated input outside every timed
 interval. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fmod_tensor_"

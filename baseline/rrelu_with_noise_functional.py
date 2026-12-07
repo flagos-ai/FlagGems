@@ -26,6 +26,10 @@ parameters: (inp, noise=rand_like(inp), lower=0.125, upper=1/3, training=True,
 generator=None). This is the functional overload, so the input is not mutated.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "rrelu_with_noise_functional"

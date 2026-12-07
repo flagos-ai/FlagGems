@@ -25,6 +25,10 @@ _is_all_true accepts bool tensors only and reduces over every element, so the
 input is randint(0, 2) in torch.bool regardless of the dtype axis.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "is_all_true"

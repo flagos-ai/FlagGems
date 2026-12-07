@@ -30,6 +30,10 @@ so the collector restores bias outside every timed interval -- without it the
 values diverge across repetitions and can reach inf in float16.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "addmv_"

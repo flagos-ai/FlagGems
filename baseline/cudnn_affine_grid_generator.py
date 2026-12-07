@@ -29,6 +29,10 @@ bfloat16 is excluded: cuDNN rejects it for this operator with
 CUDNN_STATUS_BAD_PARAM.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "cudnn_affine_grid_generator"

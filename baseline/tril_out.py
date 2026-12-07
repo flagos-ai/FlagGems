@@ -26,6 +26,10 @@ back, so the operator writes into a transposed view. That is the point of this
 benchmark variant. diagonal is 0.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "tril_out"

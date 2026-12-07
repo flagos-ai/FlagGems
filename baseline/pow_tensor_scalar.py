@@ -23,6 +23,10 @@ Mirrors benchmark/test_pow.py (base.GenericBenchmark):
 pow_tensor_scalar_input_fn yields (inp, 0.001).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "pow_tensor_scalar"

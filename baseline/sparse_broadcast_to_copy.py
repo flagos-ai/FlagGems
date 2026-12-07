@@ -30,6 +30,10 @@ so core_shapes.yaml is not consulted. The input is a coalesced COO tensor at
 30% density.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_broadcast_to_copy"

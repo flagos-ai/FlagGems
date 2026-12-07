@@ -30,6 +30,10 @@ The Tensor overload takes its value tensor on the CPU; the
 benchmark builds it with torch.tensor([0.5] * 16) and no device.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "foreach_addcmul_tensor_"
@@ -105,7 +109,10 @@ def key_shape(binding):
 def config(binding, dtype):
     shape = list(binding["shape"])
     dt = str(dtype)
-    tensors = [{"shape": shape, "dtype": dt} for _ in range(_LIST_LENGTH)]
+    # One entry standing for _LIST_LENGTH identical tensors; see
+    # benchmark/baseline.py::_matches. Spelling all 16 out made the
+    # foreach_* records 42% of the published baseline file.
+    tensors = {"repeat": _LIST_LENGTH, "value": {"shape": shape, "dtype": dt}}
     return {
         "inputs": {
             "args": [

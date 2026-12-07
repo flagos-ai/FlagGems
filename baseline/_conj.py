@@ -24,6 +24,10 @@ Mirrors benchmark/test_conj.py (base.UnaryPointwiseBenchmark):
 _conj operates on complex dtypes only.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "_conj"

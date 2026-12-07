@@ -37,6 +37,10 @@ runtime check against the installed torch and is not reproduced here; if a
 dtype falls back, the collected row for it is a CPU measurement. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "multilabel_margin_loss_forward"

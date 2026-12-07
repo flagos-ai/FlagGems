@@ -5,12 +5,9 @@
 # aten: aten::special_chebyshev_polynomial_t(Tensor x, Tensor n) -> Tensor
 
 import json
-import os
-import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _recon  # noqa: E402
 
 OP_NAME = "special_chebyshev_polynomial_t"

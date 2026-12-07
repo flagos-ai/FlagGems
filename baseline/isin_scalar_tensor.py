@@ -30,6 +30,10 @@ All five core shapes are <= 2**29 elements, so the class's filter removes none
 of them.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "isin_scalar_tensor"

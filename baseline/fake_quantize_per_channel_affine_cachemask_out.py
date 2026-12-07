@@ -30,6 +30,10 @@ The .out variant additionally allocates out0 (same dtype as input) and out1
 (bool mask).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "fake_quantize_per_channel_affine_cachemask_out"

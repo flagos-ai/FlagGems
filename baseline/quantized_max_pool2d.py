@@ -31,6 +31,10 @@ zero_point 0 for qint8); it must live on the accelerator or the native CPU
 kernel would handle it instead. All pooling parameters are keywords.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "quantized_max_pool2d"

@@ -36,6 +36,10 @@ against an upcast fp32 baseline; only the fp32 row is like-for-like. That
 branch is reproduced here. See Q&A.md.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "sparse_addmm"

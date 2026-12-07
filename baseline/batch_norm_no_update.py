@@ -27,6 +27,10 @@ is the inference-mode equivalent of "no update". That exact composition is
 reproduced here so the baseline measures what the benchmark measures.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "batch_norm_no_update"

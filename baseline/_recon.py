@@ -11,6 +11,10 @@ from an ``IntList`` argument ``[1]``; the aten schema disambiguates by the
 declared type at each positional slot or keyword name.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import re
 
 import torch

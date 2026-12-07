@@ -5,12 +5,9 @@
 # aten: aten::_dirichlet_grad(Tensor x, Tensor alpha, Tensor total) -> Tensor
 
 import json
-import os
-import sys
 
 import torch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _recon  # noqa: E402
 
 OP_NAME = "dirichlet_grad"

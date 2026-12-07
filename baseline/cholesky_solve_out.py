@@ -36,6 +36,10 @@ then transposed for the upper=True cases. The MUSA-only CPU setup path is not
 reproduced.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "cholesky_solve_out"

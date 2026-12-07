@@ -24,6 +24,10 @@ Mirrors benchmark/test_clamp_max.py (base.GenericBenchmark):
 _input_fn yields (inp, 3.14).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "clamp_max_"

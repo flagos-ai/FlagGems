@@ -36,6 +36,10 @@ The call is (input, numel, n_bins=200, ratio=0.16, bit_width=8) and the input
 is flattened with .view(-1).
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "choose_qparams_optimized"

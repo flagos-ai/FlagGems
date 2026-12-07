@@ -29,6 +29,10 @@ mean and invstd are always float32 even for half inputs, and all three
 input_g/weight_g/bias_g flags are True so every output is produced.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "batch_norm_backward_reduce"

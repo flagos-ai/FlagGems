@@ -28,6 +28,10 @@ The output size is twice the input in both spatial dimensions (scale_factors
 is a keyword, as the input_fn yields them.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "upsample_bilinear2d_aa"

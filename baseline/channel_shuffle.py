@@ -25,6 +25,10 @@ returns None from set_more_shapes, so core_shapes.yaml is not consulted and
 nothing is added at --level comprehensive either.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "channel_shuffle"

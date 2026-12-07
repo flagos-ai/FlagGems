@@ -30,6 +30,10 @@ raw + raw^T. UPLO is passed as a keyword.
 float64 is included because the NVIDIA backend reports fp64_enabled=True.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "linalg_eigvalsh"

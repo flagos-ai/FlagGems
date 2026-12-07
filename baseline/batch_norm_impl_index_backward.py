@@ -29,6 +29,10 @@ fallback. save_mean/save_var are float32 (the accumulate type the native
 forward produces) and save_var holds the inverse standard deviation.
 """
 
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
+from _common_generator import install
 import torch
 
 OP_NAME = "batch_norm_impl_index_backward"
