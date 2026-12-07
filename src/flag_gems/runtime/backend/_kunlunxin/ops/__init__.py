@@ -867,6 +867,7 @@ from .repeat_interleave import (
     repeat_interleave_tensor,
 )
 from .replication_pad1d import replication_pad1d, replication_pad1d_out
+from .replication_pad1d_backward import replication_pad1d_backward  # noqa: F401
 from .replication_pad2d import replication_pad2d, replication_pad2d_out
 from .replication_pad2d_backward import (
     replication_pad2d_backward,
@@ -2033,6 +2034,7 @@ __all__ = [
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
     "replication_pad1d",
+    "replication_pad1d_backward",
     "replication_pad1d_out",
     "replication_pad2d",
     "replication_pad2d_backward",
@@ -2410,6 +2412,50 @@ def _patch_adaptive_max_pool3d_aten():
 
 
 _patch_adaptive_max_pool3d_aten()
+
+
+_replication_pad1d_aten_lib = None
+
+
+def _patch_replication_pad1d_aten():
+    """Route ``torch.ops.aten.replication_pad1d`` (CUDA) to the Gems forward.
+
+    The vendor forward rejects two things the backward's accuracy tests rely
+    on: negative padding (``ASSERT-FAIL(-2>=0)`` inside the xdnn wrapper) and
+    complex inputs (no kernel), yet those tests build their ``grad_output``
+    through this call.  The Gems ``replication_pad1d`` forward reproduces ATen
+    exactly for negative padding and every real dtype; complex inputs run
+    component-wise, since Triton has no complex dtype.  Registering the CUDA
+    dispatch key (with ``allow_override``, like the adaptive_max_pool3d patch
+    above) keeps ``torch.ops.aten.replication_pad1d`` usable both inside and
+    outside ``use_gems()`` scopes.
+    """
+    global _replication_pad1d_aten_lib
+    if _replication_pad1d_aten_lib is not None:
+        return
+
+    import torch
+
+    from .replication_pad1d import replication_pad1d as _gems_fwd_impl
+
+    def _gems_fwd(input, padding):
+        if input.is_complex():
+            real = _gems_fwd_impl(input.real.contiguous(), padding)
+            imag = _gems_fwd_impl(input.imag.contiguous(), padding)
+            out = torch.empty(real.shape, dtype=input.dtype, device=input.device)
+            parts = torch.view_as_real(out)
+            parts[..., 0].copy_(real)
+            parts[..., 1].copy_(imag)
+            return out
+        return _gems_fwd_impl(input.contiguous(), padding)
+
+    _replication_pad1d_aten_lib = torch.library.Library("aten", "IMPL")
+    _replication_pad1d_aten_lib.impl(
+        "replication_pad1d", _gems_fwd, "CUDA", allow_override=True
+    )
+
+
+_patch_replication_pad1d_aten()
 
 
 _sobol_engine_ff_ops_patched = False
