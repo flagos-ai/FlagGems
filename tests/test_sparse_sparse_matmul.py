@@ -88,6 +88,14 @@ def _reference(sparse_a, sparse_b):
     measured against; upcasting also puts the reference on CPU under
     ``--ref cpu`` so its device matches the returned tensor.
     """
+    if flag_gems.vendor_name == "kunlunxin":
+        # Without ``--ref cpu`` this reference would stay on the device, where
+        # the backend has no sparse-COO ``to_dense`` kernel; densify the stored
+        # entries on CPU instead (same helper as ``_compare``) and keep the
+        # reference there, mirroring the ``--ref cpu`` device convention.
+        ref_a = utils.to_reference(_dense_reference(sparse_a), True)
+        ref_b = utils.to_reference(_dense_reference(sparse_b), True)
+        return ref_a @ ref_b
     ref_a = utils.to_reference(sparse_a, True)
     ref_b = utils.to_reference(sparse_b, True)
     return ref_a.to_dense() @ ref_b.to_dense()
