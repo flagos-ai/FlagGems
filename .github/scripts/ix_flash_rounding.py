@@ -36,29 +36,55 @@ before = """delta = _aten_flash_delta(
 
 
 def variants(dim):
-    yield "original", src
-    if dim == 128:
-        yield "grouped", src.replace(before, grouped).replace(
-            "DIM == 128 and not DROPOUT", "DIM == 128"
+    # Compare the same saved state, with one rounding / ordering decision per trial.
+    raw = src.replace(partial, chunk).replace("if NATIVE_D128:", "if True:")
+    yield "base128", raw
+    eq = raw.replace(before, grouped).replace(
+        "DIM == 128 and not DROPOUT", "DIM == 128"
+    )
+    eq = eq.replace("if DIM == 128:", "if True:").replace(
+        "tl.static_range(0, 8)", f"tl.static_range(0, {dim // 16})"
+    )
+    yield f"group{dim}", eq
+    normal = "((BM // 16 - 1 - row // 16) * 16 + row % 16)"
+    for label, variant in (("std", raw), ("group", eq)):
+        suffix = f"{label}{dim}"
+        yield "tritonexp" + suffix, variant.replace("libdevice.exp2(", "tl.exp2(")
+        yield "fma" + suffix, variant.replace(
+            '"enable_fp_fusion": False', '"enable_fp_fusion": True'
         )
-        yield "exp", src.replace("if NATIVE_D128:", "if False:")
-        yield "gqa", src.replace(
-            "dk += (dk_head * scale).to(k.dtype).to(tl.float32)",
-            "dk += dk_head * scale",
-        ).replace("dv += dv_head.to(v.dtype).to(tl.float32)", "dv += dv_head")
-        yield "64tile", src.replace(
-            "tile, num_warps = 32, 4", "tile, num_warps = 64, 4"
+        yield "exp_ln" + suffix, variant.replace(
+            "libdevice.exp2(\n            (scores * scale) * 1.4426950408889634 + lse[:, None]\n        )",
+            "libdevice.exp(scores * scale + lse[:, None] * 0.6931471805599453)",
         )
-    else:
-        rounded = src.replace(partial, chunk)
-        yield "partial128", rounded
-        yield "partial64", rounded.replace("BN) % 128", "BN) % 64")
-        yield "partial256", rounded.replace("BN) % 128", "BN) % 256")
-        yield "partial128_exp", rounded.replace("if NATIVE_D128:", "if True:")
-        yield "partial128_tile64", rounded.replace(
-            "tile, num_warps = 32, 4", "tile, num_warps = 64, 4"
-        )
-    yield "fma", src.replace('"enable_fp_fusion": False', '"enable_fp_fusion": True')
+        if dim == 128:
+            yield "natural" + suffix, variant.replace(normal, "row")
+            yield "reverse" + suffix, variant.replace(
+                "for tile in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):",
+                "for pos in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):\n"
+                "            tile = tl.cdiv(tl.maximum(hi, 0), BM) - 1 - pos + lo // BM",
+            )
+            yield "acc" + suffix, variant.replace(
+                "dk_head += tl.dot(tl.trans(ds.to(q.dtype)), q)",
+                "dk_head = tl.dot(tl.trans(ds.to(q.dtype)), q, dk_head)",
+            )
+            yield "tile16" + suffix, variant.replace(
+                "tile, num_warps = 32, 4", "tile, num_warps = 16, 2"
+            )
+            yield "tile64" + suffix, variant.replace(
+                "tile, num_warps = 32, 4", "tile, num_warps = 64, 4"
+            )
+        else:
+            yield "acc" + suffix, variant.replace(
+                "dq_partial += tl.dot(ds.to(q.dtype), k)",
+                "dq_partial = tl.dot(ds.to(q.dtype), k, dq_partial)",
+            )
+            yield "tile128" + suffix, variant.replace("BN=tile,", "BN=128,").replace(
+                "triton.cdiv(max_k, tile)", "triton.cdiv(max_k, 128)"
+            )
+            yield "fused_ds" + suffix, variant.replace(
+                "ds = p * (dp - delta[:, None])", "ds = p * dp - p * delta[:, None]"
+            )
 
 
 cache = {}

@@ -129,6 +129,12 @@ jobs:
           echo "$rc" > "$OUT/trials.rc"
           tail -12 "$OUT/trials.stdout"
           tail -12 "$OUT/trials.stderr"
+          timing_rc=0
+          timeout 1800 python3 "$GITHUB_WORKSPACE/.github/scripts/ix_flash_tiles.py" > "$OUT/tiles.stdout" 2> "$OUT/tiles.stderr" || timing_rc=$?
+          echo "$timing_rc" > "$OUT/tiles.rc"
+          tail -6 "$OUT/tiles.stdout"
+          tail -6 "$OUT/tiles.stderr"
+          if (( timing_rc )); then exit "$timing_rc"; fi
           exit "$rc"
       - name: Preserve raw logs and phase exit codes
         if: always()
