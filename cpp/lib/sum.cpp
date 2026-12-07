@@ -116,7 +116,8 @@ at::Tensor sum_dim(const at::Tensor &self,
         remain_size,
         tile_n,
         tile_k,
-        ONE_TILE_PER_CTA);
+        ONE_TILE_PER_CTA,
+        reduction_size * remain_size > (int64_t{1} << 31));
     } else {
       auto [non_reduction_size, reduction_size, remain_size] =
           utils::parse_reduction_axes(self, selected_dim);
