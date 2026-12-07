@@ -528,3 +528,25 @@ def test_operator_contract_all_empty_axes(shape, dim):
     expected = torch.all(x.cpu(), dim=dim)
     actual = flag_gems.all_dims(x, dim=dim)
     torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.all
+@pytest.mark.parametrize("data", [[], [1, 2], [0, 2]])
+def test_operator_contract_all_uint8_global(data):
+    cpu = torch.tensor(data, dtype=torch.uint8)
+    actual = flag_gems.all(cpu.to(flag_gems.device))
+    expected = torch.all(cpu)
+    assert actual.dtype == torch.uint8
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.all_dims
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend launch guard")
+@pytest.mark.parametrize("shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1])])
+def test_operator_contract_all_empty_axes_no_reduce_launch(
+    checked_launches, shape, dim
+):
+    cpu = torch.empty(shape, dtype=torch.uint8)
+    actual = flag_gems.all_dims(cpu.to(flag_gems.device), dim=dim, keepdim=True)
+    torch.testing.assert_close(actual.cpu(), torch.all(cpu, dim=dim, keepdim=True))
+    assert not checked_launches
