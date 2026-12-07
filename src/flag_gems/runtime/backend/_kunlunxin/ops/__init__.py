@@ -246,6 +246,9 @@ from ._upsample_nearest_exact3d import _upsample_nearest_exact3d
 from ._upsample_nearest_exact3d_backward import (  # noqa: F401
     _upsample_nearest_exact3d_backward,
 )
+from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
+    _validate_sparse_bsc_tensor_args,
+)
 from ._weight_norm_differentiable_backward import (  # noqa: F401
     weight_norm_differentiable_backward,
 )
@@ -1345,6 +1348,7 @@ __all__ = [
     "_upsample_nearest_exact3d",
     "_upsample_nearest_exact3d_backward",
     "_upsample_nearest_exact3d_backward_grad_input",
+    "_validate_sparse_bsc_tensor_args",
     "_weight_norm",
     "_wrapped_linear_prepack",
     "_wrapped_quantized_linear_prepacked",
