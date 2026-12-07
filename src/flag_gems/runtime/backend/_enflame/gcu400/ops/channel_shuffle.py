@@ -25,332 +25,85 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
+def strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += index % shape[axis] * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
 def channel_shuffle_kernel(
-    in_ptr,
-    out_ptr,
-    n_elements,
+    X,
+    O,
     N,
-    C,
-    H,
-    W,
-    groups,
-    C_out,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    # Strides for contiguous NCHW
-    sN_in = C * H * W
-    sC_in = H * W
-    sH_in = W
-
-    sN_out = C * H * W
-    sC_out = H * W
-    sH_out = W
-    sW_out = 1
-
-    # Decode input linear index into (n, c, h, w)
-    n = offsets // sN_in
-    rem1 = offsets - n * sN_in
-    c = rem1 // sC_in
-    rem2 = rem1 - c * sC_in
-    h = rem2 // sH_in
-    w = rem2 - h * sH_in
-
-    # Channel shuffle: divide into groups and rearrange
-    # Original: (n, c, h, w) where c in [0, C)
-    # After reshape to (n, groups, C//groups, h, w):
-    #   group_id = c // (C // groups) = c * groups // C
-    #   channel_in_group = c % (C // groups)
-    # After transpose to (n, C//groups, groups, h, w):
-    #   new channel = channel_in_group * groups + group_id
-    c_per_group = C // groups
-    group_id = c // c_per_group
-    channel_in_group = c - group_id * c_per_group
-    new_c = channel_in_group * groups + group_id
-
-    # Compute output linear index
-    out_index = n * sN_out + new_c * sC_out + h * sH_out + w * sW_out
-
-    x = tl.load(in_ptr + offsets, mask=mask)
-    tl.store(out_ptr + out_index, x, mask=mask)
-
-
-@triton.jit
-def channel_shuffle_flat_pow2_kernel(
-    in_ptr,
-    out_ptr,
-    n_elements,
-    LOG2_SN: tl.constexpr,
-    LOG2_SC: tl.constexpr,
-    LOG2_SH: tl.constexpr,
-    LOG2_CPG: tl.constexpr,
+    C: tl.constexpr,
+    S: tl.constexpr,
     GROUPS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    EVEN: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    CONTIGUOUS: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    # Flat linear-index kernel for power-of-two (C, H, W): every stride is a
-    # compile-time power of two, so the div/mod decode chain lowers to
-    # shift/mask ops that hide behind the load latency.
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    n = offsets >> LOG2_SN
-    rem1 = offsets & ((1 << LOG2_SN) - 1)
-    c = rem1 >> LOG2_SC
-    rem2 = rem1 & ((1 << LOG2_SC) - 1)
-    h = rem2 >> LOG2_SH
-    w = rem2 & ((1 << LOG2_SH) - 1)
-    group_id = c >> LOG2_CPG
-    channel_in_group = c & ((1 << LOG2_CPG) - 1)
-    new_c = channel_in_group * GROUPS + group_id
-    out_index = (n << LOG2_SN) + (new_c << LOG2_SC) + (h << LOG2_SH) + w
-    if EVEN:
-        x = tl.load(in_ptr + offsets)
-        tl.store(out_ptr + out_index, x)
-    else:
-        mask = offsets < n_elements
-        x = tl.load(in_ptr + offsets, mask=mask)
-        tl.store(out_ptr + out_index, x, mask=mask)
+    # channel_shuffle views the tensor as (N, C, S) where C = shape[1] and S
+    # is the product of the trailing spatial dims.  The channel permutation is
+    # P_groups(c) = (c % groups) * (C // groups) + c // groups, evaluated in
+    # the flat linear index space so that 3D/4D/5D (and any >2D) inputs are
+    # handled uniformly.  Non-contiguous gradients are read through their own
+    # strides so no materialized copy is required.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    channel = (i // S) % C
+    source_channel = (channel % GROUPS) * (C // GROUPS) + channel // GROUPS
+    logical = (i // (C * S)) * (C * S) + source_channel * S + i % S
+    offset = logical if CONTIGUOUS else strided_offset(logical, SHAPE, STRIDES)
+    value = tl.load(X + offset, i < N, other=0)
+    tl.store(O + i, value, i < N)
 
 
-@triton.jit
-def channel_shuffle_flat_pow2_pair_kernel(
-    in_ptr,
-    out_ptr,
-    n_pairs,
-    LOG2_SN: tl.constexpr,
-    LOG2_SC: tl.constexpr,
-    LOG2_SH: tl.constexpr,
-    LOG2_CPG: tl.constexpr,
-    GROUPS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    EVEN: tl.constexpr,
-):
-    # Half-precision flat kernel with two elements packed per int32 lane.
-    # Channel shuffle keeps adjacent spatial elements adjacent, so a pair of
-    # neighbours maps to a pair of neighbours; the index decode runs in
-    # element space (e = 2 * pair) and the store address is out_e >> 1.
-    pid = tl.program_id(axis=0)
-    pairs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    e = pairs * 2
-    n = e >> LOG2_SN
-    rem1 = e & ((1 << LOG2_SN) - 1)
-    c = rem1 >> LOG2_SC
-    rem2 = rem1 & ((1 << LOG2_SC) - 1)
-    h = rem2 >> LOG2_SH
-    w = rem2 & ((1 << LOG2_SH) - 1)
-    group_id = c >> LOG2_CPG
-    channel_in_group = c & ((1 << LOG2_CPG) - 1)
-    new_c = channel_in_group * GROUPS + group_id
-    out_e = (n << LOG2_SN) + (new_c << LOG2_SC) + (h << LOG2_SH) + w
-    if EVEN:
-        x = tl.load(in_ptr + pairs)
-        tl.store(out_ptr + (out_e >> 1), x)
-    else:
-        mask = pairs < n_pairs
-        x = tl.load(in_ptr + pairs, mask=mask)
-        tl.store(out_ptr + (out_e >> 1), x, mask=mask)
+def _channel_shuffle_permute(x, groups):
+    # Applies the channel permutation P_groups to x.  Used both for the forward
+    # shuffle and (with the swapped group count) for its input gradient.
+    if x.ndim < 3:
+        raise RuntimeError("channel_shuffle expects input with > 2 dims")
+    if groups <= 0 or x.shape[1] % groups:
+        raise RuntimeError("Number of channels must be divisible by positive groups")
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if x.numel():
+        spatial = x.numel() // (x.shape[0] * x.shape[1])
+        with torch_device_fn.device(x.device):
+            channel_shuffle_kernel[(triton.cdiv(x.numel(), 512),)](
+                x,
+                out,
+                x.numel(),
+                x.shape[1],
+                spatial,
+                groups,
+                tuple(x.shape),
+                tuple(x.stride()),
+                x.is_contiguous(),
+                512,
+            )
+    return out
 
 
-@triton.jit
-def channel_shuffle_tile_kernel(
-    in_ptr,
-    out_ptr,
-    C,
-    HW,
-    cpg,
-    groups,
-    n_sb,
-    BLOCK_C: tl.constexpr,
-    BLOCK_S: tl.constexpr,
-    EVEN: tl.constexpr,
-):
-    # Channel-plane tile kernel for large tensors: the channel permutation is
-    # evaluated once per BLOCK_C lanes (vector division amortized over the
-    # spatial tile), and each row segment stays contiguous for load/store.
-    pid0 = tl.program_id(0)
-    pid_c = tl.program_id(1)
-    b = pid0 // n_sb
-    pid_s = pid0 - b * n_sb
-    c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
-    group_id = c // cpg
-    new_c = (c - group_id * cpg) * groups + group_id
-    base = b * (C * HW)
-    offs = base + c[:, None] * HW + s[None, :]
-    offs_o = base + new_c[:, None] * HW + s[None, :]
-    if EVEN:
-        val = tl.load(in_ptr + offs)
-        tl.store(out_ptr + offs_o, val)
-    else:
-        m = (c < C)[:, None] & (s < HW)[None, :]
-        val = tl.load(in_ptr + offs, mask=m)
-        tl.store(out_ptr + offs_o, val, mask=m)
+class ChannelShuffleFunction(torch.autograd.Function):
 
+    @staticmethod
+    def forward(ctx, x, groups):
+        # The inverse permutation is P_{C // groups}: swap the two factors of
+        # the reshape-transpose-reshape decomposition.
+        ctx.groups = x.shape[1] // groups if groups > 0 else 0
+        return _channel_shuffle_permute(x, groups)
 
-def _is_pow2(v):
-    return v > 0 and (v & (v - 1)) == 0
-
-
-def _log2(v):
-    return v.bit_length() - 1
-
-
-def _next_pow2(v):
-    p = 1
-    while p < v:
-        p *= 2
-    return p
-
-
-# The op is launch/latency bound below this size; the flat kernels win there.
-_SMALL_NUMEL = 32768
-# Flat kernels stop winning around 2 MB of tensor data (1 MB unpaired).
-_FLAT_MAX_BYTES = 2 * 1024 * 1024
-# grid.y hardware limit on GCU400.
-_MAX_GRID_Y = 255
-
-
-def _flat_block(units):
-    # Keep the grid at roughly 16 programs: measured optimum for the
-    # launch-latency vs bytes-in-flight tradeoff on GCU400.
-    block = _next_pow2(triton.cdiv(units, 16))
-    return max(256, min(block, 32768))
-
-
-def _launch_flat(x, out, numel, C, HW, W, cpg, groups, elem_size):
-    # Pair two half-precision elements per int32 lane; HW even keeps every
-    # pair inside one channel-plane row (row boundaries are even flat
-    # offsets), so pairs stay adjacent in the permuted output.
-    if elem_size == 2 and HW % 2 == 0:
-        x_k = x.view(-1).view(torch.int32)
-        out_k = out.view(-1).view(torch.int32)
-        units = numel // 2
-        block = _flat_block(units)
-        grid = (triton.cdiv(units, block),)
-        even = units % block == 0
-        channel_shuffle_flat_pow2_pair_kernel[grid](
-            x_k,
-            out_k,
-            units,
-            LOG2_SN=_log2(C * HW),
-            LOG2_SC=_log2(HW),
-            LOG2_SH=_log2(W),
-            LOG2_CPG=_log2(cpg),
-            GROUPS=groups,
-            BLOCK_SIZE=block,
-            EVEN=even,
-            num_warps=4 if block >= 4096 else 1,
-        )
-    else:
-        block = _flat_block(numel)
-        grid = (triton.cdiv(numel, block),)
-        even = numel % block == 0
-        channel_shuffle_flat_pow2_kernel[grid](
-            x,
-            out,
-            numel,
-            LOG2_SN=_log2(C * HW),
-            LOG2_SC=_log2(HW),
-            LOG2_SH=_log2(W),
-            LOG2_CPG=_log2(cpg),
-            GROUPS=groups,
-            BLOCK_SIZE=block,
-            EVEN=even,
-            num_warps=4 if block >= 4096 else 1,
-        )
-
-
-def _launch_tile(x, out, numel, C, HW, cpg, groups, batch, elem_size):
-    if elem_size == 2 and HW % 2 == 0:
-        x_k = x.view(-1).view(torch.int32)
-        out_k = out.view(-1).view(torch.int32)
-        hw = HW // 2
-    else:
-        x_k = x
-        out_k = out
-        hw = HW
-    block_s = min(2048, _next_pow2(hw))
-    block_c = max(1, 32768 // block_s)
-    while triton.cdiv(C, block_c) > _MAX_GRID_Y:
-        block_c *= 2
-    while (
-        block_c > 1
-        and block_c * block_s > 4096
-        and batch * triton.cdiv(hw, block_s) * triton.cdiv(C, block_c) < 64
-    ):
-        block_c //= 2
-    n_sb = triton.cdiv(hw, block_s)
-    grid = (batch * n_sb, triton.cdiv(C, block_c))
-    even = C % block_c == 0 and hw % block_s == 0
-    channel_shuffle_tile_kernel[grid](
-        x_k,
-        out_k,
-        C,
-        hw,
-        cpg,
-        groups,
-        n_sb,
-        BLOCK_C=block_c,
-        BLOCK_S=block_s,
-        EVEN=even,
-        num_warps=4,
-    )
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        return (_channel_shuffle_permute(grad, ctx.groups), None)
 
 
 def channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME CHANNEL_SHUFFLE")
-    x = input
-    if not x.is_contiguous():
-        x = x.contiguous()
-
-    # Channel shuffle expects (*, C, H, W) where C is divisible by groups
-    if x.ndim < 3:
-        raise ValueError(
-            f"Input must have at least 3 dimensions (C, H, W), got {x.ndim}"
-        )
-
-    N, C, H, W = x.shape[-4:]
-    g = int(groups)
-    assert g > 0, "groups must be > 0"
-    assert C % g == 0, f"C ({C}) must be divisible by groups ({g})"
-
-    out = torch.empty_like(x)
-    n_elements = x.numel()
-    if n_elements == 0:
-        return out
-
-    HW = H * W
-    cpg = C // g
-    # Leading dims fold into the batch index; the channel permutation only
-    # touches the last 4 dims.
-    batch = n_elements // (C * HW)
-    pow2_dims = _is_pow2(C) and _is_pow2(HW) and _is_pow2(W) and _is_pow2(cpg)
-    elem_size = x.element_size()
-    pairable = elem_size == 2 and HW % 2 == 0
-    n_bytes = n_elements * elem_size
-    flat_limit = _FLAT_MAX_BYTES if pairable else _FLAT_MAX_BYTES // 2
-
-    with torch_device_fn.device(x.device):
-        if pow2_dims and n_bytes <= flat_limit:
-            _launch_flat(x, out, n_elements, C, HW, W, cpg, g, elem_size)
-        elif n_elements > _SMALL_NUMEL:
-            _launch_tile(x, out, n_elements, C, HW, cpg, g, batch, elem_size)
-        else:
-            grid = (triton.cdiv(n_elements, 1024),)
-            channel_shuffle_kernel[grid](
-                x,
-                out,
-                n_elements,
-                N,
-                C,
-                H,
-                W,
-                g,
-                C,
-                BLOCK_SIZE=1024,
-            )
-    return out
+    if torch.is_grad_enabled() and input.requires_grad:
+        return ChannelShuffleFunction.apply(input, groups)
+    return _channel_shuffle_permute(input, groups)

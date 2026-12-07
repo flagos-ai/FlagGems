@@ -827,7 +827,6 @@ from ._linalg_slogdet import _linalg_slogdet
 from ._linalg_solve_ex import _linalg_solve_ex
 from ._linalg_svd import _linalg_svd
 from ._list_to_tensor import _list_to_tensor
-from ._make_dep_token import _make_dep_token
 from ._masked_scale import _masked_scale
 from ._masked_softmax import _masked_softmax
 from ._masked_softmax_backward import _masked_softmax_backward
@@ -940,7 +939,6 @@ from ._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from ._unpack_dual import _unpack_dual
 from ._unsafe_masked_index import _unsafe_masked_index
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
-from ._unsafe_view import _unsafe_view
 from ._upsample_bilinear2d_aa_backward import _upsample_bilinear2d_aa_backward
 from ._upsample_lanczos2d_aa_backward import (
     upsample_lanczos2d_aa_backward,
@@ -1036,6 +1034,7 @@ from .cast_Char import cast_Char
 from .cast_Double import cast_Double
 from .cast_Float import cast_Float
 from .cast_Half import cast_Half
+from .cast_Int import cast_Int
 from .cast_Long import cast_Long
 from .cast_Short import cast_Short
 from .ccol_indices import ccol_indices
@@ -1956,7 +1955,6 @@ __all__ = [
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
-    "_make_dep_token",
     "_make_dual_copy",
     "_make_dual_copy_out",
     "_make_per_channel_quantized_tensor",
@@ -2073,7 +2071,6 @@ __all__ = [
     "_unpack_dual",
     "_unsafe_masked_index",
     "_unsafe_masked_index_put_accumulate",
-    "_unsafe_view",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
     "_upsample_bilinear2d_aa",
@@ -2278,6 +2275,7 @@ __all__ = [
     "cast_Double",
     "cast_Float",
     "cast_Half",
+    "cast_Int",
     "cast_Long",
     "cast_Short",
     "cat",

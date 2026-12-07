@@ -32,6 +32,7 @@ from flag_gems.testing.reference import validate_ref_as_candidate_options
 
 BUILTIN_MARKS = {
     "filterwarnings",
+    "op_timeout",
     "parametrize",
     "skip",
     "skipif",

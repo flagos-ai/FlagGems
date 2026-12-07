@@ -73,6 +73,7 @@ def _input_fn_vector_bias_out(b, m, n, k, dtype, device, b_column_major):
 
 
 @pytest.mark.addmm
+@pytest.mark.op_timeout(7200)
 def test_addmm(monkeypatch):
     bench = base.BlasBenchmark(
         op_name="addmm",

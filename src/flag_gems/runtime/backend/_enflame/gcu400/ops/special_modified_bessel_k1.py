@@ -150,30 +150,38 @@ def _launch(x: torch.Tensor, out: torch.Tensor):
 
 def special_modified_bessel_k1(A):
     logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K1")
-    assert A.dtype in (
-        torch.float32,
-        torch.float64,
-    ), "special_modified_bessel_k1 only supports float32 and float64"
-    out = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if A.dtype.is_floating_point:
+        assert A.dtype in (
+            torch.float32,
+            torch.float64,
+        ), "special_modified_bessel_k1 only supports float32 and float64"
+        out_dtype = A.dtype
+    else:
+        # ATen promotes integral inputs to the default float dtype (float32);
+        # the kernel loads lanes as fp32, so the promoted result is float32.
+        out_dtype = torch.float32
+    out = torch.empty_like(A, dtype=out_dtype, memory_format=torch.contiguous_format)
     _launch(A if A.is_contiguous() else A.contiguous(), out)
     return out
 
 
 def special_modified_bessel_k1_out(A, out):
     logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K1_OUT")
-    assert A.dtype in (
-        torch.float32,
-        torch.float64,
-    ), "special_modified_bessel_k1_out only supports float32 and float64"
-    if out.dtype != A.dtype:
-        raise TypeError("out dtype must match input dtype")
+    # The kernel promotes integral inputs to float32, so a floating-point out
+    # buffer is valid -- but an integral out buffer would truncate the result,
+    # matching native "result type Float can't be cast to the desired output
+    # type Int".
+    if not out.dtype.is_floating_point:
+        raise RuntimeError(
+            f"result type Float can't be cast to the desired output type {out.dtype}"
+        )
     if out.device != A.device:
         raise TypeError("out device must match input device")
     src = A if A.is_contiguous() else A.contiguous()
     if out.is_contiguous():
         _launch(src, out)
     else:
-        tmp = torch.empty_like(src, memory_format=torch.contiguous_format)
+        tmp = torch.empty_like(out, memory_format=torch.contiguous_format)
         _launch(src, tmp)
         out.copy_(tmp)
     return out
