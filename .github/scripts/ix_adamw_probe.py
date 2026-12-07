@@ -92,7 +92,30 @@ def main(mode):
     assert flag_gems.vendor_name == "iluvatar"
     root = Path.cwd().resolve()
     op = importlib.import_module("flag_gems.ops._fused_adamw_")
-    assert flag_gems._fused_adamw_ is op._fused_adamw_
+    entry = inspect.getmodule(flag_gems._fused_adamw_)
+    if root.name == "candidate":
+        expected = root / "src/flag_gems/runtime/backend/_iluvatar/_fused_adamw_.py"
+        assert Path(entry.__file__).resolve() == expected
+        exports = importlib.import_module("_iluvatar.ops")
+        for name, aten in (
+            ("_fused_adamw_", "_fused_adamw_"),
+            ("_fused_adamw__tensor_lr", "_fused_adamw_.tensor_lr"),
+        ):
+            fn = getattr(flag_gems, name)
+            assert name in exports.__all__
+            assert fn is getattr(exports, name) is getattr(entry, name)
+            assert fn is not getattr(op, name)
+            assert any(
+                row[0] == aten and row[1] is fn for row in flag_gems._FULL_CONFIG
+            )
+            print("IX registered", aten, fn.__module__, fn.__name__)
+        for module in (entry, exports):
+            path = Path(module.__file__).resolve()
+            with path.open("rb") as f:
+                print("IX source", path, hashlib.file_digest(f, "sha256").hexdigest())
+    else:
+        assert root.name == "parent"
+        assert entry is op
     assert Path(op.__file__).resolve().is_relative_to(root / "src")
     for d in md.distributions():
         if d.name.lower().startswith(("flagtree", "triton", "flag-gems", "torch")):
@@ -164,7 +187,6 @@ def main(mode):
 
 def check_lists():
     import flag_gems
-    from flag_gems.runtime.backend._iluvatar.fused_adamw import _stage_table
     from tests.test_fused_adamw_ import (
         _assert_groups,
         _check,
@@ -174,6 +196,7 @@ def check_lists():
         _reference,
     )
 
+    _stage_table = inspect.getmodule(flag_gems._fused_adamw_)._stage_table
     torch.set_num_threads(1)
     torch.manual_seed(237)
     op = flag_gems._fused_adamw_

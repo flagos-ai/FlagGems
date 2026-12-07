@@ -38,7 +38,7 @@ jobs:
       image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     env:
-      CANDIDATE: 52946876d775fcc9a0dc15e99ee5ac30b7487c03
+      CANDIDATE: db92688230df9849ef606b997b4da597c53871f0
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       CUDA_VISIBLE_DEVICES: '0'
       ILUVATAR_VISIBLE_DEVICES: '0'
@@ -52,7 +52,7 @@ jobs:
           repository: siliconflow/FlagGems
           ref: ${{ env.CANDIDATE }}
           path: candidate
-          fetch-depth: 4
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -84,12 +84,12 @@ jobs:
             git config --global --add safe.directory "$repo"
           done
           git rev-parse HEAD
-          git -C candidate rev-parse HEAD HEAD^^^
+          git -C candidate rev-parse HEAD HEAD^
           git -C optest rev-parse HEAD
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
           test "$(git -C optest rev-parse HEAD)" = "$OPTEST"
-          test "$(git -C candidate rev-parse HEAD^^^)" = "cb5b64be2f9a57bafe0c54601c48668e92337ee2"
-          git -C candidate worktree add --detach "$PWD/parent" HEAD^^^
+          test "$(git -C candidate rev-parse HEAD^)" = "52946876d775fcc9a0dc15e99ee5ac30b7487c03"
+          git -C candidate worktree add --detach "$PWD/parent" HEAD^
           py=$(command -v python3)
           install_project() {
             local index
@@ -114,7 +114,7 @@ jobs:
           install_project -e './candidate[test]'
           uv pip show --target /opt/flagtree flagtree-iluvatar
           if command -v ixsmi; then ixsmi; fi
-      - name: Compare three cold optest pairs and verify same-stream table reuse
+      - name: Verify both backend registrations and compare three cold optest pairs
         shell: bash --login -e -o pipefail {0}
         run: |
           OUT="$PWD/ix-results"
