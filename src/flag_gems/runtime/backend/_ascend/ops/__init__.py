@@ -303,6 +303,7 @@ from .kl_div import kl_div
 from .l1_loss import l1_loss
 from .layernorm import layer_norm, native_layer_norm
 from .le_ import le_
+from .le_scalar import le_scalar
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
 from .less_ import less_
@@ -817,6 +818,7 @@ __all__ = [
     "l1_loss",
     "layer_norm",
     "le_",
+    "le_scalar",
     "leaky_relu",
     "leaky_relu_out",
     "less_",
