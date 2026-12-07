@@ -14,11 +14,11 @@
 
 import random
 import time
-
-import pytest
-import torch
+from contextlib import contextmanager
 
 import flag_gems
+import pytest
+import torch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -32,6 +32,18 @@ else:
 
 # Make sure every thread has same seed.
 random.seed(time.time() // 100)
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.masked_scatter
@@ -111,7 +123,7 @@ def test_masked_scatter_boolean_tail_public(size, all_false):
     )
     source = torch.arange(size, dtype=torch.float32) + 100
     expected = torch.ops.aten.masked_scatter.default(inp, mask, source)
-    with flag_gems.use_gems(include=["masked_scatter"]):
+    with _registered_dispatch("masked_scatter"):
         assert "masked_scatter" in flag_gems.current_work_registrar.get_all_keys()
         actual = torch.ops.aten.masked_scatter.default(
             inp.to(flag_gems.device),
