@@ -54,7 +54,10 @@ from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
 from .expand_copy import expand_copy
 from .fake_quantize_per_tensor_affine import fake_quantize_per_tensor_affine
-from .flash_attention_backward import flash_attention_backward
+from .flash_attention_backward import (
+    flash_attention_backward,
+    scaled_dot_product_cudnn_attention_backward,
+)
 from .float_power_scalar_tensor import float_power_scalar_tensor
 from .float_power_tensor_scalar import float_power_tensor_scalar
 from .float_power_tensor_tensor import float_power_tensor_tensor
@@ -288,6 +291,7 @@ __all__ = [
     "row_stack_out",
     "run",
     "scaled_dot_product_attention",
+    "scaled_dot_product_cudnn_attention_backward",
     "scatter_add_",
     "smm",
     "softplus_backward",

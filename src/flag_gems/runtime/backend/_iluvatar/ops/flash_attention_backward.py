@@ -20,7 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.flash_attention_backward import _aten_flash_delta
+from flag_gems.ops.flash_attention_backward import (
+    _aten_flash_delta,
+    _parse_philox,
+    flash_attn_backward,
+)
 from flag_gems.utils import tl_extra_shim as libdevice
 
 logger = logging.getLogger(__name__)
@@ -944,3 +948,47 @@ def flash_attention_backward(
             **launch_options,
         )
     return dq, dk, dv
+
+
+def scaled_dot_product_cudnn_attention_backward(
+    grad_out,
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    philox_seed,
+    philox_offset,
+    attn_bias,
+    cum_seq_q,
+    cum_seq_k,
+    max_q,
+    max_k,
+    dropout_p,
+    is_causal,
+    *,
+    scale=None,
+    bias_requires_grad=False,
+):
+    logger.debug("GEMS COREX SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
+    # The cuDNN entry uses BHSD and natural-log LSE, unlike the CoreX flash ABI.
+    # Preserve the FP32 probability residual when accumulating dense, p=0 dV.
+    packed = cum_seq_q is not None and cum_seq_k is not None
+    dropout = dropout_p > 0.0
+    dq, dk, dv, _ = flash_attn_backward(
+        *(t.transpose(1, 2).contiguous() for t in (grad_out, query, key, value, out)),
+        logsumexp.float(),
+        cu_seq_q=cum_seq_q if packed else None,
+        cu_seq_k=cum_seq_k if packed else None,
+        max_seqlen_q=int(max_q),
+        max_seqlen_k=int(max_k),
+        is_dropout=dropout,
+        dropout_p=dropout_p,
+        rng_state=_parse_philox(philox_seed, philox_offset) if dropout else None,
+        is_causal=is_causal,
+        softmax_scale=scale,
+        attn_bias=attn_bias,
+        bias_requires_grad=bias_requires_grad,
+        compensate_dv=True,
+    )
+    return tuple(t.transpose(1, 2).contiguous() for t in (dq, dk, dv))

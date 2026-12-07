@@ -815,6 +815,18 @@ def _probe_shape(case):
 def _case_route(case):
     representative = _probe_shape(case)
     route = _probe(representative)
+    if (
+        case.op == _SDP_EFFICIENT
+        and flag_gems.vendor_name == "iluvatar"
+        and route.backward
+        and not case.mask[2]
+        and not case.dropout
+    ):
+        # Zero Q/K gradients alone cannot validate the saved LSE convention.
+        # Check probabilities via dV without changing the actual test mask.
+        control = _probe(representative._replace(mask=(True, True, True, False)))
+        if not control.backward:
+            return route._replace(backward=False, reason=control.reason)
     # The existing flash SDPA fixtures can also consume a low-level flash
     # forward. Some builds only register that entry (e.g. torch_musa).
     if case.op == _SDP_FLASH and not route.forward and _registered(_FORWARD[_FLASH]):
