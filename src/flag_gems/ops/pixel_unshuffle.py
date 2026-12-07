@@ -117,31 +117,60 @@ def make_pixel_plan(inp, factor, unshuffle):
         stride *= size
     output_strides = tuple(reversed(strides))
 
-    def backward(grad):
-        out = torch.empty(shape, dtype=dtype, device=device)
-        if n:
-            gc = grad.is_contiguous()
+    # Metadata and code only: never retain a gradient or result tensor.
+    launches = {}
+
+    def invoke(grad, out):
+        layout = (
+            tuple(grad.shape),
+            grad.stride(),
+            grad.data_ptr() & 15,
+            out.data_ptr() & 15,
+        )
+        entry = launches.get(layout)
+        if entry is None:
             args = (
                 n,
                 *high,
                 factor,
-                tuple(grad.shape),
-                tuple(grad.stride()),
+                layout[0],
+                layout[1],
                 shape,
                 output_strides,
                 unshuffle,
                 1024,
-                gc,
+                grad.is_contiguous(),
                 True,
             )
-            key = (device, dtype, args, grad.data_ptr() & 15)
-            with torch_device_fn.device(device):
-                launch = _CODE.get(key)
-                if launch is None:
-                    compiled = _permute[grid,](grad, out, *args, num_warps=4)
-                    _CODE[key] = compiled[grid, 1, 1]
-                else:
-                    launch(grad, out, *args)
+            key = (device, dtype, args, layout[2], layout[3])
+            launch = _CODE.get(key)
+            if launch is None:
+                compiled = _permute[grid,](grad, out, *args, num_warps=4)
+                launch = compiled[grid, 1, 1]
+                if len(_CODE) >= 256:
+                    _CODE.clear()
+                _CODE[key] = launch
+                if len(launches) >= 16:
+                    launches.clear()
+                launches[layout] = (args, launch)
+                return
+            if len(launches) >= 16:
+                launches.clear()
+            entry = (args, launch)
+            launches[layout] = entry
+        args, launch = entry
+        launch(grad, out, *args)
+
+    def backward(grad):
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if n:
+            # The autograd engine already uses the input device in the usual
+            # case; retain the guard when invoked under a different device.
+            if torch_device_fn.current_device() == device.index:
+                invoke(grad, out)
+            else:
+                with torch_device_fn.device(device):
+                    invoke(grad, out)
         return out
 
     return backward
