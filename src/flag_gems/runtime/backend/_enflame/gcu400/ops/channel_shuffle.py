@@ -45,20 +45,47 @@ def channel_shuffle_kernel(
     STRIDES: tl.constexpr,
     CONTIGUOUS: tl.constexpr,
     BLOCK: tl.constexpr,
+    GRID: tl.constexpr,
 ):
-    # channel_shuffle views the tensor as (N, C, S) where C = shape[1] and S
-    # is the product of the trailing spatial dims.  The channel permutation is
-    # P_groups(c) = (c % groups) * (C // groups) + c // groups, evaluated in
-    # the flat linear index space so that 3D/4D/5D (and any >2D) inputs are
-    # handled uniformly.  Non-contiguous gradients are read through their own
-    # strides so no materialized copy is required.
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    channel = (i // S) % C
-    source_channel = (channel % GROUPS) * (C // GROUPS) + channel // GROUPS
-    logical = (i // (C * S)) * (C * S) + source_channel * S + i % S
-    offset = logical if CONTIGUOUS else strided_offset(logical, SHAPE, STRIDES)
-    value = tl.load(X + offset, i < N, other=0)
-    tl.store(O + i, value, i < N)
+    # Flat (N, C, S) view: the permutation moves whole S-wide rows, so the
+    # contiguous path copies each row as one DMA transfer instead of a
+    # per-element strided gather; only the scalar row index is permuted.
+    if CONTIGUOUS:
+        tiles: tl.constexpr = (S + BLOCK - 1) // BLOCK
+        total = (N // S) * tiles
+        pid = tl.program_id(0)
+        for t in tl.range(pid, total, GRID):
+            row = t // tiles
+            tile = t % tiles
+            c = row % C
+            src_c = (c % GROUPS) * (C // GROUPS) + c // GROUPS
+            s = tile * BLOCK + tl.arange(0, BLOCK)
+            src = X + (row - c + src_c) * S + s
+            dst = O + row * S + s
+            if S % BLOCK == 0:
+                tl.store(dst, tl.load(src))
+            else:
+                mask = s < S
+                tl.store(dst, tl.load(src, mask, other=0), mask)
+    else:
+        # Non-contiguous gradients are gathered through their own strides.
+        i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        channel = (i // S) % C
+        source_channel = (channel % GROUPS) * (C // GROUPS) + channel // GROUPS
+        logical = (i // (C * S)) * (C * S) + source_channel * S + i % S
+        value = tl.load(X + strided_offset(logical, SHAPE, STRIDES), i < N, other=0)
+        tl.store(O + i, value, i < N)
+
+
+_SHUFFLE_GRID = 48
+
+
+def _shuffle_block(spatial, itemsize):
+    cap = max(64, 32768 // itemsize)
+    block = 64
+    while block < spatial and block < cap:
+        block <<= 1
+    return block
 
 
 def _channel_shuffle_permute(x, groups):
@@ -72,18 +99,37 @@ def _channel_shuffle_permute(x, groups):
     if x.numel():
         spatial = x.numel() // (x.shape[0] * x.shape[1])
         with torch_device_fn.device(x.device):
-            channel_shuffle_kernel[(triton.cdiv(x.numel(), 512),)](
-                x,
-                out,
-                x.numel(),
-                x.shape[1],
-                spatial,
-                groups,
-                tuple(x.shape),
-                tuple(x.stride()),
-                x.is_contiguous(),
-                512,
-            )
+            if x.is_contiguous():
+                block = _shuffle_block(spatial, x.element_size())
+                tiles = (spatial + block - 1) // block
+                rows = x.numel() // spatial
+                channel_shuffle_kernel[(min(_SHUFFLE_GRID, rows * tiles),)](
+                    x,
+                    out,
+                    x.numel(),
+                    x.shape[1],
+                    spatial,
+                    groups,
+                    (),
+                    (),
+                    True,
+                    block,
+                    _SHUFFLE_GRID,
+                )
+            else:
+                channel_shuffle_kernel[(triton.cdiv(x.numel(), 512),)](
+                    x,
+                    out,
+                    x.numel(),
+                    x.shape[1],
+                    spatial,
+                    groups,
+                    tuple(x.shape),
+                    tuple(x.stride()),
+                    False,
+                    512,
+                    _SHUFFLE_GRID,
+                )
     return out
 
 

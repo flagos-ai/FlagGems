@@ -103,6 +103,10 @@ def verify(inputs, p, strided):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, variant, strided):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; float64 Triton compile fails"
+        )
     torch.manual_seed(20261123)
     inputs, p = make_case("sort", dtype, variant, strided)
     verify(inputs, p, strided)
@@ -196,6 +200,10 @@ def close(a, b, dtype):
 @pytest.mark.sort_backward
 @pytest.mark.parametrize("dtype", _test_sort_edges_DTYPES)
 def test_rank9_and_scalar_view(dtype):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "native torch.sort aborts on rank-9 enflame tensors; reference unavailable"
+        )
     shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
     g = torch.randn(4, 8, 2, device=flag_gems.device, dtype=dtype)[..., 1]
     x = torch.randn(shape, device=g.device, dtype=dtype, requires_grad=True)
@@ -259,6 +267,10 @@ def _graph(op, dtype, variant):
 @pytest.mark.parametrize("variant", [0, 1, 2])
 @pytest.mark.parametrize("layout", ["dense", "offset", "strided"])
 def test_prepared_fresh_gradients(op, dtype, variant, layout):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; float64 Triton compile fails"
+        )
     xs, refs, y, expected = _graph("sort", dtype, variant)
     for _ in range(3):
         if layout == "offset":
@@ -315,6 +327,10 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
 )
 @pytest.mark.parametrize("dtype", _test_sort_prepared_DTYPES)
 def test_prepared_saved_tensor_hook_layout(op, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; float64 Triton compile fails"
+        )
 
     def pack(tensor):
         storage = torch.empty(
