@@ -159,7 +159,7 @@ def cudnn_ctc_loss_forward_kernel(
     # also disables pipelining (see `_stage_count`) so the load cannot be
     # hoisted above that store.
     for t in tl.range(1, T, num_stages=NUM_STAGES):
-        if BLOCK_S >= 256:
+        if BLOCK_S >= 64:
             tl.debug_barrier()
             prev_row = log_alpha + batch * T * BLOCK_S + (t - 1) * BLOCK_S
             prev1 = tl.load(prev_row + states - 1, mask=states > 0, other=-float("inf"))
@@ -218,54 +218,6 @@ def cudnn_ctc_loss_forward_kernel(
         loss = tl.where(log_likelihood == -float("inf"), 0.0, -log_likelihood)
 
     tl.store(neg_log_likelihood + batch, loss)
-
-
-@libentry()
-@triton.jit
-def cudnn_ctc_loss_init_grad_kernel(
-    log_probs,
-    input_lengths,
-    target_lengths,
-    log_alpha,
-    grad_input,
-    total,
-    T,
-    N,
-    C,
-    BLOCK_S: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < total
-    batch = (offsets // C) % N
-    t = offsets // (N * C)
-
-    input_len = tl.load(input_lengths + batch, mask=mask, other=0)
-    target_len = tl.load(target_lengths + batch, mask=mask, other=0)
-    logp = tl.load(log_probs + offsets, mask=mask, other=-float("inf")).to(tl.float32)
-    # A finite `log_alpha` at either terminal state means at least one
-    # alignment exists (the forward pass sums both, exactly as
-    # `_logaddexp(last, prev_last)` does). When the label sequence cannot fit
-    # into `input_len` steps (e.g. three labels into two steps, or adjacent
-    # repeated labels with no room for the separating blank), cuDNN reports a
-    # zero loss and a zero gradient rather than `exp(log_probs)`. An empty
-    # target is still alignable, so it keeps the `exp(log_probs)` seed that the
-    # backward pass leaves untouched.
-    last_t = tl.maximum(input_len - 1, 0)
-    row = log_alpha + batch * T * BLOCK_S + last_t * BLOCK_S
-    last_state = tl.load(
-        row + 2 * target_len,
-        mask=mask & (input_len > 0),
-        other=-float("inf"),
-    )
-    prev_state = tl.load(
-        row + tl.maximum(2 * target_len - 1, 0),
-        mask=mask & (input_len > 0),
-        other=-float("inf"),
-    )
-    aligned = tl.maximum(last_state, prev_state) > -float("inf")
-    grad = tl.where((t < input_len) & aligned & mask, tl.exp(logp), 0.0)
-    tl.store(grad_input + offsets, grad, mask=mask)
 
 
 @libentry()
@@ -370,8 +322,10 @@ def cudnn_ctc_loss_backward_kernel(
     # before the next step's shifted read. Pipelining is disabled on that path
     # (see `_stage_count`) so the load cannot be hoisted above the store.
     beta = beta_init
-    if BLOCK_S >= 256:
+    if BLOCK_S >= 64:
         tl.store(beta_scratch + batch * BLOCK_S + states, beta_init)
+    cols = tl.arange(0, BLOCK_C)
+    zero_cols = tl.zeros([BLOCK_C], dtype=tl.float32)
     for step in tl.range(0, T, num_stages=NUM_STAGES):
         t = input_len - 1 - step
         active = t >= 0
@@ -391,42 +345,26 @@ def cudnn_ctc_loss_backward_kernel(
             tl.exp(log_post),
             0.0,
         )
-        # Both accumulation paths are masked identically: only an active step of
-        # a feasible alignment moves posterior mass. `safe_t` clamps an inactive
-        # step to row 0, so leaving the mask off here would let a padding step
-        # read-modify-write row 0 on top of the real `t = 0` contribution (or, as
-        # a read of a row written earlier in the same kernel, silently drop it).
-        # The atomic path below already carries the full predicate; this is the
-        # same predicate spelled out for the ordered path.
-        accum_mask = active & valid_state & (target_len > 0) & aligned & stored_state
-        if DETERMINISTIC:
-            # Deterministic segmented sum by output column: every lane whose
-            # label equals a given column folds its posterior into that column
-            # in a fixed lane order, so the accumulation is reproducible across
-            # runs without an atomic. Padding lanes carry the blank label with a
-            # zero posterior, so they leave the blank column unchanged.
-            cols = tl.arange(0, BLOCK_C)
-            column_hit = labels[None, :] == cols[:, None]
-            contrib = tl.sum(tl.where(column_hit, -posterior[None, :], 0.0), axis=1)
-            destination = grad_input + safe_t * N * C + batch * C + cols
-            do_acc = active & aligned & (target_len > 0)
-            scatter = do_acc & (cols < C)
-            previous = tl.load(destination, mask=scatter, other=0.0)
-            tl.store(destination, previous + contrib, mask=scatter)
-        else:
-            tl.atomic_add(
-                grad_input + safe_t * N * C + batch * C + labels,
-                -posterior,
-                sem="relaxed",
-                mask=accum_mask,
-            )
+        # Each row is written exactly once, so the gradient seed is folded in here.
+        seed_row = tl.load(
+            log_probs + safe_t * N * C + batch * C + cols,
+            mask=active & (cols < C),
+            other=0.0,
+        ).to(tl.float32)
+        seed = tl.where(active & aligned & (cols < C), tl.exp(seed_row), 0.0)
+        # GCU atomic_add serializes same-address collisions (every blank state
+        # lands on column 0), so the ordered column sum is used for every call.
+        column_hit = labels[None, :] == cols[:, None]
+        contrib = tl.sum(tl.where(column_hit, -posterior[None, :], 0.0), axis=1)
+        destination = grad_input + safe_t * N * C + batch * C + cols
+        tl.store(destination, seed + contrib, mask=active & (cols < C))
 
         stay = beta + tl.load(
             log_probs + safe_t * N * C + batch * C + labels,
             mask=active & valid_state,
             other=-float("inf"),
         ).to(tl.float32)
-        if BLOCK_S >= 256:
+        if BLOCK_S >= 64:
             tl.debug_barrier()
             beta_row = beta_scratch + batch * BLOCK_S
             next1_shift = tl.load(
@@ -455,8 +393,17 @@ def cudnn_ctc_loss_backward_kernel(
 
         beta_next = _logaddexp3(stay, next1, next2, skip_allowed)
         beta = tl.where(active & valid_state, beta_next, -float("inf"))
-        if BLOCK_S >= 256:
+        if BLOCK_S >= 64:
             tl.store(beta_scratch + batch * BLOCK_S + states, beta)
+
+    # Steps past the input length visit no alignment, so their rows are zero.
+    for pad_step in range(0, T - input_len):
+        pad_row = input_len + pad_step
+        tl.store(
+            grad_input + pad_row * N * C + batch * C + cols,
+            zero_cols,
+            mask=cols < C,
+        )
 
 
 @libentry()
@@ -775,25 +722,24 @@ def _stage_count(block_s):
     """Cap the software-pipeline depth for the widest state-row block.
 
     The pipelined loop needs `sharedTotalSize + num_stages * localTotalSize`
-    bytes of DSM. For `block_s=256` (>= 128 target labels) that is
-    `12288 + 4 * 245760 = 995328`, above the GCU400 917504-byte DSM limit, so
-    the launch fails with an out-of-resource error. Two stages need 503808
-    bytes and fit with margin; the recurrence values are unchanged because
-    only the load schedule moves, never the evaluation order.
+    bytes of DSM, which overflows GCU400's 917504-byte limit at the widest
+    block. The scratch/barrier shift path also cannot be pipelined across the
+    row store it reads back, so it runs at two stages; the narrow one-hot path
+    keeps the deeper pipeline. Only the load schedule moves, never the order the
+    recurrence is evaluated in.
     """
-    return 2 if block_s >= 256 else _NUM_STAGES
+    return 2 if block_s >= 64 else _NUM_STAGES
 
 
 def _launch_params(block_s):
     """Pick the launch shape for a state-row block of `block_s` lanes.
 
     Both kernels carry the whole state row in one block and walk T serially, so
-    occupancy is set by `block_s`. A row of 256 lanes (>= 128 target labels)
-    leaves only one state lane per thread at Triton's default 4 warps; widening
-    to 8 warps measured 1.13x on forward and 1.33x on backward there, while
-    smaller rows regress because the extra warps mostly idle. Tuned on H20.
+    the warp count only has to cover the state lanes: one warp for a narrow row
+    and two for the 256-lane row, where a single warp leaves too little room for
+    the wider scratch traffic.
     """
-    return {"num_warps": 8} if block_s >= 256 else {}
+    return {"num_warps": 2} if block_s >= 256 else {"num_warps": 1}
 
 
 def _launch_backward(
@@ -823,25 +769,7 @@ def _launch_backward(
         (batch_size, block_s), dtype=torch.float32, device=work_log_probs.device
     )
     with torch_device_fn.device(work_log_probs.device):
-        # `grad_input` is filled entirely by the init kernel -- `exp(log_probs)`
-        # on the valid time steps, zero elsewhere -- so it needs no separate
-        # zero initialization before the accumulation below.
-        total = work_log_probs.numel()
-        block = 256
-        grid = (triton.cdiv(total, block),)
-        cudnn_ctc_loss_init_grad_kernel[grid](
-            work_log_probs,
-            work_input_lengths,
-            work_target_lengths,
-            log_alpha,
-            grad_input,
-            total,
-            T,
-            batch_size,
-            num_classes,
-            block_s,
-            block,
-        )
+        # `grad_input` is fully written by the backward kernel, so no init pass is needed.
         cudnn_ctc_loss_backward_kernel[(batch_size,)](
             work_log_probs,
             work_targets,
