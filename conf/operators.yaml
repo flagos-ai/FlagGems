@@ -23469,7 +23469,7 @@ ops:
 - id: topk_backward
   description: Backward of topk. Scatters the output gradient to the k positions selected by the
     forward's indices; other positions are zero.
-  
+
   for:
   - topk
   labels:
