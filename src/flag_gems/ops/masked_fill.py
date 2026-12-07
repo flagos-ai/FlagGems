@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clone import clone
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
 
@@ -47,15 +48,26 @@ def masked_fill_tensor_kernel(inp, mask, value):
 
 
 @pointwise_dynamic(
-    is_tensor=[True, True, True, False, False, False],
-    dtypes=[None, None, None, None, None, tl.constexpr],
+    is_tensor=[True, True, True, False, False, False, False, False],
+    dtypes=[None, None, None, None, None, tl.constexpr, tl.constexpr, tl.constexpr],
     num_outputs=2,
     promotion_methods=[(0, "NO_OPMATH"), (1, "NO_OPMATH")],
 )
 @triton.jit
 def masked_fill_complex_scalar_kernel(
-    real, imag, mask, value_real, value_imag, VALUE_IS_FP64_BITS: tl.constexpr
+    real,
+    imag,
+    mask,
+    value_real,
+    value_imag,
+    VALUE_IS_FP64_BITS: tl.constexpr,
+    NEGATE_REAL: tl.constexpr,
+    NEGATE_IMAG: tl.constexpr,
 ):
+    if NEGATE_REAL:
+        real = -real
+    if NEGATE_IMAG:
+        imag = -imag
     if VALUE_IS_FP64_BITS:
         value_real = tl.cast(value_real, tl.int64).to(tl.float64, bitcast=True)
         value_imag = tl.cast(value_imag, tl.int64).to(tl.float64, bitcast=True)
@@ -66,18 +78,40 @@ def masked_fill_complex_scalar_kernel(
 
 
 @pointwise_dynamic(
-    is_tensor=[True, True, True, True, True, False],
-    dtypes=[None, None, None, None, None, tl.constexpr],
+    is_tensor=[True, True, True, True, True, False, False, False, False, False],
+    dtypes=[None, None, None, None, None] + [tl.constexpr] * 5,
     num_outputs=2,
     promotion_methods=[(0, "NO_OPMATH"), (1, "NO_OPMATH")],
 )
 @triton.jit
 def masked_fill_complex_tensor_kernel(
-    real, imag, mask, value_real, value_imag, VALUE_IS_COMPLEX: tl.constexpr
+    real,
+    imag,
+    mask,
+    value_real,
+    value_imag,
+    VALUE_IS_COMPLEX: tl.constexpr,
+    NEGATE_REAL: tl.constexpr,
+    NEGATE_IMAG: tl.constexpr,
+    NEGATE_VALUE_REAL: tl.constexpr,
+    NEGATE_VALUE_IMAG: tl.constexpr,
 ):
-    filled_imag = tl.cast(value_imag, imag.dtype) if VALUE_IS_COMPLEX else 0
+    if NEGATE_REAL:
+        real = -real
+    if NEGATE_IMAG:
+        imag = -imag
+    filled_real = tl.cast(value_real, real.dtype)
+    filled_imag = (
+        tl.cast(value_imag, imag.dtype)
+        if VALUE_IS_COMPLEX
+        else tl.cast(0.0, imag.dtype)
+    )
+    if NEGATE_VALUE_REAL:
+        filled_real = -filled_real
+    if NEGATE_VALUE_IMAG:
+        filled_imag = -filled_imag
     return (
-        tl.where(mask, tl.cast(value_real, real.dtype), real),
+        tl.where(mask, filled_real, real),
         tl.where(mask, filled_imag, imag),
     )
 
@@ -179,19 +213,46 @@ def _masked_fill(inp, mask, value, *, out=None):
     return masked_fill_kernel(inp, mask, payload, bits, **out_args)
 
 
+def _physical_view(tensor):
+    # Clear flags on a new metadata-only view, never on the caller's object.
+    # Do not call conj/resolve_conj: those may be registered compute operators.
+    conjugate, negative = tensor.is_conj(), tensor.is_neg()
+    if conjugate or negative:
+        tensor = tensor.as_strided(
+            tensor.shape, tensor.stride(), tensor.storage_offset()
+        )
+        torch._C._set_conj(tensor, False)
+        torch._C._set_neg(tensor, False)
+    return tensor, conjugate, negative
+
+
 def _masked_fill_complex(inp, mask, value, *, out=None):
     shape = torch.broadcast_shapes(inp.shape, mask.shape)
     if out is None:
         out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    result = out
+    inp, inp_conj, inp_neg = _physical_view(inp)
+    out, out_conj, out_neg = _physical_view(out)
+    # Untouched in-place elements keep their physical bits without two negations.
+    negate_real = inp_neg != out_neg
+    negate_imag = (inp_conj != inp_neg) != (out_conj != out_neg)
     real_inp, real_out = torch.view_as_real(inp), torch.view_as_real(out)
     real, imag = real_inp[..., 0], real_inp[..., 1]
     out_real, out_imag = real_out[..., 0], real_out[..., 1]
     if isinstance(value, torch.Tensor):
+        value, value_conj, value_neg = _physical_view(value)
         is_complex = value.is_complex()
+        aliases_output = torch._C._is_alias_of(out, value)
         if is_complex:
             parts = torch.view_as_real(value)
+            if aliases_output:
+                # ATen reads the Tensor overload through Scalar before writes.
+                # Snapshot physical components once, before any output CTA.
+                parts = clone(parts)
             value_real, value_imag = parts[0], parts[1]
         else:
+            if aliases_output:
+                value = clone(value)
             value_real = value_imag = value
         masked_fill_complex_tensor_kernel(
             real,
@@ -200,11 +261,20 @@ def _masked_fill_complex(inp, mask, value, *, out=None):
             value_real,
             value_imag,
             is_complex,
+            negate_real,
+            negate_imag,
+            value_neg != out_neg,
+            ((value_conj != value_neg) if is_complex else False)
+            != (out_conj != out_neg),
             out0=out_real,
             out1=out_imag,
         )
     else:
         value = complex(value)
+        if out_conj:
+            value = value.conjugate()
+        if out_neg:
+            value = -value
         payload_real, bits = _scalar_payload(value.real, real.dtype)
         payload_imag, _ = _scalar_payload(value.imag, real.dtype)
         masked_fill_complex_scalar_kernel(
@@ -214,10 +284,12 @@ def _masked_fill_complex(inp, mask, value, *, out=None):
             payload_real,
             payload_imag,
             bits,
+            negate_real,
+            negate_imag,
             out0=out_real,
             out1=out_imag,
         )
-    return out
+    return result
 
 
 def masked_fill(inp, mask, value):

@@ -332,3 +332,77 @@ def test_masked_fill_negative_floating_scalar_to_uint8_rejected(method):
     with pytest.raises(RuntimeError, match="overflow"):
         getattr(flag_gems, method)(x, mask_cpu.to(x.device), -1.0)
     torch.testing.assert_close(x.cpu(), source)
+
+
+@pytest.mark.masked_fill
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("flags", ["conj", "neg", "conj_neg"])
+@pytest.mark.parametrize("value_kind", ["scalar", "conj_tensor", "neg_real_tensor"])
+def test_masked_fill_complex_lazy_views(inplace, flags, value_kind):
+    base = torch.tensor(
+        [1 + 2j, 11 + 12j, 3 - 4j, 13 + 14j, -5 + 6j, 15 + 16j],
+        dtype=torch.complex64,
+    )
+    expected_base = base.clone()
+    actual_base = base.to(flag_gems.device)
+
+    def lazy_view(backing):
+        view = backing[::2]
+        if "conj" in flags:
+            view = view.conj()
+        if "neg" in flags:
+            view = torch._neg_view(view)
+        return view
+
+    expected_input = lazy_view(expected_base)
+    actual_input = lazy_view(actual_base)
+    mask = torch.tensor([True, False, True])
+    if value_kind == "scalar":
+        ref_value, actual_value = 2 + 3j, 2 + 3j
+    elif value_kind == "conj_tensor":
+        ref_value = torch.tensor(2 + 3j, dtype=torch.complex64).conj()
+        actual_value = torch.tensor(
+            2 + 3j, dtype=torch.complex64, device=flag_gems.device
+        ).conj()
+    else:
+        ref_value = torch._neg_view(torch.tensor(2.0))
+        actual_value = torch._neg_view(torch.tensor(2.0, device=flag_gems.device))
+    method = "masked_fill_" if inplace else "masked_fill"
+    expected = getattr(expected_input, method)(mask, ref_value)
+    actual = getattr(flag_gems, method)(
+        actual_input, mask.to(flag_gems.device), actual_value
+    )
+    if inplace:
+        assert actual is actual_input
+        assert actual.is_conj() == expected.is_conj()
+        assert actual.is_neg() == expected.is_neg()
+    utils.gems_assert_equal(actual.resolve_conj().resolve_neg(), expected)
+    utils.gems_assert_equal(actual_base, expected_base)
+
+
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("value_view", ["conj", "neg", "imag"])
+def test_masked_fill_complex_aliasing_device_scalar_is_snapshotted(value_view):
+    source = torch.complex(
+        torch.arange(8192, dtype=torch.float32) + 1,
+        torch.arange(8192, dtype=torch.float32) + 2,
+    )
+    expected_base = source.clone()
+    actual_base = source.to(flag_gems.device)
+    expected_input, actual_input = expected_base[::2], actual_base[::2]
+
+    def select_value(view):
+        if value_view == "conj":
+            return view[0].conj()
+        if value_view == "neg":
+            return torch._neg_view(view[0])
+        return view.imag[0]
+
+    mask = torch.arange(expected_input.numel()) % 3 != 1
+    expected_input.masked_fill_(mask, select_value(expected_input))
+    actual = flag_gems.masked_fill_(
+        actual_input, mask.to(flag_gems.device), select_value(actual_input)
+    )
+    assert actual is actual_input
+    utils.gems_assert_equal(actual_base, expected_base)
