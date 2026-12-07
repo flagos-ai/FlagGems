@@ -1230,8 +1230,88 @@ def mul_complex_broadcast_func(a, b, out=None):
     )
 
 
+@triton.jit(do_not_specialize=["n_elements"])
+def mul_short_contiguous_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = idx < n_elements
+    x = tl.load(x_ptr + idx, valid)
+    y = tl.load(y_ptr + idx, valid)
+    tl.store(out_ptr + idx, x * y, valid)
+
+
+_SHORT_MUL_RUNNERS = {}
+
+
+@lru_cache(maxsize=1)
+def _short_mul_compile_options_hook():
+    try:
+        from flagtree import _flagprism
+    except ImportError:
+        return None
+    return getattr(_flagprism, "apply_compile_options", None)
+
+
+def _launch_short_contiguous_mul(a, b, result, n_elements):
+    kernel = mul_short_contiguous_kernel
+    block = 1024
+    grid = (triton.cdiv(n_elements, block), 1, 1)
+    device = a.device
+    knobs = getattr(triton, "knobs", None)
+    # This exact shape and pointer alignment produce the same specialization
+    # for every call. Use the compiled runner, which still resolves the current
+    # stream and invokes Triton's launch hooks.
+    if (
+        n_elements == 4096
+        and knobs is not None
+        and not kernel.pre_run_hooks
+        and not knobs.runtime.debug
+        and not knobs.compilation.always_compile
+        and not ((a.data_ptr() | b.data_ptr() | result.data_ptr()) & 15)
+        and torch_device_fn.current_device() == device.index
+    ):
+        options = {}
+        apply_options = _short_mul_compile_options_hook()
+        if apply_options is not None:
+            apply_options(options)
+        if not options:
+            runner = _SHORT_MUL_RUNNERS.get(device.index)
+            if runner is not None:
+                runner(a, b, result, n_elements, block)
+            else:
+                from triton.compiler import CompiledKernel
+
+                compiled = kernel[grid](
+                    a, b, result, n_elements, block, num_warps=4, num_stages=1
+                )
+                if isinstance(compiled, CompiledKernel):
+                    _SHORT_MUL_RUNNERS[device.index] = compiled[grid]
+            return
+
+    with torch_device_fn.device(device):
+        kernel[grid](a, b, result, n_elements, block, num_warps=4, num_stages=1)
+
+
 def mul(A, B, *, out=None):
     logger.debug("GEMS_ASCEND MUL")
+    if (
+        out is None
+        and type(A) is torch.Tensor
+        and type(B) is torch.Tensor
+        and A.ndim == 1
+        and B.ndim == 1
+        and A.dtype == B.dtype == torch.float32
+        and A.shape == B.shape
+        and 0 < A.numel() <= 4096
+        and A.device.type == _DEVICE_NAME
+        and A.device == B.device
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and not (A.requires_grad or B.requires_grad or A.is_neg() or B.is_neg())
+    ):
+        # This small vector does not need broadcast handling or runtime tuning.
+        result = torch.empty_like(A)
+        _launch_short_contiguous_mul(A, B, result, A.numel())
+        return result
     if isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor):
         if (
             (isinstance(A, torch.Tensor) and A.is_complex())
