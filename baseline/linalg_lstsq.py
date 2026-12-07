@@ -12,178 +12,102 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NV baseline for ``linalg_lstsq``.
+"""NVIDIA baseline for linalg_lstsq (torch native).
 
-Native: ``torch._C._linalg.linalg_lstsq``
-
-Grid: 23 collection point(s) over 2 dtype(s), taken from the shapes and inputs
-this operator's benchmark uses ((*B), M, N  (M>=N tall, or M<N wide)).
+Self-contained module; depends only on torch. ``native()`` returns
+``torch.linalg.lstsq`` called with ``driver="gels"``; the ``qr`` /
+``solve_triangular`` compositions that the benchmark substitutes on Ascend and
+for the wide half on cuSOLVER-less builds are not needed here, since baselines
+are collected on NVIDIA with a full cuSOLVER. ``LstsqBenchmark`` overrides
+``set_shapes``, so ``core_shapes.yaml`` is not consulted: all 23
+``_SHAPES_FULL`` entries are used (the ``_SHAPES_DEVICE`` reduction applies
+only to the fully composed reference). Dtypes (``LINALG_LSTSQ_DTYPE``: fp32 and
+fp64 on NVIDIA; ``gels`` supports no other type) and the ``A =
+randn(*shape)`` / ``b = randn(shape[:-1])`` input construction are copied from
+``benchmark/test_linalg_lstsq.py``. The result is ``(solution, residuals,
+rank, singular_values)``: solution is ``(*batch, n)``, residuals is
+``(*batch, 1)`` when ``m > n`` and empty otherwise, and
+``rank``/``singular_values`` are empty for ``gels``.
 """
 
-import _common
 import torch
 
 OP_NAME = "linalg_lstsq"
 DTYPES = [torch.float32, torch.float64]
 IS_INPLACE = False
-ATEN_NAME = "linalg_lstsq"
 
-NATIVE_UNAVAILABLE_REASON = None
 
-# One entry per collection point: the arguments of a single benchmark case.
-# "T" is a tensor of the case dtype, "T:<dtype>" one pinned to another dtype,
-# and "T!<kind>" one whose values are constrained (see _common.make_tensor).
-# Taken from this operator's own FlagGems benchmark, so a collected record
-# matches the case `--base-data` compares it against.
-GRID = [
-    {
-        "args": [["T", [256, 32]], ["T", [256]]],
-        "kwargs": {"driver": "gels"},
-        "key": [256, 32],
-    },
-    {
-        "args": [["T", [1024, 16]], ["T", [1024]]],
-        "kwargs": {"driver": "gels"},
-        "key": [1024, 16],
-    },
-    {
-        "args": [["T", [4096, 8]], ["T", [4096]]],
-        "kwargs": {"driver": "gels"},
-        "key": [4096, 8],
-    },
-    {
-        "args": [["T", [8, 4096, 8]], ["T", [8, 4096]]],
-        "kwargs": {"driver": "gels"},
-        "key": [8, 4096, 8],
-    },
-    {
-        "args": [["T", [64, 2048, 16]], ["T", [64, 2048]]],
-        "kwargs": {"driver": "gels"},
-        "key": [64, 2048, 16],
-    },
-    {
-        "args": [["T", [16, 8192, 16]], ["T", [16, 8192]]],
-        "kwargs": {"driver": "gels"},
-        "key": [16, 8192, 16],
-    },
-    {
-        "args": [["T", [8, 16, 512]], ["T", [8, 16]]],
-        "kwargs": {"driver": "gels"},
-        "key": [8, 16, 512],
-    },
-    {
-        "args": [["T", [8, 64, 256]], ["T", [8, 64]]],
-        "kwargs": {"driver": "gels"},
-        "key": [8, 64, 256],
-    },
-    {
-        "args": [["T", [16, 16, 1024]], ["T", [16, 16]]],
-        "kwargs": {"driver": "gels"},
-        "key": [16, 16, 1024],
-    },
-    {
-        "args": [["T", [64, 32, 256]], ["T", [64, 32]]],
-        "kwargs": {"driver": "gels"},
-        "key": [64, 32, 256],
-    },
-    {
-        "args": [["T", [64, 1024]], ["T", [64]]],
-        "kwargs": {"driver": "gels"},
-        "key": [64, 1024],
-    },
-    {
-        "args": [["T", [128, 512]], ["T", [128]]],
-        "kwargs": {"driver": "gels"},
-        "key": [128, 512],
-    },
-    {
-        "args": [["T", [8, 64, 1024]], ["T", [8, 64]]],
-        "kwargs": {"driver": "gels"},
-        "key": [8, 64, 1024],
-    },
-    {
-        "args": [["T", [16, 32, 2048]], ["T", [16, 32]]],
-        "kwargs": {"driver": "gels"},
-        "key": [16, 32, 2048],
-    },
-    {
-        "args": [["T", [256, 256]], ["T", [256]]],
-        "kwargs": {"driver": "gels"},
-        "key": [256, 256],
-    },
-    {
-        "args": [["T", [512, 512]], ["T", [512]]],
-        "kwargs": {"driver": "gels"},
-        "key": [512, 512],
-    },
-    {
-        "args": [["T", [1024, 1024]], ["T", [1024]]],
-        "kwargs": {"driver": "gels"},
-        "key": [1024, 1024],
-    },
-    {
-        "args": [["T", [2048, 2048]], ["T", [2048]]],
-        "kwargs": {"driver": "gels"},
-        "key": [2048, 2048],
-    },
-    {
-        "args": [["T", [8, 256, 256]], ["T", [8, 256]]],
-        "kwargs": {"driver": "gels"},
-        "key": [8, 256, 256],
-    },
-    {
-        "args": [["T", [8, 512, 512]], ["T", [8, 512]]],
-        "kwargs": {"driver": "gels"},
-        "key": [8, 512, 512],
-    },
-    {
-        "args": [["T", [4096, 512]], ["T", [4096]]],
-        "kwargs": {"driver": "gels"},
-        "key": [4096, 512],
-    },
-    {
-        "args": [["T", [512, 1024]], ["T", [512]]],
-        "kwargs": {"driver": "gels"},
-        "key": [512, 1024],
-    },
-    {
-        "args": [["T", [1024, 2048]], ["T", [1024]]],
-        "kwargs": {"driver": "gels"},
-        "key": [1024, 2048],
-    },
+# benchmark/test_linalg_lstsq.py::_SHAPES_FULL
+_CASES = [
+    # tall (M >= N)
+    (256, 32),
+    (1024, 16),
+    (4096, 8),
+    (8, 4096, 8),
+    (64, 2048, 16),
+    (16, 8192, 16),
+    # wide (M < N), within the tile budget (single-tile kernel)
+    (8, 16, 512),
+    (8, 64, 256),
+    (16, 16, 1024),
+    (64, 32, 256),
+    # wide beyond the budget (blocked TSQR path)
+    (64, 1024),
+    (128, 512),
+    (8, 64, 1024),
+    (16, 32, 2048),
+    # square / near-square -> compact-WY blocked QR
+    (256, 256),
+    (512, 512),
+    (1024, 1024),
+    (2048, 2048),
+    (8, 256, 256),
+    (8, 512, 512),
+    (4096, 512),
+    # underdetermined with large m -> the A^T QR also routes to WY
+    (512, 1024),
+    (1024, 2048),
 ]
 
 
 def native():
-    """Resolve the NV native callable, or None when this build lacks it.
-
-    The benchmark times ``torch._C._linalg.linalg_lstsq``, whose signature differs from the raw ATen
-    overload (it wraps extra flags or a packed return). The grid holds that
-    call's arguments, so the baseline has to time the same entry point.
-    """
-    global NATIVE_UNAVAILABLE_REASON
-    op, reason = _common.resolve_path("torch._C._linalg.linalg_lstsq")
-    NATIVE_UNAVAILABLE_REASON = reason
-    return op
+    return torch.ops.aten.linalg_lstsq
 
 
 def grid():
-    return list(GRID)
+    return [{"shape": case} for case in _CASES]
 
 
 def build_inputs(binding, dtype, device):
-    args = tuple(_common.build_value(v, dtype, device) for v in binding["args"])
-    kwargs = {
-        key: _common.build_value(value, dtype, device)
-        for key, value in binding["kwargs"].items()
-    }
-    return args, kwargs
+    A = torch.randn(binding["shape"], dtype=dtype, device=device)
+    b = torch.randn(binding["shape"][:-1], dtype=dtype, device=device)
+    return (A, b), {"driver": "gels"}
 
 
 def key_shape(binding):
-    return binding["key"]
+    return "x".join(str(dim) for dim in binding["shape"])
 
 
 def config(binding, dtype):
-    args, kwargs = build_inputs(binding, dtype, "meta")
-    return _common.config_from_call(args, kwargs)
+    # lstsq (driver="gels") returns (solution, residuals, rank, singular_values):
+    # solution is (*batch, n); residuals is (*batch, 1) when m > n and empty
+    # otherwise; rank and singular_values are empty for gels.
+    shape = list(binding["shape"])
+    m, n = shape[-2], shape[-1]
+    batch = shape[:-2]
+    return {
+        "inputs": {
+            "x": {"shape": shape, "dtype": str(dtype)},
+            "b": {"shape": batch + [m], "dtype": str(dtype)},
+        },
+        "outputs": {
+            "solution": {"shape": batch + [n], "dtype": str(dtype)},
+            "residuals": {
+                "shape": batch + [1] if m > n else [0],
+                "dtype": str(dtype),
+            },
+            "rank": {"shape": [0], "dtype": "torch.int64"},
+            "singular_values": {"shape": [0], "dtype": str(dtype)},
+        },
+        "dims": {"driver": "gels"},
+    }
