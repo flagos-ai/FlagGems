@@ -96,6 +96,12 @@ def test_feature_alpha_dropout_p_one_special_values():
     utils.gems_assert_equal(output, reference, equal_nan=True)
     # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
     # sign is not part of the operator contract, but signed zero still is.
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU aten flushes the sign of a zero result (``-0.0 * 0`` comes back
+        # as ``+0.0``), so the on-device reference cannot be trusted for
+        # signed zeros; the contract is the CPU result.
+        reference = torch.ops.aten.feature_alpha_dropout(input.cpu(), 1.0, True)
+        output = output.cpu()
     output_not_nan = ~torch.isnan(output)
     reference_not_nan = ~torch.isnan(reference)
     utils.gems_assert_equal(

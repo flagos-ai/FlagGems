@@ -97,6 +97,14 @@ def test_feature_alpha_dropout__p_one_special_values():
         [[[float("nan"), float("inf"), -float("inf"), -0.0, 1.0, -1.0]]],
         device=flag_gems.device,
     )
+    cpu_reference = None
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU aten flushes the sign of a zero result (``-0.0 * 0`` comes back
+        # as ``+0.0``), so the on-device reference cannot be trusted for
+        # signed zeros; the contract is the CPU result.  Take it before the
+        # in-place call overwrites ``input``.
+        cpu_reference = input.cpu()
+        torch.ops.aten.feature_alpha_dropout_(cpu_reference, 1.0, True)
     reference = utils.to_reference(input.clone())
     torch.ops.aten.feature_alpha_dropout_(reference, 1.0, True)
     data_ptr = input.data_ptr()
@@ -107,6 +115,9 @@ def test_feature_alpha_dropout__p_one_special_values():
     utils.gems_assert_equal(output, reference, equal_nan=True)
     # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
     # sign is not part of the operator contract, but signed zero still is.
+    if cpu_reference is not None:
+        reference = cpu_reference
+        output = output.cpu()
     output_not_nan = ~torch.isnan(output)
     reference_not_nan = ~torch.isnan(reference)
     utils.gems_assert_equal(
