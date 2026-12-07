@@ -13,11 +13,11 @@
 # limitations under the License.
 
 import importlib
-
-import pytest
-import torch
+from contextlib import contextmanager
 
 import flag_gems
+import pytest
+import torch
 
 from . import accuracy_utils as utils
 
@@ -26,6 +26,18 @@ LOGCUMSUMEXP_SHAPES = (
     if utils.QUICK_MODE
     else utils.REDUCTION_SHAPES + [(2637,), (16, 1025, 255)]
 )
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.logcumsumexp
@@ -371,7 +383,7 @@ def test_review_logcumsumexp_out_dtype_guard(shape, monkeypatch):
 
     observed.__name__ = original.__name__
     monkeypatch.setattr(flag_gems, "logcumsumexp_out", observed)
-    with flag_gems.use_gems(include=["logcumsumexp_out"]):
+    with _registered_dispatch("logcumsumexp_out"):
         assert "logcumsumexp.out" in flag_gems.all_registered_keys()
         with pytest.raises(RuntimeError):
             torch.ops.aten.logcumsumexp.out(x, 0, out=out)
@@ -386,7 +398,7 @@ def test_review_logcumsumexp_public_out_stride():
     x = source.T.to(flag_gems.device).T
     backing = torch.full((4, 7), -17.0, device=flag_gems.device)
     out = backing[:, 1::2]
-    with flag_gems.use_gems(include=["logcumsumexp_out"]):
+    with _registered_dispatch("logcumsumexp_out"):
         result = torch.ops.aten.logcumsumexp.out(x, 0, out=out)
     assert result is out
     torch.testing.assert_close(result.cpu(), expected)
@@ -400,7 +412,7 @@ def test_review_logcumsumexp_public_out_scalar_empty(shape, dim):
     expected = torch.ops.aten.logcumsumexp.default(source, dim)
     x = source.to(flag_gems.device)
     out = torch.empty(shape, dtype=x.dtype, device=x.device)
-    with flag_gems.use_gems(include=["logcumsumexp_out"]):
+    with _registered_dispatch("logcumsumexp_out"):
         assert "logcumsumexp.out" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.logcumsumexp.out(x, dim, out=out)
     assert actual is out
