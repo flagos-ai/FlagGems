@@ -20,6 +20,7 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from . import kernelgen_test_utils as tu
 
 # Only SparseCPU / SparseCUDA kernels are registered and the CUDA kernel
@@ -620,7 +621,7 @@ def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
     ref = src.coalesce()
     assert result_n == ref._nnz()
     assert torch.equal(result_i, ref.indices())
-    torch.testing.assert_close(result_v, ref.values(), rtol=0, atol=0)
+    utils.gems_assert_equal(result_v, utils.to_reference(ref.values()))
 
 
 @pytest.mark.sparse_softmax_backward_data
@@ -667,7 +668,7 @@ def test_sparse_softmax_backward_sparse_domain_duplicate_coalesce(dtype, nnz):
     ref = src.coalesce()
     assert result_n == ref._nnz()
     assert torch.equal(result_i, ref.indices())
-    torch.testing.assert_close(result_v, ref.values(), rtol=0, atol=0)
+    utils.gems_assert_equal(result_v, utils.to_reference(ref.values()))
 
 
 @pytest.mark.sparse_softmax_backward_data
@@ -715,4 +716,4 @@ def test_sparse_softmax_backward_coalesce_fallback_dtypes(dtype):
     ref = src.coalesce()
     assert result_n == ref._nnz()
     assert torch.equal(result_i, ref.indices())
-    torch.testing.assert_close(result_v, ref.values(), rtol=0, atol=0)
+    utils.gems_assert_equal(result_v, utils.to_reference(ref.values()))
