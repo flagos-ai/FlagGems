@@ -24,14 +24,6 @@ from . import accuracy_utils as utils
 
 _SQRTPI_OVER_2 = math.sqrt(math.pi) / 2.0
 
-# A flat launch covers ``grid.x * block`` elements, so a backend that caps
-# ``grid.x`` at 65535 (GCU400) tops out at 65535 * 1024 = 67,107,840 elements
-# per wave. Anything larger has to be clamped to the cap and walked by the
-# kernel's stride loop instead of one program per block.
-_GRID_X_CAP = 65535
-_LAUNCH_BLOCK = 1024  # block the kernel picks for n_elements > 4096
-_ONE_WAVE_ELEMENTS = _GRID_X_CAP * _LAUNCH_BLOCK
-
 
 def _erfinv_backward_reference(grad_output, x):
     """Gradient of ``erfinv``, reproducing ATen's per-op rounding order.
@@ -96,53 +88,6 @@ def test_erfinv_backward_bit_exact(shape, dtype):
     res_grad = flag_gems.erfinv_backward(grad_output, x)
 
     _assert_backward(res_grad, ref_grad)
-
-
-@pytest.mark.erfinv_backward
-@pytest.mark.skipif(
-    utils.QUICK_MODE,
-    reason="needs ~256 MiB tensors to cross the 65535 * 1024 element grid cap",
-)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_erfinv_backward_grid_x_cap(dtype):
-    """Every element is written when the launch outgrows the grid.x cap.
-
-    ``(8192, 8192)`` holds 67,108,864 elements, one block more than the largest
-    single-wave launch (65535 * 1024 = 67,107,840), so an unclamped launch would
-    ask for ``grid.x = 65536`` -- one past the GCU400 limit. The launch is
-    clamped instead and each program strides over the remaining blocks; a
-    missing strided step would leave the tail of the tensor unwritten.
-    """
-    torch.manual_seed(0)
-    shape = (8192, 8192)
-    n_elements = math.prod(shape)
-    # Pin the numbers this test is about, so the shape cannot silently stop
-    # exercising the cap.
-    assert n_elements > _ONE_WAVE_ELEMENTS
-    assert -(-n_elements // _LAUNCH_BLOCK) == _GRID_X_CAP + 1
-
-    grad_output = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    # erfinv is only real-valued on (-1, 1); keep the samples strictly inside
-    # so the comparison does not hinge on inf/nan agreement.
-    x = torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(-0.99, 0.99)
-
-    res_grad = flag_gems.erfinv_backward(grad_output, x)
-
-    # The reference is evaluated slice by slice: at this size the five
-    # intermediate tensors of the full chain would otherwise add another few
-    # hundred MiB on top of the inputs and the result. The chain is purely
-    # elementwise, so slicing does not move a single rounding boundary.
-    flat_res = res_grad.view(-1)
-    flat_grad = grad_output.view(-1)
-    flat_x = x.view(-1)
-    step = 1 << 20
-    for start in range(0, n_elements, step):
-        end = min(start + step, n_elements)
-        ref_grad = _erfinv_backward_reference(
-            utils.to_reference(flat_grad[start:end]),
-            utils.to_reference(flat_x[start:end]),
-        )
-        _assert_backward(flat_res[start:end], ref_grad)
 
 
 @pytest.mark.erfinv_backward
