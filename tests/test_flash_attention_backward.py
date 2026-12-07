@@ -70,6 +70,11 @@ def _attention_mask(sq, sk, causal, top_left_causal, left, right):
     return valid
 
 
+def _corex_uses_log2(dim):
+    # The Torch 2.7.1 build used -ln for a subset of head dimensions.
+    return torch.__version__.startswith("2.13.") or dim not in (32, 96, 160, 192, 256)
+
+
 def _flash_bwd_cpu_oracle(
     q,
     k,
@@ -143,7 +148,7 @@ def _flash_bwd_cpu_oracle(
                     continue
                 saved_output = output.to(q.dtype).double()
                 saved_row_lse = row_lse.float().double()
-                if corex_state and q.shape[-1] not in (32, 96, 160, 192, 256):
+                if corex_state and _corex_uses_log2(q.shape[-1]):
                     saved_row_lse = (
                         row_lse.float() * math.log2(math.e)
                     ).double() / math.log2(math.e)
@@ -188,7 +193,7 @@ def _flash_bwd_lse_for_backend(lse, q_lengths, device, dim):
     """Place oracle LSE in the observed backend saved-state format."""
     if flag_gems.vendor_name == "iluvatar":
         lse = -lse
-        if dim not in (32, 96, 160, 192, 256):
+        if _corex_uses_log2(dim):
             lse = lse * math.log2(math.e)
     if flag_gems.vendor_name not in ("mthreads", "iluvatar"):
         return _flash_bwd_to_device(lse, device)
@@ -459,7 +464,7 @@ def _math_state(case, q, k, v, bias):
         _offsets(case.q_lengths, q.device) if case.packed else None,
         _offsets(case.k_lengths, q.device) if case.packed else None,
         (
-            (-1.0 if case.dim in (32, 96, 160, 192, 256) else -math.log(2))
+            (-math.log(2) if _corex_uses_log2(case.dim) else -1.0)
             if case.op == _FLASH and flag_gems.vendor_name == "iluvatar"
             else 1.0
         ),

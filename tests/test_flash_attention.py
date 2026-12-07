@@ -1229,7 +1229,7 @@ def test_ascend_varlen_forward_backward_padded_heads(dtype, causal, head_dim):
         k,
         v,
         out,
-        lse.transpose(0, 1).contiguous(),
+        lse,
         cu,
         cu,
         max(lengths),
