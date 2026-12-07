@@ -420,6 +420,7 @@ from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
+from .special_erf import special_erf
 from .special_erfc import special_erfc
 from .special_erfinv import special_erfinv
 from .special_expit import special_expit
@@ -949,6 +950,7 @@ __all__ = [
     "sort",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "special_erf",
     "special_erfc",
     "special_erfinv",
     "special_expit",
