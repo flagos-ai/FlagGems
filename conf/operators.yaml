@@ -10038,9 +10038,9 @@ ops:
     cumulative ``offs``) and ``grad_mat2[i] = mat1_seg^T @ grad_output_seg``,
     accumulated in float32 and cast to the bf16 input dtype, matching the
     row-major fast paths of ATen's ``_grouped_mm_mat1_backward`` /
-    ``_grouped_mm_mat2_backward``.  Exposed through a
-    ``torch.autograd.Function`` bridge because this Torch build has no
-    standalone ``aten::_grouped_mm_backward`` schema.
+    ``_grouped_mm_mat2_backward``.  Registered as a functional entry point
+    (``flag_gems.grouped_mm_backward``) because this Torch build has no
+    standalone ``aten::_grouped_mm_backward`` schema to register against.
   for:
   - grouped_mm_backward
   labels:

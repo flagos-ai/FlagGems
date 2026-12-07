@@ -307,6 +307,17 @@ def grouped_mm_backward(grad_output, mat1, mat2, offs=None):
     K = mat1.shape[1]
     G = mat2.shape[0]
 
+    if offs.numel() != G:
+        raise ValueError(
+            f"grouped_mm_backward offs length ({offs.numel()}) must equal "
+            f"the number of groups in mat2 ({G})"
+        )
+    if offs.numel() > 0 and int(offs[-1]) != M:
+        raise ValueError(
+            f"grouped_mm_backward offs[-1] ({int(offs[-1])}) must equal "
+            f"the number of rows in mat1 ({M})"
+        )
+
     grad_output = grad_output.contiguous()
     mat1 = mat1.contiguous()
     mat2 = mat2.contiguous()
