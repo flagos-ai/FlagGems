@@ -85,12 +85,28 @@ jobs:
           test "$(git -C parent rev-parse HEAD)" = "$PARENT_SHA"
           test "$(git -C optest rev-parse HEAD)" = "$OPTEST_SHA"
           ixsmi
-          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
-          uv pip install --python /flagos/bin/python3 ./optest
-          uv pip install --python /flagos/bin/python3 --no-deps --target "$COMPILER_DIR" \
-            --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
-            flagtree-iluvatar==0.7.1.dev20261125
-          uv pip install --python /flagos/bin/python3 --editable './candidate[test]'
+          install_project() {
+            for url in https://pypi.org/simple https://mirrors.aliyun.com/pypi/simple/ \
+              https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/ \
+              https://pypi.tuna.tsinghua.edu.cn/simple; do
+              echo "Trying $url"
+              if env -u UV_INDEX UV_DEFAULT_INDEX="$url" uv pip install --python /flagos/bin/python3 "$@"; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          wheel=flagtree_iluvatar-0.7.1.dev20261125-cp312-cp312-linux_x86_64.whl
+          url=https://resource.flagos.net/repository/flagos-pypi-daily/packages/flagtree-iluvatar/0.7.1.dev20261125
+          if curl --fail --location --retry 2 --max-time 240 "$url/$wheel" -o "$wheel"; then
+            echo "14b70bf93d21a13315d0cefd74594ae5a566ab46fa9b3b00287f7643eb35e714  $wheel" | sha256sum -c -
+            uv pip install --python /flagos/bin/python3 --no-deps --target "$COMPILER_DIR" "./$wheel"
+          else
+            echo "::warning::The #189 wheel is unavailable. Record the image compiler as a separate environment."
+            echo "COMPILER_DIR=/opt/flagtree" >> "$GITHUB_ENV"
+          fi
+          install_project ./optest
+          install_project --editable './candidate[test]'
           echo "/flagos/bin" >> "$GITHUB_PATH"
       - name: Replay each gradient and capture split partials
         id: replay

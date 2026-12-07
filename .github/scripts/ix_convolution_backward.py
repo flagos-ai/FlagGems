@@ -51,7 +51,11 @@ def replay():
     root = Path.cwd()
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     name = torch.cuda.get_device_name(0)
-    compiler = importlib.metadata.version("flagtree-iluvatar")
+    compiler = {
+        d.name: d.version
+        for d in importlib.metadata.distributions()
+        if (d.name or "").lower().startswith(("flagtree", "triton"))
+    }
     source = Path(inspect.getfile(flag_gems.convolution_backward)).resolve()
     log.info(
         "sha=%s device=%s torch=%s python=%s", sha, name, torch.__version__, sys.version
@@ -68,7 +72,8 @@ def replay():
     assert source == root / "src/flag_gems/ops/convolution_backward.py"
     assert Path(flag_gems.__file__).resolve().is_relative_to(root / "src")
     assert flag_gems.vendor_name == "iluvatar" and "V150" in name
-    assert compiler == "0.7.1.dev20261125"
+    if os.environ["COMPILER_DIR"] != "/opt/flagtree":
+        assert importlib.metadata.version("flagtree-iluvatar") == "0.7.1.dev20261125"
     assert (
         Path(triton.__file__).resolve().is_relative_to(Path(os.environ["COMPILER_DIR"]))
     )
