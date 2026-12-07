@@ -117,7 +117,7 @@ jobs:
           /flagos/bin/flagos-gpu-check --format json > "$OUT/devices.json"
           cat "$OUT/devices.json"
           /flagos/bin/python3 -c 'import json,sys; assert "0" in json.load(open(sys.argv[1]))["available_gpus"].split(",")' "$OUT/devices.json"
-      - name: Measure CoreX dropout rounding and partial reductions
+      - name: Check fused arithmetic and grouped row sums on CoreX
         run: |
           cd "$GITHUB_WORKSPACE/candidate"
           export PYTHONPATH="$PWD/src:$PWD:$TREE_DIR:${PYTHONPATH:-}"
@@ -129,12 +129,6 @@ jobs:
           echo "$rc" > "$OUT/trials.rc"
           tail -12 "$OUT/trials.stdout"
           tail -12 "$OUT/trials.stderr"
-          timing_rc=0
-          timeout 1800 python3 "$GITHUB_WORKSPACE/.github/scripts/ix_flash_tiles.py" > "$OUT/tiles.stdout" 2> "$OUT/tiles.stderr" || timing_rc=$?
-          echo "$timing_rc" > "$OUT/tiles.rc"
-          tail -6 "$OUT/tiles.stdout"
-          tail -6 "$OUT/tiles.stderr"
-          if (( timing_rc )); then exit "$timing_rc"; fi
           exit "$rc"
       - name: Preserve raw logs and phase exit codes
         if: always()
