@@ -131,17 +131,18 @@ def _igammac_composed(a, x):
 
 
 def _torch_igammac(a, x, out=None):
-    if not _DEVICE_REF:
-        return torch.igammac(a, x) if out is None else torch.igammac(a, x, out=out)
-    res = _igammac_composed(a, x).to(a.dtype)
-    return out.copy_(res) if out is not None else res
+    return torch.igammac(a, x) if out is None else torch.igammac(a, x, out=out)
 
 
 @pytest.mark.igammac
 def test_igammac():
+    if _DEVICE_REF:
+        torch_op = None
+    else:
+        torch_op = _torch_igammac
     bench = IgammacBenchmark(
         op_name="igammac",
-        torch_op=_torch_igammac,
+        torch_op=torch_op,
         gems_op=flag_gems.igammac,
         input_fn=_igammac_input,
         dtypes=_IGAMMAC_DTYPES,
@@ -154,9 +155,13 @@ def test_igammac():
 
 @pytest.mark.igammac_out
 def test_igammac_out():
+    if _DEVICE_REF:
+        torch_op = None
+    else:
+        torch_op = _torch_igammac
     bench = IgammacBenchmark(
         op_name="igammac_out",
-        torch_op=_torch_igammac,
+        torch_op=torch_op,
         gems_op=flag_gems.igammac_out,
         input_fn=_igammac_input_out,
         dtypes=_IGAMMAC_DTYPES,

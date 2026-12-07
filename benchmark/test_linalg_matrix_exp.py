@@ -8,6 +8,8 @@ from flag_gems import linalg_matrix_exp, linalg_matrix_exp_out
 
 from . import base
 
+vendor_name = flag_gems.vendor_name
+
 
 def _small_ops_matrix_exp(A):
     n = A.shape[-1]
@@ -35,13 +37,11 @@ def _small_ops_matrix_exp(A):
 
 
 def _torch_matrix_exp(A):
-    if A.device.type == "npu":
-        return _small_ops_matrix_exp(A)
     return torch.linalg.matrix_exp(A)
 
 
 def _torch_matrix_exp_out(A, *, out):
-    out.copy_(_torch_matrix_exp(A))
+    out.copy_(torch.linalg.matrix_exp(A))
     return out
 
 
@@ -79,9 +79,13 @@ class MatrixExpBenchmark(base.Benchmark):
 
 @pytest.mark.linalg_matrix_exp
 def test_linalg_matrix_exp():
+    if vendor_name == "ascend":
+        torch_op = None
+    else:
+        torch_op = _torch_matrix_exp
     bench = MatrixExpBenchmark(
         op_name="linalg_matrix_exp",
-        torch_op=_torch_matrix_exp,
+        torch_op=torch_op,
         dtypes=MATRIX_EXP_DTYPES,
     )
     bench.set_gems(linalg_matrix_exp)
@@ -101,9 +105,13 @@ class MatrixExpOutBenchmark(base.Benchmark):
 
 @pytest.mark.linalg_matrix_exp_out
 def test_linalg_matrix_exp_out():
+    if vendor_name == "ascend":
+        torch_op = None
+    else:
+        torch_op = _torch_matrix_exp_out
     bench = MatrixExpOutBenchmark(
         op_name="linalg_matrix_exp_out",
-        torch_op=_torch_matrix_exp_out,
+        torch_op=torch_op,
         dtypes=MATRIX_EXP_DTYPES,
     )
     bench.set_gems(linalg_matrix_exp_out)
