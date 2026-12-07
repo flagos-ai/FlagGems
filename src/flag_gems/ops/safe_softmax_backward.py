@@ -130,36 +130,3 @@ def safe_softmax_backward(grad_output, output, dim, input_dtype):
         num_warps=num_warps,
     )
     return grad_input
-
-
-class _SafeSoftmaxFunction(torch.autograd.Function):
-    """Autograd bridge for ``safe_softmax``.
-
-    ``aten::_safe_softmax`` has no standalone ``_safe_softmax_backward``
-    schema: its gradient is produced by the built-in ``_softmax_backward_data``
-    node.  ``_SafeSoftmaxFunction.apply(x, dim)`` runs the FlagGems
-    ``_safe_softmax`` forward and returns the Triton row-reduction kernel
-    above for the input gradient, so the whole forward+backward chain stays
-    in Triton.  The forward output is exactly what ``_softmax_backward_data``
-    needs, so it is stashed on ``ctx`` instead of recomputing the max/exp.
-    """
-
-    @staticmethod
-    def forward(ctx, x, dim):
-        from flag_gems.ops._safe_softmax import _safe_softmax
-
-        ctx.dim = dim
-        out = _safe_softmax(x, dim)
-        ctx.output_dtype = out.dtype
-        # Stash the forward output for the backward; it is a saved tensor, so
-        # autograd keeps it alive without holding the whole graph.
-        ctx.save_for_backward(out)
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (out,) = ctx.saved_tensors
-        if not ctx.needs_input_grad[0]:
-            return None, None
-        grad_input = safe_softmax_backward(grad_output, out, ctx.dim, ctx.output_dtype)
-        return grad_input, None

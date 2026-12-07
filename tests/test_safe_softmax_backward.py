@@ -178,7 +178,7 @@ def test_safe_softmax_backward_autograd(shape_dim, dtype):
     ref_grad_output = utils.to_reference(cuda_grad_output, True)
     (ref_grad_input,) = torch.autograd.grad(ref_out, (ref_inp,), (ref_grad_output,))
 
-    from flag_gems.ops.safe_softmax_backward import _SafeSoftmaxFunction
+    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction
 
     res_inp = inp.clone().requires_grad_(True)
     res_out = _SafeSoftmaxFunction.apply(res_inp, dim)
@@ -195,7 +195,7 @@ def test_safe_softmax_backward_dispatch():
     forward.  Unlike the global ``flag_gems.use_gems()`` context manager, a
     private Library tears the override down in ``finally`` and leaves the
     native chain measured above untouched."""
-    from flag_gems.ops.safe_softmax_backward import _SafeSoftmaxFunction
+    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction
 
     shape, dim = (64, 32), 1
     inp = torch.rand(shape, dtype=torch.float32, device=flag_gems.device) * 12.0 - 6.0
@@ -216,6 +216,49 @@ def test_safe_softmax_backward_dispatch():
     finally:
         lib._destroy()
 
+    utils.gems_assert_close(
+        res_grad_input, ref_grad_input, torch.float32, reduce_dim=shape[dim]
+    )
+
+
+@pytest.mark.safe_softmax_backward
+def test_safe_softmax_backward_reaches_triton_kernel():
+    """Structural proof that the FlagGems ``_safe_softmax`` forward runs the
+    autograd bridge and the bridge calls this PR's Triton kernel (spy call
+    count == 1)."""
+    import sys
+
+    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction
+
+    shape, dim = (64, 32), 1
+    inp = torch.rand(shape, dtype=torch.float32, device=flag_gems.device) * 12.0 - 6.0
+    inp[5, :] = float("-inf")
+    grad_output = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp, True).requires_grad_(True)
+    ref_out = torch.ops.aten._safe_softmax(ref_inp, dim)
+    (ref_grad_input,) = torch.autograd.grad(
+        ref_out, (ref_inp,), (utils.to_reference(grad_output, True),)
+    )
+
+    module = sys.modules[_SafeSoftmaxFunction.__module__]
+    original = module.safe_softmax_backward
+    calls = {"n": 0}
+
+    def spy(*args, **kwargs):
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    module.safe_softmax_backward = spy
+    try:
+        x = inp.clone().requires_grad_(True)
+        out = flag_gems._safe_softmax(x, dim)
+        assert type(out.grad_fn).__name__ == "_SafeSoftmaxFunctionBackward"
+        (res_grad_input,) = torch.autograd.grad(out, (x,), (grad_output,))
+    finally:
+        module.safe_softmax_backward = original
+
+    assert calls["n"] == 1, "Triton backward not reached from the FlagGems forward"
     utils.gems_assert_close(
         res_grad_input, ref_grad_input, torch.float32, reduce_dim=shape[dim]
     )

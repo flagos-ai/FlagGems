@@ -18333,7 +18333,10 @@ ops:
     Torch build exposes no `aten::_safe_softmax_backward` schema: the autograd formula
     routes through `_softmax_backward_data`, so the semantics are
     `grad_input = output * (grad_output - sum(output * grad_output over dim))`.
-    Rows whose forward input is all `-inf` produce an output of exactly 0, so their
+    The kernel is wired to the FlagGems `_safe_softmax` forward through an autograd
+    Function (with an Autograd fallthrough so the dispatcher reaches it), which makes
+    this Triton backward the gradient actually executed in a training graph. Rows
+    whose forward input is all `-inf` produce an output of exactly 0, so their
     gradient is exactly 0 without special casing.
   for:
   - safe_softmax_backward
