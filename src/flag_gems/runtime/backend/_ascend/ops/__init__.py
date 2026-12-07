@@ -74,6 +74,7 @@ from .attention import (
 from .baddbmm import baddbmm
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .bitwise_or_tensor import bitwise_or_tensor
 from .bitwise_xor import (
     bitwise_xor_scalar,
     bitwise_xor_scalar_,
@@ -554,6 +555,7 @@ __all__ = [
     "baddbmm",
     "bilinear",
     "binary_cross_entropy_with_logits",
+    "bitwise_or_tensor",
     "bitwise_xor_scalar",
     "bitwise_xor_scalar_",
     "bitwise_xor_scalar_tensor",
