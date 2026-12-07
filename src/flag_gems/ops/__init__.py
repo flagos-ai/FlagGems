@@ -339,6 +339,9 @@ from flag_gems.ops._nested_tensor_softmax_with_shape import (
 )
 from flag_gems.ops._nested_tensor_strides import _nested_tensor_strides
 from flag_gems.ops._nested_view_from_buffer import _nested_view_from_buffer
+from flag_gems.ops._nested_view_from_buffer_backward import (
+    _nested_view_from_buffer_backward,
+)
 from flag_gems.ops._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
 from flag_gems.ops._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
@@ -549,7 +552,7 @@ from flag_gems.ops.adaptive_max_pool2d import adaptive_max_pool2d
 from flag_gems.ops.adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from flag_gems.ops.adaptive_max_pool3d import adaptive_max_pool3d
 from flag_gems.ops.adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
-from flag_gems.ops.add import add, add_
+from flag_gems.ops.add import add, add_, add_backward
 from flag_gems.ops.addbmm import addbmm, addbmm_, addbmm_backward
 from flag_gems.ops.addcdiv import addcdiv, addcdiv_, addcdiv_out
 from flag_gems.ops.addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
@@ -569,7 +572,7 @@ from flag_gems.ops.alpha_dropout import alpha_dropout
 from flag_gems.ops.alpha_dropout_ import alpha_dropout_
 from flag_gems.ops.amax import amax, amax_backward
 from flag_gems.ops.amin import amin, amin_, amin_backward
-from flag_gems.ops.aminmax import aminmax
+from flag_gems.ops.aminmax import aminmax, aminmax_backward
 from flag_gems.ops.and_scalar import and_scalar
 from flag_gems.ops.and_tensor import and_tensor
 from flag_gems.ops.angle import angle
@@ -711,6 +714,7 @@ from flag_gems.ops.clamp import (
 )
 from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
 from flag_gems.ops.clamp_max_backward import clamp_max_backward
+from flag_gems.ops.clamp_min_backward import clamp_min_backward
 from flag_gems.ops.clip import clip, clip_
 from flag_gems.ops.clone import clone
 from flag_gems.ops.coalesce import coalesce
@@ -724,12 +728,14 @@ from flag_gems.ops.concatenate import concatenate
 from flag_gems.ops.conj import conj
 from flag_gems.ops.conj_physical import conj_physical
 from flag_gems.ops.conj_physical_ import conj_physical_
+from flag_gems.ops.conj_physical_backward_ import conj_physical_backward_
 from flag_gems.ops.constant_pad_nd_backward import constant_pad_nd_backward
 from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.conv1d import conv1d
 from flag_gems.ops.conv2d import conv2d
 from flag_gems.ops.conv3d import conv3d
 from flag_gems.ops.conv_depthwise2d import _conv_depthwise2d
+from flag_gems.ops.conv_depthwise2d_backward import conv_depthwise2d_backward
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d
 from flag_gems.ops.conv_tbc import conv_tbc, conv_tbc_out
 from flag_gems.ops.conv_tbc_backward import conv_tbc_backward
@@ -764,6 +770,7 @@ from flag_gems.ops.copy import copy, copy_
 from flag_gems.ops.copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from flag_gems.ops.copysign import copysign, copysign_out
 from flag_gems.ops.copysign_ import copysign_
+from flag_gems.ops.copysign_backward import copysign_backward
 from flag_gems.ops.corrcoef import corrcoef
 from flag_gems.ops.cos import cos, cos_
 from flag_gems.ops.cosh import cosh, cosh_, cosh_out
@@ -794,6 +801,7 @@ from flag_gems.ops.cudnn_convolution_add_relu import (
     cudnn_convolution_add_relu,
     cudnn_convolution_add_relu_out,
 )
+from flag_gems.ops.cudnn_convolution_backward import cudnn_convolution_backward
 from flag_gems.ops.cudnn_convolution_relu import (
     cudnn_convolution_relu,
     cudnn_convolution_relu_out,
@@ -845,8 +853,10 @@ from flag_gems.ops.div import (
     floor_divide_,
     true_divide_out,
 )
+from flag_gems.ops.div_backward import div_backward
 from flag_gems.ops.divide import divide
 from flag_gems.ops.dot import dot
+from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward
 from flag_gems.ops.dropout_ import dropout_
 from flag_gems.ops.dstack import run as dstack
@@ -875,7 +885,9 @@ from flag_gems.ops.empty_permuted import empty_permuted
 from flag_gems.ops.eq import eq, eq_scalar, equal
 from flag_gems.ops.eq_ import eq_, eq_scalar_
 from flag_gems.ops.erf import erf, erf_
+from flag_gems.ops.erf_backward import erf_backward
 from flag_gems.ops.erfinv_ import erfinv, erfinv_
+from flag_gems.ops.erfinv_backward import erfinv_backward
 from flag_gems.ops.exp import exp, exp_, exp_out
 from flag_gems.ops.exp2 import exp2, exp2_
 from flag_gems.ops.exp_backward import exp_backward
@@ -950,6 +962,10 @@ from flag_gems.ops.fmax import fmax, fmax_out
 from flag_gems.ops.fmin import fmin, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
+from flag_gems.ops.foreach_maximum_backward import (
+    ForeachMaximumFunction,
+    foreach_maximum_backward,
+)
 from flag_gems.ops.fp8_matmul import fp8_matmul
 from flag_gems.ops.frac_ import frac, frac_
 from flag_gems.ops.fractional_max_pool2d import (
@@ -1059,7 +1075,12 @@ from flag_gems.ops.index_add import index_add, index_add_
 from flag_gems.ops.index_copy_ import index_copy, index_copy_
 from flag_gems.ops.index_fill import index_fill, index_fill_, index_fill_backward
 from flag_gems.ops.index_put import _index_put_impl_, index_put, index_put_
-from flag_gems.ops.index_reduce import index_reduce, index_reduce_, index_reduce_out
+from flag_gems.ops.index_reduce import (
+    index_reduce,
+    index_reduce_,
+    index_reduce_backward,
+    index_reduce_out,
+)
 from flag_gems.ops.index_select import index_select
 from flag_gems.ops.index_select_backward import index_select_backward
 from flag_gems.ops.indices import indices
@@ -1116,7 +1137,7 @@ from flag_gems.ops.lerp import (
 from flag_gems.ops.less_ import less_, less_scalar_
 from flag_gems.ops.less_equal import less_equal, less_equal_scalar
 from flag_gems.ops.less_equal_ import less_equal_, less_equal_scalar_
-from flag_gems.ops.lgamma_ import lgamma, lgamma_
+from flag_gems.ops.lgamma_ import lgamma, lgamma_, lgamma_backward
 from flag_gems.ops.lift import lift, lift_out
 from flag_gems.ops.lift_fresh import lift_fresh
 from flag_gems.ops.lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out
@@ -1565,7 +1586,7 @@ from flag_gems.ops.softshrink_backward import (
     softshrink_backward,
     softshrink_backward_out,
 )
-from flag_gems.ops.sort import sort, sort_stable
+from flag_gems.ops.sort import sort, sort_backward, sort_stable
 from flag_gems.ops.sparse_broadcast_to import sparse_broadcast_to
 from flag_gems.ops.sparse_broadcast_to_copy import sparse_broadcast_to_copy
 from flag_gems.ops.sparse_bsc_tensor import sparse_bsc_tensor
@@ -1573,6 +1594,9 @@ from flag_gems.ops.sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe
 from flag_gems.ops.sparse_bsr_tensor import sparse_bsr_tensor
 from flag_gems.ops.sparse_bsr_tensor_unsafe import sparse_bsr_tensor_unsafe
 from flag_gems.ops.sparse_compressed_tensor import sparse_compressed_tensor
+from flag_gems.ops.sparse_compressed_tensor_unsafe import (
+    sparse_compressed_tensor_unsafe,
+)
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
 from flag_gems.ops.sparse_coo_tensor_unsafe import sparse_coo_tensor_unsafe
 from flag_gems.ops.sparse_coo_tensor_with_dims import (
@@ -2150,6 +2174,7 @@ __all__ = [
     "_nested_tensor_softmax_with_shape",
     "_nested_tensor_strides",
     "_nested_view_from_buffer",
+    "_nested_view_from_buffer_backward",
     "_nested_view_from_buffer_copy",
     "_nested_view_from_jagged",
     "_nested_view_from_jagged_copy",
@@ -2294,6 +2319,7 @@ __all__ = [
     "adaptive_max_pool3d_backward",
     "add",
     "add_",
+    "add_backward",
     "addbmm",
     "addbmm_",
     "addbmm_backward",
@@ -2333,6 +2359,7 @@ __all__ = [
     "amin_",
     "amin_backward",
     "aminmax",
+    "aminmax_backward",
     "and_scalar",
     "and_tensor",
     "angle",
@@ -2481,6 +2508,7 @@ __all__ = [
     "clamp_max_backward",
     "clamp_min",
     "clamp_min_",
+    "clamp_min_backward",
     "clamp_tensor",
     "clamp_tensor_",
     "clip",
@@ -2499,12 +2527,14 @@ __all__ = [
     "conj",
     "conj_physical",
     "conj_physical_",
+    "conj_physical_backward_",
     "constant_pad_nd",
     "constant_pad_nd_backward",
     "contiguous",
     "conv1d",
     "conv2d",
     "conv3d",
+    "conv_depthwise2d_backward",
     "conv_depthwise3d",
     "conv_tbc",
     "conv_tbc_backward",
@@ -2525,6 +2555,7 @@ __all__ = [
     "copy_sparse_to_sparse_",
     "copysign",
     "copysign_",
+    "copysign_backward",
     "copysign_out",
     "corrcoef",
     "cos",
@@ -2555,6 +2586,7 @@ __all__ = [
     "cudnn_convolution",
     "cudnn_convolution_add_relu",
     "cudnn_convolution_add_relu_out",
+    "cudnn_convolution_backward",
     "cudnn_convolution_relu",
     "cudnn_convolution_relu_out",
     "cudnn_convolution_transpose",
@@ -2601,10 +2633,12 @@ __all__ = [
     "dim_arange",
     "dimV",
     "dist",
+    "div_backward",
     "div_mode",
     "div_mode_",
     "divide",
     "dot",
+    "dot_backward",
     "dropout",
     "dropout_",
     "dropout_backward",
@@ -2631,10 +2665,12 @@ __all__ = [
     "equal",
     "erf",
     "erf_",
+    "erf_backward",
     "erfc",
     "erfc_",
     "erfinv",
     "erfinv_",
+    "erfinv_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2704,6 +2740,8 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_maximum_backward",
+    "ForeachMaximumFunction",
     "fp8_matmul",
     "frac",
     "frac_",
@@ -2827,6 +2865,7 @@ __all__ = [
     "index_put_",
     "index_reduce",
     "index_reduce_",
+    "index_reduce_backward",
     "index_reduce_out",
     "index_select",
     "index_select_backward",
@@ -2891,6 +2930,7 @@ __all__ = [
     "less_scalar_",
     "lgamma",
     "lgamma_",
+    "lgamma_backward",
     "lift",
     "lift_fresh",
     "lift_fresh_copy",
@@ -3380,6 +3420,7 @@ __all__ = [
     "softshrink_backward_out",
     "softshrink_out",
     "sort",
+    "sort_backward",
     "sort_stable",
     "sparse_addmm_backward",
     "sparse_broadcast_to",
@@ -3389,6 +3430,7 @@ __all__ = [
     "sparse_bsr_tensor",
     "sparse_bsr_tensor_unsafe",
     "sparse_compressed_tensor",
+    "sparse_compressed_tensor_unsafe",
     "sparse_coo_tensor",
     "sparse_coo_tensor_unsafe",
     "sparse_coo_tensor_with_dims",

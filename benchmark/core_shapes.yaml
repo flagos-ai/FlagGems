@@ -197,6 +197,17 @@ linalg_qr_out:
     - [4, 1024, 1024]
   shape_desc: "(*B), M, N"
 
+atan2_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 segment_reduce: &segment_reduce_shapes
   shapes:
     - [1048576]
@@ -357,6 +368,26 @@ trunc_:
     - [1024, 65536]
   shape_desc: "(B), M, N"
 
+bmm_backward:
+  shapes:
+  - - 2
+    - 16
+    - 32
+    - 24
+  - - 4
+    - 64
+    - 64
+    - 64
+  - - 4
+    - 128
+    - 256
+    - 128
+  - - 8
+    - 256
+    - 256
+    - 256
+  shape_desc: backward input shape
+
 gcd:
   shapes:
     - [65536]
@@ -426,6 +457,17 @@ smooth_l1_loss_backward:
     - [4096, 4096]
     - [64, 512, 512]
   shape_desc: "(B), M, N"
+
+native_dropout_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 diag:
   shapes:
@@ -598,6 +640,17 @@ addcmul_backward:
     - [1048576]
     - [16777216]
   shape_desc: "N"
+
+neg_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 addbmm_backward:
   # Representative backward cases cover skinny, rectangular and non-aligned
@@ -1444,6 +1497,18 @@ FractionalMaxPool2dBenchmark:
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
 
+sort_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 pixel_shuffle:
   shapes:
     - [1, 4, 2, 3, 2]
@@ -1675,6 +1740,15 @@ amin_backward:
   # Row, tail, square and batched reductions exercise the fused tie-count path.
   shapes:
   - [64, 64]
+  - [65, 129]
+  - [256, 512]
+  - [1024, 1024]
+  - [64, 512, 64]
+  shape_desc: M, N
+aminmax_backward:
+  # Global, tail, square and batched reductions exercise both fused gradients.
+  shapes:
+  - [4096]
   - [65, 129]
   - [256, 512]
   - [1024, 1024]
