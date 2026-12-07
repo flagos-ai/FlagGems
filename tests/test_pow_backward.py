@@ -485,3 +485,26 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.pow
+@pytest.mark.pow_backward
+@pytest.mark.parametrize("which", ["base", "exponent"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_pow_tensor_single_required_gradient_and_broadcast(which, dtype):
+    x = torch.rand((8, 1), device=flag_gems.device, dtype=dtype) + 0.5
+    exponent = torch.rand((1, 13), device=flag_gems.device, dtype=dtype) + 0.5
+    x.requires_grad_(which == "base")
+    exponent.requires_grad_(which == "exponent")
+    rx = utils.to_reference(x.detach().clone()).requires_grad_(x.requires_grad)
+    re = utils.to_reference(exponent.detach().clone()).requires_grad_(
+        exponent.requires_grad
+    )
+    actual, expected = flag_gems.pow_tensor_tensor(x, exponent), torch.pow(rx, re)
+    grad = torch.randn_like(actual)
+    target, ref_target = (x, rx) if which == "base" else (exponent, re)
+    utils.gems_assert_close(
+        torch.autograd.grad(actual, target, grad)[0],
+        torch.autograd.grad(expected, ref_target, utils.to_reference(grad))[0],
+        dtype,
+    )

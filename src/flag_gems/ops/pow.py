@@ -102,6 +102,27 @@ def tensor_tensor_gradient(x, exponent, result, g):
     return (dx, de.to(dtype))
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, 2, "BOOL_TO_LONG")])
+@triton.jit
+def tensor_tensor_base_gradient(x, exponent, g):
+    dtype: tl.constexpr = g.dtype
+    a, e = x.to(tl.float32), exponent.to(tl.float32)
+    em1 = (e - 1).to(dtype).to(tl.float32)
+    power = libdevice.pow(a, em1).to(dtype).to(tl.float32)
+    scale = (e * power).to(dtype).to(tl.float32)
+    return tl.where(e == 0, 0, g.to(tl.float32) * scale).to(dtype)
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG")])
+@triton.jit
+def tensor_tensor_exponent_gradient(x, exponent, result, g):
+    dtype: tl.constexpr = g.dtype
+    a, e = x.to(tl.float32), exponent.to(tl.float32)
+    logx = libdevice.log(a).to(dtype).to(tl.float32)
+    scale = (result.to(tl.float32) * logx).to(dtype).to(tl.float32)
+    return (g.to(tl.float32) * tl.where((a == 0) & (e >= 0), 0, scale)).to(dtype)
+
+
 @pointwise_dynamic(
     is_tensor=[True, False, True], promotion_methods=[(0, 2, "BOOL_TO_LONG")]
 )
@@ -206,6 +227,15 @@ class _PowTensorTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, exponent, result = ctx.saved_tensors
+        # A frozen operand does not need its derivative, temporary buffer, or
+        # broadcast reduction. Keep the established arithmetic/rounding order.
+        need_x, need_exponent = ctx.needs_input_grad
+        if not need_exponent:
+            dx = tensor_tensor_base_gradient(x, exponent, grad)
+            return sum_to_shape(dx, x.shape), None
+        if not need_x:
+            de = tensor_tensor_exponent_gradient(x, exponent, result, grad)
+            return None, sum_to_shape(de, exponent.shape)
         dx, de = tensor_tensor_gradient(x, exponent, result, grad)
         return (sum_to_shape(dx, x.shape), sum_to_shape(de, exponent.shape))
 
