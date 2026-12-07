@@ -497,6 +497,61 @@ class MaxDimFunction(torch.autograd.Function):
         )
 
 
+_NAN_BLOCK = 8192
+
+
+@triton.jit
+def _nan_partial_kernel(
+    inp_ptr,
+    part_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    if NEED_MASK:
+        mask = offs < n_elements
+        values = tl.load(inp_ptr + offs, mask=mask, other=0.0)
+        values = tl.where(mask, values, 0.0)
+    else:
+        values = tl.load(inp_ptr + offs)
+    tl.store(part_ptr + pid, tl.max((values != values).to(tl.int32), axis=0))
+
+
+@triton.jit
+def _nan_apply_kernel(
+    part_ptr,
+    out_ptr,
+    n_partials,
+    BLOCK: tl.constexpr,
+):
+    acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for base in range(0, n_partials, BLOCK):
+        acc = tl.maximum(acc, tl.load(part_ptr + base + tl.arange(0, BLOCK)))
+    has_nan = tl.max(acc, axis=0)
+    nan_value = tl.full([], float("nan"), dtype=out_ptr.dtype.element_ty)
+    value = tl.load(out_ptr)
+    tl.store(out_ptr, tl.where(has_nan != 0, nan_value, value))
+
+
+def _apply_nan_result(out, inp):
+    """Make a floating-point full-reduction result NaN when the input holds one."""
+    n_elements = inp.numel()
+    if n_elements == 0:
+        return
+    block = min(triton.next_power_of_2(n_elements), _NAN_BLOCK)
+    n_partials = triton.cdiv(n_elements, block)
+    padded = triton.next_power_of_2(n_partials)
+    partials_block = min(padded, 4096)
+    partial = torch.zeros(padded, dtype=torch.int32, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        _nan_partial_kernel[(n_partials,)](
+            inp, partial, n_elements, BLOCK=block, NEED_MASK=(n_elements % block) != 0
+        )
+        _nan_apply_kernel[(1,)](partial, out, padded, BLOCK=partials_block)
+
+
 def max(inp):
     logger.debug("GEMS_KUNLUNXIN MAX")
     if torch.is_grad_enabled() and inp.requires_grad:
@@ -510,12 +565,12 @@ def max(inp):
 
     # Fast path: hand-written cluster-C payload (per-core partials + combine)
     # beats the Triton packed-key full reduction on the measured dtypes.  It
-    # computes a plain maximum, which drops NaN, so floating-point inputs keep
-    # the NaN-propagating Triton reduction.
-    raw_out = (
-        _raw_max_full(inp) if _TLE_OK and not inp.dtype.is_floating_point else None
-    )
+    # computes a plain maximum, so floating-point inputs still need the NaN
+    # override below to follow the reduction contract.
+    raw_out = _raw_max_full(inp) if _TLE_OK else None
     if raw_out is not None:
+        if inp.dtype.is_floating_point:
+            _apply_nan_result(raw_out, inp)
         return raw_out
 
     with torch_device_fn.device(inp.device):
