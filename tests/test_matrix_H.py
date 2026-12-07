@@ -315,6 +315,14 @@ MATRIX_H_WRITE_ROWS = [
 @pytest.mark.parametrize("shape,layout", MATRIX_H_WRITE_ROWS)
 @pytest.mark.parametrize("dtype", MATRIX_H_LAYOUT_DTYPES)
 def test_matrix_H_write_through(shape, layout, dtype):
+    if dtype == torch.complex32 and flag_gems.vendor_name == "kunlunxin":
+        # The write-through probe below uses native ``Tensor.fill_``; Kunlunxin's
+        # eager fill has no complex32 kernel (fill.cpp NOT IMPLEMENTED), so the
+        # write mechanism is unavailable even though matrix_H itself handles the
+        # dtype. Skip only this native write probe for the affected dtype.
+        pytest.skip(
+            "kunlunxin native fill_ has no complex32 kernel (fill.cpp NOT IMPLEMENTED)"
+        )
     inp, ref_inp, base, ref_base = _layout_pair(shape, layout, dtype)
 
     res_out = flag_gems.matrix_H(inp)
