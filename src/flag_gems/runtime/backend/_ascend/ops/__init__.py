@@ -486,6 +486,7 @@ from .threshold import threshold, threshold_backward
 from .threshold_ import threshold_
 from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8
+from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .trilinear import _trilinear, _trilinear_out
 from .triu import triu
@@ -1064,6 +1065,7 @@ __all__ = [
     "threshold_backward",
     "topk",
     "topk_w8a16_fp8",
+    "transform_bias_rescale_qkv",
     "triangular_solve",
     "triangular_solve_out",
     "triu",
