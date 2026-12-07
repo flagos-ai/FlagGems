@@ -17,6 +17,7 @@ from ._adaptive_avg_pool3d_backward import _adaptive_avg_pool3d_backward
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
+from ._conj import _conj
 from ._conv_depthwise2d import _conv_depthwise2d
 from ._convolution_double_backward import _convolution_double_backward
 from ._convolution_mode import _convolution_mode
@@ -435,6 +436,7 @@ __all__ = [
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
     "_amp_foreach_non_finite_check_and_unscale_",
+    "_conj",
     "_conv_depthwise2d",
     "_convolution_double_backward",
     "_convolution_mode",

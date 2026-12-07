@@ -22,8 +22,6 @@ import triton.language as tl
 
 from flag_gems.utils import libentry, libtuner  # noqa: F401
 
-from ..utils.conjugation import materialize_conjugate
-
 logger = logging.getLogger(__name__)
 
 # Deterministic tile: libtuner's do_bench aborts the device on its first
@@ -74,7 +72,8 @@ def chalf(input: torch.Tensor, memory_format=None) -> torch.Tensor:
 
     if input.is_complex():
         # Resolve conj bit so view_as_real reflects the logical values.
-        input = materialize_conjugate(input)
+        if input.is_conj():
+            input = input.resolve_conj()
         src = input if input.is_contiguous() else input.contiguous()
         output = torch.empty(src.shape, dtype=torch.complex32, device=src.device)
 

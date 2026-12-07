@@ -21,6 +21,7 @@ from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
 from ._compute_linear_combination import _compute_linear_combination
+from ._conj import _conj
 from ._convolution_double_backward import _convolution_double_backward
 from ._convolution_mode import _convolution_mode
 from ._fake_quantize_learnable_per_tensor_affine import (
@@ -280,6 +281,7 @@ from .repeat_interleave import (
 )
 from .replication_pad2d import replication_pad2d
 from .replication_pad3d_backward import replication_pad3d_backward
+from .resolve_conj import resolve_conj
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .round_ import round_
 from .scaled_grouped_mm import scaled_grouped_mm
@@ -331,6 +333,7 @@ __all__ = [
     "_adaptive_avg_pool3d_backward",
     "_amp_foreach_non_finite_check_and_unscale_",
     "_compute_linear_combination",
+    "_conj",
     "_convolution_double_backward",
     "_convolution_mode",
     "_embedding_bag",
@@ -617,6 +620,7 @@ __all__ = [
     "repeat_interleave_tensor",
     "replication_pad2d",
     "replication_pad3d_backward",
+    "resolve_conj",
     "rms_norm_w8a16_fp8",
     "round_",
     "scaled_grouped_mm",

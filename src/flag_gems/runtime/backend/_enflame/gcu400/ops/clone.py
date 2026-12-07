@@ -21,7 +21,6 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
-from ..utils.conjugation import materialize_conjugate
 from .copy import _flat_copy_plan
 
 logger = logging.getLogger(__name__)
@@ -185,7 +184,8 @@ def _clone_impl(inp: torch.Tensor, memory_format: torch.memory_format):
     if inp.is_complex():
         # Resolve lazy conjugate/negative bits so view_as_real reads the
         # logical values (same pattern as detach_copy).
-        inp = materialize_conjugate(inp)
+        if inp.is_conj():
+            inp = inp.resolve_conj()
         is_neg = getattr(inp, "is_neg", None)
         if is_neg is not None and is_neg():
             inp = inp.resolve_neg()

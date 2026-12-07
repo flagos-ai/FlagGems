@@ -256,6 +256,7 @@ from .repeat_interleave import (
     repeat_interleave_tensor,
 )
 from .resize import resize, resize_
+from .resolve_conj import resolve_conj
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
 from .roll import roll
@@ -653,6 +654,7 @@ __all__ = [
     "repeat_interleave_tensor",
     "resize",
     "resize_",
+    "resolve_conj",
     "resolve_neg",
     "rms_norm",
     "rms_norm_backward",

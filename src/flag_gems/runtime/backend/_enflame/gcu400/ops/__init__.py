@@ -656,6 +656,7 @@ from ._compute_linear_combination import (
     _compute_linear_combination,
     _compute_linear_combination_out,
 )
+from ._conj import _conj
 from ._conj_copy import _conj_copy, _conj_copy_out
 from ._conj_physical import _conj_physical, _conj_physical_out
 from ._convert_weight_to_int4pack import _convert_weight_to_int4pack
@@ -1054,6 +1055,7 @@ from .col2im import col2im
 from .col_indices import col_indices
 from .col_indices_copy import col_indices_copy, col_indices_copy_out
 from .column_stack import column_stack, column_stack_out
+from .conj import conj
 from .conj_physical import conj_physical
 from .conj_physical_ import conj_physical_
 from .conv_depthwise2d import _conv_depthwise2d
@@ -1441,6 +1443,7 @@ from .reshape_as import reshape_as
 from .resize import resize, resize_
 from .resize_as import resize_as, resize_as_
 from .resize_as_sparse_ import resize_as_sparse_
+from .resolve_conj import resolve_conj
 from .rnn_relu import rnn_relu
 from .rnn_relu_cell import rnn_relu_cell
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
@@ -1724,6 +1727,7 @@ __all__ = [
     "_coalesced_",
     "_compute_linear_combination",
     "_compute_linear_combination_out",
+    "_conj",
     "_conj_copy",
     "_conj_copy_out",
     "_conj_physical",
@@ -2319,6 +2323,7 @@ __all__ = [
     "concat",
     "concat_and_cache_mla",
     "concatenate",
+    "conj",
     "conj_physical",
     "conj_physical_",
     "constant_pad_nd",
@@ -3077,6 +3082,7 @@ __all__ = [
     "resize_as",
     "resize_as_",
     "resize_as_sparse_",
+    "resolve_conj",
     "resolve_neg",
     "rms_norm",
     "rms_norm_w8a16_fp8",

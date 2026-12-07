@@ -20,8 +20,6 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
-from ..utils.conjugation import materialize_conjugate
-
 logger = logging.getLogger(__name__)
 
 # Payload of one program. The real/imag pair of a complex element is stored
@@ -224,7 +222,8 @@ def view_as_complex_copy(self: torch.Tensor) -> torch.Tensor:
     # ``view_as_real`` refuses tensors carrying a lazy conjugate or negative
     # bit; resolving them first is an exact identity for the reinterpreted
     # values and keeps the copy on the logical data.
-    self = materialize_conjugate(self)
+    if self.is_conj():
+        self = self.resolve_conj()
     if self.is_neg():
         self = self.resolve_neg()
 

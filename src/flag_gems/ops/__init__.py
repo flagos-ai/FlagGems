@@ -52,6 +52,7 @@ from flag_gems.ops._compute_linear_combination import (
     _compute_linear_combination,
     _compute_linear_combination_out,
 )
+from flag_gems.ops._conj import _conj
 from flag_gems.ops._conj_copy import _conj_copy, _conj_copy_out
 from flag_gems.ops._conj_physical import _conj_physical, _conj_physical_out
 from flag_gems.ops._convert_weight_to_int4pack import _convert_weight_to_int4pack
@@ -1472,6 +1473,7 @@ from flag_gems.ops.reshape_as import reshape_as
 from flag_gems.ops.resize import resize, resize_
 from flag_gems.ops.resize_as import resize_as, resize_as_
 from flag_gems.ops.resize_as_sparse_ import resize_as_sparse_
+from flag_gems.ops.resolve_conj import resolve_conj
 from flag_gems.ops.resolve_neg import resolve_neg
 from flag_gems.ops.rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
 from flag_gems.ops.rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
@@ -1893,6 +1895,7 @@ __all__ = [
     "_coalesced_",
     "_compute_linear_combination",
     "_compute_linear_combination_out",
+    "_conj",
     "_conj_copy",
     "_conj_copy_out",
     "_conj_physical",
@@ -3268,6 +3271,7 @@ __all__ = [
     "resize_as",
     "resize_as_",
     "resize_as_sparse_",
+    "resolve_conj",
     "resolve_neg",
     "rms_norm",
     "rms_norm_backward",

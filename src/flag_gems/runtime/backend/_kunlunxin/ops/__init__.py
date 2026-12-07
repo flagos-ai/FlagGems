@@ -22,6 +22,7 @@ from ._batch_norm_impl_index import batch_norm_impl_index as _batch_norm_impl_in
 from ._batch_norm_no_update import _batch_norm_no_update
 from ._batch_norm_with_update_functional import _batch_norm_with_update_functional
 from ._cholesky_solve_helper import _cholesky_solve_helper
+from ._conj import _conj  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
@@ -853,6 +854,7 @@ from .replication_pad3d import replication_pad3d  # noqa: F401
 from .replication_pad3d_backward import replication_pad3d_backward  # noqa: F401
 from .resize import resize, resize_
 from .resize_output import _resize_output, _resize_output_  # noqa: F401
+from .resolve_conj import resolve_conj
 from .resolve_neg import resolve_neg
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
 from .rnn_relu import rnn_relu
@@ -1150,6 +1152,7 @@ __all__ = [
     "_cdist_backward",
     "_cholesky_solve_helper",
     "_chunk_cat",
+    "_conj",
     "_conv_depthwise2d",
     "_ctc_loss",
     "_ctc_loss_backward",
@@ -1974,6 +1977,7 @@ __all__ = [
     "replication_pad2d_out",
     "resize",
     "resize_",
+    "resolve_conj",
     "resolve_neg",
     "rms_norm",
     "rms_norm_backward",
