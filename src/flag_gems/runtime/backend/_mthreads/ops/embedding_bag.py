@@ -595,6 +595,18 @@ def _launch_embedding_bag(
             64,
             4 if mode == 2 else 2,
         )
+    # On short training bags, split wide rows across programs and size the
+    # metadata partition to the average length. The shared tiled path checks
+    # address bounds and actual offsets before using the regular mapping.
+    tile_config = None
+    if (
+        not forward_only
+        and weight.ndim == 2
+        and 0 < weight.shape[1] <= 512
+        and 0 < average <= 16
+    ):
+        tile_d = min(128, triton.next_power_of_2(weight.shape[1]))
+        tile_config = (average, tile_d, 1 if average * tile_d <= 512 else 4)
     return _embedding_bag_impl(
         weight,
         indices,
@@ -607,6 +619,8 @@ def _launch_embedding_bag(
         padding_idx,
         forward_only=forward_only,
         _kernel=kernel,
+        _tiled=tile_config is not None,
+        _tile_config=tile_config,
         _block_config=block_config,
         _async_assert=False,
         # Forward-only ATen preserves NaN from zero padding times a nonfinite
