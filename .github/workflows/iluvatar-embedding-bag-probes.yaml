@@ -1,0 +1,179 @@
+# Copyright 2026 FlagOS Contributors
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Iluvatar embedding bag diagnostics
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/iluvatar-embedding-bag-probes.yaml'
+      - '.github/scripts/flash_attention_backward_probe.py'
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: >-
+      github.repository == 'flagos-ai/FlagGems' &&
+      github.head_ref == 'ci/flash-attention-backward-1207' &&
+      github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - vendor: iluvatar
+            model: BI-V150
+            runner: iluvatar-bi-v150-0
+            image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1@sha256:45fb990cb6620a55aad7ee9be7843481c1afb4e3dc675d678a5667c2a16db9dd
+            options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=64g --ulimit memlock=-1 --ulimit stack=67108864
+          - vendor: mthreads
+            model: S5000
+            runner: mthreads-s5000-0
+            image: harbor.baai.ac.cn/flagos-app/vllm0.24.0-mthreads-musa5.2.0@sha256:10abb618aa114bd777c80145f2c08f06366e5102036cdf5dff282a02ebf279f6
+            options: --device /dev/mtgpu.0 --device /dev/dri -v /usr/bin/mthreads-gmi:/usr/bin/mthreads-gmi:ro --shm-size=64g
+          - vendor: ascend
+            model: 910B4
+            runner: 910b-flaggems-weekly
+            image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.2.1@sha256:beea04d852045c7a06bd96c392fff345b8b809904521891639134fea2588fdd6
+            options: >-
+              --device /dev/davinci0 --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc
+              -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro -v /usr/local/Ascend/add-ons:/usr/local/Ascend/add-ons:ro
+              -v /usr/local/sbin:/usr/local/sbin:ro -v /etc/ascend_install.info:/etc/ascend_install.info:ro --shm-size=64g
+    name: flash backward / ${{ matrix.model }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    concurrency:
+      group: flash-bwd-${{ github.event.pull_request.number }}-${{ matrix.vendor }}
+      cancel-in-progress: true
+    container:
+      image: ${{ matrix.image }}
+      options: ${{ matrix.options }}
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    env:
+      CANDIDATE: 64576fdcea32b5418e7495236f883edaf654c249
+      PARENT: c32dada6900b70752a00507174244e806202b150
+      OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
+      VENDOR: ${{ matrix.vendor }}
+      MODEL: ${{ matrix.model }}
+      IMAGE: ${{ matrix.image }}
+      OUT: ${{ github.workspace }}/results
+      TREE_DIR: ${{ github.workspace }}/compiler
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Record runner and requested revisions
+        run: |
+          mkdir -p "$OUT"
+          printf '%s\n' "$RUNNER_NAME" "$IMAGE" "$PARENT" "$CANDIDATE" "$OPTEST" > "$OUT/requested.txt"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: siliconflow/FlagGems
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: flagos-ai/FlagGems
+          ref: ${{ env.PARENT }}
+          path: parent
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: flagos-ai/optest
+          ref: ${{ env.OPTEST }}
+          path: optest
+          persist-credentials: false
+      - name: Verify checkouts and select the optest 189 toolchain
+        run: |
+          exec > >(tee "$OUT/setup.stdout") 2> >(tee "$OUT/setup.stderr" >&2)
+          for dir in candidate parent optest; do
+            git config --global --add safe.directory "$PWD/$dir"
+            test "$(git -C "$dir" rev-parse HEAD)" = "$(printenv "${dir^^}")"
+          done
+          package=flagtree-$VENDOR
+          pin=0.7.1.dev20261125
+          repo=daily
+          extras=test
+          case "$VENDOR" in
+            iluvatar) ixsmi; echo "ILUVATAR_VISIBLE_DEVICES=0" >> "$GITHUB_ENV"; echo "CUDA_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
+            mthreads) mthreads-gmi; extras=test,mthreads; echo "FLAGTREE_BACKEND=mthreads" >> "$GITHUB_ENV"; echo "MUSA_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
+            ascend) npu-smi info; package=flagtree; pin=0.7.2a1+ascend3.5; repo=hosted; extras=test,ascend; echo "ASCEND_RT_VISIBLE_DEVICES=0" >> "$GITHUB_ENV"; echo "NPU_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
+          esac
+          unset UV_INDEX
+          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+          uv pip install --python /flagos/bin/python3 ./optest
+          uv pip install --python /flagos/bin/python3 --target "$TREE_DIR" --no-deps \
+            --index-url "https://resource.flagos.net/repository/flagos-pypi-$repo/simple" "$package==$pin"
+          uv pip install --python /flagos/bin/python3 --editable "./candidate[$extras]"
+          echo "TREE_PACKAGE=$package" >> "$GITHUB_ENV"
+          echo /flagos/bin >> "$GITHUB_PATH"
+          /flagos/bin/flagos-gpu-check --format json > "$OUT/devices.json"
+          cat "$OUT/devices.json"
+          /flagos/bin/python3 -c 'import json,sys; assert "0" in json.load(open(sys.argv[1]))["available_gpus"].split(",")' "$OUT/devices.json"
+      - name: Replay saved states and cold full matrices on the same card
+        run: |
+          status=0
+          for phase in parent candidate candidate2 candidate3; do
+            phase_status=0
+            rev=candidate
+            export EXPECTED_SHA="$CANDIDATE"
+            if [[ $phase == parent ]]; then
+              [[ $VENDOR != ascend ]] || continue
+              rev=parent
+              export EXPECTED_SHA="$PARENT"
+            elif [[ $phase != candidate && $VENDOR == ascend ]]; then
+              continue
+            fi
+            cd "$GITHUB_WORKSPACE/$rev"
+            export PYTHONPATH="$PWD/src:$PWD:$TREE_DIR:${PYTHONPATH:-}"
+            log="$OUT/$phase"
+            mkdir -p "$log"
+            cache="$RUNNER_TEMP/fa-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$phase"
+            export TRITON_CACHE_DIR="$cache/probe-t" FLAGGEMS_CACHE_DIR="$cache/probe-g"
+            if [[ $phase == "$rev" ]]; then
+              rc=0
+              timeout 1800 python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" \
+                > "$log/probe.stdout" 2> "$log/probe.stderr" || rc=$?
+              echo "$rc" > "$log/probe.rc"
+              head -5 "$log/probe.stdout"
+              tail -10 "$log/probe.stderr"
+              if [[ $rc != 0 ]]; then phase_status=$rc; status=$rc; fi
+              if [[ $rc == 86 ]]; then exit 86; fi
+            fi
+            export TRITON_CACHE_DIR="$cache/triton" FLAGGEMS_CACHE_DIR="$cache/gems"
+            export XDG_CACHE_HOME="$cache/xdg" ASCEND_CACHE_PATH="$cache/cann" ASCEND_WORK_PATH="$cache/ascend"
+            mkdir -p "$ASCEND_WORK_PATH" "$ASCEND_CACHE_PATH"
+            rc=0
+            flagos-optest --ops flash_attention_backward --gpus 0 --timeout 1800 --dump-output \
+              --base-data "$GITHUB_WORKSPACE/optest/data/op_flaggems_perf_baseline.json" --output-dir "$log/results" \
+              > "$log/optest.stdout" 2> "$log/optest.stderr" || rc=$?
+            echo "$rc" > "$log/optest.rc"
+            tail -10 "$log/optest.stdout"
+            if [[ $rc != 0 ]]; then phase_status=$rc; status=$rc; fi
+            python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" "$log/results" || { phase_status=$?; status=$phase_status; }
+            if [[ $phase == candidate && $phase_status != 0 && $VENDOR == iluvatar ]]; then break; fi
+          done
+          exit "$status"
+      - name: Preserve raw logs and phase exit codes
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: flash-bwd-${{ matrix.model }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: results/
+          if-no-files-found: error
