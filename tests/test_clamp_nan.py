@@ -96,10 +96,10 @@ def _assert_exact(actual, expected):
     actual = actual.cpu()
     assert actual.shape == expected.shape
     assert actual.dtype == expected.dtype
-    assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+    utils.gems_assert_equal(torch.isnan(actual), torch.isnan(expected))
     assert torch.equal(torch.isposinf(actual), torch.isposinf(expected))
     assert torch.equal(torch.isneginf(actual), torch.isneginf(expected))
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
     zeros = (actual == 0) & (expected == 0)
     assert torch.equal(torch.signbit(actual[zeros]), torch.signbit(expected[zeros]))
 
