@@ -934,3 +934,33 @@ def _sparse_softmax(self, dim, half_to_float=False, dtype=None, out=None):
             out._coalesced_(True)
         return out
     return res
+
+
+# This stack ships no working ``SparseCUDA`` kernel for ``aten::_sparse_softmax``
+# either: the native path transforms through CUB and raises
+# ``cudaErrorInvalidDeviceFunction``.  Registering the Gems kernels for the
+# Sparse dispatch key at import time -- the same pattern the sibling
+# ``ccol_indices_copy`` / ``sparse_csr_prod`` overrides use -- makes the ATen
+# overloads work inside and outside ``use_gems()`` scopes (backend CI runs the
+# marker-selected tests without ``--ref cpu``, so its reference calls execute on
+# the device).  The registration is process-global and idempotent; ``use_gems()``
+# re-registers the same functions for the same key.
+_sparse_softmax_aten_lib = torch.library.Library("aten", "IMPL")
+_sparse_softmax_aten_lib.impl(
+    "_sparse_softmax", _sparse_softmax, "SparseCUDA", allow_override=True
+)
+_sparse_softmax_aten_lib.impl(
+    "_sparse_softmax.int", _sparse_softmax_int, "SparseCUDA", allow_override=True
+)
+_sparse_softmax_aten_lib.impl(
+    "_sparse_softmax.out", _sparse_softmax_out, "SparseCUDA", allow_override=True
+)
+# The generated AutogradCUDA wrapper would otherwise attach the native
+# ``SparseSoftmaxBackward0`` node, whose backward calls the native
+# ``_sparse_softmax_backward_data`` CUDA kernel (CUB ->
+# ``cudaErrorInvalidDeviceFunction`` on XPU).  Routing the default form at the
+# Autograd key makes the ATen overload use this module's custom Function for
+# both directions, matching the direct ``flag_gems._sparse_softmax`` path.
+_sparse_softmax_aten_lib.impl(
+    "_sparse_softmax", _sparse_softmax, "AutogradCUDA", allow_override=True
+)
