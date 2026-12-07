@@ -114,9 +114,7 @@ def _nested_sum_bwd_dma_kernel(
     g = tl.program_id(2)
     c = tl.arange(0, WINDOW)
     buf = tle.dsa.alloc([1, WINDOW], DTYPE, tle.dsa.UNI_SRAM)
-    tle.dsa.copy(
-        grad_ptr + o * INNER + j * WINDOW + c[None, :], buf, sizes=[1, WINDOW]
-    )
+    tle.dsa.copy(grad_ptr + o * INNER + j * WINDOW + c[None, :], buf, sizes=[1, WINDOW])
     base = out_ptr + o * ROW + (g * UNROLL) * INNER + j * WINDOW
     for m in tl.static_range(UNROLL):
         tle.dsa.copy(buf, base + m * INNER + c[None, :], sizes=[1, WINDOW])

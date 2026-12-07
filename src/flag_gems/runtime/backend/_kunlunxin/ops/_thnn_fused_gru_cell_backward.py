@@ -116,9 +116,7 @@ def _gru_cell_backward_flat_kernel(
     new_gate = tl.load(
         workspace + workspace_offsets + 2 * HIDDEN_SIZE, mask=mask, other=0.0
     )
-    hx = tl.load(
-        workspace + workspace_offsets + 3 * HIDDEN_SIZE, mask=mask, other=0.0
-    )
+    hx = tl.load(workspace + workspace_offsets + 3 * HIDDEN_SIZE, mask=mask, other=0.0)
     hidden_new = tl.load(
         workspace + workspace_offsets + 4 * HIDDEN_SIZE, mask=mask, other=0.0
     )
@@ -146,16 +144,12 @@ def _gru_cell_backward_flat_kernel(
     # Same shift as the workspace: the gate row is 3 * hidden wide.
     gate_offsets = offsets + (GATE_SIZE - HIDDEN_SIZE) * row
     tl.store(grad_input_gates + gate_offsets, grad_reset, mask=mask)
-    tl.store(
-        grad_input_gates + gate_offsets + HIDDEN_SIZE, grad_input_gate, mask=mask
-    )
+    tl.store(grad_input_gates + gate_offsets + HIDDEN_SIZE, grad_input_gate, mask=mask)
     tl.store(
         grad_input_gates + gate_offsets + 2 * HIDDEN_SIZE, grad_new_input, mask=mask
     )
     tl.store(grad_hidden_gates + gate_offsets, grad_reset, mask=mask)
-    tl.store(
-        grad_hidden_gates + gate_offsets + HIDDEN_SIZE, grad_input_gate, mask=mask
-    )
+    tl.store(grad_hidden_gates + gate_offsets + HIDDEN_SIZE, grad_input_gate, mask=mask)
     tl.store(
         grad_hidden_gates + gate_offsets + 2 * HIDDEN_SIZE, grad_hidden_new, mask=mask
     )
@@ -557,9 +551,7 @@ def _launch_gru_cell_backward(
                 )
             )
             if block_size is not None and contiguous:
-                _gru_cell_backward_flat_kernel[
-                    (triton.cdiv(n_elements, block_size),)
-                ](
+                _gru_cell_backward_flat_kernel[(triton.cdiv(n_elements, block_size),)](
                     grad_hy,
                     workspace,
                     grad_input_gates,
