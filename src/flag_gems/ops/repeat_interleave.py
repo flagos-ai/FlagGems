@@ -90,6 +90,9 @@ def _repeat_kernel(rank, dim, kind):
                     code.writeline("low = tl.where(search & advance, mid + 1, low)")
                     code.writeline("high = tl.where(search & (~advance), mid, high)")
                 code.writeline("selected = low")
+            # A separate validation launch is asynchronous. Never rely on its
+            # assertion to make a later source load in-bounds.
+            code.writeline("valid = active & (selected >= 0) & (selected < count)")
             if kind == "indices":
                 code.writeline("value = selected")
             else:
@@ -98,7 +101,7 @@ def _repeat_kernel(rank, dim, kind):
                     for d in range(rank)
                 ]
                 code.writeline(f"source_offset = {' + '.join(parts)}")
-                code.writeline("value = tl.load(inp + source_offset, active, 0)")
+                code.writeline("value = tl.load(inp + source_offset, valid, 0)")
             code.writeline("tl.store(out + i, value, active)")
     key = f"{rank}_{dim}_{kind}"
     path = code_cache_dir() / f"repeat_interleave_v1_{key}.py"

@@ -157,3 +157,19 @@ def test_repeat_interleave_graph_consumes_new_counts():
     out.fill_(-1)
     graph.replay()
     torch.testing.assert_close(out.cpu(), torch.tensor([20.0, 30.0, 30.0]))
+
+
+@pytest.mark.repeat_interleave
+@pytest.mark.parametrize("counts", [[0, 0, 0], [0, 2, 1], [1, 0, 2]])
+def test_repeat_interleave_zero_counts_public(counts):
+    repeats = torch.tensor(counts, dtype=torch.int64)
+    inp = torch.tensor([3.0, 7.0, 11.0])
+    total = sum(counts)
+    expected = torch.ops.aten.repeat_interleave.self_Tensor(
+        inp, repeats, 0, output_size=total
+    )
+    with flag_gems.use_gems(include=["repeat_interleave_self_tensor"]):
+        actual = torch.ops.aten.repeat_interleave.self_Tensor(
+            inp.to(flag_gems.device), repeats.to(flag_gems.device), 0, output_size=total
+        )
+    torch.testing.assert_close(actual.cpu(), expected)
