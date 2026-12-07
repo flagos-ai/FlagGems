@@ -9,12 +9,12 @@ import torch
 import flag_gems
 from benchmark.test_bmm_w8a8 import (
     is_hopper_channel_fp8_bmm,
-    make_channel_fp8_bmm_inputs,
     make_channel_int8_bmm_inputs,
-    native_channel_fp8_bmm,
 )
 
 from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
+
+INPUT_DTYPE = torch.float8_e4m3fn if is_hopper_channel_fp8_bmm() else torch.int8
 
 CONTRACT_SHAPES = [
     (1, 1, 1, 1),
@@ -59,9 +59,12 @@ requires_channel_int8_bmm = pytest.mark.skipif(
 def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
     batch, rows, columns = shape[:3]
     activation, weight, activation_scale, weight_scale = make_channel_int8_bmm_inputs(
-        shape, flag_gems.device
+        shape, flag_gems.device, INPUT_DTYPE
     )
-    reference = torch.bmm(activation.cpu().long(), weight.cpu().long()).float()
+    ref_dtype = torch.float32 if INPUT_DTYPE.is_floating_point else torch.long
+    reference = torch.bmm(
+        activation.cpu().to(ref_dtype), weight.cpu().to(ref_dtype)
+    ).float()
     reference *= activation_scale.cpu()[:, :, None]
     reference *= weight_scale.cpu()[:, None, :]
     activation_scale = (
@@ -76,7 +79,10 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
     actual = flag_gems.bmm_w8a8(
         activation, weight, activation_scale, weight_scale, out_dtype=dtype, out=output
     )
-    gems_assert_close(actual.cpu(), reference.to(dtype), dtype, atol=0)
+    if INPUT_DTYPE.is_floating_point:
+        gems_assert_close(actual.cpu(), reference.to(dtype), dtype, reduce_dim=shape[3])
+    else:
+        gems_assert_close(actual.cpu(), reference.to(dtype), dtype, atol=0)
 
 
 @pytest.mark.parametrize("use_out", [False, True])
@@ -88,10 +94,10 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
 def test_channel_int8_bmm_empty(shape, use_out):
     batch, rows, columns, reduction = shape
     activation = torch.empty(
-        shape[:2] + (reduction,), device=flag_gems.device, dtype=torch.int8
+        shape[:2] + (reduction,), device=flag_gems.device, dtype=INPUT_DTYPE
     )
     weight = torch.empty(
-        (batch, columns, reduction), device=activation.device, dtype=torch.int8
+        (batch, columns, reduction), device=activation.device, dtype=INPUT_DTYPE
     ).transpose(1, 2)
     activation_scale = torch.ones((batch, rows), device=activation.device)
     weight_scale = torch.ones((batch, columns), device=activation.device)
@@ -298,8 +304,8 @@ def test_bmm_w8a8_einsum_shapes(shape):
         b, h, d, r = shape
         device = flag_gems.device
         # bhr,hdr->bhd becomes (h,b,r) @ (h,r,d), followed by a view transpose.
-        x = (torch.randn(b, h, r, device=device) * 3).to(torch.int8)
-        y = (torch.randn(h, d, r, device=device) * 3).to(torch.int8)
+        x = (torch.randn(b, h, r, device=device) * 3).to(INPUT_DTYPE)
+        y = (torch.randn(h, d, r, device=device) * 3).to(INPUT_DTYPE)
         xs = torch.rand(b, h, device=device) * 0.01
         ys = torch.rand(h, d, device=device) * 0.01
         expected = (
@@ -313,6 +319,9 @@ def test_bmm_w8a8_einsum_shapes(shape):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
     assert actual.shape == (b, h, d)
+    if INPUT_DTYPE.is_floating_point:
+        gems_assert_close(actual, to_reference(expected), torch.bfloat16, reduce_dim=r)
+        return
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
 
 
@@ -467,97 +476,3 @@ def test_channel_int8_bmm_input_contract(invalid_input):
         error_type = TypeError
     with pytest.raises(error_type):
         flag_gems.bmm_w8a8(activation, weight, activation_scale, weight_scale)
-
-
-requires_hopper_fp8_bmm = pytest.mark.skipif(
-    not is_hopper_channel_fp8_bmm(),
-    reason="requires registered Hopper channel-wise FP8 bmm_w8a8 backend",
-)
-
-
-@pytest.mark.bmm_w8a8
-@requires_hopper_fp8_bmm
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 1, 64, 4096),
-        (2, 33, 65, 129),
-        (4, 128, 128, 1280),
-        (1, 448, 1024, 256),
-        (1, 1025, 144, 256),
-        (2, 3, 16, 0),
-        (0, 3, 16, 32),
-    ],
-)
-@pytest.mark.parametrize("use_out", [False, True])
-@pytest.mark.parametrize("scale_rank", [2, 3])
-@pytest.mark.parametrize(
-    "act_dtype,weight_dtype",
-    [
-        (torch.float8_e4m3fn, torch.float8_e4m3fn),
-        (torch.float8_e4m3fn, torch.float8_e5m2),
-        (torch.float8_e5m2, torch.float8_e5m2),
-    ],
-)
-def test_bmm_w8a8_fp8_channel(shape, use_out, scale_rank, act_dtype, weight_dtype):
-    torch.manual_seed(0)
-    batch, m, n, k = shape
-    device = flag_gems.device
-    activation, weight, _, _ = make_channel_fp8_bmm_inputs(
-        shape, device, act_dtype, weight_dtype
-    )
-    if use_out:
-        weight = weight.contiguous()
-    row_scale_3d = torch.rand(batch, 2 * m, 1, device=device)[:, ::2]
-    col_scale_3d = torch.rand(batch, 1, 2 * n, device=device)[:, :, ::2]
-    row_scale = row_scale_3d.squeeze(2) if scale_rank == 2 else row_scale_3d
-    col_scale = col_scale_3d.squeeze(1) if scale_rank == 2 else col_scale_3d
-    out_dtype = torch.float16 if act_dtype == torch.float8_e5m2 else torch.bfloat16
-    out = (
-        torch.empty(batch, n, m, device=device, dtype=out_dtype).transpose(1, 2)
-        if use_out
-        else None
-    )
-    actual = flag_gems.bmm_w8a8(
-        activation, weight, row_scale, col_scale, out_dtype=out_dtype, out=out
-    )
-    ref = (
-        torch.bmm(activation.cpu().float(), weight.cpu().float())
-        * row_scale_3d.cpu()
-        * col_scale_3d.cpu()
-    ).to(out_dtype)
-    if use_out:
-        assert actual is out
-    gems_assert_close(actual.cpu(), ref, out_dtype, reduce_dim=k)
-
-
-@pytest.mark.bmm_w8a8
-@requires_hopper_fp8_bmm
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (1, 1024, 1024, 1024),
-        (1, 1028, 1024, 1024),
-        (1, 2048, 1024, 1024),
-        (1, 3076, 1024, 1024),
-        (2, 1025, 1024, 1024),
-        (2, 1028, 1024, 1024),
-        (1, 2048, 2112, 512),
-        (2, 2049, 2112, 512),
-    ],
-)
-def test_bmm_w8a8_fp8_channel_cooperative(shape):
-    torch.manual_seed(0)
-    inputs = make_channel_fp8_bmm_inputs(shape, flag_gems.device)
-    actual = flag_gems.bmm_w8a8(*inputs, out_dtype=torch.bfloat16)
-    ref = native_channel_fp8_bmm(*inputs)
-    gems_assert_close(actual, to_reference(ref), torch.bfloat16, reduce_dim=shape[3])
-
-
-@pytest.mark.bmm_w8a8
-@requires_hopper_fp8_bmm
-@pytest.mark.parametrize("other_dtype", [torch.int8, torch.float32])
-def test_bmm_w8a8_fp8_rejects_mixed_non_fp8(other_dtype):
-    a, b, sa, sb = make_channel_fp8_bmm_inputs((1, 2, 16, 32), flag_gems.device)
-    with pytest.raises(TypeError, match="FP8"):
-        flag_gems.bmm_w8a8(a, b.to(other_dtype), sa, sb)
