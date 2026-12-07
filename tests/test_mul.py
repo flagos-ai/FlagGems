@@ -643,8 +643,7 @@ def test_mul_outer_broadcast_survives_int_only_next_power_of_2(monkeypatch, n_co
     expected = inp1.cpu() * inp2.cpu()
 
     monkeypatch.setattr(triton, "next_power_of_2", int_only_next_power_of_2)
-    with flag_gems.use_gems(include=["mul"]):
-        actual = torch.ops.aten.mul.Tensor(inp1, inp2)
+    actual = flag_gems.mul(inp1, inp2)
     torch.testing.assert_close(actual.cpu(), expected)
 
 
