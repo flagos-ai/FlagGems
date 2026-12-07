@@ -221,6 +221,11 @@ jobs:
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
           pip install .[test]
+      - name: Soft-reset XPU (prevent NOC errors)
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          xpu-smi -r || echo "xpu-smi soft reset failed; continuing"
+
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
