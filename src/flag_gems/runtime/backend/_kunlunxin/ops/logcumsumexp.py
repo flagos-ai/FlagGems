@@ -206,9 +206,13 @@ def logcumsumexp_block_kernel(
     n_offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = n_offsets < N
     base = m * N * K + k
-    values = tl.load(inp + base + n_offsets * K, mask=mask, other=float("-inf")).to(
-        tl.float32
-    )
+    # `other=` is not honoured for predicated-off lanes on this backend: the
+    # masked tail lanes of a non-multiple N carried a stray value (observed
+    # 51968) into `tl.max`, which overflowed the block scan to -inf.  Clamp
+    # the address in range and neutralise masked lanes explicitly.
+    safe = tl.minimum(n_offsets, N - 1)
+    values = tl.load(inp + base + safe * K, mask=mask, other=0.0).to(tl.float32)
+    values = tl.where(mask, values, float("-inf"))
     block_max = tl.max(values, axis=0)
 
     if FIRST_BLOCK:
@@ -223,7 +227,7 @@ def logcumsumexp_block_kernel(
     exp_values = tl.exp(values - new_max)
     block_prefix = scaled_prefix + tl.cumsum(exp_values, axis=0)
     result = new_max + tl.log(block_prefix)
-    tl.store(out + base + n_offsets * K, result, mask=mask)
+    tl.store(out + base + safe * K, result, mask=mask)
     tl.store(state_max + pid, new_max)
     tl.store(state_sum + pid, scaled_prefix + tl.sum(exp_values, axis=0))
 
