@@ -1,0 +1,84 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Iluvatar embedding bag diagnostics
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/iluvatar-embedding-bag-probes.yaml'
+      - '.github/scripts/iluvatar_int_mm_probe.py'
+
+permissions:
+  contents: read
+
+jobs:
+  ix-diagnostics:
+    if: >-
+      github.repository == 'flagos-ai/FlagGems' &&
+      github.head_ref == 'ci/iluvatar-int-mm-probes' &&
+      github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
+    runs-on: iluvatar-bi-v150-0
+    timeout-minutes: 45
+    container:
+      image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
+      options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
+    env:
+      OPERATOR_SHA: c32dada6900b70752a00507174244e806202b150
+      CUDA_VISIBLE_DEVICES: "0"
+      PYTHONUNBUFFERED: "1"
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: flagos-ai/FlagGems
+          ref: ${{ env.OPERATOR_SHA }}
+          path: operator-source
+          persist-credentials: false
+      - name: Install optest 189 compiler and verify source
+        run: |
+          mkdir -p ix-results
+          exec > >(tee ix-results/setup.stdout.log) 2> >(tee ix-results/setup.stderr.log >&2)
+          cd operator-source
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$OPERATOR_SHA"
+          sha256sum src/flag_gems/ops/int_mm.py
+          ixsmi
+          unset UV_INDEX
+          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+          uv pip install --python /flagos/bin/python3 --no-deps --target ../ix-tree \
+            --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
+            flagtree-iluvatar==0.7.1.dev20261125
+          uv pip install --python /flagos/bin/python3 --editable '.[test]'
+          echo "PYTHONPATH=$GITHUB_WORKSPACE/operator-source/src:$GITHUB_WORKSPACE/ix-tree" >> "$GITHUB_ENV"
+      - name: Probe integer dot signatures and tiles
+        working-directory: operator-source
+        run: |
+          export TRITON_CACHE_DIR="$RUNNER_TEMP/probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/triton"
+          export FLAGGEMS_CACHE_DIR="$RUNNER_TEMP/probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/gems"
+          /flagos/bin/python3 ../.github/scripts/iluvatar_int_mm_probe.py \
+            > >(tee ../ix-results/probe.stdout.log) 2> >(tee ../ix-results/probe.stderr.log >&2)
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ix-int-mm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ix-results/
+          if-no-files-found: warn
