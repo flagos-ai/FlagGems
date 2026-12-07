@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 def _small_masked_scatter(out, mask, source, n, source_n, BLOCK: tl.constexpr):
     i = tl.arange(0, BLOCK).to(tl.int64)
     active = i < n
-    selected = tl.load(mask + i, active, 0)
+    selected = tl.load(mask + i, active, 0) != 0
     counts = tl.cumsum(selected.to(tl.int32), 0)
     total = tl.sum(selected.to(tl.int32), 0)
     enough = total <= source_n
@@ -51,7 +51,7 @@ def _masked_scatter(out, mask, source, prefix, n, source_n, BLOCK: tl.constexpr)
     for offset in range(start, n, step):
         i = offset + tl.arange(0, BLOCK).to(tl.int64)
         active = i < n
-        selected = tl.load(mask + i, active, 0)
+        selected = tl.load(mask + i, active, 0) != 0
         source_index = tl.load(prefix + i, active, 0) - 1
         write = active & selected & enough
         value = tl.load(source + source_index, write, 0)

@@ -97,3 +97,25 @@ def test_masked_scatter_strided_inplace(n):
     )
     assert result is view
     torch.testing.assert_close(base.cpu(), expected)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.parametrize("size", [1, 4095, 4096, 4097, 4103])
+@pytest.mark.parametrize("all_false", [False, True])
+def test_masked_scatter_boolean_tail_public(size, all_false):
+    inp = torch.arange(size, dtype=torch.float32)
+    mask = (
+        torch.zeros(size, dtype=torch.bool)
+        if all_false
+        else torch.arange(size) % 3 == 0
+    )
+    source = torch.arange(size, dtype=torch.float32) + 100
+    expected = torch.ops.aten.masked_scatter.default(inp, mask, source)
+    with flag_gems.use_gems(include=["masked_scatter"]):
+        assert "masked_scatter" in flag_gems.current_work_registrar.get_all_keys()
+        actual = torch.ops.aten.masked_scatter.default(
+            inp.to(flag_gems.device),
+            mask.to(flag_gems.device),
+            source.to(flag_gems.device),
+        )
+    torch.testing.assert_close(actual.cpu(), expected)
