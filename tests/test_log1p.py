@@ -207,6 +207,12 @@ def test_log1p_backward_via_torch_dispatch(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_log1p_backward_fused_kernel_count(dtype):
     """The backward launches a single kernel (no ATen add + div composite)."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: torch.profiler reports device_time_total==0 for every "
+            "GCU kernel event, so the launch list filtered by device_time_total>0 "
+            "is empty and the single-kernel launch count cannot be observed."
+        )
     from torch.profiler import ProfilerActivity, profile
 
     x = torch.rand((4096,), dtype=dtype, device=flag_gems.device) + 0.5
