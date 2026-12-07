@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..utils import get_vector_core_count
+
 
 @triton.jit
 def _gt_scalar_kernel(a_ptr, N, scalar, BLOCK: tl.constexpr):
@@ -34,26 +36,6 @@ def _gt_scalar_kernel(a_ptr, N, scalar, BLOCK: tl.constexpr):
 
 # Ascend coreDim (grid dim 0) must be <= 65535.
 _MAX_GRID = 65535
-_NUM_VCORE = None
-
-
-def _num_vectorcore():
-    global _NUM_VCORE
-    if _NUM_VCORE is None:
-        try:
-            from triton.backends.compiler import GPUTarget  # noqa: F401
-        except Exception:
-            pass
-        try:
-            import triton.runtime.driver as _drv
-
-            props = _drv.driver.active.utils.get_device_properties(
-                torch.npu.current_device()
-            )
-            _NUM_VCORE = int(props.get("num_vectorcore", 0)) or 0
-        except Exception:
-            _NUM_VCORE = 0
-    return _NUM_VCORE
 
 
 def gt_scalar_(A, B):
@@ -74,7 +56,7 @@ def gt_scalar_(A, B):
 
     # Cap grid at a few waves over the physical vector cores so medium shapes
     # grid-stride contiguous work instead of launching thousands of tiny tiles.
-    nvcore = _num_vectorcore()
+    nvcore = get_vector_core_count(A.device, default=0)
     if nvcore > 0:
         grid_cap = min(_MAX_GRID, nvcore * 32)
     else:

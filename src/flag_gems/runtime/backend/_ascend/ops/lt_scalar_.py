@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..utils import get_vector_core_count
+
 
 @triton.jit(do_not_specialize=["B"])
 def lt_scalar_kernel(A_ptr, B, numel, BLOCK: tl.constexpr):
@@ -32,20 +34,6 @@ def lt_scalar_kernel(A_ptr, B, numel, BLOCK: tl.constexpr):
         tl.store(A_ptr + offs, result, mask=mask)
 
 
-def _num_cores():
-    try:
-        props = triton.runtime.driver.active.utils.get_device_properties(
-            torch.npu.current_device()
-        )
-        for key in ("num_sm", "num_aicore", "num_vectorcore"):
-            val = props.get(key)
-            if isinstance(val, int) and val > 0:
-                return val
-    except Exception:
-        pass
-    return 20
-
-
 def lt_scalar_(A, B):
     numel = A.numel()
     if numel == 0:
@@ -57,7 +45,7 @@ def lt_scalar_(A, B):
         BLOCK = 4096
     else:
         BLOCK = 8192
-    num_cores = _num_cores()
+    num_cores = get_vector_core_count(A.device, default=20)
     num_tiles = triton.cdiv(numel, BLOCK)
     grid = (min(num_tiles, num_cores * 2),)
     lt_scalar_kernel[grid](A, float(B), numel, BLOCK=BLOCK)
