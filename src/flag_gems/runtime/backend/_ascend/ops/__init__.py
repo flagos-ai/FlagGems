@@ -416,6 +416,7 @@ from .slice_scatter import slice_scatter
 from .smm import smm
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
+from .softmax_backward_data import softmax_backward_data
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort
@@ -942,6 +943,7 @@ __all__ = [
     "soft_margin_loss_backward",
     "softmax",
     "softmax_backward",
+    "softmax_backward_data",
     "softmax_backward_out",
     "softmax_out",
     "softplus_backward",
