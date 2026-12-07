@@ -114,7 +114,7 @@ jobs:
           install_project -e './candidate[test]'
           uv pip show --target /opt/flagtree flagtree-iluvatar
           if command -v ixsmi; then ixsmi; fi
-      - name: Compare three cold optest pairs and verify packed updates on the same card
+      - name: Measure single-tensor launch options and host metadata costs
         shell: bash --login -e -o pipefail {0}
         run: |
           OUT="$PWD/ix-results"
@@ -140,37 +140,10 @@ jobs:
           cd "$root/candidate"
           export PYTHONPATH="$PWD/src:$PWD:$original"
           record env python3 -u "$probe" fingerprint
-          for label in parent1 candidate1 candidate2 parent2 parent3 candidate3; do
-            cd "$root/${label%[123]}"
-            export PYTHONPATH="$PWD/src:$PWD:$original"
-            export TRITON_CACHE_DIR="$cache/$label/triton"
-            export FLAGGEMS_CACHE_DIR="$cache/$label/gems"
-            git rev-parse HEAD | tee "$OUT/$label.sha"
-            record "$label-env" python3 -u "$probe" fingerprint
-            record "$label" flagos-optest --ops fused_adamw_ --gpus 0 --timeout 1800 \
-              --base-data "$root/optest/data/op_flaggems_perf_baseline.json" \
-              --dump-output --output-dir "$OUT/$label"
-            record "$label-check" python3 - "$OUT/$label/summary.json" <<'PY'
-          import json, sys
-          result = json.load(open(sys.argv[1]))["result"]["fused_adamw_"]
-          for key in ("accuracy", "performance"):
-              print(key, result[key])
-          sys.exit(next((result[k]["exit_code"] or 1 for k in ("accuracy", "performance")
-                         if result[k]["exit_code"] != 0 or result[k]["status"] != "Passed"), 0))
-          PY
-            if [[ "$label" == *1 ]]; then
-              record "$label-wall" python3 -u "$probe" wall
-            fi
-            if [[ "$label" == candidate1 ]]; then
-              record lists python3 -u "$probe" lists
-              record state python3 -u "$probe" state
-              record native python3 -u "$probe" native
-              if [[ ! -s "$OUT/$label/fused_adamw_/performance_result.json" ]] ||
-                 ! grep -q '"details"' "$OUT/$label/fused_adamw_/performance_result.json"; then
-                exit 1
-              fi
-            fi
-          done
+          cp "$root/.github/scripts/ix_adamw_sweep.py" "$OUT/"
+          export TRITON_CACHE_DIR="$cache/triton"
+          export FLAGGEMS_CACHE_DIR="$cache/gems"
+          record sweep python3 -u "$root/.github/scripts/ix_adamw_sweep.py"
           exit "$status"
       - name: Upload raw logs, exit codes, JSON and fingerprints
         if: always()
