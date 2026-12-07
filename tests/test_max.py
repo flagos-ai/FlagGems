@@ -94,6 +94,12 @@ def test_max(shape, dtype):
 @pytest.mark.max
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_max_propagates_nan(dtype):
+    if flag_gems.vendor_name == "kunlunxin" and not cfg.TO_CPU:
+        pytest.skip(
+            "kunlunxin: the device full-reduction max does not propagate NaN, "
+            "so the on-device reference stays finite while the kernel follows "
+            "the NaN-propagating contract; run with --ref cpu to exercise it"
+        )
     inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
     inp[1] = float("nan")
     ref_inp = utils.to_reference(inp)
@@ -362,6 +368,12 @@ def test_max_backward_dim_nan(dtype):
             "NaN row (NaN position kept only on CPU), so the asserted NaN "
             "gradient position is not reachable"
         )
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin: the device max.dim does not propagate NaN and returns "
+            "the finite maximum index, so the NaN gradient position asserted "
+            "below is not reachable on this platform"
+        )
     inp = torch.randn((64, 128), dtype=dtype, device=flag_gems.device)
     inp[3, 17] = float("nan")
     inp[40, 0] = float("nan")
@@ -386,6 +398,12 @@ def test_max_backward_dim_nan(dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_max_backward_full_reduction_nan(dtype):
     """A NaN maximum matches every NaN, so the share is split over all of them."""
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin: the device full-reduction max does not propagate NaN, "
+            "so torch.max on a NaN input is finite here and the NaN assertion "
+            "below cannot hold; the kernel follows the NaN-propagating contract"
+        )
     inp = torch.randn((256, 128), dtype=dtype, device=flag_gems.device)
     inp[7, 9] = float("nan")
     inp[100, 3] = float("nan")

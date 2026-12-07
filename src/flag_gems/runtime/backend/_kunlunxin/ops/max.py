@@ -899,9 +899,9 @@ def max_backward(grad_output, self, result, indices, dim):
                 grad, index, out, reduction, block
             )
         else:
-            _max_backward_scatter_tile_kernel[
-                (outer, inner // block)
-            ](grad, index, out, reduction, inner, block)
+            _max_backward_scatter_tile_kernel[(outer, inner // block)](
+                grad, index, out, reduction, inner, block
+            )
     return out
 
 
