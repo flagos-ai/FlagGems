@@ -33,7 +33,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import broadcastable, libentry
+from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
 logger = logging.getLogger(__name__)
@@ -219,44 +219,14 @@ def masked_scatter_impl(inp, mask, source, N):
 
 
 def masked_scatter(inp, mask, source):
-    logger.debug("GEMS_METAX MASKED_SCATTER")
+    logger.debug("GEMS SHARED_MASKED_SCATTER")
+    from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
 
-    assert broadcastable(
-        inp.shape, mask.shape
-    ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
-
-    _, mask = torch.broadcast_tensors(inp, mask)
-
-    out = inp.clone()
-    if not out.is_contiguous():
-        out = out.contiguous()
-    if not mask.is_contiguous():
-        mask = mask.contiguous()
-    if not source.is_contiguous():
-        source = source.contiguous()
-
-    N = out.numel()
-
-    masked_scatter_impl(out, mask, source, N)
-
-    return out
+    return common_scatter(inp, mask, source)
 
 
 def masked_scatter_(inp, mask, source):
-    logger.debug("GEMS_METAX MASKED_SCATTER_")
+    logger.debug("GEMS SHARED_MASKED_SCATTER_")
+    from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
 
-    assert broadcastable(inp.shape, mask.shape)
-    _, mask = torch.broadcast_tensors(inp, mask)
-
-    if not inp.is_contiguous():
-        raise RuntimeError(
-            "in-place operation currently requires contiguous input tensor."
-        )
-
-    mask = mask if mask.is_contiguous() else mask.contiguous()
-    source = source if source.is_contiguous() else source.contiguous()
-
-    N = inp.numel()
-    masked_scatter_impl(inp, mask, source, N)
-
-    return inp
+    return common_scatter(inp, mask, source)
