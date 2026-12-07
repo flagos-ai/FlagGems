@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as extension
 
+from flag_gems.ops.mul import mul
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import broadcastable_to, libentry, libtuner
@@ -435,6 +436,11 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
     _, N = mat2.shape
     if M == 0 or N == 0:
         return out
+    if K == 0:
+        if beta == 0:
+            return out.zero_()
+        expanded = bias.broadcast_to((M, N))
+        return out.copy_(expanded if beta == 1 else mul(expanded, beta))
     if (
         alpha == beta == 1
         and bias.shape == out.shape

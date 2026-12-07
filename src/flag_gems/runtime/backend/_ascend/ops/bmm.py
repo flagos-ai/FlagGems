@@ -191,10 +191,17 @@ def bmm_kernel(
 
 def bmm(A, B):
     logger.debug("GEMS_ASCEND BMM")
+    assert A.ndim == 3 and B.ndim == 3, "Both the tensors must be 3-D"
+    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
+    assert A.shape[2] == B.shape[1], "K dim mismatch"
     batch, M, K = A.shape
     _, _, N = B.shape
-    A = A.contiguous()
     out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+    if batch == 0 or M == 0 or N == 0:
+        return out
+    if K == 0:
+        return out.zero_()
+    A = A.contiguous()
     if _use_nt_gemm(A, B):
         return _launch_nt_gemm(A, B, out)
     if _use_narrow_gemv(A, B):

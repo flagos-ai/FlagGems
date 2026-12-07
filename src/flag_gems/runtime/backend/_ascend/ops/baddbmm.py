@@ -250,9 +250,25 @@ class BaddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, bias, A, B, beta, alpha):
         logger.debug("GEMS_ASCEND BADDBMM_FORWARD")
-
+        assert A.ndim == 3 and B.ndim == 3, "Both the tensors must be 3-D"
+        assert A.shape[0] == B.shape[0], "Batch dim mismatch"
+        assert A.shape[2] == B.shape[1], "K dim mismatch"
         batch, M, K = A.shape
         _, _, N = B.shape
+        bias_batch_stride, bias_M_stride, bias_N_stride = _broadcast_strides(
+            bias, (batch, M, N)
+        )
+        out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+        if batch == 0 or M == 0 or N == 0 or K == 0:
+            ctx.save_for_backward(A, B, bias)
+            ctx.alpha = alpha
+            ctx.beta = beta
+            if batch == 0 or M == 0 or N == 0:
+                return out
+            if beta == 0:
+                return out.zero_()
+            expanded = bias.broadcast_to((batch, M, N))
+            return out.copy_(expanded if beta == 1 else mul(expanded, beta))
         A = A.contiguous()
         dense_bias = (
             alpha == beta == 1
@@ -268,7 +284,6 @@ class BaddbmmFunction(torch.autograd.Function):
         ctx.save_for_backward(A, B, bias)
         ctx.alpha = alpha
         ctx.beta = beta
-        out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
         if nt_gemm:
             return _launch_nt_gemm(A, B, out, bias)
         if tile is not None:
@@ -278,9 +293,6 @@ class BaddbmmFunction(torch.autograd.Function):
         if dense_bias and _use_narrow_pack(A, B):
             return _launch_narrow_pack(A, B, out, bias)
 
-        bias_batch_stride, bias_M_stride, bias_N_stride = _broadcast_strides(
-            bias, (batch, M, N)
-        )
         bias_is_vector = bias.ndim == 1 and bias.shape[0] == N
         dot_pad_only_k = (
             A.dtype == torch.bfloat16
