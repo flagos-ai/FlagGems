@@ -255,6 +255,7 @@ from .ge_scalar import ge_scalar
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_
 from .greater_ import greater_
+from .greater_equal import greater_equal
 from .greater_equal_ import greater_equal_
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
@@ -756,6 +757,7 @@ __all__ = [
     "geometric",
     "geometric_",
     "greater_",
+    "greater_equal",
     "greater_equal_",
     "group_norm",
     "group_norm_backward",
