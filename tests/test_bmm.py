@@ -304,7 +304,7 @@ def test_bmm_empty_inner_dimension():
     a = torch.empty((2, 3, 0), device=flag_gems.device)
     b = torch.empty((2, 0, 5), device=flag_gems.device)
     actual = flag_gems.bmm(a, b)
-    torch.testing.assert_close(actual.cpu(), torch.bmm(a.cpu(), b.cpu()))
+    utils.gems_assert_equal(actual.cpu(), torch.bmm(a.cpu(), b.cpu()))
 
 
 @pytest.mark.bmm_out
@@ -323,7 +323,7 @@ def test_bmm_out_preserves_selected_storage(layout):
         out = backing[..., 1::2]
     actual = flag_gems.bmm_out(a, b, out=out)
     assert actual is out
-    torch.testing.assert_close(out.cpu(), expected)
+    utils.gems_assert_equal(out.cpu(), expected)
     if layout == "strided":
         assert torch.all(backing[..., ::2].cpu() == 123)
 
@@ -334,7 +334,7 @@ def test_bmm_rejects_out_of_incompatible_dtype():
     out = torch.full((2, 2, 2), 9.0, dtype=torch.float16, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.bmm_out(a, a, out=out)
-    torch.testing.assert_close(out.cpu(), torch.full(out.shape, 9.0, dtype=out.dtype))
+    utils.gems_assert_equal(out.cpu(), torch.full(out.shape, 9.0, dtype=out.dtype))
 
 
 @pytest.mark.bmm
@@ -343,7 +343,7 @@ def test_bmm_launch_grid_above_z_limit(batch):
     a = torch.full((batch, 1, 1), 2.0, device=flag_gems.device)
     b = torch.full((batch, 1, 1), 3.0, device=flag_gems.device)
     expected = torch.bmm(a.cpu(), b.cpu())
-    torch.testing.assert_close(flag_gems.bmm(a, b).cpu(), expected)
+    utils.gems_assert_equal(flag_gems.bmm(a, b).cpu(), expected)
 
 
 @pytest.mark.bmm
@@ -362,10 +362,11 @@ def test_bmm_preserves_backend_keyword_arguments(with_out):
     actual = function(**arguments)
     if with_out:
         assert actual is out
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.bmm
+@pytest.mark.bmm_out
 @pytest.mark.parametrize("with_out", [False, True])
 def test_mthreads_bmm_large_batch_routes_to_flattened_fma(monkeypatch, with_out):
     if flag_gems.vendor_name != "mthreads":
@@ -390,18 +391,25 @@ def test_mthreads_bmm_large_batch_routes_to_flattened_fma(monkeypatch, with_out)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(backend, "bmm_fma", record_fma)
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = flag_gems.current_work_registrar
-    try:
-        flag_gems.only_enable(lib=lib, include=["bmm", "bmm_out"])
-        if with_out:
-            out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
-            result = torch.ops.aten.bmm.out(a, b, out=out)
-            assert result is out
-        else:
-            result = torch.ops.aten.bmm.default(a, b)
-    finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
+    if with_out:
+        out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
+        result = flag_gems.bmm_out(a, b, out=out)
+        assert result is out
+    else:
+        result = flag_gems.bmm(a, b)
     assert calls == ["fma"]
     assert torch.all(result == k).item()
+
+
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("shape", [(0, 3, 5), (2, 0, 5), (2, 3, 0)])
+def test_bmm_empty_expanded_output(shape):
+    batch, m, n = shape
+    a = torch.empty((batch, m, 4), device=flag_gems.device)
+    b = torch.empty((batch, 4, n), device=flag_gems.device)
+    out = torch.empty((batch, 1 if m else 0, n), device=a.device).expand(shape)
+    before = (out.shape, out.stride(), out.storage_offset())
+    result = flag_gems.bmm_out(a, b, out=out)
+    assert result is out
+    assert (out.shape, out.stride(), out.storage_offset()) == before
+    utils.gems_assert_equal(out, torch.bmm(a.cpu(), b.cpu()))

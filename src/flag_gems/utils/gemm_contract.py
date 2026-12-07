@@ -30,7 +30,11 @@ def prepare_out(out, shape, dtype, device):
         raise RuntimeError("input and out must be on the same device")
     if tuple(out.shape) != tuple(shape):
         out.resize_(shape)
-    if any(size > 1 and stride == 0 for size, stride in zip(out.shape, out.stride())):
+    # Empty outputs contain no pair of overlapping elements, even when a
+    # nonempty dimension has stride zero (e.g. an expanded [0, 1, N] view).
+    if out.numel() > 1 and any(
+        size > 1 and stride == 0 for size, stride in zip(out.shape, out.stride())
+    ):
         raise RuntimeError("out has overlapping elements")
     return out
 

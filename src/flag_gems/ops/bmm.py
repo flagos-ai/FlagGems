@@ -74,7 +74,7 @@ def bmm_kernel(
     gridx = tl.cdiv(M, TILE_M)
     gridy = tl.cdiv(N, TILE_N)
     flat_pid = ext.program_id(0)
-    pid_b = flat_pid // (gridx * gridy)
+    pid_b = (flat_pid // (gridx * gridy)).to(tl.int64)
     tile_pid = flat_pid % (gridx * gridy)
     A += pid_b * stride_ab
     B += pid_b * stride_bb
