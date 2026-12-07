@@ -29,13 +29,8 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from flag_gems.ops.linear import (
-    _bias_row_stride,
-    _prepare_linear_bias,
-)
-from flag_gems.ops.linear import (
-    linear as default_linear,
-)
+from flag_gems.ops.linear import _bias_row_stride, _prepare_linear_bias
+from flag_gems.ops.linear import linear as default_linear
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.reduction_helpers import contiguous_cast
 
