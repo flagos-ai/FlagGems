@@ -941,18 +941,20 @@ def lu_unpack_out(
     P_result, L_result, U_result = lu_unpack(
         LU_data, LU_pivots, unpack_data, unpack_pivots
     )
-    # Write back through the raw native strided-copy engine (aten::_copy_from)
-    # instead of the gems-registered ``copy_`` to avoid nested dispatch.
+    # Match the generic op's out contract: write the computed result into the
+    # caller's non-empty buffers.  ``Tensor.copy_`` keeps that contract without
+    # a direct ``torch.ops.aten`` compute call, which production operator code
+    # must not use.
     if P is not None and P_result.numel() > 0:
-        torch.ops.aten._copy_from(P_result, P, False)
+        P.copy_(P_result)
     else:
         P = P_result
     if L is not None and L_result.numel() > 0:
-        torch.ops.aten._copy_from(L_result, L, False)
+        L.copy_(L_result)
     else:
         L = L_result
     if U is not None and U_result.numel() > 0:
-        torch.ops.aten._copy_from(U_result, U, False)
+        U.copy_(U_result)
     else:
         U = U_result
     return (P, L, U)
