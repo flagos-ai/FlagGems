@@ -167,11 +167,31 @@ def bmm_kernel(
 
 def bmm(A, B):
     logger.debug("GEMS_KUNLUNXIN BMM")
+    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
+    assert A.shape[2] == B.shape[1], "K dim mismatch"
     batch, M, K = A.shape
     _, _, N = B.shape
     A = A.contiguous()
     B = B.contiguous()
     out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+
+    if K == 0:
+        # The tiled kernel has no K iteration to run here, and the XPU
+        # compiler leaves the accumulator undefined, so fill the empty-sum
+        # result explicitly.
+        if batch > 0 and M > 0 and N > 0:
+            stride_cb, stride_cm, stride_cn = out.stride()
+            with torch_device_fn.device(A.device):
+                _bmm_out_zero_kernel[(M, batch)](
+                    out,
+                    N,
+                    stride_cb,
+                    stride_cm,
+                    stride_cn,
+                    BLOCK_N=256,
+                    num_warps=4,
+                )
+        return out
 
     grid_fn = lambda meta: (
         triton.cdiv(meta["M"], meta["TILE_M"]),
@@ -242,11 +262,15 @@ def _bmm_out_kernel(
     offs_n = tl.max_contiguous(tl.multiple_of(offs_n, BLOCK_N), BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
 
-    a_ptrs = A + pid_b * stride_ab + (
-        offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak
+    a_ptrs = (
+        A
+        + pid_b * stride_ab
+        + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
     )
-    b_ptrs = Bm + pid_b * stride_bb + (
-        offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn
+    b_ptrs = (
+        Bm
+        + pid_b * stride_bb
+        + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
     )
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
