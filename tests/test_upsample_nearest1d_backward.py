@@ -127,6 +127,8 @@ def test_upsample_nearest1d_backward_empty(shape):
 def test_upsample_nearest1d_backward_uint8():
     if flag_gems.vendor_name == "ascend":
         pytest.skip("Ascend native nearest1d backward does not support uint8")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("gcu native aten upsample_nearest1d_backward has no uint8 kernel")
     grad_output = torch.randint(
         0, 256, (2, 3, 17), dtype=torch.uint8, device=flag_gems.device
     )
