@@ -195,6 +195,8 @@ def masked_scatter_impl(inp, mask, source, N):
 
 
 def _validate_empty_masked_scatter(inp, mask, source):
+    if mask.device != inp.device or source.device != inp.device:
+        raise RuntimeError("masked_scatter expects all tensors on the same device")
     if source.dtype != inp.dtype:
         raise RuntimeError(
             "masked_scatter expects input and source to have the same dtypes"

@@ -205,6 +205,27 @@ def test_masked_scatter_empty_rejects_invalid_dtype(
 @pytest.mark.masked_scatter
 @pytest.mark.masked_scatter_
 @pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("cpu_arg", ["mask", "source"])
+def test_masked_scatter_empty_rejects_mixed_devices(inplace, cpu_arg):
+    op = _generic_masked_scatter(inplace)
+    inp, mask, src = _empty_inputs((1, 0), torch.float32, False, 0)
+    if inp.device.type == "cpu":
+        pytest.skip("requires an accelerator and CPU tensors")
+    if cpu_arg == "mask":
+        mask = mask.cpu()
+    else:
+        src = src.cpu()
+    native = torch.Tensor.masked_scatter_ if inplace else torch.masked_scatter
+
+    with pytest.raises(RuntimeError, match="device"):
+        native(inp, mask, src)
+    with pytest.raises(RuntimeError, match="same device"):
+        op(inp, mask, src)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("inplace", [False, True])
 def test_masked_scatter_empty_no_launch(monkeypatch, inplace):
     op = _generic_masked_scatter(inplace)
     module = importlib.import_module(op.__module__)
