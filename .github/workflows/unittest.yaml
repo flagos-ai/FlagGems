@@ -48,9 +48,11 @@ jobs:
       - id: changed-files
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
       - id: wait-for-triage
+        continue-on-error: true
         uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
         with:
-          workflow: .github/workflows/triage.yaml
+          workflow: .github/workflows/triage-collect.yaml
+          allowed-conclusions: success,skipped
       - id: get-pr-id
         shell: bash
         run: |

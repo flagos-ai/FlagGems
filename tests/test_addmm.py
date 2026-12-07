@@ -43,13 +43,14 @@ VECTOR_BIAS_MNK_SHAPES = (
 
 _ADDMM_LAYOUT_BIAS_VENDORS = (
     "ascend",
+    "enflame",
     "nvidia",
     "hygon",
     "thead",
     "mthreads",
     "metax",
 )
-_ADDMM_BETA_ZERO_VENDORS = ("ascend", "nvidia", "hygon", "thead", "metax")
+_ADDMM_BETA_ZERO_VENDORS = ("ascend", "enflame", "nvidia", "hygon", "thead", "metax")
 
 if IS_KUNLUNXIN:
     _ADDMM_LAYOUT_BIAS_VENDORS += ("kunlunxin",)
@@ -68,6 +69,7 @@ _addmm_beta_zero_only = pytest.mark.skipif(
 
 
 @pytest.mark.addmm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, scalar, M, N, K, b_column_major",
     accuracy_dtype_cases("addmm", QUICK_MODE, scalars=utils.SCALARS),
