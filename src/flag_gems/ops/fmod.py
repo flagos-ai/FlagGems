@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+import re
+from importlib.metadata import PackageNotFoundError, version
 
 import torch
 import triton
@@ -21,32 +23,85 @@ import triton.language as tl
 from flag_gems.ops.sum import sum as gems_sum
 from flag_gems.ops.sum import sum_dim
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    kernel_dtype,
+    pointwise_output,
+    promoted_dtypes,
+    scalar_payload,
+)
 from flag_gems.utils.triton_lang_extension import fmod as _fmod
 from flag_gems.utils.triton_lang_extension import trunc as _trunc
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def fmod_func(x, y):
-    # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
-    dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-    result = _fmod(x_fp32, y_fp32)
-    return result.to(dtype)
+def _musa_fmod_uses_wide_scalar():
+    # torch_musa 2.9.1 stopped rounding vector scalars to the storage dtype.
+    try:
+        release = re.match(r"(\d+)\.(\d+)\.(\d+)", version("torch-musa"))
+    except PackageNotFoundError:
+        return False
+    return release is not None and tuple(map(int, release.groups())) >= (2, 9, 1)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
+_MUSA_FMOD_WIDE_SCALAR = _musa_fmod_uses_wide_scalar()
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
 @triton.jit
-def fmod_func_tensor_scalar(x, y):
-    # Convert to float32 for computation to avoid libdevice float16/bfloat16 issues
-    dtype = x.dtype
-    x_fp32 = x.to(tl.float32)
-    y_fp32 = y.to(tl.float32)
-    result = _fmod(x_fp32, y_fp32)
-    return result.to(dtype)
+def fmod_func(x, y, DTYPE: tl.constexpr):
+    # fmod converts operands to the common dtype before evaluating opmath.
+    x = x.to(DTYPE)
+    y = y.to(DTYPE)
+    if DTYPE.is_int():
+        return x % y
+    elif DTYPE == tl.float64:
+        return _fmod(x, y)
+    else:
+        return _fmod(x.to(tl.float32), y.to(tl.float32))
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "DEFAULT")],
+)
+@triton.jit
+def fmod_func_tensor_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    x = x.to(DTYPE)
+    y = cast_operand(y, DTYPE, Y_BITS)
+    if DTYPE.is_int():
+        return x % y
+    elif DTYPE == tl.float64:
+        return _fmod(x, y)
+    else:
+        return _fmod(x.to(tl.float32), y.to(tl.float32))
+
+
+def _fmod_impl(A, B, out=None):
+    _, result = promoted_dtypes(A, B)
+    if result == torch.bool:
+        raise NotImplementedError("fmod is not implemented for Bool")
+    output = pointwise_output((A, B), result, out)
+    if isinstance(B, torch.Tensor):
+        return fmod_func(A, B, kernel_dtype(result), out0=output)
+    scalar_dtype = result
+    # Older MUSA uses a wide scalar for the singleton kernel only.
+    if (
+        A.device.type == "musa"
+        and result in (torch.float16, torch.bfloat16)
+        and (_MUSA_FMOD_WIDE_SCALAR or A.numel() == 1)
+    ):
+        scalar_dtype = torch.float32
+    scalar, is_bits = scalar_payload(B, scalar_dtype)
+    return fmod_func_tensor_scalar(
+        A, scalar, kernel_dtype(scalar_dtype), is_bits, out0=output
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -87,7 +142,7 @@ class _FmodTensor(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y):
         ctx.save_for_backward(x, y)
-        return fmod_func(x, y)
+        return _fmod_impl(x, y)
 
     @staticmethod
     def backward(ctx, grad):
@@ -107,7 +162,7 @@ class _FmodTensor(torch.autograd.Function):
 class _FmodScalar(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, y):
-        return fmod_func_tensor_scalar(x, y)
+        return _fmod_impl(x, y)
 
     @staticmethod
     def backward(ctx, grad):
@@ -118,21 +173,21 @@ def fmod_tensor(A, B):
     logger.debug("GEMS FMOD_TENSOR")
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return _FmodTensor.apply(A, B)
-    return fmod_func(A, B)
+    return _fmod_impl(A, B)
 
 
 def fmod_scalar(A, B):
     logger.debug("GEMS FMOD_SCALAR")
     if torch.is_grad_enabled() and A.requires_grad:
         return _FmodScalar.apply(A, B)
-    return fmod_func_tensor_scalar(A, B)
+    return _fmod_impl(A, B)
 
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS FMOD_TENSOR_")
-    return fmod_func(A, B, out0=A)
+    return _fmod_impl(A, B, A)
 
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS FMOD_SCALAR_")
-    return fmod_func_tensor_scalar(A, B, out0=A)
+    return _fmod_impl(A, B, A)

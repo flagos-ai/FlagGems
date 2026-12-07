@@ -136,11 +136,21 @@ def test_reciprocal_backward_noncontiguous(dtype):
 
 @pytest.mark.reciprocal_backward
 def test_reciprocal_backward_single_kernel():
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    if (
+        flag_gems.vendor_name != "nvidia"
+        or ProfilerActivity.CUDA not in supported_activities()
+    ):
+        pytest.skip("This kernel-count probe requires the NVIDIA CUDA profiler")
 
     inp = _reciprocal_input((64, 129), torch.float32).requires_grad_()
     grad = torch.randn_like(inp)
     out = flag_gems.reciprocal(inp)
+
+    # Compile the backward before counting launches in the measured call.
+    torch.autograd.grad(out, inp, grad, retain_graph=True)
+    flag_gems.runtime.torch_device_fn.synchronize()
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, inp, grad)
@@ -154,3 +164,43 @@ def test_reciprocal_backward_single_kernel():
     backward = [item for item in launches if "reciprocal_backward_kernel" in item[0]]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.floor_divide
+@pytest.mark.reciprocal
+def test_fp64_division_keeps_input_precision():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor([16777217.0, 16777219.0], dtype=torch.float64)
+    inp = ref.to(flag_gems.device)
+    torch.testing.assert_close(
+        flag_gems.floor_divide(inp, 1).cpu(), torch.floor_divide(ref, 1), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        flag_gems.reciprocal(inp).cpu(), torch.reciprocal(ref), rtol=1e-15, atol=0
+    )
+
+
+@pytest.mark.reciprocal
+@pytest.mark.clamp_max
+def test_fp64_pointwise_backward_and_strided_upstream_gradient():
+    if flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref = torch.tensor(
+        [[1.0, 1.00000000000005, 1.0000000000002], [2.0, 3.0, 4.0]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    upstream = torch.arange(1.0, 7.0, dtype=torch.float64).reshape(3, 2).t()
+    for native, candidate in [
+        (torch.reciprocal, flag_gems.reciprocal),
+        (
+            lambda t: torch.clamp_max(t, 1.0000000000001),
+            lambda t: flag_gems.clamp_max(t, 1.0000000000001),
+        ),
+    ]:
+        ref.grad = None
+        x = ref.detach().to(flag_gems.device).requires_grad_()
+        native(ref).backward(upstream)
+        candidate(x).backward(upstream.to(flag_gems.device))
+        torch.testing.assert_close(x.grad.cpu(), ref.grad, rtol=1e-15, atol=0)

@@ -47,3 +47,48 @@ def test_ge_scalar(shape, dtype):
     res_out = flag_gems.ge_scalar(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.ne
+@pytest.mark.gt
+@pytest.mark.ge
+@pytest.mark.lt
+@pytest.mark.le
+@pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
+def test_comparisons_preserve_wide_values(dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    ref_a = torch.tensor([16777217, 16777218, -16777217], dtype=dtype)
+    ref_b = torch.tensor([16777216, 16777218, -16777216], dtype=dtype)
+    a, b = ref_a.to(flag_gems.device), ref_b.to(flag_gems.device)
+    for name in ["ne", "gt", "ge", "lt", "le"]:
+        torch.testing.assert_close(
+            getattr(flag_gems, name)(a, b).cpu(), getattr(torch, name)(ref_a, ref_b)
+        )
+
+
+@pytest.mark.ge
+@pytest.mark.ne
+@pytest.mark.div_mode
+@pytest.mark.parametrize("weak_zero_dim", [False, True])
+def test_comparison_common_dtype_differs_from_arithmetic_opmath(weak_zero_dim):
+    if weak_zero_dim:
+        if flag_gems.vendor_name == "mthreads":
+            pytest.skip("MThreads does not implement FP64 storage arithmetic")
+        a = torch.tensor([1.0], dtype=torch.float16)
+        b = torch.tensor(1.0001, dtype=torch.float64)
+    else:
+        a = torch.tensor([65504.0], dtype=torch.float16)
+        b = torch.tensor([65505], dtype=torch.int64)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    for name in ["ne", "gt", "ge", "lt", "le"]:
+        expected = getattr(torch, name)(a, b)
+        actual = getattr(flag_gems, name)(x, y)
+        torch.testing.assert_close(actual.cpu(), expected)
+    for mode in [None, "trunc", "floor"]:
+        expected = torch.div(a, b, rounding_mode=mode)
+        actual = flag_gems.div_mode(x, y, rounding_mode=mode)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        flag_gems.fmod_tensor(x, y).cpu(), torch.fmod(a, b), rtol=0, atol=0
+    )
