@@ -39,7 +39,7 @@ jobs:
       run:
         shell: bash --login -e -o pipefail {0}
     env:
-      CANDIDATE: 9ce1c758dc9daa450db8833eb84d9d916ecae702
+      CANDIDATE: 354f012788f3a43cb75331530d908deee674822b
       BASELINE: 4d7de526f2423dde2070e278c05a6e74fc149672
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       FLAGTREE_BACKEND: mthreads
