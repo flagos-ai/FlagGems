@@ -230,7 +230,9 @@ def logaddexp_out(self, other, out=None):
     a = self
     b = other
     if out is None:
-        bshape = torch.broadcast_tensors(a, b)[0].shape
+        bshape = torch.broadcast_tensors(a, b)[  # allow-torch-compute: metadata only
+            0
+        ].shape
         out = torch.empty(bshape, device=a.device, dtype=torch.result_type(a, b))
 
     n = out.numel()
@@ -254,7 +256,7 @@ def logaddexp_out(self, other, out=None):
         return out
 
     # general broadcast / non-contiguous path
-    a2, b2 = torch.broadcast_tensors(a, b)
+    a2, b2 = torch.broadcast_tensors(a, b)  # allow-torch-compute: metadata only
     shape, strides = _squeeze_ones(a2.shape, [a2.stride(), b2.stride(), out.stride()])
     shape, strides = _merge_dims(shape, strides)
     nd = len(shape)
