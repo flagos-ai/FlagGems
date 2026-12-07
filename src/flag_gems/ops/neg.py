@@ -34,20 +34,7 @@ def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
 
 
 @triton.jit
-def _negative_value(x):
-    # Arithmetic 0-x may lose the sign of +0. Flip finite/inf sign bits
-    # explicitly; keep the native, dtype-dependent arithmetic NaN behavior.
-    if x.dtype == tl.float64:
-        integer_type = tl.uint64
-        width = 64
-    elif x.dtype == tl.float32:
-        integer_type = tl.uint32
-        width = 32
-    elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
-        integer_type = tl.uint16
-        width = 16
-    else:
-        return -x
+def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
     sign = tl.full((), 1, integer_type) << (width - 1)
     flipped = (
         (x.to(integer_type, bitcast=True) ^ sign)
@@ -55,6 +42,21 @@ def _negative_value(x):
         .to(x.dtype, bitcast=True)
     )
     return tl.where(x == x, flipped, -x)
+
+
+@triton.jit
+def _negative_value(x):
+    # Arithmetic 0-x may lose the sign of +0. Flip finite/inf sign bits
+    # explicitly; keep the native, dtype-dependent arithmetic NaN behavior.
+    # Every branch returns, so no variable is defined on only some of them.
+    if x.dtype == tl.float64:
+        return _flip_sign_bit(x, tl.uint64, 64)
+    elif x.dtype == tl.float32:
+        return _flip_sign_bit(x, tl.uint32, 32)
+    elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+        return _flip_sign_bit(x, tl.uint16, 16)
+    else:
+        return -x
 
 
 @triton.jit
