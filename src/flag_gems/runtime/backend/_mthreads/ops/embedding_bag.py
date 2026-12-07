@@ -449,6 +449,17 @@ def _check_error(error, count):
     _embedding_bag_check_flags[(1,)](error, count, block, debug=True)
 
 
+# Keep a separate launch cache for the single-warp training check.
+_training_check_flags = libentry()(_embedding_bag_check_flags.jit_function)
+
+
+def _check_training_error(error, count):
+    if count > 1024:
+        return _check_error(error, count)
+    block = triton.next_power_of_2(count)
+    _training_check_flags[(1,)](error, count, block, num_warps=1, debug=True)
+
+
 class _ReductionKernel:
     def __init__(self, serial, hint=False, narrow_addresses=False):
         self.serial = serial
@@ -536,12 +547,13 @@ def _launch_embedding_bag(
         and bags >= 64
         and (8 < average <= 16 or (mode == 2 and average >= 32))
     )
+    index_block = min(128, triton.next_power_of_2(max(average, 1)))
     block_config = None
     if mapping_hint:
         block_config = (
             16 if indices.numel() <= bags * 16 else 32,
-            64,
-            min(128, triton.next_power_of_2(max(average, 1))),
+            128 if not forward_only and average <= 16 else 64,
+            index_block,
             4,
         )
     if wide:
@@ -550,13 +562,19 @@ def _launch_embedding_bag(
         block_config = (4 if mode == 2 else 8, 256, 128, 4)
     # Smaller metadata tiles let regular bags use the checked ownership hint.
     # Irregular offsets retain the kernel's binary-search mapping path.
-    if weight.dtype == torch.float32:
+    if not forward_only and (wide or medium):
+        # Wide sums amortize the gather across more columns. Split MAX and
+        # medium-width rows to reduce the per-program reduction state.
+        mapping_hint = True
+        wide_sum = wide and mode != 2
+        block_config = (4 if wide_sum else 8, 512 if wide_sum else 128, index_block, 4)
+    elif weight.dtype == torch.float32:
         if wide:
             mapping_hint = True
             block_config = (
                 8 if mode == 2 else 2,
                 1024,
-                min(128, triton.next_power_of_2(max(average, 1))),
+                index_block,
                 4,
             )
         elif medium:
@@ -564,7 +582,7 @@ def _launch_embedding_bag(
             block_config = (
                 8,
                 256,
-                min(128, triton.next_power_of_2(max(average, 1))),
+                index_block,
                 4,
             )
         elif (
@@ -589,24 +607,13 @@ def _launch_embedding_bag(
         # Use one program per bag when the addresses fit into 32 bits.
         # The metadata kernel still checks the actual offsets before mapping.
         kernel = _LONG_BAG_KERNEL
+        half_sum = not forward_only and weight.dtype in (torch.float16, torch.bfloat16)
         block_config = (
-            32 if mode == 2 else 16,
+            32 if mode == 2 or half_sum else 16,
             triton.next_power_of_2(weight.shape[1]),
             64,
             4 if mode == 2 else 2,
         )
-    # On short training bags, split wide rows across programs and size the
-    # metadata partition to the average length. The shared tiled path checks
-    # address bounds and actual offsets before using the regular mapping.
-    tile_config = None
-    if (
-        not forward_only
-        and weight.ndim == 2
-        and 0 < weight.shape[1] <= 512
-        and 0 < average <= 16
-    ):
-        tile_d = min(128, triton.next_power_of_2(weight.shape[1]))
-        tile_config = (average, tile_d, 1 if average * tile_d <= 512 else 4)
     return _embedding_bag_impl(
         weight,
         indices,
@@ -619,14 +626,12 @@ def _launch_embedding_bag(
         padding_idx,
         forward_only=forward_only,
         _kernel=kernel,
-        _tiled=tile_config is not None,
-        _tile_config=tile_config,
         _block_config=block_config,
         _async_assert=False,
         # Forward-only ATen preserves NaN from zero padding times a nonfinite
         # sample weight, unlike MUSA's training entry point.
         _launch_kwargs={"skip_pad_scale": not forward_only},
-        _check_error=_check_error,
+        _check_error=_check_error if forward_only else _check_training_error,
     )
 
 
