@@ -31,8 +31,15 @@ Backend constraints that shape the code:
   unit stride and alignment, so the contiguous fast path (``CONTIG``) builds each
   destination address as ``scalar_base + arange(BN)``, ``NOMASK`` drops the tail
   predicate when BN divides nnz, and every shape/stride scalar is a
-  ``tl.constexpr`` so the launch carries only pointers plus the two batch
-  strides and all bounds/addresses fold at compile time.
+  ``tl.constexpr`` so the launch carries only pointers and all bounds/addresses
+  fold at compile time.
+
+The fast path emits up to four leading-coordinate planes from scalar per-dim
+extents and strides.  Ranks with more than four leading dimensions, and any
+other layout the scalar path cannot express, are forwarded to this backend's
+existing per-dim-stride implementation (``convert_indices_from_csr_to_coo``);
+the contract (shape, dtype, ``IndexError`` on rank 0) is validated before
+either path runs.
 """
 
 import torch
@@ -41,6 +48,8 @@ import triton.language as tl
 
 _INT32_MAX = 2**31 - 1
 _N_STEPS_MAX = 32
+# Index dtypes native accepts; float, bool and complex have no integer kernel.
+_ALLOWED_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
 
 
 def _n_steps(nrows):
@@ -55,18 +64,11 @@ def _pow2_at_least(n):
     return p
 
 
-@triton.jit(
-    do_not_specialize=[
-        "crow_sb",
-        "col_sb",
-    ]
-)
+@triton.jit
 def _csr2coo_kernel(
     crow_ptr,
     col_ptr,
     out_ptr,
-    crow_sb,
-    col_sb,
     CROW_SI: tl.constexpr,
     COL_SI: tl.constexpr,
     NNZ: tl.constexpr,
@@ -84,6 +86,14 @@ def _csr2coo_kernel(
     CS2: tl.constexpr,
     CE3: tl.constexpr,
     CS3: tl.constexpr,
+    CROW_S0: tl.constexpr,
+    CROW_S1: tl.constexpr,
+    CROW_S2: tl.constexpr,
+    CROW_S3: tl.constexpr,
+    COL_S0: tl.constexpr,
+    COL_S1: tl.constexpr,
+    COL_S2: tl.constexpr,
+    COL_S3: tl.constexpr,
     N_STEPS: tl.constexpr,
     BN: tl.constexpr,
     ND: tl.constexpr,
@@ -94,8 +104,18 @@ def _csr2coo_kernel(
     b = tl.program_id(1)
     oi = pid_n * BN + tl.arange(0, BN)
 
+    # Row-major coordinate of flat batch block ``b`` along each leading dim.
+    # Missing dims use extent 1, so their coordinate is always 0.
+    c0 = (b // CS0) % CE0
+    c1 = (b // CS1) % CE1
+    c2 = (b // CS2) % CE2
+    c3 = (b // CS3) % CE3
+    # The batch base comes from the declared per-dim leading strides, so a
+    # permuted / non-dense leading view reads the right CSR block.
+    crow_base = c0 * CROW_S0 + c1 * CROW_S1 + c2 * CROW_S2 + c3 * CROW_S3
+    col_base = c0 * COL_S0 + c1 * COL_S1 + c2 * COL_S2 + c3 * COL_S3
+
     # row = count(crow <= i) - 1, count found by greedy binary lifting
-    crow_base = b * crow_sb
     pos = tl.zeros((BN,), dtype=tl.int32)
     for k in tl.static_range(N_STEPS):
         cand = pos + (1 << (N_STEPS - 1 - k))
@@ -115,54 +135,52 @@ def _csr2coo_kernel(
         rbase = R_OFF + sbase
         cbase = C_OFF + sbase
         if NOMASK:
-            colv = tl.load(col_ptr + (b * col_sb + pid_n * BN) + eo)
+            colv = tl.load(col_ptr + (col_base + pid_n * BN) + eo)
             tl.store(out_ptr + rbase + eo, row.to(et))
             tl.store(out_ptr + cbase + eo, colv.to(et))
             if ND >= 1:
-                tl.store(out_ptr + sbase + eo, ((b // CS0) % CE0).to(et))
+                tl.store(out_ptr + sbase + eo, c0.to(et))
             if ND >= 2:
-                tl.store(out_ptr + (OUT_SR + sbase) + eo, ((b // CS1) % CE1).to(et))
+                tl.store(out_ptr + (OUT_SR + sbase) + eo, c1.to(et))
             if ND >= 3:
-                tl.store(out_ptr + (2 * OUT_SR + sbase) + eo, ((b // CS2) % CE2).to(et))
+                tl.store(out_ptr + (2 * OUT_SR + sbase) + eo, c2.to(et))
             if ND >= 4:
-                tl.store(out_ptr + (3 * OUT_SR + sbase) + eo, ((b // CS3) % CE3).to(et))
+                tl.store(out_ptr + (3 * OUT_SR + sbase) + eo, c3.to(et))
         else:
             m = oi < NNZ
-            colv = tl.load(col_ptr + (b * col_sb + pid_n * BN) + eo, mask=m, other=0)
+            colv = tl.load(col_ptr + (col_base + pid_n * BN) + eo, mask=m, other=0)
             tl.store(out_ptr + rbase + eo, row.to(et), mask=m)
             tl.store(out_ptr + cbase + eo, colv.to(et), mask=m)
             if ND >= 1:
-                tl.store(out_ptr + sbase + eo, ((b // CS0) % CE0).to(et), mask=m)
+                tl.store(out_ptr + sbase + eo, c0.to(et), mask=m)
             if ND >= 2:
-                tl.store(
-                    out_ptr + (OUT_SR + sbase) + eo, ((b // CS1) % CE1).to(et), mask=m
-                )
+                tl.store(out_ptr + (OUT_SR + sbase) + eo, c1.to(et), mask=m)
             if ND >= 3:
                 tl.store(
                     out_ptr + (2 * OUT_SR + sbase) + eo,
-                    ((b // CS2) % CE2).to(et),
+                    c2.to(et),
                     mask=m,
                 )
             if ND >= 4:
                 tl.store(
                     out_ptr + (3 * OUT_SR + sbase) + eo,
-                    ((b // CS3) % CE3).to(et),
+                    c3.to(et),
                     mask=m,
                 )
     else:
         m = oi < NNZ
-        colv = tl.load(col_ptr + b * col_sb + oi * COL_SI, mask=m, other=0)
+        colv = tl.load(col_ptr + col_base + oi * COL_SI, mask=m, other=0)
         dst = b * DST_B + oi * OUT_SJ
         tl.store(out_ptr + R_OFF + dst, row.to(et), mask=m)
         tl.store(out_ptr + C_OFF + dst, colv.to(et), mask=m)
         if ND >= 1:
-            tl.store(out_ptr + dst, ((b // CS0) % CE0).to(et), mask=m)
+            tl.store(out_ptr + dst, c0.to(et), mask=m)
         if ND >= 2:
-            tl.store(out_ptr + OUT_SR + dst, ((b // CS1) % CE1).to(et), mask=m)
+            tl.store(out_ptr + OUT_SR + dst, c1.to(et), mask=m)
         if ND >= 3:
-            tl.store(out_ptr + 2 * OUT_SR + dst, ((b // CS2) % CE2).to(et), mask=m)
+            tl.store(out_ptr + 2 * OUT_SR + dst, c2.to(et), mask=m)
         if ND >= 4:
-            tl.store(out_ptr + 3 * OUT_SR + dst, ((b // CS3) % CE3).to(et), mask=m)
+            tl.store(out_ptr + 3 * OUT_SR + dst, c3.to(et), mask=m)
 
 
 def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None):
@@ -174,12 +192,43 @@ def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
     crow = crow_indices
     col = col_indices
 
-    dim = crow.dim()
-    if dim == 0 or dim != col.dim():
+    for name, t in (("crow_indices", crow), ("col_indices", col)):
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(
+                f"_convert_indices_from_csr_to_coo: {name} must be a Tensor, "
+                f"got {type(t).__name__}"
+            )
+        if t.dtype not in _ALLOWED_DTYPES:
+            raise NotImplementedError(
+                '"convert_indices_from_csr_to_coo_cuda" not implemented for '
+                f"'{str(t.dtype).replace('torch.', '')}'"
+            )
+    if crow.dim() == 0 or col.dim() == 0:
+        raise IndexError("Dimension specified as -1 but tensor has no dimensions")
+    if crow.dim() != col.dim():
         raise RuntimeError(
-            "_convert_indices_from_csr_to_coo: crow_indices and col_indices "
-            "must be non-zero-dimensional tensors of the same dimensionality"
+            "crow_indices and col_indices are supposed to have the same "
+            "dimensionality, but got %d and %d dimensional tensors, "
+            "respectively." % (crow.dim(), col.dim())
         )
+
+    dim = crow.dim()
+    nd = dim - 1
+    if nd > 4:
+        # The scalar fast path writes four coordinate planes; higher-rank
+        # leading layouts use the existing per-dim leading-stride kernel.
+        from .convert_indices_from_csr_to_coo import (
+            _convert_indices_from_csr_to_coo_out as _legacy_out,
+        )
+
+        return _legacy_out(
+            crow_indices,
+            col_indices,
+            out_int32=out_int32,
+            transpose=transpose,
+            out=out,
+        )
+
     lead = crow.shape[:-1]
     if lead != col.shape[:-1]:
         raise RuntimeError(
@@ -193,6 +242,11 @@ def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
         raise RuntimeError(
             "_convert_indices_from_csr_to_coo: crow_indices must hold at least "
             "one pointer"
+        )
+    if nrows == 0 and nnz > 0:
+        raise RuntimeError(
+            "_convert_indices_from_csr_to_coo: crow_indices must hold at least "
+            "two pointers when col_indices is non-empty"
         )
 
     B = 1
@@ -215,7 +269,7 @@ def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
         if result.shape != out_shape:
             result.resize_(out_shape)
 
-    if total == 0 or nrows == 0:
+    if total == 0:
         return result
 
     if max(total, crow.numel(), col.numel()) > _INT32_MAX:
@@ -223,7 +277,6 @@ def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
             "_convert_indices_from_csr_to_coo: index tensors exceed int32 " "addressing"
         )
 
-    nd = dim - 1
     out_sr = result.stride(0)
     out_sj = result.stride(1)
     if transpose:
@@ -235,13 +288,21 @@ def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
 
     # coordinate k of flat batch index b is (b // prod(lead[k+1:])) % lead[k]
     c_info = []
-    for k in range(min(nd, 4)):
+    crow_strides = []
+    col_strides = []
+    for k in range(nd):
         stride_k = 1
         for extent in lead[k + 1 :]:
             stride_k *= extent
-        c_info.append((lead[k], stride_k))
+        c_info.append((int(lead[k]), stride_k))
+        crow_strides.append(int(crow.stride(k)))
+        col_strides.append(int(col.stride(k)))
     while len(c_info) < 4:
         c_info.append((1, 1))
+    while len(crow_strides) < 4:
+        crow_strides.append(0)
+    while len(col_strides) < 4:
+        col_strides.append(0)
 
     BN = 1024 if nnz >= 1024 else _pow2_at_least(nnz)
     # A program carries a serial chain of dependent pointer gathers, so a very
@@ -253,14 +314,11 @@ def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
     if nd == 0:
         while BN > 256 and triton.cdiv(nnz, BN) * B < 256:
             BN >>= 1
-    batched = dim > 1
     col_si = col.stride(-1)
     _csr2coo_kernel[(triton.cdiv(nnz, BN), B)](
         crow,
         col,
         result,
-        crow.stride(-2) if batched else 0,
-        col.stride(-2) if batched else 0,
         CROW_SI=crow.stride(-1),
         COL_SI=col_si,
         NNZ=nnz,
@@ -278,9 +336,17 @@ def run(crow_indices, col_indices, *, out_int32=False, transpose=False, out=None
         CS2=c_info[2][1],
         CE3=c_info[3][0],
         CS3=c_info[3][1],
+        CROW_S0=crow_strides[0],
+        CROW_S1=crow_strides[1],
+        CROW_S2=crow_strides[2],
+        CROW_S3=crow_strides[3],
+        COL_S0=col_strides[0],
+        COL_S1=col_strides[1],
+        COL_S2=col_strides[2],
+        COL_S3=col_strides[3],
         N_STEPS=_n_steps(nrows),
         BN=BN,
-        ND=min(nd, 4),
+        ND=nd,
         CONTIG=BN >= 256 and out_sj == 1 and col_si == 1,
         NOMASK=BN >= 256 and nnz % BN == 0,
         num_warps=4 if BN >= 256 else 1,
