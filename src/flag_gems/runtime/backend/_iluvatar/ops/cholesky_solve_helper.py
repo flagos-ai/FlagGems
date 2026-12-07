@@ -613,15 +613,11 @@ def run(self, A, upper):
 
     out = torch.empty(bshape + (N, K), dtype=self.dtype, device=self.device)
 
-    def _bs(t, tb, pad_len):
-        tst = t.stride()
-        tbst = tst[: len(tb)] if tb else ()
-        return (0,) * pad_len + tuple(tbst)
-
-    pad = len(bshape) - len(self_batch)
-    SB = _bs(self_v, self_batch, pad)
-    padA = len(bshape) - len(A_batch)
-    AB = _bs(A, A_batch, padA)
+    # Expand as views so both missing and singleton batch axes get stride zero.
+    self_v = self_v.expand(bshape + (N, K))
+    A = A.expand(bshape + (N, N))
+    SB = self_v.stride()[:-2]
+    AB = A.stride()[:-2]
     OB = out.stride()[: len(bshape)]
 
     def _triple(seq, default):
@@ -644,7 +640,13 @@ def run(self, A, upper):
 
     NC = triton.next_power_of_2(N)
 
-    if 16 <= N <= 128 and self_v.dtype == torch.float32:
+    # Parallel inversion uses one stride per flattened batch. Keep independent
+    # batch strides for broadcast or permuted inputs in the serial solver.
+    if (
+        16 <= N <= 128
+        and self_v.dtype == torch.float32
+        and (len(bshape) == 1 or (self_v.is_contiguous() and A.is_contiguous()))
+    ):
         # parallel inversion + fused matmul
         BK = max(16, triton.next_power_of_2(max(K, 1)))
         Minv = torch.empty_like(A)
