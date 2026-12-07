@@ -353,6 +353,7 @@ from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
 from .logit_ import logit_
 from .lt_ import lt_
+from .lt_scalar import lt_scalar
 from .lt_scalar_ import lt_scalar_
 from .masked_fill import masked_fill, masked_fill_
 from .masked_scatter import masked_scatter, masked_scatter_
@@ -882,6 +883,7 @@ __all__ = [
     "logical_xor_",
     "logit_",
     "lt_",
+    "lt_scalar",
     "lt_scalar_",
     "masked_fill",
     "masked_fill_",
