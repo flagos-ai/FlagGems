@@ -306,6 +306,7 @@ from .le_ import le_
 from .le_scalar import le_scalar
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
+from .lerp_tensor import lerp_tensor
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
@@ -325,6 +326,7 @@ from .linalg_matrix_rank import (
     linalg_matrix_rank_tol,
     linalg_matrix_rank_tol_out,
 )
+from .linalg_multi_dot import linalg_multi_dot
 from .linalg_norm import linalg_norm
 from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
@@ -338,6 +340,7 @@ from .linspace import linspace
 from .log1p import log1p
 from .log2 import log2
 from .log2_ import log2_
+from .log10_out import log10_out
 from .log_ import log_
 from .log_normal import log_normal
 from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
@@ -345,10 +348,12 @@ from .log_softmax import log_softmax, log_softmax_backward, log_softmax_out
 from .log_softmax_backward_data import log_softmax_backward_data
 from .logaddexp2 import logaddexp2
 from .logaddexp2_out import logaddexp2_out
+from .logaddexp_out import logaddexp_out
 from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
 from .logit_ import logit_
 from .lt_ import lt_
+from .lt_scalar import lt_scalar
 from .lt_scalar_ import lt_scalar_
 from .masked_fill import masked_fill, masked_fill_
 from .masked_scatter import masked_scatter, masked_scatter_
@@ -357,6 +362,7 @@ from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16
 from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8
+from .matmuladd import matmuladd
 from .max import max, max_dim
 from .mean import mean, mean_dim
 from .min import min, min_dim
@@ -380,14 +386,19 @@ from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian
 from .nansum import nansum, nansum_out
 from .narrow_copy import narrow_copy
 from .native_group_norm import native_group_norm
+from .native_norm import native_norm
 from .ne_ import ne_
+from .ne_scalar import ne_scalar
 from .negative import negative
+from .negative_ import negative_
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
+from .new_full import new_full
 from .new_ones import new_ones
 from .nll_loss2d import nll_loss2d
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nonzero_static import nonzero_static, nonzero_static_out
+from .norm_except_dim import norm_except_dim
 from .norm_scalaropt_dim import norm_scalaropt_dim
 from .normal_functional import normal_functional
 from .not_equal import not_equal
@@ -397,6 +408,7 @@ from .outer import outer
 from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .permute_copy import permute_copy
+from .pixel_unshuffle_out import pixel_unshuffle_out
 from .polar import polar
 from .polygamma import polygamma, polygamma_, polygamma_out
 from .pow import (
@@ -409,10 +421,12 @@ from .pow import (
 from .prod import prod, prod_dim
 from .rad2deg_ import rad2deg_
 from .randperm import randperm
+from .reflection_pad1d_out import reflection_pad1d_out
 from .relu6_ import relu6_
 from .renorm import renorm
 from .renorm_ import renorm_
 from .repeat_interleave import repeat_interleave_self_int
+from .repeat_interleave_self_tensor import repeat_interleave_self_tensor
 from .replication_pad2d_backward import (
     replication_pad2d_backward,
     replication_pad2d_backward_grad_input,
@@ -425,7 +439,9 @@ from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .round_out import round_out
+from .row_indices_copy_out import row_indices_copy_out
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
+from .rsub_scalar import rsub_scalar
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add, scatter_add_
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
@@ -434,16 +450,20 @@ from .select_backward import select_backward
 from .select_copy import select_copy
 from .select_scatter import select_scatter
 from .selu_ import selu_
+from .signbit_out import signbit_out
 from .silu import silu, silu_
 from .silu_backward import silu_backward
 from .slice_scatter import slice_scatter
 from .smm import smm
+from .smooth_l1_loss_backward import smooth_l1_loss_backward
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
+from .softmax_backward_data import softmax_backward_data
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
+from .special_erf import special_erf
 from .special_erfc import special_erfc
 from .special_erfinv import special_erfinv
 from .special_expit import special_expit
@@ -467,6 +487,7 @@ from .threshold import threshold, threshold_backward
 from .threshold_ import threshold_
 from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8
+from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .trilinear import _trilinear, _trilinear_out
 from .triu import triu
@@ -821,6 +842,7 @@ __all__ = [
     "le_scalar",
     "leaky_relu",
     "leaky_relu_out",
+    "lerp_tensor",
     "less_",
     "less_equal",
     "less_equal_",
@@ -846,6 +868,7 @@ __all__ = [
     "linalg_matrix_rank_out",
     "linalg_matrix_rank_tol",
     "linalg_matrix_rank_tol_out",
+    "linalg_multi_dot",
     "linalg_norm",
     "linalg_qr",
     "linalg_qr_out",
@@ -855,6 +878,7 @@ __all__ = [
     "linalg_tensorinv",
     "linear",
     "linspace",
+    "log10_out",
     "log1p",
     "log2",
     "log2_",
@@ -868,11 +892,13 @@ __all__ = [
     "log_softmax_out",
     "logaddexp2",
     "logaddexp2_out",
+    "logaddexp_out",
     "logical_not",
     "logical_not_",
     "logical_xor_",
     "logit_",
     "lt_",
+    "lt_scalar",
     "lt_scalar_",
     "masked_fill",
     "masked_fill_",
@@ -883,6 +909,7 @@ __all__ = [
     "matmul_bf16",
     "matmul_bias_activation",
     "matmul_int8",
+    "matmuladd",
     "max",
     "max_dim",
     "mean",
@@ -918,15 +945,20 @@ __all__ = [
     "narrow_copy",
     "native_group_norm",
     "native_layer_norm",
+    "native_norm",
     "ne_",
+    "ne_scalar",
     "negative",
+    "negative_",
     "nested_view_from_jagged_copy",
+    "new_full",
     "new_ones",
     "nll_loss2d",
     "nonzero",
     "nonzero_numpy",
     "nonzero_static",
     "nonzero_static_out",
+    "norm_except_dim",
     "norm_scalaropt_dim",
     "normal_functional",
     "normed_cumsum",
@@ -937,6 +969,7 @@ __all__ = [
     "pad_sequence",
     "pairwise_distance",
     "permute_copy",
+    "pixel_unshuffle_out",
     "polar",
     "polygamma",
     "polygamma_",
@@ -950,10 +983,12 @@ __all__ = [
     "prod_dim",
     "rad2deg_",
     "randperm",
+    "reflection_pad1d_out",
     "relu6_",
     "renorm",
     "renorm_",
     "repeat_interleave_self_int",
+    "repeat_interleave_self_tensor",
     "replication_pad2d_backward",
     "replication_pad2d_backward_grad_input",
     "resize",
@@ -965,8 +1000,10 @@ __all__ = [
     "rnn_tanh",
     "rnn_tanh_data",
     "round_out",
+    "row_indices_copy_out",
     "rrelu_with_noise",
     "rrelu_with_noise_",
+    "rsub_scalar",
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
@@ -982,14 +1019,17 @@ __all__ = [
     "select_copy",
     "select_scatter",
     "selu_",
+    "signbit_out",
     "silu",
     "silu_",
     "silu_backward",
     "slice_scatter",
     "smm",
+    "smooth_l1_loss_backward",
     "soft_margin_loss_backward",
     "softmax",
     "softmax_backward",
+    "softmax_backward_data",
     "softmax_backward_out",
     "softmax_out",
     "softplus_backward",
@@ -997,6 +1037,7 @@ __all__ = [
     "sort",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
+    "special_erf",
     "special_erfc",
     "special_erfinv",
     "special_expit",
@@ -1026,6 +1067,7 @@ __all__ = [
     "threshold_backward",
     "topk",
     "topk_w8a16_fp8",
+    "transform_bias_rescale_qkv",
     "triangular_solve",
     "triangular_solve_out",
     "triu",
