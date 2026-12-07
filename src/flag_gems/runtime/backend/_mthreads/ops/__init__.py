@@ -261,6 +261,7 @@ from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .new_zeros import new_zeros
+from .nll_loss2d import nll_loss2d
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -273,6 +274,7 @@ from .permute_copy import permute_copy
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantized_max_pool1d import quantized_max_pool1d
 from .quantized_max_pool1d_out import quantized_max_pool1d_out
 from .rad2deg_ import rad2deg_
 from .rand import rand
@@ -333,6 +335,7 @@ from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .vander import vander
 from .var import var, var_correction, var_dim
 from .weight_int8pack_mm import weight_int8pack_mm
+from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
@@ -612,6 +615,7 @@ __all__ = [
     "nanmedian_dim_values",
     "nanmedian_out",
     "new_zeros",
+    "nll_loss2d",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -627,6 +631,7 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantized_max_pool1d",
     "quantized_max_pool1d_out",
     "rad2deg_",
     "rand",
@@ -690,6 +695,7 @@ __all__ = [
     "var_correction",
     "var_dim",
     "weight_int8pack_mm",
+    "weight_norm_interface_backward",
     "zero_",
     "zeros",
     "zeros_like",
