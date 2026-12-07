@@ -13,11 +13,11 @@
 # limitations under the License.
 
 import math
-
-import pytest
-import torch
+from contextlib import contextmanager
 
 import flag_gems
+import pytest
+import torch
 
 from . import accuracy_utils as utils
 
@@ -34,6 +34,18 @@ FWD_SHAPES = [
     (48, 1024, 512),
     (192, 1024, 1024),
 ]
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.linear
@@ -223,7 +235,7 @@ def test_review_linear_broadcast_bias(m, k, bias_kind, monkeypatch):
 
     observed.__name__ = original.__name__
     monkeypatch.setattr(flag_gems, "linear", observed)
-    with flag_gems.use_gems(include=["linear"]):
+    with _registered_dispatch("linear"):
         assert "linear" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.linear.default(x, weight, bias)
     assert calls == [True]
