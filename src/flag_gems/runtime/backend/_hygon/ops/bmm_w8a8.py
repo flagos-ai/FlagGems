@@ -197,8 +197,8 @@ def bmm_w8a8(
         for tensor in (weight, activation_scale, weight_scale)
     ):
         raise ValueError("inputs and scales must be on the same Hygon device")
-    if not activation.is_contiguous() or not weight.transpose(1, 2).is_contiguous():
-        raise ValueError("expected contiguous activation and column-major weight")
+    if any(s < 0 for t in (activation, weight) for s in t.stride()):
+        raise ValueError("matrix strides must be nonnegative")
     if activation_scale.shape not in ((batch, rows), (batch, rows, 1)):
         raise ValueError("activation_scale must have shape [B,M] or [B,M,1]")
     if weight_scale.shape not in ((batch, columns), (batch, 1, columns)):
@@ -238,6 +238,8 @@ def bmm_w8a8(
             return zero_(out)
         if (
             batch == 1
+            and activation.is_contiguous()
+            and weight.transpose(1, 2).is_contiguous()
             and (rows <= 64 or 72 <= rows <= 512)
             and columns == 1024
             and reduction == 4096
