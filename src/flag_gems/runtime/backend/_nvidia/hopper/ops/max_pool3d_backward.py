@@ -336,6 +336,7 @@ def max_pool3d_backward(
     mirrors ``max_pool2d_backward`` for callers that have the values forward and
     its saved indices.
     """
+    logger.debug("GEMS MAX_POOL3D_BACKWARD (HOPPER)")
     return max_pool3d_with_indices_backward(
         grad_output,
         self,

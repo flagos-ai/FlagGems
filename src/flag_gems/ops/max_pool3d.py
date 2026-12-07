@@ -34,6 +34,7 @@ def pool3d_output_size(
     ceil_mode: bool = False,
 ) -> int:
     """Compute one spatial dimension of the 3-D max-pool output."""
+    logger.debug("GEMS POOL3D_OUTPUT_SIZE")
     effective_kernel_size = (kernel_size - 1) * dilation + 1
     numerator = in_size + 2 * padding - effective_kernel_size
     if ceil_mode:
@@ -141,6 +142,7 @@ def max_pool3d_backward(
     indices=None,
 ):
     """Return the input gradient using the indices saved by 3-D max pooling."""
+    logger.debug("GEMS MAX_POOL3D_BACKWARD")
     if indices is None:
         raise ValueError(
             "max_pool3d_backward requires the indices from the forward pass"
