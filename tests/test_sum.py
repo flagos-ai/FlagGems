@@ -655,8 +655,7 @@ def test_sum_dim_out_preserves_strided_buffer(shape, dim):
     out = backing[::2]
     pointer = out.data_ptr()
 
-    with flag_gems.use_gems(include=["sum_dim_out"]):
-        result = torch.sum(inp, dim=dim, out=out)
+    result = flag_gems.sum_dim_out(inp, dim=dim, out=out)
 
     assert result is out
     assert out.data_ptr() == pointer
