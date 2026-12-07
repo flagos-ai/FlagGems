@@ -156,8 +156,8 @@ from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
 from .clamp import clamp, clamp_, clamp_tensor, clamp_tensor_
 from .clamp_min import clamp_min, clamp_min_
-from .clone import clone
 from .clip import clip, clip_
+from .clone import clone
 from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
@@ -554,9 +554,9 @@ __all__ = [
     "clamp_min_",
     "clamp_tensor",
     "clamp_tensor_",
-    "clone",
     "clip",
     "clip_",
+    "clone",
     "column_stack",
     "column_stack_out",
     "concatenate",
