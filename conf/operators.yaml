@@ -20345,7 +20345,7 @@ ops:
   kind:
   - Reduction
   stages:
-  - beta: '5.4'
+  - beta: '5.6'
 - id: sparse_softmax_backward_data
   description: 'Computes the gradient of stored values for sparse COO softmax as y
     * (dy - sum(dy * y)) pooled over the entries that share the reduced coordinate,
