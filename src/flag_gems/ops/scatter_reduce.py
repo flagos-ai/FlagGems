@@ -405,7 +405,13 @@ def scatter_reduction(grad, self, dim, index, src, reduce, include_self, result)
     # destination. Integer atomic statistics make non-product reducers linear
     # in src.numel() + self.numel(), with no floating-point atomic rounding.
     # Keep the existing small-shape and product/zero-handling implementation.
-    linear_stats = reduce != "prod" and src.shape[dim] >= 256
+    linear_stats = (
+        reduce != "prod"
+        and src.shape[dim] >= 256
+        # Statistics require extra launches and scratch memory. Retain the
+        # bounded scan below ~16M comparisons, where that overhead dominates.
+        and self.numel() * src.shape[dim] >= (1 << 24)
+    )
     if self.numel() and linear_stats:
         counts = torch.empty((2, self.numel()), dtype=torch.int32, device=self.device)
         _zero_scatter_counts[triton.cdiv(2 * self.numel(), 256),](

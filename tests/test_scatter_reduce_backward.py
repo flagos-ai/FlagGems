@@ -576,7 +576,19 @@ def _restore_registrar_state():
 @pytest.mark.scatter_reduce_backward
 @pytest.mark.parametrize("reduce", ["sum", "mean", "amax", "amin"])
 @pytest.mark.parametrize("include_self", [False, True])
-@pytest.mark.parametrize("dtype", [*utils.FLOAT_DTYPES, torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        *utils.FLOAT_DTYPES,
+        pytest.param(
+            torch.float64,
+            marks=pytest.mark.skipif(
+                not utils.fp64_is_supported,
+                reason="FP64 is not supported on this backend",
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("strided", [False, True])
 def test_scatter_reduce_large_source_statistics(reduce, include_self, dtype, strided):
     x = torch.randint(-2, 3, (2, 257), device=flag_gems.device).to(dtype)
@@ -601,5 +613,46 @@ def test_scatter_reduce_large_source_statistics(reduce, include_self, dtype, str
     g = torch.randn_like(x)
     ag = torch.autograd.grad(actual, (x, src), g)
     rg = torch.autograd.grad(expected, (rx, rs), utils.to_reference(g))
+    for a, b in zip(ag, rg):
+        utils.gems_assert_close(a, b, dtype)
+
+
+@pytest.mark.scatter_reduce
+@pytest.mark.scatter_reduce_backward
+@pytest.mark.parametrize("reduce", ["sum", "mean", "amax", "amin"])
+@pytest.mark.parametrize("include_self", [False, True])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        *utils.FLOAT_DTYPES,
+        pytest.param(
+            torch.float64,
+            marks=pytest.mark.skipif(
+                not utils.fp64_is_supported,
+                reason="FP64 is not supported on this backend",
+            ),
+        ),
+    ],
+)
+def test_scatter_reduce_linear_stats_multidimensional_offsets(
+    reduce, include_self, dtype
+):
+    xs = torch.randint(-2, 3, (8, 1, 1025, 2), device=flag_gems.device).to(dtype)
+    ss = torch.randint(-2, 3, (8, 1, 4097, 2), device=flag_gems.device).to(dtype)
+    ii = torch.randint(0, 1025, ss.shape, device=flag_gems.device)
+    x = xs[..., 1].detach().requires_grad_(True)
+    src = ss[..., 1].detach().requires_grad_(True)
+    index = ii[..., 1]
+    rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
+    rs = utils.to_reference(src.detach().clone()).requires_grad_(True)
+    actual = flag_gems.scatter_reduce(
+        x, -1, index, src, reduce, include_self=include_self
+    )
+    expected = torch.scatter_reduce(
+        rx, -1, utils.to_reference(index), rs, reduce, include_self=include_self
+    )
+    grad = torch.randn((*x.shape, 2), dtype=dtype, device=x.device)[..., 1]
+    ag = torch.autograd.grad(actual, (x, src), grad)
+    rg = torch.autograd.grad(expected, (rx, rs), utils.to_reference(grad))
     for a, b in zip(ag, rg):
         utils.gems_assert_close(a, b, dtype)
