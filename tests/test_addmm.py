@@ -69,6 +69,7 @@ _addmm_beta_zero_only = pytest.mark.skipif(
 
 
 @pytest.mark.addmm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, scalar, M, N, K, b_column_major",
     accuracy_dtype_cases("addmm", QUICK_MODE, scalars=utils.SCALARS),

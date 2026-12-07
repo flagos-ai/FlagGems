@@ -51,7 +51,7 @@ BUILTIN_MARKS = (
     "tryfirst",
     "trylast",
 )
-BENCHMARK_CONTROL_MARKS = ("skip_native",)
+BENCHMARK_CONTROL_MARKS = ("op_timeout", "skip_native")
 NON_OPERATOR_MARKS = BUILTIN_MARKS + BENCHMARK_CONTROL_MARKS
 REGISTERED_MARKS = []
 TEST_RESULTS = {}

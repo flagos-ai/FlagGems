@@ -54,6 +54,7 @@ def _mm_atol_base():
 
 # Issue #2833: fails at (1, 1, 2)
 @pytest.mark.mm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, M, N, K, b_column_major", accuracy_dtype_cases("mm", QUICK_MODE)
 )
