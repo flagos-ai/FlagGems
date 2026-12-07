@@ -16,12 +16,12 @@ import ast
 import inspect
 import random
 import time
+from contextlib import contextmanager
 
+import flag_gems
 import numpy as np
 import pytest
 import torch
-
-import flag_gems
 from flag_gems.utils.indexing_kernels import _kernel_source, launch_index
 
 from . import accuracy_utils as utils
@@ -93,6 +93,18 @@ def gen_indices_for_index_put(input_shape, indices_shape, accumulate, is_bool):
         indices.append(torch.tensor(index, device=flag_gems.device))
 
     return indices
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.index_put
@@ -637,7 +649,7 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded):
         if expanded
         else cpu.to(flag_gems.device)
     )
-    with flag_gems.use_gems(include=["index_put"]):
+    with _registered_dispatch("index_put"):
         assert "index_put" in flag_gems.current_work_registrar.get_all_keys()
         actual = torch.ops.aten.index_put.default(
             inp, [mask.to(flag_gems.device)], values.to(flag_gems.device), False
@@ -653,7 +665,7 @@ def test_index_put_disjoint_values_shared_storage_public():
     expected[:4].index_put_((torch.tensor([0, 2]),), expected[6:])
     storage = torch.arange(8, dtype=torch.float32, device=flag_gems.device)
     target = storage[:4]
-    with flag_gems.use_gems(include=["index_put_"]):
+    with _registered_dispatch("index_put_"):
         result = torch.ops.aten.index_put_.default(
             target, [torch.tensor([0, 2], device=flag_gems.device)], storage[6:], False
         )
