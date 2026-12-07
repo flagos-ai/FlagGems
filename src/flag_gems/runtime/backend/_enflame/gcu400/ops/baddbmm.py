@@ -174,10 +174,6 @@ def baddbmm_kernel(
     pid_m = group_id * GROUP_M + (pid_mn % group_size)
     pid_n = (pid_mn % width) // group_size
 
-    offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-
     a_bp = tl.make_block_ptr(
         base=A + pid_b * stride_ab,
         shape=(M, K),
