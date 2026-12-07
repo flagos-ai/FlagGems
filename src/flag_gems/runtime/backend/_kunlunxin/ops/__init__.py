@@ -98,6 +98,7 @@ from ._foreach_binary_tensor import (  # noqa: F401
 )
 from ._foreach_ceil import _foreach_ceil
 from ._foreach_ceil_ import _foreach_ceil_
+from ._foreach_clamp_min_list import _foreach_clamp_min_List  # noqa: F401
 from ._foreach_copy import _foreach_copy  # noqa: F401
 from ._foreach_copy_ import _foreach_copy_
 from ._foreach_erfc import _foreach_erfc
@@ -106,6 +107,7 @@ from ._foreach_exp_ import _foreach_exp_  # noqa: F401
 from ._foreach_expm1 import _foreach_expm1, _foreach_expm1_  # noqa: F401
 from ._foreach_floor import _foreach_floor
 from ._foreach_floor_ import _foreach_floor_
+from ._foreach_frac_ import _foreach_frac_  # noqa: F401
 from ._foreach_log import _foreach_log, _foreach_log_  # noqa: F401
 from ._foreach_math import (
     _foreach_asin,
@@ -115,6 +117,9 @@ from ._foreach_math import (
     _foreach_log2,
     _foreach_log2_,
 )
+from ._foreach_maximum_list import _foreach_maximum_List
+from ._foreach_maximum_list_ import _foreach_maximum__List  # noqa: F401
+from ._foreach_minimum_list import _foreach_minimum_List  # noqa: F401
 from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
 from ._foreach_pow_list import _foreach_pow_List  # noqa: F401
@@ -142,6 +147,7 @@ from ._foreach_sign import _foreach_sign
 from ._foreach_sign_ import _foreach_sign_
 from ._foreach_sin import _foreach_sin  # noqa: F401
 from ._foreach_sin_ import _foreach_sin_  # noqa: F401
+from ._foreach_sinh_ import _foreach_sinh_  # noqa: F401
 from ._foreach_sqrt import _foreach_sqrt
 from ._foreach_sub_list_ import _foreach_sub__List
 from ._foreach_tan import _foreach_tan  # noqa: F401
@@ -157,6 +163,7 @@ from ._foreach_ternary_scalar import (  # noqa: F401
 from ._foreach_unary import (  # noqa: F401
     _foreach_cos,
     _foreach_cos_,
+    _foreach_cosh_,
     _foreach_exp,
     _foreach_log10,
     _foreach_log10_,
@@ -360,10 +367,13 @@ from .bitwise_xor import (
     xor_scalar_tensor,
 )
 from .bitwise_xor_tensor_ import bitwise_xor_tensor_
+from .blackman_window import blackman_window, blackman_window_periodic  # noqa: F401
 from .block_diag import block_diag  # noqa: F401
 from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
+from .cast_Float import cast_Float  # noqa: F401
+from .cast_Long import cast_Long  # noqa: F401
 from .cat import cat, cat_out
 from .cauchy import cauchy, cauchy_  # noqa: F401
 from .ccol_indices_copy import ccol_indices_copy, ccol_indices_copy_out  # noqa: F401
@@ -1073,6 +1083,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
     _upsample_nearest_exact3d_backward_grad_input,
 )
 from .upsample_trilinear3d import upsample_trilinear3d
+from .value_selecting_reduction_backward import value_selecting_reduction_backward
 from .vander import vander  # noqa: F401
 from .var import var, var_correction, var_dim
 from .var_mean import var_mean
@@ -1195,6 +1206,7 @@ __all__ = [
     "_foreach_ceil",
     "_foreach_ceil_",
     "_foreach_clamp_min__ScalarList",
+    "_foreach_clamp_min_List",
     "_foreach_copy",
     "_foreach_copy_",
     "_foreach_cos",
@@ -1217,6 +1229,7 @@ __all__ = [
     "_foreach_expm1_",
     "_foreach_floor",
     "_foreach_floor_",
+    "_foreach_frac_",
     "_foreach_lerp__List",
     "_foreach_lerp__Scalar",
     "_foreach_lerp__ScalarList",
@@ -1231,6 +1244,8 @@ __all__ = [
     "_foreach_log2",
     "_foreach_log2_",
     "_foreach_log_",
+    "_foreach_maximum__List",
+    "_foreach_maximum_List",
     "_foreach_mul__List",
     "_foreach_mul__ScalarList",
     "_foreach_mul__Tensor",
@@ -1446,6 +1461,8 @@ __all__ = [
     "bmm_out",
     "bucketize",
     "cast_Byte",
+    "cast_Float",
+    "cast_Long",
     "cat",
     "cat_out",
     "cauchy",
@@ -2205,6 +2222,7 @@ __all__ = [
     "upsample_nearest_exact1d",
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
+    "value_selecting_reduction_backward",
     "var",
     "var_correction",
     "var_dim",
