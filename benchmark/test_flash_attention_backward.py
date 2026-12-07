@@ -500,6 +500,25 @@ class FlashAttentionBackwardNativeFamilyBenchmark(_AttentionBackwardBenchmark):
         return None
 
 
+class _IxFlashBackwardBenchmark(FlashAttentionBackwardNativeFamilyBenchmark):
+    def get_input_iter(self, dtype):
+        # Each family node measures one input per dtype. The generator's
+        # temporary native setting is gone by the time _emit_result runs.
+        self._native_reason = None
+        for sample in super().get_input_iter(dtype):
+            self._native_reason = base.Config.native_baseline_skip_reason
+            yield sample
+
+    def _emit_result(self, dtype, metrics):
+        if not self._native_reason:
+            return super()._emit_result(dtype, metrics)
+        with pytest.MonkeyPatch.context() as local:
+            local.setattr(
+                base.Config, "native_baseline_skip_reason", self._native_reason
+            )
+            return super()._emit_result(dtype, metrics)
+
+
 if flag_gems.vendor_name == "iluvatar":
     import triton
     import triton.language as tl
@@ -693,7 +712,12 @@ def test_perf_flash_attention_backward_native_families(family, case_index):
         and case_index == 1
     ):
         pytest.skip("CoreX 4.4 native unpadded FlashAttention rejects local windows")
-    bench = FlashAttentionBackwardNativeFamilyBenchmark(
+    benchmark_cls = (
+        _IxFlashBackwardBenchmark
+        if flag_gems.vendor_name == "iluvatar"
+        else FlashAttentionBackwardNativeFamilyBenchmark
+    )
+    bench = benchmark_cls(
         op_name="flash_attention_backward",
         input_fn=flash_attention_backward_native_family_input_fn,
         torch_op=torch.ops.aten._flash_attention_backward.default,

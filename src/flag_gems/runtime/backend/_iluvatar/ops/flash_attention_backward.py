@@ -81,7 +81,7 @@ def _corex_flash_probability(
     WL: tl.constexpr,
     WR: tl.constexpr,
     TOP_LEFT_CAUSAL: tl.constexpr,
-    NATIVE_D128: tl.constexpr = False,
+    TWO_STEP_SCALE: tl.constexpr = False,
 ):
     scores = tl.dot(q, tl.trans(k))
     offset = 0 if TOP_LEFT_CAUSAL else sk - sq
@@ -93,7 +93,7 @@ def _corex_flash_probability(
         valid &= distance >= -WR
     # Native forward uses +inf for empty rows; mathematical oracles may use -inf.
     valid &= (lse[:, None] != float("inf")) & (lse[:, None] != -float("inf"))
-    if NATIVE_D128:
+    if TWO_STEP_SCALE:
         probability = libdevice.exp2(
             (scores * scale) * 1.4426950408889634 + lse[:, None]
         )
@@ -106,6 +106,33 @@ def _corex_flash_probability(
             else libdevice.exp2(scores * scale_log2 + lse[:, None])
         )
     return tl.where(valid, probability, 0.0)
+
+
+@triton.jit
+def _corex_flash_ds(
+    p, dp, delta, threshold, drop_scale, DIM: tl.constexpr, DROPOUT: tl.constexpr
+):
+    if DROPOUT and DIM == 80:
+        # Subtract the keep-scaled row sum before applying the reciprocal.
+        # This preserves the D80 saved-state rounding on CoreX.
+        return p * ((dp - delta[:, None] * (1.0 - threshold)) * drop_scale)
+    if DROPOUT:
+        dp *= drop_scale
+    return p * (dp - delta[:, None])
+
+
+@triton.jit
+def _corex_rowsum128_dropout(OUT, DO, base, rows, BM: tl.constexpr):
+    # CoreX FP16 dropout accumulates 16 groups per lane before reducing
+    # the eight lanes. Keep both operands in FP32 for the row product.
+    lane = tl.arange(0, 8)
+    acc = tl.full((BM, 8), 0, tl.float32)
+    for group in tl.static_range(0, 16):
+        col = group * 8 + lane
+        a = tl.load(OUT + base[:, None] + col[None, :], rows[:, None], 0).to(tl.float32)
+        b = tl.load(DO + base[:, None] + col[None, :], rows[:, None], 0).to(tl.float32)
+        acc += a * b
+    return tl.sum(acc, 1)
 
 
 @triton.jit
@@ -194,7 +221,11 @@ def _corex_flash_bwd_dq(
     q = tl.load(Q + qi, qm, 0)
     do = tl.load(DO + qi, qm, 0)
     o = tl.load(O + qi, qm, 0).to(tl.float32)
-    if DIM == 128 and not DROPOUT:
+    if DIM == 128 and DROPOUT and Q.dtype.element_ty == tl.float16:
+        delta = _corex_rowsum128_dropout(
+            O, DO, ((q0 + m) * HQ + head) * DIM, m < sq, BM
+        )
+    elif DIM == 128 and not DROPOUT:
         delta = _corex_rowsum128_grouped(
             O, DO, ((q0 + m) * HQ + head) * DIM, m < sq, BM
         )
@@ -205,6 +236,9 @@ def _corex_flash_bwd_dq(
     if WRITE_DELTA:
         tl.store(DELTA + head * total_q + q0 + m, delta, m < sq)
     lse = tl.load(LSE + lbase + m * LT, m < sq, float("inf"))
+    ROUND_PARTIAL: tl.constexpr = (
+        DIM == 128 or DIM == 80 or (DIM == 96 and DROPOUT and LSE_SCALE == -1.0)
+    ) and not FULL_PRECISION
     dq = tl.full((BM, BD), 0, tl.float32)
     dq_partial = tl.full((BM, BD), 0, tl.float32)
     lo = 0
@@ -234,7 +268,7 @@ def _corex_flash_bwd_dq(
             WL,
             WR,
             TOP_LEFT_CAUSAL,
-            DIM == 128,
+            DIM == 128 or (DROPOUT and (DIM == 80 or DIM == 96) and LSE_SCALE == -1.0),
         )
         dp = tl.dot(do, tl.trans(v))
         # A zero probability does not suppress a NaN in those lanes.
@@ -244,11 +278,10 @@ def _corex_flash_bwd_dq(
             dp *= _corex_flash_dropout(
                 RNG, RNG_OFFSET, batch, head, m, kn, sk, HQ, threshold, 1.0, DIM == 128
             )
-            dp *= drop_scale
-        ds = p * (dp - delta[:, None])
+        ds = _corex_flash_ds(p, dp, delta, threshold, drop_scale, DIM, DROPOUT)
         ds_valid = (m[:, None] < sq) & (kn[None, :] < sk)
         ds = tl.where(ds_valid, ds, 0.0)
-        if (DIM == 128 or (DIM == 80 and not DROPOUT)) and not FULL_PRECISION:
+        if ROUND_PARTIAL:
             # Native MR stores each scaled 128-key partial in the input dtype
             # before adding it to the input-dtype running dQ.
             dq_partial += tl.dot(ds.to(q.dtype), k)
@@ -262,7 +295,7 @@ def _corex_flash_bwd_dq(
             dq += tl.dot(ds, k.to(tl.float32), input_precision="ieee")
         else:
             dq += tl.dot(ds.to(q.dtype), k)
-    if (DIM == 128 or (DIM == 80 and not DROPOUT)) and not FULL_PRECISION:
+    if ROUND_PARTIAL:
         tl.store(DQ + qi, tl.where(sk > 0, dq, 0.0), qm)
     else:
         tl.store(
@@ -334,9 +367,13 @@ def _corex_flash_bwd_dkv(
             sq, sk = tl.cast(sq, tl.int64), tl.cast(sk, tl.int64)
         q0, k0 = batch * sq, batch * sk
         lbase = batch * LB
-    # Reverse 16-row subtiles to preserve native CoreX dK accumulation order.
     row = tl.arange(0, BM)
-    m = ((BM // 16 - 1 - row // 16) * 16 + row % 16).to(tl.int64)
+    if DIM == 128 and DROPOUT and Q.dtype.element_ty == tl.float16:
+        # Match the FP16 dS lane order in the native 8-query groups.
+        # Apply the same permutation to Q, dO, LSE and dropout coordinates.
+        m = ((row // 8) * 8 + (row % 2) * 4 + (row % 8) // 2).to(tl.int64)
+    else:
+        m = ((BM // 16 - 1 - row // 16) * 16 + row % 16).to(tl.int64)
     n = (block * BN + tl.arange(0, BN)).to(tl.int64)
     d = tl.arange(0, BD)
     ki = ((k0 + n[:, None]) * HK + head_k) * DIM + d[None, :]
@@ -370,9 +407,14 @@ def _corex_flash_bwd_dkv(
             do = tl.load(DO + qi, mask, 0)
             if COMPUTE_DELTA:
                 o = tl.load(O + qi, mask, 0).to(tl.float32)
-                delta = _aten_flash_delta(
-                    o, do, O, DO, ((q0 + qm) * HQ + head) * DIM, qm < sq, DIM, BM
-                )
+                if DIM == 128 and DROPOUT and Q.dtype.element_ty == tl.float16:
+                    delta = _corex_rowsum128_dropout(
+                        O, DO, ((q0 + qm) * HQ + head) * DIM, qm < sq, BM
+                    )
+                else:
+                    delta = _aten_flash_delta(
+                        o, do, O, DO, ((q0 + qm) * HQ + head) * DIM, qm < sq, DIM, BM
+                    )
             else:
                 delta = tl.load(DELTA + head * total_q + q0 + qm, qm < sq, 0)
             lse = tl.load(LSE + lbase + head * LH + qm * LT, qm < sq, float("inf"))
@@ -390,7 +432,8 @@ def _corex_flash_bwd_dkv(
                 WL,
                 WR,
                 TOP_LEFT_CAUSAL,
-                DIM == 128,
+                DIM == 128
+                or (DROPOUT and (DIM == 80 or DIM == 96) and LSE_SCALE == -1.0),
             )
             dp = tl.dot(do, tl.trans(v))
             dp_valid = (qm[:, None] < sq) & (n[None, :] < sk)
@@ -412,8 +455,7 @@ def _corex_flash_bwd_dkv(
                 )
                 dp *= keep
                 p_drop = (p * keep) * drop_scale
-                dp *= drop_scale
-            ds = p * (dp - delta[:, None])
+            ds = _corex_flash_ds(p, dp, delta, threshold, drop_scale, DIM, DROPOUT)
             ds_valid = (qm[:, None] < sq) & (n[None, :] < sk)
             ds = tl.where(ds_valid, ds, 0.0)
             if FULL_PRECISION:
@@ -803,6 +845,8 @@ def flash_attention_backward(
         wide_sequence_indices,
     )
     tile, num_warps = 32, 4
+    if dim == 128 and dropout_p and query.dtype == torch.float16:
+        tile = 64
     if not varlen and dim in (64, 128) and hq == hk and min(max_q, max_k) >= 256:
         tile = 64
         if (
