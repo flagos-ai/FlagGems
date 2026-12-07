@@ -39,7 +39,7 @@ def prepare_out(out, shape, dtype, device):
     return out
 
 
-def matrix_contract(rank, *, out=False, contiguous_out=False):
+def matrix_contract(rank, *, out=False, contiguous_out=False, handle_empty=True):
     """Validate GEMM metadata before launch; preserve out identity and aliases."""
 
     def decorate(fn):
@@ -84,7 +84,7 @@ def matrix_contract(rank, *, out=False, contiguous_out=False):
                     )
             else:
                 target = None
-            if a.shape[-1] == 0 or any(size == 0 for size in shape):
+            if handle_empty and (a.shape[-1] == 0 or any(size == 0 for size in shape)):
                 if target is None:
                     target = torch.empty(shape, dtype=a.dtype, device=a.device)
                 if target.numel():
