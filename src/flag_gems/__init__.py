@@ -1853,6 +1853,7 @@ _FULL_CONFIG = (
     ("leaky_relu.out", leaky_relu_out),
     ("leaky_relu_", leaky_relu_),
     ("leaky_relu_backward", leaky_relu_backward),
+    ("leaky_relu_backward_", leaky_relu_backward_),
     (
         "lerp.Scalar",
         lerp_scalar,
@@ -1884,6 +1885,7 @@ _FULL_CONFIG = (
     ("lgamma_", lgamma_),
     ("lift", lift),
     ("lift.out", lift_out),
+    ("lift_backward", lift_backward),
     ("lift_fresh", lift_fresh),
     ("lift_fresh_copy", lift_fresh_copy),
     ("linalg__powsum", linalg__powsum),
