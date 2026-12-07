@@ -14,12 +14,12 @@
 
 import math
 import os
+from contextlib import contextmanager
 
+import flag_gems
 import numpy as np
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -28,6 +28,18 @@ if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
 else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.rms_norm
@@ -356,7 +368,7 @@ def test_review_rms_norm_default_eps_public(dtype, width, with_weight, monkeypat
 
     observed.__name__ = original.__name__
     monkeypatch.setattr(flag_gems, "rms_norm", observed)
-    with flag_gems.use_gems(include=["rms_norm"]):
+    with _registered_dispatch("rms_norm"):
         assert "rms_norm" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
     assert calls == [True]
@@ -388,6 +400,6 @@ def test_review_rms_norm_empty_public_default(shape, with_weight):
     expected = torch.ops.aten.rms_norm.default(source, [width], cpu_weight, None)
     x = source.to(flag_gems.device)
     weight = None if cpu_weight is None else cpu_weight.to(flag_gems.device)
-    with flag_gems.use_gems(include=["rms_norm"]):
+    with _registered_dispatch("rms_norm"):
         actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
     torch.testing.assert_close(actual.cpu(), expected)
