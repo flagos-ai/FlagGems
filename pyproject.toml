@@ -278,6 +278,8 @@ ascend = [
 ]
 
 hygon = [
+    "lmslim==0.3.1+dtk2610.torch2130.2611131431.gf9a687",
+    "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -373,3 +375,12 @@ version_scheme = "only-version"
 # in other words, don't treat the first index with a matching package
 # as the best one.
 index-strategy = "unsafe-best-match"
+
+[tool.uv.sources]
+lmslim = { index = "hygon-dtk2610", extra = "hygon" }
+lightop = { index = "hygon-dtk2610", extra = "hygon" }
+
+[[tool.uv.index]]
+name = "hygon-dtk2610"
+url = "https://pypi.sourcefind.cn/nightly/dtk2610/+simple/"
+explicit = true
