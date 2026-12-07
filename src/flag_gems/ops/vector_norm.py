@@ -14,6 +14,7 @@
 
 import logging
 import math
+import struct
 
 import torch
 import triton
@@ -33,11 +34,11 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    inp_dtype = X.type.element_ty
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -61,11 +62,11 @@ def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
 def l2_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inp_dtype = X.type.element_ty
     X = X + offset
     Mid = Mid + pid
     mask = offset < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -79,9 +80,9 @@ def l2_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
 @triton.jit
 def l2_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
+    inp_dtype = Mid.type.element_ty
     Mid = Mid + offset
     mask = offset < MID_SIZE
-    inp_dtype = Mid.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -96,11 +97,11 @@ def l2_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.jit
 def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    inp_dtype = X.type.element_ty
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -124,11 +125,11 @@ def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
 def max_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inp_dtype = X.type.element_ty
     X = X + offset
     Mid = Mid + pid
     mask = offset < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -142,9 +143,9 @@ def max_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
 @triton.jit
 def max_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
+    inp_dtype = Mid.type.element_ty
     Mid = Mid + offset
     mask = offset < MID_SIZE
-    inp_dtype = Mid.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -159,11 +160,11 @@ def max_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.jit
 def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    inp_dtype = X.type.element_ty
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -187,11 +188,11 @@ def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
 def min_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inp_dtype = X.type.element_ty
     X = X + offset
     Mid = Mid + pid
     mask = offset < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -205,9 +206,9 @@ def min_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
 @triton.jit
 def min_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
+    inp_dtype = Mid.type.element_ty
     Mid = Mid + offset
     mask = offset < MID_SIZE
-    inp_dtype = Mid.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -222,11 +223,11 @@ def min_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.jit
 def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    inp_dtype = X.type.element_ty
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -250,11 +251,11 @@ def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
 def l0_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inp_dtype = X.type.element_ty
     X = X + offset
     Mid = Mid + pid
     mask = offset < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -269,9 +270,9 @@ def l0_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
 @triton.jit
 def l0_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
+    inp_dtype = Mid.type.element_ty
     Mid = Mid + offset
     mask = offset < MID_SIZE
-    inp_dtype = Mid.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
     else:
@@ -286,13 +287,14 @@ def l0_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.jit(do_not_specialize=["ord"])
 def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    inp_dtype = X.type.element_ty
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
+        ord = ord.to(tl.int64).to(tl.float64, bitcast=True)
     else:
         acc_dtype = tl.float32
     _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
@@ -315,13 +317,14 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
 def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    inp_dtype = X.type.element_ty
     X = X + offset
     Mid = Mid + pid
     mask = offset < M
 
-    inp_dtype = X.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
+        ord = ord.to(tl.int64).to(tl.float64, bitcast=True)
     else:
         acc_dtype = tl.float32
     x = tl.load(X, mask=mask, other=0.0).to(acc_dtype)
@@ -335,16 +338,24 @@ def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
 @triton.jit(do_not_specialize=["ord"])
 def l1_norm_kernel_2(Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr):
     offset = tl.arange(0, BLOCK_MID)
+    inp_dtype = Mid.type.element_ty
     Mid = Mid + offset
     mask = offset < MID_SIZE
-    inp_dtype = Mid.type.element_ty
     if inp_dtype == tl.float64:
         acc_dtype = tl.float64
+        ord = ord.to(tl.int64).to(tl.float64, bitcast=True)
     else:
         acc_dtype = tl.float32
     mid = tl.load(Mid, mask=mask, other=0.0).to(acc_dtype)
     out = pow(tl.sum(mid), 1 / ord)
     tl.store(Out, out)
+
+
+def _norm_order_kernel_arg(ord, dtype):
+    # Triton passes Python floats as FP32. Carry FP64 orders as integer bits.
+    if dtype == torch.float64:
+        return struct.unpack("=q", struct.pack("=d", ord))[0]
+    return ord
 
 
 def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
@@ -384,8 +395,10 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                 l0_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
                 l0_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
             else:
-                l1_norm_kernel_1[(MID_SIZE,)](x, mid, ord, M, BLOCK_SIZE)
-                l1_norm_kernel_2[(1,)](mid, out, ord, MID_SIZE, BLOCK_MID)
+                input_order = _norm_order_kernel_arg(ord, x.dtype)
+                mid_order = _norm_order_kernel_arg(ord, mid.dtype)
+                l1_norm_kernel_1[(MID_SIZE,)](x, mid, input_order, M, BLOCK_SIZE)
+                l1_norm_kernel_2[(1,)](mid, out, mid_order, MID_SIZE, BLOCK_MID)
         else:
             shape = list(x.shape)
             dim = [d % x.ndim for d in dim]
@@ -406,7 +419,8 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
             elif ord == 0:
                 l0_norm_kernel[grid](x, out, M, N)
             else:
-                v_norm_kernel[grid](x, out, M, N, ord)
+                order = _norm_order_kernel_arg(ord, x.dtype)
+                v_norm_kernel[grid](x, out, M, N, order)
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out
