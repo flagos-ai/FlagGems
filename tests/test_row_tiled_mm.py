@@ -21,6 +21,13 @@ def reference(a, b):
     return out
 
 
+def assert_native_bits(actual, expected):
+    # In --ref cpu mode gems_assert_equal moves the result to the CPU.
+    utils.gems_assert_equal(
+        actual.view(torch.int16), utils.to_reference(expected.view(torch.int16))
+    )
+
+
 @pytest.mark.parametrize(
     "m,n,k,pad",
     [
@@ -38,16 +45,14 @@ def test_graph_matches_reference(m, n, k, pad):
     x.normal_()
     ref = reference(x, b)
     a = flag_gems.row_tiled_mm(x, b)
-    utils.gems_assert_equal(a.view(torch.int16), ref.view(torch.int16))
+    assert_native_bits(a, ref)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         out = flag_gems.row_tiled_mm(x, b)
     for _ in range(3):
         x.normal_()
         graph.replay()
-        utils.gems_assert_equal(
-            out.view(torch.int16), reference(x, b).view(torch.int16)
-        )
+        assert_native_bits(out, reference(x, b))
 
 
 def test_empty_and_rejection():
@@ -56,7 +61,7 @@ def test_empty_and_rejection():
         b = torch.empty((n, k), device="cuda", dtype=x.dtype).t()
         out = flag_gems.row_tiled_mm(x, b)
         assert out.shape == (m, n) and out.dtype == x.dtype
-        utils.gems_assert_equal(out, torch.zeros_like(out))
+        assert_native_bits(out, torch.zeros_like(out))
     x = torch.zeros((128, 64), dtype=torch.bfloat16, device="cuda")
     b = torch.zeros((32, 64), dtype=x.dtype, device=x.device).t()
     for bad in [0, -64, 63, 129]:
@@ -80,7 +85,7 @@ def test_stream_isolation():
             outputs.append(flag_gems.row_tiled_mm(x, b))
     torch.cuda.synchronize()
     for x, y in zip(refs, outputs):
-        utils.gems_assert_equal(x.view(torch.int16), y.view(torch.int16))
+        assert_native_bits(y, x)
 
 
 @pytest.mark.parametrize("rows_per_launch", [64, 128, 256, 512])
@@ -91,7 +96,7 @@ def test_dyadic_cpu_reference(rows_per_launch):
     a, b = x.cuda(), w.cuda().t()
     actual = flag_gems.row_tiled_mm(a, b, rows_per_launch=rows_per_launch)
     native = reference(a, b)
-    utils.gems_assert_equal(actual.view(torch.int16), native.view(torch.int16))
+    assert_native_bits(actual, native)
 
     # Dyadic products are multiples of 1/64. Use FP32 comparisons so
     # the library rtol (1.3e-6) cannot hide a BF16 neighbor at nonzero
@@ -106,10 +111,7 @@ def test_dyadic_cpu_reference(rows_per_launch):
 def test_shared_input_storage_and_one_column():
     x = torch.randn(192, 64, device="cuda", dtype=torch.bfloat16)
     for rhs in (x[64:128].t(), torch.randn(1, 64, device="cuda", dtype=x.dtype).t()):
-        utils.gems_assert_equal(
-            flag_gems.row_tiled_mm(x, rhs).view(torch.int16),
-            reference(x, rhs).view(torch.int16),
-        )
+        assert_native_bits(flag_gems.row_tiled_mm(x, rhs), reference(x, rhs))
 
 
 def test_column_selection_matches_cpu_exactly():
