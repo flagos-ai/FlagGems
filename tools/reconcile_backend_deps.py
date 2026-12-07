@@ -45,12 +45,12 @@ from __future__ import annotations
 
 import argparse
 import re
-import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
 
 import yaml
+from ci_pip_install import run_install
 
 ROOT = Path(__file__).resolve().parent.parent
 BACKENDS_YAML = ROOT / "src" / "flag_gems" / "backends.yaml"
@@ -251,7 +251,7 @@ def main() -> None:
         for extra in indexes[1:]:
             cmd += ["--extra-index-url", extra]
     log("Running: " + " ".join(cmd))
-    subprocess.run(cmd, check=True)
+    run_install(cmd)
 
 
 def _pip_supports_reinstall() -> bool:

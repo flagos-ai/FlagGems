@@ -214,13 +214,86 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           # Verify the compiler selected by the image. Its /opt side trees are
           # managed by `compiler` and must remain intact for later CI steps.
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
+      - name: Restore the XTDK LLVM linker
+        id: xtdk-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xtdk-llvm19/llvm-link
+          key: xtdk-llvm19-link-6b3606328bc4e511ba703ff23519579ca67dcd0aa3cb5983ef83c272baac505a
+      - name: Provide the XTDK LLVM linker for XPU Raw kernels
+        id: xtdk-linker
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          work=$(mktemp -d "${RUNNER_TEMP}/xpu-llvm19.XXXXXXXX")
+          # Importing Triton can print runtime diagnostics on stdout.
+          python3 - "$work/vendor-bin" <<'PY'
+          import sys
+          from pathlib import Path
+          from triton.backends.llvm19_toolchain import get_llvm19_bin_dir
+
+          Path(sys.argv[1]).write_text(str(get_llvm19_bin_dir("xpu")))
+          PY
+          vendor_bin=$(cat "$work/vendor-bin")
+          if [ ! -x "$vendor_bin/llc" ]; then
+            echo "::error::FlagTree XPU LLVM 19 llc is unavailable at $vendor_bin/llc"
+            exit 1
+          fi
+          if [ -x "$vendor_bin/llvm-link" ]; then
+            exit 0
+          fi
+          # XTDK's LLVM 19 linker understands the xpu_kernel calling convention.
+          # Extract and cache just that binary from the published toolchain.
+          linker="${RUNNER_TEMP}/xtdk-llvm19/llvm-link"
+          checksum="6b3606328bc4e511ba703ff23519579ca67dcd0aa3cb5983ef83c272baac505a"
+          if ! printf '%s  %s\n' "$checksum" "$linker" | sha256sum --status -c; then
+            mkdir -p "$(dirname "$linker")"
+            python3 - "$linker" <<'PY'
+          import sys
+          import tarfile
+          from pathlib import Path
+          from urllib.request import urlopen
+
+          url = (
+              "https://klx-sdk-release-public.su.bcebos.com/v1/triton/flaggems/"
+              "2025_4_season/llvm/20260304/XTDK-llvm19-ubuntu2004_x86_64.tar.gz"
+          )
+          with urlopen(url, timeout=60) as response, tarfile.open(fileobj=response, mode="r|gz", bufsize=1 << 20) as archive:
+              for member in archive:
+                  if member.name == "XTDK-llvm19-ubuntu2004_x86_64/bin/llvm-link":
+                      if not member.isfile() or member.size != 7_945_744:
+                          raise RuntimeError("Unexpected XTDK linker archive member")
+                      with archive.extractfile(member) as source:
+                          Path(sys.argv[1]).write_bytes(source.read())
+                      break
+              else:
+                  raise RuntimeError("LLVM linker is absent from the XTDK archive")
+          PY
+          fi
+          printf '%s  %s\n' "$checksum" "$linker" | sha256sum -c
+          chmod +x "$linker"
+          mkdir "$work/bin"
+          for tool in "$vendor_bin/"*; do
+            if [ "${tool##*/}" != llvm-link ]; then
+              ln -s "$tool" "$work/bin/"
+            fi
+          done
+          ln -s "$linker" "$work/bin/llvm-link"
+          "$work/bin/llvm-link" --version
+          echo "TRITON_LLVM19_BIN_DIR=$work/bin" >> "$GITHUB_ENV"
+          echo "cacheable=true" >> "$GITHUB_OUTPUT"
+      - name: Save the verified XTDK LLVM linker
+        if: steps.xtdk-linker.outputs.cacheable == 'true' && steps.xtdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ${{ runner.temp }}/xtdk-llvm19/llvm-link
+          key: xtdk-llvm19-link-6b3606328bc4e511ba703ff23519579ca67dcd0aa3cb5983ef83c272baac505a
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -282,11 +355,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -343,11 +416,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -422,11 +495,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -493,7 +566,7 @@ jobs:
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
-          pip install ".[test]"
+          python3 tools/ci_pip_install.py '.[test]'
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
       - name: Check GPU availability
@@ -582,11 +655,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}
@@ -649,11 +722,11 @@ jobs:
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
-          pip install --no-deps .
+          python3 tools/ci_pip_install.py --no-deps .
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
-          pip install .[test]
+          python3 tools/ci_pip_install.py '.[test]'
       - name: Check GPU availability
         if: ${{ inputs.gpu_check_script != '' }}
         shell: bash --login -e -o pipefail {0}

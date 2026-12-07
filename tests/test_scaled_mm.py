@@ -197,6 +197,10 @@ def _dtype_reason(dtype, device_key, output=False):
 
 
 def dtype_reason(dtype, output=False):
+    if flag_gems.vendor_name == "tsingmicro" and flag_gems.device == "txda":
+        # TX81 lacks native FP8 conversions. The packed software cases run
+        # through require_software_e4m3fn independently of this probe.
+        return f"TX81 has no native conversion for {dtype}"
     return _dtype_reason(dtype, _device_key(), output)
 
 
@@ -353,6 +357,143 @@ def test_scaled_mm_schema(case):
     torch.testing.assert_close(
         actual.cpu().float(), golden(args, kwargs).float(), rtol=tol, atol=tol
     )
+
+
+def require_software_e4m3fn():
+    from flag_gems.ops.scaled_mm_software import get_software_launcher
+
+    device = torch.device(flag_gems.device)
+    if (
+        device.type == "cpu"
+        or get_software_launcher(
+            torch.device(device.type, torch_device_fn.current_device())
+        )
+        is None
+    ):
+        pytest.skip("This device has no software E4M3FN kernel")
+
+
+def packed_e4m3fn_operands(m, n, k):
+    generator = torch.Generator().manual_seed(2026)
+    dtype = torch.float8_e4m3fn
+    a = (torch.randint(-12, 13, (m, k), generator=generator, dtype=torch.int16) / 8).to(
+        dtype
+    )
+    b = (torch.randint(-12, 13, (n, k), generator=generator, dtype=torch.int16) / 8).to(
+        dtype
+    )
+    # Copy bytes so the fixtures do not use a device FP8 cast.
+    a_device = a.view(torch.uint8).to(flag_gems.device).view(dtype)
+    b_device = b.view(torch.uint8).to(flag_gems.device).view(dtype).t()
+    return a, b.t(), a_device, b_device
+
+
+@pytest.mark.scaled_mm
+@pytest.mark.scaled_mm_out
+@pytest.mark.parametrize("m,n,k", [(1, 4096, 4096), (128, 4096, 4096), (17, 35, 129)])
+def test_scaled_mm_software_packed(m, n, k):
+    require_software_e4m3fn()
+    a, b, a_device, b_device = packed_e4m3fn_operands(m, n, k)
+    sa = torch.tensor([0.5], device=flag_gems.device)
+    sb = torch.tensor([0.0625], device=flag_gems.device)
+    if n == 35:
+        out = torch.empty((n, m), dtype=torch.bfloat16, device=flag_gems.device).t()
+    else:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=flag_gems.device)
+
+    ptr = out.data_ptr()
+    actual = flag_gems.scaled_mm_out(a_device, b_device, sa, sb, out=out)
+    expected = ((a.float() @ b.float()) * 0.03125).bfloat16()
+    assert a_device.element_size() == b_device.element_size() == 1
+    assert actual is out and actual.data_ptr() == ptr
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.scaled_mm_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "enflame", reason="GCU300 dense FP8 kernels"
+)
+@pytest.mark.parametrize("m,offset", [(1, 0), (1, 1), (128, 0)])
+def test_scaled_mm_enflame_dense_fp8_subnormals(m, offset):
+    require_software_e4m3fn()
+    n = k = 4096
+    dtype = torch.float8_e4m3fn
+    a_codes = (torch.arange(m) % 7 + 1).to(torch.uint8)
+    b_codes = (torch.arange(n) % 256).to(torch.uint8)
+    a_storage = torch.zeros(m * k + offset, dtype=torch.uint8)
+    b_storage = torch.zeros((n, k), dtype=torch.uint8)
+    a_storage[offset:].view(m, k)[:, 0] = a_codes
+    b_storage[:, 0] = b_codes
+
+    # Slice after the copy to exercise the unaligned packed-load fallback.
+    a = a_storage.to(flag_gems.device)[offset:].view(m, k).view(dtype)
+    b = b_storage.to(flag_gems.device).view(dtype).t()
+    sa = torch.tensor([0.5], device=flag_gems.device)
+    sb = torch.tensor([0.0625], device=flag_gems.device)
+    out = torch.empty((m, n), dtype=torch.bfloat16, device=flag_gems.device)
+    expected = (
+        (a_codes.view(dtype).float()[:, None] * b_codes.view(dtype).float()[None, :])
+        * 0.03125
+    ).bfloat16()
+
+    assert flag_gems.scaled_mm_out(a, b, sa, sb, out=out) is out
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.scaled_mm
+@pytest.mark.parametrize("rowwise", [False, True])
+def test_scaled_mm_software_bias(rowwise):
+    require_software_e4m3fn()
+    if rowwise and flag_gems.vendor_name not in ("hygon", "nvidia"):
+        pytest.skip("This software E4M3FN kernel implements tensorwise scaling")
+    a, b, a_device, b_device = packed_e4m3fn_operands(3, 35, 19)
+    sa = torch.tensor([[0.125], [0.25], [0.5]]) if rowwise else torch.tensor([0.125])
+    sb = torch.full((1, 35) if rowwise else (1,), 0.0625)
+    bias = (torch.arange(35) / 32).bfloat16()
+    actual = flag_gems.scaled_mm(
+        a_device,
+        b_device,
+        sa.to(flag_gems.device),
+        sb.to(flag_gems.device),
+        bias=bias.to(flag_gems.device),
+        out_dtype=torch.bfloat16,
+    )
+    expected = ((a.float() @ b.float()) * sa * sb + bias.float()).bfloat16()
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.scaled_mm
+def test_scaled_mm_software_fp8_saturation_and_ties():
+    require_software_e4m3fn()
+    dtype = torch.float8_e4m3fn
+    a = torch.ones((1, 2)).to(dtype)
+    b = torch.tensor(
+        [
+            [448.0, -448.0, 1.0, 1.125, float("nan")],
+            [448.0, -448.0, 0.0625, 0.0625, 0.0],
+        ]
+    ).to(dtype)
+    sa = sb = torch.ones(1, device=flag_gems.device)
+    actual = flag_gems.scaled_mm(
+        a.view(torch.uint8).to(flag_gems.device).view(dtype),
+        b.view(torch.uint8).to(flag_gems.device).view(dtype),
+        sa,
+        sb,
+    )
+    # Halfway values 1.0625 and 1.1875 round to the even E4M3FN codes.
+    expected = torch.tensor([[448.0, -448.0, 1.0, 1.25, float("nan")]])
+    actual_cpu = actual.view(torch.uint8).cpu().view(dtype).float()
+    torch.testing.assert_close(actual_cpu, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.scaled_mm
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_scaled_mm_software_empty_reduction(dtype):
+    require_software_e4m3fn()
+    _, _, a, b = packed_e4m3fn_operands(3, 35, 0)
+    scale = torch.tensor([float("nan")], device=flag_gems.device)
+    actual = flag_gems.scaled_mm(a, b, scale, scale, out_dtype=dtype)
+    torch.testing.assert_close(actual.cpu(), torch.zeros((3, 35), dtype=dtype))
 
 
 @pytest.mark.scaled_mm
@@ -566,6 +707,16 @@ def test_import_enumerates_all_cases_without_device_calls(modules):
     assert all(p.id == accuracy.case_id(p.values[0]) for p in accuracy.CASES)
 
 
+def test_tx81_native_fp8_capability_does_not_probe(modules):
+    modules.gems.vendor_name = "tsingmicro"
+    modules.gems.device = "txda"
+    dtype = modules.accuracy.torch.float8_e4m3fn
+    assert (
+        modules.accuracy.dtype_reason(dtype)
+        == f"TX81 has no native conversion for {dtype}"
+    )
+
+
 @pytest.mark.parametrize("dtype", ["float8_e4m3fnuz", "float8_e5m2fnuz"])
 @pytest.mark.parametrize("stage", ["input_conversion", "output_conversion"])
 def test_ascend_known_fnuz_conversion_is_unsupported(modules, dtype, stage):
@@ -719,7 +870,7 @@ markers =
 
 def test_unselected_tests_do_not_probe(pytester, monkeypatch):
     _pytest_environment(pytester, monkeypatch)
-    pytester.makepyfile("""
+    test_file = pytester.makepyfile("""
 import pytest
 from conftest import modules
 # Import and collect the real tests, with all device calls prohibited.
@@ -734,10 +885,11 @@ def test_unrelated():
         result = pytester.runpytest_subprocess("-q", "-m", "unrelated")
     diagnostics = result.stdout.str() + result.stderr.str()
     assert result.ret == pytest.ExitCode.OK, diagnostics
-    assert result.parseoutcomes() == {"passed": 1, "deselected": 1770}, diagnostics
+    outcomes = result.parseoutcomes()
+    deselected = outcomes.pop("deselected", 0)
+    assert outcomes == {"passed": 1} and deselected > 0, diagnostics
     with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
         collected = pytester.runpytest_subprocess("--collect-only", "-qq")
-    assert collected.ret == pytest.ExitCode.OK, (
-        collected.stdout.str() + collected.stderr.str()
-    )
-    assert "test_unselected_tests_do_not_probe.py: 1771" in collected.stdout.str()
+    diagnostics = collected.stdout.str() + collected.stderr.str()
+    assert collected.ret == pytest.ExitCode.OK, diagnostics
+    assert f"{test_file.name}: {deselected + 1}" in collected.stdout.lines, diagnostics
