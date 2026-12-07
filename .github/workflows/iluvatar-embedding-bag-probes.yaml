@@ -92,56 +92,80 @@ jobs:
           gpu=$(awk '/Available GPUs:/ {split($3,ids,","); print ids[1]}' evidence/devices.log)
           [[ "$gpu" =~ ^[0-9]+$ ]]
           echo "GPU=$gpu" >> "$GITHUB_ENV"
-      - name: Run cold accuracy, Core performance and forward-only control
+      - name: Profile checked MThreads launch variants on the base checkout
         run: |
           root="$PWD"
-          out="$root/evidence"
-          exec > >(tee "$out/run.log") 2>&1
+          exec > >(tee "$root/evidence/probe.log") 2>&1
+          cd "$root/baseline"
           export PATH="/flagos/bin:/usr/local/musa/bin:$PATH" MUSA_VISIBLE_DEVICES="$GPU"
-          failure=0
-          for run in candidate-1 baseline-1 candidate-2 candidate-3; do
-            tree="${run%-*}"
-            cd "$root/$tree"
-            export PYTHONPATH="$PWD/src:$root/compiler:/opt/flagtree"
-            export TRITON_CACHE_DIR="$root/cache/$run/triton" FLAGGEMS_CACHE_DIR="$root/cache/$run/gems"
-            export XDG_CACHE_HOME="$root/cache/$run/xdg"
-            mkdir -p "$out/$run"
-            mthreads-gmi | tee "$out/$run/device.log"
-            python3 - <<'PYTHON' | tee "$out/$run/identity.log"
-          import inspect, importlib.metadata as m, pathlib, platform, subprocess
-          import torch, torch_musa, triton, flag_gems, flagos_optest
-          print(subprocess.check_output(["git","rev-parse","HEAD"],text=True))
-          print(platform.python_version(),torch.__version__,triton.__version__,m.version("flagtree-mthreads"))
-          print(torch.musa.get_device_name(0), flag_gems.vendor_name, triton.__file__, flagos_optest.__file__)
-          print(flag_gems.__file__, inspect.getfile(flag_gems._embedding_bag), inspect.getfile(flag_gems._embedding_bag_forward_only))
-          assert pathlib.Path(flag_gems.__file__).resolve().is_relative_to(pathlib.Path.cwd()/"src")
-          assert "_mthreads" in inspect.getfile(flag_gems._embedding_bag)
-          assert "S5000" in torch.musa.get_device_name(0)
-          assert m.version("flagtree-mthreads") == "0.7.1.dev20261125"
+          export PYTHONPATH="$PWD/src:$root/compiler:/opt/flagtree"
+          export TRITON_CACHE_DIR="$root/cache/triton" FLAGGEMS_CACHE_DIR="$root/cache/gems"
+          timeout 1800 python3 -u - <<'PYTHON'
+          import inspect, json, subprocess
+          import torch, torch_musa, triton, flag_gems
+          from flag_gems.utils import libentry
+
+          entry = flag_gems._embedding_bag
+          mod = entry.__globals__
+          print(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True))
+          print(torch.musa.get_device_name(0), torch.__version__, triton.__file__, inspect.getfile(entry))
+          assert "_mthreads" in inspect.getfile(entry)
+          check = mod["_embedding_bag_check_flags"]
+          small_check = libentry()(check.jit_function)
+          def one_warp(error, count):
+              small_check[(1,)](error, count, min(1024, triton.next_power_of_2(count)), num_warps=1, debug=True)
+          def latency(fn):
+              return round(1000 * triton.testing.do_bench(fn, warmup=10, rep=30, return_mode="median"), 3)
+
+          errors = 0
+          torch.manual_seed(4571)
+          for b in (8, 32, 128, 256, 1024):
+              flags = torch.zeros(b, dtype=torch.int32, device="musa")
+              print("check_us", b, latency(lambda: mod["_check_error"](flags, b)), latency(lambda: one_warp(flags, b)))
+          for b, d, v, l in [(8,16,128,4),(32,64,1024,8),(128,128,4096,16),(128,512,4096,8),(256,256,4096,32),(1024,64,16384,64)]:
+              for dt in [torch.float16, torch.float32, torch.bfloat16]:
+                  for mode in [0, 2]:
+                      last = b in (32, 256) or d == 512
+                      args = (torch.randn(v,d,dtype=dt,device="musa"),
+                              torch.randint(v,(b*l,),device="musa"),
+                              torch.arange(0,b*l+int(last),l,device="musa"),
+                              False,mode,False,None,last,0)
+                      original = mod["_embedding_bag_impl"]
+                      def get_options(*a, **kw):
+                          return kw
+                      mod["_embedding_bag_impl"] = get_options
+                      opts = entry(*args)
+                      mod["_embedding_bag_impl"] = original
+                      ref = entry(*args)
+                      results = {"base": latency(lambda: entry(*args))}
+                      opts["_check_error"] = one_warp
+                      results["check"] = latency(lambda: original(*args, **opts))
+                      variants = []
+                      if l <= 8:
+                          variants = [(min(l,4),d,l,4),(l,d,l,4),(l,min(d,128),l,4)]
+                          if d >= 512:
+                              variants.append((8 if mode==2 else 2,1024,l,4))
+                      elif l == 32:
+                          variants = [(8,256,32,4),(8,128,32,4),(16,128,32,4)]
+                      elif l == 64:
+                          variants = [(16,64,64,4),(32,64,64,2),(64,64,64,4),(16,64,64,2)]
+                      else:
+                          variants = [(8,128,l,4),(16,128,l,4)]
+                      for config in dict.fromkeys(variants):
+                          opts["_kernel"] = mod["_LONG_BAG_KERNEL"] if l == 64 else mod["_KERNELS"][(mode == 2 and d >= 256,True)]
+                          opts["_block_config"] = config
+                          out = original(*args, **opts)
+                          for x,y in zip(out,ref):
+                              try:
+                                  torch.testing.assert_close(x,y,equal_nan=True)
+                              except AssertionError as err:
+                                  errors += 1
+                                  print("probe comparison", b, d, dt, mode, config, err)
+                          results[str(config)] = latency(lambda: original(*args, **opts))
+                      print("probe", b, d, dt, mode, json.dumps(results))
+
+          assert errors == 0, errors
           PYTHON
-            rc=0
-            flagos-optest --gpus "$GPU" --ops _embedding_bag --timeout 1800 \
-              --base-data "$root/optest/data/op_flaggems_perf_baseline.json" \
-              --dump-output --output-dir "$out/$run/core" || rc=$?
-            echo "$rc" > "$out/$run/driver.rc"
-            if ((rc)); then failure=$rc; fi
-            python3 - "$out/$run/core/summary.json" <<'PYTHON' || failure=$?
-          import json,sys
-          case=json.load(open(sys.argv[1]))["result"]["_embedding_bag"]
-          codes=[case[k]["exit_code"] for k in ("accuracy","performance")]
-          print("pytest return codes",codes)
-          sys.exit(next((v for v in codes if v),0))
-          PYTHON
-            if [[ "$run" == *-1 ]]; then
-              rc=0
-              timeout 1800 pytest benchmark/test_embedding_bag.py -m embedding_bag_forward_only \
-                --level core --record json --output "$out/$run/forward.json" \
-                > "$out/$run/forward.log" 2>&1 || rc=$?
-              echo "$rc" > "$out/$run/forward.rc"
-              if ((rc)); then failure=$rc; fi
-            fi
-          done
-          exit "$failure"
       - name: Extract first failure with the original logs
         if: always()
         run: |
