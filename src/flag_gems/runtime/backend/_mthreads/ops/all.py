@@ -209,11 +209,16 @@ def all_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 def all(inp):
     logger.debug("GEMS_MTHREADS ALL")
-    inp = contiguous_cast(inp)
     n_elements = inp.numel()
     dtype = torch.uint8 if inp.dtype == torch.uint8 else torch.bool
     if n_elements == 0:
         return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
+    # A full reduction is order-independent. Dense permutations contain
+    # exactly numel() consecutive values starting at the tensor's data pointer.
+    if not inp.is_contiguous() and not torch.ops.aten.is_non_overlapping_and_dense(
+        inp
+    ):  # allow-torch-compute (layout query)
+        inp = contiguous_cast(inp)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
     block_size = min(block_size * 2, 4096, triton.next_power_of_2(n_elements))
     mid_size = triton.cdiv(n_elements, block_size)

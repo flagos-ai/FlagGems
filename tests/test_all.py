@@ -550,3 +550,28 @@ def test_operator_contract_all_empty_axes_no_reduce_launch(
     actual = flag_gems.all_dims(cpu.to(flag_gems.device), dim=dim, keepdim=True)
     torch.testing.assert_close(actual.cpu(), torch.all(cpu, dim=dim, keepdim=True))
     assert not checked_launches
+
+
+@pytest.mark.all
+@pytest.mark.parametrize("dtype", [torch.float32, torch.uint8])
+@pytest.mark.parametrize("layout", ["dense_offset", "channels_last", "gapped"])
+@pytest.mark.parametrize("has_zero", [False, True])
+def test_all_global_layout_includes_only_logical_values(dtype, layout, has_zero):
+    def view(x):
+        if layout == "dense_offset":
+            return x[1:3].T
+        if layout == "channels_last":
+            return x.contiguous(memory_format=torch.channels_last)
+        return x[:, 1::2]
+
+    shape = (2, 3, 4, 5) if layout == "channels_last" else (4, 8)
+    cpu = torch.zeros(shape, dtype=dtype)
+    dev = cpu.to(flag_gems.device)
+    ref, actual = view(cpu), view(dev)
+    ref.fill_(1)
+    actual.fill_(1)
+    if has_zero:
+        index = (0,) * ref.ndim
+        ref[index] = 0
+        actual[index] = 0
+    torch.testing.assert_close(flag_gems.all(actual).cpu(), torch.all(ref))
