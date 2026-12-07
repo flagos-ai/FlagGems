@@ -2461,6 +2461,7 @@ _FULL_CONFIG = (
     ("slogdet", slogdet),
     ("slow_conv_dilated2d", slow_conv_dilated2d),
     ("slow_conv_dilated2d.out", slow_conv_dilated2d_out),
+    ("slow_conv_dilated2d_backward", slow_conv_dilated2d_backward),
     ("slow_conv_dilated3d", slow_conv_dilated3d),
     ("slow_conv_dilated3d.out", slow_conv_dilated3d_out),
     ("slow_conv_transpose2d", slow_conv_transpose2d),
