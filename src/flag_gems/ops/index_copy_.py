@@ -24,7 +24,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
-from flag_gems.utils.code_utils import IndentedBuffer
+from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +42,14 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
 
 def generate_index_copy_kernel(
     rank: int,
+    dim: int,
     kernel_name: str,
     code: IndentedBuffer,
 ) -> IndentedBuffer:
     # Decorators
     code.writeline("@libentry()")
-    code.writeline("@triton.jit")
+    non_specialize = ["N", "inp_shape_dim"] + [f"src_shape_{i}" for i in range(rank)]
+    code.writeline(f"@triton.jit(do_not_specialize={non_specialize})")
 
     # Signature
     code.writeline(f"def {kernel_name}(")
@@ -57,19 +59,17 @@ def generate_index_copy_kernel(
             code.writeline("src,")
             code.writeline("out,")
             code.writeline("N,")
-            code.writeline("inp_numel: tl.constexpr,")
-            code.writeline("inp_stride_dim: tl.constexpr,")
-            code.writeline("inp_shape_dim: tl.constexpr,")
-            code.writeline("src_shape_dim: tl.constexpr,")
-            code.writeline("delta: tl.constexpr,")
+            code.writeline("index_stride,")
+            code.writeline("inp_shape_dim,")
 
-            stride_args = ", ".join(
-                f"src_stride_{i}: tl.constexpr" for i in range(rank)
-            )
-            code.writeline(f"{stride_args}, # stride for src")
+            src_stride_args = ", ".join(f"src_stride_{i}" for i in range(rank))
+            code.writeline(f"{src_stride_args},  # stride for src")
 
-            shape_args = ", ".join(f"src_shape_{i}: tl.constexpr" for i in range(rank))
-            code.writeline(f"{shape_args}, # shape for src")
+            out_stride_args = ", ".join(f"out_stride_{i}" for i in range(rank))
+            code.writeline(f"{out_stride_args},  # stride for out")
+
+            shape_args = ", ".join(f"src_shape_{i}" for i in range(rank))
+            code.writeline(f"{shape_args},  # shape for src")
 
             code.writeline("BLOCK_SIZE: tl.constexpr,")
 
@@ -77,26 +77,26 @@ def generate_index_copy_kernel(
 
         # Kernel
         with code.indent():
-            code.writeline("pid = tl.program_id(axis=0)")
-            code.writeline("offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)")
+            code.writeline("pid = tl.program_id(axis=0).to(tl.int64)")
+            code.writeline(
+                "offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)"
+            )
             code.writeline("mask = offsets < N")
+            code.writeline("rem = offsets")
 
             for i in range(rank - 1, -1, -1):
-                code.writeline(f"src_offset{i} = offsets % src_shape_{i}")
-                code.writeline(f"offsets = offsets // src_shape_{i}")
+                code.writeline(f"coord_{i} = rem % src_shape_{i}")
+                code.writeline(f"rem = rem // src_shape_{i}")
             code.newline()
-            comp = [f"src_offset{i} * src_stride_{i}" for i in range(rank)]
-            code.writeline(f"src_offset = {' + '.join(comp)}")
 
-            code.writeline("pre_cal = inp_stride_dim * src_shape_dim")
+            src_comp = [f"coord_{i} * src_stride_{i}" for i in range(rank)]
+            code.writeline(f"src_offset = {' + '.join(src_comp)}")
 
-            # index copy
-            code.writeline("pre_idx = (src_offset // pre_cal).to(tl.int64)")
+            code.writeline(f"dim_idx = coord_{dim}")
             code.writeline(
-                "dim_idx = (src_offset % pre_cal // inp_stride_dim).to(tl.int64)"
-            )
-            code.writeline(
-                "src_dim_idx = tl.load(index + dim_idx, mask=mask, other=0).to(tl.int64)"
+                "src_dim_idx = tl.load("
+                "index + dim_idx * index_stride, mask=mask, other=0"
+                ").to(tl.int64)"
             )
             code.writeline(
                 "valid_index = (src_dim_idx >= 0) & (src_dim_idx < inp_shape_dim)"
@@ -106,16 +106,19 @@ def generate_index_copy_kernel(
                 '"index value out of bounds: 0 <= index < self.size(dim)")'
             )
 
-            code.writeline(
-                "input_idx = (src_offset + "
-                "(delta * pre_idx + src_dim_idx - dim_idx) * inp_stride_dim"
-                ").to(tl.int64)"
-            )
+            out_comp = [
+                (
+                    f"src_dim_idx * out_stride_{i}"
+                    if i == dim
+                    else f"coord_{i} * out_stride_{i}"
+                )
+                for i in range(rank)
+            ]
+            code.writeline(f"out_offset = {' + '.join(out_comp)}")
 
-            code.writeline("input_mask = (input_idx >= 0) & (input_idx < inp_numel)")
-            code.writeline("store_mask = mask & valid_index & input_mask")
+            code.writeline("store_mask = mask & valid_index")
             code.writeline("src_val = tl.load(src + src_offset, mask=mask, other=0)")
-            code.writeline("tl.store(out + input_idx, src_val, mask=store_mask)")
+            code.writeline("tl.store(out + out_offset, src_val, mask=store_mask)")
 
         code.newline()
         code.newline()
@@ -123,19 +126,14 @@ def generate_index_copy_kernel(
 
 
 def parameter_for_wrapper() -> str:
-    # out, index, src, dim, inp_stride_dim, src_shape_dim, delta, N, inp.numel()
-    parameters: List[str] = []
-    parameters.append("out")
-    parameters.append("index")
-    parameters.append("src")
-    parameters.append("dim")
-    parameters.append("inp_stride_dim")
-    parameters.append("inp_shape_dim")
-    parameters.append("src_shape_dim")
-    parameters.append("delta")
-    parameters.append("N")
-    parameters.append("inp_numel")
-
+    parameters: List[str] = [
+        "out",
+        "index",
+        "src",
+        "dim",
+        "inp_shape_dim",
+        "N",
+    ]
     return ", ".join(parameters)
 
 
@@ -151,7 +149,9 @@ def generate_destination_passing_wrapper(
 
     with code.indent():
         code.writeline("src_strides = list(src.stride())")
+        code.writeline("out_strides = list(out.stride())")
         code.writeline("src_shapes = list(src.shape)")
+        code.writeline("index_stride = index.stride(0) if index.ndim > 0 else 0")
 
         # Kernel launch
         code.writeline("if N <= 4096:")
@@ -166,11 +166,12 @@ def generate_destination_passing_wrapper(
         kernel_launch: str = f"{kernel_name}[grid]("
         code.writeline(kernel_launch)
         with code.indent():
-            code.writeline(
-                "index, src, out, N, inp_numel, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, "
-            )
+            code.writeline("index, src, out, N, index_stride, inp_shape_dim,")
             if rank > 0:
                 s = ", ".join(f"src_strides[{i}]" for i in range(rank))
+                code.writeline(f"{s},")
+
+                s = ", ".join(f"out_strides[{i}]" for i in range(rank))
                 code.writeline(f"{s},")
 
                 s = ", ".join(f"src_shapes[{i}]" for i in range(rank))
@@ -188,12 +189,12 @@ def generate_code(
     kernel_name: str,
     code: IndentedBuffer,
 ) -> IndentedBuffer:
-    # inputs: [out, index, src, dim, inp_stride_dim, inp_shape_dim, src_shape_dim, delta, N, inp.numel()]
-    shape = inputs[2].shape
-    rank = len(shape)
+    # inputs: [out, index, src, dim, inp_shape_dim, N]
+    rank = inputs[2].ndim
+    dim = inputs[3]
 
     code = generate_imports(code)
-    code = generate_index_copy_kernel(rank, kernel_name, code)
+    code = generate_index_copy_kernel(rank, dim, kernel_name, code)
     code = generate_destination_passing_wrapper(rank, wrapper_name, kernel_name, code)
     return code
 
@@ -201,7 +202,7 @@ def generate_code(
 class IndexCopyFunction:
     def __init__(self):
         self.pid = os.getpid()
-        self.overloads: Dict[int, Callable[..., Any]] = {}
+        self.overloads: Dict[Tuple[int, int], Callable[..., Any]] = {}
 
     def __call__(self, *args, **kwargs):
         key = self.arg_key(*args)
@@ -216,16 +217,16 @@ class IndexCopyFunction:
             code,
         )
 
-        file_name = f"index_copy_rank_{key}_pid_{self.pid}.py"
+        file_name = f"index_copy_rank_{key[0]}_dim_{key[1]}.py"
+        file_path = code_cache_dir() / file_name
 
         try:
-            with open(code_cache_dir() / file_name, "wt", encoding="utf-8") as f:
-                f.write(code.getvalue())
+            write_atomic(file_path, code.getvalue())
 
             # load
             spec = importlib.util.spec_from_file_location(
-                f"_gen_module_rank_{key}_pid_{self.pid}",
-                f.name,
+                f"_gen_module_rank_{key[0]}_dim_{key[1]}_pid_{self.pid}",
+                file_path,
             )
 
             m = importlib.util.module_from_spec(spec)
@@ -239,11 +240,10 @@ class IndexCopyFunction:
 
         return overload(*args, **kwargs)
 
-    def arg_key(self, *args) -> int:
-        # Cache per rank: shape and stride are passed to Triton as
-        # tl.constexpr, so Triton specializes the kernel on its own.
+    def arg_key(self, *args) -> Tuple[int, int]:
         src = args[2]
-        return src.ndim
+        dim = args[3]
+        return (src.ndim, dim)
 
 
 _index_copy_func = IndexCopyFunction()
@@ -303,10 +303,7 @@ def index_copy(inp, dim, index, src):
         (inp.size(i) == src.size(i)) or i == dim for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
 
-    inp_stride_dim = inp.stride(dim)
-    src_shape_dim = src.size(dim)
     inp_shape_dim = inp.size(dim)
-    delta = inp.size(dim) - src_shape_dim
     N = src.numel()
 
     with torch_device_fn.device(inp.device):
@@ -317,12 +314,8 @@ def index_copy(inp, dim, index, src):
                 index,
                 src,
                 dim,
-                inp_stride_dim,
                 inp_shape_dim,
-                src_shape_dim,
-                delta,
                 N,
-                inp.numel(),
             )
     return out
 
@@ -341,10 +334,7 @@ def index_copy_(inp, dim, index, src):
         (inp.size(i) == src.size(i)) or i == dim for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
 
-    inp_stride_dim = inp.stride(dim)
-    src_shape_dim = src.size(dim)
     inp_shape_dim = inp.size(dim)
-    delta = inp.size(dim) - src_shape_dim
     N = src.numel()
 
     if N > 0:
@@ -354,11 +344,7 @@ def index_copy_(inp, dim, index, src):
                 index,
                 src,
                 dim,
-                inp_stride_dim,
                 inp_shape_dim,
-                src_shape_dim,
-                delta,
                 N,
-                inp.numel(),
             )
     return inp
