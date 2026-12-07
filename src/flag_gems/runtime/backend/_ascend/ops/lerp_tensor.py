@@ -247,10 +247,14 @@ def lerp_tensor(input, end, weight, out=None):
 
     # General broadcast / non-contiguous path.
     if scalar_w:
-        bx, be = torch.broadcast_tensors(input, end)
+        bx, be = torch.broadcast_tensors(  # allow-torch-compute: metadata only
+            input, end
+        )
         bw = None
     else:
-        bx, be, bw = torch.broadcast_tensors(input, end, weight)
+        bx, be, bw = torch.broadcast_tensors(  # allow-torch-compute: metadata only
+            input, end, weight
+        )
     shape = bx.shape
     n = bx.numel()
     if out.shape != shape or out.dtype != dtype:
