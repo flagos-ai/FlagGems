@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -100,7 +101,10 @@ def avg_pool2d_forward_kernel(
     h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
     w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
 
-    sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+    acc_dtype = (
+        tl.float64 if input_ptr.type.element_ty == tl.float64 else tl.float32
+    )
+    sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=acc_dtype)
     count_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
 
     input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
@@ -114,17 +118,21 @@ def avg_pool2d_forward_kernel(
             input_offset = h_in * in_stride_h + w_in * in_stride_w
             current_val = tl.load(
                 input_base_ptr + input_offset, mask=in_mask, other=0.0
-            )
+            ).to(acc_dtype)
 
             sum_acc += tl.where(in_mask, current_val, 0.0)
             count_acc += in_mask.to(tl.int32)
 
     if divisor_override != 0:
-        divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32)
+        divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=acc_dtype)
     elif COUNT_INCLUDE_PAD:
-        divisor = tl.full((BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=tl.float32)
+        h_start = h_out_offsets[:, None] * stride_h - padding_h
+        w_start = w_out_offsets[None, :] * stride_w - padding_w
+        h_end = tl.minimum(h_start + kernel_h, in_h + padding_h)
+        w_end = tl.minimum(w_start + kernel_w, in_w + padding_w)
+        divisor = ((h_end - h_start) * (w_end - w_start)).to(acc_dtype)
     else:
-        divisor = count_acc.to(tl.float32)
+        divisor = count_acc.to(acc_dtype)
 
     output_vals = tl.where(divisor != 0, sum_acc / divisor, 0.0)
 
@@ -204,7 +212,10 @@ def avg_pool2d_backward_kernel(
     h_in_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
     w_in_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
 
-    grad_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+    acc_dtype = (
+        tl.float64 if grad_output_ptr.type.element_ty == tl.float64 else tl.float32
+    )
+    grad_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=acc_dtype)
 
     for kh_loop in range(kernel_h):
         for kw_loop in range(kernel_w):
@@ -223,11 +234,11 @@ def avg_pool2d_backward_kernel(
 
             if divisor_override != 0:
                 divisor = tl.full(
-                    (BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32
+                    (BLOCK_H, BLOCK_W), divisor_override, dtype=acc_dtype
                 )
             elif COUNT_INCLUDE_PAD:
                 divisor = tl.full(
-                    (BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=tl.float32
+                    (BLOCK_H, BLOCK_W), kernel_h * kernel_w, dtype=acc_dtype
                 )
             else:
                 h_start = h_out * stride_h - padding_h
@@ -244,14 +255,14 @@ def avg_pool2d_backward_kernel(
                             & (w_in_for_count < in_w)
                         )
                         count += is_valid.to(tl.int32)
-                divisor = count.to(tl.float32)
+                divisor = count.to(acc_dtype)
 
             divisor = tl.where(divisor == 0, 1.0, divisor)
 
             grad_out_ptr = (
                 grad_output_base_ptr + h_out * out_stride_h + w_out * out_stride_w
             )
-            grad_out_val = tl.load(grad_out_ptr, mask=out_mask, other=0.0)
+            grad_out_val = tl.load(grad_out_ptr, mask=out_mask, other=0.0).to(acc_dtype)
             grad_acc += tl.where(out_mask, grad_out_val / divisor, 0.0)
             # grad_to_add = grad_out_val.to(tl.float32) / divisor.to(tl.float32)
             # grad_acc += tl.where(out_mask, grad_to_add, 0.0)
@@ -272,6 +283,8 @@ def avg_pool2d_backward_kernel(
 def _parse_pool_params(kernel_size, stride, padding):
     if isinstance(kernel_size, int):
         kernel_h = kernel_w = kernel_size
+    elif len(kernel_size) == 1:
+        kernel_h = kernel_w = kernel_size[0]
     else:
         kernel_h, kernel_w = kernel_size
 
@@ -279,11 +292,15 @@ def _parse_pool_params(kernel_size, stride, padding):
         stride_h, stride_w = kernel_h, kernel_w
     elif isinstance(stride, int):
         stride_h = stride_w = stride
+    elif len(stride) == 1:
+        stride_h = stride_w = stride[0]
     else:
         stride_h, stride_w = stride
 
     if isinstance(padding, int):
         padding_h = padding_w = padding
+    elif len(padding) == 1:
+        padding_h = padding_w = padding[0]
     else:
         padding_h, padding_w = padding
 
@@ -313,6 +330,14 @@ def avg_pool2d(
     if divisor_override is not None and divisor_override == 0:
         raise ValueError("divisor_override cannot be zero")
 
+    if input.ndim not in (3, 4):
+        raise RuntimeError(
+            f"non-empty 3D or 4D (batch mode) tensor expected for input, got {input.ndim}D"
+        )
+    is_3d = input.ndim == 3
+    if is_3d:
+        input = input.unsqueeze(0)
+
     input = input.contiguous()
 
     kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w = _parse_pool_params(
@@ -334,38 +359,39 @@ def avg_pool2d(
     )
 
     if output.numel() == 0:
-        return output
+        return output.squeeze(0) if is_3d else output
 
     grid = lambda meta: (
         in_n * in_c,
         triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(out_w, meta["BLOCK_W"]),
     )
 
-    avg_pool2d_forward_kernel[grid](
-        input,
-        output,
-        input.stride(0),
-        input.stride(1),
-        input.stride(2),
-        input.stride(3),
-        in_c,
-        in_h,
-        in_w,
-        out_h,
-        out_w,
-        kernel_h,
-        kernel_w,
-        stride_h,
-        stride_w,
-        padding_h,
-        padding_w,
-        dilation_h,
-        dilation_w,
-        COUNT_INCLUDE_PAD=count_include_pad,
-        divisor_override=divisor_override if divisor_override is not None else 0.0,
-    )
+    with torch_device_fn.device(input.device):
+        avg_pool2d_forward_kernel[grid](
+            input,
+            output,
+            input.stride(0),
+            input.stride(1),
+            input.stride(2),
+            input.stride(3),
+            in_c,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            padding_h,
+            padding_w,
+            dilation_h,
+            dilation_w,
+            COUNT_INCLUDE_PAD=count_include_pad,
+            divisor_override=divisor_override if divisor_override is not None else 0.0,
+        )
 
-    return output
+    return output.squeeze(0) if is_3d else output
 
 
 def avg_pool2d_backward(
@@ -383,6 +409,15 @@ def avg_pool2d_backward(
     if divisor_override is not None and divisor_override == 0:
         raise ValueError("divisor_override cannot be zero")
 
+    if input.ndim not in (3, 4):
+        raise RuntimeError(
+            f"non-empty 3D or 4D (batch mode) tensor expected for input, got {input.ndim}D"
+        )
+    is_3d = input.ndim == 3
+    if is_3d:
+        input = input.unsqueeze(0)
+        grad_output = grad_output.unsqueeze(0)
+
     grad_output = grad_output.contiguous()
 
     kernel_h, kernel_w, stride_h, stride_w, padding_h, padding_w = _parse_pool_params(
@@ -393,42 +428,47 @@ def avg_pool2d_backward(
     in_n, in_c, in_h, in_w = input.shape
     out_h, out_w = grad_output.shape[2], grad_output.shape[3]
 
-    grad_input = torch.zeros_like(input, dtype=torch.float32)
+    grad_input = torch.zeros_like(
+        input, dtype=torch.float64 if input.dtype == torch.float64 else torch.float32
+    )
 
     if grad_output.numel() == 0:
-        return grad_input.to(grad_output.dtype)
+        res = grad_input.to(grad_output.dtype)
+        return res.squeeze(0) if is_3d else res
 
     grid = lambda meta: (
         in_n * in_c,
         triton.cdiv(in_h, meta["BLOCK_H"]) * triton.cdiv(in_w, meta["BLOCK_W"]),
     )
 
-    avg_pool2d_backward_kernel[grid](
-        grad_output,
-        grad_input,
-        in_c,
-        in_h,
-        in_w,
-        out_h,
-        out_w,
-        grad_input.stride(0),
-        grad_input.stride(1),
-        grad_input.stride(2),
-        grad_input.stride(3),
-        grad_output.stride(0),
-        grad_output.stride(1),
-        grad_output.stride(2),
-        grad_output.stride(3),
-        kernel_h,
-        kernel_w,
-        stride_h,
-        stride_w,
-        padding_h,
-        padding_w,
-        dilation_h,
-        dilation_w,
-        COUNT_INCLUDE_PAD=count_include_pad,
-        divisor_override=divisor_override if divisor_override is not None else 0.0,
-    )
+    with torch_device_fn.device(input.device):
+        avg_pool2d_backward_kernel[grid](
+            grad_output,
+            grad_input,
+            in_c,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            grad_input.stride(0),
+            grad_input.stride(1),
+            grad_input.stride(2),
+            grad_input.stride(3),
+            grad_output.stride(0),
+            grad_output.stride(1),
+            grad_output.stride(2),
+            grad_output.stride(3),
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            padding_h,
+            padding_w,
+            dilation_h,
+            dilation_w,
+            COUNT_INCLUDE_PAD=count_include_pad,
+            divisor_override=divisor_override if divisor_override is not None else 0.0,
+        )
 
-    return grad_input.to(grad_output.dtype)
+    res = grad_input.to(grad_output.dtype)
+    return res.squeeze(0) if is_3d else res

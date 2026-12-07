@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.limits import get_dtype_min
 
@@ -233,10 +234,12 @@ def max_pool2d_backward_kernel(
 
 def _parse_pool_params(kernel_size, stride, padding, dilation):
     def _parse_param(param, name, default=None):
-        if param is None:
+        if param is None or (isinstance(param, (list, tuple)) and not param):
             return default
         if isinstance(param, int):
             return param, param
+        if isinstance(param, (list, tuple)) and len(param) == 1:
+            return param[0], param[0]
         if isinstance(param, (list, tuple)) and len(param) == 2:
             return param
         raise ValueError(f"Invalid {name}: {param}")
@@ -280,6 +283,14 @@ def max_pool2d_with_indices(
     ceil_mode=False,
 ):
     logger.debug("GEMS MAX_POOL2D_WITH_INDICES_FORWARD")
+    if input.ndim not in (3, 4):
+        raise RuntimeError(
+            f"non-empty 3D or 4D (batch mode) tensor expected for input, got {input.ndim}D"
+        )
+    is_3d = input.ndim == 3
+    if is_3d:
+        input = input.unsqueeze(0)
+
     input = input.contiguous()
 
     params = _parse_pool_params(kernel_size, stride, padding, dilation)
@@ -310,6 +321,8 @@ def max_pool2d_with_indices(
     )
 
     if output.numel() == 0:
+        if is_3d:
+            return output.squeeze(0), indices.squeeze(0)
         return output, indices
 
     grid = lambda meta: (
@@ -317,29 +330,32 @@ def max_pool2d_with_indices(
         triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(out_w, meta["BLOCK_W"]),
     )
 
-    max_pool2d_forward_kernel[grid](
-        input,
-        output,
-        indices,
-        input.stride(0),
-        input.stride(1),
-        input.stride(2),
-        input.stride(3),
-        in_c,
-        in_h,
-        in_w,
-        out_h,
-        out_w,
-        kernel_h,
-        kernel_w,
-        stride_h,
-        stride_w,
-        padding_h,
-        padding_w,
-        dilation_h,
-        dilation_w,
-    )
+    with torch_device_fn.device(input.device):
+        max_pool2d_forward_kernel[grid](
+            input,
+            output,
+            indices,
+            input.stride(0),
+            input.stride(1),
+            input.stride(2),
+            input.stride(3),
+            in_c,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            padding_h,
+            padding_w,
+            dilation_h,
+            dilation_w,
+        )
 
+    if is_3d:
+        return output.squeeze(0), indices.squeeze(0)
     return output, indices
 
 
@@ -354,6 +370,16 @@ def max_pool2d_backward(
     ceil_mode,
 ):
     logger.debug("GEMS MAX_POOL2D_BACKWARD")
+    if input.ndim not in (3, 4):
+        raise RuntimeError(
+            f"non-empty 3D or 4D (batch mode) tensor expected for input, got {input.ndim}D"
+        )
+    is_3d = input.ndim == 3
+    if is_3d:
+        input = input.unsqueeze(0)
+        grad_output = grad_output.unsqueeze(0)
+        indices = indices.unsqueeze(0)
+
     grad_output = grad_output.contiguous()
     indices = indices.contiguous()
 
@@ -375,7 +401,8 @@ def max_pool2d_backward(
     grad_input = torch.zeros_like(input, dtype=torch.float32)
 
     if grad_input.numel() == 0:
-        return grad_input.to(grad_output.dtype)
+        res = grad_input.to(grad_output.dtype)
+        return res.squeeze(0) if is_3d else res
 
     grid = lambda meta: (
         in_n * in_c,
@@ -386,28 +413,30 @@ def max_pool2d_backward(
     out_stride_h = out_w
     out_stride_w = 1
 
-    max_pool2d_backward_kernel[grid](
-        grad_output,
-        indices,
-        grad_input,
-        in_h,
-        in_w,
-        out_h,
-        out_w,
-        out_stride_nc,
-        out_stride_h,
-        out_stride_w,
-        kernel_h,
-        kernel_w,
-        stride_h,
-        stride_w,
-        padding_h,
-        padding_w,
-        dilation_h,
-        dilation_w,
-    )
+    with torch_device_fn.device(input.device):
+        max_pool2d_backward_kernel[grid](
+            grad_output,
+            indices,
+            grad_input,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            out_stride_nc,
+            out_stride_h,
+            out_stride_w,
+            kernel_h,
+            kernel_w,
+            stride_h,
+            stride_w,
+            padding_h,
+            padding_w,
+            dilation_h,
+            dilation_w,
+        )
 
-    return grad_input.to(grad_output.dtype)
+    res = grad_input.to(grad_output.dtype)
+    return res.squeeze(0) if is_3d else res
 
 
 def max_pool2d_with_indices_backward(
