@@ -101,19 +101,21 @@ def main(mode):
             "75060c2937388369c27131f63d8fca915f4b5475bf258d9b0217519d95fae835"
         )
         exports = importlib.import_module("_iluvatar.ops")
+        bridge = importlib.import_module("_iluvatar.ops._fused_adamw_")
         for name, aten in (
             ("_fused_adamw_", "_fused_adamw_"),
             ("_fused_adamw__tensor_lr", "_fused_adamw_.tensor_lr"),
         ):
             fn = getattr(flag_gems, name)
-            assert name in exports.__all__
+            assert name in exports.__all__ and name in bridge.__all__
+            assert getattr(bridge, name) is fn
             assert fn is getattr(exports, name) is getattr(entry, name)
             assert fn is not getattr(op, name)
             assert any(
                 row[0] == aten and row[1] is fn for row in flag_gems._FULL_CONFIG
             )
             print("IX registered", aten, fn.__module__, fn.__name__)
-        for module in (entry, exports):
+        for module in (entry, exports, bridge):
             path = Path(module.__file__).resolve()
             with path.open("rb") as f:
                 print("IX source", path, hashlib.file_digest(f, "sha256").hexdigest())
