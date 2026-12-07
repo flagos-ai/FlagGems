@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import faulthandler
 import inspect
 import json
 import os
@@ -9,11 +10,7 @@ import sys
 import time
 from importlib import metadata
 from pathlib import Path
-
-import torch
-import triton
-
-import flag_gems as fg
+from threading import Thread
 
 OP = "scaled_dot_product_cudnn_attention_backward"
 TEST = "tests/test_flash_attention_backward.py"
@@ -23,6 +20,16 @@ OUT = Path(os.environ["OUT"])
 
 
 def verify():
+    faulthandler.dump_traceback_later(90, repeat=True)
+    print("Importing torch and triton", flush=True)
+    import torch
+    import triton
+
+    print(torch.__version__, triton.__file__, flush=True)
+    print("Importing flag_gems", flush=True)
+    import flag_gems as fg
+
+    print("Imported", fg.__file__, "checking device and registration", flush=True)
     env = dict(
         sha=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         device=torch.cuda.get_device_name(0),
@@ -48,16 +55,31 @@ def verify():
     )
 
 
+def stream(pipe, path, console):
+    with path.open("w") as saved:
+        for line in pipe:
+            saved.write(line)
+            saved.flush()
+            print(line, end="", file=console, flush=True)
+
+
 def run(name, args, seconds):
     folder = OUT / name
     folder.mkdir(exist_ok=True)
     result = folder / "result.json"
     cmd = [
         "timeout",
+        "-k",
+        "30s",
         str(seconds),
         sys.executable,
+        "-u",
+        "-X",
+        "faulthandler",
         "-m",
         "pytest",
+        "-o",
+        "faulthandler_timeout=180",
         "-sv",
         "--tb=long",
         "--maxfail=0",
@@ -72,14 +94,33 @@ def run(name, args, seconds):
     for key in ("TRITON_CACHE_DIR", "FLAGGEMS_CACHE_DIR", "TORCH_EXTENSIONS_DIR"):
         env[key] = str(Path(env["RUNNER_TEMP"]) / env["GITHUB_RUN_ID"] / name / key)
     start = time.monotonic()
-    with (folder / "stdout").open("w") as out, (folder / "stderr").open("w") as err:
-        rc = subprocess.run(cmd, stdout=out, stderr=err, env=env).returncode
+    with subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        env=env,
+    ) as proc:
+        readers = [
+            Thread(target=stream, args=(proc.stdout, folder / "stdout", sys.stdout)),
+            Thread(target=stream, args=(proc.stderr, folder / "stderr", sys.stderr)),
+        ]
+        for th in readers:
+            th.start()
+        while True:
+            try:
+                rc = proc.wait(timeout=60)
+                break
+            except subprocess.TimeoutExpired:
+                print(
+                    name, "elapsed seconds", int(time.monotonic() - start), flush=True
+                )
+        for th in readers:
+            th.join()
     summary = dict(rc=rc, seconds=time.monotonic() - start, command=cmd)
     print(summary)
     (folder / "status.json").write_text(json.dumps(summary, indent=2))
-    for f in ("stdout", "stderr"):
-        lines = (folder / f).read_text(errors="replace").splitlines()
-        print("\n".join(lines[-12:]))
     if rc:
         sys.exit(rc)
     data = json.loads(result.read_text())
@@ -96,12 +137,15 @@ def run(name, args, seconds):
 
 
 if __name__ == "__main__":
-    verify()
-    if sys.argv[1] == "operator":
-        run("repro", [CASE], 1800)
-        run("operator", [TEST, "-m", OP], 1800)
-        run("core", [BENCH, "-m", OP, "--level", "core"], 1800)
+    stage = sys.argv[1]
+    if stage == "verify":
+        verify()
     else:
-        assert sys.argv[1] == "files"
-        run("full", [TEST], 3600)
-        run("full-core", [BENCH, "--level", "core"], 3600)
+        args, seconds = {
+            "repro": ([CASE], 1800),
+            "operator": ([TEST, "-m", OP], 1800),
+            "core": ([BENCH, "-m", OP, "--level", "core"], 1800),
+            "full": ([TEST], 3600),
+            "full-core": ([BENCH, "--level", "core"], 3600),
+        }[stage]
+        run(stage, args, seconds)

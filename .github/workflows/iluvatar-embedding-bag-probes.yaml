@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 180
     concurrency:
       group: ix-cudnn-bwd-${{ github.event.pull_request.number }}
-      cancel-in-progress: false
+      cancel-in-progress: true
     container:
       image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864 -e FLAGTREE_VERSION=0.7.0+iluvatar3.6
@@ -78,16 +78,40 @@ jobs:
           BACKEND=iluvatar-corex450 VIRTUAL_ENV="${VIRTUAL_ENV:-}" python3 tools/enforce_pinned_compiler.py iluvatar-corex450
           pip install '.[test]'
           bash tools/gpu_check_iluvatar.sh
-      - name: Reproduce the failed dV case and run only cuDNN backward
+      - name: Verify the IX device and imported backward route
         working-directory: candidate
         run: |
           export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
-          python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" operator
-      - name: Run both full backward files after the operator passes
+          exec > >(tee "$OUT/verify.stdout") 2> >(tee "$OUT/verify.stderr" >&2)
+          rc=0
+          timeout -k 20s 360s python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" verify || rc=$?
+          echo "$rc" > "$OUT/verify.rc"
+          exit "$rc"
+      - name: Replay the original FP16 causal dV case
         working-directory: candidate
         run: |
           export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
-          python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" files
+          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" repro
+      - name: Check only cuDNN backward accuracy
+        working-directory: candidate
+        run: |
+          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
+          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" operator
+      - name: Measure only cuDNN backward core
+        working-directory: candidate
+        run: |
+          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
+          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" core
+      - name: Check the full backward test file
+        working-directory: candidate
+        run: |
+          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
+          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" full
+      - name: Measure the full backward benchmark file
+        working-directory: candidate
+        run: |
+          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
+          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" full-core
       - name: Preserve results and failures
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
