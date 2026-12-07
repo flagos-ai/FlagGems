@@ -182,6 +182,7 @@ def foreach_norm_backward_kernel(
     ORD: tl.constexpr,
     IS_INF: tl.constexpr,
     IS_NEGINF: tl.constexpr,
+    TIE_COUNT,
     BLOCK: tl.constexpr,
 ):
     """One launch per ``(device, dtype)`` group.
@@ -224,11 +225,14 @@ def foreach_norm_backward_kernel(
         # mask = |x| == norm | isnan(|x|); grad / mask.sum() * mask, then * sgn(x).
         # The shim's isnan has no fp16 overload, so the magnitude is tested in
         # fp32 (an exact widening: fp16 nan casts to fp32 nan).
+        # TIE_COUNT is the global tie count over the whole tensor, computed
+        # by a separate count pass (see _inf_tie_count_kernel); the grid is
+        # one program per tile, so counting within a tile would miss ties
+        # living in other tiles.
         ax = tl.abs(x)
         axf = ax.to(tl.float32)
         m = (ax == norm_val) | tl_extra_shim.isnan(axf)
-        msum = tl.sum(m.to(tl.float32), axis=0)
-        g_over = tl.where(m, g / msum, 0.0)
+        g_over = tl.where(m, g / TIE_COUNT, 0.0)
         sgn = tl.where(x > 0, 1.0, tl.where(x < 0, -1.0, 0.0))
         out = g_over * sgn
     elif ORD == 1.0:
@@ -312,6 +316,49 @@ def foreach_norm_backward_kernel(
             out = (self_scaled * scale_v).to(DT)
 
     tl.store(out_ptr + idx, out.to(DT), mask=mask)
+
+
+@triton.jit
+def _inf_tie_count_kernel(
+    meta_ptr,
+    count_ptr,
+    NT: tl.constexpr,
+    DT: tl.constexpr,
+    N_TILES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Per-tile tie counts for ``ord = +-inf``.
+
+    For every ``BLOCK``-element tile of every tensor in the group, writes
+    the number of elements whose magnitude equals the tensor's norm,
+    plus the number of NaN entries, and accumulates the same count into
+    one global slot (the last entry of ``count_ptr``).  That global total
+    is the tie count the gradient must be divided by: the main kernel
+    grid is one program per tile, so it cannot count ties living in
+    other tiles.
+    """
+    t = tl.program_id(0)
+    offset = tl.program_id(1) * BLOCK
+
+    self_raw = tl.load(meta_ptr + NT + t)
+    norm_raw = tl.load(meta_ptr + 3 * NT + t)
+    n_elements = tl.load(meta_ptr + 4 * NT + t)
+
+    self_ptr = self_raw.to(tl.pointer_type(DT))
+    norm_ptr = norm_raw.to(tl.pointer_type(DT))
+
+    idx = offset + tl.arange(0, BLOCK)
+    mask = idx < n_elements
+
+    norm_val = tl.load(norm_ptr)
+    x = tl.load(self_ptr + idx, mask=mask, other=0.0)
+
+    ax = tl.abs(x)
+    axf = ax.to(tl.float32)
+    m = mask & ((ax == norm_val) | tl_extra_shim.isnan(axf))
+    cnt = tl.sum(m.to(tl.int32), axis=0)
+    tl.store(count_ptr + t * N_TILES + tl.program_id(1), cnt)
+    tl.atomic_add(count_ptr + NT * N_TILES, cnt)
 
 
 @triton.jit
@@ -513,6 +560,32 @@ def foreach_norm_backward(
         is_inf = math.isinf(ord_f) and ord_f > 0
         is_neginf = math.isinf(ord_f) and ord_f < 0
 
+        tie_counts = None
+        if is_inf or is_neginf:
+            # The gradient for ord=+-inf divides by the number of tied
+            # extrema over the *whole* tensor.  The main grid is one
+            # program per tile, so compute the global count in a
+            # separate pass and feed it in.
+            n_tiles = triton.cdiv(max_numel, block)
+            tie_counts = torch.zeros(
+                (nt * n_tiles + 1,), dtype=torch.int32, device=device
+            )
+            with torch_device_fn.device(device):
+                _inf_tie_count_kernel[(nt, n_tiles)](
+                    meta,
+                    tie_counts,
+                    nt,
+                    kernel_dt,
+                    n_tiles,
+                    block,
+                    num_warps=_NUM_WARPS,
+                )
+            tie_count = int(tie_counts[-1].item())
+            if tie_count <= 0:
+                tie_count = 1
+            if tie_count <= 0:
+                tie_count = 1
+
         with torch_device_fn.device(device):
             foreach_norm_backward_kernel[grid](
                 meta,
@@ -525,6 +598,7 @@ def foreach_norm_backward(
                 ord_f,
                 is_inf,
                 is_neginf,
+                tie_count if (is_inf or is_neginf) else 0,
                 block,
                 num_warps=_NUM_WARPS,
             )

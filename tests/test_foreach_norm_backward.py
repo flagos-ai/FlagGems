@@ -125,6 +125,35 @@ def test_foreach_norm_backward_inf_tie(dtype):
 
 
 @pytest.mark.foreach_norm_backward
+@pytest.mark.parametrize("ord_", [float("inf"), float("-inf")])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_foreach_norm_backward_inf_tie_large(dtype, ord_):
+    """Ties living in different tiles of a multi-tile tensor.
+
+    The tie count must be global over the whole tensor, not per tile: with the
+    launch grid one program per BLOCK-sized tile, a tile-local count would give
+    every tied position ``grad / (ties in its own tile)`` instead of
+    ``grad / (total ties)``.  The two tied elements below sit in tile 1 and
+    tile 3 (BLOCK = 1024), so a per-tile bug yields grad instead of grad / 2.
+    """
+    n = 4096
+    fill = 5.0 if ord_ == float("-inf") else 1.0
+    x = torch.full((n,), fill, dtype=dtype, device=flag_gems.device)
+    tie_val = 2.0 if ord_ == float("-inf") else 4.0
+    x[1500] = -tie_val
+    x[3500] = tie_val
+    grad = torch.full((), 2.0, dtype=dtype, device=flag_gems.device)
+
+    ref_grad = _reference_grads(x, ord_, grad)
+    res_grad = flag_gems.foreach_norm_backward([grad], [x], ord_)[0]
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+    # The gradient is zero away from the ties and grad / 2 * sgn(x) at them.
+    assert res_grad[1500].item() == pytest.approx(-1.0, abs=1e-3)
+    assert res_grad[3500].item() == pytest.approx(1.0, abs=1e-3)
+    assert (res_grad == 0).sum().item() == n - 2
+
+
+@pytest.mark.foreach_norm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_norm_backward_nan(dtype):
     """A nan entry: the ord-2 gradient propagates it; ord-1 keeps sgn = 0."""
