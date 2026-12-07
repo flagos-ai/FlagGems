@@ -28,15 +28,11 @@ jobs:
       github.repository == 'flagos-ai/FlagGems' &&
       github.head_ref == 'ci/flash-attention-backward-1207' &&
       github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [iluvatar-bi-v150-0, v150-flaggems-weekly]
-    name: IX cuDNN backward / ${{ matrix.runner }} / CoreX 4.5
-    runs-on: ${{ matrix.runner }}
+    name: IX backward regression / BI-V150 OAM / CoreX 4.5
+    runs-on: v150-flaggems-weekly
     timeout-minutes: 180
     concurrency:
-      group: ix-cudnn-bwd-${{ github.event.pull_request.number }}-${{ matrix.runner }}
+      group: ix-cudnn-bwd-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     container:
       image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0
@@ -45,7 +41,7 @@ jobs:
       run:
         shell: bash --login -eo pipefail {0}
     env:
-      CANDIDATE: f8cea16828bf89718caa70cf17e4b02487391da1
+      CANDIDATE: 27894d0fc7758531910422f655db5e6a5ca3bd3a
       OUT: ${{ github.workspace }}/results
       PYTHONUNBUFFERED: "1"
     steps:
@@ -89,21 +85,16 @@ jobs:
           timeout -k 20s 360s python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" verify || rc=$?
           echo "$rc" > "$OUT/verify.rc"
           exit "$rc"
-      - name: Replay the original FP16 causal dV case
+      - name: Replay IX efficient SDPA dQ, dK and dV failures
         working-directory: candidate
         run: |
           export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
           python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" repro
-      - name: Check only cuDNN backward accuracy
+      - name: Check only efficient SDPA backward accuracy
         working-directory: candidate
         run: |
           export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
           python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" operator
-      - name: Measure only cuDNN backward core
-        working-directory: candidate
-        run: |
-          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
-          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" core
       - name: Check the full backward test file
         working-directory: candidate
         run: |
@@ -118,6 +109,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: ix-cudnn-backward-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ix-backward-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/
           if-no-files-found: error

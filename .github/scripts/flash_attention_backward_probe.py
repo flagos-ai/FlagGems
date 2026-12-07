@@ -12,41 +12,14 @@ from importlib import metadata
 from pathlib import Path
 from threading import Thread
 
-OP = "scaled_dot_product_cudnn_attention_backward"
+OP = "scaled_dot_product_efficient_attention_backward"
 TEST = "tests/test_flash_attention_backward.py"
 BENCH = "benchmark/test_flash_attention_backward.py"
-CASE = f"{TEST}::test_{OP}[dtype0-False-False-True-64-2-4-512-512]"
+CASES = [
+    f"{TEST}::test_{OP}[dtype0-grad_input_mask{mask}-False-{causal}-64-2-4-512-512]"
+    for mask, causal in [(0, True), (3, False), (4, False)]
+]
 OUT = Path(os.environ["OUT"])
-
-
-HELPER = Path("src/flag_gems/runtime/backend/_iluvatar/ops/cholesky_solve_helper.py")
-
-
-def isolate_import_probe():
-    # The checkout is disposable. Keep the exact one-line exception auditable
-    # and require every tracked test, benchmark and attention file to match HEAD.
-    subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True)
-    marker = "\n_install_fp64_mm_compat()\n"
-    source = HELPER.read_text()
-    assert source.count(marker) == 1 and source.endswith(marker)
-    HELPER.write_text(source.removesuffix(marker) + "\n")
-    patch = subprocess.check_output(["git", "diff", "HEAD", "--", str(HELPER)])
-    (OUT / "diagnostic-only.patch").write_bytes(patch)
-    print(patch.decode(), flush=True)
-
-
-def check_checkout():
-    assert (
-        subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        == os.environ["CANDIDATE"]
-    )
-    assert subprocess.check_output(
-        ["git", "diff", "--name-only", "HEAD"], text=True
-    ).splitlines() == [str(HELPER)]
-    assert (
-        subprocess.check_output(["git", "diff", "HEAD"])
-        == (OUT / "diagnostic-only.patch").read_bytes()
-    )
 
 
 def verify():
@@ -70,7 +43,9 @@ def verify():
         torch_runtime=torch.__version__,
         vendor=fg.vendor_name,
         module=fg.__file__,
-        route=inspect.getfile(getattr(fg, OP)),
+        route=inspect.getfile(fg.flash_attention_backward),
+        cudnn=inspect.getfile(fg.scaled_dot_product_cudnn_attention_backward),
+        efficient=inspect.getfile(getattr(fg, OP)),
         python=sys.version,
     )
     print(json.dumps(env))
@@ -79,6 +54,8 @@ def verify():
     assert env["vendor"] == "iluvatar" and "BI-V150" in env["device"]
     assert env["flagtree"] == "0.7.0+iluvatar3.6" and "corex.4.5" in env["torch"]
     pkg = Path.cwd() / "src/flag_gems"
+    assert env["route"] == env["cudnn"]
+    assert Path(env["efficient"]).resolve() == pkg / "ops/flash_attention_backward.py"
     assert Path(fg.__file__).resolve() == pkg / "__init__.py"
     assert (
         Path(env["route"]).resolve()
@@ -157,29 +134,26 @@ def run(name, args, seconds):
         sys.exit(rc)
     data = json.loads(result.read_text())
     if name in ("repro", "operator", "full"):
-        assert data[CASE]["result"] == "passed"
+        assert all(data[key]["result"] == "passed" for key in CASES)
         if name == "operator":
-            assert len(data) == 192 and all(
+            assert len(data) == 480 and all(
                 k.startswith(f"{TEST}::test_{OP}[") for k in data
             )
         if name == "full":
             assert len(data) == 952
     else:
-        assert data[OP]["details"]
+        assert data["flash_attention_backward"]["details"]
 
 
 if __name__ == "__main__":
     stage = sys.argv[1]
-    if stage == "verify":
-        isolate_import_probe()
-    check_checkout()
+    subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True)
     if stage == "verify":
         verify()
     else:
         args, seconds = {
-            "repro": ([CASE], 480),
+            "repro": (CASES, 480),
             "operator": ([TEST, "-m", OP], 1800),
-            "core": ([BENCH, "-m", OP, "--level", "core"], 1800),
             "full": ([TEST], 3600),
             "full-core": ([BENCH, "--level", "core"], 3600),
         }[stage]
