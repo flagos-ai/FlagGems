@@ -363,3 +363,45 @@ def test_bmm_preserves_backend_keyword_arguments(with_out):
     if with_out:
         assert actual is out
     torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.bmm
+@pytest.mark.parametrize("with_out", [False, True])
+def test_mthreads_bmm_large_batch_routes_to_flattened_fma(monkeypatch, with_out):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("Moore Threads SQMMA grid limits are specific to this backend")
+
+    import importlib
+
+    entry = flag_gems.bmm_out if with_out else flag_gems.bmm
+    backend = importlib.import_module(inspect.unwrap(entry).__module__)
+    assert backend.__name__.endswith("_mthreads.ops.bmm")
+    batch, m, n, k = 65_537, 128, 16, 16
+    a = torch.ones((batch, m, k), dtype=torch.float16, device=flag_gems.device)
+    b = torch.ones((batch, k, n), dtype=a.dtype, device=a.device)
+    assert backend.is_sqmma_compatible(a[:65_535], b[:65_535], n, k)
+    assert not backend.is_sqmma_compatible(a, b, n, k)
+
+    calls = []
+    original = backend.bmm_fma
+
+    def record_fma(*args, **kwargs):
+        calls.append("fma")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "bmm_fma", record_fma)
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["bmm", "bmm_out"])
+        if with_out:
+            out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
+            result = torch.ops.aten.bmm.out(a, b, out=out)
+            assert result is out
+        else:
+            result = torch.ops.aten.bmm.default(a, b)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+    assert calls == ["fma"]
+    assert torch.all(result == k).item()

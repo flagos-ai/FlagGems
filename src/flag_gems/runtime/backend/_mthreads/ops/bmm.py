@@ -126,9 +126,15 @@ def is_supported_sqmma_layout(tensor):
     )
 
 
+# Both SQMMA launchers place the batch on a 16-bit grid axis. The FMA
+# launcher flattens batch and tile indices onto grid axis 0.
+_SQMMA_MAX_BATCH = 65_535
+
+
 def is_sqmma_compatible(a, b, N, K):
     return (
-        a.dtype == b.dtype
+        a.shape[0] <= _SQMMA_MAX_BATCH
+        and a.dtype == b.dtype
         and a.dtype in (torch.float16, torch.bfloat16)
         and is_supported_sqmma_layout(a)
         and is_supported_sqmma_layout(b)
@@ -165,7 +171,7 @@ def bmm_kernel(
     gridx = tl.cdiv(M, TILE_M)
     gridy = tl.cdiv(N, TILE_N)
     flat_pid = ext.program_id(0)
-    pid_b = flat_pid // (gridx * gridy)
+    pid_b = (flat_pid // (gridx * gridy)).to(tl.int64)
     tile_pid = flat_pid % (gridx * gridy)
     A += pid_b * M * K
     B += pid_b * K * N
