@@ -570,3 +570,36 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.scatter_reduce
+@pytest.mark.scatter_reduce_backward
+@pytest.mark.parametrize("reduce", ["sum", "mean", "amax", "amin"])
+@pytest.mark.parametrize("include_self", [False, True])
+@pytest.mark.parametrize("dtype", [*utils.FLOAT_DTYPES, torch.float64])
+@pytest.mark.parametrize("strided", [False, True])
+def test_scatter_reduce_large_source_statistics(reduce, include_self, dtype, strided):
+    x = torch.randint(-2, 3, (2, 257), device=flag_gems.device).to(dtype)
+    src = torch.randint(-2, 3, (2, 1025), device=flag_gems.device).to(dtype)
+    index = torch.randint(0, 257, src.shape, device=flag_gems.device)
+    if strided:
+        xx = torch.empty((2, 257, 2), dtype=dtype, device=x.device)
+        ss = torch.empty((2, 1025, 2), dtype=dtype, device=x.device)
+        xx[..., 1], ss[..., 1] = x, src
+        x, src = xx[..., 1], ss[..., 1]
+    x.requires_grad_(True)
+    src.requires_grad_(True)
+    rx, rs = utils.to_reference(x.detach().clone()).requires_grad_(
+        True
+    ), utils.to_reference(src.detach().clone()).requires_grad_(True)
+    actual = flag_gems.scatter_reduce(
+        x, 1, index, src, reduce, include_self=include_self
+    )
+    expected = torch.scatter_reduce(
+        rx, 1, utils.to_reference(index), rs, reduce, include_self=include_self
+    )
+    g = torch.randn_like(x)
+    ag = torch.autograd.grad(actual, (x, src), g)
+    rg = torch.autograd.grad(expected, (rx, rs), utils.to_reference(g))
+    for a, b in zip(ag, rg):
+        utils.gems_assert_close(a, b, dtype)

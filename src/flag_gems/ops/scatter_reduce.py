@@ -289,6 +289,100 @@ def reduce_src(
     tl.store(DS + i, result, live)
 
 
+@triton.jit
+def _zero_scatter_counts(C, N: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    tl.store(C + i, 0, i < 2 * N)
+
+
+@triton.jit
+def _scatter_counts(
+    I,
+    S,
+    R,
+    C,
+    N: tl.constexpr,
+    NX: tl.constexpr,
+    SHAPE: tl.constexpr,
+    IS: tl.constexpr,
+    SS: tl.constexpr,
+    XSHAPE: tl.constexpr,
+    RS: tl.constexpr,
+    DIM: tl.constexpr,
+    EXTREMA: tl.constexpr,
+    B: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    live = i < N
+    index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
+    coords = ()
+    rem = i
+    for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+        coords = (rem % SHAPE[d],) + coords
+        rem = rem // SHAPE[d]
+    target = tl.full((B,), 0, tl.int64)
+    result_address = tl.full((B,), 0, tl.int64)
+    for d in tl.static_range(len(SHAPE)):
+        c = index if d == DIM else coords[d]
+        target = target * XSHAPE[d] + c
+        result_address += c * RS[d]
+    valid = live & (index >= 0) & (index < XSHAPE[DIM])
+    tl.atomic_add(C + target, 1, valid, sem="relaxed")
+    if EXTREMA:
+        value = tl.load(S + offset(i, SHAPE, SS), valid, other=0)
+        result = tl.load(R + result_address, valid, other=0)
+        tl.atomic_add(
+            C + NX + target, (value == result).to(tl.int32), valid, sem="relaxed"
+        )
+
+
+@triton.jit
+def _finish_scatter_counts(
+    G,
+    X,
+    R,
+    C,
+    DX,
+    A,
+    N: tl.constexpr,
+    SHAPE: tl.constexpr,
+    GS: tl.constexpr,
+    XS: tl.constexpr,
+    RS: tl.constexpr,
+    REDUCE: tl.constexpr,
+    INCLUDE: tl.constexpr,
+    B: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    live = i < N
+    dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    g = tl.load(G + offset(i, SHAPE, GS), live, other=0).to(dtype)
+    count = tl.load(C + i, live, other=0)
+    if REDUCE == "sum":
+        distributed = g
+        dx = g
+    elif REDUCE == "mean":
+        distributed = (
+            (g / tl.maximum(count + INCLUDE, 1)).to(X.dtype.element_ty).to(dtype)
+        )
+        dx = distributed
+    else:
+        x = tl.load(X + offset(i, SHAPE, XS), live, other=0).to(dtype)
+        result = tl.load(R + offset(i, SHAPE, RS), live, other=0).to(dtype)
+        winners = tl.load(C + N + i, live, other=0)
+        # ATen includes self in tie counts even when include_self=False.
+        distributed = (
+            (g / (winners + (x == result).to(tl.int32)))
+            .to(X.dtype.element_ty)
+            .to(dtype)
+        )
+        dx = ((x == result).to(dtype) * distributed).to(X.dtype.element_ty).to(dtype)
+    if not INCLUDE:
+        dx = tl.where(count > 0, 0, dx)
+    tl.store(DX + i, dx, live)
+    tl.store(A + i, distributed, live)
+
+
 def scatter_reduction(grad, self, dim, index, src, reduce, include_self, result):
     if reduce not in ("sum", "mean", "prod", "amax", "amin"):
         raise ValueError("unsupported scatter reducer")
@@ -307,7 +401,51 @@ def scatter_reduction(grad, self, dim, index, src, reduce, include_self, result)
         dtype=torch.float32 if wide else self.dtype,
         device=self.device,
     )
-    if self.numel():
+    # Large source dimensions previously rescanned the entire slice for each
+    # destination. Integer atomic statistics make non-product reducers linear
+    # in src.numel() + self.numel(), with no floating-point atomic rounding.
+    # Keep the existing small-shape and product/zero-handling implementation.
+    linear_stats = reduce != "prod" and src.shape[dim] >= 256
+    if self.numel() and linear_stats:
+        counts = torch.empty((2, self.numel()), dtype=torch.int32, device=self.device)
+        _zero_scatter_counts[triton.cdiv(2 * self.numel(), 256),](
+            counts, self.numel(), 256
+        )
+        if src.numel():
+            _scatter_counts[triton.cdiv(src.numel(), 256),](
+                index,
+                src,
+                result,
+                counts,
+                src.numel(),
+                self.numel(),
+                tuple(src.shape),
+                index.stride(),
+                src.stride(),
+                tuple(self.shape),
+                result.stride(),
+                dim,
+                reduce in ("amax", "amin"),
+                256,
+            )
+        _finish_scatter_counts[triton.cdiv(self.numel(), 256),](
+            grad,
+            self,
+            result,
+            counts,
+            dx,
+            aux,
+            self.numel(),
+            tuple(self.shape),
+            grad.stride(),
+            self.stride(),
+            result.stride(),
+            reduce,
+            include_self,
+            256,
+            enable_fp_fusion=False,
+        )
+    elif self.numel():
         reduce_stats[self.numel(),](
             grad,
             self,
@@ -399,14 +537,69 @@ def _overwrite_rows(
     base = 0 if SHARED else row * IS0
     indices = tl.load(I + base + k * IS1, k < K, other=D).to(tl.int64)
     indices = tl.where(indices < 0, indices + D, indices)
-    touched = (
-        tl.sum(((d[:, None] == indices[None, :]) & (k[None, :] < K)).to(tl.int32), 1)
-        != 0
-    )
+    # A row histogram computes touched destinations in O(K + D), avoiding
+    # the former D-by-K comparison matrix. Integer counts preserve duplicates.
+    touched = tl.histogram(indices.to(tl.int32), BD, mask=k < K) > 0
     g = tl.load(G + row * GS0 + d, d < D, other=0)
     v = tl.load(G + row * GS0 + indices, k < K, other=0)
     tl.store(DX + row * D + d, tl.where(touched, 0, g), d < D)
     tl.store(DV + row * K + k, v, k < K)
+
+
+@triton.jit
+def _reduce_small_rows(
+    G,
+    X,
+    I,
+    S,
+    R,
+    DX,
+    DS,
+    D: tl.constexpr,
+    K: tl.constexpr,
+    XS0: tl.constexpr,
+    XS1: tl.constexpr,
+    IS0: tl.constexpr,
+    IS1: tl.constexpr,
+    SS0: tl.constexpr,
+    SS1: tl.constexpr,
+    RS0: tl.constexpr,
+    RS1: tl.constexpr,
+    REDUCE: tl.constexpr,
+    INCLUDE: tl.constexpr,
+    BD: tl.constexpr,
+    BK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    d = tl.arange(0, BD)
+    k = tl.arange(0, BK)
+    idx = tl.load(I + row * IS0 + k * IS1, k < K, other=0).to(tl.int32)
+    count = tl.histogram(idx, BD, mask=k < K)
+    dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    g = tl.load(G + row * D + d, d < D, other=0).to(dtype)
+    x = tl.load(X + row * XS0 + d * XS1, d < D, other=0).to(dtype)
+    result = tl.load(R + row * RS0 + d * RS1, d < D, other=0).to(dtype)
+    src = tl.load(S + row * SS0 + k * SS1, k < K, other=0).to(dtype)
+    if REDUCE == "mean":
+        distributed = (
+            (g / tl.maximum(count + INCLUDE, 1)).to(X.dtype.element_ty).to(dtype)
+        )
+        dx = distributed
+        ds = tl.gather(distributed, idx, 0)
+    else:
+        result_src = tl.gather(result, idx, 0)
+        winners = tl.histogram(idx, BD, mask=(k < K) & (src == result_src))
+        distributed = (
+            (g / (winners + (x == result).to(tl.int32)))
+            .to(X.dtype.element_ty)
+            .to(dtype)
+        )
+        dx = ((x == result).to(dtype) * distributed).to(X.dtype.element_ty).to(dtype)
+        ds = (src == result_src).to(dtype) * tl.gather(distributed, idx, 0)
+    if not INCLUDE:
+        dx = tl.where(count > 0, 0, dx)
+    tl.store(DX + row * D + d, dx, d < D)
+    tl.store(DS + row * K + k, ds, k < K)
 
 
 def prepare_index(inputs, p, tensors):
@@ -480,6 +673,46 @@ def prepare_index(inputs, p, tensors):
                     launch(grad, saved[slot], dv)
                 return (grad, dv)
 
+    elif p["reduce"] in ("mean", "amax", "amin"):
+        index, src, result = p["index"], inputs[1], p["result"]
+        dim = p["dim"] % x.ndim
+        if (
+            x.ndim != 2
+            or dim != 1
+            or src.shape != index.shape
+            or index.shape[0] != shape[0]
+            or not 0 < shape[1] <= 256
+            or not 0 < index.shape[1] <= 128
+        ):
+            return None
+        d, k = shape[1], index.shape[1]
+        ishape = tuple(index.shape)
+        xslot, sslot, islot, rslot = (slots[id(t)] for t in (x, src, index, result))
+        constants = (
+            d,
+            k,
+            *x.stride(),
+            *index.stride(),
+            *src.stride(),
+            *result.stride(),
+            p["reduce"],
+            p["include_self"],
+            triton.next_power_of_2(d),
+            triton.next_power_of_2(k),
+        )
+        launch = Launch(
+            _reduce_small_rows, shape[0], constants, {"enable_fp_fusion": False}
+        )
+
+        def backward(saved, grad):
+            dx = torch.empty(shape, dtype=dtype, device=device)
+            ds = torch.empty(ishape, dtype=dtype, device=device)
+            if n:
+                launch(
+                    grad, saved[xslot], saved[islot], saved[sslot], saved[rslot], dx, ds
+                )
+            return dx, ds
+
     else:
         return None
 
@@ -524,7 +757,7 @@ class IndexBackwardFunction(torch.autograd.Function):
         extras = dict(p)
         extras["result"] = result
         ctx.packed = _pack(extras, tensors)
-        ctx.prepared = prepare_index(inputs, p, tensors)
+        ctx.prepared = prepare_index(inputs, extras, tensors)
         ctx.save_for_backward(*tensors)
         return result
 
