@@ -397,3 +397,38 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.pixel_unshuffle
+@pytest.mark.pixel_unshuffle_backward
+@pytest.mark.parametrize("factor", [1, 3])
+@pytest.mark.parametrize("strided", [False, True])
+def test_pixel_unshuffle_factor_layout_keyword_and_vjp(factor, strided):
+    x = torch.randn((2, 3, 4, 6, 12), device=flag_gems.device)
+    if strided:
+        x = x.transpose(0, 1)
+    x.requires_grad_(True)
+    ref = utils.to_reference(x.detach().clone()).requires_grad_(True)
+    actual = flag_gems.pixel_unshuffle(x, factor, layout=None)
+    expected = torch.pixel_unshuffle(ref, factor)
+    grad = torch.randn_like(actual)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(
+        torch.autograd.grad(actual, x, grad)[0],
+        torch.autograd.grad(expected, ref, utils.to_reference(grad))[0],
+    )
+
+
+@pytest.mark.pixel_unshuffle
+@pytest.mark.pixel_unshuffle_backward
+@pytest.mark.parametrize("factor", [1, 3])
+def test_pixel_unshuffle_out_keeps_validation(factor):
+    x = torch.randn((2, 3, 6, 12), device=flag_gems.device)
+    expected = torch.pixel_unshuffle(utils.to_reference(x), factor)
+    out = torch.empty(expected.shape, dtype=x.dtype, device=x.device)
+    result = flag_gems.pixel_unshuffle_out(x, factor, out)
+    assert result is out
+    utils.gems_assert_equal(out, expected)
+    bad = torch.empty((1,), dtype=x.dtype, device=x.device)
+    with pytest.raises((AssertionError, RuntimeError)):
+        flag_gems.pixel_unshuffle_out(x, factor, bad)

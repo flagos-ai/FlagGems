@@ -52,7 +52,12 @@ def _permute(
     XC: tl.constexpr = False,
     OC: tl.constexpr = False,
 ):
-    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    # Dense logical coordinates fit in int32 for ordinary tensors; retain
+    # int64 before multiplication for genuinely large (>2^31) inputs.
+    if SIZE <= 2**31 - B:
+        i = tl.program_id(0) * B + tl.arange(0, B)
+    else:
+        i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     if BACKWARD:
         w = i % W
         h = i // W % H
@@ -229,8 +234,14 @@ def _launch_pixel_unshuffle_kernel(
         )
 
 
-def pixel_unshuffle(input, downscale_factor=2):
-    return PixelUnshuffle.apply(input, int(downscale_factor))
+def pixel_unshuffle(input, downscale_factor=2, *, layout=None):
+    # Compatibility keyword retained from the original forward API; it was
+    # advisory/unused, so it must not change the permutation or tensor layout.
+    factor = int(downscale_factor)
+    if torch.is_grad_enabled() and input.requires_grad:
+        return PixelUnshuffle.apply(input, factor)
+    out = torch.empty(_shape(input, factor), dtype=input.dtype, device=input.device)
+    return launch(input, out, input.shape, factor)
 
 
 def pixel_unshuffle_out(input, downscale_factor, out):
