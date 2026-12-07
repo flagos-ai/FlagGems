@@ -221,7 +221,9 @@ def test_bmm_w8a8_fp8(batch, M, N, K):
     ref_out = torch.bmm(A_dequant, B_dequant).to(torch.bfloat16)
     res_out = flag_gems.bmm_w8a8_fp8(A_fp8, B_fp8, A_scale, B_scale)
 
-    utils.gems_assert_close(res_out, ref_out, torch.bfloat16, reduce_dim=K)
+    utils.gems_assert_close(
+        res_out, utils.to_reference(ref_out), torch.bfloat16, reduce_dim=K
+    )
 
 
 EMPTY_BMM_SHAPES = [
@@ -409,4 +411,6 @@ def test_bmm_w8a8_fp8_channel_cooperative(batch, m, n, k):
             for idx in range(batch)
         ]
     )
-    utils.gems_assert_close(actual, ref, torch.bfloat16, reduce_dim=k)
+    utils.gems_assert_close(
+        actual, utils.to_reference(ref), torch.bfloat16, reduce_dim=k
+    )
