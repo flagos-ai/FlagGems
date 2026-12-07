@@ -36,7 +36,7 @@ need are collected here so each module stays a short, readable description of
 
 ``describe(args, kwargs)``
     Render a call into the ``config.inputs`` structure that
-    ``benchmark/baseline.py`` matches against. Keeping the writer and the
+    ``benchmark/consts.py`` matches against. Keeping the writer and the
     reader of that structure in agreement is the whole point of recording it:
     an ops-baseline record is only usable through ``--base-data`` when its
     description of the inputs matches the live benchmark case exactly.
@@ -63,8 +63,8 @@ INT_DTYPES = (
 
 # The device a baseline is collected on. A ``device=`` argument is recorded as
 # this name even when the tensors themselves are built on ``meta`` for a
-# description-only pass: benchmark/baseline.py maps a recorded "cuda" onto the
-# benchmark's chosen accelerator (npu, mlu, ...), and matches nothing else.
+# description-only pass: the benchmark matcher compares shapes, dtypes and
+# scalars, never the collection device name.
 COLLECTION_DEVICE = "cuda"
 
 
@@ -265,11 +265,10 @@ def _describe_value(value):
 
 
 def describe(args, kwargs):
-    """The ``config.inputs`` payload read by ``benchmark/baseline.py``.
+    """The ``config.inputs`` payload read by the benchmark baseline matcher.
 
-    Mirrors ``benchmark.baseline.describe_call``. Tensors are reduced to
-    shape/dtype/stride/requires_grad and scalars are kept by value and type,
-    which is exactly what the matcher compares.
+    Tensors are reduced to shape/dtype/stride/requires_grad and scalars are kept
+    by value and type, which is exactly what the matcher compares.
     """
     return {"args": _describe_value(list(args)), "kwargs": _describe_value(kwargs)}
 
