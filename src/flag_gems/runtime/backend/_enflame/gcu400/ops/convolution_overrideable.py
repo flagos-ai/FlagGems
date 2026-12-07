@@ -78,11 +78,10 @@ _MIN_DOT_DIM = 16
 #   (32,64,64,64)x32k5:    5.16  -> 0.98 ms
 # ---------------------------------------------------------------------------
 
-# Output rows folded into one program: amortizes the per-tap weight slab over
-# ROWS dots (weight traffic and CTA count /ROWS).
-_ROWS_PER_CTA = 4
+# Output rows folded into the dot N axis per program (see the kernel body).
 _CONV_NUM_WARPS = 1
 _CONV_NUM_STAGES = 2
+_TARGET_DOT_N = 1024
 
 
 def _select_forward_config(out_width, out_c_per_group, weight_c):
@@ -91,6 +90,18 @@ def _select_forward_config(out_width, out_c_per_group, weight_c):
     block_co = min(64, max(_MIN_DOT_DIM, triton.next_power_of_2(out_c_per_group)))
     block_ci = min(64, max(_MIN_DOT_DIM, triton.next_power_of_2(weight_c)))
     return block_wo, block_ci, block_co
+
+
+def _pick_rows(block_wo, block_ci, block_co, out_height):
+    """Rows folded into the dot N axis; bounded by _TARGET_DOT_N for the DSM
+    budget and must divide out_height so a row-block never spans two images."""
+    if block_ci < 32 or block_co < 32:
+        return 1
+    max_rows = max(1, _TARGET_DOT_N // block_wo)
+    rows = 1
+    while rows * 2 <= max_rows and out_height % (rows * 2) == 0:
+        rows *= 2
+    return rows
 
 
 @libentry()
@@ -152,212 +163,105 @@ def _conv2d_forward_kernel(
     co = pid_cob * BLOCK_CO + tl.arange(0, BLOCK_CO)
     co_ok = co < out_per_group_c
 
-    # ROWS output rows per program; tail programs clamp the row index (GCU
-    # touches the address of masked lanes) and mask the stores.
+    # Row-block tiling: ROWS consecutive output rows of the same image are folded
+    # into the dot N axis (host guarantees out_height % ROWS == 0), so one tap
+    # issues one wide dot instead of ROWS narrow dots.
     row0 = pid_row * ROWS
-    row_ok0 = row0 < rows_total
-    row_ok1 = (row0 + 1) < rows_total
-    row_ok2 = (row0 + 2) < rows_total
-    row_ok3 = (row0 + 3) < rows_total
-    row_c0 = tl.minimum(row0, rows_total - 1)
-    row_c1 = tl.minimum(row0 + 1, rows_total - 1)
-    row_c2 = tl.minimum(row0 + 2, rows_total - 1)
-    row_c3 = tl.minimum(row0 + 3, rows_total - 1)
-    n0 = row_c0 // out_height
-    ho0 = row_c0 % out_height
-    n1 = row_c1 // out_height
-    ho1 = row_c1 % out_height
-    n2 = row_c2 // out_height
-    ho2 = row_c2 % out_height
-    n3 = row_c3 // out_height
-    ho3 = row_c3 % out_height
+    n = row0 // out_height
+    ho0 = row0 % out_height
+    r_off = tl.arange(0, ROWS)
+    x_row_stride = input_height_stride * stride_height
 
-    x_row_base0 = (
+    x_base = (
         input_pointer
-        + input_n_stride * n0
+        + input_n_stride * n
         + input_c_stride * pid_group * weight_c
-        + input_height_stride * stride_height * ho0
-        + m_stride_sw * wo0
-    )
-    x_row_base1 = (
-        input_pointer
-        + input_n_stride * n1
-        + input_c_stride * pid_group * weight_c
-        + input_height_stride * stride_height * ho1
-        + m_stride_sw * wo0
-    )
-    x_row_base2 = (
-        input_pointer
-        + input_n_stride * n2
-        + input_c_stride * pid_group * weight_c
-        + input_height_stride * stride_height * ho2
-        + m_stride_sw * wo0
-    )
-    x_row_base3 = (
-        input_pointer
-        + input_n_stride * n3
-        + input_c_stride * pid_group * weight_c
-        + input_height_stride * stride_height * ho3
+        + x_row_stride * ho0
         + m_stride_sw * wo0
     )
     w_base = weight_pointer + weight_co_stride * (pid_group * out_per_group_c)
 
     CI_COUNT: tl.constexpr = (weight_c + BLOCK_CI - 1) // BLOCK_CI
-    # The input is spatially zero-padded by the host, so every tap is in
-    # bounds: the X loads carry at most a tail mask.  (A mask with interior
-    # false lanes -- e.g. width-boundary taps on an unpadded tensor -- drops
-    # the tile to per-element predicated loads on this backend, and so does
-    # any non mul/add op such as clamp/div/mod in the offset expression.)
-    accum0 = tl.zeros((BLOCK_CO, BLOCK_WO), dtype=tl.float32)
-    accum1 = tl.zeros((BLOCK_CO, BLOCK_WO), dtype=tl.float32)
-    accum2 = tl.zeros((BLOCK_CO, BLOCK_WO), dtype=tl.float32)
-    accum3 = tl.zeros((BLOCK_CO, BLOCK_WO), dtype=tl.float32)
+    c_vec0 = tl.arange(0, BLOCK_CI)
+    N_OUT: tl.constexpr = ROWS * BLOCK_WO
+    accum = tl.zeros((BLOCK_CO, N_OUT), dtype=tl.float32)
     for h in tl.static_range(weight_height):
-        x_h0 = x_row_base0 + input_height_stride * (
-            h * dilation_height - padding_height
-        )
-        x_h1 = x_row_base1 + input_height_stride * (
-            h * dilation_height - padding_height
-        )
-        x_h2 = x_row_base2 + input_height_stride * (
-            h * dilation_height - padding_height
-        )
-        x_h3 = x_row_base3 + input_height_stride * (
-            h * dilation_height - padding_height
-        )
         for w in tl.static_range(weight_width):
             t = h * weight_width + w
-            x_w0 = x_h0 + input_width_stride * (w * dilation_width - padding_width)
-            x_w1 = x_h1 + input_width_stride * (w * dilation_width - padding_width)
-            x_w2 = x_h2 + input_width_stride * (w * dilation_width - padding_width)
-            x_w3 = x_h3 + input_width_stride * (w * dilation_width - padding_width)
+            x_hw = (
+                x_base
+                + input_height_stride * (h * dilation_height)
+                + input_width_stride * (w * dilation_width)
+            )
             for cb in tl.static_range(CI_COUNT):
-                c_vec = cb * BLOCK_CI + tl.arange(0, BLOCK_CI)
+                c_vec = cb * BLOCK_CI + c_vec0
                 w_ptr = (w_base + weight_t_stride * t + weight_co_stride * co)[
                     :, None
                 ] + c_vec[None, :]
                 if EVEN_CO:
                     if EVEN_C:
-                        w = tl.load(w_ptr)
+                        wv = tl.load(w_ptr)
                     else:
-                        w = tl.load(w_ptr, mask=(c_vec < weight_c)[None, :])
+                        wv = tl.load(w_ptr, mask=(c_vec < weight_c)[None, :])
                 else:
                     if EVEN_C:
-                        w = tl.load(w_ptr, mask=co_ok[:, None])
+                        wv = tl.load(w_ptr, mask=co_ok[:, None])
                     else:
-                        w = tl.load(
+                        wv = tl.load(
                             w_ptr,
                             mask=co_ok[:, None] & (c_vec < weight_c)[None, :],
                         )
-                x_ptr0 = (x_w0 + input_c_stride * c_vec)[:, None] + (
-                    m_stride_sw * m_off
-                )[None, :]
-                x_ptr1 = (x_w1 + input_c_stride * c_vec)[:, None] + (
-                    m_stride_sw * m_off
-                )[None, :]
-                x_ptr2 = (x_w2 + input_c_stride * c_vec)[:, None] + (
-                    m_stride_sw * m_off
-                )[None, :]
-                x_ptr3 = (x_w3 + input_c_stride * c_vec)[:, None] + (
-                    m_stride_sw * m_off
-                )[None, :]
+                x_ptr = (
+                    (x_hw + input_c_stride * c_vec)[:, None, None]
+                    + (x_row_stride * r_off)[None, :, None]
+                    + (m_stride_sw * m_off)[None, None, :]
+                )
                 if EVEN_C:
                     if EVEN_WO:
-                        x0 = tl.load(x_ptr0)
-                        x1 = tl.load(x_ptr1)
-                        x2 = tl.load(x_ptr2)
-                        x3 = tl.load(x_ptr3)
+                        xv = tl.load(x_ptr)
                     else:
-                        x0 = tl.load(x_ptr0, mask=wo_ok[None, :])
-                        x1 = tl.load(x_ptr1, mask=wo_ok[None, :])
-                        x2 = tl.load(x_ptr2, mask=wo_ok[None, :])
-                        x3 = tl.load(x_ptr3, mask=wo_ok[None, :])
+                        xv = tl.load(x_ptr, mask=wo_ok[None, None, :])
                 else:
                     c_ok = c_vec < weight_c
                     if EVEN_WO:
-                        x0 = tl.load(x_ptr0, mask=c_ok[:, None])
-                        x1 = tl.load(x_ptr1, mask=c_ok[:, None])
-                        x2 = tl.load(x_ptr2, mask=c_ok[:, None])
-                        x3 = tl.load(x_ptr3, mask=c_ok[:, None])
+                        xv = tl.load(x_ptr, mask=c_ok[:, None, None])
                     else:
-                        xm = c_ok[:, None] & wo_ok[None, :]
-                        x0 = tl.load(x_ptr0, mask=xm)
-                        x1 = tl.load(x_ptr1, mask=xm)
-                        x2 = tl.load(x_ptr2, mask=xm)
-                        x3 = tl.load(x_ptr3, mask=xm)
-                accum0 += tl.dot(w, x0, allow_tf32=False)
-                if ROWS >= 2:
-                    accum1 += tl.dot(w, x1, allow_tf32=False)
-                if ROWS >= 4:
-                    accum2 += tl.dot(w, x2, allow_tf32=False)
-                    accum3 += tl.dot(w, x3, allow_tf32=False)
+                        xv = tl.load(
+                            x_ptr, mask=c_ok[:, None, None] & wo_ok[None, None, :]
+                        )
+                accum += tl.dot(wv, tl.reshape(xv, (BLOCK_CI, N_OUT)), allow_tf32=False)
 
     if HAS_BIAS:
         bias_vec = bias_pointer + (pid_group * out_per_group_c) + co
         bias = tl.load(bias_vec, mask=co_ok).to(tl.float32)
-        accum0 = accum0 + bias[:, None]
-        accum1 = accum1 + bias[:, None]
-        accum2 = accum2 + bias[:, None]
-        accum3 = accum3 + bias[:, None]
+        accum = accum + bias[:, None]
 
-    out_c_off = output_c_stride * (pid_group * out_per_group_c + co)
-    out_ptr0 = (
+    acc3 = tl.reshape(accum, (BLOCK_CO, ROWS, BLOCK_WO))
+    out_base = (
         output_pointer
-        + output_n_stride * n0
+        + output_n_stride * n
         + output_height_stride * ho0
         + output_width_stride * wo0
-        + out_c_off
-    )[:, None] + (output_width_stride * m_off)[None, :]
-    out_ptr1 = (
-        output_pointer
-        + output_n_stride * n1
-        + output_height_stride * ho1
-        + output_width_stride * wo0
-        + out_c_off
-    )[:, None] + (output_width_stride * m_off)[None, :]
-    out_ptr2 = (
-        output_pointer
-        + output_n_stride * n2
-        + output_height_stride * ho2
-        + output_width_stride * wo0
-        + out_c_off
-    )[:, None] + (output_width_stride * m_off)[None, :]
-    out_ptr3 = (
-        output_pointer
-        + output_n_stride * n3
-        + output_height_stride * ho3
-        + output_width_stride * wo0
-        + out_c_off
-    )[:, None] + (output_width_stride * m_off)[None, :]
+        + output_c_stride * (pid_group * out_per_group_c)
+    )
+    out_ptr = (
+        out_base
+        + (output_c_stride * co)[:, None, None]
+        + (output_height_stride * r_off)[None, :, None]
+        + (output_width_stride * m_off)[None, None, :]
+    )
     if EVEN_WO and EVEN_CO:
-        tl.store(out_ptr0, accum0, mask=wo_ok[None, :] & row_ok0)
-        if ROWS >= 2:
-            tl.store(out_ptr1, accum1, mask=wo_ok[None, :] & row_ok1)
-        if ROWS >= 4:
-            tl.store(out_ptr2, accum2, mask=wo_ok[None, :] & row_ok2)
-            tl.store(out_ptr3, accum3, mask=wo_ok[None, :] & row_ok3)
+        tl.store(out_ptr, acc3, mask=wo_ok[None, None, :])
     elif EVEN_WO:
-        m1 = co_ok[:, None] & row_ok0
-        tl.store(out_ptr0, accum0, mask=m1)
-        if ROWS >= 2:
-            tl.store(out_ptr1, accum1, mask=co_ok[:, None] & row_ok1)
-        if ROWS >= 4:
-            tl.store(out_ptr2, accum2, mask=co_ok[:, None] & row_ok2)
-            tl.store(out_ptr3, accum3, mask=co_ok[:, None] & row_ok3)
+        tl.store(out_ptr, acc3, mask=co_ok[:, None, None])
     elif EVEN_CO:
-        tl.store(out_ptr0, accum0, mask=wo_ok[None, :] & row_ok0)
-        if ROWS >= 2:
-            tl.store(out_ptr1, accum1, mask=wo_ok[None, :] & row_ok1)
-        if ROWS >= 4:
-            tl.store(out_ptr2, accum2, mask=wo_ok[None, :] & row_ok2)
-            tl.store(out_ptr3, accum3, mask=wo_ok[None, :] & row_ok3)
+        tl.store(out_ptr, acc3, mask=wo_ok[None, None, :])
     else:
-        tl.store(out_ptr0, accum0, mask=co_ok[:, None] & wo_ok[None, :] & row_ok0)
-        if ROWS >= 2:
-            tl.store(out_ptr1, accum1, mask=co_ok[:, None] & wo_ok[None, :] & row_ok1)
-        if ROWS >= 4:
-            tl.store(out_ptr2, accum2, mask=co_ok[:, None] & wo_ok[None, :] & row_ok2)
-            tl.store(out_ptr3, accum3, mask=co_ok[:, None] & wo_ok[None, :] & row_ok3)
+        tl.store(
+            out_ptr,
+            acc3,
+            mask=co_ok[:, None, None] & wo_ok[None, None, :],
+        )
 
 
 def _pair(value):
@@ -499,7 +403,7 @@ def _pad_spatial(input, padding_h, padding_w):
     )
     block_h = min(64, max(1, triton.next_power_of_2(in_h)))
     planes_total = in_n * in_c
-    block_p = max(1, min(16, 32768 // (block_h * block_w)))
+    block_p = max(1, min(16, max(8, 32768 // (block_h * block_w))))
     h_blocks = (in_h + block_h - 1) // block_h
     grid = ((planes_total + block_p - 1) // block_p * h_blocks,)
     _pad_window_copy_kernel[grid](
@@ -515,7 +419,7 @@ def _pad_spatial(input, padding_h, padding_w):
         BLOCK_P=block_p,
         BLOCK_H=block_h,
         BLOCK_W=block_w,
-        num_warps=4,
+        num_warps=1,
         num_stages=2,
     )
     return padded, out_h, w_target
@@ -587,8 +491,9 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
 
     co_blocks_per_group = triton.cdiv(out_c // groups, block_co)
     rows_total = in_n * out_height
+    rows_per_cta = _pick_rows(block_wo, block_ci, block_co, out_height)
     grid = (
-        triton.cdiv(rows_total, _ROWS_PER_CTA),
+        triton.cdiv(rows_total, rows_per_cta),
         triton.cdiv(out_width, block_wo),
         groups * co_blocks_per_group,
     )
@@ -627,7 +532,7 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
         dilation_height,
         dilation_width,
         groups,
-        ROWS=_ROWS_PER_CTA,
+        ROWS=rows_per_cta,
         BLOCK_WO=block_wo,
         BLOCK_CI=block_ci,
         BLOCK_CO=block_co,
