@@ -26,6 +26,12 @@ def _ebdb_count_kernel(
     BW: tl.constexpr,
     NS: tl.constexpr,
 ):
+    """Per-(sample-tile, row-block) histogram slice: [BW rows x NS samples].
+
+    The count is the only dense ``rows x samples`` stage of the CSR build.
+    Same (NS, NWP) parametrisation as the rank kernel, so ``tile_count`` rows
+    align with the rank windows.
+    """
     tid = tl.program_id(0)
     rid = tl.program_id(1)
     rows = (rid * BW + tl.arange(0, BW))[:, None]
@@ -35,71 +41,83 @@ def _ebdb_count_kernel(
     iv = tl.load(indices_ptr + sp_safe).to(tl.int32)
     good = live & (iv != padding_idx) & (iv >= 0) & (iv < num_weights)
     hit = (iv == rows) & good
-    cnt = tl.sum(tl.where(hit, 1.0, 0.0), axis=1, keep_dims=True)
-    tl.store(tile_count_ptr + tid * NWP + rows, cnt.to(tl.int32))
+    cnt = tl.sum(hit.to(tl.int32), axis=1, keep_dims=True)
+    tl.store(tile_count_ptr + tid * NWP + rows, cnt)
 
 
 @libentry()
 @triton.jit
-def _ebdb_tile_total_kernel(
+def _ebdb_tile_prefix_total_kernel(
     tile_count_ptr,
     counts_ptr,
-    n_tiles_ptr,
+    prefix_ptr,
+    start_ptr,
+    meta_ptr,
     NWP: tl.constexpr,
     BW: tl.constexpr,
+    NT: tl.constexpr,
+    DO_SCAN: tl.constexpr,
 ):
+    """Per-row chunk: exclusive per-tile prefix + total row count (one pass).
+
+    With ``DO_SCAN`` (single row block, i.e. the whole row range lives in one
+    program) the in-register totals are also turned into the exclusive per-row
+    start offsets and the packed meta ``(start | count<<32)``, removing the
+    separate scan kernel launch.
+    """
     rid = tl.program_id(0)
     rows = rid * BW + tl.arange(0, BW)
-    n_tiles = tl.max(tl.load(n_tiles_ptr + rows))
     acc = tl.zeros([BW], dtype=tl.int32)
-    for u in range(n_tiles):
-        acc += tl.load(tile_count_ptr + u * NWP + rows)
-    tl.store(counts_ptr + rows, acc)
-
-
-@libentry()
-@triton.jit
-def _ebdb_tile_prefix_kernel(
-    tile_count_ptr,
-    prefix_ptr,
-    n_tiles_ptr,
-    NWP: tl.constexpr,
-    BW: tl.constexpr,
-):
-    tid = tl.program_id(0)
-    rid = tl.program_id(1)
-    rows = rid * BW + tl.arange(0, BW)
-    n_tiles = tl.max(tl.load(n_tiles_ptr + rows))
-    acc = tl.zeros([BW], dtype=tl.int32)
-    for u in range(n_tiles):
+    for u in range(NT):
         c = tl.load(tile_count_ptr + u * NWP + rows)
-        acc += tl.where(u < tid, c, 0)
-    tl.store(prefix_ptr + tid * NWP + rows, acc)
+        tl.store(prefix_ptr + u * NWP + rows, acc)
+        acc += c
+    tl.store(counts_ptr + rows, acc)
+    if DO_SCAN:
+        s = tl.cumsum(acc.to(tl.float32), axis=0) - acc.to(tl.float32)
+        s = s.to(tl.int32)
+        tl.store(start_ptr + rows, s)
+        tl.store(meta_ptr + rows, (acc.to(tl.int64) << 32) | s.to(tl.int64))
 
 
 @libentry()
 @triton.jit
-def _ebdb_scan_kernel(counts_ptr, start_ptr, TILE: tl.constexpr):
+def _ebdb_scan_kernel(counts_ptr, start_ptr, meta_ptr, TILE: tl.constexpr):
+    """Exclusive per-row start + packed (start | count<<32) meta in one pass."""
     off = tl.arange(0, TILE)
     c = tl.load(counts_ptr + off).to(tl.float32)
     inclusive = tl.cumsum(c, axis=0)
-    tl.store(start_ptr + off, (inclusive - c).to(tl.int32))
+    s = (inclusive - c).to(tl.int32)
+    tl.store(start_ptr + off, s)
+    meta = (c.to(tl.int32).to(tl.int64) << 32) | s.to(tl.int64)
+    tl.store(meta_ptr + off, meta)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["padding_idx"])
 def _ebdb_rank_kernel(
     indices_ptr,
+    o2b_ptr,
     start_ptr,
     prefix_ptr,
-    sorted_ptr,
+    packed_ptr,
     num_samples,
     num_weights,
     padding_idx,
     NWP: tl.constexpr,
     TS: tl.constexpr,
     NS: tl.constexpr,
+    WS: tl.constexpr,
 ):
+    """Counting-sort rank: write packed64 sample records at global positions.
+
+    ``packed[pos] = (bag << 32) | sid`` so the gather stages need a single
+    int64 load per sample instead of two 32-bit loads plus the o2b indirection.
+
+    ``WS`` is the count-tile -> rank-window ratio (128 // count_NS): the
+    per-tile prefix is stored at count-tile granularity, so the rank window W
+    reads ``prefix[W * WS]``.
+    """
     pid = tl.program_id(0)
     s = (pid * TS + tl.arange(0, TS))[:, None]
     live = s < num_samples
@@ -109,27 +127,29 @@ def _ebdb_rank_kernel(
     tile = pid // (NS // TS)
     sp = (tile * NS + tl.arange(0, NS))[None, :]
     live2 = sp < num_samples
-    sp_safe = tl.where(live2, sp, num_samples - 1)
-    jv = tl.load(indices_ptr + sp_safe).to(tl.int32)
+    sp_safe2 = tl.where(live2, sp, num_samples - 1)
+    jv = tl.load(indices_ptr + sp_safe2).to(tl.int32)
     earlier = (jv == iv) & (sp < s) & live2
-    rank = tl.sum(tl.where(earlier, 1.0, 0.0), axis=1, keep_dims=True)
+    rank = tl.sum(earlier.to(tl.int32), axis=1, keep_dims=True)
     row_safe = tl.where(good, iv, 0)
-    base = tl.load(start_ptr + row_safe) + tl.load(prefix_ptr + tile * NWP + row_safe)
-    pos = base + rank.to(tl.int32)
+    base = tl.load(start_ptr + row_safe) + tl.load(
+        prefix_ptr + tile * WS * NWP + row_safe
+    )
+    pos = base + rank
     dst = tl.where(good, pos, num_samples + s)
-    tl.store(sorted_ptr + dst, s.to(tl.int32))
+    bag = tl.load(o2b_ptr + s_safe).to(tl.int64) & 0xFFFFFFFF
+    pv = (bag << 32) | s.to(tl.int64)
+    tl.store(packed_ptr + dst, pv)
 
 
 @libentry()
 @triton.jit
 def _ebdb_gather_row_kernel(
     grad_ptr,
-    o2b_ptr,
     bag_ptr,
     psw_ptr,
-    start_ptr,
-    counts_ptr,
-    sorted_ptr,
+    meta_ptr,
+    pk_ptr,
     out_ptr,
     MODE_MEAN: tl.constexpr,
     HAS_PSW: tl.constexpr,
@@ -137,25 +157,25 @@ def _ebdb_gather_row_kernel(
     D: tl.constexpr,
     BD: tl.constexpr,
 ):
+    """Row gather, NCB == 1 (D <= BD): one program per row.
+
+    The row header comes from a single packed int64 load (start | count<<32);
+    each sample is one packed int64 load (bag<<32 | sid).  The gradient load
+    ``grad[bag * D + cols]`` stays affine-contiguous with a scalar base.
+    """
     row = tl.program_id(0)
-    blk = tl.program_id(1)
-    cols = blk * BD + tl.arange(0, BD)
-    r_v = tl.full([BD], row, tl.int32)
-    start_v = tl.load(start_ptr + r_v)
-    cnt_v = tl.load(counts_ptr + r_v)
-    k_max = tl.max(cnt_v)
-    freq = tl.full([BD], 1.0, tl.float32)
+    cols = tl.arange(0, BD)
+    md = tl.load(meta_ptr + row)
+    start = md.to(tl.int32)
+    cnt = (md >> 32).to(tl.int32)
+    freq = 1.0
     if SGBF:
-        denom = tl.where(cnt_v > 1, cnt_v.to(tl.float32), 1.0)
-        freq = 1.0 / denom
+        freq = 1.0 / tl.where(cnt > 1, cnt.to(tl.float32), 1.0)
     acc = tl.zeros([BD], dtype=tl.float32)
-    for k in range(k_max):
-        act = k < cnt_v
-        j = tl.where(act, start_v + k, 0)
-        sid = tl.load(sorted_ptr + j)
-        sid = tl.where(act, sid, 0)
-        bag = tl.load(o2b_ptr + sid).to(tl.int32)
-        bag = tl.where(act, bag, 0)
+    for k in range(0, cnt):
+        v = tl.load(pk_ptr + start + k)
+        bag = (v >> 32).to(tl.int32)
+        sid = v.to(tl.int32)
         scale = freq
         if MODE_MEAN:
             bsz = tl.load(bag_ptr + bag).to(tl.float32)
@@ -163,7 +183,97 @@ def _ebdb_gather_row_kernel(
         if HAS_PSW:
             scale = scale * tl.load(psw_ptr + sid).to(tl.float32)
         g = tl.load(grad_ptr + bag * D + cols)
-        acc += tl.where(act, g.to(tl.float32) * scale, 0.0)
+        acc += g.to(tl.float32) * scale
+    tl.store(out_ptr + row * D + cols, acc.to(out_ptr.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _ebdb_gather_row2_kernel(
+    grad_ptr,
+    bag_ptr,
+    psw_ptr,
+    meta_ptr,
+    pk_ptr,
+    out_ptr,
+    MODE_MEAN: tl.constexpr,
+    HAS_PSW: tl.constexpr,
+    SGBF: tl.constexpr,
+    D: tl.constexpr,
+    BD: tl.constexpr,
+):
+    """Row gather, NCB == 2 (D == 2*BD): one program per row; sample loop once.
+
+    Two explicit [BD] accumulators so the per-sample packed load and scalar
+    scale computation are shared by both column blocks (avoids re-walking the
+    CSR and doubling the int64 sample loads).
+    """
+    row = tl.program_id(0)
+    cols0 = tl.arange(0, BD)
+    cols1 = BD + tl.arange(0, BD)
+    md = tl.load(meta_ptr + row)
+    start = md.to(tl.int32)
+    cnt = (md >> 32).to(tl.int32)
+    freq = 1.0
+    if SGBF:
+        freq = 1.0 / tl.where(cnt > 1, cnt.to(tl.float32), 1.0)
+    acc0 = tl.zeros([BD], dtype=tl.float32)
+    acc1 = tl.zeros([BD], dtype=tl.float32)
+    for k in range(0, cnt):
+        v = tl.load(pk_ptr + start + k)
+        bag = (v >> 32).to(tl.int32)
+        sid = v.to(tl.int32)
+        scale = freq
+        if MODE_MEAN:
+            bsz = tl.load(bag_ptr + bag).to(tl.float32)
+            scale = scale / tl.where(bsz != 0.0, bsz, 1.0)
+        if HAS_PSW:
+            scale = scale * tl.load(psw_ptr + sid).to(tl.float32)
+        g0 = tl.load(grad_ptr + bag * D + cols0)
+        acc0 += g0.to(tl.float32) * scale
+        g1 = tl.load(grad_ptr + bag * D + cols1)
+        acc1 += g1.to(tl.float32) * scale
+    tl.store(out_ptr + row * D + cols0, acc0.to(out_ptr.dtype.element_ty))
+    tl.store(out_ptr + row * D + cols1, acc1.to(out_ptr.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _ebdb_gather_row_col_kernel(
+    grad_ptr,
+    bag_ptr,
+    psw_ptr,
+    meta_ptr,
+    pk_ptr,
+    out_ptr,
+    MODE_MEAN: tl.constexpr,
+    HAS_PSW: tl.constexpr,
+    SGBF: tl.constexpr,
+    D: tl.constexpr,
+    BD: tl.constexpr,
+):
+    """Row gather, NCB >= 3: grid (num_weights, NCB); packed loads."""
+    row = tl.program_id(0)
+    cols = tl.program_id(1) * BD + tl.arange(0, BD)
+    md = tl.load(meta_ptr + row)
+    start = md.to(tl.int32)
+    cnt = (md >> 32).to(tl.int32)
+    freq = 1.0
+    if SGBF:
+        freq = 1.0 / tl.where(cnt > 1, cnt.to(tl.float32), 1.0)
+    acc = tl.zeros([BD], dtype=tl.float32)
+    for k in range(0, cnt):
+        v = tl.load(pk_ptr + start + k)
+        bag = (v >> 32).to(tl.int32)
+        sid = v.to(tl.int32)
+        scale = freq
+        if MODE_MEAN:
+            bsz = tl.load(bag_ptr + bag).to(tl.float32)
+            scale = scale / tl.where(bsz != 0.0, bsz, 1.0)
+        if HAS_PSW:
+            scale = scale * tl.load(psw_ptr + sid).to(tl.float32)
+        g = tl.load(grad_ptr + bag * D + cols)
+        acc += g.to(tl.float32) * scale
     tl.store(out_ptr + row * D + cols, acc.to(out_ptr.dtype.element_ty))
 
 
@@ -171,12 +281,10 @@ def _ebdb_gather_row_kernel(
 @triton.jit
 def _ebdb_gather_flat_kernel(
     grad_ptr,
-    o2b_ptr,
     bag_ptr,
     psw_ptr,
-    start_ptr,
-    counts_ptr,
-    sorted_ptr,
+    meta_ptr,
+    pk_ptr,
     out_ptr,
     total,
     MODE_MEAN: tl.constexpr,
@@ -191,8 +299,9 @@ def _ebdb_gather_flat_kernel(
     flat_safe = tl.where(inb, flat, 0)
     row = flat_safe // D
     col = flat_safe % D
-    start = tl.load(start_ptr + row)
-    cnt = tl.load(counts_ptr + row)
+    md = tl.load(meta_ptr + row)
+    start = md.to(tl.int32)
+    cnt = (md >> 32).to(tl.int32)
     cnt = tl.where(inb, cnt, 0)
     freq = tl.full([BLOCK], 1.0, tl.float32)
     if SGBF:
@@ -203,10 +312,9 @@ def _ebdb_gather_flat_kernel(
     for k in range(k_max):
         act = k < cnt
         j = tl.where(act, start + k, 0)
-        sid = tl.load(sorted_ptr + j)
-        sid = tl.where(act, sid, 0)
-        bag = tl.load(o2b_ptr + sid).to(tl.int32)
-        bag = tl.where(act, bag, 0)
+        v = tl.load(pk_ptr + j)
+        bag = (v >> 32).to(tl.int32)
+        sid = v.to(tl.int32)
         scale = freq
         if MODE_MEAN:
             bsz = tl.load(bag_ptr + bag).to(tl.float32)
@@ -246,10 +354,9 @@ def _ebdb_max_kernel(
 def _pow2_block(width, lo=64, hi=128):
     """Largest power of two in [lo, hi] that divides ``width`` (None if none).
 
-    ``hi`` is deliberately 128: BD=256 makes ``_ebdb_gather_row_kernel`` fail to
-    lower (``OutOfResources: uni_sram ... Required: 0, Hardware limit: 0``, i.e.
-    the "this is not a resource problem" signature), while 64 and 128 compile and
-    run.  This matches the known non-monotonic TritonXPU tile-width envelope.
+    ``hi`` is deliberately 128 (BD=256 fails to lower, uni_sram signature),
+    and ``lo`` is 64 (tiles narrower than 64 lanes silently miscompile on
+    this backend, see linalg_svdvals).
     """
     blk = min(hi, triton.next_power_of_2(width))
     while blk >= lo:
@@ -312,18 +419,43 @@ def _fast_path_kind(
     return "csr"
 
 
-def _build_csr(indices, n_samples, num_weights, padding_idx):
-    """count -> exclusive scan -> stable rank + permutation scatter (no atomics)."""
+def _count_ns(n_samples):
+    """Adaptive count sample-tile width (multiples of 8).
+
+    The count kernel is latency-bound for small ``n_samples`` (one program
+    walks a ``[BW x NS]`` tile); shrinking NS to just above the sample count
+    cuts per-call cost ~3x for the small shapes.  The rank kernel keeps its
+    128-wide window and reads the per-tile prefix at window stride
+    ``WS = 128 // NS``, so any NS <= 128 that divides the rank window is safe.
+    """
+    if n_samples <= 16:
+        return 16
+    if n_samples <= 32:
+        return 32
+    if n_samples <= 256:
+        return 64
+    return 128
+
+
+def _build_csr(indices, offset2bag, n_samples, num_weights, padding_idx):
+    """count -> (exclusive per-tile prefix + totals) -> scan -> rank permutation.
+
+    Together with ``counts``/``start`` it also produces:
+    - ``meta``: per-row int64 ``(start | count<<32)`` for one-load row headers;
+    - ``packed``: per-sorted-position int64 ``(bag<<32 | sid)``.
+    """
     device = indices.device
     n_rows_pad = max(_ROWS_TILE, triton.next_power_of_2(num_weights))
-    n_samp_tiles = triton.cdiv(n_samples, _SAMP_TILE)
+    ns = _count_ns(n_samples)
+    n_samp_tiles = triton.cdiv(n_samples, ns)
+    n_row_blocks = n_rows_pad // _ROWS_TILE
     counts = torch.empty(n_rows_pad, dtype=torch.int32, device=device)
     start = torch.empty(n_rows_pad, dtype=torch.int32, device=device)
+    meta = torch.empty(n_rows_pad, dtype=torch.int64, device=device)
     tile_count = torch.empty(
         n_samp_tiles * n_rows_pad, dtype=torch.int32, device=device
     )
     prefix = torch.empty(n_samp_tiles * n_rows_pad, dtype=torch.int32, device=device)
-    n_row_blocks = n_rows_pad // _ROWS_TILE
     _ebdb_count_kernel[(n_samp_tiles, n_row_blocks)](
         indices,
         tile_count,
@@ -332,43 +464,41 @@ def _build_csr(indices, n_samples, num_weights, padding_idx):
         padding_idx,
         NWP=n_rows_pad,
         BW=_ROWS_TILE,
-        NS=_SAMP_TILE,
+        NS=ns,
     )
-    n_tiles_buf = torch.full(
-        (n_rows_pad,), n_samp_tiles, dtype=torch.int32, device=device
-    )
-    _ebdb_tile_prefix_kernel[(n_samp_tiles, n_row_blocks)](
-        tile_count,
-        prefix,
-        n_tiles_buf,
-        NWP=n_rows_pad,
-        BW=_ROWS_TILE,
-    )
-    _ebdb_tile_total_kernel[(n_row_blocks,)](
+    do_scan = n_row_blocks == 1
+    _ebdb_tile_prefix_total_kernel[(n_row_blocks,)](
         tile_count,
         counts,
-        n_tiles_buf,
+        prefix,
+        start,
+        meta,
         NWP=n_rows_pad,
         BW=_ROWS_TILE,
+        NT=n_samp_tiles,
+        DO_SCAN=do_scan,
     )
-    _ebdb_scan_kernel[(1,)](counts, start, TILE=n_rows_pad)
+    if not do_scan:
+        _ebdb_scan_kernel[(1,)](counts, start, meta, TILE=n_rows_pad)
     n_rank_blocks = triton.cdiv(n_samples, _RANK_TILE)
-    order = torch.empty(
-        n_samples + n_rank_blocks * _RANK_TILE, dtype=torch.int32, device=device
+    packed = torch.empty(
+        n_samples + n_rank_blocks * _RANK_TILE, dtype=torch.int64, device=device
     )
     _ebdb_rank_kernel[(n_rank_blocks,)](
         indices,
+        offset2bag,
         start,
         prefix,
-        order,
+        packed,
         n_samples,
         num_weights,
         padding_idx,
         NWP=n_rows_pad,
         TS=_RANK_TILE,
         NS=_SAMP_TILE,
+        WS=_SAMP_TILE // ns,
     )
-    return counts, start, order
+    return counts, start, meta, packed
 
 
 def _generic_impl(*args):
@@ -439,7 +569,9 @@ def _embedding_bag_dense_backward(
 
     n_samples = indices.numel()
     pad = int(padding_idx)
-    counts, start, order = _build_csr(indices, n_samples, num_weights, pad)
+    counts, start, meta, packed = _build_csr(
+        indices, offset2bag, n_samples, num_weights, pad
+    )
 
     mode_mean = int(mode) == 1
     has_psw = per_sample_weights is not None
@@ -449,22 +581,49 @@ def _embedding_bag_dense_backward(
     block_d = _pow2_block(dim)
     if block_d is not None:
         out = torch.empty((num_weights, dim), dtype=grad.dtype, device=device)
-        grid = (num_weights, dim // block_d)
-        _ebdb_gather_row_kernel[grid](
-            grad,
-            offset2bag,
-            bag_size,
-            psw,
-            start,
-            counts,
-            order,
-            out,
-            MODE_MEAN=mode_mean,
-            HAS_PSW=has_psw,
-            SGBF=sgbf,
-            D=dim,
-            BD=block_d,
-        )
+        ncb = dim // block_d
+        if ncb == 1:
+            _ebdb_gather_row_kernel[(num_weights,)](
+                grad,
+                bag_size,
+                psw,
+                meta,
+                packed,
+                out,
+                MODE_MEAN=mode_mean,
+                HAS_PSW=has_psw,
+                SGBF=sgbf,
+                D=dim,
+                BD=block_d,
+            )
+        elif ncb == 2:
+            _ebdb_gather_row2_kernel[(num_weights,)](
+                grad,
+                bag_size,
+                psw,
+                meta,
+                packed,
+                out,
+                MODE_MEAN=mode_mean,
+                HAS_PSW=has_psw,
+                SGBF=sgbf,
+                D=dim,
+                BD=block_d,
+            )
+        else:
+            _ebdb_gather_row_col_kernel[(num_weights, ncb)](
+                grad,
+                bag_size,
+                psw,
+                meta,
+                packed,
+                out,
+                MODE_MEAN=mode_mean,
+                HAS_PSW=has_psw,
+                SGBF=sgbf,
+                D=dim,
+                BD=block_d,
+            )
         return out
 
     block = max(64, min(1024, triton.next_power_of_2(dim)))
@@ -472,12 +631,10 @@ def _embedding_bag_dense_backward(
     buf = torch.empty(n_blocks * block, dtype=grad.dtype, device=device)
     _ebdb_gather_flat_kernel[(n_blocks,)](
         grad,
-        offset2bag,
         bag_size,
         psw,
-        start,
-        counts,
-        order,
+        meta,
+        packed,
         buf,
         total,
         MODE_MEAN=mode_mean,

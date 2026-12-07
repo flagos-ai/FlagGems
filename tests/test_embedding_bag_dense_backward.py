@@ -6,6 +6,25 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _rebuild_offset2bag(indices, offsets):
+    """Rebuild the sample->bag map and bag sizes from the offsets.
+
+    On some vendors (kunlunxin native here, enflame likewise) the mode=0
+    (SUM) forward returns an empty offset2bag with zeroed bag sizes, while
+    aten::_embedding_bag_dense_backward in SUM mode needs offset2bag to map
+    each sample back to its bag.  Feeding a rebuilt map keeps the reference
+    computable and exercises the real kernels instead of skipping.
+    """
+    cpu_offsets = offsets.cpu()
+    ends = torch.cat((cpu_offsets[1:], cpu_offsets.new_tensor([indices.numel()])))
+    counts = ends - cpu_offsets
+    offset2bag = torch.repeat_interleave(torch.arange(cpu_offsets.numel()), counts).to(
+        offsets.device
+    )
+    bag_size = counts.to(offsets.device)
+    return offset2bag, bag_size
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -66,6 +85,8 @@ def test_embedding_bag_dense_backward(num_bags, embedding_dim, dtype):
     output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
         weight, indices, offsets, False, 0, False, None, False, -1
     )
+    if flag_gems.vendor_name == "kunlunxin" and offset2bag.numel() == 0:
+        offset2bag, bag_size = _rebuild_offset2bag(indices, offsets)
 
     # Compute backward
     grad = torch.randn_like(output)
@@ -154,6 +175,8 @@ def test_embedding_bag_dense_backward_with_weights(num_bags, embedding_dim, dtyp
     output, offset2bag, bag_size, maximum_indices = torch.ops.aten._embedding_bag(
         weight, indices, offsets, False, 0, False, per_sample_weights, False, -1
     )
+    if flag_gems.vendor_name == "kunlunxin" and offset2bag.numel() == 0:
+        offset2bag, bag_size = _rebuild_offset2bag(indices, offsets)
 
     # Compute backward
     grad = torch.randn_like(output)
