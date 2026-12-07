@@ -382,6 +382,9 @@ def _restore_registrar_state():
 
 @pytest.mark.nan_to_num
 @pytest.mark.nan_to_num_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="FP64 is not supported on this backend"
+)
 @pytest.mark.parametrize("strided", [False, True])
 def test_nan_to_num_fp64_preserves_large_finite_and_tiny_gradients(strided):
     x = torch.tensor(
@@ -407,7 +410,23 @@ def test_nan_to_num_fp64_preserves_large_finite_and_tiny_gradients(strided):
 
 @pytest.mark.nan_to_num
 @pytest.mark.nan_to_num_backward
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="Complex allocation is not supported on this backend",
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.complex64,
+        pytest.param(
+            torch.complex128,
+            marks=pytest.mark.skipif(
+                not utils.fp64_is_supported,
+                reason="FP64 is not supported on this backend",
+            ),
+        ),
+    ],
+)
 def test_nan_to_num_complex_autograd_matches_native_rejection(dtype):
     x = torch.ones((3,), dtype=dtype, device=flag_gems.device, requires_grad=True)
     for fn in (torch.nan_to_num, flag_gems.nan_to_num):
