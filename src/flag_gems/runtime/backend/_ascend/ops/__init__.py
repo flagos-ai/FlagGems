@@ -315,6 +315,7 @@ from .linspace import linspace
 from .log1p import log1p
 from .log2 import log2
 from .log2_ import log2_
+from .log10_out import log10_out
 from .log_ import log_
 from .log_normal import log_normal
 from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
@@ -808,6 +809,7 @@ __all__ = [
     "linalg_tensorinv",
     "linear",
     "linspace",
+    "log10_out",
     "log1p",
     "log2",
     "log2_",
