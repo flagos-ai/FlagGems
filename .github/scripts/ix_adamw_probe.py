@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import faulthandler
 import hashlib
 import importlib
 import importlib.metadata as md
@@ -340,4 +341,9 @@ def measure_wall():
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    if sys.argv[1] == "fingerprint":
+        faulthandler.dump_traceback_later(30, repeat=True)
+    try:
+        main(sys.argv[1])
+    finally:
+        faulthandler.cancel_dump_traceback_later()
