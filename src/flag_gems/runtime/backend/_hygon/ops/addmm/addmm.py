@@ -126,37 +126,65 @@ def _launch_addmm_generic(bias, mat1, mat2, out, *, beta=1, alpha=1):
                 mat2, transposed_b, K, N, num_warps=4
             )
             mat2 = transposed_b.t()
-        kernel[grid](
-            mat1,
-            mat2,
-            bias,
-            out,
-            alpha,
-            beta,
-            M,
-            N,
-            K,
-            mat2.stride(0),
-            mat2.stride(1),
-            stride_im,
-            stride_in,
-            out.stride(0),
-            out.stride(1),
-            ALPHA_ONE=_scalar_eq(alpha, 1),
-            BETA_ZERO=beta_zero,
-            BETA_ONE=_scalar_eq(beta, 1),
-            BIAS_SCALAR=bias_scalar,
-            BIAS_ROW=bias_row,
-            BIAS_COL=bias_col,
-            B_CONTIGUOUS=mat2.stride(0) == N and mat2.stride(1) == 1,
-            ALLOW_TF32=_allow_tf32(mat1, mat2),
-            IS_FP64=mat1.dtype == torch.float64,
-            **(
-                {"ALPHA_FP64": alpha, "BETA_FP64": beta}
-                if mat1.dtype == torch.float64
-                else {}
-            ),
-        )
+        s_b0, s_b1 = mat2.stride(0), mat2.stride(1)
+        s_o0, s_o1 = out.stride(0), out.stride(1)
+        is_fp64 = mat1.dtype == torch.float64
+        if is_fp64:
+            kernel[grid](
+                mat1,
+                mat2,
+                bias,
+                out,
+                alpha,
+                beta,
+                M,
+                N,
+                K,
+                s_b0,
+                s_b1,
+                stride_im,
+                stride_in,
+                s_o0,
+                s_o1,
+                ALPHA_ONE=_scalar_eq(alpha, 1),
+                BETA_ZERO=beta_zero,
+                BETA_ONE=_scalar_eq(beta, 1),
+                BIAS_SCALAR=bias_scalar,
+                BIAS_ROW=bias_row,
+                BIAS_COL=bias_col,
+                B_CONTIGUOUS=s_b0 == N and s_b1 == 1,
+                ALLOW_TF32=False,
+                IS_FP64=True,
+                ALPHA_FP64=alpha,
+                BETA_FP64=beta,
+            )
+        else:
+            kernel[grid](
+                mat1,
+                mat2,
+                bias,
+                out,
+                alpha,
+                beta,
+                M,
+                N,
+                K,
+                s_b0,
+                s_b1,
+                stride_im,
+                stride_in,
+                s_o0,
+                s_o1,
+                ALPHA_ONE=_scalar_eq(alpha, 1),
+                BETA_ZERO=beta_zero,
+                BETA_ONE=_scalar_eq(beta, 1),
+                BIAS_SCALAR=bias_scalar,
+                BIAS_ROW=bias_row,
+                BIAS_COL=bias_col,
+                B_CONTIGUOUS=s_b0 == N and s_b1 == 1,
+                ALLOW_TF32=_allow_tf32(mat1, mat2),
+                IS_FP64=False,
+            )
     return out
 
 
