@@ -174,6 +174,7 @@ def check_lists():
         _reference,
     )
 
+    torch.set_num_threads(1)
     torch.manual_seed(237)
     op = flag_gems._fused_adamw_
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
@@ -198,6 +199,12 @@ def check_lists():
     assert _stage_table.cache_info().misses == 3
     assert _stage_table.cache_info().currsize == 1
     print("table reuse, resizing at the same address and one changed gradient passed")
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        for n in (1024, 1025, 65536, 131072, 131073):
+            for ams in (False, True):
+                groups = _inputs(dtype, ams, shapes=[(n,)])
+                _check(op, groups, _kwargs(amsgrad=ams))
+    print("medium single-tensor launch and boundary checks passed")
     held = []
     for offset in (1, 3):
         groups = _inputs(
