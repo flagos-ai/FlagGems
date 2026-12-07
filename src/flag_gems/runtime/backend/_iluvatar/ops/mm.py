@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 _ordered_datatypes = [torch.float16, torch.bfloat16, torch.float32]
 
 
+def _align32_capped(key):
+    return 0 if key <= 0 else min(((key + 31) // 32) * 32, 4096)
+
+
 def get_higher_dtype(a, b):
     if a is b:
         return a
@@ -47,10 +51,39 @@ def _to_tl_type(ty):
     return getattr(tl, str(ty).split(".")[-1])
 
 
+def _reset_splitk_output(args, reset_only=False):
+    if reset_only:
+        return
+    out = args.get("C", None)
+    if out is not None:
+        out.zero_()
+
+
+def _with_splitk_prehook(configs):
+    out = []
+    for cfg in configs:
+        if (
+            int(cfg.kwargs.get("BLOCK_M", 16)) < 16
+            or int(cfg.kwargs.get("BLOCK_N", 16)) < 16
+        ):
+            continue
+        if int(cfg.kwargs.get("SPLIT_K", 1)) > 1 and cfg.pre_hook is None:
+            cfg = triton.Config(
+                dict(cfg.kwargs),
+                num_warps=cfg.num_warps,
+                num_stages=cfg.num_stages,
+                num_ctas=cfg.num_ctas,
+                pre_hook=_reset_splitk_output,
+            )
+        out.append(cfg)
+    return out
+
+
 @libentry()
 @libtuner(
-    configs=runtime.get_tuned_config("mm"),
+    configs=_with_splitk_prehook(runtime.get_tuned_config("mm")),
     key=["M", "N", "K"],
+    strategy=[_align32_capped, "align32", "align32"],
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
@@ -58,6 +91,7 @@ def _to_tl_type(ty):
     },
     warmup=5,
     rep=10,
+    disable_aabs=True,
 )
 @triton.heuristics(
     {
@@ -103,24 +137,16 @@ def mm_kernel(
     UPGRADE_B_OFFS: tl.constexpr,
     UPGRADE_C_OFFS: tl.constexpr,
 ):
-    # matrix multiplication
     if UPGRADE:
         pid = tle.program_id(0)
         pid_z = tle.program_id(1)
     else:
         pid = tl.program_id(0)
         pid_z = tl.program_id(1)
-    # grid_m = tl.cdiv(M, BLOCK_M)
     grid_n = tl.cdiv(N, BLOCK_N)
-    # # re-order program ID for better L2 performance
-    # width = GROUP_M * grid_n
-    # group_id = pid // width
-    # group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
-    # pid_m = group_id * GROUP_M + (pid % group_size)
-    # pid_n = (pid % width) // (group_size)
     pid_m = pid // grid_n
     pid_n = pid % grid_n
-    # do matrix multiplication
+
     if UPGRADE_A_OFFS:
         rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
         ram = (tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)).to(tl.int64)
@@ -134,12 +160,12 @@ def mm_kernel(
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
     rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
-    # pointers
+
     A = A + (ram[:, None] * stride_am + rk[None, :] * stride_ak)
     B = B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
     if EVEN_K:
-        for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+        for _ in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
             a = tl.load(A)
             b = tl.load(B)
             if AB_DTYPE is not None:
@@ -157,7 +183,7 @@ def mm_kernel(
             B += BLOCK_K * SPLIT_K * stride_bk
     else:
         loop_num = tl.cdiv(K, BLOCK_K * SPLIT_K) - 1
-        for k in range(0, loop_num):
+        for _ in range(0, loop_num):
             a = tl.load(A)
             b = tl.load(B)
             if AB_DTYPE is not None:
@@ -186,7 +212,6 @@ def mm_kernel(
             acc += tl.dot(a, b, out_dtype=acc_dtype, input_precision=input_precision)
 
     acc = acc.to(C.dtype.element_ty)
-    # rematerialize rm and rn to save registers
     if UPGRADE_C_OFFS:
         rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
         rn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
@@ -196,7 +221,6 @@ def mm_kernel(
         rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         C = C + (rm[:, None] * stride_cm + rn[None, :] * stride_cn)
     mask = (rm < M)[:, None] & (rn < N)[None, :]
-    # handles write-back with reduction-splitting
     if SPLIT_K == 1:
         tl.store(C, acc, mask=mask)
     else:
@@ -205,6 +229,26 @@ def mm_kernel(
 
 def _launch_mm(a, b, c, M, N, K):
     """Launch Triton matmul _kernel; c must be pre-allocated."""
+    if M == 0 or N == 0:
+        return c
+    if K == 0:
+        c.zero_()
+        return c
+
+    if (
+        a.dtype == b.dtype
+        and c.dtype == a.dtype
+        and a.dtype in (torch.float16, torch.bfloat16)
+        and a.stride(1) == 1
+        and b.stride(0) == 1
+        and b.stride(1) == K
+        and c.stride(0) == N
+        and c.stride(1) == 1
+    ):
+        from .linear import linear_nt_dispatch
+
+        return linear_nt_dispatch(a, b.t(), None, out=c)
+
     ab_dtype = get_higher_dtype(a.dtype, b.dtype)
     acc_dtype_tl = tl.float32
     ab_dtype_tl = _to_tl_type(ab_dtype)

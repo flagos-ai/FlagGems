@@ -401,5 +401,108 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
+@triton.jit(do_not_specialize=["eps"])
+def _rms_norm_infer_kernel(
+    out_ptr,
+    in_ptr,
+    w_ptr,
+    N: tl.constexpr,
+    eps,
+    BLOCK_SIZE: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    out_ptr += row * N
+    in_ptr += row * N
+    cols = tl.arange(0, BLOCK_SIZE)
+
+    if EVEN_N:
+        x = tl.load(in_ptr + cols).to(tl.float32)
+        var = tl.sum(x * x, axis=0) * (1.0 / N)
+        rrms = 1.0 / tl.sqrt(var + eps)
+        w = tl.load(w_ptr + cols)
+        x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
+        tl.store(out_ptr + cols, x_normed * w)
+    else:
+        mask = cols < N
+        x = tl.load(in_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        var = tl.sum(x * x, axis=0) * (1.0 / N)
+        rrms = 1.0 / tl.sqrt(var + eps)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0)
+        x_normed = (x * rrms).to(in_ptr.dtype.element_ty)
+        tl.store(out_ptr + cols, x_normed * w, mask=mask)
+
+
+@torch.library.custom_op("flag_gems::_rms_norm_infer_op", mutates_args=())
+def _rms_norm_infer_op(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    N = weight.numel()
+    M = x.numel() // N
+    y = torch.empty_like(x)
+    if M == 0:
+        return y
+    BLOCK_SIZE = triton.next_power_of_2(N)
+    num_warps = 4 if BLOCK_SIZE <= 2048 else 8
+    with torch_device_fn.device(x.device):
+        _rms_norm_infer_kernel[(M,)](
+            y,
+            x,
+            weight,
+            N,
+            eps,
+            BLOCK_SIZE=BLOCK_SIZE,
+            EVEN_N=(N == BLOCK_SIZE),
+            num_warps=num_warps,
+        )
+    return y
+
+
+@_rms_norm_infer_op.register_fake
+def _(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+def rms_norm_infer(x, normalized_shape, weight, eps=1e-5):
+    N = (
+        normalized_shape[0]
+        if len(normalized_shape) == 1
+        else math.prod(normalized_shape)
+    )
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    if 0 < N <= 4096:
+        if torch.compiler.is_compiling() and not torch.is_grad_enabled():
+            return _rms_norm_infer_op(x, weight, float(eps))
+        M = x.numel() // N
+        if M == 0:
+            return torch.empty_like(x)
+        y = torch.empty_like(x)
+        BLOCK_SIZE = triton.next_power_of_2(N)
+        num_warps = 4 if BLOCK_SIZE <= 2048 else 8
+        with torch_device_fn.device(x.device):
+            _rms_norm_infer_kernel[(M,)](
+                y,
+                x,
+                weight,
+                N,
+                eps,
+                BLOCK_SIZE=BLOCK_SIZE,
+                EVEN_N=(N == BLOCK_SIZE),
+                num_warps=num_warps,
+            )
+        return y
+    y, _ = rms_norm_forward(x, normalized_shape, weight, eps=eps)
+    return y
+
+
 def rms_norm(x, normalized_shape, weight, eps=1e-5):
+    if (
+        not (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad))
+        and x.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and weight.dtype == x.dtype
+    ):
+        return rms_norm_infer(x, normalized_shape, weight, eps)
     return RmsNorm.apply(x, normalized_shape, weight, eps)

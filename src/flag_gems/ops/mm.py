@@ -50,6 +50,10 @@ TLE_REMOTE_A_SLOTS = 2
 logger = logging.getLogger(__name__)
 
 
+def _align32_capped(key):
+    return 0 if key <= 0 else min(((key + 31) // 32) * 32, 4096)
+
+
 @triton.jit
 def prev_multiple_of(a, b):
     # the largest x<a that x%b ==0
@@ -61,7 +65,7 @@ def prev_multiple_of(a, b):
     configs=runtime.get_tuned_config("mm"),
     # Add 'stride_am' and 'stride_bk' to trigger autotune for tensors with the same shape but different strides.
     key=["M", "N", "K", "stride_am", "stride_bk"],
-    strategy=["align32", "align32", "align32", "align32", "align32"],
+    strategy=[_align32_capped, "align32", "align32", "align32", "align32"],
     warmup=5,
     rep=10,
 )
@@ -446,7 +450,7 @@ def general_mm(a, b, c, M, N, K):
 @libtuner(
     configs=runtime.get_tuned_config("mm_self_transpose"),
     key=["M", "K", "stride_am", "stride_ak"],
-    strategy=["align32", "align32", "align32", "align32"],
+    strategy=[_align32_capped, "align32", "align32", "align32"],
     warmup=2,
     rep=4,
 )

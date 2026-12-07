@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 
 import flag_gems
+from flag_gems.deprecated.silu_and_mul import silu_and_mul_merged
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ has_c_extension = False  # Disable C extension for now, as we have not implement
 
 __all__ = [
     "gems_silu_and_mul",
+    "gems_silu_and_mul_merged",
     "GemsSiluAndMul",
 ]
 
@@ -39,6 +41,10 @@ def gems_silu_and_mul(
     # for non-export cases'), so this entry point must not log.
     # Debug-only removal; numerics/control flow unchanged.
     return flag_gems.silu_and_mul(x, y)
+
+
+def gems_silu_and_mul_merged(x: torch.Tensor) -> torch.Tensor:
+    return silu_and_mul_merged(x)
 
 
 class GemsSiluAndMul(nn.Module):
