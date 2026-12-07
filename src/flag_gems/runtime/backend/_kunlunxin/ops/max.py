@@ -509,8 +509,12 @@ def max(inp):
         return inp.reshape([])
 
     # Fast path: hand-written cluster-C payload (per-core partials + combine)
-    # beats the Triton packed-key full reduction on the measured dtypes.
-    raw_out = _raw_max_full(inp) if _TLE_OK else None
+    # beats the Triton packed-key full reduction on the measured dtypes.  It
+    # computes a plain maximum, which drops NaN, so floating-point inputs keep
+    # the NaN-propagating Triton reduction.
+    raw_out = (
+        _raw_max_full(inp) if _TLE_OK and not inp.dtype.is_floating_point else None
+    )
     if raw_out is not None:
         return raw_out
 
