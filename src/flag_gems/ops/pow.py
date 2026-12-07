@@ -216,12 +216,127 @@ def _pow_scalar_raw(A, exponent):
     return pow_func_scalar_tensor(A, exponent)
 
 
+@triton.jit
+def _dense_pow_tensor_gradients(
+    X, E, R, G, DX, DE, N: tl.constexpr, W: tl.constexpr, B: tl.constexpr
+):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    live = i < N
+    dtype: tl.constexpr = G.dtype.element_ty
+    a = tl.load(X + i, live, other=1).to(tl.float32)
+    if N == W:
+        exponent_index = i
+    else:
+        exponent_index = i % W
+    exponent = tl.load(E + exponent_index, live, other=1).to(tl.float32)
+    result = tl.load(R + i, live, other=1).to(tl.float32)
+    grad = tl.load(G + i, live, other=0).to(tl.float32)
+    em1 = (exponent - 1).to(dtype).to(tl.float32)
+    power = libdevice.pow(a, em1).to(dtype).to(tl.float32)
+    scale = (exponent * power).to(dtype).to(tl.float32)
+    dx = tl.where(exponent == 0, 0, grad * scale).to(dtype)
+    logx = libdevice.log(a).to(dtype).to(tl.float32)
+    logscale = (result * logx).to(dtype).to(tl.float32)
+    de = (grad * tl.where((a == 0) & (exponent >= 0), 0, logscale)).to(dtype)
+    tl.store(DX + i, dx, live)
+    tl.store(DE + i, de, live)
+
+
+class _DensePowBackwardPlan:
+    """Code-only plan for a contiguous base and a last-axis exponent vector."""
+
+    def __init__(self, x, exponent, result):
+        self.spec = tuple(
+            (tuple(t.shape), t.dtype, t.device) for t in (x, exponent, result)
+        )
+        self.shape, self.exp_shape = tuple(x.shape), tuple(exponent.shape)
+        self.dtype, self.device = x.dtype, x.device
+        self.n, self.width = x.numel(), exponent.numel()
+        self.height = self.n // self.width
+        self.pointwise = {}
+        self.reductions = {}
+
+    def run(self, x, exponent, result, grad):
+        dx = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        de = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        args = (x, exponent, result, grad, dx, de)
+        key = tuple(t.data_ptr() & 15 for t in args)
+        launch = self.pointwise.get(key)
+        if launch is None:
+            grid = (triton.cdiv(self.n, 1024), 1, 1)
+            compiled = _dense_pow_tensor_gradients[grid](
+                *args, self.n, self.width, 1024
+            )
+            launch = compiled[grid]
+            if len(self.pointwise) >= 16:
+                self.pointwise.clear()
+            self.pointwise[key] = launch
+        else:
+            launch(*args, self.n, self.width, 1024)
+        if self.height == 1:
+            return dx, de.view(self.exp_shape)
+        reduced = torch.empty(self.exp_shape, dtype=self.dtype, device=self.device)
+        constants = (
+            self.height,
+            (self.width,),
+            (1,),
+            (self.height,),
+            (self.width,),
+            256,
+        )
+        key = (de.data_ptr() & 15, reduced.data_ptr() & 15)
+        launch = self.reductions.get(key)
+        if launch is None:
+            grid = (self.width, 1, 1)
+            compiled = _sum_broadcast[grid](de, reduced, *constants)
+            launch = compiled[grid]
+            if len(self.reductions) >= 16:
+                self.reductions.clear()
+            self.reductions[key] = launch
+        else:
+            launch(de, reduced, *constants)
+        return dx, reduced
+
+    def __call__(self, x, exponent, result, grad):
+        if (
+            not grad.is_contiguous()
+            or tuple(grad.shape) != self.shape
+            or grad.dtype != self.dtype
+            or grad.device != self.device
+        ):
+            return None
+        for tensor, spec in zip((x, exponent, result), self.spec):
+            if (
+                not tensor.is_contiguous()
+                or (tuple(tensor.shape), tensor.dtype, tensor.device) != spec
+            ):
+                return None
+        if torch_device_fn.current_device() == self.device.index:
+            return self.run(x, exponent, result, grad)
+        with torch_device_fn.device(self.device):
+            return self.run(x, exponent, result, grad)
+
+
 class _PowTensorTensor(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, exponent):
         result = _pow_tensor_tensor_raw(x, exponent)
         ctx.save_for_backward(x, exponent, result)
+        ctx.dense_plan = None
+        if (
+            all(ctx.needs_input_grad)
+            and x.dtype in (torch.float16, torch.float32, torch.bfloat16)
+            and x.dtype == exponent.dtype == result.dtype
+            and x.ndim > 0
+            and exponent.ndim == 1
+            and x.numel() > 0
+            and x.shape[-1] == exponent.numel()
+            and x.is_contiguous()
+            and exponent.is_contiguous()
+            and result.is_contiguous()
+        ):
+            ctx.dense_plan = _DensePowBackwardPlan(x, exponent, result)
         return result
 
     @staticmethod
@@ -230,6 +345,10 @@ class _PowTensorTensor(torch.autograd.Function):
         # A frozen operand does not need its derivative, temporary buffer, or
         # broadcast reduction. Keep the established arithmetic/rounding order.
         need_x, need_exponent = ctx.needs_input_grad
+        if need_x and need_exponent and ctx.dense_plan is not None:
+            values = ctx.dense_plan(x, exponent, result, grad)
+            if values is not None:
+                return values
         if not need_exponent:
             dx = tensor_tensor_base_gradient(x, exponent, grad)
             return sum_to_shape(dx, x.shape), None
