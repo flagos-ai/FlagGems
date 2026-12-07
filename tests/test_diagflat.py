@@ -51,6 +51,17 @@ def _make_input(shape, dtype):
     )
 
 
+def _assert_diagflat_equal(res_out, ref_inp, offset):
+    # kunlunxin native diagflat leaves the output of an empty input
+    # uninitialized: there is nothing to scatter and the device kernel does not
+    # zero-fill, so the on-device reference is dirty memory.  The zero-fill
+    # contract is only defined by the CPU reference, so compare against it.
+    if flag_gems.vendor_name == "kunlunxin" and ref_inp.numel() == 0:
+        utils.gems_assert_equal(res_out.cpu(), torch.diagflat(ref_inp.cpu(), offset))
+        return
+    utils.gems_assert_equal(res_out, torch.diagflat(ref_inp, offset))
+
+
 @pytest.mark.diagflat
 @pytest.mark.parametrize("shape", DIAGFLAT_SHAPES)
 @pytest.mark.parametrize("offset", DIAGFLAT_OFFSETS)
@@ -59,12 +70,11 @@ def test_diagflat(shape, offset, dtype):
     inp = _make_input(shape, dtype)
 
     ref_inp = utils.to_reference(inp)
-    ref_out = torch.diagflat(ref_inp, offset)
     res_out = flag_gems.diagflat(inp, offset)
 
     # diagflat only moves elements and writes exact zeros, so the result must
     # match bit for bit rather than within a tolerance.
-    utils.gems_assert_equal(res_out, ref_out)
+    _assert_diagflat_equal(res_out, ref_inp, offset)
 
 
 @pytest.mark.diagflat
@@ -75,10 +85,9 @@ def test_diagflat_int_bool(shape, offset, dtype):
     inp = _make_input(shape, dtype)
 
     ref_inp = utils.to_reference(inp)
-    ref_out = torch.diagflat(ref_inp, offset)
     res_out = flag_gems.diagflat(inp, offset)
 
-    utils.gems_assert_equal(res_out, ref_out)
+    _assert_diagflat_equal(res_out, ref_inp, offset)
 
 
 @pytest.mark.diagflat

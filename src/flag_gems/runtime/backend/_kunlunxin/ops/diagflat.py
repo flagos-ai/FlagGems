@@ -32,12 +32,8 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.diagflat import (
-    _COMPLEX_REAL,
-    _DiagFlat,
-    _fill_view,
-    run as _generic_run,
-)
+from flag_gems.ops.diagflat import _DiagFlat, _fill_view
+from flag_gems.ops.diagflat import run as _generic_run
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +42,7 @@ _BLOCK_SCATTER = 512
 
 
 @triton.jit
-def _diagflat_zero_kernel(
-    out_ptr, count, BLOCK: tl.constexpr, NEED_MASK: tl.constexpr
-):
+def _diagflat_zero_kernel(out_ptr, count, BLOCK: tl.constexpr, NEED_MASK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     zero = tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty)
