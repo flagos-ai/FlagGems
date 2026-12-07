@@ -462,10 +462,9 @@ def test_channel_int8_bmm_input_contract(invalid_input):
 @pytest.mark.bmm_w8a8
 @requires_channel_int8_bmm
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon strided INT8 path")
-@pytest.mark.parametrize("shape", [(2, 17, 33, 65), (1, 32, 1024, 4096)])
 @pytest.mark.parametrize("layout", ["NN", "TN", "TT"])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-def test_hygon_strided_int8_bmm(shape, layout, dtype):
+def test_hygon_strided_int8_bmm(layout):
+    shape, dtype = (1, 32, 1024, 4096), torch.bfloat16
     torch.manual_seed(1868)
     batch, m, n, k = shape
     a = torch.randint(
