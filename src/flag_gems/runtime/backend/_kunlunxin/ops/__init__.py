@@ -98,6 +98,8 @@ from ._foreach_binary_tensor import (  # noqa: F401
 )
 from ._foreach_ceil import _foreach_ceil
 from ._foreach_ceil_ import _foreach_ceil_
+from ._foreach_clamp_min_ import _foreach_clamp_min__List  # noqa: F401
+from ._foreach_clamp_min_list import _foreach_clamp_min_List  # noqa: F401
 from ._foreach_copy import _foreach_copy  # noqa: F401
 from ._foreach_copy_ import _foreach_copy_
 from ._foreach_erfc import _foreach_erfc
@@ -106,6 +108,7 @@ from ._foreach_exp_ import _foreach_exp_  # noqa: F401
 from ._foreach_expm1 import _foreach_expm1, _foreach_expm1_  # noqa: F401
 from ._foreach_floor import _foreach_floor
 from ._foreach_floor_ import _foreach_floor_
+from ._foreach_frac_ import _foreach_frac_  # noqa: F401
 from ._foreach_log import _foreach_log, _foreach_log_  # noqa: F401
 from ._foreach_math import (
     _foreach_asin,
@@ -115,6 +118,10 @@ from ._foreach_math import (
     _foreach_log2,
     _foreach_log2_,
 )
+from ._foreach_maximum_list import _foreach_maximum_List
+from ._foreach_maximum_list_ import _foreach_maximum__List  # noqa: F401
+from ._foreach_minimum_list import _foreach_minimum_List  # noqa: F401
+from ._foreach_minimum_list_ import _foreach_minimum__List  # noqa: F401
 from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
 from ._foreach_pow_list import _foreach_pow_List  # noqa: F401
@@ -142,6 +149,7 @@ from ._foreach_sign import _foreach_sign
 from ._foreach_sign_ import _foreach_sign_
 from ._foreach_sin import _foreach_sin  # noqa: F401
 from ._foreach_sin_ import _foreach_sin_  # noqa: F401
+from ._foreach_sinh_ import _foreach_sinh_  # noqa: F401
 from ._foreach_sqrt import _foreach_sqrt
 from ._foreach_sub_list_ import _foreach_sub__List
 from ._foreach_tan import _foreach_tan  # noqa: F401
@@ -157,6 +165,7 @@ from ._foreach_ternary_scalar import (  # noqa: F401
 from ._foreach_unary import (  # noqa: F401
     _foreach_cos,
     _foreach_cos_,
+    _foreach_cosh_,
     _foreach_exp,
     _foreach_log10,
     _foreach_log10_,
@@ -237,6 +246,15 @@ from ._upsample_nearest_exact3d import _upsample_nearest_exact3d
 from ._upsample_nearest_exact3d_backward import (  # noqa: F401
     _upsample_nearest_exact3d_backward,
 )
+from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
+    _validate_sparse_bsc_tensor_args,
+)
+from ._validate_sparse_compressed_tensor_args import (  # noqa: F401
+    _validate_sparse_compressed_tensor_args,
+)
+from ._validate_sparse_csc_tensor_args import (  # noqa: F401
+    _validate_sparse_csc_tensor_args,
+)
 from ._weight_norm_differentiable_backward import (  # noqa: F401
     weight_norm_differentiable_backward,
 )
@@ -272,6 +290,7 @@ from .addmv import addmv, addmv_, addmv_out  # noqa: F401
 from .addr import addr
 from .addr_ import addr_
 from .affine_grid_generator import affine_grid_generator  # noqa: F401
+from .affine_grid_generator_backward import affine_grid_generator_backward  # noqa: F401
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout  # noqa: F401
@@ -327,6 +346,7 @@ from .batch_norm import batch_norm, batch_norm_backward
 from .batch_norm_backward_elemt import batch_norm_backward_elemt  # noqa: F401
 from .batch_norm_backward_reduce import batch_norm_backward_reduce  # noqa: F401
 from .batch_norm_no_update import batch_norm_no_update
+from .batch_norm_update_stats import batch_norm_update_stats
 from .bernoulli import bernoulli
 from .bernoulli_ import bernoulli_
 from .binary_cross_entropy import binary_cross_entropy, binary_cross_entropy_out
@@ -359,10 +379,13 @@ from .bitwise_xor import (
     xor_scalar_tensor,
 )
 from .bitwise_xor_tensor_ import bitwise_xor_tensor_
+from .blackman_window import blackman_window, blackman_window_periodic  # noqa: F401
 from .block_diag import block_diag  # noqa: F401
 from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
+from .cast_Float import cast_Float  # noqa: F401
+from .cast_Long import cast_Long  # noqa: F401
 from .cat import cat, cat_out
 from .cauchy import cauchy, cauchy_  # noqa: F401
 from .ccol_indices_copy import ccol_indices_copy, ccol_indices_copy_out  # noqa: F401
@@ -406,6 +429,8 @@ from .conv_transpose2d import conv_transpose2d
 from .conv_transpose3d import conv_transpose3d
 from .convert_indices_from_csr_to_coo import (  # noqa: F401
     _convert_indices_from_csr_to_coo,
+)
+from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
 from .copy import copy, copy_
@@ -456,6 +481,7 @@ from .div import (
 from .dot import dot
 from .dropout import dropout, dropout_backward
 from .dropout_ import dropout_  # noqa: F401
+from .dstack import dstack  # noqa: F401
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .empty import empty  # noqa: F401
@@ -523,6 +549,7 @@ from .fmax import fmax, fmax_out
 from .fmin import fmin, fmin_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .foreach_acos import _foreach_acos, _foreach_acos_  # noqa: F401
+from .foreach_clamp_max_list_ import _foreach_clamp_max__List  # noqa: F401
 from .foreach_div import (  # noqa: F401
     _foreach_div__List,
     _foreach_div__Tensor,
@@ -532,6 +559,8 @@ from .foreach_div import (  # noqa: F401
 from .foreach_erf import _foreach_erf, _foreach_erf_  # noqa: F401
 from .foreach_log1p import _foreach_log1p, _foreach_log1p_  # noqa: F401
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
+from .fractional_max_pool3d import fractional_max_pool3d
+from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
 from .frexp import frexp
 from .full import full
 from .full_like import full_like
@@ -550,8 +579,6 @@ from .ge import ge, ge_scalar, greater_equal_
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
-from .get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
-from .get_scheduler_metadata import get_scheduler_metadata
 from .glu import glu, glu_backward
 from .gradient import gradient
 from .greater import greater, greater_out, greater_scalar, greater_scalar_out
@@ -697,6 +724,7 @@ from .lstm import lstm
 from .lstm_cell import lstm_cell
 from .lt import less_, less_scalar_, lt, lt_, lt_scalar, lt_scalar_
 from .lu_unpack import lu_unpack, lu_unpack_out
+from .make_dual_copy import _make_dual_copy_out  # noqa: F401
 from .margin_ranking_loss import margin_ranking_loss
 from .masked_fill import masked_fill, masked_fill_
 from .masked_scatter import masked_scatter, masked_scatter_
@@ -802,7 +830,6 @@ from .pad import constant_pad_nd, pad
 from .pad_sequence import pad_sequence
 from .pairwise_distance import pairwise_distance
 from .pdist_forward import pdist_forward
-from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .permute_copy import permute_copy
 from .pinverse import pinverse  # noqa: F401
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
@@ -1072,6 +1099,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
     _upsample_nearest_exact3d_backward_grad_input,
 )
 from .upsample_trilinear3d import upsample_trilinear3d
+from .value_selecting_reduction_backward import value_selecting_reduction_backward
 from .vander import vander  # noqa: F401
 from .var import var, var_correction, var_dim
 from .var_mean import var_mean
@@ -1130,6 +1158,37 @@ def _patch_upsample_lanczos2d_aa_ops_module():
 
 
 _patch_upsample_lanczos2d_aa_ops_module()
+
+_lu_unpack_ops_patched = False
+
+
+def _patch_lu_unpack_ops_module():
+    """Route ``flag_gems.ops.lu_unpack.lu_unpack_backward`` to the vendor kernel.
+
+    ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but the
+    master ``tests/test_lu_unpack.py`` imports the standalone backward directly
+    (``from flag_gems.ops.lu_unpack import lu_unpack_backward``), so without
+    this explicit patch the direct-entry test would keep exercising the generic
+    kernel, which produces wrong values on XPU.  The vendor function is the same
+    candidate-backed implementation the autograd path uses.  Same rationale as
+    ``_patch_upsample_lanczos2d_aa_ops_module``; the assignment is process-global
+    and idempotent, and ``flag_gems.ops`` is fully imported before the vendor
+    registrar runs.
+    """
+    global _lu_unpack_ops_patched
+    if _lu_unpack_ops_patched:
+        return
+    _lu_unpack_ops_patched = True
+
+    import importlib
+
+    from .lu_unpack import lu_unpack_backward as _vendor_lu_unpack_backward
+
+    _generic_lu_unpack = importlib.import_module("flag_gems.ops.lu_unpack")
+    _generic_lu_unpack.lu_unpack_backward = _vendor_lu_unpack_backward
+
+
+_patch_lu_unpack_ops_module()
 
 # Importing from the submodule above rebinds this name to the module; rebind
 # the function so the vendor override is registered.
@@ -1193,7 +1252,9 @@ __all__ = [
     "_foreach_atan_",
     "_foreach_ceil",
     "_foreach_ceil_",
+    "_foreach_clamp_min__List",
     "_foreach_clamp_min__ScalarList",
+    "_foreach_clamp_min_List",
     "_foreach_copy",
     "_foreach_copy_",
     "_foreach_cos",
@@ -1216,6 +1277,7 @@ __all__ = [
     "_foreach_expm1_",
     "_foreach_floor",
     "_foreach_floor_",
+    "_foreach_frac_",
     "_foreach_lerp__List",
     "_foreach_lerp__Scalar",
     "_foreach_lerp__ScalarList",
@@ -1230,6 +1292,8 @@ __all__ = [
     "_foreach_log2",
     "_foreach_log2_",
     "_foreach_log_",
+    "_foreach_maximum__List",
+    "_foreach_maximum_List",
     "_foreach_mul__List",
     "_foreach_mul__ScalarList",
     "_foreach_mul__Tensor",
@@ -1324,6 +1388,9 @@ __all__ = [
     "_upsample_nearest_exact3d",
     "_upsample_nearest_exact3d_backward",
     "_upsample_nearest_exact3d_backward_grad_input",
+    "_validate_sparse_bsc_tensor_args",
+    "_validate_sparse_compressed_tensor_args",
+    "_validate_sparse_csc_tensor_args",
     "_weight_norm",
     "_wrapped_linear_prepack",
     "_wrapped_quantized_linear_prepacked",
@@ -1359,6 +1426,7 @@ __all__ = [
     "addmv_out",
     "addr",
     "addr_",
+    "affine_grid_generator_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -1414,6 +1482,7 @@ __all__ = [
     "batch_norm",
     "batch_norm_backward",
     "batch_norm_no_update",
+    "batch_norm_update_stats",
     "bernoulli",
     "bernoulli_",
     "binary_cross_entropy",
@@ -1444,6 +1513,8 @@ __all__ = [
     "bmm_out",
     "bucketize",
     "cast_Byte",
+    "cast_Float",
+    "cast_Long",
     "cat",
     "cat_out",
     "cauchy",
@@ -1527,6 +1598,7 @@ __all__ = [
     "dot",
     "dropout",
     "dropout_backward",
+    "dstack",
     "efficient_attention_backward",
     "elu",
     "elu_",
@@ -1596,6 +1668,8 @@ __all__ = [
     "fmod_tensor_",
     "fractional_max_pool2d",
     "fractional_max_pool2d_backward",
+    "fractional_max_pool3d",
+    "fractional_max_pool3d_backward",
     "frexp",
     "full",
     "full_like",
@@ -1614,8 +1688,6 @@ __all__ = [
     "geometric",
     "geometric_",
     "geqrf",
-    "get_paged_mqa_logits_metadata",
-    "get_scheduler_metadata",
     "glu",
     "glu_backward",
     "gradient",
@@ -1918,7 +1990,6 @@ __all__ = [
     "pairwise_distance",
     "pdist",
     "pdist_forward",
-    "per_token_group_quant_fp8",
     "permute_copy",
     "pinverse",
     "pixel_unshuffle",
@@ -2151,7 +2222,6 @@ __all__ = [
     "sum_dim",
     "sum_dim_out",
     "sum_out",
-    "SUPPORTED_FP8_DTYPE",
     "t_copy",
     "t_copy_out",
     "take",
@@ -2204,6 +2274,7 @@ __all__ = [
     "upsample_nearest_exact1d",
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
+    "value_selecting_reduction_backward",
     "var",
     "var_correction",
     "var_dim",
@@ -2396,3 +2467,31 @@ def _patch_sobol_engine_ff_ops_module():
 
 
 _patch_sobol_engine_ff_ops_module()
+
+# --- Route flag_gems.ops._fused_rms_norm_backward to the vendor kernel ---------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``; the
+# benchmark / tests that call the ops submodule directly
+# (``flag_gems.ops._fused_rms_norm_backward``, e.g.
+# ``benchmark/test_fused_rms_norm.py``) would otherwise hit the generic
+# implementation, whose 2D axis-0 ``tl.sum`` in the dw kernel does not legalize
+# on the current XPU triton (``TritonXPUUnrollControl`` pipeline failure).  The
+# ``setattr`` is process-global and idempotent; same pattern as
+# ``_patch_sobol_engine_ff_ops_module``.
+_fused_rms_norm_backward_ops_patched = False
+
+
+def _patch_fused_rms_norm_backward_ops_module():
+    global _fused_rms_norm_backward_ops_patched
+    if _fused_rms_norm_backward_ops_patched:
+        return
+    _fused_rms_norm_backward_ops_patched = True
+
+    import flag_gems
+
+    # Guard against an unusual import order where flag_gems.ops is not yet
+    # bound; in that case the SpecOpRegistrar top-level swap still applies.
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(flag_gems.ops, "_fused_rms_norm_backward", _fused_rms_norm_backward)
+
+
+_patch_fused_rms_norm_backward_ops_module()

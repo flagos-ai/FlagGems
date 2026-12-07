@@ -36,6 +36,8 @@ import yaml
 
 OPERATORS_YAML = Path("conf/operators.yaml")
 TESTS_DIR = Path("tests")
+# Tests of operators migrated to flag_gems.deprecated live in tests/deprecated.
+DEPRECATED_TESTS_DIR = TESTS_DIR / "deprecated"
 ALIASES_FILE = Path("conf/ci_test_aliases.yaml")
 
 
@@ -271,6 +273,8 @@ def main():
     # when the test lived in a differently-named file (e.g. native_group_norm
     # tested in tests/test_group_norm.py).
     marker_index = build_marker_index(TESTS_DIR)
+    for name, files in build_marker_index(DEPRECATED_TESTS_DIR).items():
+        marker_index.setdefault(name, []).extend(files)
     print(f"Indexed {len(marker_index)} pytest markers across test files")
 
     def marker_present(name: str) -> bool:
