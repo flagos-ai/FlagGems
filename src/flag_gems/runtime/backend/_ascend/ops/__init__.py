@@ -97,6 +97,7 @@ from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
+from .clamp_tensor import clamp_tensor
 from .clip_ import clip_
 from .col2im import col2im
 from .column_stack_out import column_stack_out
@@ -587,6 +588,7 @@ __all__ = [
     "chunk_cat",
     "clamp_max",
     "clamp_max_",
+    "clamp_tensor",
     "clip_",
     "col2im",
     "column_stack_out",
