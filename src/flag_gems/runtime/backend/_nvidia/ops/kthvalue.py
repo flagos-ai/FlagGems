@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import logging
 from functools import lru_cache
 
 import torch
 
 from flag_gems.ops.kth_order_stat import radix_kthvalue, use_radix_kthvalue
 from flag_gems.ops.kthvalue import kthvalue as generic_kthvalue
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache(maxsize=None)
@@ -26,6 +29,7 @@ def _is_sm90(device):
 
 
 def kthvalue(inp, k, dim=-1, keepdim=False):
+    logger.debug("GEMS_NVIDIA KTHVALUE")
     if use_radix_kthvalue(inp, k, dim) and _is_sm90(inp.device):
         return radix_kthvalue(inp, k, dim, keepdim)
     return generic_kthvalue(inp, k, dim, keepdim)

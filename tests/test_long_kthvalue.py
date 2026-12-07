@@ -17,6 +17,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 
 @pytest.mark.kthvalue
 @pytest.mark.parametrize("n", [65536, 65537, 131073])
@@ -36,18 +38,15 @@ def test_long_kthvalue(n, dtype, transpose):
         data = data.T
     sorted_values = data.sort(dim=dim).values
     for k in (1, 9, n // 2, n - 9, n):
-        with flag_gems.use_gems(include=["kthvalue"]):
-            values, indices = torch.kthvalue(inp, k, dim=dim, keepdim=True)
+        values, indices = flag_gems.kthvalue(inp, k, dim=dim, keepdim=True)
         indices = indices.cpu()
         assert indices.dtype == torch.int64
         assert torch.all((indices >= 0) & (indices < n))
         bits = torch.int32 if dtype == torch.float32 else torch.int16
         gathered_bits = data.view(bits).gather(dim, indices)
-        assert torch.equal(gathered_bits, values.view(bits).cpu())
-        torch.testing.assert_close(
+        utils.gems_assert_equal(gathered_bits, values.view(bits).cpu())
+        utils.gems_assert_equal(
             values.cpu().squeeze(dim),
             sorted_values.select(dim, k - 1),
-            rtol=0,
-            atol=0,
             equal_nan=True,
         )
