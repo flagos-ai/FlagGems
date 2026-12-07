@@ -81,7 +81,13 @@ jobs:
           else
             file="$wheel#sha256=$digest"
           fi
-          uv pip install --python /flagos/bin/python3 --no-deps --target ../ix-tree "$file"
+          # The image prepends /opt/flagtree during Python startup.
+          uv pip install --python /flagos/bin/python3 --no-deps --target /opt/flagtree.new "$file"
+          if [[ -d /opt/flagtree ]]; then
+            mv /opt/flagtree "/opt/flagtree.image-$GITHUB_RUN_ID"
+          fi
+          mv /opt/flagtree.new /opt/flagtree
+          sha256sum /opt/flagtree/triton/__init__.py
           install_tests() {
             for index in https://pypi.org/simple https://mirrors.aliyun.com/pypi/simple/ \
               https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/ \
@@ -94,7 +100,7 @@ jobs:
           }
           install_tests ../optest
           install_tests --editable '.[test]'
-          echo "PYTHONPATH=$GITHUB_WORKSPACE/operator-source/src:$GITHUB_WORKSPACE/ix-tree" >> "$GITHUB_ENV"
+          echo "PYTHONPATH=$GITHUB_WORKSPACE/operator-source/src:/opt/flagtree" >> "$GITHUB_ENV"
       - name: Probe integer dot signatures and tiles
         working-directory: operator-source
         run: |
@@ -102,6 +108,13 @@ jobs:
           export FLAGGEMS_CACHE_DIR="$RUNNER_TEMP/probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/gems"
           /flagos/bin/python3 ../.github/scripts/iluvatar_int_mm_probe.py \
             > >(tee ../ix-results/probe.stdout.log) 2> >(tee ../ix-results/probe.stderr.log >&2)
+      - name: Publish compiler evidence before full collection
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ix-dot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ix-results/
+          if-no-files-found: warn
       - name: Run full optest selectors with fresh caches
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         working-directory: operator-source
@@ -151,6 +164,19 @@ jobs:
           PY
           done
           exit "$exit_code"
+      - name: Run the two benchmark nodes in isolation
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: operator-source
+        run: |
+          results="$GITHUB_WORKSPACE/ix-results"
+          export TRITON_CACHE_DIR="$RUNNER_TEMP/isolated-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/triton"
+          export FLAGGEMS_CACHE_DIR="$RUNNER_TEMP/isolated-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/gems"
+          rc=0
+          timeout 1800 /flagos/bin/pytest benchmark/test_int_mm.py -vs --level core \
+            --record json --output "$results/isolated.json" \
+            > >(tee "$results/isolated.stdout.log") 2> >(tee "$results/isolated.stderr.log" >&2) || rc=$?
+          echo "$rc" > "$results/isolated.rc"
+          exit "$rc"
       - name: Preserve evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

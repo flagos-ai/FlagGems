@@ -40,7 +40,8 @@ log.info(
     inspect.signature(tl.dot),
 )
 log.info("FlagTree %s", importlib.metadata.version("flagtree-iluvatar"))
-assert Path(triton.__file__).resolve().is_relative_to(Path("../ix-tree").resolve())
+assert Path(triton.__file__).resolve().is_relative_to(Path("/opt/flagtree"))
+assert importlib.metadata.version("flagtree-iluvatar") == "0.7.1.dev20261125"
 log.info("Source SHA %s", os.environ["OPERATOR_SHA"])
 log.info("FlagGems %s, operator %s", flag_gems.__file__, op.__file__)
 assert "BI-V150" in device and flag_gems.vendor_name == "iluvatar"
