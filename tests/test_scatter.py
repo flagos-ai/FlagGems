@@ -345,3 +345,67 @@ def test_scatter_empty_is_identity():
     src = torch.empty(0, device=flag_gems.device)
     assert flag_gems.scatter_(x, 0, idx, src) is x
     torch.testing.assert_close(x.cpu(), torch.ones(3))
+
+
+@pytest.mark.scatter
+@pytest.mark.parametrize("index_shape", [(0,), (0, 2)])
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("add", [False, True])
+def test_scatter_empty_int32_public(index_shape, inplace, add):
+    inp = torch.arange(3, dtype=torch.float32, device=flag_gems.device)
+    index = torch.empty(index_shape, dtype=torch.int32, device=flag_gems.device)
+    source = torch.ones((3, 2), device=flag_gems.device)
+    name = "scatter_add" if add else "scatter"
+    if inplace:
+        name += "_"
+    overload = (
+        getattr(torch.ops.aten, name).default
+        if add
+        else getattr(torch.ops.aten, name).src
+    )
+    expected = overload(inp.cpu(), 0, index.cpu(), source.cpu())
+    with flag_gems.use_gems(include=[name]):
+        actual = overload(inp, 0, index, source)
+    if inplace:
+        assert actual is inp
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.scatter_
+@pytest.mark.parametrize("operand", ["src", "index"])
+def test_scatter_overlap_guard_precedes_launch(monkeypatch, operand):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.scatter")
+    inp = torch.arange(4, dtype=torch.int64)
+    index = inp[:2] if operand == "index" else torch.tensor([1, 2])
+    source = inp[:2] if operand == "src" else torch.tensor([7, 8])
+    before = inp.clone()
+    # ATen source requires rejection; the repaired host guard is tested below.
+
+    def no_launch(*args, **kwargs):
+        pytest.fail("overlap must be rejected before launch")
+
+    monkeypatch.setattr(common, "_scatter_launch", no_launch)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        common.scatter_(inp, 0, index, source)
+    torch.testing.assert_close(inp, before)
+
+
+@pytest.mark.scatter
+def test_scatter_nonempty_int32_still_rejected_before_launch(monkeypatch):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.scatter")
+    inp, index, source = (
+        torch.ones(3),
+        torch.tensor([0], dtype=torch.int32),
+        torch.ones(1),
+    )
+
+    def no_clone(*args, **kwargs):
+        pytest.fail("nonempty int32 index must be rejected before any work")
+
+    monkeypatch.setattr(common, "clone_strided", no_clone)
+    with pytest.raises(RuntimeError, match="int64"):
+        common.scatter(inp, 0, index, source)

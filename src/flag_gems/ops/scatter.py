@@ -23,6 +23,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.indexing_kernels import clone_strided, copy_strided
+from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     has_internal_overlapping,
@@ -360,12 +361,18 @@ def _validate_scatter(inp, dim, index, src, reduce):
     if not -ndim <= dim < ndim:
         raise IndexError("scatter dimension out of range")
     dim %= ndim
-    if index.dtype != torch.int64:
+    if index.numel() != 0 and index.dtype != torch.int64:
         raise RuntimeError("scatter index must have int64 dtype")
     if index.device != inp.device or src.device != inp.device:
         raise RuntimeError("scatter operands must be on the same device")
     if inp.dtype != src.dtype:
         raise RuntimeError("scatter source and destination dtypes must match")
+    if reduce not in (None, "add", "multiply"):
+        raise RuntimeError("scatter reduce must be add or multiply")
+    # ATen bypasses index dtype and shape checks for an empty index, but still
+    # checks the source dtype, dimension and reduction kind.
+    if index.numel() == 0:
+        return dim
     if inp.ndim != index.ndim or inp.ndim != src.ndim:
         raise RuntimeError("scatter operands must have the same rank")
     for axis in range(inp.ndim):
@@ -373,8 +380,6 @@ def _validate_scatter(inp, dim, index, src, reduce):
             raise RuntimeError("scatter index must not be larger than source")
         if axis != dim and index.shape[axis] > inp.shape[axis]:
             raise RuntimeError("scatter index exceeds destination shape")
-    if reduce not in (None, "add", "multiply"):
-        raise RuntimeError("scatter reduce must be add or multiply")
     return dim
 
 
@@ -434,6 +439,8 @@ def scatter_(inp, dim, index, src, reduce=None):
     dim = _validate_scatter(inp, dim, index, src, reduce)
     if has_internal_overlapping(inp) == MemOverlap.Yes:
         raise RuntimeError("scatter destination has internal overlap")
+    assert_no_overlap(inp, index)
+    assert_no_overlap(inp, src)
     if reduce is not None and inp.dtype in (
         torch.float16,
         torch.bfloat16,
