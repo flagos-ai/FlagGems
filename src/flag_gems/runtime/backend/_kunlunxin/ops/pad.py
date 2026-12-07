@@ -522,6 +522,8 @@ def _constant_pad_fast(self, pad, value):
 
     out = torch.empty(dst_shape, device=self.device, dtype=self.dtype)
     out.fill_(value)
+    if self.numel() == 0:
+        return out
 
     # narrow the output down to the interior region that receives the input
     interior = out
@@ -529,8 +531,7 @@ def _constant_pad_fast(self, pad, value):
         interior = interior.narrow(d, pad_before[d], self.shape[d])
     # Native strided copy (bypasses the slow gems strided copy_). `_copy_from`
     # copies `self` into `interior` and handles non-contiguous src correctly.
-    if self.numel():
-        torch.ops.aten._copy_from(self, interior, False)
+    torch.ops.aten._copy_from(self, interior, False)
     return out
 
 
