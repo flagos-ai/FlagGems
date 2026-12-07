@@ -362,6 +362,7 @@ from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16
 from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8
+from .matmuladd import matmuladd
 from .max import max, max_dim
 from .mean import mean, mean_dim
 from .min import min, min_dim
@@ -894,6 +895,7 @@ __all__ = [
     "matmul_bf16",
     "matmul_bias_activation",
     "matmul_int8",
+    "matmuladd",
     "max",
     "max_dim",
     "mean",
