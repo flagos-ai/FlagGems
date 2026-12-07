@@ -287,6 +287,7 @@ from .leaky_relu_out import leaky_relu_out
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
+from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_lstsq import linalg_lstsq
@@ -778,6 +779,7 @@ __all__ = [
     "less_",
     "less_equal",
     "less_equal_",
+    "linalg_cholesky",
     "linalg_cross",
     "linalg_cross_out",
     "linalg_det",
