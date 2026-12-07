@@ -143,6 +143,7 @@ from .erfinv_ import erfinv_
 from .euclidean_dist import euclidean_dist
 from .exp_out import exp_out
 from .expand_copy import expand_copy
+from .expm1_ import expm1_
 from .exponential import exponential
 from .exponential_ import exponential_
 from .fake_quantize_per_tensor_affine_cachemask_out import (
@@ -638,6 +639,7 @@ __all__ = [
     "euclidean_dist",
     "exp_out",
     "expand_copy",
+    "expm1_",
     "exponential",
     "exponential_",
     "fake_quantize_per_tensor_affine_cachemask",
