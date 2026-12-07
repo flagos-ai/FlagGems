@@ -77,7 +77,12 @@ def test_rand_like_preserves_layout_and_input(dtype, layout, override_dtype):
     assert out.stride() == torch.empty_like(view(storage), dtype=dtype).stride()
     assert out.data_ptr() != inp.data_ptr()
     assert (inp.shape, inp.stride(), inp.storage_offset()) == metadata
-    torch.testing.assert_close(device_storage.cpu(), storage, rtol=0, atol=0)
+    utils.gems_assert_close(
+        device_storage.cpu().view(torch.uint8),
+        storage.view(torch.uint8),
+        torch.uint8,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
