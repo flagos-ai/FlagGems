@@ -23,6 +23,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.complex_reduction import complex_reduction
 from flag_gems.utils.reduction_helpers import (
     accumulation_dtype,
     compress_dims,
@@ -83,6 +84,8 @@ def sum_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS SUM")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="sum")
     dtype = reduction_dtype(inp, dtype)
     inp = contiguous_cast(inp, dtype)
     M = inp.numel()
@@ -100,7 +103,17 @@ def sum(inp, *, dtype=None):
 
 
 def sum_out(inp, *, dtype=None, out):
-    dtype = out.dtype if dtype is None else dtype
+    # aten.sum.out is the generated out variant of sum.default: its result
+    # dtype comes from the functional call. sum.IntList_out has a different
+    # structured meta contract and may infer dtype from out.
+    if dtype is None:
+        dtype = inp.dtype
+        if not (dtype.is_floating_point or dtype.is_complex):
+            dtype = torch.int64
+    if inp.is_complex() or dtype.is_complex:
+        return complex_reduction(
+            inp, None, False, dtype=dtype, operation="sum", out=out
+        )
     if out.dtype != dtype or out.device != inp.device:
         raise RuntimeError("sum out must match the requested dtype and input device")
     # Compute first so resizing an aliased output cannot invalidate the input.
@@ -248,6 +261,11 @@ def sum_dim_kernel(
 
 
 def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
+    requested_dtype = out.dtype if dtype is None and out is not None else dtype
+    if inp.is_complex() or (requested_dtype is not None and requested_dtype.is_complex):
+        return complex_reduction(
+            inp, dim, keepdim, dtype=requested_dtype, operation="sum", out=out
+        )
     dtype = reduction_dtype(
         inp, out.dtype if dtype is None and out is not None else dtype
     )

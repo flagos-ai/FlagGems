@@ -684,3 +684,80 @@ def test_reduction_empty_reduction_identity(name, shape, dim):
     expected = getattr(torch, name)(x.cpu(), dim=dim)
     actual = getattr(flag_gems, name + "_dim")(x, dim=dim)
     torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+
+
+@pytest.mark.sum
+@pytest.mark.sum_dim
+@pytest.mark.mean
+@pytest.mark.mean_dim
+@pytest.mark.prod
+@pytest.mark.prod_dim
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize("dim", [None, 1])
+@pytest.mark.parametrize("shape", [(2, 3), (2, 0)])
+@pytest.mark.parametrize("source_complex", [False, True])
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="backend does not advertise complex tensor storage support",
+)
+def test_review_reduction_complex_public_contract(
+    name, dim, shape, source_complex, monkeypatch
+):
+    # Cover the public dispatch entry, including real input with an explicitly
+    # requested complex result dtype. The shared guard remains for other ops.
+    source = torch.ones(
+        shape, dtype=torch.complex64 if source_complex else torch.float32
+    )
+    if source_complex:
+        source = source * (1 + 0.25j)
+    kwargs = {"dtype": torch.complex64}
+    if dim is not None:
+        kwargs["dim"] = dim
+    expected = getattr(torch, name)(source, **kwargs)
+    x = source.to(flag_gems.device)
+    entry_name = name if dim is None else name + "_dim"
+    original = getattr(flag_gems, entry_name)
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, entry_name, observed)
+    with flag_gems.use_gems(include=[entry_name]):
+        actual = getattr(torch, name)(x, **kwargs)
+    assert calls == [True]
+    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+
+
+@pytest.mark.sum_out
+@pytest.mark.sum_dim_out
+@pytest.mark.parametrize("dim", [None, [1]])
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="backend does not advertise complex tensor storage support",
+)
+def test_review_sum_complex_out_public(dim):
+    source = torch.tensor([[1 + 2j, 3 - 4j], [2 + 1j, -1 + 0j]], dtype=torch.complex64)
+    x = source.to(flag_gems.device)
+    expected = torch.sum(source, dim=dim, dtype=torch.complex64)
+    if dim is None:
+        out = torch.empty((), dtype=torch.complex64, device=flag_gems.device)
+        entry_name, overload = "sum_out", torch.ops.aten.sum.out
+    else:
+        backing = torch.full(
+            (2, 2), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
+        )
+        out = backing[:, 1]
+        entry_name, overload = "sum_dim_out", torch.ops.aten.sum.IntList_out
+    with flag_gems.use_gems(include=[entry_name]):
+        actual = (
+            overload(x, out=out) if dim is None else overload(x, dim, False, out=out)
+        )
+    assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected)
+    if dim is not None:
+        torch.testing.assert_close(
+            backing[:, 0].cpu(), torch.full((2,), -17 + 3j, dtype=torch.complex64)
+        )
