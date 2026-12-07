@@ -203,16 +203,23 @@ def _grad_masked_kernel(
         )
         val = tl.where(lower, vl, vu)
     elif HAS_L:
-        val = tl.load(
+        vl = tl.load(
             gL_ptr + bidx * sLb + row * sLm + cols * sLn,
             mask=lower & cmask,
             other=0.0,
         )
+        # XPU masked loads do not reliably zero the masked-off lanes, so select
+        # the kept lanes explicitly.  Storing the raw masked-load value would
+        # leak stale data into the upper triangle when grad_U is absent.
+        val = tl.where(lower & cmask, vl, tl.zeros([B], dtype=out_ptr.dtype.element_ty))
     elif HAS_U:
-        val = tl.load(
+        vu = tl.load(
             gU_ptr + bidx * sUb + row * sUm + cols * sUn,
             mask=(cols >= row) & cmask,
             other=0.0,
+        )
+        val = tl.where(
+            (cols >= row) & cmask, vu, tl.zeros([B], dtype=out_ptr.dtype.element_ty)
         )
     else:
         val = tl.zeros([B], dtype=out_ptr.dtype.element_ty)
