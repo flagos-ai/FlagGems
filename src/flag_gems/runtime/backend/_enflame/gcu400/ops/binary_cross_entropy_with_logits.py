@@ -24,9 +24,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,10 @@ REDUCE_BLOCK_SIZE_32 = 4096
 REDUCE_BLOCK_SIZE_16 = 16384
 REDUCE_NUM_WARPS = 4
 FINALIZE_BLOCK = 64
+# The backward launch flattens one program per element block onto grid.x, which
+# this backend caps at CU_DEVICE_MAX_GRID_SIZE.
+BACKWARD_BLOCK = 512
+GRID_X_LIMIT = 65535
 
 
 def _reduce_block_size(input_tensor):
@@ -273,10 +278,230 @@ def _apply_reduction(output_tensor, reduction):
     return output_tensor
 
 
-def binary_cross_entropy_with_logits(
-    self, target, weight=None, pos_weight=None, reduction=1
+@triton.jit
+def _strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    """Flat offset of ``index`` in a tensor described by ``shape``/``strides``."""
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += index % shape[axis] * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
+def _bce_logits_backward_block(
+    X,
+    T,
+    W,
+    P,
+    G,
+    DX,
+    DT,
+    i,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    TS: tl.constexpr,
+    WS: tl.constexpr,
+    PS: tl.constexpr,
+    GS: tl.constexpr,
+    HAS_W: tl.constexpr,
+    HAS_P: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    NEED_X: tl.constexpr,
+    NEED_T: tl.constexpr,
 ):
-    logger.debug("GEMS_ENFLAME BINARY_CROSS_ENTROPY_WITH_LOGITS")
+    """Gradients of one element block ``i``; inlined into the launch kernel."""
+    x0 = tl.load(X + _strided_offset(i, SHAPE, XS), i < N, other=0)
+    t0 = tl.load(T + _strided_offset(i, SHAPE, TS), i < N, other=0)
+    dtype: tl.constexpr = x0.dtype
+    x, target = x0.to(tl.float32), t0.to(tl.float32)
+    if REDUCTION == 0:
+        grad = tl.load(G + _strided_offset(i, SHAPE, GS), i < N, other=0).to(tl.float32)
+    else:
+        grad = tl.load(G).to(tl.float32)
+    if HAS_W:
+        weight = tl.load(W + _strided_offset(i, SHAPE, WS), i < N, other=0).to(
+            tl.float32
+        )
+    if HAS_P:
+        positive = tl.load(P + _strided_offset(i, SHAPE, PS), i < N, other=0).to(
+            tl.float32
+        )
+    if NEED_X:
+        sigmoid = (1.0 / (1.0 + tl_extra_shim.exp(-x))).to(dtype).to(tl.float32)
+        if HAS_P:
+            t = (positive * target).to(dtype).to(tl.float32)
+            a = (t + 1.0).to(dtype).to(tl.float32)
+            a = (a - target).to(dtype).to(tl.float32)
+            a = (a * sigmoid).to(dtype).to(tl.float32)
+            dx = (a - t).to(dtype).to(tl.float32)
+        else:
+            dx = (sigmoid - target).to(dtype).to(tl.float32)
+        dx = (dx * grad).to(dtype).to(tl.float32)
+        if HAS_W:
+            dx = (dx * weight).to(dtype).to(tl.float32)
+        if REDUCTION == 1:
+            dx = dx / N
+        tl.store(DX + i, dx, i < N)
+    if NEED_T:
+        if HAS_P:
+            log_term = tl_extra_shim.log(1.0 + tl_extra_shim.exp(-tl.abs(x)))
+            log_s = (-tl.maximum(-x, 0.0) - log_term).to(dtype).to(tl.float32)
+            log_not_s = (-tl.maximum(x, 0.0) - log_term).to(dtype).to(tl.float32)
+            weighted = (positive * log_s).to(dtype).to(tl.float32)
+            dt = (log_not_s - weighted).to(dtype).to(tl.float32)
+            dt = (dt * grad).to(dtype).to(tl.float32)
+        else:
+            dt = (-x * grad).to(dtype).to(tl.float32)
+        if HAS_W:
+            dt = (dt * weight).to(dtype).to(tl.float32)
+        if REDUCTION == 1:
+            dt = dt / N
+        tl.store(DT + i, dt, i < N)
+
+
+@triton.jit
+def _bce_logits_backward_kernel(
+    X,
+    T,
+    W,
+    P,
+    G,
+    DX,
+    DT,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    TS: tl.constexpr,
+    WS: tl.constexpr,
+    PS: tl.constexpr,
+    GS: tl.constexpr,
+    HAS_W: tl.constexpr,
+    HAS_P: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    NEED_X: tl.constexpr,
+    NEED_T: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """BCEWithLogits backward that reproduces ATen's dtype-by-dtype rounding.
+
+    Every intermediate is rounded to the input dtype and back, exactly like the
+    sequence of separate ATen half/bfloat16 kernels. Two primitive differences
+    with the shared kernel are load bearing on GCU: the sigmoid uses the plain
+    fp32 division (``div_rn`` does not match the vendor's sigmoid here, the
+    plain divide does) and the softplus term uses ``log(1 + t)`` (the vendor's
+    ``log_sigmoid`` does not use ``log1p``).
+
+    Element blocks are walked with a stride loop instead of one program per
+    block: this backend caps grid.x at 65535, so a flat launch aborted with
+    "OutOfResources: grid.x" once numel passed 65535 * BLOCK (40M elements
+    needs 81920 programs). Each program keeps exactly the block it owned
+    before, so every size that used to fit stays bit-identical.
+    """
+    for block_id in tl.range(tl.program_id(0), tl.cdiv(N, BLOCK), tl.num_programs(0)):
+        i = block_id * BLOCK + tl.arange(0, BLOCK)
+        _bce_logits_backward_block(
+            X,
+            T,
+            W,
+            P,
+            G,
+            DX,
+            DT,
+            i,
+            N,
+            SHAPE,
+            XS,
+            TS,
+            WS,
+            PS,
+            GS,
+            HAS_W,
+            HAS_P,
+            REDUCTION,
+            NEED_X,
+            NEED_T,
+        )
+
+
+class _BCEWithLogitsFunction(torch.autograd.Function):
+    """Differentiable BCEWithLogits with the tuned GCU400 kernels on both legs."""
+
+    @staticmethod
+    def forward(ctx, x, target, weight, pos_weight, reduction):
+        ctx.save_for_backward(x, target, weight, pos_weight)
+        ctx.reduction = reduction
+        return _bce_forward_impl(x, target, weight, pos_weight, reduction)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, target, weight, pos_weight = ctx.saved_tensors
+        dx = (
+            torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dt = (
+            torch.empty(target.shape, dtype=target.dtype, device=target.device)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+
+        def strides(t):
+            if t is None:
+                return ()
+            shape = (1,) * (x.ndim - t.ndim) + tuple(t.shape)
+            raw = (0,) * (x.ndim - t.ndim) + tuple(t.stride())
+            return tuple(0 if n == 1 else st for n, st in zip(shape, raw))
+
+        if x.numel():
+            # Triton's launcher resolves .data_ptr() on every tensor argument
+            # before dispatching, so passing None for an absent weight /
+            # pos_weight or for an unused gradient buffer dies with
+            # AttributeError before the kernel is ever reached. Point those
+            # slots at x, which is on the device and non-empty here: HAS_W /
+            # HAS_P / NEED_X / NEED_T are constexpr, so every load and store
+            # through them is statically eliminated and the placeholder
+            # pointers are never dereferenced.
+            weight_ptr = x if weight is None else weight
+            pos_weight_ptr = x if pos_weight is None else pos_weight
+            dx_ptr = x if dx is None else dx
+            dt_ptr = x if dt is None else dt
+            with torch_device_fn.device(x.device):
+                num_elements = x.numel()
+                # One program per element block, but never more than grid.x
+                # allows; the kernel loops over the rest.
+                grid = (min(triton.cdiv(num_elements, BACKWARD_BLOCK), GRID_X_LIMIT),)
+                _bce_logits_backward_kernel[grid](
+                    x,
+                    target,
+                    weight_ptr,
+                    pos_weight_ptr,
+                    grad,
+                    dx_ptr,
+                    dt_ptr,
+                    num_elements,
+                    tuple(x.shape),
+                    tuple(x.stride()),
+                    tuple(target.stride()),
+                    strides(weight),
+                    strides(pos_weight),
+                    tuple(grad.stride()),
+                    weight is not None,
+                    pos_weight is not None,
+                    ctx.reduction,
+                    dx is not None,
+                    dt is not None,
+                    BACKWARD_BLOCK,
+                    enable_fp_fusion=False,
+                )
+        return dx, dt, None, None, None
+
+
+def _bce_forward_impl(self, target, weight, pos_weight, reduction):
+    """Inference/eager forward shared by the plain call and the autograd node."""
     if _can_use_fused(self, target, weight, pos_weight):
         if reduction == 1 or reduction == 2:
             return _launch_fused_reduction(self, target, reduction)
@@ -285,6 +510,26 @@ def binary_cross_entropy_with_logits(
         return out
     out = _common_elementwise(self, target, weight, pos_weight)
     return _apply_reduction(out, reduction)
+
+
+def binary_cross_entropy_with_logits(
+    self, target, weight=None, pos_weight=None, reduction=1
+):
+    logger.debug("GEMS_ENFLAME BINARY_CROSS_ENTROPY_WITH_LOGITS")
+    if torch.is_grad_enabled():
+        for parameter in (weight, pos_weight):
+            if parameter is not None and parameter.requires_grad:
+                raise RuntimeError(
+                    "binary_cross_entropy_with_logits is not differentiable with "
+                    "respect to weight or pos_weight"
+                )
+        if getattr(self, "requires_grad", False) or getattr(
+            target, "requires_grad", False
+        ):
+            return _BCEWithLogitsFunction.apply(
+                self, target, weight, pos_weight, reduction
+            )
+    return _bce_forward_impl(self, target, weight, pos_weight, reduction)
 
 
 def binary_cross_entropy_with_logits_(
