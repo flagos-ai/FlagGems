@@ -122,6 +122,13 @@ def _flat_path_ok(A):
 
 def abs(A):
     logger.debug("GEMS_ENFLAME ABS")
+    # The tuned flat kernel is inference only: it cannot attach an autograd
+    # node. Differentiable calls must go through the shared AbsFunction so the
+    # result carries grad_fn and abs_backward receives the saved input.
+    if torch.is_grad_enabled() and isinstance(A, torch.Tensor) and A.requires_grad:
+        from flag_gems.ops.abs import abs as _shared_abs
+
+        return _shared_abs(A)
     if not _flat_path_ok(A):
         from flag_gems.ops.abs import abs as _public
 

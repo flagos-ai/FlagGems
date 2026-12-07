@@ -24,14 +24,23 @@ weight: 10
 All workflows below live under `.github/workflows/`. Unless noted otherwise,
 they target pull requests against the `master` branch.
 
-## 1. `triage.yaml` — PR labeling
+## 1. `triage-collect.yaml` + `triage.yaml` — PR labeling
 
-**Trigger:** `pull_request_target` on `opened`, `synchronize`, `reopened`,
-`ready_for_review`.
+**Trigger:** `triage-collect.yaml` runs on `pull_request` (`opened`,
+`synchronize`, `reopened`, `ready_for_review`) with read-only permissions;
+`triage.yaml` runs on `workflow_run` when `triage-collect` completes.
 
-`pull_request_target` runs in the context of the base repository, so it has
-write access to labels even for PRs from forks. It:
+This two-workflow pattern replaces `pull_request_target` for security: the
+untrusted PR context (which can execute attacker-controlled code from forks)
+runs with read-only permissions and only collects PR metadata, then hands off
+to a trusted `workflow_run` context that has write permissions to apply labels.
 
+**`triage-collect.yaml`** (`pull_request` context):
+- Saves PR number and title as artifacts.
+- Runs on untrusted PR code with `contents: read` only.
+
+**`triage.yaml`** (`workflow_run` context, triggered after `triage-collect`):
+- Downloads PR metadata from the artifact.
 - Applies path-based labels using `actions/labeler` and `.github/labeler.yml`
   (e.g. `vendor/NVIDIA`, `tests`, `ops/cpp`, `documentation`, `examples`,
   `ops/alpha` — the label set that other workflows key off of).
@@ -39,8 +48,10 @@ write access to labels even for PRs from forks. It:
 - Adds a `competition` or `KernelGen` label when the PR title matches those
   programs.
 
-`unittest.yaml` waits for `triage.yaml` to finish before reading labels, so
-labels are always in place before label-gated jobs decide whether to run.
+`unittest.yaml` waits for `triage-collect.yaml` to finish before reading
+labels. Because `triage.yaml` is triggered by `triage-collect`'s completion and
+runs immediately after, labels are always in place before label-gated jobs
+decide whether to run.
 
 ## 2. `rule-check.yaml` — static rule checks
 
@@ -107,11 +118,11 @@ secrets).
 `workflow_dispatch`.
 
 This is the main test entrypoint. A `preprocess` job first waits for
-`triage.yaml`, then computes the PR's changed files, PR number, current
-labels, and a per-backend test matrix (from `.github/backends.json`,
-filtered to backends whose `vendor/*` label is present on the PR). All
-other jobs are **label-gated** — a job only runs if the PR carries the
-matching label:
+`triage-collect.yaml` to finish (which triggers `triage.yaml` to apply labels),
+then computes the PR's changed files, PR number, current labels, and a
+per-backend test matrix (from `.github/backends.json`, filtered to backends
+whose `vendor/*` label is present on the PR). All other jobs are
+**label-gated** — a job only runs if the PR carries the matching label:
 
 | Job | Runs when label is present | What it does |
 |---|---|---|

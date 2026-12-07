@@ -4109,7 +4109,11 @@ def _host_svd(input, some):
         pinned = False
         buf = torch.empty(total, dtype=input.dtype)
     cpu_in = buf[: input.numel()].view(input.shape)
-    cpu_in.copy_(input)
+    # Copy from a detached view: an in-place copy of a tensor that requires grad
+    # would make the pinned staging buffer require grad too, and the following
+    # numpy() calls would then fail with "Can't call numpy() on Tensor that
+    # requires grad". The host path only needs the values.
+    cpu_in.copy_(input.detach())
     prev_threads = torch.get_num_threads() if batch_num == 1 else None
     if prev_threads is not None and prev_threads != 1:
         torch.set_num_threads(1)

@@ -199,10 +199,9 @@ def _cudnn_attn_fwd_gems(
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason=(
-        "enflame: with the native leg skipped there is no baseline to compare against, and the "
-        "gems-only leg still has to compile the whole attention autotune space for every "
-        "(KV_CTX, HEAD_DIM, dtype) key, which costs minutes of cold Triton compile to produce a "
-        "latency number without any reference"
+        "enflame: the gems-only leg intermittently deadlocks the device inside the "
+        "flash-attention launch loop of the benchmark harness (the timed repetitions "
+        "never complete), so the benchmark is skipped instead of hanging CI"
     ),
 )
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
