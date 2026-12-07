@@ -217,3 +217,16 @@ if __name__ == "__main__":
         sys.exit(ix())
     if fg.vendor_name == "mthreads":
         sys.exit(mtt())
+
+    if fg.vendor_name == "ascend":
+        node = "tests/test_flash_attention_backward.py::test_flash_attention_backward_cpu_oracle"
+        sys.exit(
+            pytest.main(
+                [
+                    "-sv",
+                    "--tb=long",
+                    node + "[varlen-mixed-causal-packed-lse-d8-f16]",
+                    node + "[varlen-mixed-causal-packed-lse-d8-bf16]",
+                ]
+            )
+        )

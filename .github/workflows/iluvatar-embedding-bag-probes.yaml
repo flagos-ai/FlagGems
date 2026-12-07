@@ -63,7 +63,7 @@ jobs:
       run:
         shell: bash -eo pipefail {0}
     env:
-      CANDIDATE: 17f7252f8d9b4ccdc61bb02b06fe6cc882daf6e6
+      CANDIDATE: 0b57ff5f02a7a440cbdc1d6459796b5fa41dfe03
       PARENT: c32dada6900b70752a00507174244e806202b150
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       VENDOR: ${{ matrix.vendor }}
@@ -87,7 +87,7 @@ jobs:
           repository: siliconflow/FlagGems
           ref: ${{ env.CANDIDATE }}
           path: candidate
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Create the baseline checkout from the candidate parent
         if: matrix.vendor != 'ascend'
