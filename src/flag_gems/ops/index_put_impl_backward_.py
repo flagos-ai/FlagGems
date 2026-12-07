@@ -384,7 +384,7 @@ class IndexPutImplBackwardFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         grad_self = grad_values = None
-        if ctx.needs_input_grad[0]:
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
             grad_self, grad_values = index_put_impl_backward_(
                 grad_output, None, ctx.tensor_indices, None, ctx.accumulate
             )
