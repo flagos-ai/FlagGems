@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -25,6 +26,11 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.reduction_helpers import contiguous_cast, copy_to, fill_scalar_
 
 logger = logging.getLogger(__name__)
+
+# Linear.cpp changed its nD addmm selection in PyTorch 2.10. Bias broadcasting
+# follows that selection (2D addmm or the unflattened matmul result).
+_LINEAR_BIAS_FUSION_V2 = tuple(map(int, torch.__version__.split(".")[:2])) >= (2, 10)
+_LINEAR_FORCE_FLATTEN = os.environ.get("TORCH_LINEAR_FLATTEN_3D") == "1"
 
 
 _GEMV_MAX_M = 5
@@ -62,6 +68,7 @@ def linear_kernel(
     stride_wk,
     stride_om,
     stride_on,
+    stride_bm,
     stride_bn,
     # Bias is present or not
     BIAS: tl.constexpr,
@@ -123,8 +130,8 @@ def linear_kernel(
 
     # Add bias if present
     if BIAS:
-        bias_ptrs = bias_ptr + offs_n * stride_bn
-        bias = tl.load(bias_ptrs, mask=weight_mask_n, other=0.0)
+        bias_ptrs = bias_ptr + offs_m[:, None] * stride_bm + offs_n[None, :] * stride_bn
+        bias = tl.load(bias_ptrs, mask=output_mask, other=0.0)
         accumulator = accumulator + bias
 
     # Store result
@@ -148,6 +155,7 @@ def linear_gemv_kernel(
     stride_pn,
     stride_pk,
     K_CHUNK,
+    stride_bm,
     stride_bn,
     DIRECT: tl.constexpr,
     BIAS: tl.constexpr,
@@ -183,7 +191,9 @@ def linear_gemv_kernel(
             )
             acc += tl.sum(w.to(tl.float32) * x.to(tl.float32)[None, :], axis=1)
         if DIRECT and BIAS:
-            acc += tl.load(bias_ptr + offs_n * stride_bn, mask=mask_n, other=0)
+            acc += tl.load(
+                bias_ptr + m * stride_bm + offs_n * stride_bn, mask=mask_n, other=0
+            )
         tl.store(
             partial_ptr + m * stride_pm + pid_k * stride_pk + offs_n * stride_pn,
             acc,
@@ -203,6 +213,7 @@ def linear_gemv_reduce_kernel(
     stride_pk,
     stride_om,
     stride_on,
+    stride_bm,
     stride_bn,
     SPLIT_K,
     BIAS: tl.constexpr,
@@ -222,7 +233,9 @@ def linear_gemv_reduce_kernel(
                 other=0.0,
             )
         if BIAS:
-            acc += tl.load(bias_ptr + offs_n * stride_bn, mask=mask_n, other=0.0)
+            acc += tl.load(
+                bias_ptr + m * stride_bm + offs_n * stride_bn, mask=mask_n, other=0.0
+            )
         tl.store(
             output_ptr + m * stride_om + offs_n * stride_on,
             acc.to(output_ptr.dtype.element_ty),
@@ -284,8 +297,34 @@ def _transpose_weight(weight):
     return out
 
 
+def _prepare_linear_bias(bias, input, N):
+    if bias is None:
+        return None
+    # A scalar/length-one bias becomes a zero-stride vector and needs no copy.
+    if bias.ndim <= 1:
+        return bias.expand((N,))
+    output_shape = (*input.shape[:-1], N)
+    if _LINEAR_BIAS_FUSION_V2:
+        flat_bias = bias.is_contiguous() and sum(size != 1 for size in bias.shape) == 1
+        flatten = flat_bias and (input.is_contiguous() or _LINEAR_FORCE_FLATTEN)
+    else:
+        flatten = input.ndim == 3 and (input.is_contiguous() or _LINEAR_FORCE_FLATTEN)
+    if flatten:
+        output_shape = (math.prod(input.shape[:-1]), N)
+    # Validate broadcast metadata before any kernel or output write. Keep row
+    # strides when flattening is already representable as a two-dimensional view.
+    expanded = bias.expand(output_shape)
+    if expanded.ndim <= 2:
+        return expanded
+    return contiguous_cast(expanded).view(math.prod(output_shape[:-1]), N)
+
+
 def _bias_stride(bias):
     return bias.stride(-1) if bias is not None else 0
+
+
+def _bias_row_stride(bias):
+    return bias.stride(0) if bias is not None and bias.ndim == 2 else 0
 
 
 def _may_transpose(weight, M):
@@ -326,6 +365,7 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
             partial.stride(-1),
             0 if split_k == 1 else partial.stride(1),
             k_chunk,
+            _bias_row_stride(bias),
             _bias_stride(bias),
             DIRECT=split_k == 1,
             BIAS=bias is not None,
@@ -348,6 +388,7 @@ def _linear_gemv(input_flat, weight, bias, M, K, N):
             partial.stride(1),
             output.stride(0),
             output.stride(1),
+            _bias_row_stride(bias),
             _bias_stride(bias),
             split_k,
             BIAS=bias is not None,
@@ -386,6 +427,7 @@ def _linear_dot(input_flat, weight, bias, M, N, K, device):
             stride_wk,
             output.stride(0),
             output.stride(1),
+            _bias_row_stride(bias),
             _bias_stride(bias),
             BIAS=bias is not None,
         )
@@ -415,6 +457,11 @@ def linear(input, weight, bias=None):
         )
     if bias is not None and (bias.dtype != input.dtype or bias.device != input.device):
         raise RuntimeError("linear bias must have the input dtype and device")
+    K = input.shape[-1]
+    if weight.shape[1] != K:
+        raise RuntimeError(f"weight {tuple(weight.shape)} is not an (N, {K}) matrix")
+    N = weight.shape[0]
+    bias = _prepare_linear_bias(bias, input, N)
     if input.dim() == 1:
         input = input.unsqueeze(0)
         single_1d = True
@@ -422,10 +469,6 @@ def linear(input, weight, bias=None):
         single_1d = False
 
     batch_dims = input.shape[:-1]
-    K = input.shape[-1]
-    if weight.shape[1] != K:
-        raise RuntimeError(f"weight {tuple(weight.shape)} is not an (N, {K}) matrix")
-    N = weight.shape[0]
     M = math.prod(batch_dims)
     input_flat = (contiguous_cast(input) if input.ndim > 2 else input).view(M, K)
     if M == 0 or N == 0 or K == 0:
@@ -434,7 +477,7 @@ def linear(input, weight, bias=None):
             if bias is None:
                 fill_scalar_(output, 0)
             else:
-                copy_to(output, bias.expand(output.shape))
+                copy_to(output.view(M, N), bias.expand((M, N)))
         return output.squeeze(0) if single_1d else output
 
     if input.dtype == torch.float32 and M <= _GEMV_MAX_M:

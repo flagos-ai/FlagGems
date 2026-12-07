@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -188,3 +190,105 @@ def test_operator_contract_linear_single_split_epilogue(k):
     torch.testing.assert_close(
         flag_gems.linear(x, w, bias).cpu(), expected, rtol=2e-4, atol=2e-4
     )
+
+
+@pytest.mark.linear
+@pytest.mark.parametrize("m,k", [(1, 3), (3, 129), (6, 3), (2, 0)])
+@pytest.mark.parametrize("bias_kind", ["scalar", "one", "vector", "row", "column"])
+def test_review_linear_broadcast_bias(m, k, bias_kind, monkeypatch):
+    n = 7
+    source = (torch.arange(m * k, dtype=torch.float32).reshape(m, k) % 3) - 1
+    cpu_weight = (torch.arange(n * k, dtype=torch.float32).reshape(n, k) % 2) - 1
+    shape = {
+        "scalar": (),
+        "one": (1,),
+        "vector": (n,),
+        "row": (m, n),
+        "column": (m, 1),
+    }[bias_kind]
+    cpu_bias = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape)
+    expected = torch.ops.aten.linear.default(source, cpu_weight, cpu_bias)
+    x = source.to(flag_gems.device)
+    weight = cpu_weight.to(flag_gems.device)
+    # Include a noncontiguous vector/row bias without changing its values.
+    backing = torch.empty((*shape, 2), dtype=cpu_bias.dtype, device=flag_gems.device)
+    bias = backing[..., 1]
+    bias.copy_(cpu_bias.to(flag_gems.device))
+    original = flag_gems.linear
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, "linear", observed)
+    with flag_gems.use_gems(include=["linear"]):
+        assert "linear" in flag_gems.all_registered_keys()
+        actual = torch.ops.aten.linear.default(x, weight, bias)
+    assert calls == [True]
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.linear
+@pytest.mark.parametrize("bias_shape", [(2, 4), (4, 4), (2, 2, 4)])
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_review_linear_nd_bias_version_contract(bias_shape, contiguous):
+    source = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+    if not contiguous:
+        source = source.transpose(0, 1)
+    cpu_weight = torch.ones(4, 3)
+    cpu_bias = torch.arange(math.prod(bias_shape), dtype=torch.float32).reshape(
+        bias_shape
+    )
+    x = (
+        source.transpose(0, 1).to(flag_gems.device).transpose(0, 1)
+        if not contiguous
+        else source.to(flag_gems.device)
+    )
+    weight, bias = cpu_weight.to(flag_gems.device), cpu_bias.to(flag_gems.device)
+    try:
+        expected = torch.ops.aten.linear.default(source, cpu_weight, cpu_bias)
+    except RuntimeError:
+        # The repaired metadata guard rejects this before any device launch.
+        with pytest.raises(RuntimeError):
+            flag_gems.linear(x, weight, bias)
+    else:
+        torch.testing.assert_close(
+            flag_gems.linear(x, weight, bias).cpu(), expected, rtol=0, atol=0
+        )
+
+
+@pytest.mark.linear
+def test_review_linear_bias_shape_guard():
+    source, cpu_weight, cpu_bias = torch.ones(2, 3), torch.ones(7, 3), torch.ones(3)
+    with pytest.raises(RuntimeError):
+        torch.ops.aten.linear.default(source, cpu_weight, cpu_bias)
+    with pytest.raises(RuntimeError):
+        flag_gems.linear(
+            source.to(flag_gems.device),
+            cpu_weight.to(flag_gems.device),
+            cpu_bias.to(flag_gems.device),
+        )
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads entry guard")
+def test_review_linear_mthreads_bias_guard_before_copy(monkeypatch):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.linear")
+    vendor = importlib.import_module("flag_gems.runtime.backend._mthreads.ops.linear")
+    x = torch.ones((2, 3, 4), device=flag_gems.device).transpose(0, 1)
+    weight = torch.ones((7, 4), device=flag_gems.device)
+    bias = torch.ones((3, 3), device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        torch.ops.aten.linear.default(x.cpu(), weight.cpu(), bias.cpu())
+
+    def no_copy(*args, **kwargs):
+        pytest.fail("invalid bias reached a materializing copy")
+
+    monkeypatch.setattr(common, "contiguous_cast", no_copy)
+    monkeypatch.setattr(vendor, "contiguous_cast", no_copy)
+    with pytest.raises(RuntimeError):
+        vendor.linear(x, weight, bias)

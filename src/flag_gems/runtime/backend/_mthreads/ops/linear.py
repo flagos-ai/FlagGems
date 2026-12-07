@@ -29,7 +29,13 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from flag_gems.ops.linear import linear as default_linear
+from flag_gems.ops.linear import (
+    _bias_row_stride,
+    _prepare_linear_bias,
+)
+from flag_gems.ops.linear import (
+    linear as default_linear,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.reduction_helpers import contiguous_cast
 
@@ -72,6 +78,7 @@ def _linear_kernel(
     stride_wk,
     stride_ym,
     stride_yn,
+    stride_bm,
     stride_bn,
     HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -132,8 +139,10 @@ def _linear_kernel(
         w_ptrs += BLOCK_K * stride_wk
 
     if HAS_BIAS:
-        bias = tl.load(b_ptr + offs_n * stride_bn, mask=offs_n < N, other=0.0)
-        acc = acc + bias[None, :]
+        bias_ptrs = b_ptr + offs_m[:, None] * stride_bm + offs_n[None, :] * stride_bn
+        bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
+        acc = acc + bias
 
     y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :] * stride_yn
     if EVEN_M and EVEN_N:
@@ -421,21 +430,24 @@ def linear(input, weight, bias=None):
     ):
         return default_linear(input, weight, bias)
 
+    if weight.device != input.device:
+        raise RuntimeError("linear input and weight must be on the same device")
     if bias is not None and (bias.device != input.device or bias.dtype != input.dtype):
         raise RuntimeError("linear bias must have the input dtype and device")
     in_shape = input.shape
     orig_dim = input.dim()
-    x = input
-    if orig_dim == 1:
-        x = x.reshape(1, -1)
-    elif orig_dim > 2:
-        x = contiguous_cast(x).view(math.prod(x.shape[:-1]), x.shape[-1])
-    M, K = x.shape
+    M, K = math.prod(in_shape[:-1]), in_shape[-1]
     N = weight.shape[0]
     if K != weight.shape[1]:
         raise RuntimeError("linear input and weight have incompatible dimensions")
     if M == 0 or N == 0 or K == 0:
         return default_linear(input, weight, bias)
+    bias = _prepare_linear_bias(bias, input, N)
+    x = input
+    if orig_dim == 1:
+        x = x.reshape(1, K)
+    elif orig_dim > 2:
+        x = contiguous_cast(x).view(M, K)
 
     # Warp-specialized SQMMA fast path.  Keeping the weight in [N, K] layout
     # and using wgmma's trans_b operand avoids the per-call transpose copy.
@@ -498,6 +510,7 @@ def linear(input, weight, bias=None):
         weight.stride(1),
         y.stride(0),
         y.stride(1),
+        _bias_row_stride(bias),
         0 if bias is None else bias.stride(-1),
         HAS_BIAS=bias is not None,
         BLOCK_M=bm,
