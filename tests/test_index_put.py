@@ -591,3 +591,71 @@ def test_index_put_accepts_expanded_input_without_mutation():
     actual = flag_gems.index_put(src, [indices.to(src.device)], values.to(src.device))
     torch.testing.assert_close(actual.cpu(), expected)
     torch.testing.assert_close(src.cpu(), base.expand(3, 4))
+
+
+@pytest.mark.index_put_
+@pytest.mark.parametrize("operand", ["values", "indices"])
+def test_index_put_overlap_guard_precedes_prepare(monkeypatch, operand):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.index_put")
+    inp = torch.arange(4, dtype=torch.int64)
+    indices = [inp[:2] if operand == "indices" else torch.tensor([1, 2])]
+    values = inp[:2] if operand == "values" else torch.tensor([7, 8])
+    before = inp.clone()
+    # ATen source requires rejection; the repaired host guard is tested below.
+
+    def no_prepare(*args, **kwargs):
+        pytest.fail("overlap must be rejected before normalization or launch")
+
+    monkeypatch.setattr(common, "_prepare", no_prepare)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        common.index_put_(inp, indices, values)
+    torch.testing.assert_close(inp, before)
+
+
+@pytest.mark.index_put
+@pytest.mark.parametrize("expanded", [False, True])
+def test_index_put_boolean_normalized_once_public(monkeypatch, expanded):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.index_put")
+    cpu = torch.tensor([1.0]).expand(4) if expanded else torch.arange(4.0)
+    mask = torch.tensor([True, False, True, False])
+    values = torch.tensor([7.0, 9.0])
+    expected = torch.ops.aten.index_put.default(cpu, [mask], values, False)
+    original = common.normalize_indices
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(common, "normalize_indices", counted)
+    inp = (
+        torch.tensor([1.0], device=flag_gems.device).expand(4)
+        if expanded
+        else cpu.to(flag_gems.device)
+    )
+    with flag_gems.use_gems(include=["index_put"]):
+        assert "index_put" in flag_gems.current_work_registrar.get_all_keys()
+        actual = torch.ops.aten.index_put.default(
+            inp, [mask.to(flag_gems.device)], values.to(flag_gems.device), False
+        )
+    assert len(calls) == 1
+    torch.testing.assert_close(actual.cpu(), expected)
+    torch.testing.assert_close(inp.cpu(), cpu)
+
+
+@pytest.mark.index_put_
+def test_index_put_disjoint_values_shared_storage_public():
+    expected = torch.arange(8, dtype=torch.float32)
+    expected[:4].index_put_((torch.tensor([0, 2]),), expected[6:])
+    storage = torch.arange(8, dtype=torch.float32, device=flag_gems.device)
+    target = storage[:4]
+    with flag_gems.use_gems(include=["index_put_"]):
+        result = torch.ops.aten.index_put_.default(
+            target, [torch.tensor([0, 2], device=flag_gems.device)], storage[6:], False
+        )
+    assert result is target
+    torch.testing.assert_close(storage.cpu(), expected)

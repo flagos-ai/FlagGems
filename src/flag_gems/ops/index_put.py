@@ -22,6 +22,7 @@ from flag_gems.utils.indexing_kernels import (
     launch_index,
     normalize_indices,
 )
+from flag_gems.utils.memory_overlap import assert_no_overlap
 
 logger = logging.getLogger(__name__)
 
@@ -56,17 +57,44 @@ def _prepare(inp, indices, values):
 
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT")
-    indices = list(indices)
-    _prepare(inp, indices, values)
+    view, axes, tensors, values = _prepare(inp, indices, values)
     out = clone_strided(inp)
-    return index_put_(out, indices, values, accumulate)
+    # normalize_indices only adds singleton axes for scalar boolean indices.
+    # Recreate that view on the cloned destination, whose strides may differ
+    # from an expanded source. The normalized indices/values are reused.
+    out_view = out.view(view.shape) if view.ndim != inp.ndim else out
+    return _index_put_prepared(out, out_view, axes, tensors, values, accumulate)
 
 
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT_")
-    view, axes, tensors, values = _prepare(inp, indices, values)
+    indices = list(indices)
+    if not isinstance(values, torch.Tensor):
+        raise TypeError("values must be a tensor")
+    # ATen permits a CPU scalar + a single boolean mask to take masked_fill.
+    # Normalization snapshots that mask before our write kernel as well.
+    masks = [index for index in indices if index is not None]
+    scalar_mask_fill = (
+        not accumulate
+        and values.device.type == "cpu"
+        and values.numel() == 1
+        and len(masks) == 1
+        and isinstance(masks[0], torch.Tensor)
+        and masks[0].dtype in (torch.bool, torch.uint8)
+        and masks[0].device == inp.device
+    )
+    if not scalar_mask_fill:
+        assert_no_overlap(inp, values)
+        for index in indices:
+            if isinstance(index, torch.Tensor):
+                assert_no_overlap(inp, index)
     if torch._debug_has_internal_overlap(inp) == 1:
         raise RuntimeError("index_put destination has internal overlap")
+    view, axes, tensors, values = _prepare(inp, indices, values)
+    return _index_put_prepared(inp, view, axes, tensors, values, accumulate)
+
+
+def _index_put_prepared(inp, view, axes, tensors, values, accumulate):
     # Wider atomic workspaces cover storage dtypes without portable atomics.
     dtype = view.dtype
     workspace_dtype = None
