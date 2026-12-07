@@ -310,10 +310,10 @@ def test_bmm_w8a8_einsum_shapes(shape):
         actual = flag_gems.bmm_w8a8(
             x.permute(1, 0, 2), y.transpose(1, 2), xs.transpose(0, 1), ys
         ).transpose(0, 1)
-        assert actual.shape == (b, h, d)
-        torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+    assert actual.shape == (b, h, d)
+    torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
 
 
 @pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX graph fast paths")

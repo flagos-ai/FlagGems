@@ -14,26 +14,28 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_gems.ops.bmm_w8a8 import bmm_w8a8 as generic_int8_bmm_w8a8
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.triton_version_utils import has_triton_tle
 
-# Gluon requires Triton 3.6+ (flagtree 0.7+); older builds stay on the Triton path.
-try:
-    from triton.experimental import gluon
-    from triton.experimental.gluon import language as gl
-    from triton.experimental.gluon.language.nvidia.hopper import (
-        fence_async_shared,
-        mbarrier,
-        tma,
-        warpgroup_mma,
-        warpgroup_mma_init,
-        warpgroup_mma_wait,
-    )
-    from triton.experimental.gluon.nvidia.hopper import (
-        TensorDescriptor as GluonTensorDescriptor,
-    )
+# Cooperative warp-specialized kernels require FlagTree TLE GPU primitives (Triton 3.6+).
+tle = None
+HAS_TLE_COOP = False
+if has_triton_tle(3, 6, 0):
+    try:
+        import triton.experimental.tle.language as tle
+        from triton.experimental.tle.language.gpu import (  # noqa: F401
+            alloc,
+            alloc_barriers,
+            barrier_arrive,
+            barrier_wait,
+            copy,
+            warp_specialize,
+            wgmma,
+            wgmma_wait,
+        )
 
-    HAS_GLUON = True
-except ImportError:
-    HAS_GLUON = False
+        HAS_TLE_COOP = True
+    except ImportError:
+        tle = None
 
 
 logger = logging.getLogger(__name__)
@@ -46,7 +48,7 @@ cache_lock = Lock()
 
 
 def launch_cached(kernel, grid, args, key, stages: int) -> None:
-    """Reuse compiled Triton/Gluon kernels by shape, stride, dtype, and alignment."""
+    """Reuse compiled Triton/TLE kernels by shape, stride, dtype, and alignment."""
     with cache_lock:
         compiled = launch_cache.get(key)
     if compiled is None:
@@ -557,7 +559,7 @@ def bmm_w8a8(
     return out
 
 
-if HAS_GLUON:
+if HAS_TLE_COOP:
     WIDE_TILE_TMA_FACTOR = 0.90
     PIGGY_MAX_TAIL_ROWS = 16
     PIGGY_UNDERFILL_NUMERATOR = 3
@@ -570,285 +572,300 @@ if HAS_GLUON:
     def device_sm_count(device_index: int) -> int:
         return torch.cuda.get_device_properties(device_index).multi_processor_count
 
-    @lru_cache(maxsize=32)
-    def cached_mma_shared_layout(
-        block: tuple[int, ...], is_bf16: bool
-    ) -> gl.NVMMASharedLayout:
-        return gl.NVMMASharedLayout.get_default_for(
-            block, gl.bfloat16 if is_bf16 else gl.float8e4nv
-        )
+    @triton.jit
+    def view_2d(buf, flat_2d: tl.constexpr):
+        return buf if flat_2d else buf.slot(0)
 
-    def make_tma_desc(
-        tensor: torch.Tensor,
-        shape: tuple[int, ...],
-        strides: tuple[int, ...],
-        block: tuple[int, ...],
-        is_bf16: bool = False,
-    ) -> GluonTensorDescriptor:
-        return GluonTensorDescriptor(
-            tensor, shape, strides, block, cached_mma_shared_layout(block, is_bf16)
-        )
+    @triton.jit
+    def smem_2d(sm, slot, flat_2d: tl.constexpr):
+        entry = sm.slot(slot)
+        return entry if flat_2d else entry.slot(0)
 
-    @gluon.jit
-    def smem_2d(sm, slot, flat_2d: gl.constexpr):
-        desc = sm.index(slot)
-        return desc if flat_2d else desc.reshape((sm.shape[2], sm.shape[3]))
-
-    @gluon.jit
-    def issue_tma_ab(
-        a_d,
-        b_d,
-        a_sm,
-        b_sm,
-        bar,
-        r_off,
-        c_off,
+    @triton.jit
+    def tma_load_tile(
+        desc,
+        dst,
+        row_off,
         k_off,
-        slot,
-        nbytes: gl.constexpr,
-        flat_2d: gl.constexpr,
+        barrier,
+        rows_blk: tl.constexpr,
+        bk: tl.constexpr,
+        flat_2d: tl.constexpr,
     ):
-        mbarrier.expect(bar, nbytes)
         if flat_2d:
-            tma.async_copy_global_to_shared(b_d, [c_off, k_off], bar, b_sm.index(slot))
-            tma.async_copy_global_to_shared(a_d, [r_off, k_off], bar, a_sm.index(slot))
+            tle.gpu.copy(desc, dst, [rows_blk, bk], [row_off, k_off], barrier=barrier)
         else:
-            b_id = gl.program_id(1)
-            tma.async_copy_global_to_shared(
-                b_d, [b_id, c_off, k_off], bar, b_sm.index(slot)
-            )
-            tma.async_copy_global_to_shared(
-                a_d, [b_id, r_off, k_off], bar, a_sm.index(slot)
+            tle.gpu.copy(
+                desc,
+                dst,
+                [1, rows_blk, bk],
+                [tl.program_id(1), row_off, k_off],
+                barrier=barrier,
             )
 
-    @gluon.jit
-    def issue_piggy_tma(
-        a_d,
-        at_d,
-        b_d,
-        a_sm,
-        at_sm,
-        b_sm,
-        bar,
-        r_off,
-        tail_r: gl.constexpr,
-        c_off,
-        k_off,
-        slot,
-        is_last,
-        flat_2d: gl.constexpr,
-    ):
-        if is_last:
-            issue_tma_ab(
-                a_d,
-                b_d,
-                a_sm,
-                b_sm,
-                bar,
-                r_off,
-                c_off,
-                k_off,
-                slot,
-                (64 + 16 + 128) * 128,
-                flat_2d,
-            )
-            if flat_2d:
-                tma.async_copy_global_to_shared(
-                    at_d, [tail_r, k_off], bar, at_sm.index(slot)
-                )
-            else:
-                tma.async_copy_global_to_shared(
-                    at_d, [gl.program_id(1), tail_r, k_off], bar, at_sm.index(slot)
-                )
-        else:
-            issue_tma_ab(
-                a_d,
-                b_d,
-                a_sm,
-                b_sm,
-                bar,
-                r_off,
-                c_off,
-                k_off,
-                slot,
-                (64 + 128) * 128,
-                flat_2d,
-            )
-
-    @gluon.jit
-    def tma_store_c(
+    @triton.jit
+    def store_c_tile(
         c_d,
-        c_slot,
         r_off,
         c_off,
         tile_bf16,
-        wait_before: gl.constexpr,
-        flat_2d: gl.constexpr,
+        bm_out: tl.constexpr,
+        bn_out: tl.constexpr,
+        flat_2d: tl.constexpr,
     ):
-        if wait_before:
-            tma.store_wait(0)
         if flat_2d:
-            c_slot.store(tile_bf16)
-            fence_async_shared()
-            tma.async_copy_shared_to_global(c_d, [r_off, c_off], c_slot)
+            c_d.store([r_off, c_off], tile_bf16)
         else:
-            c_slot.reshape((c_slot.shape[1], c_slot.shape[2])).store(tile_bf16)
-            fence_async_shared()
-            # Explicit partition barrier avoids Triton 3.6 dropping bar.sync after memdesc reshape.
-            gl.thread_barrier()
-            tma.async_copy_shared_to_global(
-                c_d, [gl.program_id(1), r_off, c_off], c_slot
+            c_d.store(
+                [tl.program_id(1), r_off, c_off],
+                tile_bf16.reshape(1, bm_out, bn_out),
             )
 
-    @gluon.jit
-    def load_coop_tile(
+    @triton.jit
+    def load_pair_128x256(
         a_d,
         b_d,
-        a_sm,
-        b_sm,
+        a_buf,
+        b_buf,
+        full_slot,
+        r_off,
+        c_off,
+        k_off,
+        a_first: tl.constexpr,
+        flat_2d: tl.constexpr,
+    ):
+        if a_first:
+            tma_load_tile(a_d, a_buf, r_off, k_off, full_slot, 128, 256, flat_2d)
+            tma_load_tile(b_d, b_buf, c_off, k_off, full_slot, 128, 256, flat_2d)
+        else:
+            tma_load_tile(b_d, b_buf, c_off, k_off, full_slot, 128, 256, flat_2d)
+            tma_load_tile(a_d, a_buf, r_off, k_off, full_slot, 128, 256, flat_2d)
+
+    @triton.jit
+    def step_128x256(
+        a_buf,
+        b_buf,
+        acc,
+        full_slot,
+        empty_slot,
+        phase,
+        flat_2d: tl.constexpr,
+        wg: tl.constexpr,
+    ):
+        tle.gpu.barrier_wait(full_slot, phaseIdx=phase)
+        partial = tle.gpu.wgmma(
+            view_2d(a_buf, flat_2d).subslice(wg * 64, 64, 0),
+            view_2d(b_buf, flat_2d),
+            trans_b=True,
+            max_num_imprecise_acc=256,
+        )
+        partial = tle.gpu.wgmma_wait(0, partial)
+        # Release the SMEM stage before FP32 promotion so TMA overlaps FADD.
+        tle.gpu.barrier_arrive(empty_slot, phaseIdx=phase)
+        return acc + partial
+
+    @triton.jit
+    def load_coop_128x128(
+        a_d,
+        b_d,
+        a0,
+        a1,
+        a2,
+        b0,
+        b1,
+        b2,
         empty,
         full,
-        m: gl.constexpr,
-        n: gl.constexpr,
-        k: gl.constexpr,
-        bm: gl.constexpr,
-        bn: gl.constexpr,
-        stages: gl.constexpr,
-        programs: gl.constexpr,
-        persistent: gl.constexpr,
-        flat_2d: gl.constexpr,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        programs: tl.constexpr,
+        persistent: tl.constexpr,
+        a_first: tl.constexpr,
+        flat_2d: tl.constexpr,
     ):
-        nt: gl.constexpr = (n + bn - 1) // bn
-        kt: gl.constexpr = k // 128
-        nbytes: gl.constexpr = (bm + bn) * 128
+        nt: tl.constexpr = (n + 127) // 128
+        kt: tl.constexpr = k // 256
+        rem: tl.constexpr = (kt // 3) * 3
         if persistent:
-            total: gl.constexpr = ((m + bm - 1) // bm) * nt
-            seq = 0
-            for pid in range(gl.program_id(0), total, programs):
-                tm, tn = pid // nt, pid % nt
-                for kb in range(kt):
-                    slot = seq % stages
-                    phase = (seq // stages) % 2
-                    mbarrier.wait(empty.index(slot), phase ^ 1, pred=seq >= stages)
-                    issue_tma_ab(
+            total: tl.constexpr = ((m + 127) // 128) * nt
+            p0, p1, p2 = 0, 0, 0
+            for pid in range(tl.program_id(0), total, programs):
+                r, c = (pid // nt) * 128, (pid % nt) * 128
+                for base in range(0, rem, 3):
+                    tle.gpu.barrier_wait(empty[0], phaseIdx=p0)
+                    load_pair_128x256(
+                        a_d, b_d, a0, b0, full[0], r, c, base * 256, a_first, flat_2d
+                    )
+                    p0 += 1
+                    tle.gpu.barrier_wait(empty[1], phaseIdx=p1)
+                    load_pair_128x256(
                         a_d,
                         b_d,
-                        a_sm,
-                        b_sm,
-                        full.index(slot),
-                        tm * bm,
-                        tn * bn,
-                        kb * 128,
-                        slot,
-                        nbytes,
+                        a1,
+                        b1,
+                        full[1],
+                        r,
+                        c,
+                        (base + 1) * 256,
+                        a_first,
                         flat_2d,
                     )
-                    seq += 1
+                    p1 += 1
+                    tle.gpu.barrier_wait(empty[2], phaseIdx=p2)
+                    load_pair_128x256(
+                        a_d,
+                        b_d,
+                        a2,
+                        b2,
+                        full[2],
+                        r,
+                        c,
+                        (base + 2) * 256,
+                        a_first,
+                        flat_2d,
+                    )
+                    p2 += 1
+                if kt % 3 >= 1:
+                    tle.gpu.barrier_wait(empty[0], phaseIdx=p0)
+                    load_pair_128x256(
+                        a_d, b_d, a0, b0, full[0], r, c, rem * 256, a_first, flat_2d
+                    )
+                    p0 += 1
+                if kt % 3 >= 2:
+                    tle.gpu.barrier_wait(empty[1], phaseIdx=p1)
+                    load_pair_128x256(
+                        a_d,
+                        b_d,
+                        a1,
+                        b1,
+                        full[1],
+                        r,
+                        c,
+                        (rem + 1) * 256,
+                        a_first,
+                        flat_2d,
+                    )
+                    p1 += 1
         else:
-            pid = gl.program_id(0)
-            tm, tn = pid // nt, pid % nt
-            for kb in gl.static_range(stages):
-                issue_tma_ab(
-                    a_d,
-                    b_d,
-                    a_sm,
-                    b_sm,
-                    full.index(kb),
-                    tm * bm,
-                    tn * bn,
-                    kb * 128,
-                    kb,
-                    nbytes,
-                    flat_2d,
+            pid = tl.program_id(0)
+            r, c = (pid // nt) * 128, (pid % nt) * 128
+            load_pair_128x256(a_d, b_d, a0, b0, full[0], r, c, 0, a_first, flat_2d)
+            if kt >= 2:
+                load_pair_128x256(
+                    a_d, b_d, a1, b1, full[1], r, c, 256, a_first, flat_2d
                 )
-            for kb in range(stages, kt):
-                slot = kb % stages
-                phase = (kb // stages) % 2
-                mbarrier.wait(empty.index(slot), phase ^ 1)
-                issue_tma_ab(
-                    a_d,
-                    b_d,
-                    a_sm,
-                    b_sm,
-                    full.index(slot),
-                    tm * bm,
-                    tn * bn,
-                    kb * 128,
-                    slot,
-                    nbytes,
-                    flat_2d,
+            if kt >= 3:
+                load_pair_128x256(
+                    a_d, b_d, a2, b2, full[2], r, c, 512, a_first, flat_2d
                 )
+                ph = 1
+                for base in range(3, rem, 3):
+                    tle.gpu.barrier_wait(empty[0], phaseIdx=ph)
+                    load_pair_128x256(
+                        a_d, b_d, a0, b0, full[0], r, c, base * 256, a_first, flat_2d
+                    )
+                    tle.gpu.barrier_wait(empty[1], phaseIdx=ph)
+                    load_pair_128x256(
+                        a_d,
+                        b_d,
+                        a1,
+                        b1,
+                        full[1],
+                        r,
+                        c,
+                        (base + 1) * 256,
+                        a_first,
+                        flat_2d,
+                    )
+                    tle.gpu.barrier_wait(empty[2], phaseIdx=ph)
+                    load_pair_128x256(
+                        a_d,
+                        b_d,
+                        a2,
+                        b2,
+                        full[2],
+                        r,
+                        c,
+                        (base + 2) * 256,
+                        a_first,
+                        flat_2d,
+                    )
+                    ph += 1
+                if kt % 3 >= 1:
+                    tle.gpu.barrier_wait(empty[0], phaseIdx=ph)
+                    load_pair_128x256(
+                        a_d, b_d, a0, b0, full[0], r, c, rem * 256, a_first, flat_2d
+                    )
+                if kt % 3 >= 2:
+                    tle.gpu.barrier_wait(empty[1], phaseIdx=ph)
+                    load_pair_128x256(
+                        a_d,
+                        b_d,
+                        a1,
+                        b1,
+                        full[1],
+                        r,
+                        c,
+                        (rem + 1) * 256,
+                        a_first,
+                        flat_2d,
+                    )
 
-    @gluon.jit
+    @triton.jit
     def compute_coop_128x128(
         c_d,
         sa_p,
         sb_p,
         s_sab,
         s_sbb,
-        a_sm,
-        b_sm,
-        c_sm,
+        a0,
+        a1,
+        a2,
+        b0,
+        b1,
+        b2,
         empty,
         full,
-        m: gl.constexpr,
-        n: gl.constexpr,
-        k: gl.constexpr,
-        stages: gl.constexpr,
-        programs: gl.constexpr,
-        k_group: gl.constexpr,
-        flat_2d: gl.constexpr,
-        wg: gl.constexpr,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        programs: tl.constexpr,
+        flat_2d: tl.constexpr,
+        wg: tl.constexpr,
     ):
-        mma_l: gl.constexpr = gl.NVMMADistributedLayout(
-            version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 128, 32]
-        )
-        b_off = gl.program_id(1).to(gl.int64)
+        b_off = tl.program_id(1).to(tl.int64)
         sa_base = sa_p if flat_2d else sa_p + b_off * s_sab
         sb_base = sb_p if flat_2d else sb_p + b_off * s_sbb
-        nt: gl.constexpr = (n + 127) // 128
-        total: gl.constexpr = ((m + 127) // 128) * nt
-        seq = 0
-        for pid in range(gl.program_id(0), total, programs):
+        nt: tl.constexpr = (n + 127) // 128
+        total: tl.constexpr = ((m + 127) // 128) * nt
+        kt: tl.constexpr = k // 256
+        p0, p1, p2 = 0, 0, 0
+        for pid in range(tl.program_id(0), total, programs):
             tm, tn = pid // nt, pid % nt
-            rows = (
-                tm * 128 + wg * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, mma_l))
-            )
-            cols = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, mma_l))
+            rows = tm * 128 + wg * 64 + tl.arange(0, 64)
+            cols = tn * 128 + tl.arange(0, 128)
             # Preload channel scales before the K loop to hide cold-L2 DRAM latency.
-            sa = gl.load(sa_base + rows, rows < m, 0.0)
-            sb = gl.load(sb_base + cols, cols < n, 0.0)
-            acc = gl.full((64, 128), 0, gl.float32, layout=mma_l)
-            for _ in range(k // (128 * k_group)):
-                partial = warpgroup_mma_init(
-                    gl.full((64, 128), 0, gl.float32, layout=mma_l)
-                )
-                for j in gl.static_range(k_group):
-                    slot = (seq + j) % stages
-                    phase = ((seq + j) // stages) % 2
-                    mbarrier.wait(full.index(slot), phase)
-                    partial = warpgroup_mma(
-                        smem_2d(a_sm, slot, flat_2d).slice(wg * 64, 64, 0),
-                        smem_2d(b_sm, slot, flat_2d).permute((1, 0)),
-                        partial,
-                        use_acc=j != 0,
-                        is_async=True,
-                    )
-                    if j > 0:
-                        partial = warpgroup_mma_wait(1, deps=(partial,))
-                        mbarrier.arrive(empty.index((seq + j - 1) % stages))
-                partial = warpgroup_mma_wait(0, deps=(partial,))
-                # Release the SMEM stage before FP32 promotion so TMA overlaps FADD.
-                mbarrier.arrive(empty.index((seq + k_group - 1) % stages))
-                acc += partial
-                seq += k_group
-            scaled = (acc * sa[:, None] * sb[None, :]).to(gl.bfloat16)
-            tma_store_c(
-                c_d, c_sm.index(wg), tm * 128 + wg * 64, tn * 128, scaled, True, flat_2d
-            )
-        tma.store_wait(0)
+            sa = tl.load(sa_base + rows, mask=rows < m, other=0.0)
+            sb = tl.load(sb_base + cols, mask=cols < n, other=0.0)
+            acc = tl.zeros((64, 128), dtype=tl.float32)
+            for _ in range(kt // 3):
+                acc = step_128x256(a0, b0, acc, full[0], empty[0], p0, flat_2d, wg)
+                p0 += 1
+                acc = step_128x256(a1, b1, acc, full[1], empty[1], p1, flat_2d, wg)
+                p1 += 1
+                acc = step_128x256(a2, b2, acc, full[2], empty[2], p2, flat_2d, wg)
+                p2 += 1
+            if kt % 3 >= 1:
+                acc = step_128x256(a0, b0, acc, full[0], empty[0], p0, flat_2d, wg)
+                p0 += 1
+            if kt % 3 >= 2:
+                acc = step_128x256(a1, b1, acc, full[1], empty[1], p1, flat_2d, wg)
+                p1 += 1
+            scaled = (acc * sa[:, None] * sb[None, :]).to(tl.bfloat16)
+            store_c_tile(c_d, tm * 128 + wg * 64, tn * 128, scaled, 64, 128, flat_2d)
 
-    @gluon.jit
+    @triton.jit
     def coop_128x128_fp8_gemm(
         a_d,
         b_d,
@@ -857,33 +874,27 @@ if HAS_GLUON:
         sb_p,
         s_sab,
         s_sbb,
-        m: gl.constexpr,
-        n: gl.constexpr,
-        k: gl.constexpr,
-        stages: gl.constexpr,
-        programs: gl.constexpr,
-        k_group: gl.constexpr,
-        persistent: gl.constexpr,
-        flat_2d: gl.constexpr,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        programs: tl.constexpr,
+        persistent: tl.constexpr,
+        a_first: tl.constexpr,
+        flat_2d: tl.constexpr,
     ):
-        ab_shape: gl.constexpr = (
-            [stages, 128, 128] if flat_2d else [stages, 1, 128, 128]
-        )
-        c_shape: gl.constexpr = [2, 64, 128] if flat_2d else [2, 1, 64, 128]
-        a_sm = gl.allocate_shared_memory(a_d.dtype, ab_shape, a_d.layout)
-        b_sm = gl.allocate_shared_memory(b_d.dtype, ab_shape, b_d.layout)
-        c_sm = gl.allocate_shared_memory(gl.bfloat16, c_shape, c_d.layout)
-        full = gl.allocate_shared_memory(
-            gl.int64, [stages, 1], mbarrier.MBarrierLayout()
-        )
-        empty = gl.allocate_shared_memory(
-            gl.int64, [stages, 1], mbarrier.MBarrierLayout()
-        )
-        for i in gl.static_range(stages):
-            mbarrier.init(full.index(i), count=1)
-            mbarrier.init(empty.index(i), count=2)
-        # 200 regs/consumer avoids spilling at 1 CTA/SM (SMEM already fills the SM).
-        gl.warp_specialize(
+        # Three separate 128x256 stages fit 192 KB SMEM while halving barrier_arrive traffic
+        # and bypassing tle.gpu.alloc's power-of-two leading-dimension requirement.
+        ab_shape: tl.constexpr = [128, 256] if flat_2d else [1, 128, 256]
+        a0 = tle.gpu.alloc(ab_shape, tl.float8e4nv)
+        a1 = tle.gpu.alloc(ab_shape, tl.float8e4nv)
+        a2 = tle.gpu.alloc(ab_shape, tl.float8e4nv)
+        b0 = tle.gpu.alloc(ab_shape, tl.float8e4nv)
+        b1 = tle.gpu.alloc(ab_shape, tl.float8e4nv)
+        b2 = tle.gpu.alloc(ab_shape, tl.float8e4nv)
+        # Allocate 4 barrier slots (power of two); A and B share one full barrier per stage.
+        full = tle.gpu.alloc_barriers(4, arrive_count=2, expect_bytes=128 * 256)
+        empty = tle.gpu.alloc_barriers(4, arrive_count=2, init=tle.gpu.READY)
+        tle.gpu.warp_specialize(
             [
                 (
                     compute_coop_128x128,
@@ -893,17 +904,18 @@ if HAS_GLUON:
                         sb_p,
                         s_sab,
                         s_sbb,
-                        a_sm,
-                        b_sm,
-                        c_sm,
+                        a0,
+                        a1,
+                        a2,
+                        b0,
+                        b1,
+                        b2,
                         empty,
                         full,
                         m,
                         n,
                         k,
-                        stages,
                         programs,
-                        k_group,
                         flat_2d,
                         0,
                     ),
@@ -916,38 +928,41 @@ if HAS_GLUON:
                         sb_p,
                         s_sab,
                         s_sbb,
-                        a_sm,
-                        b_sm,
-                        c_sm,
+                        a0,
+                        a1,
+                        a2,
+                        b0,
+                        b1,
+                        b2,
                         empty,
                         full,
                         m,
                         n,
                         k,
-                        stages,
                         programs,
-                        k_group,
                         flat_2d,
                         1,
                     ),
                 ),
                 (
-                    load_coop_tile,
+                    load_coop_128x128,
                     (
                         a_d,
                         b_d,
-                        a_sm,
-                        b_sm,
+                        a0,
+                        a1,
+                        a2,
+                        b0,
+                        b1,
+                        b2,
                         empty,
                         full,
                         m,
                         n,
                         k,
-                        128,
-                        128,
-                        stages,
                         programs,
                         persistent,
+                        a_first,
                         flat_2d,
                     ),
                 ),
@@ -955,11 +970,44 @@ if HAS_GLUON:
             [4, 1],
             [200, 32],
         )
-        for i in gl.static_range(stages):
-            mbarrier.invalidate(full.index(i))
-            mbarrier.invalidate(empty.index(i))
 
-    @gluon.jit
+    @triton.jit
+    def load_coop_wide(
+        a_d,
+        b_d,
+        a_sm,
+        b_sm,
+        empty,
+        full_a,
+        full_b,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        bm: tl.constexpr,
+        bn: tl.constexpr,
+        stages: tl.constexpr,
+        programs: tl.constexpr,
+        flat_2d: tl.constexpr,
+    ):
+        nt: tl.constexpr = (n + bn - 1) // bn
+        total: tl.constexpr = ((m + bm - 1) // bm) * nt
+        kt: tl.constexpr = k // 128
+        seq = 0
+        for pid in range(tl.program_id(0), total, programs):
+            r, c = (pid // nt) * bm, (pid % nt) * bn
+            for kb in range(kt):
+                slot = seq % stages
+                phase = seq // stages
+                tle.gpu.barrier_wait(empty[slot], phaseIdx=phase)
+                tma_load_tile(
+                    b_d, b_sm.slot(slot), c, kb * 128, full_b[slot], bn, 128, flat_2d
+                )
+                tma_load_tile(
+                    a_d, a_sm.slot(slot), r, kb * 128, full_a[slot], bm, 128, flat_2d
+                )
+                seq += 1
+
+    @triton.jit
     def compute_coop_wide(
         c_d,
         sa_p,
@@ -968,133 +1016,160 @@ if HAS_GLUON:
         s_sbb,
         a_sm,
         b_sm,
-        c_sm,
         empty,
-        full,
-        m: gl.constexpr,
-        n: gl.constexpr,
-        k: gl.constexpr,
-        stages: gl.constexpr,
-        programs: gl.constexpr,
-        k_group: gl.constexpr,
-        wide_m: gl.constexpr,
-        flat_2d: gl.constexpr,
-        wg: gl.constexpr,
+        full_a,
+        full_b,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        stages: tl.constexpr,
+        programs: tl.constexpr,
+        wide_m: tl.constexpr,
+        flat_2d: tl.constexpr,
+        wg: tl.constexpr,
     ):
         # Share one 64x128 partial across two 64x128 FP32 accumulators (0 register spills).
-        mma_l: gl.constexpr = gl.NVMMADistributedLayout(
-            version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 128, 32]
-        )
-        b_off = gl.program_id(1).to(gl.int64)
+        b_off = tl.program_id(1).to(tl.int64)
         sa_base = sa_p if flat_2d else sa_p + b_off * s_sab
         sb_base = sb_p if flat_2d else sb_p + b_off * s_sbb
-        bm: gl.constexpr = 256 if wide_m else 128
-        bn: gl.constexpr = 128 if wide_m else 256
-        nt: gl.constexpr = (n + bn - 1) // bn
-        total: gl.constexpr = ((m + bm - 1) // bm) * nt
+        bm: tl.constexpr = 256 if wide_m else 128
+        bn: tl.constexpr = 128 if wide_m else 256
+        nt: tl.constexpr = (n + bn - 1) // bn
+        total: tl.constexpr = ((m + bm - 1) // bm) * nt
         seq = 0
-        for pid in range(gl.program_id(0), total, programs):
+        for pid in range(tl.program_id(0), total, programs):
             tm, tn = pid // nt, pid % nt
-            acc0 = gl.full((64, 128), 0, gl.float32, layout=mma_l)
-            acc1 = gl.full((64, 128), 0, gl.float32, layout=mma_l)
-            for _ in range(k // (128 * k_group)):
-                p0 = warpgroup_mma_init(gl.full((64, 128), 0, gl.float32, layout=mma_l))
-                for j in gl.static_range(k_group):
-                    slot = (seq + j) % stages
-                    phase = ((seq + j) // stages) % 2
-                    mbarrier.wait(full.index(slot), phase)
-                    a_t = smem_2d(a_sm, slot, flat_2d)
-                    b_t = smem_2d(b_sm, slot, flat_2d)
-                    if wide_m:
-                        a_op = a_t.slice(wg * 128, 64, 0)
-                        b_op = b_t.permute((1, 0))
-                    else:
-                        a_op = a_t.slice(wg * 64, 64, 0)
-                        b_op = b_t.slice(0, 128, 0).permute((1, 0))
-                    p0 = warpgroup_mma(a_op, b_op, p0, use_acc=j != 0, is_async=True)
-                p0 = warpgroup_mma_wait(0, deps=(p0,))
+            acc0 = tl.zeros((64, 128), dtype=tl.float32)
+            acc1 = tl.zeros((64, 128), dtype=tl.float32)
+            for _ in range(k // 256):
+                s0, ph0 = seq % stages, seq // stages
+                s1, ph1 = (seq + 1) % stages, (seq + 1) // stages
+                tle.gpu.barrier_wait(full_b[s0], phaseIdx=ph0)
+                tle.gpu.barrier_wait(full_a[s0], phaseIdx=ph0)
+                a0_t = smem_2d(a_sm, s0, flat_2d)
+                b0_t = smem_2d(b_sm, s0, flat_2d)
+                if wide_m:
+                    p0 = tle.gpu.wgmma(
+                        a0_t.subslice(wg * 128, 64, 0),
+                        b0_t,
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                else:
+                    p0 = tle.gpu.wgmma(
+                        a0_t.subslice(wg * 64, 64, 0),
+                        b0_t.subslice(0, 128, 0),
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                tle.gpu.barrier_wait(full_b[s1], phaseIdx=ph1)
+                tle.gpu.barrier_wait(full_a[s1], phaseIdx=ph1)
+                a1_t = smem_2d(a_sm, s1, flat_2d)
+                b1_t = smem_2d(b_sm, s1, flat_2d)
+                if wide_m:
+                    p0 = tle.gpu.wgmma(
+                        a1_t.subslice(wg * 128, 64, 0),
+                        b1_t,
+                        acc=p0,
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                else:
+                    p0 = tle.gpu.wgmma(
+                        a1_t.subslice(wg * 64, 64, 0),
+                        b1_t.subslice(0, 128, 0),
+                        acc=p0,
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                p0 = tle.gpu.wgmma_wait(0, p0)
                 acc0 += p0
-                p1 = warpgroup_mma_init(gl.full((64, 128), 0, gl.float32, layout=mma_l))
-                for j in gl.static_range(k_group):
-                    slot = (seq + j) % stages
-                    a_t = smem_2d(a_sm, slot, flat_2d)
-                    b_t = smem_2d(b_sm, slot, flat_2d)
-                    if wide_m:
-                        a_op = a_t.slice(wg * 128 + 64, 64, 0)
-                        b_op = b_t.permute((1, 0))
-                    else:
-                        a_op = a_t.slice(wg * 64, 64, 0)
-                        b_op = b_t.slice(128, 128, 0).permute((1, 0))
-                    p1 = warpgroup_mma(a_op, b_op, p1, use_acc=j != 0, is_async=True)
-                    if j > 0:
-                        p1 = warpgroup_mma_wait(1, deps=(p1,))
-                        mbarrier.arrive(empty.index((seq + j - 1) % stages))
-                p1 = warpgroup_mma_wait(0, deps=(p1,))
-                mbarrier.arrive(empty.index((seq + k_group - 1) % stages))
+                if wide_m:
+                    p1 = tle.gpu.wgmma(
+                        a0_t.subslice(wg * 128 + 64, 64, 0),
+                        b0_t,
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                    p1 = tle.gpu.wgmma(
+                        a1_t.subslice(wg * 128 + 64, 64, 0),
+                        b1_t,
+                        acc=p1,
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                else:
+                    p1 = tle.gpu.wgmma(
+                        a0_t.subslice(wg * 64, 64, 0),
+                        b0_t.subslice(128, 128, 0),
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                    p1 = tle.gpu.wgmma(
+                        a1_t.subslice(wg * 64, 64, 0),
+                        b1_t.subslice(128, 128, 0),
+                        acc=p1,
+                        trans_b=True,
+                        max_num_imprecise_acc=256,
+                    )
+                p1 = tle.gpu.wgmma_wait(1, p1)
+                tle.gpu.barrier_arrive(empty[s0], phaseIdx=ph0)
+                p1 = tle.gpu.wgmma_wait(0, p1)
+                tle.gpu.barrier_arrive(empty[s1], phaseIdx=ph1)
                 acc1 += p1
-                seq += k_group
-            c_slot = c_sm.index(wg)
+                seq += 2
             if wide_m:
-                cols = tn * 128 + gl.arange(0, 128, layout=gl.SliceLayout(0, mma_l))
-                sb = gl.load(sb_base + cols, cols < n, 0.0)[None, :]
-                r0 = (
-                    tm * 256
-                    + wg * 128
-                    + gl.arange(0, 64, layout=gl.SliceLayout(1, mma_l))
-                )
-                sa0 = gl.load(sa_base + r0, r0 < m, 0.0)[:, None]
-                tma_store_c(
+                cols = tn * 128 + tl.arange(0, 128)
+                sb = tl.load(sb_base + cols, mask=cols < n, other=0.0)[None, :]
+                r0 = tm * 256 + wg * 128 + tl.arange(0, 64)
+                sa0 = tl.load(sa_base + r0, mask=r0 < m, other=0.0)[:, None]
+                store_c_tile(
                     c_d,
-                    c_slot,
                     tm * 256 + wg * 128,
                     tn * 128,
-                    (acc0 * sa0 * sb).to(gl.bfloat16),
-                    True,
+                    (acc0 * sa0 * sb).to(tl.bfloat16),
+                    64,
+                    128,
                     flat_2d,
                 )
                 r1 = r0 + 64
-                sa1 = gl.load(sa_base + r1, r1 < m, 0.0)[:, None]
-                tma_store_c(
+                sa1 = tl.load(sa_base + r1, mask=r1 < m, other=0.0)[:, None]
+                store_c_tile(
                     c_d,
-                    c_slot,
                     tm * 256 + wg * 128 + 64,
                     tn * 128,
-                    (acc1 * sa1 * sb).to(gl.bfloat16),
-                    True,
+                    (acc1 * sa1 * sb).to(tl.bfloat16),
+                    64,
+                    128,
                     flat_2d,
                 )
             else:
-                rows = (
-                    tm * 128
-                    + wg * 64
-                    + gl.arange(0, 64, layout=gl.SliceLayout(1, mma_l))
-                )
-                sa = gl.load(sa_base + rows, rows < m, 0.0)[:, None]
-                c0 = tn * 256 + gl.arange(0, 128, layout=gl.SliceLayout(0, mma_l))
-                sb0 = gl.load(sb_base + c0, c0 < n, 0.0)[None, :]
-                tma_store_c(
+                rows = tm * 128 + wg * 64 + tl.arange(0, 64)
+                sa = tl.load(sa_base + rows, mask=rows < m, other=0.0)[:, None]
+                c0 = tn * 256 + tl.arange(0, 128)
+                sb0 = tl.load(sb_base + c0, mask=c0 < n, other=0.0)[None, :]
+                store_c_tile(
                     c_d,
-                    c_slot,
                     tm * 128 + wg * 64,
                     tn * 256,
-                    (acc0 * sa * sb0).to(gl.bfloat16),
-                    True,
+                    (acc0 * sa * sb0).to(tl.bfloat16),
+                    64,
+                    128,
                     flat_2d,
                 )
                 c1 = c0 + 128
-                sb1 = gl.load(sb_base + c1, c1 < n, 0.0)[None, :]
-                tma_store_c(
+                sb1 = tl.load(sb_base + c1, mask=c1 < n, other=0.0)[None, :]
+                store_c_tile(
                     c_d,
-                    c_slot,
                     tm * 128 + wg * 64,
                     tn * 256 + 128,
-                    (acc1 * sa * sb1).to(gl.bfloat16),
-                    True,
+                    (acc1 * sa * sb1).to(tl.bfloat16),
+                    64,
+                    128,
                     flat_2d,
                 )
-        tma.store_wait(0)
 
-    @gluon.jit
+    @triton.jit
     def coop_wide_fp8_gemm(
         a_d,
         b_d,
@@ -1103,33 +1178,24 @@ if HAS_GLUON:
         sb_p,
         s_sab,
         s_sbb,
-        m: gl.constexpr,
-        n: gl.constexpr,
-        k: gl.constexpr,
-        stages: gl.constexpr,
-        programs: gl.constexpr,
-        k_group: gl.constexpr,
-        wide_m: gl.constexpr,
-        flat_2d: gl.constexpr,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        stages: tl.constexpr,
+        programs: tl.constexpr,
+        wide_m: tl.constexpr,
+        flat_2d: tl.constexpr,
     ):
-        bm: gl.constexpr = 256 if wide_m else 128
-        bn: gl.constexpr = 128 if wide_m else 256
-        a_shape: gl.constexpr = [stages, bm, 128] if flat_2d else [stages, 1, bm, 128]
-        b_shape: gl.constexpr = [stages, bn, 128] if flat_2d else [stages, 1, bn, 128]
-        c_shape: gl.constexpr = [2, 64, 128] if flat_2d else [2, 1, 64, 128]
-        a_sm = gl.allocate_shared_memory(a_d.dtype, a_shape, a_d.layout)
-        b_sm = gl.allocate_shared_memory(b_d.dtype, b_shape, b_d.layout)
-        c_sm = gl.allocate_shared_memory(gl.bfloat16, c_shape, c_d.layout)
-        full = gl.allocate_shared_memory(
-            gl.int64, [stages, 1], mbarrier.MBarrierLayout()
-        )
-        empty = gl.allocate_shared_memory(
-            gl.int64, [stages, 1], mbarrier.MBarrierLayout()
-        )
-        for i in gl.static_range(stages):
-            mbarrier.init(full.index(i), count=1)
-            mbarrier.init(empty.index(i), count=2)
-        gl.warp_specialize(
+        bm: tl.constexpr = 256 if wide_m else 128
+        bn: tl.constexpr = 128 if wide_m else 256
+        a_shape: tl.constexpr = [stages, bm, 128] if flat_2d else [stages, 1, bm, 128]
+        b_shape: tl.constexpr = [stages, bn, 128] if flat_2d else [stages, 1, bn, 128]
+        a_sm = tle.gpu.alloc(a_shape, tl.float8e4nv)
+        b_sm = tle.gpu.alloc(b_shape, tl.float8e4nv)
+        full_a = tle.gpu.alloc_barriers(stages, arrive_count=1, expect_bytes=bm * 128)
+        full_b = tle.gpu.alloc_barriers(stages, arrive_count=1, expect_bytes=bn * 128)
+        empty = tle.gpu.alloc_barriers(stages, arrive_count=2, init=tle.gpu.READY)
+        tle.gpu.warp_specialize(
             [
                 (
                     compute_coop_wide,
@@ -1141,15 +1207,14 @@ if HAS_GLUON:
                         s_sbb,
                         a_sm,
                         b_sm,
-                        c_sm,
                         empty,
-                        full,
+                        full_a,
+                        full_b,
                         m,
                         n,
                         k,
                         stages,
                         programs,
-                        k_group,
                         wide_m,
                         flat_2d,
                         0,
@@ -1165,29 +1230,29 @@ if HAS_GLUON:
                         s_sbb,
                         a_sm,
                         b_sm,
-                        c_sm,
                         empty,
-                        full,
+                        full_a,
+                        full_b,
                         m,
                         n,
                         k,
                         stages,
                         programs,
-                        k_group,
                         wide_m,
                         flat_2d,
                         1,
                     ),
                 ),
                 (
-                    load_coop_tile,
+                    load_coop_wide,
                     (
                         a_d,
                         b_d,
                         a_sm,
                         b_sm,
                         empty,
-                        full,
+                        full_a,
+                        full_b,
                         m,
                         n,
                         k,
@@ -1195,7 +1260,6 @@ if HAS_GLUON:
                         bn,
                         stages,
                         programs,
-                        True,
                         flat_2d,
                     ),
                 ),
@@ -1203,11 +1267,8 @@ if HAS_GLUON:
             [4, 1],
             [232, 40],
         )
-        for i in gl.static_range(stages):
-            mbarrier.invalidate(full.index(i))
-            mbarrier.invalidate(empty.index(i))
 
-    @gluon.jit
+    @triton.jit
     def load_piggy_64x128(
         a_d,
         at_d,
@@ -1216,58 +1277,107 @@ if HAS_GLUON:
         at_sm,
         b_sm,
         empty,
-        full,
-        m: gl.constexpr,
-        k: gl.constexpr,
-        stages: gl.constexpr,
-        has_tail: gl.constexpr,
-        flat_2d: gl.constexpr,
+        full_a,
+        full_at,
+        full_b,
+        m: tl.constexpr,
+        k: tl.constexpr,
+        bk: tl.constexpr,
+        stages: tl.constexpr,
+        has_tail: tl.constexpr,
+        flat_2d: tl.constexpr,
     ):
-        pid = gl.program_id(0)
-        mt: gl.constexpr = m // 64
+        pid = tl.program_id(0)
+        mt: tl.constexpr = m // 64
         tm, tn = pid % mt, pid // mt
-        kt: gl.constexpr = k // 128
-        is_last = has_tail and (tm == mt - 1)
-        tail_r: gl.constexpr = mt * 64
-        for kb in gl.static_range(stages):
-            issue_piggy_tma(
-                a_d,
-                at_d,
-                b_d,
-                a_sm,
-                at_sm,
-                b_sm,
-                full.index(kb),
-                tm * 64,
-                tail_r,
-                tn * 128,
-                kb * 128,
-                kb,
-                is_last,
-                flat_2d,
-            )
-        for kb in range(stages, kt):
+        is_last = tm == mt - 1
+        tail_r: tl.constexpr = mt * 64
+        for kb in range(k // bk):
             slot = kb % stages
-            phase = (kb // stages) % 2
-            mbarrier.wait(empty.index(slot), phase ^ 1)
-            issue_piggy_tma(
-                a_d,
-                at_d,
-                b_d,
-                a_sm,
-                at_sm,
-                b_sm,
-                full.index(slot),
-                tm * 64,
-                tail_r,
-                tn * 128,
-                kb * 128,
-                slot,
-                is_last,
-                flat_2d,
+            phase = kb // stages
+            tle.gpu.barrier_wait(empty[slot], phaseIdx=phase)
+            tma_load_tile(
+                b_d, b_sm.slot(slot), tn * 128, kb * bk, full_b[slot], 128, bk, flat_2d
             )
+            tma_load_tile(
+                a_d, a_sm.slot(slot), tm * 64, kb * bk, full_a[slot], 64, bk, flat_2d
+            )
+            if has_tail:
+                if is_last:
+                    tma_load_tile(
+                        at_d,
+                        at_sm.slot(slot),
+                        tail_r,
+                        kb * bk,
+                        full_at[slot],
+                        16,
+                        bk,
+                        flat_2d,
+                    )
 
-    @gluon.jit
+    @triton.jit
+    def compute_piggy_body(
+        c_d,
+        sa,
+        sb,
+        a_sm,
+        b_sm,
+        empty,
+        full_a,
+        full_b,
+        tm,
+        tn,
+        k: tl.constexpr,
+        bk: tl.constexpr,
+        stages: tl.constexpr,
+        unroll_w: tl.constexpr,
+        flat_2d: tl.constexpr,
+        wg: tl.constexpr,
+    ):
+        acc_b = tl.zeros((64, 64), dtype=tl.float32)
+        kt: tl.constexpr = k // bk
+        for grp in range(kt // unroll_w):
+            base = grp * unroll_w
+            s0, ph0 = base % stages, base // stages
+            tle.gpu.barrier_wait(full_b[s0], phaseIdx=ph0)
+            tle.gpu.barrier_wait(full_a[s0], phaseIdx=ph0)
+            prev = tle.gpu.wgmma(
+                smem_2d(a_sm, s0, flat_2d),
+                smem_2d(b_sm, s0, flat_2d).subslice(wg * 64, 64, 0),
+                trans_b=True,
+                max_num_imprecise_acc=bk,
+            )
+            for j in tl.static_range(1, unroll_w):
+                idx = base + j
+                sl, ph = idx % stages, idx // stages
+                psl, pph = (idx - 1) % stages, (idx - 1) // stages
+                tle.gpu.barrier_wait(full_b[sl], phaseIdx=ph)
+                tle.gpu.barrier_wait(full_a[sl], phaseIdx=ph)
+                cur = tle.gpu.wgmma(
+                    smem_2d(a_sm, sl, flat_2d),
+                    smem_2d(b_sm, sl, flat_2d).subslice(wg * 64, 64, 0),
+                    trans_b=True,
+                    max_num_imprecise_acc=bk,
+                )
+                prev = tle.gpu.wgmma_wait(1, prev)
+                tle.gpu.barrier_arrive(empty[psl], phaseIdx=pph)
+                acc_b += prev
+                prev = cur
+            last = base + unroll_w - 1
+            prev = tle.gpu.wgmma_wait(0, prev)
+            tle.gpu.barrier_arrive(empty[last % stages], phaseIdx=last // stages)
+            acc_b += prev
+        store_c_tile(
+            c_d,
+            tm * 64,
+            tn * 128 + wg * 64,
+            (acc_b * sa[:, None] * sb[None, :]).to(tl.bfloat16),
+            64,
+            64,
+            flat_2d,
+        )
+
+    @triton.jit
     def compute_piggy_64x128(
         c_d,
         c_p,
@@ -1279,114 +1389,122 @@ if HAS_GLUON:
         a_sm,
         at_sm,
         b_sm,
-        c_sm,
         empty,
-        full,
-        m: gl.constexpr,
-        n: gl.constexpr,
-        k: gl.constexpr,
-        out_sm: gl.constexpr,
-        stages: gl.constexpr,
-        has_tail: gl.constexpr,
-        flat_2d: gl.constexpr,
-        wg: gl.constexpr,
+        full_a,
+        full_at,
+        full_b,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        out_sm: tl.constexpr,
+        bk: tl.constexpr,
+        stages: tl.constexpr,
+        unroll_w: tl.constexpr,
+        has_tail: tl.constexpr,
+        flat_2d: tl.constexpr,
+        wg: tl.constexpr,
     ):
-        body_l: gl.constexpr = gl.NVMMADistributedLayout(
-            version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 64, 32]
-        )
-        tail_l: gl.constexpr = gl.NVMMADistributedLayout(
-            version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 16, 32]
-        )
-        b_off = gl.program_id(1).to(gl.int64)
+        b_off = tl.program_id(1).to(tl.int64)
         sa_base = sa_p if flat_2d else sa_p + b_off * s_sab
         sb_base = sb_p if flat_2d else sb_p + b_off * s_sbb
-        pid = gl.program_id(0)
-        mt: gl.constexpr = m // 64
+        pid = tl.program_id(0)
+        mt: tl.constexpr = m // 64
         tm, tn = pid % mt, pid // mt
-        rows = tm * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, body_l))
-        cols = tn * 128 + wg * 64 + gl.arange(0, 64, layout=gl.SliceLayout(0, body_l))
-        sa = gl.load(sa_base + rows, rows < m, 0.0)
-        sb = gl.load(sb_base + cols, cols < n, 0.0)
-        is_last = has_tail and (tm == mt - 1)
-        if is_last:
-            # Fold up to 16 trailing rows into the final M-tile CTAs to reuse b_sm in one wave.
-            tail_r: gl.constexpr = mt * 64
-            t_rows = tail_r + gl.arange(0, 16, layout=gl.SliceLayout(0, tail_l))
-            t_cols = (
-                tn * 128 + wg * 64 + gl.arange(0, 64, layout=gl.SliceLayout(1, tail_l))
-            )
-            t_sa = gl.load(sa_base + t_rows, t_rows < m, 0.0)[None, :]
-            t_sb = gl.load(sb_base + t_cols, t_cols < n, 0.0)[:, None]
-            acc_m = gl.full((64, 64), 0, gl.float32, layout=body_l)
-            acc_t = gl.full((64, 16), 0, gl.float32, layout=tail_l)
-            for kb in range(k // 128):
-                slot = kb % stages
-                phase = (kb // stages) % 2
-                mbarrier.wait(full.index(slot), phase)
-                b_half = smem_2d(b_sm, slot, flat_2d).slice(wg * 64, 64, 0)
-                p_m = warpgroup_mma(
-                    smem_2d(a_sm, slot, flat_2d),
-                    b_half.permute((1, 0)),
-                    warpgroup_mma_init(gl.full((64, 64), 0, gl.float32, layout=body_l)),
-                    use_acc=False,
-                    is_async=True,
+        rows = tm * 64 + tl.arange(0, 64)
+        cols = tn * 128 + wg * 64 + tl.arange(0, 64)
+        sa = tl.load(sa_base + rows, mask=rows < m, other=0.0)
+        sb = tl.load(sb_base + cols, mask=cols < n, other=0.0)
+        if has_tail:
+            if tm == mt - 1:
+                # Fold up to 16 trailing rows into the final M-tile CTAs to reuse b_sm in one wave.
+                tail_r: tl.constexpr = mt * 64
+                t_rows = tail_r + tl.arange(0, 16)
+                t_cols = tn * 128 + wg * 64 + tl.arange(0, 64)
+                t_sa = tl.load(sa_base + t_rows, mask=t_rows < m, other=0.0)[None, :]
+                t_sb = tl.load(sb_base + t_cols, mask=t_cols < n, other=0.0)[:, None]
+                acc_m = tl.zeros((64, 64), dtype=tl.float32)
+                acc_t = tl.zeros((64, 16), dtype=tl.float32)
+                for kb in range(k // bk):
+                    slot, phase = kb % stages, kb // stages
+                    tle.gpu.barrier_wait(full_b[slot], phaseIdx=phase)
+                    tle.gpu.barrier_wait(full_a[slot], phaseIdx=phase)
+                    tle.gpu.barrier_wait(full_at[slot], phaseIdx=phase)
+                    b_half = smem_2d(b_sm, slot, flat_2d).subslice(wg * 64, 64, 0)
+                    p_m = tle.gpu.wgmma(
+                        smem_2d(a_sm, slot, flat_2d),
+                        b_half,
+                        trans_b=True,
+                        max_num_imprecise_acc=bk,
+                    )
+                    p_t = tle.gpu.wgmma(
+                        b_half,
+                        smem_2d(at_sm, slot, flat_2d),
+                        trans_b=True,
+                        max_num_imprecise_acc=bk,
+                    )
+                    p_m = tle.gpu.wgmma_wait(1, p_m)
+                    acc_m += p_m
+                    p_t = tle.gpu.wgmma_wait(0, p_t)
+                    tle.gpu.barrier_arrive(empty[slot], phaseIdx=phase)
+                    acc_t += p_t
+                store_c_tile(
+                    c_d,
+                    tm * 64,
+                    tn * 128 + wg * 64,
+                    (acc_m * sa[:, None] * sb[None, :]).to(tl.bfloat16),
+                    64,
+                    64,
+                    flat_2d,
                 )
-                p_t = warpgroup_mma(
-                    b_half,
-                    smem_2d(at_sm, slot, flat_2d).permute((1, 0)),
-                    warpgroup_mma_init(gl.full((64, 16), 0, gl.float32, layout=tail_l)),
-                    use_acc=False,
-                    is_async=True,
+                c_base = c_p if flat_2d else c_p + b_off * s_cb
+                t_off = t_rows[None, :].to(tl.int64) * out_sm + t_cols[:, None].to(
+                    tl.int64
                 )
-                p_m = warpgroup_mma_wait(1, deps=(p_m,))
-                acc_m += p_m
-                p_t = warpgroup_mma_wait(0, deps=(p_t,))
-                mbarrier.arrive(empty.index(slot))
-                acc_t += p_t
-            tma_store_c(
-                c_d,
-                c_sm.index(wg),
-                tm * 64,
-                tn * 128 + wg * 64,
-                (acc_m * sa[:, None] * sb[None, :]).to(gl.bfloat16),
-                False,
-                flat_2d,
-            )
-            c_base = c_p if flat_2d else c_p + b_off * s_cb
-            t_off = t_rows[None, :].to(gl.int64) * out_sm + t_cols[:, None].to(gl.int64)
-            gl.store(
-                c_base + t_off,
-                (acc_t * t_sa * t_sb).to(gl.bfloat16),
-                (t_rows[None, :] < m) & (t_cols[:, None] < n),
-            )
+                tl.store(
+                    c_base + t_off,
+                    (acc_t * t_sa * t_sb).to(tl.bfloat16),
+                    mask=(t_rows[None, :] < m) & (t_cols[:, None] < n),
+                )
+            else:
+                compute_piggy_body(
+                    c_d,
+                    sa,
+                    sb,
+                    a_sm,
+                    b_sm,
+                    empty,
+                    full_a,
+                    full_b,
+                    tm,
+                    tn,
+                    k,
+                    bk,
+                    stages,
+                    unroll_w,
+                    flat_2d,
+                    wg,
+                )
         else:
-            acc_b = gl.full((64, 64), 0, gl.float32, layout=body_l)
-            for kb in range(k // 128):
-                slot = kb % stages
-                phase = (kb // stages) % 2
-                mbarrier.wait(full.index(slot), phase)
-                p_b = warpgroup_mma(
-                    smem_2d(a_sm, slot, flat_2d),
-                    smem_2d(b_sm, slot, flat_2d).slice(wg * 64, 64, 0).permute((1, 0)),
-                    warpgroup_mma_init(gl.full((64, 64), 0, gl.float32, layout=body_l)),
-                    use_acc=False,
-                    is_async=True,
-                )
-                p_b = warpgroup_mma_wait(0, deps=(p_b,))
-                mbarrier.arrive(empty.index(slot))
-                acc_b += p_b
-            tma_store_c(
+            compute_piggy_body(
                 c_d,
-                c_sm.index(wg),
-                tm * 64,
-                tn * 128 + wg * 64,
-                (acc_b * sa[:, None] * sb[None, :]).to(gl.bfloat16),
-                False,
+                sa,
+                sb,
+                a_sm,
+                b_sm,
+                empty,
+                full_a,
+                full_b,
+                tm,
+                tn,
+                k,
+                bk,
+                stages,
+                unroll_w,
                 flat_2d,
+                wg,
             )
-        tma.store_wait(0)
 
-    @gluon.jit
+    @triton.jit
     def piggy_64x128_fp8_gemm(
         a_d,
         at_d,
@@ -1398,35 +1516,32 @@ if HAS_GLUON:
         s_cb,
         s_sab,
         s_sbb,
-        m: gl.constexpr,
-        n: gl.constexpr,
-        k: gl.constexpr,
-        out_sm: gl.constexpr,
-        stages: gl.constexpr,
-        has_tail: gl.constexpr,
-        flat_2d: gl.constexpr,
+        m: tl.constexpr,
+        n: tl.constexpr,
+        k: tl.constexpr,
+        out_sm: tl.constexpr,
+        bk: tl.constexpr,
+        stages: tl.constexpr,
+        unroll_w: tl.constexpr,
+        has_tail: tl.constexpr,
+        flat_2d: tl.constexpr,
     ):
-        tail_stages: gl.constexpr = stages if has_tail else 1
-        a_shape: gl.constexpr = [stages, 64, 128] if flat_2d else [stages, 1, 64, 128]
-        at_shape: gl.constexpr = (
-            [tail_stages, 16, 128] if flat_2d else [tail_stages, 1, 16, 128]
+        tail_stages: tl.constexpr = stages if has_tail else 1
+        a_shape: tl.constexpr = [stages, 64, bk] if flat_2d else [stages, 1, 64, bk]
+        at_shape: tl.constexpr = (
+            [tail_stages, 16, bk] if flat_2d else [tail_stages, 1, 16, bk]
         )
-        b_shape: gl.constexpr = [stages, 128, 128] if flat_2d else [stages, 1, 128, 128]
-        c_shape: gl.constexpr = [2, 64, 64] if flat_2d else [2, 1, 64, 64]
-        a_sm = gl.allocate_shared_memory(a_d.dtype, a_shape, a_d.layout)
-        at_sm = gl.allocate_shared_memory(at_d.dtype, at_shape, at_d.layout)
-        b_sm = gl.allocate_shared_memory(b_d.dtype, b_shape, b_d.layout)
-        c_sm = gl.allocate_shared_memory(gl.bfloat16, c_shape, c_d.layout)
-        full = gl.allocate_shared_memory(
-            gl.int64, [stages, 1], mbarrier.MBarrierLayout()
+        b_shape: tl.constexpr = [stages, 128, bk] if flat_2d else [stages, 1, 128, bk]
+        a_sm = tle.gpu.alloc(a_shape, tl.float8e4nv)
+        at_sm = tle.gpu.alloc(at_shape, tl.float8e4nv)
+        b_sm = tle.gpu.alloc(b_shape, tl.float8e4nv)
+        full_a = tle.gpu.alloc_barriers(stages, arrive_count=1, expect_bytes=64 * bk)
+        full_at = tle.gpu.alloc_barriers(
+            tail_stages, arrive_count=1, expect_bytes=16 * bk
         )
-        empty = gl.allocate_shared_memory(
-            gl.int64, [stages, 1], mbarrier.MBarrierLayout()
-        )
-        for i in gl.static_range(stages):
-            mbarrier.init(full.index(i), count=1)
-            mbarrier.init(empty.index(i), count=2)
-        gl.warp_specialize(
+        full_b = tle.gpu.alloc_barriers(stages, arrive_count=1, expect_bytes=128 * bk)
+        empty = tle.gpu.alloc_barriers(stages, arrive_count=2, init=tle.gpu.READY)
+        tle.gpu.warp_specialize(
             [
                 (
                     compute_piggy_64x128,
@@ -1441,14 +1556,17 @@ if HAS_GLUON:
                         a_sm,
                         at_sm,
                         b_sm,
-                        c_sm,
                         empty,
-                        full,
+                        full_a,
+                        full_at,
+                        full_b,
                         m,
                         n,
                         k,
                         out_sm,
+                        bk,
                         stages,
+                        unroll_w,
                         has_tail,
                         flat_2d,
                         0,
@@ -1467,14 +1585,17 @@ if HAS_GLUON:
                         a_sm,
                         at_sm,
                         b_sm,
-                        c_sm,
                         empty,
-                        full,
+                        full_a,
+                        full_at,
+                        full_b,
                         m,
                         n,
                         k,
                         out_sm,
+                        bk,
                         stages,
+                        unroll_w,
                         has_tail,
                         flat_2d,
                         1,
@@ -1490,9 +1611,12 @@ if HAS_GLUON:
                         at_sm,
                         b_sm,
                         empty,
-                        full,
+                        full_a,
+                        full_at,
+                        full_b,
                         m,
                         k,
+                        bk,
                         stages,
                         has_tail,
                         flat_2d,
@@ -1502,9 +1626,6 @@ if HAS_GLUON:
             [4, 1],
             [192, 32],
         )
-        for i in gl.static_range(stages):
-            mbarrier.invalidate(full.index(i))
-            mbarrier.invalidate(empty.index(i))
 
     @lru_cache(maxsize=256)
     def select_cooperative_spec(
@@ -1524,7 +1645,7 @@ if HAS_GLUON:
             < sm_count * PIGGY_UNDERFILL_NUMERATOR
             and tiles_128 < body_tiles <= sm_count
         ):
-            return "piggy", body_tiles, 6
+            return "piggy", body_tiles, 4
         t_128x256 = cdiv_int(rows, 128) * cdiv_int(cols, 256)
         t_256x128 = cdiv_int(rows, 256) * cdiv_int(cols, 128)
         prefer_wide_m = 0 if cols > 1024 else 1
@@ -1541,7 +1662,7 @@ if HAS_GLUON:
             prefer_wide_m,
         )
         best = min(
-            (c_128, "128x128", min(tiles_128, sm_count), 6 if reduction >= 768 else 4),
+            (c_128, "128x128", min(tiles_128, sm_count), 3),
             (c_128x256, "128x256", min(t_128x256, sm_count), 4),
             (c_256x128, "256x128", min(t_256x128, sm_count), 4),
         )
@@ -1585,14 +1706,16 @@ if HAS_GLUON:
         grid = (programs, batch, 1)
         if variant == "piggy":
             has_tail = rows % 64 != 0
-            a_blk = (64, 128) if flat_2d else (1, 64, 128)
-            at_blk = (16, 128) if flat_2d else (1, 16, 128)
-            b_blk = (128, 128) if flat_2d else (1, 128, 128)
+            bk = 256 if reduction >= 1024 and reduction % 256 == 0 else 128
+            unroll_w = 4 if bk == 256 and (reduction // bk) % 4 == 0 else 1
+            a_blk = (64, bk) if flat_2d else (1, 64, bk)
+            at_blk = (16, bk) if flat_2d else (1, 16, bk)
+            b_blk = (128, bk) if flat_2d else (1, 128, bk)
             c_blk = (64, 64) if flat_2d else (1, 64, 64)
-            a_d = make_tma_desc(activation, a_shape, a_st, a_blk)
-            at_d = make_tma_desc(activation, a_shape, a_st, at_blk)
-            b_d = make_tma_desc(weight, b_shape, b_st, b_blk)
-            c_d = make_tma_desc(output, c_shape, c_st, c_blk, True)
+            a_d = TensorDescriptor(activation, a_shape, a_st, a_blk)
+            at_d = TensorDescriptor(activation, a_shape, a_st, at_blk)
+            b_d = TensorDescriptor(weight, b_shape, b_st, b_blk)
+            c_d = TensorDescriptor(output, c_shape, c_st, c_blk)
             args = (
                 a_d,
                 at_d,
@@ -1608,19 +1731,22 @@ if HAS_GLUON:
                 cols,
                 reduction,
                 c_strides[1],
+                bk,
                 stages,
+                unroll_w,
                 has_tail,
                 flat_2d,
             )
-            key = (piggy_64x128_fp8_gemm, *base_key, s_cb % 16)
+            key = (piggy_64x128_fp8_gemm, *base_key, bk, s_cb % 16)
             return piggy_64x128_fp8_gemm, grid, args, key
         elif variant == "128x128":
             persistent = cdiv_int(rows, 128) * cdiv_int(cols, 128) > programs
-            ab_blk = (128, 128) if flat_2d else (1, 128, 128)
+            a_first = rows >= cols
+            ab_blk = (128, 256) if flat_2d else (1, 128, 256)
             c_blk = (64, 128) if flat_2d else (1, 64, 128)
-            a_d = make_tma_desc(activation, a_shape, a_st, ab_blk)
-            b_d = make_tma_desc(weight, b_shape, b_st, ab_blk)
-            c_d = make_tma_desc(output, c_shape, c_st, c_blk, True)
+            a_d = TensorDescriptor(activation, a_shape, a_st, ab_blk)
+            b_d = TensorDescriptor(weight, b_shape, b_st, ab_blk)
+            c_d = TensorDescriptor(output, c_shape, c_st, c_blk)
             args = (
                 a_d,
                 b_d,
@@ -1632,17 +1758,16 @@ if HAS_GLUON:
                 rows,
                 cols,
                 reduction,
-                stages,
                 programs,
-                2,
                 persistent,
+                a_first,
                 flat_2d,
             )
             return (
                 coop_128x128_fp8_gemm,
                 grid,
                 args,
-                (coop_128x128_fp8_gemm, *base_key, stages, persistent),
+                (coop_128x128_fp8_gemm, *base_key, persistent, a_first),
             )
         else:
             wide_m = variant == "256x128"
@@ -1650,9 +1775,9 @@ if HAS_GLUON:
             a_blk = (bm, 128) if flat_2d else (1, bm, 128)
             b_blk = (bn, 128) if flat_2d else (1, bn, 128)
             c_blk = (64, 128) if flat_2d else (1, 64, 128)
-            a_d = make_tma_desc(activation, a_shape, a_st, a_blk)
-            b_d = make_tma_desc(weight, b_shape, b_st, b_blk)
-            c_d = make_tma_desc(output, c_shape, c_st, c_blk, True)
+            a_d = TensorDescriptor(activation, a_shape, a_st, a_blk)
+            b_d = TensorDescriptor(weight, b_shape, b_st, b_blk)
+            c_d = TensorDescriptor(output, c_shape, c_st, c_blk)
             args = (
                 a_d,
                 b_d,
@@ -1666,7 +1791,6 @@ if HAS_GLUON:
                 reduction,
                 stages,
                 programs,
-                2,
                 wide_m,
                 flat_2d,
             )
