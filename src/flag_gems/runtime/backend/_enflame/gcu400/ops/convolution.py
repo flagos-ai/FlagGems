@@ -506,7 +506,7 @@ def _select_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd):
     return 128, _next_pow2(C_out_pg, 64, 128), 32, 1
 
 
-def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd):
+def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd, dilated=False):
     """Tiles for the spatial-major forward kernel: (BLOCK_C, BLOCK_S, BLOCK_K)."""
     if M * C_out_pg * KDIM < _COMPUTE_BOUND_MACS:
         if C_out_pg >= 4:
@@ -518,6 +518,10 @@ def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd):
         return 64, 256, 32, 1
     if nd == 3:
         return 64, 128, 32, 1
+    if dilated:
+        # A dilated 2-D tap widens the per-K pointer vectors; a 64-wide K block
+        # amortizes that address math over twice as many MACs.
+        return 64, 128, 64, 1
     return 64, 128, 32, 1
 
 
@@ -896,7 +900,12 @@ def convolution(
         kind = "transposed"
     else:
         BC, BS, BK, nw = _select_spatial_tiles(
-            M, C_out_pg, KDIM, x.dtype == torch.float32, nd
+            M,
+            C_out_pg,
+            KDIM,
+            x.dtype == torch.float32,
+            nd,
+            any(DL[i] > 1 for i in range(nd)),
         )
         grid = (triton.cdiv(M, BS), triton.cdiv(C_out_pg, BC), g)
         ce = {

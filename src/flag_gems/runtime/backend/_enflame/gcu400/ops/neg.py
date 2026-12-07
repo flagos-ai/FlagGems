@@ -81,17 +81,25 @@ def neg_flat_kernel(
     N_total,
     BLOCK: tl.constexpr,
     NS: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
 
-    num_blocks = (N_total + BLOCK - 1) // BLOCK
-    for block_id in tl.range(pid, num_blocks, num_pids, num_stages=NS):
-        off = block_id * BLOCK + arange
-        mask = off < N_total
-        x = tl.load(x_ptr + off, mask=mask)
-        tl.store(out_ptr + off, _negative_value(x), mask=mask)
+    if EVEN:
+        num_blocks = N_total // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids, num_stages=NS):
+            off = block_id * BLOCK + arange
+            x = tl.load(x_ptr + off)
+            tl.store(out_ptr + off, _negative_value(x))
+    else:
+        num_blocks = (N_total + BLOCK - 1) // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids, num_stages=NS):
+            off = block_id * BLOCK + arange
+            mask = off < N_total
+            x = tl.load(x_ptr + off, mask=mask)
+            tl.store(out_ptr + off, _negative_value(x), mask=mask)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -127,6 +135,7 @@ def _run_neg(inp, out):
         return
 
     grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
+    even = n_total % block == 0
     # The external llvm converter intermittently fails on cold compiles
     # (nondeterministic, host-level userland flake windows on shared
     # nodes); retrying the launch recompiles and succeeds. 3 attempts
@@ -141,6 +150,7 @@ def _run_neg(inp, out):
                     n_total,
                     BLOCK=block,
                     NS=2,
+                    EVEN=even,
                     num_warps=2,
                 )
             return
@@ -194,15 +204,11 @@ def _execute(kernel, key, grid, args):
 def _make_negative_backward(inp):
     shape, dtype, device = (tuple(inp.shape), inp.dtype, inp.device)
     n = inp.numel()
-    block = 1024
-    grid = (n + block - 1) // block
+    generic_block = 1024
+    generic_grid = (n + generic_block - 1) // generic_block
     base = (device, dtype, shape)
-    common_key = (base, (), 0, 0)
-    contiguous_launch = _NEGATIVE_CODE.get(common_key)
-    contiguous_args = (n, shape, (), True, block)
 
     def backward(grad):
-        nonlocal contiguous_launch
         out = torch.empty(shape, dtype=dtype, device=device)
         if n:
             contiguous = grad.is_contiguous()
@@ -210,22 +216,17 @@ def _make_negative_backward(inp):
             out_alignment = out.data_ptr() & 15
             with torch_device_fn.device(device):
                 if contiguous and alignment == 0 and out_alignment == 0:
-                    if contiguous_launch is None:
-                        compiled = _negative_kernel[grid,](
-                            grad, out, *contiguous_args, num_warps=4
-                        )
-                        contiguous_launch = compiled[grid, 1, 1]
-                        _cache_negative_launcher(common_key, contiguous_launch)
-                    else:
-                        contiguous_launch(grad, out, *contiguous_args)
+                    # Reuse the tuned flat grid-stride launch; the strided
+                    # kernel's per-element grid tanks large contiguous grads.
+                    _run_neg(grad, out)
                 else:
                     strides = () if contiguous else tuple(grad.stride())
                     key = (base, strides, alignment, out_alignment)
                     _execute(
                         _negative_kernel,
                         key,
-                        grid,
-                        (grad, out, n, shape, strides, contiguous, block),
+                        generic_grid,
+                        (grad, out, n, shape, strides, contiguous, generic_block),
                     )
         return out
 

@@ -890,7 +890,8 @@ def _launch_wgrad_v2(
     np2 = triton.next_power_of_2
     block_m = max(16, min(64, np2(max(CO, 1))))
     block_ci = max(16, min(64, np2(max(CI, 1))))
-    block_k = 64
+    # The [BLOCK_K, BLOCK_CI] input slab must stay inside the GCU DSM budget.
+    block_k = 128 if block_ci <= 32 else 64
     # Split K tiles over enough programs to fill the device; a nearly-empty tail tile wastes the dot lanes.
     grid_mn = triton.cdiv(CO, block_m) * triton.cdiv(CI, block_ci)
     n_tiles = triton.cdiv(Ktot, block_k)
@@ -943,6 +944,13 @@ def _launch_wgrad_v2(
             BLOCK_M = 32
             BLOCK_N = 64
         else:
+            BLOCK_M = 16
+            BLOCK_N = 32
+        BLOCK_S = _next_pow2(split_k)
+        # The slab-reduction load is a [BLOCK_S, BLOCK_M, BLOCK_N] tile; the
+        # 128-slab variant exceeds the GCU DSM budget, so coarsen the column
+        # tile for it.
+        if BLOCK_S * BLOCK_M * BLOCK_N > 131072:
             BLOCK_M = 16
             BLOCK_N = 32
         _gw_reduce_kernel[(triton.cdiv(CO, BLOCK_M), triton.cdiv(CIKK, BLOCK_N))](

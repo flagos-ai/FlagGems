@@ -49,7 +49,7 @@ def _split_tile_launches(first_dim, second_dim):
     ]
 
 
-_FUSED_JACOBI_MAX_K = 32
+_FUSED_JACOBI_MAX_K = 33
 _FUSED_JACOBI_MAX_K_FP64 = 32
 _FUSED_JACOBI_MAX_ROWS = 256
 # Wider fused tiles (k past the narrow cap) hold both rotation tiles in
@@ -2400,12 +2400,15 @@ def _matrix_rank_bidiag_bf_init_kernel(
     for rb in tl.range(0, (RS - 64) // 64):
         rr = rb * 64 + tl.arange(0, 64)
         cc = c0 + lc
-        mask = (rr < ROWS)[:, None] & (cc < K)[None, :]
+        # cc is the outer tile axis and rr the contiguous inner one: a
+        # row-major [ROWS, K] tile reverses them, and the resulting
+        # non-contiguous 2D store silently drops rows on this backend.
+        mask = (cc < K)[:, None] & (rr < ROWS)[None, :]
         if TALL:
-            at = tl.load(a_base + rr[:, None] * N + cc[None, :], mask=mask, other=0.0)
+            at = tl.load(a_base + rr[None, :] * N + cc[:, None], mask=mask, other=0.0)
         else:
-            at = tl.load(a_base + cc[None, :] * N + rr[:, None], mask=mask, other=0.0)
-        tl.store(wbase + cc[None, :] * RS + rr[:, None], at / s, mask=mask)
+            at = tl.load(a_base + cc[:, None] * N + rr[None, :], mask=mask, other=0.0)
+        tl.store(wbase + cc[:, None] * RS + rr[None, :], at / s, mask=mask)
 
 
 @libentry()

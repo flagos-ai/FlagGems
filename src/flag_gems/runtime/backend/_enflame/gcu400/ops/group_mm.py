@@ -48,6 +48,7 @@ def grouped_mm_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     NUM_N_TILES: tl.constexpr,
+    K_BLOCKS: tl.constexpr,
     EVEN_K: tl.constexpr,
     EVEN_N: tl.constexpr,
     USE_WS: tl.constexpr,
@@ -103,7 +104,7 @@ def grouped_mm_kernel(
 
                 accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+                for k in tl.static_range(K_BLOCKS):
                     # When K/N divide evenly, drop that dimension's bounds check; the branch is trimmed
                     # at compile time by constexpr; when disabled, memory statements stay exactly as in the original.
                     if EVEN_K and EVEN_N:
@@ -298,8 +299,8 @@ def _select_gemm_config(N, K):
             False,
         )
     if K >= 1024:
-        return ("persistent", 128, block_n, _select_block_k(K), 2, 2, False)
-    return ("persistent", 128, block_n, _select_block_k(K), 2, 2, False)
+        return ("persistent", 128, block_n, _select_block_k(K), 1, 3, False)
+    return ("persistent", 128, block_n, _select_block_k(K), 1, 3, False)
 
 
 def _select_block_k(K):
@@ -353,6 +354,7 @@ def grouped_mm_generic_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     NUM_N_TILES: tl.constexpr,
+    K_BLOCKS: tl.constexpr,
     EVEN_K: tl.constexpr,
     EVEN_N: tl.constexpr,
 ):
@@ -399,7 +401,7 @@ def grouped_mm_generic_kernel(
 
                 accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
-                for k in tl.range(0, tl.cdiv(K, BLOCK_K)):
+                for k in tl.static_range(K_BLOCKS):
                     offs_k = k * BLOCK_K + tl.arange(0, BLOCK_K)
                     a_mask = (offs_am[:, None] < group_end) & (offs_k[None, :] < K)
                     b_mask = (offs_k[:, None] < K) & (offs_bn[None, :] < N)
@@ -487,6 +489,7 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
         "BLOCK_N": BLOCK_N,
         "BLOCK_K": BLOCK_K,
         "NUM_N_TILES": triton.cdiv(N, BLOCK_N),
+        "K_BLOCKS": triton.cdiv(K, BLOCK_K),
         "EVEN_K": even_k,
         "EVEN_N": even_n,
         "USE_WS": USE_WS,

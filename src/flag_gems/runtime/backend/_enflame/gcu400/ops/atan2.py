@@ -201,24 +201,38 @@ def _atan2_backward(
     GS: tl.constexpr,
     NEED_X: tl.constexpr,
     NEED_Y: tl.constexpr,
+    CONTIG: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    x0 = tl.load(X + _strided_offset(i, SHAPE, XS), i < N, other=0)
-    y0 = tl.load(Y + _strided_offset(i, SHAPE, YS), i < N, other=0)
-    g0 = tl.load(G + _strided_offset(i, SHAPE, GS), i < N, other=0)
-    dtype: tl.constexpr = g0.dtype
-    x, y, g = x0.to(tl.float32), y0.to(tl.float32), g0.to(tl.float32)
-    xx = (x * x).to(x0.dtype).to(tl.float32)
-    yy = (y * y).to(y0.dtype).to(tl.float32)
-    den = (xx + yy).to(dtype).to(tl.float32)
-    inv = (1.0 / den).to(dtype).to(tl.float32)
-    if NEED_X:
-        value = (g * y).to(dtype).to(tl.float32) * inv
-        tl.store(GX + i, value, i < N)
-    if NEED_Y:
-        value = (g * -x).to(dtype).to(tl.float32) * inv
-        tl.store(GY + i, value, i < N)
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    num_blocks = (N + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        i = block_id * BLOCK + tl.arange(0, BLOCK)
+        mask = i < N
+        if CONTIG:
+            ox = i
+            oy = i
+            og = i
+        else:
+            ox = _strided_offset(i, SHAPE, XS)
+            oy = _strided_offset(i, SHAPE, YS)
+            og = _strided_offset(i, SHAPE, GS)
+        x0 = tl.load(X + ox, mask=mask, other=0)
+        y0 = tl.load(Y + oy, mask=mask, other=0)
+        g0 = tl.load(G + og, mask=mask, other=0)
+        dtype: tl.constexpr = g0.dtype
+        x, y, g = x0.to(tl.float32), y0.to(tl.float32), g0.to(tl.float32)
+        xx = (x * x).to(x0.dtype).to(tl.float32)
+        yy = (y * y).to(y0.dtype).to(tl.float32)
+        den = (xx + yy).to(dtype).to(tl.float32)
+        inv = (1.0 / den).to(dtype).to(tl.float32)
+        if NEED_X:
+            value = (g * y).to(dtype).to(tl.float32) * inv
+            tl.store(GX + i, value, mask)
+        if NEED_Y:
+            value = (g * -x).to(dtype).to(tl.float32) * inv
+            tl.store(GY + i, value, mask)
 
 
 @triton.jit
@@ -263,6 +277,14 @@ def _atan2_sum_to_size(inp, shape):
     return sum_to_size(inp, shape)
 
 
+def _choose_block_bwd(N, itemsize):
+    if N <= 16384:
+        return 512, 4
+    if itemsize <= 2:
+        return 65536, 1
+    return 32768, 2
+
+
 def atan2_backward(x, y, grad, need_x=True, need_y=True):
     logger.debug("GEMS_ENFLAME ATAN2_BACKWARD")
     if not grad.numel():
@@ -281,26 +303,39 @@ def atan2_backward(x, y, grad, need_x=True, need_y=True):
         else None
     )
 
+    contig = (
+        x.shape == grad.shape
+        and y.shape == grad.shape
+        and x.is_contiguous()
+        and y.is_contiguous()
+        and grad.is_contiguous()
+    )
+
     def strides(t):
         padded = (1,) * (grad.ndim - t.ndim) + tuple(t.shape)
         raw = (0,) * (grad.ndim - t.ndim) + tuple(t.stride())
         return tuple(0 if n == 1 else st for n, st in zip(padded, raw))
 
+    N = grad.numel()
+    BLOCK, warps = _choose_block_bwd(N, grad.element_size())
+    grid = min(triton.cdiv(N, BLOCK), NUM_SIPS * 2)
     with torch_device_fn.device(grad.device):
-        _atan2_backward[(triton.cdiv(grad.numel(), 512),)](
+        _atan2_backward[(grid,)](
             x,
             y,
             grad,
             gx,
             gy,
-            grad.numel(),
+            N,
             tuple(grad.shape),
             strides(x),
             strides(y),
             tuple(grad.stride()),
             need_x,
             need_y,
-            512,
+            contig,
+            BLOCK,
+            num_warps=warps,
             enable_fp_fusion=False,
         )
     return gx, gy

@@ -121,7 +121,6 @@ from .addmm import addmm, addmm_out
 from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
-from .alias import alias, alias_backward
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .amin import amin, amin_, amin_backward
@@ -850,7 +849,6 @@ from ._linalg_slogdet import _linalg_slogdet
 from ._linalg_solve_ex import _linalg_solve_ex
 from ._linalg_svd import _linalg_svd
 from ._list_to_tensor import _list_to_tensor
-from ._make_dep_token import _make_dep_token
 from ._masked_scale import _masked_scale
 from ._masked_softmax import _masked_softmax
 from ._masked_softmax_backward import _masked_softmax_backward
@@ -934,6 +932,7 @@ from ._sparse_softmax_backward_data import (
     _sparse_softmax_backward_data_out,
 )
 from ._sparse_addmm import _sparse_addmm, _sparse_addmm_out
+from ._sparse_addmm_backward import sparse_addmm_backward
 from ._sparse_sum import (
     _sparse_sum,
     _sparse_sum_dim,
@@ -963,7 +962,6 @@ from ._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from ._unpack_dual import _unpack_dual
 from ._unsafe_masked_index import _unsafe_masked_index
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
-from ._unsafe_view import _unsafe_view
 from ._upsample_bilinear2d_aa_backward import _upsample_bilinear2d_aa_backward
 from ._upsample_lanczos2d_aa_backward import (
     upsample_lanczos2d_aa_backward,
@@ -2004,7 +2002,6 @@ __all__ = [
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
-    "_make_dep_token",
     "_make_dual_copy",
     "_make_dual_copy_out",
     "_make_per_channel_quantized_tensor",
@@ -2121,7 +2118,6 @@ __all__ = [
     "_unpack_dual",
     "_unsafe_masked_index",
     "_unsafe_masked_index_put_accumulate",
-    "_unsafe_view",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
     "_upsample_bilinear2d_aa",
@@ -2204,8 +2200,6 @@ __all__ = [
     "adjoint",
     "affine_grid_generator",
     "affine_grid_generator_backward",
-    "alias",
-    "alias_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -3306,6 +3300,7 @@ __all__ = [
     "sort_stable",
     "sorted_indices_unique_flat",
     "sorted_quick_unique_flat",
+    "sparse_addmm_backward",
     "sparse_broadcast_to",
     "sparse_broadcast_to_copy",
     "sparse_bsc_tensor",
@@ -3823,3 +3818,11 @@ import importlib  # noqa: E402
 _flag_gems_div_backward_module = importlib.import_module("flag_gems.ops.div_backward")
 _flag_gems_div_backward_module.div_backward = div_backward
 del _flag_gems_div_backward_module
+
+# The benchmark harness resolves the candidate through ``flag_gems.ops.<name>``,
+# which the top-level re-bind does not reach; bind it so the backend kernel is
+# measured instead of the common one.
+import flag_gems.ops as _flag_gems_ops_sct3d  # noqa: E402
+
+_flag_gems_ops_sct3d.slow_conv_transpose3d = slow_conv_transpose3d
+del _flag_gems_ops_sct3d

@@ -38,6 +38,18 @@ attention:
       - 2
       - 3
       - 4
+attention_bwd:
+  - gen: true
+    param_map:
+      META: metas
+      num_warps: warps
+      num_stages: stages
+    metas:
+      - {BLOCK_M1: 128, BLOCK_N1: 128, BLOCK_M2: 128, BLOCK_N2: 128}
+    warps:
+      - 4
+    stages:
+      - 3
 addmm:
 - META:
     BLOCK_SIZE_M: 32
@@ -1143,7 +1155,7 @@ adaptive_max_pool3d:
   - META:
       OUT_PER_BLOCK: 1024
       CHAN_PER_BLOCK: 1
-    num_warps: 46
+    num_warps: 16
     num_stages: 3
   - META:
       OUT_PER_BLOCK: 1024
@@ -1186,7 +1198,7 @@ adaptive_max_pool2d:
   # fails with "dynamic_func() missing 1 required positional argument".
   - META:
       OUT_PER_BLOCK: 1024
-    num_warps: 46
+    num_warps: 16
     num_stages: 3
   - META:
       OUT_PER_BLOCK: 1024
