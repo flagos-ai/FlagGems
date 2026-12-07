@@ -95,12 +95,16 @@ def _assert_exact(actual, expected):
     actual = actual.cpu()
     assert actual.shape == expected.shape and actual.dtype == expected.dtype
     if expected.is_floating_point():
-        assert torch.equal(torch.isnan(actual), torch.isnan(expected))
+        utils.gems_assert_equal(torch.isnan(actual), torch.isnan(expected))
         assert torch.equal(torch.isposinf(actual), torch.isposinf(expected))
         assert torch.equal(torch.isneginf(actual), torch.isneginf(expected))
         zeros = (actual == 0) & (expected == 0)
         assert torch.equal(torch.signbit(actual[zeros]), torch.signbit(expected[zeros]))
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        finite = expected.isfinite()
+        delta = (actual[finite] - expected[finite]).cpu()
+        utils.gems_assert_close(delta, torch.zeros_like(delta), delta.dtype, atol=0)
+    else:
+        utils.gems_assert_equal(actual, expected)
 
 
 def _run_case(module, case, left, right, dtype, layout):

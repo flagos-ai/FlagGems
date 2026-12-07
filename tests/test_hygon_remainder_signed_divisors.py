@@ -3,6 +3,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 
 @pytest.mark.remainder
 @pytest.mark.parametrize("scenario", ["infinite", "large_finite"])
@@ -23,4 +25,8 @@ def test_hygon_remainder_signed_divisors(scenario):
         y.view(-1)[1::2].neg_()
     expected = torch.remainder(x, y)
     actual = flag_gems.remainder(x.to(flag_gems.device), y.to(flag_gems.device)).cpu()
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    utils.gems_assert_equal(torch.isnan(actual), torch.isnan(expected))
+    finite = expected.isfinite()
+    utils.gems_assert_equal(actual[~finite], expected[~finite], equal_nan=True)
+    delta = (actual[finite] - expected[finite]).cpu()
+    utils.gems_assert_close(delta, torch.zeros_like(delta), delta.dtype, atol=0)
