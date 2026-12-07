@@ -96,6 +96,10 @@ def main(mode):
     if root.name == "candidate":
         expected = root / "src/flag_gems/runtime/backend/_iluvatar/_fused_adamw_.py"
         assert Path(entry.__file__).resolve() == expected
+        generic = Path(op.__file__).resolve()
+        assert hashlib.sha256(generic.read_bytes()).hexdigest() == (
+            "75060c2937388369c27131f63d8fca915f4b5475bf258d9b0217519d95fae835"
+        )
         exports = importlib.import_module("_iluvatar.ops")
         for name, aten in (
             ("_fused_adamw_", "_fused_adamw_"),
@@ -228,6 +232,29 @@ def check_lists():
                 groups = _inputs(dtype, ams, shapes=[(n,)])
                 _check(op, groups, _kwargs(amsgrad=ams))
     print("medium single-tensor launch and boundary checks passed")
+    for n in (1, 32, 65):
+        shape = (64, 32) if n == 1 else (4, 8)
+        for bad in ("shape", "stride", "step", "beta", "dtype"):
+            groups = _inputs(torch.float32, True, shapes=[shape] * n)
+            kw = _kwargs(amsgrad=True)
+            if bad == "shape":
+                groups[1][-1] = groups[1][-1].view(-1)
+            elif bad == "stride":
+                groups[3][-1] = groups[3][-1].t().contiguous().t()
+            elif bad == "step":
+                groups[5][-1] = groups[5][-1].long()
+            elif bad == "beta":
+                kw["beta2"] = 1.0
+            else:
+                groups[1][-1] = groups[1][-1].half()
+            before = _clone(groups)
+            try:
+                op(*groups, **kw)
+            except (ValueError, RuntimeError, TypeError):
+                _assert_groups(groups, before)
+            else:
+                raise AssertionError((n, bad))
+    print("malformed lists rejected before updates")
     held = []
     for offset in (1, 3):
         groups = _inputs(
