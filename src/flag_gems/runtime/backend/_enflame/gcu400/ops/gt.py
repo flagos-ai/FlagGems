@@ -388,10 +388,24 @@ def gt_scalar(A, B):
     return gt_func_scalar(A, B)
 
 
-def gt_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME GT_TENSOR_")
-    if A.device != B.device:
-        B = B.to(A.device)
+def _gt_check_inplace_leaf(A):
+    if not A.requires_grad:
+        return
+    if A.is_leaf:
+        raise RuntimeError(
+            "a leaf Variable that requires grad is being used in an in-place operation"
+        )
+    base = A._base
+    if base is not None and base.is_leaf and base.requires_grad:
+        raise RuntimeError(
+            "a view of a leaf Variable that requires grad is being used in an in-place operation"
+        )
+
+
+def _gt_write_inplace_tensor(A, B):
+    # Strided receivers go through a contiguous staging buffer: the pointwise
+    # block-pointer write-back can miscompute lanes of a strided out0. The
+    # staging copy uses ``.data`` so it does not bump A's version counter.
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -400,13 +414,91 @@ def gt_tensor_(A, B):
         and B.is_contiguous()
     ):
         if _gt_cmp_run(A, B, A):
-            return A
-    return gt_func(A, B, out0=A)
+            return
+    staging = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if staging.numel() != 0:
+        gt_func(A, B, out0=staging)
+        A.data.copy_(staging)
+
+
+def _gt_write_inplace_scalar(A, B):
+    if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
+        if _gt_scalar_launch(A, A, A.numel(), float(B), inplace=True):
+            return
+    staging = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if staging.numel() != 0:
+        gt_func_scalar(A, B, out0=staging)
+        A.data.copy_(staging)
+
+
+_ZERO_GRAD_CACHE = {}
+
+
+def _zero_grad(shape, dtype, device):
+    key = (tuple(shape), dtype, device)
+    zero = _ZERO_GRAD_CACHE.get(key)
+    if zero is None:
+        zero = torch.zeros(shape, dtype=dtype, device=device)
+        _ZERO_GRAD_CACHE[key] = zero
+    return zero
+
+
+class _GtInplaceTensor(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.mark_dirty(A)
+        _gt_write_inplace_tensor(A, B)
+        ctx.save_for_backward(B)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (B,) = ctx.saved_tensors
+        grad_a = (
+            _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
+            if grad_out is not None
+            else None
+        )
+        return grad_a, _zero_grad(B.shape, B.dtype, B.device)
+
+
+class _GtInplaceScalar(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.mark_dirty(A)
+        _gt_write_inplace_scalar(A, B)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if grad_out is not None:
+            grad_a = _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
+        else:
+            grad_a = None
+        return grad_a, None
+
+
+def gt_tensor_(A, B):
+    logger.debug("GEMS_ENFLAME GT_TENSOR_")
+    if A.device != B.device:
+        B = B.to(A.device)
+    grad_enabled = torch.is_grad_enabled()
+    if grad_enabled:
+        _gt_check_inplace_leaf(A)
+    if grad_enabled and (A.requires_grad or B.requires_grad):
+        return _GtInplaceTensor.apply(A, B)
+    _gt_write_inplace_tensor(A, B)
+    torch.autograd.graph.increment_version(A)
+    return A
 
 
 def gt_scalar_(A, B):
     logger.debug("GEMS_ENFLAME GT_SCALAR_ ")
-    if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
-        if _gt_scalar_launch(A, A, A.numel(), float(B), inplace=True):
-            return A
-    return gt_func_scalar(A, B, out0=A)
+    grad_enabled = torch.is_grad_enabled()
+    if grad_enabled:
+        _gt_check_inplace_leaf(A)
+    if grad_enabled and A.requires_grad:
+        return _GtInplaceScalar.apply(A, B)
+    _gt_write_inplace_scalar(A, B)
+    torch.autograd.graph.increment_version(A)
+    return A

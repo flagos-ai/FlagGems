@@ -19,8 +19,6 @@ import torch  # noqa: E402
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 
-from flag_gems.ops.addcmul import addcmul_backward  # noqa: E402
-
 from ..utils.pointwise_dynamic import pointwise_dynamic  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -79,6 +77,10 @@ class AddcmulFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         tensor1, tensor2 = ctx.saved_tensors
+        # Import inside the function: pointwise_dynamic copies top-level relative
+        # imports into generated kernels, where they fail to resolve.
+        from .addcmul_backward import addcmul_backward
+
         grad_self, grad_tensor1, grad_tensor2 = addcmul_backward(
             grad_output, tensor1, tensor2, value=ctx.value
         )

@@ -106,6 +106,15 @@ def test_accuracy_masked_select_backward_mask_extremes(shape, threshold):
 @pytest.mark.masked_select_backward
 @pytest.mark.parametrize("dtype", EXTENDED_DTYPES)
 def test_accuracy_masked_select_backward_extended_dtypes(dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype == torch.complex64
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "on-device native aten masked_select_backward aborts for complex64 "
+            "on enflame; the CPU reference path covers this dtype"
+        )
     shape = (73, 71)
     mask = torch.rand(shape, device=flag_gems.device) < 0.4
     if dtype == torch.bool:

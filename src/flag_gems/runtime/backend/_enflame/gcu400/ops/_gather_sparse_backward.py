@@ -202,16 +202,16 @@ def _gather_sparse_backward(self, dim, index, grad):
         # ATen stores the values as a flat ``(nnz,)`` row even when ``grad`` is
         # 0-dim (``_sparse_coo_tensor_unsafe`` bypasses the usual rank check),
         # so flatten here to reproduce its ``_values()`` shape.
-        return torch.sparse_coo_tensor(
-            sparse_indices, grad.reshape(-1), self.size(), device=self.device
+        return torch.ops.aten._sparse_coo_tensor_unsafe(  # allow-torch-compute
+            sparse_indices, grad.reshape(-1), self.size()
         )
 
     if grad.ndim == 0:
         sparse_indices = index.reshape(1, 1)
         if sparse_indices.dtype != torch.int64:
             sparse_indices = sparse_indices.to(torch.int64)
-        return torch.sparse_coo_tensor(
-            sparse_indices, grad.reshape(1), self.size(), device=self.device
+        return torch.ops.aten._sparse_coo_tensor_unsafe(  # allow-torch-compute
+            sparse_indices, grad.reshape(1), self.size()
         )
 
     # ``grad`` supplies the non-zero count and, for non-gather dimensions, the
@@ -229,8 +229,8 @@ def _gather_sparse_backward(self, dim, index, grad):
     # ``self.ndim`` regardless of the ranks involved.
     if nnz == 0:
         sparse_indices = torch.empty((ndim, 0), dtype=torch.int64, device=index.device)
-        out = torch.sparse_coo_tensor(
-            sparse_indices, values, self.size(), device=self.device
+        out = torch.ops.aten._sparse_coo_tensor_unsafe(  # allow-torch-compute
+            sparse_indices, values, self.size()
         )
         return out
 
@@ -277,7 +277,7 @@ def _gather_sparse_backward(self, dim, index, grad):
             index_flat, sparse_indices, nnz, dim, idx_stride, ndim, dim_sizes
         )
 
-    out = torch.sparse_coo_tensor(
-        sparse_indices, values, self.size(), device=self.device
+    out = torch.ops.aten._sparse_coo_tensor_unsafe(  # allow-torch-compute
+        sparse_indices, values, self.size()
     )
     return out

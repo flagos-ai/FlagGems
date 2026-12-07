@@ -263,6 +263,21 @@ def nanmedian_dim_backward(grad_out, values, indices, inp, dim, keepdim, input_s
     return _tie_backward(grad_out, values, indices, inp, input_shape, dim, keepdim)
 
 
+def nanmedian_backward(
+    grad_out, values, indices, inp, dim=None, keepdim=False, input_shape=None
+):
+    if input_shape is None:
+        input_shape = tuple(inp.shape)
+    if dim is None:
+        return make_median_plan(inp)(inp, grad_out, values)
+    rank = len(input_shape)
+    if rank:
+        dim %= rank
+    return nanmedian_dim_backward(
+        grad_out, values, indices, inp, dim, keepdim, input_shape
+    )
+
+
 @triton.jit
 def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
     remaining = index.to(tl.int64)

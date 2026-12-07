@@ -138,6 +138,11 @@ def test_amax_backward_noncontiguous_and_nan():
 
 @pytest.mark.amax_backward
 def test_amax_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU torch.profiler does not populate device_time_total, "
+            "so kernel launch counts cannot be observed on this backend"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((64, 512), dtype=torch.float16, device=flag_gems.device)

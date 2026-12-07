@@ -210,6 +210,11 @@ def test_as_strided_scatter_backward_noncontiguous_grad():
 
 @pytest.mark.as_strided_scatter_backward
 def test_as_strided_scatter_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler on enflame GCU does not populate device_time_total, "
+            "so this launch-count assertion cannot measure kernel launches"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((64, 512), device=flag_gems.device)

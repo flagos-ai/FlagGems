@@ -249,7 +249,7 @@ def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
 
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("addbmm"),
+    configs=runtime.get_tuned_config("addbmm_backward"),
     prune_configs_by={"early_config_prune": _prune_addbmm_configs},
     key=["B", "M", "N", "K"],
 )

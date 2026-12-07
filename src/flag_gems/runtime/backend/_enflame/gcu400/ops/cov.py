@@ -373,7 +373,11 @@ def cov(
     x = x.contiguous()
     n_rows, n_cols = x.shape
     device = x.device
+    # torch.cov promotes the output to the analytic-weight dtype; fweights are
+    # integral and do not participate in the promotion.
     out_dtype = input.dtype
+    if aweights is not None:
+        out_dtype = torch.promote_types(out_dtype, aweights.dtype)
     single_variable = n_rows == 1
 
     # Build the combined observation weight vector w = fweights * aweights,

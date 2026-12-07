@@ -37,7 +37,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -52,10 +51,6 @@ _MAXDIM = 8
 
 
 @libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("_constant_pad_nd_backward"),
-    key=["RANK", "n_elem"],
-)
 @triton.jit
 def _constant_pad_nd_backward_kernel(
     out_ptr,
@@ -153,6 +148,52 @@ def _constant_pad_nd_backward_kernel(
     tl.store(out_ptr + idx, val, mask=keep)
 
 
+# Gather geometry (slices / per-dim strides) is pure metadata derived from the
+# shapes, stride and pad, so it is cached per key; the Triton kernel still
+# reads every gathered element and the output is freshly allocated each call.
+_BWD_PLAN_CACHE = {}
+
+
+def _build_bwd_plan(self_shape, gout_shape, gout_stride, pad):
+    rank = len(self_shape)
+    lead = len(gout_shape) - rank
+    if lead >= 0 and all(p >= 0 for p in pad):
+        start = [0] * rank
+        for i in range(min(rank, len(pad) // 2)):
+            start[rank - 1 - i] = pad[2 * i]
+        index = tuple(slice(start[d], start[d] + self_shape[d]) for d in range(rank))
+        if lead:
+            index = (slice(None),) * lead + index
+        return ("slice", index)
+    npad = len(pad)
+    oshape = self_shape
+    # slot i describes dimension (rank - 1 - i): innermost dimension first
+    rs = [0] * _MAXDIM
+    os_ = [0] * _MAXDIM
+    es = [1] * _MAXDIM
+    ns = [1] * _MAXDIM
+    for i in range(min(rank, _MAXDIM)):
+        k = rank - 1 - i
+        j = lead + k
+        rs[i] = gout_stride[j] if j >= 0 else 0
+        es[i] = gout_shape[j] if j >= 0 else 1
+        ns[i] = oshape[k]
+        if 2 * i + 1 < npad:
+            os_[i] = pad[2 * i]
+    nrank = min(rank, _MAXDIM)
+    numel = 1
+    for d in oshape:
+        numel *= d
+    # Large gathers need wider blocks so each CTA amortizes the bounds/offset
+    # decoding over more lanes; small ones favor a narrow block (launch-bound).
+    if numel <= 65536:
+        block, num_warps = 1024, 4
+    else:
+        block, num_warps = 4096, 4
+    grid = ((numel + block - 1) // block,)
+    return ("kernel", rs, os_, es, ns, nrank, block, num_warps, grid, numel)
+
+
 def constant_pad_nd_backward(grad_output, self, pad, value=0):
     """Gradient of ``constant_pad_nd`` w.r.t. its input.
 
@@ -164,36 +205,29 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
     accepted only to match the ATen call signature.
     """
     logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND_BACKWARD")
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-    numel = out.numel()
-    if numel == 0:
-        return out
     if not isinstance(pad, (list, tuple)):
         pad = pad.tolist()
-
-    gstride = grad_output.stride()
-    gshape = grad_output.shape
-    rank = out.dim()
-    lead = grad_output.dim() - rank
-    npad = len(pad)
-    oshape = out.shape
-
-    # slot i describes dimension (rank - 1 - i): innermost dimension first
-    rs = [0] * _MAXDIM
-    os_ = [0] * _MAXDIM
-    es = [1] * _MAXDIM
-    ns = [1] * _MAXDIM
-    for i in range(min(rank, _MAXDIM)):
-        k = rank - 1 - i
-        j = lead + k
-        rs[i] = gstride[j] if j >= 0 else 0
-        es[i] = gshape[j] if j >= 0 else 1
-        ns[i] = oshape[k]
-        if 2 * i + 1 < npad:
-            os_[i] = pad[2 * i]
-    nrank = min(rank, _MAXDIM)
-
-    grid = lambda meta: ((numel + meta["BLOCK"] - 1) // meta["BLOCK"],)
+    if self.numel() == 0:
+        return torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    self_shape = tuple(self.shape)
+    pad_key = tuple(int(x) for x in pad)
+    key = (self_shape, tuple(grad_output.shape), tuple(grad_output.stride()), pad_key)
+    plan = _BWD_PLAN_CACHE.get(key)
+    if plan is None:
+        plan = _build_bwd_plan(
+            self_shape,
+            tuple(grad_output.shape),
+            tuple(grad_output.stride()),
+            pad_key,
+        )
+        _BWD_PLAN_CACHE[key] = plan
+    if plan[0] == "slice":
+        sliced = grad_output[plan[1]]
+        if sliced.shape == self.shape:
+            return sliced
+        return sliced.clone()
+    out = torch.empty(self_shape, dtype=self.dtype, device=self.device)
+    _, rs, os_, es, ns, nrank, block, num_warps, grid, numel = plan
     with torch_device_fn.device(self.device):
         _constant_pad_nd_backward_kernel[grid](
             out,
@@ -232,5 +266,7 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
             ns[6],
             ns[7],
             RANK=nrank,
+            BLOCK=block,
+            num_warps=num_warps,
         )
     return out

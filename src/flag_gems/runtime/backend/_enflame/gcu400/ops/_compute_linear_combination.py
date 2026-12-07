@@ -278,12 +278,12 @@ def _compute_linear_combination(input, coefficients, *, out=None):
     )
 
     if use_dot:
-        block_m = min(max(_next_pow2(m), 16), 64)
-        # Wide P tiles amortise the per-tile reload of the coefficient block;
-        # for very wide problems a 512-wide tile measured faster (fewer, larger
-        # CTAs), while narrower problems prefer staying at 256.
-        block_p = min(max(_next_pow2(N), 16), 512 if N >= 2048 else 256)
-        block_k = min(max(_next_pow2(n), 16), 128)
+        block_m = min(max(_next_pow2(m), 16), 128 if m >= 256 else 64)
+        # Narrow P tiles raise CTA parallelism on this backend; wide fp16/bf16 K
+        # tiles amortise the loop, while fp32 stays at 256 to bound DSM usage.
+        block_p = min(max(_next_pow2(N), 16), 128)
+        block_k_cap = 256 if input.dtype == torch.float32 else 512
+        block_k = min(max(_next_pow2(n), 16), block_k_cap)
         num_stages = 3 if n >= 128 else 2
         grid = (triton.cdiv(m, block_m), triton.cdiv(N, block_p))
         try:
@@ -310,7 +310,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
                     BLOCK_M=block_m,
                     BLOCK_P=block_p,
                     BLOCK_K=block_k,
-                    num_warps=4,
+                    num_warps=2,
                     num_stages=num_stages,
                 )
             if write_out is not out:

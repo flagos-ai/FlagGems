@@ -26,25 +26,48 @@ logger = logging.getLogger(__name__)
 # cheaper; above it the two-stage "fill zeroes + scatter ones" path saturates the
 # int64 write bandwidth.
 _FLAT_MAX_ELEMENTS = 1 << 19
-# Fused min/max validation kernel: one program scans the whole index tensor, so
-# only use it while that is still cheaper than two parallel aten reductions.
-_MINMAX_ONESHOT_MAX = 1 << 18
-_MINMAX_BLOCK = 4096
+_BOUNDS_MAX_PROGRAMS = 48
+_BOUNDS_BLOCK = 1024
 _FLAT_BLOCK = 4096
 _FILL_BLOCK = 32768
 _SCATTER_BLOCK = 1024
 # Single-dimension grid limit
 _MAX_GRID_X = 65535
+# Upper bounds on the number of flat blocks / bounds programs launched below.
+_FLAT_FLAG_CAPACITY = 256
+_BOUNDS_FLAG_CAPACITY = 2 * _BOUNDS_MAX_PROGRAMS
+
+# The range check is unavoidable and needs a host read. The bound kernels write
+# their per-block verdict straight into page-locked host memory so a single stream
+# event synchronisation replaces the much slower device-to-host copy of .tolist().
+_event = None
+_pinned_flat = None
+_pinned_bounds = None
+
+
+def _sync_state():
+    global _event, _pinned_flat, _pinned_bounds
+    if _event is None:
+        _event = torch.gcu.Event()
+        _pinned_flat = torch.empty(
+            _FLAT_FLAG_CAPACITY, dtype=torch.int32, pin_memory=True
+        )
+        _pinned_bounds = torch.empty(
+            _BOUNDS_FLAG_CAPACITY, dtype=torch.int64, pin_memory=True
+        )
+    return _event, _pinned_flat, _pinned_bounds
 
 
 @triton.jit
 def one_hot_flat_kernel(
     index_ptr,
     out_ptr,
+    flag_ptr,
     num_classes,
     total,
     BLOCK: tl.constexpr,
     NC_SHIFT: tl.constexpr,
+    VALIDATE: tl.constexpr,
 ):
     """Flat comparison path: block the output elements contiguously and recover (row, col).
 
@@ -56,6 +79,10 @@ def one_hot_flat_kernel(
     row/col split becomes a shift and a mask: the backend emulates integer
     division in software, so the per-element div/mod is a measurable share of the
     small-output case.
+
+    ``VALIDATE`` folds the aten range check into the same launch: every program
+    writes its out-of-range verdict to ``flag_ptr[block_id]``, which points at
+    host-pinned memory, so the host can raise after a single event wait.
     """
     # For large outputs the block count exceeds the grid.x limit, so use a 2D grid
     block_id = tle.program_id(0) + tle.program_id(1) * tle.num_programs(0)
@@ -72,21 +99,29 @@ def one_hot_flat_kernel(
 
     tl.store(out_ptr + out_offsets, (target_class == col_index).to(tl.int64), mask=mask)
 
+    if VALIDATE:
+        bad = ((target_class < 0) | (target_class >= num_classes)) & mask
+        tl.store(flag_ptr + block_id, tl.max(bad.to(tl.int32)))
+
 
 @triton.jit
-def one_hot_minmax_kernel(index_ptr, out_ptr, numel, BLOCK: tl.constexpr):
-    """Compute min and max of the class indices in a single launch.
+def one_hot_bounds_kernel(
+    index_ptr,
+    out_ptr,
+    numel,
+    GRID: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Compute per-program min and max of the class indices.
 
-    ``aten::one_hot`` needs both bounds (non-negative and below ``num_classes``).
-    Calling ``tensor.max().item()`` and ``tensor.min().item()`` costs two
-    launches *and* two device synchronisations per call; one launch that stores
-    both scalars lets the host read them with a single sync.
+    One program per BLOCK-sized chunk keeps the int64 reduction width small; the
+    host folds the small partial arrays together after a single event wait.
     """
-    offsets = tl.arange(0, BLOCK)
+    pid = tl.program_id(0)
     running_min = tl.full((), 9223372036854775807, tl.int64)
     running_max = tl.full((), -9223372036854775808, tl.int64)
-    for start in range(0, numel, BLOCK):
-        idx = start + offsets
+    for start in tl.range(pid * BLOCK, numel, GRID * BLOCK):
+        idx = start + tl.arange(0, BLOCK)
         mask = idx < numel
         vals = tl.load(index_ptr + idx, mask=mask, other=0)
         running_min = tl.minimum(
@@ -95,8 +130,8 @@ def one_hot_minmax_kernel(index_ptr, out_ptr, numel, BLOCK: tl.constexpr):
         running_max = tl.maximum(
             running_max, tl.max(tl.where(mask, vals, -9223372036854775808))
         )
-    tl.store(out_ptr, running_min)
-    tl.store(out_ptr + 1, running_max)
+    tl.store(out_ptr + 2 * pid, running_min)
+    tl.store(out_ptr + 2 * pid + 1, running_max)
 
 
 @triton.jit
@@ -131,19 +166,72 @@ def one_hot_scatter_kernel(
     )
 
 
+def _nc_shift(num_classes):
+    return num_classes.bit_length() - 1 if num_classes & (num_classes - 1) == 0 else -1
+
+
+def _flat_flags(tensor, out, num_classes, total):
+    """Launch the flat kernel with the fused range check; return True if bad."""
+    event, pinned_flat, _ = _sync_state()
+    flat_blocks = triton.cdiv(total, _FLAT_BLOCK)
+    grid_y = triton.cdiv(flat_blocks, _MAX_GRID_X)
+    grid_x = triton.cdiv(flat_blocks, grid_y)
+    one_hot_flat_kernel[(grid_x, grid_y)](
+        tensor,
+        out,
+        pinned_flat,
+        num_classes,
+        total,
+        BLOCK=_FLAT_BLOCK,
+        NC_SHIFT=_nc_shift(num_classes),
+        VALIDATE=True,
+    )
+    event.record()
+    event.synchronize()
+    return bool(pinned_flat[: grid_x * grid_y].any())
+
+
+def _launch_fill_scatter(tensor, out, num_classes, numel, total):
+    fill_blocks = triton.cdiv(total, _FILL_BLOCK)
+    fill_grid_y = triton.cdiv(fill_blocks, _MAX_GRID_X)
+    one_hot_fill_kernel[(triton.cdiv(fill_blocks, fill_grid_y), fill_grid_y)](
+        out,
+        total,
+        BLOCK=_FILL_BLOCK,
+    )
+    scatter_blocks = triton.cdiv(numel, _SCATTER_BLOCK)
+    scatter_grid_y = triton.cdiv(scatter_blocks, _MAX_GRID_X)
+    one_hot_scatter_kernel[
+        (triton.cdiv(scatter_blocks, scatter_grid_y), scatter_grid_y)
+    ](
+        tensor,
+        out,
+        num_classes,
+        numel,
+        BLOCK=_SCATTER_BLOCK,
+    )
+
+
 def _index_bounds(tensor: torch.Tensor):
     """Return (min, max) of the class indices as Python ints.
 
-    Small tensors take the fused single-launch min/max kernel (one device
-    synchronisation instead of two); larger ones keep the aten reductions so the
-    whole tensor is still scanned by a parallel grid.
+    The scan is spread over several programs whose partials land in host-pinned
+    memory, so only a single event wait is needed before folding.
     """
-    if tensor.numel() <= _MINMAX_ONESHOT_MAX:
-        bounds = torch.empty(2, device=tensor.device, dtype=torch.int64)
-        one_hot_minmax_kernel[(1,)](tensor, bounds, tensor.numel(), BLOCK=_MINMAX_BLOCK)
-        min_index, max_index = bounds.tolist()
-        return int(min_index), int(max_index)
-    return int(tensor.min().item()), int(tensor.max().item())
+    event, _, pinned_bounds = _sync_state()
+    numel = tensor.numel()
+    grid = min(_BOUNDS_MAX_PROGRAMS, triton.cdiv(numel, _BOUNDS_BLOCK))
+    one_hot_bounds_kernel[(grid,)](
+        tensor,
+        pinned_bounds,
+        numel,
+        GRID=grid,
+        BLOCK=_BOUNDS_BLOCK,
+    )
+    event.record()
+    event.synchronize()
+    vals = pinned_bounds[: 2 * grid].tolist()
+    return min(vals[0::2]), max(vals[1::2])
 
 
 def one_hot(tensor: torch.Tensor, num_classes: int = -1) -> torch.Tensor:
@@ -151,9 +239,9 @@ def one_hot(tensor: torch.Tensor, num_classes: int = -1) -> torch.Tensor:
     numel = tensor.numel()
     # Validate exactly like aten::one_hot: `num_classes=-1` infers the class count
     # from the largest index, every index must be non-negative, and every index
-    # must stay below `num_classes`. Without these checks out-of-range indices
-    # silently write past the row (or produce an empty output), which is what the
-    # `pytest.raises(RuntimeError)` contract of the accuracy test checks.
+    # must stay below `num_classes`. On this backend an out-of-range index makes
+    # the native scatter trigger a SIP assert that aborts the process, so the
+    # kernel must reject it and the host must raise instead.
     if numel == 0:
         # On this backend the max reduction on a tensor with no elements aborts
         # the process instead of raising, so mirror torch.nn.functional.one_hot's
@@ -170,52 +258,45 @@ def one_hot(tensor: torch.Tensor, num_classes: int = -1) -> torch.Tensor:
     if not tensor.is_contiguous():
         tensor = tensor.contiguous()
 
-    min_index, max_index = _index_bounds(tensor)
-    if min_index < 0:
-        raise RuntimeError("Class values must be non-negative.")
     if num_classes == -1:
+        min_index, max_index = _index_bounds(tensor)
+        if min_index < 0:
+            raise RuntimeError("Class values must be non-negative.")
         num_classes = max_index + 1
-    elif max_index >= num_classes:
-        raise RuntimeError("Class values must be smaller than num_classes.")
+        out = torch.empty(
+            (*tensor.shape, num_classes), device=tensor.device, dtype=torch.int64
+        )
+        total = numel * num_classes
+        if total <= _FLAT_MAX_ELEMENTS:
+            one_hot_flat_kernel[(triton.cdiv(total, _FLAT_BLOCK), 1)](
+                tensor,
+                out,
+                out,
+                num_classes,
+                total,
+                BLOCK=_FLAT_BLOCK,
+                NC_SHIFT=_nc_shift(num_classes),
+                VALIDATE=False,
+            )
+        else:
+            _launch_fill_scatter(tensor, out, num_classes, numel, total)
+        return out
 
     out = torch.empty(
         (*tensor.shape, num_classes), device=tensor.device, dtype=torch.int64
     )
-
     total = numel * num_classes
-    # Power-of-two class counts replace the per-element div/mod with shift + mask.
-    is_pow2 = num_classes & (num_classes - 1) == 0
-    nc_shift = num_classes.bit_length() - 1 if is_pow2 else -1
-    # Small outputs use the single-kernel comparison path, large ones "write zeroes +
-    # scatter"; both paths are pure Triton.
     if total <= _FLAT_MAX_ELEMENTS:
-        flat_blocks = triton.cdiv(total, _FLAT_BLOCK)
-        flat_grid_y = triton.cdiv(flat_blocks, _MAX_GRID_X)
-        one_hot_flat_kernel[(triton.cdiv(flat_blocks, flat_grid_y), flat_grid_y)](
-            tensor,
-            out,
-            num_classes,
-            total,
-            BLOCK=_FLAT_BLOCK,
-            NC_SHIFT=nc_shift,
-        )
-    else:
-        fill_blocks = triton.cdiv(total, _FILL_BLOCK)
-        fill_grid_y = triton.cdiv(fill_blocks, _MAX_GRID_X)
-        one_hot_fill_kernel[(triton.cdiv(fill_blocks, fill_grid_y), fill_grid_y)](
-            out,
-            total,
-            BLOCK=_FILL_BLOCK,
-        )
-        scatter_blocks = triton.cdiv(numel, _SCATTER_BLOCK)
-        scatter_grid_y = triton.cdiv(scatter_blocks, _MAX_GRID_X)
-        one_hot_scatter_kernel[
-            (triton.cdiv(scatter_blocks, scatter_grid_y), scatter_grid_y)
-        ](
-            tensor,
-            out,
-            num_classes,
-            numel,
-            BLOCK=_SCATTER_BLOCK,
-        )
+        if _flat_flags(tensor, out, num_classes, total):
+            raise RuntimeError("Class values must be smaller than num_classes.")
+        return out
+
+    # The scatter path writes past the row for out-of-range indices, so it needs
+    # the bounds proven before the launch.
+    min_index, max_index = _index_bounds(tensor)
+    if min_index < 0:
+        raise RuntimeError("Class values must be non-negative.")
+    if max_index >= num_classes:
+        raise RuntimeError("Class values must be smaller than num_classes.")
+    _launch_fill_scatter(tensor, out, num_classes, numel, total)
     return out
