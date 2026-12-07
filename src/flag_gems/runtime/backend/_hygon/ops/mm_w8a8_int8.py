@@ -547,8 +547,87 @@ def _validate(a, b, scale_a, scale_b, bias):
     return m, n, k
 
 
+@libentry()
+@triton.jit
+def _strided_int8_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    Bias,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    AM: tl.constexpr,
+    AK: tl.constexpr,
+    BK: tl.constexpr,
+    BN: tl.constexpr,
+    A_SCALAR: tl.constexpr,
+    B_SCALAR: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    TM: tl.constexpr,
+    TN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    rm = tl.program_id(0) * TM + tl.arange(0, TM)
+    rn = tl.program_id(1) * TN + tl.arange(0, TN)
+    rk = tl.arange(0, TK)
+    acc = tl.zeros((TM, TN), tl.int32)
+    for start in range(tl.cdiv(K, TK)):
+        kk = start * TK + rk
+        av = tl.load(
+            A + rm[:, None] * AM + kk[None, :] * AK,
+            (rm[:, None] < M) & (kk[None, :] < K),
+            other=0,
+        )
+        bv = tl.load(
+            B + kk[:, None] * BK + rn[None, :] * BN,
+            (kk[:, None] < K) & (rn[None, :] < N),
+            other=0,
+        )
+        acc = tl.dot(av, bv, acc, out_dtype=tl.int32)
+    sa = tl.load(
+        SA + (tl.full((TM,), 0, tl.int32) if A_SCALAR else rm), rm < M, other=0
+    )
+    sb = tl.load(
+        SB + (tl.full((TN,), 0, tl.int32) if B_SCALAR else rn), rn < N, other=0
+    )
+    value = acc.to(tl.float32) * sa[:, None] * sb[None, :]
+    if HAS_BIAS:
+        value += tl.load(Bias + rn, rn < N, other=0)[None, :]
+    tl.store(
+        C + rm[:, None] * N + rn[None, :], value, (rm[:, None] < M) & (rn[None, :] < N)
+    )
+
+
 def _run(a, b, scale_a, scale_b, out, m, n, k, bias):
     with torch_device_fn.device(a.device):
+        if 0 < k <= 131071 and m and n and (b.stride(0) != 1 or a.stride(1) != 1):
+            tm, tn, tk = 32, 64, 128
+            _strided_int8_kernel[(triton.cdiv(m, tm), triton.cdiv(n, tn))](
+                a,
+                b,
+                scale_a,
+                scale_b,
+                bias,
+                out,
+                m,
+                n,
+                k,
+                *a.stride(),
+                *b.stride(),
+                scale_a.numel() == 1,
+                scale_b.numel() == 1,
+                bias is not None,
+                tm,
+                tn,
+                tk,
+                num_warps=4,
+                num_stages=2,
+                enable_fp_fusion=False,
+            )
+            return out
         return _launch_prequantized(
             a.contiguous(), b.t().contiguous(), scale_a, scale_b, out, m, n, k, bias
         )

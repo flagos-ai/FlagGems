@@ -584,3 +584,25 @@ def test_invalid(bad):
         sb = out[0]
     with pytest.raises((ValueError, TypeError)):
         flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.mm_w8a8_out
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon direct INT8 dot")
+@pytest.mark.parametrize("layout", ["NN", "TN", "NT"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_hygon_direct_int8_layouts(layout, dtype, scalar):
+    torch.manual_seed(1868)
+    a, b, sa, sb = inputs(33, 65, 129, scalar=scalar)
+    if layout[0] == "T":
+        a = a.t().contiguous().t()
+    if layout[1] == "N":
+        b = b.contiguous()
+    bias = torch.randn(65, device=flag_gems.device, dtype=dtype)
+    expected = reference(a, b, sa, sb, bias, dtype)
+    actual = flag_gems.mm_w8a8_int8(a, b, sa, sb, dtype, bias)
+    gems_assert_equal(actual.cpu(), expected)
+    out = torch.empty_like(actual)
+    assert flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias) is out
+    gems_assert_equal(out, actual)
