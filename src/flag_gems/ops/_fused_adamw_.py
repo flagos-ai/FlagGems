@@ -1068,6 +1068,15 @@ def _fused_adamw_run(
                     )
                 else:
                     tensors = tuple(group[i] for group in operands for i in indices)
+                if vendor == "iluvatar" and 5 * len(indices) > 32:
+                    # CoreX builds a 32-bit SME mask from the positions of
+                    # matrix arguments. Present higher operands as flat storage
+                    # views. The validated dense layouts share physical order,
+                    # including transposes, and steps are always scalars.
+                    tensors = tensors[:32] + tuple(
+                        t.as_strided((t.numel(),), (1,)) if t.ndim > 1 else t
+                        for t in tensors[32:]
+                    )
                 metadata = sizes + tuple(starts)
             if integer_addresses:
                 # The original TensorLists remain live for the whole call.
