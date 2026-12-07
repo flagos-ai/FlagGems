@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 # The VJP of that row map, for upstream gradient ``g``:
 #
 #     grad_weight = c * g - C * T * |x|^(p-1) * sign(x)
-#     T = sum_j g_j |x_j|^(p-1) sign(x_j)
+#     T = sum_j g_j x_j
 #     C = max_norm / (n + eps)^2 * n^(1-p)
 #
 # Rows outside ``indices`` propagate ``g`` unchanged.  A per-row uint8 flag
@@ -94,7 +94,7 @@ def _p2(base, e):
 
 @triton.jit
 def _p2_safe(base, e):
-    # base ** e with base == 0 defined as 0 for e > 0, 1 for e == 0.
+    # base ** e with base == 0 defined as 0 (for any exponent, including 0).
     is_zero = base == 0.0
     safe = tl.where(is_zero, 1.0, base)
     return tl.where(is_zero, 0.0, tl.exp2(e * tl.log2(safe)))
@@ -154,7 +154,7 @@ def _renorm_bwd_row(
         )
         sgn = tl.where(xw > 0, one, tl.where(xw < 0, -one, zero))
         apm = _p2_safe(tl.abs(xw), p - 1.0)
-        t = tl.sum(gw * apm * sgn, axis=0)
+        t = tl.sum(gw * xw, axis=0)
         grad = c * gw - coef * t * apm * sgn
 
     tl.store(out_ptr + base + offs, grad.to(g.dtype), mask=m)
@@ -228,7 +228,7 @@ def _renorm_bwd_fused(
         )
         sgn = tl.where(xw > 0, one, tl.where(xw < 0, -one, zero))
         apm = _p2_safe(tl.abs(xw), p - 1.0)
-        t = tl.sum(gw * apm * sgn, axis=1)
+        t = tl.sum(gw * xw, axis=1)
         grad = c * gw - coef * t[:, None] * apm * sgn
 
     res = tl.where(sel, grad.to(g.dtype), g)

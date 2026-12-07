@@ -45,7 +45,7 @@ def _renorm_vjp_reference(g, x, indices, max_norm, norm_type, eps=1e-7):
         max_norm / (n + eps).pow(2) * n.pow(1.0 - norm_type),
         torch.zeros_like(n),
     )
-    t = (g64 * ax.pow(norm_type - 1.0) * x64.sign()).sum(dim=1)
+    t = (g64 * x64).sum(dim=1)
     grad = (
         c[:, None] * g64
         - coef[:, None] * t[:, None] * ax.pow(norm_type - 1.0) * x64.sign()
