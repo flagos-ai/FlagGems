@@ -22,6 +22,7 @@ import torch
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.memory_overlap import assert_no_overlap
 
 from .vstack import vstack
 
@@ -403,12 +404,21 @@ def cat_out(
         or t.numel() == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
+        or t.device != out.device
+        or t.dtype != out.dtype
         or t.dtype != tensors[0].dtype
         for t in tensors
     ):
         from flag_gems.ops.cat import cat_out as common_cat_out
 
         return common_cat_out(tensors, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    output_numel = sum(t.numel() for t in tensors)
+    for tensor in tensors:
+        assert_no_overlap(out, tensor)
+        if output_numel != out.numel():
+            assert_no_overlap(out, tensor, destination_numel=output_numel)
     logger.debug("GEMS_CAMBRICON CAT_OUT")
 
     mode, payload = _cat_prepare(tensors, dim)

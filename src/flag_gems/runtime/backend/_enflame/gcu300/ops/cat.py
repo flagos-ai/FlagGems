@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.memory_overlap import assert_no_overlap
+
 logger = logging.getLogger(__name__)
 
 
@@ -409,12 +411,21 @@ def cat_out(
         or t.numel() == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
+        or t.device != out.device
+        or t.dtype != out.dtype
         or t.dtype != A[0].dtype
         for t in A
     ):
         from flag_gems.ops.cat import cat_out as common_cat_out
 
         return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    output_numel = sum(t.numel() for t in A)
+    for tensor in A:
+        assert_no_overlap(out, tensor)
+        if output_numel != out.numel():
+            assert_no_overlap(out, tensor, destination_numel=output_numel)
     logger.debug("GEMS_ENFLAME CAT_OUT")
     A = list(A)
     if _should_use_uint8_view_path(A):

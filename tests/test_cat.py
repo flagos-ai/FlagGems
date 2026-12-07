@@ -195,3 +195,85 @@ def test_cat_out_independent_stride_and_cast():
     )
     assert result is view
     torch.testing.assert_close(base.cpu(), expected)
+
+
+@pytest.mark.cat_out
+@pytest.mark.parametrize("partial", [False, True])
+def test_cat_out_overlap_guard_precedes_launch(monkeypatch, partial):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.cat")
+    base = torch.arange(8, dtype=torch.float32)
+    out = base[:4]
+    source = base[1:5] if partial else out
+    before = base.clone()
+    # ATen source requires rejection; the repaired host guard is tested below.
+
+    def no_launch(*args, **kwargs):
+        pytest.fail("overlap must be rejected before a kernel is reached")
+
+    monkeypatch.setattr(common, "_cat_run_kernel", no_launch)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        common.cat_out([source], out=out)
+    torch.testing.assert_close(base, before)
+    assert out.shape == (4,)
+
+
+@pytest.mark.cat_out
+def test_cat_out_empty_cast_checked_before_resize(monkeypatch):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.cat")
+    source = torch.empty(0, dtype=torch.float32)
+    out = torch.ones(3, dtype=torch.int64)
+    with pytest.raises(TypeError):
+        common.cat_out([source], out=out)
+    assert out.shape == (3,)
+    torch.testing.assert_close(out, torch.ones(3, dtype=torch.int64))
+
+
+@pytest.mark.cat_out
+@pytest.mark.parametrize("strided", [False, True])
+def test_cat_out_shared_storage_disjoint_public(strided):
+    cpu = torch.arange(12, dtype=torch.float32)
+    expected = cpu.clone()
+    ref_out = expected[::2] if strided else expected[:6]
+    ref_source = expected[1::2] if strided else expected[6:]
+    torch.ops.aten.cat.out([ref_source], 0, out=ref_out)
+    storage = cpu.to(flag_gems.device)
+    out = storage[::2] if strided else storage[:6]
+    source = storage[1::2] if strided else storage[6:]
+    with flag_gems.use_gems(include=["cat_out"]):
+        assert "cat.out" in flag_gems.current_work_registrar.get_all_keys()
+        result = torch.ops.aten.cat.out([source], 0, out=out)
+    assert result is out
+    torch.testing.assert_close(storage.cpu(), expected)
+
+
+@pytest.mark.cat_out
+def test_cat_out_resize_overlap_rejected_before_metadata_change(monkeypatch):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.cat")
+    storage = torch.arange(8, dtype=torch.float32)
+    out = storage[:2]
+    inputs = [torch.tensor([7.0, 8.0]), storage[2:4]]
+    before = storage.clone()
+
+    def no_launch(*args, **kwargs):
+        pytest.fail("planned resize overlap must be rejected before launch")
+
+    monkeypatch.setattr(common, "_cat_run_kernel", no_launch)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        common.cat_out(inputs, out=out)
+    assert out.shape == (2,)
+    torch.testing.assert_close(storage, before)
+
+
+@pytest.mark.cat_out
+def test_cat_out_empty_alias_is_legal():
+    out = torch.empty(0, device=flag_gems.device)
+    with flag_gems.use_gems(include=["cat_out"]):
+        result = torch.ops.aten.cat.out([out], 0, out=out)
+    assert result is out
+    assert result.shape == (0,)
