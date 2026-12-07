@@ -390,6 +390,5 @@ def test_argsort_merge_buffer_parity(n, dtype):
     host = host.to(dtype)
     inp = host.to(flag_gems.device)
     expected = torch.argsort(host, dim=0, descending=True)
-    with flag_gems.use_gems(include=["argsort"]):
-        actual = torch.argsort(inp, dim=0, descending=True)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    actual = flag_gems.argsort(inp, dim=0, descending=True)
+    utils.gems_assert_equal(actual, expected)
