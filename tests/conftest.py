@@ -407,6 +407,15 @@ def _skip_unmeasurable_launch_count_tests(items):
                         "this platform"
                     )
                 )
+        elif item.name.split("[")[0].endswith("_fused_kernel_count"):
+            # Kernel-fusion launch-count assertions read device events from the
+            # torch profiler; skip them when the profiler cannot record any.
+            if not _profiler_reports_kernel_time():
+                item.add_marker(
+                    pytest.mark.skip(
+                        reason="torch profiler records no device events on this platform"
+                    )
+                )
 
 
 def _skip_unavailable_integral_foreach_reference(items):
