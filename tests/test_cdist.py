@@ -77,4 +77,4 @@ def test_cdist_batched_mm(shapes, compute_mode):
 
     res_out = flag_gems._euclidean_dist(x1, x2)
 
-    torch.testing.assert_close(res_out.cpu(), ref_out.cpu(), rtol=1e-3, atol=1e-2)
+    utils.gems_assert_close(res_out.cpu(), ref_out.cpu(), torch.float32, atol=1e-2)
