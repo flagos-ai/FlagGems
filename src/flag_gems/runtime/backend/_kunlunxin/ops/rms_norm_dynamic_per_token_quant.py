@@ -67,10 +67,16 @@ def _quant_multiplier(absmax):
 
 @triton.jit
 def _quantize(values, multiplier):
-    bounded = tl.minimum(tl.maximum(values * multiplier, -127.0), 127.0)
     # FP32 spacing at 1.5 * 2**23 is one, so addition rounds to even.
-    rounded = (bounded + 12582912.0) - 12582912.0
-    return rounded.to(tl.int8)
+    rounded = ((values * multiplier + 12582912.0) - 12582912.0).to(tl.int32)
+    # Integer endpoints let saturation follow rounding, avoiding FP32 libcalls.
+    return tl.minimum(tl.maximum(rounded, -127), 127).to(tl.int8)
+
+
+@triton.jit
+def _abs_bits(values):
+    # Finite nonnegative FP32 values have the same order as their UINT32 bits.
+    return tl.abs(values.to(tl.float32)).to(tl.uint32, bitcast=True)
 
 
 @triton.jit
@@ -117,7 +123,7 @@ def fused_q_lora_rmsnorm_int8(
 
     norm = _weighted_norm_bf16(x, inv_rms, weight)
     values = norm.to(tl.float32)
-    absmax = tl.max(tl.abs(values), axis=0)
+    absmax = tl.max(_abs_bits(values), axis=0).to(tl.float32, bitcast=True)
     offset = row * WIDTH + col
     tl.store(Q + offset, _quantize(values, _quant_multiplier(absmax)), mask)
     _store_row_stat(Absmax + row, absmax, RETURN_ABSMAX)
@@ -184,11 +190,11 @@ def grouped_q_lora_rmsnorm_int8(
     norm2 = _norm_chunk(x2, w_ptr + 2 * weight_step, inv_rms)
     norm3 = _norm_chunk(x3, w_ptr + 3 * weight_step, inv_rms)
     norm4 = _norm_chunk(x4, w_ptr + 4 * weight_step, inv_rms)
-    maximum = tl.maximum(tl.abs(norm0.to(tl.float32)), tl.abs(norm1.to(tl.float32)))
-    maximum = tl.maximum(maximum, tl.abs(norm2.to(tl.float32)))
-    maximum = tl.maximum(maximum, tl.abs(norm3.to(tl.float32)))
-    maximum = tl.maximum(maximum, tl.abs(norm4.to(tl.float32)))
-    absmax = tl.max(maximum, axis=1)
+    maximum = tl.maximum(_abs_bits(norm0), _abs_bits(norm1))
+    maximum = tl.maximum(maximum, _abs_bits(norm2))
+    maximum = tl.maximum(maximum, _abs_bits(norm3))
+    maximum = tl.maximum(maximum, _abs_bits(norm4))
+    absmax = tl.max(maximum, axis=1).to(tl.float32, bitcast=True)
     _store_row_stat(Absmax + row, absmax, RETURN_ABSMAX)
     multiplier = _quant_multiplier(absmax)[:, None]
 

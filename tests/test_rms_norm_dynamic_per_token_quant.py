@@ -235,6 +235,35 @@ def test_rms_norm_dynamic_per_token_quant_empty_outputs():
 
 
 @pytest.mark.rms_norm_dynamic_per_token_quant
+@pytest.mark.parametrize("tokens", [8, 64, 65, 81, 608, 609])
+@pytest.mark.parametrize("row_padding", [0, 512])
+def test_rms_norm_dynamic_per_token_quant_1280_rounding(tokens, row_padding):
+    if not utils.bf16_is_supported:
+        pytest.skip("BF16 is unavailable")
+    storage = torch.ones((tokens, 1280 + row_padding), dtype=torch.bfloat16)
+    storage[0].zero_()
+    weight = torch.tensor(
+        [127.0, 0.5, 1.5, 2.5, -0.5, -1.5, -2.5, -127.0],
+        dtype=torch.bfloat16,
+    ).repeat(160)
+    expected_norm = storage[:, :1280] * weight
+    expected = expected_norm.float().round().clamp(-127, 127).to(torch.int8)
+    expected_peak = expected_norm.float().abs().amax(-1, keepdim=True)
+
+    output, peak, norm = flag_gems.rms_norm_dynamic_per_token_quant(
+        storage.to(flag_gems.device)[:, :1280],
+        weight.to(flag_gems.device),
+        1e-20,
+        torch.int8,
+        return_norm=True,
+        return_absmax=True,
+    )
+    utils.gems_assert_equal(output.cpu(), expected)
+    utils.gems_assert_equal(peak.cpu(), expected_peak)
+    utils.gems_assert_equal(norm.cpu(), expected_norm)
+
+
+@pytest.mark.rms_norm_dynamic_per_token_quant
 @pytest.mark.parametrize("peak", [127.0, 2**-23])
 def test_rms_norm_dynamic_per_token_quant_int8_rounding(peak):
     device = flag_gems.device
