@@ -556,8 +556,9 @@ class KernelGenerator:
                 f"out{i}_bptr = tl.make_block_ptr("
                 f"out{i}_ptr, ({shape}), ({strides}), ({offsets}), ({tile_sizes}), order=({order}))"
             )
+            # Triton 3.8 block pointers have an aggregate type without element_ty.
             code.writeline(
-                f"tl.store(out{i}_bptr, out{i}.to(out{i}_bptr.type.element_ty), boundary_check=({order}))"
+                f"tl.store(out{i}_bptr, out{i}.to(out{i}_bptr.dtype.element_ty), boundary_check=({order}))"
             )
 
     def gen_body_gsl_with_bptr(self, code):
@@ -1175,10 +1176,15 @@ class ModuleGenerator:
         extra_imports = {}
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
-                if node.module in ALREADY_IMPORTED:
+                module_path = node.module
+                if node.level:
+                    module_path = importlib.util.resolve_name(
+                        "." * node.level + module_path, mod.__package__
+                    )
+                if module_path in ALREADY_IMPORTED:
                     continue
                 names = {alias.name for alias in node.names}
-                extra_imports.setdefault(node.module, set()).update(names)
+                extra_imports.setdefault(module_path, set()).update(names)
 
         # Collect local @triton.jit functions (without @pointwise_dynamic)
         def _has_decorator(func_node, name):
