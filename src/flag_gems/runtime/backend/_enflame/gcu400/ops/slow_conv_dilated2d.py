@@ -128,6 +128,7 @@ def _scd2d_fwd_kernel(
     D_W: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     IEEE: tl.constexpr,
+    FP32_DOT: tl.constexpr,
     AB_TILES: tl.constexpr,
     BLOCK_CO: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -175,6 +176,9 @@ def _scd2d_fwd_kernel(
                 mask=k_ok[:, None] & mask_co[None, :],
                 other=0.0,
             )
+            if FP32_DOT:
+                a = a.to(tl.float32)
+                b = b.to(tl.float32)
             if IEEE:
                 acc = tl.dot(a, b, acc, input_precision="ieee")
             else:
@@ -218,6 +222,9 @@ def _scd2d_fwd_kernel(
                 mask=(kk < K_TOT)[None, :] & mask_co[:, None],
                 other=0.0,
             )
+            if FP32_DOT:
+                a = a.to(tl.float32)
+                b = b.to(tl.float32)
             if IEEE:
                 acc = tl.dot(b, a, acc, input_precision="ieee")
             else:
@@ -266,6 +273,7 @@ def _scd2d_fwd_pd0_kernel(
     C_OUT,
     HAS_BIAS: tl.constexpr,
     IEEE: tl.constexpr,
+    FP32_DOT: tl.constexpr,
     BLOCK_CO: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -297,6 +305,9 @@ def _scd2d_fwd_pd0_kernel(
             mask=k_ok[None, :] & mask_co[:, None],
             other=0.0,
         )
+        if FP32_DOT:
+            a = a.to(tl.float32)
+            b = b.to(tl.float32)
         if IEEE:
             acc = tl.dot(b, a, acc, input_precision="ieee")
         else:
@@ -789,6 +800,110 @@ _ROW_MAX_BLOCK_W = 256
 _ROW_MAX_UNROLL_K = 96
 
 
+def _launch_dot16(x, weight, bias, out, dims, fp32_dot):
+    """Host side of the implicit-GEMM dot path (1x1 projection and general dilated tile).
+
+    With ``fp32_dot`` the operands are widened to fp32 before the dot, so a bf16
+    input keeps fp32 product accuracy; fp16 accumulates on the tensor-core dot.
+    """
+    k_h, k_w, s_h, s_w, p_h, p_w, d_h, d_w, h_out, w_out, _unbatched = dims
+    n, c_in, h, w = x.shape
+    c_out = weight.shape[0]
+    hw_out = h_out * w_out
+    k_tot = c_in * k_h * k_w
+
+    x_sn, x_sc, x_sh, x_sw = x.stride()
+    w_sn, w_sc, w_skh, w_skw = weight.stride()
+    o_sn, o_sc, o_sh, o_sw = out.stride()
+    has_bias = bias is not None
+    b_sn = bias.stride(0) if has_bias else 0
+    b_arg = bias if has_bias else x
+
+    if k_h == 1 and k_w == 1 and s_h == 1 and s_w == 1 and p_h == 0 and p_w == 0:
+        block_co = _pow2(c_out, _MIN_TILE, 128)
+        block_m = 128
+        block_k = min(32, max(_MIN_TILE, triton.next_power_of_2(c_in)))
+        grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
+        _scd2d_fwd_pd0_kernel[grid](
+            x,
+            weight,
+            b_arg,
+            out,
+            c_in,
+            hw_out,
+            w_out,
+            x_sn,
+            x_sc,
+            x_sh,
+            x_sw,
+            w_sn,
+            w_sc,
+            o_sn,
+            o_sc,
+            o_sh,
+            o_sw,
+            b_sn,
+            c_out,
+            HAS_BIAS=has_bias,
+            IEEE=fp32_dot,
+            FP32_DOT=fp32_dot,
+            BLOCK_CO=block_co,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            num_warps=4,
+            num_stages=3,
+        )
+        return out
+
+    block_co, block_m, block_k, warps, ab_tiles = _tap_tile(
+        False, c_out, hw_out * n, k_tot
+    )
+    grid = (triton.cdiv(hw_out, block_m), n, triton.cdiv(c_out, block_co))
+    _scd2d_fwd_kernel[grid](
+        x,
+        weight,
+        b_arg,
+        out,
+        h,
+        w,
+        hw_out,
+        w_out,
+        k_tot,
+        x_sn,
+        x_sc,
+        x_sh,
+        x_sw,
+        w_sn,
+        w_sc,
+        w_skh,
+        w_skw,
+        o_sn,
+        o_sc,
+        o_sh,
+        o_sw,
+        b_sn,
+        c_out,
+        K_H=k_h,
+        K_W=k_w,
+        S_H=s_h,
+        S_W=s_w,
+        P_H=p_h,
+        P_W=p_w,
+        D_H=d_h,
+        D_W=d_w,
+        HAS_BIAS=has_bias,
+        IEEE=fp32_dot,
+        FP32_DOT=fp32_dot,
+        AB_TILES=ab_tiles,
+        BLOCK_CO=block_co,
+        BLOCK_M=block_m,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=3,
+    )
+    return out
+
+
 def _launch_row(x, weight, bias, out, dims):
     """Host side of the fp32 row-tile persistent path (tile partition + fixed CTA count)."""
     k_h, k_w, s_h, s_w, p_h, p_w, d_h, d_w, h_out, w_out, _unbatched = dims
@@ -876,11 +991,20 @@ def _launch(x, weight, bias, out, dims):
     hw_out = h_out * w_out
     k_tot = c_in * k_h * k_w
 
-    # fp32 takes the persistent row-tile path (see _scd2d_fwd_row_kernel and the applicability-boundary constants).
-    if x.dtype == torch.float32 and (
-        w_out >= _ROW_MIN_W_OUT or k_tot <= _ROW_MAX_K_TOT
-    ):
-        return _launch_row(x, weight, bias, out, dims)
+    # On this target fp32 is faster on the dot path for the 1x1 projection and
+    # small-plane-long-K shapes, and on the persistent row-tile path otherwise.
+    if x.dtype in (torch.float16, torch.bfloat16, torch.float32):
+        is_proj = (
+            k_h == 1 and k_w == 1 and s_h == 1 and s_w == 1 and p_h == 0 and p_w == 0
+        )
+        use_row = (
+            x.dtype == torch.float32
+            and not is_proj
+            and (w_out >= _ROW_MIN_W_OUT or k_tot <= _ROW_MAX_K_TOT)
+        )
+        if use_row:
+            return _launch_row(x, weight, bias, out, dims)
+        return _launch_dot16(x, weight, bias, out, dims, True)
 
     x_sn, x_sc, x_sh, x_sw = x.stride()
     w_sn, w_sc, w_skh, w_skw = weight.stride()

@@ -872,6 +872,14 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
     from the forward's accuracy, so this is a tight check: it must agree to
     rounding, not merely to the forward-limited tolerance above.
     """
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        # This backend has no fp64 datapath: an fp64 forward/backward runs in
+        # fp32 and is widened back, so the 1e-10 absolute tolerance below
+        # (which assumes true double rounding) is unreachable. The fp32 case
+        # still pins the arithmetic, and the fp64 autograd path is covered by
+        # the end-to-end gradient checks.
+        pytest.skip("this device emulates fp64 with fp32 arithmetic")
+
     inp = _make_eigh_input(shape, dtype).requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     torch.manual_seed(8)
@@ -890,6 +898,13 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_tiled_path_matches_fused(dtype):
     """The large-n padded path agrees with the fused single-program path."""
+
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        # This test drives the shared backward launch directly, and an fp64
+        # Triton kernel cannot be compiled on these devices at all (no fp64
+        # datapath). The forward/backward gradient path itself is covered for
+        # fp64 through the operator's autograd by the other cases here.
+        pytest.skip("this device has no fp64 datapath for a direct kernel call")
 
     eigh_module = sys.modules["flag_gems.ops.linalg_eigh"]
     inp = _make_eigh_input((40, 40), dtype).requires_grad_()
@@ -1167,6 +1182,12 @@ def test_linalg_eigh_backward_non_contiguous_grad(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_linalg_eigh_backward_expanded_grad(dtype):
     """An expanded upstream eigenvalue gradient contributes once per element."""
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        # fp64 runs as fp32 on this backend, so the 1e-12 absolute tolerance
+        # (true double rounding) is unreachable; the fp32 case still covers
+        # the expanded-gradient handling.
+        pytest.skip("this device emulates fp64 with fp32 arithmetic")
+
     n = 6
     inp = _make_eigh_input((n, n), dtype)
     inp = inp.clone().requires_grad_()

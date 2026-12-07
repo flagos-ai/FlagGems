@@ -50,6 +50,7 @@ def _tiny_mm_kernel(
     A,
     B,
     C,
+    M,
     N,
     K,
     sa0,
@@ -65,19 +66,25 @@ def _tiny_mm_kernel(
     The fp32 ``tl.dot`` path fails to link on this backend for 1-row/1-column
     products (``ld.lld: relocation R_DTU_ADDR16_LO_ICALL ... recompile with
     -fPIC`` from the int8 conversion helpers), so those shapes avoid tl.dot.
+
+    Elements are walked with a persistent stride loop: the backend caps grid.x at
+    65535, and ``M * N`` goes past that for the GEMV-shaped problems this path
+    serves ((1, 4096) @ (4096, 128256) asks for 128256 programs and the launch
+    fails with "OutOfResources: grid.x").
     """
-    pid = tl.program_id(0)
-    m = pid // N
-    n = pid % N
-    kk = tl.arange(0, BLOCK_K)
-    acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
-    for k0 in range(0, K, BLOCK_K):
-        idx = k0 + kk
-        mask = idx < K
-        a = tl.load(A + m * sa0 + idx * sa1, mask=mask, other=0.0).to(tl.float32)
-        b = tl.load(B + idx * sb0 + n * sb1, mask=mask, other=0.0).to(tl.float32)
-        acc += a * b
-    tl.store(C + m * sc0 + n * sc1, tl.sum(acc, axis=0).to(C.dtype.element_ty))
+    num_elements = M * N
+    for pid in tl.range(tl.program_id(0), num_elements, tl.num_programs(0)):
+        m = pid // N
+        n = pid % N
+        kk = tl.arange(0, BLOCK_K)
+        acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            idx = k0 + kk
+            mask = idx < K
+            a = tl.load(A + m * sa0 + idx * sa1, mask=mask, other=0.0).to(tl.float32)
+            b = tl.load(B + idx * sb0 + n * sb1, mask=mask, other=0.0).to(tl.float32)
+            acc += a * b
+        tl.store(C + m * sc0 + n * sc1, tl.sum(acc, axis=0).to(C.dtype.element_ty))
 
 
 def _tiny_mm(a, b):
@@ -85,11 +92,14 @@ def _tiny_mm(a, b):
     N = b.shape[1]
     out = torch.empty((M, N), dtype=a.dtype, device=a.device)
     BLOCK_K = max(16, min(triton.next_power_of_2(K), 1024))
+    # Largest legal grid.x on this backend (CU_DEVICE_MAX_GRID_SIZE).
+    grid = (min(M * N, 65535),)
     with torch_device_fn.device(a.device):
-        _tiny_mm_kernel[(M * N,)](
+        _tiny_mm_kernel[grid](
             a,
             b,
             out,
+            M,
             N,
             K,
             a.stride(0),
@@ -328,10 +338,13 @@ def _linalg_bmm_persistent(a, b):
     # bmm risks a 64x64 retry grid beyond the launch limit on the model shapes;
     # correctness first, so those problems come here even in fp32.
     grid_risk = _bmm_grid_risk(batch, M, N)
-    # fp32 otherwise keeps bmm's tier table: the 4-byte tiles fit only two
-    # 128-deep stages in DSM, and the block_ptr path measured 1.8x slower than
-    # bmm there ((2,4096,4096,4096) fp32: 8.25 ms vs 4.68 ms, 2026-11-21).
-    if a.element_size() > 2 and not grid_risk:
+    # fp32 tl.dot computes wrong values with num_warps=4 on this backend, so the
+    # fp32 small band (bmm's four-warp tier) runs here with two warps instead.
+    fp32_small = (
+        a.element_size() > 2 and K >= 128 and M <= 512 and N <= 512 and K <= 512
+    )
+    # Large fp32 keeps bmm's faster two-warp tier; only the small band is rerouted.
+    if a.element_size() > 2 and not (grid_risk or fp32_small):
         return None
     if not (_block_ptr_ok(a, 2) and _block_ptr_ok(b, 2)):
         return None
@@ -365,7 +378,7 @@ def _linalg_bmm_persistent(a, b):
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         EVEN=even,
-        num_warps=4,
+        num_warps=2 if a.element_size() > 2 else 4,
         num_stages=num_stages,
     )
     return out
