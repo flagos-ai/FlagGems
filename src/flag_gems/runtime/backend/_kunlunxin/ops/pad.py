@@ -529,11 +529,41 @@ def _constant_pad_fast(self, pad, value):
         interior = interior.narrow(d, pad_before[d], self.shape[d])
     # Native strided copy (bypasses the slow gems strided copy_). `_copy_from`
     # copies `self` into `interior` and handles non-contiguous src correctly.
-    torch.ops.aten._copy_from(self, interior, False)
+    if self.numel():
+        torch.ops.aten._copy_from(self, interior, False)
     return out
 
 
+def _constant_pad_int64(self, pad, value):
+    if len(pad) % 2 or len(pad) > 2 * self.ndim:
+        raise RuntimeError("padding length must be even and at most twice input rank")
+
+    crop_specs = []
+    positive_pads = []
+    for pair in range(len(pad) // 2):
+        axis = self.ndim - pair - 1
+        left, right = pad[2 * pair : 2 * pair + 2]
+        start = max(-left, 0)
+        length = self.size(axis) - start - max(-right, 0)
+        if length < 0:
+            raise RuntimeError("negative padding exceeds the input dimension")
+        crop_specs.append((axis, start, length))
+        positive_pads.extend((max(left, 0), max(right, 0)))
+
+    for axis, start, length in crop_specs:
+        if length != self.size(axis):
+            self = self.narrow(axis, start, length)
+    if not any(positive_pads):
+        return self.clone(memory_format=torch.contiguous_format)
+
+    # The shared masked-load kernel does not preserve int64 fills on XPU.
+    # Keep the Scalar intact across fill_ and copy the cropped interior.
+    return _constant_pad_fast(self, positive_pads, 0 if value is None else value)
+
+
 def pad(self, pad, mode="constant", value=None):
+    if mode == "constant" and self.dtype == torch.int64 and self.ndim > 0:
+        return _constant_pad_int64(self, pad, value)
     if mode == "constant" and (
         self.ndim == 0
         or not self.dtype.is_floating_point
@@ -588,6 +618,8 @@ def pad(self, pad, mode="constant", value=None):
 
 
 def constant_pad_nd(self, pad_list, value=0):
+    if self.dtype == torch.int64 and self.ndim > 0:
+        return _constant_pad_int64(self, pad_list, value)
     if (
         self.ndim == 0
         or not self.dtype.is_floating_point

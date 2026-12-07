@@ -160,3 +160,17 @@ def test_pad_entry_keeps_wide_integer_fill():
     expected = torch.constant_pad_nd(source, (1, 2), 2**53 + 1)
     actual = flag_gems.pad(source.to(flag_gems.device), (1, 2), value=2**53 + 1)
     gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.constant_pad_nd
+@pytest.mark.pad
+@pytest.mark.parametrize("method", ["constant_pad_nd", "pad"])
+@pytest.mark.parametrize("pads", [(1, 2), (-1, 2), (-3, 2), (0, 0)])
+def test_wide_integer_padding_strided_legal_crop(method, pads):
+    backing = torch.arange(12, dtype=torch.int64).reshape(3, 4)
+    value = -(2**53 + 1)
+    expected = torch.constant_pad_nd(backing.T, pads, value)
+    src_dev = backing.to(flag_gems.device)
+    actual = getattr(flag_gems, method)(src_dev.T, pads, value=value)
+    gems_assert_equal(actual.cpu(), expected)
+    gems_assert_equal(src_dev.cpu(), backing)
