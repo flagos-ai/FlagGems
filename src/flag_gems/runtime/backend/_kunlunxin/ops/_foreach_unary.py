@@ -94,6 +94,7 @@ from flag_gems.utils.foreach import foreach_unary as _generic_foreach_unary
 from flag_gems.utils.foreach import has_internal_overlap, is_flat_addressable, tl_dtype
 
 from ..utils.foreach import foreach_unary, int_to_float, real_dtype_of, same_dtype
+from ._foreach_cosh_ import run as _foreach_cosh_fast_run
 
 # Shares the generic operator's logger name; only the GEMS prefix differs.
 logger = logging.getLogger(f"flag_gems.ops.{__name__.rsplit('.', 1)[-1]}")
@@ -365,7 +366,36 @@ def _foreach_cosh(self):
     return apply_unary("cosh", self, inplace=False)
 
 
+def _cosh_inplace_fast_path(tensors) -> bool:
+    """Whether the whole list is the contiguous real-float case covered by the
+    fused in-place kernel.  Integral promotion, complex, fp64 (which the kernel
+    would downcast to fp32), non-contiguous or internally-overlapping views,
+    mixed devices and the empty list stay on the shared executor so its dtype,
+    overlap and error contract is unchanged.
+    """
+    if not isinstance(tensors, (list, tuple)) or not tensors:
+        return False
+    device = None
+    for t in tensors:
+        if not isinstance(t, torch.Tensor):
+            return False
+        if not t.dtype.is_floating_point or t.dtype == torch.float64:
+            return False
+        if not t.is_contiguous():
+            return False
+        if has_internal_overlap(t):
+            return False
+        if device is None:
+            device = t.device
+        elif t.device != device:
+            return False
+    return True
+
+
 def _foreach_cosh_(self):
+    if _cosh_inplace_fast_path(self):
+        logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH_")
+        return _foreach_cosh_fast_run(self)
     return apply_unary("cosh", self, inplace=True)
 
 
