@@ -944,6 +944,7 @@ from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
+from .sparse_mask import sparse_mask, sparse_mask_out  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,

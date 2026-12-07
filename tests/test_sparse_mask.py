@@ -190,7 +190,14 @@ def test_sparse_mask_backward(shape, dtype):
     dense_grad = tu.make_input(dtype, shape, ["-1", "1"])
     # grad_output for the sparse result: sparse COO with the mask's indices and
     # values zero outside the mask.
-    grad_out = (dense_grad * mask.to_dense()).to_sparse()
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin eager has no kernel for sparse COO -> dense.  Build the
+        # equivalent dense mask on CPU and move it back; the candidate and its
+        # gradient still execute on the device and every assertion is kept.
+        mask_dense = mask.cpu().to_dense().to(flag_gems.device)
+    else:
+        mask_dense = mask.to_dense()
+    grad_out = (dense_grad * mask_dense).to_sparse()
 
     ref_inp = tu.to_reference(inp)
     ref_mask = tu.to_reference(mask)
