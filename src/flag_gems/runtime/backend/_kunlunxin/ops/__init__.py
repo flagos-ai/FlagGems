@@ -1143,6 +1143,37 @@ def _patch_upsample_lanczos2d_aa_ops_module():
 
 _patch_upsample_lanczos2d_aa_ops_module()
 
+_lu_unpack_ops_patched = False
+
+
+def _patch_lu_unpack_ops_module():
+    """Route ``flag_gems.ops.lu_unpack.lu_unpack_backward`` to the vendor kernel.
+
+    ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but the
+    master ``tests/test_lu_unpack.py`` imports the standalone backward directly
+    (``from flag_gems.ops.lu_unpack import lu_unpack_backward``), so without
+    this explicit patch the direct-entry test would keep exercising the generic
+    kernel, which produces wrong values on XPU.  The vendor function is the same
+    candidate-backed implementation the autograd path uses.  Same rationale as
+    ``_patch_upsample_lanczos2d_aa_ops_module``; the assignment is process-global
+    and idempotent, and ``flag_gems.ops`` is fully imported before the vendor
+    registrar runs.
+    """
+    global _lu_unpack_ops_patched
+    if _lu_unpack_ops_patched:
+        return
+    _lu_unpack_ops_patched = True
+
+    import importlib
+
+    from .lu_unpack import lu_unpack_backward as _vendor_lu_unpack_backward
+
+    _generic_lu_unpack = importlib.import_module("flag_gems.ops.lu_unpack")
+    _generic_lu_unpack.lu_unpack_backward = _vendor_lu_unpack_backward
+
+
+_patch_lu_unpack_ops_module()
+
 # Importing from the submodule above rebinds this name to the module; rebind
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn

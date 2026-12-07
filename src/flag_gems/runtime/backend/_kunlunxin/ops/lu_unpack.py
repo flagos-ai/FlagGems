@@ -39,6 +39,8 @@ different regimes on this device:
     doubled read of the diagonal block costs no bandwidth.
 """
 
+import types
+
 import torch
 import triton
 import triton.language as tl
@@ -530,6 +532,59 @@ def _merged_piv_stride(t):
     return strides[-2]
 
 
+def _packed_grad_plan(ctx, m, n, batch):
+    """Fill the packed-gradient launch-plan fields of ``ctx``.
+
+    Shared by the autograd ``forward`` (which records the plan for ``backward``)
+    and the standalone :func:`lu_unpack_backward` entry, which only receives the
+    gradient shapes and therefore derives the same plan from ``m``, ``n`` and the
+    batch count.
+    """
+    total = m * n * batch
+    k = m if m < n else n
+    blk = None
+    sq = None
+    if m == n and m * n >= 64 and (n & (n - 1)) == 0:
+        nn = m * n
+        if nn <= 16384:
+            bsq = nn
+        else:
+            bsq = nn // 32
+            if bsq > 32768:
+                bsq = 32768
+            if bsq < 64:
+                bsq = 64
+        sq = (n.bit_length() - 1, n - 1, bsq)
+    elif _TINY_ELEMS < total <= _RESIDENT_ELEMS:
+        blk = _split_block(m, n)
+    ctx.blk = blk
+    ctx.sq = sq
+    dom = None
+    if sq is None and total > _RESIDENT_ELEMS:
+        # One gradient then has exactly the output's layout: grad_U when
+        # n > k == m, grad_L when m > k == n.  Copy it flat (unmasked), then
+        # let the diagonal-block kernel overwrite the k x k block.
+        nn = m * n
+        bd = 32768
+        while bd > 1024 and nn % bd:
+            bd >>= 1
+        bfx = 1024
+        while bfx > 64 and k % bfx:
+            bfx >>= 1
+        if k % bfx == 0:
+            if n > k and k == m:
+                dom = (0, nn, bd, nn % bd == 0, bfx)
+            elif m > k and k == n:
+                dom = (1, nn, bd, nn % bd == 0, bfx)
+    ctx.dom = dom
+    if total > _RESIDENT_ELEMS:
+        bm = _pow2_upto(n, 16384, 128)
+    else:
+        bm = _pow2_upto(n, 128, 128)
+    ctx.masked_grid = ((n + bm - 1) // bm, m, batch)
+    ctx.masked_blk = bm
+
+
 class LuUnpackFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, LU_data):
@@ -574,48 +629,7 @@ class LuUnpackFunction(torch.autograd.Function):
         ctx.batch = batch
         ctx.mn = (m, n)
         ctx.k = k
-        total = m * n * batch
-        blk = None
-        sq = None
-        if m == n and m * n >= 64 and (n & (n - 1)) == 0:
-            nn = m * n
-            if nn <= 16384:
-                bsq = nn
-            else:
-                bsq = nn // 32
-                if bsq > 32768:
-                    bsq = 32768
-                if bsq < 64:
-                    bsq = 64
-            sq = (n.bit_length() - 1, n - 1, bsq)
-        elif _TINY_ELEMS < total <= _RESIDENT_ELEMS:
-            blk = _split_block(m, n)
-        ctx.blk = blk
-        ctx.sq = sq
-        dom = None
-        if sq is None and total > _RESIDENT_ELEMS:
-            # One gradient then has exactly the output's layout: grad_U when
-            # n > k == m, grad_L when m > k == n.  Copy it flat (unmasked), then
-            # let the diagonal-block kernel overwrite the k x k block.
-            nn = m * n
-            bd = 32768
-            while bd > 1024 and nn % bd:
-                bd >>= 1
-            bfx = 1024
-            while bfx > 64 and k % bfx:
-                bfx >>= 1
-            if k % bfx == 0:
-                if n > k and k == m:
-                    dom = (0, nn, bd, nn % bd == 0, bfx)
-                elif m > k and k == n:
-                    dom = (1, nn, bd, nn % bd == 0, bfx)
-        ctx.dom = dom
-        if total > _RESIDENT_ELEMS:
-            bm = _pow2_upto(n, 16384, 128)
-        else:
-            bm = _pow2_upto(n, 128, 128)
-        ctx.masked_grid = ((n + bm - 1) // bm, m, batch)
-        ctx.masked_blk = bm
+        _packed_grad_plan(ctx, m, n, batch)
         return L, U
 
     @staticmethod
@@ -774,6 +788,69 @@ class LuUnpackFunction(torch.autograd.Function):
                     not has_l,
                 )
         return out
+
+
+# ---------------------------------------------------------------------------
+# Standalone packed-gradient entry.
+# ---------------------------------------------------------------------------
+def lu_unpack_backward(grad_L, grad_U, m, n):
+    """Gradient of :func:`lu_unpack` with respect to the packed ``LU_data``.
+
+    Public, tensors-in form of :meth:`LuUnpackFunction.backward`, mirroring
+    ``torch/csrc/autograd/FunctionsManual.cpp::lu_unpack_backward``: the packed
+    ``(..., m, n)`` gradient is assembled from ``grad_L`` ``(..., m, k)`` and
+    ``grad_U`` ``(..., k, n)`` with ``k = min(m, n)``.  Either argument may be
+    ``None`` when only the other unpacked matrix took part in the graph; a
+    zero-element gradient yields a zero-element result.
+
+    The kernels are the same candidate kernels the autograd path uses; the
+    launch plan is recomputed from the gradient shapes because a direct caller
+    has no saved forward context.
+    """
+    # A 1-D empty tensor is the placeholder returned by ``unpack_data=False``,
+    # i.e. an unused output rather than a zero-size matrix.
+    has_l = grad_L is not None and grad_L.dim() >= 2
+    has_u = grad_U is not None and grad_U.dim() >= 2
+    if not (has_l or has_u):
+        return None
+
+    m = int(m)
+    n = int(n)
+    k = min(m, n)
+    if has_l and tuple(grad_L.shape[-2:]) != (m, k):
+        raise RuntimeError(
+            f"lu_unpack_backward: grad_L must end with ({m}, {k}), "
+            f"got {tuple(grad_L.shape)}"
+        )
+    if has_u and tuple(grad_U.shape[-2:]) != (k, n):
+        raise RuntimeError(
+            f"lu_unpack_backward: grad_U must end with ({k}, {n}), "
+            f"got {tuple(grad_U.shape)}"
+        )
+
+    source = grad_L if has_l else grad_U
+    out_shape = source.shape[:-2] + (m, n)
+    numel = 1
+    for dim in out_shape:
+        numel *= int(dim)
+    if numel == 0:
+        return torch.empty(out_shape, dtype=source.dtype, device=source.device)
+
+    batch = numel // (m * n)
+    ctx = types.SimpleNamespace(
+        out_shape=out_shape,
+        dtype=source.dtype,
+        device=source.device,
+        batch=batch,
+        mn=(m, n),
+        k=k,
+    )
+    _packed_grad_plan(ctx, m, n, batch)
+    # ``backward`` is a pure static method over its ctx attributes, so the
+    # standalone entry can reuse it with the plan computed above.
+    return LuUnpackFunction.backward(
+        ctx, grad_L if has_l else None, grad_U if has_u else None
+    )
 
 
 # ---------------------------------------------------------------------------
