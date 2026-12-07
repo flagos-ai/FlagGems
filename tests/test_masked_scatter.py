@@ -129,13 +129,84 @@ def test_masked_scatter_inplace_empty(shape, dtype, scalar_mask, source_size, ca
     utils.gems_assert_equal(actual, expected)
 
 
+EMPTY_BROADCAST_SHAPES = [
+    pytest.param((1, 0), (2, 0), id="expand_empty"),
+    pytest.param((0,), (2, 0), id="add_dimension"),
+    pytest.param((1, 1), (2, 0), id="broadcast_to_empty"),
+]
+
+
+def _generic_masked_scatter(inplace):
+    op = flag_gems.masked_scatter_ if inplace else flag_gems.masked_scatter
+    if op.__module__ != "flag_gems.ops.masked_scatter":
+        pytest.skip("checks the generic masked_scatter implementation")
+    return op
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.parametrize("input_shape,mask_shape", EMPTY_BROADCAST_SHAPES)
+def test_masked_scatter_empty_broadcast(input_shape, mask_shape):
+    op = _generic_masked_scatter(inplace=False)
+    inp = torch.ones(input_shape, dtype=torch.float32, device=flag_gems.device)
+    mask = torch.ones(mask_shape, dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty(0, dtype=inp.dtype, device=inp.device)
+
+    expected = torch.masked_scatter(inp.cpu(), mask.cpu(), src.cpu())
+    actual = op(inp, mask, src)
+
+    assert actual.shape == expected.shape
+    assert actual.stride() == expected.stride()
+    assert actual.dtype == inp.dtype and actual.device == inp.device
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("input_shape,mask_shape", EMPTY_BROADCAST_SHAPES)
+def test_masked_scatter_inplace_empty_rejects_shape_change(input_shape, mask_shape):
+    op = _generic_masked_scatter(inplace=True)
+    inp = torch.ones(input_shape, dtype=torch.float32, device=flag_gems.device)
+    mask = torch.ones(mask_shape, dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty(0, dtype=inp.dtype, device=inp.device)
+    original = inp.clone()
+
+    with pytest.raises(RuntimeError, match="expand|broadcast"):
+        inp.cpu().masked_scatter_(mask.cpu(), src.cpu())
+    with pytest.raises(RuntimeError, match="expand|broadcast"):
+        op(inp, mask, src)
+
+    torch.testing.assert_close(inp, original)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize(
+    "mask_dtype,source_dtype,error",
+    [
+        (torch.int32, torch.float32, "boolean mask"),
+        (torch.bool, torch.int32, "same dtypes"),
+    ],
+    ids=["invalid_mask_dtype", "mismatched_source_dtype"],
+)
+def test_masked_scatter_empty_rejects_invalid_dtype(
+    inplace, mask_dtype, source_dtype, error
+):
+    op = _generic_masked_scatter(inplace)
+    inp = torch.empty((1, 0), dtype=torch.float32, device=flag_gems.device)
+    mask = torch.empty_like(inp, dtype=mask_dtype)
+    src = torch.empty(0, dtype=source_dtype, device=inp.device)
+    native = torch.Tensor.masked_scatter_ if inplace else torch.masked_scatter
+
+    with pytest.raises(RuntimeError, match=error):
+        native(inp.cpu(), mask.cpu(), src.cpu())
+    with pytest.raises(RuntimeError, match=error):
+        op(inp, mask, src)
+
+
 @pytest.mark.masked_scatter
 @pytest.mark.masked_scatter_
 @pytest.mark.parametrize("inplace", [False, True])
 def test_masked_scatter_empty_no_launch(monkeypatch, inplace):
-    op = flag_gems.masked_scatter_ if inplace else flag_gems.masked_scatter
-    if op.__module__ != "flag_gems.ops.masked_scatter":
-        pytest.skip("launch sentinel checks the generic implementation only")
+    op = _generic_masked_scatter(inplace)
     module = importlib.import_module(op.__module__)
 
     class UnexpectedLaunch:
