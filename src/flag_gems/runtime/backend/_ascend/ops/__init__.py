@@ -389,6 +389,7 @@ from .relu6_ import relu6_
 from .renorm import renorm
 from .renorm_ import renorm_
 from .repeat_interleave import repeat_interleave_self_int
+from .replication_pad1d_out import replication_pad1d_out
 from .replication_pad2d_backward import (
     replication_pad2d_backward,
     replication_pad2d_backward_grad_input,
@@ -906,6 +907,7 @@ __all__ = [
     "renorm",
     "renorm_",
     "repeat_interleave_self_int",
+    "replication_pad1d_out",
     "replication_pad2d_backward",
     "replication_pad2d_backward_grad_input",
     "resize",
