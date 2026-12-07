@@ -289,6 +289,12 @@ def _abs_backward_impl(g, x):
         return out
     dims, sts = _collapse(shape, (g.stride(), x.stride(), out.stride()))
     rank = len(dims)
+    if rank > 8:
+        # The strided kernel carries at most 8 collapsed dimensions; use the
+        # generic FlagGems kernel for the rare higher-rank layouts.
+        from flag_gems.ops.abs import abs_backward as generic_abs_backward
+
+        return generic_abs_backward(g, x)
     pad = 8 - rank
     shp = list(dims) + [1] * pad
     gst = [s[0] for s in sts] + [0] * pad
@@ -314,6 +320,13 @@ def _abs_backward_impl(g, x):
 def abs_backward(grad_output, input):
     """Fused gradient of real abs: ``grad_output * sign(input)``."""
     logger.debug("GEMS_KUNLUNXIN ABS_BACKWARD")
+    # Keep the generic abs_backward argument contract on this backend.
+    if grad_output.device != input.device:
+        raise ValueError("abs_backward: grad_output and input must be on one device")
+    if grad_output.shape != input.shape:
+        raise ValueError("abs_backward: grad_output and input must have the same shape")
+    if grad_output.dtype != input.dtype:
+        raise ValueError("abs_backward: grad_output and input must have the same dtype")
     return _abs_backward_impl(grad_output, input)
 
 
