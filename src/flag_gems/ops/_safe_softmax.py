@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 def _safe_softmax_kernel(
     input_ptr, output_ptr, n_rows, n_cols, BLOCK_SIZE: tl.constexpr
 ):
-    row_id = tl.program_id(0)
+    row_id = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < n_cols
 
@@ -49,15 +49,58 @@ def _safe_softmax_kernel(
     tl.store(output_ptr + row_offset + cols, softmax, mask=mask)
 
 
+@triton.jit
+def _safe_softmax_multi_block_kernel(
+    input_ptr, output_ptr, n_rows, n_cols, BLOCK_SIZE: tl.constexpr
+):
+    row_id = tl.program_id(0).to(tl.int64)
+    row_offset = row_id * n_cols
+
+    m = -float("inf")
+    z = 0.0
+    for col_start in range(0, n_cols, BLOCK_SIZE):
+        cols = col_start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < n_cols
+        x = tl.load(input_ptr + row_offset + cols, mask=mask, other=-float("inf")).to(
+            tl.float32
+        )
+        block_max = tl.max(x, axis=0)
+        m_new = tl.maximum(m, block_max)
+        # Guard (-inf) - (-inf) = NaN when all elements seen so far are -inf.
+        scale_prev = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_new))
+        x_shifted = tl.where(m_new == -float("inf"), -float("inf"), x - m_new)
+        z = z * scale_prev + tl.sum(tl.exp(x_shifted), axis=0)
+        m = m_new
+
+    all_neginf = m == -float("inf")
+    for col_start in range(0, n_cols, BLOCK_SIZE):
+        cols = col_start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < n_cols
+        x = tl.load(input_ptr + row_offset + cols, mask=mask, other=-float("inf")).to(
+            tl.float32
+        )
+        x_shifted = tl.where(all_neginf, -float("inf"), x - m)
+        softmax = tl.where(
+            all_neginf,
+            tl.zeros([BLOCK_SIZE], dtype=tl.float32),
+            tl.exp(x_shifted) / z,
+        )
+        tl.store(output_ptr + row_offset + cols, softmax, mask=mask)
+
+
 def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
     logger.debug("GEMS _SAFE_SOFTMAX")
-    assert (
-        x.device.type == flag_gems.device
-    ), f"Input tensor must be on {flag_gems.device} device"
+    assert x.device.type == flag_gems.device, (
+        f"Input tensor must be on {flag_gems.device} device"
+    )
     assert x.ndim >= 1, "Input tensor must have at least 1 dimension"
 
     dim = dim if dim >= 0 else x.ndim + dim
     assert 0 <= dim < x.ndim, "Invalid dim for softmax"
+
+    out_dtype = dtype if dtype is not None else x.dtype
+    if x.numel() == 0:
+        return torch.empty_like(x, dtype=out_dtype)
 
     if dim != x.ndim - 1:
         perm = list(range(x.ndim))
@@ -81,17 +124,18 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
             return 1
         return 1 << (v - 1).bit_length()
 
-    BLOCK_SIZE = min(4096, _next_pow2(n_cols))
-    grid = lambda meta: (n_rows,)
-
-    _safe_softmax_kernel[grid](y_fp32, out_fp32, n_rows, n_cols, BLOCK_SIZE=BLOCK_SIZE)
-
-    out = out_fp32
-    if dtype is not None:
-        out = out.to(dtype)
+    grid = (n_rows,)
+    if n_cols <= 4096:
+        BLOCK_SIZE = _next_pow2(n_cols)
+        _safe_softmax_kernel[grid](
+            y_fp32, out_fp32, n_rows, n_cols, BLOCK_SIZE=BLOCK_SIZE
+        )
     else:
-        out = out.to(x.dtype)
+        _safe_softmax_multi_block_kernel[grid](
+            y_fp32, out_fp32, n_rows, n_cols, BLOCK_SIZE=4096
+        )
 
+    out = out_fp32.to(out_dtype)
     out = out.view(*y.shape)
     if inv_perm is not None:
         out = out.permute(inv_perm)
