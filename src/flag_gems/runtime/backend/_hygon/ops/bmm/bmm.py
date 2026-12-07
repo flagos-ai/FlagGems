@@ -150,6 +150,7 @@ def _bmm_regular_kernel(
     DIVISIBLE_K: tl.constexpr,
     LOOP_STAGES: tl.constexpr = 1,
     A_CONTIGUOUS: tl.constexpr = False,
+    A_COLUMN_MAJOR: tl.constexpr = False,
     B_CONTIGUOUS: tl.constexpr = False,
     B_COLUMN_MAJOR: tl.constexpr = False,
     # B==1 uses a two-dimensional launch and skips the batch pointer update.
@@ -187,7 +188,16 @@ def _bmm_regular_kernel(
     if not DIVISIBLE_N:
         mask_n = offs_n < N
 
-    if A_CONTIGUOUS:
+    if A_COLUMN_MAJOR:
+        # A transposed A has physical [K, M] order with stride_am == 1.
+        # Load [TILE_K, TILE_M] coalesced along M, then transpose to [TILE_M, TILE_K].
+        a_ptrs = (
+            A
+            + offs_k[:, None].to(tl.int64) * stride_ak
+            + offs_m_load[None, :].to(tl.int64)
+        )
+        a_step = TILE_K * stride_ak
+    elif A_CONTIGUOUS:
         a_ptrs = A + offs_m_load[:, None].to(tl.int64) * stride_am + offs_k[None, :]
         a_step = TILE_K
     else:
@@ -254,7 +264,12 @@ def _bmm_regular_kernel(
         for _ in tl.range(
             0, loop_end, TILE_K, num_stages=LOOP_STAGES, loop_unroll_factor=1
         ):
-            if DIVISIBLE_M:
+            if A_COLUMN_MAJOR:
+                if DIVISIBLE_M:
+                    mask_a = None
+                else:
+                    mask_a = mask_m[None, :]
+            elif DIVISIBLE_M:
                 mask_a = None
             else:
                 mask_a = mask_m[:, None]
@@ -269,6 +284,8 @@ def _bmm_regular_kernel(
                 mask_b = mask_n[None, :]
             a = tl.load(a_ptrs, mask_a)
             b = tl.load(b_ptrs, mask_b)
+            if A_COLUMN_MAJOR:
+                a = tl.trans(a)
             if B_COLUMN_MAJOR:
                 b = tl.trans(b)
             o = tl.dot(a, b, o, input_precision="ieee")
@@ -278,7 +295,12 @@ def _bmm_regular_kernel(
         if not DIVISIBLE_K:
             rk = loop_end + offs_k
             mask_k = rk < K
-            if DIVISIBLE_M:
+            if A_COLUMN_MAJOR:
+                if DIVISIBLE_M:
+                    mask_a = mask_k[:, None]
+                else:
+                    mask_a = mask_k[:, None] & mask_m[None, :]
+            elif DIVISIBLE_M:
                 mask_a = mask_k[None, :]
             else:
                 mask_a = mask_m[:, None] & mask_k[None, :]
@@ -293,6 +315,8 @@ def _bmm_regular_kernel(
                 mask_b = mask_n[None, :] & mask_k[:, None]
             a = tl.load(a_ptrs, mask_a, other=0.0)
             b = tl.load(b_ptrs, mask_b, other=0.0)
+            if A_COLUMN_MAJOR:
+                a = tl.trans(a)
             if B_COLUMN_MAJOR:
                 b = tl.trans(b)
             o = tl.dot(a, b, o, input_precision="ieee")
@@ -309,9 +333,19 @@ def _bmm_regular_kernel(
 
 
 def _launch_generic(A, B, out, batch, M, N, K):
-    tile_m = 16 if M <= 16 else 32 if M <= 32 else 64
-    tile_n = 16 if N <= 16 else 32 if N <= 32 else 64
-    tile_k = 32
+    is_lowp = A.dtype in (torch.float16, torch.bfloat16)
+    if is_lowp and M >= 128 and N >= 64 and K >= 256:
+        tile_m = 128
+        tile_n = 128
+        tile_k = 32
+        loop_stages = 2
+        num_stages = 2
+    else:
+        tile_m = 16 if M <= 16 else 32 if M <= 32 else 64
+        tile_n = 16 if N <= 16 else 32 if N <= 32 else 64
+        tile_k = 32
+        loop_stages = 1
+        num_stages = 1
     _bmm_regular_kernel[(triton.cdiv(M, tile_m) * triton.cdiv(N, tile_n), batch)](
         A,
         B,
@@ -334,14 +368,15 @@ def _launch_generic(A, B, out, batch, M, N, K):
         DIVISIBLE_M=M % tile_m == 0,
         DIVISIBLE_N=N % tile_n == 0,
         DIVISIBLE_K=K % tile_k == 0,
-        LOOP_STAGES=1,
-        A_CONTIGUOUS=A.stride(2) == 1 and A.stride(1) == K,
-        B_CONTIGUOUS=B.stride(2) == 1 and B.stride(1) == N,
-        B_COLUMN_MAJOR=B.stride(1) == 1 and B.stride(2) == K,
+        LOOP_STAGES=loop_stages,
+        A_CONTIGUOUS=A.stride(2) == 1,
+        A_COLUMN_MAJOR=A.stride(1) == 1 and A.stride(2) > 1,
+        B_CONTIGUOUS=B.stride(2) == 1,
+        B_COLUMN_MAJOR=B.stride(1) == 1 and B.stride(2) > 1,
         BATCHED=batch != 1,
         IS_FP64=A.dtype == torch.float64,
         num_warps=4,
-        num_stages=1,
+        num_stages=num_stages,
         allow_flush_denorm=A.dtype != torch.float64,
         enable_fp_fusion=True,
     )
