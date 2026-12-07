@@ -30,155 +30,110 @@ jobs:
       github.head_ref == 'ci/iluvatar-fused-adamw-diagnostics' &&
       github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
     runs-on: iluvatar-bi-v150-0
-    timeout-minutes: 150
+    timeout-minutes: 65
     concurrency:
       group: ix-adamw-${{ github.event.pull_request.number }}
       cancel-in-progress: true
     container:
-      image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
+      image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     env:
       CANDIDATE: 5637f277794e2b3154e6be08cdb0066c3e5911f6
-      OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
-      CUDA_VISIBLE_DEVICES: '0'
-      ILUVATAR_VISIBLE_DEVICES: '0'
+      PR_MERGE: b6403894f83dbc9e7d39d2282dd6786fd1ca1a92
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ env.PR_MERGE }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact PR checkout and install as in test-iluvatar
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          mkdir -p ix-results
+          exec > >(tee ix-results/setup.log) 2>&1
+          git config --global --add safe.directory "$PWD"
+          git rev-parse HEAD HEAD^1 HEAD^2
+          test "$(git rev-parse HEAD)" = "$PR_MERGE"
+          test "$(git rev-parse HEAD^2)" = "$CANDIDATE"
+          git diff --exit-code HEAD^2 HEAD -- src/flag_gems/runtime/backend/_iluvatar/ops/{__init__,_fused_adamw_}.py
+          git diff --name-only HEAD^1 HEAD | tee ix-results/files.txt
+          sha256sum tools/test-op.sh src/flag_gems/runtime/backend/_iluvatar/ops/{__init__,_fused_adamw_}.py
+          flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print((cfg.get("flagtree") or "").partition("==")[2])' "iluvatar-corex450")
+          if [ -n "$flagtree_pin" ]; then compiler flagtree "$flagtree_pin"; fi
+          pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+          pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
+          pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
+          pip install --no-deps .
+          python3 tools/reconcile_backend_deps.py "iluvatar-corex450"
+          BACKEND="iluvatar-corex450" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
+            python3 tools/enforce_pinned_compiler.py "iluvatar-corex450"
+          pip install .[test]
+          python3 -V
+          pip list | grep -iE 'torch|triton|flagtree|coverage|pytest|flag.gems'
+          find /opt/flagtree -name libtriton.so -o -path '*/iluvatar/compiler.py' | xargs -r sha256sum
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
           ref: ${{ github.event.pull_request.head.sha }}
+          path: .ix-ci
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: siliconflow/FlagGems
-          ref: ${{ env.CANDIDATE }}
-          path: candidate
-          fetch-depth: 6
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: flagos-ai/optest
-          ref: ${{ env.OPTEST }}
-          path: optest
-          persist-credentials: false
-      - name: Set up the image login profile as in optest
-        shell: bash
-        run: |
-          OUT="$PWD/ix-results"
-          mkdir -p "$OUT"
-          exec > >(tee "$OUT/profile.log") 2>&1
-          echo "workspace=$PWD home=$HOME"
-          for f in /root/.bash_profile /root/.profile /root/.bashrc; do
-            if [[ -f "$f" && ! "$f" -ef "$HOME/${f##*/}" ]]; then cp "$f" "$HOME/"; fi
-          done
-          if [[ -f /root/.bashrc ]]; then
-            grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
-              | sed 's#\$HOME/\.local#/root/.local#g' >> "$HOME/.bash_profile" || true
-          fi
-      - name: Install optest and the BI-V150 daily wheel from run 189
+          sparse-checkout: .github/scripts
+      - name: Check GPU availability
+        shell: bash --login -e -o pipefail {0}
+        run: bash tools/gpu_check_iluvatar.sh 2>&1 | tee ix-results/gpu.log
+      - name: Trace the original two-marker PR test for up to 1800 seconds
         shell: bash --login -e -o pipefail {0}
         run: |
-          OUT="$PWD/ix-results"
-          export PATH="/flagos/bin:/root/.local/bin:$PATH"
-          exec > >(tee "$OUT/setup.log") 2>&1
-          for repo in "$PWD" "$PWD/candidate" "$PWD/optest" "$PWD/parent"; do
-            git config --global --add safe.directory "$repo"
-          done
-          git rev-parse HEAD
-          git -C candidate rev-parse HEAD HEAD~5
-          git -C optest rev-parse HEAD
-          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
-          test "$(git -C optest rev-parse HEAD)" = "$OPTEST"
-          test "$(git -C candidate rev-parse HEAD~5)" = "52946876d775fcc9a0dc15e99ee5ac30b7487c03"
-          git -C candidate diff --exit-code HEAD^ HEAD -- src/flag_gems/ops/_fused_adamw_.py
-          git -C candidate worktree add --detach "$PWD/parent" HEAD~5
-          py=$(command -v python3)
-          install_project() {
-            local index
-            for index in https://mirrors.aliyun.com/pypi/simple/ https://pypi.tuna.tsinghua.edu.cn/simple \
-                         https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/; do
-              echo "Installing $* via $index"
-              if env -u UV_INDEX -u UV_INDEX_URL UV_DEFAULT_INDEX="$index" uv pip install --python "$py" "$@"; then
-                return 0
-              fi
-            done
-            return 1
-          }
-          export UV_HTTP_TIMEOUT=180 UV_LINK_MODE=copy
-          install_project ./optest
-          env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL \
-            uv pip install --python "$py" --no-deps --target /opt/flagtree.adamw \
-            --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
-            flagtree-iluvatar==0.7.1.dev20261125
-          if [[ -d /opt/flagtree ]]; then mv /opt/flagtree /opt/flagtree.image; fi
-          mv /opt/flagtree.adamw /opt/flagtree
-          export PYTHONPATH="/opt/flagtree:${PYTHONPATH:-}"
-          install_project -e './candidate[test]'
-          uv pip show --target /opt/flagtree flagtree-iluvatar
-          if command -v ixsmi; then ixsmi; fi
-      - name: Verify both backend registrations and compare three cold optest pairs
-        shell: bash --login -e -o pipefail {0}
-        run: |
-          OUT="$PWD/ix-results"
-          export PATH="/flagos/bin:/root/.local/bin:$PATH"
-          exec > >(tee "$OUT/run.log") 2>&1
-          root=$PWD
-          for repo in "$root/candidate" "$root/parent"; do
-            git config --global --add safe.directory "$repo"
-          done
-          probe="$root/.github/scripts/ix_adamw_probe.py"
-          cp "$probe" "$OUT/"
-          original="/opt/flagtree:${PYTHONPATH:-}"
-          cache=$(mktemp -d)
-          status=0
-          record() {
-            local name=$1 rc=0
-            shift
-            "$@" > "$OUT/$name.log" 2>&1 || rc=$?
-            echo "$name rc=$rc" | tee -a "$OUT/status"
-            tail -100 "$OUT/$name.log"
-            if (( rc != 0 )); then status=$rc; fi
-          }
-          cd "$root/candidate"
-          export PYTHONPATH="$PWD/src:$PWD:$original"
-          record env timeout -k 15s 180s python3 -u "$probe" fingerprint
-          if (( status != 0 )); then exit "$status"; fi
-          for label in parent1 candidate1 candidate2 parent2 parent3 candidate3; do
-            cd "$root/${label%[123]}"
-            export PYTHONPATH="$PWD/src:$PWD:$original"
-            export TRITON_CACHE_DIR="$cache/$label/triton"
-            export FLAGGEMS_CACHE_DIR="$cache/$label/gems"
-            git rev-parse HEAD | tee "$OUT/$label.sha"
-            record "$label-env" timeout -k 15s 180s python3 -u "$probe" fingerprint
-            if ! grep -q "^$label-env rc=0$" "$OUT/status"; then exit "$status"; fi
-            record "$label" flagos-optest --ops fused_adamw_ --gpus 0 --timeout 1800 \
-              --base-data "$root/optest/data/op_flaggems_perf_baseline.json" \
-              --dump-output --output-dir "$OUT/$label"
-            record "$label-check" python3 - "$OUT/$label/summary.json" <<'PY'
-          import json, sys
-          result = json.load(open(sys.argv[1]))["result"]["fused_adamw_"]
-          for key in ("accuracy", "performance"):
-              print(key, result[key])
-          sys.exit(next((result[k]["exit_code"] or 1 for k in ("accuracy", "performance")
-                         if result[k]["exit_code"] != 0 or result[k]["status"] != "Passed"), 0))
+          export IX_OUT="$PWD/ix-results"
+          export CHANGED_FILES
+          CHANGED_FILES=$(paste -sd ' ' "$IX_OUT/files.txt")
+          echo "CHANGED_FILES=$CHANGED_FILES"
+          hooks=$(mktemp -d)
+          cp .ix-ci/.github/scripts/ix_adamw_probe.py "$hooks/"
+          cat > "$hooks/sitecustomize.py" <<'PY'
+          import sys
+          if "pytest" in sys.argv and "run" in sys.argv:
+              import faulthandler, os, signal
+              print("before coverage", os.getpid(), sys.executable, sys.argv, flush=True)
+              faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
+              with open(os.environ["IX_OUT"] + "/coverage.pid", "w") as f:
+                  print(os.getpid(), file=f)
           PY
-            if [[ "$label" == *1 ]]; then
-              record "$label-wall" python3 -u "$probe" wall
-            fi
-            if [[ "$label" == candidate1 ]]; then
-              record lists python3 -u "$probe" lists
-              record state python3 -u "$probe" state
-              record native python3 -u "$probe" native
-              if [[ ! -s "$OUT/$label/fused_adamw_/performance_result.json" ]] ||
-                 ! grep -q '"details"' "$OUT/$label/fused_adamw_/performance_result.json"; then
-                exit 1
+          cp "$hooks/"*.py "$IX_OUT/"
+          export PYTHONUNBUFFERED=1 PYTHONFAULTHANDLER=1
+          export PYTHONPATH="$hooks${PYTHONPATH:+:$PYTHONPATH}"
+          export PYTEST_ADDOPTS="-p ix_adamw_probe -vv --durations=20 --tb=long --junitxml=$IX_OUT/junit.xml"
+          heartbeat() {
+            while sleep 30; do
+              date -u
+              if [[ -s "$IX_OUT/coverage.pid" ]]; then
+                pid=$(cat "$IX_OUT/coverage.pid")
+                if [[ "$pid" =~ ^[0-9]+$ ]] && grep -aq 'coverage' "/proc/$pid/cmdline"; then
+                  echo "Requesting Python stacks from coverage pid=$pid"
+                  kill -USR1 "$pid" || true
+                fi
               fi
-            fi
-          done
-          exit "$status"
+              ps -eo pid,ppid,stat,etime,pcpu,rss,wchan:24,comm | grep -E 'PID|python|coverage|pytest|test-op|timeout' || true
+              timeout -k 3s 8s ixsmi || echo "ixsmi rc=$?"
+            done
+          }
+          heartbeat > >(tee "$IX_OUT/heartbeat.log") 2>&1 &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          date -u
+          rc=0
+          timeout -k 20s 1800s tools/test-op.sh 11203 \
+            > >(tee "$IX_OUT/stdout.log") 2> >(tee "$IX_OUT/stderr.log" >&2) || rc=$?
+          date -u
+          echo "$rc" | tee "$IX_OUT/test-op.rc"
+          if [[ -f accuracy_result.json ]]; then cp accuracy_result.json "$IX_OUT/"; fi
+          if (( rc != 0 )); then exit "$rc"; fi
+          test "$(cat "$IX_OUT/pytest.rc")" = 0
+          test -s "$IX_OUT/progress.jsonl"
+          grep -F 'fused_adamw_ or fused_adamw__tensor_lr' "$IX_OUT/stdout.log"
       - name: Upload raw logs, exit codes, JSON and fingerprints
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: ix-adamw-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ix-adamw-pr-trace-${{ github.run_id }}-${{ github.run_attempt }}
           path: ix-results/
           if-no-files-found: error
