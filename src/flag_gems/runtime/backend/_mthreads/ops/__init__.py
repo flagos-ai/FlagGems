@@ -138,6 +138,7 @@ from ._functional_sym_constrain_range_for_size import (
     _functional_sym_constrain_range_for_size,
 )
 from ._fused_moving_avg_obs_fq_helper import _fused_moving_avg_obs_fq_helper
+from ._fused_rms_norm_backward import _fused_rms_norm_backward
 from ._masked_scale import _masked_scale
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from ._upsample_bilinear2d_aa import _upsample_bilinear2d_aa
@@ -169,9 +170,11 @@ from .cholesky_inverse import cholesky_inverse
 from .choose_qparams_optimized import choose_qparams_optimized
 from .clip_ import clip_
 from .column_stack import column_stack
+from .column_stack_out import column_stack_out
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
+from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
@@ -207,6 +210,7 @@ from .grid_sampler_3d import grid_sampler_3d
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
 from .hardtanh_backward import hardtanh_backward
 from .histc import histc
+from .hspmm import hspmm
 from .igamma import igamma
 from .im2col import im2col
 from .index_add import index_add, index_add_
@@ -256,6 +260,8 @@ from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .new_zeros import new_zeros
+from .nll_loss2d import nll_loss2d
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -268,6 +274,7 @@ from .permute_copy import permute_copy
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantized_max_pool1d import quantized_max_pool1d
 from .quantized_max_pool1d_out import quantized_max_pool1d_out
 from .rad2deg_ import rad2deg_
 from .rand import rand
@@ -297,6 +304,7 @@ from .special_bessel_j0 import special_bessel_j0
 from .special_bessel_j1 import special_bessel_j1
 from .special_bessel_y0 import special_bessel_y0
 from .special_bessel_y1 import special_bessel_y1
+from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_w import special_chebyshev_polynomial_w
 from .special_erfcx import special_erfcx
 from .special_gammainc import special_gammainc
@@ -326,6 +334,8 @@ from .upsample_nearest3d_backward_grad_input import (
 from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .vander import vander
 from .var import var, var_correction, var_dim
+from .weight_int8pack_mm import weight_int8pack_mm
+from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
@@ -453,6 +463,7 @@ __all__ = [
     "_foreach_trunc_",
     "_functional_sym_constrain_range_for_size",
     "_fused_moving_avg_obs_fq_helper",
+    "_fused_rms_norm_backward",
     "_index_put_impl_",
     "_masked_scale",
     "_thnn_fused_lstm_cell_backward_impl",
@@ -491,10 +502,12 @@ __all__ = [
     "choose_qparams_optimized",
     "clip_",
     "column_stack",
+    "column_stack_out",
     "constant_pad_nd",
     "conv1d",
     "conv2d",
     "conv_tbc",
+    "conv_tbc_backward",
     "conv_transpose1d",
     "conv_transpose1d_output_size",
     "conv_transpose2d",
@@ -537,6 +550,7 @@ __all__ = [
     "grid_sampler_3d_backward",
     "hardtanh_backward",
     "histc",
+    "hspmm",
     "igamma",
     "im2col",
     "index_add",
@@ -600,6 +614,8 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "new_zeros",
+    "nll_loss2d",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -615,6 +631,7 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantized_max_pool1d",
     "quantized_max_pool1d_out",
     "rad2deg_",
     "rand",
@@ -645,6 +662,7 @@ __all__ = [
     "special_bessel_j1",
     "special_bessel_y0",
     "special_bessel_y1",
+    "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_w",
     "special_erfcx",
     "special_gammainc",
@@ -676,6 +694,8 @@ __all__ = [
     "var",
     "var_correction",
     "var_dim",
+    "weight_int8pack_mm",
+    "weight_norm_interface_backward",
     "zero_",
     "zeros",
     "zeros_like",
