@@ -831,11 +831,12 @@ def _fused_adamw_run(
                     "_fused_adamw_: incompatible operand dtype or device"
                 )
 
-    # HCU's many-tensor path uses C iterators for ordinary contiguous tensors.
+    # Use C iterators for ordinary contiguous lists on HCU and CoreX.
     # All fields are read on every call, after the C++ dtype/device validation.
     # Subclasses and uncommon layouts retain the original diagnostic path.
     contiguous_metadata = False
-    if vendor == "hygon" and bulk_metadata:
+    ix_list = vendor == "iluvatar" and not tensor_lr and count >= 32
+    if bulk_metadata and (vendor == "hygon" or ix_list):
         tensor_groups = tuple(tensors for _, tensors in groups)
         ordinary_types = {torch.Tensor, torch.nn.Parameter}
         if (
@@ -1015,7 +1016,16 @@ def _fused_adamw_run(
         }
         if dtype == torch.float16:
             pointer_types["num_warps"] = 2
-    if contiguous_metadata:
+    # A single table replaces hundreds of CoreX pointer arguments. Keep the
+    # flat launch during graph capture, where a temporary host copy cannot replay.
+    with_table = (
+        ix_list
+        and contiguous_metadata
+        and len(active) >= 32
+        and max(numels) <= 512
+        and device.type == "cuda"
+    )
+    if contiguous_metadata and (integer_addresses or with_table):
         # Fresh pointers are local to this invocation; TensorLists own storage.
         # Reuse only this call's second-moment pointers for the unused AMS input.
         address_groups = tuple(
@@ -1036,6 +1046,23 @@ def _fused_adamw_run(
                 for addresses in address_groups
             )
     with runtime.torch_device_fn.device(device):
+        if with_table and not runtime.torch_device_fn.is_current_stream_capturing():
+            from flag_gems.runtime.backend._iluvatar.fused_adamw import (
+                launch_small_list,
+            )
+
+            return launch_small_list(
+                address_groups,
+                numels,
+                scalars,
+                device,
+                dtype,
+                state_dtype,
+                amsgrad,
+                maximize,
+                grad_scale,
+                found_inf,
+            )
         for first in range(0, len(active), batch_size):
             indices = active[first : first + batch_size]
             sizes = tuple(numels[first : first + batch_size])
@@ -1059,7 +1086,7 @@ def _fused_adamw_run(
                 metadata = (sizes[0],)
             else:
                 kernel = _adamw_flat_kernel(len(indices), vendor == "ascend")
-                if contiguous_metadata:
+                if integer_addresses and contiguous_metadata:
                     tensors = tuple(
                         itertools.chain.from_iterable(
                             addresses[first : first + batch_size]
