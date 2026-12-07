@@ -110,7 +110,7 @@ def test_integer_padding_scalar_is_exact():
     x = torch.tensor([1], dtype=torch.int64)
     expected = torch.constant_pad_nd(x, (1, 2), 2**53 + 1)
     result = flag_gems.constant_pad_nd(x.to(flag_gems.device), (1, 2), 2**53 + 1)
-    torch.testing.assert_close(result.cpu(), expected)
+    gems_assert_equal(result.cpu(), expected)
 
 
 @pytest.mark.constant_pad_nd
@@ -124,9 +124,9 @@ def test_scalar_empty_padding_returns_independent_storage(method, dtype):
     assert result.dtype == source.dtype
     assert result.device == source.device
     assert result.untyped_storage().data_ptr() != source.untyped_storage().data_ptr()
-    torch.testing.assert_close(result.cpu(), torch.tensor(3, dtype=dtype))
+    gems_assert_equal(result.cpu(), torch.tensor(3, dtype=dtype))
     result.fill_(9)
-    torch.testing.assert_close(source.cpu(), torch.tensor(3, dtype=dtype))
+    gems_assert_equal(source.cpu(), torch.tensor(3, dtype=dtype))
 
 
 @pytest.mark.constant_pad_nd
@@ -150,10 +150,8 @@ def test_padding_fp64_fill_keeps_scalar_bits(method, value, empty):
     )
     actual = getattr(flag_gems, method)(x, pads, value=value)
     assert actual.dtype == torch.float64
-    torch.testing.assert_close(
-        actual.cpu().view(torch.int64), expected.view(torch.int64), rtol=0, atol=0
-    )
-    torch.testing.assert_close(device_backing.cpu(), backing, rtol=0, atol=0)
+    gems_assert_equal(actual.cpu().view(torch.int64), expected.view(torch.int64))
+    gems_assert_equal(device_backing.cpu(), backing)
 
 
 @pytest.mark.pad
@@ -161,4 +159,4 @@ def test_pad_entry_keeps_wide_integer_fill():
     source = torch.tensor([1, 2], dtype=torch.int64)
     expected = torch.constant_pad_nd(source, (1, 2), 2**53 + 1)
     actual = flag_gems.pad(source.to(flag_gems.device), (1, 2), value=2**53 + 1)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    gems_assert_equal(actual.cpu(), expected)

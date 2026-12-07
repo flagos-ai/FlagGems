@@ -522,10 +522,6 @@ def pad(self, pad, mode="constant", value=None):
                 pad_l <= input_size and pad_r <= input_size
             ), "Padding value causes wrapping around more than once."
 
-    if len(pad) % 2 or len(pad) > 2 * ndim:
-        raise RuntimeError(
-            "padding length must be even and at most twice the input rank"
-        )
     if mode not in ("constant", "reflect", "replicate", "circular"):
         raise NotImplementedError(f"unsupported padding mode: {mode}")
     if ndim == 0:
