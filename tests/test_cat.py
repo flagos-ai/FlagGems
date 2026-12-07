@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
-import torch
+from contextlib import contextmanager
 
 import flag_gems
+import pytest
+import torch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -60,6 +61,18 @@ def gen_cat_shapes_dim(shapes):
                 ]
             )
     return results
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.cat
@@ -243,7 +256,7 @@ def test_cat_out_shared_storage_disjoint_public(strided):
     storage = cpu.to(flag_gems.device)
     out = storage[::2] if strided else storage[:6]
     source = storage[1::2] if strided else storage[6:]
-    with flag_gems.use_gems(include=["cat_out"]):
+    with _registered_dispatch("cat_out"):
         assert "cat.out" in flag_gems.current_work_registrar.get_all_keys()
         result = torch.ops.aten.cat.out([source], 0, out=out)
     assert result is out
@@ -273,7 +286,7 @@ def test_cat_out_resize_overlap_rejected_before_metadata_change(monkeypatch):
 @pytest.mark.cat_out
 def test_cat_out_empty_alias_is_legal():
     out = torch.empty(0, device=flag_gems.device)
-    with flag_gems.use_gems(include=["cat_out"]):
+    with _registered_dispatch("cat_out"):
         result = torch.ops.aten.cat.out([out], 0, out=out)
     assert result is out
     assert result.shape == (0,)
