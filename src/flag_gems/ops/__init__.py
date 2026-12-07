@@ -1768,7 +1768,7 @@ from flag_gems.ops.thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward,
     _thnn_fused_gru_cell_backward_out,
 )
-from flag_gems.ops.threshold import threshold, threshold_backward
+from flag_gems.ops.threshold import threshold, threshold_backward, threshold_backward_
 from flag_gems.ops.threshold_ import threshold_
 from flag_gems.ops.tile import tile
 from flag_gems.ops.to import to_copy
@@ -3597,6 +3597,7 @@ __all__ = [
     "threshold",
     "threshold_",
     "threshold_backward",
+    "threshold_backward_",
     "tile",
     "to_copy",
     "to_dense_backward",

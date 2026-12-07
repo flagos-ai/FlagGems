@@ -23391,6 +23391,17 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: threshold_backward_
+  description: The in-place version of threshold_backward. Writes the masked gradient into grad_output.
+  for:
+  - threshold_backward_
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Pointwise
+  stages:
+  - alpha: '5.5'
 - id: tile
   description: 'Constructs a tensor by repeating the elements of `input`.
 
