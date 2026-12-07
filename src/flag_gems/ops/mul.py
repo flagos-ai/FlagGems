@@ -200,6 +200,7 @@ def mul_scalar_kernel(
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
+    UPCAST_TO_FP32: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -208,7 +209,16 @@ def mul_scalar_kernel(
     # silently truncate int64 (and int32) inputs -- any value above 2**24 loses
     # its low bits -- and does not help fp16/bf16, whose native multiply already
     # matches the aten reference bit-for-bit.
-    out = x & scalar if IS_BOOL else x * scalar
+    if UPCAST_TO_FP32:
+        # Half-precision in-place multiply-by-scalar: ATen's opmath computes in
+        # fp32 and rounds to the element dtype at the end. Multiplying in fp16
+        # truncates the scalar to fp16 first, so a Python int32-max scalar
+        # (2147483647) silently becomes inf before the multiply even happens
+        # (63744 expected, inf returned).
+        out = x.to(tl.float32) * scalar.to(tl.float32)
+        out = out.to(output_ptr.dtype.element_ty)
+    else:
+        out = x & scalar if IS_BOOL else x * scalar
     tl.store(output_ptr + offsets, out, mask=mask)
 
 
@@ -819,6 +829,10 @@ def _launch_scalar(tensor, scalar, output, dtype):
     if n_elements == 0:
         return output
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    # fp16/bf16 tensors multiply by the scalar in fp32 (ATen opmath semantics:
+    # the scalar participates at full precision, only the store rounds to
+    # the element dtype). Integer/bool dtypes multiply in their own dtype.
+    half_dtype = dtype in (torch.float16, torch.bfloat16)
     with torch_device_fn.device(output.device):
         mul_scalar_kernel[grid](
             tensor,
@@ -827,6 +841,7 @@ def _launch_scalar(tensor, scalar, output, dtype):
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            UPCAST_TO_FP32=half_dtype,
         )
     return output
 
@@ -1349,6 +1364,16 @@ def mul(A, B, *, out=None):
     return _mul(A, B, out=out)
 
 
+# The mul kernels multiply raw element pointers and Triton cannot lower fp8
+# pointer arithmetic on this backend, so in-place multiply must not reach the
+# kernel (ATen has no fp8 mul either).
+def _is_fp8(t):
+    return isinstance(t, torch.Tensor) and t.dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e5m2,
+    )
+
+
 def _mul_(
     A,
     B,
@@ -1359,6 +1384,8 @@ def _mul_(
 ):
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
+    if _is_fp8(A) or _is_fp8(B):
+        raise NotImplementedError("mul_ is not implemented for fp8 inputs")
     dtype = _result_dtype(A, B)
     if dtype != A.dtype:
         raise RuntimeError(

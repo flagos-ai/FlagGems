@@ -255,37 +255,42 @@ def _ne_strided_kernel(
         oa = tl.zeros((BLOCK,), dtype=tl.int32)
         ob = tl.zeros((BLOCK,), dtype=tl.int32)
 
-        i0 = idx % s0
-        idx = idx // s0
-        oa += i0 * sa0
-        ob += i0 * sb0
-        i1 = idx % s1
-        idx = idx // s1
-        oa += i1 * sa1
-        ob += i1 * sb1
-        i2 = idx % s2
-        idx = idx // s2
-        oa += i2 * sa2
-        ob += i2 * sb2
-        i3 = idx % s3
-        idx = idx // s3
-        oa += i3 * sa3
-        ob += i3 * sb3
-        i4 = idx % s4
-        idx = idx // s4
-        oa += i4 * sa4
-        ob += i4 * sb4
-        i5 = idx % s5
-        idx = idx // s5
-        oa += i5 * sa5
-        ob += i5 * sb5
+        # Decompose from the LAST dim first: the flat index is row-major, so
+        # the trailing dim varies fastest and its index is idx % s7. Going in
+        # the reverse order (i0 first) paired the outermost-dim index with the
+        # outermost stride as if it were the fastest-varying one, transposing
+        # every broadcast read.
+        i7 = idx % s7
+        idx = idx // s7
+        oa += i7 * sa7
+        ob += i7 * sb7
         i6 = idx % s6
         idx = idx // s6
         oa += i6 * sa6
         ob += i6 * sb6
-        i7 = idx % s7
-        oa += i7 * sa7
-        ob += i7 * sb7
+        i5 = idx % s5
+        idx = idx // s5
+        oa += i5 * sa5
+        ob += i5 * sb5
+        i4 = idx % s4
+        idx = idx // s4
+        oa += i4 * sa4
+        ob += i4 * sb4
+        i3 = idx % s3
+        idx = idx // s3
+        oa += i3 * sa3
+        ob += i3 * sb3
+        i2 = idx % s2
+        idx = idx // s2
+        oa += i2 * sa2
+        ob += i2 * sb2
+        i1 = idx % s1
+        idx = idx // s1
+        oa += i1 * sa1
+        ob += i1 * sb1
+        i0 = idx % s0
+        oa += i0 * sa0
+        ob += i0 * sb0
 
         a = tl.load(a_ptr + oa, mask=mask, other=0.0)
         b = tl.load(b_ptr + ob, mask=mask, other=0.0)

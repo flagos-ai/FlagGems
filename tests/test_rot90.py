@@ -47,3 +47,100 @@ def test_rot90(shape, dtype, k):
     res_out = flag_gems.rot90(inp, k, [0, 1])
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+# ---------------------------------------------------------------------------
+# Spec-grid expansion: >=2-dim spec shapes x full dtype window x k sweep
+# (rotation count normalization incl. negative and >4-quarter values), plus
+# non-[0,1] dims through the general transpose path.
+# ---------------------------------------------------------------------------
+
+ROT90_SPEC_SHAPES = [
+    (2, 3),
+    (7, 512),
+    (256, 256),
+    (1024, 1024),
+    (20, 320, 15),
+    (16, 128, 64, 60),
+    (16, 7, 57, 32, 29),
+]
+
+ROT90_SPEC_DTYPES = [
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.int8,
+    torch.uint8,
+    torch.int32,
+    torch.int64,
+]
+
+ROT90_SPEC_K_VALUES = [0, 1, 2, 3, -1, -2, -3, 7, -7]
+
+
+def _rot90_input(shape, dtype):
+    if dtype in utils.BYTE_DTYPES:
+        return torch.randint(0, 100, shape, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+    if dtype in (torch.int32, torch.int64):
+        return torch.randint(-1000, 1000, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+    return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+
+@pytest.mark.rot90
+@pytest.mark.parametrize("k", ROT90_SPEC_K_VALUES)
+@pytest.mark.parametrize("dtype", ROT90_SPEC_DTYPES)
+@pytest.mark.parametrize("shape", ROT90_SPEC_SHAPES)
+def test_rot90_spec_grid(shape, dtype, k):
+    inp = _rot90_input(shape, dtype)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.rot90(ref_inp, k, [0, 1])
+    res_out = flag_gems.rot90(inp, k, [0, 1])
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.rot90
+@pytest.mark.parametrize("k", ROT90_SPEC_K_VALUES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.parametrize("shape", [(2, 3, 4), (4, 5, 6, 7), (16, 7, 57, 32, 29)])
+def test_rot90_dims_high_rank(shape, dtype, k):
+    # Higher-rank shapes through the direct [0, 1] plane across the full k
+    # sweep; the trailing dims must be carried through unchanged.
+    inp = _rot90_input(shape, dtype)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.rot90(ref_inp, k, [0, 1])
+    res_out = flag_gems.rot90(inp, k, [0, 1])
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+# Rotation planes beyond [0, 1] go through the general transpose path:
+# interior planes, non-adjacent planes, and their negative aliases. The plane
+# dims must be in range (ATen rejects out-of-range dims the same way).
+ROT90_SPEC_DIMS = [[1, 2], [0, 2], [-1, -2], [1, -1], [2, 0], [-2, -3]]
+
+
+@pytest.mark.rot90
+@pytest.mark.parametrize("k", [0, 1, -1, 2, 3, 7])
+@pytest.mark.parametrize("dims", ROT90_SPEC_DIMS)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+@pytest.mark.parametrize("shape", [(2, 3, 4), (4, 5, 6, 7), (16, 7, 57, 32, 29)])
+def test_rot90_dims_general(shape, dtype, dims, k):
+    # Non-[0,1] planes exercise the transpose -> rotate -> transpose-back path,
+    # including negative plane indices and the swapped-size output shape.
+    inp = _rot90_input(shape, dtype)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.rot90(ref_inp, k, dims)
+    res_out = flag_gems.rot90(inp, k, dims)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_equal(res_out, ref_out)
