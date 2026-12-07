@@ -124,8 +124,11 @@ def _arcsin_flat_kernel(
             # expensive at the 16-bit setting
             r16 = r.to(Y.dtype.element_ty)
             y = tl.where(x < 0.0, -r16, r16)
+            # x < 0.0 is false for -0.0; emit the signed zero input verbatim on zero lanes.
+            y = tl.where(ax == 0.0, x.to(Y.dtype.element_ty), y)
         else:
             y = tl.where(x < 0.0, -r, r)
+            y = tl.where(ax == 0.0, x, y)
         if HAS_TAIL:
             tl.store(Y + offsets, y.to(Y.dtype.element_ty), mask=mask)
         else:
@@ -139,36 +142,33 @@ def arcsin_kernel(x):
     return _ASIN(x.to(tl.float32))
 
 
+_FLAT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+
+
 def _flat_ready(A):
-    return (
-        A.is_contiguous()
-        and 0 < A.numel() < 2**31
-        and A.dtype in (torch.float32, torch.float16, torch.bfloat16)
-    )
+    return A.is_contiguous() and 0 < A.numel() < 2**31 and A.dtype in _FLAT_DTYPES
+
+
+def _flat_eligible(A):
+    return 0 < A.numel() < 2**31 and A.dtype in _FLAT_DTYPES
 
 
 def _flat_config(n, itemsize):
-    # Tiers measured on L600 (grid capped at 48, do_bench w1000/r100 median):
-    # - Small shapes BLOCK 1024/nw1: 4096 elements 3.7us, old 2048/nw2 was 4.1us;
-    # - Large tier: 16-bit B131072/nw2 and fp32 B65536/nw2 are ablation-optimal (nw1/nw4 are both worse),
-    #   16-bit mid tier 32768/nw2 is 7-9% faster than nw1;
-    # - The block cap is limited by dsm (both 16-bit 131072 and fp32 65536 are 256KB tiles,
-    #   doubling again exceeds max_dsm and compilation fails outright).
+    # Small tensors use a narrow block so the fixed grid fans out across SPCs;
+    # fp32 is capped at a 65536 tile (256KB) to stay within the DSM budget.
     if itemsize == 4:
         if n <= 2**17:
             return 1024, 1
         if n <= 2**21:
             return 4096, 2
-        if n <= 2**25:
-            return 32768, 2
-        return 65536, 2
+        return 65536, 1
     if n <= 2**13:
         return 1024, 1
     if n <= 2**21:
         return 4096, 2
     if n <= 2**25:
-        return 32768, 2
-    return 131072, 2
+        return 32768, 1
+    return 65536, 1
 
 
 def _flat_launch(A, out):
@@ -201,6 +201,11 @@ def arcsin(x, *, out=None):
             out = torch.empty_like(x)
             _flat_launch(x, out)
             return out
+        if _flat_eligible(x):
+            xc = x.contiguous()
+            out = torch.empty_like(xc)
+            _flat_launch(xc, out)
+            return out
         return arcsin_kernel(x)
     if (
         _flat_ready(x)
@@ -210,6 +215,12 @@ def arcsin(x, *, out=None):
     ):
         _flat_launch(x, out)
         return out
+    if _flat_eligible(x) and out.shape == x.shape and out.dtype == x.dtype:
+        xc = x.contiguous()
+        tmp = torch.empty_like(xc)
+        _flat_launch(xc, tmp)
+        out.copy_(tmp)
+        return out
     arcsin_kernel(x, out0=out)
     return out
 
@@ -218,6 +229,12 @@ def arcsin_(x):
     logger.debug("GEMS_ENFLAME ARCSIN_INPLACE")
     if _flat_ready(x):
         _flat_launch(x, x)
+        return x
+    if _flat_eligible(x):
+        xc = x.contiguous()
+        tmp = torch.empty_like(xc)
+        _flat_launch(xc, tmp)
+        x.copy_(tmp)
         return x
     arcsin_kernel(x, out0=x)
     return x
