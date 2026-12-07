@@ -27,7 +27,7 @@ from .accuracy_utils import (
     gems_assert_equal,
     to_reference,
 )
-from .conftest import QUICK_MODE
+from .conftest import QUICK_MODE, TO_CPU
 
 INDEX_FILL_SHAPES = [(2, 32)] if QUICK_MODE else [(1, 2), (4, 8), (2, 3, 5)]
 DIM_LIST = [1] if QUICK_MODE else [0, -1]
@@ -67,6 +67,17 @@ def _make_input(shape, dtype):
     return torch.randint(-10, 10, shape, dtype=dtype, device=flag_gems.device)
 
 
+def _cpu_ref(dtype, index):
+    # Kunlunxin's device aten index_fill reference is unusable for int16/bool
+    # (XDNN_UNIMPLEMENTED) and for negative last-dim entries (it leaves the
+    # final outer slice unfilled). Use the same-interface CPU reference for the
+    # expected values; the kernels still run on the device. Other dtypes and
+    # vendors keep the configured reference.
+    if TO_CPU or flag_gems.vendor_name != "kunlunxin":
+        return False
+    return dtype in (torch.int16, torch.bool) or bool((index < 0).any().item())
+
+
 def _scalar_value(dtype):
     if dtype == torch.bool:
         return True
@@ -103,8 +114,9 @@ def test_index_fill_scalar(shape, dim, dtype, index_case):
     index = _make_index(inp.size(dim), index_case)
     value = _scalar_value(dtype)
 
-    ref_inp = to_reference(inp, False)
-    ref_index = to_reference(index, False)
+    cpu_ref = _cpu_ref(dtype, index)
+    ref_inp = inp.cpu() if cpu_ref else to_reference(inp, False)
+    ref_index = index.cpu() if cpu_ref else to_reference(index, False)
     ref_out = ref_inp.index_fill(dim, ref_index, value)
 
     res_out = flag_gems.index_fill(inp, dim, index, value)
@@ -124,8 +136,9 @@ def test_index_fill_scalar_(shape, dim, dtype, index_case):
     index = _make_index(inp.size(dim), index_case)
     value = _scalar_value(dtype)
 
-    ref_inp = to_reference(inp.clone(), False)
-    ref_index = to_reference(index, False)
+    cpu_ref = _cpu_ref(dtype, index)
+    ref_inp = inp.cpu() if cpu_ref else to_reference(inp.clone(), False)
+    ref_index = index.cpu() if cpu_ref else to_reference(index, False)
     ref_inp.index_fill_(dim, ref_index, value)
 
     res_out = flag_gems.index_fill_(inp, dim, index, value)
@@ -146,9 +159,10 @@ def test_index_fill_tensor_value(dtype, value_device):
         device=flag_gems.device if value_device == "device" else "cpu",
     )
 
-    ref_inp = to_reference(inp, False)
-    ref_index = to_reference(index, False)
-    ref_value = _to_ref_value(value)
+    cpu_ref = _cpu_ref(dtype, index)
+    ref_inp = inp.cpu() if cpu_ref else to_reference(inp, False)
+    ref_index = index.cpu() if cpu_ref else to_reference(index, False)
+    ref_value = value.cpu() if cpu_ref else _to_ref_value(value)
     ref_out = ref_inp.index_fill(1, ref_index, ref_value)
 
     res_out = flag_gems.index_fill(inp, 1, index, value)
@@ -160,8 +174,9 @@ def test_index_fill_tensor_value(dtype, value_device):
 def test_index_fill_duplicate_index():
     inp = torch.arange(12, dtype=torch.float32, device=flag_gems.device).reshape(3, 4)
     index = torch.tensor([1, 1, -1], dtype=torch.long, device=flag_gems.device)
-    ref_inp = to_reference(inp.clone(), False)
-    ref_index = to_reference(index, False)
+    cpu_ref = _cpu_ref(inp.dtype, index)
+    ref_inp = inp.cpu() if cpu_ref else to_reference(inp.clone(), False)
+    ref_index = index.cpu() if cpu_ref else to_reference(index, False)
     ref_inp.index_fill_(1, ref_index, -7.0)
 
     flag_gems.index_fill_(inp, 1, index, -7.0)
@@ -232,8 +247,9 @@ def test_index_fill_noncontiguous():
     view = base.t()
     index = torch.tensor([0, -1], dtype=torch.long, device=flag_gems.device)
 
-    ref_view = to_reference(view.clone(), False)
-    ref_index = to_reference(index, False)
+    cpu_ref = _cpu_ref(view.dtype, index)
+    ref_view = view.cpu() if cpu_ref else to_reference(view.clone(), False)
+    ref_index = index.cpu() if cpu_ref else to_reference(index, False)
     ref_out = ref_view.index_fill(1, ref_index, -8.0)
 
     res_out = flag_gems.index_fill(view, 1, index, -8.0)
