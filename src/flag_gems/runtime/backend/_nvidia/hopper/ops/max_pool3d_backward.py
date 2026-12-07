@@ -69,6 +69,7 @@ _SCATTER_CONFIGS = [
 ]
 
 _GATHER_CONFIGS = [
+    triton.Config({"BLOCK_SIZE": 64}, num_warps=2),
     triton.Config({"BLOCK_SIZE": 128}, num_warps=2),
     triton.Config({"BLOCK_SIZE": 256}, num_warps=4),
     triton.Config({"BLOCK_SIZE": 512}, num_warps=4),
