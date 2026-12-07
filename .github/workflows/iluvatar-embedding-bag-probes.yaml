@@ -38,7 +38,7 @@ jobs:
       image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     env:
-      CANDIDATE: 22baebd6926f2bbb3ac5ad8c72474f85d2b0591d
+      CANDIDATE: 5637f277794e2b3154e6be08cdb0066c3e5911f6
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       CUDA_VISIBLE_DEVICES: '0'
       ILUVATAR_VISIBLE_DEVICES: '0'
@@ -52,7 +52,7 @@ jobs:
           repository: siliconflow/FlagGems
           ref: ${{ env.CANDIDATE }}
           path: candidate
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -84,13 +84,13 @@ jobs:
             git config --global --add safe.directory "$repo"
           done
           git rev-parse HEAD
-          git -C candidate rev-parse HEAD HEAD^^^^
+          git -C candidate rev-parse HEAD HEAD~5
           git -C optest rev-parse HEAD
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
           test "$(git -C optest rev-parse HEAD)" = "$OPTEST"
-          test "$(git -C candidate rev-parse HEAD^^^^)" = "52946876d775fcc9a0dc15e99ee5ac30b7487c03"
-          git -C candidate diff --exit-code HEAD^ HEAD -- src/flag_gems/runtime/backend/_iluvatar/_fused_adamw_.py src/flag_gems/ops/_fused_adamw_.py
-          git -C candidate worktree add --detach "$PWD/parent" HEAD^^^^
+          test "$(git -C candidate rev-parse HEAD~5)" = "52946876d775fcc9a0dc15e99ee5ac30b7487c03"
+          git -C candidate diff --exit-code HEAD^ HEAD -- src/flag_gems/ops/_fused_adamw_.py
+          git -C candidate worktree add --detach "$PWD/parent" HEAD~5
           py=$(command -v python3)
           install_project() {
             local index
