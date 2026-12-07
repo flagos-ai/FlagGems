@@ -4303,6 +4303,24 @@ ops:
   stages:
   - beta: '2.2'
   - stable: '5.3'
+- id: conv_depthwise2d_backward
+  description: |
+    Backward of the depthwise 2D convolution (`_conv_depthwise2d`): returns the
+    input gradient (a per-channel transposed-correlation of the upstream
+    gradient with the depthwise weight) and the weight gradient (a per-channel
+    reduction of the upstream gradient over the input), for groups == C.
+    Exposed as an explicit entry point because this Torch build has no
+    standalone `aten::conv_depthwise2d_backward` schema - ATen derives the
+    depthwise gradients through the generic `convolution_backward` formula.
+  for:
+  - conv_depthwise2d_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: conv_depthwise3d
   description: Applies a 3D depthwise convolution over an input signal composed of
     several input planes.
@@ -7672,6 +7690,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: fmod_backward
+  description: First-order gradient for tensor and scalar fmod with truncation-toward-zero quotient and broadcast reduction.
+  for:
+  - fmod.Tensor
+  - fmod.Scalar
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: fmod_scalar
   description: 'Computes the element-wise remainder of division of input by a scalar
     divisor.
@@ -8704,6 +8734,29 @@ ops:
   - Reduction
   stages:
   - alpha: '5.4'
+- id: foreach_maximum_backward
+  description: |
+    Backward pass of `_foreach_maximum.Scalar` / `_foreach_maximum.ScalarList`:
+    the gradient with respect to each tensor in the list is
+    `where(self == scalar, grad / 2, grad)` with positions below the scalar
+    masked to zero -- the tie position takes half the upstream gradient (the
+    max subgradient) and the mask also overwrites non-finite gradients there.
+    ATen evaluates this on the `ForeachMaximumBackward{0,1}` autograd nodes;
+    this Torch build has no standalone `aten::_foreach_maximum_backward`
+    schema, so the Triton kernel is exposed as an explicit entry point plus a
+    `torch.autograd.Function` bridge (same pattern as `deg2rad_backward`).
+    Only the `.Scalar` / `.ScalarList` overloads carry derivatives; the
+    `.List` overload takes a second tensor list that ATen does not
+    differentiate here.
+  for:
+  - foreach_maximum_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - PointWise
+  stages:
+  - alpha: '5.6'
 - id: foreach_maximum_list
   description: element-wise maximum for each tensor in a list, paired with a second
     tensor list.
@@ -11060,6 +11113,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: hypot_backward
+  description: First-order gradient of hypot using grad times input divided by the result, with broadcast reduction.
+  for:
+  - hypot
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: hypot_out
   description: 'Given the legs of a right triangle, return its hypotenuse.
 
@@ -16178,6 +16242,27 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: nested_view_from_buffer_backward
+  description: |
+    Backward pass for `_nested_view_from_buffer`: restores the flat buffer's gradient
+    from the packed per-component gradients. Each component's gradient chunk is
+    scattered into a zero buffer at its (offset, strides) view; positions not covered
+    by any component stay zero. ATen's own NestedViewFromBufferBackward0 returns a
+    zero-copy view of the upstream gradient storage, so this operator materializes
+    the buffer-shaped gradient instead. Shipped as a package-level helper
+    (`flag_gems._nested_view_from_buffer_backward`): `aten::_nested_view_from_buffer_backward`
+    is not a real ATen schema, so no dispatch-key override is registered; callers
+    invoke the helper directly, as in the autograd-chain test.
+  for:
+  - _nested_view_from_buffer_backward
+  labels:
+  - aten
+  - KernelGen
+  - NoCPU
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6.0'
 - id: nested_view_from_buffer_copy
   description: 'Creates a nested tensor from a flat buffer using component sizes,
     strides,
@@ -20622,6 +20707,22 @@ ops:
   for:
   - sparse_compressed_tensor.comp_plain_value
   - sparse_compressed_tensor.comp_plain_value_size
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
+- id: sparse_compressed_tensor_unsafe
+  description: 'Assembles a sparse compressed (CSR/CSC/BSR/BSC) tensor from its stored
+    components without validating the compressed indices; the payload dtype conversion
+    requested via the dtype argument runs in a Triton kernel before the native
+    assembly.
+
+    '
+  for:
+  - _sparse_compressed_tensor_unsafe
   labels:
   - aten
   - KernelGen
