@@ -53,6 +53,7 @@ from flag_gems.utils.quant_precondition import _alloc_q_and_s, _clamp_f32, _rint
 # fmt: off
 
 RCP_LN2 = 1.4426950408889634
+MASKS_UNUSED_KV_TAIL = True
 _SUPPORTED_HEAD_DIMS = (64, 128, 256)
 _BF16_ONE_PACKED_I32 = 0x3F803F80
 _TWO_STAGE_MAX_SLOTS = 4
@@ -539,11 +540,13 @@ def paged_gqa_decode_split_kv_tle_kernel(
             if PACKED_BF16X2_SCALE:
                 vs0 = (ks0_i32 & (-65536)).to(tl.float32, bitcast=True)
                 vs1 = (ks1_i32 & (-65536)).to(tl.float32, bitcast=True)
+            vs0 = tl.where(start + n16 < end, vs0, 0.0)
             pp0 = (pr0 * vs0[None, :]).to(tl.bfloat16)
             v1 = tl.load(v_base + p1 * V0, cache_modifier=".cg")
             acc_lo = acc_lo * a[:, None] + tl.dot(pp0, ((v0 << c4) >> c4).to(tl.bfloat16))
             acc_hi = acc_hi * a[:, None] + tl.dot(pp0, (v0 >> c4).to(tl.bfloat16))
 
+            vs1 = tl.where(start + 16 + n16 < end, vs1, 0.0)
             pp1 = (pr1 * vs1[None, :]).to(tl.bfloat16)
             acc_lo += tl.dot(pp1, ((v1 << c4) >> c4).to(tl.bfloat16))
             acc_hi += tl.dot(pp1, (v1 >> c4).to(tl.bfloat16))
@@ -573,6 +576,7 @@ def paged_gqa_decode_split_kv_tle_kernel(
             safe = tl.where(nm == -float("inf"), 0.0, nm)
             a, pr0 = tl.exp2(mx - safe), tl.exp2(s0 - safe[:, None])
             den = den * a + tl.sum(pr0, 1)
+            vs0 = tl.where(start + n16 < end, vs0, 0.0)
             pp0 = (pr0 * vs0[None, :]).to(tl.bfloat16)
             acc_lo = acc_lo * a[:, None] + tl.dot(pp0, tl.load(v_lo_base + p0 * V0, cache_modifier=".cg").to(tl.bfloat16))
             acc_hi = acc_hi * a[:, None] + tl.dot(pp0, tl.load(v_hi_base + p0 * V0, cache_modifier=".cg").to(tl.bfloat16))
@@ -592,8 +596,11 @@ def paged_gqa_decode_split_kv_tle_kernel(
             a, pr0 = tl.exp2(mx - safe), tl.exp2(s0 - safe[:, None])
             den = den * a + tl.sum(pr0, 1)
             pp0 = pr0.to(tl.bfloat16)
-            acc_lo = acc_lo * a[:, None] + tl.dot(pp0, tl.load(v_lo_base + p0 * V0, cache_modifier=".cg").to(tl.bfloat16))
-            acc_hi = acc_hi * a[:, None] + tl.dot(pp0, tl.load(v_hi_base + p0 * V0, cache_modifier=".cg").to(tl.bfloat16))
+            valid_value = (start + n16)[:, None] < end
+            value_lo = tl.load(v_lo_base + p0 * V0, mask=valid_value, other=0, cache_modifier=".cg")
+            value_hi = tl.load(v_hi_base + p0 * V0, mask=valid_value, other=0, cache_modifier=".cg")
+            acc_lo = acc_lo * a[:, None] + tl.dot(pp0, value_lo.to(tl.bfloat16))
+            acc_hi = acc_hi * a[:, None] + tl.dot(pp0, value_hi.to(tl.bfloat16))
             mx = nm
 
     if SPLITS == 1:
