@@ -149,7 +149,7 @@ def test_explicit_is_same_size_fullgraph():
             for shape, expected in (((2, 3), True), ((2, 4), False)):
                 output, same = compiled(left, torch.empty(shape))
                 assert same is expected
-                torch.testing.assert_close(output, left + 1 if expected else left - 1)
+                utils.gems_assert_equal(output, left + 1 if expected else left - 1)
         assert set(handlers) == original
     finally:
         torch._dynamo.reset()
