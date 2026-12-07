@@ -73,6 +73,14 @@ else:
 _UNSUPPORTED_ROW_PREFIX = "baseline row is marked unsupported:"
 
 
+# `do_bench` flushes the L2 cache with `cache.zero_()` inside its timing loop.
+# That flush belongs to the harness, not to the op under test, so keep it on
+# the native kernel. Besides `zero_`, the `fill_` overloads have to be
+# excluded as well, because native `zero_` on CUDA is only a forwarder that
+# re-enters the dispatcher through `self.fill_(0)`.
+CACHE_FLUSH_OPS = ("zero_", "fill_scalar_", "fill_tensor_")
+
+
 def get_iter_count(fn):
     if Config.mode not in (consts.BenchMode.OPERATOR, consts.BenchMode.WRAPPER):
         raise ValueError("Unsupport Benchmark Mode.")
@@ -662,7 +670,7 @@ class Benchmark:
             nullcontext()
             if override is not None or self.gems_op
             else flag_gems.use_gems(
-                exclude=[] if self.op_name == "zero_" else ["zero_"]
+                exclude=[op for op in CACHE_FLUSH_OPS if op != self.op_name]
             )
         )
         return op, dispatch, override is not None
