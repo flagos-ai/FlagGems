@@ -5,12 +5,11 @@ import torch
 
 import flag_gems
 
-pytestmark = [
-    pytest.mark.flash_attention_backward,
-    pytest.mark.skipif(
-        flag_gems.vendor_name != "hygon", reason="Hygon native dropout protocol"
-    ),
-]
+from . import accuracy_utils as utils
+
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon", reason="Hygon native dropout protocol"
+)
 
 
 def _backward(*args, **kwargs):
@@ -37,6 +36,7 @@ CASES = [
 ]
 
 
+@pytest.mark.flash_attention_backward
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("batch,length,heads,kv_heads,dropout,causal,sliced", CASES)
 def test_hygon_native_dropout_backward(
@@ -100,11 +100,13 @@ def test_hygon_native_dropout_backward(
         )
     reference = (logits.softmax(-1) * mask / (1 - dropout)) @ repeated_v
     forward_atol = 0.002 if dtype == torch.float16 else 0.012
-    torch.testing.assert_close(actual, reference.detach(), rtol=0.04, atol=forward_atol)
+    utils.gems_assert_close(
+        actual.to(dtype), reference.detach(), dtype, atol=forward_atol
+    )
 
     grad_cpu = torch.randn(batch, length, heads, dim, generator=generator).to(dtype)
     reference.backward(grad_cpu.float().transpose(1, 2))
-    gradients = _backward(
+    backward_args = (
         grad_cpu.to(flag_gems.device),
         q,
         k,
@@ -120,7 +122,23 @@ def test_hygon_native_dropout_backward(
         seed,
         offset,
     )
+    gradients = _backward(*backward_args)
     backward_atol = 0.02 if dtype == torch.float16 else 0.12
+    if (batch, length, heads, kv_heads, dropout, causal, sliced) == (
+        1,
+        64,
+        2,
+        2,
+        0.2,
+        False,
+        False,
+    ):
+        # Both backward paths consume the dropout state from the same native forward.
+        native = torch.ops.aten._flash_attention_backward.default(*backward_args)
+        for actual_grad, ref_grad in zip(gradients, native):
+            utils.gems_assert_close(
+                actual_grad.cpu(), ref_grad.cpu(), dtype, atol=backward_atol
+            )
     for actual_grad, ref_input in zip(gradients, (qr, kr, vr)):
         result = actual_grad.cpu().float()
         assert torch.isfinite(result).all()
@@ -138,6 +156,7 @@ def test_hygon_native_dropout_backward(
         )
 
 
+@pytest.mark.flash_attention_backward
 @pytest.mark.parametrize("guard", ["fp32", "packed", "nonpositive_scale"])
 def test_hygon_dropout_capability_guards(guard):
     dtype = torch.float32 if guard == "fp32" else torch.float16
