@@ -360,6 +360,7 @@ from .native_group_norm import native_group_norm
 from .ne_ import ne_
 from .negative import negative
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
+from .new_full import new_full
 from .new_ones import new_ones
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
@@ -874,6 +875,7 @@ __all__ = [
     "ne_",
     "negative",
     "nested_view_from_jagged_copy",
+    "new_full",
     "new_ones",
     "nonzero",
     "nonzero_numpy",
