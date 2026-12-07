@@ -39,6 +39,8 @@ from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
     stage_deepseek_v4_mega_moe_inputs,
 )
 from flag_gems.fused.swiglu import dswiglu, swiglu
+from flag_gems.fused.top_p_mask import top_p_mask_
+from flag_gems.fused.top_p_sample import top_p_sample
 from flag_gems.fused.weight_norm import weight_norm
 
 __all__ = [
@@ -69,5 +71,7 @@ __all__ = [
     "rwkv_mm_sparsity",
     "stage_deepseek_v4_mega_moe_inputs",
     "swiglu",
+    "top_p_mask_",
+    "top_p_sample",
     "weight_norm",
 ]
