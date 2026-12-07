@@ -58,6 +58,7 @@ from .arctanh_out import arctanh_out
 from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort
+from .as_strided_scatter import as_strided_scatter
 from .asin import asin
 from .asin_ import asin_
 from .atan2_ import atan2_
@@ -548,6 +549,7 @@ __all__ = [
     "argmax",
     "argmin",
     "argsort",
+    "as_strided_scatter",
     "asin",
     "asin_",
     "atan2_",
