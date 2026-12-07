@@ -23435,6 +23435,19 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: to_sparse_backward
+  description: Backward of to_sparse. The forward re-wraps the payload in a sparse layout, so the
+    gradient flows back to the input unchanged.
+  
+  for:
+  - to_sparse
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Sparse
+  stages:
+  - alpha: '5.5'
 - id: to_sparse_semi_structured
   description: Compresses a dense 2D tensor to the CUTLASS semi-structured (2:4 /
     1:2) sparse representation, returning the packed values and metadata.
