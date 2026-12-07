@@ -220,10 +220,9 @@ def _overwrite_rows(
     base = 0 if SHARED else row * IS0
     indices = tl.load(I + base + k * IS1, k < K, other=D).to(tl.int64)
     indices = tl.where(indices < 0, indices + D, indices)
-    touched = (
-        tl.sum(((d[:, None] == indices[None, :]) & (k[None, :] < K)).to(tl.int32), 1)
-        != 0
-    )
+    # A row histogram computes touched destinations in O(K + D), avoiding
+    # the former D-by-K comparison matrix. Integer counts preserve duplicates.
+    touched = tl.histogram(indices.to(tl.int32), BD, mask=k < K) > 0
     g = tl.load(G + row * GS0 + d, d < D, other=0)
     v = tl.load(G + row * GS0 + indices, k < K, other=0)
     tl.store(DX + row * D + d, tl.where(touched, 0, g), d < D)

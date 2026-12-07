@@ -440,3 +440,21 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_backward
+@pytest.mark.parametrize("k", [1, 64, 128])
+def test_scatter_row_histogram_repeated_destinations(k):
+    x = torch.randn((3, 128), device=flag_gems.device, requires_grad=True)
+    src = torch.randn((3, k), device=flag_gems.device, requires_grad=True)
+    idx = torch.zeros((3, k), device=flag_gems.device, dtype=torch.int64)
+    rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
+    rs = utils.to_reference(src.detach().clone()).requires_grad_(True)
+    y = flag_gems.scatter(x, 1, idx, src)
+    ref = torch.scatter(rx, 1, utils.to_reference(idx), rs)
+    g = torch.randn_like(x)
+    actual = torch.autograd.grad(y, (x, src), g)
+    expected = torch.autograd.grad(ref, (rx, rs), utils.to_reference(g))
+    for a, b in zip(actual, expected):
+        utils.gems_assert_equal(a, b)
