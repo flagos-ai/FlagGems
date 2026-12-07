@@ -78,18 +78,11 @@ def _assert_output_abi(result, original, shape, dtype, snapshots):
     _assert_no_input_alias(result, snapshots)
 
 
-def _assert_saved_stat_close(result, reference, input_dtype):
-    # CUDA native saved statistics use FP32 even for Half/BFloat16 inputs.
-    # Their ABI is independent of the reference's device/upcast dtype. Retain
-    # the original input-dtype tolerance without narrowing either value.
-    result = utils.to_cpu(result, reference)
-    torch.testing.assert_close(
-        result,
-        reference,
-        check_dtype=False,
-        rtol=flag_gems.testing.RESOLUTION[input_dtype],
-        atol=1e-4,
-    )
+def _assert_saved_stat_close(result, reference, dtype):
+    # CUDA native saved statistics use FP32 even for Half/BFloat16 inputs;
+    # _assert_output_abi above already pins their dtype. Compare at that
+    # saved-stat dtype without narrowing either value.
+    utils.gems_assert_close(result, reference, dtype, atol=1e-4)
 
 
 @pytest.mark.batch_norm_with_update_functional
@@ -183,8 +176,8 @@ def test_batch_norm_with_update_functional(shape, dtype, affine):
     _assert_no_input_alias(res_reserve, snapshots)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
-    _assert_saved_stat_close(res_save_mean, ref_save_mean, dtype)
-    _assert_saved_stat_close(res_save_invstd, ref_save_invstd, dtype)
+    _assert_saved_stat_close(res_save_mean, ref_save_mean, saved_dtype)
+    _assert_saved_stat_close(res_save_invstd, ref_save_invstd, saved_dtype)
     utils.gems_assert_close(res_running_mean_out, ref_running_mean_out, dtype)
     utils.gems_assert_close(res_running_var_out, ref_running_var_out, dtype)
 
