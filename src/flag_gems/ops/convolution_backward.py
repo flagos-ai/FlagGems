@@ -2658,14 +2658,14 @@ def _convolution_backward_uncached(
                 runtime_device.vendor_name != "ascend"
                 or pack_elements * x.element_size() <= 32 * 1024 * 1024
             )
-            # On BI-V150 the 2D split dot can corrupt dW beyond its first
-            # output channel. Use the direct FP32 reduction for full tiles.
+            # On BI-V150, full output-channel tiles can produce corrupt
+            # FP32 partials before the split reduction is merged.
             if (
                 runtime_device.vendor_name == "iluvatar"
-                and dimensions == 2
+                and dimensions in (1, 2)
                 and not transposed
                 and channels // groups % 32 == 0
-                and x.shape[0] * math.prod(o) >= 16 * 256
+                and x.shape[0] * math.prod(o) > 256
             ):
                 use_dot_weight = False
             if use_dot_weight:
