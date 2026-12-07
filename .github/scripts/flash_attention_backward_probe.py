@@ -133,8 +133,11 @@ def reference(test, config, args):
 
 def local_cases():
     from benchmark import test_flash_attention_backward as bench
+    from benchmark.conftest import BenchConfig
     from tests import test_flash_attention_backward as test
 
+    # Standalone probes run outside the pytest_configure hook.
+    bench.base.Config = BenchConfig()
     torch.set_num_threads(1)
     saved = bench._flash_backward_saved_forward
 
