@@ -385,6 +385,7 @@ from .nansum import nansum, nansum_out
 from .narrow_copy import narrow_copy
 from .native_group_norm import native_group_norm
 from .ne_ import ne_
+from .ne_scalar import ne_scalar
 from .negative import negative
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
 from .new_ones import new_ones
@@ -927,6 +928,7 @@ __all__ = [
     "native_group_norm",
     "native_layer_norm",
     "ne_",
+    "ne_scalar",
     "negative",
     "nested_view_from_jagged_copy",
     "new_ones",
