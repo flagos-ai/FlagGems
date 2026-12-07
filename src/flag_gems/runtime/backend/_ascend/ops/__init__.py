@@ -322,6 +322,7 @@ from .log_softmax import log_softmax, log_softmax_backward, log_softmax_out
 from .log_softmax_backward_data import log_softmax_backward_data
 from .logaddexp2 import logaddexp2
 from .logaddexp2_out import logaddexp2_out
+from .logaddexp_out import logaddexp_out
 from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
 from .logit_ import logit_
@@ -821,6 +822,7 @@ __all__ = [
     "log_softmax_out",
     "logaddexp2",
     "logaddexp2_out",
+    "logaddexp_out",
     "logical_not",
     "logical_not_",
     "logical_xor_",
