@@ -389,6 +389,7 @@ from .native_group_norm import native_group_norm
 from .ne_ import ne_
 from .ne_scalar import ne_scalar
 from .negative import negative
+from .negative_ import negative_
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
 from .new_ones import new_ones
 from .nll_loss2d import nll_loss2d
@@ -934,6 +935,7 @@ __all__ = [
     "ne_",
     "ne_scalar",
     "negative",
+    "negative_",
     "nested_view_from_jagged_copy",
     "new_ones",
     "nll_loss2d",
