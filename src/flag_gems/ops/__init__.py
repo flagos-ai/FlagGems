@@ -1775,6 +1775,7 @@ from flag_gems.ops.to import to_copy
 from flag_gems.ops.to_dense_backward import to_dense_backward
 from flag_gems.ops.to_sparse_semi_structured import to_sparse_semi_structured
 from flag_gems.ops.topk import topk
+from flag_gems.ops.topk_backward import topk_backward
 from flag_gems.ops.topk_w8a16_fp8 import topk_w8a16_fp8
 from flag_gems.ops.trace import trace
 from flag_gems.ops.trace_backward import trace_backward
@@ -3602,6 +3603,7 @@ __all__ = [
     "to_dense_backward",
     "to_sparse_semi_structured",
     "topk",
+    "topk_backward",
     "topk_w8a16_fp8",
     "trace",
     "trace_backward",
