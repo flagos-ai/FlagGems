@@ -401,6 +401,7 @@ from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .round_out import round_out
+from .row_indices_copy_out import row_indices_copy_out
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add, scatter_add_
@@ -917,6 +918,7 @@ __all__ = [
     "rnn_tanh",
     "rnn_tanh_data",
     "round_out",
+    "row_indices_copy_out",
     "rrelu_with_noise",
     "rrelu_with_noise_",
     "scaled_dot_product_attention",
