@@ -935,6 +935,10 @@ from .sinc import sinc, sinc_, special_sinc
 from .sinh import sinh, sinh_  # noqa: F401
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
+from .slow_conv_dilated2d import (  # noqa: F401
+    slow_conv_dilated2d,
+    slow_conv_dilated2d_out,
+)
 from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_loss_out
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out
 from .soft_margin_loss_backward import soft_margin_loss_backward
@@ -2120,6 +2124,8 @@ __all__ = [
     "sinc_",
     "slice_backward",
     "slice_scatter",
+    "slow_conv_dilated2d",
+    "slow_conv_dilated2d_out",
     "smooth_l1_loss",
     "smooth_l1_loss_backward",
     "smooth_l1_loss_out",
