@@ -6669,7 +6669,10 @@ ops:
   description: >-
     Backward of the onesided complex-to-real inverse FFT (aten::_fft_c2r, used
     by torch.fft.irfft), computed as the onesided rfft of grad_output with the
-    interior bins doubled.
+    interior bins doubled. Exposed as an explicit entry point
+    (flag_gems.fft_c2r_backward); this Torch build has no standalone
+    aten::fft_c2r_backward schema, so torch.fft.irfft keeps ATen's manual
+    backward.
   for:
   - fft_c2r_backward
   labels:

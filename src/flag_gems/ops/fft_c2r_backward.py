@@ -217,7 +217,7 @@ def fft_c2r_backward(grad_output, dim, normalization):
         dim: int or 0-d / 1-element tensor, the transformed axis
             (resolved like ATen: negative indices wrap).
         normalization: int or 0-d tensor, ATen normalization code
-            (0=backward, 1=forward, 2=ortho).
+            (0=backward, 1=ortho, 2=forward).
 
     Returns:
         complex tensor of shape ``grad_output.shape`` with the transformed
