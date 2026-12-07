@@ -7,7 +7,12 @@ import pytest
 import torch
 
 import flag_gems
-from benchmark.test_bmm_w8a8 import make_channel_int8_bmm_inputs
+from benchmark.test_bmm_w8a8 import (
+    is_hopper_channel_fp8_bmm,
+    make_channel_fp8_bmm_inputs,
+    make_channel_int8_bmm_inputs,
+    native_channel_fp8_bmm,
+)
 
 from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 
@@ -465,8 +470,7 @@ def test_channel_int8_bmm_input_contract(invalid_input):
 
 
 requires_hopper_fp8_bmm = pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia"
-    or not flag_gems.bmm_w8a8.__module__.endswith("hopper.ops.bmm_w8a8"),
+    not is_hopper_channel_fp8_bmm(),
     reason="requires registered Hopper channel-wise FP8 bmm_w8a8 backend",
 )
 
@@ -474,7 +478,7 @@ requires_hopper_fp8_bmm = pytest.mark.skipif(
 @pytest.mark.bmm_w8a8
 @requires_hopper_fp8_bmm
 @pytest.mark.parametrize(
-    "batch,m,n,k",
+    "shape",
     [
         (1, 1, 64, 4096),
         (2, 33, 65, 129),
@@ -495,14 +499,13 @@ requires_hopper_fp8_bmm = pytest.mark.skipif(
         (torch.float8_e5m2, torch.float8_e5m2),
     ],
 )
-def test_bmm_w8a8_fp8_channel(
-    batch, m, n, k, use_out, scale_rank, act_dtype, weight_dtype
-):
+def test_bmm_w8a8_fp8_channel(shape, use_out, scale_rank, act_dtype, weight_dtype):
     torch.manual_seed(0)
+    batch, m, n, k = shape
     device = flag_gems.device
-    activation = torch.randn(batch, m, k, device=device).to(act_dtype)
-    weight = torch.randn(batch, n, k, device=device).to(weight_dtype).transpose(1, 2)
-    # Exercise column/row-major weights and strided 2D/3D channel scales.
+    activation, weight, _, _ = make_channel_fp8_bmm_inputs(
+        shape, device, act_dtype, weight_dtype
+    )
     if use_out:
         weight = weight.contiguous()
     row_scale_3d = torch.rand(batch, 2 * m, 1, device=device)[:, ::2]
@@ -516,12 +519,7 @@ def test_bmm_w8a8_fp8_channel(
         else None
     )
     actual = flag_gems.bmm_w8a8(
-        activation,
-        weight,
-        row_scale,
-        col_scale,
-        out_dtype=out_dtype,
-        out=out,
+        activation, weight, row_scale, col_scale, out_dtype=out_dtype, out=out
     )
     ref = (
         torch.bmm(activation.cpu().float(), weight.cpu().float())
@@ -536,7 +534,7 @@ def test_bmm_w8a8_fp8_channel(
 @pytest.mark.bmm_w8a8
 @requires_hopper_fp8_bmm
 @pytest.mark.parametrize(
-    "batch,m,n,k",
+    "shape",
     [
         (1, 1024, 1024, 1024),
         (1, 1028, 1024, 1024),
@@ -548,45 +546,18 @@ def test_bmm_w8a8_fp8_channel(
         (2, 2049, 2112, 512),
     ],
 )
-def test_bmm_w8a8_fp8_channel_cooperative(batch, m, n, k):
+def test_bmm_w8a8_fp8_channel_cooperative(shape):
     torch.manual_seed(0)
-    device = flag_gems.device
-    activation = torch.randn(batch, m, k, device=device).to(torch.float8_e4m3fn)
-    weight = (
-        torch.randn(batch, n, k, device=device).to(torch.float8_e4m3fn).transpose(1, 2)
-    )
-    row_scale = torch.rand(batch, m, 1, device=device)
-    col_scale = torch.rand(batch, 1, n, device=device)
-    actual = flag_gems.bmm_w8a8(
-        activation,
-        weight,
-        row_scale,
-        col_scale,
-        out_dtype=torch.bfloat16,
-    )
-    # Clone scale slices to preserve 16-byte alignment for cuBLASLt when M % 4 != 0.
-    ref = torch.stack(
-        [
-            torch._scaled_mm(
-                activation[idx],
-                weight[idx],
-                row_scale[idx].clone(),
-                col_scale[idx].clone(),
-                out_dtype=torch.bfloat16,
-            )
-            for idx in range(batch)
-        ]
-    )
-    gems_assert_close(actual, to_reference(ref), torch.bfloat16, reduce_dim=k)
+    inputs = make_channel_fp8_bmm_inputs(shape, flag_gems.device)
+    actual = flag_gems.bmm_w8a8(*inputs, out_dtype=torch.bfloat16)
+    ref = native_channel_fp8_bmm(*inputs)
+    gems_assert_close(actual, to_reference(ref), torch.bfloat16, reduce_dim=shape[3])
 
 
 @pytest.mark.bmm_w8a8
 @requires_hopper_fp8_bmm
 @pytest.mark.parametrize("other_dtype", [torch.int8, torch.float32])
 def test_bmm_w8a8_fp8_rejects_mixed_non_fp8(other_dtype):
-    a = torch.zeros((1, 2, 32), device=flag_gems.device, dtype=torch.float8_e4m3fn)
-    b = torch.zeros((1, 32, 16), device=flag_gems.device, dtype=other_dtype)
-    sa = torch.ones((1, 2), device=flag_gems.device)
-    sb = torch.ones((1, 16), device=flag_gems.device)
+    a, b, sa, sb = make_channel_fp8_bmm_inputs((1, 2, 16, 32), flag_gems.device)
     with pytest.raises(TypeError, match="FP8"):
-        flag_gems.bmm_w8a8(a, b, sa, sb)
+        flag_gems.bmm_w8a8(a, b.to(other_dtype), sa, sb)

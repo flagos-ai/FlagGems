@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 import torch
-import yaml
 
 import flag_gems
 
@@ -77,15 +76,95 @@ def channel_int8_bmm(
     return flag_gems.bmm_w8a8(activation, weight, activation_scale, weight_scale)
 
 
+# Ten most frequent channel-wise FP8 trace shapes (FlagOSTune f4f65a7d).
+FP8_CORE_SHAPES = [
+    (1, 16384, 1024, 4096),
+    (1, 496, 1024, 4096),
+    (1, 512, 1024, 4096),
+    (1, 1, 1024, 4096),
+    (1, 104, 1024, 4096),
+    (1, 112, 1024, 4096),
+    (1, 120, 1024, 4096),
+    (1, 128, 1024, 4096),
+    (1, 136, 1024, 4096),
+    (1, 144, 1024, 4096),
+]
+
+
+def is_hopper_channel_fp8_bmm() -> bool:
+    return (
+        flag_gems.vendor_name == "nvidia"
+        and "bmm_w8a8" in vars(flag_gems)
+        and flag_gems.bmm_w8a8.__module__.endswith("hopper.ops.bmm_w8a8")
+    )
+
+
+def make_channel_fp8_bmm_inputs(
+    shape: tuple[int, int, int, int],
+    device: str,
+    act_dtype: torch.dtype = torch.float8_e4m3fn,
+    weight_dtype: torch.dtype | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    batch, rows, cols, reduction = shape
+    weight_dtype = act_dtype if weight_dtype is None else weight_dtype
+    activation = torch.randn(batch, rows, reduction, device=device).to(act_dtype)
+    weight = (
+        torch.randn(batch, cols, reduction, device=device)
+        .to(weight_dtype)
+        .transpose(1, 2)
+    )
+    return (
+        activation,
+        weight,
+        torch.rand(batch, rows, 1, device=device),
+        torch.rand(batch, 1, cols, device=device),
+    )
+
+
+def native_channel_fp8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    row_scale: torch.Tensor,
+    col_scale: torch.Tensor,
+) -> torch.Tensor:
+    # Clone unaligned scale slices when B > 1 and M % 4 != 0 for cuBLASLt 16B alignment.
+    clone_scales = activation.shape[0] > 1 and activation.shape[1] % 4 != 0
+    parts = [
+        torch._scaled_mm(
+            activation[idx],
+            weight[idx],
+            row_scale[idx].clone() if clone_scales else row_scale[idx],
+            col_scale[idx].clone() if clone_scales else col_scale[idx],
+            out_dtype=torch.bfloat16,
+        )
+        for idx in range(activation.shape[0])
+    ]
+    return parts[0].unsqueeze(0) if len(parts) == 1 else torch.stack(parts)
+
+
 class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
-    """Time BMM on prepared INT8 and BF16 inputs with the shared timer."""
+    """Time channel-wise W8A8 BMM (INT8 or Hopper FP8) with the shared timer."""
 
     RECORD_PARALLEL_RESULTS = True
     DEFAULT_SHAPE_DESC = "B, M, N, K"
     DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
 
+    def set_shapes(self, shape_file_path=None):
+        super().set_shapes(shape_file_path)
+        if (
+            self.dtypes
+            and self.dtypes[0].is_floating_point
+            and shape_file_path
+            and Path(shape_file_path).resolve()
+            == Path(self.DEFAULT_SHAPE_FILES).resolve()
+        ):
+            self.shapes = list(FP8_CORE_SHAPES)
+
     def get_input_iter(self, dtype):
         for shape in self.shapes:
+            if dtype.is_floating_point:
+                yield make_channel_fp8_bmm_inputs(shape, self.device, dtype)
+                continue
             activation, weight, activation_scale, weight_scale = (
                 make_channel_int8_bmm_inputs(shape, self.device, dtype)
             )
@@ -106,87 +185,8 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
             )
 
     def should_forward_parallel_dtype(self, dtype_name):
-        # Workers select their INT8 default without extending the shared CLI choices.
+        # Workers select their backend default without extending shared CLI choices.
         return False
-
-
-def is_hopper_channel_fp8_bmm() -> bool:
-    return (
-        flag_gems.vendor_name == "nvidia"
-        and "bmm_w8a8" in vars(flag_gems)
-        and flag_gems.bmm_w8a8.__module__.endswith("hopper.ops.bmm_w8a8")
-    )
-
-
-def native_channel_fp8_bmm(
-    activation: torch.Tensor,
-    weight: torch.Tensor,
-    row_scale: torch.Tensor,
-    col_scale: torch.Tensor,
-) -> torch.Tensor:
-    parts = [
-        torch._scaled_mm(
-            activation[idx],
-            weight[idx],
-            row_scale[idx],
-            col_scale[idx],
-            out_dtype=torch.bfloat16,
-        )
-        for idx in range(activation.shape[0])
-    ]
-    return parts[0].unsqueeze(0) if len(parts) == 1 else torch.stack(parts)
-
-
-def gems_channel_fp8_bmm(
-    activation: torch.Tensor,
-    weight: torch.Tensor,
-    row_scale: torch.Tensor,
-    col_scale: torch.Tensor,
-) -> torch.Tensor:
-    return flag_gems.bmm_w8a8(activation, weight, row_scale, col_scale)
-
-
-class ChannelFp8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
-    """Time channel-wise FP8 BMM against per-batch torch._scaled_mm on Hopper."""
-
-    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
-    DEFAULT_SHAPE_DESC = "B, M, N, K"
-    RECORD_PARALLEL_RESULTS = True
-    SHAPE_COST_OP_NAME = "bmm"
-
-    def set_shapes(self, shape_file_path=None):
-        super().set_shapes(shape_file_path)
-        if not shape_file_path:
-            return
-        path = Path(shape_file_path)
-        # Keep core_shapes.yaml's bmm_w8a8 INT8 entries untouched for INT8 vendors
-        # while honoring explicit user --shape_file overrides.
-        if path.resolve() != Path(self.DEFAULT_SHAPE_FILES).resolve():
-            return
-        with path.open("r", encoding="utf-8") as handle:
-            yaml_config = yaml.safe_load(handle) or {}
-        entry = yaml_config.get(type(self).__name__)
-        if entry:
-            self.shapes = [tuple(shape) for shape in entry.get("shapes", self.shapes)]
-            self.shape_desc = entry.get("shape_desc", self.shape_desc)
-
-    def should_forward_parallel_dtype(self, dtype_name):
-        # Workers use FP8 directly, which is outside the shared CLI dtype choices.
-        return False
-
-    def get_input_iter(self, dtype):
-        for batch, rows, cols, reduction in self.shapes:
-            activation = torch.randn(batch, rows, reduction, device=self.device).to(
-                dtype
-            )
-            weight = (
-                torch.randn(batch, cols, reduction, device=self.device)
-                .to(dtype)
-                .transpose(1, 2)
-            )
-            row_scale = torch.rand(batch, rows, 1, device=self.device)
-            col_scale = torch.rand(batch, 1, cols, device=self.device)
-            yield activation, weight, row_scale, col_scale
 
 
 @pytest.mark.bmm_w8a8
@@ -205,20 +205,18 @@ class ChannelFp8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
     reason="backend does not export channel-wise W8A8 BMM",
 )
 def test_perf_bmm_w8a8(baseline):
-    if baseline == "native_fp8":
-        bench = ChannelFp8BmmBenchmark(
-            op_name="bmm_w8a8",
-            torch_op=native_channel_fp8_bmm,
-            dtypes=[torch.float8_e4m3fn],
-        )
-        bench.set_gems(gems_channel_fp8_bmm)
-        bench.run()
-        return
-    torch_op = native_int8_bmm if baseline == "native_int8" else bf16_bmm
-    bench = ChannelInt8BmmBenchmark(
-        op_name="bmm_w8a8", torch_op=torch_op, dtypes=[torch.int8]
+    is_fp8 = baseline == "native_fp8"
+    torch_op = (
+        native_channel_fp8_bmm
+        if is_fp8
+        else (native_int8_bmm if baseline == "native_int8" else bf16_bmm)
     )
-    bench.set_gems(channel_int8_bmm)
+    bench = ChannelInt8BmmBenchmark(
+        op_name="bmm_w8a8",
+        torch_op=torch_op,
+        dtypes=[torch.float8_e4m3fn if is_fp8 else torch.int8],
+    )
+    bench.set_gems(flag_gems.bmm_w8a8 if is_fp8 else channel_int8_bmm)
     bench.run()
 
 
