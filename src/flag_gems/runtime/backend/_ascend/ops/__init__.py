@@ -100,6 +100,7 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
 from .cosh_ import cosh_
+from .cosh_out import cosh_out
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
 from .cross import cross
@@ -582,6 +583,7 @@ __all__ = [
     "copy",
     "copy_",
     "cosh_",
+    "cosh_out",
     "cosine_embedding_loss",
     "count_nonzero",
     "cross",
