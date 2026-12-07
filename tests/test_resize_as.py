@@ -6,6 +6,19 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+
+def _rand_input(shape, dtype):
+    if dtype in utils.BYTE_DTYPES:
+        return torch.randint(0, 100, shape, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+    if dtype in utils.FP8_DTYPES:
+        return torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(
+            dtype
+        )
+    return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+
 # Same-numel shape pairs that are NOT broadcast-compatible. These exercise the
 # reshape (rather than broadcast) path of resize_as.
 if cfg.QUICK_MODE:
@@ -26,7 +39,9 @@ else:
 
 @pytest.mark.resize_as
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
+)
 def test_resize_as(shape, dtype):
     # resize_as requires same number of elements
     # Create target shape with same number of elements but different shape
@@ -42,22 +57,23 @@ def test_resize_as(shape, dtype):
     for target_shape in target_shapes:
         if target_shape == shape:
             continue
-        inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-        template = torch.randn(target_shape, dtype=dtype, device=flag_gems.device)
+        inp = _rand_input(shape, dtype)
+        template = _rand_input(target_shape, dtype)
 
         ref_inp = utils.to_reference(inp)
         ref_template = utils.to_reference(template)
 
         ref_out = ref_inp.resize_as(ref_template)
-        with flag_gems.use_gems():
-            res_out = inp.resize_as(template)
+        res_out = flag_gems.resize_as(inp, template)
 
         utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.resize_as_
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
+)
 def test_resize_as_(shape, dtype):
     numel = 1
     for s in shape:
@@ -70,15 +86,14 @@ def test_resize_as_(shape, dtype):
     for target_shape in target_shapes:
         if target_shape == shape:
             continue
-        inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-        template = torch.randn(target_shape, dtype=dtype, device=flag_gems.device)
+        inp = _rand_input(shape, dtype)
+        template = _rand_input(target_shape, dtype)
 
         ref_inp = utils.to_reference(inp.clone())
         ref_template = utils.to_reference(template)
 
         ref_inp.resize_as_(ref_template)
-        with flag_gems.use_gems():
-            inp.resize_as_(template)
+        flag_gems.resize_as_(inp, template)
 
         utils.gems_assert_equal(inp, ref_inp)
 
@@ -87,9 +102,8 @@ def test_resize_as_(shape, dtype):
 def test_resize_as_mismatched_numel():
     inp = torch.randn(3, 4, device=flag_gems.device)
     template = torch.randn(5, 5, device=flag_gems.device)
-    with flag_gems.use_gems():
-        with pytest.raises(RuntimeError):
-            inp.resize_as(template)
+    with pytest.raises(RuntimeError):
+        flag_gems.resize_as(inp, template)
 
 
 @pytest.mark.resize_as
@@ -103,8 +117,7 @@ def test_resize_as_non_broadcastable(src_shape, tgt_shape, dtype):
     ref_template = utils.to_reference(template)
 
     ref_out = ref_inp.resize_as(ref_template)
-    with flag_gems.use_gems():
-        res_out = inp.resize_as(template)
+    res_out = flag_gems.resize_as(inp, template)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -120,8 +133,7 @@ def test_resize_as__non_broadcastable(src_shape, tgt_shape, dtype):
     ref_template = utils.to_reference(template)
 
     ref_inp.resize_as_(ref_template)
-    with flag_gems.use_gems():
-        inp.resize_as_(template)
+    flag_gems.resize_as_(inp, template)
 
     utils.gems_assert_equal(inp, ref_inp)
 
@@ -136,8 +148,7 @@ def test_resize_as_empty():
     ref_template = utils.to_reference(template)
 
     ref_out = ref_inp.resize_as(ref_template)
-    with flag_gems.use_gems():
-        res_out = inp.resize_as(template)
+    res_out = flag_gems.resize_as(inp, template)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -155,8 +166,7 @@ def test_resize_as_non_contiguous(dtype):
     ref_template = utils.to_reference(template)
 
     ref_out = ref_inp.resize_as(ref_template)
-    with flag_gems.use_gems():
-        res_out = inp.resize_as(template)
+    res_out = flag_gems.resize_as(inp, template)
 
     utils.gems_assert_equal(res_out, ref_out)
     assert not inp.is_contiguous(), "input must remain non-contiguous"
@@ -176,8 +186,7 @@ def test_resize_as_non_contiguous_template(dtype):
     ref_template = utils.to_reference(template)
 
     ref_out = ref_inp.resize_as(ref_template)
-    with flag_gems.use_gems():
-        res_out = inp.resize_as(template)
+    res_out = flag_gems.resize_as(inp, template)
 
     utils.gems_assert_equal(res_out, ref_out)
     assert not template.is_contiguous(), "template must remain non-contiguous"

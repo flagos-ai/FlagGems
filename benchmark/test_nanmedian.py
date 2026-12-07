@@ -19,11 +19,6 @@ import flag_gems
 
 from . import base, consts
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason="Issue #4253: nanmedian accuracy failure on Kunlunxin",
-)
-
 ASCEND_UNSUPPORTED_REFERENCE_DTYPES = (torch.bfloat16, torch.float64)
 
 
@@ -85,6 +80,10 @@ def _dim_values_input_fn(shape, dtype, device):
         yield inp, {"dim": -1, "out": (out_values, out_indices)}
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.nanmedian
 def test_nanmedian():
     bench = base.GenericBenchmark(
@@ -97,6 +96,10 @@ def test_nanmedian():
     bench.run()
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.nanmedian_out
 def test_nanmedian_out():
     bench = base.GenericBenchmark(
@@ -109,6 +112,10 @@ def test_nanmedian_out():
     bench.run()
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.nanmedian_dim
 def test_nanmedian_dim():
     bench = base.GenericBenchmark(
@@ -121,7 +128,17 @@ def test_nanmedian_dim():
     bench.run()
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.nanmedian_dim_values
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    # The native path transfers work to CPU, so this is not a device-to-device
+    # comparison and the reported speedup would be misleading.
+    reason="Ascend native nanmedian.dim_values falls back to CPU",
+)
 def test_nanmedian_dim_values():
     bench = base.GenericBenchmark(
         input_fn=_dim_values_input_fn,

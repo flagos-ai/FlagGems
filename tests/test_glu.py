@@ -24,10 +24,11 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_glu(shape, dtype):
-    if flag_gems.vendor_name == "tsingmicro":
-        res_inp = torch.randn(shape, dtype=dtype, device="cpu")
-    else:
-        res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    # if flag_gems.vendor_name == "tsingmicro":
+    #     res_inp = torch.randn(shape, dtype=dtype, device="cpu")
+    # else:
+    #     res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(res_inp, True)
 
     for dim in range(len(shape)):
@@ -35,8 +36,7 @@ def test_glu(shape, dtype):
             continue
 
         ref_out = torch.nn.functional.glu(ref_inp, dim=dim)
-        with flag_gems.use_gems():
-            res_out = torch.nn.functional.glu(res_inp, dim=dim)
+        res_out = flag_gems.glu(res_inp, dim=dim)
         utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -56,7 +56,6 @@ def test_glu_backward(shape, dtype):
         ref_out = utils.to_reference(res_out, True)
 
         ref_in_grad = torch.ops.aten.glu_backward(ref_out, ref_inp, dim=dim)
-        with flag_gems.use_gems():
-            res_in_grad = torch.ops.aten.glu_backward(res_out, res_inp, dim=dim)
+        res_in_grad = flag_gems.glu_backward(res_out, res_inp, dim=dim)
 
         utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)

@@ -15,14 +15,28 @@
 import pytest
 import torch
 
-from flag_gems.fused.stage_deepseek_v4_mega_moe_inputs import (
-    stage_deepseek_v4_mega_moe_inputs,
-)
+import flag_gems
+from flag_gems import stage_deepseek_v4_mega_moe_inputs
 
 from . import base
 
+fp8_is_supported = flag_gems.runtime.device.support_fp8
+
+FP8_DTYPES = [torch.float8_e4m3fn] if fp8_is_supported else []
+
+pytestmark = pytest.mark.skipif(
+    not FP8_DTYPES,
+    reason="kunlunxin does not support FP8 (no FP8 hardware)",
+)
+
 
 def _supports_fp8e4nv():
+    if flag_gems.vendor_name == "enflame":
+        # Enflame GCU reports a non-Hopper capability from
+        # torch.cuda.get_device_capability (major 4), but the backend does compute
+        # fp8e4m3 (torch.float8_e4m3fn), so the NVIDIA-only SM90 gate must not hide
+        # the fp8e4nv path here. Other vendors keep the original capability check.
+        return True
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability()

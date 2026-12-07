@@ -169,44 +169,53 @@ def generate_index_put_kernel(
     code.writeline("):")
 
     with code.indent():
-        code.writeline("pid0 = tl.program_id(axis=0)")
+        # grid.x is capped at 65535, so a single program walks several dim0
+        # tiles when M / BLOCK_SIZE0 exceeds that. Mirrors the pid1 loop below.
+        code.writeline("num_pid0 = tl.num_programs(0)")
+        code.writeline("num_blocks_m = (M + BLOCK_SIZE0 - 1) // BLOCK_SIZE0")
         code.writeline(
-            "offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)[:, None]"
+            "for pid0 in tl.range(tl.program_id(0), num_blocks_m, num_pid0):"
         )
-        code.newline()
-        code.writeline("cur_idx = offset0")
-        for i in range(index_rank - 1, -1, -1):
-            code.writeline(f"indices_idx{i} = cur_idx % indices0_shape{i}")
-            code.writeline(f"cur_idx = cur_idx // indices0_shape{i}")
-        code.newline()
-        code.writeline("mask0 = offset0 < M")
-        for i in range(indices_len):
-            comp = [f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)]
+        with code.indent():
             code.writeline(
-                f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+                "offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)[:, None]"
             )
-        code.newline()
-        index_mask = [
-            f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
-            for i in range(indices_len)
-        ]
-        code.writeline(f"index_mask = {' & '.join(index_mask)}")
-        code.newline()
-        if inp_rank == indices_len:
-            code.writeline("pid1 = tl.program_id(axis=1)")
-            code.writeline("offset1 = pid1 * 1 + tl.arange(0, 1)[None, :]")
-            _gen_kernel_inner_body(inp_rank, indices_len, index_rank, code)
-        else:
-            code.writeline("num_pid1 = tl.num_programs(1)")
-            code.writeline("num_blocks_n = (N + BLOCK_SIZE1 - 1) // BLOCK_SIZE1")
-            code.writeline(
-                "for pid1 in tl.range(tl.program_id(1), num_blocks_n, num_pid1):"
-            )
-            with code.indent():
+            code.newline()
+            code.writeline("cur_idx = offset0")
+            for i in range(index_rank - 1, -1, -1):
+                code.writeline(f"indices_idx{i} = cur_idx % indices0_shape{i}")
+                code.writeline(f"cur_idx = cur_idx // indices0_shape{i}")
+            code.newline()
+            code.writeline("mask0 = offset0 < M")
+            for i in range(indices_len):
+                comp = [
+                    f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)
+                ]
                 code.writeline(
-                    "offset1 = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]"
+                    f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
                 )
+            code.newline()
+            index_mask = [
+                f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
+                for i in range(indices_len)
+            ]
+            code.writeline(f"index_mask = {' & '.join(index_mask)}")
+            code.newline()
+            if inp_rank == indices_len:
+                code.writeline("pid1 = tl.program_id(axis=1)")
+                code.writeline("offset1 = pid1 * 1 + tl.arange(0, 1)[None, :]")
                 _gen_kernel_inner_body(inp_rank, indices_len, index_rank, code)
+            else:
+                code.writeline("num_pid1 = tl.num_programs(1)")
+                code.writeline("num_blocks_n = (N + BLOCK_SIZE1 - 1) // BLOCK_SIZE1")
+                code.writeline(
+                    "for pid1 in tl.range(tl.program_id(1), num_blocks_n, num_pid1):"
+                )
+                with code.indent():
+                    code.writeline(
+                        "offset1 = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]"
+                    )
+                    _gen_kernel_inner_body(inp_rank, indices_len, index_rank, code)
 
     code.newline()
     code.newline()
@@ -245,7 +254,7 @@ def generate_index_put_wrapper(
             code.writeline(")")
             code.writeline("return (")
             with code.indent():
-                code.writeline("triton.cdiv(M, block_size0),")
+                code.writeline("min(triton.cdiv(M, block_size0), 65535),")
                 if inp_rank != indices_len:
                     code.writeline("min(triton.cdiv(N, block_size1), 255),")
                 else:
@@ -343,142 +352,15 @@ _index_put_func = IndexPutFunction()
 
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ENFLAME INDEX_PUT")
-
-    indices = list(indices)
-    if len(indices) == 1 and indices[0].dtype == torch.bool:
-        mask = indices[0]
-
-        if mask.device != inp.device:
-            mask = mask.to(inp.device)
-
-        indices = list(torch.where(mask))
-
-        K = indices[0].numel()
-        target_shape = (K,) + inp.shape[len(indices) :]
-
-        if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
-        elif values.numel() == K:
-            values = values.reshape((K,)).expand(target_shape)
-
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
-
-    target_shape = get_max_rank_shape(indices)
-    broadcast_indices(indices, target_shape)
-
-    tensor_dims = [i for i, idx in enumerate(indices) if idx is not None]
-    none_dims = [i for i, idx in enumerate(indices) if idx is None]
-    remaining_dims = list(range(len(indices), inp.ndim))
-
-    # Permutation that brings tensor-indexed dims to the front, as the kernel
-    # always maps tensor_indices[i] to input dim i.
-    perm = tensor_dims + none_dims + remaining_dims
-    need_permute = perm != list(range(len(perm)))
-
-    # target_shape (kernel order): [index_broadcast, none_dim_sizes, remaining_dims]
-    for d in none_dims:
-        target_shape.append(inp.shape[d])
-    for d in remaining_dims:
-        target_shape.append(inp.shape[d])
-
-    tensor_indices = [indices[d] for d in tensor_dims]
-    if not tensor_indices:
-        raise ValueError("At least one non-None index tensor is required")
-
-    tensor_indices = [
-        idx.to(torch.int32) if idx.dtype == torch.int64 else idx
-        for idx in tensor_indices
-    ]
-
-    if values.device != inp.device:
-        values = values.to(inp.device)
-    if need_permute and values.ndim == len(perm):
-        values = values.permute(perm)
-    values = torch.broadcast_to(values, target_shape)
-
+    # Delegate to the in-place impl which correctly handles None/tensor
+    # interleaved indices (values natural dim order vs kernel order).
     out = inp.clone()
-    if need_permute:
-        _index_put_func(out.permute(perm), tensor_indices, values, accumulate)
-    else:
-        _index_put_func(out, tensor_indices, values, accumulate)
-    return out
+    return _index_put_impl_(out, indices, values, accumulate=accumulate)
 
 
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ENFLAME INDEX_PUT_")
-
-    indices = list(indices)
-    if len(indices) == 1 and indices[0].dtype == torch.bool:
-        mask = indices[0]
-
-        if mask.device != inp.device:
-            mask = mask.to(inp.device)
-
-        indices = list(torch.where(mask))
-
-        K = indices[0].numel()
-        target_shape = (K,) + inp.shape[len(indices) :]
-
-        if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
-        elif values.numel() == K:
-            values = values.reshape((K,)).expand(target_shape)
-
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
-
-    target_shape = get_max_rank_shape(indices)
-    broadcast_indices(indices, target_shape)
-
-    tensor_dims = [i for i, idx in enumerate(indices) if idx is not None]
-    none_dims = [i for i, idx in enumerate(indices) if idx is None]
-    remaining_dims = list(range(len(indices), inp.ndim))
-
-    perm = tensor_dims + none_dims + remaining_dims
-    need_permute = perm != list(range(len(perm)))
-
-    for d in none_dims:
-        target_shape.append(inp.shape[d])
-    for d in remaining_dims:
-        target_shape.append(inp.shape[d])
-
-    tensor_indices = [indices[d] for d in tensor_dims]
-    if not tensor_indices:
-        raise ValueError("At least one non-None index tensor is required")
-
-    tensor_indices = [
-        idx.to(torch.int32) if idx.dtype == torch.int64 else idx
-        for idx in tensor_indices
-    ]
-
-    if values.device != inp.device:
-        values = values.to(inp.device)
-    if need_permute and values.ndim == len(perm):
-        values = values.permute(perm)
-    values = torch.broadcast_to(values, target_shape)
-
-    if need_permute:
-        _index_put_func(inp.permute(perm), tensor_indices, values, accumulate)
-    else:
-        _index_put_func(inp, tensor_indices, values, accumulate)
-    return inp
+    return _index_put_impl_(inp, indices, values, accumulate=accumulate)
 
 
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):

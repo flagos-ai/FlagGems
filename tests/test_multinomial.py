@@ -46,8 +46,7 @@ def test_multinomial_with_replacement(shape, dtype, n_samples):
 
     if shape[-1] == 1:
         dist = torch.rand(size=shape, dtype=dtype, device=flag_gems.device)
-        with flag_gems.use_gems():
-            res_out = torch.multinomial(dist, n_samples, True)
+        res_out = flag_gems.multinomial(dist, n_samples, True)
         assert torch.all(res_out == 0)
     else:
         # Mask p% off of the categories and test the sampling results fall in the rest
@@ -57,8 +56,7 @@ def test_multinomial_with_replacement(shape, dtype, n_samples):
             # Make sure there's at least one non-zero probability
             dist[..., -1] = 0.5
 
-            with flag_gems.use_gems():
-                res_out = torch.multinomial(dist, n_samples, True)
+            res_out = flag_gems.multinomial(dist, n_samples, True)
 
             res_dist = torch.gather(dist, -1, res_out)
             # assert torch.all(res_dist)
@@ -74,8 +72,7 @@ def test_multinomial_with_replacement_1(shape, dtype, n_samples):
     # use the index counts as the input probabilities (scaled)
     rand_indices = torch.multinomial(torch.rand(shape), n_samples, True).to(device)
     inp_counts = torch.nn.functional.one_hot(rand_indices).sum(1)
-    with flag_gems.use_gems():
-        out_indices = torch.multinomial(inp_counts.to(dtype=dtype), n_samples, True)
+    out_indices = flag_gems.multinomial(inp_counts.to(dtype=dtype), n_samples, True)
     out_counts = torch.nn.functional.one_hot(out_indices).sum(1)
 
     # Do a simple Chi-square test
@@ -99,6 +96,24 @@ def test_multinomial_with_replacement_1(shape, dtype, n_samples):
 
 
 @pytest.mark.multinomial
+@pytest.mark.parametrize("strided", [False, True])
+def test_multinomial_does_not_mutate_input(strided):
+    # The float32 fast path clamps probabilities in place, so it must not
+    # operate on caller-owned storage.
+    prob = torch.zeros((8, 2048), dtype=torch.float32, device=flag_gems.device)
+    prob[..., 0] = 1.0
+    if strided:
+        storage = torch.empty((8, 4096), dtype=torch.float32, device=flag_gems.device)
+        storage[:, ::2].copy_(prob)
+        prob = storage[:, ::2]
+    expected = prob.clone()
+
+    flag_gems.multinomial(prob, 1, False)
+
+    utils.gems_assert_equal(prob.cpu(), expected.cpu())
+
+
+@pytest.mark.multinomial
 @pytest.mark.parametrize("pool", utils.UT_SHAPES_2D)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_multinomial_without_replacement(pool, dtype):
@@ -110,9 +125,17 @@ def test_multinomial_without_replacement(pool, dtype):
     else:
         ns = [1]
 
+    # The uniqueness check below materializes `one_hot(out)`, a
+    # (pool[0], n, k) int64 tensor. For the largest pool that is 4.1 GiB with
+    # n = k // 2 and 8.2 GiB with n = k. On enflame/GCU a native int64
+    # allocation above 2 GiB aborts the process as soon as any Triton kernel has
+    # been launched in the same process, which is a torch_gcu allocator issue
+    # outside the operator under test, so only that pool is skipped.
+    if flag_gems.vendor_name == "enflame" and pool[0] * ns[-1] * k * 8 > 2**31:
+        pytest.skip("enflame/GCU: native int64 one_hot intermediate above 2 GiB aborts")
+
     for n in ns:
-        with flag_gems.use_gems():
-            out = torch.multinomial(dist, n, False)
+        out = flag_gems.multinomial(dist, n, False)
 
         # Verifies uniqueness
         idx_cnt = torch.nn.functional.one_hot(out).sum(1)

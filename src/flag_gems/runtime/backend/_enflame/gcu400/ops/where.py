@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..utils.pointwise_dynamic import pointwise_dynamic
+from ..utils.pointwise_dynamic import CodeGenConfig, pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(
     is_tensor=[True, True, True],
     promotion_methods=[(1, 2, "NO_OPMATH")],
+    config=CodeGenConfig(8192, (48, 1, 1), 4, True, prefer_1d_tile=True),
 )
 @triton.jit
 def where_inner(condition, self, other):
@@ -75,6 +76,25 @@ def where_self_out(condition, self, other, out=None):
     if out is None:
         out_shape = torch.broadcast_shapes(c.shape, a.shape, b.shape)
         out = torch.empty(out_shape, dtype=result_type, device=device)
+
+    # Workaround for a triton_gcu / GCU400 LLVM backend bug:
+    # for single-element pointwise kernels, the compiler emits
+    # `extract_vector_elt (v16i32 = bitcast v512i1)` for the boundary-check
+    # mask, which the backend cannot select ("LLVM ERROR: Cannot select").
+    # The triton kernel is therefore skipped for the single-element case.
+    #
+    # The fallback must stay entirely on device: reading the three scalars back
+    # with `.item()` issues a device sync, which is illegal while a CUDA graph
+    # is being captured (`GCU error: (topsStreamSynchronize(stream)) = this
+    # operation is disallowed while the stream is in capture mode`).  A
+    # `copy_` + in-place `masked_scatter_` selects exactly the same value with
+    # no host readback: start from ``other`` and overwrite it with ``self``
+    # wherever the condition is true.
+    if out.numel() == 1:
+        shape = out.shape
+        out.copy_(b.reshape(shape))
+        out.masked_scatter_(c.reshape(shape), a.reshape(shape))
+        return out
 
     ndim = max(c.ndim, a.ndim, b.ndim)
     where_inner.instantiate(ndim)

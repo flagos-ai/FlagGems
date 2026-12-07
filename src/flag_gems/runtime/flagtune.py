@@ -24,6 +24,22 @@ FLAGTUNE_INCLUDE_ENV = "FLAGTUNE_INCLUDE"
 
 _flagtune_op_registry = {}
 _include_ops = None
+_registry_revision = 0
+
+
+def _flagtune_state_key():
+    """Track inputs to mode selection without parsing them on each launch."""
+    get = os.environ.get
+    use_flagtune = get(USE_FLAGTUNE_ENV)
+    if use_flagtune is not None and use_flagtune.strip() == "0":
+        return (use_flagtune,)
+    return (
+        _registry_revision,
+        _include_ops,
+        use_flagtune,
+        get(USE_FLAGTUNE_COST_MODEL_ENV),
+        get(FLAGTUNE_INCLUDE_ENV),
+    )
 
 
 class TuningMode(str, Enum):
@@ -34,11 +50,28 @@ class TuningMode(str, Enum):
     COST_MODEL = "cost_model"
 
 
+class CostModelIntent(str, Enum):
+    DISABLED = "disabled"
+    AUTO = "auto"
+    REQUIRED = "required"
+
+
+def resolve_cost_model_intent(*, supports_cost_model=False):
+    """Parse user intent without importing or probing the model runtime."""
+    if _use_flagtune_setting_from_env() is False or not supports_cost_model:
+        return CostModelIntent.DISABLED
+    setting = _optional_binary_environment(USE_FLAGTUNE_COST_MODEL_ENV)
+    if setting is False:
+        return CostModelIntent.DISABLED
+    return CostModelIntent.REQUIRED if setting else CostModelIntent.AUTO
+
+
 @dataclass(frozen=True)
 class FlagTuneOpSpec:
     name: str
     default_enabled: bool = False
     description: str = ""
+    include_group: str | None = None
 
 
 def _normalize_op_name(op_name):
@@ -55,14 +88,24 @@ def register_flagtune_op(
     *,
     default=False,
     description="",
+    include_group=None,
     replace=False,
 ):
-    """Register an operator name that can be selected by flag_gems.flagtune."""
+    """Register a selector, optionally enabled by explicitly including its group.
+
+    Register the group first. Each member can also be selected individually.
+    """
+    global _registry_revision
     name = _normalize_op_name(op_name)
+    if include_group is not None:
+        include_group = _normalize_op_name(include_group)
+        if include_group not in _flagtune_op_registry:
+            raise ValueError(f"Unknown FlagTune include group {include_group!r}")
     spec = FlagTuneOpSpec(
         name=name,
         default_enabled=bool(default),
         description=str(description or ""),
+        include_group=include_group,
     )
 
     existing = _flagtune_op_registry.get(name)
@@ -72,6 +115,7 @@ def register_flagtune_op(
         raise ValueError(f"FlagTune op {name!r} is already registered")
 
     _flagtune_op_registry[name] = spec
+    _registry_revision += 1
     return spec
 
 
@@ -134,28 +178,14 @@ def _use_flagtune_setting_from_env():
     return _optional_binary_environment(USE_FLAGTUNE_ENV)
 
 
-def _expanded_from_env():
-    """Return whether the legacy switch explicitly enables FlagTune."""
-    return _use_flagtune_setting_from_env() is True
-
-
-def flagtune_expanded_enabled():
-    """Return whether global expanded search is enabled.
-
-    This intentionally excludes per-operator include-list selection. It keeps
-    decorators that recognize only ``USE_FLAGTUNE=1`` on their exact global
-    enable semantics.
-    """
-    return _expanded_from_env()
-
-
 def flagtune(include=None):
     """Enable runtime FlagTune for selected operators.
 
     Passing include=None enables the registry's default operators. Passing a
     string or iterable selects registered operators for capability-appropriate
     tuning: Expanded for an unadapted operator and Cost Model for an adapted
-    operator. This API only updates the explicit include list; setting
+    operator. Including a group also selects its registered kernel selectors.
+    This API only updates the explicit include list; setting
     ``USE_FLAGTUNE=1`` enables every registered FlagTune operator.
     """
     global _include_ops
@@ -188,7 +218,9 @@ def resolve_tuning_mode(op_name, *, supports_cost_model=False):
     an adapted operator. With neither switch set, unadapted operators default to
     Default and adapted operators default to Cost Model. ``FLAGTUNE_INCLUDE``
     applies the same capability-based selection to individual operators. An
-    adapted operator uses Expanded only when ``USE_FLAGTUNE_COST_MODEL=0``.
+    adapted operator uses Expanded only when ``USE_FLAGTUNE_COST_MODEL=0``. If
+    a model cannot be loaded, the policy handles AUTO fallback. Mode resolution
+    is deliberately independent of device discovery and model availability.
     """
     try:
         name = _normalize_op_name(op_name)
@@ -196,19 +228,19 @@ def resolve_tuning_mode(op_name, *, supports_cost_model=False):
         return TuningMode.DEFAULT
 
     use_flagtune_setting = _use_flagtune_setting_from_env()
-    cost_model_setting = None
-    if supports_cost_model:
-        cost_model_setting = _optional_binary_environment(USE_FLAGTUNE_COST_MODEL_ENV)
-
     if use_flagtune_setting is False:
         return TuningMode.DEFAULT
+
     if supports_cost_model:
-        if cost_model_setting is False:
+        intent = resolve_cost_model_intent(supports_cost_model=True)
+        if intent is CostModelIntent.DISABLED:
             return TuningMode.EXPANDED
-        if cost_model_setting is True or use_flagtune_setting is True:
-            return TuningMode.COST_MODEL
         return TuningMode.COST_MODEL
-    if use_flagtune_setting is True or name in get_flagtune_include():
+    if use_flagtune_setting is True:
+        return TuningMode.EXPANDED
+    include = get_flagtune_include()
+    spec = _flagtune_op_registry.get(name)
+    if name in include or (spec is not None and spec.include_group in include):
         return TuningMode.EXPANDED
     return TuningMode.DEFAULT
 
@@ -221,16 +253,31 @@ def flagtune_enabled(op_name):
     )
 
 
-def __getattr__(name):
-    if name == "SUPPORTED_FLAGTUNE_OPS":
-        return get_supported_flagtune_ops()
-    if name == "DEFAULT_FLAGTUNE_INCLUDE":
-        return get_default_flagtune_include()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 register_flagtune_op("mm", default=False, description="matrix multiplication")
+register_flagtune_op(
+    "mm_w8a8_fp8", default=False, description="FP8 W8A8 matrix multiplication"
+)
 register_flagtune_op("bmm", default=False, description="batched matrix multiplication")
+register_flagtune_op("router_gemm", default=False, description="MoE router GEMM")
+register_flagtune_op("mv", default=False, description="matrix-vector multiplication")
+register_flagtune_op(
+    "mv_row",
+    default=False,
+    include_group="mv",
+    description="matrix-vector multiplication over a row-major matrix",
+)
+register_flagtune_op(
+    "mv_column",
+    default=False,
+    include_group="mv",
+    description="matrix-vector multiplication over a column-major matrix",
+)
+register_flagtune_op(
+    "mv_reduce",
+    default=False,
+    include_group="mv",
+    description="split-K partial reduction for matrix-vector multiplication",
+)
 register_flagtune_op(
     "addmm",
     default=False,
@@ -242,17 +289,22 @@ register_flagtune_op(
     description="batched matrix multiplication with bias",
 )
 register_flagtune_op(
-    "mv",
+    "fused_marlin_moe_w4a16_int4",
     default=False,
-    description="matrix-vector multiplication",
+    description="W4A16 INT4 fused Marlin MoE GEMM",
 )
 register_flagtune_op(
-    "fused_marlin_moe_mxfp4",
+    "fused_marlin_moe_w4a16_int4_gemm_silu",
+    default=False,
+    description="W4A16 INT4 fused Marlin MoE GEMM with SiLU",
+)
+register_flagtune_op(
+    "fused_marlin_moe_w4a16_mxfp4",
     default=False,
     description="MXFP4 fused Marlin MoE GEMM",
 )
 register_flagtune_op(
-    "fused_marlin_moe_mxfp4_gemm_silu",
+    "fused_marlin_moe_w4a16_mxfp4_gemm_silu",
     default=False,
     description="MXFP4 fused Marlin MoE GEMM with SiLU",
 )
@@ -277,17 +329,13 @@ register_flagtune_op(
     description="W8A8 block FP8 batched matrix multiplication",
 )
 
-# DEFAULT_FLAGTUNE_INCLUDE and SUPPORTED_FLAGTUNE_OPS are provided by __getattr__.
-__all__ = [  # noqa: F822
-    "DEFAULT_FLAGTUNE_INCLUDE",
+__all__ = [
     "FLAGTUNE_INCLUDE_ENV",
     "FlagTuneOpSpec",
-    "SUPPORTED_FLAGTUNE_OPS",
     "TuningMode",
     "USE_FLAGTUNE_COST_MODEL_ENV",
     "USE_FLAGTUNE_ENV",
     "flagtune",
-    "flagtune_expanded_enabled",
     "flagtune_enabled",
     "get_default_flagtune_include",
     "get_flagtune_include",

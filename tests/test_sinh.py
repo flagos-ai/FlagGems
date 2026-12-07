@@ -19,19 +19,25 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# sinh promotes integral inputs to float in ATen, so 1-byte ints are accepted.
+
 
 @pytest.mark.sinh
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES)
 def test_sinh(shape, dtype):
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if dtype in utils.BYTE_DTYPES:
+        inp = torch.randint(-20, 20, shape, dtype=torch.int32, device="cpu").to(
+            dtype=dtype, device=flag_gems.device
+        )
+    else:
+        inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.sinh(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.sinh(inp)
+    res_out = flag_gems.sinh(inp)
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype)
 
 
 @pytest.mark.sinh
@@ -46,8 +52,7 @@ def test_sinh_large_values(dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.sinh(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.sinh(inp)
+    res_out = flag_gems.sinh(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -60,7 +65,6 @@ def test_sinh_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = ref_inp.sinh_()
-    with flag_gems.use_gems():
-        res_out = inp.sinh_()
+    res_out = flag_gems.sinh_(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
