@@ -117,6 +117,7 @@ from ._foreach_math import (
     _foreach_log2,
     _foreach_log2_,
 )
+from ._foreach_maximum_list import _foreach_maximum_List
 from ._foreach_maximum_list_ import _foreach_maximum__List  # noqa: F401
 from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
@@ -1243,6 +1244,7 @@ __all__ = [
     "_foreach_log2_",
     "_foreach_log_",
     "_foreach_maximum__List",
+    "_foreach_maximum_List",
     "_foreach_mul__List",
     "_foreach_mul__ScalarList",
     "_foreach_mul__Tensor",
