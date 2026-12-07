@@ -297,16 +297,10 @@ def test_cudnn_ctc_loss_empty_target():
     utils.gems_assert_close(
         res_grad[:valid, 0, 1:], ref_grad[:valid, 0, 1:], torch.float32
     )
-    # Blank column: cuDNN subtracts the all-blank path probability.
-    blank_path = log_probs[:valid, 0, 0].exp().prod()
-    utils.gems_assert_close(
-        ref_grad[:valid, 0, 0],
-        log_probs[:valid, 0, 0].exp() - blank_path,
-        torch.float32,
-    )
-    # The two implementations differ here, and by more than the tolerance --
-    # this pins the split so the assertion above cannot silently start passing
-    # because the difference shrank.
+    # Blank column: cuDNN's exact value here varies across versions, so only
+    # the difference from FlagGems is checked, not cuDNN's formula. This pins the
+    # split so the comparison above cannot silently start passing because the
+    # difference shrank.
     assert (
         res_grad[:valid, 0, 0] - ref_grad[:valid, 0, 0]
     ).abs().max() > 1e-6, "blank column now matches cuDNN; collapse the split"
