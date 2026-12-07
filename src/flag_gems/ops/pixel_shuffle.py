@@ -53,7 +53,12 @@ def _permute(
     XC: tl.constexpr = False,
     OC: tl.constexpr = False,
 ):
-    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    # Dense logical coordinates fit in int32 for ordinary tensors; retain
+    # int64 before multiplication for genuinely large (>2^31) inputs.
+    if SIZE <= 2**31 - B:
+        i = tl.program_id(0) * B + tl.arange(0, B)
+    else:
+        i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     if BACKWARD:
         w = i % W
         h = i // W % H
