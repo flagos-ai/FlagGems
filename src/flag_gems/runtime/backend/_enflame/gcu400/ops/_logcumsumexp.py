@@ -102,6 +102,23 @@ def _logaddexp(a, b):
 
 
 @triton.jit
+def _exp_non_positive(d):
+    """exp(d) for d <= 0, with the same -16 cut-off as ``_logaddexp``.
+
+    The GCU400 vector exp turns exp(-1000) into exp(-16), so arguments below -16 use the
+    reciprocal form 1/exp(-d) whose argument is non-negative and whose result underflows
+    to 0.0 exactly where fp32 should. NaN is forwarded explicitly because the
+    ``tl.maximum`` used to clamp the argument drops it.
+    """
+    val = tl.where(
+        d < -16.0,
+        1.0 / tl.exp(tl.maximum(-d, 0.0)),
+        tl.exp(tl.maximum(d, -16.0)),
+    )
+    return tl.where(d != d, float("nan"), val)
+
+
+@triton.jit
 def _complex_log1p(x, y):
     """Complex log1p: use log1p of the squared modulus to keep accuracy near the origin."""
     zabs = tl.sqrt(x * x + y * y)
@@ -409,6 +426,13 @@ def _logcumsumexp_repair_kernel(
 ):
     """Exact recompute for underflowed rows: rows with flag 0 return immediately; flagged rows
 
+    The prefix is accumulated online as a running maximum m plus a running sum of
+    exp(x - m). Chaining ``_logaddexp`` instead rounds at the magnitude of the prefix
+    itself: an 8192-long [0, 1000] row reaches ~1e3, so every one of the 8191 merges
+    rounds at the same 6e-5 step and the error grows to measured 4.2e-3, 40x the fp32
+    tolerance. Keeping the sum relative to the running maximum leaves every added term
+    O(1) and the rounding at the ulp of log(sum).
+
     The repair branch must live in a separate kernel -- even a never-taken branch body inside the
     hot kernel measured a 2.9-3.7x compile-time tax. Normal data (intra-chunk dynamic range
     < ~87) never triggers this kernel recompute loop.
@@ -421,16 +445,42 @@ def _logcumsumexp_repair_kernel(
         f = tl.load(flags + r, mask=rv, other=0.0)
         if tl.sum(f) > 0.0:
             base = (r // K) * N * K + (r % K)
-            acc = tl.full([R], float("-inf"), dtype=tl.float32)
+            run_max = tl.full([R], float("-inf"), dtype=tl.float32)
+            run_sum = tl.zeros([R], dtype=tl.float32)
             for i in tl.range(0, N):
                 lm = i < N
                 xi = tl.load(src + base + i * K, mask=rv & lm, other=float("-inf")).to(
                     tl.float32
                 )
-                acc = _logaddexp(acc, xi)
+                next_max = tl.maximum(run_max, xi)
+                # inf - inf is NaN, so the two degenerate maxima are pinned instead of
+                # exponentiated: reaching +inf keeps the sum (already 1 after add), and an
+                # all -inf prefix keeps the empty sum.
+                scale = tl.where(
+                    (run_max == float("inf")) | (next_max == float("-inf")),
+                    1.0,
+                    _exp_non_positive(run_max - next_max),
+                )
+                # A +inf input is the new maximum and contributes exactly 1; -inf
+                # contributes nothing. NaN falls through to exp(NaN) = NaN, which poisons
+                # the sum from here on, matching ATen's infectious NaN.
+                add = tl.where(
+                    xi == float("inf"),
+                    1.0,
+                    tl.where(
+                        xi == float("-inf"), 0.0, _exp_non_positive(xi - next_max)
+                    ),
+                )
+                run_sum = run_sum * scale + add
+                run_max = next_max
+                res = tl.where(
+                    run_max == float("-inf"),
+                    tl.where(run_sum != run_sum, float("nan"), float("-inf")),
+                    tl.log(run_sum) + run_max,
+                )
                 tl.store(
                     dst + base + i * K,
-                    acc.to(dst.dtype.element_ty),
+                    res.to(dst.dtype.element_ty),
                     mask=rv & lm,
                 )
 

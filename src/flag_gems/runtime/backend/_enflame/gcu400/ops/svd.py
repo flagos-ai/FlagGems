@@ -3207,6 +3207,18 @@ def _svals_graph_run(key, device, make_workspace, copy_in, run, copy_out):
         copy_out(ws)
 
 
+def _sval_sweep_count(k):
+    # Sweep counts keep the fp64-relative error under 2e-2 across routed shapes.
+    if k <= 16:
+        return 3
+    if k <= 64:
+        return 4
+    return 5
+
+
+_BLOCKED_SVALS_TARGET_PROGS = 16
+
+
 def _blocked_jacobi_singular_values(input):
     batch, m, n = _svd_shape(input)
     k = min(m, n)
@@ -3214,12 +3226,13 @@ def _blocked_jacobi_singular_values(input):
     a = input.contiguous().reshape(batch, m, n)
 
     block_r = triton.next_power_of_2(rows)
-    sweeps = 14 if k > 256 else 10
+    sweeps = 16
     round_size = k if k % 2 == 0 else k + 1
     half_round = round_size // 2
-    # ~16 pairs per program measured best for k >= 128 on GCU400; the rotation
-    # is bandwidth cheap, so the win comes from shrinking the grid.
-    chunk = min(half_round, 16)
+    # Spread each rotation step over about 16 programs; per-step latency tracks program count.
+    chunk = 1
+    while chunk * _BLOCKED_SVALS_TARGET_PROGS < half_round and chunk < 16:
+        chunk *= 2
     n_chunks = (half_round + chunk - 1) // chunk
     pair_warps = 1 if block_r <= 64 else 2
     aux_warps = 1 if block_r <= 64 else 4
@@ -3282,7 +3295,7 @@ def _blocked_jacobi_singular_values(input):
 
     s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
     _svals_graph_run(
-        ("blocked_svals", batch, m, n, input.dtype, sweeps),
+        ("blocked_svals", batch, m, n, input.dtype, sweeps, chunk),
         input.device,
         make_workspace,
         copy_in,
@@ -3311,6 +3324,7 @@ _FUSED_SVALS_MAX_K = 64
 def _fused_jacobi_svals_kernel(
     A,
     A_WORK,
+    PARTNERS,
     S_WORK,
     M: tl.constexpr,
     N: tl.constexpr,
@@ -3320,6 +3334,8 @@ def _fused_jacobi_svals_kernel(
     ROUND: tl.constexpr,
     BLOCK_R: tl.constexpr,
     CHUNK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    DOT_MODE: tl.constexpr,
     N_INIT_CHUNKS,
     N_PAIR_CHUNKS,
     SWEEPS,
@@ -3328,6 +3344,54 @@ def _fused_jacobi_svals_kernel(
     # One program per batch matrix: stage the K columns, run every sweep, then
     # write the column norms (the singular values) into S_WORK for ranking.
     batch = tl.program_id(0)
+    if DOT_MODE:
+        # K columns stay register-resident; a single dot applies the row permutation.
+        rk = tl.arange(0, BLOCK_K)
+        rr = tl.arange(0, BLOCK_R)
+        k_mask = rk < K
+        drow_mask = rr < ROWS
+        da_base = A + batch * M * N
+        if TALL:
+            daw = tl.load(
+                da_base + rr[None, :] * N + rk[:, None],
+                mask=k_mask[:, None] & drow_mask[None, :],
+                other=0.0,
+            )
+        else:
+            daw = tl.load(
+                da_base + rk[:, None] * N + rr[None, :],
+                mask=k_mask[:, None] & drow_mask[None, :],
+                other=0.0,
+            )
+        daw = daw.to(tl.float32)
+        for _dsweep in range(0, SWEEPS):
+            for dstep in range(0, STEPS):
+                dpartner = tl.load(PARTNERS + dstep * K + rk, mask=k_mask, other=0)
+                dperm = (rk[None, :] == dpartner[:, None]).to(tl.float32)
+                dawp = tl.dot(dperm, daw, input_precision="ieee")
+                dalpha = tl.sum(daw * daw, axis=1)
+                dbeta = tl.sum(dawp * dawp, axis=1)
+                dgamma = tl.sum(daw * dawp, axis=1)
+                deps = 1.0e-20
+                dag = tl.abs(dgamma)
+                dthr = 1.0e-7 * tl.sqrt(dalpha * dbeta + deps)
+                dactive = (dag > dthr) & (dpartner != rk)
+                dsafe = tl.where(dactive, dgamma, 1.0)
+                dtau = (dbeta - dalpha) / (2.0 * dsafe)
+                dst = tl.where(dtau >= 0.0, 1.0, -1.0)
+                dt = dst / (tl.abs(dtau) + tl.sqrt(1.0 + dtau * dtau))
+                dcos = tl.rsqrt(1.0 + dt * dt)
+                dsin = dt * dcos
+                dcos = tl.where(dactive, dcos, 1.0)
+                dsin = tl.where(dactive, dsin, 0.0)
+                daw = dcos[:, None] * daw - dsin[:, None] * dawp
+        dnorms = tl.sqrt(tl.sum(daw * daw, axis=1))
+        si = dnorms[:, None]
+        sj = dnorms[None, :]
+        beats = (sj > si) | ((sj == si) & (rk[None, :] < rk[:, None]))
+        dranks = tl.sum(beats.to(tl.int32), axis=1)
+        tl.store(S_WORK + batch * K + dranks, dnorms, mask=k_mask)
+        return
     rows = tl.arange(0, BLOCK_R)
     row_mask = rows < ROWS
     a_base = A + batch * M * N
@@ -3404,10 +3468,75 @@ def _fused_jacobi_svals_kernel(
         tl.store(S_WORK + batch * K + cols, norms, mask=col_mask)
 
 
+_DOT_SVALS_MAX_K = 32
+_DOT_SVALS_MAX_ROWS = 128
+_DOT_SVALS_PARTNER_TABLES = {}
+
+
+def _dot_svals_partner_table(k, device):
+    key = (k, device)
+    table = _DOT_SVALS_PARTNER_TABLES.get(key)
+    if table is None:
+        round_size = k if k % 2 == 0 else k + 1
+        ring = round_size - 1
+        half_round = round_size // 2
+        rows = []
+        for step in range(round_size - 1):
+            partner = list(range(k))
+            for pos in range(half_round):
+                pos_p = pos
+                pos_q = round_size - 1 - pos
+                p = 0 if pos_p == 0 else ((pos_p + ring - step - 1) % ring) + 1
+                q = 0 if pos_q == 0 else ((pos_q + ring - step - 1) % ring) + 1
+                if p < k and q < k and p != q:
+                    partner[p] = q
+                    partner[q] = p
+            rows.append(partner)
+        table = torch.tensor(rows, dtype=torch.int32, device=device)
+        _DOT_SVALS_PARTNER_TABLES[key] = table
+    return table
+
+
+def _dot_jacobi_singular_values(input):
+    batch, m, n = _svd_shape(input)
+    k = min(m, n)
+    rows = max(m, n)
+    a = input.contiguous().reshape(batch, m, n)
+    partners = _dot_svals_partner_table(k, input.device)
+    s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
+    block_k = triton.next_power_of_2(k)
+    block_r = triton.next_power_of_2(rows)
+    with torch_device_fn.device(input.device):
+        _fused_jacobi_svals_kernel[(batch,)](
+            a,
+            a,
+            partners,
+            s,
+            M=m,
+            N=n,
+            K=k,
+            ROWS=rows,
+            TALL=m >= n,
+            ROUND=0,
+            BLOCK_R=block_r,
+            CHUNK=1,
+            BLOCK_K=block_k,
+            DOT_MODE=True,
+            N_INIT_CHUNKS=0,
+            N_PAIR_CHUNKS=0,
+            SWEEPS=_sval_sweep_count(k),
+            STEPS=partners.shape[0],
+            num_warps=1,
+        )
+    return s.reshape(*input.shape[:-2], k)
+
+
 def _fused_jacobi_singular_values(input):
     batch, m, n = _svd_shape(input)
     k = min(m, n)
     rows = max(m, n)
+    if 16 <= k <= _DOT_SVALS_MAX_K and rows <= _DOT_SVALS_MAX_ROWS:
+        return _dot_jacobi_singular_values(input)
     a = input.contiguous().reshape(batch, m, n)
     a_work = torch.empty((batch, k, rows), dtype=torch.float32, device=input.device)
     s_work = torch.empty((batch, k), dtype=torch.float32, device=input.device)
@@ -3415,7 +3544,7 @@ def _fused_jacobi_singular_values(input):
     s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
 
     block_r = triton.next_power_of_2(rows)
-    sweeps = 10
+    sweeps = _sval_sweep_count(k)
     round_size = k if k % 2 == 0 else k + 1
     half_round = round_size // 2
     chunk = max(1, min(32, _FUSED_SVALS_TILE_ELEMENTS // block_r))
@@ -3432,6 +3561,7 @@ def _fused_jacobi_singular_values(input):
         _fused_jacobi_svals_kernel[(batch,)](
             a,
             a_work,
+            a_work,
             s_work,
             M=m,
             N=n,
@@ -3441,6 +3571,8 @@ def _fused_jacobi_singular_values(input):
             ROUND=round_size,
             BLOCK_R=block_r,
             CHUNK=chunk,
+            BLOCK_K=block_r,
+            DOT_MODE=False,
             N_INIT_CHUNKS=n_init_chunks,
             N_PAIR_CHUNKS=n_pair_chunks,
             SWEEPS=sweeps,
@@ -4109,7 +4241,11 @@ def _host_svd(input, some):
         pinned = False
         buf = torch.empty(total, dtype=input.dtype)
     cpu_in = buf[: input.numel()].view(input.shape)
-    cpu_in.copy_(input)
+    # Copy from a detached view: an in-place copy of a tensor that requires grad
+    # would make the pinned staging buffer require grad too, and the following
+    # numpy() calls would then fail with "Can't call numpy() on Tensor that
+    # requires grad". The host path only needs the values.
+    cpu_in.copy_(input.detach())
     prev_threads = torch.get_num_threads() if batch_num == 1 else None
     if prev_threads is not None and prev_threads != 1:
         torch.set_num_threads(1)

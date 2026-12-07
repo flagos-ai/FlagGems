@@ -336,7 +336,6 @@ from .nuclear_norm import nuclear_norm
 from .or_tensor import or_tensor
 from .ormqr import ormqr
 from .pad_sequence import pad_sequence
-from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .pow import (
     pow_scalar,
     pow_tensor_scalar,
@@ -733,7 +732,6 @@ __all__ = [
     "or_tensor",
     "ormqr",
     "pad_sequence",
-    "per_token_group_quant_fp8",
     "pool3d_output_size",
     "pow_scalar",
     "pow_tensor_scalar",
@@ -799,7 +797,6 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_u",
     "special_shifted_chebyshev_polynomial_v",
     "split_with_sizes_copy",
-    "SUPPORTED_FP8_DTYPE",
     "tile",
     "topk_w8a16_fp8",
     "triangular_solve",

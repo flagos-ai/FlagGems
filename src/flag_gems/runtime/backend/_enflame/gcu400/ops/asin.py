@@ -38,7 +38,7 @@ PI_OVER_2 = tl.constexpr(1.5707963705062866)
 #   asin(a) = pi/2 - w * (2 + u * q(u))
 # u is also the Horner variable, saving one w*w; two tl.fma calls eliminate the multiply-subtract chain.
 # fp32 uses a 4-term chain (max|err| = 1.6e-6, 62x margin at the atol=1e-4 gate);
-# 16-bit uses a 3-term chain (max|err| ≈ 1.2e-5, far below the rounding of the 16-bit output itself).
+# 16-bit uses a 3-term chain (max|err| ~= 1.2e-5, far below the rounding of the 16-bit output itself).
 F0 = tl.constexpr(0.3333333334)
 F1 = tl.constexpr(0.14794641546)
 F2 = tl.constexpr(0.11325906374)
@@ -71,10 +71,10 @@ def _asin_flat_kernel(
     square), with `tl.fma` removing the u multiply-subtract and the merge multiply-add. The minimax
     fit covers w in [0, 0.7071] (u in [0, 0.5]), see the coefficient comments above.
 
-    Sign fix: asin is odd, so y = where(x<0, -r, r). For 16-bit output the select moves after the
-    precision reduction (r.to(16bit) then where +-r16): the L600 ablation measured the f32-domain
-    select's double-live interval at ~590us on 512Mi fp16 versus ~237us in the 16-bit domain; in
-    fp32 there is no difference (select ~37us), so it stays in place.
+    Sign fix: asin is odd, so y = where(x<0, -r, r); an exact-zero lane is then set back to the
+    signed input x so asin(-0.0) keeps its sign. For 16-bit output the sign is applied with
+    libdevice copysign in the f32 domain, which reproduces the signed zero the same way; fp32
+    output keeps the explicit selects.
 
     For |x| > 1, u < 0 and sqrt of a negative propagates NaN naturally, so no branch is needed;
     NaN / +-inf inputs behave the same. Cancellation only happens as |x| -> 0, where the error is
@@ -125,12 +125,11 @@ def _asin_flat_kernel(
             q = q * u + H0
         r = PI_OVER_2 - w * tl.fma(u, q, 2.0)
         if SIGN16:
-            # Reduce precision first, then fix the sign: a dual-active-interval select in the f32 domain is 3x more
-            # expensive at the 16-bit setting
-            r16 = r.to(Y.dtype.element_ty)
-            y = tl.where(x < 0.0, -r16, r16)
+            # libdevice copysign carries the input sign (and signed zero) in one f32-domain op
+            y = tl_extra_shim.copysign(r, x)
         else:
             y = tl.where(x < 0.0, -r, r)
+            y = tl.where(x == 0.0, x, y)
         if HAS_TAIL:
             tl.store(Y + offsets, y.to(Y.dtype.element_ty), mask=mask)
         else:
@@ -145,10 +144,10 @@ def asin_kernel(x):
 
 
 def _flat_ready(A):
-    return (
-        A.is_contiguous()
-        and 0 < A.numel() < 2**31
-        and A.dtype in (torch.float32, torch.float16, torch.bfloat16)
+    return 0 < A.numel() < 2**31 and A.dtype in (
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
     )
 
 
@@ -163,8 +162,10 @@ def _flat_config(n, itemsize):
     if itemsize == 4:
         if n <= 2**17:
             return 1024, 1
-        if n <= 2**21:
+        if n <= 2**19:
             return 4096, 2
+        if n <= 2**21:
+            return 8192, 2
         if n <= 2**25:
             return 32768, 2
         return 65536, 2
@@ -196,18 +197,29 @@ def _flat_launch(A, out):
 
 def asin(A):
     logger.debug("GEMS_ENFLAME ASIN")
-    if _flat_ready(A):
-        out = torch.empty_like(A)
-        _flat_launch(A, out)
+    src = A.contiguous()
+    if _flat_ready(src):
+        out = torch.empty_like(src)
+        _flat_launch(src, out)
         return out
-    return asin_kernel(A)
+    return asin_kernel(src)
 
 
 def asin_(x):
     logger.debug("GEMS_ENFLAME ASIN_")
 
     if _flat_ready(x):
-        _flat_launch(x, x)
+        if x.is_contiguous():
+            _flat_launch(x, x)
+        else:
+            tmp = x.contiguous()
+            _flat_launch(tmp, tmp)
+            x.copy_(tmp)
         return x
-    asin_kernel(x, out0=x)
+    if x.is_contiguous():
+        asin_kernel(x, out0=x)
+    else:
+        tmp = x.contiguous()
+        asin_kernel(tmp, out0=tmp)
+        x.copy_(tmp)
     return x
