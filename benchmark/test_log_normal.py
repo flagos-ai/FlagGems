@@ -1,9 +1,27 @@
+import os
+import tempfile
+
 import pytest
 import torch
 
 import flag_gems
 
 from . import base, consts
+
+
+class _RngInclusiveBenchmark(base.GenericBenchmark):
+    """KERNEL timing that also counts non-kernel device tasks (Ascend DSA RNG)."""
+
+    def _time_callable(self, fn, xs):
+        if (
+            base.Config.mode == base.consts.BenchMode.KERNEL
+            and base.vendor_name == "ascend"
+        ):
+            return base.triton.backends.ascend.testing.do_bench_npu(
+                fn,
+                prof_dir=os.path.join(tempfile.gettempdir(), "flag_gems_bench_prof"),
+            )
+        return super()._time_callable(fn, xs)
 
 
 def npu_log_normal(x, mean=1.0, std=2.0):
@@ -29,7 +47,7 @@ def test_log_normal():
     torch_op = (
         npu_log_normal if flag_gems.device == "npu" else torch.ops.aten.log_normal
     )
-    bench = base.GenericBenchmark(
+    bench = _RngInclusiveBenchmark(
         op_name="log_normal",
         torch_op=torch_op,
         gems_op=flag_gems.log_normal,
