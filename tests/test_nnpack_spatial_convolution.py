@@ -262,6 +262,10 @@ _BACKWARD_CASES = selected_cases(
         ((2, 4, 9, 7), 8, [1, 0], [1, 2]),
         ((1, 1, 8, 8), 1, [0, 0], [1, 1]),
         ((3, 5, 17, 15), 4, [2, 2], [2, 2]),
+        # Larger spatial reduction (N * OH * OW = 32768) so an unstable serial
+        # FP32 accumulation in the weight/bias gradients cannot hide behind the
+        # 1e-3 absolute tolerance.
+        ((8, 8, 64, 64), 8, [1, 1], [1, 1]),
     ],
     quick=[],
 )
