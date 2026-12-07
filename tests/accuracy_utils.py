@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import contextmanager
 import importlib
 import itertools
 import random
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
