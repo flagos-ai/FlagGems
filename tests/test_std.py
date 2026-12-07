@@ -114,3 +114,33 @@ def test_operator_contract_variance_strided_fp64(name, dim):
     actual = actual if isinstance(actual, tuple) else (actual,)
     for got, ref in zip(actual, expected):
         torch.testing.assert_close(got.cpu(), ref, equal_nan=True, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.std
+@pytest.mark.var_mean
+@pytest.mark.parametrize("name", ["std", "var_mean"])
+@pytest.mark.parametrize("size", [1, 1025, 4097])
+def test_review_welford_empty_partial_identity(name, size, monkeypatch):
+    # This finite FP32 value has an overflowing square, while the variance of
+    # a constant input is exactly zero. Non-power-of-two sizes pad partials.
+    source = torch.full((size,), float(2**70), dtype=torch.float32)
+    expected = getattr(torch.ops.aten, name).correction(source, correction=0)
+    x = source.to(flag_gems.device)
+    original = getattr(flag_gems, name)
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, name, observed)
+    with flag_gems.use_gems(include=[name]):
+        assert name + ".correction" in flag_gems.all_registered_keys()
+        actual = getattr(torch.ops.aten, name).correction(x, correction=0)
+    assert calls == [True]
+    if name == "std":
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    else:
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got.cpu(), ref, rtol=0, atol=0)

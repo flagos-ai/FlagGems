@@ -39,10 +39,16 @@ def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
     # far from zero.
     count = count_x + count_y
     _count = tl.maximum(count, 1)
-    delta = mean_y - mean_x
+    # A masked/empty partial is the identity. Mask delta before squaring:
+    # selecting M afterwards is too late when delta**2 overflows and inf*0
+    # produces NaN for a valid, constant, large-magnitude input.
+    both = (count_x != 0) & (count_y != 0)
+    delta = tl.where(both, mean_y - mean_x, 0.0)
     mean = mean_x + delta * count_y / _count
     M = M_x + M_y + delta * delta * count_x * count_y / _count
-    return mean, count, M
+    mean = tl.where(count_x == 0, mean_y, mean)
+    M = tl.where(count_x == 0, M_y, M)
+    return tl.where(count_y == 0, mean_x, mean), count, tl.where(count_y == 0, M_x, M)
 
 
 @triton.jit

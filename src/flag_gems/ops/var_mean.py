@@ -38,10 +38,14 @@ logger = logging.getLogger(__name__)
 def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
     count = count_x + count_y
     divisor = tl.maximum(count, 1)
-    delta = mean_y - mean_x
+    # Ignore empty partials before the correction term can overflow.
+    both = (count_x != 0) & (count_y != 0)
+    delta = tl.where(both, mean_y - mean_x, 0.0)
     mean = mean_x + delta * count_y / divisor
     m2 = M_x + M_y + delta * delta * count_x * count_y / divisor
-    return mean, count, m2
+    mean = tl.where(count_x == 0, mean_y, mean)
+    m2 = tl.where(count_x == 0, M_y, m2)
+    return tl.where(count_y == 0, mean_x, mean), count, tl.where(count_y == 0, M_x, m2)
 
 
 @libentry()
