@@ -18,10 +18,11 @@ import random
 import time
 from contextlib import contextmanager
 
-import flag_gems
 import numpy as np
 import pytest
 import torch
+
+import flag_gems
 from flag_gems.utils.indexing_kernels import _kernel_source, launch_index
 
 from . import accuracy_utils as utils
