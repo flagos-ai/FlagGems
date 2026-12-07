@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.batch_norm_stats import batch_norm_stats
 
 from . import accuracy_utils as utils
 
@@ -77,3 +78,28 @@ def test_batch_norm_stats(shape, dtype):
     # batch_norm_stats always returns float32 regardless of input dtype
     utils.gems_assert_close(res_mean, ref_mean, torch.float32)
     utils.gems_assert_close(res_invstd, ref_invstd, torch.float32)
+
+
+@pytest.mark.batch_norm_stats
+@pytest.mark.parametrize(
+    "shape",
+    [(4, 1, 513), (4, 257, 513), (4, 1, 4097)],
+    ids=["single_channel", "multi_channel", "multiple_tiles"],
+)
+@pytest.mark.parametrize(
+    "offset, variation",
+    [(65536.7, 0.0), (65536.7, 0.25), (1e19, 0.0)],
+    ids=["constant", "shifted", "overflowing_moments"],
+)
+def test_batch_norm_stats_large_offset(shape, offset, variation):
+    eps = 1e-5
+    inp = torch.full(shape, offset, device=flag_gems.device, dtype=torch.float32)
+    inp[:, 1::2, :] *= -1
+    inp[..., 1::2] += variation
+
+    ref_var, ref_mean = torch.var_mean(inp.cpu().double(), dim=(0, 2), correction=0)
+
+    mean, invstd = batch_norm_stats(inp, eps)
+
+    utils.gems_assert_close(mean, ref_mean, torch.float32)
+    utils.gems_assert_close(invstd, (ref_var + eps).rsqrt(), torch.float32)
