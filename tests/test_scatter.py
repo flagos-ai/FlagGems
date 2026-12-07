@@ -14,11 +14,11 @@
 
 import random
 import time
-
-import pytest
-import torch
+from contextlib import contextmanager
 
 import flag_gems
+import pytest
+import torch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -33,6 +33,18 @@ else:
     INPUT_SHAPES = [(512, 128, 32), (1024, 64, 16)]
 
 random.seed(time.time() // 100)
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.scatter_src
@@ -364,7 +376,7 @@ def test_scatter_empty_int32_public(index_shape, inplace, add):
         else getattr(torch.ops.aten, name).src
     )
     expected = overload(inp.cpu(), 0, index.cpu(), source.cpu())
-    with flag_gems.use_gems(include=[name]):
+    with _registered_dispatch(name):
         actual = overload(inp, 0, index, source)
     if inplace:
         assert actual is inp
