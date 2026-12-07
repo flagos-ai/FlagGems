@@ -133,16 +133,24 @@ def run(name, args, seconds):
     if rc:
         sys.exit(rc)
     data = json.loads(result.read_text())
-    if name in ("repro", "operator", "full"):
+    if name == "full":
+        assert len(data) == 952
         assert all(data[key]["result"] == "passed" for key in CASES)
-        if name == "operator":
-            assert len(data) == 480 and all(
-                k.startswith(f"{TEST}::test_{OP}[") for k in data
-            )
-        if name == "full":
-            assert len(data) == 952
+        flash = [
+            v
+            for k, v in data.items()
+            if k.startswith(f"{TEST}::test_flash_attention_backward")
+        ]
+        assert len(flash) == 168 and sum(v["result"] == "passed" for v in flash) >= 156
     else:
-        assert data["flash_attention_backward"]["details"]
+        assert set(data) == {"flash_attention_backward"}
+        groups = data["flash_attention_backward"]["details"]
+        assert groups and all(g["level"] == "core" for g in groups)
+        measured = [
+            r for g in groups for r in g["result"] if (r.get("latency") or 0) > 0
+        ]
+        print("flash_attention_backward timed rows", len(measured))
+        assert len(measured) == 88
 
 
 if __name__ == "__main__":
@@ -152,9 +160,10 @@ if __name__ == "__main__":
         verify()
     else:
         args, seconds = {
-            "repro": (CASES, 480),
-            "operator": ([TEST, "-m", OP], 1800),
             "full": ([TEST], 3600),
-            "full-core": ([BENCH, "--level", "core"], 3600),
+            "core": (
+                [BENCH, "-m", "flash_attention_backward", "--level", "core"],
+                1800,
+            ),
         }[stage]
         run(stage, args, seconds)

@@ -41,7 +41,7 @@ jobs:
       run:
         shell: bash --login -eo pipefail {0}
     env:
-      CANDIDATE: 27894d0fc7758531910422f655db5e6a5ca3bd3a
+      CANDIDATE: 2cbd7002fb611493b4610121b2c4330b395d8b9c
       OUT: ${{ github.workspace }}/results
       PYTHONUNBUFFERED: "1"
     steps:
@@ -85,26 +85,16 @@ jobs:
           timeout -k 20s 360s python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" verify || rc=$?
           echo "$rc" > "$OUT/verify.rc"
           exit "$rc"
-      - name: Replay IX efficient SDPA dQ, dK and dV failures
-        working-directory: candidate
-        run: |
-          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
-          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" repro
-      - name: Check only efficient SDPA backward accuracy
-        working-directory: candidate
-        run: |
-          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
-          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" operator
       - name: Check the full backward test file
         working-directory: candidate
         run: |
           export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
           python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" full
-      - name: Measure the full backward benchmark file
+      - name: Measure only flash_attention_backward core
         working-directory: candidate
         run: |
           export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
-          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" full-core
+          python3 -u "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" core
       - name: Preserve results and failures
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
