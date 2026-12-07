@@ -77,8 +77,15 @@ jobs:
             --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
             flagtree-mthreads==0.7.1.dev20261125
           export PYTHONPATH="$PWD/compiler:/opt/flagtree"
-          uv pip install --python /flagos/bin/python3 --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
-            ./optest -e './candidate[test,mthreads]'
+          install_stack() {
+            env -u UV_INDEX uv pip install --python /flagos/bin/python3 --index-url "$1" \
+              ./optest -e './candidate[test,mthreads]'
+          }
+          install_stack https://mirrors.aliyun.com/pypi/simple/ || \
+            install_stack https://mirrors.cloud.tencent.com/pypi/simple/ || \
+            install_stack https://pypi.org/simple || \
+            env -u UV_INDEX uv pip install --python /flagos/bin/python3 --no-build-isolation \
+              --index-url https://pypi.tuna.tsinghua.edu.cn/simple ./optest -e './candidate[test,mthreads]'
           export PATH="/usr/local/musa/bin:$PATH"
           mthreads-gmi
           bash candidate/tools/gpu_check_mthreads.sh | tee evidence/devices.log
@@ -99,7 +106,7 @@ jobs:
             export TRITON_CACHE_DIR="$root/cache/$run/triton" FLAGGEMS_CACHE_DIR="$root/cache/$run/gems"
             export XDG_CACHE_HOME="$root/cache/$run/xdg"
             mkdir -p "$out/$run"
-            mthreads-gmi -i "$GPU" | tee "$out/$run/device.log"
+            mthreads-gmi | tee "$out/$run/device.log"
             python3 - <<'PYTHON' | tee "$out/$run/identity.log"
           import inspect, importlib.metadata as m, pathlib, platform, subprocess
           import torch, torch_musa, triton, flag_gems, flagos_optest
