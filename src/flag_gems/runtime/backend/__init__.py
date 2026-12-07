@@ -254,7 +254,27 @@ class BackendArchEvent(BackendEventBase):
         if ops_module is not None:
             arch_specialized_ops.extend(self.get_functions_from_module(ops_module))
 
+        # Operators migrated to flag_gems.deprecated keep their arch-specific
+        # overrides in <arch>/deprecated (optional).
+        deprecated_module = self._import_arch_deprecated_module()
+        if deprecated_module is not None:
+            arch_specialized_ops.extend(
+                self.get_functions_from_module(deprecated_module)
+            )
+
         return arch_specialized_ops
+
+    def _import_arch_deprecated_module(self):
+        module_name = f"{self.arch}.deprecated"
+        try:
+            return importlib.import_module(module_name)
+        except ModuleNotFoundError as err:
+            if err.name in (module_name, self.arch):
+                return None
+            self.error_msgs.append(err)
+        except Exception as err:
+            self.error_msgs.append(err)
+        return None
 
 
 class SpecOpRegistrar:
@@ -336,7 +356,16 @@ def get_tl_extra_backend_module():
 def set_torch_backend_device_fn(vendor_name=None):
     _state.device_name = _state.device_name or get_vendor_info(vendor_name).device_name
     module_str = f"torch.backends.{_state.device_name}"
-    if _state.device_name in ("musa", "aipu", "npu", "txda", "raisa", "ptpu", "gcu"):
+    if _state.device_name in (
+        "musa",
+        "aipu",
+        "npu",
+        "txda",
+        "raisa",
+        "ptpu",
+        "gcu",
+        "ifwa",
+    ):
         _state.torch_device_fn_device = None
     else:
         _state.torch_device_fn_device = importlib.import_module(module_str)
