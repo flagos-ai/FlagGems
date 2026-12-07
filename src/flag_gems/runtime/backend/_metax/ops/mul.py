@@ -16,6 +16,7 @@ from flag_gems.ops.mul import (
     _mul,
     _mul_,
     _mul_contiguous_tile,
+    _mul_launch_for_output,
     _prune_contiguous_configs,
     mul_kernel,
 )
@@ -89,13 +90,15 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
                 IS_BOOL=dtype is torch.bool,
             )
             return output
-        mul_kernel[grid](
+        kernel, launch = _mul_launch_for_output(mul_kernel, output, a_t, b_t)
+        kernel[grid](
             a_t,
             b_t,
             output,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=dtype is torch.bool,
+            **launch,
         )
     return output
 
