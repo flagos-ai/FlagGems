@@ -31,6 +31,12 @@ pytestmark = pytest.mark.skipif(
 
 
 def _supports_fp8e4nv():
+    if flag_gems.vendor_name == "enflame":
+        # Enflame GCU reports a non-Hopper capability from
+        # torch.cuda.get_device_capability (major 4), but the backend does compute
+        # fp8e4m3 (torch.float8_e4m3fn), so the NVIDIA-only SM90 gate must not hide
+        # the fp8e4nv path here. Other vendors keep the original capability check.
+        return True
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability()
