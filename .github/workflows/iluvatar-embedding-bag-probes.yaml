@@ -143,7 +143,7 @@ jobs:
           cp "$root/.github/scripts/ix_adamw_sweep.py" "$OUT/"
           export TRITON_CACHE_DIR="$cache/triton"
           export FLAGGEMS_CACHE_DIR="$cache/gems"
-          record sweep python3 -u "$root/.github/scripts/ix_adamw_sweep.py"
+          record sweep timeout -k 30s 360s python3 -u "$root/.github/scripts/ix_adamw_sweep.py"
           exit "$status"
       - name: Upload raw logs, exit codes, JSON and fingerprints
         if: always()

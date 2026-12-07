@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import faulthandler
 import importlib
 import math
 import operator
@@ -133,7 +134,6 @@ def sweep():
     configs = [
         (1024, 4),
         (1024, 2),
-        (1024, 1),
         (512, 4),
         (512, 2),
         (512, 1),
@@ -144,12 +144,14 @@ def sweep():
         (128, 1),
         (2048, 4),
         (2048, 8),
+        (1024, 1),
     ]
-    for dtype in (torch.float16, torch.bfloat16, torch.float32):
-        for plan in _case_fn(1, dtype):
-            *groups, kw = _build_inputs(plan, dtype, "cuda", tensor_lr=False)
-            ams = kw["amsgrad"]
-            for block, warps in configs:
+    for block, warps in configs:
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            for plan in _case_fn(1, dtype):
+                *groups, kw = _build_inputs(plan, dtype, "cuda", tensor_lr=False)
+                ams = kw["amsgrad"]
+                print("check", dtype, ams, block, warps)
 
                 def op(*args, **opts):
                     invoke(args, opts, block, warps)
@@ -159,8 +161,7 @@ def sweep():
                     _inputs(dtype, ams, shapes=[(65536,)]),
                     _kwargs(amsgrad=ams, maximize=False),
                 )
-            for r in range(2):
-                for block, warps in configs if not r else reversed(configs):
+                for r in range(2):
                     print(
                         "single",
                         dtype,
@@ -173,5 +174,8 @@ def sweep():
 
 
 if __name__ == "__main__":
+    faulthandler.dump_traceback_later(90, repeat=True)
+    torch.set_num_threads(1)
+    print("start profiling")
     profile()
     sweep()
