@@ -157,6 +157,7 @@ from .celu import celu, celu_
 from .clamp import clamp, clamp_, clamp_tensor, clamp_tensor_
 from .clamp_min import clamp_min, clamp_min_
 from .clip import clip, clip_
+from .clone import clone
 from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
@@ -315,7 +316,6 @@ from .ones import ones
 from .ones_like import ones_like
 from .outer import outer
 from .pad import constant_pad_nd, pad
-from .per_token_group_quant_fp8 import per_token_group_quant_fp8
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from .poisson import poisson
 from .polar import polar
@@ -556,6 +556,7 @@ __all__ = [
     "clamp_tensor_",
     "clip",
     "clip_",
+    "clone",
     "column_stack",
     "column_stack_out",
     "concatenate",
@@ -761,7 +762,6 @@ __all__ = [
     "ones_like",
     "outer",
     "pad",
-    "per_token_group_quant_fp8",
     "pixel_unshuffle",
     "pixel_unshuffle_out",
     "poisson",
