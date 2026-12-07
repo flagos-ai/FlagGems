@@ -37,19 +37,6 @@ jobs:
             runner: v150-flaggems-weekly
             image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1@sha256:45fb990cb6620a55aad7ee9be7843481c1afb4e3dc675d678a5667c2a16db9dd
             options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=64g --ulimit memlock=-1 --ulimit stack=67108864
-          - vendor: mthreads
-            model: S5000
-            runner: mthreads-s5000-0
-            image: harbor.baai.ac.cn/flagos-app/vllm0.24.0-mthreads-musa5.2.0@sha256:10abb618aa114bd777c80145f2c08f06366e5102036cdf5dff282a02ebf279f6
-            options: --device /dev/mtgpu.0 --device /dev/dri -v /usr/bin/mthreads-gmi:/usr/bin/mthreads-gmi:ro --shm-size=64g
-          - vendor: ascend
-            model: 910B4
-            runner: 910b-flaggems-weekly
-            image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-ascend-cann9.2.1@sha256:beea04d852045c7a06bd96c392fff345b8b809904521891639134fea2588fdd6
-            options: >-
-              --device /dev/davinci0 --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc
-              -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro -v /usr/local/Ascend/add-ons:/usr/local/Ascend/add-ons:ro
-              -v /usr/local/sbin:/usr/local/sbin:ro -v /etc/ascend_install.info:/etc/ascend_install.info:ro --shm-size=64g
     name: flash backward / ${{ matrix.model }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
@@ -89,11 +76,6 @@ jobs:
           path: candidate
           fetch-depth: 2
           persist-credentials: false
-      - name: Create the baseline checkout from the candidate parent
-        if: matrix.vendor != 'ascend'
-        run: |
-          git config --global --add safe.directory "$PWD/candidate"
-          git -C candidate worktree add --detach "$PWD/parent" "$PARENT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: flagos-ai/optest
@@ -103,7 +85,7 @@ jobs:
       - name: Verify checkouts and select the optest 189 toolchain
         run: |
           exec > >(tee "$OUT/setup.stdout") 2> >(tee "$OUT/setup.stderr" >&2)
-          for dir in candidate parent optest; do
+          for dir in candidate optest; do
             if [[ $dir == parent && $VENDOR == ascend ]]; then continue; fi
             git config --global --add safe.directory "$PWD/$dir"
             test "$(git -C "$dir" rev-parse HEAD)" = "$(printenv "${dir^^}")"
@@ -135,51 +117,19 @@ jobs:
           /flagos/bin/flagos-gpu-check --format json > "$OUT/devices.json"
           cat "$OUT/devices.json"
           /flagos/bin/python3 -c 'import json,sys; assert "0" in json.load(open(sys.argv[1]))["available_gpus"].split(",")' "$OUT/devices.json"
-      - name: Replay saved states and cold full matrices on the same card
+      - name: Measure CoreX dropout rounding and partial reductions
         run: |
-          status=0
-          for phase in parent candidate candidate2 candidate3; do
-            phase_status=0
-            rev=candidate
-            export EXPECTED_SHA="$CANDIDATE"
-            if [[ $phase == parent ]]; then
-              [[ $VENDOR != ascend ]] || continue
-              rev=parent
-              export EXPECTED_SHA="$PARENT"
-            elif [[ $phase != candidate && $VENDOR == ascend ]]; then
-              continue
-            fi
-            cd "$GITHUB_WORKSPACE/$rev"
-            export PYTHONPATH="$PWD/src:$PWD:$TREE_DIR:${PYTHONPATH:-}"
-            log="$OUT/$phase"
-            mkdir -p "$log"
-            cache="$RUNNER_TEMP/fa-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$phase"
-            export TORCH_EXTENSIONS_DIR="$cache/extensions"
-            export TRITON_CACHE_DIR="$cache/probe-t" FLAGGEMS_CACHE_DIR="$cache/probe-g"
-            if [[ $phase == "$rev" ]]; then
-              rc=0
-              timeout 1800 python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" \
-                > "$log/probe.stdout" 2> "$log/probe.stderr" || rc=$?
-              echo "$rc" > "$log/probe.rc"
-              head -5 "$log/probe.stdout"
-              tail -10 "$log/probe.stderr"
-              if [[ $rc != 0 ]]; then phase_status=$rc; status=$rc; fi
-              if [[ $rc == 86 ]]; then exit 86; fi
-            fi
-            export TRITON_CACHE_DIR="$cache/triton" FLAGGEMS_CACHE_DIR="$cache/gems"
-            export XDG_CACHE_HOME="$cache/xdg" ASCEND_CACHE_PATH="$cache/cann" ASCEND_WORK_PATH="$cache/ascend"
-            mkdir -p "$ASCEND_WORK_PATH" "$ASCEND_CACHE_PATH"
-            rc=0
-            flagos-optest --ops flash_attention_backward --gpus 0 --timeout 1800 --dump-output \
-              --base-data "$GITHUB_WORKSPACE/optest/data/op_flaggems_perf_baseline.json" --output-dir "$log/results" \
-              > "$log/optest.stdout" 2> "$log/optest.stderr" || rc=$?
-            echo "$rc" > "$log/optest.rc"
-            tail -10 "$log/optest.stdout"
-            if [[ $rc != 0 ]]; then phase_status=$rc; status=$rc; fi
-            python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" "$log/results" || { phase_status=$?; status=$phase_status; }
-            if [[ $phase == candidate && $phase_status != 0 && $VENDOR == iluvatar ]]; then break; fi
-          done
-          exit "$status"
+          cd "$GITHUB_WORKSPACE/candidate"
+          export PYTHONPATH="$PWD/src:$PWD:$TREE_DIR:${PYTHONPATH:-}"
+          export EXPECTED_SHA="$CANDIDATE"
+          export TRITON_CACHE_DIR="$RUNNER_TEMP/variants-t-$GITHUB_RUN_ID"
+          export FLAGGEMS_CACHE_DIR="$RUNNER_TEMP/variants-g-$GITHUB_RUN_ID"
+          rc=0
+          timeout 1800 python3 "$GITHUB_WORKSPACE/.github/scripts/ix_flash_rounding.py" > "$OUT/trials.stdout" 2> "$OUT/trials.stderr" || rc=$?
+          echo "$rc" > "$OUT/trials.rc"
+          tail -12 "$OUT/trials.stdout"
+          tail -12 "$OUT/trials.stderr"
+          exit "$rc"
       - name: Preserve raw logs and phase exit codes
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
