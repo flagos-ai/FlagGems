@@ -243,7 +243,16 @@ def test_logcumsumexp_backward_wide_range(dtype, monkeypatch):
     dim = -1
     inp = (torch.rand(shape, dtype=dtype, device=flag_gems.device) - 0.5) * 2000.0
     grad_out = _alternating_grad(shape, dim, dtype)
-    out = torch.logcumsumexp(inp, dim)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native Kunlunxin ``logcumsumexp`` itself overflows for this ~2000
+        # spread (measured on (8, 4096): 32764/32768 fp32 non-finite, and
+        # 32755/32768 even in fp64), so the native forward cannot supply the
+        # injected result.  Evaluate the same-interface forward on CPU in fp64
+        # instead; the candidate backward still runs on device.  No assertion
+        # is changed and other platforms keep the native injection.
+        out = torch.logcumsumexp(inp.double().cpu(), dim).to(dtype).to(inp.device)
+    else:
+        out = torch.logcumsumexp(inp, dim)
 
     # Inject the native forward result to isolate the wide-range backward
     # while still exercising the public FlagGems autograd entry.
@@ -252,7 +261,15 @@ def test_logcumsumexp_backward_wide_range(dtype, monkeypatch):
     res_inp = inp.detach().requires_grad_(True)
     res_out = flag_gems.logcumsumexp(res_inp, dim)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
-    ref_grad = _native_backward_fp64(grad_out, inp, out, dim)
+    if flag_gems.vendor_name == "kunlunxin":
+        # ``_native_backward_fp64`` evaluates on the tensors' device; native
+        # KLX fp64 logcumsumexp overflows for this spread just like the forward,
+        # so the reference for this case is evaluated on CPU.  The candidate
+        # gradient still comes from the device kernel, and the assertions below
+        # are unchanged.
+        ref_grad = _native_backward_fp64(grad_out.cpu(), inp.cpu(), out.cpu(), dim)
+    else:
+        ref_grad = _native_backward_fp64(grad_out, inp, out, dim)
 
     assert torch.isfinite(res_grad).all()
     utils.gems_assert_close(res_grad, ref_grad.to(dtype), dtype, reduce_dim=shape[dim])
