@@ -79,6 +79,7 @@ from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
 from .bitwise_or_tensor import bitwise_or_tensor
+from .bitwise_or_tensor_ import bitwise_or_tensor_
 from .bitwise_xor import (
     bitwise_xor_scalar,
     bitwise_xor_scalar_,
@@ -606,6 +607,7 @@ __all__ = [
     "bilinear",
     "binary_cross_entropy_with_logits",
     "bitwise_or_tensor",
+    "bitwise_or_tensor_",
     "bitwise_xor_scalar",
     "bitwise_xor_scalar_",
     "bitwise_xor_scalar_tensor",
