@@ -25,7 +25,19 @@ def verify():
     import torch
     import triton
 
-    print(torch.__version__, triton.__file__, flush=True)
+    print(torch.__version__, metadata.version("torch"), triton.__file__, flush=True)
+    print("Initializing CoreX", flush=True)
+    torch.cuda.init()
+    print("Device", torch.cuda.get_device_name(0), flush=True)
+    assert torch.cuda.device_count() == 1
+    for dtype in (torch.float32, torch.float64):
+        print("Allocating", dtype, flush=True)
+        sample = torch.empty(4, 4, dtype=dtype, device="cuda")
+        torch.cuda.synchronize()
+        print("Generating random values", dtype, flush=True)
+        sample.normal_()
+        torch.cuda.synchronize()
+        print("Completed", dtype, flush=True)
     print("Importing flag_gems", flush=True)
     import flag_gems as fg
 
@@ -36,7 +48,8 @@ def verify():
         triton=triton.__version__,
         compiler=triton.__file__,
         flagtree=metadata.version("flagtree"),
-        torch=torch.__version__,
+        torch=metadata.version("torch"),
+        torch_runtime=torch.__version__,
         vendor=fg.vendor_name,
         module=fg.__file__,
         route=inspect.getfile(getattr(fg, OP)),
@@ -137,6 +150,9 @@ def run(name, args, seconds):
 
 
 if __name__ == "__main__":
+    # Match backend-test.yaml, where the container exposes only /dev/iluvatar0.
+    for variable in ("CUDA_VISIBLE_DEVICES", "ILUVATAR_VISIBLE_DEVICES"):
+        os.environ.pop(variable, None)
     stage = sys.argv[1]
     if stage == "verify":
         verify()
