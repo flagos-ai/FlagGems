@@ -1636,7 +1636,6 @@ from .true_divide_ import true_divide_tensor_
 from .unbind_copy import unbind_copy
 from .underscore_sobol_engine_draw import underscore_sobol_engine_draw
 from .unflatten_dense_tensors import unflatten_dense_tensors
-from .unfold import unfold
 from .unfold_backward import unfold_backward
 from .unfold_copy import unfold_copy
 from .uniform__common import uniform
@@ -3408,7 +3407,6 @@ __all__ = [
     "unbind_copy",
     "underscore_sobol_engine_draw",
     "unflatten_dense_tensors",
-    "unfold",
     "unfold_backward",
     "unfold_copy",
     "uniform",
