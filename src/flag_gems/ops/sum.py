@@ -261,6 +261,8 @@ def sum_dim_kernel(
 
 def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     if inp.ndim == 0:
+        if isinstance(dim, int):
+            dim = (dim,)
         if dim is not None:
             for d in dim:
                 if d not in (0, -1):

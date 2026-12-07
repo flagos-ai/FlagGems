@@ -110,7 +110,7 @@ if flag_gems.runtime.device.support_fp64:
 
 
 @pytest.mark.sum_dim
-@pytest.mark.parametrize("dim", [[0], [-1], (0,), (-1,), None, [], ()])
+@pytest.mark.parametrize("dim", [0, -1, [0], [-1], (0,), (-1,), None, [], ()])
 @pytest.mark.parametrize("keepdim", [False, True])
 @pytest.mark.parametrize("dtype", SCALAR_DTYPES)
 @pytest.mark.parametrize("output_dtype", [None, torch.float32])
@@ -129,7 +129,7 @@ def test_sum_dim_scalar(dim, keepdim, dtype, output_dtype, caplog):
 
 
 @pytest.mark.sum_dim_out
-@pytest.mark.parametrize("dim", [[0], [-1], None, []])
+@pytest.mark.parametrize("dim", [0, -1, [0], [-1], None, []])
 @pytest.mark.parametrize("keepdim", [False, True])
 @pytest.mark.parametrize("dtype", SCALAR_DTYPES)
 @pytest.mark.parametrize("explicit_dtype", [False, True])
@@ -153,12 +153,13 @@ def test_sum_dim_out_scalar(dim, keepdim, dtype, explicit_dtype, out_shape, capl
 
 @pytest.mark.sum_dim
 @pytest.mark.sum_dim_out
-@pytest.mark.parametrize("dim", [[1], [-2], [0, 1], [0, 0], [0, -1]])
+@pytest.mark.parametrize("dim", [1, -2, [1], [-2], [0, 1], [0, 0], [0, -1]])
 @pytest.mark.parametrize("use_out", [False, True])
 def test_sum_scalar_invalid_dim(dim, use_out):
     inp_cpu = torch.tensor(3.0)
     inp = inp_cpu.to(flag_gems.device)
-    error = IndexError if any(d not in (0, -1) for d in dim) else RuntimeError
+    dims = (dim,) if isinstance(dim, int) else dim
+    error = IndexError if any(d not in (0, -1) for d in dims) else RuntimeError
     with pytest.raises(error):
         torch.sum(inp_cpu, dim=dim)
     with pytest.raises(error):
