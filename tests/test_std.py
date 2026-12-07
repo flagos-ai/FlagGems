@@ -14,11 +14,11 @@
 
 import random
 import time
-
-import pytest
-import torch
+from contextlib import contextmanager
 
 import flag_gems
+import pytest
+import torch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -36,6 +36,18 @@ else:
 
 # Make sure every thread has same seed.
 random.seed(time.time() // 100)
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.std
@@ -135,7 +147,7 @@ def test_review_welford_empty_partial_identity(name, size, monkeypatch):
 
     observed.__name__ = original.__name__
     monkeypatch.setattr(flag_gems, name, observed)
-    with flag_gems.use_gems(include=[name]):
+    with _registered_dispatch(name):
         assert name + ".correction" in flag_gems.all_registered_keys()
         actual = getattr(torch.ops.aten, name).correction(x, correction=0)
     assert calls == [True]
