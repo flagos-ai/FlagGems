@@ -78,6 +78,10 @@ def clamp_max_backward(grad_output, self, max_value):
     if n == 0:
         return out
     _, dtype = promoted_dtypes(self, max_value)
+    # MUSA compares half and bfloat16 inputs to the unrounded scalar in FP32
+    # for this VJP. Keep the rounded-bound comparison on the other backends.
+    if self.device.type == "musa" and dtype in (torch.float16, torch.bfloat16):
+        dtype = torch.float32
     bound, is_bits = scalar_payload(max_value, dtype)
     # 1024 elements per program keeps four 128-bit vector loads in flight per warp,
     # which saturates HBM on H20 for this read-heavy elementwise pass.
