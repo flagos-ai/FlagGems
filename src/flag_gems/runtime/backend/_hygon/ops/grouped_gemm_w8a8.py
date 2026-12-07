@@ -6,6 +6,7 @@
 Small-M gate/up uses register GEMV on supported gfx936 builds, with Split-K
 as a fallback. Small-M K=256 uses two independent dot accumulators. Larger
 inputs use expert-prefix routing, with 128x128x128 tiles for gate/up.
+Large-M gate/up trails LightOp on the measured BW1000 workload.
 """
 
 import logging
@@ -75,7 +76,7 @@ else:
         value = gl.sum(gl.sum(acc, 2), 0).to(gl.float32) * gl.load(As + row) * scale_b
         gl.store(C + row * N + cols, value)
 
-    @gluon.jit
+    @gluon.jit(do_not_specialize=["M"])
     def _grouped_gemm_w8a8_gemv(
         A,
         As,
@@ -84,7 +85,7 @@ else:
         C,
         RowIndices,
         Rows,
-        M: gl.constexpr,
+        M,
         N: gl.constexpr,
         K: gl.constexpr,
     ):
@@ -171,7 +172,7 @@ def grouped_gemm_w8a8_prefix(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def grouped_gemm_w8a8_kernel(
     A,
     As,
@@ -192,7 +193,7 @@ def grouped_gemm_w8a8_kernel(
     EVEN_K: tl.constexpr,
     EVEN_N: tl.constexpr,
     SPLIT_K: tl.constexpr,
-    M: tl.constexpr,
+    M,
 ):
     tiles_n: tl.constexpr = (N + BN - 1) // BN
     pid = tl.program_id(0)
@@ -281,14 +282,14 @@ def grouped_gemm_w8a8_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _grouped_gemm_w8a8_reduce_split_k(
     Partials,
     As,
     Bs,
     RowIndices,
     Out,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     SPLIT_K: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -440,6 +441,7 @@ def grouped_gemm_w8a8(
         bm, bn, bk = 128, 128, 128
     else:
         bm, bn, bk = 64, 64, 64
+    # Keep FP fusion disabled so BF16 scaling matches the reference exactly.
     with torch_device_fn.device(A.device):
         if (
             split_k > 1
@@ -517,7 +519,7 @@ def grouped_gemm_w8a8(
             EVEN_K=k % bk == 0,
             EVEN_N=n % bn == 0,
             SPLIT_K=split_k,
-            M=m if split_k > 1 else 0,
+            M=m,
             num_warps=4,
             num_stages=1 if large_gate_up else 2,
             enable_fp_fusion=False,

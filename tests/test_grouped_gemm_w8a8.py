@@ -707,6 +707,8 @@ class TestHygonGroupedGEMM:
             ([1, 2, 0, 3, 0, 0], 512, 6144),
             ([1, 2, 0, 3, 0, 0], 6144, 256),
             ([2, 1], 512, 6144),
+            ([1, 1], 65, 256),
+            ([3], 64, 128),
         ],
     )
     @pytest.mark.grouped_gemm_w8a8
@@ -716,19 +718,35 @@ class TestHygonGroupedGEMM:
         assert flag_gems.grouped_gemm_w8a8(*args) is None
         gems_assert_equal(args[4].cpu(), expected)
 
-    @pytest.mark.parametrize("lengths", [[5, 0, 0, 0, 0], [1, 5, 0, 0, 0, 0]])
+    @pytest.mark.parametrize("run_length", range(1, 8))
+    @pytest.mark.parametrize("start_row", [0, 1])
     @pytest.mark.grouped_gemm_w8a8
-    def test_grouped_gemm_w8a8_gemv_long_runs(self, lengths):
+    def test_grouped_gemm_w8a8_gemv_long_runs(self, run_length, start_row):
         module = importlib.import_module(flag_gems.grouped_gemm_w8a8.__module__)
         if (
             not module._HAS_GEMV
             or triton.runtime.driver.active.get_current_target().arch != "gfx936"
         ):
             pytest.skip("requires gfx936 with Hygon Gluon GEMV support")
+        lengths = [1] * start_row + [run_length] + [0] * (run_length - 1)
         args = make_grouped_gemm_case(lengths, 512, 6144, flag_gems.device)
         expected = grouped_gemm_cpu_reference(*args[:4], lengths)
+        args[4].fill_(float("nan"))
         assert flag_gems.grouped_gemm_w8a8(*args) is None
         gems_assert_equal(args[4].cpu(), expected)
+
+    @pytest.mark.parametrize("invalid", ["dtype", "layout"])
+    @pytest.mark.grouped_gemm_w8a8
+    def test_grouped_gemm_w8a8_rejects_bad_input(self, invalid):
+        args = list(make_grouped_gemm_case([1, 1], 64, 128, flag_gems.device))
+        if invalid == "dtype":
+            args[0] = args[0].float()
+            error, message = TypeError, "signed INT8"
+        else:
+            args[2] = args[2].transpose(1, 2)
+            error, message = ValueError, "contiguous"
+        with pytest.raises(error, match=message):
+            flag_gems.grouped_gemm_w8a8(*args)
 
     @pytest.mark.grouped_gemm_w8a8
     def test_grouped_gemm_w8a8_split_k_fallback(self, monkeypatch, caplog):
