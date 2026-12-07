@@ -1560,6 +1560,7 @@ from flag_gems.ops.slow_conv_dilated2d import (
     slow_conv_dilated2d_out,
 )
 from flag_gems.ops.slow_conv_dilated2d_backward import slow_conv_dilated2d_backward
+from flag_gems.ops.slow_conv_dilated3d_backward import slow_conv_dilated3d_backward
 from flag_gems.ops.slow_conv_dilated3d import (
     slow_conv_dilated3d,
     slow_conv_dilated3d_out,
@@ -3399,6 +3400,7 @@ __all__ = [
     "slow_conv_dilated2d_backward",
     "slow_conv_dilated2d_out",
     "slow_conv_dilated3d",
+    "slow_conv_dilated3d_backward",
     "slow_conv_dilated3d_out",
     "slow_conv_transpose2d",
     "slow_conv_transpose3d",

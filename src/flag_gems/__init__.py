@@ -2464,6 +2464,7 @@ _FULL_CONFIG = (
     ("slow_conv_dilated2d_backward", slow_conv_dilated2d_backward),
     ("slow_conv_dilated3d", slow_conv_dilated3d),
     ("slow_conv_dilated3d.out", slow_conv_dilated3d_out),
+    ("slow_conv_dilated3d_backward", slow_conv_dilated3d_backward),
     ("slow_conv_transpose2d", slow_conv_transpose2d),
     ("slow_conv_transpose3d", slow_conv_transpose3d),
     ("smm", smm, None, (SPARSE_CUDA_DISPATCH_KEY,)),
