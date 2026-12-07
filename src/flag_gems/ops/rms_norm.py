@@ -23,6 +23,7 @@ from flag_gems import runtime
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.normalization_helpers import rms_norm_parameters
 from flag_gems.utils.reduction_helpers import (
     accumulation_dtype,
     contiguous_cast,
@@ -425,9 +426,7 @@ class RmsNorm(torch.autograd.Function):
 
 
 def rms_norm(x, normalized_shape, weight=None, eps=None):
-    if eps is None:
-        eps = torch.finfo(x.dtype).eps
-    if weight is None:
-        weight = torch.empty(normalized_shape, dtype=x.dtype, device=x.device)
-        fill_scalar_(weight, 1.0)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)
