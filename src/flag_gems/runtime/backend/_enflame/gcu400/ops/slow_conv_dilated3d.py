@@ -203,10 +203,19 @@ def _pick_blocks(N, COUT, CIN, P_TOTAL, KVOL3, dtype):
     ``BK >= 16`` so ``tl.dot`` is legal and gives the small tiles enough
     programs to fill the device.
     """
-    low_precision = dtype in (torch.float16, torch.bfloat16)
     per_n_p = P_TOTAL // max(1, N)
     K = CIN * KVOL3
     p2 = triton.next_power_of_2
+
+    def pick_bp(bc):
+        # Largest output-position tile that still launches at least 48
+        # programs, matching the GCU400 scheduling-unit count.
+        for bp in (128, 64, 32):
+            progs = triton.cdiv(P_TOTAL, bp) * triton.cdiv(COUT, bc) * N
+            if progs >= 48:
+                return bp
+        return 32
+
     if per_n_p < 1024:  # tiny spatial output
         bc, bp = 16, 16
         bk = min(64, p2(CIN) * 2)
@@ -221,15 +230,18 @@ def _pick_blocks(N, COUT, CIN, P_TOTAL, KVOL3, dtype):
             bc, bp = 16, 64
             bk = min(128, p2(CIN) * 2)
         else:
-            bc, bp = 32, 32
-            bk = min(128, p2(CIN) * (4 if low_precision else 2))
+            bc = 32
+            bp = pick_bp(bc)
+            bk = min(128, p2(CIN) * 4)
     else:  # COUT >= 64
         if K >= 1024:  # heaviest contraction (Cin=64 x 3x3x3)
-            bc, bp = 32, 64
+            bc = 32
+            bp = pick_bp(bc)
             bk = p2(CIN)
         else:
-            bc, bp = 32, 32
-            bk = min(128, p2(CIN) * (2 if low_precision else 1))
+            bc = 32
+            bp = pick_bp(bc)
+            bk = min(128, p2(CIN) * 4)
     bk = max(16, bk)
     return bc, bp, bk
 
@@ -409,7 +421,7 @@ def _launch(
 
     BLOCK_CO, BLOCK_P, BK = _pick_blocks(N, COUT, CIN, P_TOTAL, KD * KH * KW, dtype)
     if dtype == torch.float32:
-        prec = 1 if CIN * KD * KH * KW >= 1024 else 0
+        prec = 1
     elif fp64:
         prec = 0
     else:
@@ -459,7 +471,7 @@ def slow_conv_dilated3d(
     self, weight, kernel_size, bias=None, stride=1, padding=0, dilation=1
 ):
     """Direct 3-D dilated convolution (see the module docstring)."""
-    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED3D")
+    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED3D")
     return _slow_conv_dilated3d_impl(
         self, weight, kernel_size, bias, stride, padding, dilation, None
     )
@@ -469,7 +481,7 @@ def slow_conv_dilated3d_out(
     self, weight, kernel_size, bias=None, stride=1, padding=0, dilation=1, *, out
 ):
     """``aten::slow_conv_dilated3d.out``: writes into ``out`` and returns it."""
-    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED3D_OUT")
+    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED3D_OUT")
     return _slow_conv_dilated3d_impl(
         self, weight, kernel_size, bias, stride, padding, dilation, out
     )

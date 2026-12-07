@@ -3,15 +3,19 @@
 
 """Hopper contiguous, scalar and dense broadcast multiplication for FP32 and BF16."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.ops.mul import (
+    MulFunction,
     _contiguous_configs,
     _dtype_name,
     _mul,
     _mul_contiguous_tile,
+    mul_backward,
     mul_broadcast_get_configs,
     mul_get_configs,
     mul_kernel,
@@ -19,6 +23,35 @@ from flag_gems.ops.mul import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.device_info import get_sm_count
+
+logger = logging.getLogger(__name__)
+
+
+# next_power_of_2 that is valid on both plain ints (host) and ``tl.constexpr``
+# (inside @triton.jit). Deliberately self-contained instead of delegating to
+# ``triton.next_power_of_2``: that module global is a monkey-patch target, so a
+# downstream package can swap in an int-only version and break compile-time
+# evaluation of constexpr shapes. The bit tricks below only use operators that
+# ``tl.constexpr`` overloads (``-``/``|``/``>>``), so they evaluate correctly on
+# a constexpr argument.
+#
+# triton 3.5+ makes this work inside a @triton.jit kernel only when the helper is
+# wrapped in ``constexpr_function`` (otherwise the JIT treats it as an
+# unsupported host function). triton 3.4 has no ``constexpr_function`` but also
+# needs no wrapper for plain bit ops, so the wrap is applied only when available.
+def _next_power_of_2(n):
+    n = n - 1
+    n = n | (n >> 1)
+    n = n | (n >> 2)
+    n = n | (n >> 4)
+    n = n | (n >> 8)
+    n = n | (n >> 16)
+    n = n | (n >> 32)
+    return n + 1
+
+
+if hasattr(triton, "constexpr_function"):
+    _next_power_of_2 = triton.constexpr_function(_next_power_of_2)
 
 
 def _prune_contiguous_configs(configs, named_args, **kwargs):
@@ -106,7 +139,10 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
+    def grid(meta):
+        return (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
     with torch_device_fn.device(output.device):
         if (
             n_elements < 2**31
@@ -146,7 +182,10 @@ def _launch_scalar(tensor, scalar, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
+    def grid(meta):
+        return (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
     with torch_device_fn.device(output.device):
         kernel = mul_scalar_kernel
         launch = {}
@@ -191,7 +230,7 @@ def _launch_2d_broadcast(
             b_stride[0] == 0 and cols & (cols - 1) and n_elements <= 1048576
         ):
             return (triton.cdiv(n_elements, block),)
-        block_n = min(block, triton.next_power_of_2(cols))
+        block_n = min(block, _next_power_of_2(cols))
         block_m = max(1, block // block_n)
         return (triton.cdiv(rows, block_m) * triton.cdiv(cols, block_n),)
 
@@ -416,7 +455,7 @@ def mul_broadcast_2d_kernel(
             b = tl.load(b_ptr + offsets % n_cols, mask, other=0).to(tl.float32)
             tl.store(out_ptr + offsets, a * b, mask)
         else:
-            block_n: tl.constexpr = min(BLOCK_SIZE, triton.next_power_of_2(n_cols))
+            block_n: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(n_cols))
             block_m: tl.constexpr = max(1, BLOCK_SIZE // block_n)
             col_tiles: tl.constexpr = tl.cdiv(n_cols, block_n)
             pid = tl.program_id(0)
@@ -454,5 +493,33 @@ _REAL_LAUNCHERS = (
 )
 
 
+class _HopperMulFunction(MulFunction):
+    """Hopper-specific MulFunction that uses the Hopper launchers in forward."""
+
+    @staticmethod
+    def forward(ctx, input, other):
+        ctx.save_for_backward(input, other)
+        return _mul(input, other, launchers=_REAL_LAUNCHERS)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, other = ctx.saved_tensors
+        return mul_backward(
+            grad_output,
+            input,
+            other,
+            ctx.needs_input_grad,
+        )
+
+
 def mul(A, B, *, out=None):
+    logger.debug("GEMS_NVIDIA_HOPPER MUL")
+    if (
+        out is None
+        and torch.is_grad_enabled()
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return _HopperMulFunction.apply(A, B)
     return _mul(A, B, out=out, launchers=_REAL_LAUNCHERS)
