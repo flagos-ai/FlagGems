@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import math
 import random
 import time
@@ -38,6 +39,9 @@ CONTIGUOUS_SUFFIX_CASES = [
     ((2, 8, 2048, 16), 2),
     ((2, 8, 2048, 32), 2),
     ((1024, 64), 0),
+    ((2, 8, 2048, 72), 2),
+    ((2, 3, 257, 80), 2),
+    ((2, 257, 129), 1),
 ]
 
 
@@ -785,3 +789,210 @@ def test_index_add_singleton_noncanonical_stride(inplace):
         assert result is inp and inp.stride() == (1, 1)
     else:
         torch.testing.assert_close(inp.cpu(), original, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax", reason="MetaX suffix kernel coverage"
+)
+@pytest.mark.index_add
+@pytest.mark.index_add_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("suffix", [31, 32, 33, 72, 79, 80, 129])
+def test_index_add_metax_suffix_tail(inplace, dtype, index_dtype, suffix):
+    # Nonzero initial output catches autotune trials that are not restored.
+    inp = torch.full((2, 3, 37, suffix), 2, dtype=dtype, device=flag_gems.device)
+    src = torch.ones((2, 3, 67, suffix), dtype=dtype, device=flag_gems.device)
+    index = torch.arange(67, dtype=index_dtype, device=flag_gems.device) % 11
+    expected = torch.index_add(inp.cpu(), -2, index.cpu(), src.cpu(), alpha=2)
+    result = _call_index_add(inp, -2, index, src, inplace, alpha=2)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax", reason="MetaX FP16 accumulation accuracy"
+)
+@pytest.mark.index_add
+@pytest.mark.index_add_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("suffix", [3, 33])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_index_add_metax_fp16_small_increments(inplace, suffix, sign):
+    # Each 1/16 update is smaller than half an FP16 ULP at 256. Accumulate
+    # before the final output conversion, rather than losing every update.
+    inp = torch.full(
+        (2, 3, suffix), sign * 256, dtype=torch.float16, device=flag_gems.device
+    )
+    src = torch.full(
+        (2, 1024, suffix),
+        sign / 16,
+        dtype=torch.float16,
+        device=flag_gems.device,
+    )
+    index = torch.zeros(1024, dtype=torch.int64, device=flag_gems.device)
+    original = inp.cpu().clone()
+    reference = torch.index_add(original.double(), 1, index.cpu(), src.cpu().double())
+    expected = original.double()
+    expected[:, 0, :] = sign * 320
+    torch.testing.assert_close(reference, expected, rtol=0, atol=0)
+
+    result = _call_index_add(inp, 1, index, src, inplace)
+
+    assert result.dtype == torch.float16
+    torch.testing.assert_close(result.cpu().double(), expected, rtol=0, atol=0)
+    if inplace:
+        assert result is inp
+    else:
+        torch.testing.assert_close(inp.cpu(), original, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax", reason="MetaX contended accumulation"
+)
+@pytest.mark.index_add
+@pytest.mark.index_add_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_index_add_metax_random_contention(inplace, dtype):
+    torch.manual_seed(17)
+    inp = torch.randn((2, 37, 129), dtype=dtype, device=flag_gems.device) * 0.125
+    src = torch.randn((2, 513, 129), dtype=dtype, device=flag_gems.device) * 0.25
+    index = torch.arange(513, device=flag_gems.device) % 7
+    expected = torch.index_add(inp.cpu().double(), 1, index.cpu(), src.cpu().double())
+    result = _call_index_add(inp, 1, index, src, inplace)
+    tolerance = 1e-5 if dtype == torch.float32 else 1e-2
+    torch.testing.assert_close(
+        result.cpu().double(), expected, rtol=tolerance, atol=tolerance
+    )
+
+
+@pytest.fixture
+def deterministic_algorithms():
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX ordered reduction")
+@pytest.mark.index_add
+@pytest.mark.index_add_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("suffix", [3, 33, 129])
+def test_index_add_metax_ordered_fp32(deterministic_algorithms, inplace, suffix):
+    generator = torch.Generator().manual_seed(2718)
+    initial = torch.randn((2, 7, suffix), generator=generator)
+    source = torch.randn((2, 193, suffix), generator=generator)
+    receivers = torch.arange(193) % 7
+    alpha = 0.7
+    expected = initial.clone()
+    for edge, receiver in enumerate(receivers.tolist()):
+        expected[:, receiver, :].add_(source[:, edge, :] * alpha)
+
+    inp = initial.to(flag_gems.device).contiguous()
+    src = source.to(flag_gems.device).contiguous()
+    storage = torch.full((386,), -1, dtype=torch.int32, device=flag_gems.device)
+    storage[::2] = receivers.to(device=flag_gems.device, dtype=torch.int32)
+    result = _call_index_add(inp, -2, storage[::2], src, inplace, alpha)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    if inplace:
+        assert result is inp
+    else:
+        torch.testing.assert_close(inp.cpu(), initial, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX ordered reduction")
+@pytest.mark.index_add_
+@pytest.mark.parametrize("groups, extra", [(8193, 0), (385, 2200)])
+def test_index_add_metax_ordered_fp32_adaptive_sort(
+    deterministic_algorithms, groups, extra
+):
+    inp = torch.zeros((groups, 3), dtype=torch.float32, device=flag_gems.device)
+    index = torch.arange(groups, device=flag_gems.device).repeat(3)
+    source = torch.empty((3 * groups + extra, 3), device=flag_gems.device)
+    source[:groups].fill_(2**24)
+    source[groups : 2 * groups].fill_(1)
+    source[2 * groups : 3 * groups].fill_(-(2**24))
+    if extra:
+        index = torch.cat((index, index.new_zeros(extra)))
+        source[3 * groups :].zero_()
+
+    # In source order the middle unit is rounded away.
+    assert _call_index_add(inp, 0, index, source, inplace=True) is inp
+    torch.testing.assert_close(inp, torch.zeros_like(inp), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX ordered reduction")
+@pytest.mark.index_add_
+def test_index_add_metax_ordered_fp32_invalid_tail(deterministic_algorithms):
+    inp = torch.full((2, 7, 33), 5.0, device=flag_gems.device)
+    src = torch.ones((2, 513, 33), device=flag_gems.device)
+    index = torch.zeros(513, dtype=torch.int64, device=flag_gems.device)
+    index[-1] = 2**63 - 1
+    with pytest.raises(AssertionError, match="0 <= index"):
+        _call_index_add(inp, 1, index, src, inplace=True)
+    torch.testing.assert_close(inp, torch.full_like(inp, 5.0), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX bounds validation")
+@pytest.mark.index_add_
+@pytest.mark.parametrize("count", [17, 1025])
+@pytest.mark.parametrize("invalid", [-(2**32), 2**32])
+def test_index_add_metax_rejects_wide_index_in_tail(count, invalid):
+    inp = torch.zeros((17, 8), dtype=torch.float16, device=flag_gems.device)
+    src = torch.ones((count, 8), dtype=inp.dtype, device=inp.device)
+    index = torch.arange(count, dtype=torch.int64, device=inp.device) % inp.size(0)
+    index[-1] = invalid
+
+    with pytest.raises(AssertionError, match="0 <= index"):
+        _call_index_add(inp, 0, index, src, inplace=True)
+    torch.testing.assert_close(inp, torch.zeros_like(inp), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX bounds validation")
+@pytest.mark.index_add
+@pytest.mark.index_add_
+@pytest.mark.parametrize("count", [1024, 1025])
+def test_index_add_metax_int32_wide_bound(count):
+    from flag_gems.runtime.backend._metax.ops.index_add import _checked_index
+
+    # Exercise the upper bound comparison without allocating a huge output.
+    index = torch.zeros(count, dtype=torch.int32, device=flag_gems.device)
+    index[-1] = torch.iinfo(index.dtype).max
+    _checked_index(index, 2**31)
+    with pytest.raises(AssertionError, match=r"0 <= index < self\.size\(dim\)"):
+        _checked_index(index, 2**31 - 1)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX dispatch coverage")
+@pytest.mark.index_add
+@pytest.mark.index_add_
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("layout", ["last_dim", "noncontiguous"])
+def test_index_add_metax_fallback_validates_once(monkeypatch, inplace, layout):
+    common = importlib.import_module("flag_gems.ops.index_add")
+    vendor = importlib.import_module(flag_gems.index_add.__module__)
+    validate = common._validate_index_add_args
+    calls = []
+
+    def counted(*args):
+        calls.append(1)
+        return validate(*args)
+
+    monkeypatch.setattr(common, "_validate_index_add_args", counted)
+    monkeypatch.setattr(vendor, "_validate_index_add_args", counted)
+    if layout == "last_dim":
+        inp = torch.zeros((2, 4), device=flag_gems.device)
+        src = torch.ones((2, 2), device=flag_gems.device)
+    else:
+        inp = torch.zeros((4, 2, 3), device=flag_gems.device).transpose(0, 1)
+        src = torch.ones((2, 2, 3), device=flag_gems.device)
+    index = torch.tensor([0, 2], device=flag_gems.device)
+    expected = torch.index_add(inp.cpu(), 1, index.cpu(), src.cpu())
+    result = _call_index_add(inp, 1, index, src, inplace)
+    torch.testing.assert_close(result.cpu(), expected)
+    assert len(calls) == 1
