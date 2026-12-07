@@ -445,7 +445,7 @@ def _restore_registrar_state():
 @pytest.mark.scatter
 @pytest.mark.scatter_backward
 @pytest.mark.parametrize("k", [1, 64, 128])
-def test_scatter_row_histogram_repeated_destinations(k):
+def test_scatter_repeated_destinations_vjp(k):
     x = torch.randn((3, 128), device=flag_gems.device, requires_grad=True)
     src = torch.randn((3, k), device=flag_gems.device, requires_grad=True)
     idx = torch.zeros((3, k), device=flag_gems.device, dtype=torch.int64)
