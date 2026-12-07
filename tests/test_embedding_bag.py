@@ -62,7 +62,11 @@ _LEGACY_ASCEND = ASCEND_ABI and version.parse(triton.__version__) < version.pars
 # rather than -1. This implementation therefore cannot serve as an ABI reference baseline (it directly conflicts
 # with the mathematical-contract assertions of _check_forward), so native cross-checking is skipped for this backend;
 # the ABI of the auxiliary outputs is covered by the contract assertions of _check_forward.
-_NATIVE_AUX_ABI = flag_gems.vendor_name != "enflame"
+# kunlunxin (XPU) native _embedding_bag_forward_only has the same limitation: reproduced independently without
+# flag_gems on 72 cases, its output matches a CPU oracle but offset2bag, bag_size and max_indices do not follow the
+# ATen auxiliary contract. It therefore cannot serve as an auxiliary-ABI reference either; the numeric and
+# auxiliary contracts remain covered by the CPU-oracle assertions of _check_forward.
+_NATIVE_AUX_ABI = flag_gems.vendor_name not in ("enflame", "kunlunxin")
 _ERROR_CHILD = "FLAGGEMS_EMBEDDING_BAG_ERROR_CHILD"
 
 
@@ -370,7 +374,7 @@ def test_embedding_bag_mixed_indices_negative_padding(op, index_dtype, offset_dt
 
 @pytest.mark.skipif(
     not _NATIVE_AUX_ABI,
-    reason="enflame native auxiliary outputs (offset2bag/bag_size/max_indices) undefined",
+    reason="native auxiliary outputs (offset2bag/bag_size/max_indices) undefined on this backend",
 )
 @pytest.mark.parametrize("op", FORWARD_OPS)
 @pytest.mark.parametrize("include_last", [False, True])
@@ -541,7 +545,7 @@ def test_embedding_bag_mthreads_launch(
 
 @pytest.mark.skipif(
     not _NATIVE_AUX_ABI,
-    reason="enflame native auxiliary outputs (offset2bag/bag_size/max_indices) undefined",
+    reason="native auxiliary outputs (offset2bag/bag_size/max_indices) undefined on this backend",
 )
 @pytest.mark.parametrize("op", FORWARD_OPS)
 @pytest.mark.parametrize("weighted", [False, True])
