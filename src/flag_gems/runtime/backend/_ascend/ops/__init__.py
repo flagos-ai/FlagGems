@@ -384,6 +384,7 @@ from .pow import (
 )
 from .prod import prod, prod_dim
 from .rad2deg_ import rad2deg_
+from .randint_like import randint_like
 from .randperm import randperm
 from .relu6_ import relu6_
 from .renorm import renorm
@@ -901,6 +902,7 @@ __all__ = [
     "prod",
     "prod_dim",
     "rad2deg_",
+    "randint_like",
     "randperm",
     "relu6_",
     "renorm",
