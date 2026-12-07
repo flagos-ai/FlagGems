@@ -30,12 +30,12 @@ jobs:
       github.head_ref == 'ci/iluvatar-int-mm-probes' &&
       github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
     runs-on: iluvatar-bi-v150-0
-    timeout-minutes: 45
+    timeout-minutes: 350
     container:
       image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     env:
-      OPERATOR_SHA: c32dada6900b70752a00507174244e806202b150
+      OPERATOR_SHA: 45217683925e1e5430d7e1cfc392bd3a3f669747
       CUDA_VISIBLE_DEVICES: "0"
       PYTHONUNBUFFERED: "1"
     defaults:
@@ -48,14 +48,25 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: flagos-ai/FlagGems
+          repository: siliconflow/FlagGems
           ref: ${{ env.OPERATOR_SHA }}
           path: operator-source
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: flagos-ai/optest
+          ref: 5acd618b7326cca738c15eda344c72fcd7952335
+          path: optest
+          persist-credentials: false
       - name: Install optest 189 compiler and verify source
+        id: setup
         run: |
           mkdir -p ix-results
           exec > >(tee ix-results/setup.stdout.log) 2> >(tee ix-results/setup.stderr.log >&2)
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/operator-source"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE/optest"
+          git -C optest rev-parse HEAD
+          test "$(git -C optest rev-parse HEAD)" = 5acd618b7326cca738c15eda344c72fcd7952335
           cd operator-source
           git rev-parse HEAD
           test "$(git rev-parse HEAD)" = "$OPERATOR_SHA"
@@ -66,6 +77,7 @@ jobs:
           uv pip install --python /flagos/bin/python3 --no-deps --target ../ix-tree \
             --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
             flagtree-iluvatar==0.7.1.dev20261125
+          uv pip install --python /flagos/bin/python3 ../optest
           uv pip install --python /flagos/bin/python3 --editable '.[test]'
           echo "PYTHONPATH=$GITHUB_WORKSPACE/operator-source/src:$GITHUB_WORKSPACE/ix-tree" >> "$GITHUB_ENV"
       - name: Probe integer dot signatures and tiles
@@ -75,6 +87,55 @@ jobs:
           export FLAGGEMS_CACHE_DIR="$RUNNER_TEMP/probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/gems"
           /flagos/bin/python3 ../.github/scripts/iluvatar_int_mm_probe.py \
             > >(tee ../ix-results/probe.stdout.log) 2> >(tee ../ix-results/probe.stderr.log >&2)
+      - name: Run full optest selectors with fresh caches
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        working-directory: operator-source
+        run: |
+          results="$GITHUB_WORKSPACE/ix-results"
+          exit_code=0
+          for round in 1 2 3; do
+            ops=int_mm,int_mm_out
+            cache="$RUNNER_TEMP/int-mm-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$round"
+            export TRITON_CACHE_DIR="$cache/triton"
+            export FLAGGEMS_CACHE_DIR="$cache/gems"
+            output="$results/round-$round"
+            mkdir -p "$output"
+            rc=0
+            /flagos/bin/flagos-optest --ops "$ops" --gpus 0 --timeout 1800 \
+              --base-data "$GITHUB_WORKSPACE/optest/data/op_flaggems_perf_baseline.json" \
+              --dump-output --output-dir "$output" \
+              > >(tee "$output/optest.stdout.log") 2> >(tee "$output/optest.stderr.log" >&2) || rc=$?
+            echo "$rc" > "$output/optest.rc"
+            if (( rc != 0 )); then
+              exit_code=$rc
+            fi
+            /flagos/bin/python3 - "$output" "$ops" <<'PY' || exit_code=$?
+          import json
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          results = json.loads((root / "summary.json").read_text())["result"]
+          failed = False
+          for op in sys.argv[2].split(","):
+              for stage in ("accuracy", "performance"):
+                  info = results[op][stage]
+                  print(op, stage, info)
+                  raw = json.loads((root / op / f"{stage}_result.json").read_text())
+                  if stage == "performance":
+                      detail = raw[op]
+                      print(detail)
+                      assert detail["test_case"] == f"benchmark/test_int_mm.py::test_{op}_benchmark"
+                      failed |= sum(len(d["result"]) for d in detail.get("details", [])) != 3
+                  else:
+                      print(len(raw), "nodes")
+                      expected = {"int_mm": 65, "int_mm_out": 59}
+                      failed |= len(raw) != expected[op] or any(r["result"] != "passed" for r in raw.values())
+                  failed |= info["exit_code"] != 0 or info["status"] != "Passed"
+          sys.exit(int(failed))
+          PY
+          done
+          exit "$exit_code"
       - name: Preserve evidence
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
