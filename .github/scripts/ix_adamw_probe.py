@@ -164,6 +164,7 @@ def main(mode):
 
 def check_lists():
     import flag_gems
+    from flag_gems.runtime.backend._iluvatar.fused_adamw import _stage_table
     from tests.test_fused_adamw_ import (
         _assert_groups,
         _check,
@@ -183,6 +184,20 @@ def check_lists():
                 _check(op, groups, kw)
                 _check(op, groups, dict(kw, lr=0.0004, maximize=True))
                 print("nonzero list", dtype, count, ams, "two updates passed")
+    _stage_table.cache_clear()
+    groups = _inputs(torch.float32, True, shapes=[(64,)] * 64)
+    kw = _kwargs(amsgrad=True)
+    _check(op, groups, kw)
+    _check(op, groups, dict(kw, lr=0.006, maximize=True))
+    assert _stage_table.cache_info().hits == 1
+    for group in groups[:5]:
+        group[5] = group[5][:33]
+    _check(op, groups, kw)
+    groups[1][8] = groups[1][8].clone()
+    _check(op, groups, kw)
+    assert _stage_table.cache_info().misses == 3
+    assert _stage_table.cache_info().currsize == 1
+    print("table reuse, resizing at the same address and one changed gradient passed")
     held = []
     for offset in (1, 3):
         groups = _inputs(
@@ -217,12 +232,16 @@ def check_lists():
     print("mixed moments, empty tail, maximize, AMP and found_inf passed")
     groups = _inputs(torch.float32, True, shapes=[(33,)] * 64)
     kw = _kwargs(amsgrad=True)
+    _stage_table.cache_clear()
+    _check(op, groups, kw)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         _check(op, groups, kw)
     torch.cuda.current_stream().wait_stream(stream)
     _check(op, groups, kw)
+    assert _stage_table.cache_info().misses == 3
+    before = _stage_table.cache_info()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         op(*groups, **kw)
@@ -232,6 +251,7 @@ def check_lists():
         graph.replay()
         torch.cuda.synchronize()
         _assert_groups(groups, expected)
+    assert _stage_table.cache_info() == before
     print("alternate stream and two graph replays passed")
 
 

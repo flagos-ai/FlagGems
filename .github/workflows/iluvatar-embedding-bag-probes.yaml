@@ -38,7 +38,7 @@ jobs:
       image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     env:
-      CANDIDATE: 58e15086ca29fd2a42d8ac8e95e89ff53b0010b2
+      CANDIDATE: bec7511009a2d85e9ee15f628b6e3b46c0a21570
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       CUDA_VISIBLE_DEVICES: '0'
       ILUVATAR_VISIBLE_DEVICES: '0'
@@ -52,7 +52,7 @@ jobs:
           repository: siliconflow/FlagGems
           ref: ${{ env.CANDIDATE }}
           path: candidate
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -84,12 +84,12 @@ jobs:
             git config --global --add safe.directory "$repo"
           done
           git rev-parse HEAD
-          git -C candidate rev-parse HEAD HEAD^
+          git -C candidate rev-parse HEAD HEAD^^
           git -C optest rev-parse HEAD
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
           test "$(git -C optest rev-parse HEAD)" = "$OPTEST"
-          test "$(git -C candidate rev-parse HEAD^)" = "cb5b64be2f9a57bafe0c54601c48668e92337ee2"
-          git -C candidate worktree add --detach "$PWD/parent" HEAD^
+          test "$(git -C candidate rev-parse HEAD^^)" = "cb5b64be2f9a57bafe0c54601c48668e92337ee2"
+          git -C candidate worktree add --detach "$PWD/parent" HEAD^^
           py=$(command -v python3)
           install_project() {
             local index
@@ -114,7 +114,7 @@ jobs:
           install_project -e './candidate[test]'
           uv pip show --target /opt/flagtree flagtree-iluvatar
           if command -v ixsmi; then ixsmi; fi
-      - name: Measure single-tensor launch options and host metadata costs
+      - name: Compare three cold optest pairs and verify same-stream table reuse
         shell: bash --login -e -o pipefail {0}
         run: |
           OUT="$PWD/ix-results"
@@ -139,11 +139,40 @@ jobs:
           }
           cd "$root/candidate"
           export PYTHONPATH="$PWD/src:$PWD:$original"
-          record env python3 -u "$probe" fingerprint
-          cp "$root/.github/scripts/ix_adamw_sweep.py" "$OUT/"
-          export TRITON_CACHE_DIR="$cache/triton"
-          export FLAGGEMS_CACHE_DIR="$cache/gems"
-          record sweep timeout -k 30s 360s python3 -u "$root/.github/scripts/ix_adamw_sweep.py"
+          record env timeout -k 15s 180s python3 -u "$probe" fingerprint
+          if (( status != 0 )); then exit "$status"; fi
+          for label in parent1 candidate1 candidate2 parent2 parent3 candidate3; do
+            cd "$root/${label%[123]}"
+            export PYTHONPATH="$PWD/src:$PWD:$original"
+            export TRITON_CACHE_DIR="$cache/$label/triton"
+            export FLAGGEMS_CACHE_DIR="$cache/$label/gems"
+            git rev-parse HEAD | tee "$OUT/$label.sha"
+            record "$label-env" timeout -k 15s 180s python3 -u "$probe" fingerprint
+            if ! grep -q "^$label-env rc=0$" "$OUT/status"; then exit "$status"; fi
+            record "$label" flagos-optest --ops fused_adamw_ --gpus 0 --timeout 1800 \
+              --base-data "$root/optest/data/op_flaggems_perf_baseline.json" \
+              --dump-output --output-dir "$OUT/$label"
+            record "$label-check" python3 - "$OUT/$label/summary.json" <<'PY'
+          import json, sys
+          result = json.load(open(sys.argv[1]))["result"]["fused_adamw_"]
+          for key in ("accuracy", "performance"):
+              print(key, result[key])
+          sys.exit(next((result[k]["exit_code"] or 1 for k in ("accuracy", "performance")
+                         if result[k]["exit_code"] != 0 or result[k]["status"] != "Passed"), 0))
+          PY
+            if [[ "$label" == *1 ]]; then
+              record "$label-wall" python3 -u "$probe" wall
+            fi
+            if [[ "$label" == candidate1 ]]; then
+              record lists python3 -u "$probe" lists
+              record state python3 -u "$probe" state
+              record native python3 -u "$probe" native
+              if [[ ! -s "$OUT/$label/fused_adamw_/performance_result.json" ]] ||
+                 ! grep -q '"details"' "$OUT/$label/fused_adamw_/performance_result.json"; then
+                exit 1
+              fi
+            fi
+          done
           exit "$status"
       - name: Upload raw logs, exit codes, JSON and fingerprints
         if: always()
