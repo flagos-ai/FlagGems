@@ -67,7 +67,15 @@ def test_accuracy_vectornorm(shape, ord, dim, keepdim, dtype):
         pytest.skip("Issue #3796: not working")
 
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    if flag_gems.vendor_name == "kunlunxin":
+        # The on-device reference goes through the vendor native norm. This
+        # operator is verified against the CPU fp64 reference (the official
+        # scheduler always passes --ref cpu), so mirror that mode here; the
+        # vendor tiny full-reduce path is not what these cases measure and has
+        # its own edge-case behaviour on the current runtime image.
+        ref_inp = inp.detach().to("cpu", torch.float64)
+    else:
+        ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.linalg.vector_norm(ref_inp, ord, dim, keepdim)
     # flag_gems.vector_norm expects the reduced dims as a list (the aten python
