@@ -34,10 +34,11 @@ affine ``tl.store`` from registers, which is the vector store path.
 """
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 # ---------------------------------------------------------------------------
 # device capability query (a physical core count is never hard-coded)
@@ -58,7 +59,7 @@ def _num_vectorcore(device_index):
             n = 0
         if n <= 0:
             try:
-                cfg = torch_npu.npu.npu_config.get_device_limit(device_index)
+                cfg = torch_device_fn.npu_config.get_device_limit(device_index)
                 n = int(cfg.get("vector_core_num") or 0)
             except Exception:
                 n = 0
@@ -138,7 +139,7 @@ def exp_out(A, out=None, **kwargs):
     total_tiles = (n + tile - 1) // tile
     dev = A.device.index
     if dev is None:
-        dev = torch.npu.current_device()
+        dev = torch_device_fn.current_device()
     grid = (min(total_tiles, _num_vectorcore(dev)),)
     _exp_out_kernel[grid](A, out, n, TILE=tile)
     return out

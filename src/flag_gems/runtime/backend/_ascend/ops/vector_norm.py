@@ -28,10 +28,8 @@ logger = logging.getLogger(__name__)
 
 
 try:
-    import torch_npu  # noqa: F401
-
     pow = tl.extra.ascend.libdevice.pow
-except:  # noqa: E722
+except (AttributeError, ImportError):
     pow = tl_extra_shim.pow
 
 

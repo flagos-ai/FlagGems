@@ -17,10 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
-try:
-    import torch_npu
-except Exception:  # pragma: no cover
-    torch_npu = None
+from flag_gems.runtime import torch_device_fn
 
 
 @triton.jit
@@ -66,16 +63,15 @@ def _ne_scalarval_persistent(A_ptr, numel, bval, n_blocks, BLOCK: tl.constexpr):
 
 def _grid_programs(n_blocks):
     ncore = 20
-    if torch_npu is not None:
-        try:
-            props = torch_npu.npu.get_device_properties(torch.npu.current_device())
-            cand = getattr(props, "num_vectorcore", None)
-            if cand is None:
-                cand = getattr(props, "num_aicore", None)
-            if cand:
-                ncore = int(cand)
-        except Exception:
-            ncore = 20
+    try:
+        props = torch_device_fn.get_device_properties(torch_device_fn.current_device())
+        cand = getattr(props, "num_vectorcore", None)
+        if cand is None:
+            cand = getattr(props, "num_aicore", None)
+        if cand:
+            ncore = int(cand)
+    except Exception:
+        ncore = 20
     # Oversubscribe the vector cores (2x) to improve mid/large-size throughput
     # while keeping a deterministic persistent form (stride by num_programs).
     return max(1, min(ncore * 2, n_blocks))

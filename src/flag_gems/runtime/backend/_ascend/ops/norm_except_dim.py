@@ -33,7 +33,6 @@ input dtype on store.
 """
 
 import torch
-import torch_npu  # noqa: F401  import order is load-bearing in this environment
 import triton
 import triton.language as tl
 

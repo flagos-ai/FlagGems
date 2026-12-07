@@ -27,12 +27,6 @@ Dispatch (runtime view signature):
 """
 
 import torch
-
-try:  # pragma: no cover - torch_npu is present on the target
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

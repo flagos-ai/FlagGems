@@ -39,7 +39,6 @@ dtype for the benchmarked cases), which is bit-exact for `>=`.
 """
 
 import torch
-import torch_npu  # noqa: F401  (must precede `import triton` on this runtime)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

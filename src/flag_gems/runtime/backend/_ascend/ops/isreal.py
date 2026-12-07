@@ -53,7 +53,6 @@ because ``tle.dsa.copy`` accepts an explicit shape but no mask.
 import logging
 
 import torch
-import torch_npu  # noqa: F401  -- must precede `import triton` in this env
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

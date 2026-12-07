@@ -66,7 +66,6 @@ import math
 import struct
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

@@ -24,12 +24,6 @@ tl.load/tl.store -- Ascend masked loads still fault on out-of-range addresses.
 """
 
 import torch
-
-try:  # this environment requires torch_npu to be imported before triton
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .. import native_runtime
 from .__ilshift__ import __ilshift__
 from ._adaptive_avg_pool3d_backward import (
     _adaptive_avg_pool3d_backward,
@@ -361,7 +362,6 @@ from .masked_scatter_backward import masked_scatter_backward
 from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16
 from .matmul_bias_activation import matmul_bias_activation
-from .matmul_int8 import matmul_int8
 from .matmuladd import matmuladd
 from .max import max, max_dim
 from .mean import mean, mean_dim
@@ -442,7 +442,6 @@ from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .round_out import round_out
 from .row_indices_copy_out import row_indices_copy_out
-from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .rsub_scalar import rsub_scalar
 from .scatter import scatter, scatter_
 from .scatter_add import scatter_add, scatter_add_
@@ -1113,3 +1112,10 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
+
+if native_runtime.get_torch_npu() is not None:
+    from .matmul_int8 import matmul_int8
+    from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
+else:
+    for _name in ("matmul_int8", "rrelu_with_noise", "rrelu_with_noise_"):
+        __all__.remove(_name)

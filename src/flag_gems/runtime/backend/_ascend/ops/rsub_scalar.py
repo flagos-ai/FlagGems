@@ -23,7 +23,6 @@ on the same pointer (that mix fails to legalize in ConvertTritonIRToLinalgIR).
 """
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton import in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

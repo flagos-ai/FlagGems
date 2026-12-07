@@ -45,7 +45,6 @@ Two kernels:
 """
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton in this toolchain)
 import triton
 import triton.language as tl
 

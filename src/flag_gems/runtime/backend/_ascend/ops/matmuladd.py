@@ -42,12 +42,6 @@ Two specializations:
 """
 
 import torch
-
-try:  # torch_npu must be imported before triton in this environment
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    torch_npu = None
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

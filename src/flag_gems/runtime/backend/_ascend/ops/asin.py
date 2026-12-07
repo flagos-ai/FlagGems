@@ -18,6 +18,8 @@ import triton
 import triton.language as tl
 from triton.runtime import driver
 
+from flag_gems.runtime import torch_device_fn
+
 # asin polynomial constants (degree-3 minimax fit of the cephes-style identity
 # asin(|x|) = a + a*z*P(z), z=x*x for |x|<=0.5 else 0.5*(1-|x|), a=sqrt(z)).
 # Verified within tolerance for fp32/fp16/bf16 including near |x|=1.
@@ -70,7 +72,7 @@ def _num_vectorcore():
     if _NUM_VECTORCORE is None:
         try:
             props = driver.active.utils.get_device_properties(
-                torch.npu.current_device()
+                torch_device_fn.current_device()
             )
             _NUM_VECTORCORE = int(props["num_vectorcore"])
         except Exception:

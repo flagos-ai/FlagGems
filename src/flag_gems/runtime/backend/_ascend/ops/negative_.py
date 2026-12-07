@@ -42,11 +42,6 @@ import triton
 import triton.experimental.tle as tle  # noqa: F401  (TLE dialect enabled per profile)
 import triton.language as tl
 
-try:  # torch_npu must be loaded for torch.npu / the triton ascend driver
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover - always present on the target
-    pass
-
 # Per-tile bytes: one vectorized tile plus its negated value has to stay well
 # inside the ~192 KB UB of a vector core, with room for auto multi-buffering.
 TILE_BYTES = 32 * 1024
