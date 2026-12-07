@@ -725,7 +725,7 @@ def test_review_reduction_complex_public_contract(
 
     observed.__name__ = original.__name__
     monkeypatch.setattr(flag_gems, entry_name, observed)
-    with flag_gems.use_gems(include=[entry_name]):
+    with utils.scoped_reduction_registration(entry_name):
         actual = getattr(torch, name)(x, **kwargs)
     assert calls == [True]
     torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
@@ -751,7 +751,7 @@ def test_review_sum_complex_out_public(dim):
         )
         out = backing[:, 1]
         entry_name, overload = "sum_dim_out", torch.ops.aten.sum.IntList_out
-    with flag_gems.use_gems(include=[entry_name]):
+    with utils.scoped_reduction_registration(entry_name):
         actual = (
             overload(x, out=out) if dim is None else overload(x, dim, False, out=out)
         )
