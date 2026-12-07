@@ -28,118 +28,70 @@ jobs:
       github.repository == 'flagos-ai/FlagGems' &&
       github.head_ref == 'ci/flash-attention-backward-1207' &&
       github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - vendor: iluvatar
-            model: BI-V150
-            runner: v150-flaggems-weekly
-            image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1@sha256:45fb990cb6620a55aad7ee9be7843481c1afb4e3dc675d678a5667c2a16db9dd
-            options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=64g --ulimit memlock=-1 --ulimit stack=67108864
-    name: flash backward / ${{ matrix.model }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 300
+    name: IX cuDNN backward / BI-V150 / CoreX 4.5
+    runs-on: iluvatar-bi-v150-0
+    timeout-minutes: 180
     concurrency:
-      group: flash-bwd-${{ github.event.pull_request.number }}-${{ matrix.vendor }}
+      group: ix-cudnn-bwd-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     container:
-      image: ${{ matrix.image }}
-      options: ${{ matrix.options }}
+      image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0
+      options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864 -e FLAGTREE_VERSION=0.7.0+iluvatar3.6
     defaults:
       run:
-        shell: bash -eo pipefail {0}
+        shell: bash --login -eo pipefail {0}
     env:
-      CANDIDATE: 0b57ff5f02a7a440cbdc1d6459796b5fa41dfe03
-      PARENT: c32dada6900b70752a00507174244e806202b150
-      OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
-      VENDOR: ${{ matrix.vendor }}
-      MODEL: ${{ matrix.model }}
-      IMAGE: ${{ matrix.image }}
+      CANDIDATE: f8cea16828bf89718caa70cf17e4b02487391da1
       OUT: ${{ github.workspace }}/results
-      TREE_DIR: ${{ github.workspace }}/compiler
       PYTHONUNBUFFERED: "1"
+      ILUVATAR_VISIBLE_DEVICES: "0"
+      CUDA_VISIBLE_DEVICES: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - name: Record runner and requested revisions
+      - name: Record revisions and runner
         run: |
           mkdir -p "$OUT"
-          printf '%s\n' "$RUNNER_NAME" "$IMAGE" "$PARENT" "$CANDIDATE" "$OPTEST" > "$OUT/requested.txt"
+          printf '%s\n' "$RUNNER_NAME" "$GITHUB_SHA" "$CANDIDATE" > "$OUT/requested.txt"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: siliconflow/FlagGems
           ref: ${{ env.CANDIDATE }}
           path: candidate
-          fetch-depth: 5
           persist-credentials: false
-      - name: Create the baseline checkout from the candidate parent
-        if: matrix.vendor != 'ascend'
-        run: |
-          git config --global --add safe.directory "$PWD/candidate"
-          git -C candidate worktree add --detach "$PWD/parent" "$PARENT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: flagos-ai/optest
-          ref: ${{ env.OPTEST }}
-          path: optest
-          persist-credentials: false
-      - name: Verify checkouts and select the optest 189 toolchain
+      - name: Match the upstream CoreX 4.5 test environment
+        working-directory: candidate
         run: |
           exec > >(tee "$OUT/setup.stdout") 2> >(tee "$OUT/setup.stderr" >&2)
-          for dir in candidate parent optest; do
-            if [[ $dir == parent && $VENDOR == ascend ]]; then continue; fi
-            git config --global --add safe.directory "$PWD/$dir"
-            test "$(git -C "$dir" rev-parse HEAD)" = "$(printenv "${dir^^}")"
-          done
-          package=flagtree-$VENDOR
-          pin=0.7.1.dev20261125
-          repo=daily
-          extras=test
-          case "$VENDOR" in
-            iluvatar) ixsmi; echo "ILUVATAR_VISIBLE_DEVICES=0" >> "$GITHUB_ENV"; echo "CUDA_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
-            mthreads) mthreads-gmi; extras=test,mthreads; echo "FLAGTREE_BACKEND=mthreads" >> "$GITHUB_ENV"; echo "MUSA_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
-            ascend) npu-smi info; package=flagtree; pin=0.7.2a1+ascend3.5; repo=hosted; extras=test,ascend; echo "ASCEND_RT_VISIBLE_DEVICES=0" >> "$GITHUB_ENV"; echo "NPU_VISIBLE_DEVICES=0" >> "$GITHUB_ENV" ;;
-          esac
-          unset UV_INDEX UV_INDEX_URL UV_EXTRA_INDEX_URL UV_DEFAULT_INDEX
-          install() {
-            local index
-            for index in https://pypi.tuna.tsinghua.edu.cn/simple https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/ https://pypi.org/simple; do
-              echo "Installing from $index"
-              if uv pip install --python /flagos/bin/python3 --index-url "$index" "$@"; then return 0; fi
-            done
-            return 1
-          }
-          install ./optest
-          uv pip install --python /flagos/bin/python3 --target "$TREE_DIR" --no-deps \
-            --index-url "https://resource.flagos.net/repository/flagos-pypi-$repo/simple" "$package==$pin"
-          install --editable "./candidate[$extras]"
-          echo "TREE_PACKAGE=$package" >> "$GITHUB_ENV"
-          echo /flagos/bin >> "$GITHUB_PATH"
-          /flagos/bin/flagos-gpu-check --format json > "$OUT/devices.json"
-          cat "$OUT/devices.json"
-          /flagos/bin/python3 -c 'import json,sys; assert "0" in json.load(open(sys.argv[1]))["available_gpus"].split(",")' "$OUT/devices.json"
-      - name: Check four local backward rows against an independent reference
+          git config --global --add safe.directory "$PWD"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          pin=$(python3 -c 'import yaml; print(yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"]["iluvatar-corex450"]["flagtree"].partition("==")[2])')
+          compiler flagtree "$pin"
+          pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
+          pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
+          pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
+          pip install --no-deps .
+          python3 tools/reconcile_backend_deps.py iluvatar-corex450
+          BACKEND=iluvatar-corex450 VIRTUAL_ENV="${VIRTUAL_ENV:-}" python3 tools/enforce_pinned_compiler.py iluvatar-corex450
+          pip install '.[test]'
+          bash tools/gpu_check_iluvatar.sh
+      - name: Reproduce the failed dV case and run only cuDNN backward
+        working-directory: candidate
         run: |
-          cd "$GITHUB_WORKSPACE/candidate"
-          export EXPECTED_SHA="$CANDIDATE"
-          export PYTHONPATH="$PWD/src:$PWD:$TREE_DIR:${PYTHONPATH:-}"
-          export TRITON_CACHE_DIR="$RUNNER_TEMP/$GITHUB_RUN_ID-t" FLAGGEMS_CACHE_DIR="$RUNNER_TEMP/$GITHUB_RUN_ID-g"
-          rc=0
-          timeout 1800 python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" \
-            > "$OUT/local.stdout" 2> "$OUT/local.stderr" || rc=$?
-          echo "$rc" > "$OUT/local.rc"
-          cat "$OUT/local.stdout"
-          cat "$OUT/local.stderr" >&2
-          grep '^{' "$OUT/local.stdout" > "$OUT/local.jsonl" || true
-          exit "$rc"
-      - name: Preserve raw logs and phase exit codes
+          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" operator
+      - name: Run both full backward files after the operator passes
+        working-directory: candidate
+        run: |
+          export PYTHONPATH="$PWD/src:$PWD:${PYTHONPATH:-}"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/flash_attention_backward_probe.py" files
+      - name: Preserve results and failures
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: flash-bwd-${{ matrix.model }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ix-cudnn-backward-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/
           if-no-files-found: error
