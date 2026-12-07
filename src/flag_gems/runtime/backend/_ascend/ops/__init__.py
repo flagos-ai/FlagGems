@@ -357,6 +357,7 @@ from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian
 from .nansum import nansum, nansum_out
 from .narrow_copy import narrow_copy
 from .native_group_norm import native_group_norm
+from .native_norm import native_norm
 from .ne_ import ne_
 from .negative import negative
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
@@ -871,6 +872,7 @@ __all__ = [
     "narrow_copy",
     "native_group_norm",
     "native_layer_norm",
+    "native_norm",
     "ne_",
     "negative",
     "nested_view_from_jagged_copy",
