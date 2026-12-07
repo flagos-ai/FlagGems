@@ -504,7 +504,7 @@ def test_coalesced_backward_mask_with_strided_storage(dtype):
     expected = g.sparse_mask(x)
     assert result.is_coalesced()
     assert torch.equal(result.indices(), expected.indices())
-    torch.testing.assert_close(result.values(), expected.values(), rtol=0, atol=0)
+    utils.gems_assert_equal(result.values(), utils.to_reference(expected.values()))
 
 
 @pytest.mark.sparse_sparse_matmul_backward
