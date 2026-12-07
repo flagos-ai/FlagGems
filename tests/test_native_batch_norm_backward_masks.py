@@ -5,6 +5,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 
 @pytest.mark.native_batch_norm_backward
 @pytest.mark.parametrize("train", [False, True])
@@ -32,6 +34,6 @@ def test_batch_norm_backward_stats_and_output_mask(train, output_mask):
     )
     for want, got, ref in zip(output_mask, actual, expected):
         if want:
-            torch.testing.assert_close(got.cpu(), ref, rtol=1e-4, atol=1e-5)
+            utils.gems_assert_close(got, ref, ref.dtype, atol=1e-5)
         else:
             assert got is None and ref is None
