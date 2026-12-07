@@ -61,33 +61,31 @@ def variants(dim):
     g = g[:start] + body + g[g.index("    return delta", start) :]
     yield "lane8", g
     row = "((BM // 16 - 1 - row // 16) * 16 + row % 16)"
-    original = "dk_head += tl.dot(tl.trans(ds.to(q.dtype)), q)"
-    for tile in [16, 32, 64]:
-        for direction in ["normal", "reverse", "reverse16", "swizzle8"]:
-            if tile == 16 and direction == "reverse16":
+    for tile in [32, 64]:
+        for label, mapping in (
+            ("native8", "((row // 8) * 8 + (row % 2) * 4 + (row % 8) // 2)"),
+            ("native16", "((row // 16) * 16 + (row % 4) * 4 + (row % 16) // 4)"),
+            ("inverse8", "((row // 8) * 8 + (row % 4) * 2 + (row % 8) // 4)"),
+            ("native32", "((row // 32) * 32 + (row % 4) * 8 + (row % 32) // 4)"),
+            ("even16", "((row // 16) * 16 + (row % 2) * 8 + (row % 16) // 2)"),
+            ("even32", "((row // 32) * 32 + (row % 2) * 16 + (row % 32) // 2)"),
+            ("oddeven", "((row // 4) * 4 + (row % 2) * 2 + (row % 4) // 2)"),
+            ("split16", "((row // 32) * 32 + (row % 2) * 16 + (row % 32) // 2)"),
+        ):
+            if label == "split16":
                 continue
-            v = g.replace("tile, num_warps = 32, 4", f"tile, num_warps = {tile}, 4")
-            if direction != "reverse16":
-                v = v.replace(row, "row" if direction != "swizzle8" else "(row ^ 8)")
-            if direction == "reverse":
-                v = v.replace(
-                    "for tile in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):",
-                    "for pos in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):\n"
-                    "            tile = tl.cdiv(tl.maximum(hi, 0), BM) - 1 - pos + lo // BM",
-                )
-            suffix = f"{tile}{direction}"
-            yield "plain" + suffix, v
-            yield "acc" + suffix, v.replace(
-                original, "dk_head = tl.dot(tl.trans(ds.to(q.dtype)), q, dk_head)"
-            )
-            if tile == 32:
-                yield "trans" + suffix, v.replace(
-                    original, "dk_head += tl.trans(tl.dot(tl.trans(q), ds.to(q.dtype)))"
-                )
-    yield "scalar", g.replace(
-        original,
-        "dk_head += tl.dot(tl.trans(ds.to(q.dtype).to(tl.float32)), q.to(tl.float32), input_precision='ieee')",
-    )
+            for direction in ("normal", "descending"):
+                v = g.replace("tile, num_warps = 32, 4", f"tile, num_warps = {tile}, 4")
+                if direction == "descending":
+                    mapping = f"(({mapping}) ^ {tile - 16})"
+                v = v.replace(row, mapping)
+                yield f"{label}_{tile}_{direction}", v
+    v = g.replace("tile, num_warps = 32, 4", "tile, num_warps = 64, 4")
+    for width in (2, 4, 8, 16, 32):
+        # Strided groups of queries, followed by sequential low-dtype head reductions.
+        yield f"stripe{width}", v.replace(
+            row, f"((row % {width}) * {64 // width} + row // {width})"
+        )
 
 
 cache = {}
@@ -117,67 +115,10 @@ class Trials:
             actual, expected = reference(case, route, q, k, v, do, bias, state)
             again = test._backward(case, q, k, v, do, bias, state, native=True)
             record(native_repeat=[torch.equal(x, y) for x, y in zip(expected, again)])
-            if case.dim == 128:
-                qh = case.hq // case.hk
-                km, vm = (t.repeat_interleave(qh, dim=2) for t in (k, v))
-                mha = case._replace(hk=case.hq)
-                target = test._backward(mha, q, km, vm, do, bias, state, native=True)
-                reduced = (
-                    target[1]
-                    .view(*k.shape[:3], qh, k.size(-1))
-                    .float()
-                    .sum(3)
-                    .to(q.dtype)
-                )
-                record(native_gqa_diff=int((reduced != expected[1]).sum().item()))
             for label, code in variants(case.dim):
                 try:
                     fg.flash_attention_backward = load(label, code)
                     got = test._backward(case, q, k, v, do, bias, state, native=False)
-                    if case.dim == 128 and label == "lane8":
-                        x = test._backward(
-                            mha, q, km, vm, do, bias, state, native=False
-                        )
-                        for tag, u, ref in zip(("dq", "dk", "dv"), x, target):
-                            entries = (u != ref).nonzero()[:20].tolist()
-                            record(
-                                split=tag,
-                                values=[
-                                    (i, u[tuple(i)].item(), ref[tuple(i)].item())
-                                    for i in entries
-                                ],
-                            )
-                        for tag, u, ref in zip(("dq", "dk", "dv"), got, expected):
-                            entries = (u != ref).nonzero()[:20].tolist()
-                            record(
-                                merged=tag,
-                                values=[
-                                    (i, u[tuple(i)].item(), ref[tuple(i)].item())
-                                    for i in entries
-                                ],
-                            )
-                        for j in range(q.size(1)):
-                            one = torch.zeros_like(do)
-                            one[:, j] = do[:, j]
-                            single = test._backward(
-                                mha, q, km, vm, one, bias, state, native=True
-                            )
-                            check = test._backward(
-                                mha, q, km, vm, one, bias, state, native=False
-                            )
-                            bad = (single[1] != check[1]).nonzero()[:10].tolist()
-                            if bad:
-                                record(
-                                    row=j,
-                                    values=[
-                                        (
-                                            i,
-                                            single[1][tuple(i)].item(),
-                                            check[1][tuple(i)].item(),
-                                        )
-                                        for i in bad
-                                    ],
-                                )
                     for tag, x, y in zip(("dq", "dk", "dv"), got, expected):
                         error = (x.cpu().float() - y.cpu().float()).abs()
                         try:
@@ -207,12 +148,7 @@ class Trials:
 fingerprint()
 torch.manual_seed(20261020)
 test = "tests/test_flash_attention_backward.py::test_flash_attention_backward_native_dropout"
-nodes = ["batch2-gqa-0.5-f16"] + [
-    f"long-{causal}-{p}-{dtype}"
-    for causal in ["causal", "noncausal"]
-    for p in [0.125, 0.25, 0.5]
-    for dtype in ["f16", "bf16"]
-]
+nodes = ["batch2-gqa-0.5-f16"]
 sys.exit(
     pytest.main(
         ["-sv", "--tb=short", *(f"{test}[{n}]" for n in nodes)], plugins=[Trials()]
