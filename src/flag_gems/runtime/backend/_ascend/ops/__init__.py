@@ -383,6 +383,7 @@ from .pow import (
     pow_tensor_tensor_,
 )
 from .prod import prod, prod_dim
+from .rad2deg import rad2deg
 from .rad2deg_ import rad2deg_
 from .randperm import randperm
 from .relu6_ import relu6_
@@ -900,6 +901,7 @@ __all__ = [
     "pow_tensor_tensor_",
     "prod",
     "prod_dim",
+    "rad2deg",
     "rad2deg_",
     "randperm",
     "relu6_",
