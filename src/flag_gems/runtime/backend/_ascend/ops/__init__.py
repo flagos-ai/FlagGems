@@ -99,6 +99,7 @@ from .concatenate import concatenate
 from .conv_tbc import conv_tbc, conv_tbc_out
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
+from .corrcoef import corrcoef
 from .cosh_ import cosh_
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
@@ -581,6 +582,7 @@ __all__ = [
     "convolution_backward_out",
     "copy",
     "copy_",
+    "corrcoef",
     "cosh_",
     "cosine_embedding_loss",
     "count_nonzero",
