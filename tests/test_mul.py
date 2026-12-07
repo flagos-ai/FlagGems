@@ -807,6 +807,11 @@ def test_mul_backward_registered_dispatch(dtype):
 def test_mul_backward_fused_kernel_count(dtype):
     if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "GCU profiler reports device_time_total==0 for every event, so this "
+            "case cannot count mul_backward launches on enflame"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     input = torch.randn(
