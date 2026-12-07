@@ -76,12 +76,13 @@ def test_clamp_max_low_precision(shape, max, dtype):
             utils.gems_assert_close(res_out, ref_out, dtype)
     else:
         # An integral tensor with a float scalar promotes the result to
-        # float32, matching torch's type promotion rules.
+        # float32, matching torch's type promotion rules. Use CPU ATen because
+        # some devices do not implement the integral input overload.
         inp = torch.randint(0, 8, shape, dtype=dtype, device=flag_gems.device)
-        ref_inp = utils.to_reference(inp)
-        ref_out = torch.clamp_max(ref_inp, max)
+        ref_out = torch.clamp_max(inp.cpu(), max)
         res_out = flag_gems.clamp_max(inp, max)
-        utils.gems_assert_close(res_out, ref_out, res_out.dtype)
+        assert res_out.dtype == ref_out.dtype
+        utils.gems_assert_close(res_out, ref_out, ref_out.dtype)
 
 
 @pytest.mark.clamp_max
@@ -93,14 +94,12 @@ def test_clamp_max_uint8_int_scalar(shape, max, dtype):
     # scalars wrap modulo 256 for uint8 and are rejected outside [-255, 255].
     if dtype == torch.uint8:
         inp = torch.randint(0, 8, shape, dtype=dtype, device=flag_gems.device)
-        ref_inp = utils.to_reference(inp)
-        ref_out = torch.clamp_max(ref_inp, max)
+        ref_out = torch.clamp_max(inp.cpu(), max)
         res_out = flag_gems.clamp_max(inp, max)
         utils.gems_assert_close(res_out, ref_out, torch.uint8)
     else:
         inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
-        ref_inp = utils.to_reference(inp)
-        ref_out = torch.clamp_max(ref_inp, max)
+        ref_out = torch.clamp_max(inp.cpu(), max)
         res_out = flag_gems.clamp_max(inp, max)
         utils.gems_assert_close(res_out, ref_out, torch.int8)
 
@@ -116,8 +115,8 @@ def test_clamp_max_int8_overflow_scalar():
         with pytest.raises(RuntimeError):
             flag_gems.clamp_max(inp, 200)
         return
-    with pytest.raises(RuntimeError):
-        torch.clamp_max(inp, 200)
+    with pytest.raises(RuntimeError, match="overflow"):
+        torch.clamp_max(inp.cpu(), 200)
     with pytest.raises(RuntimeError):
         flag_gems.clamp_max(inp, 200)
 
@@ -131,8 +130,8 @@ def test_clamp_max_uint8_overflow_scalar():
         with pytest.raises(RuntimeError):
             flag_gems.clamp_max(inp, -256)
         return
-    with pytest.raises(RuntimeError):
-        torch.clamp_max(inp, -256)
+    with pytest.raises(RuntimeError, match="overflow"):
+        torch.clamp_max(inp.cpu(), -256)
     with pytest.raises(RuntimeError):
         flag_gems.clamp_max(inp, -256)
 
@@ -141,8 +140,7 @@ def test_clamp_max_uint8_overflow_scalar():
 def test_clamp_max_uint8_boundary_scalar():
     # The accepted range endpoints for uint8 integral scalars.
     inp = torch.tensor([1, 2, 3], dtype=torch.uint8, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
-    ref_out = torch.clamp_max(ref_inp, 255)
+    ref_out = torch.clamp_max(inp.cpu(), 255)
     res_out = flag_gems.clamp_max(inp, 255)
     utils.gems_assert_close(res_out, ref_out, torch.uint8)
 
@@ -308,8 +306,8 @@ def test_clamp_max_broadcast(shape, other_shape, dtype):
         other = torch.randint(0, 8, other_shape, dtype=dtype, device="cpu").to(
             flag_gems.device
         )
-    ref_inp = utils.to_reference(inp)
-    ref_other = utils.to_reference(other)
+    ref_inp = utils.to_reference(inp) if dtype.is_floating_point else inp.cpu()
+    ref_other = utils.to_reference(other) if dtype.is_floating_point else other.cpu()
 
     ref_out = torch.clamp_max(ref_inp, ref_other)
     res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
@@ -330,8 +328,8 @@ def test_clamp_max__broadcast(shape, other_shape, dtype):
         other = torch.randint(0, 8, other_shape, dtype=dtype, device="cpu").to(
             flag_gems.device
         )
-    ref_inp = utils.to_reference(inp.clone())
-    ref_other = utils.to_reference(other)
+    ref_inp = utils.to_reference(inp.clone()) if dtype.is_floating_point else inp.cpu()
+    ref_other = utils.to_reference(other) if dtype.is_floating_point else other.cpu()
 
     ref_out = ref_inp.clamp_max_(ref_other)
     res_out = flag_gems.clamp_tensor_(inp, mini=None, maxi=other)
