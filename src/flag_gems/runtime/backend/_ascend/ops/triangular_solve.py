@@ -78,9 +78,9 @@ try:
         "0.6.0+ascend3.5",
         "0.7.0+ascend3.5",
     )
-    _USE_PLAN_MEMORY_WORKAROUND = (triton.__version__, _FLAGTREE_VERSION) == (
-        "3.5.1",
-        "0.7.1a1+ascend3.5",
+    _USE_PLAN_MEMORY_WORKAROUND = (triton.__version__, _FLAGTREE_VERSION) in (
+        ("3.5.1", "0.7.1a1+ascend3.5"),
+        ("3.5.1", "0.7.2a1+ascend3.5"),
     )
 except PackageNotFoundError:
     _USE_PANEL_SOLVER = False
