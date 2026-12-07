@@ -3,6 +3,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 pytestmark = pytest.mark.sparse_to_dense
 
 
@@ -21,7 +23,9 @@ def _assert_dense(indices, values, shape, device, coalesced=False):
     expected = ref.to_dense()
     actual = flag_gems.sparse_to_dense(sparse)
     assert actual.device == device and actual.layout == torch.strided
-    torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=0)
+    # These inputs have exactly representable sums, even in low precision.
+    utils.gems_assert_equal(actual, expected)
 
 
 def test_sparse_to_dense_issue_852(device):
