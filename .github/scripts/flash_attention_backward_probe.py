@@ -19,6 +19,36 @@ CASE = f"{TEST}::test_{OP}[dtype0-False-False-True-64-2-4-512-512]"
 OUT = Path(os.environ["OUT"])
 
 
+HELPER = Path("src/flag_gems/runtime/backend/_iluvatar/ops/cholesky_solve_helper.py")
+
+
+def isolate_import_probe():
+    # The checkout is disposable. Keep the exact one-line exception auditable
+    # and require every tracked test, benchmark and attention file to match HEAD.
+    subprocess.run(["git", "diff", "--exit-code", "HEAD"], check=True)
+    marker = "\n_install_fp64_mm_compat()\n"
+    source = HELPER.read_text()
+    assert source.count(marker) == 1 and source.endswith(marker)
+    HELPER.write_text(source.removesuffix(marker) + "\n")
+    patch = subprocess.check_output(["git", "diff", "HEAD", "--", str(HELPER)])
+    (OUT / "diagnostic-only.patch").write_bytes(patch)
+    print(patch.decode(), flush=True)
+
+
+def check_checkout():
+    assert (
+        subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        == os.environ["CANDIDATE"]
+    )
+    assert subprocess.check_output(
+        ["git", "diff", "--name-only", "HEAD"], text=True
+    ).splitlines() == [str(HELPER)]
+    assert (
+        subprocess.check_output(["git", "diff", "HEAD"])
+        == (OUT / "diagnostic-only.patch").read_bytes()
+    )
+
+
 def verify():
     faulthandler.dump_traceback_later(90, repeat=True)
     print("Importing torch and triton", flush=True)
@@ -26,18 +56,6 @@ def verify():
     import triton
 
     print(torch.__version__, metadata.version("torch"), triton.__file__, flush=True)
-    print("Initializing CoreX", flush=True)
-    torch.cuda.init()
-    print("Device", torch.cuda.get_device_name(0), flush=True)
-    assert torch.cuda.device_count() == 1
-    for dtype in (torch.float32, torch.float64):
-        print("Allocating", dtype, flush=True)
-        sample = torch.empty(4, 4, dtype=dtype, device="cuda")
-        torch.cuda.synchronize()
-        print("Generating random values", dtype, flush=True)
-        sample.normal_()
-        torch.cuda.synchronize()
-        print("Completed", dtype, flush=True)
     print("Importing flag_gems", flush=True)
     import flag_gems as fg
 
@@ -89,8 +107,9 @@ def run(name, args, seconds):
         "-u",
         "-X",
         "faulthandler",
-        "-m",
-        "pytest",
+        "-c",
+        "import faulthandler, runpy; faulthandler.dump_traceback_later(120, repeat=True); "
+        "runpy.run_module('pytest', run_name='__main__')",
         "-o",
         "faulthandler_timeout=180",
         "-sv",
@@ -150,15 +169,15 @@ def run(name, args, seconds):
 
 
 if __name__ == "__main__":
-    # Match backend-test.yaml, where the container exposes only /dev/iluvatar0.
-    for variable in ("CUDA_VISIBLE_DEVICES", "ILUVATAR_VISIBLE_DEVICES"):
-        os.environ.pop(variable, None)
     stage = sys.argv[1]
+    if stage == "verify":
+        isolate_import_probe()
+    check_checkout()
     if stage == "verify":
         verify()
     else:
         args, seconds = {
-            "repro": ([CASE], 1800),
+            "repro": ([CASE], 480),
             "operator": ([TEST, "-m", OP], 1800),
             "core": ([BENCH, "-m", OP, "--level", "core"], 1800),
             "full": ([TEST], 3600),

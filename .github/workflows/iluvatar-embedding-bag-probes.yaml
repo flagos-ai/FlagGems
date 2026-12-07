@@ -28,11 +28,15 @@ jobs:
       github.repository == 'flagos-ai/FlagGems' &&
       github.head_ref == 'ci/flash-attention-backward-1207' &&
       github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
-    name: IX cuDNN backward / BI-V150 / CoreX 4.5
-    runs-on: iluvatar-bi-v150-0
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [iluvatar-bi-v150-0, v150-flaggems-weekly]
+    name: IX cuDNN backward / ${{ matrix.runner }} / CoreX 4.5
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     concurrency:
-      group: ix-cudnn-bwd-${{ github.event.pull_request.number }}
+      group: ix-cudnn-bwd-${{ github.event.pull_request.number }}-${{ matrix.runner }}
       cancel-in-progress: true
     container:
       image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0
@@ -44,8 +48,6 @@ jobs:
       CANDIDATE: f8cea16828bf89718caa70cf17e4b02487391da1
       OUT: ${{ github.workspace }}/results
       PYTHONUNBUFFERED: "1"
-      ILUVATAR_VISIBLE_DEVICES: "0"
-      CUDA_VISIBLE_DEVICES: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -116,6 +118,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: ix-cudnn-backward-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ix-cudnn-backward-${{ matrix.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: results/
           if-no-files-found: error
