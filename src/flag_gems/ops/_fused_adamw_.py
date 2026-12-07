@@ -1002,6 +1002,15 @@ def _fused_adamw_run(
         if vendor == "ascend"
         else 512 if vendor == "nvidia" and not double else 1024
     )
+    # On CoreX, smaller tiles expose more parallel programs for a single
+    # medium tensor. Keep the larger tile for bandwidth-bound inputs.
+    if (
+        vendor == "iluvatar"
+        and not tensor_lr
+        and len(numels) == 1
+        and 1024 < numels[0] <= 128 * 1024
+    ):
+        block_cap = 512 if dtype == torch.float32 else 256
     integer_addresses = vendor == "hygon"
     if integer_addresses:
         tl_dtypes = {
