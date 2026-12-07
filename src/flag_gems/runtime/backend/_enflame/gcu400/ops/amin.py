@@ -47,20 +47,23 @@ AMIN_STRIDED_IP_MAX_WORK = 128
 # used while mid stays tiny (redundant reads are then negligible).
 AMIN_BCAST_MID_MAX = 256
 
-# aten::amin/amin_ are implemented for every float and integral dtype.  The
-# kernels below are dtype-generic (the identity element comes from
-# get_dtype_max, and the running min is a plain minimum), so the guard only
-# rejects the dtypes a min-reduction cannot express (bool is not ordered and
-# complex has no total order).
+# aten::amin/amin_ are implemented for every float, fp8 and integral dtype
+# (and bool, which is ordered: False < True).  The kernels below are
+# dtype-generic (the identity element comes from get_dtype_max, and the running
+# min is a plain minimum), so the guard only rejects the dtypes a min-reduction
+# cannot express (complex has no total order).
 AMIN_SUPPORTED_DTYPES = (
     torch.float32,
     torch.float16,
     torch.bfloat16,
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
     torch.int8,
     torch.uint8,
     torch.int16,
     torch.int32,
     torch.int64,
+    torch.bool,
 )
 
 
@@ -81,25 +84,47 @@ def amin_kernel_1(
     base = pid * CHUNK
     offs = tl.arange(0, BLOCK)
     dtype = inp.type.element_ty
-    max_value = get_dtype_max(dtype)
-    acc = tl.full([BLOCK], value=max_value, dtype=dtype)
-    for off in range(0, CHUNK, BLOCK):
-        ptrs = inp + base + off + offs
-        if EVEN:
-            inp_val = tl.load(ptrs)
-        else:
-            mask = base + off + offs < M
-            inp_val = tl.load(ptrs, mask=mask, other=max_value)
-        # tl.minimum promotes bf16 operands to fp32 (a convert per element,
-        # measured ~10% slower); the compare/select form keeps the running
-        # min in bf16.  Other dtypes stay on the single-op minimum.  Both
-        # forms take the non-NaN operand, so behaviour is identical.
-        if dtype is tl.bfloat16:
-            acc = tl.where(inp_val < acc, inp_val, acc)
-        else:
-            acc = tl.minimum(acc, inp_val)
-    amin_val = tl.min(acc)
-    tl.store(mid + pid, amin_val)
+    if dtype.is_fp8():
+        # fp8: the fp8 binary minimum fails to link on gcu400 (tops_minf_v1_fp8*
+        # has a -fPIC relocation error) and fp8 comparison is not lowered, so
+        # accumulate in fp32.  fp8->fp32 is exact, the fp32 min selects the same
+        # element, and truncating back reproduces the original fp8 bit pattern
+        # (the minimum is always one of the inputs).  NaN from the masked
+        # `other=inf` lanes is ignored by the minnum reduce.
+        acc = tl.full([BLOCK], value=float("inf"), dtype=tl.float32)
+        for off in range(0, CHUNK, BLOCK):
+            ptrs = inp + base + off + offs
+            if EVEN:
+                inp_val = tl.load(ptrs)
+            else:
+                mask = base + off + offs < M
+                inp_val = tl.load(ptrs, mask=mask, other=float("inf"))
+            acc = tl.minimum(acc, inp_val.to(tl.float32))
+        amin_val = tl.min(acc)
+        tl.store(mid + pid, amin_val.to(dtype))
+    else:
+        # bool: accumulate in int32 (the bool minimum is a wide-int minimum of
+        # False/True; the 2D kernels crash the compiler on a native bool min).
+        acc_type = tl.int32 if dtype is tl.int1 else dtype
+        max_value = 1 if dtype is tl.int1 else get_dtype_max(dtype)
+        acc = tl.full([BLOCK], value=max_value, dtype=acc_type)
+        for off in range(0, CHUNK, BLOCK):
+            ptrs = inp + base + off + offs
+            if EVEN:
+                inp_val = tl.load(ptrs)
+            else:
+                mask = base + off + offs < M
+                inp_val = tl.load(ptrs, mask=mask, other=max_value)
+            # tl.minimum promotes bf16 operands to fp32 (a convert per element,
+            # measured ~10% slower); the compare/select form keeps the running
+            # min in bf16.  Other dtypes stay on the single-op minimum.  Both
+            # forms take the non-NaN operand, so behaviour is identical.
+            if dtype is tl.bfloat16:
+                acc = tl.where(inp_val < acc, inp_val, acc)
+            else:
+                acc = tl.minimum(acc, inp_val.to(acc_type))
+        amin_val = tl.min(acc)
+        tl.store(mid + pid, amin_val.to(dtype))
 
 
 @libentry()
@@ -155,7 +180,8 @@ def amin_kernel(
     # more than 65535 programs (grid.x hardware limit), so the host launches
     # at most 65535 programs and each one strides over its share of groups.
     dtype = inp.type.element_ty
-    max_value = get_dtype_max(dtype)
+    acc_type = tl.int32 if dtype is tl.int1 else dtype
+    max_value = 1 if dtype is tl.int1 else get_dtype_max(dtype)
     pid = tle.program_id(0)
     nprog = tl.num_programs(0)
     num_groups = tl.cdiv(M, BLOCK_M)
@@ -165,7 +191,7 @@ def amin_kernel(
         row_ptrs = inp + rows * N
         out_ptrs = out + rows
         row_mask = rows < M
-        _all = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=dtype)
+        _all = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=acc_type)
         for off in range(0, N, BLOCK_N):
             cols = off + tl.arange(0, BLOCK_N)[None, :]
             if EVEN_M and EVEN_N:
@@ -179,8 +205,8 @@ def amin_kernel(
             if dtype is tl.bfloat16:
                 _all = tl.where(a < _all, a, _all)
             else:
-                _all = tl.minimum(_all, a)
-        all = tl.min(_all, axis=1)[:, None]
+                _all = tl.minimum(_all, a.to(acc_type))
+        all = tl.min(_all, axis=1)[:, None].to(dtype)
         if EVEN_M:
             tl.store(out_ptrs, all)
         else:
@@ -205,7 +231,8 @@ def amin_kernel_rows_ip(
     # another program's loads, and the write phase overlaps other programs'
     # reads (measured (4096,4096) fp16: 32.6us fused vs 23.6+15.3 split).
     dtype = inp.type.element_ty
-    max_value = get_dtype_max(dtype)
+    acc_type = tl.int32 if dtype is tl.int1 else dtype
+    max_value = 1 if dtype is tl.int1 else get_dtype_max(dtype)
     pid = tle.program_id(0)
     nprog = tl.num_programs(0)
     num_groups = tl.cdiv(M, BLOCK_M)
@@ -214,7 +241,7 @@ def amin_kernel_rows_ip(
         rows = g * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
         row_ptrs = inp + rows * N
         row_mask = rows < M
-        _all = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=dtype)
+        _all = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=acc_type)
         for off in range(0, N, BLOCK_N):
             cols = off + tl.arange(0, BLOCK_N)[None, :]
             if EVEN_M and EVEN_N:
@@ -227,8 +254,8 @@ def amin_kernel_rows_ip(
             if dtype is tl.bfloat16:
                 _all = tl.where(a < _all, a, _all)
             else:
-                _all = tl.minimum(_all, a)
-        all = tl.min(_all, axis=1)  # (BLOCK_M,)
+                _all = tl.minimum(_all, a.to(acc_type))
+        all = tl.min(_all, axis=1).to(dtype)  # (BLOCK_M,)
         for off in range(0, N, BLOCK_N):
             cols = off + tl.arange(0, BLOCK_N)[None, :]
             val = tl.broadcast_to(all[:, None], (BLOCK_M, BLOCK_N))
@@ -263,7 +290,8 @@ def amin_kernel_strided(
     pid = tle.program_id(0)
     nprog = tl.num_programs(0)
     dtype = inp.type.element_ty
-    max_value = get_dtype_max(dtype)
+    acc_type = tl.int32 if dtype is tl.int1 else dtype
+    max_value = 1 if dtype is tl.int1 else get_dtype_max(dtype)
 
     for w in range(pid, total, nprog):
         pid_i = w // num_jt
@@ -271,7 +299,7 @@ def amin_kernel_strided(
         base = inp + pid_i * (K * J)
         cols = pid_j * BLOCK_J + tl.arange(0, BLOCK_J)[None, :]
         col_mask = cols < J
-        _all = tl.full([BLOCK_K, BLOCK_J], value=max_value, dtype=dtype)
+        _all = tl.full([BLOCK_K, BLOCK_J], value=max_value, dtype=acc_type)
         for off in range(0, K, BLOCK_K):
             rows = off + tl.arange(0, BLOCK_K)[:, None]
             ptrs = base + rows * J + cols
@@ -285,8 +313,8 @@ def amin_kernel_strided(
             if dtype is tl.bfloat16:
                 _all = tl.where(a < _all, a, _all)
             else:
-                _all = tl.minimum(_all, a)
-        all = tl.min(_all, axis=0)
+                _all = tl.minimum(_all, a.to(acc_type))
+        all = tl.min(_all, axis=0).to(dtype)
         out_ptrs = out + pid_i * J + cols
         if EVEN_J:
             tl.store(out_ptrs, all)
@@ -317,7 +345,7 @@ def amin_kernel_strided_ip(
     pid_i = pid // num_jt
     pid_j = pid % num_jt
     dtype = inp.type.element_ty
-    max_value = get_dtype_max(dtype)
+    max_value = 1 if dtype is tl.int1 else get_dtype_max(dtype)
     base = inp + pid_i * (K * J)
     cols = pid_j * BLOCK_J + tl.arange(0, BLOCK_J)[None, :]
     col_mask = cols < J
@@ -335,7 +363,7 @@ def amin_kernel_strided_ip(
             _all = tl.where(a < _all, a, _all)
         else:
             _all = tl.minimum(_all, a)
-    all = tl.min(_all, axis=0)[None, :]
+    all = tl.min(_all, axis=0)[None, :].to(dtype)
     for off in range(0, K, BLOCK_K):
         rows = off + tl.arange(0, BLOCK_K)[:, None]
         ptrs = base + rows * J + cols
@@ -432,6 +460,12 @@ def _amin_rows_config(inp, M, N):
     if esize == 4:
         block_n = min(triton.next_power_of_2(N), 256)
         lane_target = 32768
+    elif esize == 8:
+        # int64: 8-byte lanes, so the 16-bit 128x512 tile would need 1MB of DSM
+        # (over the ~896KB hardware limit).  Cap at 128x128 to keep (acc + load)
+        # at 256KB like the other dtype rows.
+        block_n = min(triton.next_power_of_2(N), 128)
+        lane_target = 16384
     else:
         block_n = min(triton.next_power_of_2(N), 512)
         lane_target = 65536

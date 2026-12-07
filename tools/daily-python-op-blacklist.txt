@@ -13,3 +13,5 @@ tests/deprecated/test_get_scheduler_metadata.py # vllm_fa3_C.get_scheduler_metad
 tests/test_fused_experts_impl.py # vllm._C ops (silu_and_mul etc.) not compiled in this vLLM install.
 # Daily scan 2026-11-30: bfloat16 autograd through cuDNN RNN fails on H800 (CudnnRnnBackward0 bf16 unsupported).
 tests/test_cudnn_rnn_backward.py # _cudnn_rnn_backward bf16 path: autograd engine rejects tensors lacking grad_fn.
+# Daily scan 2026-12-04: NGC torch image enables TF32 for cuBLAS by default.
+tests/test_euclidean_dist.py # torch._euclidean_dist reference is matmul-based and loses ~1e-3 under TF32; the FlagGems kernel is exact.

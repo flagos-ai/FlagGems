@@ -30,6 +30,7 @@ from .bmm import (
     bmm,
 )
 from .mul import mul
+from .sum_to_size import sum_to_size
 
 logger = logging.getLogger(__name__)
 
@@ -325,26 +326,33 @@ class BaddbmmFunction(torch.autograd.Function):
 
 
 def compute_bias_grad(d_output, beta, bias):
-    # The reference baddbmm backward multiplies and reduces in the upcast
-    # (float32) reference dtype, so a low-precision beta * sum() loses up to a
-    # whole fp16 ULP on entries where the eight broadcast terms cancel and can
-    # exceed the 1e-4 * reduce_dim tolerance (measured maxdiff 9.8e-4 vs
-    # atol 8e-4 at batch=2, M=4). Reduce in float32 and cast back, mirroring
-    # compute_A_grad / compute_B_grad below.
+    # Native baddbmm backward scales grad_output by beta elementwise in the
+    # input dtype (so each product is rounded to fp16/bf16) and only then
+    # reduces over the broadcast dims.  Reproduce that order here: multiply
+    # with fp32 opmath, round each product back to the input dtype, then
+    # reduce.  Reducing the un-rounded fp32 products instead diverges from the
+    # on-device bf16/fp16 reference exactly on the cancellation boundaries the
+    # backward tests exercise.  The reduction goes through the Triton
+    # sum_to_size op so the whole backward path stays aten-free (a torch
+    # .sum() reduction is rejected by test_backward_uses_gems_compute).
+    if bias.numel() == 0:
+        # Zero elements: there is nothing to reduce, and sum_to_size's scalar
+        # fast path cannot reshape an empty reduction back to a size-0 target.
+        return torch.empty(bias.shape, dtype=bias.dtype, device=bias.device)
     work_dtype = (
         torch.float32
         if d_output.dtype in (torch.float16, torch.bfloat16)
         else d_output.dtype
     )
-    grad_bias = mul(d_output.to(work_dtype), beta)
-    if grad_bias.shape != bias.shape:
-        # Sum over broadcasted dimensions
-        while grad_bias.dim() > bias.dim():
-            grad_bias = grad_bias.sum(dim=0)
-        for i in range(bias.dim()):
-            if bias.shape[i] == 1 and grad_bias.shape[i] > 1:
-                grad_bias = grad_bias.sum(dim=i, keepdim=True)
-    return grad_bias.view(bias.shape).to(bias.dtype)
+    # Round each scaled product back to the input dtype, then reduce those
+    # rounded values with an fp32 accumulator and round once at the end: that
+    # is exactly the native reduction order.  Feeding the still-rounded fp16/
+    # bf16 values straight into the low-precision reduction instead loses the
+    # cancellation bits and drifts a couple of ULP from the reference.
+    grad_bias = mul(d_output.to(work_dtype), beta).to(d_output.dtype)
+    if grad_bias.dtype in (torch.float16, torch.bfloat16):
+        grad_bias = grad_bias.to(torch.float32)
+    return sum_to_size(grad_bias, bias.shape).to(bias.dtype)
 
 
 def compute_A_grad(d_output, B, alpha):
