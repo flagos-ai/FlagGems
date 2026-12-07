@@ -224,6 +224,11 @@ from ._scaled_dot_product_fused_attention_overrideable import (
 )
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
+from ._sparse_softmax import (  # noqa: F401
+    _sparse_softmax,
+    _sparse_softmax_int,
+    _sparse_softmax_out,
+)
 from ._sparse_semi_structured_linear import _sparse_semi_structured_linear  # noqa: F401
 from ._sparse_semi_structured_mm import _sparse_semi_structured_mm  # noqa: F401
 from ._sparse_sparse_matmul import (  # noqa: F401
@@ -989,6 +994,7 @@ from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
+from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,
@@ -1424,8 +1430,14 @@ __all__ = [
     "_segment_reduce_backward_out",
     "_slow_conv2d_forward",
     "_sparse_semi_structured_linear",
+<<<<<<< HEAD
     "_sparse_sparse_matmul",
     "_sparse_sparse_matmul_out",
+=======
+    "_sparse_softmax",
+    "_sparse_softmax_int",
+    "_sparse_softmax_out",
+>>>>>>> 4c579725d ([KernelGen][Kunlunxin] Fix sparse_csr_prod and _sparse_softmax on XPU)
     "_thnn_fused_gru_cell",
     "_thnn_fused_gru_cell_out",
     "_thnn_fused_lstm_cell",
@@ -2224,6 +2236,8 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_csr_prod",
+    "sparse_csr_prod_out",
     "special_bessel_j0",
     "special_bessel_j1",
     "special_bessel_y0",
