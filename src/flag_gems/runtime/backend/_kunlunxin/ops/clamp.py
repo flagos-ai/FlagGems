@@ -20,6 +20,7 @@ import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+from .clamp_max import clamp_max  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -148,15 +149,6 @@ def clamp_func_max(x, maxi):
 @triton.jit
 def clamp_max_func(x, maxi):
     return tl.minimum(maxi, x)
-
-
-def clamp_max(A, max_value):
-    logger.debug("GEMS_KUNLUNXIN CLAMP_MAX")
-    if max_value is None:
-        raise ValueError("max_value must not be None")
-    if A.is_floating_point() and type(max_value) in (int, float):
-        return clamp_max_func(A, max_value, out0=torch.empty_like(A))
-    return clamp_max_func(A, max_value)
 
 
 def clamp_max_(A, max_value):
