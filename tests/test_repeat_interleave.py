@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import pytest
-import torch
+from contextlib import contextmanager
 
 import flag_gems
+import pytest
+import torch
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -34,6 +35,18 @@ else:
         (16, 7, 57, 32, 29),
     ]
     REPEAT_INTERLEAVE_DIM = [-1, 0, None]
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.repeat_interleave_self_int
@@ -168,7 +181,7 @@ def test_repeat_interleave_zero_counts_public(counts):
     expected = torch.ops.aten.repeat_interleave.self_Tensor(
         inp, repeats, 0, output_size=total
     )
-    with flag_gems.use_gems(include=["repeat_interleave_self_tensor"]):
+    with _registered_dispatch("repeat_interleave_self_tensor"):
         actual = torch.ops.aten.repeat_interleave.self_Tensor(
             inp.to(flag_gems.device), repeats.to(flag_gems.device), 0, output_size=total
         )
