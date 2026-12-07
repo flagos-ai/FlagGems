@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,9 @@ def _scalar_payload(value, dtype):
         info = torch.iinfo(dtype)
         if isinstance(value, float) and not math.isfinite(value):
             raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
-        minimum = -info.max if dtype == torch.uint8 else info.min
+        minimum = (
+            -info.max if dtype == torch.uint8 and isinstance(value, int) else info.min
+        )
         if value < minimum or value > info.max:
             raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
         return (int(value) % 256 if dtype == torch.uint8 else int(value)), False
@@ -105,6 +108,33 @@ def _scalar_payload(value, dtype):
         # as an integer argument instead of allocating a scalar device tensor.
         return struct.unpack("q", struct.pack("d", float(value)))[0], True
     return value, False
+
+
+def _device_scalar_needs_checked_conversion(source, target):
+    """Return whether a tensor's values can exceed Scalar conversion's range."""
+    if source == target or source == torch.bool:
+        return False
+    if source.is_complex:
+        if not target.is_complex:
+            # A zero imaginary part is legal, so dtype alone cannot reject it.
+            return True
+        source = torch.float32 if source == torch.complex64 else torch.float64
+    if target == torch.bool:
+        return False
+    if target.is_complex:
+        target = torch.float32 if target == torch.complex64 else torch.float64
+    if target.is_floating_point:
+        maximum = torch.finfo(target).max
+        if source.is_floating_point:
+            return torch.finfo(source).max > maximum
+        info = torch.iinfo(source)
+        return max(abs(info.min), info.max) > maximum
+    if source.is_floating_point:
+        # Includes NaN/Inf and negative floating values for unsigned outputs.
+        return True
+    source_info, target_info = torch.iinfo(source), torch.iinfo(target)
+    minimum = -target_info.max if target == torch.uint8 else target_info.min
+    return source_info.min < minimum or source_info.max > target_info.max
 
 
 def _masked_fill(inp, mask, value, *, out=None):
@@ -118,16 +148,30 @@ def _masked_fill(inp, mask, value, *, out=None):
     if isinstance(value, torch.Tensor):
         if value.ndim != 0:
             raise RuntimeError("masked_fill only supports a 0-dimensional value tensor")
-        if value.device.type == "cpu":
-            # A CPU scalar has no accelerator synchronization cost.
+        if value.device.type == "cpu" or _device_scalar_needs_checked_conversion(
+            value.dtype, inp.dtype
+        ):
+            # ATen's Tensor overload converts through Scalar. Only source
+            # dtypes whose entire range is safe may skip that checked path.
+            # This synchronization is necessary for narrowing conversions in
+            # eager mode; that value-dependent path is not graph-capturable.
+            if value.device.type != "cpu":
+                is_capturing = getattr(
+                    torch_device_fn, "is_current_stream_capturing", None
+                )
+                with torch_device_fn.device(inp.device):
+                    if is_capturing is not None and is_capturing():
+                        raise RuntimeError(
+                            "masked_fill checked device-scalar conversion is not "
+                            "supported during graph capture; use a scalar tensor "
+                            "whose dtype range is contained in the input dtype"
+                        )
             value = value.item()
         else:
             if value.device != inp.device:
                 value = value.to(inp.device, non_blocking=True)
             if inp.is_complex():
                 return _masked_fill_complex(inp, mask, value, out=out)
-            if value.is_complex():
-                raise RuntimeError("a complex value cannot fill a real tensor")
             return masked_fill_tensor_kernel(inp, mask, value, **out_args)
     if inp.is_complex():
         return _masked_fill_complex(inp, mask, value, out=out)

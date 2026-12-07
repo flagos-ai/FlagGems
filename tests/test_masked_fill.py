@@ -246,3 +246,89 @@ def test_masked_fill_graph_reads_changed_scalar_and_mask():
     x.fill_(11)
     graph.replay()
     torch.testing.assert_close(out.cpu(), torch.tensor(11))
+
+
+@pytest.mark.masked_fill
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize(
+    "dtype,value_dtype,value",
+    [
+        (torch.float16, torch.float32, 70000.0),
+        (torch.int8, torch.int16, 128),
+        (torch.uint8, torch.float32, -1.0),
+    ],
+)
+def test_masked_fill_tensor_checked_conversion_before_writes(
+    method, selected, dtype, value_dtype, value
+):
+    source = torch.tensor([1, 2], dtype=dtype)
+    mask_cpu = torch.tensor([selected, selected])
+    value_cpu = torch.tensor(value, dtype=value_dtype)
+    with pytest.raises(RuntimeError, match="overflow"):
+        getattr(source.clone(), method)(mask_cpu, value_cpu)
+    x = source.to(flag_gems.device)
+    with pytest.raises(RuntimeError, match="overflow"):
+        getattr(flag_gems, method)(x, mask_cpu.to(x.device), value_cpu.to(x.device))
+    torch.testing.assert_close(x.cpu(), source, rtol=0, atol=0)
+
+
+@pytest.mark.masked_fill
+@pytest.mark.masked_fill_
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="requires FP64 scalar support")
+@pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
+def test_masked_fill_fp64_scalar_overflow_checked(method):
+    source = torch.ones(2, dtype=torch.float32)
+    value_cpu = torch.tensor(1e40, dtype=torch.float64)
+    mask_cpu = torch.tensor([True, False])
+    with pytest.raises(RuntimeError, match="overflow"):
+        getattr(source.clone(), method)(mask_cpu, value_cpu)
+    x = source.to(flag_gems.device)
+    with pytest.raises(RuntimeError, match="overflow"):
+        getattr(flag_gems, method)(x, mask_cpu.to(x.device), value_cpu.to(x.device))
+    torch.testing.assert_close(x.cpu(), source)
+
+
+@pytest.mark.masked_fill
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
+@pytest.mark.parametrize(
+    "dtype,value_dtype,value",
+    [
+        (torch.float32, torch.complex64, 3 + 0j),
+        (torch.int8, torch.float32, 3.5),
+        (torch.float16, torch.float32, 3.5),
+        (torch.uint8, torch.int16, -1),
+    ],
+)
+def test_masked_fill_legal_tensor_checked_conversions(
+    method, dtype, value_dtype, value
+):
+    source = torch.tensor([1, 2], dtype=dtype)
+    value_cpu = torch.tensor(value, dtype=value_dtype)
+    mask_cpu = torch.tensor([True, False])
+    expected = getattr(source.clone(), method)(mask_cpu, value_cpu)
+    x = source.to(flag_gems.device)
+    actual = getattr(flag_gems, method)(
+        x, mask_cpu.to(x.device), value_cpu.to(x.device)
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    if method.endswith("_"):
+        assert actual is x
+    else:
+        torch.testing.assert_close(x.cpu(), source)
+
+
+@pytest.mark.masked_fill
+@pytest.mark.masked_fill_
+@pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
+def test_masked_fill_negative_floating_scalar_to_uint8_rejected(method):
+    source = torch.tensor([1, 2], dtype=torch.uint8)
+    mask_cpu = torch.tensor([True, False])
+    with pytest.raises(RuntimeError, match="overflow"):
+        getattr(source.clone(), method)(mask_cpu, -1.0)
+    x = source.to(flag_gems.device)
+    with pytest.raises(RuntimeError, match="overflow"):
+        getattr(flag_gems, method)(x, mask_cpu.to(x.device), -1.0)
+    torch.testing.assert_close(x.cpu(), source)
