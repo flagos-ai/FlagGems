@@ -65,9 +65,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 
-try:  # in-tree copy helper; None when the toolchain cannot express the layout
+try:
     from ..utils.tle_copy import tle_copy as _tle_copy
 except Exception:  # pragma: no cover - copy engine unavailable
     _tle_copy = None
@@ -688,7 +689,7 @@ def _pad_enum(self, pad, mode, value=None):
     k = len(pad) // 2
     assert k <= ndim, "Padding length too large"
 
-    inp = self.contiguous()
+    inp = contiguous(self)
     in_shape = list(inp.shape)
     out_shape = list(in_shape)
     pad_left = [0] * ndim
