@@ -20,8 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.ops.multilabel_margin_loss_forward import (
-    _FUSED_CLASS_LIMIT,
     _VALIDATION_BLOCK,
     _check_inputs,
     _empty_batch_result,
@@ -33,6 +33,12 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 _LARGE_C_BLOCK = 64
+# The single-tile kernels hold the whole class vector in registers and walk the
+# target prefix with a loop-carried vector of that width. Wider scans are not
+# reliably supported on this backend, so class counts above this bound take the
+# class-tiled kernels, which keep every vector at _LARGE_C_BLOCK lanes.
+_VENDOR_FUSED_CLASS_LIMIT = 64
+_BACKWARD_BLOCK = 64
 
 
 @libentry()
@@ -241,18 +247,17 @@ def _mlml_reduce_rows_kernel(
     tl.store(output_ptr, total / divisor)
 
 
-def multilabel_margin_loss_forward(
+def _multilabel_margin_loss_forward_impl(
     input: torch.Tensor, target: torch.Tensor, reduction=1
 ):
-    logger.debug("GEMS_KUNLUNXIN MULTILABEL_MARGIN_LOSS_FORWARD")
     reduction = _normalize_reduction(reduction)
     n_rows, n_classes = _check_inputs(input, target)
 
     if n_rows == 0:
         return _empty_batch_result(input, n_classes, reduction)
 
-    input_c = input.contiguous()
-    target_c = target.contiguous()
+    input_c = contiguous(input)
+    target_c = contiguous(target)
     is_target = torch.empty(input.shape, dtype=input.dtype, device=input.device)
     target_lengths = torch.empty((n_rows,), dtype=torch.int64, device=input.device)
     invalid = torch.zeros((), dtype=torch.int32, device=input.device)
@@ -260,7 +265,7 @@ def multilabel_margin_loss_forward(
     scalar_or_vector = input.ndim <= 1
     reduction_divisor = float(n_rows) if reduction == 1 else 1.0
 
-    small_c = n_classes <= _FUSED_CLASS_LIMIT
+    small_c = n_classes <= _VENDOR_FUSED_CLASS_LIMIT
     if small_c:
         block_c = triton.next_power_of_2(n_classes)
         class_tiles = 1
@@ -343,6 +348,186 @@ def multilabel_margin_loss_forward(
             )
 
     return loss, is_target
+
+
+@libentry()
+@triton.jit
+def _multilabel_margin_loss_forward_backward_kernel(
+    input_ptr,
+    target_ptr,
+    is_target_ptr,
+    grad_output_ptr,
+    grad_input_ptr,
+    n_classes,
+    input_row_stride,
+    input_class_stride,
+    target_row_stride,
+    target_class_stride,
+    is_target_row_stride,
+    is_target_class_stride,
+    grad_output_stride,
+    n_mean,
+    ACC64: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Gradient of the loss w.r.t. ``input`` for one (row, class-tile) program.
+
+    Every reduction is kept one-dimensional: the class axis is streamed once as
+    a single block vector (``BLOCK_K`` lanes) and each owned class is finished
+    against that shared vector with 1-D reductions. One program owns ``BLOCK_D``
+    consecutive classes of one row.
+
+    With ``mult[d]`` the number of target-prefix entries equal to ``d``, the
+    gradient of an active class is ``-mult[d] * #{k in NT: 1 - x[d] + x[k] > 0}``
+    and of a non-target class ``sum_{a in A} [1 - x[a] + x[d] > 0]`` (one term
+    per target entry, so duplicates count once per occurrence), scaled by
+    ``1/(C*n_mean)`` and ``grad_output``.
+    """
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    x_base = row * input_row_stride
+    t_base = row * target_row_stride
+    i_base = row * is_target_row_stride
+    row_base = row * n_classes
+    if ACC64:
+        acc_ty: tl.constexpr = tl.float64
+    else:
+        acc_ty: tl.constexpr = tl.float32
+    scale = 1.0 / (tl.full((), 1.0, dtype=acc_ty) * n_classes * n_mean)
+    factor = tl.load(grad_output_ptr + row * grad_output_stride).to(acc_ty)
+
+    k = tl.arange(0, BLOCK_K)
+    k_mask = k < n_classes
+    k_clamped = tl.minimum(k, n_classes - 1)
+    x_all = tl.load(input_ptr + x_base + k_clamped * input_class_stride).to(acc_ty)
+    is_target_all = tl.load(is_target_ptr + i_base + k_clamped * is_target_class_stride)
+    target_ids_raw = tl.load(target_ptr + t_base + k_clamped * target_class_stride)
+    target_ids = tl.where(k_mask, target_ids_raw, -1)
+    non_target_all = k_mask & (is_target_all == 0.0)
+    one = tl.full((), 1.0, dtype=acc_ty)
+
+    target_length = tl.min(tl.where(k_mask & (target_ids < 0), k, n_classes), axis=0)
+    active = k_mask & (k < target_length) & (target_ids >= 0) & (target_ids < n_classes)
+    safe_ids = tl.where(active, target_ids, 0)
+    x_target = tl.load(input_ptr + x_base + safe_ids * input_class_stride).to(acc_ty)
+
+    n_valid = tl.minimum(BLOCK_D, n_classes - tile * BLOCK_D)
+    for u in range(0, n_valid):
+        d = tile * BLOCK_D + u
+        x_d = tl.load(input_ptr + x_base + d * input_class_stride).to(acc_ty)
+        mult = tl.sum((active & (target_ids == d)).to(tl.int32), axis=0)
+        hinge_target = ((one - x_d) + x_all) > 0.0
+        count_hinge = tl.sum(tl.where(non_target_all & hinge_target, 1.0, 0.0), axis=0)
+        hinge_pair = ((one - x_target) + x_d) > 0.0
+        weighted = tl.sum(tl.where(active & hinge_pair, 1.0, 0.0), axis=0)
+        grad = tl.where(mult > 0, -mult.to(acc_ty) * count_hinge, weighted) * (
+            scale * factor
+        )
+        tl.store(
+            grad_input_ptr + row_base + d,
+            grad.to(grad_input_ptr.dtype.element_ty),
+        )
+
+
+def _strides2d(tensor):
+    if tensor.dim() == 0:
+        return 1, 1
+    if tensor.dim() == 1:
+        return 0, tensor.stride(0)
+    return tensor.stride(0), tensor.stride(1)
+
+
+def multilabel_margin_loss_forward_backward(
+    grad_output: torch.Tensor,
+    input: torch.Tensor,
+    target: torch.Tensor,
+    reduction: int,
+    is_target: torch.Tensor,
+):
+    logger.debug("GEMS_KUNLUNXIN MULTILABEL_MARGIN_LOSS_FORWARD_BACKWARD")
+    if input.dim() > 2 or input.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
+        raise RuntimeError(
+            "multilabel_margin_loss_forward_backward: input must be a floating "
+            "scalar, vector or matrix"
+        )
+    rows = input.shape[0] if input.dim() == 2 else 1
+    n_classes = input.shape[-1] if input.dim() != 0 else 1
+    if n_classes == 0:
+        raise RuntimeError(
+            "multilabel_margin_loss_forward_backward: class dimension must be non-empty"
+        )
+    if rows == 0:
+        return torch.empty_like(input)
+
+    srs, scs = _strides2d(input)
+    trs, tcs = _strides2d(target)
+    irs, ics = _strides2d(is_target)
+    n_mean = rows if reduction == 1 else 1
+    gos = grad_output.stride(0) if reduction == 0 and grad_output.dim() == 1 else 0
+
+    grad_input = torch.empty((rows, n_classes), dtype=input.dtype, device=input.device)
+    with torch_device_fn.device(input.device):
+        _multilabel_margin_loss_forward_backward_kernel[
+            (rows, triton.cdiv(n_classes, _BACKWARD_BLOCK))
+        ](
+            input,
+            target,
+            is_target,
+            grad_output,
+            grad_input,
+            n_classes,
+            srs,
+            scs,
+            trs,
+            tcs,
+            irs,
+            ics,
+            gos,
+            n_mean,
+            ACC64=input.dtype == torch.float64,
+            BLOCK_K=triton.next_power_of_2(n_classes),
+            BLOCK_D=_BACKWARD_BLOCK,
+        )
+    return grad_input.reshape(input.shape)
+
+
+class MultilabelMarginLossForwardFunction(torch.autograd.Function):
+    """Autograd wrapper so the forward stays differentiable on this backend."""
+
+    @staticmethod
+    def forward(ctx, input, target, reduction):
+        normalized_reduction = _normalize_reduction(reduction)
+        loss, is_target = _multilabel_margin_loss_forward_impl(
+            input, target, normalized_reduction
+        )
+        ctx.reduction = normalized_reduction
+        ctx.save_for_backward(input, target, is_target)
+        ctx.mark_non_differentiable(is_target)
+        ctx.set_materialize_grads(False)
+        return loss, is_target
+
+    @staticmethod
+    def backward(ctx, grad_loss, grad_is_target):
+        input, target, is_target = ctx.saved_tensors
+        grad_input = multilabel_margin_loss_forward_backward(
+            grad_loss, input, target, ctx.reduction, is_target
+        )
+        return grad_input, None, None
+
+
+def multilabel_margin_loss_forward(
+    input: torch.Tensor, target: torch.Tensor, reduction=1
+):
+    logger.debug("GEMS_KUNLUNXIN MULTILABEL_MARGIN_LOSS_FORWARD")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return MultilabelMarginLossForwardFunction.apply(input, target, reduction)
+    return _multilabel_margin_loss_forward_impl(input, target, reduction)
 
 
 _generic_ops_module = _sys.modules.get("flag_gems.ops")

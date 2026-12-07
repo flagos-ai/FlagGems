@@ -472,9 +472,23 @@ def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
     values = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     target = _make_target(shape, "middle", flag_gems.device)
 
-    ref_input = values.detach().clone().requires_grad_()
-    ref_loss, _ = torch.ops.aten.multilabel_margin_loss_forward(ref_input, target, 1)
-    (ref_grad,) = torch.autograd.grad(ref_loss, (ref_input,), torch.ones_like(ref_loss))
+    if flag_gems.vendor_name == "kunlunxin" and dtype == torch.bfloat16:
+        ref_input = values.detach().float().cpu().requires_grad_()
+        ref_loss, _ = torch.ops.aten.multilabel_margin_loss_forward(
+            ref_input, target.cpu(), 1
+        )
+        (ref_grad,) = torch.autograd.grad(
+            ref_loss, (ref_input,), torch.ones_like(ref_loss)
+        )
+        ref_grad = ref_grad.to(flag_gems.device)
+    else:
+        ref_input = values.detach().clone().requires_grad_()
+        ref_loss, _ = torch.ops.aten.multilabel_margin_loss_forward(
+            ref_input, target, 1
+        )
+        (ref_grad,) = torch.autograd.grad(
+            ref_loss, (ref_input,), torch.ones_like(ref_loss)
+        )
 
     input = values.detach().clone().requires_grad_()
     loss, _ = flag_gems.multilabel_margin_loss_forward(input, target, 1)
@@ -492,6 +506,20 @@ def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
 @pytest.mark.multilabel_margin_loss_forward_backward
 def test_multilabel_margin_loss_forward_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
+
+    if flag_gems.vendor_name == "kunlunxin":
+        _records_device = False
+        try:
+            with profile(activities=[ProfilerActivity.CUDA]) as _probe:
+                (torch.ones(16, device=flag_gems.device) * 2).sum().item()
+                flag_gems.runtime.torch_device_fn.synchronize()
+            _records_device = any(
+                event.device_time_total > 0 for event in _probe.key_averages()
+            )
+        except Exception:
+            _records_device = False
+        if not _records_device:
+            pytest.skip("torch profiler cannot record device kernels on this platform")
 
     shape = (8, 128)
     input = torch.randn(
