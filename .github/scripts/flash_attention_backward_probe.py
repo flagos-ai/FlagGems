@@ -109,6 +109,7 @@ def ix():
     test = "tests/test_flash_attention_backward.py::test_flash_attention_backward_"
     nodes = [
         "native_dropout[mha-0.125-f16]",
+        "native_dropout[gqa-causal-tail-0.25-f16]",
         "native_dropout[batch2-gqa-0.5-f16]",
         "native_dropout[long-causal-0.25-bf16]",
         "native_dropout[long-noncausal-0.5-f16]",

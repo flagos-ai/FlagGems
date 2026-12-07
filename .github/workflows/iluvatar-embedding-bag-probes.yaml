@@ -55,7 +55,7 @@ jobs:
     timeout-minutes: 300
     concurrency:
       group: flash-bwd-${{ github.event.pull_request.number }}-${{ matrix.vendor }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     container:
       image: ${{ matrix.image }}
       options: ${{ matrix.options }}
@@ -63,7 +63,7 @@ jobs:
       run:
         shell: bash -eo pipefail {0}
     env:
-      CANDIDATE: d6c6e6a3a9f3b5d55ce25e64e137f92fef69e7aa
+      CANDIDATE: 17f7252f8d9b4ccdc61bb02b06fe6cc882daf6e6
       PARENT: c32dada6900b70752a00507174244e806202b150
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       VENDOR: ${{ matrix.vendor }}
