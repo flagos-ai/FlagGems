@@ -427,3 +427,90 @@ def test_add_contract_allows_only_cpu_scalars_across_devices():
     value = torch.tensor(2.0)
     actual = flag_gems.add(value, a)
     torch.testing.assert_close(actual.cpu(), torch.add(value, torch.ones(2)))
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize("shape", [(), (0,), (2,)])
+@pytest.mark.parametrize(
+    "dtype,alpha",
+    [
+        (torch.uint8, -256),
+        (torch.uint8, 256),
+        (torch.uint8, 300),
+        (torch.int8, -129),
+        (torch.int8, 128),
+        (torch.int16, -32769),
+        (torch.int16, 32768),
+        (torch.int32, 2**31),
+        (torch.int64, 2**63),
+    ],
+)
+def test_add_integral_alpha_range_before_writes(shape, dtype, alpha):
+    source = torch.ones(shape, dtype=dtype)
+    with pytest.raises(RuntimeError):
+        torch.add(source, source, alpha=alpha)
+    a = source.to(flag_gems.device)
+    b = source.to(flag_gems.device)
+    with pytest.raises(RuntimeError, match="overflow"):
+        flag_gems.add(a, b, alpha=alpha)
+    with pytest.raises(RuntimeError, match="overflow"):
+        flag_gems.add_(a, b, alpha=alpha)
+    torch.testing.assert_close(a.cpu(), source, rtol=0, atol=0)
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize(
+    "dtype,alpha",
+    [
+        (torch.uint8, -255),
+        (torch.uint8, 255),
+        (torch.int8, -128),
+        (torch.int8, 127),
+        (torch.int16, 32767),
+        (torch.int32, 2**31 - 1),
+        (torch.int64, 2**53 + 1),
+    ],
+)
+def test_add_integral_alpha_range_boundary(dtype, alpha):
+    source = torch.ones((2, 6), dtype=dtype)
+    expected = torch.add(source[:, ::2], source[:, ::2], alpha=alpha)
+    backing = source.to(flag_gems.device)
+    view = backing[:, ::2]
+    result = flag_gems.add(view, view, alpha=alpha)
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    actual = flag_gems.add_(view, view, alpha=alpha)
+    assert actual is view
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(backing[:, 1::2].cpu(), source[:, 1::2])
+
+
+@pytest.mark.add
+@pytest.mark.add_
+def test_add_integral_alpha_uses_promoted_dtype_for_inplace():
+    a = torch.ones(2, dtype=torch.int8)
+    b = torch.ones(2, dtype=torch.int16)
+    expected = getattr(a.clone(), "add_")(b, alpha=300)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    actual = flag_gems.add_(x, y, alpha=300)
+    assert actual is x
+    assert actual.dtype == torch.int8
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize("shape", [(), (0,), (2,)])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.float32, torch.complex64])
+@pytest.mark.parametrize("alpha", [-(2**63) - 1, 2**64])
+def test_add_integral_alpha_scalar_abi_before_dispatch(shape, dtype, alpha):
+    # CPU tensors exercise only the public entry's host guard. No kernel runs.
+    source = torch.ones(shape, dtype=dtype)
+    with pytest.raises(OverflowError):
+        torch.add(source, source, alpha=alpha)
+    with pytest.raises(OverflowError, match="ATen Scalar integer range"):
+        flag_gems.add(source, source, alpha=alpha)
+    with pytest.raises(OverflowError, match="ATen Scalar integer range"):
+        flag_gems.add_(source, source, alpha=alpha)
+    torch.testing.assert_close(source, torch.ones_like(source), rtol=0, atol=0)

@@ -20,6 +20,10 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +185,8 @@ def add_kernel_st(
 
 def add(A, B, *, alpha=1):
     logger.debug("GEMS_SPACEMIT ADD")
+    validate_alpha(A, B, alpha)
+    A, B = normalize_binary_devices(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         A, B = torch.broadcast_tensors(A, B)
         A = A.contiguous()
@@ -208,6 +214,8 @@ def add(A, B, *, alpha=1):
 
 def add_(A, B, *, alpha=1):
     logger.debug("GEMS_SPACEMIT ADD_")
+    validate_alpha(A, B, alpha, inplace=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         B = B.broadcast_to(A.shape)
         A_contig = A.contiguous()

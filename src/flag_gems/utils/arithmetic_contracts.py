@@ -8,6 +8,10 @@ import torch
 
 
 def validate_alpha(a, b, alpha, *, inplace=False, subtract=False):
+    # Python integers must first fit ATen's Scalar ABI, regardless of the
+    # computation dtype. This also precedes the bool-subtraction check.
+    if isinstance(alpha, numbers.Integral) and (alpha < -(2**63) or alpha > 2**64 - 1):
+        raise OverflowError("alpha overflow: outside the ATen Scalar integer range")
     if subtract and any(
         (
             value.dtype == torch.bool
@@ -32,6 +36,18 @@ def validate_alpha(a, b, alpha, *, inplace=False, subtract=False):
         and not isinstance(alpha, numbers.Real)
     ):
         raise RuntimeError("For non-complex input tensors, alpha must not be complex")
+    if dtype != torch.bool and not (dtype.is_floating_point or dtype.is_complex):
+        info = torch.iinfo(dtype)
+        # ATen permits negative integral scalars to wrap for uint8. Floating
+        # alpha was rejected above, so this is an integral conversion check.
+        minimum = -info.max if dtype == torch.uint8 else info.min
+        # ATen sub_out calls add_stub with -alpha. Scalar negation uses its
+        # 64-bit integral payload, including two's-complement wrap at INT64_MIN.
+        effective_alpha = ((-int(alpha) + 2**63) % 2**64) - 2**63 if subtract else alpha
+        if effective_alpha < minimum or effective_alpha > info.max:
+            raise RuntimeError(
+                f"value cannot be converted to type {dtype} without overflow"
+            )
     if inplace and not torch.can_cast(dtype, a.dtype):
         raise RuntimeError(
             f"result type {dtype} cannot be cast to inplace dtype {a.dtype}"

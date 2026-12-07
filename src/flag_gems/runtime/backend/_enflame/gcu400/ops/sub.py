@@ -19,6 +19,10 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -154,6 +158,8 @@ def _sub_complex(A, B, alpha):
 
 def sub(A, B, *, alpha=1):
     logger.debug("GEMS_ENFLAME SUB")
+    validate_alpha(A, B, alpha, subtract=True)
+    A, B = normalize_binary_devices(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             return _sub_complex(A, B, alpha)
@@ -175,6 +181,8 @@ def sub(A, B, *, alpha=1):
 
 def sub_(A, B, *, alpha=1):
     logger.debug("GEMS_ENFLAME SUB_")
+    validate_alpha(A, B, alpha, inplace=True, subtract=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             A.copy_(_sub_complex(A, B, alpha))
