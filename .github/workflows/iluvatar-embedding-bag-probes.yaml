@@ -82,10 +82,19 @@ jobs:
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
           test "$(git -C optest rev-parse HEAD)" = "$OPTEST"
           git -C candidate worktree add --detach "$GITHUB_WORKSPACE/parent" HEAD^
-          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
-          unset UV_INDEX
           py=$(command -v python3)
-          uv pip install --python "$py" ./optest
+          install_project() {
+            local index
+            for index in https://pypi.tuna.tsinghua.edu.cn/simple https://mirrors.aliyun.com/pypi/simple/ \
+                         https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/; do
+              echo "Installing $* via $index"
+              if env -u UV_INDEX -u UV_INDEX_URL UV_DEFAULT_INDEX="$index" uv pip install --python "$py" "$@"; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          install_project ./optest
           env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL \
             uv pip install --python "$py" --no-deps --target /opt/flagtree.adamw \
             --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
@@ -93,7 +102,7 @@ jobs:
           if [[ -d /opt/flagtree ]]; then mv /opt/flagtree /opt/flagtree.image; fi
           mv /opt/flagtree.adamw /opt/flagtree
           export PYTHONPATH="/opt/flagtree:${PYTHONPATH:-}"
-          uv pip install --python "$py" -e './candidate[test]'
+          install_project -e './candidate[test]'
           uv pip show --target /opt/flagtree flagtree-iluvatar
           ixsmi
       - name: Probe the pass boundary and replay cold optest on the same card
