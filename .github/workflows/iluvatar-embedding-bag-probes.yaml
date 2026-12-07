@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 120
     concurrency:
       group: ix-convbwd-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     container:
       image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
@@ -41,7 +41,7 @@ jobs:
       run:
         shell: bash
     env:
-      CANDIDATE_SHA: 7f5d6f500b309dfee2533b992ebd5ebad9a45818
+      CANDIDATE_SHA: a94b7e576a3daf182e34dfe3cc4d9cd17fb537dd
       PARENT_SHA: c32dada6900b70752a00507174244e806202b150
       OPTEST_SHA: 5acd618b7326cca738c15eda344c72fcd7952335
       RESULTS: ${{ github.workspace }}/results
@@ -58,7 +58,7 @@ jobs:
           repository: siliconflow/FlagGems
           ref: ${{ env.CANDIDATE_SHA }}
           path: candidate
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -81,7 +81,7 @@ jobs:
             git -C "$repo" log -1 --format='%H %s'
           done
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
-          test "$(git -C candidate rev-parse HEAD^)" = "$PARENT_SHA"
+          git -C candidate merge-base --is-ancestor "$PARENT_SHA" HEAD
           test "$(git -C parent rev-parse HEAD)" = "$PARENT_SHA"
           test "$(git -C optest rev-parse HEAD)" = "$OPTEST_SHA"
           ixsmi
@@ -98,13 +98,9 @@ jobs:
           }
           wheel=flagtree_iluvatar-0.7.1.dev20261125-cp312-cp312-linux_x86_64.whl
           url=https://resource.flagos.net/repository/flagos-pypi-daily/packages/flagtree-iluvatar/0.7.1.dev20261125
-          if curl --fail --location --retry 2 --max-time 240 "$url/$wheel" -o "$wheel"; then
-            echo "14b70bf93d21a13315d0cefd74594ae5a566ab46fa9b3b00287f7643eb35e714  $wheel" | sha256sum -c -
-            uv pip install --python /flagos/bin/python3 --no-deps --target "$COMPILER_DIR" "./$wheel"
-          else
-            echo "::warning::The #189 wheel is unavailable. Record the image compiler as a separate environment."
-            echo "COMPILER_DIR=/opt/flagtree" >> "$GITHUB_ENV"
-          fi
+          digest=14b70bf93d21a13315d0cefd74594ae5a566ab46fa9b3b00287f7643eb35e714
+          UV_HTTP_TIMEOUT=300 UV_HTTP_RETRIES=5 uv pip install --python /flagos/bin/python3 \
+            --no-deps --target "$COMPILER_DIR" "$url/$wheel#sha256=$digest"
           install_project ./optest
           install_project --editable './candidate[test]'
           echo "/flagos/bin" >> "$GITHUB_PATH"
