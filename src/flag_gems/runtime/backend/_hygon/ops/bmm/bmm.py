@@ -101,7 +101,7 @@ def select_kernel(dtype, batch, m, n, k):
 
 def supports_isa(a):
     props = torch.cuda.get_device_properties(a.device)
-    return getattr(props, "gcnArchName", "").split(":", 1)[0] == "gfx936"
+    return getattr(props, "gcnArchName", "").split(":", 1)[0] in {"gfx936", "gfx938"}
 
 
 def supports_vector_layout(a, b, out):
