@@ -92,6 +92,19 @@ from flag_gems.utils.models import PersistantModel, SQLPersistantModel
 
 logger = logging.getLogger(__name__)
 
+_PROCESS_INIT_LOCK = threading.Lock()
+
+
+def _reset_process_init_lock():
+    global _PROCESS_INIT_LOCK
+    # The parent may have forked while a different thread owned this lock.
+    _PROCESS_INIT_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_process_init_lock)
+
+
 DEVICE_COUNT = runtime.device.device_count
 
 version = triton.__version__.split(".")
@@ -1828,9 +1841,13 @@ class LibEntry(triton.KernelInterface):
 
     def _ensure_process_lock(self):
         pid = os.getpid()
-        if self._lock_pid != pid:
+        if self._lock_pid == pid:
+            return
+        with _PROCESS_INIT_LOCK:
+            if self._lock_pid == pid:
+                return
             # A fork can inherit a lock held by a vanished parent thread.
-            # Rebuild only process-local state before consulting launch caches.
+            # Publish the new PID only after one thread resets all local state.
             self.lock = threading.Lock()
             for cache in self.kernel_cache:
                 cache.clear()

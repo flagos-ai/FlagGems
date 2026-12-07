@@ -93,6 +93,90 @@ def test_libentry_replaces_inherited_lock():
     assert not entry._cpu_cache
 
 
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(), reason="requires fork"
+)
+def test_libentry_fork_child_first_calls_share_one_lock():
+    # Exercise the real run/initialization path without touching a device runtime.
+    entry = object.__new__(libentry_mod.LibEntry)
+    entry.lock = threading.Lock()
+    entry._lock_pid = os.getpid()
+    entry._cache_binding = True
+    entry._flagtune_state = object()
+    clears = []
+
+    class CountingCache(dict):
+        def clear(self):
+            clears.append(id(self))
+            # Let the other first caller reach the initialization guard.
+            time.sleep(0.01)
+            super().clear()
+
+    entry.kernel_cache = (CountingCache(old=1),)
+    entry._cpu_cache = CountingCache(old=1)
+    entry._launch_plans = CountingCache(old=1)
+    entry._run_cached = lambda args, kwargs: id(entry.lock)
+    inherited_lock = entry.lock
+    inherited_lock.acquire()
+    ctx = multiprocessing.get_context("fork")
+    receiver, sender = ctx.Pipe(duplex=False)
+
+    def child():
+        barrier = threading.Barrier(2)
+        results = []
+
+        def first_call():
+            barrier.wait(timeout=5)
+            results.append(entry.run(grid=(1,)))
+
+        workers = [threading.Thread(target=first_call) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5)
+        sender.send(
+            (
+                results,
+                clears,
+                entry.lock is not inherited_lock,
+                entry._lock_pid == os.getpid(),
+                entry._flagtune_state is None,
+                all(
+                    not cache
+                    for cache in (
+                        *entry.kernel_cache,
+                        entry._cpu_cache,
+                        entry._launch_plans,
+                    )
+                ),
+            )
+        )
+        sender.close()
+
+    process = ctx.Process(target=child)
+    try:
+        # The child must also replace an inherited initialization gate.
+        with libentry_mod._PROCESS_INIT_LOCK:
+            process.start()
+        sender.close()
+        assert receiver.poll(15), "child initialization did not complete"
+        results, clears, fresh_lock, fresh_pid, reset_tune, empty_caches = (
+            receiver.recv()
+        )
+        process.join(timeout=5)
+        assert process.exitcode == 0
+        assert len(results) == 2 and results[0] == results[1]
+        assert len(clears) == 3 and len(set(clears)) == 3
+        assert fresh_lock and fresh_pid and reset_tune and empty_caches
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+        receiver.close()
+        sender.close()
+        inherited_lock.release()
+
+
 # not_raises is copied from https://gist.github.com/oisinmulvihill/45c14271fad7794a4a52516ecb784e69
 @contextmanager
 def not_raises(ExpectedException):
