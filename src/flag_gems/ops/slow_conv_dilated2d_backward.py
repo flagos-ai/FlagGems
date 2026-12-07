@@ -14,8 +14,6 @@
 
 import logging
 
-import torch
-
 from flag_gems.ops.im2col import im2col
 from flag_gems.ops.slow_conv_transpose2d import slow_conv_transpose2d
 
@@ -41,13 +39,23 @@ def slow_conv_dilated2d_backward(
     sh, sw = stride
     ph, pw = padding
     dh, dw = dilation
+    kh, kw = kernel_size
+    # output padding that restores the forward input shape: the transpose
+    # convolution's natural output is (do-1)*s - 2p + d*(k-1) + 1; the forward
+    # input may be up to stride-1 elements larger, which the operator encodes
+    # as output_padding.
+    out_pad = [
+        input.shape[2 + i]
+        - ((grad_output.shape[2 + i] - 1) * st - 2 * p + dl * (k - 1) + 1)
+        for i, (st, p, dl, k) in enumerate(zip((sh, sw), (ph, pw), (dh, dw), (kh, kw)))
+    ]
     gi = slow_conv_transpose2d(
         grad_output,
         weight,
         list(kernel_size),
         stride=list(stride),
         padding=list(padding),
-        output_padding=[1, 1],
+        output_padding=out_pad,
         dilation=list(dilation),
     )
     gw = im2col(

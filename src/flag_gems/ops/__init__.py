@@ -1566,6 +1566,8 @@ from flag_gems.ops.slow_conv_dilated3d import (
     slow_conv_dilated3d_out,
 )
 from flag_gems.ops.slow_conv_transpose2d import slow_conv_transpose2d
+from flag_gems.ops.slow_conv_transpose2d_backward import slow_conv_transpose2d_backward
+from flag_gems.ops.slow_conv_transpose3d_backward import slow_conv_transpose3d_backward
 from flag_gems.ops.slow_conv_transpose3d import slow_conv_transpose3d
 from flag_gems.ops.smm import smm
 from flag_gems.ops.smooth_l1_loss import (
@@ -1775,6 +1777,7 @@ from flag_gems.ops.threshold_ import threshold_
 from flag_gems.ops.tile import tile
 from flag_gems.ops.to import to_copy
 from flag_gems.ops.to_dense_backward import to_dense_backward
+from flag_gems.ops.to_sparse_backward import to_sparse_backward
 from flag_gems.ops.to_sparse_semi_structured import to_sparse_semi_structured
 from flag_gems.ops.topk import topk
 from flag_gems.ops.topk_w8a16_fp8 import topk_w8a16_fp8
@@ -3403,7 +3406,9 @@ __all__ = [
     "slow_conv_dilated3d_backward",
     "slow_conv_dilated3d_out",
     "slow_conv_transpose2d",
+    "slow_conv_transpose2d_backward",
     "slow_conv_transpose3d",
+    "slow_conv_transpose3d_backward",
     "smm",
     "smooth_l1_loss",
     "smooth_l1_loss_backward",
@@ -3604,6 +3609,7 @@ __all__ = [
     "tile",
     "to_copy",
     "to_dense_backward",
+    "to_sparse_backward",
     "to_sparse_semi_structured",
     "topk",
     "topk_w8a16_fp8",

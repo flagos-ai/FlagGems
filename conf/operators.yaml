@@ -20162,6 +20162,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: 5.5.0
+- id: slow_conv_dilated2d_backward
+  description: Backward of slow_conv_dilated2d. Computes the input and weight gradients of the 2-D
+    dilated convolution.
+  
+  for:
+  - slow_conv_dilated2d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: slow_conv_dilated2d_out
   description: 'A variant of slow_conv_dilated2d() that writes the result into the
     out tensor.
@@ -20187,6 +20200,19 @@ ops:
     ``(out_channels, in_channels, kD, kH, kW)`` and no kernel flip is applied.
 
     '
+  for:
+  - slow_conv_dilated3d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: slow_conv_dilated3d_backward
+  description: Backward of slow_conv_dilated3d. Computes the input and weight gradients of the 3-D
+    dilated convolution.
+  
   for:
   - slow_conv_dilated3d
   labels:
@@ -20235,6 +20261,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: 5.5.0
+- id: slow_conv_transpose2d_backward
+  description: Backward of slow_conv_transpose2d. Computes the input and weight gradients of the 2-D
+    transposed convolution.
+  
+  for:
+  - slow_conv_transpose2d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: slow_conv_transpose3d
   description: 'Applies a 3D transposed convolution operator over an input image composed
     of
@@ -20255,6 +20294,19 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: 5.5.0
+- id: slow_conv_transpose3d_backward
+  description: Backward of slow_conv_transpose3d. Computes the input and weight gradients of the 3-D
+    transposed convolution.
+  
+  for:
+  - slow_conv_transpose3d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: smm
   description: 'Performs a matrix multiplication of the sparse (COO) matrix `self`
     with the
@@ -23433,6 +23485,19 @@ ops:
   - KernelGen
   kind:
   - Tensor
+  stages:
+  - alpha: '5.5'
+- id: to_sparse_backward
+  description: Backward of to_sparse. The forward re-wraps the payload in a sparse layout, so the
+    gradient flows back to the input unchanged.
+  
+  for:
+  - to_sparse
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Sparse
   stages:
   - alpha: '5.5'
 - id: to_sparse_semi_structured
