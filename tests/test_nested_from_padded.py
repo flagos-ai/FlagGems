@@ -380,7 +380,8 @@ def test_nested_from_padded_backward_matches_aten_bitwise(dtype):
 
     (ref_grad,) = torch.autograd.grad(ref_out.values(), ref_padded, grad_values)
     (gem_grad,) = torch.autograd.grad(gem_out.values(), gem_padded, grad_values)
-    torch.testing.assert_close(gem_grad, ref_grad, atol=0, rtol=0)
+    utils.gems_assert_close(gem_grad, ref_grad, dtype)
+    utils.gems_assert_equal(gem_grad, ref_grad)
 
 
 @pytest.mark.nested_from_padded_backward
