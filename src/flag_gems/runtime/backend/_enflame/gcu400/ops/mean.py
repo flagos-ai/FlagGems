@@ -40,7 +40,14 @@ TASK_MAX_WIDTH = 512
 
 @libentry()
 @triton.jit
-def mean_kernel_1(inp, mid, M, BLOCK_SIZE: tl.constexpr, num_stages: tl.constexpr = 1):
+def mean_kernel_1(
+    inp,
+    mid,
+    M,
+    BLOCK_SIZE: tl.constexpr,
+    FINAL: tl.constexpr = False,
+    num_stages: tl.constexpr = 1,
+):
     pid = tl.program_id(0)
     num_prog = tl.num_programs(0)
     num_tile = (M + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -50,8 +57,10 @@ def mean_kernel_1(inp, mid, M, BLOCK_SIZE: tl.constexpr, num_stages: tl.constexp
         mask = offset < M
         inp_val = tl.load(inp_ptrs, mask=mask, other=0.0).to(tl.float32)
         sum_val = tl.sum(inp_val, axis=0)
-        mid_ptr = mid + tile_id
-        tl.store(mid_ptr, sum_val)
+        if FINAL:
+            tl.store(mid + tile_id, sum_val / M)
+        else:
+            tl.store(mid + tile_id, sum_val)
 
 
 @libentry()
@@ -116,10 +125,13 @@ def mean(inp, *, dtype=None):
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
-        mean_kernel_1[(min(mid_size, MAX_GRID), 1, 1)](
-            inp, mid, M, block_size, num_warps=4
-        )
-        mean_kernel_2[(1, 1, 1)](mid, out, M, mid_size, block_mid, num_warps=1)
+        if mid_size == 1:
+            mean_kernel_1[(1, 1, 1)](inp, out, M, block_size, FINAL=True, num_warps=4)
+        else:
+            mean_kernel_1[(min(mid_size, MAX_GRID), 1, 1)](
+                inp, mid, M, block_size, num_warps=4
+            )
+            mean_kernel_2[(1, 1, 1)](mid, out, M, mid_size, block_mid, num_warps=1)
     return out
 
 
