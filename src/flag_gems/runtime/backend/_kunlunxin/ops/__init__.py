@@ -98,6 +98,7 @@ from ._foreach_binary_tensor import (  # noqa: F401
 )
 from ._foreach_ceil import _foreach_ceil
 from ._foreach_ceil_ import _foreach_ceil_
+from ._foreach_clamp_min_ import _foreach_clamp_min__List  # noqa: F401
 from ._foreach_clamp_min_list import _foreach_clamp_min_List  # noqa: F401
 from ._foreach_copy import _foreach_copy  # noqa: F401
 from ._foreach_copy_ import _foreach_copy_
@@ -120,6 +121,7 @@ from ._foreach_math import (
 from ._foreach_maximum_list import _foreach_maximum_List
 from ._foreach_maximum_list_ import _foreach_maximum__List  # noqa: F401
 from ._foreach_minimum_list import _foreach_minimum_List  # noqa: F401
+from ._foreach_minimum_list_ import _foreach_minimum__List  # noqa: F401
 from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
 from ._foreach_pow_list import _foreach_pow_List  # noqa: F401
@@ -538,6 +540,7 @@ from .fmax import fmax, fmax_out
 from .fmin import fmin, fmin_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .foreach_acos import _foreach_acos, _foreach_acos_  # noqa: F401
+from .foreach_clamp_max_list_ import _foreach_clamp_max__List  # noqa: F401
 from .foreach_div import (  # noqa: F401
     _foreach_div__List,
     _foreach_div__Tensor,
@@ -1208,6 +1211,7 @@ __all__ = [
     "_foreach_atan_",
     "_foreach_ceil",
     "_foreach_ceil_",
+    "_foreach_clamp_min__List",
     "_foreach_clamp_min__ScalarList",
     "_foreach_clamp_min_List",
     "_foreach_copy",

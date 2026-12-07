@@ -78,6 +78,7 @@ from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .bitwise_or_tensor import bitwise_or_tensor
 from .bitwise_xor import (
     bitwise_xor_scalar,
     bitwise_xor_scalar_,
@@ -91,10 +92,12 @@ from .bmm_w8a8_int8 import bmm_w8a8_int8
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
+from .ceil_out import ceil_out
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
+from .clamp_tensor import clamp_tensor
 from .clip_ import clip_
 from .col2im import col2im
 from .column_stack_out import column_stack_out
@@ -105,6 +108,7 @@ from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
 from .corrcoef import corrcoef
 from .cosh_ import cosh_
+from .cosh_out import cosh_out
 from .cosine_embedding_loss import cosine_embedding_loss
 from .count_nonzero import count_nonzero
 from .cross import cross
@@ -131,12 +135,15 @@ from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
 from .embedding_spmdm import embedding_spmdm
 from .eq_ import eq_
+from .eq_scalar_ import eq_scalar_
 from .erfc import erfc
 from .erfc_ import erfc_
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .euclidean_dist import euclidean_dist
+from .exp_out import exp_out
 from .expand_copy import expand_copy
+from .expm1_ import expm1_
 from .exponential import exponential
 from .exponential_ import exponential_
 from .fake_quantize_per_tensor_affine_cachemask_out import (
@@ -154,6 +161,7 @@ from .flash_attention_backward import flash_attention_backward
 from .flip import flip
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
+from .floor_out import floor_out
 from .foreach_abs import foreach_abs
 from .foreach_abs_ import foreach_abs_
 from .foreach_acos_ import foreach_acos_
@@ -243,14 +251,18 @@ from .full import full
 from .full_like import full_like
 from .fused_adam_ import fused_adam_
 from .gather import gather, gather_backward
+from .ge_scalar import ge_scalar
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_
 from .greater_ import greater_
+from .greater_equal import greater_equal
 from .greater_equal_ import greater_equal_
+from .greater_out import greater_out
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
 from .gru import gru, gru_data
+from .gt_scalar import gt_scalar
 from .gt_scalar_ import gt_scalar_
 from .gt_tensor_ import gt_tensor_
 from .hadamard_transform import hadamard_transform
@@ -270,6 +282,7 @@ from .hinge_embedding_loss import hinge_embedding_loss
 from .histc import histc
 from .hstack import hstack
 from .igammac import igammac, igammac_out
+from .im2col import im2col
 from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
@@ -283,12 +296,14 @@ from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
 from .isfinite import isfinite
 from .isin import isin
+from .isneginf_out import isneginf_out
 from .isposinf import isposinf
 from .isreal import isreal
 from .kl_div import kl_div
 from .l1_loss import l1_loss
 from .layernorm import layer_norm, native_layer_norm
 from .le_ import le_
+from .le_scalar import le_scalar
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
 from .less_ import less_
@@ -567,6 +582,7 @@ __all__ = [
     "batch_norm_backward_elemt",
     "bilinear",
     "binary_cross_entropy_with_logits",
+    "bitwise_or_tensor",
     "bitwise_xor_scalar",
     "bitwise_xor_scalar_",
     "bitwise_xor_scalar_tensor",
@@ -578,11 +594,13 @@ __all__ = [
     "bmm_w8a8_int8",
     "cat",
     "cat_out",
+    "ceil_out",
     "cholesky_solve",
     "cholesky_solve_out",
     "chunk_cat",
     "clamp_max",
     "clamp_max_",
+    "clamp_tensor",
     "clip_",
     "col2im",
     "column_stack_out",
@@ -596,6 +614,7 @@ __all__ = [
     "copy_",
     "corrcoef",
     "cosh_",
+    "cosh_out",
     "cosine_embedding_loss",
     "count_nonzero",
     "cross",
@@ -620,12 +639,15 @@ __all__ = [
     "embedding",
     "embedding_spmdm",
     "eq_",
+    "eq_scalar_",
     "erfc",
     "erfc_",
     "erfinv",
     "erfinv_",
     "euclidean_dist",
+    "exp_out",
     "expand_copy",
+    "expm1_",
     "exponential",
     "exponential_",
     "fake_quantize_per_tensor_affine_cachemask",
@@ -646,6 +668,7 @@ __all__ = [
     "flip",
     "float_power_scalar_tensor_out",
     "floor",
+    "floor_out",
     "foreach_abs",
     "foreach_abs_",
     "foreach_acos_",
@@ -732,19 +755,23 @@ __all__ = [
     "fused_adam_",
     "gather",
     "gather_backward",
+    "ge_scalar",
     "gelu",
     "gelu_",
     "gelu_backward",
     "geometric",
     "geometric_",
     "greater_",
+    "greater_equal",
     "greater_equal_",
+    "greater_out",
     "group_norm",
     "group_norm_backward",
     "grouped_gemm_w8a8",
     "grouped_matmul",
     "gru",
     "gru_data",
+    "gt_scalar",
     "gt_scalar_",
     "gt_tensor_",
     "hadamard_transform",
@@ -763,6 +790,7 @@ __all__ = [
     "hstack",
     "igammac",
     "igammac_out",
+    "im2col",
     "index",
     "index_add",
     "index_add_",
@@ -783,12 +811,14 @@ __all__ = [
     "inverse",
     "isfinite",
     "isin",
+    "isneginf_out",
     "isposinf",
     "isreal",
     "kl_div",
     "l1_loss",
     "layer_norm",
     "le_",
+    "le_scalar",
     "leaky_relu",
     "leaky_relu_out",
     "less_",
