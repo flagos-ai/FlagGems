@@ -117,6 +117,7 @@ from ._foreach_math import (
     _foreach_log2,
     _foreach_log2_,
 )
+from ._foreach_maximum_list import _foreach_maximum_List
 from ._foreach_maximum_list_ import _foreach_maximum__List  # noqa: F401
 from ._foreach_mul_list_ import _foreach_mul__List
 from ._foreach_neg import _foreach_neg, _foreach_neg_
@@ -370,6 +371,7 @@ from .block_diag import block_diag  # noqa: F401
 from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
+from .cast_Float import cast_Float  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cat import cat, cat_out
 from .cauchy import cauchy, cauchy_  # noqa: F401
@@ -1243,6 +1245,7 @@ __all__ = [
     "_foreach_log2_",
     "_foreach_log_",
     "_foreach_maximum__List",
+    "_foreach_maximum_List",
     "_foreach_mul__List",
     "_foreach_mul__ScalarList",
     "_foreach_mul__Tensor",
@@ -1458,6 +1461,7 @@ __all__ = [
     "bmm_out",
     "bucketize",
     "cast_Byte",
+    "cast_Float",
     "cast_Long",
     "cat",
     "cat_out",
