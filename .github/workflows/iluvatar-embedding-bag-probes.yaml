@@ -30,7 +30,7 @@ jobs:
       github.head_ref == 'ci/iluvatar-fused-adamw-diagnostics' &&
       github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
     runs-on: iluvatar-bi-v150-0
-    timeout-minutes: 65
+    timeout-minutes: 90
     concurrency:
       group: ix-adamw-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -38,8 +38,8 @@ jobs:
       image: harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0
       options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     env:
-      CANDIDATE: 5637f277794e2b3154e6be08cdb0066c3e5911f6
-      PR_MERGE: b6403894f83dbc9e7d39d2282dd6786fd1ca1a92
+      CANDIDATE: 6f7024e5e21ba40fb923d7465d3d9d01af6b0435
+      PR_MERGE: d0653d971dc59e45a3852f3ce71d30367c29cc37
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -58,6 +58,22 @@ jobs:
           git diff --exit-code HEAD^2 HEAD -- src/flag_gems/runtime/backend/_iluvatar/ops/{__init__,_fused_adamw_}.py
           git diff --name-only HEAD^1 HEAD | tee ix-results/files.txt
           sha256sum tools/test-op.sh src/flag_gems/runtime/backend/_iluvatar/ops/{__init__,_fused_adamw_}.py
+          # Only this disposable diagnostic checkout omits the import-time probe.
+          helper=src/flag_gems/runtime/backend/_iluvatar/ops/cholesky_solve_helper.py
+          test "$(git hash-object "$helper")" = "f95adc296ad4916956228a324d66ed9708ced513"
+          python3 - "$helper" <<'PY'
+          import sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          call = "\n\n_install_fp64_mm_compat()\n"
+          assert text.endswith(call) and text.count(call) == 1
+          path.write_text(text.removesuffix(call))
+          PY
+          test "$(git diff --name-only)" = "$helper"
+          git diff --check
+          git diff -- "$helper" | tee ix-results/diagnostic-only.diff
+          sha256sum "$helper" | tee ix-results/helper.sha256
           flagtree_pin=$(python3 -c 'import sys, yaml; cfg=yaml.safe_load(open("src/flag_gems/backends.yaml"))["backends"][sys.argv[1]]; print((cfg.get("flagtree") or "").partition("==")[2])' "iluvatar-corex450")
           if [ -n "$flagtree_pin" ]; then compiler flagtree "$flagtree_pin"; fi
           pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple
@@ -80,7 +96,8 @@ jobs:
       - name: Check GPU availability
         shell: bash --login -e -o pipefail {0}
         run: bash tools/gpu_check_iluvatar.sh 2>&1 | tee ix-results/gpu.log
-      - name: Trace the original two-marker PR test for up to 1800 seconds
+      - name: Run both AdamW markers without the unrelated import-time probe
+        id: replay
         shell: bash --login -e -o pipefail {0}
         run: |
           export IX_OUT="$PWD/ix-results"
@@ -130,6 +147,30 @@ jobs:
           test "$(cat "$IX_OUT/pytest.rc")" = 0
           test -s "$IX_OUT/progress.jsonl"
           grep -F 'fused_adamw_ or fused_adamw__tensor_lr' "$IX_OUT/stdout.log"
+          test -s "$IX_OUT/accuracy_result.json"
+          for name in _fused_adamw_ _fused_adamw__tensor_lr; do
+            grep -F "route $name " "$IX_OUT/stdout.log" | grep -F '/_iluvatar/ops/_fused_adamw_.py'
+          done
+      - name: Isolate device startup in fresh PyTorch if the replay fails
+        if: failure() && steps.replay.outcome == 'failure'
+        shell: bash --login -e -o pipefail {0}
+        run: |
+          rc=0
+          timeout -k 10s 150s python3 -u - <<'PY' > ix-results/torch-only.log 2>&1 || rc=$?
+          import sys, time
+          print(time.time(), "import torch")
+          import torch
+          print(time.time(), torch.__version__, "flag_gems imported", "flag_gems" in sys.modules)
+          print(time.time(), "torch.cuda.is_available", torch.cuda.is_available())
+          print(time.time(), "start torch.randn FP64 4x4")
+          x = torch.randn(4, 4, dtype=torch.float64, device="cuda")
+          print(time.time(), "returned", x.device, x.dtype)
+          torch.cuda.synchronize()
+          print(time.time(), "synchronized", torch.cuda.get_device_properties(0))
+          PY
+          cat ix-results/torch-only.log
+          echo "$rc" | tee ix-results/torch-only.rc
+          exit "$rc"
       - name: Upload raw logs, exit codes, JSON and fingerprints
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

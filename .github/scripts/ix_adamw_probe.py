@@ -49,6 +49,11 @@ def pytest_sessionstart(session):
         log(
             f"{name} {getattr(module, '__version__', '')} {getattr(module, '__file__', None)}"
         )
+    helper = sys.modules.get("_iluvatar.ops.cholesky_solve_helper")
+    if helper is not None:
+        path = Path(helper.__file__)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        log(f"loaded helper {path} sha256={digest}")
     gems = sys.modules.get("flag_gems")
     for name in ("_fused_adamw_", "_fused_adamw__tensor_lr"):
         fn = getattr(gems, name, None)
