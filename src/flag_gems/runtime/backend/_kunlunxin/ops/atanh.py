@@ -6,6 +6,10 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
+# KLX vendor override shadows the generic atanh autograd rule; use the
+# specialized forward+backward implementation for the atanh_backward operator.
+from ._atanh_backward import run as _atanh_autograd_run
+
 logger = logging.getLogger(__name__)
 
 config_ = CodeGenConfig(
@@ -29,7 +33,7 @@ def atanh_func(x):
 
 
 def atanh(A):
-    return atanh_func(A)
+    return _atanh_autograd_run(A)
 
 
 def atanh_(A):
