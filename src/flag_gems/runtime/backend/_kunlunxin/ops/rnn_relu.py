@@ -309,7 +309,9 @@ def _copy3d_kernel(
     c = tl.arange(0, BC)
     m = c < tl.full([BC], C, tl.int32)
     v = tl.load(src + t * st_st + n * st_sn + c * st_sh, mask=m, other=0)
-    tl.store(dst + t * st_dt + n * st_dn + c * st_dh, v.to(dst.dtype.element_ty), mask=m)
+    tl.store(
+        dst + t * st_dt + n * st_dn + c * st_dh, v.to(dst.dtype.element_ty), mask=m
+    )
 
 
 @triton.jit
@@ -360,7 +362,6 @@ def _bwd_step_kernel(
     )
     co = tl.sum(w * g[None, :], axis=1)
     _st1(carry_out_ptr + n * H + h_off, co, h_mask, PAD_H)
-
 
 
 @triton.jit
@@ -507,9 +508,7 @@ def _bwd_dw_col_kernel(
                     h_mask,
                     PAD_H,
                 )
-                sv = tl.load(src_ptr + t * st_st + n * st_sn + o * st_so).to(
-                    tl.float32
-                )
+                sv = tl.load(src_ptr + t * st_st + n * st_sn + o * st_so).to(tl.float32)
                 acc += g * sv
         dst = dw_ptr + h_off * st_dw_h + o * st_dw_i
         if ACC:
@@ -537,9 +536,7 @@ def _bwd_db_static_kernel(
     acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     for t in tl.static_range(0, T):
         for n in tl.static_range(0, N):
-            acc += _ld1(
-                g_ptr + (t * N + n) * st_gn + h_off * st_gh, h_mask, PAD_H
-            )
+            acc += _ld1(g_ptr + (t * N + n) * st_gn + h_off * st_gh, h_mask, PAD_H)
     _st1(dbi_ptr + h_off, acc, h_mask, PAD_H)
     _st1(dbh_ptr + h_off, acc, h_mask, PAD_H)
 
@@ -873,9 +870,7 @@ def _forward_padded(input, hx, params, has_biases, batch_first):
         (st_xt, st_xn, st_xi),
         (batch_size * Ip, Ip, 1),
     )
-    pre = torch.empty(
-        (seq_len, batch_size, Hp), dtype=torch.float32, device=dev
-    )
+    pre = torch.empty((seq_len, batch_size, Hp), dtype=torch.float32, device=dev)
     out_p = torch.empty((seq_len, batch_size, Hp), dtype=dtype, device=dev)
     hy_p = torch.empty((batch_size, Hp), dtype=dtype, device=dev)
 
@@ -1011,12 +1006,21 @@ def _forward_padded(input, hx, params, has_biases, batch_first):
 
 
 def _backward_padded(
-    grad_output, grad_hy, input, hx, output, w_ih, w_hh, b_ih, b_hh,
-    has_biases, batch_first,
+    grad_output,
+    grad_hy,
+    input,
+    hx,
+    output,
+    w_ih,
+    w_hh,
+    b_ih,
+    b_hh,
+    has_biases,
+    batch_first,
 ):
     """BPTT through the mask-free padded representation (non power-of-two H/I)."""
     dev = input.device
-    (T, N, input_size, H, st_xt, st_xn, st_xi) = _sizes(input, hx, batch_first)
+    T, N, input_size, H, st_xt, st_xn, st_xi = _sizes(input, hx, batch_first)
     Hp = _next_pow2(H)
     Ip = _next_pow2(input_size)
     if batch_first:
@@ -1162,9 +1166,7 @@ def _backward_padded(
         num_warps=2,
     )
     grad_w_ih = torch.empty((H, input_size), dtype=w_ih.dtype, device=dev)
-    _copy_2d(
-        gw_ih_p, grad_w_ih, H, input_size, (input_size, 1), grad_w_ih.stride()
-    )
+    _copy_2d(gw_ih_p, grad_w_ih, H, input_size, (input_size, 1), grad_w_ih.stride())
 
     gw_hh_p = torch.zeros((Hp, H), dtype=torch.float32, device=dev)
     _bwd_dw_col_kernel[(nch,)](
@@ -1339,7 +1341,7 @@ class _RnnRelu(torch.autograd.Function):
         batch_first = ctx.batch_first
         device = input.device
 
-        (T, N, input_size, H, st_xt, st_xn, st_xi) = _sizes(input, hx, batch_first)
+        T, N, input_size, H, st_xt, st_xn, st_xi = _sizes(input, hx, batch_first)
         if H > _TILE_CAP:
             # The reverse-time carry reduction tiles the hidden lane in one
             # program; larger hidden sizes are not supported by this kernel.
@@ -1363,9 +1365,7 @@ class _RnnRelu(torch.autograd.Function):
                 dtype=torch.float32,
                 device=device,
             )
-            st_dot, st_don, st_doh = (
-                (H, N * H, 1) if not batch_first else (N * H, H, 1)
-            )
+            st_dot, st_don, st_doh = (H, N * H, 1) if not batch_first else (N * H, H, 1)
         else:
             if batch_first:
                 st_dot, st_don = grad_output.stride(1), grad_output.stride(0)
@@ -1421,7 +1421,7 @@ class _RnnRelu(torch.autograd.Function):
                 st_wh=w_hh.stride(0),
                 st_wi=w_hh.stride(1),
                 BLOCK_H=hc,
-                    PAD_H=pad_hc,
+                PAD_H=pad_hc,
                 num_warps=_warps(hc, hc),
             )
             carry_in, carry_out = carry_out, carry_in
