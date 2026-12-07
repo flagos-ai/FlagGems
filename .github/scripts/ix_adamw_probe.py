@@ -119,6 +119,18 @@ def main(mode):
     from tests.test_fused_adamw_ import _check, _inputs, _kwargs
 
     torch.manual_seed(1234)
+    if mode == "native":
+        native = torch.ops.aten._fused_adamw_.default
+        print(torch._C._dispatch_dump_table("aten::_fused_adamw_"))
+        assert torch._C._dispatch_has_kernel_for_dispatch_key(
+            "aten::_fused_adamw_", "CUDA"
+        )
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for ams in (False, True):
+                groups = _inputs(dtype, ams, shapes=[(32, 64)] * 10)
+                _check(native, groups, _kwargs(amsgrad=ams, weight_decay=0.01))
+                print("native checked", dtype, ams)
+        return
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
         for ams in (False, True):
             groups = _inputs(dtype, ams, shapes=ADAMW_WORKLOADS[-1][1])

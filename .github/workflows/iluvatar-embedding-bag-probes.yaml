@@ -86,7 +86,8 @@ jobs:
           unset UV_INDEX
           py=$(command -v python3)
           uv pip install --python "$py" ./optest
-          uv pip install --python "$py" --no-deps --target /opt/flagtree.adamw \
+          env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL \
+            uv pip install --python "$py" --no-deps --target /opt/flagtree.adamw \
             --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
             flagtree-iluvatar==0.7.1.dev20261125
           if [[ -d /opt/flagtree ]]; then mv /opt/flagtree /opt/flagtree.image; fi
@@ -137,6 +138,7 @@ jobs:
           PY
             if [[ "$label" == candidate1 ]]; then
               record state python3 -u "$probe" state
+              record native python3 -u "$probe" native
               if [[ ! -s "$OUT/$label/fused_adamw_/performance_result.json" ]] ||
                  ! grep -q '"details"' "$OUT/$label/fused_adamw_/performance_result.json"; then
                 exit 1
