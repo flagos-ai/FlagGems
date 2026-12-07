@@ -404,6 +404,47 @@ def _small_cholesky_backward(
     tl.store(OUT + b * N * N + r[:, None] * N + r[None, :], output, mask)
 
 
+@triton.jit
+def _small_cholesky_backward_rows(
+    L,
+    INV,
+    G,
+    OUT,
+    N: tl.constexpr,
+    LS0: tl.constexpr,
+    LS1: tl.constexpr,
+    LS2: tl.constexpr,
+    GS0: tl.constexpr,
+    GS1: tl.constexpr,
+    GS2: tl.constexpr,
+    UPPER: tl.constexpr,
+    TILE: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    b = tl.program_id(0)
+    rows = tl.program_id(1) * ROWS + tl.arange(0, ROWS)
+    r = tl.arange(0, TILE)
+    mask = (r[:, None] < N) & (r[None, :] < N)
+    factor = tl.load(L + b * LS0 + r[:, None] * LS1 + r[None, :] * LS2, mask, other=0)
+    inverse = tl.load(INV + b * N * N + r[:, None] * N + r[None, :], mask, other=0)
+    grad = tl.load(G + b * GS0 + r[:, None] * GS1 + r[None, :] * GS2, mask, other=0)
+    right = tl.dot(grad + tl.trans(grad), inverse, input_precision="ieee")
+    row_mask = (rows[:, None] < N) & (r[None, :] < N)
+    if UPPER:
+        common = tl.dot(inverse, right, input_precision="ieee")
+        left_rows = tl.load(
+            L + b * LS0 + rows[:, None] * LS1 + r[None, :] * LS2, row_mask, other=0
+        )
+        value = -tl.dot(left_rows, common, input_precision="ieee")
+    else:
+        inverse_rows = tl.load(
+            INV + b * N * N + rows[:, None] * N + r[None, :], row_mask, other=0
+        )
+        common_rows = tl.dot(inverse_rows, right, input_precision="ieee")
+        value = -tl.dot(common_rows, factor, input_precision="ieee")
+    tl.store(OUT + b * N * N + rows[:, None] * N + r[None, :], value, row_mask)
+
+
 class CholeskyInverseFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, L, upper):
@@ -425,6 +466,26 @@ class CholeskyInverseFunction(torch.autograd.Function):
         if n <= 64:
             output = torch.empty(L.shape, dtype=L.dtype, device=L.device)
             with torch_device_fn.device(L.device):
+                # With a tiny batch, one program per matrix underutilizes the
+                # device. Row tiles expose parallelism without changing the
+                # VJP or the matrix-product association/IEEE input precision.
+                if n == 64 and factor.shape[0] <= 4:
+                    _small_cholesky_backward_rows[
+                        (factor.shape[0], triton.cdiv(n, 16))
+                    ](
+                        factor,
+                        inv,
+                        g,
+                        output,
+                        n,
+                        *factor.stride(),
+                        *g.stride(),
+                        ctx.upper,
+                        64,
+                        16,
+                        num_warps=4,
+                    )
+                    return output, None
                 _small_cholesky_backward[(factor.shape[0],)](
                     factor,
                     inv,

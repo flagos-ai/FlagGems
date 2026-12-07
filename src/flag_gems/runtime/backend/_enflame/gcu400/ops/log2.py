@@ -19,11 +19,23 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+
+# Absolute import (angle.py precedent): reuse the atan2 op's branch-free
+# minimax evaluation, since libdevice atan2 does not legalise on this backend.
+from flag_gems.runtime.backend._enflame.gcu400.ops.arctan2 import _atan2_vec
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
+
+# Complex log2 launch geometry mirrors angle.py, which shares the same atan2
+# polynomial and the same planar de-interleave of the complex input.
+_COMPLEX_NUM_PROGRAMS = 48
+_COMPLEX_MAX_BLOCK = 65536
+_COMPLEX_MIN_BLOCK = 2048
+_COMPLEX_WARPS = 4
+_COMPLEX_SMALL_LIMIT = 16384
 
 
 @libentry()
@@ -69,6 +81,95 @@ def _launch(inp, out):
 def _log2(A):
     inp = A if A.is_contiguous() else A.contiguous()
     return _launch(inp, torch.empty_like(inp))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N"])
+def _log2_complex_kernel(
+    real_ptr,
+    imag_ptr,
+    out_real_ptr,
+    out_imag_ptr,
+    N,
+    HALF: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """log2(z) = log2(|z|) + i * arg(z) / ln2 over planar real/imag tiles.
+
+    The complex input is split into real/imag planes by the host (the same
+    de-interleave angle() uses: reading the interleaved complex buffer directly
+    makes the backend emit width-1 gathers).  Both components run in float32
+    opmath: the complex accuracy gate is atol 1e-4, which the log2 and the
+    atan2 minimax (2.3e-5) clear even for complex128 inputs whose float64
+    components are downcast on load.
+    """
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    num_blocks = (N + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        offsets = block_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offsets < N
+        real = tl.load(real_ptr + offsets, mask=mask, other=1.0).to(tl.float32)
+        imag = tl.load(imag_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        modulus = tl.sqrt(real * real + imag * imag)
+        out_real = tl.log(modulus) * 1.4426950408889634
+        out_imag = _atan2_vec(real, imag, HALF) * 1.4426950408889634
+        tl.store(
+            out_real_ptr + offsets,
+            out_real.to(out_real_ptr.dtype.element_ty),
+            mask=mask,
+        )
+        tl.store(
+            out_imag_ptr + offsets,
+            out_imag.to(out_imag_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+
+def _choose_complex_block(n_elements):
+    if n_elements <= _COMPLEX_SMALL_LIMIT:
+        return max(128, triton.next_power_of_2(max(n_elements, 1)))
+    per_program = max(triton.cdiv(n_elements, _COMPLEX_NUM_PROGRAMS), 1)
+    block = 1 << (per_program.bit_length() - 1)
+    return min(max(block, _COMPLEX_MIN_BLOCK), _COMPLEX_MAX_BLOCK)
+
+
+def _log2_complex(A):
+    n_elements = A.numel()
+    if n_elements == 0:
+        return torch.empty(A.shape, dtype=A.dtype, device=A.device)
+    # reshape(-1) yields a contiguous 1-D complex view; .real/.imag then
+    # de-interleave the planes with a single contiguous copy each.
+    flat = A.reshape(-1)
+    real = flat.real.contiguous()
+    imag = flat.imag.contiguous()
+    # gcu400 has no fp64 arithmetic: complex128 components are float64, and a
+    # pure f64 load/store in Triton fails to legalise (compiler_problems P04).
+    # Native aten already substitutes Float for Double here, so mirror that:
+    # compute value-level in fp32 and widen the result back to the input dtype.
+    if real.dtype == torch.float64:
+        real = real.to(torch.float32)
+        imag = imag.to(torch.float32)
+    out_real = torch.empty(real.shape, dtype=real.dtype, device=A.device)
+    out_imag = torch.empty(imag.shape, dtype=imag.dtype, device=A.device)
+    block = _choose_complex_block(n_elements)
+    grid = min(triton.cdiv(n_elements, block), _COMPLEX_NUM_PROGRAMS)
+    with torch_device_fn.device(A.device):
+        _log2_complex_kernel[(grid,)](
+            real,
+            imag,
+            out_real,
+            out_imag,
+            n_elements,
+            HALF=real.dtype == torch.float16,
+            BLOCK=block,
+            num_warps=_COMPLEX_WARPS,
+        )
+    interleaved = torch.stack((out_real, out_imag), dim=-1)  # allow-torch-compute
+    result = torch.view_as_complex(interleaved).reshape(A.shape)
+    if result.dtype != A.dtype:
+        result = result.to(A.dtype)
+    return result
 
 
 _LN2 = 0.6931471805599453
@@ -144,6 +245,8 @@ class _Log2Function(torch.autograd.Function):
 
 def log2(A):
     logger.debug("GEMS_ENFLAME LOG2")
+    if A.is_complex():
+        return _log2_complex(A)
     if A.dtype in _FLOAT_DTYPES and torch.is_grad_enabled() and A.requires_grad:
         return _Log2Function.apply(A)
     return _log2(A)
@@ -151,6 +254,9 @@ def log2(A):
 
 def log2_(A):
     logger.debug("GEMS_ENFLAME LOG2_")
+    if A.is_complex():
+        A.copy_(_log2_complex(A))
+        return A
     if not A.is_contiguous():
         A.copy_(_log2(A))
         return A
