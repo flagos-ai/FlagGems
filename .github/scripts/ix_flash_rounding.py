@@ -37,73 +37,57 @@ before = """delta = _aten_flash_delta(
 
 def variants(dim):
     raw = src.replace(partial, chunk).replace("if NATIVE_D128:", "if True:")
-    yield "base128", raw
+    if dim != 128:
+        yield "partial", raw
+        yield "keep", raw.replace(
+            "dp *= drop_scale", "dp -= delta[:, None] * (1.0 - threshold)"
+        ).replace("ds = p * (dp - delta[:, None])", "ds = p * dp * drop_scale")
+        yield "keep3", raw.replace(
+            "dp *= drop_scale", "dp -= delta[:, None] * (1.0 - threshold)"
+        ).replace("ds = p * (dp - delta[:, None])", "ds = p * (dp * drop_scale)")
+        return
     g = raw.replace(before, grouped).replace("DIM == 128 and not DROPOUT", "DIM == 128")
-    g = g.replace("if DIM == 128:", "if True:").replace(
-        "tl.static_range(0, 8)", f"tl.static_range(0, {dim // 16})"
-    )
-    yield f"group{dim}", g
-    z = "(scores * scale) * 1.4426950408889634 + lse[:, None]"
-    for label, variant in (("std", raw), ("group", g)):
-        suffix = f"{label}{dim}"
-        for k, expr in [
-            ("fma", "tl.fma(scores * scale, 1.4426950408889634, lse[:, None])"),
-            ("fma2", "tl.fma(scores, scale_log2, lse[:, None])"),
-            ("logfirst", "(scores * 1.4426950408889634) * scale + lse[:, None]"),
-            ("mul", "scores * scale_log2 + lse[:, None]"),
-            (
-                "ln",
-                "(scores * scale + lse[:, None] * 0.6931471805599453) * 1.4426950408889634",
-            ),
-        ]:
-            yield k + suffix, variant.replace(z, expr)
-        if dim == 80:
-            yield "keep" + suffix, variant.replace(
-                "dp *= drop_scale", "dp -= delta[:, None] * (1.0 - threshold)"
-            ).replace("ds = p * (dp - delta[:, None])", "ds = p * dp * drop_scale")
-            yield "keep2" + suffix, variant.replace(
-                "dp *= drop_scale", "dp -= delta[:, None] * (1.0 - threshold)"
-            ).replace("ds = p * (dp - delta[:, None])", "ds = (p * drop_scale) * dp")
-            yield "keep3" + suffix, variant.replace(
-                "dp *= drop_scale", "dp -= delta[:, None] * (1.0 - threshold)"
-            ).replace("ds = p * (dp - delta[:, None])", "ds = p * (dp * drop_scale)")
-        else:
-            yield "ds" + suffix, variant.replace(
-                "ds = p * (dp - delta[:, None])", "ds = p * dp - p * delta[:, None]"
-            )
-            yield "fused" + suffix, variant.replace(
-                "ds = p * (dp - delta[:, None])",
-                "ds = tl.fma(p, dp, -(p * delta[:, None]))",
-            )
-            yield "scaled" + suffix, variant.replace(
-                "dk_head += tl.dot(tl.trans(ds.to(q.dtype)), q)",
-                "dk_head += tl.dot(tl.trans((ds * scale).to(q.dtype)), q)",
-            ).replace(
-                "dk += (dk_head * scale).to(k.dtype).to(tl.float32)",
-                "dk += dk_head.to(k.dtype).to(tl.float32)",
-            )
-    # Split the row product into a power-of-two lane reduction followed by a block sum.
-    start = raw.index("    # The native MR RowSum")
-    for width in (2, 4, 8, 16, 32, 64):
-        if dim % width:
-            continue
-        for mode in ("parallel", "series"):
-            body = f"""
-    lane = tl.arange(0, {width})
-    delta = tl.full((BM,), 0, tl.float32)
-    acc = tl.full((BM,{width}),0,tl.float32)
-    for group in tl.static_range(0, {dim // width}):
-        col = group * {width} + lane
+    start = g.index("    # The native MR RowSum")
+    body = """
+    lane = tl.arange(0, 8)
+    acc = tl.full((BM,8),0,tl.float32)
+    for group in tl.static_range(0, 16):
+        col = group * 8 + lane
         a = tl.load(OUT + base[:, None] + col[None, :], rows[:, None], 0).to(tl.float32)
         b = tl.load(DO + base[:, None] + col[None, :], rows[:, None], 0).to(tl.float32)
+        acc += a*b
+    delta = tl.sum(acc, 1)
 """
-            if mode == "parallel":
-                body += "        acc += a*b\n    delta = tl.sum(acc, 1)\n"
-            else:
-                body += "        delta += tl.sum(a*b, 1)\n"
-            yield f"r{mode}{width}d{dim}", g[:start] + body + g[
-                g.index("    return delta", start) :
-            ]
+    g = g[:start] + body + g[g.index("    return delta", start) :]
+    yield "lane8", g
+    row = "((BM // 16 - 1 - row // 16) * 16 + row % 16)"
+    original = "dk_head += tl.dot(tl.trans(ds.to(q.dtype)), q)"
+    for tile in [16, 32, 64]:
+        for direction in ["normal", "reverse", "reverse16", "swizzle8"]:
+            if tile == 16 and direction == "reverse16":
+                continue
+            v = g.replace("tile, num_warps = 32, 4", f"tile, num_warps = {tile}, 4")
+            if direction != "reverse16":
+                v = v.replace(row, "row" if direction != "swizzle8" else "(row ^ 8)")
+            if direction == "reverse":
+                v = v.replace(
+                    "for tile in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):",
+                    "for pos in range(lo // BM, tl.cdiv(tl.maximum(hi, 0), BM)):\n"
+                    "            tile = tl.cdiv(tl.maximum(hi, 0), BM) - 1 - pos + lo // BM",
+                )
+            suffix = f"{tile}{direction}"
+            yield "plain" + suffix, v
+            yield "acc" + suffix, v.replace(
+                original, "dk_head = tl.dot(tl.trans(ds.to(q.dtype)), q, dk_head)"
+            )
+            if tile == 32:
+                yield "trans" + suffix, v.replace(
+                    original, "dk_head += tl.trans(tl.dot(tl.trans(q), ds.to(q.dtype)))"
+                )
+    yield "scalar", g.replace(
+        original,
+        "dk_head += tl.dot(tl.trans(ds.to(q.dtype).to(tl.float32)), q.to(tl.float32), input_precision='ieee')",
+    )
 
 
 cache = {}
@@ -133,10 +117,67 @@ class Trials:
             actual, expected = reference(case, route, q, k, v, do, bias, state)
             again = test._backward(case, q, k, v, do, bias, state, native=True)
             record(native_repeat=[torch.equal(x, y) for x, y in zip(expected, again)])
+            if case.dim == 128:
+                qh = case.hq // case.hk
+                km, vm = (t.repeat_interleave(qh, dim=2) for t in (k, v))
+                mha = case._replace(hk=case.hq)
+                target = test._backward(mha, q, km, vm, do, bias, state, native=True)
+                reduced = (
+                    target[1]
+                    .view(*k.shape[:3], qh, k.size(-1))
+                    .float()
+                    .sum(3)
+                    .to(q.dtype)
+                )
+                record(native_gqa_diff=int((reduced != expected[1]).sum().item()))
             for label, code in variants(case.dim):
                 try:
                     fg.flash_attention_backward = load(label, code)
                     got = test._backward(case, q, k, v, do, bias, state, native=False)
+                    if case.dim == 128 and label == "lane8":
+                        x = test._backward(
+                            mha, q, km, vm, do, bias, state, native=False
+                        )
+                        for tag, u, ref in zip(("dq", "dk", "dv"), x, target):
+                            entries = (u != ref).nonzero()[:20].tolist()
+                            record(
+                                split=tag,
+                                values=[
+                                    (i, u[tuple(i)].item(), ref[tuple(i)].item())
+                                    for i in entries
+                                ],
+                            )
+                        for tag, u, ref in zip(("dq", "dk", "dv"), got, expected):
+                            entries = (u != ref).nonzero()[:20].tolist()
+                            record(
+                                merged=tag,
+                                values=[
+                                    (i, u[tuple(i)].item(), ref[tuple(i)].item())
+                                    for i in entries
+                                ],
+                            )
+                        for j in range(q.size(1)):
+                            one = torch.zeros_like(do)
+                            one[:, j] = do[:, j]
+                            single = test._backward(
+                                mha, q, km, vm, one, bias, state, native=True
+                            )
+                            check = test._backward(
+                                mha, q, km, vm, one, bias, state, native=False
+                            )
+                            bad = (single[1] != check[1]).nonzero()[:10].tolist()
+                            if bad:
+                                record(
+                                    row=j,
+                                    values=[
+                                        (
+                                            i,
+                                            single[1][tuple(i)].item(),
+                                            check[1][tuple(i)].item(),
+                                        )
+                                        for i in bad
+                                    ],
+                                )
                     for tag, x, y in zip(("dq", "dk", "dv"), got, expected):
                         error = (x.cpu().float() - y.cpu().float()).abs()
                         try:
@@ -166,7 +207,12 @@ class Trials:
 fingerprint()
 torch.manual_seed(20261020)
 test = "tests/test_flash_attention_backward.py::test_flash_attention_backward_native_dropout"
-nodes = ["batch2-gqa-0.5-f16", "long-causal-0.25-bf16"]
+nodes = ["batch2-gqa-0.5-f16"] + [
+    f"long-{causal}-{p}-{dtype}"
+    for causal in ["causal", "noncausal"]
+    for p in [0.125, 0.25, 0.5]
+    for dtype in ["f16", "bf16"]
+]
 sys.exit(
     pytest.main(
         ["-sv", "--tb=short", *(f"{test}[{n}]" for n in nodes)], plugins=[Trials()]

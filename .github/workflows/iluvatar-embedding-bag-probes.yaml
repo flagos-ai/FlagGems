@@ -117,7 +117,7 @@ jobs:
           /flagos/bin/flagos-gpu-check --format json > "$OUT/devices.json"
           cat "$OUT/devices.json"
           /flagos/bin/python3 -c 'import json,sys; assert "0" in json.load(open(sys.argv[1]))["available_gpus"].split(",")' "$OUT/devices.json"
-      - name: Check fused arithmetic and grouped row sums on CoreX
+      - name: Isolate GQA head contributions and replay keep probability rounding
         run: |
           cd "$GITHUB_WORKSPACE/candidate"
           export PYTHONPATH="$PWD/src:$PWD:$TREE_DIR:${PYTHONPATH:-}"
