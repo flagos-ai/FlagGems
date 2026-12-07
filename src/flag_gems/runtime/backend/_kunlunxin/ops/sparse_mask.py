@@ -465,7 +465,8 @@ class _SparseMaskDense(torch.autograd.Function):
         ctx.dense_dim = dense_dim
         ctx.dense_sizes = tuple(dense_sizes)
         ctx.kernel_dtype = dense_self.dtype
-        return torch.sparse_coo_tensor(
+        # Sparse COO assembly is metadata-only (indices + values).
+        return torch.sparse_coo_tensor(  # allow-torch-compute
             indices, values, tuple(sizes), is_coalesced=bool(coalesced)
         )
 
@@ -554,7 +555,8 @@ class _SparseMaskSparse(torch.autograd.Function):
         ctx.kernel_dtype = kernel_dtype
         if self_values.dtype is torch.bool:
             out = out.view(torch.bool)
-        return torch.sparse_coo_tensor(
+        # Sparse COO assembly is metadata-only (indices + values).
+        return torch.sparse_coo_tensor(  # allow-torch-compute
             mask_indices, out, tuple(self_shape), is_coalesced=bool(coalesced)
         )
 
