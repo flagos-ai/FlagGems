@@ -75,11 +75,25 @@ jobs:
           unset UV_INDEX UV_DEFAULT_INDEX UV_INDEX_URL
           wheel=https://resource.flagos.net/repository/flagos-pypi-daily/packages/flagtree-iluvatar/0.7.1.dev20261125/flagtree_iluvatar-0.7.1.dev20261125-cp312-cp312-linux_x86_64.whl
           digest=14b70bf93d21a13315d0cefd74594ae5a566ab46fa9b3b00287f7643eb35e714
-          uv pip install --python /flagos/bin/python3 --no-deps --target ../ix-tree \
-            "$wheel#sha256=$digest"
-          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
-          uv pip install --python /flagos/bin/python3 ../optest
-          uv pip install --python /flagos/bin/python3 --editable '.[test]'
+          file="$RUNNER_TEMP/${wheel##*/}"
+          if /flagos/bin/python3 -c 'import sys, urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "$wheel" "$file"; then
+            echo "$digest  $file" | sha256sum -c -
+          else
+            file="$wheel#sha256=$digest"
+          fi
+          uv pip install --python /flagos/bin/python3 --no-deps --target ../ix-tree "$file"
+          install_tests() {
+            for index in https://pypi.org/simple https://mirrors.aliyun.com/pypi/simple/ \
+              https://mirrors.cloud.tencent.com/pypi/simple/ https://mirrors.163.com/pypi/simple/ \
+              https://pypi.tuna.tsinghua.edu.cn/simple; do
+              if UV_DEFAULT_INDEX="$index" uv pip install --python /flagos/bin/python3 "$@"; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          install_tests ../optest
+          install_tests --editable '.[test]'
           echo "PYTHONPATH=$GITHUB_WORKSPACE/operator-source/src:$GITHUB_WORKSPACE/ix-tree" >> "$GITHUB_ENV"
       - name: Probe integer dot signatures and tiles
         working-directory: operator-source
