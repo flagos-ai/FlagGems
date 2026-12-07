@@ -1,0 +1,153 @@
+# Copyright 2026 FlagOS Contributors
+# Licensed under the Apache License, Version 2.0 (the "License");
+#
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+name: Iluvatar embedding bag diagnostics
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/iluvatar-embedding-bag-probes.yaml'
+      - '.github/scripts/ix_convolution_backward.py'
+
+permissions:
+  contents: read
+
+jobs:
+  ix-diagnostics:
+    if: >-
+      github.head_ref == 'ci/iluvatar-convolution-backward-diagnostics' &&
+      github.event.pull_request.head.repo.full_name == 'siliconflow/FlagGems'
+    runs-on: iluvatar-bi-v150-0
+    timeout-minutes: 120
+    concurrency:
+      group: ix-convbwd-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    container:
+      image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1:2.3.0-0.5.0.dev0_g814b6d3.d20261117
+      options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE_SHA: 7f5d6f500b309dfee2533b992ebd5ebad9a45818
+      PARENT_SHA: c32dada6900b70752a00507174244e806202b150
+      OPTEST_SHA: 5acd618b7326cca738c15eda344c72fcd7952335
+      RESULTS: ${{ github.workspace }}/results
+      COMPILER_DIR: ${{ github.workspace }}/ix-compiler
+      CUDA_VISIBLE_DEVICES: '0'
+      ILUVATAR_VISIBLE_DEVICES: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: siliconflow/FlagGems
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: flagos-ai/FlagGems
+          ref: ${{ env.PARENT_SHA }}
+          path: parent
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: flagos-ai/optest
+          ref: ${{ env.OPTEST_SHA }}
+          path: optest
+          persist-credentials: false
+      - name: Check sources and prepare the optest 189 compiler
+        run: |
+          mkdir -p "$RESULTS"
+          exec > >(tee "$RESULTS/setup.stdout.log") 2> >(tee "$RESULTS/setup.stderr.log" >&2)
+          for repo in candidate parent optest; do
+            git config --global --add safe.directory "$GITHUB_WORKSPACE/$repo"
+            git -C "$repo" log -1 --format='%H %s'
+          done
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git -C candidate rev-parse HEAD^)" = "$PARENT_SHA"
+          test "$(git -C parent rev-parse HEAD)" = "$PARENT_SHA"
+          test "$(git -C optest rev-parse HEAD)" = "$OPTEST_SHA"
+          ixsmi
+          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+          uv pip install --python /flagos/bin/python3 ./optest
+          uv pip install --python /flagos/bin/python3 --no-deps --target "$COMPILER_DIR" \
+            --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
+            flagtree-iluvatar==0.7.1.dev20261125
+          uv pip install --python /flagos/bin/python3 --editable './candidate[test]'
+          echo "/flagos/bin" >> "$GITHUB_PATH"
+      - name: Replay each gradient and capture split partials
+        id: replay
+        run: |
+          status=0
+          for rev in parent candidate; do
+            (
+              cd "$rev"
+              export PYTHONPATH="$PWD/src:$PWD:$COMPILER_DIR"
+              export TRITON_CACHE_DIR="$RUNNER_TEMP/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/$rev/probe/triton"
+              export FLAGGEMS_CACHE_DIR="$TRITON_CACHE_DIR-gems"
+              timeout 1800 python3 "$GITHUB_WORKSPACE/.github/scripts/ix_convolution_backward.py"
+            ) > "$RESULTS/$rev.stdout.log" 2> "$RESULTS/$rev.stderr.log" || status=$?
+            echo "$status" > "$RESULTS/$rev.rc"
+            tail -20 "$RESULTS/$rev.stderr.log"
+            if [[ "$rev" == parent ]]; then status=0; fi
+          done
+          exit "$status"
+      - name: Preserve gradient results before the full run
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ix-gradients-${{ env.CANDIDATE_SHA }}
+          path: results/
+      - name: Run cold accuracy and core with the official selector
+        if: "${{ !cancelled() && steps.replay.outcome != 'skipped' }}"
+        run: |
+          status=0
+          probe="$GITHUB_WORKSPACE/.github/scripts/ix_convolution_backward.py"
+          for tag in candidate-1 parent-1 parent-2 candidate-2 candidate-3 parent-3; do
+            rev=${tag%-*}
+            dir="$RESULTS/$tag"
+            mkdir -p "$dir"
+            export TRITON_CACHE_DIR="$RUNNER_TEMP/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/$tag/triton"
+            export FLAGGEMS_CACHE_DIR="$TRITON_CACHE_DIR-gems"
+            export PYTHONPATH="$GITHUB_WORKSPACE/$rev/src:$GITHUB_WORKSPACE/$rev:$COMPILER_DIR"
+            ixsmi > "$dir/ixsmi.log"
+            rc=0
+            (
+              cd "$rev"
+              flagos-optest --ops convolution_backward --gpus 0 --timeout 1800 --dump-output \
+                --base-data "$GITHUB_WORKSPACE/optest/data/op_flaggems_perf_baseline.json" --output-dir "$dir"
+            ) > "$dir/optest.stdout.log" 2> "$dir/optest.stderr.log" || rc=$?
+            echo "$rc" > "$dir/optest.rc"
+            tail -12 "$dir/optest.stderr.log"
+            python3 "$probe" "$dir" || rc=$?
+            echo "$rc" > "$dir/phase.rc"
+            if [[ "$rc" != 0 && "$status" == 0 ]]; then status=$rc; fi
+            if [[ "$tag" == parent-1 ]]; then
+              python3 -c 'import json,sys; a=json.load(open(sys.argv[1])); sys.exit(any(v["result"]=="failed" for v in a.values()))' \
+                "$RESULTS/candidate-1/convolution_backward/accuracy_result.json" || break
+            fi
+          done
+          exit "$status"
+      - name: Preserve logs and original phase return codes
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ix-core-${{ env.CANDIDATE_SHA }}
+          path: results/
