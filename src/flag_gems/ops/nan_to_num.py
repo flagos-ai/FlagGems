@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 _isnan = tl_extra_shim.isnan
@@ -42,6 +43,12 @@ def nan_to_num_func(x, nan, posinf, neginf):
 # nan_to_num(Tensor self, float? nan=None, float? posinf=None, float? neginf=None) -> Tensor
 def nan_to_num(A, nan=None, posinf=None, neginf=None):
     logger.debug("GEMS NAN_TO_NUM_TENSOR")
+    # Match native autograd's explicit complex-output limitation. This PR's
+    # backward covers real floating dtypes, not a fabricated complex VJP.
+    if A.is_complex() and torch.is_grad_enabled() and A.requires_grad:
+        raise RuntimeError(
+            "nan_to_num does not support automatic differentiation for outputs with complex dtype."
+        )
     if posinf is None:
         posinf = torch.finfo(A.dtype).max
     if neginf is None:
@@ -60,10 +67,29 @@ def nan_to_num_backward_kernel(x, grad):
     # finite positions pass grad through; replaced (nan/±inf) positions get
     # grad * 0, which is 0 — or NaN when the upstream grad itself is NaN
     # (multiplication, not a where-select, preserves NaN*0 == NaN).
-    xf = x.to(tl.float32)
+    dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    xf = x.to(dtype)
     replaced = _isnan(xf) | (xf == float("inf")) | (xf == -float("inf"))
     mask = tl.where(replaced, 0.0, 1.0)
-    return (grad.to(tl.float32) * mask).to(grad.dtype)
+    # FP16/BF16 multiplication is evaluated in FP32 then rounded once.
+    # FP64 must retain finite inputs above FLT_MAX and tiny upstream gradients.
+    return (grad.to(dtype) * mask).to(grad.dtype)
+
+
+@triton.jit
+def _nan_to_num_dense_backward(X, G, OUT, N: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    x = tl.load(X + i, i < N, other=0)
+    grad = tl.load(G + i, i < N, other=0)
+    dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    x = x.to(dtype)
+    finite = ~(_isnan(x) | (x == float("inf")) | (x == -float("inf")))
+    # Multiplication preserves ATen's NaN * 0 semantics at replaced positions.
+    value = grad.to(dtype) * finite.to(dtype)
+    tl.store(OUT + i, value, i < N)
+
+
+_BACKWARD_CODE = {}
 
 
 class NanToNumFunction(torch.autograd.Function):
@@ -75,5 +101,30 @@ class NanToNumFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         (A,) = ctx.saved_tensors
+        if A.is_contiguous() and grad_out.is_contiguous():
+            out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
+            n = A.numel()
+            if n:
+                block = 1024
+                grid = (triton.cdiv(n, block),)
+                key = (
+                    A.device,
+                    A.dtype,
+                    n,
+                    A.data_ptr() & 15,
+                    grad_out.data_ptr() & 15,
+                )
+                with torch_device_fn.device(A.device):
+                    launch = _BACKWARD_CODE.get(key)
+                    if launch is None:
+                        compiled = _nan_to_num_dense_backward[grid](
+                            A, grad_out, out, n, block
+                        )
+                        if len(_BACKWARD_CODE) >= 256:
+                            _BACKWARD_CODE.clear()
+                        _BACKWARD_CODE[key] = compiled[grid[0], 1, 1]
+                    else:
+                        launch(A, grad_out, out, n, block)
+            return out, None, None, None
         grad_in = nan_to_num_backward_kernel(A, grad_out)
         return grad_in, None, None, None

@@ -378,3 +378,40 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.nan_to_num
+@pytest.mark.nan_to_num_backward
+@pytest.mark.parametrize("strided", [False, True])
+def test_nan_to_num_fp64_preserves_large_finite_and_tiny_gradients(strided):
+    x = torch.tensor(
+        [1e100, -1e100, 1.0, float("inf"), float("nan")],
+        device=flag_gems.device,
+        dtype=torch.float64,
+    )
+    g = torch.tensor(
+        [1e-100, -1e-100, 1.000000000000001, 2.0, float("nan")],
+        device=flag_gems.device,
+        dtype=torch.float64,
+    )
+    if strided:
+        storage = torch.empty((5, 2), dtype=x.dtype, device=x.device)
+        storage[:, 1] = x
+        x = storage[:, 1]
+    x = x.detach().requires_grad_(True)
+    ref = utils.to_reference(x.detach().clone()).requires_grad_(True)
+    actual = torch.autograd.grad(flag_gems.nan_to_num(x), x, g)[0]
+    expected = torch.autograd.grad(torch.nan_to_num(ref), ref, utils.to_reference(g))[0]
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
+
+
+@pytest.mark.nan_to_num
+@pytest.mark.nan_to_num_backward
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+def test_nan_to_num_complex_autograd_matches_native_rejection(dtype):
+    x = torch.ones((3,), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    for fn in (torch.nan_to_num, flag_gems.nan_to_num):
+        with pytest.raises(
+            RuntimeError, match="does not support automatic differentiation"
+        ):
+            fn(x)
