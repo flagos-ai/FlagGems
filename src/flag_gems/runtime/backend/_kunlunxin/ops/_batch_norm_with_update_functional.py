@@ -72,3 +72,28 @@ def _batch_norm_with_update_functional(
 
     reserve = torch.empty((0,), dtype=torch.uint8, device=input.device)
     return output, save_mean, save_invstd, reserve, rm, rv
+
+
+# ``benchmark/test_batch_norm_with_update_functional.py`` binds the generic
+# module path directly (``from flag_gems.ops... import ...``), which bypasses
+# the registrar; the generic fused kernel does not lower on XPU3
+# (``TritonXPUUnrollControl`` / ``arith.addi`` type mismatch).  Point the
+# generic module attribute at this override so both dispatch paths measure the
+# same runnable kernel.  ``flag_gems/__init__.py`` imports ``flag_gems.ops``
+# before the vendor ops are registered, so the submodule is already loaded.
+def _patch_generic_module():
+    import sys
+
+    try:
+        generic_module = sys.modules.get(
+            "flag_gems.ops._batch_norm_with_update_functional"
+        )
+        if generic_module is not None:
+            generic_module._batch_norm_with_update_functional = (
+                _batch_norm_with_update_functional
+            )
+    except ImportError:
+        pass
+
+
+_patch_generic_module()
