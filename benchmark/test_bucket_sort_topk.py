@@ -16,10 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from tests.deprecated.test_DSA.test_bin_topk import (
-    make_topk_input,
-    reference_topk_implementation,
-)
+from tests.test_DSA.test_bin_topk import make_topk_input, reference_topk_implementation
 
 from . import base
 
@@ -54,9 +51,9 @@ def test_bucket_sort_topk():
     bench = BucketSortTopKBenchmark(
         op_name="bucket_sort_topk",
         # Baseline reproduces the torch reference from
-        # tests/deprecated/test_DSA/test_bin_topk.py (per-row torch.topk over
-        # [start:end]): the same semantic reference the accuracy gate uses, so
-        # benchmark and acceptance share one definition.
+        # tests/test_DSA/test_bin_topk.py (per-row torch.topk over [start:end]):
+        # the same semantic reference the accuracy gate uses, so benchmark and
+        # acceptance share one definition.
         torch_op=reference_topk_implementation,
         dtypes=[torch.float32],
     )
