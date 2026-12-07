@@ -535,7 +535,7 @@ class _SparseSoftmax(torch.autograd.Function):
         ctx.cfg = cfg
         ctx.out_dtype = out_dtype
         ctx.save_for_backward(values, out_values)
-        return torch.sparse_coo_tensor(
+        return torch.sparse_coo_tensor(  # allow-torch-compute: COO container
             indices,
             out_values,
             size,
@@ -732,7 +732,7 @@ class _Coalesce(torch.autograd.Function):
         if vals_dtype == torch.bool:
             # bool payloads are merged as int8 counts and cast back.
             wide = torch.int8
-            src = torch.sparse_coo_tensor(
+            src = torch.sparse_coo_tensor(  # allow-torch-compute: COO container
                 self._indices(),
                 _triton_cast(self._values(), wide),
                 tuple(self.shape),
@@ -744,7 +744,7 @@ class _Coalesce(torch.autograd.Function):
             vals = _triton_cast(vals, vals_dtype)
         ctx.shape = tuple(int(s) for s in self.shape)
         ctx.save_for_backward(idx)
-        return torch.sparse_coo_tensor(
+        return torch.sparse_coo_tensor(  # allow-torch-compute: COO container
             idx,
             vals,
             tuple(self.shape),
@@ -760,7 +760,7 @@ class _Coalesce(torch.autograd.Function):
             _, g, _ = triton_coalesce(grad)
         else:
             g = grad
-        return torch.sparse_coo_tensor(
+        return torch.sparse_coo_tensor(  # allow-torch-compute: COO container
             idx,
             g,
             ctx.shape,
@@ -799,7 +799,7 @@ def _normalize_input(self, shape, out_dtype):
     # lets fp8 payloads take part); the cast runs in a Triton kernel and the
     # merge in the sort-based coalesce -- no native compute op is called.
     cast = _triton_cast(raw, out_dtype)
-    unmerged = torch.sparse_coo_tensor(
+    unmerged = torch.sparse_coo_tensor(  # allow-torch-compute: COO container
         indices, cast, shape, dtype=out_dtype, device=self.device
     )
     m_idx, m_values, m_nnz = triton_coalesce(unmerged)
