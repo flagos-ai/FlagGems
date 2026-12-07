@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import pytest
 import torch
 
@@ -229,6 +231,30 @@ class BmmW8A8Fp8Benchmark(ParallelBenchmarkMixin, base.Benchmark):
         (8, 4096, 4096, 16384),
     ]
 
+    def _build_metric_from_input(self, input_item):
+        metric = super()._build_metric_from_input(input_item)
+        a, b, sa, sb, out = input_item[2:7]
+        metadata = {
+            "shape": {
+                "B": a.shape[0],
+                "M": a.shape[1],
+                "N": b.shape[2],
+                "K": a.shape[2],
+            },
+            "quantized_inputs": [
+                {
+                    "shape": list(t.shape),
+                    "stride": list(t.stride()),
+                    "dtype": str(t.dtype),
+                }
+                for t in (a, b, sa, sb)
+            ],
+            "output_dtype": str(out.dtype),
+            "baseline": getattr(self, "baseline_name", "native"),
+        }
+        metric.case_metadata = {**(metric.case_metadata or {}), **metadata}
+        return metric
+
     def get_input_iter(self, dtype):
         channel_wise = bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8")
         for batch, m, n, k in self.shapes:
@@ -261,10 +287,23 @@ def test_bmm_w8a8_fp8():
         if bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8")
         else _triton_bmm_bf16_block_scale_baseline
     )
+    baseline_name = getattr(native_op, "__name__", str(native_op))
+    requested_baseline = os.environ.get("FLAGGEMS_BMM_FP8_BASELINE", "native")
+    if requested_baseline == "vllm_musa":
+        if not bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8"):
+            raise RuntimeError(
+                "The vLLM-MUSA FP8 baseline requires the MThreads implementation"
+            )
+        from .mthreads_fp8_baseline import make_vendor_bmm_baseline
+
+        native_op, baseline_name = make_vendor_bmm_baseline()
+    elif requested_baseline != "native":
+        raise ValueError(f"Unknown FP8 BMM baseline: {requested_baseline}")
     bench = BmmW8A8Fp8Benchmark(
         op_name="bmm_w8a8_fp8",
         torch_op=native_op,
         dtypes=[torch.bfloat16],
     )
+    bench.baseline_name = baseline_name
     bench.set_gems(_gems_bmm_w8a8_fp8)
     bench.run()

@@ -1266,8 +1266,22 @@ def _finish_split_k(partial, out, bias, sr, split, epilogue):
 def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     m, k = a.shape
     n = b.shape[1]
+    # Long-K channel-wise TME/WS launches can fault during repeated Graph replay.
+    # Keep native FP8 dot arithmetic with explicitly masked loads for this class.
+    masked_channel = (
+        (sa_stride != 0 or sb_stride != 0)
+        and k >= CHANNEL_LONG_REDUCTION
+        and m <= CHANNEL_MEDIUM_ROWS
+        and n >= CHANNEL_SMALL_TILE[1]
+        and _supports_tme_layout(a, b)
+        and bias is None
+        and sr is None
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+    )
     if (
-        _HAS_WS
+        not masked_channel
+        and _HAS_WS
         and _HAS_WS_SCHEDULER_CONTROL
         and (sa_stride != 0 or sb_stride != 0)
         and n >= CHANNEL_SMALL_TILE[1]
@@ -1464,7 +1478,12 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         return _finish_split_k(partial, out, bias, sr, split, epilogue)
     # E5M2 descriptor loads fail S5000 accuracy checks. Masked FP8 loads also
     # cover unaligned and non-contiguous inputs without BF16 dequantization.
-    descriptor = min(m, n) >= 16 and k >= 16 and _supports_tme_layout(a, b)
+    descriptor = (
+        not masked_channel
+        and min(m, n) >= 16
+        and k >= 16
+        and _supports_tme_layout(a, b)
+    )
     split = _select_split_k(m, n, k, descriptor)
     if (
         _HAS_WS
@@ -1530,7 +1549,18 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         return (min(num_sms, tiles) if meta["PERSISTENT"] else tiles, split)
 
     kernel = mm_w8a8_fp8_kernel
-    if k == 0:
+    if masked_channel:
+        kernel = kernel.fn.fn
+        compiler_options.update(
+            BLOCK_M=32,
+            BLOCK_N=64,
+            BLOCK_K=128,
+            GROUP_M=4,
+            PERSISTENT=False,
+            num_warps=4,
+            num_stages=1,
+        )
+    elif k == 0:
         # There is only an epilogue to execute. Bypass the autotuner, whose
         # automatic block adjustment would otherwise shrink BLOCK_K to zero.
         kernel = kernel.fn.fn

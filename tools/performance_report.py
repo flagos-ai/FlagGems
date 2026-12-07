@@ -40,6 +40,7 @@ def _case_record(result, default=None):
         "base_latency_ms",
         "base_scaling_factor",
         "base_miss_reason",
+        "case_metadata",
     ):
         if result.get(field) is not None:
             record[field] = result[field]

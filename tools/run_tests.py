@@ -785,12 +785,46 @@ def op_marker(op):
     return stripped
 
 
+def pytest_entry(op, flavor, env):
+    """Opt in to a verified MThreads FP8 runtime for the dashboard worker."""
+    lock = env.get("FLAGGEMS_MTHREADS_FP8_ENV_LOCK")
+    if op != "bmm_w8a8_fp8" or not lock:
+        return "pytest", ""
+    evidence = CFG.output_dir / op / f"{flavor}-runtime"
+    command = shlex.join(
+        [
+            sys.executable,
+            str(ROOT / "tools/mthreads_fp8_entry.py"),
+            "--environment-lock",
+            str(Path(lock).expanduser().resolve()),
+            "--evidence-dir",
+            str(evidence.resolve()),
+            "--",
+            str(
+                ROOT
+                / ("tests" if flavor == "accuracy" else "benchmark")
+                / "test_bmm.py"
+            ),
+        ]
+    )
+    extra = ""
+    if flavor == "performance":
+        shapes = env.get("FLAGGEMS_MTHREADS_FP8_SHAPES")
+        if not shapes:
+            raise ValueError("The FP8 acceptance profile requires a pinned shape file")
+        extra = " --mode cudagraph --shape_file " + shlex.quote(
+            str(Path(shapes).expanduser().resolve())
+        )
+    return command, extra
+
+
 def run_accuracy_q(gpu_id, op):
     """Run accuracy test for one op. Returns result dict."""
     env = get_env(str(gpu_id))
 
     marker = op_marker(op)
-    base = f'pytest -m "{marker}" --record json --output accuracy_{op}.json'
+    entry, extra = pytest_entry(op, "accuracy", env)
+    base = f'{entry} -m "{marker}" --record json --output accuracy_{op}.json{extra}'
     if op not in CFG.skip_cpu_tests:
         base += " --ref cpu"
     if CFG.quick:
@@ -859,9 +893,10 @@ def run_benchmark_q(gpu_id, op):
 
     dur = time.time()
     marker = op_marker(op)
+    entry, extra = pytest_entry(op, "performance", env)
     cmd = (
-        f'pytest -m "{marker}" --level core --record json '
-        f"--output benchmark_{op}.json --continue-on-collection-errors"
+        f'{entry} -m "{marker}" --level core --record json '
+        f"--output benchmark_{op}.json --continue-on-collection-errors{extra}"
     )
     if getattr(CFG, "base_data", None):
         cmd += f" --base-data={shlex.quote(CFG.base_data)}"

@@ -259,6 +259,52 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
     utils.gems_assert_close(res_out, ref_out, torch.bfloat16, reduce_dim=K)
 
 
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads",
+    reason="MUSA channel-wise FP8 Graph regression",
+)
+@pytest.mark.parametrize("batch, M, K", [(1, 384, 4096), (2, 496, 2048)])
+def test_bmm_w8a8_fp8_long_k_graph(batch, M, K):
+    torch.manual_seed(0)
+    N = 1024
+
+    def inputs():
+        a = torch.randn((batch, M, K), dtype=torch.bfloat16, device=flag_gems.device)
+        b = torch.randn((batch, K, N), dtype=torch.bfloat16, device=flag_gems.device)
+        qa, sa = _quantize_a_fp8_per_mk_block(a, 1, K)
+        qb, sb = _quantize_b_fp8_per_nk_block(b, 1, K)
+        return qa, qb.transpose(1, 2).contiguous().transpose(1, 2), sa, sb
+
+    a, b, sa, sb = inputs()
+    out = torch.empty((batch, M, N), dtype=torch.bfloat16, device=a.device)
+
+    def call():
+        return flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, K), out=out)
+
+    stream = torch.musa.Stream()
+    stream.wait_stream(torch.musa.current_stream())
+    with torch.musa.stream(stream):
+        call()
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            for _ in range(32):
+                result = call()
+    torch.musa.current_stream().wait_stream(stream)
+    assert result is out
+    for _ in range(3):
+        for target, updated in zip((a, b, sa, sb), inputs()):
+            target.copy_(updated)
+        out.fill_(float("nan"))
+        for _ in range(20):
+            graph.replay()
+        torch.musa.synchronize()
+        expected = (
+            torch.bmm(a.cpu().float(), b.cpu().float()) * sa.cpu() * sb.cpu()
+        ).to(torch.bfloat16)
+        utils.gems_assert_close(out.cpu(), expected, torch.bfloat16, reduce_dim=K)
+
+
 EMPTY_BMM_SHAPES = [
     shape for shape in itertools.product((0, 2), (0, 3), (0, 5), (0, 4)) if 0 in shape
 ]
