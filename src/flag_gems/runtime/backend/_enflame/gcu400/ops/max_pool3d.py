@@ -38,7 +38,6 @@ def pool3d_output_size(
     ceil_mode: bool = False,
 ) -> int:
     """Compute one spatial dimension of the 3-D max-pool output."""
-    logger.debug("GEMS POOL3D_OUTPUT_SIZE")
     effective_kernel_size = (kernel_size - 1) * dilation + 1
     numerator = in_size + 2 * padding - effective_kernel_size
     if ceil_mode:
