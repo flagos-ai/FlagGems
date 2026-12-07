@@ -218,6 +218,25 @@ def test_pdist_backward_p_zero():
 
 
 @pytest.mark.pdist_forward_backward
+@pytest.mark.parametrize("shape", [(16, 32), (32, 64), (64, 128)])
+def test_pdist_backward_alternating_p_and_unaligned_input(shape):
+    # Alternate p modes on the same shape and exercise an unaligned input.
+    n, m = shape
+    storage = torch.randn(n * m + 1, dtype=torch.float32, device=flag_gems.device)
+    inp = storage[1:].view(n, m).detach().requires_grad_(True)
+    assert inp.data_ptr() % 16 != 0
+    for p in (2.0, 1.0, 2.0):
+        ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_(True)
+        ref_out = torch.pdist(ref_inp, p)
+        out = flag_gems.pdist(inp, p)
+        grad = torch.randn_like(out)
+        ref_grad = utils.to_reference(grad)
+        (expected,) = torch.autograd.grad(ref_out, ref_inp, ref_grad)
+        (actual,) = torch.autograd.grad(out, inp, grad)
+        utils.gems_assert_close(actual, expected, torch.float32)
+
+
+@pytest.mark.pdist_forward_backward
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_pdist_backward_expanded_grad(dtype):
     """A zero-stride upsteam gradient must be read as its broadcast value."""

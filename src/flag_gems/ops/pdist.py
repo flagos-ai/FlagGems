@@ -383,12 +383,12 @@ def pdist(x, p=2.0):
 _PDIST_TILE_MIN = 8
 _PDIST_TILE_MAX = 64
 
-# (N, M) -> (mode, pair tile, row tile, warps, grid). pdist is normally called
+# (device, N, M, p mode) -> (pair tile, row tile, warps, grid). pdist is normally called
 # repeatedly on the same matrix, and the backward sits on the launch-bound side
 # of the roofline, so the launch geometry is resolved once per shape.
 _PDIST_LAUNCH_PLANS = {}
 
-# (N, M, dtype, mode) -> pre-bound compiled-kernel launcher.  The kernel
+# (device, N, M, dtype, mode) -> pre-bound compiled-kernel launcher. The kernel
 # binary and its grid depend only on N, M, the input dtype and the p mode (the
 # tiles are functions of N, M and all runtime scalars are positional), so a
 # launcher captured for one key is valid for every later call with the same
@@ -398,9 +398,13 @@ _PDIST_LAUNCH_PLANS = {}
 _PDIST_LAUNCHERS = {}
 _PDIST_LAUNCHERS_MAX = 64
 
-# Device index the cached launchers were captured on; a launcher baked for one
-# device must never be replayed on another.
-_PDIST_LAUNCHER_DEVICE = None
+# H20 measurements favor a full partner-row tile for these p=2 workloads.
+# Other devices, shapes and p modes keep the generic launch plan.
+_PDIST_H20_P2_TILES = {
+    (16, 32): (32, 16, 1),
+    (32, 64): (32, 16, 1),
+    (64, 128): (64, 64, 2),
+}
 
 
 def _pdist_aligned(*tensors):
@@ -484,8 +488,6 @@ def pdist_backward(grad_output, x, p, pdist_out):
     gradient depends on them).  The result has ``x``'s shape, dtype and device;
     a pair whose distance is exactly zero contributes nothing.
     """
-    global _PDIST_LAUNCHER_DEVICE
-
     logger.debug("GEMS PDIST_BACKWARD")
     assert x.ndim == 2, "pdist only supports 2D input"
 
@@ -509,7 +511,8 @@ def pdist_backward(grad_output, x, p, pdist_out):
     pdist_out = pdist_out.contiguous()
     out = torch.empty((N, M), dtype=x.dtype, device=x.device)
 
-    plan = _PDIST_LAUNCH_PLANS.get((N, M))
+    plan_key = (x.device, N, M, mode)
+    plan = _PDIST_LAUNCH_PLANS.get(plan_key)
     if plan is None:
         bm = min(
             max(triton.next_power_of_2(max(M, 1)) // 4, _PDIST_TILE_MIN),
@@ -522,8 +525,16 @@ def pdist_backward(grad_output, x, p, pdist_out):
         # One warp per program keeps the launch cheap for the small matrices
         # pdist is used with; a wider tile needs two warps to stay occupied.
         num_warps = 1 if bm <= 32 else 2
+        if (
+            mode == 0
+            and (N, M) in _PDIST_H20_P2_TILES
+            and x.device.type == "cuda"
+            and torch.version.cuda is not None
+            and "H20" in torch.cuda.get_device_name(x.device)
+        ):
+            bj, bm, num_warps = _PDIST_H20_P2_TILES[(N, M)]
         plan = (bj, bm, num_warps, (N, triton.cdiv(M, bm)))
-        _PDIST_LAUNCH_PLANS[(N, M)] = plan
+        _PDIST_LAUNCH_PLANS[plan_key] = plan
     bj, bm, num_warps, grid = plan
 
     # Warm launches reuse a pre-bound launcher (the same pattern as
@@ -533,12 +544,9 @@ def pdist_backward(grad_output, x, p, pdist_out):
     # replaying it is only legal while every specialization matches: same
     # device, all four tensors 16-byte aligned (pointer specialization) and
     # the same (N, M, dtype, p mode) that selected the binary and the grid.
-    launcher = _PDIST_LAUNCHERS.get((N, M, x.dtype, mode))
-    if (
-        launcher is not None
-        and x.device.index == _PDIST_LAUNCHER_DEVICE
-        and _pdist_aligned(grad_output, x, pdist_out, out)
-    ):
+    launcher_key = (x.device, N, M, x.dtype, mode)
+    launcher = _PDIST_LAUNCHERS.get(launcher_key)
+    if launcher is not None and _pdist_aligned(grad_output, x, pdist_out, out):
         launcher(
             grad_output,
             x,
@@ -576,8 +584,7 @@ def pdist_backward(grad_output, x, p, pdist_out):
     if _pdist_aligned(grad_output, x, pdist_out, out):
         # Only a 16-byte aligned launch may be cached: a misaligned capture
         # would bake the wrong pointer specialization into the binary.
-        _PDIST_LAUNCHERS[(N, M, x.dtype, mode)] = kernel[0][(*grid, 1)]
-        _PDIST_LAUNCHER_DEVICE = x.device.index
+        _PDIST_LAUNCHERS[launcher_key] = kernel[0][(*grid, 1)]
     return out
 
 
