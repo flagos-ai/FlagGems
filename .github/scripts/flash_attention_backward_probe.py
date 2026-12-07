@@ -57,7 +57,8 @@ def fingerprint():
     assert Path(inspect.getfile(op)).resolve().is_relative_to(ROOT / "src")
     assert Path(triton.__file__).resolve().is_relative_to(Path(os.environ["TREE_DIR"]))
     if sha == os.environ["CANDIDATE"]:
-        assert f"._{vendor}.ops." in op.__module__
+        expected = ROOT / "src/flag_gems/runtime/backend" / f"_{vendor}" / "ops"
+        assert Path(inspect.getfile(op)).resolve() == expected / f"{OP}.py"
 
 
 class Replay:

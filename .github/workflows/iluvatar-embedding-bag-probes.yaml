@@ -34,7 +34,7 @@ jobs:
         include:
           - vendor: iluvatar
             model: BI-V150
-            runner: iluvatar-bi-v150-0
+            runner: v150-flaggems-weekly
             image: harbor.baai.ac.cn/flagos-app/vllm0.32.0-iluvatar-corex5.0.1@sha256:45fb990cb6620a55aad7ee9be7843481c1afb4e3dc675d678a5667c2a16db9dd
             options: --device /dev/iluvatar0 --device /dev/itrctl --shm-size=64g --ulimit memlock=-1 --ulimit stack=67108864
           - vendor: mthreads
