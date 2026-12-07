@@ -391,6 +391,7 @@ from .ne_scalar import ne_scalar
 from .negative import negative
 from .negative_ import negative_
 from .nested_view_from_jagged_copy import nested_view_from_jagged_copy
+from .new_full import new_full
 from .new_ones import new_ones
 from .nll_loss2d import nll_loss2d
 from .nonzero import nonzero
@@ -937,6 +938,7 @@ __all__ = [
     "negative",
     "negative_",
     "nested_view_from_jagged_copy",
+    "new_full",
     "new_ones",
     "nll_loss2d",
     "nonzero",
