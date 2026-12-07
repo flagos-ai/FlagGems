@@ -284,6 +284,7 @@ from .layernorm import layer_norm, native_layer_norm
 from .le_ import le_
 from .leaky_relu import leaky_relu
 from .leaky_relu_out import leaky_relu_out
+from .lerp_tensor import lerp_tensor
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
@@ -775,6 +776,7 @@ __all__ = [
     "le_",
     "leaky_relu",
     "leaky_relu_out",
+    "lerp_tensor",
     "less_",
     "less_equal",
     "less_equal_",
