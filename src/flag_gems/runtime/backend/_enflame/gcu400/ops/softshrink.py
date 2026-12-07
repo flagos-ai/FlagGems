@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.softshrink import pointwise_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -49,12 +50,10 @@ NUM_SIPS = 24
 #     block config (28.9 vs 27.1us @16.7M fp16).
 #   * BLOCK ladder: <=2^16 elems use next_pow2(n//2) (>=512) with num_warps=2
 #     to amortize launch latency over several CTAs; larger sizes use 65536
-#     with num_warps=2 (16-bit, keeps DSM at 256KB = true 48-way) or
-#     num_warps=4 (fp32, bitwise_not int32 precedent). EVEN elides the
-#     boundary mask when n % BLOCK == 0 (probe: -0.5% giant / -2.3% fp32 mid;
-#     masked arm kept for ragged n). Each (dtype-class, BLOCK) pair maps to
-#     exactly one num_warps: LibEntry's dispatch key omits num_warps (relu
-#     precedent).
+#     with num_warps=4 for every dtype (num_warps=2 makes bf16 ~1.8x slower
+#     on giant shapes while fp16 is flat between 2 and 4). EVEN elides the
+#     boundary mask when n % BLOCK == 0; the masked arm is kept for ragged n.
+#     LibEntry's dispatch key omits num_warps (relu precedent).
 #   * Launch retries: the external llvm converter intermittently fails on
 #     cold compiles (bitwise_xor / rad2deg precedents); retrying recompiles.
 
@@ -126,7 +125,7 @@ def _choose_config(x: torch.Tensor, n: int, lambd: float):
         num_warps = 2
     else:
         block = _HUGE_BLOCK
-        num_warps = 2 if itemsize == 2 else 4
+        num_warps = 4
     native = (
         itemsize == 2
         and x.dtype in (torch.float16, torch.bfloat16)
@@ -161,13 +160,17 @@ def _launch_softshrink_kernel(x: torch.Tensor, out: torch.Tensor, lambd: float):
             logger.warning("softshrink kernel launch failed (attempt %d)", attempt + 1)
 
 
-def softshrink(input: torch.Tensor, lambd: float = 0.5):
+def _softshrink_forward_impl(input: torch.Tensor, lambd: float = 0.5):
     logger.debug("GEMS_ENFLAME SOFTSHRINK")
     _check_supported_dtype(input)
     x = input.contiguous()
     out = torch.empty_like(x)
     _launch_softshrink_kernel(x, out, lambd)
     return out.reshape_as(input)
+
+
+def softshrink(input: torch.Tensor, lambd: float = 0.5):
+    return pointwise_autograd(input, "softshrink", _softshrink_forward_impl, lambd)
 
 
 def softshrink_out(input: torch.Tensor, lambd: float = 0.5, out: torch.Tensor = None):
