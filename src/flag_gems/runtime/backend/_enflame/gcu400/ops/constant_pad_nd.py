@@ -239,7 +239,7 @@ def _pad_rows_launch(src, out, in_shape, out_shape, valid_start, valid_end, valu
     )
 
 
-def constant_pad_nd(inp, pad_list, value=0):
+def _constant_pad_nd_impl(inp, pad_list, value=0):
     logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND")
     ndim = inp.dim()
     pad_pairs = len(pad_list) // 2
@@ -321,3 +321,26 @@ def constant_pad_nd(inp, pad_list, value=0):
 
     _pad_rows_launch(src, out, list(in_shape), out_shape, valid_start, valid_end, value)
     return out
+
+
+# aten::constant_pad_nd has no standalone backward, so the differentiable path
+# is owned here; its backward runs the local Triton gather kernel.
+class _ConstantPadNdFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, pad_list, value):
+        ctx.pad_list = list(pad_list)
+        ctx.save_for_backward(inp)
+        return _constant_pad_nd_impl(inp, pad_list, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (inp,) = ctx.saved_tensors
+        from .constant_pad_nd_backward import constant_pad_nd_backward
+
+        return constant_pad_nd_backward(grad_output, inp, ctx.pad_list), None, None
+
+
+def constant_pad_nd(inp, pad_list, value=0):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _ConstantPadNdFunction.apply(inp, pad_list, value)
+    return _constant_pad_nd_impl(inp, pad_list, value)

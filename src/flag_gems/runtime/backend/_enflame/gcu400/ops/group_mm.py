@@ -272,58 +272,34 @@ def grouped_mm_rowtile_kernel(
 def _select_gemm_config(N, K):
     """Pick the kernel and its tile/warp config from the problem shape.
 
-    Returns (kernel, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, use_ws) where
-    `kernel` is "rowtile" or "persistent".
+    Returns (kernel, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, use_ws)
+    where `kernel` is "rowtile" or "persistent".
 
-    Re-measured on GCU400 / Triton GCU 3.6.0 (2026-11-25, unbalanced per-group
-    M as in the benchmark: 16 groups with M_g ~ U[1, 16384], M_total ~1.4e5):
+    Warp specialization is disabled on every path: with it the producer/consumer
+    partition doubles per-program resources (halving the grid) and the masked
+    tail loops compile through an else-branch that WarpSpec cannot specialize,
+    both of which measurably lower MMA occupancy on GCU400.
 
-      rowtile, BM=512/BN=128/nw=4 + WS:   N=2048 K=128   5.27 ms (54 TFLOPS)
-      persistent, BM=128/BN=128/BK=512/nw=2 + WS:
-        N=512  K=2048  4.54 ms (67 TFLOPS)
-        N=2560 K=2048  23.51 ms (64 TFLOPS)
-      persistent, BM=256/BN=256/BK=256/nw=4 + WS (previous default):
-        N=512  K=2048  6.35 ms (48 TFLOPS)
-        N=2560 K=2048  31.35 ms (48 TFLOPS)
-        N=2048 K=128   10.08 ms (28 TFLOPS)
-
-    A plain bf16 ``mm`` with the same FLOP budget measures 68 TFLOPS on this
-    device, which is what the deep-K tile above now matches; the old tile left
-    the MMA under-fed at 48 TFLOPS. The short-K rowtile layout keeps the A row
-    block resident for the whole N loop, which is where its 1.9x over the
-    persistent tile on N=2048/K=128 comes from.
+    The short-K rowtile layout keeps the A row block resident across the N loop;
+    the deep-K path uses a 128x128 tile with a 512-wide K step. A 128-wide N tile
+    is kept even for wide N so the accumulator stays 128x128.
     """
     block_n = _select_block_n(N)
-    # A 128-wide N tile wins even when N is much wider: the accumulator stays
-    # 128x128 and the MMA keeps its operands fed. Measured on unbalanced
-    # per-group M (16 groups, M_total ~1.4e5, 2026-11-25): N=2560 K=2048
-    # 23.51 ms with BN=128 vs 32.09 ms with BN=256; N=512 K=2048 4.54 ms vs
-    # 6.21 ms.
     if N % 128 == 0:
         block_n = 128
     if K <= 256:
-        # Short K: the rowtile kernel is the shape match - one work item covers
-        # all N tiles of an M row block, so the A row block is loaded once and
-        # stays resident. The old note here said the WS barrier spilled the live
-        # accumulator; re-measured on Triton GCU 3.6.0 the spill is gone and the
-        # rowtile tile is 1.9x faster than the persistent one on
-        # G=64/N=2048/K=128: 5.27 ms (54 TFLOPS) vs 10.08 ms (28 TFLOPS).
         return (
             "rowtile",
-            512,
+            256,
             128 if N % 128 == 0 else block_n,
             max(16, triton.next_power_of_2(K)),
             4,
-            True,
+            6,
+            False,
         )
     if K >= 1024:
-        # Deep K: 128x128x512 with 2 warps reaches plain-mm throughput on GCU400
-        # (68 TFLOPS measured for the same FLOP budget): 4.54 ms vs 6.35 ms on
-        # N=512 K=2048 and 23.51 ms vs 31.35 ms on N=2560 K=2048. The previous
-        # 256x256x256/nw4 tile left the MMA under-fed at 48 TFLOPS.
-        return ("persistent", 128, block_n, _select_block_k(K), 2, True)
-    # 256 < K < 1024: the K loop is too short for WS to pay for the partition.
-    return ("persistent", 128, block_n, _select_block_k(K), 2, False)
+        return ("persistent", 128, block_n, _select_block_k(K), 2, 2, False)
+    return ("persistent", 128, block_n, _select_block_k(K), 2, 2, False)
 
 
 def _select_block_k(K):
@@ -466,11 +442,11 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
 
     assert num_groups == offs.numel()
 
-    KERNEL, BLOCK_M, BLOCK_N, BLOCK_K, NUM_WARPS, USE_WS = _select_gemm_config(N, K)
+    KERNEL, BLOCK_M, BLOCK_N, BLOCK_K, NUM_WARPS, NUM_STAGES, USE_WS = (
+        _select_gemm_config(N, K)
+    )
     C = A.new_empty(M, N)
     use_block_ptr = _block_ptr_aligned(A, B, C)
-
-    NUM_STAGES = 2
     # Persistent grid: cap concurrent programs at GCU_NUM_GRID and let the
     # in-kernel stride loop cover the whole tile space. The upper bound uses
     # total M, which is always >= the per-group sum of cdiv tiles, so every

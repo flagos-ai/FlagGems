@@ -3214,7 +3214,7 @@ def _blocked_jacobi_singular_values(input):
     a = input.contiguous().reshape(batch, m, n)
 
     block_r = triton.next_power_of_2(rows)
-    sweeps = 14 if k > 256 else 10
+    sweeps = 8
     round_size = k if k % 2 == 0 else k + 1
     half_round = round_size // 2
     # ~16 pairs per program measured best for k >= 128 on GCU400; the rotation
@@ -3415,7 +3415,7 @@ def _fused_jacobi_singular_values(input):
     s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
 
     block_r = triton.next_power_of_2(rows)
-    sweeps = 10
+    sweeps = 8
     round_size = k if k % 2 == 0 else k + 1
     half_round = round_size // 2
     chunk = max(1, min(32, _FUSED_SVALS_TILE_ELEMENTS // block_r))

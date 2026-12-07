@@ -19,7 +19,11 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime.backend._enflame.gcu400.ops.conv2d__opt import Conv2d, conv2d
+from flag_gems.runtime.backend._enflame.gcu400.ops.conv2d__opt import (
+    Conv2d,
+    conv2d,
+    conv2d_implicit_gemm_kernel_taps,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -437,6 +441,99 @@ def _launch_conv1d_implicit_gemm(
     return out
 
 
+# The taps kernel materializes (BM + BN) * BK lane buffers per tap, so the
+# tile sum must stay under the DSM budget or the launch overflows the 917504B pool.
+_TAPS_DSM_ELEM_BUDGET = 38000
+
+
+def _select_conv1d_taps_tiles(M, C_out_pg, C_in_pg, is_f32):
+    bk = _next_pow2(C_in_pg, 8, 64 if is_f32 else 128)
+    if C_out_pg <= 16:
+        bm, bn = 1024, 16
+    elif C_in_pg <= 16:
+        bm, bn = 512, 64
+    elif C_out_pg >= 128:
+        bm, bn = 128, 128
+    else:
+        bm, bn = 256, 64
+    while bm > 64 and M < bm:
+        bm //= 2
+    while bm > 64 and bm * bk + bn * bk > _TAPS_DSM_ELEM_BUDGET:
+        bm //= 2
+    return bm, bn, bk
+
+
+def _launch_conv1d_taps(
+    x, w, bias, stride_width, padding_width, dilation_width, groups
+):
+    if not _fast_path_eligible(x, w, bias, groups):
+        return None
+    N, C, L = x.shape
+    C_out, C_in_pg, KW = w.shape
+    C_out_pg = C_out // groups
+    OL = (L + 2 * padding_width - dilation_width * (KW - 1) - 1) // stride_width + 1
+    M = N * OL
+    if OL <= 0 or C_out_pg <= 0 or C_in_pg <= 0:
+        return None
+
+    is_f32 = x.dtype == torch.float32
+    bm, bn, bk = _select_conv1d_taps_tiles(M, C_out_pg, C_in_pg, is_f32)
+
+    x4 = x.unsqueeze(-1)
+    out = torch.empty((N, C_out, OL), device=x.device, dtype=x.dtype)
+    has_bias = bias is not None and int(bias.numel()) > 0
+    b_ptr = bias if has_bias else x
+    # (KW, 1, C_out, C_in_pg) so every tap's weight block is contiguous along ic.
+    w2 = w.unsqueeze(-1).permute(2, 3, 0, 1).contiguous()
+
+    grid = (triton.cdiv(M, bm), triton.cdiv(C_out_pg, bn), groups)
+    conv2d_implicit_gemm_kernel_taps[grid](
+        x4,
+        w2,
+        b_ptr,
+        out,
+        N,
+        C_in_pg,
+        C_out_pg,
+        C_out,
+        OL,
+        1,
+        1,
+        L,
+        1,
+        1,
+        KW,
+        1,
+        1,
+        stride_width,
+        1,
+        1,
+        padding_width,
+        0,
+        0,
+        dilation_width,
+        1,
+        1,
+        x4.stride(0),
+        x4.stride(1),
+        x4.stride(2),
+        0,
+        0,
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        1,
+        0,
+        F32=is_f32,
+        HAS_BIAS=has_bias,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        num_warps=1,
+    )
+    return out
+
+
 class _Conv2dBackwardShim:
     """Expose the 1-D ctx to ``Conv2d.backward`` as its 4-D equivalent."""
 
@@ -464,11 +561,10 @@ def _select_conv1d_path(
     kernel_width) contraction. Two narrow shape families still prefer a
     dedicated kernel, both fp32-only:
 
-    * in_channels_pg <= 8: conv2d pads the channel axis up to the matrix tile
-      and wastes half of the contraction, so the 1-D implicit GEMM wins
-      (measured 1.35x on (8, 8, 8192, 16, 11)).  A 12-channel group keeps
-      conv2d (measured 1.40x the other way on (16, 24, 2048, 96, 7, groups=2)),
-      so the cut is at 8 rather than at the 16-wide matrix tile.
+    * in_channels_pg <= 8: on short output runs the dedicated 1-D implicit
+      GEMM's tighter tiles win, while on long runs the conv2d wide-A-tile form
+      pulls ahead (its shallow BM=64 dedicated tile stops amortising), so the
+      cut is on out_len rather than on the channel count alone.
     * kernel_width * in_channels_pg <= 128 with out_channels_pg <= 32: the
       contraction is short and narrow, so the position-tiled direct form
       amortises better than conv2d's channel padding (measured 1.47x on
@@ -477,7 +573,7 @@ def _select_conv1d_path(
     fp16 shapes of the second family keep conv2d: there the 16-bit matrix path
     is already wide enough that the direct form loses (measured 0.88x).
     """
-    if is_f32 and in_channels_pg <= 8:
+    if is_f32 and in_channels_pg <= 8 and out_len < 256:
         return "gemm"
     if (
         is_f32
@@ -524,6 +620,16 @@ class Conv1d(torch.autograd.Function):
                 )
             elif path == "gemm":
                 output = _launch_conv1d_implicit_gemm(
+                    input,
+                    weight,
+                    bias,
+                    stride_width,
+                    padding_width,
+                    dilation_width,
+                    groups,
+                )
+            else:
+                output = _launch_conv1d_taps(
                     input,
                     weight,
                     bias,

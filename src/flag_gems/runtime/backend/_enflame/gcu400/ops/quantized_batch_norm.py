@@ -50,15 +50,18 @@ _SCALAR_TYPE_NAMES = {
 # Channels handled by one program of the fused alpha/beta kernel.
 _ALPHA_BETA_BLOCK = 256
 
-# Fixed spatial tile width: one program per (channel, spatial-block). Each
-# program loops over the batch dimension; alpha/beta are loaded once per channel
-# and reused across the batch, minimizing parameter traffic and launch overhead
-# for the small NCHW shapes typical of quantized BN.
-_BLOCK_SIZE = 512
+# Fixed spatial tile width: one program per (batch, channel, spatial-block).
+# alpha/beta are loaded once per (batch, channel) program; the batch and channel
+# axes live on the launch grid so the kernel sees no serial batch loop.
+_BLOCK_SIZE = 4096
 
 # The gcu400 backend rejects launches with grid.y above 255; the main kernel
 # grid-strides over spatial blocks so the launch grid can stay under the limit.
 _GRID_Y_LIMIT = 255
+
+# Fixed program count on the (batch, channel) axis: grid-stride over the pairs
+# so each program keeps a larger back-to-back workload instead of one 4 KB tile.
+_GRID_X_LIMIT = 64
 
 # 2**63, exactly representable as an fp32 value: the out-of-range bound of
 # x86 ``lrintf`` (anything at or beyond it, or NaN, yields the "integer
@@ -226,9 +229,10 @@ def quantized_batch_norm_kernel(
     out_ptr,
     in_zero_point,
     out_zero_point,
-    batch,
+    C,
     spatial,
     n_s_blocks,
+    total_nc,
     in_n_stride,
     in_c_stride,
     in_s_stride,
@@ -261,27 +265,32 @@ def quantized_batch_norm_kernel(
     what the reference produces for every degenerate scale (output_scale == 0
     etc.) since INT64_MIN + zero_point always clamps to the minimum.
 
-    ``ALIGNED`` drops the boundary masks when the spatial size divides evenly
-    into blocks: masked loads lower to per-element gathers on this backend
-    even when the mask is runtime-true. The spatial-block loop grid-strides so
-    the launch grid stays within the backend's grid.y limit (255).
+    Each program grid-strides over the flattened ``(batch, channel)`` pairs and
+    the spatial blocks, so the launch grid stays small and every program keeps a
+    long back-to-back workload. ``ALIGNED`` drops the boundary masks when the
+    spatial size divides evenly into blocks: masked loads lower to per-element
+    gathers on this backend even when the mask is runtime-true. The
+    spatial-block loop grid-strides so the launch grid stays within the
+    backend's grid.y limit (255).
     """
-    c_pid = tl.program_id(axis=0)
+    nc_pid = tl.program_id(axis=0)
     s_pid = tl.program_id(axis=1)
     num_s = tl.num_programs(axis=1)
-
-    alpha = tl.load(alpha_ptr + c_pid).to(tl.float32)
-    beta = tl.load(beta_ptr + c_pid).to(tl.float32)
+    num_nc = tl.num_programs(axis=0)
 
     lane = tl.arange(0, BLOCK_SIZE)
-    base_ptr = in_ptr + in_c_stride * c_pid
-    out_base_ptr = out_ptr + out_c_stride * c_pid
+    for nc in tl.range(nc_pid, total_nc, num_nc):
+        c_pid = nc % C
+        n_pid = nc // C
+        alpha = tl.load(alpha_ptr + c_pid).to(tl.float32)
+        beta = tl.load(beta_ptr + c_pid).to(tl.float32)
+        base_ptr = in_ptr + in_c_stride * c_pid + in_n_stride * n_pid
+        out_base_ptr = out_ptr + out_c_stride * c_pid + out_n_stride * n_pid
 
-    for s_block in tl.range(s_pid, n_s_blocks, num_s):
-        offsets = s_block * BLOCK_SIZE + lane
-        for n in range(batch):
-            curr_in_ptr = base_ptr + in_n_stride * n + in_s_stride * offsets
-            curr_out_ptr = out_base_ptr + out_n_stride * n + out_s_stride * offsets
+        for s_block in tl.range(s_pid, n_s_blocks, num_s):
+            offsets = s_block * BLOCK_SIZE + lane
+            curr_in_ptr = base_ptr + in_s_stride * offsets
+            curr_out_ptr = out_base_ptr + out_s_stride * offsets
 
             if ALIGNED:
                 x_int = tl.load(curr_in_ptr).to(tl.float32)
@@ -572,16 +581,20 @@ def _quantized_batch_norm_impl(
             1.0,
             BLOCK_SIZE=_ALPHA_BETA_BLOCK,
         )
-        quantized_batch_norm_kernel[(channels, min(n_s_blocks, _GRID_Y_LIMIT))](
+        total_nc = channels * batch
+        quantized_batch_norm_kernel[
+            (min(total_nc, _GRID_X_LIMIT), min(n_s_blocks, _GRID_Y_LIMIT))
+        ](
             in_3d,
             alpha,
             beta,
             out_3d,
             in_zero_point,
             out_zero_point,
-            batch,
+            channels,
             spatial,
             n_s_blocks,
+            total_nc,
             *in_3d.stride(),
             *out_3d.stride(),
             IS_QUINT8=in_dtype == torch.quint8,
@@ -591,6 +604,7 @@ def _quantized_batch_norm_impl(
             ONE=1.0,
             BLOCK_SIZE=_BLOCK_SIZE,
             ALIGNED=aligned,
+            num_warps=2,
         )
 
     return out

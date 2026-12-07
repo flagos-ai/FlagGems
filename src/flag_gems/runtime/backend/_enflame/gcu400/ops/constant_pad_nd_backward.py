@@ -37,7 +37,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -52,10 +51,6 @@ _MAXDIM = 8
 
 
 @libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("_constant_pad_nd_backward"),
-    key=["RANK", "n_elem"],
-)
 @triton.jit
 def _constant_pad_nd_backward_kernel(
     out_ptr,
@@ -164,17 +159,27 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
     accepted only to match the ATen call signature.
     """
     logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND_BACKWARD")
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-    numel = out.numel()
-    if numel == 0:
-        return out
     if not isinstance(pad, (list, tuple)):
         pad = pad.tolist()
+    numel = self.numel()
+    if numel == 0:
+        return torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    rank = self.dim()
+    lead = grad_output.dim() - rank
+    if lead >= 0 and all(p >= 0 for p in pad):
+        start = [0] * rank
+        for i in range(min(rank, len(pad) // 2)):
+            start[rank - 1 - i] = pad[2 * i]
+        index = tuple(slice(start[d], start[d] + self.shape[d]) for d in range(rank))
+        if lead:
+            index = (slice(None),) * lead + index
+        sliced = grad_output[index]
+        if sliced.shape == self.shape:
+            return sliced
+    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
 
     gstride = grad_output.stride()
     gshape = grad_output.shape
-    rank = out.dim()
-    lead = grad_output.dim() - rank
     npad = len(pad)
     oshape = out.shape
 
@@ -193,7 +198,8 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
             os_[i] = pad[2 * i]
     nrank = min(rank, _MAXDIM)
 
-    grid = lambda meta: ((numel + meta["BLOCK"] - 1) // meta["BLOCK"],)
+    block = 1024
+    grid = ((numel + block - 1) // block,)
     with torch_device_fn.device(self.device):
         _constant_pad_nd_backward_kernel[grid](
             out,
@@ -232,5 +238,7 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
             ns[6],
             ns[7],
             RANK=nrank,
+            BLOCK=block,
+            num_warps=1,
         )
     return out

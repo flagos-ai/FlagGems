@@ -431,6 +431,7 @@ def conv2d_implicit_gemm_kernel_taps(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FULL_K: tl.constexpr,
 ):
     """Implicit-GEMM conv2d that reduces one kernel tap at a time.
 
@@ -485,7 +486,6 @@ def conv2d_implicit_gemm_kernel_taps(
         v1 = (i1 >= 0) & (i1 < IN1)
         i2 = o2 * S2 - P2 + kc * DL2
         v2 = (i2 >= 0) & (i2 < IN2)
-
         ok_m = mask_m & v0 & v1 & v2
         base_m = (
             bidx * x_ns
@@ -498,19 +498,30 @@ def conv2d_implicit_gemm_kernel_taps(
 
         for cstart in range(0, C_in_pg, BLOCK_K):
             ci = cstart + ko
-            cmask = ci < C_in_pg
-            ci_c = tl.where(cmask, ci, 0)
-
-            at = tl.load(
-                x_ptr + base_m[None, :] + (pid_g * C_in_pg + ci_c)[:, None] * x_cs,
-                mask=cmask[:, None] & ok_m[None, :],
-                other=0.0,
-            )
-            bt = tl.load(
-                w2_ptr + w_tap[:, None] + ci_c[None, :],
-                mask=mask_n[:, None] & cmask[None, :],
-                other=0.0,
-            )
+            if FULL_K:
+                at = tl.load(
+                    x_ptr + base_m[None, :] + (pid_g * C_in_pg + ci)[:, None] * x_cs,
+                    mask=ok_m[None, :],
+                    other=0.0,
+                )
+                bt = tl.load(
+                    w2_ptr + w_tap[:, None] + ci[None, :],
+                    mask=mask_n[:, None],
+                    other=0.0,
+                )
+            else:
+                cmask = ci < C_in_pg
+                ci_c = tl.where(cmask, ci, 0)
+                at = tl.load(
+                    x_ptr + base_m[None, :] + (pid_g * C_in_pg + ci_c)[:, None] * x_cs,
+                    mask=cmask[:, None] & ok_m[None, :],
+                    other=0.0,
+                )
+                bt = tl.load(
+                    w2_ptr + w_tap[:, None] + ci_c[None, :],
+                    mask=mask_n[:, None] & cmask[None, :],
+                    other=0.0,
+                )
 
             if F32:
                 acc = tl.dot(bt, at, acc, input_precision="ieee")
@@ -552,6 +563,7 @@ _COMPUTE_BOUND_MACS = 1 << 20
 # Wide A-tile policy (see _select_tiles): a 512-row tile is worth it from 4K
 # output rows up, and only while the K strip stays at most 64 wide.
 _WIDE_BLOCK_M = 512
+_WIDE_BLOCK_M_5X5 = 1024
 # Tile used when the B side is 64 wide and the K strip is at most 32.
 _MID_BLOCK_M = 256
 _WIDE_BLOCK_M_MIN_M = 4096
@@ -597,15 +609,17 @@ def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
         return 32, 16, 32, 1
     block_k = _next_pow2(C_in_pg, 8, 128)
     wide_tile = M >= _WIDE_BLOCK_M_MIN_M and block_k <= _WIDE_BLOCK_K_MAX
+    wide_bm = _WIDE_BLOCK_M_5X5 if KDIM // C_in_pg > 9 else _WIDE_BLOCK_M
     if is_ieee_fp32:
+        bn = _next_pow2(C_out_pg, 16, 64)
         if KDIM <= 64:
             return 128, 64, 32, 1
         if wide_tile:
-            return _WIDE_BLOCK_M, 32, 32, 1
-        return 64, 32, 32, 1
-    block_n = _next_pow2(C_out_pg, 32, 128)
+            return _WIDE_BLOCK_M, bn, 32, 1
+        return 64, bn, 32, 1
+    block_n = _next_pow2(C_out_pg, 16 if block_k >= 16 else 32, 128)
     if wide_tile and block_n <= 32:
-        return _WIDE_BLOCK_M, block_n, 32, 1
+        return wide_bm, block_n, 32, 1
     # A 64-wide B tile halves the MMA width, so the A tile has to shrink as
     # well: 256 rows is the measured optimum there ((64,32,210,210)x5x5 s2:
     # 20.91 ms vs 31.47 ms at BM=128 and 25.01 ms at BM=512).
@@ -691,6 +705,7 @@ def _launch_conv2d_implicit_gemm(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
+        FULL_K=(c_in_pg % block_k == 0 and block_k >= 16),
         num_warps=num_warps,
     )
     return out

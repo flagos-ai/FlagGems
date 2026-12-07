@@ -350,6 +350,7 @@ def embedding_spmdm_grad(
             BLOCK_D=table_block_d,
             EVEN_D=embedding_dim % table_block_d == 0,
             POSITION_CHUNK=position_chunk,
+            num_warps=4,
         )
 
     grad_embedding_table = (
@@ -367,9 +368,9 @@ def embedding_spmdm_grad(
     )
     weights_block_d = min(256, triton.next_power_of_2(embedding_dim))
     num_d_blocks = triton.cdiv(embedding_dim, weights_block_d)
-    # 4 samples per program: enough to amortize the launch while the unrolled
-    # body stays small.
-    samples_per_program = 4
+    # 32 samples per program amortizes the launch while the unrolled body stays
+    # compact enough to compile.
+    samples_per_program = 32
     with torch_device_fn.device(embedding_table.device):
         embedding_spmdm_grad_weights_kernel[
             (triton.cdiv(num_samples, samples_per_program),)
@@ -389,6 +390,7 @@ def embedding_spmdm_grad(
             NUM_D_BLOCKS=num_d_blocks,
             SAMPLES_PER_PROGRAM=samples_per_program,
             BLOCK_D=weights_block_d,
+            num_warps=1,
         )
     return grad_embedding_table, grad_per_sample_weights
 

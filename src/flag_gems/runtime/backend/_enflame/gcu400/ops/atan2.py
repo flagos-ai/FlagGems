@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
+from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -84,6 +87,9 @@ def _atan2_kernel(X, Y, Out, N, HALF: tl.constexpr, BLOCK: tl.constexpr):
         a = tl.where(xneg, _PI - a, a)
         yneg = ym.to(tl.int32, bitcast=True) < 0
         a = tl.where(yneg, -a, a)
+        # GCU min/max drop NaN instead of propagating it, so a NaN operand
+        # would land on a finite ratio; restore the ATen NaN result.
+        a = tl.where((ym != ym) | (xm != xm), float("nan"), a)
         tl.store(Out + off, a.to(Out.dtype.element_ty), mask=mask)
 
 
@@ -123,11 +129,206 @@ def _prepare(A, B):
     return A, B, out_dtype
 
 
-def atan2(input, other):
-    logger.debug("GEMS_ENFLAME ATAN2")
+def _atan2_forward(input, other):
     A, B, out_dtype = _prepare(input, other)
     out = torch.empty(A.shape, dtype=out_dtype, device=A.device)
     return _launch_atan2(A, B, out)
+
+
+@triton.jit
+def _strided_offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += index % shape[axis] * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
+def _unary_backward_kernel(
+    X,
+    G,
+    O,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    GS: tl.constexpr,
+    XC: tl.constexpr,
+    GC: tl.constexpr,
+    OP: tl.constexpr,
+    ALPHA: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    result = tl.full((BLOCK,), 0, tl.float32)
+    tl.store(O + i, result, i < N)
+
+
+def unary_backward(x, grad, op, alpha=1.0):
+    assert op == "zero"
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    n = x.numel()
+    if n:
+        with torch_device_fn.device(x.device):
+            _unary_backward_kernel[triton.cdiv(n, 512),](
+                x,
+                grad,
+                out,
+                n,
+                tuple(x.shape),
+                tuple(x.stride()),
+                tuple(grad.stride()),
+                x.is_contiguous(),
+                grad.is_contiguous(),
+                op,
+                alpha,
+                512,
+            )
+    return out
+
+
+@triton.jit
+def _atan2_backward(
+    X,
+    Y,
+    G,
+    GX,
+    GY,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    YS: tl.constexpr,
+    GS: tl.constexpr,
+    NEED_X: tl.constexpr,
+    NEED_Y: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x0 = tl.load(X + _strided_offset(i, SHAPE, XS), i < N, other=0)
+    y0 = tl.load(Y + _strided_offset(i, SHAPE, YS), i < N, other=0)
+    g0 = tl.load(G + _strided_offset(i, SHAPE, GS), i < N, other=0)
+    dtype: tl.constexpr = g0.dtype
+    x, y, g = x0.to(tl.float32), y0.to(tl.float32), g0.to(tl.float32)
+    xx = (x * x).to(x0.dtype).to(tl.float32)
+    yy = (y * y).to(y0.dtype).to(tl.float32)
+    den = (xx + yy).to(dtype).to(tl.float32)
+    inv = (1.0 / den).to(dtype).to(tl.float32)
+    if NEED_X:
+        value = (g * y).to(dtype).to(tl.float32) * inv
+        tl.store(GX + i, value, i < N)
+    if NEED_Y:
+        value = (g * -x).to(dtype).to(tl.float32) * inv
+        tl.store(GY + i, value, i < N)
+
+
+@triton.jit
+def _atan2_full_reduce_stage1(X, MID, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(X + i, i < N, other=0).to(tl.float32)
+    tl.store(MID + tl.program_id(0), tl.sum(value, axis=0))
+
+
+@triton.jit
+def _atan2_full_reduce_stage2(MID, OUT, N, BLOCK: tl.constexpr):
+    i = tl.arange(0, BLOCK)
+    value = tl.load(MID + i, i < N, other=0.0)
+    tl.store(OUT, tl.sum(value, axis=0))
+
+
+def _atan2_full_reduce(inp, target_shape):
+    n = inp.numel()
+    block = triton.next_power_of_2(math.ceil(math.sqrt(n)))
+    mid_size = triton.cdiv(n, block)
+    mid = torch.empty((mid_size,), dtype=torch.float32, device=inp.device)
+    out = torch.empty([], dtype=inp.dtype, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        _atan2_full_reduce_stage1[(mid_size,)](inp, mid, n, block)
+        _atan2_full_reduce_stage2[(1,)](
+            mid, out, mid_size, triton.next_power_of_2(mid_size)
+        )
+    return out.reshape(target_shape)
+
+
+def _atan2_sum_to_size(inp, shape):
+    target_shape = tuple(shape)
+    target_numel = 1
+    for size in target_shape:
+        target_numel *= size
+    if (
+        inp.dtype in (torch.float16, torch.bfloat16)
+        and target_numel == 1
+        and inp.numel() > target_numel
+    ):
+        return _atan2_full_reduce(inp, target_shape)
+    return sum_to_size(inp, shape)
+
+
+def atan2_backward(x, y, grad, need_x=True, need_y=True):
+    logger.debug("GEMS_ENFLAME ATAN2_BACKWARD")
+    if not grad.numel():
+        return (
+            unary_backward(x, x, "zero") if need_x else None,
+            unary_backward(y, y, "zero") if need_y else None,
+        )
+    gx = (
+        torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
+        if need_x
+        else None
+    )
+    gy = (
+        torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
+        if need_y
+        else None
+    )
+
+    def strides(t):
+        padded = (1,) * (grad.ndim - t.ndim) + tuple(t.shape)
+        raw = (0,) * (grad.ndim - t.ndim) + tuple(t.stride())
+        return tuple(0 if n == 1 else st for n, st in zip(padded, raw))
+
+    with torch_device_fn.device(grad.device):
+        _atan2_backward[(triton.cdiv(grad.numel(), 512),)](
+            x,
+            y,
+            grad,
+            gx,
+            gy,
+            grad.numel(),
+            tuple(grad.shape),
+            strides(x),
+            strides(y),
+            tuple(grad.stride()),
+            need_x,
+            need_y,
+            512,
+            enable_fp_fusion=False,
+        )
+    return gx, gy
+
+
+class Atan2Function(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, y):
+        ctx.save_for_backward(x, y)
+        return _atan2_forward(x, y)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, y = ctx.saved_tensors
+        need_x, need_y = ctx.needs_input_grad
+        gx, gy = atan2_backward(x, y, grad, need_x, need_y)
+        return (
+            _atan2_sum_to_size(gx, x.shape) if need_x else None,
+            _atan2_sum_to_size(gy, y.shape) if need_y else None,
+        )
+
+
+def atan2(input, other):
+    logger.debug("GEMS_ENFLAME ATAN2")
+    if torch.is_grad_enabled() and (input.requires_grad or other.requires_grad):
+        return Atan2Function.apply(input, other)
+    return _atan2_forward(input, other)
 
 
 def atan2_out(input, other, out):

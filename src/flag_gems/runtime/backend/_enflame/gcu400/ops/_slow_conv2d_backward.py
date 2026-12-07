@@ -620,15 +620,11 @@ def _conv2d_wgrad_v2_kernel(
     HW: tl.constexpr = H * W
     KVOL: tl.constexpr = KH * KW
 
-    # This program's contiguous slice of the flattened (n, ho, wo) axis.  The
-    # slab bounds come from a remainder decomposition of KTOT (quotient and
-    # remainder fold from constexpr, and pid_k * ksz can never exceed KTOT),
-    # so no intermediate product can overflow the int32 index domain the
-    # guards establish; the first KTOT % SPLIT_K slabs take one extra pixel.
-    KSZ: tl.constexpr = KTOT // SPLIT_K
-    KREM: tl.constexpr = KTOT % SPLIT_K
-    k_begin = pid_k * KSZ + tl.minimum(pid_k, KREM)
-    k_end = (pid_k + 1) * KSZ + tl.minimum(pid_k + 1, KREM)
+    # Partition the flattened (n, ho, wo) axis in whole BLOCK_K tiles; empty trailing ranges run zero iterations.
+    NTILES: tl.constexpr = (KTOT + BLOCK_K - 1) // BLOCK_K
+    TPS: tl.constexpr = (NTILES + SPLIT_K - 1) // SPLIT_K
+    k_begin = pid_k * TPS * BLOCK_K
+    k_end = tl.minimum((pid_k + 1) * TPS * BLOCK_K, KTOT)
 
     if HAS_B:
         bidacc = tl.zeros((BLOCK_M, 16), dtype=tl.float32)
@@ -895,11 +891,11 @@ def _launch_wgrad_v2(
     block_m = max(16, min(64, np2(max(CO, 1))))
     block_ci = max(16, min(64, np2(max(CI, 1))))
     block_k = 64
-    # Enough K slabs to fill the device, but never shorter than one full
-    # BLOCK_K tile per program (a quarter-masked tile wastes the dot lanes).
+    # Split K tiles over enough programs to fill the device; a nearly-empty tail tile wastes the dot lanes.
     grid_mn = triton.cdiv(CO, block_m) * triton.cdiv(CI, block_ci)
+    n_tiles = triton.cdiv(Ktot, block_k)
     split_k = max(1, -(-_GCU_TARGET_CTAS // grid_mn))
-    split_k = min(split_k, max(1, Ktot // block_k), Ktot)
+    split_k = min(split_k, n_tiles)
     use_b = 1 if mb else 0
     if split_k > 1:
         part = torch.empty((split_k, CO, CIKK), dtype=acc_dtype, device=dev)

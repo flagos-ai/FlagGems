@@ -258,16 +258,21 @@ def _tile_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
     # GCU grid limits: x <= 65535, y / z <= 255. Batch goes to x (it is the
     # component that grows with the layout); the tile counts must fit the
     # narrow axes, so fall back to a narrower tile before giving up.
-    tile = None
-    for candidate in candidates:
-        m_tiles = triton.cdiv(m, candidate[0])
-        n_tiles = triton.cdiv(n, candidate[1])
-        if m_tiles <= _GRID_YZ_LIMIT and n_tiles <= _GRID_YZ_LIMIT:
-            tile = candidate
-            break
-    if tile is None:
+    fits = [
+        c
+        for c in candidates
+        if triton.cdiv(m, c[0]) <= _GRID_YZ_LIMIT
+        and triton.cdiv(n, c[1]) <= _GRID_YZ_LIMIT
+    ]
+    if not fits:
         return False
-    bm, bn = tile
+    # Overhanging edges are masked; fit tiles help only launch-bound tiny cases, else wide DTE rows win.
+    no_oversize = [c for c in fits if c[0] <= m and c[1] <= n]
+    if no_oversize and m < fits[0][0] and n < fits[0][1]:
+        bm, bn = no_oversize[0]
+    else:
+        m_fit = [c for c in fits if c[0] <= m]
+        bm, bn = (m_fit or fits)[0]
     grid = (batch, triton.cdiv(m, bm), triton.cdiv(n, bn))
 
     args = (

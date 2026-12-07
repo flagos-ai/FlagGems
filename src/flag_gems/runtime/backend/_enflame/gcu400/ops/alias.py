@@ -16,10 +16,63 @@
 import logging
 
 import torch
+import triton
+
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
 _AS_STRIDED = torch.as_strided
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@triton.jit
+def alias_backward_kernel(grad_output):
+    return grad_output
+
+
+def _launch_flat_copy(src, dst, n_elements):
+    # Function-local imports keep them out of pointwise_dynamic generated source.
+    from flag_gems.runtime import torch_device_fn
+    from flag_gems.runtime.backend._enflame.gcu400.ops.alias_copy import (
+        _alias_copy_kernel,
+    )
+
+    element_size = src.element_size()
+    block = max((256 * 1024) // element_size, 64)
+    grid = min(max(triton.cdiv(n_elements, block), 1), 48)
+    masked = bool(n_elements % block)
+    with torch_device_fn.device(src.device):
+        _alias_copy_kernel[(grid,)](
+            src,
+            dst,
+            n_elements,
+            BLOCK=block,
+            MASKED=masked,
+            num_warps=4,
+        )
+
+
+def alias_backward(grad_output):
+    """Materialize the alias input gradient with one pure Triton launch."""
+    logger.debug("GEMS_ENFLAME ALIAS_BACKWARD")
+    if grad_output.is_contiguous() and grad_output.numel() > 4096:
+        out = torch.empty_like(grad_output)
+        _launch_flat_copy(grad_output, out, out.numel())
+        return out
+    return alias_backward_kernel(grad_output)
+
+
+class AliasFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self):
+        # Returning an input from a custom Function creates the same differentiable
+        # aliasing view as aten::alias without moving any data.
+        return self
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return alias_backward(grad_output)
 
 
 def alias(self: torch.Tensor) -> torch.Tensor:
@@ -35,6 +88,8 @@ def alias(self: torch.Tensor) -> torch.Tensor:
         torch.Tensor: A new tensor view sharing storage with ``self``.
     """
     logger.debug("GEMS_ENFLAME ALIAS")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return AliasFunction.apply(self)
     # as_strided with same shape/strides creates an alias view; omitting
     # storage_offset lets ATen keep the current offset (optional -> nullopt),
     # which is bit-identical to aten::alias's as_strided decomposition.

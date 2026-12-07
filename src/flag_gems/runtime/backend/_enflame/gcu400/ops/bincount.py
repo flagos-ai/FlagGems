@@ -101,11 +101,20 @@ _PRESYNC_ESTIMATE_FLOOR = 8192
 # the entire chain needs only one synchronization.
 _EST_BINS = 4096
 
+# Small-input estimate: a narrow bin upper bound keeps the one-hot arm affordable
+# (O(n * estimate)) and avoids the same-address atomic contention of the scatter arm.
+_EST_BINS_SMALL = 512
+_SMALL_EST_N = 8192
+
 # Estimate the weighted path separately: a weighted one-hot tile is heavier (each bin must also be multiplied by the
 # weight),
 # and an estimate that is too large can actually slow down small-bin cases (measured nc=10 rose from 46us to 92us), so
 # keep this value small.
 _WEIGHTED_EST_BINS = 256
+
+# Fused weighted estimate arm: one launch covers the bin bound for short inputs,
+# where the one-hot tile is cheap; longer inputs keep the max-then-count arms.
+_FUSED_EST_MAX_N = 2048
 
 
 # Upper limit for splitting the one-hot tile along the n dimension (splits are aggregated with integer atomic_add, so
@@ -441,17 +450,19 @@ def _unweighted_arm(pre_size, n, minlength):
 
 
 def _count_unweighted(input_contig, n, minlength, device):
-    """Unweighted bincount: one launch does both the counting and the bin bound, saving a second kernel.
+    """Unweighted bincount: one launch does the counting and probes the bin bound.
 
-    Counts are written into an int32 buffer (the int64 `view(torch.int32)` alias is unreliable on
-    this backend -- measured per-element interleaved misalignment), and the bin bound goes via
-    atomic_max into an extra slot at the buffer end; one sync yields the true output length.
+    The small-input estimate keeps the one-hot arm affordable for narrow bin
+    counts (O(n * estimate)); a bin above the estimate falls back to the exact
+    arm, which already knows the true length so the second pass is final.
     """
-    pre_size = _bin_estimate(minlength)
+    pre_size = (
+        max(minlength, _EST_BINS_SMALL)
+        if n <= _SMALL_EST_N
+        else _bin_estimate(minlength)
+    )
     arm, num_tiles = _unweighted_arm(pre_size, n, minlength)
     if arm is None:
-        # If the estimated length is infeasible, fall back to computing from the real length (first take max, then count
-        # exactly)
         needed_size = max(
             _scalar_int(_bincount_max(input_contig, n, device)) + 1, minlength
         )
@@ -489,8 +500,7 @@ def _count_unweighted(input_contig, n, minlength, device):
     needed_size = max(_scalar_int(max_slot) + 1, minlength)
     if needed_size <= pre_size:
         return out32[:needed_size].to(torch.int64)
-    # If the estimated length is insufficient, the bin upper bound is already known; recompute exactly once from the
-    # real length
+    # The estimate was short; the true bin bound is known, so the exact arm runs once more.
     return _count_unweighted_exact(input_contig, n, minlength, needed_size, device)
 
 
@@ -574,26 +584,23 @@ def bincount(input, weights=None, minlength=0):
 
     # The output length is data-dependent (max(input) + 1 vs minlength), so a
     # single host sync is semantically required; torch's own bincount syncs
-    # the same way.
+    # the same way; the bin bound is probed before the weighted counting arm is
+    # chosen.
+    needed_size = None
+    pre_size = max(minlength, _WEIGHTED_EST_BINS)
     if (
-        not half_precision
-        and n <= _WEIGHTED_EST_MAX_N
-        and minlength <= _ONEHOT_NB_LIMIT
-        and n * max(minlength, _WEIGHTED_EST_BINS) <= _ONEHOT_MAX_OPS
+        not downcast
+        and n <= _FUSED_EST_MAX_N
+        and pre_size <= _ONEHOT_NB_LIMIT
+        and n * pre_size <= _ONEHOT_MAX_OPS
     ):
-        # Estimation arm: one launch completes "weighted counting + bin upper bound" and needs only one host
-        # synchronization;
-        # if the estimate is insufficient, fall back to the exact path below (needed_size is already known, saving
-        # another max).
-        pre_size = max(minlength, _WEIGHTED_EST_BINS)
-        est_out = torch.empty(pre_size, dtype=weights_contig.dtype, device=device)
-        max_slot = torch.zeros(1, dtype=torch.int32, device=device)
-        # For small n, use a compact BLOCK_N: masked-off lanes still pay the tile cost
         est_block_n = (
             max(triton.next_power_of_2(n), 1)
             if n <= _SMALL_N_LIMIT
             else _HIST_W_BLOCK_N
         )
+        est_out = torch.empty(pre_size, dtype=weights_contig.dtype, device=device)
+        max_slot = torch.zeros(1, dtype=torch.int32, device=device)
         _bincount_onehot_weights_est_kernel[(triton.cdiv(pre_size, _HIST_TILE_B),)](
             input_contig,
             weights_contig,
@@ -609,45 +616,11 @@ def bincount(input, weights=None, minlength=0):
         if needed_est <= pre_size:
             return est_out[:needed_est]
         needed_size = needed_est
-    else:
-        needed_size = None
-
-    if (
-        needed_size is None
-        and n <= _PRESYNC_MAX_N
-        and minlength >= _PRESYNC_MIN_ML
-        and not half_precision
-    ):
-        # Wide-minlength regime (plain / fp32-domain weights only: an fp32
-        # accumulation cannot reproduce the native half-precision per-add
-        # rounding when values concentrate in a few bins despite a wide
-        # minlength): needed_size is guaranteed wide (hence the scatter
-        # contention-free), so a pre-sync fused max+count pass into an
-        # estimated-size buffer hides the count work ahead of the sync.
-        pre_size = max(_PRESYNC_ESTIMATE_FLOOR, min(4 * n, 65536), minlength)
-        max_tensor = torch.zeros(1, dtype=torch.int32, device=device)
-        fused_grid = (triton.cdiv(n, _ATOMIC_BLOCK_N),)
-        staging = torch.zeros(pre_size, dtype=torch.float32, device=device)
-        _bincount_fused_weights_kernel[fused_grid](
-            input_contig,
-            weights_contig,
-            max_tensor,
-            staging,
-            n,
-            pre_size,
-            BLOCK_N=_ATOMIC_BLOCK_N,
-            num_warps=4,
-        )
-        needed_size = max(_scalar_int(max_tensor) + 1, minlength)
-        if needed_size <= pre_size:
-            output = staging[:needed_size]
-            if downcast:
-                output = output.to(weights_dtype)
-            return output
 
     if needed_size is None:
-        max_out = _bincount_max(input_contig, n, device)
-        needed_size = max(_scalar_int(max_out) + 1, minlength)
+        needed_size = max(
+            _scalar_int(_bincount_max(input_contig, n, device)) + 1, minlength
+        )
 
     if needed_size <= 0:
         return torch.empty(0, dtype=weights.dtype, device=device)
@@ -655,7 +628,7 @@ def bincount(input, weights=None, minlength=0):
     def _atomic_route():
         # Contention-free wide-bin arm. Half-precision weights are widened so
         # the per-bin sum is accumulated in fp32 and narrowed once at the end.
-        w32 = weights_contig.to(torch.float32) if half_precision else weights_contig
+        w32 = weights_contig
         stage = torch.zeros(needed_size, dtype=torch.float32, device=device)
         num_progs = min(triton.cdiv(n, _ATOMIC_BLOCK_N), _GRID_MAX)
         _bincount_atomic_weights_kernel[(num_progs,)](
@@ -706,7 +679,7 @@ def bincount(input, weights=None, minlength=0):
         stage = torch.zeros(needed_size, dtype=torch.float32, device=device)
         _bincount_split_hist_weights_kernel[(n_tiles, split_n)](
             input_contig,
-            weights_contig if not half_precision else weights_contig.to(torch.float32),
+            weights_contig,
             stage,
             n,
             needed_size,
@@ -719,31 +692,13 @@ def bincount(input, weights=None, minlength=0):
             return stage.to(weights_contig.dtype)
         return stage
 
-    if half_precision:
-        # Every arm widens the weights to fp32 before the accumulate; only the
-        # final narrowing reproduces the half-precision output dtype.
-        if needed_size > _ONEHOT_NB_LIMIT:
+    if needed_size <= _ONEHOT_NB_LIMIT:
+        output = _split_hist_route()
+        if output is None:
             output = _atomic_route()
-        elif n <= _WEIGHTED_ONEHOT_MAX_N:
-            output = _onehot_weighted(tight=n <= _SMALL_N_LIMIT)
-        else:
-            output = _split_hist_route()
     else:
-        # fp32 weights (including the fp64 / integer downcasts).
-        if needed_size <= _ONEHOT_NB_LIMIT:
-            if n <= _WEIGHTED_ONEHOT_MAX_N:
-                output = _onehot_weighted(tight=False)
-                if output is None:
-                    output = _atomic_route()
-            else:
-                output = _split_hist_route()
-        else:
-            if n <= _SMALL_N_LIMIT:
-                output = _onehot_weighted(tight=True)
-                if output is None:
-                    output = _atomic_route()
-            else:
-                output = _atomic_route()
+        # Wide, conflict-free bin range: one atomic per element wins.
+        output = _atomic_route()
 
     if downcast:
         output = output.to(weights_dtype)
