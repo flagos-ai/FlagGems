@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import yaml
 
 import flag_gems
 
@@ -109,16 +110,110 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
         return False
 
 
+def is_hopper_channel_fp8_bmm() -> bool:
+    return (
+        flag_gems.vendor_name == "nvidia"
+        and "bmm_w8a8" in vars(flag_gems)
+        and flag_gems.bmm_w8a8.__module__.endswith("hopper.ops.bmm_w8a8")
+    )
+
+
+def native_channel_fp8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    row_scale: torch.Tensor,
+    col_scale: torch.Tensor,
+) -> torch.Tensor:
+    parts = [
+        torch._scaled_mm(
+            activation[idx],
+            weight[idx],
+            row_scale[idx],
+            col_scale[idx],
+            out_dtype=torch.bfloat16,
+        )
+        for idx in range(activation.shape[0])
+    ]
+    return parts[0].unsqueeze(0) if len(parts) == 1 else torch.stack(parts)
+
+
+def gems_channel_fp8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    row_scale: torch.Tensor,
+    col_scale: torch.Tensor,
+) -> torch.Tensor:
+    return flag_gems.bmm_w8a8(activation, weight, row_scale, col_scale)
+
+
+class ChannelFp8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
+    """Time channel-wise FP8 BMM against per-batch torch._scaled_mm on Hopper."""
+
+    DEFAULT_SHAPE_FILES = str(Path(__file__).with_name("core_shapes.yaml"))
+    DEFAULT_SHAPE_DESC = "B, M, N, K"
+    RECORD_PARALLEL_RESULTS = True
+    SHAPE_COST_OP_NAME = "bmm"
+
+    def set_shapes(self, shape_file_path=None):
+        super().set_shapes(shape_file_path)
+        if not shape_file_path:
+            return
+        path = Path(shape_file_path)
+        # Keep core_shapes.yaml's bmm_w8a8 INT8 entries untouched for INT8 vendors
+        # while honoring explicit user --shape_file overrides.
+        if path.resolve() != Path(self.DEFAULT_SHAPE_FILES).resolve():
+            return
+        with path.open("r", encoding="utf-8") as handle:
+            yaml_config = yaml.safe_load(handle) or {}
+        entry = yaml_config.get(type(self).__name__)
+        if entry:
+            self.shapes = [tuple(shape) for shape in entry.get("shapes", self.shapes)]
+            self.shape_desc = entry.get("shape_desc", self.shape_desc)
+
+    def should_forward_parallel_dtype(self, dtype_name):
+        # Workers use FP8 directly, which is outside the shared CLI dtype choices.
+        return False
+
+    def get_input_iter(self, dtype):
+        for batch, rows, cols, reduction in self.shapes:
+            activation = torch.randn(batch, rows, reduction, device=self.device).to(
+                dtype
+            )
+            weight = (
+                torch.randn(batch, cols, reduction, device=self.device)
+                .to(dtype)
+                .transpose(1, 2)
+            )
+            row_scale = torch.rand(batch, rows, 1, device=self.device)
+            col_scale = torch.rand(batch, 1, cols, device=self.device)
+            yield activation, weight, row_scale, col_scale
+
+
 @pytest.mark.bmm_w8a8
 @pytest.mark.parametrize(
     "baseline",
-    ["bf16", "native_int8"] if "bmm_w8a8_int8" in vars(flag_gems) else ["bf16"],
+    (
+        ["native_fp8"]
+        if is_hopper_channel_fp8_bmm()
+        else (
+            ["bf16", "native_int8"] if "bmm_w8a8_int8" in vars(flag_gems) else ["bf16"]
+        )
+    ),
 )
 @pytest.mark.skipif(
     "bmm_w8a8" not in vars(flag_gems),
-    reason="backend does not export channel-wise INT8 BMM",
+    reason="backend does not export channel-wise W8A8 BMM",
 )
 def test_perf_bmm_w8a8(baseline):
+    if baseline == "native_fp8":
+        bench = ChannelFp8BmmBenchmark(
+            op_name="bmm_w8a8",
+            torch_op=native_channel_fp8_bmm,
+            dtypes=[torch.float8_e4m3fn],
+        )
+        bench.set_gems(gems_channel_fp8_bmm)
+        bench.run()
+        return
     torch_op = native_int8_bmm if baseline == "native_int8" else bf16_bmm
     bench = ChannelInt8BmmBenchmark(
         op_name="bmm_w8a8", torch_op=torch_op, dtypes=[torch.int8]

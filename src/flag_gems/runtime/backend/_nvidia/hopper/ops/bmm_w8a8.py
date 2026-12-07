@@ -12,7 +12,7 @@ import triton
 import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from flag_gems.ops.bmm_w8a8_fp8 import bmm_w8a8_fp8 as block_scaled_bmm
+from flag_gems.ops.bmm_w8a8 import bmm_w8a8 as generic_int8_bmm_w8a8
 from flag_gems.runtime import torch_device_fn
 
 # Gluon requires Triton 3.6+ (flagtree 0.7+); older builds stay on the Triton path.
@@ -289,32 +289,56 @@ def can_use_cooperative_path(
     )
 
 
-def bmm_w8a8_fp8(
-    A: torch.Tensor,
-    B: torch.Tensor,
-    A_scale: torch.Tensor,
-    B_scale: torch.Tensor,
-    block_size: tuple[int, int, int] = (128, 128, 128),
+def bmm_w8a8(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
     out_dtype: torch.dtype = torch.bfloat16,
     out: torch.Tensor | None = None,
+    *,
+    block_size: tuple[int, int, int] = (128, 128, 128),
+    config=None,
 ) -> torch.Tensor:
-    """Channel-wise FP8 BMM for block_size=(1, 1, K); delegates other block sizes."""
-    logger.debug("GEMS NVIDIA HOPPER BMM_W8A8_FP8")
+    """Channel-wise batched W8A8 matmul: optimized FP8 on Hopper, generic fallback for INT8."""
+    a_is_fp8 = activation.dtype in FP8_DTYPES
+    b_is_fp8 = weight.dtype in FP8_DTYPES
+    if not a_is_fp8 and not b_is_fp8:
+        return generic_int8_bmm_w8a8(
+            activation,
+            weight,
+            activation_scale,
+            weight_scale,
+            out_dtype=out_dtype,
+            out=out,
+            block_size=block_size,
+            config=config,
+        )
+    if a_is_fp8 != b_is_fp8:
+        raise TypeError("Both operands must be FP8")
+
+    logger.debug("GEMS NVIDIA HOPPER BMM_W8A8 FP8")
+    A, B = activation, weight
     if A.ndim != 3 or B.ndim != 3:
         raise ValueError("Expected batched 3D FP8 matrices")
     batch, rows, reduction = A.shape
-    if tuple(block_size) != (1, 1, reduction):
-        return block_scaled_bmm(A, B, A_scale, B_scale, block_size, out_dtype, out)
-
     cols = B.shape[2]
-    if A.dtype not in FP8_DTYPES or B.dtype not in FP8_DTYPES:
-        raise TypeError("Both operands must be FP8")
     if out_dtype not in OUT_DTYPES:
         raise TypeError("Expected FP16, BF16, or FP32 output dtype")
     if B.shape[:2] != (batch, reduction):
         raise ValueError("Input batch and reduction dimensions must match")
-    if A_scale.shape != (batch, rows, 1) or B_scale.shape != (batch, 1, cols):
-        raise ValueError("Expected channel scales of shape (B, M, 1) and (B, 1, N)")
+    if activation_scale.shape == (batch, rows):
+        A_scale = activation_scale[:, :, None]
+    elif activation_scale.shape == (batch, rows, 1):
+        A_scale = activation_scale
+    else:
+        raise ValueError("Expected channel A scales of shape (B, M) or (B, M, 1)")
+    if weight_scale.shape == (batch, cols):
+        B_scale = weight_scale[:, None, :]
+    elif weight_scale.shape == (batch, 1, cols):
+        B_scale = weight_scale
+    else:
+        raise ValueError("Expected channel B scales of shape (B, N) or (B, 1, N)")
     if A_scale.dtype != torch.float32 or B_scale.dtype != torch.float32:
         raise TypeError("Channel scales must be FP32")
     if any(tensor.device != A.device for tensor in (B, A_scale, B_scale)):
