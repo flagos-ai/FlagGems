@@ -276,6 +276,7 @@ from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
 from .isfinite import isfinite
 from .isin import isin
+from .isneginf_out import isneginf_out
 from .isposinf import isposinf
 from .isreal import isreal
 from .kl_div import kl_div
@@ -767,6 +768,7 @@ __all__ = [
     "inverse",
     "isfinite",
     "isin",
+    "isneginf_out",
     "isposinf",
     "isreal",
     "kl_div",
