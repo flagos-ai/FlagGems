@@ -109,6 +109,9 @@ def ix():
     test = "tests/test_flash_attention_backward.py::test_flash_attention_backward_"
     nodes = [
         "native_dropout[mha-0.125-f16]",
+        "native_dropout[batch2-gqa-0.5-f16]",
+        "native_dropout[long-causal-0.25-bf16]",
+        "native_dropout[long-noncausal-0.5-f16]",
         "dim_sweep[f16-32]",
         "dim_sweep[f16-80]",
         "cpu_oracle[varlen-mixed-gqa-local-tail-d80-f16]",
@@ -195,7 +198,9 @@ if __name__ == "__main__":
         for stage in ("accuracy", "performance"):
             result = info[stage]
             record(stage=stage, result=result)
-            statuses.append(result["exit_code"])
+            statuses.append(
+                result["exit_code"] if result["exit_code"] is not None else 2
+            )
             assert (root / OP / (stage + "_result.json")).is_file()
         for status in statuses:
             if status:
