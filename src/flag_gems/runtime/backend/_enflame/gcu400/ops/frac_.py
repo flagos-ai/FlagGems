@@ -172,8 +172,24 @@ def _flat_ok(A):
     )
 
 
+class FracFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        if _flat_ok(A):
+            return _launch(A, torch.empty_like(A))
+        from flag_gems.ops.frac_ import frac as _generic_frac
+
+        return _generic_frac(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output
+
+
 def frac(A):
     logger.debug("GEMS_ENFLAME FRAC")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return FracFunction.apply(A)
     if not _flat_ok(A):
         # Single strided kernel instead of a contiguous() copy plus a
         # second pass over the data (abs / neg precedents); also the only
