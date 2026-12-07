@@ -1074,6 +1074,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
     _upsample_nearest_exact3d_backward_grad_input,
 )
 from .upsample_trilinear3d import upsample_trilinear3d
+from .value_selecting_reduction_backward import value_selecting_reduction_backward
 from .vander import vander  # noqa: F401
 from .var import var, var_correction, var_dim
 from .var_mean import var_mean
@@ -2207,6 +2208,7 @@ __all__ = [
     "upsample_nearest_exact1d",
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
+    "value_selecting_reduction_backward",
     "var",
     "var_correction",
     "var_dim",
