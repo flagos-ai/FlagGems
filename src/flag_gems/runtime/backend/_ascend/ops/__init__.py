@@ -257,6 +257,7 @@ from .geometric import geometric, geometric_
 from .greater_ import greater_
 from .greater_equal import greater_equal
 from .greater_equal_ import greater_equal_
+from .greater_out import greater_out
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
@@ -759,6 +760,7 @@ __all__ = [
     "greater_",
     "greater_equal",
     "greater_equal_",
+    "greater_out",
     "group_norm",
     "group_norm_backward",
     "grouped_gemm_w8a8",
