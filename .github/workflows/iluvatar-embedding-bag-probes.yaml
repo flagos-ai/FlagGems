@@ -42,7 +42,6 @@ jobs:
       OPTEST: 5acd618b7326cca738c15eda344c72fcd7952335
       CUDA_VISIBLE_DEVICES: '0'
       ILUVATAR_VISIBLE_DEVICES: '0'
-      OUT: ${{ github.workspace }}/ix-results
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -64,9 +63,12 @@ jobs:
       - name: Set up the image login profile as in optest
         shell: bash
         run: |
+          OUT="$PWD/ix-results"
           mkdir -p "$OUT"
+          exec > >(tee "$OUT/profile.log") 2>&1
+          echo "workspace=$PWD home=$HOME"
           for f in /root/.bash_profile /root/.profile /root/.bashrc; do
-            if [[ -f "$f" ]]; then cp "$f" "$HOME/"; fi
+            if [[ -f "$f" && ! "$f" -ef "$HOME/${f##*/}" ]]; then cp "$f" "$HOME/"; fi
           done
           if [[ -f /root/.bashrc ]]; then
             grep -E '(conda\.sh|conda activate|set_env\.sh|\.local/bin/env)' /root/.bashrc \
@@ -75,13 +77,15 @@ jobs:
       - name: Install optest and the BI-V150 daily wheel from run 189
         shell: bash --login -e -o pipefail {0}
         run: |
+          OUT="$PWD/ix-results"
+          export PATH="/flagos/bin:/root/.local/bin:$PATH"
           exec > >(tee "$OUT/setup.log") 2>&1
           git rev-parse HEAD
           git -C candidate rev-parse HEAD HEAD^
           git -C optest rev-parse HEAD
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
           test "$(git -C optest rev-parse HEAD)" = "$OPTEST"
-          git -C candidate worktree add --detach "$GITHUB_WORKSPACE/parent" HEAD^
+          git -C candidate worktree add --detach "$PWD/parent" HEAD^
           py=$(command -v python3)
           install_project() {
             local index
@@ -108,11 +112,14 @@ jobs:
       - name: Probe the pass boundary and replay cold optest on the same card
         shell: bash --login -e -o pipefail {0}
         run: |
+          OUT="$PWD/ix-results"
+          export PATH="/flagos/bin:/root/.local/bin:$PATH"
           exec > >(tee "$OUT/run.log") 2>&1
-          root=$GITHUB_WORKSPACE
+          root=$PWD
           probe="$root/.github/scripts/ix_adamw_probe.py"
           cp "$probe" "$OUT/"
           original="/opt/flagtree:${PYTHONPATH:-}"
+          cache=$(mktemp -d)
           status=0
           record() {
             local name=$1 rc=0
@@ -130,8 +137,8 @@ jobs:
           for label in parent candidate1 candidate2 candidate3; do
             cd "$root/${label%[123]}"
             export PYTHONPATH="$PWD/src:$PWD:$original"
-            export TRITON_CACHE_DIR="$RUNNER_TEMP/$label/triton"
-            export FLAGGEMS_CACHE_DIR="$RUNNER_TEMP/$label/gems"
+            export TRITON_CACHE_DIR="$cache/$label/triton"
+            export FLAGGEMS_CACHE_DIR="$cache/$label/gems"
             git rev-parse HEAD | tee "$OUT/$label.sha"
             record "$label-env" python3 -u "$probe" fingerprint
             record "$label" flagos-optest --ops fused_adamw_ --gpus 0 --timeout 1800 \
