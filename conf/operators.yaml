@@ -17177,7 +17177,7 @@ ops:
   kind:
   - Math
   stages:
-  - beta: '5.5.0'
+  - beta: '5.6'
 - id: permute_copy
   description: Creates and returns a copy of x with permuted dimensions.
   for:
