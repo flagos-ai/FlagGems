@@ -74,6 +74,7 @@ def geometric_kernel(
 
 UNROLL = 4
 NUM_WARPS = 2
+MAX_GRID_X = 65535
 
 
 def _pick_block(n):
@@ -81,7 +82,12 @@ def _pick_block(n):
         return 512
     # Match the tile to the real work so small inputs do not pay masked lanes.
     block = triton.next_power_of_2(triton.cdiv(n, UNROLL))
-    return max(512, min(4096, block))
+    block = max(512, min(4096, block))
+    # The single-axis launch must stay within the grid.x hardware cap; enlarge
+    # the tile instead of shrinking the block when n overflows it.
+    while triton.cdiv(n, block * UNROLL) > MAX_GRID_X:
+        block *= 2
+    return block
 
 
 class _GeometricInplace(torch.autograd.Function):

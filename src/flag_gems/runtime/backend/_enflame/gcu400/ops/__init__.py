@@ -932,6 +932,7 @@ from ._sparse_softmax_backward_data import (
     _sparse_softmax_backward_data_out,
 )
 from ._sparse_addmm import _sparse_addmm, _sparse_addmm_out
+from ._sparse_addmm_backward import sparse_addmm_backward
 from ._sparse_sum import (
     _sparse_sum,
     _sparse_sum_dim,
@@ -3299,6 +3300,7 @@ __all__ = [
     "sort_stable",
     "sorted_indices_unique_flat",
     "sorted_quick_unique_flat",
+    "sparse_addmm_backward",
     "sparse_broadcast_to",
     "sparse_broadcast_to_copy",
     "sparse_bsc_tensor",
@@ -3816,3 +3818,11 @@ import importlib  # noqa: E402
 _flag_gems_div_backward_module = importlib.import_module("flag_gems.ops.div_backward")
 _flag_gems_div_backward_module.div_backward = div_backward
 del _flag_gems_div_backward_module
+
+# The benchmark harness resolves the candidate through ``flag_gems.ops.<name>``,
+# which the top-level re-bind does not reach; bind it so the backend kernel is
+# measured instead of the common one.
+import flag_gems.ops as _flag_gems_ops_sct3d  # noqa: E402
+
+_flag_gems_ops_sct3d.slow_conv_transpose3d = slow_conv_transpose3d
+del _flag_gems_ops_sct3d

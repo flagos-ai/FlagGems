@@ -81,7 +81,7 @@ _MIN_DOT_DIM = 16
 # Output rows folded into the dot N axis per program (see the kernel body).
 _CONV_NUM_WARPS = 1
 _CONV_NUM_STAGES = 2
-_TARGET_DOT_N = 256
+_TARGET_DOT_N = 1024
 
 
 def _select_forward_config(out_width, out_c_per_group, weight_c):
@@ -92,12 +92,15 @@ def _select_forward_config(out_width, out_c_per_group, weight_c):
     return block_wo, block_ci, block_co
 
 
-def _pick_rows(block_wo, out_height):
-    """Rows per program folded into the dot N axis; must divide out_height so
-    a row-block never spans two images (keeps the batch index scalar)."""
-    rows = max(1, min(4, _TARGET_DOT_N // block_wo))
-    while rows > 1 and out_height % rows != 0:
-        rows //= 2
+def _pick_rows(block_wo, block_ci, block_co, out_height):
+    """Rows folded into the dot N axis; bounded by _TARGET_DOT_N for the DSM
+    budget and must divide out_height so a row-block never spans two images."""
+    if block_ci < 32 or block_co < 32:
+        return 1
+    max_rows = max(1, _TARGET_DOT_N // block_wo)
+    rows = 1
+    while rows * 2 <= max_rows and out_height % (rows * 2) == 0:
+        rows *= 2
     return rows
 
 
@@ -400,7 +403,7 @@ def _pad_spatial(input, padding_h, padding_w):
     )
     block_h = min(64, max(1, triton.next_power_of_2(in_h)))
     planes_total = in_n * in_c
-    block_p = max(1, min(16, 32768 // (block_h * block_w)))
+    block_p = max(1, min(16, max(8, 32768 // (block_h * block_w))))
     h_blocks = (in_h + block_h - 1) // block_h
     grid = ((planes_total + block_p - 1) // block_p * h_blocks,)
     _pad_window_copy_kernel[grid](
@@ -416,7 +419,7 @@ def _pad_spatial(input, padding_h, padding_w):
         BLOCK_P=block_p,
         BLOCK_H=block_h,
         BLOCK_W=block_w,
-        num_warps=4,
+        num_warps=1,
         num_stages=2,
     )
     return padded, out_h, w_target
@@ -488,7 +491,7 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
 
     co_blocks_per_group = triton.cdiv(out_c // groups, block_co)
     rows_total = in_n * out_height
-    rows_per_cta = _pick_rows(block_wo, out_height)
+    rows_per_cta = _pick_rows(block_wo, block_ci, block_co, out_height)
     grid = (
         triton.cdiv(rows_total, rows_per_cta),
         triton.cdiv(out_width, block_wo),

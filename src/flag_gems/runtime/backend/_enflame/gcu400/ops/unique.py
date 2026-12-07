@@ -37,7 +37,8 @@ _UNIQUE_INV_CTA_FALLBACK = 8192
 _UNIQUE_NUM_WARPS = 4
 _UNIQUE_SIMPLE_MAX_NUMEL = 8192
 _UNIQUE_FUSED_SORT_MAX_NUMEL = 2048
-_UNIQUE_FUSED_SORT_CAP = 8192
+_UNIQUE_FUSED_SORT_CAP = 16384
+_UNIQUE_FUSED_SORT_BITS = 2
 _UNIQUE_RADIX_BITS = 4
 
 
@@ -728,9 +729,14 @@ def simple_unique_flat(
 
 
 def _fused_sorted_flat(flat: torch.Tensor):
-    """Sort a small flat row with the single-CTA fused radix kernel."""
+    """Sort a small flat row with the single-CTA fused radix kernel.
+
+    The per-pass cost is dominated by the per-bin cumsum, so a 2-bit radix
+    (4 bins x 16 passes) beats the 4-bit scheme (16 bins x 8 passes) on this
+    single-CTA path.
+    """
     n = flat.numel()
-    n_passes = triton.cdiv(flat.itemsize * 8, _UNIQUE_RADIX_BITS)
+    n_passes = triton.cdiv(flat.itemsize * 8, _UNIQUE_FUSED_SORT_BITS)
     tile = triton.next_power_of_2(n)
     src = torch.clone(flat)  # allow-torch-compute
     indices = torch.arange(0, n, dtype=torch.int32, device=flat.device)
@@ -749,7 +755,7 @@ def _fused_sorted_flat(flat: torch.Tensor):
             1,
             n,
             n_passes,
-            _UNIQUE_RADIX_BITS,
+            _UNIQUE_FUSED_SORT_BITS,
             False,
             tile,
         )
@@ -761,7 +767,7 @@ def _sorted_flat(inp: torch.Tensor):
     flat = inp.ravel()
     if flat.numel() <= _UNIQUE_FUSED_SORT_MAX_NUMEL:
         return torch.sort(flat)
-    if flat.numel() <= _UNIQUE_FUSED_SORT_CAP and flat.itemsize <= 2:
+    if flat.numel() <= _UNIQUE_FUSED_SORT_CAP:
         return _fused_sorted_flat(flat)
     return radix_sort(flat, _UNIQUE_RADIX_BITS, False)
 
@@ -786,10 +792,10 @@ def _unique2(
         )
         counts = torch.empty(0, dtype=torch.int64, device=in0.device)
         return data_out, inverse_indices, counts
-    # Match the ATen _unique2 contract: NaN != NaN keeps one slot per NaN and
-    # -0.0/+0.0 fold to a single value.
-    if in0.numel() <= _UNIQUE_SIMPLE_MAX_NUMEL:
-        sorted_data, sorted_indices = _sorted_flat(in0)
+    # GCU lacks native FP64; compute in FP32 and widen the result back.
+    compute_inp = in0.to(torch.float32) if in0.dtype == torch.float64 else in0
+    if compute_inp.numel() <= _UNIQUE_SIMPLE_MAX_NUMEL:
+        sorted_data, sorted_indices = _sorted_flat(compute_inp)
         data_out, inverse_indices, counts = simple_unique_flat(
             sorted_data,
             sorted_indices,
@@ -798,15 +804,17 @@ def _unique2(
             nan_as_unique=True,
         )
     elif return_inverse:
-        sorted_data, sorted_indices = _sorted_flat(in0)
+        sorted_data, sorted_indices = _sorted_flat(compute_inp)
         data_out, inverse_indices, counts = sorted_indices_unique_flat(
             sorted_data, sorted_indices, return_counts, nan_as_unique=True
         )
     else:
-        sorted_data, _ = _sorted_flat(in0)
+        sorted_data, _ = _sorted_flat(compute_inp)
         data_out, inverse_indices, counts = sorted_quick_unique_flat(
             sorted_data, return_counts, nan_as_unique=True
         )
+    if in0.dtype == torch.float64:
+        data_out = data_out.to(torch.float64)
     # aten::_unique2 always returns three tensors: when return_inverse /
     # return_counts are False the corresponding output is an empty (0,) int64
     # tensor rather than None. Mirror that contract so callers can rely on the

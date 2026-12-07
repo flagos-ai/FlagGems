@@ -178,15 +178,21 @@ def baddbmm_kernel(
     offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
 
-    a_ptrs = (
-        A
-        + pid_b * stride_ab
-        + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    a_bp = tl.make_block_ptr(
+        base=A + pid_b * stride_ab,
+        shape=(M, K),
+        strides=(stride_am, stride_ak),
+        offsets=(pid_m * BLOCK_M, 0),
+        block_shape=(BLOCK_M, BLOCK_K),
+        order=(1, 0),
     )
-    b_ptrs = (
-        B
-        + pid_b * stride_bb
-        + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+    b_bp = tl.make_block_ptr(
+        base=B + pid_b * stride_bb,
+        shape=(K, N),
+        strides=(stride_bk, stride_bn),
+        offsets=(0, pid_n * BLOCK_N),
+        block_shape=(BLOCK_K, BLOCK_N),
+        order=(1, 0),
     )
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
@@ -194,27 +200,18 @@ def baddbmm_kernel(
     # avoiding a runtime branch interrupting the tl.dot pipeline (a runtime branch degrades dot to scalar compute).
     if EVEN:
         for k in range(0, tl.cdiv(K, BLOCK_K)):
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
-            acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a = tl.load(a_bp)
+            b = tl.load(b_bp)
+            acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            a_bp = tl.advance(a_bp, (0, BLOCK_K))
+            b_bp = tl.advance(b_bp, (BLOCK_K, 0))
     else:
         for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_remaining = K - k * BLOCK_K
-            a = tl.load(
-                a_ptrs,
-                mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
-                other=0.0,
-            )
-            b = tl.load(
-                b_ptrs,
-                mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
-                other=0.0,
-            )
-            acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
+            b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
+            acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            a_bp = tl.advance(a_bp, (0, BLOCK_K))
+            b_bp = tl.advance(b_bp, (BLOCK_K, 0))
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -484,6 +481,15 @@ def _launch_bwd_gemm(A, B, out, alpha, Batch, M, N, K):
     block_m, block_n, block_k, num_warps, num_stages, even = _select_gemm_config(
         Batch, M, N, K, A.dtype
     )
+    if A.dtype in (torch.float32, torch.float64) and block_k >= 128 and K > block_k:
+        # fp32 dot over the transposed backward operands races once the K loop
+        # runs more than one iteration: only the 64x64x64 tile is bitwise exact.
+        block_m = _clamp_tile(M, 64)
+        block_n = _clamp_tile(N, 64)
+        block_k = 64
+        num_warps = 4
+        num_stages = 2
+        even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
     dot_dtype = tl.float64 if A.dtype == torch.float64 else tl.float32
     args = (
         A,

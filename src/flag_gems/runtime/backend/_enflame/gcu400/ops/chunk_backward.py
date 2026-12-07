@@ -47,15 +47,13 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-# A single fused launch handles at most this many grad segments; beyond that the
-# kernel falls back to one launch per grad. 8 comfortably covers `torch.chunk`
-# with the default number of outputs while keeping the unrolled if/elif chain small.
-_MAX_SEG = 8
+# A fused launch handles at most this many grad segments; beyond that the
+# kernel falls back to one launch per grad. Each extra segment widens the launch.
+_MAX_SEG = 3
 # GCU caps grid.x at 65535 and grid.y/grid.z at 255; larger outer counts and
 # tile counts are walked inside the kernel with a grid stride.
 _MAX_GRID_X = 65535
@@ -103,19 +101,9 @@ def _cat_fused_kernel(
     p0,
     p1,
     p2,
-    p3,
-    p4,
-    p5,
-    p6,
-    p7,
     s0,
     s1,
     s2,
-    s3,
-    s4,
-    s5,
-    s6,
-    s7,
     dst_slab,
     outer,
     I64: tl.constexpr,
@@ -126,68 +114,8 @@ def _cat_fused_kernel(
         _copy_seg(p0, dst, tl.cdiv(s0, BLOCK), s0, dst_slab, 0, outer, I64, BLOCK)
     elif seg == 1:
         _copy_seg(p1, dst, tl.cdiv(s1, BLOCK), s1, dst_slab, s0, outer, I64, BLOCK)
-    elif seg == 2:
-        _copy_seg(p2, dst, tl.cdiv(s2, BLOCK), s2, dst_slab, s0 + s1, outer, I64, BLOCK)
-    elif seg == 3:
-        _copy_seg(
-            p3,
-            dst,
-            tl.cdiv(s3, BLOCK),
-            s3,
-            dst_slab,
-            s0 + s1 + s2,
-            outer,
-            I64,
-            BLOCK,
-        )
-    elif seg == 4:
-        _copy_seg(
-            p4,
-            dst,
-            tl.cdiv(s4, BLOCK),
-            s4,
-            dst_slab,
-            s0 + s1 + s2 + s3,
-            outer,
-            I64,
-            BLOCK,
-        )
-    elif seg == 5:
-        _copy_seg(
-            p5,
-            dst,
-            tl.cdiv(s5, BLOCK),
-            s5,
-            dst_slab,
-            s0 + s1 + s2 + s3 + s4,
-            outer,
-            I64,
-            BLOCK,
-        )
-    elif seg == 6:
-        _copy_seg(
-            p6,
-            dst,
-            tl.cdiv(s6, BLOCK),
-            s6,
-            dst_slab,
-            s0 + s1 + s2 + s3 + s4 + s5,
-            outer,
-            I64,
-            BLOCK,
-        )
     else:
-        _copy_seg(
-            p7,
-            dst,
-            tl.cdiv(s7, BLOCK),
-            s7,
-            dst_slab,
-            s0 + s1 + s2 + s3 + s4 + s5 + s6,
-            outer,
-            I64,
-            BLOCK,
-        )
+        _copy_seg(p2, dst, tl.cdiv(s2, BLOCK), s2, dst_slab, s0 + s1, outer, I64, BLOCK)
 
 
 @libentry()
@@ -215,11 +143,12 @@ def _cat_slab_kernel(
     )
 
 
-_EL_PER_THREAD = 128
+_EL_PER_THREAD = 256
 _THREADS = 128
 _BLOCK = _EL_PER_THREAD * _THREADS
 # Large tiles amortize per-launch DTE startup cost; fewer resident CTAs let each stream a longer run.
-_TARGET_CTAS = 480
+_TARGET_CTAS = 240
+_NWARPS = 2
 
 
 def chunk_backward(grads, dim=0):
@@ -263,7 +192,7 @@ def chunk_backward(grads, dim=0):
 
     slens = [s * inner for s in sizes]
     nseg = len(grads)
-    nwarps = 2 if g0.dtype == torch.float32 else _THREADS // 32
+    nwarps = _NWARPS
 
     grid_z = min(outer, _MAX_GRID_YZ)
     if nseg <= _MAX_SEG:
@@ -276,17 +205,16 @@ def chunk_backward(grads, dim=0):
             pts = [g for g in grads]
             ptrs = [pts[i] if i < nseg else pts[0] for i in range(_MAX_SEG)]
             lens = [slens[i] if i < nseg else 0 for i in range(_MAX_SEG)]
-            with torch_device_fn.device(g0.device):
-                _cat_fused_kernel[(ntile, nseg, grid_z)](
-                    out,
-                    *ptrs,
-                    *lens,
-                    dst_slab,
-                    outer,
-                    I64=use_i64,
-                    BLOCK=_BLOCK,
-                    num_warps=nwarps,
-                )
+            _cat_fused_kernel[(ntile, nseg, grid_z)](
+                out,
+                *ptrs,
+                *lens,
+                dst_slab,
+                outer,
+                I64=use_i64,
+                BLOCK=_BLOCK,
+                num_warps=nwarps,
+            )
         return out
 
     base = 0
@@ -294,17 +222,16 @@ def chunk_backward(grads, dim=0):
         if slab:
             nblk = -(-slab // _BLOCK)
             grid_x = min(nblk, _MAX_GRID_X)
-            with torch_device_fn.device(g0.device):
-                _cat_slab_kernel[(grid_x, 1, grid_z)](
-                    g,
-                    out,
-                    slab,
-                    dst_slab,
-                    base,
-                    outer,
-                    I64=use_i64,
-                    BLOCK=_BLOCK,
-                    num_warps=nwarps,
-                )
+            _cat_slab_kernel[(grid_x, 1, grid_z)](
+                g,
+                out,
+                slab,
+                dst_slab,
+                base,
+                outer,
+                I64=use_i64,
+                BLOCK=_BLOCK,
+                num_warps=nwarps,
+            )
         base += slab
     return out

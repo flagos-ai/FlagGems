@@ -31,6 +31,11 @@ _GRID_CAP = 48
 # tile so the input is loaded once for both the tie count and the gradient write.
 _SINGLE_TILE_CAP = 8192
 _MULTI_TILE_BLOCK = 2048
+# Element budget for the reduce-last row block; keeps the tile in one DMA
+# transaction while amortizing per-row scalar bookkeeping.
+_INNER_TILE_CAP = 32768
+# Upper bound on rows per reduce-last tile so small inputs still fan out across CTAs.
+_INNER_MAX_ROWS = 8
 
 
 @triton.jit
@@ -308,19 +313,21 @@ def aminmax_backward_mid_kernel(
     OUTER,
     J,
     INNER,
+    BLOCK_J: tl.constexpr,
     BLOCK_K: tl.constexpr,
     GRID: tl.constexpr,
 ):
-    # Reduce-middle fast path: each program walks the reduce axis with a
-    # contiguous inner slice and accumulates tie counts lane-wise, avoiding a
-    # 2D tile reduction that miscompiles on this backend.
+    # Reduce-middle fast path: each (j, k) plane is row-major [J, INNER], so
+    # [BLOCK_J, BLOCK_K] sub-tiles reduce down the j axis in one step.
     pid = tl.program_id(0)
     num_k = tl.cdiv(INNER, BLOCK_K)
     total = OUTER * num_k
+    j_off = tl.arange(0, BLOCK_J)
+    k_off = tl.arange(0, BLOCK_K)
     for work in range(pid, total, GRID):
         outer_idx = work // num_k
         k_tile = work % num_k
-        k_offs = k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_offs = k_tile * BLOCK_K + k_off
         k_mask = k_offs < INNER
         base = outer_idx * (J * INNER)
         batch_off = outer_idx * INNER + k_offs
@@ -331,25 +338,41 @@ def aminmax_backward_mid_kernel(
         min_count = tl.zeros((BLOCK_K,), dtype=tl.int32)
         max_count = tl.zeros((BLOCK_K,), dtype=tl.int32)
         nan_count = tl.zeros((BLOCK_K,), dtype=tl.int32)
-        for j in range(0, J):
-            value = tl.load(inp + base + j * INNER + k_offs, mask=k_mask, other=minimum)
-            min_count += (k_mask & (value == minimum)).to(tl.int32)
-            max_count += (k_mask & (value == maximum)).to(tl.int32)
-            nan_count += (k_mask & (value != value)).to(tl.int32)
+        for j0 in range(0, J, BLOCK_J):
+            j_offs = j0 + j_off
+            j_mask = j_offs < J
+            m2d = j_mask[:, None] & k_mask[None, :]
+            offs2d = base + j_offs[:, None] * INNER + k_offs[None, :]
+            value = tl.load(inp + offs2d, mask=m2d, other=minimum[None, :])
+            min_count += tl.sum(
+                (m2d & (value == minimum[None, :])).to(tl.int32), axis=0
+            )
+            max_count += tl.sum(
+                (m2d & (value == maximum[None, :])).to(tl.int32), axis=0
+            )
+            nan_count += tl.sum((m2d & (value != value)).to(tl.int32), axis=0)
         min_count = tl.where(nan_count > 0, 0, min_count)
         max_count = tl.where(nan_count > 0, 0, max_count)
         scaled_min_grad = min_grad / min_count
         scaled_max_grad = max_grad / max_count
-        for j in range(0, J):
-            value = tl.load(inp + base + j * INNER + k_offs, mask=k_mask, other=minimum)
-            min_result = tl.where(value == minimum, scaled_min_grad, 0.0)
-            max_result = tl.where(value == maximum, scaled_max_grad, 0.0)
-            min_result = tl.where(min_count == 0, float("nan"), min_result)
-            max_result = tl.where(max_count == 0, float("nan"), max_result)
+        for j0 in range(0, J, BLOCK_J):
+            j_offs = j0 + j_off
+            j_mask = j_offs < J
+            m2d = j_mask[:, None] & k_mask[None, :]
+            offs2d = base + j_offs[:, None] * INNER + k_offs[None, :]
+            value = tl.load(inp + offs2d, mask=m2d, other=minimum[None, :])
+            min_result = tl.where(
+                value == minimum[None, :], scaled_min_grad[None, :], 0.0
+            )
+            max_result = tl.where(
+                value == maximum[None, :], scaled_max_grad[None, :], 0.0
+            )
+            min_result = tl.where(min_count[None, :] == 0, float("nan"), min_result)
+            max_result = tl.where(max_count[None, :] == 0, float("nan"), max_result)
             tl.store(
-                grad_input + base + j * INNER + k_offs,
+                grad_input + offs2d,
                 min_result + max_result,
-                mask=k_mask,
+                mask=m2d,
             )
 
 
@@ -368,7 +391,7 @@ def _pointwise_contiguous(values):
 
 def _allreduce_fast_path(grad_min, grad_max, inp, min_output, max_output, grad_input):
     n_elements = inp.numel()
-    block = 4096
+    block = 8192
     grid = max(1, min(_GRID_CAP, triton.cdiv(n_elements, block)))
     partial_counts = torch.empty(3 * grid, dtype=torch.int32, device=inp.device)
     with torch_device_fn.device(inp.device):
@@ -404,6 +427,10 @@ def _reduce_middle_fast_path(
     reduce_size = inp.shape[reduce_axis]
     inner = math.prod(inp.shape[reduce_axis + 1 :])
     block_k = min(1024, triton.next_power_of_2(inner))
+    # 32-bit elements favor a shorter j tile; 16-bit elements keep the wider tile.
+    block_j = min(
+        16 if inp.element_size() >= 4 else 32, triton.next_power_of_2(reduce_size)
+    )
     num_k = triton.cdiv(inner, block_k)
     grid = max(1, min(_GRID_CAP, outer * num_k))
     with torch_device_fn.device(inp.device):
@@ -417,6 +444,7 @@ def _reduce_middle_fast_path(
             outer,
             reduce_size,
             inner,
+            BLOCK_J=block_j,
             BLOCK_K=block_k,
             GRID=grid,
             num_warps=4,
@@ -528,8 +556,11 @@ def aminmax_backward(
     )
     if inner_last:
         block_n = triton.next_power_of_2(N)
-        block_m = max(1, _SINGLE_TILE_CAP // block_n)
+        block_m = max(1, _INNER_TILE_CAP // block_n)
         block_m = min(block_m, triton.next_power_of_2(M))
+        # Cap rows per tile so a narrow reduce axis still splits into enough
+        # CTAs to hide launch latency instead of running as one oversized tile.
+        block_m = min(block_m, _INNER_MAX_ROWS)
         num_tiles = (M + block_m - 1) // block_m
         inner_grid = max(1, min(_GRID_CAP, num_tiles))
         with torch_device_fn.device(inp.device):
@@ -552,7 +583,7 @@ def aminmax_backward(
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
                 GRID=inner_grid,
-                SIMPLE_FLAT=False,
+                SIMPLE_FLAT=True,
                 num_warps=4,
             )
         return grad_input

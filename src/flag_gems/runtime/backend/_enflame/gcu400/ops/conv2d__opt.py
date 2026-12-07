@@ -404,9 +404,6 @@ def conv2d_implicit_gemm_kernel_taps(
     IN0,
     IN1,
     IN2,
-    KVOL,
-    K12,
-    K2,
     S0,
     S1,
     S2,
@@ -432,6 +429,9 @@ def conv2d_implicit_gemm_kernel_taps(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     FULL_K: tl.constexpr,
+    KVOL: tl.constexpr,
+    K12: tl.constexpr,
+    K2: tl.constexpr,
 ):
     """Implicit-GEMM conv2d that reduces one kernel tap at a time.
 
@@ -565,9 +565,12 @@ _COMPUTE_BOUND_MACS = 1 << 20
 _WIDE_BLOCK_M = 512
 _WIDE_BLOCK_M_5X5 = 1024
 # Tile used when the B side is 64 wide and the K strip is at most 32.
-_MID_BLOCK_M = 256
+_MID_BLOCK_M = 512
 _WIDE_BLOCK_M_MIN_M = 4096
 _WIDE_BLOCK_K_MAX = 64
+# Problems below this many output rows cannot amortise the widest A tile.
+_SMALL_TILE_M = 32768
+_SMALL_BLOCK_M = 256
 
 
 def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
@@ -619,10 +622,10 @@ def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
         return 64, bn, 32, 1
     block_n = _next_pow2(C_out_pg, 16 if block_k >= 16 else 32, 128)
     if wide_tile and block_n <= 32:
+        # Narrow-B small problems pay more for the wide A tile than they save.
+        if M < _SMALL_TILE_M and block_n >= 32:
+            return _SMALL_BLOCK_M, block_n, 32, 1
         return wide_bm, block_n, 32, 1
-    # A 64-wide B tile halves the MMA width, so the A tile has to shrink as
-    # well: 256 rows is the measured optimum there ((64,32,210,210)x5x5 s2:
-    # 20.91 ms vs 31.47 ms at BM=128 and 25.01 ms at BM=512).
     if M >= _WIDE_BLOCK_M_MIN_M and block_n <= 64 and block_k <= 32:
         return _MID_BLOCK_M, block_n, 32, 1
     return 128, block_n, 32, 1
@@ -678,9 +681,6 @@ def _launch_conv2d_implicit_gemm(
         int(x.shape[2]),
         int(x.shape[3]),
         1,
-        kvol,
-        int(w.shape[3]),
-        1,
         stride[0],
         stride[1],
         1,
@@ -706,6 +706,9 @@ def _launch_conv2d_implicit_gemm(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         FULL_K=(c_in_pg % block_k == 0 and block_k >= 16),
+        KVOL=kvol,
+        K12=int(w.shape[3]),
+        K2=1,
         num_warps=num_warps,
     )
     return out

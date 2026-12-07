@@ -75,6 +75,18 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     spatial_ndim = weight.ndim - 2
 
     if padding == "same":
+        # Symmetric "same" geometry (dilation*(k-1) even) has equal padding on
+        # both sides; pass integer padding straight to the kernel.
+        totals = [d * (k - 1) for k, d in zip(weight.shape[2:], dilation)]
+        if all(t % 2 == 0 for t in totals):
+            sym = tuple(t // 2 for t in totals)
+            sym = sym[0] if spatial_ndim == 1 else sym
+            if spatial_ndim == 1:
+                return conv1d(input, weight, bias, stride, sym, dilation, groups)
+            elif spatial_ndim == 2:
+                return conv2d(input, weight, bias, stride, sym, dilation, groups)
+            elif spatial_ndim == 3:
+                return conv3d(input, weight, bias, stride, sym, dilation, groups)
         input = _same_padding(input, weight, dilation)
         # After manual padding, run the kernel with zero padding and unit stride.
         if spatial_ndim == 1:

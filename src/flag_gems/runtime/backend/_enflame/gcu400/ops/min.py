@@ -791,6 +791,7 @@ def min_backward_dim_last_axis_kernel(
     n_reduce,
     ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NUM_PROGRAMS: tl.constexpr,
 ):
     """Adjoint of an innermost ``min(x, dim=-1)``: one contiguous slab per program.
 
@@ -801,17 +802,20 @@ def min_backward_dim_last_axis_kernel(
     """
     pid_r = tl.program_id(0)
     pid_n = tl.program_id(1)
-    rows = pid_r * ROWS + tl.arange(0, ROWS)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    row_mask = rows < outer_size
-    # The reduced axis is innermost, so argmin and upstream gradient are one scalar per row.
-    index = tl.load(indices + rows, mask=row_mask, other=-1)
-    grad = tl.load(grad_output + rows, mask=row_mask, other=0)
-    mask = row_mask[:, None] & (cols < n_reduce)[None, :]
-    offset = rows[:, None] * n_reduce + cols[None, :]
-    selected = cols[None, :] == index[:, None]
-    zero = tl.zeros([ROWS, BLOCK_N], dtype=grad.dtype)
-    tl.store(out + offset, tl.where(selected, grad[:, None], zero), mask=mask)
+    col_mask = cols < n_reduce
+    n_row_blocks = (outer_size + ROWS - 1) // ROWS
+    for rb in tl.range(pid_r, n_row_blocks, NUM_PROGRAMS):
+        rows = rb * ROWS + tl.arange(0, ROWS)
+        row_mask = rows < outer_size
+        # The reduced axis is innermost, so argmin and upstream gradient are one scalar per row.
+        index = tl.load(indices + rows, mask=row_mask, other=-1)
+        grad = tl.load(grad_output + rows, mask=row_mask, other=0)
+        mask = row_mask[:, None] & col_mask[None, :]
+        offset = rows[:, None] * n_reduce + cols[None, :]
+        selected = cols[None, :] == index[:, None]
+        zero = tl.zeros([ROWS, BLOCK_N], dtype=grad.dtype)
+        tl.store(out + offset, tl.where(selected, grad[:, None], zero), mask=mask)
 
 
 def _min_backward_dim_last_axis(grad_output, inp, indices, dim):
@@ -821,13 +825,15 @@ def _min_backward_dim_last_axis(grad_output, inp, indices, dim):
         outer_size *= size
     n_reduce = inp.shape[dim]
     block_n = _min(1024, triton.next_power_of_2(_max(n_reduce, 1)))
-    rows = _max(1, _min(1024 // block_n, 16))
+    rows = _max(1, _min(16384 // block_n, 16))
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     if out.numel() == 0:
         return out
     grad = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
     index = indices if indices.is_contiguous() else indices.contiguous()
     grid = (triton.cdiv(outer_size, rows), triton.cdiv(n_reduce, block_n))
+    num_programs = _min(grid[0], 48)
+    grid = (num_programs, grid[1])
     with torch_device_fn.device(inp.device):
         min_backward_dim_last_axis_kernel[grid](
             grad,
@@ -837,7 +843,8 @@ def _min_backward_dim_last_axis(grad_output, inp, indices, dim):
             n_reduce,
             ROWS=rows,
             BLOCK_N=block_n,
-            num_warps=1,
+            NUM_PROGRAMS=num_programs,
+            num_warps=2,
         )
     return out
 
@@ -854,7 +861,7 @@ def _dim_launch_config(outer_size, n_reduce, inner_size):
     block_k = triton.next_power_of_2(inner_size)
     if block_k > 1024:
         block_k = 1024
-    elems = 2048
+    elems = 16384
     max_block_n = triton.next_power_of_2(n_reduce)
     block_n = elems // block_k
     if block_n > max_block_n:

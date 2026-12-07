@@ -502,9 +502,6 @@ def _launch_conv1d_taps(
         L,
         1,
         1,
-        KW,
-        1,
-        1,
         stride_width,
         1,
         1,
@@ -529,6 +526,10 @@ def _launch_conv1d_taps(
         BLOCK_M=bm,
         BLOCK_N=bn,
         BLOCK_K=bk,
+        FULL_K=(C_in_pg % bk == 0 and bk >= 16),
+        KVOL=KW,
+        K12=1,
+        K2=1,
         num_warps=1,
     )
     return out

@@ -56,7 +56,7 @@ _HIST_W_TILE_B = 64
 # Upper bound on the n-axis split of the weighted one-hot arm: past this the
 # per-program input segment shrinks below one BLOCK_N tile for the shapes this
 # arm serves, and the extra fp32 atomics stop paying for themselves.
-_HIST_W_SPLIT_MAX = 16
+_HIST_W_SPLIT_MAX = 32
 _MAX_BLOCK_N = 1024
 _MAX_PARTIAL_BLOCK_N = 1024
 _MAX_PARTIAL_PROGS = 8192
@@ -123,9 +123,13 @@ _ONEHOT_SPLIT_MAX = 8
 
 _INT64_ALIAS_MODE = None
 
+# int32-word stride of an int64 element in the element-aligned view(int32) layout.
+_I64_LOW_WORD_STRIDE = 2
 
-def _int32_view_of_int64(input_contig):
-    """Zero-copy int32 alias of a GCU int64 tensor on the packed layout."""
+
+def _int64_alias_mode(input_contig):
+    """Probe whether int64.view(int32) is the element-aligned low-word alias on
+    this backend (it is on GCU: numel int32 words, not 2 * numel)."""
     global _INT64_ALIAS_MODE
     if _INT64_ALIAS_MODE is None:
         try:
@@ -136,9 +140,35 @@ def _int32_view_of_int64(input_contig):
             )
         except Exception:
             _INT64_ALIAS_MODE = "wide"
-    if _INT64_ALIAS_MODE == "packed":
+    return _INT64_ALIAS_MODE
+
+
+def _int32_view_of_int64(input_contig):
+    """Zero-copy int32 alias of a GCU int64 tensor on the packed layout."""
+    if _int64_alias_mode(input_contig) == "packed":
         return input_contig.view(torch.int32)[: input_contig.numel()]
     return input_contig.to(torch.int32)
+
+
+def _alloc_i64_result(size, device):
+    """Allocate the int64 result and the int32 counting buffer that feeds it.
+
+    On the element-aligned view layout (this backend) the int64 result itself is
+    the counting buffer: its int32 view exposes each bin's low word at stride
+    ``_I64_LOW_WORD_STRIDE``, and the pre-zeroed high word keeps the count exact
+    without a separate int32->int64 widening pass. On a packed view layout fall
+    back to a standalone int32 buffer and a copy.
+    """
+    out64 = torch.zeros(size, dtype=torch.int64, device=device)
+    if _int64_alias_mode(out64) == "packed":
+        return out64, out64.view(torch.int32), _I64_LOW_WORD_STRIDE
+    return out64, torch.zeros(size, dtype=torch.int32, device=device), 1
+
+
+def _i64_result(out64, acc32, needed_size, out_stride):
+    if out_stride != _I64_LOW_WORD_STRIDE:
+        out64[:needed_size].copy_(acc32[:needed_size])
+    return out64[:needed_size]
 
 
 @libentry()
@@ -311,10 +341,12 @@ def _bincount_atomic_i64_kernel(
     n_elements,
     num_bins,
     BLOCK_N: tl.constexpr,
+    OUT_STRIDE: tl.constexpr,
 ):
     """scatter counting: writes the interleaved low word of the int64 result and tracks the bin bound.
 
     num_bins is the estimated output length; out-of-range elements are dropped and the caller recomputes after the sync.
+    OUT_STRIDE is 2 because the int32 argument is the element-aligned low-word view of the int64 result on this backend.
     """
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
@@ -324,7 +356,7 @@ def _bincount_atomic_i64_kernel(
         vals = tl.load(input_ptr + offs, mask=mask, other=-1).to(tl.int32)
         tl.atomic_max(max_ptr, tl.max(vals, axis=0), sem="relaxed")
         safe = mask & (vals >= 0) & (vals < num_bins)
-        tl.atomic_add(out32_ptr + vals, 1, mask=safe, sem="relaxed")
+        tl.atomic_add(out32_ptr + OUT_STRIDE * vals, 1, mask=safe, sem="relaxed")
 
 
 @libentry()
@@ -338,11 +370,13 @@ def _bincount_onehot_i64_kernel(
     TILE_B: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SPLIT_N: tl.constexpr,
+    OUT_STRIDE: tl.constexpr,
 ):
     """bin-major one-hot counting: each program handles one input segment for TILE_B bins.
 
     The result is written as the interleaved low word of int64; the same bin across SPLIT_N is
     summed with an integer atomic_add, so the output buffer must be pre-zeroed beforehand.
+    OUT_STRIDE is 2 because the int32 argument is the element-aligned low-word view of the int64 result on this backend.
     """
     pid_b = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -357,7 +391,7 @@ def _bincount_onehot_i64_kernel(
         tl.atomic_max(max_ptr, tl.max(vals, axis=0), sem="relaxed")
         match = (vals[:, None] == bins[None, :]).to(tl.int32)
         acc += tl.sum(match, axis=0)
-    tl.atomic_add(out32_ptr + bins, acc, mask=bin_mask, sem="relaxed")
+    tl.atomic_add(out32_ptr + OUT_STRIDE * bins, acc, mask=bin_mask, sem="relaxed")
 
 
 @libentry()
@@ -468,17 +502,18 @@ def _count_unweighted(input_contig, n, minlength, device):
         )
         return _count_unweighted_exact(input_contig, n, minlength, needed_size, device)
 
-    out32 = torch.zeros(pre_size + 1, dtype=torch.int32, device=device)
-    max_slot = out32[pre_size : pre_size + 1]
+    out64, acc32, out_stride = _alloc_i64_result(pre_size, device)
+    max_slot = torch.zeros(1, dtype=torch.int32, device=device)
     if arm == "atomic":
         num_progs = min(triton.cdiv(n, _ATOMIC_BLOCK_N), _GRID_MAX)
         _bincount_atomic_i64_kernel[(num_progs,)](
             input_contig,
-            out32,
+            acc32,
             max_slot,
             n,
             pre_size,
             BLOCK_N=_ATOMIC_BLOCK_N,
+            OUT_STRIDE=out_stride,
             num_warps=4,
         )
     else:
@@ -488,18 +523,19 @@ def _count_unweighted(input_contig, n, minlength, device):
         split_n = min(max(triton.cdiv(n, block_n), 1), _ONEHOT_SPLIT_MAX)
         _bincount_onehot_i64_kernel[(num_tiles, split_n)](
             input_contig,
-            out32,
+            acc32,
             max_slot,
             n,
             pre_size,
             TILE_B=_HIST_TILE_B,
             BLOCK_N=block_n,
             SPLIT_N=split_n,
+            OUT_STRIDE=out_stride,
             num_warps=4,
         )
     needed_size = max(_scalar_int(max_slot) + 1, minlength)
     if needed_size <= pre_size:
-        return out32[:needed_size].to(torch.int64)
+        return _i64_result(out64, acc32, needed_size, out_stride)
     # The estimate was short; the true bin bound is known, so the exact arm runs once more.
     return _count_unweighted_exact(input_contig, n, minlength, needed_size, device)
 
@@ -511,7 +547,7 @@ def _count_unweighted_exact(input_contig, n, minlength, needed_size, device):
     arm, num_tiles = _unweighted_arm(needed_size, n, 0)
     if arm == "onehot":
         # The kernel always aggregates with atomic_add (exact across splits), so the buffer must be zeroed first
-        out32 = torch.zeros(needed_size, dtype=torch.int32, device=device)
+        out64, acc32, out_stride = _alloc_i64_result(needed_size, device)
         max_slot = torch.zeros(1, dtype=torch.int32, device=device)
         block_n = (
             _HIST_BLOCK_N if n > _SMALL_N_LIMIT else max(triton.next_power_of_2(n), 1)
@@ -519,29 +555,31 @@ def _count_unweighted_exact(input_contig, n, minlength, needed_size, device):
         split_n = min(max(triton.cdiv(n, block_n), 1), _ONEHOT_SPLIT_MAX)
         _bincount_onehot_i64_kernel[(num_tiles, split_n)](
             input_contig,
-            out32,
+            acc32,
             max_slot,
             n,
             needed_size,
             TILE_B=_HIST_TILE_B,
             BLOCK_N=block_n,
             SPLIT_N=split_n,
+            OUT_STRIDE=out_stride,
             num_warps=4,
         )
-        return out32.to(torch.int64)
-    out32 = torch.zeros(needed_size, dtype=torch.int32, device=device)
+        return _i64_result(out64, acc32, needed_size, out_stride)
+    out64, acc32, out_stride = _alloc_i64_result(needed_size, device)
     max_slot = torch.zeros(1, dtype=torch.int32, device=device)
     num_progs = min(triton.cdiv(n, _ATOMIC_BLOCK_N), _GRID_MAX)
     _bincount_atomic_i64_kernel[(num_progs,)](
         input_contig,
-        out32,
+        acc32,
         max_slot,
         n,
         needed_size,
         BLOCK_N=_ATOMIC_BLOCK_N,
+        OUT_STRIDE=out_stride,
         num_warps=4,
     )
-    return out32.to(torch.int64)
+    return _i64_result(out64, acc32, needed_size, out_stride)
 
 
 def bincount(input, weights=None, minlength=0):
@@ -612,15 +650,14 @@ def bincount(input, weights=None, minlength=0):
             BLOCK_N=est_block_n,
             num_warps=4,
         )
-        needed_est = max(_scalar_int(max_slot) + 1, minlength)
-        if needed_est <= pre_size:
-            return est_out[:needed_est]
-        needed_size = needed_est
+        ubins = _scalar_int(max_slot) + 1
+        needed_size = max(ubins, minlength)
+        if needed_size <= pre_size:
+            return est_out[:needed_size]
 
     if needed_size is None:
-        needed_size = max(
-            _scalar_int(_bincount_max(input_contig, n, device)) + 1, minlength
-        )
+        ubins = _scalar_int(_bincount_max(input_contig, n, device)) + 1
+        needed_size = max(ubins, minlength)
 
     if needed_size <= 0:
         return torch.empty(0, dtype=weights.dtype, device=device)
@@ -636,7 +673,7 @@ def bincount(input, weights=None, minlength=0):
             w32,
             stage,
             n,
-            needed_size,
+            ubins,
             num_progs,
             BLOCK_N=_ATOMIC_BLOCK_N,
             num_warps=4,
@@ -645,34 +682,15 @@ def bincount(input, weights=None, minlength=0):
             return stage.to(weights_contig.dtype)
         return stage
 
-    def _onehot_weighted(tight):
-        # tight=True uses BLOCK_N=next_pow2(n) (small n: masked-out lanes
-        # still pay the tile cost, so a padded BLOCK_N multiplies the work).
-        block_n = max(triton.next_power_of_2(n), 1) if tight else _HIST_W_BLOCK_N
-        num_progs = triton.cdiv(needed_size, _HIST_W_TILE_B)
-        if num_progs > _GRID_MAX or n * needed_size > _ONEHOT_MAX_OPS:
-            return None
-        output = torch.empty(needed_size, dtype=weights_contig.dtype, device=device)
-        _bincount_hist_weights_kernel[(num_progs,)](
-            input_contig,
-            weights_contig,
-            output,
-            n,
-            needed_size,
-            TILE_B=_HIST_W_TILE_B,
-            BLOCK_N=block_n,
-            num_warps=4,
-        )
-        return output
-
     def _split_hist_route():
         """Split the input across programs for a narrow bin count.
 
         One-hot needs the comparison tile per element, so the plain arm scales
-        with n * needed_size; splitting along n restores parallelism without
-        paying one atomic per element the way the scatter arm does.
+        with n * ubins; tiling over the exact bin bound (not the padded output
+        length) keeps a large minlength from multiplying the tile work.
         """
-        n_tiles = triton.cdiv(needed_size, _HIST_W_TILE_B)
+        tile_b = min(_HIST_W_TILE_B, max(triton.next_power_of_2(ubins), 1))
+        n_tiles = triton.cdiv(ubins, tile_b)
         if n_tiles > _GRID_MAX:
             return None
         split_n = min(max(triton.cdiv(n, _HIST_W_BLOCK_N), 1), _HIST_W_SPLIT_MAX)
@@ -682,8 +700,8 @@ def bincount(input, weights=None, minlength=0):
             weights_contig,
             stage,
             n,
-            needed_size,
-            TILE_B=_HIST_W_TILE_B,
+            ubins,
+            TILE_B=tile_b,
             BLOCK_N=_HIST_W_BLOCK_N,
             SPLIT_N=split_n,
             num_warps=4,
@@ -692,7 +710,7 @@ def bincount(input, weights=None, minlength=0):
             return stage.to(weights_contig.dtype)
         return stage
 
-    if needed_size <= _ONEHOT_NB_LIMIT:
+    if ubins <= _ONEHOT_NB_LIMIT:
         output = _split_hist_route()
         if output is None:
             output = _atomic_route()

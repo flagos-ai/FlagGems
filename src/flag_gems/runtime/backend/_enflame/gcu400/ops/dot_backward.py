@@ -46,8 +46,9 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-_BLOCK = 1024
-_NUM_WARPS = 4
+_BLOCK = 32768
+_NUM_WARPS = 2
+_NUM_GRID = 48
 
 
 @libentry()
@@ -59,39 +60,74 @@ def _dot_backward_kernel(
     grad_self_ptr,
     grad_other_ptr,
     n_elements,
+    GRID,
     GRAD_SCALAR: tl.constexpr,
     IS64: tl.constexpr,
+    EVEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offsets < n_elements
-
+    step = BLOCK * GRID
     if GRAD_SCALAR:
-        # dot returns a 0-dim tensor; read the single upstream gradient once.
         grad = tl.load(grad_ptr)
-        x = tl.load(self_ptr + offsets, mask=mask)
-        y = tl.load(other_ptr + offsets, mask=mask)
-    else:
-        grad = tl.load(grad_ptr + offsets, mask=mask)
-        x = tl.load(self_ptr + offsets, mask=mask)
-        y = tl.load(other_ptr + offsets, mask=mask)
-
-    if IS64:
-        grad_self = grad * y
-        grad_other = grad * x
-    else:
-        # ATen runs the low-precision multiply in fp32 opmath and rounds back.
-        dt = grad_ptr.dtype.element_ty
         g32 = grad.to(tl.float32)
-        x32 = x.to(tl.float32)
-        y32 = y.to(tl.float32)
-
-        grad_self = (g32 * y32).to(dt)
-        grad_other = (g32 * x32).to(dt)
-
-    tl.store(grad_self_ptr + offsets, grad_self, mask=mask)
-    tl.store(grad_other_ptr + offsets, grad_other, mask=mask)
+        dt = grad_ptr.dtype.element_ty
+        for base in tl.range(pid * BLOCK, n_elements, step):
+            offsets = base + tl.arange(0, BLOCK)
+            if EVEN:
+                x = tl.load(self_ptr + offsets)
+                y = tl.load(other_ptr + offsets)
+                if IS64:
+                    grad_self = grad * y
+                    grad_other = grad * x
+                else:
+                    grad_self = (g32 * y.to(tl.float32)).to(dt)
+                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                tl.store(grad_self_ptr + offsets, grad_self)
+                tl.store(grad_other_ptr + offsets, grad_other)
+            else:
+                mask = offsets < n_elements
+                x = tl.load(self_ptr + offsets, mask=mask)
+                y = tl.load(other_ptr + offsets, mask=mask)
+                if IS64:
+                    grad_self = grad * y
+                    grad_other = grad * x
+                else:
+                    grad_self = (g32 * y.to(tl.float32)).to(dt)
+                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                tl.store(grad_self_ptr + offsets, grad_self, mask=mask)
+                tl.store(grad_other_ptr + offsets, grad_other, mask=mask)
+    else:
+        dt = grad_ptr.dtype.element_ty
+        for base in tl.range(pid * BLOCK, n_elements, step):
+            offsets = base + tl.arange(0, BLOCK)
+            if EVEN:
+                grad = tl.load(grad_ptr + offsets)
+                x = tl.load(self_ptr + offsets)
+                y = tl.load(other_ptr + offsets)
+                if IS64:
+                    grad_self = grad * y
+                    grad_other = grad * x
+                else:
+                    g32 = grad.to(tl.float32)
+                    grad_self = (g32 * y.to(tl.float32)).to(dt)
+                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                tl.store(grad_self_ptr + offsets, grad_self)
+                tl.store(grad_other_ptr + offsets, grad_other)
+            else:
+                mask = offsets < n_elements
+                grad = tl.load(grad_ptr + offsets, mask=mask)
+                x = tl.load(self_ptr + offsets, mask=mask)
+                y = tl.load(other_ptr + offsets, mask=mask)
+                if IS64:
+                    grad_self = grad * y
+                    grad_other = grad * x
+                else:
+                    g32 = grad.to(tl.float32)
+                    grad_self = (g32 * y.to(tl.float32)).to(dt)
+                    grad_other = (g32 * x.to(tl.float32)).to(dt)
+                tl.store(grad_self_ptr + offsets, grad_self, mask=mask)
+                tl.store(grad_other_ptr + offsets, grad_other, mask=mask)
 
 
 def _dot_backward_impl(grad_output: torch.Tensor, x: torch.Tensor, y: torch.Tensor):
@@ -109,8 +145,9 @@ def _dot_backward_impl(grad_output: torch.Tensor, x: torch.Tensor, y: torch.Tens
 
     grad_scalar = grad_contig.numel() == 1 and grad_contig.dim() <= 1
 
-    block = _BLOCK
-    grid = (triton.cdiv(n_elements, block),)
+    block = _BLOCK if n_elements >= _BLOCK else triton.next_power_of_2(n_elements)
+    grid_n = min(_NUM_GRID, triton.cdiv(n_elements, block))
+    grid = (grid_n,)
     with torch_device_fn.device(x.device):
         _dot_backward_kernel[grid](
             grad_contig,
@@ -119,8 +156,10 @@ def _dot_backward_impl(grad_output: torch.Tensor, x: torch.Tensor, y: torch.Tens
             grad_x,
             grad_y,
             n_elements,
+            grid_n,
             GRAD_SCALAR=grad_scalar,
             IS64=(x.dtype == torch.float64),
+            EVEN=(n_elements % block == 0),
             BLOCK=block,
             num_warps=_NUM_WARPS,
         )
@@ -204,3 +243,16 @@ class DotFunction(torch.autograd.Function):
             return None, None
         grad_x, grad_y = dot_backward(grad_output, x, y)
         return (grad_x if needs_x else None), (grad_y if needs_y else None)
+
+
+def _bind_public_autograd_bridge():
+    import importlib
+    import sys
+
+    mod = sys.modules.get("flag_gems.ops.dot_backward")
+    if mod is None:
+        mod = importlib.import_module("flag_gems.ops.dot_backward")
+    mod.dot_backward = dot_backward
+
+
+_bind_public_autograd_bridge()
