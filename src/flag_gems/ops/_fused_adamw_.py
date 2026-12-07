@@ -648,7 +648,8 @@ def _adamw_flat_kernel(count, branching, double=None, wide=False):
             args += scalar_pointers + [f"N{i}"] + tail
             lines.append("        _adamw_update(" + ", ".join(args) + ")")
     else:
-        # Emit scalar names directly to avoid constructing tuples inside JIT.
+        # Old CoreX launchers also reject tuples constructed inside a JIT
+        # function. Emit scalar names directly throughout the kernel body.
         selected_names = ("p", "g", "m", "v", "mx", "step")
         for name, group in zip(selected_names, pointer_groups):
             lines.append(f"    {name} = {group}0")
@@ -730,7 +731,6 @@ def _fused_adamw_run(
     maximize,
     grad_scale,
     found_inf,
-    launch=None,
 ):
     groups = (
         ("params", params),
@@ -787,7 +787,7 @@ def _fused_adamw_run(
     if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError("_fused_adamw_: unsupported parameter dtype")
     if dtype == torch.float64 and (
-        vendor in ("ascend", "mthreads") or not runtime.device.support_fp64
+        vendor in ("ascend", "iluvatar", "mthreads") or not runtime.device.support_fp64
     ):
         raise RuntimeError(f"_fused_adamw_: float64 is unsupported on {vendor}")
     if not isinstance(exp_avgs[0], torch.Tensor):
@@ -831,11 +831,11 @@ def _fused_adamw_run(
                     "_fused_adamw_: incompatible operand dtype or device"
                 )
 
-    # Specialized launchers can use bulk validation for ordinary tensors.
+    # HCU's many-tensor path uses C iterators for ordinary contiguous tensors.
     # All fields are read on every call, after the C++ dtype/device validation.
     # Subclasses and uncommon layouts retain the original diagnostic path.
     contiguous_metadata = False
-    if bulk_metadata and (vendor == "hygon" or launch is not None):
+    if vendor == "hygon" and bulk_metadata:
         tensor_groups = tuple(tensors for _, tensors in groups)
         ordinary_types = {torch.Tensor, torch.nn.Parameter}
         if (
@@ -984,65 +984,6 @@ def _fused_adamw_run(
     )
     if double:
         scalars = tuple(struct.unpack("q", struct.pack("d", x))[0] for x in scalars)
-    operands = (
-        params,
-        grads,
-        exp_avgs,
-        exp_avg_sqs,
-        max_exp_avg_sqs if amsgrad else exp_avg_sqs,
-        state_steps,
-    )
-    if launch is None:
-        launch = _launch_adamw
-    return launch(
-        operands,
-        active,
-        numels,
-        scalars,
-        lr=lr if tensor_lr else None,
-        amsgrad=amsgrad,
-        maximize=maximize,
-        grad_scale=grad_scale,
-        found_inf=found_inf,
-        contiguous_metadata=contiguous_metadata,
-    )
-
-
-def _adamw_addresses(operands, active, amsgrad):
-    # Read every pointer afresh, reusing second moments for the unused AMS input.
-    addresses = tuple(
-        tuple(map(torch.Tensor.data_ptr, group)) for group in operands[:4]
-    )
-    addresses += (
-        tuple(map(torch.Tensor.data_ptr, operands[4])) if amsgrad else addresses[3],
-        tuple(map(torch.Tensor.data_ptr, operands[5])),
-    )
-    if len(active) != len(operands[0]):
-        addresses = tuple(tuple(map(group.__getitem__, active)) for group in addresses)
-    return addresses
-
-
-def _launch_adamw(
-    operands,
-    active,
-    numels,
-    scalars,
-    *,
-    lr,
-    amsgrad,
-    maximize,
-    grad_scale,
-    found_inf,
-    contiguous_metadata,
-    block_cap=None,
-    pack_flat=None,
-):
-    """Launch validated tensors directly or in bounded flat batches."""
-    device, dtype = operands[0][0].device, operands[0][0].dtype
-    state_dtype = operands[2][0].dtype
-    vendor = runtime.device.vendor_name
-    double = dtype == torch.float64
-    tensor_lr = lr is not None
     # Keep a direct path for a single tensor; bounded flat batches amortize
     # launches without host-to-device metadata transfers or captured addresses.
     # Ascend uses bounded independent branches to avoid pointer selects.
@@ -1055,12 +996,11 @@ def _launch_adamw(
         or sum((n + 127) // 128 for n in numels) >= 2**31
     ):
         batch_size = min(batch_size, 32)
-    if block_cap is None:
-        block_cap = (
-            8192
-            if vendor == "ascend"
-            else 512 if vendor == "nvidia" and not double else 1024
-        )
+    block_cap = (
+        8192
+        if vendor == "ascend"
+        else 512 if vendor == "nvidia" and not double else 1024
+    )
     integer_addresses = vendor == "hygon"
     if integer_addresses:
         tl_dtypes = {
@@ -1075,8 +1015,26 @@ def _launch_adamw(
         }
         if dtype == torch.float16:
             pointer_types["num_warps"] = 2
-    if integer_addresses and contiguous_metadata:
-        address_groups = _adamw_addresses(operands, active, amsgrad)
+    if contiguous_metadata:
+        # Fresh pointers are local to this invocation; TensorLists own storage.
+        # Reuse only this call's second-moment pointers for the unused AMS input.
+        address_groups = tuple(
+            tuple(map(torch.Tensor.data_ptr, tensors))
+            for tensors in (params, grads, exp_avgs, exp_avg_sqs)
+        )
+        address_groups += (
+            (
+                tuple(map(torch.Tensor.data_ptr, max_exp_avg_sqs))
+                if amsgrad
+                else address_groups[3]
+            ),
+            tuple(map(torch.Tensor.data_ptr, state_steps)),
+        )
+        if len(active) != count:
+            address_groups = tuple(
+                tuple(map(addresses.__getitem__, active))
+                for addresses in address_groups
+            )
     with runtime.torch_device_fn.device(device):
         for first in range(0, len(active), batch_size):
             indices = active[first : first + batch_size]
@@ -1087,13 +1045,21 @@ def _launch_adamw(
             for n in sizes:
                 starts.append(blocks)
                 blocks += (n + block_size - 1) // block_size
+            operands = (
+                params,
+                grads,
+                exp_avgs,
+                exp_avg_sqs,
+                max_exp_avg_sqs if amsgrad else exp_avg_sqs,
+                state_steps,
+            )
             if len(indices) == 1 and not integer_addresses:
                 kernel = _fused_adamw_kernel
                 tensors = tuple(group[indices[0]] for group in operands)
                 metadata = (sizes[0],)
             else:
                 kernel = _adamw_flat_kernel(len(indices), vendor == "ascend")
-                if integer_addresses and contiguous_metadata:
+                if contiguous_metadata:
                     tensors = tuple(
                         itertools.chain.from_iterable(
                             addresses[first : first + batch_size]
@@ -1102,8 +1068,6 @@ def _launch_adamw(
                     )
                 else:
                     tensors = tuple(group[i] for group in operands for i in indices)
-                if pack_flat is not None:
-                    tensors = pack_flat(tensors)
                 metadata = sizes + tuple(starts)
             if integer_addresses:
                 # The original TensorLists remain live for the whole call.

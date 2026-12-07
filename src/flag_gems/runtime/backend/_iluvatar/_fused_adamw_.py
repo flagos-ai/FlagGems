@@ -16,7 +16,11 @@
 
 import functools
 import importlib
+import itertools
 import logging
+import math
+import numbers
+import operator
 
 import torch
 import triton
@@ -129,73 +133,205 @@ def _stage_table(stream, addresses, sizes):
     return host.to(stream.device, non_blocking=True)
 
 
-def _pack_flat(tensors):
-    # The CoreX JIT encodes matrix positions in a 32-bit SME mask. The
-    # validated dense operands share physical order, so higher arguments
-    # can be flat storage views without changing offsets or copying values.
-    if len(tensors) <= 32:
-        return tensors
-    return tensors[:32] + tuple(
-        t.as_strided((t.numel(),), (1,)) if t.ndim > 1 else t for t in tensors[32:]
+def _flat_views(groups):
+    # CoreX uses argument positions as bits in a 32-bit SME mask. A batch
+    # with more than six tensors can put a matrix beyond bit 31. Check the
+    # original layouts before passing flat physical views to the shared op.
+    params = groups[0]
+    if len(params) <= 6 or all(
+        isinstance(p, torch.Tensor) and p.ndim <= 1 for p in params
+    ):
+        return groups
+    for i, p in enumerate(params):
+        if not isinstance(p, torch.Tensor) or p.layout != torch.strided:
+            return groups
+        if not _adamw._adamw_dense(p):
+            return groups
+        for group in groups[1:5]:
+            if not group:
+                continue
+            t = group[i]
+            if (
+                not isinstance(t, torch.Tensor)
+                or t.layout != torch.strided
+                or t.shape != p.shape
+            ):
+                return groups
+            if not (p.is_contiguous() and t.is_contiguous()) and any(
+                size != 1 and a != b
+                for size, a, b in zip(p.shape, p.stride(), t.stride())
+            ):
+                return groups
+    # Flatten all five lists together to preserve the shape contract. Steps
+    # are scalar tensors and cannot set an SME bit.
+    return tuple(
+        [t.as_strided((t.numel(),), (1,)) if t.ndim > 1 else t for t in group]
+        for group in groups[:5]
+    ) + (groups[5],)
+
+
+def _contiguous_inputs(groups, device, dtype, state_dtype):
+    # A single bucket per expected dtype checks every device and dtype. Use
+    # the shared implementation for subclasses and uncommon layouts.
+    if _adamw._group_metadata is None:
+        return False
+    if not set(map(type, itertools.chain.from_iterable(groups))) <= {
+        torch.Tensor,
+        torch.nn.Parameter,
+    }:
+        return False
+    main = list(itertools.chain.from_iterable(groups[:5]))
+    if state_dtype == dtype:
+        batches = ((main, dtype),)
+    else:
+        split = 2 * len(groups[0])
+        batches = ((main[:split], dtype), (main[split:], state_dtype))
+    for tensors, expected in batches:
+        buckets = _adamw._group_metadata([tensors], False)
+        if len(buckets) != 1 or (device, expected) not in buckets:
+            return False
+    shape = operator.attrgetter("shape")
+    shapes = tuple(map(shape, groups[0]))
+    steps = groups[5]
+    return (
+        set(map(operator.attrgetter("layout"), main)) == {torch.strided}
+        and all(map(torch.Tensor.is_contiguous, main))
+        and all(
+            all(map(operator.eq, map(shape, group), shapes))
+            for group in groups[1:5]
+            if group
+        )
+        and set(map(operator.attrgetter("dtype", "device", "layout"), steps))
+        == {(torch.float32, device, torch.strided)}
+        and set(map(torch.Tensor.numel, steps)) == {1}
     )
 
 
-def _launch(
-    operands,
-    active,
-    numels,
-    scalars,
+def _launch_fast(
+    groups,
+    sizes,
     *,
     lr,
+    beta1,
+    beta2,
+    weight_decay,
+    eps,
     amsgrad,
     maximize,
     grad_scale,
     found_inf,
-    contiguous_metadata,
 ):
-    device, dtype = operands[0][0].device, operands[0][0].dtype
-    # Captured graphs must not depend on a temporary host upload.
-    if (
-        lr is None
-        and contiguous_metadata
-        and len(active) >= 32
-        and max(numels) <= 512
-        and device.type == "cuda"
-    ):
-        with runtime.torch_device_fn.device(device):
-            if not runtime.torch_device_fn.is_current_stream_capturing():
-                addresses = _adamw._adamw_addresses(operands, active, amsgrad)
-                return _launch_small_list(
-                    addresses,
-                    numels,
-                    scalars,
-                    device,
-                    dtype,
-                    operands[2][0].dtype,
-                    amsgrad,
-                    maximize,
-                    grad_scale,
-                    found_inf,
-                )
-
-    # Smaller tiles expose more parallel programs for a single medium tensor.
-    block_cap = 1024
-    if lr is None and len(numels) == 1 and 1024 < numels[0] <= 128 * 1024:
-        block_cap = 512 if dtype == torch.float32 else 256
-    return _adamw._launch_adamw(
-        operands,
-        active,
-        numels,
-        scalars,
-        lr=lr,
-        amsgrad=amsgrad,
-        maximize=maximize,
-        grad_scale=grad_scale,
-        found_inf=found_inf,
-        contiguous_metadata=contiguous_metadata,
-        block_cap=block_cap,
-        pack_flat=_pack_flat,
+    params, grads, m, v, mx, steps = groups
+    device, dtype = params[0].device, params[0].dtype
+    for name, tensor in (("grad_scale", grad_scale), ("found_inf", found_inf)):
+        if tensor is not None:
+            _adamw._adamw_device_scalar(tensor, name, device)
+    scalars = (
+        float(lr),
+        float(beta1),
+        float(beta2),
+        1.0 - beta1,
+        1.0 - beta2,
+        math.log(beta1) if beta1 else -math.inf,
+        math.log(beta2) if beta2 else -math.inf,
+        float(weight_decay),
+        float(eps),
     )
+    if len(params) == 1:
+        block = 512 if dtype == torch.float32 else 256
+        _adamw._fused_adamw_kernel[(triton.cdiv(sizes[0], block),)](
+            params[0],
+            grads[0],
+            m[0],
+            v[0],
+            (mx if amsgrad else v)[0],
+            steps[0],
+            None,
+            grad_scale,
+            found_inf,
+            sizes[0],
+            *scalars,
+            DOUBLE=False,
+            TENSOR_LR=False,
+            AMSGRAD=amsgrad,
+            MAXIMIZE=maximize,
+            HAS_GRAD_SCALE=grad_scale is not None,
+            HAS_FOUND_INF=found_inf is not None,
+            BLOCK_SIZE=block,
+            enable_fp_fusion=False,
+        )
+        return
+    addresses = tuple(tuple(map(torch.Tensor.data_ptr, group)) for group in groups[:4])
+    addresses += (
+        tuple(map(torch.Tensor.data_ptr, mx)) if amsgrad else addresses[3],
+        tuple(map(torch.Tensor.data_ptr, steps)),
+    )
+    if 0 in sizes:
+        active = [i for i, n in enumerate(sizes) if n]
+        addresses = tuple(tuple(map(group.__getitem__, active)) for group in addresses)
+        sizes = tuple(map(sizes.__getitem__, active))
+    _launch_small_list(
+        addresses,
+        sizes,
+        scalars,
+        device,
+        dtype,
+        m[0].dtype,
+        amsgrad,
+        maximize,
+        grad_scale,
+        found_inf,
+    )
+
+
+def _fast_sizes(groups, kwargs):
+    params = groups[0]
+    count = len(params)
+    if (count != 1 and count < 32) or isinstance(kwargs["lr"], torch.Tensor):
+        return None
+    p, m = params[0], groups[2][0]
+    if not isinstance(p, torch.Tensor) or not isinstance(m, torch.Tensor):
+        return None
+    if p.device.type != "cuda" or p.dtype not in _TL_DTYPES:
+        return None
+    if count == 1 and not 1024 < p.numel() <= 128 * 1024:
+        return None
+    if m.dtype != p.dtype and not (
+        p.dtype == torch.float32 and m.dtype == torch.bfloat16
+    ):
+        return None
+    for name in ("lr", "beta1", "beta2", "weight_decay", "eps"):
+        value = kwargs[name]
+        if not isinstance(value, numbers.Real) or not math.isfinite(value) or value < 0:
+            return None
+    if kwargs["beta1"] >= 1 or kwargs["beta2"] >= 1:
+        return None
+    if not _contiguous_inputs(groups, p.device, p.dtype, m.dtype):
+        return None
+    sizes = tuple(map(torch.Tensor.numel, params))
+    if count > 1 and (max(sizes) > 512 or count - sizes.count(0) < 32):
+        return None
+    return sizes
+
+
+def _run(*groups, **kwargs):
+    # Preserve the shared operator's diagnostics for malformed lists. Only
+    # normalized, fully validated scalar-LR inputs use a specialized launch.
+    if not all(isinstance(group, (list, tuple)) for group in groups):
+        return _adamw._fused_adamw_run(*groups, **kwargs)
+    params = groups[0]
+    count = len(params)
+    if not count or any(
+        len(group) != (0 if i == 4 and not kwargs["amsgrad"] else count)
+        for i, group in enumerate(groups)
+    ):
+        return _adamw._fused_adamw_run(*groups, **kwargs)
+    sizes = _fast_sizes(groups, kwargs)
+    if sizes is not None:
+        with runtime.torch_device_fn.device(params[0].device):
+            if count == 1 or not runtime.torch_device_fn.is_current_stream_capturing():
+                return _launch_fast(groups, sizes, **kwargs)
+    return _adamw._fused_adamw_run(*_flat_views(groups), **kwargs)
 
 
 def _launch_small_list(
@@ -251,7 +387,7 @@ def _fused_adamw_(
 ):
     """Update AdamW parameters and moments in place; steps are read-only."""
     logger.debug("GEMS ILUVATAR _FUSED_ADAMW_")
-    return _adamw._fused_adamw_run(
+    return _run(
         params,
         grads,
         exp_avgs,
@@ -267,7 +403,6 @@ def _fused_adamw_(
         maximize=maximize,
         grad_scale=grad_scale,
         found_inf=found_inf,
-        launch=_launch,
     )
 
 
@@ -293,7 +428,7 @@ def _fused_adamw__tensor_lr(
     logger.debug("GEMS ILUVATAR _FUSED_ADAMW__TENSOR_LR")
     if not isinstance(lr, torch.Tensor):
         raise TypeError("_fused_adamw_.tensor_lr requires a Tensor lr")
-    return _adamw._fused_adamw_run(
+    return _run(
         params,
         grads,
         exp_avgs,
@@ -309,5 +444,4 @@ def _fused_adamw__tensor_lr(
         maximize=maximize,
         grad_scale=grad_scale,
         found_inf=found_inf,
-        launch=_launch,
     )
