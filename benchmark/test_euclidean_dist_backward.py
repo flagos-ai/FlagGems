@@ -40,9 +40,23 @@ class EuclideanDistBackwardBenchmark(base.Benchmark):
 
 @pytest.mark.euclidean_dist_backward
 def test_euclidean_dist_backward():
+    # The native autograd reference is ``torch._euclidean_dist`` followed by
+    # ``.backward()`` on the distance matrix; the FlagGems entry point is the
+    # explicit ``flag_gems.euclidean_dist_backward`` helper. Wiring the two in
+    # the standard torch_op / gems_op slots keeps the harness timing the
+    # Triton kernel as the candidate and the ATen autograd chain as the
+    # reference.
+    def _native_ref(grad, x1, x2):
+        x1 = x1.detach().clone().requires_grad_(True)
+        x2 = x2.detach().clone().requires_grad_(True)
+        dist = torch._euclidean_dist(x1, x2)
+        dist.backward(grad)
+        return x1.grad, x2.grad
+
     bench = EuclideanDistBackwardBenchmark(
         op_name="euclidean_dist_backward",
-        torch_op=flag_gems.euclidean_dist_backward,
+        torch_op=_native_ref,
+        gems_op=flag_gems.euclidean_dist_backward,
         dtypes=[torch.float32],
     )
     bench.run()
