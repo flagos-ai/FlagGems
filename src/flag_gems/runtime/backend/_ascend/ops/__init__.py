@@ -397,6 +397,7 @@ from .nll_loss2d import nll_loss2d
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
 from .nonzero_static import nonzero_static, nonzero_static_out
+from .norm_except_dim import norm_except_dim
 from .norm_scalaropt_dim import norm_scalaropt_dim
 from .normal_functional import normal_functional
 from .not_equal import not_equal
@@ -945,6 +946,7 @@ __all__ = [
     "nonzero_numpy",
     "nonzero_static",
     "nonzero_static_out",
+    "norm_except_dim",
     "norm_scalaropt_dim",
     "normal_functional",
     "normed_cumsum",
