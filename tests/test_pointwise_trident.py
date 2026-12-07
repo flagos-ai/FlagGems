@@ -21,7 +21,7 @@ import triton
 
 import flag_gems
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
-from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
+from flag_gems.utils.pointwise_dynamic import KernelABI, pointwise_dynamic
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 pytestmark = pytest.mark.skipif(
@@ -32,17 +32,20 @@ MAX_GRID_SIZES = (65536, 65536, 65536)
 
 
 def test_trident_module_not_imported_when_disabled(tmp_path):
-    """Invariant #1: enable_trident_jit=False must not import pointwise_trident."""
+    """Test C (Original path isolation): enable_trident_jit=False must not import pointwise_trident."""
     probe = tmp_path / "probe_disabled.py"
     probe.write_text(
-        "import sys, triton\n"
+        "import sys, torch, triton\n"
         "from flag_gems.utils.pointwise_dynamic import pointwise_dynamic\n"
         "@pointwise_dynamic(num_inputs=1, promotion_methods=[(0, 'DEFAULT')])\n"
         "@triton.jit\n"
         "def f(x):\n"
-        "    return x\n"
+        "    return -x\n"
         "assert 'flag_gems.utils.pointwise_trident' not in sys.modules\n"
         "assert f._trident_backend is None\n"
+        "x = torch.randn((8, 16), device='cuda', dtype=torch.float16)\n"
+        "torch.testing.assert_close(f(x), -x)\n"
+        "assert 'flag_gems.utils.pointwise_trident' not in sys.modules\n"
     )
     res = subprocess.run([sys.executable, str(probe)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
@@ -82,20 +85,24 @@ def test_trident_basic_semantics_and_dynamic_shapes():
     def add_sub(x, y):
         return x + y, x - y
 
-    # Dynamic shapes in same tile bucket should not recompile
-    for n in (1024, 2048, 4096):
+    # Dynamic shapes including both div-by-16 and non-div-by-16 sizes must work without GuardMatch
+    for n in (1024, 1025, 2048, 2051, 4096, 17):
         x = torch.randn((n,), device=flag_gems.device, dtype=torch.float32)
         y = torch.randn((n,), device=flag_gems.device, dtype=torch.float16)
         torch.testing.assert_close(neg_op(x), -x)
-        # Mixed dtype promotion (fp32 + fp16 -> fp32) + scalar
+        # Mixed dtype promotion (fp32 + fp16 -> fp32) + int/float/bool scalar
         torch.testing.assert_close(add_alpha(x, y, 2), x + y.to(torch.float32) * 2)
         torch.testing.assert_close(add_alpha(x, y, 1.5), x + y.to(torch.float32) * 1.5)
+        torch.testing.assert_close(add_alpha(x, y, True), x + y.to(torch.float32) * 1)
         o0, o1 = add_sub(x, y)
         torch.testing.assert_close(o0, x + y)
         torch.testing.assert_close(o1, x - y)
 
-    # Contiguous 1D fast path reuses a single per-ndim @trident.jit entrypoint
-    assert ("alloc_like", None, 1, ()) in neg_op._trident_backend._c1d
+    # Contiguous 1D fast path reuses a single per-ndim @trident.jit entrypoint (no shape in key)
+    c1d_key = ("alloc_like", None, 1, None, ())
+    assert c1d_key in neg_op._trident_backend._c1d
+    # Only 2 SCM sub-modules: div16 and non-div16 (never grows per shape!)
+    assert len(neg_op._trident_backend._c1d[c1d_key]._sub_modules) <= 2
 
 
 def test_trident_out_inplace_and_view_alias():
@@ -126,7 +133,7 @@ def test_trident_out_inplace_and_view_alias():
     assert r_ip is x_ip
     torch.testing.assert_close(r_ip, ref)
 
-    # Distinct view aliasing the same storage: out0 = x.view_as(x)
+    # Distinct view aliasing the same storage: out0 = x.view_as(x) -> explicit safe fallback
     x_view_base = x.clone()
     x_view = x_view_base.view_as(x_view_base)
     assert x_view is not x_view_base
@@ -142,11 +149,13 @@ def test_trident_out_inplace_and_view_alias():
     torch.testing.assert_close(r_out2, ref)
 
 
-def test_trident_non_contiguous_broadcast_and_5d_fallback():
+def test_trident_no_strided_buffer_and_no_expand_in_trident_path(monkeypatch):
+    """Tests A & B: Trident path must NEVER construct StridedBuffer or call Tensor.expand()."""
     pytest.importorskip("trident", reason="Trident runtime is not installed")
+    import flag_gems.utils.tensor_wrapper as tw
 
     @pointwise_dynamic(
-        num_inputs=2,
+        is_tensor=[True, True],
         promotion_methods=[(0, 1, "DEFAULT")],
         enable_trident=True,
         dynamic=True,
@@ -155,26 +164,196 @@ def test_trident_non_contiguous_broadcast_and_5d_fallback():
     def add_op(x, y):
         return x + y
 
-    a = torch.randn((32, 64), device=flag_gems.device, dtype=torch.float16)
-    b = torch.randn((1, 64), device=flag_gems.device, dtype=torch.float16)
-    c = torch.randn((32, 1), device=flag_gems.device, dtype=torch.float16)
-    d = torch.randn((64,), device=flag_gems.device, dtype=torch.float16)
+    @pointwise_dynamic(
+        is_tensor=[True, True],
+        num_outputs=2,
+        promotion_methods=[(0, 1, "DEFAULT"), (0, 1, "DEFAULT")],
+        enable_trident=True,
+        dynamic=True,
+    )
+    @triton.jit
+    def add_sub_op(x, y):
+        return x + y, x - y
 
-    # Transposed + broadcast
-    torch.testing.assert_close(add_op(a.t(), a.t()), a.t() + a.t())
-    torch.testing.assert_close(add_op(a, b), a + b)
-    torch.testing.assert_close(add_op(c, b), c + b)
-    torch.testing.assert_close(add_op(a, d), a + d)
+    # Prepare all test tensors BEFORE patching Tensor.expand
+    a2 = torch.randn((32, 64), device=flag_gems.device, dtype=torch.float16)
+    b_row = torch.randn((1, 64), device=flag_gems.device, dtype=torch.float16)
+    b_col = torch.randn((32, 1), device=flag_gems.device, dtype=torch.float16)
+    b_1d = torch.randn((64,), device=flag_gems.device, dtype=torch.float16)
+    a_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
+        memory_format=torch.channels_last
+    )
+    b_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
+        memory_format=torch.channels_last
+    )
+    a_cnn = torch.randn((4, 16, 8, 8), device=flag_gems.device, dtype=torch.float16)
+    bias_cnn = torch.randn((1, 16, 1, 1), device=flag_gems.device, dtype=torch.float16)
+    a_5d = torch.randn((2, 3, 4, 5, 6), device=flag_gems.device, dtype=torch.float16)
+    b_5d = torch.randn((1, 3, 1, 5, 1), device=flag_gems.device, dtype=torch.float16)
+    a_slice = a2[3:19, 8:40]  # storage_offset > 0, 16-byte aligned ptr
+    b_slice = a2[5:21, 16:48]
+    a_unaligned = a2[3:19, 7:39]  # storage_offset > 0, unaligned ptr (explicit fallback)
+    b_unaligned = a2[5:21, 2:34]
+    ref_unaligned = a_unaligned + b_unaligned
+    a_0d = torch.tensor(2.5, device=flag_gems.device, dtype=torch.float16)
+    b_0d = torch.tensor(1.5, device=flag_gems.device, dtype=torch.float16)
+    a_empty = torch.empty((0, 8), device=flag_gems.device, dtype=torch.float16)
+    b_empty = torch.empty((0, 8), device=flag_gems.device, dtype=torch.float16)
 
-    # 5D fallback (ndim > 4)
-    x5 = torch.randn((2, 3, 4, 5, 6), device=flag_gems.device, dtype=torch.float32)
-    y5 = torch.randn((1, 3, 1, 5, 6), device=flag_gems.device, dtype=torch.float32)
-    torch.testing.assert_close(add_op(x5, y5), x5 + y5)
+    # Pre-compute reference outputs before patching expand
+    cases = [
+        (a2, a2, a2 + a2),
+        (a2.t(), a2.t(), a2.t() + a2.t()),
+        (a2, b_row, a2 + b_row),
+        (b_col, b_row, b_col + b_row),
+        (a2, b_1d, a2 + b_1d),
+        (a_nhwc, b_nhwc, a_nhwc + b_nhwc),
+        (a_cnn, bias_cnn, a_cnn + bias_cnn),
+        (a_5d, b_5d, a_5d + b_5d),
+        (a_slice, b_slice, a_slice + b_slice),
+        (a_0d, b_0d, a_0d + b_0d),
+        (a_empty, b_empty, a_empty + b_empty),
+    ]
+    ref_multi_0, ref_multi_1 = b_col + b_row, b_col - b_row
+
+    def _forbid_strided_buffer(*args, **kwargs):
+        raise AssertionError("StridedBuffer must NOT be constructed in the Trident path!")
+
+    def _forbid_expand(self, *args, **kwargs):
+        raise AssertionError("Tensor.expand() must NOT be called in the Trident path!")
+
+    monkeypatch.setattr(tw.StridedBuffer, "__init__", _forbid_strided_buffer)
+    monkeypatch.setattr(torch.Tensor, "expand", _forbid_expand)
+
+    for x, y, ref in cases:
+        out = add_op(x, y)
+        torch.testing.assert_close(out, ref)
+
+    # Multi-output broadcast must also use zero StridedBuffer and zero expand
+    o0, o1 = add_sub_op(b_col, b_row)
+    torch.testing.assert_close(o0, ref_multi_0)
+    torch.testing.assert_close(o1, ref_multi_1)
+
+    # External out= and in-place on broadcast / non-contiguous
+    out_cnn = torch.empty_like(a_cnn)
+    res_out = add_op(a_cnn, bias_cnn, out0=out_cnn)
+    assert res_out is out_cnn
+    torch.testing.assert_close(res_out, a_cnn + bias_cnn)
+
+    ip_cnn = a_cnn.clone()
+    ref_ip = a_cnn + bias_cnn
+    res_ip = add_op(ip_cnn, bias_cnn, out0=ip_cnn)
+    assert res_ip is ip_cnn
+    torch.testing.assert_close(res_ip, ref_ip)
+
+    # Restore patches and verify unaligned storage_offset>0 slice safely falls back
+    monkeypatch.undo()
+    torch.testing.assert_close(add_op(a_unaligned, b_unaligned), ref_unaligned)
+
+
+def test_trident_layout_address_equivalence():
+    """Test D: Aligned zero-stride & canonicalized offset mapping matches PyTorch logical elements."""
+    from flag_gems.utils.pointwise_trident import (
+        align_strides_to_shape,
+        canonicalize_from_raw_metadata,
+    )
+
+    def _verify_mapping(t: torch.Tensor, bcast_shape, aligned_st):
+        # Verify element_offset(coords) = storage_offset + sum(coords[i] * aligned_st[i])
+        base_flat = t.untyped_storage()
+        elem_size = t.element_size()
+        # Use torch tensor view of flat storage to check exact values
+        flat = torch.empty(0, dtype=t.dtype, device=t.device).set_(
+            base_flat, 0, (base_flat.nbytes() // elem_size,), (1,)
+        )
+        ref = t.broadcast_to(bcast_shape)
+        it_total = 1
+        for s in bcast_shape:
+            it_total *= s
+        # Exhaustively verify every logical coordinate
+        for lin in range(it_total):
+            rem = lin
+            coords = []
+            for s in reversed(bcast_shape):
+                coords.append(rem % s)
+                rem //= s
+            coords.reverse()
+            off = t.storage_offset() + sum(c * d for c, d in zip(coords, aligned_st))
+            assert flat[off].item() == ref[tuple(coords)].item()
+
+    base = torch.arange(24, dtype=torch.float32, device=flag_gems.device).reshape(4, 6)
+    layouts = [
+        (base, (4, 6)),
+        (base.t(), (6, 4)),
+        (base[1:3, 2:5], (2, 3)),  # storage_offset > 0
+        (base[::2, ::2], (2, 3)),  # non-contiguous positive stride
+        (base[:1, :], (4, 6)),  # broadcast dim 0
+        (base[:, :1], (4, 6)),  # broadcast dim 1
+        (base[0], (4, 6)),  # lower-rank 1D -> 2D broadcast
+        (torch.tensor(7.0, dtype=torch.float32, device=flag_gems.device), (2, 3)),  # 0D -> 2D
+    ]
+    for t, bcast in layouts:
+        st = align_strides_to_shape(bcast, tuple(t.shape), tuple(t.stride()))
+        _verify_mapping(t, bcast, st)
+
+    # Verify canonicalize_from_raw_metadata collapses NHWC & CNN bias accurately
+    c_shape, c_strides = canonicalize_from_raw_metadata(
+        (2, 4, 8, 16), ((2, 4, 8, 16), (2, 4, 8, 16)), ((512, 1, 64, 4), (512, 1, 64, 4)), ((512, 1, 64, 4),)
+    )
+    assert c_shape == (1024,) and c_strides == ((1,), (1,), (1,))
+
+    c_shape, c_strides = canonicalize_from_raw_metadata(
+        (2, 4, 8, 16), ((2, 4, 8, 16), (1, 4, 1, 1)), ((512, 128, 16, 1), (4, 1, 1, 1)), ((512, 128, 16, 1),)
+    )
+    assert c_shape == (2, 4, 128)
+    assert c_strides == ((512, 128, 1), (0, 1, 0), (512, 128, 1))
+
+
+def test_trident_kernel_invariance():
+    """Test F: Trident backend reuses the unchanged KernelGenerator body & ABI."""
+    pytest.importorskip("trident", reason="Trident runtime is not installed")
+
+    @pointwise_dynamic(
+        is_tensor=[True, True],
+        promotion_methods=[(0, 1, "DEFAULT")],
+        enable_trident=False,
+    )
+    @triton.jit
+    def add_ref(x, y):
+        return x + y
+
+    @pointwise_dynamic(
+        is_tensor=[True, True],
+        promotion_methods=[(0, 1, "DEFAULT")],
+        enable_trident=True,
+        dynamic=True,
+    )
+    @triton.jit
+    def add_tri(x, y):
+        return x + y
+
+    # Compare materialized kernel source for rank 1 and rank 2
+    for rank, runtime_strides in [(1, False), (2, True), (3, True)]:
+        abi = KernelABI(
+            emit_libentry=False,
+            runtime_strides=runtime_strides,
+            explicit_offsets=False,
+            prefer_block_pointer=False,
+        )
+        m_ref = add_ref.materialize_kernel(rank, abi)
+        m_tri = add_tri.materialize_kernel(rank, abi)
+        src_ref = open(m_ref.kernel_info.file_path).read().replace("add_ref", "OP")
+        src_tri = open(m_tri.kernel_info.file_path).read().replace("add_tri", "OP")
+        assert src_ref == src_tri
+        assert m_ref.jit_function.arg_names == m_tri.jit_function.arg_names
+        # Ensure no pruned-grid or FastDivmod code was injected into KernelGenerator
+        assert "_fast_divmod_u32" not in src_tri
+        assert "codegen_pruned_grid" not in src_tri
 
 
 def test_trident_contiguous_slice_with_independent_out_hits_fast_path():
-    """Contiguous slices with independent out0 must hit _l1_out_cache; shared-storage
-    slices and detach() views must safely fall back and produce exact results."""
+    """Contiguous slices with independent out0 hit c1d fast path; shared-storage
+    slices and detach() views explicitly fall back before capture."""
     pytest.importorskip("trident", reason="Trident runtime is not installed")
 
     @pointwise_dynamic(
@@ -196,25 +375,21 @@ def test_trident_contiguous_slice_with_independent_out_hits_fast_path():
     out0 = torch.empty_like(s0)
     out1 = torch.empty_like(s1)
 
-    # First call compiles & binds per-ndim external_out @trident.jit entrypoint
     r0 = neg_op(s0, out0=out0)
     assert r0 is out0
     torch.testing.assert_close(r0, -s0)
-    assert ("external_out", None, 2, ()) in neg_op._trident_backend._c1d
+    assert ("external_out", None, 2, None, ()) in neg_op._trident_backend._c1d
 
-    # Spy on fallback path to verify contiguous out0 fast-path hits vs safe fallbacks
-    fb = neg_op._trident_backend._fallback
-    orig_exec = fb.execute
+    orig_native = neg_op.call_native
     slow_calls = 0
 
-    def _counting_exec(args, kwargs):
+    def _counting_native(*args, **kwargs):
         nonlocal slow_calls
         slow_calls += 1
-        return orig_exec(args, kwargs)
+        return orig_native(*args, **kwargs)
 
-    fb.execute = _counting_exec
+    neg_op.call_native = _counting_native
     try:
-        # Both offset==0 slice and offset>0 slice with independent out0 must hit _out_1d directly
         r0_hit = neg_op(s0, out0=out0)
         assert r0_hit is out0
         torch.testing.assert_close(r0_hit, -s0)
@@ -223,7 +398,7 @@ def test_trident_contiguous_slice_with_independent_out_hits_fast_path():
         torch.testing.assert_close(r1_hit, -s1)
         assert slow_calls == 0
 
-        # Non-overlapping slice sharing the same storage must safely fall back
+        # Non-overlapping slice sharing the same storage must explicitly fall back
         buf = torch.randn((64, 32), device=flag_gems.device, dtype=torch.float32)
         ref_slice = -buf[:16].clone()
         out_shared = buf[16:32]
@@ -232,7 +407,7 @@ def test_trident_contiguous_slice_with_independent_out_hits_fast_path():
         torch.testing.assert_close(r_shared, ref_slice)
         assert slow_calls == 1
 
-        # detach() view sharing data_ptr at offset 0 must safely fall back
+        # detach() view sharing data_ptr at offset 0 must explicitly fall back
         x_base = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float32)
         ref_detach = -x_base.clone()
         out_detach = x_base.detach()
@@ -243,12 +418,11 @@ def test_trident_contiguous_slice_with_independent_out_hits_fast_path():
         torch.testing.assert_close(x_base, ref_detach)
         assert slow_calls == 2
     finally:
-        fb.execute = orig_exec
+        neg_op.call_native = orig_native
 
 
 def test_trident_bug2_non_dense_strided_slice_with_block_pointer():
-    """Bug #2 regression: non-dense views with holes (e.g. x[:, ::2].t()) under
-    prefer_block_pointer=True must not mismatch empty_like's C-contiguous layout."""
+    """Bug #2 regression: non-dense / expanded views under prefer_block_pointer=True."""
     pytest.importorskip("trident", reason="Trident runtime is not installed")
 
     config = CodeGenConfig(
@@ -310,7 +484,6 @@ def test_trident_bug3_config_not_mutated_across_calls():
     assert copy_op.config.prefer_block_pointer is True
     x = torch.randn((8, 16), device=flag_gems.device, dtype=torch.float32)
     torch.testing.assert_close(copy_op(x), x)
-    # Explicitly invoking fallback with prefer_block_pointer=False must not mutate config
     ov = copy_op.instantiate(2, prefer_block_pointer=False)
     out = torch.empty_like(x)
     ov(x, out0=out)
@@ -318,8 +491,8 @@ def test_trident_bug3_config_not_mutated_across_calls():
     assert copy_op.config.prefer_block_pointer is True
 
 
-def test_trident_boundary_inputs_and_strided_buffer():
-    """Boundary inputs: 0D scalar tensor, 0-elem tensor, and negative-stride StridedBuffer."""
+def test_trident_boundary_inputs_error_semantics_and_manual_instantiate():
+    """Boundary inputs: 0D, 0-elem, overlapping out error, shape mismatch error, manual instantiate StridedBuffer."""
     pytest.importorskip("trident", reason="Trident runtime is not installed")
 
     @pointwise_dynamic(
@@ -332,16 +505,47 @@ def test_trident_boundary_inputs_and_strided_buffer():
     def copy_op(x):
         return x
 
+    @pointwise_dynamic(
+        num_inputs=2,
+        promotion_methods=[(0, 1, "DEFAULT")],
+        enable_trident=True,
+        dynamic=True,
+    )
+    @triton.jit
+    def add_op(x, y):
+        return x + y
+
     # 0D tensor
     x0d = torch.tensor(3.5, device=flag_gems.device, dtype=torch.float32)
     torch.testing.assert_close(copy_op(x0d), x0d)
+    out0d = torch.empty((), device=flag_gems.device, dtype=torch.float32)
+    assert copy_op(x0d, out0=out0d) is out0d
+    torch.testing.assert_close(out0d, x0d)
 
     # 0-element tensor
     x_empty = torch.empty((0, 8), device=flag_gems.device, dtype=torch.float32)
     out_empty = copy_op(x_empty)
     assert out_empty.shape == (0, 8)
 
-    # Negative-stride StridedBuffer (flip pattern)
+    # Overlapping external out= must preserve original RuntimeError via explicit fallback
+    x = torch.randn((4, 8), device=flag_gems.device, dtype=torch.float32)
+    bad_out = torch.empty((1, 8), device=flag_gems.device, dtype=torch.float32).expand(4, 8)
+    with pytest.raises(RuntimeError):
+        copy_op(x, out0=bad_out)
+
+    # Out shape mismatch must preserve original RuntimeError via explicit fallback
+    wrong_out = torch.empty((4, 4), device=flag_gems.device, dtype=torch.float32)
+    with pytest.raises(RuntimeError):
+        copy_op(x, out0=wrong_out)
+
+    # Incompatible broadcast shapes must raise original FlagGems ValueError
+    with pytest.raises(ValueError):
+        add_op(
+            torch.randn((3, 4), device=flag_gems.device),
+            torch.randn((5, 6), device=flag_gems.device),
+        )
+
+    # Manual instantiate() preserves original StridedBuffer support (e.g. flip)
     a = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float16)
     flipped_buf = StridedBuffer(a, strides=(-32, -1), offset=16 * 32 - 1)
     out = torch.empty_like(a)
@@ -351,9 +555,9 @@ def test_trident_boundary_inputs_and_strided_buffer():
     torch.testing.assert_close(out, torch.flip(a, (0, 1)))
 
 
-def test_trident_nd_5d_and_non_contiguous_out_fast_path():
-    """5D non-contiguous, non-contiguous external out0=, and non-contiguous in-place
-    must produce exact results via TridentFallbackExecutor (no L1/L2 ND cache)."""
+def test_trident_nd_5d_non_contiguous_and_capture_stability():
+    """Test E: 4D CNN bias, 5D non-contiguous, non-contiguous out/in-place, and
+    capture/recompilation stability across 10+ dynamic shapes."""
     pytest.importorskip("trident", reason="Trident runtime is not installed")
 
     @pointwise_dynamic(
@@ -366,43 +570,6 @@ def test_trident_nd_5d_and_non_contiguous_out_fast_path():
     def neg_op(x):
         return -x
 
-    x5 = torch.randn((2, 4, 4, 8, 8), device=flag_gems.device, dtype=torch.float16).transpose(0, 1)
-    torch.testing.assert_close(neg_op(x5), -x5)
-
-    x2t = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float16).t()
-    out2t = torch.empty_like(x2t)
-    r_out = neg_op(x2t, out0=out2t)
-    assert r_out is out2t
-    torch.testing.assert_close(r_out, -x2t)
-
-    x5_ip = x5.clone()
-    ref5 = -x5_ip.clone()
-    r_ip = neg_op(x5_ip, out0=x5_ip)
-    assert r_ip is x5_ip
-    torch.testing.assert_close(r_ip, ref5)
-
-
-def test_trident_canonical_layout_and_tier1_dispatch():
-    """Canonical layout collapses NHWC, strided views, and ND broadcasts to R1/R2
-    without hitting Tier 2 TridentFallbackExecutor."""
-    pytest.importorskip("trident", reason="Trident runtime is not installed")
-    from flag_gems.utils.pointwise_trident import canonicalize_pointwise_layout
-
-    # Pure layout canonicalization checks
-    assert canonicalize_pointwise_layout((2, 3, 4, 5), ((60, 20, 5, 1), (60, 20, 5, 1))) == (
-        (120,),
-        ((1,), (1,)),
-    )
-    # 4D NHWC (N=2, C=4, H=8, W=16) same-layout -> Rank 1 stride=1
-    assert canonicalize_pointwise_layout((2, 4, 8, 16), ((512, 1, 64, 4), (512, 1, 64, 4))) == (
-        (1024,),
-        ((1,), (1,)),
-    )
-    # 4D Transformer (B, H, S, D) + (1, 1, 1, D) -> Rank 2
-    assert canonicalize_pointwise_layout(
-        (2, 4, 8, 16), ((512, 128, 16, 1), (0, 0, 0, 1), (512, 128, 16, 1))
-    ) == ((64, 16), ((16, 1), (0, 1), (16, 1)))
-
     @pointwise_dynamic(
         is_tensor=[True, True],
         promotion_methods=[(0, 1, "DEFAULT")],
@@ -413,45 +580,40 @@ def test_trident_canonical_layout_and_tier1_dispatch():
     def add_op(x, y):
         return x + y
 
-    fb = add_op._trident_backend._fallback
-    orig_exec = fb.execute
+    # 5D transposed, 2D transposed external out0, 5D in-place
+    x5 = torch.randn((2, 4, 4, 8, 8), device=flag_gems.device, dtype=torch.float16).transpose(0, 1)
+    torch.testing.assert_close(neg_op(x5), -x5)
+
+    x2t = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float16).t()
+    out2t = torch.empty_like(x2t)
+    assert neg_op(x2t, out0=out2t) is out2t
+    torch.testing.assert_close(out2t, -x2t)
+
+    x5_ip = x5.clone()
+    ref5 = -x5_ip.clone()
+    assert neg_op(x5_ip, out0=x5_ip) is x5_ip
+    torch.testing.assert_close(x5_ip, ref5)
+
+    # 12 varying 4D CNN bias shapes (B, C, H, W) + (1, C, 1, 1) with C, H*W multiples of 16 -> 1 SCM!
+    orig_native = add_op.call_native
     fb_calls = 0
 
-    def _counting_exec(args, kwargs):
+    def _counting_native(*args, **kwargs):
         nonlocal fb_calls
         fb_calls += 1
-        return orig_exec(args, kwargs)
+        return orig_native(*args, **kwargs)
 
-    fb.execute = _counting_exec
+    add_op.call_native = _counting_native
     try:
-        # 4D NHWC contiguous -> Tier 1 Rank 1
-        a_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
-            memory_format=torch.channels_last
-        )
-        b_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
-            memory_format=torch.channels_last
-        )
-        torch.testing.assert_close(add_op(a_nhwc, b_nhwc), a_nhwc + b_nhwc)
-
-        # 4D Transformer tail broadcast -> Tier 1 Rank 2
-        q = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16)
-        bias = torch.randn((1, 1, 1, 16), device=flag_gems.device, dtype=torch.float16)
-        torch.testing.assert_close(add_op(q, bias), q + bias)
-
-        # 2D row-major + col-major -> Tier 1 Rank 2
-        m = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float16)
-        n = torch.randn((32, 16), device=flag_gems.device, dtype=torch.float16).t()
-        torch.testing.assert_close(add_op(m, n), m + n)
-
-        # In-place broadcast out0=q -> Tier 1 Rank 2 (allow_sort=False)
-        ref_ip = q + bias
-        res_ip = add_op(q, bias, out0=q)
-        assert res_ip is q
-        torch.testing.assert_close(res_ip, ref_ip)
-
+        for b in (2, 4, 6, 8, 10, 12):
+            for hw in (16, 32):
+                x4 = torch.randn((b, 32, hw, hw), device=flag_gems.device, dtype=torch.float16)
+                bias = torch.randn((1, 32, 1, 1), device=flag_gems.device, dtype=torch.float16)
+                torch.testing.assert_close(add_op(x4, bias), x4 + bias)
         assert fb_calls == 0
-        # 4D NHWC (rank-1 stride=1) routed back to _c1d; 4D tail bcast & 2D row+col hit _canon rank-2
-        assert ("alloc_like", None, 4, ()) in add_op._trident_backend._c1d
-        assert any(k[0] == 2 for k in add_op._trident_backend._canon)
+        nd_key = ("alloc_inside", None, (4, 4), (torch.float16, torch.float16), (torch.float16,), ())
+        assert nd_key in add_op._trident_backend._nd
+        # Bounded SCM count (all 12 shapes hit the exact same 1 or 2 div16 candidates!)
+        assert len(add_op._trident_backend._nd[nd_key]._sub_modules) <= 2
     finally:
-        fb.execute = orig_exec
+        add_op.call_native = orig_native

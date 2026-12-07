@@ -1745,7 +1745,7 @@ class PointwiseDynamicFunction:
                 if schema.is_tensor(idx):
                     if type(a) is not torch.Tensor:
                         break
-                    key_parts.append(a.dtype)
+                    key_parts.append((a.dtype, a.ndim == 0))
                 elif type(a) in (int, float, bool):
                     key_parts.append(type(a))
                 else:
@@ -2035,11 +2035,6 @@ class PointwiseDynamicFunction:
         # NOTE: manually instantiated overload does not have `prepare_args` as
         # preprocessing, so you have to manually allocate output and make sure that
         # the inputs & ouputs actually fits the manually instantiated overload
-        if self._trident_backend is not None:
-            return self._trident_backend.instantiate_fallback(
-                ndim, prefer_block_pointer=prefer_block_pointer
-            )
-
         effective_bptr = (
             self.config.prefer_block_pointer
             if prefer_block_pointer is None
