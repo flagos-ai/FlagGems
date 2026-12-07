@@ -163,3 +163,20 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.bernoulli
+@pytest.mark.bernoulli_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf"), 1.0])
+def test_bernoulli_zero_vjp_does_not_read_upstream(dtype, value):
+    x = torch.full(
+        (1024, 1024), 0.5, device=flag_gems.device, dtype=dtype, requires_grad=True
+    )
+    ref = utils.to_reference(x.detach().clone()).requires_grad_(True)
+    grad = torch.full_like(x, value)
+    actual = torch.autograd.grad(flag_gems.bernoulli(x), x, grad)[0]
+    expected = torch.autograd.grad(torch.bernoulli(ref), ref, utils.to_reference(grad))[
+        0
+    ]
+    utils.gems_assert_equal(actual, expected)

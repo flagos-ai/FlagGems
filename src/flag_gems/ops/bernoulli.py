@@ -116,6 +116,23 @@ def _bernoulli_forward(self, *, generator=None):
     return out
 
 
+_ZERO_CODE = {}
+
+
+def _fill_bernoulli_gradient(out, n):
+    block = 1024
+    key = (out.device, out.dtype, n, out.data_ptr() & 15)
+    launch = _ZERO_CODE.get(key)
+    if launch is None:
+        grid = (triton.cdiv(n, block), 1, 1)
+        compiled = _bernoulli_zero_kernel[grid](out, n, BLOCK=block, num_warps=4)
+        if len(_ZERO_CODE) >= 256:
+            _ZERO_CODE.clear()
+        _ZERO_CODE[key] = compiled[grid]
+    else:
+        launch(out, n, block)
+
+
 class BernoulliAutograd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, generator):
@@ -126,7 +143,13 @@ class BernoulliAutograd(torch.autograd.Function):
         out = torch.empty_like(grad)
         n = grad.numel()
         if n:
-            _bernoulli_zero_kernel[((n + 4095) // 4096,)](out, n, BLOCK=4096)
+            # More independent stores than the former 4096-element blocks;
+            # the kernel never reads grad, including NaN/Inf upstream values.
+            if torch_device_fn.current_device() == grad.device.index:
+                _fill_bernoulli_gradient(out, n)
+            else:
+                with torch_device_fn.device(grad.device):
+                    _fill_bernoulli_gradient(out, n)
         return out, None
 
 
