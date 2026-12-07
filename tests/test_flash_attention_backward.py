@@ -72,7 +72,13 @@ def _attention_mask(sq, sk, causal, top_left_causal, left, right):
 
 def _corex_uses_log2(dim):
     # The Torch 2.7.1 build used -ln for a subset of head dimensions.
-    return torch.__version__.startswith("2.13.") or dim not in (32, 96, 160, 192, 256)
+    return not torch.__version__.startswith("2.7.") or dim not in (
+        32,
+        96,
+        160,
+        192,
+        256,
+    )
 
 
 def _flash_bwd_cpu_oracle(

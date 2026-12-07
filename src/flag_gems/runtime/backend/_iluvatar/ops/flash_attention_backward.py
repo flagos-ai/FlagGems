@@ -110,9 +110,15 @@ def _corex_flash_probability(
 
 @triton.jit
 def _corex_flash_ds(
-    p, dp, delta, threshold, drop_scale, DIM: tl.constexpr, DROPOUT: tl.constexpr
+    p,
+    dp,
+    delta,
+    threshold,
+    drop_scale,
+    KEEP_SCALED_DELTA: tl.constexpr,
+    DROPOUT: tl.constexpr,
 ):
-    if DROPOUT and DIM == 80:
+    if KEEP_SCALED_DELTA:
         # Subtract the keep-scaled row sum before applying the reciprocal.
         # This preserves the D80 saved-state rounding on CoreX.
         return p * ((dp - delta[:, None] * (1.0 - threshold)) * drop_scale)
@@ -236,8 +242,13 @@ def _corex_flash_bwd_dq(
     if WRITE_DELTA:
         tl.store(DELTA + head * total_q + q0 + m, delta, m < sq)
     lse = tl.load(LSE + lbase + m * LT, m < sq, float("inf"))
+    # For D80/D96 dropout the short kernel uses the precombined scale
+    # and a single FP32 accumulator. The split kernels round partials.
+    SPLIT_DROPOUT: tl.constexpr = (DROPOUT and WRITE_DELTA) and LSE_SCALE == -1.0
     ROUND_PARTIAL: tl.constexpr = (
-        DIM == 128 or DIM == 80 or (DIM == 96 and DROPOUT and LSE_SCALE == -1.0)
+        DIM == 128
+        or (DIM == 80 and not DROPOUT)
+        or (SPLIT_DROPOUT and (DIM == 80 or DIM == 96))
     ) and not FULL_PRECISION
     dq = tl.full((BM, BD), 0, tl.float32)
     dq_partial = tl.full((BM, BD), 0, tl.float32)
@@ -268,7 +279,7 @@ def _corex_flash_bwd_dq(
             WL,
             WR,
             TOP_LEFT_CAUSAL,
-            DIM == 128 or (DROPOUT and (DIM == 80 or DIM == 96) and LSE_SCALE == -1.0),
+            DIM == 128 or (SPLIT_DROPOUT and (DIM == 80 or DIM == 96)),
         )
         dp = tl.dot(do, tl.trans(v))
         # A zero probability does not suppress a NaN in those lanes.
@@ -278,7 +289,9 @@ def _corex_flash_bwd_dq(
             dp *= _corex_flash_dropout(
                 RNG, RNG_OFFSET, batch, head, m, kn, sk, HQ, threshold, 1.0, DIM == 128
             )
-        ds = _corex_flash_ds(p, dp, delta, threshold, drop_scale, DIM, DROPOUT)
+        ds = _corex_flash_ds(
+            p, dp, delta, threshold, drop_scale, SPLIT_DROPOUT and DIM == 80, DROPOUT
+        )
         ds_valid = (m[:, None] < sq) & (kn[None, :] < sk)
         ds = tl.where(ds_valid, ds, 0.0)
         if ROUND_PARTIAL:
@@ -392,6 +405,7 @@ def _corex_flash_bwd_dkv(
     # Native stores each query head's contribution in the input dtype before
     # reducing the GQA group. Keep that rounding boundary, with a fixed-order
     # FP32 group reduction and no expanded KV workspace or atomics.
+    SPLIT_DROPOUT: tl.constexpr = (DROPOUT and not COMPUTE_DELTA) and LSE_SCALE == -1.0
     GROUPS: tl.constexpr = HQ // HK
     for group in range(GROUPS):
         head = head_k * (HQ // HK) + group
@@ -432,8 +446,7 @@ def _corex_flash_bwd_dkv(
                 WL,
                 WR,
                 TOP_LEFT_CAUSAL,
-                DIM == 128
-                or (DROPOUT and (DIM == 80 or DIM == 96) and LSE_SCALE == -1.0),
+                DIM == 128 or (SPLIT_DROPOUT and (DIM == 80 or DIM == 96)),
             )
             dp = tl.dot(do, tl.trans(v))
             dp_valid = (qm[:, None] < sq) & (n[None, :] < sk)
@@ -455,7 +468,15 @@ def _corex_flash_bwd_dkv(
                 )
                 dp *= keep
                 p_drop = (p * keep) * drop_scale
-            ds = _corex_flash_ds(p, dp, delta, threshold, drop_scale, DIM, DROPOUT)
+            ds = _corex_flash_ds(
+                p,
+                dp,
+                delta,
+                threshold,
+                drop_scale,
+                SPLIT_DROPOUT and DIM == 80,
+                DROPOUT,
+            )
             ds_valid = (qm[:, None] < sq) & (n[None, :] < sk)
             ds = tl.where(ds_valid, ds, 0.0)
             if FULL_PRECISION:
@@ -768,7 +789,7 @@ def flash_attention_backward(
         lb, lh, lt = logsumexp.stride() if logsumexp.ndim == 3 else (0, 0, 0)
     if logsumexp.dtype != torch.float32 or tuple(logsumexp.shape) != expected_lse:
         raise ValueError(f"logsumexp must be float32 with shape {expected_lse}")
-    legacy = not torch.__version__.startswith("2.13.")
+    legacy = torch.__version__.startswith("2.7.")
     # The legacy dense and uniform packed kernels ignore local windows
     # when causal or dropout is active. Unpadded local uses the math mask.
     if (
@@ -791,8 +812,8 @@ def flash_attention_backward(
     if wr >= max_k:
         wr = -1
     scale = dim**-0.5 if scale is None else scale
-    # CoreX 5 saves -log2(sum(exp(score))) even for the dimensions that
-    # used natural logs on the 2.7.1 build.
+    # CoreX 4.5 and 5 save negative log2 LSE even for the dimensions
+    # that used natural logs on the Torch 2.7 build.
     lse_scale = (
         -math.log2(math.e) if legacy and dim in (32, 96, 160, 192, 256) else -1.0
     )
