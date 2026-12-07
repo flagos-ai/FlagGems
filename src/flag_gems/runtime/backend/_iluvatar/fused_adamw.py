@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.ops._fused_adamw_ import _adamw_update
+from flag_gems.utils import libentry
 
 _TL_DTYPES = {
     torch.float16: tl.float16,
@@ -25,6 +28,7 @@ _TL_DTYPES = {
 }
 
 
+@libentry()
 @triton.jit(
     do_not_specialize=[
         "count",
@@ -106,6 +110,17 @@ def _small_list_kernel(
     )
 
 
+@functools.lru_cache(maxsize=1)
+def _stage_table(stream, addresses, sizes):
+    # The caller rereads all pointers and sizes after validating the lists.
+    # Reuse only an identical table on the same device stream, so the upload
+    # precedes every reader. The entry holds no user tensors or scalar values.
+    host = torch.tensor(
+        addresses + (sizes,), dtype=torch.int64, device="cpu", pin_memory=True
+    )
+    return host.to(stream.device, non_blocking=True)
+
+
 def launch_small_list(
     addresses,
     sizes,
@@ -118,12 +133,7 @@ def launch_small_list(
     grad_scale,
     found_inf,
 ):
-    # Copy only addresses and sizes. PyTorch tracks the pinned allocation until
-    # the asynchronous upload completes. Never retain addresses across calls.
-    host = torch.tensor(
-        addresses + (sizes,), dtype=torch.int64, device="cpu", pin_memory=True
-    )
-    table = host.to(device, non_blocking=True)
+    table = _stage_table(torch.cuda.current_stream(device), addresses, tuple(sizes))
     count = len(sizes)
     block = triton.next_power_of_2(max(sizes))
     _small_list_kernel[(count,)](
