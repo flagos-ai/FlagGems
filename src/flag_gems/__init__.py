@@ -2695,7 +2695,6 @@ _FULL_CONFIG = (
     ("threshold_backward", threshold_backward),
     ("tile", tile),
     ("to_dense_backward", to_dense_backward, None, ["CompositeImplicitAutograd"]),
-    ("to_sparse_backward", to_sparse_backward, None, ["CompositeImplicitAutograd"]),
     ("topk", topk),
     ("trace", trace),
     ("trace_backward", trace_backward),
