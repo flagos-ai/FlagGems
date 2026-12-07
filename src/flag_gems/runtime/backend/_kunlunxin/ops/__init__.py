@@ -246,6 +246,15 @@ from ._upsample_nearest_exact3d import _upsample_nearest_exact3d
 from ._upsample_nearest_exact3d_backward import (  # noqa: F401
     _upsample_nearest_exact3d_backward,
 )
+from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
+    _validate_sparse_bsc_tensor_args,
+)
+from ._validate_sparse_compressed_tensor_args import (  # noqa: F401
+    _validate_sparse_compressed_tensor_args,
+)
+from ._validate_sparse_csc_tensor_args import (  # noqa: F401
+    _validate_sparse_csc_tensor_args,
+)
 from ._weight_norm_differentiable_backward import (  # noqa: F401
     weight_norm_differentiable_backward,
 )
@@ -337,6 +346,7 @@ from .batch_norm import batch_norm, batch_norm_backward
 from .batch_norm_backward_elemt import batch_norm_backward_elemt  # noqa: F401
 from .batch_norm_backward_reduce import batch_norm_backward_reduce  # noqa: F401
 from .batch_norm_no_update import batch_norm_no_update
+from .batch_norm_update_stats import batch_norm_update_stats
 from .bernoulli import bernoulli
 from .bernoulli_ import bernoulli_
 from .binary_cross_entropy import binary_cross_entropy, binary_cross_entropy_out
@@ -419,6 +429,8 @@ from .conv_transpose2d import conv_transpose2d
 from .conv_transpose3d import conv_transpose3d
 from .convert_indices_from_csr_to_coo import (  # noqa: F401
     _convert_indices_from_csr_to_coo,
+)
+from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
 from .copy import copy, copy_
@@ -712,6 +724,7 @@ from .lstm import lstm
 from .lstm_cell import lstm_cell
 from .lt import less_, less_scalar_, lt, lt_, lt_scalar, lt_scalar_
 from .lu_unpack import lu_unpack, lu_unpack_out
+from .make_dual_copy import _make_dual_copy_out  # noqa: F401
 from .margin_ranking_loss import margin_ranking_loss
 from .masked_fill import masked_fill, masked_fill_
 from .masked_scatter import masked_scatter, masked_scatter_
@@ -1146,6 +1159,37 @@ def _patch_upsample_lanczos2d_aa_ops_module():
 
 _patch_upsample_lanczos2d_aa_ops_module()
 
+_lu_unpack_ops_patched = False
+
+
+def _patch_lu_unpack_ops_module():
+    """Route ``flag_gems.ops.lu_unpack.lu_unpack_backward`` to the vendor kernel.
+
+    ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.<name>``, but the
+    master ``tests/test_lu_unpack.py`` imports the standalone backward directly
+    (``from flag_gems.ops.lu_unpack import lu_unpack_backward``), so without
+    this explicit patch the direct-entry test would keep exercising the generic
+    kernel, which produces wrong values on XPU.  The vendor function is the same
+    candidate-backed implementation the autograd path uses.  Same rationale as
+    ``_patch_upsample_lanczos2d_aa_ops_module``; the assignment is process-global
+    and idempotent, and ``flag_gems.ops`` is fully imported before the vendor
+    registrar runs.
+    """
+    global _lu_unpack_ops_patched
+    if _lu_unpack_ops_patched:
+        return
+    _lu_unpack_ops_patched = True
+
+    import importlib
+
+    from .lu_unpack import lu_unpack_backward as _vendor_lu_unpack_backward
+
+    _generic_lu_unpack = importlib.import_module("flag_gems.ops.lu_unpack")
+    _generic_lu_unpack.lu_unpack_backward = _vendor_lu_unpack_backward
+
+
+_patch_lu_unpack_ops_module()
+
 # Importing from the submodule above rebinds this name to the module; rebind
 # the function so the vendor override is registered.
 special_scaled_modified_bessel_k0 = _scaled_bessel_k0_fn
@@ -1344,6 +1388,9 @@ __all__ = [
     "_upsample_nearest_exact3d",
     "_upsample_nearest_exact3d_backward",
     "_upsample_nearest_exact3d_backward_grad_input",
+    "_validate_sparse_bsc_tensor_args",
+    "_validate_sparse_compressed_tensor_args",
+    "_validate_sparse_csc_tensor_args",
     "_weight_norm",
     "_wrapped_linear_prepack",
     "_wrapped_quantized_linear_prepacked",
@@ -1435,6 +1482,7 @@ __all__ = [
     "batch_norm",
     "batch_norm_backward",
     "batch_norm_no_update",
+    "batch_norm_update_stats",
     "bernoulli",
     "bernoulli_",
     "binary_cross_entropy",
