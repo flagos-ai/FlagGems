@@ -26,8 +26,9 @@ Prepared external INT8/FP8 diagnostic JSON files are also accepted; their
 classification must identify synthetic routing.
 
 Without --shape_file, use the existing core_shapes.yaml geometries with
-synthetic balanced expert routing and unit weights. These default cases are
-not captured model calls and do not establish invocation-weighted performance.
+synthetic balanced expert routing and unit weights. Hygon reuses the two built-in
+gate/up and down geometries supported by LightOp. These default cases are not
+captured model calls and do not establish invocation-weighted performance.
 
 Both routes receive A, As, B, Bs, preallocated BF16 C, m_indices and m_rows.
 The mctlass adapter builds segment offsets and identity weight indices on the
@@ -141,7 +142,7 @@ class HygonLightOpReference:
 
 class GroupedGEMMW8A8Benchmark(base.Benchmark):
     @staticmethod
-    def _default_dataset(shapes):
+    def _default_dataset(shapes, source="benchmark/core_shapes.yaml"):
         rows = []
         for index, (m, n, k, g) in enumerate(shapes, 1):
             lengths = [m // g + (expert < m % g) for expert in range(g)]
@@ -162,7 +163,7 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
                     "stage": "gate_up" if n < k else "down",
                     "source_shape": [m, n, k, g],
                     "source_count": 1,
-                    "source_sources": ["benchmark/core_shapes.yaml"],
+                    "source_sources": [source],
                     "routing_seed": None,
                     "scenario": "synthetic_core",
                 }
@@ -182,13 +183,16 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
         # YAML; only JSON exports may be parsed with json.loads.
         is_yaml = path.suffix.lower() in (".yaml", ".yml")
         if path.resolve() == default.resolve() or is_yaml:
-            if flag_gems.vendor_name == "hygon":
-                pytest.skip(
-                    "Hygon LightOp requires the prepared INT8 replay: "
-                    "pass --shape_file PATH."
+            if flag_gems.vendor_name == "hygon" and path.resolve() == default.resolve():
+                self.dataset = self._default_dataset(
+                    GroupedGemmBenchmark.DEFAULT_SHAPES,
+                    source="benchmark/test_grouped_gemm_w8a8.py",
                 )
-            super().set_shapes(str(path))
-            self.dataset = self._default_dataset(self.shapes)
+            else:
+                super().set_shapes(str(path))
+                self.dataset = self._default_dataset(self.shapes)
+            if flag_gems.vendor_name == "hygon":
+                self.dataset["input_dtype"] = "int8"
         else:
             self.dataset = json.loads(path.read_text())
         self.shapes = self.dataset["shapes"]
