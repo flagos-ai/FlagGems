@@ -91,6 +91,12 @@ medium = (64, 64, 64, None)
 large = (128, 128, 64, 8)
 check((3, 7, 5), small, "implicit")
 for shape, tile in [
+    ((32, 256, 256), small),
+    ((64, 1024, 1024), medium),
+    ((256, 2048, 2048), large),
+]:
+    check(shape, tile, "implicit")
+for shape, tile in [
     ((3, 7, 5), small),
     ((32, 256, 256), small),
     ((64, 128, 64), medium),

@@ -72,11 +72,12 @@ jobs:
           test "$(git rev-parse HEAD)" = "$OPERATOR_SHA"
           sha256sum src/flag_gems/ops/int_mm.py
           ixsmi
-          unset UV_INDEX
-          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+          unset UV_INDEX UV_DEFAULT_INDEX UV_INDEX_URL
+          wheel=https://resource.flagos.net/repository/flagos-pypi-daily/packages/flagtree-iluvatar/0.7.1.dev20261125/flagtree_iluvatar-0.7.1.dev20261125-cp312-cp312-linux_x86_64.whl
+          digest=14b70bf93d21a13315d0cefd74594ae5a566ab46fa9b3b00287f7643eb35e714
           uv pip install --python /flagos/bin/python3 --no-deps --target ../ix-tree \
-            --index-url https://resource.flagos.net/repository/flagos-pypi-daily/simple \
-            flagtree-iluvatar==0.7.1.dev20261125
+            "$wheel#sha256=$digest"
+          export UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
           uv pip install --python /flagos/bin/python3 ../optest
           uv pip install --python /flagos/bin/python3 --editable '.[test]'
           echo "PYTHONPATH=$GITHUB_WORKSPACE/operator-source/src:$GITHUB_WORKSPACE/ix-tree" >> "$GITHUB_ENV"
