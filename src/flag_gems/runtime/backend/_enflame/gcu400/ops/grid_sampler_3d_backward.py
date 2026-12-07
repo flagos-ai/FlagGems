@@ -9,6 +9,8 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+_TARGET_PROGRAMS = 96
+
 
 @triton.jit
 def compute_source_index(
@@ -171,8 +173,14 @@ def grid_sampler_3d_backward_kernel(
     need_grad_input: tl.constexpr,
     need_grad_grid: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    N_CG,
 ):
     pid = tl.program_id(0)
+    # Channel split across grid.y; each program owns one contiguous channel shard.
+    pid_c = tl.program_id(1)
+    c_per = (C + N_CG - 1) // N_CG
+    c_start = pid_c * c_per
+    c_end = tl.minimum(c_start + c_per, C)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < num_elements
 
@@ -348,7 +356,7 @@ def grid_sampler_3d_backward_kernel(
 
         # Loop over channels for grad_input scatter
         if need_grad_input:
-            for c in range(C):
+            for c in range(c_start, c_end):
                 go_off = n * go_sN + c * go_sC + od * go_sD + oh * go_sH + ow * go_sW
                 g_out = tl.load(grad_output_ptr + go_off, mask=mask, other=0.0).to(
                     tl.float32
@@ -424,7 +432,7 @@ def grid_sampler_3d_backward_kernel(
 
         # Separate loop for grad_grid accumulation
         if need_grad_grid:
-            for c in range(C):
+            for c in range(c_start, c_end):
                 go_off = n * go_sN + c * go_sC + od * go_sD + oh * go_sH + ow * go_sW
                 g_out = tl.load(grad_output_ptr + go_off, mask=mask, other=0.0).to(
                     tl.float32
@@ -542,9 +550,9 @@ def grid_sampler_3d_backward_kernel(
             final_gx = grad_gx_acc * gx_mult * px_mult
             final_gy = grad_gy_acc * gy_mult * py_mult
             final_gz = grad_gz_acc * gz_mult * pz_mult
-            tl.store(grad_grid_ptr + gg_base, final_gx, mask=mask)
-            tl.store(grad_grid_ptr + gg_base + 1, final_gy, mask=mask)
-            tl.store(grad_grid_ptr + gg_base + 2, final_gz, mask=mask)
+            tl.atomic_add(grad_grid_ptr + gg_base, final_gx, mask=mask)
+            tl.atomic_add(grad_grid_ptr + gg_base + 1, final_gy, mask=mask)
+            tl.atomic_add(grad_grid_ptr + gg_base + 2, final_gz, mask=mask)
 
     elif interpolation_mode == 1:  # nearest
         # Nearest neighbor: round to nearest index
@@ -569,7 +577,7 @@ def grid_sampler_3d_backward_kernel(
             ix_safe = tl.maximum(tl.minimum(ix_nearest, iW - 1), 0)
             iy_safe = tl.maximum(tl.minimum(iy_nearest, iH - 1), 0)
             iz_safe = tl.maximum(tl.minimum(iz_nearest, iD - 1), 0)
-            for c in range(C):
+            for c in range(c_start, c_end):
                 go_off = n * go_sN + c * go_sC + od * go_sD + oh * go_sH + ow * go_sW
                 g_out = tl.load(grad_output_ptr + go_off, mask=mask, other=0.0).to(
                     tl.float32
@@ -651,14 +659,7 @@ def grid_sampler_3d_backward(
             (N, C, iD, iH, iW), dtype=torch.float32, device=input.device
         )
 
-    if need_grad_grid:
-        grad_grid = torch.empty(
-            (N, oD, oH, oW, 3), dtype=torch.float32, device=grid.device
-        )
-    else:
-        grad_grid = torch.zeros(
-            (N, oD, oH, oW, 3), dtype=torch.float32, device=grid.device
-        )
+    grad_grid = torch.zeros((N, oD, oH, oW, 3), dtype=torch.float32, device=grid.device)
 
     num_elements = N * oD * oH * oW
 
@@ -671,8 +672,10 @@ def grid_sampler_3d_backward(
     grid_f32 = grid.float()
 
     # Use fixed BLOCK_SIZE to avoid autotune pollution of output buffers
-    BLOCK_SIZE = 256
-    grid_launch = (triton.cdiv(num_elements, BLOCK_SIZE),)
+    BLOCK_SIZE = 8 if num_elements <= 128 else 256
+    n_blocks = triton.cdiv(num_elements, BLOCK_SIZE)
+    n_cg = min(C, 255, max(1, triton.cdiv(_TARGET_PROGRAMS, n_blocks)))
+    grid_launch = (n_blocks, n_cg)
 
     grid_sampler_3d_backward_kernel[grid_launch](
         grad_output_f32,
@@ -724,6 +727,8 @@ def grid_sampler_3d_backward(
         need_grad_input=need_grad_input,
         need_grad_grid=need_grad_grid,
         BLOCK_SIZE=BLOCK_SIZE,
+        N_CG=n_cg,
+        num_warps=4,
     )
 
     return grad_input.to(input.dtype), grad_grid.to(grid.dtype)
