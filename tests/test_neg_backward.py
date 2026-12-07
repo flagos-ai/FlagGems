@@ -435,3 +435,53 @@ def test_backward_has_gradient_with_respect_to_incoming_gradient(dtype):
     second = torch.autograd.grad(first, incoming, torch.ones_like(first))[0]
     utils.gems_assert_equal(first, utils.to_reference(torch.neg(incoming)))
     utils.gems_assert_equal(second, utils.to_reference(-torch.ones_like(incoming)))
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("backend", ["eager", "aot_eager", "inductor"])
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_neg_under_torch_compile(backend, requires_grad):
+    """``neg`` registered on Autograd<Backend> must not read FakeTensor/FunctionalTensor data_ptr()."""
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["neg", "neg_"])
+        torch._dynamo.reset()
+        inp = torch.randn(
+            (2, 8, 16),
+            device=flag_gems.device,
+            dtype=torch.bfloat16,
+            requires_grad=requires_grad,
+        )
+
+        def fn(x):
+            return torch.neg(x) * 2.0
+
+        compiled = torch.compile(fn, backend=backend, dynamic=False, fullgraph=True)
+        actual = compiled(inp)
+        expected = (-inp.detach()) * 2.0
+        utils.gems_assert_equal(actual.detach(), utils.to_reference(expected))
+
+        if requires_grad:
+            actual.sum().backward()
+            utils.gems_assert_equal(
+                inp.grad, utils.to_reference(torch.full_like(inp, -2.0))
+            )
+    finally:
+        torch._dynamo.reset()
+        lib._destroy()
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+def test_neg_meta_tensor():
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["neg", "neg_"])
+        inp = torch.empty((4, 8), device="meta", dtype=torch.float32)
+        out = torch.neg(inp)
+        assert out.is_meta
+        assert out.shape == inp.shape
+        assert out.dtype == inp.dtype
+    finally:
+        lib._destroy()

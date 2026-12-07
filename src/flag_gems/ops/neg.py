@@ -20,8 +20,42 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as flag_gems_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+
+try:
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor as _FunctionalTensor,
+    )
+except ImportError:
+    _FunctionalTensor = ()
+
+_AUTOGRAD_DISPATCH_KEY = getattr(
+    torch._C.DispatchKey, f"Autograd{flag_gems_device.dispatch_key}", None
+)
+_EXCLUDE_AUTOGRAD_BACKEND = (
+    torch._C.DispatchKeySet(_AUTOGRAD_DISPATCH_KEY)
+    if _AUTOGRAD_DISPATCH_KEY is not None
+    else None
+)
+
+
+def _is_fake_or_tracing(inp: torch.Tensor) -> bool:
+    """Whether ``inp`` is a metadata-only or tracing tensor with no data pointer."""
+    return (
+        inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or isinstance(inp, _FunctionalTensor)
+        or torch._is_functional_tensor(inp)
+    )
+
+
+def _aten_neg_fallback(inp: torch.Tensor) -> torch.Tensor:
+    if _EXCLUDE_AUTOGRAD_BACKEND is not None:
+        with torch._C._ExcludeDispatchKeyGuard(_EXCLUDE_AUTOGRAD_BACKEND):
+            return torch.ops.aten.neg.default(inp)
+    return torch.empty_like(inp)
 
 
 @triton.jit
@@ -151,17 +185,24 @@ def neg(A):
     logger.debug("GEMS NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
+    if _is_fake_or_tracing(A):
+        return _aten_neg_fallback(A)
     return neg_func(A)
 
 
 def neg_(A):
     logger.debug("GEMS NEG_")
+    if _is_fake_or_tracing(A):
+        return A
     return neg_func(A, out0=A)
 
 
 class NegFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
+        if _is_fake_or_tracing(A):
+            ctx.backward_plan = None
+            return _aten_neg_fallback(A)
         ctx.backward_plan = _make_negative_backward(A)
         return neg_func(A)
 
@@ -169,4 +210,6 @@ class NegFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
+        if _is_fake_or_tracing(grad_output) or ctx.backward_plan is None:
+            return _aten_neg_fallback(grad_output)
         return ctx.backward_plan(grad_output)
