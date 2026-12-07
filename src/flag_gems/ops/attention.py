@@ -1,5 +1,4 @@
 import logging
-import math
 from functools import partial
 
 import torch
@@ -31,7 +30,7 @@ def _attn_fwd_inner(
     stride_v_seqlen,
     stride_attn_mask_kv_seqlen,  #
     start_m,
-    qk_scale,  #
+    qk_scale: tl.constexpr,  #
     q_load_mask,
     BLOCK_M: tl.constexpr,
     HEAD_DIM: tl.constexpr,
@@ -46,9 +45,9 @@ def _attn_fwd_inner(
 ):
     # range of values handled by this stage
     if STAGE == 1:
-        lo, hi = 0, start_m * BLOCK_M
+        lo, hi = 0, min(start_m * BLOCK_M, KV_CTX)
     elif STAGE == 2:
-        lo, hi = start_m * BLOCK_M, (start_m + 1) * BLOCK_M
+        lo, hi = min(start_m * BLOCK_M, KV_CTX), min((start_m + 1) * BLOCK_M, KV_CTX)
     # causal = False
     else:
         lo, hi = 0, KV_CTX
@@ -62,8 +61,11 @@ def _attn_fwd_inner(
 
     # loop over key, value and update accumulator
     for start_n in range(lo, hi, BLOCK_N):
-        kv_load_mask = (start_n + offs_n) < KV_CTX
-        # start_n = tl.multiple_of(start_n, BLOCK_N)
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+        if KV_CTX % BLOCK_N == 0:
+            kv_load_mask = tl.full((BLOCK_N,), True, tl.int1)
+        else:
+            kv_load_mask = (start_n + offs_n) < KV_CTX
         # -- compute qk ----
         key = tl.load(K_block_ptr, mask=kv_load_mask[None, :], other=0.0)
         if PRE_LOAD_V:
@@ -81,38 +83,46 @@ def _attn_fwd_inner(
                 other=0.0,
             )
 
-        if STAGE == 2:
-            mask = offs_m[:, None] >= (start_n + offs_n[None, :])
-
-            if HAS_ATTN_MASK:
-                qk = qk * qk_scale + attn_mask
-                qk *= LOG2E
-                qk = qk + tl.where(mask, 0, -1.0e6)
-            else:
-                qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
-
+        if not HAS_ATTN_MASK and qk_scale > 0:
+            if STAGE == 2:
+                mask = offs_m[:, None] >= (start_n + offs_n[None, :])
+                qk = tl.where(mask, qk, -float("inf"))
+            # Reduce unscaled scores so exponentiation can use one FMA per
+            # element, instead of scaling the whole matrix before its maximum.
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk -= m_ij[:, None]
+            scaled_max = m_ij * (qk_scale * LOG2E)
+            p = tl.math.exp2(qk * (qk_scale * LOG2E) - scaled_max[:, None])
+            alpha = tl.math.exp2((m_i - m_ij) * (qk_scale * LOG2E))
         else:
-            qk *= qk_scale * LOG2E
-            if HAS_ATTN_MASK:
-                qk = qk + attn_mask
-            m_ij = tl.maximum(m_i, tl.max(qk, 1))
-            qk = qk - m_ij[:, None]
+            if STAGE == 2:
+                mask = offs_m[:, None] >= (start_n + offs_n[None, :])
 
-        p = tl.math.exp2(qk)
+                if HAS_ATTN_MASK:
+                    qk = qk * qk_scale + attn_mask
+                    qk *= LOG2E
+                    qk = qk + tl.where(mask, 0, -1.0e6)
+                else:
+                    qk = qk * qk_scale * LOG2E + tl.where(mask, 0, -1.0e6)
+
+                m_ij = tl.maximum(m_i, tl.max(qk, 1))
+                qk -= m_ij[:, None]
+            else:
+                qk *= qk_scale * LOG2E
+                if HAS_ATTN_MASK:
+                    qk = qk + attn_mask
+                m_ij = tl.maximum(m_i, tl.max(qk, 1))
+                qk = qk - m_ij[:, None]
+
+            p = tl.math.exp2(qk)
+            alpha = tl.math.exp2(m_i - m_ij)
         l_ij = tl.sum(p, 1)
-        # -- update m_i and l_i
-        alpha = tl.math.exp2(m_i - m_ij)
         l_i = l_i * alpha + l_ij
         # -- update output accumulator --
         acc = acc * alpha[:, None]
         # update acc
         if not PRE_LOAD_V:
             value = tl.load(V_block_ptr, mask=kv_load_mask[:, None], other=0.0)
-        if fp8_v:
-            p = p.to(tl.float8e5)
-        else:
+        if not fp8_v and query.dtype != value.dtype:
             p = p.to(query.dtype)
         p = p.to(value.dtype)
         acc = tl.dot(p, value, acc, allow_tf32=False)
@@ -128,8 +138,7 @@ def _attn_fwd_inner(
     return acc, l_i, m_i
 
 
-# NOTE: we assert BLOCK_N <= HEAD_DIM in _attn_fwd, so for small head_dim,
-# we need to generate more configs.
+# Small KV tiles remain useful when tuning small head dimensions.
 configs = runtime.get_tuned_config("attention")
 SMALL_HEAD_DIM_CONFIGS = [
     triton.Config(
@@ -143,10 +152,44 @@ SMALL_HEAD_DIM_CONFIGS = [
 configs += SMALL_HEAD_DIM_CONFIGS
 
 
+# Extend the CUDA tuning space without changing other backends.
+if runtime.device.vendor_name == "nvidia":
+    # The KV tile is independent of the head dimension. In particular, small
+    # heads can still amortize softmax and loop overhead over 64 or 128 keys.
+    configs = [
+        triton.Config(
+            {
+                "BLOCK_M": bm,
+                "BLOCK_N": bn,
+                "PRE_LOAD_V": preload,
+                "SCHEDULE_MODE": schedule,
+            },
+            num_stages=stages,
+            num_warps=warps,
+        )
+        for bm, bn, warps, stages, preload, schedule in (
+            (128, 32, 4, 3, True, 2),
+            (128, 32, 4, 2, False, 2),
+            (128, 64, 4, 2, False, 1),
+            (128, 64, 8, 3, True, 1),
+            (128, 128, 8, 2, False, 1),
+            (128, 32, 4, 3, True, 0),
+            (128, 64, 4, 2, False, 0),
+            (64, 32, 4, 2, False, 0),
+            (64, 64, 4, 2, False, 0),
+            (64, 64, 4, 3, False, 0),
+        )
+    ]
+
+
 @libentry()
 @libtuner(
-    configs=list(filter(partial(keep, must_keep=SMALL_HEAD_DIM_CONFIGS), configs)),
-    key=["KV_CTX", "HEAD_DIM"],
+    configs=(
+        configs
+        if runtime.device.vendor_name == "nvidia"
+        else list(filter(partial(keep, must_keep=SMALL_HEAD_DIM_CONFIGS), configs))
+    ),
+    key=["Z", "q_head_num", "Q_CTX", "KV_CTX", "HEAD_DIM", "STAGE", "HAS_ATTN_MASK"],
 )
 @triton.jit
 def _attn_fwd(
@@ -154,7 +197,7 @@ def _attn_fwd(
     K,
     V,
     attn_mask,
-    sm_scale,
+    sm_scale: tl.constexpr,
     M,
     Out,  #
     stride_q_batch,
@@ -177,22 +220,30 @@ def _attn_fwd(
     stride_o_head,
     stride_o_seqlen,
     stride_o_headsize,
-    Z,
-    q_head_num,
+    Z: tl.constexpr,
+    q_head_num: tl.constexpr,
     kv_head_num,
     GROUP_HEAD: tl.constexpr,
-    Q_CTX,
-    KV_CTX,
+    Q_CTX: tl.constexpr,
+    KV_CTX: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     STAGE: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
+    SCHEDULE_MODE: tl.constexpr = 0,
 ):
-    tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
     off_hz = tl.program_id(1)
+    if STAGE == 3 and SCHEDULE_MODE == 1:
+        start_m = tl.cdiv(Q_CTX, BLOCK_M) - 1 - start_m
+    elif STAGE == 3 and SCHEDULE_MODE == 2:
+        # Dispatch expensive causal tiles first, across batch/head instances.
+        num_q_tiles = tl.cdiv(Q_CTX, BLOCK_M)
+        linear_id = start_m + off_hz * num_q_tiles
+        start_m = num_q_tiles - 1 - linear_id // (Z * q_head_num)
+        off_hz = linear_id % (Z * q_head_num)
     batch_id = off_hz // q_head_num
     head_id = off_hz % q_head_num
     kv_head_id = head_id // GROUP_HEAD
@@ -211,7 +262,10 @@ def _attn_fwd(
 
     # initialize offsets
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    q_load_mask = offs_m < Q_CTX
+    if Q_CTX % BLOCK_M == 0:
+        q_load_mask = tl.full((BLOCK_M,), True, tl.int1)
+    else:
+        q_load_mask = offs_m < Q_CTX
     offs_n = tl.arange(0, BLOCK_N)
 
     Q_block_ptr = (
@@ -321,6 +375,9 @@ def _attn_fwd(
             HAS_ATTN_MASK,
             PRE_LOAD_V,
         )
+    # Preserve the base-2 LSE consumed by backward.
+    if not HAS_ATTN_MASK and sm_scale > 0:
+        m_i *= sm_scale * 1.44269504
     # epilogue
     m_i += tl.math.log2(l_i)
     acc = acc / l_i[:, None]
@@ -362,7 +419,7 @@ def _attn_bwd_dkdv(
     Q,
     key,
     value,
-    sm_scale,  #
+    sm_scale: tl.constexpr,  #
     DO,  #
     M,
     D,  #
@@ -370,8 +427,8 @@ def _attn_bwd_dkdv(
     stride_tok,
     stride_d,  #
     H,
-    Q_CTX,
-    KV_CTX,
+    Q_CTX: tl.constexpr,
+    KV_CTX: tl.constexpr,
     BLOCK_M1: tl.constexpr,  #
     BLOCK_N1: tl.constexpr,  #
     BLOCK_DMODEL: tl.constexpr,  #
@@ -384,7 +441,10 @@ def _attn_bwd_dkdv(
     # BLOCK_M1: 32
     # BLOCK_N1: 128
     offs_n = start_n + tl.arange(0, BLOCK_N1)
-    offs_n_mask = offs_n < KV_CTX  # (BLOCK_N1, )
+    if KV_CTX % BLOCK_N1 == 0:
+        offs_n_mask = tl.full((BLOCK_N1,), True, tl.int1)
+    else:
+        offs_n_mask = offs_n < KV_CTX
 
     offs_k = tl.arange(0, BLOCK_DMODEL)  # (BLOCK_DMODEL, )
 
@@ -393,8 +453,11 @@ def _attn_bwd_dkdv(
     curr_m = start_m
     step_m = BLOCK_M1
     for blk_idx in range(num_steps):
-        offs_m = curr_m + tl.arange(0, BLOCK_M1)  # (BLOCK_M1, )
-        offs_m_mask = offs_m < Q_CTX  # (BLOCK_M1, )
+        offs_m = curr_m + tl.arange(0, BLOCK_M1)
+        if Q_CTX % BLOCK_M1 == 0:
+            offs_m_mask = tl.full((BLOCK_M1,), True, tl.int1)
+        else:
+            offs_m_mask = offs_m < Q_CTX
 
         qT_ptrs = (
             Q + offs_m[None, :] * stride_tok + offs_k[:, None] * stride_d
@@ -414,22 +477,19 @@ def _attn_bwd_dkdv(
         qkT = tl.dot(key, qT)  # (BLOCK_N1, BLOCK_M1)
         m = tl.broadcast_to(m[None, :], (BLOCK_N1, BLOCK_M1))  # (BLOCK_N1, BLOCK_M1)
         m = tl.where(offs_n_mask[:, None], m, float("inf"))  # (BLOCK_N1, BLOCK_M1)
-        pT = tl.math.exp2(qkT - m)
+        pT = tl.math.exp2(qkT * (sm_scale * 1.4426950408889634) - m)
         # pT = tl.math.exp2(qkT - m[None, :])
 
-        mask = (offs_m < Q_CTX)[None, :] & (offs_n < KV_CTX)[
-            :, None
-        ]  # (BLOCK_N1, BLOCK_M1)
+        mask = offs_m_mask[None, :] & offs_n_mask[:, None]
         # Autoregressive masking.
         if MASK:
             mask &= offs_m[None, :] >= offs_n[:, None]
         pT = tl.where(mask, pT, 0.0)  # (BLOCK_N1, BLOCK_M1)
 
-        do = tl.load(do_ptrs)
-        # do = tl.load(do_ptrs, mask=offs_m_mask[:, None], other=0.0) # (BLOCK_M1, BLOCK_DMODEL)
+        do = tl.load(do_ptrs, mask=offs_m_mask[:, None], other=0.0)
 
         # Compute dV.
-        dv += tl.dot(pT, do.to(tl.float32))  # (BLOCK_N1, BLOCK_DMODEL)
+        dv += tl.dot(pT.to(do.dtype), do)  # (BLOCK_N1, BLOCK_DMODEL)
         # D (= delta) is pre-divided by ds_scale.
         Di = tl.load(D + offs_m, mask=offs_m_mask, other=0.0)  # (BLOCK_M1, )
 
@@ -461,12 +521,13 @@ def _attn_bwd_dq(
     do,
     m,
     D,
+    sm_scale: tl.constexpr,
     # shared by Q/K/V/DO.
     stride_tok,
     stride_d,  #
     H,
-    Q_CTX,  #
-    KV_CTX,  #
+    Q_CTX: tl.constexpr,  #
+    KV_CTX: tl.constexpr,  #
     BLOCK_M2: tl.constexpr,  #
     BLOCK_N2: tl.constexpr,  #
     BLOCK_DMODEL: tl.constexpr,
@@ -477,7 +538,10 @@ def _attn_bwd_dq(
     MASK: tl.constexpr,
 ):
     offs_m = start_m + tl.arange(0, BLOCK_M2)
-    offs_m_mask = offs_m < Q_CTX
+    if Q_CTX % BLOCK_M2 == 0:
+        offs_m_mask = tl.full((BLOCK_M2,), True, tl.int1)
+    else:
+        offs_m_mask = offs_m < Q_CTX
 
     offs_k = tl.arange(0, BLOCK_DMODEL)
     # D (= delta) is pre-divided by ds_scale.
@@ -488,7 +552,10 @@ def _attn_bwd_dq(
     step_n = BLOCK_N2
     for blk_idx in range(num_steps):
         offs_n = curr_n + tl.arange(0, BLOCK_N2)
-        offs_n_mask = offs_n < KV_CTX
+        if KV_CTX % BLOCK_N2 == 0:
+            offs_n_mask = tl.full((BLOCK_N2,), True, tl.int1)
+        else:
+            offs_n_mask = offs_n < KV_CTX
 
         kT_ptrs = K + offs_n[None, :] * stride_tok + offs_k[:, None] * stride_d
         vT_ptrs = V + offs_n[None, :] * stride_tok + offs_k[:, None] * stride_d
@@ -496,8 +563,8 @@ def _attn_bwd_dq(
         kT = tl.load(kT_ptrs, mask=offs_n_mask[None, :], other=0.0)
         vT = tl.load(vT_ptrs, mask=offs_n_mask[None, :], other=0.0)
         qk = tl.dot(query, kT)
-        p = tl.math.exp2(qk - m)
-        mask = (offs_m < Q_CTX)[:, None] & (offs_n < KV_CTX)[None, :]
+        p = tl.math.exp2(qk * (sm_scale * 1.4426950408889634) - m)
+        mask = offs_m_mask[:, None] & offs_n_mask[None, :]
         # Autoregressive masking.
         if MASK:
             # mask = (offs_m[:, None] >= offs_n[None, :])
@@ -509,7 +576,6 @@ def _attn_bwd_dq(
         ds = p * (dp - Di[:, None])
         ds = tl.where(mask, ds, 0.0).to(kT.dtype)
         # Compute dQ.
-        # NOTE: We need to de-scale dq in the end, because kT was pre-scaled.
         dq += tl.dot(ds, tl.trans(kT))
         # Increment pointers.
         curr_n += step_n
@@ -517,19 +583,33 @@ def _attn_bwd_dq(
 
 
 config_backward = runtime.get_tuned_config("attention_bwd")
+if runtime.device.vendor_name == "nvidia":
+    config_backward = [
+        triton.Config(
+            {"BLOCK_M1": m1, "BLOCK_N1": n1, "BLOCK_M2": m2, "BLOCK_N2": n2},
+            num_warps=warps,
+            num_stages=stages,
+        )
+        for m1, n1, m2, n2, warps, stages in (
+            (32, 64, 64, 32, 4, 1),
+            (32, 128, 128, 32, 8, 2),
+            (64, 128, 64, 64, 4, 2),
+            (64, 128, 64, 32, 8, 2),
+        )
+    ]
 
 
 @libentry()
 @libtuner(
     configs=config_backward,
-    key=["KV_CTX", "BLOCK_DMODEL"],
+    key=["Q_CTX", "KV_CTX", "BLOCK_DMODEL", "IS_CAUSAL", "GROUP_HEAD"],
 )
 @triton.jit
 def _attn_bwd(
     Q,
     K,
     V,
-    sm_scale,  #
+    sm_scale: tl.constexpr,  #
     DO,  #
     DQ,
     DK,
@@ -543,9 +623,9 @@ def _attn_bwd(
     stride_d,  #
     kv_stride_z,
     kv_stride_h,  #
-    H,  # query head num
-    Q_CTX,  #
-    KV_CTX,  #
+    H: tl.constexpr,  # query head num
+    Q_CTX: tl.constexpr,  #
+    KV_CTX: tl.constexpr,  #
     kv_head_num,  #
     GROUP_HEAD: tl.constexpr,  #
     BLOCK_M1: tl.constexpr,  #
@@ -554,207 +634,168 @@ def _attn_bwd(
     BLOCK_N2: tl.constexpr,  #
     BLK_SLICE_FACTOR: tl.constexpr,  #
     BLOCK_DMODEL: tl.constexpr,
+    IS_CAUSAL: tl.constexpr,
 ):
-    tl.device_assert(Q_CTX % BLOCK_M1 == 0, "Q_CTX must be a multiple of BLOCK_M1.")
-
-    LN2: tl.constexpr = 0.6931471824645996  # = ln(2)
-
     bhid = tl.program_id(2)
-    off_chz = (bhid * Q_CTX).to(tl.int64)
     batch_id = bhid // H
     q_head_id = bhid % H
     kv_head_id = q_head_id // GROUP_HEAD
-    adj = (stride_h * q_head_id + stride_z * batch_id).to(tl.int64)
-    kv_adj = (kv_stride_h * kv_head_id + kv_stride_z * batch_id).to(tl.int64)
-
-    pid = tl.program_id(0)
-
-    # offset pointers for batch/head
-    Q += adj
+    q_adj = stride_h * q_head_id.to(tl.int64) + stride_z * batch_id.to(tl.int64)
+    kv_adj = kv_stride_h * kv_head_id.to(tl.int64) + kv_stride_z * batch_id.to(tl.int64)
+    grad_kv_adj = bhid.to(tl.int64) * KV_CTX * BLOCK_DMODEL
+    Q += q_adj
     K += kv_adj
     V += kv_adj
-    DO += adj
-    DQ += adj
-    DK += adj
-    DV += adj
-    M += off_chz
-    D += off_chz
-
-    # load scales
-    offs_k = tl.arange(0, BLOCK_DMODEL)
+    DO += q_adj
+    DQ += q_adj
+    DK += grad_kv_adj
+    DV += grad_kv_adj
+    M += bhid.to(tl.int64) * Q_CTX
+    D += bhid.to(tl.int64) * Q_CTX
+    pid = tl.program_id(0)
+    dims = tl.arange(0, BLOCK_DMODEL)
 
     start_n = pid * BLOCK_N1
-    start_m = start_n
-
-    MASK_BLOCK_M1: tl.constexpr = BLOCK_M1 // BLK_SLICE_FACTOR
-    offs_n = start_n + tl.arange(0, BLOCK_N1)
-    offs_n_mask = offs_n < KV_CTX
-
-    dv = tl.zeros([BLOCK_N1, BLOCK_DMODEL], dtype=tl.float32)
-    dk = tl.zeros([BLOCK_N1, BLOCK_DMODEL], dtype=tl.float32)
-
-    # load K and V: they stay in SRAM throughout the inner loop.
-    key = tl.load(
-        K + offs_n[:, None] * stride_tok + offs_k[None, :] * stride_d,
-        mask=offs_n_mask[:, None],
-        other=0.0,
-    )
-    value = tl.load(
-        V + offs_n[:, None] * stride_tok + offs_k[None, :] * stride_d,
-        mask=offs_n_mask[:, None],
-        other=0.0,
-    )
-
-    num_steps = BLOCK_N1 // MASK_BLOCK_M1
-
-    dk, dv = _attn_bwd_dkdv(
-        dk,
-        dv,  #
-        Q,
-        key,
-        value,
-        sm_scale,  #
-        DO,  #
-        M,
-        D,  #
-        stride_tok,
-        stride_d,  #
-        H,
-        Q_CTX,  #
-        KV_CTX,  #
-        MASK_BLOCK_M1,
-        BLOCK_N1,
-        BLOCK_DMODEL,  #
-        start_n,
-        start_m,
-        num_steps,  #
-        MASK=True,  #
-    )
-
-    # Compute dK and dV for non-masked blocks.
-    start_m += num_steps * MASK_BLOCK_M1
-    remaining_m = Q_CTX - start_m
-    num_steps = (remaining_m + BLOCK_M1 - 1) // BLOCK_M1
-
-    if num_steps > 0 and start_m < Q_CTX:
-        dk, dv = _attn_bwd_dkdv(  #
+    if start_n < KV_CTX:
+        offs_n = start_n + tl.arange(0, BLOCK_N1)
+        valid_n = offs_n < KV_CTX
+        key = tl.load(
+            K + offs_n[:, None] * stride_tok + dims[None, :] * stride_d,
+            mask=valid_n[:, None],
+            other=0.0,
+        )
+        value = tl.load(
+            V + offs_n[:, None] * stride_tok + dims[None, :] * stride_d,
+            mask=valid_n[:, None],
+            other=0.0,
+        )
+        dk = tl.zeros((BLOCK_N1, BLOCK_DMODEL), tl.float32)
+        dv = tl.zeros((BLOCK_N1, BLOCK_DMODEL), tl.float32)
+        if IS_CAUSAL:
+            mask_m: tl.constexpr = BLOCK_M1 // BLK_SLICE_FACTOR
+            diag_end = min(start_n + BLOCK_N1, Q_CTX)
+            steps = tl.cdiv(max(diag_end - start_n, 0), mask_m)
+            dk, dv = _attn_bwd_dkdv(
+                dk,
+                dv,
+                Q,
+                key,
+                value,
+                sm_scale,
+                DO,
+                M,
+                D,
+                stride_tok,
+                stride_d,
+                H,
+                Q_CTX,
+                KV_CTX,
+                mask_m,
+                BLOCK_N1,
+                BLOCK_DMODEL,
+                start_n,
+                start_n,
+                steps,
+                MASK=True,
+            )
+            first_m = min(start_n + BLOCK_N1, Q_CTX)
+        else:
+            first_m = 0
+        steps = tl.cdiv(Q_CTX - first_m, BLOCK_M1)
+        dk, dv = _attn_bwd_dkdv(
             dk,
-            dv,  #
+            dv,
             Q,
             key,
             value,
-            sm_scale,  #
-            DO,  #
+            sm_scale,
+            DO,
             M,
-            D,  #
+            D,
             stride_tok,
-            stride_d,  #
+            stride_d,
             H,
-            Q_CTX,  #
-            KV_CTX,  #
+            Q_CTX,
+            KV_CTX,
             BLOCK_M1,
             BLOCK_N1,
-            BLOCK_DMODEL,  #
+            BLOCK_DMODEL,
             start_n,
-            start_m,
-            num_steps,  #
-            MASK=False,  #
+            first_m,
+            steps,
+            MASK=False,
         )
-    # tl.device_print("dv: ", dv)
+        ptr = offs_n[:, None] * stride_tok + dims[None, :] * stride_d
+        tl.store(
+            DK + ptr, (dk * sm_scale).to(DK.dtype.element_ty), mask=valid_n[:, None]
+        )
+        tl.store(DV + ptr, dv.to(DV.dtype.element_ty), mask=valid_n[:, None])
 
-    dv_ptrs = DV + offs_n[:, None] * stride_tok + offs_k[None, :] * stride_d
-    tl.store(dv_ptrs, dv, mask=offs_n_mask[:, None])
-
-    # Write back dK.
-    dk *= sm_scale
-    dk_ptrs = DK + offs_n[:, None] * stride_tok + offs_k[None, :] * stride_d
-    tl.store(dk_ptrs, dk, mask=offs_n_mask[:, None])
-
-    # THIS BLOCK DOES DQ:
-    MASK_BLOCK_N2: tl.constexpr = BLOCK_N2 // BLK_SLICE_FACTOR
     start_m = pid * BLOCK_M2
-    end_n = min(start_m + BLOCK_M2, KV_CTX)  # Ensure end_n does not exceed N_CTX
-    num_steps = (end_n - start_n + MASK_BLOCK_N2 - 1) // MASK_BLOCK_N2
-
-    offs_m = start_m + tl.arange(0, BLOCK_M2)
-    offs_m_mask = offs_m < Q_CTX
-
-    query = tl.load(
-        Q + offs_m[:, None] * stride_tok + offs_k[None, :] * stride_d,
-        mask=offs_m_mask[:, None],
-        other=0.0,
-    )
-    dq = tl.zeros([BLOCK_M2, BLOCK_DMODEL], dtype=tl.float32)
-    do = tl.load(
-        DO + offs_m[:, None] * stride_tok + offs_k[None, :] * stride_d,
-        mask=offs_m_mask[:, None],
-        other=0.0,
-    )
-
-    m = tl.load(M + offs_m, mask=offs_m_mask, other=float("inf"))
-    m = m[:, None]
-
-    # Stage 1 - Compute dQ for masked (diagonal) blocks.
-    # NOTE: This code scans each row of QK^T backward (from right to left,
-    # but inside each call to _attn_bwd_dq, from left to right), but that's
-    # not due to anything important.  I just wanted to reuse the loop
-    # structure for dK & dV above as much as possible.
-
-    if num_steps > 0:
+    if start_m < Q_CTX:
+        offs_m = start_m + tl.arange(0, BLOCK_M2)
+        valid_m = offs_m < Q_CTX
+        ptr = offs_m[:, None] * stride_tok + dims[None, :] * stride_d
+        query = tl.load(Q + ptr, mask=valid_m[:, None], other=0.0)
+        do = tl.load(DO + ptr, mask=valid_m[:, None], other=0.0)
+        m = tl.load(M + offs_m, mask=valid_m, other=float("inf"))[:, None]
+        dq = tl.zeros((BLOCK_M2, BLOCK_DMODEL), tl.float32)
+        if IS_CAUSAL:
+            mask_n: tl.constexpr = BLOCK_N2 // BLK_SLICE_FACTOR
+            diag_n = min(start_m, KV_CTX)
+            diag_end = min(start_m + BLOCK_M2, KV_CTX)
+            steps = tl.cdiv(diag_end - diag_n, mask_n)
+            dq = _attn_bwd_dq(
+                dq,
+                query,
+                K,
+                V,
+                do,
+                m,
+                D,
+                sm_scale,
+                stride_tok,
+                stride_d,
+                H,
+                Q_CTX,
+                KV_CTX,
+                BLOCK_M2,
+                mask_n,
+                BLOCK_DMODEL,
+                start_m,
+                diag_n,
+                steps,
+                MASK=True,
+            )
+            last_n = diag_n
+        else:
+            last_n = KV_CTX
+        steps = tl.cdiv(last_n, BLOCK_N2)
         dq = _attn_bwd_dq(
             dq,
             query,
             K,
-            V,  #
+            V,
             do,
             m,
-            D,  #
+            D,
+            sm_scale,
             stride_tok,
-            stride_d,  #
+            stride_d,
             H,
-            Q_CTX,  #
-            KV_CTX,  #
-            BLOCK_M2,
-            MASK_BLOCK_N2,
-            BLOCK_DMODEL,  #
-            start_m,
-            start_n,
-            num_steps,  #
-            MASK=True,  #
-        )
-
-    # Stage 2 - non-masked blocks
-    stage2_end_n = start_n
-    stage2_num_steps = (stage2_end_n + BLOCK_N2 - 1) // BLOCK_N2
-
-    if stage2_num_steps > 0:
-        dq = _attn_bwd_dq(
-            dq,
-            query,
-            K,
-            V,  #
-            do,
-            m,
-            D,  #
-            stride_tok,
-            stride_d,  #
-            H,
-            Q_CTX,  #
-            KV_CTX,  #
+            Q_CTX,
+            KV_CTX,
             BLOCK_M2,
             BLOCK_N2,
-            BLOCK_DMODEL,  #
+            BLOCK_DMODEL,
             start_m,
-            stage2_end_n - stage2_num_steps * BLOCK_N2,
-            stage2_num_steps,  #
-            MASK=False,  #
+            0,
+            steps,
+            MASK=False,
         )
-    # Write back dQ.
-    dq_ptrs = DQ + offs_m[:, None] * stride_tok + offs_k[None, :] * stride_d
-    dq *= LN2
-    # tl.store(dq_ptrs, dq)
-
-    tl.store(dq_ptrs, dq, mask=offs_m_mask[:, None])
+        tl.store(
+            DQ + ptr, (dq * sm_scale).to(DQ.dtype.element_ty), mask=valid_m[:, None]
+        )
 
 
 def scaled_dot_product_attention_forward(
@@ -888,15 +929,9 @@ def scaled_dot_product_attention_backward(
     else:
         sm_scale = scale
 
-    assert do.is_contiguous()
-    assert (
-        query.is_contiguous()
-        and key.is_contiguous()
-        and value.is_contiguous()
-        and o.is_contiguous()
-    )
-    assert query.stride() == o.stride() == do.stride()
-    assert key.stride() == value.stride()
+    # The kernels use contiguous token/feature storage. This is a no-op for
+    # normal inputs, and also supports expanded/non-contiguous incoming grads.
+    query, key, value, o, do = [x.contiguous() for x in (query, key, value, o, do)]
 
     BLOCK_DMODEL = HEAD_DIM_K
     BATCH, Q_HEAD, Q_CTX = query.shape[:3]
@@ -908,9 +943,6 @@ def scaled_dot_product_attention_backward(
     BLK_SLICE_FACTOR = 2
     # RCP_LN2 = 1.4426950408889634  # = 1.0 / ln(2)
 
-    RCP_LN2 = 1.0 / math.log(2)
-
-    arg_k = key * (sm_scale * RCP_LN2)
     # PRE_BLOCK = 128
     PRE_BLOCK = 256
 
@@ -947,18 +979,17 @@ def scaled_dot_product_attention_backward(
         D_HEAD=BLOCK_DMODEL,  #
     )
 
-    max_block_n1 = (
-        max([cfg.kwargs["BLOCK_N1"] for cfg in config_backward])
-        if config_backward
-        else 128
+    grid = lambda meta: (
+        max(
+            triton.cdiv(KV_CTX, meta["BLOCK_N1"]), triton.cdiv(Q_CTX, meta["BLOCK_M2"])
+        ),
+        1,
+        BATCH * Q_HEAD,
     )
-    grid = (triton.cdiv(Q_CTX, max_block_n1), 1, BATCH * Q_HEAD)
-    # logger.info(f"{triton.cdiv(Q_CTX, BLOCK_N1)=}")
-    # logger.info(f"{M.shape=}")
 
     _attn_bwd[grid](
         query,
-        arg_k,
+        key,
         value,
         sm_scale,
         do,
@@ -984,6 +1015,7 @@ def scaled_dot_product_attention_backward(
         # BLOCK_N2=BLOCK_N2,  #
         BLK_SLICE_FACTOR=BLK_SLICE_FACTOR,  #
         BLOCK_DMODEL=BLOCK_DMODEL,  #
+        IS_CAUSAL=is_causal,
         # num_warps=NUM_WARPS,  #
         # num_stages=NUM_STAGES,  #
     )
@@ -1266,8 +1298,10 @@ def flash_attn_varlen_func(
     """
     if fa_version != 2:
         raise RuntimeError("Only FA2 is implemented.")
-    if num_splits > 0:
-        raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
+    if num_splits < 0:
+        raise ValueError("num_splits must be non-negative")
+    if num_splits > 0 and use_c_extension:
+        raise RuntimeError("explicit num_splits is not implemented in the C extension")
     if use_c_extension:
         logger.debug("GEMS FLASH_ATTN_VARLEN_FUNC(C EXTENSION)")
         with torch_device_fn.device(q.device):
@@ -1324,7 +1358,6 @@ def flash_attn_varlen_func(
             assert len(window_size) == 2
             real_window_size = (window_size[0], window_size[1])
         q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-        dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
         max_seqlen_q = (
             max_seqlen_q.item() if hasattr(max_seqlen_q, "item") else max_seqlen_q
         )
@@ -1337,9 +1370,7 @@ def flash_attn_varlen_func(
             v,
             out,
             cu_seqlens_q,
-            # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp
-            # still wants it so we pass all zeros
-            dummy_cu_seqlens_k if cu_seqlens_k is None else cu_seqlens_k,
+            cu_seqlens_k,
             seqused_k,
             None,
             block_table,
@@ -1355,6 +1386,8 @@ def flash_attn_varlen_func(
             softcap,
             return_softmax_lse and dropout_p > 0,
             None,
+            return_lse=return_softmax_lse,
+            requested_splits=num_splits,
         )
 
     return (out, softmax_lse) if return_softmax_lse else out
