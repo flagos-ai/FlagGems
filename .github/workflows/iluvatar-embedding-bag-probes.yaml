@@ -80,6 +80,9 @@ jobs:
           OUT="$PWD/ix-results"
           export PATH="/flagos/bin:/root/.local/bin:$PATH"
           exec > >(tee "$OUT/setup.log") 2>&1
+          for repo in "$PWD" "$PWD/candidate" "$PWD/optest" "$PWD/parent"; do
+            git config --global --add safe.directory "$repo"
+          done
           git rev-parse HEAD
           git -C candidate rev-parse HEAD HEAD^
           git -C optest rev-parse HEAD
@@ -98,6 +101,7 @@ jobs:
             done
             return 1
           }
+          export UV_HTTP_TIMEOUT=180 UV_LINK_MODE=copy
           install_project ./optest
           env -u UV_INDEX -u UV_DEFAULT_INDEX -u UV_INDEX_URL \
             uv pip install --python "$py" --no-deps --target /opt/flagtree.adamw \
@@ -108,7 +112,7 @@ jobs:
           export PYTHONPATH="/opt/flagtree:${PYTHONPATH:-}"
           install_project -e './candidate[test]'
           uv pip show --target /opt/flagtree flagtree-iluvatar
-          ixsmi
+          if command -v ixsmi; then ixsmi; fi
       - name: Probe the pass boundary and replay cold optest on the same card
         shell: bash --login -e -o pipefail {0}
         run: |
@@ -116,6 +120,9 @@ jobs:
           export PATH="/flagos/bin:/root/.local/bin:$PATH"
           exec > >(tee "$OUT/run.log") 2>&1
           root=$PWD
+          for repo in "$root/candidate" "$root/parent"; do
+            git config --global --add safe.directory "$repo"
+          done
           probe="$root/.github/scripts/ix_adamw_probe.py"
           cp "$probe" "$OUT/"
           original="/opt/flagtree:${PYTHONPATH:-}"
