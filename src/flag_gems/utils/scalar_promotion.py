@@ -40,11 +40,21 @@ _TORCH_TO_TRITON = {
 }
 
 
-def promoted_dtypes(*operands, kind="DEFAULT"):
+FP8_STORAGE_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.float8_e4m3fnuz,
+    torch.float8_e5m2fnuz,
+)
+
+
+def promoted_dtypes(*operands, kind="DEFAULT", allow_fp8_storage=False):
     compute, result = elementwise_dtypes(
         *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND[kind]
     )
-    if result not in _TORCH_TO_TRITON:
+    if result not in _TORCH_TO_TRITON and not (
+        allow_fp8_storage and result in FP8_STORAGE_DTYPES
+    ):
         raise NotImplementedError(f"unsupported pointwise dtype: {result}")
     return compute, result
 

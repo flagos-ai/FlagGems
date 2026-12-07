@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
+    FP8_STORAGE_DTYPES,
     cast_operand,
     checked_clamp_scalar,
     kernel_dtype,
@@ -86,18 +87,25 @@ def _clamp_impl(A, mini=None, maxi=None, *, tensor_bounds=False, out=None):
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     operands = (A,) + tuple(x for x in (mini, maxi) if x is not None)
-    _, dtype = promoted_dtypes(*operands)
+    _, dtype = promoted_dtypes(*operands, allow_fp8_storage=True)
     output = pointwise_output(operands, dtype, out)
-    compute = kernel_dtype(dtype)
+    # FP8 is the storage dtype. Widen once for comparison and write back
+    # through the preallocated FP8 output, matching the original clamp path.
+    scalar_dtype = torch.float32 if dtype in FP8_STORAGE_DTYPES else dtype
+    compute = kernel_dtype(scalar_dtype)
     if tensor_bounds:
         if mini is not None and maxi is not None:
             return clamp_func_tensor(A, mini, maxi, compute, out0=output)
         bound = maxi if mini is None else mini
         return clamp_bound_tensor(A, bound, compute, mini is not None, out0=output)
     if mini is not None:
-        mini, min_bits = scalar_payload(checked_clamp_scalar(mini, dtype), dtype)
+        mini, min_bits = scalar_payload(
+            checked_clamp_scalar(mini, scalar_dtype), scalar_dtype
+        )
     if maxi is not None:
-        maxi, max_bits = scalar_payload(checked_clamp_scalar(maxi, dtype), dtype)
+        maxi, max_bits = scalar_payload(
+            checked_clamp_scalar(maxi, scalar_dtype), scalar_dtype
+        )
     if mini is not None and maxi is not None:
         return clamp_func(A, mini, maxi, compute, min_bits, max_bits, out0=output)
     bound, bits = (maxi, max_bits) if mini is None else (mini, min_bits)
