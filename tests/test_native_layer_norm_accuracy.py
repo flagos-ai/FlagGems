@@ -17,6 +17,8 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
+
 pytestmark = [
     pytest.mark.native_layer_norm,
     pytest.mark.skipif(
@@ -74,7 +76,13 @@ def _case(n, pattern, affine, seed=317, layout="transpose"):
         1e-5,
     )
     _check_fields(actual, reference)
-    torch.testing.assert_close(dx.cpu(), saved, rtol=0, atol=0, equal_nan=True)
+    # Check the untouched input byte for byte, including signed zeros and NaNs.
+    utils.gems_assert_close(
+        dx.cpu().contiguous().view(torch.uint8),
+        saved.contiguous().view(torch.uint8),
+        torch.uint8,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize("n", [320, 1280])
