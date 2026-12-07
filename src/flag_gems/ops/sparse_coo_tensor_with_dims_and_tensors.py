@@ -343,7 +343,17 @@ def _dense_grad(grad_output):
     ATen's ``sparse_mask`` composition does.
     """
     if grad_output.layout == torch.sparse_coo:
-        return grad_output.to_dense()
+        # Densify by scatter-accumulate. This is equivalent to ``to_dense()``
+        # for COO (duplicate coordinates are summed) but does not depend on a
+        # native sparse-to-dense kernel, which some backends do not provide.
+        indices = grad_output._indices()
+        dense = torch.zeros(
+            tuple(int(extent) for extent in grad_output.size()),
+            dtype=grad_output.dtype,
+            device=grad_output.device,
+        )
+        dense.index_put_(tuple(indices), grad_output._values(), accumulate=True)
+        return dense
     return grad_output
 
 
@@ -451,7 +461,10 @@ def sparse_coo_tensor_with_dims_and_tensors_backward(
             *strides,
             P=p,
             BLOCK_NNZ=_BLOCK,
-            BLOCK_D=128,
+            # 128-wide tiles trip the XPU legalizer ('arith.muli' type
+            # mismatch) for the dense trailing-dimension path; 32 is
+            # correct and compiles on kunlunxin P800.
+            BLOCK_D=32,
             num_warps=_WARPS,
         )
     return grad_input
