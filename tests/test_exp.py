@@ -75,6 +75,8 @@ def test_exp_float64_precision():
     actual = flag_gems.exp(inp)
 
     assert actual.dtype == torch.float64
+    utils.gems_assert_close(actual, expected, torch.float64, atol=1e-12)
+    # Enforce the tighter FP64 precision contract for this regression.
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
 
 
