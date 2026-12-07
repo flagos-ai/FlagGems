@@ -74,6 +74,7 @@ from .attention import (
     scaled_dot_product_attention_forward,
 )
 from .baddbmm import baddbmm
+from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
 from .bitwise_xor import (
@@ -558,6 +559,7 @@ __all__ = [
     "asin_",
     "atan2_",
     "baddbmm",
+    "batch_norm_backward_elemt",
     "bilinear",
     "binary_cross_entropy_with_logits",
     "bitwise_xor_scalar",
