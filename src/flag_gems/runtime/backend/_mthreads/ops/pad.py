@@ -561,7 +561,7 @@ def _dtype_block(x, out_numel, small, large):
 
 
 def constant_pad_nd(x, pad, value=0):
-    if not x.dtype.is_floating_point:
+    if x.ndim == 0 or not x.dtype.is_floating_point or x.dtype == torch.float64:
         from flag_gems.ops.pad import constant_pad_nd as common_pad
 
         return common_pad(x, pad, value)
@@ -597,6 +597,12 @@ def constant_pad_nd(x, pad, value=0):
 
 
 def pad(x, pad, mode="constant", value=None):
+    if mode == "constant" and (
+        x.ndim == 0 or not x.dtype.is_floating_point or x.dtype == torch.float64
+    ):
+        from flag_gems.ops.pad import pad as common_pad
+
+        return common_pad(x, pad, mode, value)
     if mode == "circular" and any(amount < 0 for amount in pad):
         from flag_gems.ops.pad import pad as common_pad
 

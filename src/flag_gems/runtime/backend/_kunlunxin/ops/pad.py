@@ -534,6 +534,14 @@ def _constant_pad_fast(self, pad, value):
 
 
 def pad(self, pad, mode="constant", value=None):
+    if mode == "constant" and (
+        self.ndim == 0
+        or not self.dtype.is_floating_point
+        or self.dtype == torch.float64
+    ):
+        from flag_gems.ops.pad import pad as common_pad
+
+        return common_pad(self, pad, mode, value)
     if mode == "circular" and any(amount < 0 for amount in pad):
         from flag_gems.ops.pad import pad as common_pad
 
@@ -580,7 +588,11 @@ def pad(self, pad, mode="constant", value=None):
 
 
 def constant_pad_nd(self, pad_list, value=0):
-    if not self.dtype.is_floating_point:
+    if (
+        self.ndim == 0
+        or not self.dtype.is_floating_point
+        or self.dtype == torch.float64
+    ):
         from flag_gems.ops.pad import constant_pad_nd as common_pad
 
         return common_pad(self, pad_list, value)

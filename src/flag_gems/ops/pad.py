@@ -79,6 +79,7 @@ def output_ref_for_wrapper() -> str:
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("import math")
+    code.writeline("import struct")
     code.writeline("import torch")
     code.writeline("import triton")
     code.writeline("from triton import language as tl")
@@ -187,6 +188,11 @@ def generate_destination_passing_padding_wrapper(
         for i in range(rank):
             code.writeline(
                 f"dim{i}_has_pad = pad_before[{i}] > 0 or pad_after[{i}] > 0"
+            )
+        code.writeline("if in0.dtype == torch.float64:")
+        with code.indent():
+            code.writeline(
+                'value = struct.unpack("q", struct.pack("d", float(value)))[0]'
             )
         code.writeline("IS_CONSTANT = mode == 'constant'")
         code.writeline("IS_REFLECT = mode == 'reflect'")
@@ -298,6 +304,11 @@ def generate_pad_kernel(
     code.writeline("):")
 
     with code.indent():
+        code.writeline("if IS_CONSTANT and out0_ptr.dtype.element_ty == tl.float64:")
+        with code.indent():
+            code.writeline(
+                "value = tl.cast(value, tl.int64).to(tl.float64, bitcast=True)"
+            )
         code.writeline("pid = ext.program_id(0)")
         code.writeline("block_offset = pid * BLOCK_SIZE")
         code.writeline("offset = block_offset + tl.arange(0, BLOCK_SIZE)")
@@ -518,9 +529,9 @@ def pad(self, pad, mode="constant", value=None):
     if mode not in ("constant", "reflect", "replicate", "circular"):
         raise NotImplementedError(f"unsupported padding mode: {mode}")
     if ndim == 0:
-        from flag_gems.ops.indexing_utils import clone_strided
+        from flag_gems.ops.clone import clone
 
-        return clone_strided(self)
+        return clone(self)
     if mode == "circular" and any(amount < 0 for amount in pad):
         pad = list(pad)
         for i in range(len(pad) // 2):
