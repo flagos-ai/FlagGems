@@ -44,8 +44,6 @@ _NUM_SPC = 48
         triton.Config({"BLOCK_R": 64, "BLOCK_W": 64}, num_stages=2, num_warps=1),
         triton.Config({"BLOCK_R": 128, "BLOCK_W": 64}, num_stages=2, num_warps=1),
         triton.Config({"BLOCK_R": 512, "BLOCK_W": 8}, num_stages=3, num_warps=1),
-        triton.Config({"BLOCK_R": 512, "BLOCK_W": 16}, num_stages=2, num_warps=1),
-        triton.Config({"BLOCK_R": 512, "BLOCK_W": 32}, num_stages=2, num_warps=1),
     ],
     key=[
         "IN_H",
@@ -219,8 +217,15 @@ def avg_pool3d_backward_kernel(
                     )
                     out_mask = rd_valid[:, None] & w_valid[None, :]
 
+                    grad_out_ptr = (
+                        row_out_base[:, None] + ow_vec[None, :] * out_stride_w
+                    )
                     if UNIFORM_DIVISOR:
-                        divisor = UNIFORM_DIVISOR_VALUE
+                        # Uniform divisor: fold the division into one reciprocal
+                        # multiply; tile lanes stay <= 8192 so the masked load
+                        # with other= is safe.
+                        grad_out_val = tl.load(grad_out_ptr, mask=out_mask, other=0.0)
+                        grad_acc += grad_out_val * (1.0 / UNIFORM_DIVISOR_VALUE)
                     else:
                         if COUNT_INCLUDE_PAD:
                             w_start = ow_vec * stride_w - padding_w
@@ -235,15 +240,11 @@ def avg_pool3d_backward_kernel(
                             )
                             fw = tl.maximum(fw_raw, 1)
                         divisor = (fdh[:, None] * fw[None, :]).to(tl.float32)
-
-                    grad_out_ptr = (
-                        row_out_base[:, None] + ow_vec[None, :] * out_stride_w
-                    )
-                    # No `other=`: masked lanes stay undefined and are filtered
-                    # by the explicit where below (masked 2D affine loads with
-                    # other= miscompile on large tiles).
-                    grad_out_val = tl.load(grad_out_ptr, mask=out_mask)
-                    grad_acc += tl.where(out_mask, grad_out_val / divisor, 0.0)
+                        # No `other=`: masked lanes stay undefined and are
+                        # filtered by the explicit where below (masked 2D affine
+                        # loads with other= miscompile on large tiles).
+                        grad_out_val = tl.load(grad_out_ptr, mask=out_mask)
+                        grad_acc += tl.where(out_mask, grad_out_val / divisor, 0.0)
 
         store_ptr = in_row_base[:, None] + w_in[None, :] * in_stride_w
         tl.store(
@@ -297,11 +298,30 @@ def avg_pool3d_backward(
         padding_w,
     ) = _parse_pool3d_params(kernel_size, stride, padding)
 
-    in_n, in_c, in_d, in_h, in_w = input.shape
+    if input.dim() == 4:
+        if grad_output.dim() != 4:
+            raise ValueError(
+                "avg_pool3d_backward expects a 4D grad_output for unbatched input"
+            )
+        unbatched = True
+        input_w = input.unsqueeze(0)
+        grad_output_w = grad_output.unsqueeze(0)
+    elif input.dim() == 5:
+        if grad_output.dim() != 5:
+            raise ValueError(
+                "avg_pool3d_backward expects a 5D grad_output for batched input"
+            )
+        unbatched = False
+        input_w = input
+        grad_output_w = grad_output
+    else:
+        raise ValueError("avg_pool3d_backward expects a 4D or 5D input")
+
+    in_n, in_c, in_d, in_h, in_w = input_w.shape
     out_d, out_h, out_w = (
-        grad_output.shape[2],
-        grad_output.shape[3],
-        grad_output.shape[4],
+        grad_output_w.shape[2],
+        grad_output_w.shape[3],
+        grad_output_w.shape[4],
     )
 
     grad_input = torch.empty_like(input)
@@ -316,13 +336,16 @@ def avg_pool3d_backward(
     windows_h = (kernel_h - 1) // stride_h + 1
     windows_w = (kernel_w - 1) // stride_w + 1
 
-    # With zero padding in floor mode every window is fully inside the input,
-    # so the forward divisor is the constant kernel volume (divisor_override
-    # is constant by definition); skip the separable divisor machinery.
+    # In floor mode every window stays inside the padded input, so with
+    # count_include_pad=True the divisor is the constant kernel volume. Zero
+    # padding (any count_include_pad) is also constant. ceil_mode can push a
+    # window past the padded domain, so it keeps the per-position divisor.
     if divisor_override is not None:
         uniform_divisor = True
         uniform_divisor_value = float(divisor_override)
-    elif padding_d == 0 and padding_h == 0 and padding_w == 0 and not ceil_mode:
+    elif not ceil_mode and (
+        count_include_pad or (padding_d == 0 and padding_h == 0 and padding_w == 0)
+    ):
         uniform_divisor = True
         uniform_divisor_value = float(kernel_d * kernel_h * kernel_w)
     else:
@@ -335,19 +358,20 @@ def avg_pool3d_backward(
     # tens of thousands of tiny CTAs and serialized badly on GCU400).
     grid = (_NUM_SPC,)
 
+    grad_input_w = grad_input.unsqueeze(0) if unbatched else grad_input
     avg_pool3d_backward_kernel[grid](
-        grad_output,
-        grad_input,
-        grad_input.stride(0),
-        grad_input.stride(1),
-        grad_input.stride(2),
-        grad_input.stride(3),
-        grad_input.stride(4),
-        grad_output.stride(0),
-        grad_output.stride(1),
-        grad_output.stride(2),
-        grad_output.stride(3),
-        grad_output.stride(4),
+        grad_output_w,
+        grad_input_w,
+        grad_input_w.stride(0),
+        grad_input_w.stride(1),
+        grad_input_w.stride(2),
+        grad_input_w.stride(3),
+        grad_input_w.stride(4),
+        grad_output_w.stride(0),
+        grad_output_w.stride(1),
+        grad_output_w.stride(2),
+        grad_output_w.stride(3),
+        grad_output_w.stride(4),
         kernel_d,
         kernel_h,
         kernel_w,
