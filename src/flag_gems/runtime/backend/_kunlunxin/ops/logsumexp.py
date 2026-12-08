@@ -196,6 +196,10 @@ def _tle_logsumexp_row(inp, out, M, N):
     if not inp.is_contiguous() or not out.is_contiguous():
         return False
     xblock, yblock, num_stages, need_zero = _tle_lse_geom(M, N, inp.element_size())
+    if need_zero:
+        # Non-multiple row lengths take the zero-fill epilogue in local memory;
+        # leave those to the stock kernels.
+        return False
     a = inp if inp.ndim == 2 and inp.shape[0] == M else inp.view(M, N)
     c = out if out.ndim == 1 else out.view(M)
     grid = (triton.cdiv(M, xblock),)
