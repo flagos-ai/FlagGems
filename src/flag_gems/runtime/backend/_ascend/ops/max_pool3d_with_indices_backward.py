@@ -22,11 +22,7 @@ from flag_gems.ops.max_pool3d_with_indices_backward import pool3d_output_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-from ._pool3d_col2img import (
-    COL2IMG_LAYOUTS,
-    COL2IMG_STRIDE_ONE_LAYOUTS,
-    col2img_pool_grad,
-)
+from ._pool3d_col2img import col2img_layout, col2img_pool_grad
 
 try:
     from triton.experimental.tle.language import dsa
@@ -43,10 +39,10 @@ def _output_offset(
     linear,
     plane,
     spatial,
-    CHANNELS: tl.constexpr,
-    OUT_H: tl.constexpr,
-    OUT_W: tl.constexpr,
-    STRIDES: tl.constexpr,
+    CHANNELS,
+    OUT_H,
+    OUT_W,
+    STRIDES,
     CONTIGUOUS: tl.constexpr,
 ):
     if CONTIGUOUS:
@@ -66,19 +62,46 @@ def _output_offset(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "N_OUTPUTS",
+        "CHANNELS",
+        "IN_VOLUME",
+        "OUT_VOLUME",
+        "OUT_H",
+        "OUT_W",
+        "grad_n",
+        "grad_c",
+        "grad_d",
+        "grad_h",
+        "grad_w",
+        "index_n",
+        "index_c",
+        "index_d",
+        "index_h",
+        "index_w",
+    ]
+)
 def _scatter_grad(
     grad_output,
     indices,
     acc,
-    N_OUTPUTS: tl.constexpr,
-    CHANNELS: tl.constexpr,
-    IN_VOLUME: tl.constexpr,
-    OUT_VOLUME: tl.constexpr,
-    OUT_H: tl.constexpr,
-    OUT_W: tl.constexpr,
-    GRAD_STRIDES: tl.constexpr,
-    INDEX_STRIDES: tl.constexpr,
+    N_OUTPUTS,
+    CHANNELS,
+    IN_VOLUME,
+    OUT_VOLUME,
+    OUT_H,
+    OUT_W,
+    grad_n,
+    grad_c,
+    grad_d,
+    grad_h,
+    grad_w,
+    index_n,
+    index_c,
+    index_d,
+    index_h,
+    index_w,
     GRAD_CONTIGUOUS: tl.constexpr,
     INDEX_CONTIGUOUS: tl.constexpr,
     CHANNELS_LAST: tl.constexpr,
@@ -87,16 +110,19 @@ def _scatter_grad(
     GRID_LIMIT: tl.constexpr,
     COALESCE: tl.constexpr,
 ):
+    GRAD_STRIDES = (grad_n, grad_c, grad_d, grad_h, grad_w)
+    INDEX_STRIDES = (index_n, index_c, index_d, index_h, index_w)
     offset_type: tl.constexpr = tl.int64 if WIDE else tl.int32
-    plane_tiles: tl.constexpr = (OUT_VOLUME + BLOCK - 1) // BLOCK
+    plane_tiles = (OUT_VOLUME + BLOCK - 1) // BLOCK
     if COALESCE:
-        num_tiles: tl.constexpr = (N_OUTPUTS // OUT_VOLUME) * plane_tiles
+        num_tiles = (N_OUTPUTS // OUT_VOLUME) * plane_tiles
     else:
-        num_tiles: tl.constexpr = (N_OUTPUTS + BLOCK - 1) // BLOCK
+        num_tiles = (N_OUTPUTS + BLOCK - 1) // BLOCK
     pid = tl.program_id(0)
     end = num_tiles if num_tiles > GRID_LIMIT else pid + 1
     step = tl.num_programs(0) if num_tiles > GRID_LIMIT else 1
     for tile in range(pid, end, step):
+        tile = tile.to(offset_type)
         lanes = tl.arange(0, BLOCK)
         if COALESCE:
             plane = tile // plane_tiles
@@ -153,17 +179,17 @@ def _scatter_grad(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["N"])
 def _convert_grad(
     acc,
     grad_input,
-    N: tl.constexpr,
+    N,
     WIDE: tl.constexpr,
     BLOCK: tl.constexpr,
     GRID_LIMIT: tl.constexpr,
 ):
     offset_type: tl.constexpr = tl.int64 if WIDE else tl.int32
-    num_tiles: tl.constexpr = (N + BLOCK - 1) // BLOCK
+    num_tiles = (N + BLOCK - 1) // BLOCK
     pid = tl.program_id(0)
     end = num_tiles if num_tiles > GRID_LIMIT else pid + 1
     step = tl.num_programs(0) if num_tiles > GRID_LIMIT else 1
@@ -174,14 +200,14 @@ def _convert_grad(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["PLANES", "IN_VOLUME", "OUT_VOLUME"])
 def _small_pool_grad(
     grad_output,
     indices,
     grad_input,
-    PLANES: tl.constexpr,
-    IN_VOLUME: tl.constexpr,
-    OUT_VOLUME: tl.constexpr,
+    PLANES,
+    IN_VOLUME,
+    OUT_VOLUME,
     PLANE_BLOCK: tl.constexpr,
     IN_BLOCK: tl.constexpr,
     OUT_BLOCK: tl.constexpr,
@@ -206,16 +232,16 @@ def _small_pool_grad(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["PLANES", "IN_VOLUME", "OUT_VOLUME", "GROUPS"])
 def _chunked_small_grad(
     grad_output,
     indices,
     grad_input,
-    PLANES: tl.constexpr,
-    IN_VOLUME: tl.constexpr,
-    OUT_VOLUME: tl.constexpr,
+    PLANES,
+    IN_VOLUME,
+    OUT_VOLUME,
     PLANE_BLOCK: tl.constexpr,
-    GROUPS: tl.constexpr,
+    GROUPS,
     TARGET_BLOCK: tl.constexpr,
     OUT_BLOCK: tl.constexpr,
 ):
@@ -248,13 +274,13 @@ def _chunked_small_grad(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["IN_VOLUME", "OUT_VOLUME"])
 def _plane_local_grad(
     grad_output,
     indices,
     grad_input,
-    IN_VOLUME: tl.constexpr,
-    OUT_VOLUME: tl.constexpr,
+    IN_VOLUME,
+    OUT_VOLUME,
     IN_BLOCK: tl.constexpr,
     OUT_BLOCK: tl.constexpr,
 ):
@@ -411,21 +437,24 @@ def max_pool3d_with_indices_backward(
                 triton.next_power_of_2(out_volume),
             )
             return grad_input
-        col2img_layout = None
+        layout = None
         depth_stride_one = False
         if dilation == (1, 1, 1) and not ceil_mode:
             geometry = (kernel, stride, padding)
-            if geometry == ((3, 3, 3), (2, 2, 2), (1, 1, 1)):
-                col2img_layout = COL2IMG_LAYOUTS.get((planes, in_spatial))
-            elif geometry == ((2, 3, 3), (1, 2, 2), (0, 1, 1)):
-                col2img_layout = COL2IMG_STRIDE_ONE_LAYOUTS.get((planes, in_spatial))
-                depth_stride_one = True
-        plane_local = 512 <= planes <= _MAX_GRID and (in_volume, out_volume) in (
-            (784, 98),
-            (6272, 784),
+            spatial_stride_two = geometry == ((3, 3, 3), (2, 2, 2), (1, 1, 1))
+            depth_stride_one = geometry == ((2, 3, 3), (1, 2, 2), (0, 1, 1))
+            if spatial_stride_two or depth_stride_one:
+                layout = col2img_layout(
+                    planes, in_spatial, out_spatial, depth_stride_one=depth_stride_one
+                )
+        plane_local = (
+            512 <= planes <= _MAX_GRID
+            and 512 <= in_volume < 8192
+            and out_volume <= 1024
+            and 8 * out_volume <= in_volume <= 10 * out_volume
         )
         if (
-            (col2img_layout is not None or plane_local)
+            (layout is not None or plane_local)
             and dsa is not None
             and hasattr(dsa, "subview")
             and not channels_last
@@ -435,12 +464,12 @@ def max_pool3d_with_indices_backward(
             and torch_device_fn.get_device_name(self.device).startswith("Ascend910B")
         ):
             grad_input = _new_grad_input(self, self.dtype, channels_last)
-            if col2img_layout is not None:
+            if layout is not None:
                 return col2img_pool_grad(
                     grad_output,
                     indices,
                     grad_input,
-                    col2img_layout,
+                    layout,
                     depth_stride_one=depth_stride_one,
                 )
             _plane_local_grad[(planes,)](
@@ -460,15 +489,19 @@ def max_pool3d_with_indices_backward(
             max(self.numel(), count, _max_offset(grad_output), _max_offset(indices))
             >= 2**31
         )
+        coalesce_block = 256
+        # Long planes can have thousands of contributions to one voxel.
+        # Tile within each plane so uniform-index runs can be reduced before
+        # issuing atomics. Leave shorter planes to the wider scatter.
         coalesce = (
             self.dtype == torch.float32
             and not channels_last
             and not wide_offsets
             and grad_output.is_contiguous()
             and indices.is_contiguous()
-            and (in_volume, out_volume) == (50176, 6272)
+            and out_volume >= 16 * coalesce_block
         )
-        scatter_block = 256 if coalesce else 1024
+        scatter_block = coalesce_block if coalesce else 1024
         tiles = (
             planes * triton.cdiv(out_volume, scatter_block)
             if coalesce
@@ -484,8 +517,8 @@ def max_pool3d_with_indices_backward(
             out_volume,
             out_spatial[-2],
             out_spatial[-1],
-            _strides_5d(grad_output),
-            _strides_5d(indices),
+            *_strides_5d(grad_output),
+            *_strides_5d(indices),
             grad_output.is_contiguous(),
             indices.is_contiguous(),
             channels_last,

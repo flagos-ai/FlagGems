@@ -22,6 +22,10 @@ from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .multilabel_margin_loss_backward import (
+    multilabel_margin_loss_backward as _multilabel_margin_loss_backward,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -687,20 +691,7 @@ def _empty_batch_result(input, n_classes, reduction):
     return loss, is_target
 
 
-def multilabel_margin_loss_forward(
-    input: torch.Tensor, target: torch.Tensor, reduction=1
-):
-    logger.debug("GEMS_ENFLAME MULTILABEL_MARGIN_LOSS_FORWARD")
-    # The tuned forward below returns (loss, is_target) with no autograd node.
-    # Differentiable calls must use the shared MultilabelMarginLossForward
-    # Function so the pair is saved for the Triton backward kernel.
-    if torch.is_grad_enabled() and input.requires_grad:
-        from flag_gems.ops.multilabel_margin_loss_forward import (
-            multilabel_margin_loss_forward as _shared_mlml_forward,
-        )
-
-        return _shared_mlml_forward(input, target, reduction)
-    reduction = _normalize_reduction(reduction)
+def _forward_impl(input, target, reduction):
     n_rows, n_classes = _check_inputs(input, target)
 
     if n_rows == 0:
@@ -921,3 +912,32 @@ def multilabel_margin_loss_forward(
             )
 
     return loss, is_target
+
+
+class _MultilabelMarginLossForward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, target, reduction):
+        normalized = _normalize_reduction(reduction)
+        loss, is_target = _forward_impl(input, target, normalized)
+        ctx.reduction = normalized
+        ctx.save_for_backward(input, target, is_target)
+        ctx.mark_non_differentiable(is_target)
+        ctx.set_materialize_grads(False)
+        return loss, is_target
+
+    @staticmethod
+    def backward(ctx, grad_loss, grad_is_target):
+        input, target, is_target = ctx.saved_tensors
+        grad_input = _multilabel_margin_loss_backward(
+            grad_loss, input, target, ctx.reduction, is_target
+        )
+        return grad_input, None, None
+
+
+def multilabel_margin_loss_forward(
+    input: torch.Tensor, target: torch.Tensor, reduction=1
+):
+    logger.debug("GEMS_ENFLAME MULTILABEL_MARGIN_LOSS_FORWARD")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return _MultilabelMarginLossForward.apply(input, target, reduction)
+    return _forward_impl(input, target, _normalize_reduction(reduction))

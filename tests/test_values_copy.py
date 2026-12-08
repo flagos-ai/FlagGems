@@ -609,6 +609,13 @@ def test_values_copy_out_special_values(dtype, scenario):
 @pytest.mark.values_copy
 @pytest.mark.parametrize("case", _BACKWARD_CASES)
 @pytest.mark.parametrize("dtype", _BACKWARD_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "enflame SparseCsr device reference lacks aten::sparse_mask for the "
+        "autograd reference; the CPU reference (--ref cpu) still covers this case"
+    ),
+)
 def test_values_copy_backward(case, dtype):
     """The copy is the identity, so the stored values receive the exact upstream."""
     values = _make_input(dtype, _stored_shape(*case), ["-1", "1"])

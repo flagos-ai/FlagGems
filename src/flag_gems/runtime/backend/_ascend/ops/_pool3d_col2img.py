@@ -28,8 +28,8 @@ except ImportError:
 
 
 @libentry()
-@triton.jit
-def _narrow_words(indices, output, N: tl.constexpr, IV: tl.constexpr, B: tl.constexpr):
+@triton.jit(do_not_specialize=["N", "IV"])
+def _narrow_words(indices, output, N, IV, B: tl.constexpr):
     # This 910B host uses little-endian int64. Two contiguous int32 words
     # preserve the full range check without doing int64 vector comparisons.
     base = tl.program_id(0) * B
@@ -42,18 +42,18 @@ def _narrow_words(indices, output, N: tl.constexpr, IV: tl.constexpr, B: tl.cons
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["P", "IV", "OV", "TILES"])
 def _replace_outside_planes(
     grad,
     indices,
     output,
     flags,
-    P: tl.constexpr,
-    IV: tl.constexpr,
-    OV: tl.constexpr,
+    P,
+    IV,
+    OV,
     IB: tl.constexpr,
     OB: tl.constexpr,
-    TILES: tl.constexpr,
+    TILES,
     TB: tl.constexpr,
     GROUP: tl.constexpr,
     STRIPE: tl.constexpr,
@@ -116,9 +116,9 @@ def _write_chunked_slab(
     out,
     plane,
     depth,
-    IV: tl.constexpr,
-    OV: tl.constexpr,
-    DEPTH_PLANE: tl.constexpr,
+    IV,
+    OV,
+    DEPTH_PLANE,
     IB: tl.constexpr,
     CHUNK: tl.constexpr,
 ):
@@ -158,19 +158,19 @@ def _write_chunked_slab(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["P", "IV", "OV", "DEPTH_PLANE", "PARTS"])
 def _replace_chunked_slab(
     grad,
     indices,
     out,
     flags,
-    P: tl.constexpr,
-    IV: tl.constexpr,
-    OV: tl.constexpr,
-    DEPTH_PLANE: tl.constexpr,
+    P,
+    IV,
+    OV,
+    DEPTH_PLANE,
     IB: tl.constexpr,
     CHUNK: tl.constexpr,
-    PARTS: tl.constexpr,
+    PARTS,
     FB: tl.constexpr,
     GROUP: tl.constexpr,
 ):
@@ -210,34 +210,46 @@ def _replace_chunked_slab(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "P",
+        "ID",
+        "IH",
+        "IW",
+        "OD",
+        "OH",
+        "OW",
+        "CP",
+        "STORAGE_CHANNELS",
+    ]
+)
 def _pack_phase_keys(
     grad,
     index,
     packed_grad,
     packed_key,
     flags,
-    P: tl.constexpr,
-    CP: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    CP,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     BC: tl.constexpr,
     BS: tl.constexpr,
-    STORAGE_CHANNELS: tl.constexpr,
+    STORAGE_CHANNELS,
     DEPTH_STRIDE_ONE: tl.constexpr,
 ):
-    O: tl.constexpr = OD * OH * OW
-    IV: tl.constexpr = ID * IH * IW
-    PARTS: tl.constexpr = (O + BS - 1) // BS
+    output_volume = OD * OH * OW
+    IV = ID * IH * IW
+    PARTS = (output_volume + BS - 1) // BS
     part = tl.program_id(1)
     c = tl.program_id(0) * BC + tl.arange(0, BC)
     s = part * BS + tl.arange(0, BS)
-    src = c[:, None] * O + s[None, :]
-    mask = (c[:, None] < P) & (s[None, :] < O)
+    src = c[:, None] * output_volume + s[None, :]
+    mask = (c[:, None] < P) & (s[None, :] < output_volume)
     val = tl.load(grad + src, mask, other=0)
     raw = tl.load(index + src, mask, other=-1)
     valid = mask & (raw >= 0) & (raw < IV)
@@ -258,11 +270,11 @@ def _pack_phase_keys(
     code = tl.where(valid & in_window, 13 + 9 * dd + 3 * dh + dw, -1).to(tl.float16)
     # Each read tile is wholly within one packed channel block. Using
     # the scalar program index preserves affine, unit-stride lane writes.
-    SUBTILES: tl.constexpr = STORAGE_CHANNELS // BC
+    SUBTILES = STORAGE_CHANNELS // BC
     block = tl.program_id(0) // SUBTILES
     channel = tl.program_id(0) % SUBTILES * BC + tl.arange(0, BC)
-    dest = (block * O + s[:, None]) * STORAGE_CHANNELS + channel[None, :]
-    pm = (s[:, None] < O) & (c[None, :] < CP)
+    dest = (block * output_volume + s[:, None]) * STORAGE_CHANNELS + channel[None, :]
+    pm = (s[:, None] < output_volume) & (c[None, :] < CP)
     tl.store(packed_grad + dest, tl.trans(val), pm)
     tl.store(packed_key + dest, tl.trans(code), pm)
     tl.store(
@@ -279,9 +291,9 @@ def _load_packed_row(
     d,
     h,
     live,
-    P: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    OH,
+    OW,
     BC: tl.constexpr,
     BW: tl.constexpr,
 ):
@@ -313,25 +325,25 @@ def _row_terms(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["P", "ID", "IH", "IW", "OD", "OH", "OW"])
 def _col2img_rolling_height(
     grad,
     index,
     out,
-    P: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     BC: tl.constexpr,
     BW: tl.constexpr,
     PAIRS: tl.constexpr,
     DEPTH_STRIDE_ONE: tl.constexpr = False,
     UB_INTERLEAVE: tl.constexpr = False,
 ):
-    HEIGHT_TILES: tl.constexpr = (OH + PAIRS - 1) // PAIRS
+    HEIGHT_TILES = (OH + PAIRS - 1) // PAIRS
     block = tl.program_id(0)
     c = block * BC + tl.arange(0, BC)
     offset = block * OD * OH * OW * BC + tl.arange(0, BC)
@@ -409,13 +421,13 @@ def _roll_depth_tile(
     out,
     d,
     start,
-    P: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     BC: tl.constexpr,
     BW: tl.constexpr,
     PAIRS: tl.constexpr,
@@ -503,25 +515,25 @@ def _roll_depth_tile(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["P", "ID", "IH", "IW", "OD", "OH", "OW"])
 def _col2img_rolling_hoisted(
     grad,
     index,
     out,
-    P: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     BC: tl.constexpr,
     BW: tl.constexpr,
     PAIRS: tl.constexpr,
     UB_INTERLEAVE: tl.constexpr = False,
     COMPACT_STORE: tl.constexpr = False,
 ):
-    TILE_COUNT: tl.constexpr = (OH + PAIRS - 1) // PAIRS
+    TILE_COUNT = (OH + PAIRS - 1) // PAIRS
     d = tl.program_id(1) // TILE_COUNT
     start = tl.program_id(1) % TILE_COUNT * PAIRS
     if ((d & 1) != 0) & (d // 2 + 1 < OD):
@@ -578,10 +590,10 @@ def _store_height_pair(
     v01,
     v10,
     v11,
-    P: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
+    P,
+    ID,
+    IH,
+    IW,
     BC: tl.constexpr,
     BW: tl.constexpr,
 ):
@@ -601,13 +613,13 @@ def _roll_depth_pair_tile(
     out,
     od,
     start,
-    P: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     BC: tl.constexpr,
     BW: tl.constexpr,
     PAIRS: tl.constexpr,
@@ -731,24 +743,24 @@ def _roll_depth_pair_tile(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["P", "ID", "IH", "IW", "OD", "OH", "OW"])
 def _col2img_rolling_depth_pair(
     grad,
     index,
     out,
-    P: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     BC: tl.constexpr,
     BW: tl.constexpr,
     PAIRS: tl.constexpr,
     UB_INTERLEAVE: tl.constexpr = False,
 ):
-    TILES: tl.constexpr = (OH + PAIRS - 1) // PAIRS
+    TILES = (OH + PAIRS - 1) // PAIRS
     od = tl.program_id(1) // TILES
     start = tl.program_id(1) % TILES * PAIRS
     if od + 1 < OD:
@@ -793,17 +805,44 @@ def _col2img_rolling_depth_pair(
         )
 
 
-# Row channels, height pairs, depth splitting, pack channels, and pack positions.
-COL2IMG_LAYOUTS = {
-    (12, (16, 56, 56)): (16, 2, True, 16, 256),
-    (512, (8, 28, 28)): (64, 2, False, 16, 256),
-    (2048, (4, 14, 14)): (128, 2, False, 32, 128),
-}
+def col2img_layout(planes, input_shape, output_shape, *, depth_stride_one):
+    """Bound the rolling and exceptional-plane workspaces before launch."""
+    depth, _, width = input_shape
+    _, out_height, out_width = output_shape
+    input_volume = math.prod(input_shape)
+    output_volume = math.prod(output_shape)
+    # The paired depth/height stores implement full two-cell groups.
+    # The scalar scatter handles odd spatial tails until those stores are masked.
+    if (
+        width > 56
+        or not output_volume
+        or any(size % 2 for size in input_shape)
+        or triton.next_power_of_2(out_width) > 32
+    ):
+        return None
 
-COL2IMG_STRIDE_ONE_LAYOUTS = {
-    (12, (16, 56, 56)): (16, 2, True, 16, 128),
-    (512, (8, 28, 28)): (64, 2, False, 16, 256),
-}
+    shallow = not depth_stride_one and depth <= 4 and input_volume <= 1024
+    split_depth = input_volume > 8192
+    channels = 16 if planes <= 32 else 64 if planes <= 1024 else 128
+    if depth_stride_one and channels > 64:
+        return None
+    pack_channels = 32 if shallow and channels >= 32 else 16
+    pack_spatial = 128 if shallow or (depth_stride_one and split_depth) else 256
+    pairs = 2
+    channel_tiles = triton.cdiv(planes, channels)
+    pitch = channel_tiles * channels
+    parts = triton.cdiv(output_volume, pack_spatial)
+    # The rolling launch and the exceptional scatter/pack launches each
+    # flatten to uint16 program counts. Use the largest plausible dimension.
+    grid_bound = max(
+        channel_tiles * depth * triton.cdiv(out_height, pairs),
+        pitch // pack_channels * parts,
+        triton.cdiv(planes * output_volume, 2048),
+        planes * depth if split_depth else planes,
+    )
+    if grid_bound > 65535 or pitch * output_volume >= 2**24:
+        return None
+    return channels, pairs, split_depth, pack_channels, pack_spatial
 
 
 def col2img_pool_grad(grad, indices, output, layout, *, depth_stride_one=False):
@@ -813,7 +852,7 @@ def col2img_pool_grad(grad, indices, output, layout, *, depth_stride_one=False):
     output_volume = math.prod(out_dims)
     planes = grad.numel() // output_volume
     channels, pairs, split_depth, pack_channels, pack_spatial = layout
-    shallow = not depth_stride_one and in_dims == (4, 14, 14)
+    shallow = not depth_stride_one and in_dims[0] <= 4 and input_volume <= 1024
     can_interleave = hasattr(dsa, "alloc")
     channel_pitch = triton.cdiv(planes, channels) * channels
     parts = triton.cdiv(output_volume, pack_spatial)
@@ -849,7 +888,7 @@ def col2img_pool_grad(grad, indices, output, layout, *, depth_stride_one=False):
     if depth_stride_one:
         rolling = _col2img_rolling_height
         depth_args = (True, hasattr(dsa, "alloc"))
-    elif split_depth or in_dims == (8, 28, 28):
+    elif not shallow:
         rolling = _col2img_rolling_depth_pair
         depth_tiles = out_dims[0]
         depth_args = (hasattr(dsa, "alloc"),)
