@@ -436,3 +436,48 @@ def _native_fwd_final(x, obs, fq, running_min, running_max, scale, zero_point):
         False,
         False,
     )
+
+
+@pytest.mark.fused_moving_avg_obs_fq_helper_backward
+@pytest.mark.parametrize("per_channel", [False, True])
+def test_fused_moving_avg_obs_fq_helper_backward_fp64_full_precision(per_channel):
+    """fp64 gradients keep fp64 mask math (no fp32 round-trip).
+
+    The historical ATen backward was a dtype-local ``mask * grad`` multiply;
+    rounding the mask lanes through fp32 would silently destroy fp64
+    precision, so the kernel must compute the mask in fp64 here.  The mask
+    itself is {0,1}, so the reference is the fp64 formula evaluated with the
+    same IEEE round-to-nearest division the kernel uses.
+    """
+    dev = flag_gems.device
+    shape = (4, 256) if per_channel else (4, 256)
+    torch.manual_seed(11)
+    x = (torch.randn(shape, dtype=torch.float64, device=dev) * 3).to(torch.float64)
+    go = torch.randn(shape, dtype=torch.float64, device=dev)
+    n = shape[0] if per_channel else 1
+    scale = torch.full((n,), 1 / 255, dtype=torch.float32, device=dev)
+    zero_point = torch.full((n,), 127, dtype=torch.int32, device=dev)
+
+    res_grad, dummy = fused_moving_avg_obs_fq_helper_backward(
+        go, x, scale, zero_point, 0, 255, True, True
+    )
+    assert res_grad.dtype == torch.float64
+    assert dummy.dtype == torch.float64
+
+    # Reference: the mask from the fp64 values; values are fp64-representable
+    # multiples of the fp32-derived grid, so torch.round on the fp64 quotient
+    # decides the same lanes the fp64 kernel does.
+    sc = (
+        scale.to(torch.float64).reshape(-1, 1)
+        if per_channel
+        else scale.to(torch.float64)
+    )
+    zp = (
+        zero_point.to(torch.float64).reshape(-1, 1)
+        if per_channel
+        else zero_point.to(torch.float64)
+    )
+    q = torch.round(x / sc) + zp
+    mask = (q >= 0) & (q <= 255)
+    ref_grad = go * mask.to(torch.float64)
+    assert torch.equal(res_grad, ref_grad)
