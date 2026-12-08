@@ -48,7 +48,6 @@ def compare_gradients(
 
 
 @pytest.mark.bmm_backward
-@pytest.mark.bmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
     "shape",
@@ -107,9 +106,7 @@ def build_case(name):
 
 def marker(name):
     op = "bmm_backward"
-    return pytest.param(
-        name, marks=[getattr(pytest.mark, name), getattr(pytest.mark, op)]
-    )
+    return pytest.param(name, marks=[getattr(pytest.mark, op)])
 
 
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
@@ -174,7 +171,7 @@ def test_backward_uses_gems_compute(name):
     assert forbidden.isdisjoint(recorder.names), recorder.names
 
 
-NAMES = [pytest.param("bmm", marks=[pytest.mark.bmm, pytest.mark.bmm_backward])]
+NAMES = [pytest.param("bmm", marks=[pytest.mark.bmm_backward])]
 MATRICES = NAMES
 
 
@@ -302,7 +299,6 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 
 
 @pytest.mark.bmm_backward
-@pytest.mark.bmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape", [(2, 3, 5, 7), (2, 17, 31, 23)])
 @pytest.mark.parametrize("strided", [False, True])
@@ -361,7 +357,6 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
-@pytest.mark.bmm
 @pytest.mark.bmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("strided_out", [False, True])

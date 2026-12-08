@@ -48,7 +48,6 @@ def compare_gradients(
 
 
 @pytest.mark.baddbmm_backward
-@pytest.mark.baddbmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
     "shape",
@@ -111,9 +110,7 @@ def build_case(name):
 
 def marker(name):
     op = "baddbmm_backward"
-    return pytest.param(
-        name, marks=[getattr(pytest.mark, name), getattr(pytest.mark, op)]
-    )
+    return pytest.param(name, marks=[getattr(pytest.mark, op)])
 
 
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
@@ -178,9 +175,7 @@ def test_backward_uses_gems_compute(name):
     assert forbidden.isdisjoint(recorder.names), recorder.names
 
 
-NAMES = [
-    pytest.param("baddbmm", marks=[pytest.mark.baddbmm, pytest.mark.baddbmm_backward])
-]
+NAMES = [pytest.param("baddbmm", marks=[pytest.mark.baddbmm_backward])]
 MATRICES = NAMES
 
 
@@ -281,7 +276,6 @@ def test_matrix_backward_single_matrix_requires_grad(name, dtype, needs):
     )
 
 
-@pytest.mark.baddbmm
 @pytest.mark.baddbmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("needs", [(True, False, False), (True, True, True)])
@@ -338,7 +332,6 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 
 
 @pytest.mark.baddbmm_backward
-@pytest.mark.baddbmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape", [(2, 3, 5, 7), (2, 17, 31, 23)])
 @pytest.mark.parametrize("strided", [False, True])
@@ -388,7 +381,6 @@ def test_backward_matches_cpu_fp64_with_tf32(
 
 
 @pytest.mark.baddbmm_backward
-@pytest.mark.baddbmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape", [(), (1,), (1, 1, 1)])
 @pytest.mark.parametrize("beta", [0.7, 1.0])
@@ -422,7 +414,6 @@ def test_scalar_bias_reduction_keeps_opmath_partials(dtype, shape, beta, strided
 
 
 @pytest.mark.baddbmm_backward
-@pytest.mark.baddbmm
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("beta", [float("inf"), float("nan")])
 def test_scalar_bias_nonfinite_scale_masks_padding(dtype, beta):
