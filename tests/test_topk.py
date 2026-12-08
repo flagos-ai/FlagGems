@@ -133,7 +133,7 @@ def test_topk_non_contiguous_input(topk, largest, dtype):
 
 @pytest.mark.topk
 def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic():
-    topk_op = import_module(flag_gems.topk.__module__)
+    topk_op = import_module("flag_gems.ops.topk")
 
     assert topk_op._get_topk_radix_tle_config(torch.float32, 32768, 256, 256) == (
         1024,
@@ -165,7 +165,7 @@ def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic():
 @pytest.mark.topk
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_topk_radix_tle_large_fp32_k256_correctness():
-    topk_op = import_module(flag_gems.topk.__module__)
+    topk_op = import_module("flag_gems.ops.topk")
     if not topk_op.HAS_TLE:
         pytest.skip("TLE topk path is unavailable")
 
@@ -179,7 +179,7 @@ def test_topk_radix_tle_large_fp32_k256_correctness():
         utils.to_reference(x), topk, dim=-1, largest=True, sorted=True
     )
 
-    res_value, res_index = flag_gems.topk(x, topk, dim=-1, largest=True, sorted=True)
+    res_value, res_index = topk_op.topk(x, topk, dim=-1, largest=True, sorted=True)
 
     utils.gems_assert_close(res_value, ref_value, torch.float32)
     utils.gems_assert_equal(res_index, ref_index)
