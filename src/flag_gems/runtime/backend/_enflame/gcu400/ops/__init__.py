@@ -1299,8 +1299,6 @@ from .le_ import le_, le_scalar_
 from .leaky_relu__common import leaky_relu_backward
 from .less_ import less_, less_scalar_
 from .less_equal_ import less_equal_, less_equal_scalar_
-from .lift import lift, lift_out
-from .lift_fresh import lift_fresh
 from .linalg__powsum import linalg__powsum
 from .linalg_cholesky_ex import linalg_cholesky_ex
 from .linalg_cond import linalg_cond, linalg_cond_p_str
@@ -1684,7 +1682,6 @@ from .true_divide_ import true_divide_tensor_
 from .unbind_copy import unbind_copy
 from .underscore_sobol_engine_draw import underscore_sobol_engine_draw
 from .unflatten_dense_tensors import unflatten_dense_tensors
-from .unfold import unfold
 from .unfold_backward import unfold_backward
 from .unfold_copy import unfold_copy
 from .uniform__common import uniform
@@ -2802,11 +2799,8 @@ __all__ = [
     "less_scalar_",
     "lgamma",
     "lgamma_",
-    "lift",
-    "lift_fresh",
     "lift_fresh_copy",
     "lift_fresh_copy_out",
-    "lift_out",
     "linalg__powsum",
     "linalg_cholesky",
     "linalg_cholesky_ex",
@@ -3509,7 +3503,6 @@ __all__ = [
     "unbind_copy",
     "underscore_sobol_engine_draw",
     "unflatten_dense_tensors",
-    "unfold",
     "unfold_backward",
     "unfold_copy",
     "uniform",
