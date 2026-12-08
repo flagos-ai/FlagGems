@@ -17,12 +17,13 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from torch.autograd.function import once_differentiable
 from torch.autograd.graph import increment_version
 
-from flag_gems.ops.celu import _make_celu_gradient, check_inplace
+from flag_gems.ops.celu import check_inplace
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+from .celu_backward import _make_celu_gradient
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ def _launch_celu_alpha1(inp, out, N_total):
     is_fp32 = inp.dtype == torch.float32
     if N_total <= MID_MAX:
         BLOCK = 32768 if is_fp32 else 65536
-        num_warps = 2 if is_fp32 else 4
+        num_warps = 4
     else:
         BLOCK = 131072
         num_warps = 4
@@ -104,6 +105,8 @@ def _launch_celu_alpha1(inp, out, N_total):
 
 
 def _launch_celu(inp, out, N_total, alpha):
+    if N_total == 0:
+        return
     if alpha == 1.0:
         _launch_celu_alpha1(inp, out, N_total)
         return
@@ -121,29 +124,33 @@ def _launch_celu(inp, out, N_total, alpha):
 
 class _CeluAutograd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, alpha):
+    def forward(ctx, x, alpha, inplace):
         ctx.gradient_factory = _make_celu_gradient(
-            x.shape, x.dtype, x.device, x.numel(), alpha, True
+            x.shape, x.dtype, x.device, x.numel(), alpha, inplace
         )
-        _launch_celu(x, x, x.numel(), alpha)
+        if inplace:
+            _launch_celu(x, x, x.numel(), alpha)
+            ctx.save_for_backward(x)
+            ctx.mark_dirty(x)
+            return x
+        source = x if x.is_contiguous() else x.contiguous()
+        result = torch.empty_like(source)
+        _launch_celu(source, result, source.numel(), alpha)
         ctx.save_for_backward(x)
-        ctx.mark_dirty(x)
-        return x
+        return result
 
     @staticmethod
     def backward(ctx, grad):
         if torch.is_grad_enabled():
-            return _CeluAutograd._backward_once(ctx, grad)
-        return ctx.gradient_factory(ctx.saved_tensors[0], grad), None
-
-    @staticmethod
-    @once_differentiable
-    def _backward_once(ctx, grad):
-        return ctx.gradient_factory(ctx.saved_tensors[0], grad), None
+            with torch.no_grad():
+                return ctx.gradient_factory(ctx.saved_tensors[0], grad), None, None
+        return ctx.gradient_factory(ctx.saved_tensors[0], grad), None, None
 
 
 def celu(A, alpha=1.0):
     logger.debug("GEMS_ENFLAME CELU")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _CeluAutograd.apply(A, alpha, False)
     inp = A.contiguous()
     out = torch.empty_like(inp)
     _launch_celu(inp, out, inp.numel(), alpha)
@@ -158,7 +165,7 @@ def celu_(A, alpha=1.0):
         return _generic_celu_(A, alpha)
     check_inplace(A)
     if torch.is_grad_enabled() and A.requires_grad:
-        return _CeluAutograd.apply(A, alpha)
+        return _CeluAutograd.apply(A, alpha, True)
     _launch_celu(A, A, A.numel(), alpha)
     increment_version(A)
     return A

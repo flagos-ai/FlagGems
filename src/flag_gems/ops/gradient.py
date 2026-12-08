@@ -43,6 +43,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -1031,7 +1032,7 @@ def _gradient_scalar_spacing(self, sp_list, dims, edge_order):
         gz = (n_outer + gy - 1) // gy
         grid = (triton.cdiv(w, _ROWS_BLOCK), gy, gz)
         outs_p = list(outs)
-        with torch.cuda.device(self.device):
+        with torch_device_fn.device(self.device):
             _gradient_rows_kernel[grid](
                 self,
                 outs_p[0],
@@ -1070,7 +1071,7 @@ def _gradient_scalar_spacing(self, sp_list, dims, edge_order):
         return [outs[d] for d in dims]
 
     grid = (triton.cdiv(numel, _BLOCK),)
-    with torch.cuda.device(self.device):
+    with torch_device_fn.device(self.device):
         _gradient_scalar_kernel[grid](
             self,
             outs[0],
@@ -1173,7 +1174,7 @@ def _gradient_tensor_spacing(self, spacing, dims, edge_order):
             )
         LOW_PRECISION = out_dtype in (torch.float16, torch.bfloat16)
         grid = (triton.cdiv(numel, _BLOCK),)
-        with torch.cuda.device(self.device):
+        with torch_device_fn.device(self.device):
             _gradient_coords_kernel[grid](
                 self,
                 coords,

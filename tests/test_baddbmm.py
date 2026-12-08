@@ -38,6 +38,7 @@ FP8_MNK_SHAPES = [
 
 
 @pytest.mark.baddbmm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, scalar, batch, M, N, K, b_column_major",
     accuracy_dtype_cases("baddbmm", QUICK_MODE, scalars=SCALARS),

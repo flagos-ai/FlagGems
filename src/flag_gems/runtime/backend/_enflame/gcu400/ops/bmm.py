@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import weakref
 
 import torch
 import triton
@@ -117,7 +118,7 @@ def _fit_num_stages_with_acc(
 # pipeline stages in the DSM pool (384KiB per stage for 128x256x512 + the 128KiB
 # fp32 accumulator = 896KiB of the 917504B budget).
 _16BIT_TILE_LADDER = (
-    (128, 256, 512, 2),
+    (256, 128, 512, 2),
     (128, 256, 256, 2),
     (128, 128, 128, 2),
     (64, 64, 32, 4),
@@ -134,6 +135,9 @@ def _select_16bit_tiles(Batch, M, N, K):
         block_m = _clamp_tile(M, block_m)
         block_n = _clamp_tile(N, block_n)
         block_k = _clamp_tile(K, block_k, floor=16)
+        # GCU400 miscompiles asymmetric tiles with BLOCK_K in [128, 512); a 512-deep K block is exact.
+        if block_m != block_n and block_k < 512:
+            block_k = min(block_k, 64)
         selected = (block_m, block_n, block_k, num_warps)
         programs = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
         if programs >= _MIN_PROGRAMS_PER_TILE:
@@ -185,7 +189,8 @@ def _select_gemm_config(Batch, M, N, K, dtype):
         block_m, block_n, block_k, num_warps, num_stages = 64, 64, 32, 4, 2
     elif M <= 512 and N <= 512 and K <= 512:
         if dtype == torch.float32:
-            block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 4, 2
+            # The 128-wide-N fp32 tile miscompiles the masked path with 4 warps; 2 warps is exact.
+            block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 2, 2
         else:
             # (2,384^3) fp16/bf16: 64x128x128/w2/ns2 9.0us (1.35x) versus the
             # previous 256x256x128 15.2us (0.78x) and 128x128x128/w2 9.2us
@@ -337,9 +342,9 @@ def _launch_bmm(A, B, out, Batch, M, N, K):
         return
     if K == 0:
         # Empty reduction: every element of the result is exactly zero.  The K
-        # loop below would be zero-trip, which miscompiles on this backend —
+        # loop below would be zero-trip, which miscompiles on this backend --
         # the epilogue store is dropped and the output keeps whatever memory
-        # held (see ``test_bmm{, _out}_empty_dimensions``) — so fill the
+        # held (see ``test_bmm{, _out}_empty_dimensions``) -- so fill the
         # output here instead of launching the kernel.
         #
         # The fill stays inside Triton (the FlagGems scalar-fill kernel) rather
@@ -383,7 +388,7 @@ def _run_bmm_kernel(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        GROUP_M=8,
+        GROUP_M=4,
         EVEN=even,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -423,7 +428,7 @@ def _run_bmm_kernel(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
-            GROUP_M=8,
+            GROUP_M=4,
             EVEN=even,
             num_warps=num_warps,
             num_stages=num_stages,
@@ -444,7 +449,7 @@ def _as_gemm_friendly(A, B):
     return A, B
 
 
-def bmm(A, B):
+def _bmm_forward(A, B):
     logger.debug("GEMS_ENFLAME BMM")
     assert A.shape[0] == B.shape[0], "Batch dim mismatch"
     assert A.shape[2] == B.shape[1], "K dim mismatch"
@@ -465,3 +470,219 @@ def bmm_out(A, B, out):
     A, B = _as_gemm_friendly(A, B)
     _launch_bmm(A, B, out, Batch, M, N, K)
     return out
+
+
+_MATRIX_LAUNCHERS = {}
+
+
+def _bind_matrix_launch(
+    kernel, grid, meta, alpha, beta, flags, tile, dtype, device, shapes, c_dtype
+):
+    raw = kernel[grid, 1, 1]
+    need_a, need_b, need_c = flags
+    shape_a, shape_b, shape_c = shapes
+
+    def launch(a, b, grad):
+        ga = torch.empty(shape_a, dtype=dtype, device=device) if need_a else None
+        gb = torch.empty(shape_b, dtype=dtype, device=device) if need_b else None
+        gc = torch.empty(shape_c, dtype=c_dtype, device=device) if need_c else None
+        raw(
+            a,
+            b,
+            grad,
+            ga,
+            gb,
+            gc,
+            meta,
+            alpha,
+            beta,
+            need_a,
+            need_b,
+            need_c,
+            tile,
+            tile,
+            32,
+        )
+        return (ga, gb, gc)
+
+    return launch
+
+
+def matrix_plan(a, b, needs, alpha=1.0, beta=1.0, bias=None, need_bias=False):
+    batch, m, k = a.shape
+    n = b.shape[2]
+    tile = 32 if max(m, n, k) <= 64 else 64
+    meta = (batch, m, k, n, *a.stride(), *b.stride())
+    flags = (bool(needs[0]), bool(needs[1]), bool(need_bias and bias.numel() == n))
+    grid = batch * (
+        (triton.cdiv(m, tile) * triton.cdiv(k, tile) if flags[0] else 0)
+        + (triton.cdiv(k, tile) * triton.cdiv(n, tile) if flags[1] else 0)
+    )
+    if flags[2]:
+        grid += triton.cdiv(n, 32)
+    plan = {
+        "meta": meta,
+        "flags": flags,
+        "tile": tile,
+        "grid": grid,
+        "alpha": float(alpha),
+        "beta": float(beta),
+        "dtype": a.dtype,
+        "device": a.device,
+        "a_shape": a.shape,
+        "b_shape": b.shape,
+        "c_shape": bias.shape if flags[2] else None,
+        "c_dtype": bias.dtype if flags[2] else None,
+        "a_ref": weakref.ref(a),
+        "b_ref": weakref.ref(b),
+        "a_alignment": a.data_ptr() % 16 == 0,
+        "b_alignment": b.data_ptr() % 16 == 0,
+    }
+    plan["contiguous_meta"] = (*meta, m * n, n, 1)
+    key = (
+        plan["device"],
+        plan["dtype"],
+        plan["c_dtype"],
+        plan["c_shape"],
+        plan["contiguous_meta"],
+        flags,
+        plan["alpha"],
+        plan["beta"],
+        plan["a_alignment"],
+        plan["b_alignment"],
+        True,
+    )
+    plan["common_launch"] = _MATRIX_LAUNCHERS.get(key)
+    return plan
+
+
+def matrix_gradients(plan, a, b, grad):
+    from flag_gems.ops.bmm import _matrix_gradients_kernel
+
+    common = plan["common_launch"]
+    same_inputs = plan["a_ref"]() is a and plan["b_ref"]() is b
+    aligned = grad.data_ptr() % 16 == 0
+    contiguous = grad.is_contiguous()
+    if common is not None and same_inputs and aligned and contiguous:
+        return common(a, b, grad)
+    need_a, need_b, need_c = plan["flags"]
+    if plan["grid"]:
+        prefix = plan["meta"]
+        if not same_inputs:
+            prefix = (*prefix[:4], *a.stride(), *b.stride())
+        meta = (
+            *prefix,
+            *(plan["contiguous_meta"][-3:] if contiguous else grad.stride()),
+        )
+        tile = plan["tile"]
+        key = (
+            plan["device"],
+            plan["dtype"],
+            plan["c_dtype"],
+            plan["c_shape"],
+            meta,
+            plan["flags"],
+            plan["alpha"],
+            plan["beta"],
+            a.data_ptr() % 16 == 0,
+            b.data_ptr() % 16 == 0,
+            aligned,
+        )
+        launch = _MATRIX_LAUNCHERS.get(key)
+        if launch is not None:
+            if same_inputs and aligned and contiguous:
+                plan["common_launch"] = launch
+            return launch(a, b, grad)
+    ga = (
+        torch.empty(plan["a_shape"], dtype=plan["dtype"], device=plan["device"])
+        if need_a
+        else None
+    )
+    gb = (
+        torch.empty(plan["b_shape"], dtype=plan["dtype"], device=plan["device"])
+        if need_b
+        else None
+    )
+    gc = (
+        torch.empty(plan["c_shape"], dtype=plan["c_dtype"], device=plan["device"])
+        if need_c
+        else None
+    )
+    if plan["grid"]:
+        args = (
+            a,
+            b,
+            grad,
+            ga,
+            gb,
+            gc,
+            meta,
+            plan["alpha"],
+            plan["beta"],
+            need_a,
+            need_b,
+            need_c,
+            tile,
+            tile,
+            32,
+        )
+        kernel = _matrix_gradients_kernel[plan["grid"],](
+            *args, num_warps=4, num_stages=2
+        )
+        launch = _bind_matrix_launch(
+            kernel,
+            plan["grid"],
+            meta,
+            plan["alpha"],
+            plan["beta"],
+            plan["flags"],
+            tile,
+            plan["dtype"],
+            plan["device"],
+            (plan["a_shape"], plan["b_shape"], plan["c_shape"]),
+            plan["c_dtype"],
+        )
+        if len(_MATRIX_LAUNCHERS) >= 256:
+            _MATRIX_LAUNCHERS.pop(next(iter(_MATRIX_LAUNCHERS)))
+        _MATRIX_LAUNCHERS[key] = launch
+        if same_inputs and aligned and contiguous:
+            plan["common_launch"] = launch
+    return (ga, gb, gc)
+
+
+def bmm(A, B):
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        return BmmFunction.apply(A, B)
+    return _bmm_forward(A, B)
+
+
+class BmmFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.save_for_backward(A, B)
+        ctx.matrix_plan = matrix_plan(A, B, ctx.needs_input_grad)
+        return _bmm_forward(A, B)
+
+    @staticmethod
+    def backward(ctx, grad):
+        if torch.is_grad_enabled():
+            return BmmFunction._backward_once(ctx, grad)
+        return BmmFunction._backward_impl(ctx, grad)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def _backward_once(ctx, grad):
+        return BmmFunction._backward_impl(ctx, grad)
+
+    @staticmethod
+    def _backward_impl(ctx, grad):
+        A, B = ctx.saved_tensors
+        grad_a, grad_b, _ = matrix_gradients(ctx.matrix_plan, A, B, grad)
+        return grad_a, grad_b
+
+
+def bmm_backward(grad_output, a, b, needs_input_grad=(True, True)):
+    logger.debug("GEMS_ENFLAME BMM_BACKWARD")
+    plan = matrix_plan(a, b, needs_input_grad)
+    grad_a, grad_b, _ = matrix_gradients(plan, a, b, grad_output)
+    return grad_a, grad_b
