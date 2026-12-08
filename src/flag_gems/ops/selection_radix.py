@@ -265,9 +265,7 @@ def radix(x, k, largest=True, gs=64, b=512, only=False):
                 4 if use_tle else 0,
                 num_warps=4,
             )
-            _reduce[(rows,)](
-                h, m, k, g, cap, shift, first, nvidia_layout, num_warps=8
-            )
+            _reduce[(rows,)](h, m, k, g, cap, shift, first, nvidia_layout, num_warps=8)
         _collect[(triton.cdiv(n, b), rows)](x, m, s, n, k, cap, b, largest, num_warps=4)
         if use_tle:
             _emit_compact_bf16[(rows,)](
