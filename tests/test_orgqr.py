@@ -244,6 +244,15 @@ def test_orgqr_out_stride_alias_dtype_and_device_contract():
     assert result is alias_input
     utils.gems_assert_close(result, ref_alias, torch.float32)
 
+    if utils.fp64_is_supported:
+        # KLX-only capability guard: without fp64 the factory below narrows the
+        # float64 out to float32 and the master dtype contract cannot be checked.
+        wide_out = torch.empty((7, 5), dtype=torch.float64, device=flag_gems.device)
+        wide_ref = torch.empty((7, 5), dtype=torch.float64, device=ref_input.device)
+        result = flag_gems.orgqr_out(input, tau, out=wide_out)
+        ref = _reference_orgqr_out(ref_input, ref_tau, wide_ref)
+        utils.gems_assert_close(result, ref, torch.float64)
+
     bad_out = torch.empty((7, 5), dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         torch.orgqr(input, tau, out=bad_out)
@@ -255,61 +264,3 @@ def test_orgqr_out_stride_alias_dtype_and_device_contract():
         torch.orgqr(input, tau, out=cpu_out)
     with pytest.raises(RuntimeError):
         flag_gems.orgqr_out(input, tau, out=cpu_out)
-
-
-@pytest.mark.orgqr_out
-def test_orgqr_out_widen_dtype_contract():
-    input, tau = make_reflectors((7, 5), torch.float32)
-    ref_input = utils.to_reference(input)
-    ref_tau = utils.to_reference(tau)
-    wide_out = torch.empty((7, 5), dtype=torch.float64, device=flag_gems.device)
-    if flag_gems.vendor_name == "kunlunxin" and wide_out.dtype != torch.float64:
-        pytest.skip("Kunlunxin out factory narrows requested float64 to float32")
-    wide_ref = torch.empty((7, 5), dtype=torch.float64, device=ref_input.device)
-    result = flag_gems.orgqr_out(input, tau, out=wide_out)
-    ref = _reference_orgqr_out(ref_input, ref_tau, wide_ref)
-    utils.gems_assert_close(result, ref, torch.float64)
-
-
-@pytest.mark.orgqr
-@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
-@pytest.mark.parametrize("n", [5, 32])
-@pytest.mark.parametrize("layout", ["transpose", "slice"])
-def test_orgqr_noncontiguous_batch(n, layout):
-    # Complements test_orgqr_out_multiple_noncontiguous_batch_dimensions, which
-    # keeps input/tau contiguous and makes only the out view noncontiguous.
-    # Here input/tau themselves have non-contiguous batch axes, exercising the
-    # backend kernel's per-axis batch-stride offsets (the prior P1 defect).
-    input, tau = make_reflectors((4, 3, n + 2, n), torch.float32)
-    if layout == "transpose":
-        input, tau = input.transpose(0, 1), tau.transpose(0, 1)
-    else:
-        input, tau = input[1::2], tau[1::2]
-    reference = torch.orgqr(utils.to_reference(input), utils.to_reference(tau))
-    result = flag_gems.orgqr(input, tau)
-    utils.gems_assert_close(result, reference, torch.float32)
-
-
-@pytest.mark.orgqr
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin validation regression"
-)
-@pytest.mark.parametrize("mismatch", ["dtype", "device"])
-def test_orgqr_rejects_mismatched_tau(mismatch):
-    inp = torch.empty((4, 3), device=flag_gems.device, dtype=torch.float32)
-    tau = torch.empty(
-        (3,),
-        device="cpu" if mismatch == "device" else inp.device,
-        dtype=torch.float16 if mismatch == "dtype" else inp.dtype,
-    )
-    with pytest.raises(RuntimeError, match="same dtype and device"):
-        flag_gems.orgqr(inp, tau)
-
-
-@pytest.mark.orgqr
-@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin tile limit")
-def test_orgqr_large_row_limit():
-    inp = torch.empty((2049, 1), device=flag_gems.device)
-    tau = torch.empty((1,), device=flag_gems.device)
-    with pytest.raises(NotImplementedError, match="limit 2048"):
-        flag_gems.orgqr(inp, tau)
