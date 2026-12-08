@@ -295,7 +295,7 @@ metax = [
 
 mthreads = [
     "scikit-learn>=1.4,<2.0",
-    "torchada==0.1.54",
+    # optest prepares the image-provided torchada before installing this extra.
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
