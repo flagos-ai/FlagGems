@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 
 _HIST_BLOCK_N = 1024
 _HIST_TILE_B = 32
-_HIST_W_BLOCK_N = 256
+_HIST_W_BLOCK_N = 512
 _HIST_W_TILE_B = 64
 # Upper bound on the n-axis split of the weighted one-hot arm: past this the
 # per-program input segment shrinks below one BLOCK_N tile for the shapes this
@@ -61,7 +61,7 @@ _MAX_BLOCK_N = 1024
 _MAX_PARTIAL_BLOCK_N = 1024
 _MAX_PARTIAL_PROGS = 8192
 _SINGLE_CTA_MAX_N = 65536
-_ATOMIC_BLOCK_N = 256
+_ATOMIC_BLOCK_N = 64
 _GRID_MAX = 65535
 
 # Small inputs run the bin-centric one-hot scan with a tight BLOCK_N
@@ -151,18 +151,29 @@ def _int32_view_of_int64(input_contig):
 
 
 def _alloc_i64_result(size, device):
-    """Allocate the int64 result and the int32 counting buffer that feeds it.
+    """Allocate the int64 result and the int32 counting view that feeds it.
 
-    On the element-aligned view layout (this backend) the int64 result itself is
-    the counting buffer: its int32 view exposes each bin's low word at stride
-    ``_I64_LOW_WORD_STRIDE``, and the pre-zeroed high word keeps the count exact
-    without a separate int32->int64 widening pass. On a packed view layout fall
-    back to a standalone int32 buffer and a copy.
+    On the standard int64 layout (this backend) the low word of bin ``i`` lives
+    at int32 index ``2 * i``, so ``out64.view(int32)`` is used directly as the
+    counting buffer (stride 2) and the pre-zeroed high word keeps every count
+    exact without a separate int32->int64 widening pass. On an element-aligned
+    view layout (numel preserved) the low words are dense at stride 1; the
+    standalone element-aligned view needs a copy back.
+
+    One extra int64 word is zeroed in the same allocation and returned as the
+    int32 bin-bound probe slot, so the probe does not need its own zero-fill
+    launch (the bin-bound counter adds nothing to the pre-zeroed counts).
     """
-    out64 = torch.zeros(size, dtype=torch.int64, device=device)
+    out64 = torch.zeros(size + 1, dtype=torch.int64, device=device)
+    view32 = out64.view(torch.int32)
     if _int64_alias_mode(out64) == "packed":
-        return out64, out64.view(torch.int32), _I64_LOW_WORD_STRIDE
-    return out64, torch.zeros(size, dtype=torch.int32, device=device), 1
+        return out64[:size], view32[:size], view32[size : size + 1], 1
+    return (
+        out64[:size],
+        view32[: _I64_LOW_WORD_STRIDE * size],
+        view32[_I64_LOW_WORD_STRIDE * size : _I64_LOW_WORD_STRIDE * size + 1],
+        _I64_LOW_WORD_STRIDE,
+    )
 
 
 def _i64_result(out64, acc32, needed_size, out_stride):
@@ -486,9 +497,12 @@ def _unweighted_arm(pre_size, n, minlength):
 def _count_unweighted(input_contig, n, minlength, device):
     """Unweighted bincount: one launch does the counting and probes the bin bound.
 
-    The small-input estimate keeps the one-hot arm affordable for narrow bin
-    counts (O(n * estimate)); a bin above the estimate falls back to the exact
-    arm, which already knows the true length so the second pass is final.
+    For short inputs the estimate is pinned to the wide-bin bound (a padded
+    estimate only costs extra one-hot tiles, which stay cheap at small n) so a
+    wide bin range does not fall short and force a second counting pass; long
+    inputs keep the small estimate, whose one-hot tile cost would otherwise blow
+    up with n. A bin above the estimate falls back to the exact arm, which
+    already knows the true length so the second pass is final.
     """
     pre_size = (
         max(minlength, _EST_BINS_SMALL)
@@ -502,8 +516,7 @@ def _count_unweighted(input_contig, n, minlength, device):
         )
         return _count_unweighted_exact(input_contig, n, minlength, needed_size, device)
 
-    out64, acc32, out_stride = _alloc_i64_result(pre_size, device)
-    max_slot = torch.zeros(1, dtype=torch.int32, device=device)
+    out64, acc32, max_slot, out_stride = _alloc_i64_result(pre_size, device)
     if arm == "atomic":
         num_progs = min(triton.cdiv(n, _ATOMIC_BLOCK_N), _GRID_MAX)
         _bincount_atomic_i64_kernel[(num_progs,)](
@@ -547,8 +560,7 @@ def _count_unweighted_exact(input_contig, n, minlength, needed_size, device):
     arm, num_tiles = _unweighted_arm(needed_size, n, 0)
     if arm == "onehot":
         # The kernel always aggregates with atomic_add (exact across splits), so the buffer must be zeroed first
-        out64, acc32, out_stride = _alloc_i64_result(needed_size, device)
-        max_slot = torch.zeros(1, dtype=torch.int32, device=device)
+        out64, acc32, max_slot, out_stride = _alloc_i64_result(needed_size, device)
         block_n = (
             _HIST_BLOCK_N if n > _SMALL_N_LIMIT else max(triton.next_power_of_2(n), 1)
         )
@@ -566,8 +578,7 @@ def _count_unweighted_exact(input_contig, n, minlength, needed_size, device):
             num_warps=4,
         )
         return _i64_result(out64, acc32, needed_size, out_stride)
-    out64, acc32, out_stride = _alloc_i64_result(needed_size, device)
-    max_slot = torch.zeros(1, dtype=torch.int32, device=device)
+    out64, acc32, max_slot, out_stride = _alloc_i64_result(needed_size, device)
     num_progs = min(triton.cdiv(n, _ATOMIC_BLOCK_N), _GRID_MAX)
     _bincount_atomic_i64_kernel[(num_progs,)](
         input_contig,
