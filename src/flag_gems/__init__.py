@@ -2986,6 +2986,7 @@ __all__ = [
     "flagtune",
     "linalg_eigh_backward",
     "linalg_svd_backward",
+    "log_softmax_backward",
     "logaddexp2_backward",
     "maximum_backward",
     "minimum_backward",
