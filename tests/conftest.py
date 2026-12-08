@@ -340,6 +340,26 @@ def _profiler_available():
     return True
 
 
+def _profiler_measures_device_time():
+    """Whether the profiler actually records device-side events here.
+
+    Some vendor stacks (kunlunxin/XMLIR) start ``torch.profiler`` without
+    raising but expose zero events in ``key_averages()``, so
+    ``_profiler_available`` alone cannot tell whether launch-count assertions
+    are measurable.
+    """
+    import torch
+
+    try:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            (torch.ones(1024, device=flag_gems.device) * 2).sum().item()
+    except RuntimeError:
+        return False
+    return any(event.device_time_total > 0 for event in prof.key_averages())
+
+
 def _float64_available():
     import torch
 
@@ -350,6 +370,7 @@ def _float64_available():
 
 def _skip_unmeasurable_launch_count_tests(items):
     """Skip the launch-count cases whose measuring tool is missing here."""
+    profiler_measures_device_time = None
     for item in items:
         if item.name == "test_foreach_unary_launch_count_is_independent_of_list_length":
             if not _profiler_available():
@@ -362,6 +383,17 @@ def _skip_unmeasurable_launch_count_tests(items):
             if not _float64_available():
                 item.add_marker(
                     pytest.mark.skip(reason="float64 is not supported on this platform")
+                )
+        elif item.name.split("[")[0].endswith("_fused_kernel_count"):
+            # Kernel-fusion launch-count assertions read device events from the
+            # torch profiler; skip them when the profiler cannot record any.
+            if profiler_measures_device_time is None:
+                profiler_measures_device_time = _profiler_measures_device_time()
+            if not profiler_measures_device_time:
+                item.add_marker(
+                    pytest.mark.skip(
+                        reason="torch profiler records no device events on this platform"
+                    )
                 )
 
 
