@@ -182,6 +182,14 @@ def test_cast_Char_requires_grad(requires_grad):
         "the reference leg has no result"
     ),
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "kunlunxin: native aten::_cast_Char on complex64 is NOT IMPLEMENTED "
+        "(xdnn cast kcomplex64->kint8 unsupported), so the reference leg has "
+        "no result"
+    ),
+)
 def test_cast_Char_complex(dtype):
     x = torch.randn(17, device=flag_gems.device, dtype=dtype).conj()
     expected = torch.ops.aten._cast_Char(x)
