@@ -1219,6 +1219,54 @@ def load_from_kvcache(
     return bK, bV
 
 
+@triton.jit
+def _load_paged_key(
+    cols,
+    k_len,
+    table,
+    key,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    stride,
+    BLOCK_K: tl.constexpr,
+    BOUNDARY: tl.constexpr,
+):
+    indices = virtual_to_cache(cols, k_len, table, page_size, BOUNDARY)
+    dims = tl.arange(0, BLOCK_K)
+    ptrs = key + indices.to(tl.int64)[None, :] * stride + dims[:, None]
+    if BOUNDARY:
+        mask = (cols[None, :] < k_len) & (dims[:, None] < head_dim)
+        value = tl.load(ptrs, mask=mask, other=0.0)
+    elif head_dim != BLOCK_K:
+        value = tl.load(ptrs, mask=dims[:, None] < head_dim, other=0.0)
+    else:
+        value = tl.load(ptrs)
+    return value, indices
+
+
+@triton.jit
+def _load_paged_value(
+    cols,
+    indices,
+    k_len,
+    value,
+    head_dim: tl.constexpr,
+    stride,
+    BLOCK_K: tl.constexpr,
+    BOUNDARY: tl.constexpr,
+):
+    dims = tl.arange(0, BLOCK_K)
+    ptrs = value + indices.to(tl.int64)[:, None] * stride + dims[None, :]
+    if BOUNDARY:
+        return tl.load(
+            ptrs, mask=(cols[:, None] < k_len) & (dims[None, :] < head_dim), other=0.0
+        )
+    elif head_dim != BLOCK_K:
+        return tl.load(ptrs, mask=dims[None, :] < head_dim, other=0.0)
+    else:
+        return tl.load(ptrs)
+
+
 @libentry()
 @triton.jit(
     do_not_specialize=[
@@ -1306,10 +1354,31 @@ def flash_varlen_fwd_kernel(
     BLOCK_K: tl.constexpr,
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
+    PACK_GQA: tl.constexpr = False,
+    PRE_LOAD_V: tl.constexpr = True,
+    STORE_LSE: tl.constexpr = True,
+    NUM_SPLITS: tl.constexpr = 1,
+    COMPACT_QUERY_TILES: tl.constexpr = False,
+    BATCH_ROUND: tl.constexpr = 1,
 ):
     m_block = tl.program_id(0)
     bid = tl.program_id(1)
-    hid = tl.program_id(2)
+    ROW_GROUPS: tl.constexpr = h_hk_ratio if PACK_GQA else 1
+    if COMPACT_QUERY_TILES:
+        batches = tl.arange(0, BATCH_ROUND)
+        starts = tl.load(cu_seqlens_q_ptr + batches, mask=batches < b, other=0)
+        ends = tl.load(cu_seqlens_q_ptr + batches + 1, mask=batches < b, other=0)
+        tile_counts = tl.cdiv((ends - starts) * ROW_GROUPS, BLOCK_M)
+        prefix = tl.cumsum(tile_counts)
+        if m_block >= tl.sum(tile_counts, 0):
+            return
+        bid = tl.sum(((prefix <= m_block) & (batches < b)).to(tl.int32), 0)
+        m_block -= tl.sum(tl.where(batches < bid, tile_counts, 0), 0)
+    hid = tl.program_id(2) // NUM_SPLITS
+    split_id = tl.program_id(2) % NUM_SPLITS
+    if NUM_SPLITS > 1:
+        o_ptr += split_id.to(tl.int64) * total_q * h * d
+        softmax_lse_ptr += split_id.to(tl.int64) * total_q * h
     # num_m_blocks = tl.cdiv(seqlen_q, BLOCK_M)
 
     if is_cu_seqlens_q:
@@ -1317,8 +1386,8 @@ def flash_varlen_fwd_kernel(
         q_bos = tl.load(cu_seqlens_q_ptr + bid).to(tl.int32)
         q_len = q_eos - q_bos
         # Current request's start offset in the batched Q
-        q_offset = q_bos * q_row_stride
-        o_offset = q_bos * o_row_stride
+        q_offset = q_bos.to(tl.int64) * q_row_stride
+        o_offset = q_bos.to(tl.int64) * o_row_stride
         lse_offset = q_bos * 1
     else:
         q_len = seqlen_q
@@ -1330,7 +1399,7 @@ def flash_varlen_fwd_kernel(
         k_eos = tl.load(cu_seqlens_k_ptr + bid + 1).to(tl.int32)
         k_bos = tl.load(cu_seqlens_k_ptr + bid).to(tl.int32)
         k_len_cache = k_eos - k_bos
-        # k_offset = k_bos * k_row_stride
+        # k_offset = k_bos.to(tl.int64) * k_row_stride
     else:
         k_len_cache = seqlen_k
         # k_offset = bid * k_batch_stride
@@ -1340,8 +1409,17 @@ def flash_varlen_fwd_kernel(
     else:
         k_len = k_len_cache
 
+    # Pack query heads sharing the same KV head into the matrix rows. This
+    # reuses each KV load even when individual sequences contain few queries.
+    rows = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_idx = rows // ROW_GROUPS
+    if PACK_GQA:
+        row_heads = hid * h_hk_ratio + rows % h_hk_ratio
+    else:
+        row_heads = hid
+
     # Noop CTA
-    if m_block * BLOCK_M > q_len:
+    if m_block * BLOCK_M >= q_len * ROW_GROUPS:
         return
 
     # is_even_mn = (q_len % BLOCK_M == 0) and (k_len % BLOCK_N == 0)
@@ -1349,7 +1427,9 @@ def flash_varlen_fwd_kernel(
 
     if is_local:
         n_block_min = max(
-            0, (m_block * BLOCK_M + k_len - q_len - window_size_left) // BLOCK_N
+            0,
+            (m_block * BLOCK_M // ROW_GROUPS + k_len - q_len - window_size_left)
+            // BLOCK_N,
         )
     else:
         n_block_min = 0
@@ -1359,9 +1439,20 @@ def flash_varlen_fwd_kernel(
         n_block_max = min(
             n_block_max,
             tl.cdiv(
-                (m_block + 1) * BLOCK_M + k_len - q_len + window_size_right, BLOCK_N
+                tl.cdiv((m_block + 1) * BLOCK_M, ROW_GROUPS)
+                + k_len
+                - q_len
+                + window_size_right,
+                BLOCK_N,
             ),
         )
+
+    if NUM_SPLITS > 1:
+        blocks_per_split = tl.cdiv(tl.cdiv(k_len, BLOCK_N), NUM_SPLITS)
+        n_block_min = max(n_block_min, split_id * blocks_per_split)
+        n_block_max = min(n_block_max, (split_id + 1) * blocks_per_split)
+        # Fully masked/empty partitions still write zero output and -inf LSE.
+        n_block_max = max(n_block_min, n_block_max)
 
     if is_dropout:
         philox_seed = tl.load(philox_args).to(tl.uint64)
@@ -1371,22 +1462,35 @@ def flash_varlen_fwd_kernel(
     if is_paged:
         page_table_ptr += bid * page_table_batch_stride
     # Calculate the starting offset of q for the current head
-    q_row_offset = hid * q_head_stride
+    q_row_offset = row_heads * q_head_stride
     # Calculate the starting offset of k and v for the current head
-    k_row_offset = (hid // h_hk_ratio) * k_head_stride
+    k_row_offset = (hid if PACK_GQA else hid // h_hk_ratio) * k_head_stride
     # Shift the k, v pointers to align with the current head
     k_ptr_base = k_ptr + k_row_offset
     v_ptr_base = v_ptr + k_row_offset
 
-    gQ = tl.make_block_ptr(
-        base=q_ptr + q_offset + q_row_offset,
-        shape=(q_len, d),
-        strides=(q_row_stride, 1),
-        offsets=(0, 0),
-        block_shape=(BLOCK_M, BLOCK_K),
-        order=(1, 0),
-    )
-    bQ = tl.load(gQ.advance([m_block * BLOCK_M, 0]), boundary_check=(0, 1))
+    if PACK_GQA:
+        dims = tl.arange(0, BLOCK_K)
+        q_offsets = row_idx.to(tl.int64) * q_row_stride + q_row_offset
+        bQ = tl.load(
+            q_ptr + q_offset + q_offsets[:, None] + dims[None, :],
+            mask=(row_idx[:, None] < q_len) & (dims[None, :] < d),
+            other=0.0,
+        )
+    else:
+        gQ = tl.make_block_ptr(
+            base=q_ptr + q_offset + q_row_offset,
+            shape=(q_len, d),
+            strides=(q_row_stride, 1),
+            offsets=(0, 0),
+            block_shape=(BLOCK_M, BLOCK_K),
+            order=(1, 0),
+        )
+        bQ = tl.load(
+            gQ.advance([m_block * BLOCK_M, 0]),
+            boundary_check=(0, 1),
+            padding_option="zero",
+        )
 
     acc_ = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
     rowmax_ = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
@@ -1402,52 +1506,62 @@ def flash_varlen_fwd_kernel(
     if not is_causal and not is_local:
         n_masking_steps = 1
     elif is_even_mn:
-        n_masking_steps = tl.cdiv(BLOCK_M, BLOCK_N)
+        n_masking_steps = tl.cdiv(tl.cdiv(BLOCK_M, ROW_GROUPS), BLOCK_N)
     else:
-        n_masking_steps = tl.cdiv(BLOCK_M, BLOCK_N) + 1
+        n_masking_steps = tl.cdiv(tl.cdiv(BLOCK_M, ROW_GROUPS), BLOCK_N) + 1
 
     n_masking_steps = min(n_block_max - n_block_min, n_masking_steps)
 
-    row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    if not is_paged:
+        start_n = (n_block_max - 1) * BLOCK_N
+        k_ptr_seq = k_ptr_base + k_bos.to(tl.int64) * k_row_stride
+        v_ptr_seq = v_ptr_base + k_bos.to(tl.int64) * v_row_stride
+        gK = tl.make_block_ptr(
+            base=k_ptr_seq,
+            shape=(d, k_len),
+            strides=(1, k_row_stride),
+            offsets=(0, start_n),
+            block_shape=(BLOCK_K, BLOCK_N),
+            order=(0, 1),
+        )
+        gV = tl.make_block_ptr(
+            base=v_ptr_seq,
+            shape=(k_len, d),
+            strides=(v_row_stride, 1),
+            offsets=(start_n, 0),
+            block_shape=(BLOCK_N, BLOCK_K),
+            order=(1, 0),
+        )
     n_block = n_block_max - 1
     for step in tl.range(0, n_masking_steps):
         col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
         if is_paged:
-            bK, bV = load_from_kvcache(
+            bK, cache_indices = _load_paged_key(
                 col_idx,
                 k_len,
                 page_table_ptr,
                 k_ptr_base,
-                v_ptr_base,
                 block_size,
                 d,
                 k_row_stride,
-                BLOCK_K=BLOCK_K,
-                boundary_check=True,
+                BLOCK_K,
+                BOUNDARY=True,
             )
+            if PRE_LOAD_V:
+                bV = _load_paged_value(
+                    col_idx,
+                    cache_indices,
+                    k_len,
+                    v_ptr_base,
+                    d,
+                    v_row_stride,
+                    BLOCK_K,
+                    BOUNDARY=True,
+                )
         else:
-            start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
-            gK = tl.make_block_ptr(
-                base=k_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            gV = tl.make_block_ptr(
-                base=v_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            bK = tl.load(gK, boundary_check=(0, 1))
-            bK = tl.trans(bK)
-            bV = tl.load(gV, boundary_check=(0, 1))
+            bK = tl.load(gK, boundary_check=(0, 1), padding_option="zero")
+            if PRE_LOAD_V:
+                bV = tl.load(gV, boundary_check=(0, 1), padding_option="zero")
         S = tl.dot(bQ, bK, out_dtype=tl.float32)
         S = apply_softcap(S, softcap, is_softcap)
         S = apply_alibi(
@@ -1501,7 +1615,24 @@ def flash_varlen_fwd_kernel(
                 BLOCK_N=BLOCK_N,
             )
 
+        if not PRE_LOAD_V:
+            if is_paged:
+                bV = _load_paged_value(
+                    col_idx,
+                    cache_indices,
+                    k_len,
+                    v_ptr_base,
+                    d,
+                    v_row_stride,
+                    BLOCK_K,
+                    BOUNDARY=True,
+                )
+            else:
+                bV = tl.load(gV, boundary_check=(0, 1), padding_option="zero")
         acc_ = tl.dot(P, bV, acc_)
+        if not is_paged:
+            gK = tl.advance(gK, (0, -BLOCK_N))
+            gV = tl.advance(gV, (-BLOCK_N, 0))
         n_block -= 1
 
     for n_block in tl.range(
@@ -1509,40 +1640,37 @@ def flash_varlen_fwd_kernel(
     ):
         col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
         if is_paged:
-            bK, bV = load_from_kvcache(
+            bK, cache_indices = _load_paged_key(
                 col_idx,
                 k_len,
                 page_table_ptr,
                 k_ptr_base,
-                v_ptr_base,
                 block_size,
                 d,
                 k_row_stride,
-                BLOCK_K=BLOCK_K,
+                BLOCK_K,
+                BOUNDARY=False,
             )
+            if PRE_LOAD_V:
+                bV = _load_paged_value(
+                    col_idx,
+                    cache_indices,
+                    k_len,
+                    v_ptr_base,
+                    d,
+                    v_row_stride,
+                    BLOCK_K,
+                    BOUNDARY=False,
+                )
         else:
-            start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
-            gK = tl.make_block_ptr(
-                base=k_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            gV = tl.make_block_ptr(
-                base=v_ptr_seq,
-                shape=(k_len, d),
-                strides=(k_row_stride, 1),
-                offsets=(start_n, 0),
-                block_shape=(BLOCK_N, BLOCK_K),
-                order=(0, 1),
-            )
-            bK = tl.load(gK)
-            bK = tl.trans(bK)
-            bV = tl.load(gV)
+            if d == BLOCK_K:
+                bK = tl.load(gK)
+                if PRE_LOAD_V:
+                    bV = tl.load(gV)
+            else:
+                bK = tl.load(gK, boundary_check=(0,), padding_option="zero")
+                if PRE_LOAD_V:
+                    bV = tl.load(gV, boundary_check=(1,), padding_option="zero")
         S = tl.dot(bQ, bK, out_dtype=tl.float32)
         S = apply_softcap(S, softcap, is_softcap)
         S = apply_alibi(
@@ -1595,39 +1723,154 @@ def flash_varlen_fwd_kernel(
                 BLOCK_M=BLOCK_M,
                 BLOCK_N=BLOCK_N,
             )
+        if not PRE_LOAD_V:
+            if is_paged:
+                bV = _load_paged_value(
+                    col_idx,
+                    cache_indices,
+                    k_len,
+                    v_ptr_base,
+                    d,
+                    v_row_stride,
+                    BLOCK_K,
+                    BOUNDARY=False,
+                )
+            else:
+                if d == BLOCK_K:
+                    bV = tl.load(gV)
+                else:
+                    bV = tl.load(gV, boundary_check=(1,), padding_option="zero")
         acc_ = tl.dot(P, bV, acc_)
+        if not is_paged:
+            gK = tl.advance(gK, (0, -BLOCK_N))
+            gV = tl.advance(gV, (-BLOCK_N, 0))
 
     # LSE
-    lse = tl.where(
-        rowsum_ == 0 | (rowsum_ != rowsum_),
-        float("inf"),
-        rowmax_ * scale_softmax + tl.log(rowsum_),
-    )
-    inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
+    if STORE_LSE:
+        lse = tl.where(
+            (rowsum_ == 0) | (rowsum_ != rowsum_),
+            -float("inf") if NUM_SPLITS > 1 else float("inf"),
+            rowmax_ * scale_softmax + tl.log(rowsum_),
+        )
+    inv_sum = tl.where((rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
 
     acc_ *= inv_sum[:, None]
 
     out = acc_.to(o_ptr.type.element_ty)  # noqa
 
-    # Write back output
-    o_row_offset = hid * o_head_stride
+    # Write directly into the original layout; packing needs no tensor copy.
+    if PACK_GQA:
+        dims = tl.arange(0, BLOCK_K)
+        o_offsets = row_idx.to(tl.int64) * o_row_stride + row_heads * o_head_stride
+        tl.store(
+            o_ptr + o_offset + o_offsets[:, None] + dims[None, :],
+            out,
+            mask=(row_idx[:, None] < q_len) & (dims[None, :] < d),
+        )
+        if STORE_LSE:
+            tl.store(
+                softmax_lse_ptr + row_heads * total_q + lse_offset + row_idx,
+                lse,
+                mask=row_idx < q_len,
+            )
+    else:
+        # Write back output
+        o_row_offset = hid * o_head_stride
 
-    gO = tl.make_block_ptr(
-        base=o_ptr + o_offset + o_row_offset,
-        shape=(q_len, d),
-        strides=(o_row_stride, 1),
-        offsets=(0, 0),
-        block_shape=(BLOCK_M, BLOCK_K),
-        order=(1, 0),
+        gO = tl.make_block_ptr(
+            base=o_ptr + o_offset + o_row_offset,
+            shape=(q_len, d),
+            strides=(o_row_stride, 1),
+            offsets=(0, 0),
+            block_shape=(BLOCK_M, BLOCK_K),
+            order=(1, 0),
+        )
+        tl.store(gO.advance([m_block * BLOCK_M, 0]), out, boundary_check=(0, 1))
+
+        if STORE_LSE:
+            # Write back lse
+            # lse shape: [h, total_q]
+            softmax_lse_ptr += hid * total_q
+            lse_row_offset = lse_offset + m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+            tl.store(
+                softmax_lse_ptr + lse_row_offset,
+                lse,
+                mask=lse_row_offset < (lse_offset + q_len),
+            )
+
+
+@libentry()
+@triton.jit
+def _combine_varlen_splits(
+    PartialOut,
+    PartialLSE,
+    Out,
+    LSE,
+    total_q: tl.constexpr,
+    heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    out_token_stride,
+    out_head_stride,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_SPLITS: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    STORE_LSE: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+    token = rows // heads
+    head = rows % heads
+    valid = token < total_q
+    splits = tl.arange(0, BLOCK_SPLITS)
+    lse_offsets = (
+        splits.to(tl.int64)[:, None] * (heads * total_q)
+        + head[None, :] * total_q
+        + token[None, :]
     )
-    tl.store(gO.advance([m_block * BLOCK_M, 0]), out, boundary_check=(0, 1))
-
-    # Write back lse
-    # lse shape: [h, total_q]
-    softmax_lse_ptr += hid * total_q
-    lse_row_offset = lse_offset + m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    ls = tl.load(
+        PartialLSE + lse_offsets,
+        mask=(splits[:, None] < NUM_SPLITS) & valid[None, :],
+        other=-float("inf"),
+    )
+    max_lse = tl.max(ls, axis=0)
+    safe_max = tl.where(max_lse == -float("inf"), 0.0, max_lse)
+    denominator = tl.sum(tl.exp(ls - safe_max[None, :]), axis=0)
+    dims = tl.arange(0, BLOCK_D)
+    acc = tl.zeros((BLOCK_ROWS, BLOCK_D), tl.float32)
+    for split in range(NUM_SPLITS):
+        ls_part = tl.load(
+            PartialLSE
+            + split.to(tl.int64) * (heads * total_q)
+            + head * total_q
+            + token,
+            mask=valid,
+            other=-float("inf"),
+        )
+        weight = tl.exp(ls_part - safe_max)
+        offsets = (
+            split.to(tl.int64) * (total_q * heads * head_dim)
+            + rows.to(tl.int64)[:, None] * head_dim
+            + dims[None, :]
+        )
+        part = tl.load(
+            PartialOut + offsets,
+            mask=valid[:, None] & (dims[None, :] < head_dim),
+            other=0.0,
+        )
+        acc += part * weight[:, None]
+    acc /= tl.where(denominator == 0, 1.0, denominator)[:, None]
+    offsets = (
+        token.to(tl.int64)[:, None] * out_token_stride
+        + head[:, None] * out_head_stride
+        + dims[None, :]
+    )
     tl.store(
-        softmax_lse_ptr + lse_row_offset,
-        lse,
-        mask=lse_row_offset < (lse_offset + q_len),
+        Out + offsets,
+        acc.to(Out.dtype.element_ty),
+        mask=valid[:, None] & (dims[None, :] < head_dim),
     )
+    if STORE_LSE:
+        final_lse = tl.where(
+            denominator == 0, float("inf"), safe_max + tl.log(denominator)
+        )
+        tl.store(LSE + head * total_q + token, final_lse, mask=valid)

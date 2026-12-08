@@ -1,10 +1,14 @@
 import logging
+import math
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.kernel_launch import CUDA_FAST_PATHS, launch
+from flag_gems.utils.output_allocation import empty_output
 from flag_gems.utils.triton_lang_extension import div_rn, div_rz, fmod, trunc
 
 logger = logging.getLogger(__name__)
@@ -28,7 +32,7 @@ def true_div_func_scalar_tensor(x, y):
     return x / y
 
 
-def true_divide(A, B):
+def _true_divide_fallback(A, B):
     logger.debug("GEMS TRUE_DIVIDE")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return true_div_func(A, B)
@@ -235,7 +239,7 @@ def floor_divide_(A, B):
         return floor_div_func_tensor_scalar(A, B, out0=A)
 
 
-def div_mode(A, B, rounding_mode=None):
+def _div_mode_fallback(A, B, rounding_mode=None):
     logger.debug("GEMS DIV_MODE")
     if rounding_mode is None:
         return true_divide(A, B)
@@ -306,3 +310,92 @@ def remainder_(A, B):
         return rem_tt(A, B, out0=A)
     else:
         return rem_ts(A, B, out0=A)
+
+
+@triton.jit
+def _divide_contiguous(a, b, output, N, B_TENSOR: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    x = tl.load(a + offsets, mask=offsets < N, other=0)
+    if B_TENSOR:
+        y = tl.load(b)
+    else:
+        y = b
+    answer = div_rn(x.to(tl.float32), y.to(tl.float32))
+    tl.store(output + offsets, answer, mask=offsets < N)
+
+
+@triton.jit
+def _divide_scalar(a, b, output, B_TENSOR: tl.constexpr):
+    x = tl.load(a).to(tl.float32)
+    y = tl.load(b).to(tl.float32) if B_TENSOR else b.to(tl.float32)
+    tl.store(output, div_rn(x, y))
+
+
+def true_divide(A, B):
+    if not CUDA_FAST_PATHS:
+        return _true_divide_fallback(A, B)
+    eligible = (
+        isinstance(A, torch.Tensor)
+        and A.device.type != "cpu"
+        and A.is_contiguous()
+        and A.dtype == torch.float32
+    )
+    scalar = isinstance(B, (int, float))
+    device_scalar = (
+        isinstance(B, torch.Tensor)
+        and B.numel() == 1
+        and B.device == A.device
+        and B.dtype
+        in (torch.float32, torch.float16, torch.bfloat16, torch.int32, torch.int64)
+        if eligible
+        else False
+    )
+    cpu_scalar = (
+        isinstance(B, torch.Tensor) and B.numel() == 1 and B.device.type == "cpu"
+    )
+    if eligible and (scalar or device_scalar or cpu_scalar):
+        shape = (
+            torch.broadcast_shapes(A.shape, B.shape)
+            if isinstance(B, torch.Tensor)
+            else A.shape
+        )
+        if math.prod(shape) == A.numel() and torch.result_type(A, B) == torch.float32:
+            output = empty_output(shape, dtype=torch.float32, device=A.device)
+            denominator = B if device_scalar else B.item() if cpu_scalar else B
+            n = output.numel()
+            if n:
+                with torch_device_fn.device(A.device):
+                    if n == 1:
+                        launch(
+                            _divide_scalar,
+                            (1,),
+                            A,
+                            denominator,
+                            output,
+                            device_scalar,
+                            num_warps=4,
+                        )
+                    else:
+                        launch(
+                            _divide_contiguous,
+                            (triton.cdiv(n, 512),),
+                            A,
+                            denominator,
+                            output,
+                            n,
+                            device_scalar,
+                            512,
+                            num_warps=4,
+                        )
+            return output
+    return _true_divide_fallback(A, B)
+
+
+def div_mode(A, B, rounding_mode=None):
+    if not CUDA_FAST_PATHS:
+        return _div_mode_fallback(A, B, rounding_mode=rounding_mode)
+    return (
+        true_divide(A, B)
+        if rounding_mode is None
+        else _div_mode_fallback(A, B, rounding_mode=rounding_mode)
+    )

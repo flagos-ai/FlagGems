@@ -1,5 +1,7 @@
 import logging
 import math
+from contextlib import nullcontext
+from functools import lru_cache
 
 import torch
 import triton
@@ -7,6 +9,7 @@ import triton
 import flag_gems
 from flag_gems import runtime
 from flag_gems.ops.flash_kernel import (
+    _combine_varlen_splits,
     block_m_splitkv_heuristic,
     block_n_splitkv_heuristic,
     flash_fwd_kernel,
@@ -230,6 +233,14 @@ class fwd_params:
         return tuple(getattr(self, k) for k in self.__slots__)
 
 
+_FWD_PARAM_INDEX = {name: i for i, name in enumerate(fwd_params.__slots__)}
+
+
+@lru_cache(maxsize=None)
+def _device_sm_count(device):
+    return torch_device_fn.get_device_properties(device).multi_processor_count
+
+
 def mha_varlan_fwd(
     q,
     k,
@@ -252,6 +263,9 @@ def mha_varlan_fwd(
     softcap,
     return_softmax,
     gen,
+    *,
+    return_lse=True,
+    requested_splits=0,
 ):
     CHECK_DEVICE(q), CHECK_DEVICE(k), CHECK_DEVICE(v)
     q_device = q.device
@@ -269,12 +283,12 @@ def mha_varlan_fwd(
     assert cu_seqlens_q.dtype == torch.int32
     assert cu_seqlens_q.is_contiguous()
 
-    assert cu_seqlens_k.dtype == torch.int32
-    assert cu_seqlens_k.is_contiguous()
+    assert cu_seqlens_k is not None or seqused_k is not None
+    if cu_seqlens_k is not None:
+        assert cu_seqlens_k.dtype == torch.int32
+        assert cu_seqlens_k.is_contiguous()
 
     is_paged = page_table is not None
-    if not is_paged:
-        page_table = torch.empty((0, 0), device=q_device, dtype=torch.int32)
 
     # q shape: [total_q_tokens, num_heads, head_size]
     # k shape:
@@ -287,13 +301,14 @@ def mha_varlan_fwd(
     num_pages = k.size(0) if is_paged else 0
     k_batch_size = num_pages
     # max_num_pages_per_seq = page_table.size(1)
-    page_table_batch_stride = page_table.stride(0)
+    page_table_batch_stride = page_table.stride(0) if is_paged else 0
     k_batch_stride = k.stride(0)
     v_batch_stride = v.stride(0)
 
     assert k.size() == v.size()
     assert cu_seqlens_q.size() == (batch_size + 1,)
-    assert cu_seqlens_k.size() == (batch_size + 1,)
+    if cu_seqlens_k is not None:
+        assert cu_seqlens_k.size() == (batch_size + 1,)
 
     # Check output shape
     if out is not None:
@@ -319,9 +334,21 @@ def mha_varlan_fwd(
 
     is_local = window_size_left >= 0
 
+    # Small query tiles benefit from sharing KV traffic across grouped heads.
+    # The original kernel remains available for dropout and ALiBi.
+    pack_gqa = (
+        flag_gems.vendor_name == "nvidia"
+        and num_heads > num_heads_k
+        and cu_seqlens_q is not None
+        and total_q / batch_size <= 64
+        and alibi_slopes is None
+        and p_dropout == 0
+    )
+
     # Optimize all single-query sequences by swapping the query-group and sequence dimensions
     seqlenq_ngroups_swapped = (
         max_seqlen_q == 1
+        and not pack_gqa
         and alibi_slopes is None
         and num_heads > num_heads_k
         and window_size_left < 0
@@ -406,7 +433,13 @@ def mha_varlan_fwd(
         is_alibi = False
 
     # Prepare params to kernel
-    with torch_device_fn.device(q_device):
+    context = (
+        nullcontext()
+        if flag_gems.vendor_name == "nvidia"
+        and q_device.index == torch_device_fn.current_device()
+        else torch_device_fn.device(q_device)
+    )
+    with context:
         if out is not None:
             out_ = out
             if seqlenq_ngroups_swapped:
@@ -418,7 +451,11 @@ def mha_varlan_fwd(
         if seqlenq_ngroups_swapped:
             o_batch_stride = out.stride(0) * max_seqlen_q
 
-        lse = torch.empty((num_heads, total_q), dtype=torch.float, device=q_device)
+        lse = (
+            torch.empty((num_heads, total_q), dtype=torch.float, device=q_device)
+            if return_lse
+            else None
+        )
 
         if p_dropout > 0:
             is_dropout = True
@@ -429,7 +466,7 @@ def mha_varlan_fwd(
             )
         else:
             is_dropout = False
-            philox_args = torch.empty((2,), dtype=torch.int64, device=q_device)
+            philox_args = None
 
         p_dropout = 1 - p_dropout
         p_dropout_in_uint8_t = math.floor(p_dropout * 255.0)
@@ -442,13 +479,14 @@ def mha_varlan_fwd(
                 device=q_device,
             )
         else:
-            p = torch.empty((), device=q_device)
+            p = None
 
         if zero_tensors:
             out.zero_()
-            lse.fill_(float("-inf"))
+            if lse is not None:
+                lse.fill_(float("-inf"))
 
-        params = fwd_params(
+        args = (
             q,  # q_ptr,
             k,  # k_ptr,
             v,  # v_ptr,
@@ -516,24 +554,30 @@ def mha_varlan_fwd(
         )
 
         if flag_gems.vendor_name == "iluvatar":
-            params.k_ptr = k.view(k.shape[0], k.shape[1], -1)
-            params.v_ptr = v.view(v.shape[0], v.shape[1], -1)
+            arguments = list(args)
+            arguments[_FWD_PARAM_INDEX["k_ptr"]] = k.view(k.shape[0], k.shape[1], -1)
+            arguments[_FWD_PARAM_INDEX["v_ptr"]] = v.view(v.shape[0], v.shape[1], -1)
+            args = tuple(arguments)
         logger.debug("kernel: flash_varlen_fwd")
+        num_splits = 1
+        compact_query_tiles = False
+        row_groups = num_heads // num_heads_k if pack_gqa else 1
         grid = lambda args: (
-            triton.cdiv(max_seqlen_q, args["BLOCK_M"]),
-            batch_size,
-            num_heads,
+            (
+                triton.cdiv(total_q * row_groups, args["BLOCK_M"]) + batch_size
+                if compact_query_tiles
+                else triton.cdiv(max_seqlen_q * row_groups, args["BLOCK_M"])
+            ),
+            1 if compact_query_tiles else batch_size,
+            (num_heads_k if pack_gqa else num_heads) * num_splits,
         )
         kernel = flash_varlen_fwd_kernel[grid]
-        args = tuple(getattr(params, k) for k in params.__slots__)
 
         # We assess which phase the requests are likely to be in and set the config accordingly.
         total_rows = total_q * num_heads
-        num_sms = torch_device_fn.get_device_properties(
-            flag_gems.device
-        ).multi_processor_count
+        num_sms = _device_sm_count(q_device)
         avg_rows_per_sm = total_rows / num_sms
-        avg_rows_per_batch = total_q / batch_size
+        avg_rows_per_batch = total_q * row_groups / batch_size
         avg_rows_per_cta = min(avg_rows_per_batch, avg_rows_per_sm)
         # Heuristic: if avg_rows_per_sm >= 128, we are likely in prefill phase.
         # This is a rough heuristic and may not be accurate for all scenarios.
@@ -557,8 +601,103 @@ def mha_varlan_fwd(
             "num_stages": 1 if not is_paged else cfg["num_stages"](args),
         }
 
-        logger.debug("Running flash_varlen_fwd_kernel with config: %s", cfg_params)
-        kernel(*args, **cfg_params)
+        if flag_gems.vendor_name == "nvidia":
+            # Bound per-CTA accumulators while giving each KV tile more work.
+            cfg_params["BLOCK_M"] = min(
+                cfg_params["BLOCK_M"], 64 if head_size <= 128 else 32
+            )
+            cfg_params["BLOCK_N"] = 64 if head_size <= 128 else 32
+            # Two stages overlap KV traffic without the extra register pressure
+            # of a third stage for these accumulator and head-width bounds.
+            cfg_params["num_stages"] = 2
+        # A bounded prefix vector removes padding CTAs for mixed query lengths,
+        # without a preprocessing kernel or host/device synchronization.
+        compact_query_tiles = (
+            flag_gems.vendor_name == "nvidia"
+            and cu_seqlens_q is not None
+            and batch_size <= 256
+            and max_seqlen_q * batch_size > 2 * total_q
+            and triton.cdiv(max_seqlen_q * row_groups, cfg_params["BLOCK_M"]) > 1
+        )
+        if not 0 <= requested_splits <= 128:
+            raise ValueError("num_splits must be between 0 and 128")
+        if requested_splits > 1 and (is_dropout or return_softmax):
+            raise RuntimeError(
+                "split-KV does not support dropout or returned attention probabilities"
+            )
+        if flag_gems.vendor_name == "nvidia":
+            if requested_splits:
+                num_splits = requested_splits
+            elif not is_dropout and not return_softmax:
+                num_query_tiles = (
+                    triton.cdiv(total_q * row_groups, cfg_params["BLOCK_M"])
+                    + batch_size
+                    if compact_query_tiles
+                    else triton.cdiv(max_seqlen_q * row_groups, cfg_params["BLOCK_M"])
+                    * batch_size
+                )
+                num_tasks = num_query_tiles * (num_heads_k if pack_gqa else num_heads)
+                kv_blocks = triton.cdiv(max_seqlen_k, cfg_params["BLOCK_N"])
+                if num_tasks > 0 and num_tasks * 2 < num_sms and kv_blocks >= 8:
+                    max_splits = min(16, kv_blocks // 2)
+                    available = 2 ** int(math.log2(max_splits))
+                    num_splits = min(
+                        triton.next_power_of_2(triton.cdiv(num_sms, num_tasks)),
+                        available,
+                    )
+        elif requested_splits > 1:
+            raise RuntimeError("split-KV is currently supported on NVIDIA")
+
+        final_lse = lse
+        if num_splits > 1:
+            partial_out = torch.empty(
+                (num_splits, total_q, num_heads, head_size),
+                dtype=torch.float32,
+                device=q_device,
+            )
+            partial_lse = torch.empty(
+                (num_splits, num_heads, total_q), dtype=torch.float32, device=q_device
+            )
+            arguments = list(args)
+            arguments[_FWD_PARAM_INDEX["o_ptr"]] = partial_out
+            arguments[_FWD_PARAM_INDEX["o_row_stride"]] = num_heads * head_size
+            arguments[_FWD_PARAM_INDEX["o_head_stride"]] = head_size
+            arguments[_FWD_PARAM_INDEX["softmax_lse_ptr"]] = partial_lse
+            args = tuple(arguments)
+        logger.debug(
+            "Running flash_varlen_fwd_kernel with config: %s, splits=%s",
+            cfg_params,
+            num_splits,
+        )
+        kernel(
+            *args,
+            **cfg_params,
+            PACK_GQA=pack_gqa,
+            PRE_LOAD_V=flag_gems.vendor_name != "nvidia",
+            STORE_LSE=return_lse or num_splits > 1,
+            NUM_SPLITS=num_splits,
+            COMPACT_QUERY_TILES=compact_query_tiles,
+            BATCH_ROUND=triton.next_power_of_2(batch_size),
+        )
+        if num_splits > 1:
+            _combine_varlen_splits[(triton.cdiv(total_q * num_heads, 4),)](
+                partial_out,
+                partial_lse,
+                out,
+                final_lse,
+                total_q,
+                num_heads,
+                head_size,
+                out.stride(0),
+                out.stride(1),
+                NUM_SPLITS=num_splits,
+                BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+                BLOCK_ROWS=4,
+                BLOCK_D=triton.next_power_of_2(head_size),
+                STORE_LSE=return_lse,
+                num_warps=4,
+                num_stages=1,
+            )
 
         if seqlenq_ngroups_swapped:
             out = out.reshape(
@@ -569,10 +708,11 @@ def mha_varlan_fwd(
                 out = out_
             else:
                 out = out.reshape(batch_size, num_heads_k * max_seqlen_q, head_size)
-            lse = lse.reshape(num_heads_k, batch_size, max_seqlen_q)
-            lse = lse.reshape(num_heads_k * max_seqlen_q, batch_size)
+            if lse is not None:
+                lse = lse.reshape(num_heads_k, batch_size, max_seqlen_q)
+                lse = lse.reshape(num_heads_k * max_seqlen_q, batch_size)
 
-        unused = torch.empty((), dtype=torch.int64, device=q_device)
+        unused = None
     return out, q, k, v, lse, philox_args, unused, p
 
 

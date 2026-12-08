@@ -1,9 +1,14 @@
 import logging
+import math
 from typing import List, Tuple, Union
 
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.kernel_launch import CUDA_FAST_PATHS, launch
+from flag_gems.utils.output_allocation import empty_output
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +80,7 @@ def cat_copy_func_kernel_4(
     tl.store(out_ptr + out_idx, data, mask=mask)
 
 
-def cat(
+def _cat_fallback(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     logger.debug("GEMS CAT")
@@ -213,3 +218,213 @@ def cat(
         i += num_tensors_in_batch
 
     return out
+
+
+@triton.jit
+def _cat_strided(
+    out,
+    inputs,
+    shapes: tl.constexpr,
+    strides: tl.constexpr,
+    sizes: tl.constexpr,
+    dim: tl.constexpr,
+    offsets: tl.constexpr,
+    output_dim: tl.constexpr,
+    post: tl.constexpr,
+    INDEX64: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    block = tl.program_id(0)
+    slot = tl.program_id(1)
+    if INDEX64:
+        index = block.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    else:
+        index = block * BLOCK + tl.arange(0, BLOCK)
+    for i in tl.static_range(len(sizes)):
+        if slot == i:
+            if sizes[i] > 0:
+                mask = index < sizes[i]
+                physical = tl.full((BLOCK,), 0, tl.int64 if INDEX64 else tl.int32)
+                divisor = 1
+                for d in tl.static_range(len(shapes[i]) - 1, -1, -1):
+                    physical += ((index // divisor) % shapes[i][d]) * strides[i][d]
+                    divisor *= shapes[i][d]
+                axis_size = shapes[i][dim]
+                prefix = index // (axis_size * post)
+                axis = (index // post) % axis_size
+                suffix = index % post
+                destination = (
+                    prefix * output_dim * post + (axis + offsets[i]) * post + suffix
+                )
+                value = tl.load(inputs[i] + physical, mask=mask)
+                tl.store(out + destination, value, mask=mask)
+
+
+@triton.jit
+def _cat_rows(
+    out,
+    inputs,
+    widths: tl.constexpr,
+    pitches: tl.constexpr,
+    offsets: tl.constexpr,
+    OUT_WIDTH: tl.constexpr,
+    N,
+    BLOCK: tl.constexpr,
+    INDEX64: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if INDEX64:
+        ix = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    else:
+        ix = pid * BLOCK + tl.arange(0, BLOCK)
+    row = ix // OUT_WIDTH
+    col = ix % OUT_WIDTH
+    value = tl.full((BLOCK,), 0, out.dtype.element_ty)
+    for i in tl.static_range(len(widths)):
+        if widths[i] > 0:
+            mask = (ix < N) & (col >= offsets[i]) & (col < offsets[i] + widths[i])
+            part = tl.load(
+                inputs[i] + row * pitches[i] + col - offsets[i], mask=mask, other=0
+            )
+            value = tl.where(mask, part, value)
+    tl.store(out + ix, value, mask=ix < N)
+
+
+def _row_pitch(tensor, dim, post):
+    expected = 1
+    for axis in range(tensor.ndim - 1, dim - 1, -1):
+        if tensor.shape[axis] > 1 and tensor.stride(axis) != expected:
+            return None
+        expected *= tensor.shape[axis]
+    pitch = None
+    expected_outer = 1
+    for axis in range(dim - 1, -1, -1):
+        if tensor.shape[axis] > 1:
+            if pitch is None:
+                pitch = tensor.stride(axis)
+                expected_outer = pitch
+            if tensor.stride(axis) != expected_outer:
+                return None
+            expected_outer *= tensor.shape[axis]
+    return pitch if pitch is not None else tensor.shape[dim] * post
+
+
+def cat(tensors, dim=0):
+    if not CUDA_FAST_PATHS:
+        return _cat_fallback(tensors, dim=dim)
+    tensors = list(tensors)
+    if not tensors:
+        raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
+    if any(t.ndim == 0 for t in tensors):
+        raise RuntimeError("zero-dimensional tensor cannot be concatenated")
+    device = tensors[0].device
+    if any(t.device != device for t in tensors):
+        raise RuntimeError("Expected all tensors to be on the same device")
+    dtype = tensors[0].dtype
+    for t in tensors[1:]:
+        dtype = torch.promote_types(dtype, t.dtype)
+    if dtype.is_complex:
+        return _cat_fallback(tensors, dim=dim)
+    active = [t for t in tensors if t.shape != torch.Size([0])]
+    if not active:
+        return torch.empty((0,), dtype=dtype, device=device)
+    rank = active[0].ndim
+    if not -rank <= dim < rank:
+        raise IndexError("Dimension out of range")
+    dim %= rank
+    shape = list(active[0].shape)
+    for t in active:
+        if t.ndim != rank:
+            raise RuntimeError("Tensors must have same number of dimensions")
+        if any(t.shape[d] != shape[d] for d in range(rank) if d != dim):
+            raise RuntimeError(
+                "Sizes of tensors must match except in concatenation dimension"
+            )
+    # Empty inputs still participate in validation and dtype promotion.
+    combined_dim = sum(t.shape[dim] for t in active)
+    active = [t for t in active if t.numel()]
+    if not active:
+        shape[dim] = combined_dim
+        return torch.empty(shape, dtype=dtype, device=device)
+    if len(active) == 1:
+        # Concatenation must produce independent, contiguous storage.
+        if active[0].dtype != dtype:
+            return active[0].to(dtype=dtype, memory_format=torch.contiguous_format)
+        return active[0].clone(memory_format=torch.contiguous_format)
+    active = [t.to(dtype) if t.dtype != dtype else t for t in active]
+    post = math.prod(shape[dim + 1 :])
+    widths = tuple(t.shape[dim] * post for t in active)
+    pitches = tuple(_row_pitch(t, dim, post) for t in active)
+    if all(pitch is not None for pitch in pitches):
+        output_dim = sum(t.shape[dim] for t in active)
+        shape[dim] = output_dim
+        output = empty_output(shape, dtype=dtype, device=device)
+        n = output.numel()
+        if n:
+            row_width = sum(widths)
+            rows = n // row_width
+            offsets = []
+            offset = 0
+            for width in widths:
+                offsets.append(offset)
+                offset += width
+            index64 = n >= 2**31 or any(
+                (rows - 1) * pitch + width >= 2**31
+                for pitch, width in zip(pitches, widths)
+                if width
+            )
+            block = 256 if n <= 32768 else 2048
+            warps = 4 if block == 256 else 8
+            with torch_device_fn.device(device):
+                launch(
+                    _cat_rows,
+                    (triton.cdiv(n, block),),
+                    output,
+                    tuple(active),
+                    widths,
+                    pitches,
+                    tuple(offsets),
+                    row_width,
+                    n,
+                    block,
+                    index64,
+                    num_warps=warps,
+                )
+        return output
+    shapes = tuple(tuple(t.shape) for t in active)
+    strides = tuple(tuple(t.stride()) for t in active)
+    sizes = tuple(t.numel() for t in active)
+    offsets = []
+    position = 0
+    for t in active:
+        offsets.append(position)
+        position += t.shape[dim]
+    shape[dim] = position
+    output = empty_output(shape, dtype=dtype, device=device)
+    largest = max(sizes)
+    if largest == 0:
+        return output
+    post = math.prod(shape[dim + 1 :])
+    index64 = output.numel() >= 2**31 or any(
+        sum((s - 1) * st for s, st in zip(t.shape, t.stride())) >= 2**31
+        for t in active
+        if t.numel()
+    )
+    with torch_device_fn.device(device):
+        launch(
+            _cat_strided,
+            (triton.cdiv(largest, 1024), len(active)),
+            output,
+            tuple(active),
+            shapes,
+            strides,
+            sizes,
+            dim,
+            tuple(offsets),
+            position,
+            post,
+            index64,
+            1024,
+            num_warps=4,
+        )
+    return output
