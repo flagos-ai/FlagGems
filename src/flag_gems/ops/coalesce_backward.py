@@ -42,8 +42,9 @@ Per-call time here is dominated by launch and host-call overhead rather than
 by streaming bandwidth (the payload is ``nnz`` scalars), so the design keeps
 every small constant on the kernel argument list:
 
-  1. ``_cb_identity_kernel`` - one-block comparison of the two index tables
-  (only launched when ``m == n``); publishes an identity flag.
+  1. ``_cb_identity_kernel`` - tiled comparison of the two index tables
+  (only launched when ``m == n``); publishes an identity flag via
+  ``atomic_min`` over fixed-size tiles, never an unbounded block.
   2. ``_cb_copy_kernel``     - identity fast path: stream the values.
   3. ``_cb_keys_kernel``     - write the ``n`` input linear keys and the
   ``m`` output linear keys into two int64 buffers.
@@ -51,10 +52,14 @@ every small constant on the kernel argument list:
   output tile: every program holds the whole sorted output key list and
   copies the matched value for its tile of input positions.
   5. ``_cb_mvalues_kernel``  - wide-``m`` fallback: gather through the
-  ``torch.searchsorted`` rank vector instead of the register-resident scan.
+  ``searchsorted`` rank vector instead of the register-resident scan and
+  verify the hit on the device.
 
 The wrapper dispatches between the paths from ``m``, ``n`` and the identity
-flag, so duplicate-free inputs never pay for the key build.
+flag, so duplicate-free inputs never pay for the key build.  No host-side
+torch compute runs on any path: every tensor comparison (identity probe,
+hit check) lives in a kernel, and the only host reads are the scalar
+launch outcomes (the identity flag).
 """
 
 import logging
@@ -65,6 +70,7 @@ import triton.language as tl
 
 from flag_gems.ops.searchsorted import searchsorted
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -175,15 +181,25 @@ def _cb_identity_kernel(
     flag_ptr,
     BLOCK: tl.constexpr,
 ):
-    """Publish 1 when both index tables are elementwise identical."""
-    offs = tl.arange(0, BLOCK)
+    """Publish 0 into ``flag_ptr`` when the index tables diverge anywhere.
+
+    One program compares a ``BLOCK``-wide tile of positions across all ``S``
+    sparse dimensions; the wrapper launches a grid over ``n`` and combines the
+    per-program flags with a host-free ``atomic_min`` (0 = differ, 1 =
+    identical).  The block is a fixed constexpr so large duplicate-free tables
+    (the common coalesced case) never materialize one giant register block -
+    ``BLOCK=next_power_of_2(n)`` there fails to compile or exhausts shared
+    memory.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     same = tl.full((BLOCK,), 1, tl.int32)
     for d in tl.static_range(S):
         a = tl.load(idx_ptr + d * n + offs, mask=mask, other=-1)
         b = tl.load(out_idx_ptr + d * n + offs, mask=mask, other=-2)
         same = tl.where(mask & (a != b), 0, same)
-    tl.store(flag_ptr + tl.arange(0, 1), tl.min(same, axis=0).to(tl.uint8))
+    tl.atomic_min(flag_ptr + tl.arange(0, 1), tl.min(same, axis=0), sem="relaxed")
 
 
 @triton.jit
@@ -251,26 +267,37 @@ def _cb_search_kernel(
 @triton.jit
 def _cb_mvalues_kernel(
     rank_ptr,
-    hit_ptr,
+    keys_in_ptr,
+    keys_out_ptr,
     out_val_ptr,
     in_val_out_ptr,
     n,
+    m,
     BLOCK: tl.constexpr,
 ):
     """Gather the matched output values through the searchsorted rank.
 
-    The wide-``m`` fallback ranks every input key with ``torch.searchsorted``
-    (one launch, no sort) and this kernel turns the rank into the restored
-    value: lanes whose rank hits the key keep the matched value, every other
-    lane (input coordinate the forward dropped entirely - impossible for a
-    coalesce output, but kept for safety) is zero.
+    The wide-``m`` fallback ranks every input key with ``searchsorted``
+    (one launch, no sort) and this kernel verifies the hit and turns the rank
+    into the restored value: a rank is a hit when it is inside the output key
+    list *and* the keyed output coordinate equals the input coordinate (the
+    comparison happens here on the device, so no host-side torch compute is
+    needed); lanes whose rank misses (input coordinate the forward dropped
+    entirely - impossible for a coalesce output, but kept for safety) are
+    zero.
     """
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     rank = tl.load(rank_ptr + offs, mask=mask, other=0).to(tl.int64)
-    hit = tl.load(hit_ptr + offs, mask=mask, other=0) != 0
-    v = tl.load(out_val_ptr + rank, mask=mask & hit, other=0)
+    ikey = tl.load(keys_in_ptr + offs, mask=mask, other=0).to(tl.int64)
+    # Clamp keeps the load in bounds for misses; the equality check below
+    # zeroes every clamped lane because keys_out[m - 1] is a real key and the
+    # miss rank points past its position.
+    rank_c = tl.minimum(rank, m - 1)
+    okey = tl.load(keys_out_ptr + rank_c, mask=mask, other=0).to(tl.int64)
+    hit = mask & (rank < m) & (okey == ikey)
+    v = tl.load(out_val_ptr + rank_c, mask=hit, other=0)
     tl.store(in_val_out_ptr + offs, v, mask=mask)
 
 
@@ -356,23 +383,25 @@ def coalesce_backward(grad_output: torch.Tensor, self_: torch.Tensor) -> torch.T
     grad_indices = idx.clone()
     grad_values = torch.empty_like(in_vals)
 
-    with torch.cuda.device(dev):
+    with torch_device_fn.device(dev):
         # Identity probe: duplicate-free input (m == n and equal index
         # tables) covers already-coalesced inputs and every duplicate-free
-        # uncoalesced input; the backward is a pure value copy there.
+        # uncoalesced input; the backward is a pure value copy there.  The
+        # comparison runs in fixed-size tiles over the whole table, so a
+        # large duplicate-free input never materializes one unbounded block.
         identity = False
         if m == n:
-            flag = torch.zeros(1, dtype=torch.uint8, device=dev)
-            _cb_identity_kernel[(1,)](
+            flag = torch.ones(1, dtype=torch.int32, device=dev)
+            _cb_identity_kernel[(triton.cdiv(n, _BLOCK),)](
                 idx.to(device=dev, dtype=torch.int64).contiguous(),
                 out_idx.to(device=dev, dtype=torch.int64).contiguous(),
                 n,
                 S,
                 flag,
-                BLOCK=triton.next_power_of_2(int(n)),
-                num_warps=4,
+                BLOCK=_BLOCK,
+                num_warps=_BLOCK_WARPS,
             )
-            identity = bool(flag.item())
+            identity = flag.item() != 0
 
         if identity:
             grid = (triton.cdiv(n, _BLOCK),)
@@ -426,18 +455,20 @@ def coalesce_backward(grad_output: torch.Tensor, self_: torch.Tensor) -> torch.T
         else:
             # Wide duplicate space (m beyond one register-resident tile):
             # ``searchsorted`` ranks every input key in the sorted
-            # output key list with one launch, and the Triton gather turns
-            # the rank into the restored value (misses stay zero).  No sort
-            # is needed: keys_out is already ascending from the forward
-            # coalesce.
+            # output key list with one launch, and the Triton gather verifies
+            # the hit and turns the rank into the restored value (misses stay
+            # zero).  No sort is needed: keys_out is already ascending from
+            # the forward coalesce.  The hit check lives inside the kernel,
+            # so no host-side torch compute runs on this path.
             rank = searchsorted(keys_out, keys_in)
-            hit = (rank < m) & (keys_out[rank.clamp(max=m - 1)] == keys_in)
             _cb_mvalues_kernel[(triton.cdiv(n, _BLOCK),)](
-                rank.to(torch.int64),
-                hit.to(torch.uint8),
+                rank,
+                keys_in,
+                keys_out,
                 out_vals.to(device=dev).contiguous(),
                 grad_values,
                 n,
+                m,
                 BLOCK=_BLOCK,
                 num_warps=_BLOCK_WARPS,
             )
@@ -453,6 +484,17 @@ class CoalesceBackwardFunction(torch.autograd.Function):
     ``forward`` restores the input-side sparse gradient with the Triton
     kernels; the sparse coordinate tables are non-differentiable, so the
     backward of this node passes no gradient through.
+
+    This class is deliberately *not* applied by any forward path: the backward
+    of ``_coalesce`` runs inside ATen's autograd engine (the CoalesceBackward0
+    node built from ``derivatives.yaml``), which never reaches a user-wired
+    ``autograd.Function``, and there is no dispatchable ``aten::coalesce_backward``
+    schema to hook (see the note in ``flag_gems/__init__.py``).  The op is
+    exposed as the explicit entry point ``flag_gems.coalesce_backward`` (same
+    pattern as ``conj_backward`` / ``cdist_forward_backward``), so a forward
+    wiring would be unreachable code, not integration.  The bridge stays
+    exported for callers that want to route the restore through their own
+    autograd graph manually (``CoalesceBackwardFunction.apply(grad, self_)``).
     """
 
     @staticmethod

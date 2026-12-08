@@ -1253,7 +1253,14 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("coalesce", coalesce, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("coalesce_backward", coalesce_backward),
+    # NOTE: `coalesce_backward` is intentionally NOT registered in
+    # _FULL_CONFIG: `aten::coalesce_backward` is not a real ATen schema (the
+    # backward of `_coalesce` lives in the CoalesceBackward0 autograd node, not
+    # behind a dispatchable op), so a registration here would be skipped at
+    # enable() time (Library.impl raises and register_error swallows it). The
+    # restore stays reachable as the explicit entry point
+    # `flag_gems.coalesce_backward`, the same pattern as conj_backward /
+    # cdist_forward_backward.
     ("col2im", col2im),
     ("col_indices", col_indices, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("col_indices_copy", col_indices_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
