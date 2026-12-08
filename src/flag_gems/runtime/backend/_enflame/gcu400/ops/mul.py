@@ -1379,58 +1379,113 @@ def _mul_backward_kernel(
     STORE_INPUT: tl.constexpr,
     STORE_OTHER: tl.constexpr,
     TILED: tl.constexpr,
+    CONTIG: tl.constexpr,
+    EVEN: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     BLOCK_REDUCE: tl.constexpr,
     ACC_F32: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+    NS: tl.constexpr,
 ):
     # The launch uses a 2-D grid because a flat program count can exceed the
     # 65535 grid.x hardware limit on large tensors; grid_extent_x is the
     # x-dimension size, so this flattens the two dimensions back into one id.
     pid = tl.program_id(0) + tl.program_id(1) * grid_extent_x
     if TILED:
-        logical = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = logical < n_input
-        input_offset = _mul_backward_linear_offset(
-            logical, common_shape, input_common_strides
-        )
-        other_offset = _mul_backward_linear_offset(
-            logical, common_shape, other_common_strides
-        )
-        grad_offset = _mul_backward_linear_offset(
-            logical, common_shape, grad_common_strides
-        )
+        num_tile = (n_input + BLOCK_SIZE - 1) // BLOCK_SIZE
+        for tile_id in tl.range(tl.program_id(0), num_tile, GRID_SIZE, num_stages=NS):
+            logical = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = logical < n_input
+            if CONTIG:
+                input_offset = logical
+                other_offset = logical
+                grad_offset = logical
+                out_input_offset = logical
+                out_other_offset = logical
+            else:
+                input_offset = _mul_backward_linear_offset(
+                    logical, common_shape, input_common_strides
+                )
+                other_offset = _mul_backward_linear_offset(
+                    logical, common_shape, other_common_strides
+                )
+                grad_offset = _mul_backward_linear_offset(
+                    logical, common_shape, grad_common_strides
+                )
+                out_input_offset = _mul_backward_linear_offset(
+                    logical, common_shape, grad_input_common_strides
+                )
+                out_other_offset = _mul_backward_linear_offset(
+                    logical, common_shape, grad_other_common_strides
+                )
 
-        grad_real = tl.load(grad_output_ptr + grad_offset, mask=mask, other=0.0)
-        grad_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
-        if GRAD_COMPLEX:
-            grad_imag = tl.load(grad_output_ptr + grad_offset + 1, mask=mask, other=0.0)
-        input_real = tl.load(input_ptr + input_offset, mask=mask, other=0.0)
-        input_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
-        if INPUT_COMPLEX:
-            input_imag = tl.load(input_ptr + input_offset + 1, mask=mask, other=0.0)
-        other_real = tl.load(other_ptr + other_offset, mask=mask, other=0.0)
-        other_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
-        if OTHER_COMPLEX:
-            other_imag = tl.load(other_ptr + other_offset + 1, mask=mask, other=0.0)
+            if EVEN:
+                grad_real = tl.load(grad_output_ptr + grad_offset)
+                grad_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+                if GRAD_COMPLEX:
+                    grad_imag = tl.load(grad_output_ptr + grad_offset + 1)
+                input_real = tl.load(input_ptr + input_offset)
+                input_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+                if INPUT_COMPLEX:
+                    input_imag = tl.load(input_ptr + input_offset + 1)
+                other_real = tl.load(other_ptr + other_offset)
+                other_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+                if OTHER_COMPLEX:
+                    other_imag = tl.load(other_ptr + other_offset + 1)
 
-        if STORE_INPUT:
-            output_offset = _mul_backward_linear_offset(
-                logical, common_shape, grad_input_common_strides
-            )
-            output_real = grad_real * other_real + grad_imag * other_imag
-            output_imag = grad_imag * other_real - grad_real * other_imag
-            tl.store(grad_input_ptr + output_offset, output_real, mask=mask)
-            if INPUT_COMPLEX:
-                tl.store(grad_input_ptr + output_offset + 1, output_imag, mask=mask)
-        if STORE_OTHER:
-            output_offset = _mul_backward_linear_offset(
-                logical, common_shape, grad_other_common_strides
-            )
-            output_real = grad_real * input_real + grad_imag * input_imag
-            output_imag = grad_imag * input_real - grad_real * input_imag
-            tl.store(grad_other_ptr + output_offset, output_real, mask=mask)
-            if OTHER_COMPLEX:
-                tl.store(grad_other_ptr + output_offset + 1, output_imag, mask=mask)
+                if STORE_INPUT:
+                    output_real = grad_real * other_real + grad_imag * other_imag
+                    output_imag = grad_imag * other_real - grad_real * other_imag
+                    tl.store(grad_input_ptr + out_input_offset, output_real)
+                    if INPUT_COMPLEX:
+                        tl.store(grad_input_ptr + out_input_offset + 1, output_imag)
+                if STORE_OTHER:
+                    output_real = grad_real * input_real + grad_imag * input_imag
+                    output_imag = grad_imag * input_real - grad_real * input_imag
+                    tl.store(grad_other_ptr + out_other_offset, output_real)
+                    if OTHER_COMPLEX:
+                        tl.store(grad_other_ptr + out_other_offset + 1, output_imag)
+            else:
+                mask = logical < n_input
+                grad_real = tl.load(grad_output_ptr + grad_offset, mask=mask, other=0.0)
+                grad_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+                if GRAD_COMPLEX:
+                    grad_imag = tl.load(
+                        grad_output_ptr + grad_offset + 1, mask=mask, other=0.0
+                    )
+                input_real = tl.load(input_ptr + input_offset, mask=mask, other=0.0)
+                input_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+                if INPUT_COMPLEX:
+                    input_imag = tl.load(
+                        input_ptr + input_offset + 1, mask=mask, other=0.0
+                    )
+                other_real = tl.load(other_ptr + other_offset, mask=mask, other=0.0)
+                other_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+                if OTHER_COMPLEX:
+                    other_imag = tl.load(
+                        other_ptr + other_offset + 1, mask=mask, other=0.0
+                    )
+
+                if STORE_INPUT:
+                    output_real = grad_real * other_real + grad_imag * other_imag
+                    output_imag = grad_imag * other_real - grad_real * other_imag
+                    tl.store(grad_input_ptr + out_input_offset, output_real, mask=mask)
+                    if INPUT_COMPLEX:
+                        tl.store(
+                            grad_input_ptr + out_input_offset + 1,
+                            output_imag,
+                            mask=mask,
+                        )
+                if STORE_OTHER:
+                    output_real = grad_real * input_real + grad_imag * input_imag
+                    output_imag = grad_imag * input_real - grad_real * input_imag
+                    tl.store(grad_other_ptr + out_other_offset, output_real, mask=mask)
+                    if OTHER_COMPLEX:
+                        tl.store(
+                            grad_other_ptr + out_other_offset + 1,
+                            output_imag,
+                            mask=mask,
+                        )
     else:
         if STORE_INPUT:
             _mul_backward_grad_one(
@@ -1548,6 +1603,83 @@ def _mul_backward_target_metadata(tensor, common_shape, common_strides):
     )
 
 
+def _mul_backward_pick_launch(n_elements, element_size):
+    """Fixed-grid launch plan for the tiled backward kernel."""
+    if n_elements <= 4096:
+        return 1024, 4, 4
+    if element_size <= 2:
+        return 32768, 1, 4
+    return 16384, 1, 4
+
+
+def _launch_backward_contig(grad_output, input, other):
+    """Both-gradients launch for same-shape contiguous real tensors.
+
+    Skips broadcast/stride bookkeeping: with equal contiguous shapes every
+    linear offset is the element index itself, so the tiled kernel needs no
+    per-dimension descriptor. Returns the two gradient tensors.
+    """
+    grad_input = torch.empty_like(input)
+    grad_other = torch.empty_like(other)
+    n_elements = input.numel()
+    if n_elements == 0:
+        return grad_input, grad_other
+    block_size, num_warps, num_stages = _mul_backward_pick_launch(
+        n_elements, input.element_size()
+    )
+    grid_extent_x = min(triton.cdiv(n_elements, block_size), _GRID_SIZE)
+    shape = tuple(input.shape)
+    strides = tuple(input.stride())
+    with torch_device_fn.device(input.device):
+        _mul_backward_kernel[(grid_extent_x,)](
+            grad_output,
+            input,
+            other,
+            grad_input,
+            grad_other,
+            n_elements,
+            n_elements,
+            1,
+            1,
+            grid_extent_x,
+            common_shape=shape,
+            input_common_strides=strides,
+            other_common_strides=strides,
+            grad_common_strides=strides,
+            grad_input_common_strides=strides,
+            grad_other_common_strides=strides,
+            input_shape=shape,
+            input_divs=(),
+            grad_input_strides=strides,
+            input_fixed_divs=(),
+            input_fixed_sizes=(),
+            input_reduction_divs=(),
+            input_reduction_sizes=(),
+            other_shape=shape,
+            other_divs=(),
+            grad_other_strides=strides,
+            other_fixed_divs=(),
+            other_fixed_sizes=(),
+            other_reduction_divs=(),
+            other_reduction_sizes=(),
+            GRAD_COMPLEX=False,
+            INPUT_COMPLEX=False,
+            OTHER_COMPLEX=False,
+            STORE_INPUT=True,
+            STORE_OTHER=True,
+            TILED=True,
+            CONTIG=True,
+            EVEN=n_elements % block_size == 0,
+            BLOCK_SIZE=block_size,
+            BLOCK_REDUCE=256,
+            ACC_F32=False,
+            GRID_SIZE=grid_extent_x,
+            NS=num_stages,
+            num_warps=num_warps,
+        )
+    return grad_input, grad_other
+
+
 def mul_backward(
     grad_output,
     input,
@@ -1563,6 +1695,18 @@ def mul_backward(
     needs_input, needs_other = grad_input_mask
     if not needs_input and not needs_other:
         return None, None
+
+    if (
+        needs_input
+        and needs_other
+        and input.shape == other.shape == grad_output.shape
+        and input.dtype == other.dtype == grad_output.dtype
+        and input.is_contiguous()
+        and other.is_contiguous()
+        and grad_output.is_contiguous()
+        and not input.is_complex()
+    ):
+        return _launch_backward_contig(grad_output, input, other)
 
     common_shape = _broadcast_shape(input, other)
     if tuple(grad_output.shape) != common_shape:
@@ -1605,18 +1749,38 @@ def mul_backward(
     # The tiled path needs both inputs to already have the output shape; every
     # other layout goes through the per-target reduce path.
     tiled = tuple(input.shape) == common_shape and tuple(other.shape) == common_shape
-    block_size = 256
+    contig = (
+        tiled
+        and not grad_complex
+        and not input_complex
+        and not other_complex
+        and grad_view.is_contiguous()
+        and input_view.is_contiguous()
+        and other_view.is_contiguous()
+        and grad_input_view.is_contiguous()
+        and grad_other_view.is_contiguous()
+    )
     block_reduce = 256
     # Only the reduce path accumulates. Low-precision targets keep the product
     # in the input dtype (aten rounds it there before summing) and accumulate
     # in fp32, which is what the reference does for fp16/bfloat16 reductions.
     acc_f32 = grad_view.dtype in (torch.float16, torch.bfloat16)
     max_elements = max(input.numel(), other.numel())
-    # The device caps grid.x at 65535, so fold any larger program count into the
-    # y dimension; the kernel flattens both back into one program id.
-    program_count = triton.cdiv(max_elements, block_size) if tiled else max_elements
-    grid_extent_x = min(program_count, 65535)
-    grid = (grid_extent_x, triton.cdiv(program_count, grid_extent_x))
+    if tiled:
+        block_size, num_warps, num_stages = _mul_backward_pick_launch(
+            input.numel(), input.element_size()
+        )
+        grid_extent_x = min(triton.cdiv(input.numel(), block_size), _GRID_SIZE)
+        grid = (grid_extent_x,)
+        launch_extra = {"num_warps": num_warps}
+    else:
+        block_size = 256
+        # The device caps grid.x at 65535, so fold any larger program count
+        # into the y dimension; the kernel flattens both back into one id.
+        grid_extent_x = min(max_elements, 65535)
+        grid = (grid_extent_x, triton.cdiv(max_elements, grid_extent_x))
+        num_stages = 1
+        launch_extra = {}
     with torch_device_fn.device(input.device):
         _mul_backward_kernel[grid](
             grad_view,
@@ -1655,9 +1819,14 @@ def mul_backward(
             STORE_INPUT=needs_input,
             STORE_OTHER=needs_other,
             TILED=tiled,
+            CONTIG=contig,
+            EVEN=False,
             BLOCK_SIZE=block_size,
             BLOCK_REDUCE=block_reduce,
             ACC_F32=acc_f32,
+            GRID_SIZE=grid_extent_x,
+            NS=num_stages,
+            **launch_extra,
         )
     return (
         grad_input if needs_input else None,

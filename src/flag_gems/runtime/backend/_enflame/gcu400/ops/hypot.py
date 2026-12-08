@@ -59,7 +59,7 @@ def _hypot_kernel(
     for block_id in tl.range(pid, num_blocks, num_pids):
         offsets = block_id * BLOCK_SIZE + arange
         # The full-tile case (n divisible by BLOCK) takes the mask-free arm: no predicate tax on the 2 loads + 1 store
-        # Measured -0.5% at the 1G bucket and -1.3% at the 16.7M bucket (probe_hypot2: 2271→2304 GB/s).
+        # Measured -0.5% at the 1G bucket and -1.3% at the 16.7M bucket (probe_hypot2: 2271->2304 GB/s).
         if EVEN:
             x = tl.load(x_ptr + offsets)
             y = tl.load(y_ptr + offsets)
@@ -130,8 +130,67 @@ def _launch_hypot_kernel(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor):
         )
 
 
-def hypot(a: torch.Tensor, b: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HYPOT")
+@triton.jit
+def _hypot_backward_kernel(
+    grad_ptr,
+    input_ptr,
+    result_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    grad = tl.load(grad_ptr + offsets, mask=mask, other=0)
+    value = tl.load(input_ptr + offsets, mask=mask, other=0)
+    result = tl.load(result_ptr + offsets, mask=mask, other=1)
+    # Match ATen: round the f32 intermediate (grad * input) product to the result dtype before dividing.
+    product = (grad.to(tl.float32) * value.to(tl.float32)).to(result.dtype)
+    derivative = product.to(tl.float32) / result.to(tl.float32)
+    tl.store(out_ptr + offsets, derivative, mask=mask)
+
+
+def hypot_backward(grad, value, result):
+    out = torch.empty(result.shape, dtype=value.dtype, device=value.device)
+    if out.numel():
+        block_size = 1024
+        with torch_device_fn.device(value.device):
+            _hypot_backward_kernel[(triton.cdiv(out.numel(), block_size),)](
+                grad.contiguous(),
+                value.expand(result.shape).contiguous(),
+                result.contiguous(),
+                out,
+                out.numel(),
+                block_size,
+            )
+    if out.shape != value.shape:
+        # Scalar full reduction needs ATen's fp32 accumulation; partial reductions
+        # keep the tuned GCU sum_to_size.
+        if value.numel() <= 1:
+            from flag_gems.ops.sum_to_size import sum_to_size
+        else:
+            from .sum_to_size import sum_to_size
+
+        out = sum_to_size(out, value.shape)
+    return out
+
+
+class _HypotAutograd(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        result = _hypot_forward(a, b)
+        ctx.save_for_backward(a, b, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, b, result = ctx.saved_tensors
+        grad_a = hypot_backward(grad, a, result) if ctx.needs_input_grad[0] else None
+        grad_b = hypot_backward(grad, b, result) if ctx.needs_input_grad[1] else None
+        return grad_a, grad_b
+
+
+def _hypot_forward(a: torch.Tensor, b: torch.Tensor):
     if (
         a.dtype == b.dtype
         and a.is_floating_point()
@@ -157,6 +216,13 @@ def hypot(a: torch.Tensor, b: torch.Tensor):
 
     _launch_hypot_kernel(x, y, out)
     return out
+
+
+def hypot(a: torch.Tensor, b: torch.Tensor):
+    logger.debug("GEMS_ENFLAME HYPOT")
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _HypotAutograd.apply(a, b)
+    return _hypot_forward(a, b)
 
 
 def hypot_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
