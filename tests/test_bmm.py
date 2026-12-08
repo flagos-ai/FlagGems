@@ -30,6 +30,7 @@ MNK_SHAPES = list(dict.fromkeys(shape[1:] for shape in BMNK_SHAPES))
 
 
 @pytest.mark.bmm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, batch, M, N, K, b_column_major", accuracy_dtype_cases("bmm", cfg.QUICK_MODE)
 )

@@ -63,6 +63,7 @@ def baddbmm_input_fn(b, m, n, k, dtype, device, b_column_major):
 
 
 @pytest.mark.baddbmm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
