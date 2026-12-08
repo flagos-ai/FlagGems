@@ -3208,12 +3208,9 @@ def _svals_graph_run(key, device, make_workspace, copy_in, run, copy_out):
 
 
 def _sval_sweep_count(k):
-    # Sweep counts keep the fp64-relative error under 2e-2 across routed shapes.
-    if k <= 16:
-        return 3
-    if k <= 64:
-        return 4
-    return 5
+    # 16 sweeps matches the blocked path and keeps the smallest singular value
+    # within the 1e-3 absolute tolerance even for matrices conditioned up to 1e3.
+    return 16
 
 
 _BLOCKED_SVALS_TARGET_PROGS = 16

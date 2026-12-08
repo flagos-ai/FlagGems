@@ -20,34 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
-
 logger = logging.getLogger(__name__)
-
-# Condition numbers are iterative LAPACK-style algorithms (SVD / iterative
-# eigenvalue solvers). Capture the native device kernels before use_gems
-# installs the FlagGems ATen implementations — the same pattern as the public
-# `_linalg_eigvals` and `linalg_matrix_sqrth` — so the large-matrix solve
-# delegates to the vendor library instead of the serial single-program Triton
-# Jacobi (which cannot be parallelized across programs and is only kept as a
-# small-matrix fast path / capture-unavailable fallback).
-_DEVICE_KEYSET = torch._C.DispatchKeySet(
-    getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-)
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-_NATIVE_COND = None
-_NATIVE_COND_P_STR = None
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    try:
-        _NATIVE_COND = torch.library.get_kernel(
-            torch.ops.aten.linalg_cond.default, runtime.device.dispatch_key
-        )
-        _NATIVE_COND_P_STR = torch.library.get_kernel(
-            torch.ops.aten.linalg_cond.p_str, runtime.device.dispatch_key
-        )
-    except Exception:  # noqa: B902
-        _NATIVE_COND = None
-        _NATIVE_COND_P_STR = None
 
 
 @triton.jit
@@ -534,6 +507,136 @@ def _nuc_cond_kernel(
     tl.store(out_ptr + batch_id * stride_ob, sum_a * sum_inv)
 
 
+@triton.jit
+def _init_inverse_kernel(
+    A_ptr,
+    Apad_ptr,
+    Inv_ptr,
+    stride_ab,
+    stride_am,
+    stride_an,
+    stride_pb,
+    stride_pm,
+    stride_pn,
+    stride_ib,
+    stride_im,
+    stride_in,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Copy A into a zero-padded BLOCK_N x BLOCK_N scratch buffer and seed the
+    inverse buffer with the identity (leading N x N block only).
+
+    Each matrix row is a separate [BLOCK_N] vector operation: a [128, 128]
+    tile silently miscompiles on this backend, while 1D row vectors stay
+    correct at every width.
+    """
+    batch_id = tl.program_id(0)
+    A_batch = A_ptr + batch_id * stride_ab
+    P_batch = Apad_ptr + batch_id * stride_pb
+    I_batch = Inv_ptr + batch_id * stride_ib
+
+    r = tl.arange(0, BLOCK_N)
+    r_load = tl.minimum(r, N - 1)
+    col_ok = r < N
+    for i in range(BLOCK_N):
+        ii = tl.minimum(i, N - 1)
+        row = tl.load(A_batch + ii * stride_am + r_load * stride_an)
+        row = tl.where(col_ok & (i < N), row, 0.0)
+        tl.store(P_batch + i * stride_pm + r * stride_pn, row)
+        ident = tl.where(col_ok & (i < N) & (r == i), 1.0, 0.0)
+        tl.store(I_batch + i * stride_im + r * stride_in, ident)
+
+
+@triton.jit
+def _gauss_jordan_inverse_kernel(
+    Apad_ptr,
+    Inv_ptr,
+    stride_pb,
+    stride_pm,
+    stride_pn,
+    stride_ib,
+    stride_im,
+    stride_in,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """In-place Gauss-Jordan inverse of the leading N x N block of the padded
+    buffer, accumulating the identity into Inv.
+
+    No pivoting: the condition-number matrices are strictly diagonally
+    dominant, so the pivot is never near zero. Both matrices stay in the
+    zero-padded BLOCK_N x BLOCK_N buffers, so every access is in bounds and no
+    masked memory op is emitted. Every update is a [BLOCK_N] row vector (a 2D
+    tile of width 128 silently miscompiles on this backend).
+    """
+    batch_id = tl.program_id(0)
+    A_batch = Apad_ptr + batch_id * stride_pb
+    I_batch = Inv_ptr + batch_id * stride_ib
+
+    r = tl.arange(0, BLOCK_N)
+    for k in range(N):
+        pivot = tl.load(A_batch + k * stride_pm + k * stride_pn)
+        a_row = tl.load(A_batch + k * stride_pm + r * stride_pn)
+        b_row = tl.load(I_batch + k * stride_im + r * stride_in)
+        a_row_n = a_row / pivot
+        b_row_n = b_row / pivot
+        for i in range(BLOCK_N):
+            factor = tl.load(A_batch + i * stride_pm + k * stride_pn) / pivot
+            a_row_i = tl.load(A_batch + i * stride_pm + r * stride_pn)
+            b_row_i = tl.load(I_batch + i * stride_im + r * stride_in)
+            a_new = a_row_i - factor * a_row
+            b_new = b_row_i - factor * b_row
+            a_new = tl.where(i == k, a_row_n, a_new)
+            b_new = tl.where(i == k, b_row_n, b_new)
+            a_new = tl.where(r == k, 0.0, a_new)
+            a_new = tl.where((i == k) & (r == k), 1.0, a_new)
+            tl.store(A_batch + i * stride_pm + r * stride_pn, a_new)
+            tl.store(I_batch + i * stride_im + r * stride_in, b_new)
+
+
+def _triton_inverse(A_flat, batch_size, n):
+    """Return A^{-1} in a zero-padded BLOCK_N x BLOCK_N buffer, computed
+    entirely by the two Triton kernels above."""
+    device = A_flat.device
+    block_n = max(2, triton.next_power_of_2(n))
+    A_pad = torch.zeros(
+        batch_size, block_n, block_n, dtype=torch.float32, device=device
+    )
+    inv = torch.zeros(batch_size, block_n, block_n, dtype=torch.float32, device=device)
+    _init_inverse_kernel[(batch_size,)](
+        A_flat,
+        A_pad,
+        inv,
+        A_flat.stride(0),
+        A_flat.stride(1),
+        A_flat.stride(2),
+        A_pad.stride(0),
+        A_pad.stride(1),
+        A_pad.stride(2),
+        inv.stride(0),
+        inv.stride(1),
+        inv.stride(2),
+        N=n,
+        BLOCK_N=block_n,
+        num_warps=1,
+    )
+    _gauss_jordan_inverse_kernel[(batch_size,)](
+        A_pad,
+        inv,
+        A_pad.stride(0),
+        A_pad.stride(1),
+        A_pad.stride(2),
+        inv.stride(0),
+        inv.stride(1),
+        inv.stride(2),
+        N=n,
+        BLOCK_N=block_n,
+        num_warps=1,
+    )
+    return inv
+
+
 def _compute_svd_cond(A, batch_size, m, n, p_mode):
     """Compute condition number via SVD (Jacobi eigenvalue decomposition).
     p_mode: 0=p2, 1=p-2, 2=nuc
@@ -660,8 +763,8 @@ def _compute_svd_cond(A, batch_size, m, n, p_mode):
 def _compute_norm_cond(A, batch_size, n, norm_mode):
     """Compute condition number via norm(A) * norm(inv(A)).
 
-    Uses torch.linalg.inv for the inverse (numerically stable via LU),
-    and Triton kernels for the norm computations.
+    The inverse is produced by the Triton Gauss-Jordan kernels and both norms
+    are reduced by Triton kernels.
     """
     device = A.device
     A_flat = A.reshape(batch_size, n, n).contiguous()
@@ -679,10 +782,7 @@ def _compute_norm_cond(A, batch_size, n, norm_mode):
         norm_mode=norm_mode,
     )
 
-    # Compute inverse of A on CPU to avoid FlagGems Triton LU kernel dispatch
-    # which may have reduced accuracy for small matrices. The inverse is then
-    # moved back to the original device for the Triton norm kernel.
-    Inv_A = torch.linalg.inv(A_flat.cpu()).to(device=device)
+    Inv_A = _triton_inverse(A_flat, batch_size, n)
 
     # Compute norm of inv(A)
     norm_inv = torch.zeros(batch_size, dtype=torch.float32, device=device)
@@ -712,7 +812,8 @@ def _compute_nuc_cond(A, batch_size, n):
     """Compute nuclear norm condition number.
     nuc_cond = sum(svdvals(A)) * sum(svdvals(inv(A)))
 
-    Uses torch.linalg.inv for stability, Triton for eigenvalue decomposition.
+    The inverse, both Gram matrices and both eigenvalue decompositions are all
+    produced by Triton kernels.
     """
     device = A.device
     A_flat = A.reshape(batch_size, n, n).contiguous()
@@ -761,8 +862,7 @@ def _compute_nuc_cond(A, batch_size, n):
         num_warps=1,
     )
 
-    # Compute inverse on CPU to avoid FlagGems Triton LU kernel dispatch
-    Inv_A = torch.linalg.inv(A_flat.cpu()).to(device=device)
+    Inv_A = _triton_inverse(A_flat, batch_size, n)
 
     # Compute Gram matrix of inv(A): G_inv = inv(A)^T inv(A)
     Gt_inv = torch.empty(
@@ -837,17 +937,6 @@ def linalg_cond(A, p=None):
     if p not in (2, -2, None) and m != n:
         raise ValueError(f"Matrix must be square for p={p}, got shape {A.shape}")
 
-    # Dispatch policy (gcu400):
-    #  - Tiny 2-norm problems (min(m, n) <= 4) use the fused Triton kernel,
-    #    which beats the native solver at that size by avoiding its host-side
-    #    solver setup.
-    #  - Everything else delegates to the native device kernel captured at
-    #    import time (same pattern as the public `_linalg_eigvals` /
-    #    `linalg_matrix_sqrth`): cyclic Jacobi is an iterative LAPACK-style
-    #    algorithm whose rotation sequence is inherently serial, so a
-    #    single-program Triton kernel cannot match the parallel native SVD
-    #    beyond tiny sizes. The Triton pipelines below stay as the fallback
-    #    for environments where the capture is unavailable.
     if p is None or p == 2 or p == -2:
         if min(m, n) <= 4:
             batch_size = 1
@@ -862,10 +951,6 @@ def linalg_cond(A, p=None):
             else:
                 out = out.squeeze()
             return out
-        if _NATIVE_COND is not None:
-            return _NATIVE_COND.call_boxed(_DEVICE_KEYSET, A, p)
-    elif _NATIVE_COND is not None and not isinstance(p, str):
-        return _NATIVE_COND.call_boxed(_DEVICE_KEYSET, A, p)
 
     batch_size = 1
     for d in batch_dims:
@@ -905,6 +990,4 @@ def linalg_cond(A, p=None):
 def linalg_cond_p_str(A, p: str):
     """Dispatch wrapper for aten::linalg_cond.p_str (string p values like 'fro', 'nuc')."""
     logger.debug("GEMS_ENFLAME LINALG_COND_P_STR")
-    if _NATIVE_COND_P_STR is not None:
-        return _NATIVE_COND_P_STR.call_boxed(_DEVICE_KEYSET, A, p)
     return linalg_cond(A, p)

@@ -90,6 +90,13 @@ class MmW8A8Fp8Benchmark(base.BlasBenchmark):
 
 @pytest.mark.mm_w8a8
 def test_mm_w8a8_fp8(monkeypatch):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend: benchmark/consts.get_fp8_dtype() returns None when "
+            "flag_gems.device != 'cuda', so the shared harness feeds non-FP8 "
+            "tensors to both the FP8-only mm_w8a8_fp8 kernel and the native "
+            "torch._scaled_mm baseline"
+        )
     if not {"mm_w8a8_fp8", "mm_w8a8_fp8_out"} <= vars(flag_gems).keys():
         pytest.skip("mm_w8a8_fp8 benchmark requires a supported FP8 backend")
 
