@@ -144,6 +144,10 @@ ALLOWED_TORCH_NAMESPACES = {
     "gcu",
     "ixuca",
 }
+# torch.ops.aten.* calls that only query tensor metadata (no device compute).
+ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten.is_non_overlapping_and_dense",
+}
 PRAGMA = "allow-torch-compute"
 CORE_DIRS = ("ops", "deprecated", "experimental_ops")
 VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
@@ -151,10 +155,7 @@ VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
 # value: set of fully-qualified call names that are allowed in that file.
-FILE_ALLOWLIST: dict[str, set[str]] = {
-    # Pure metadata query (no device compute) used to choose the strided-output path.
-    "_kunlunxin/ops/cast_Char.py": {"torch.ops.aten.is_non_overlapping_and_dense"},
-}
+FILE_ALLOWLIST: dict[str, set[str]] = {}
 
 
 def dotted(node: ast.AST) -> str | None:
@@ -191,6 +192,8 @@ def classify(name: str, aliases: set[str]) -> bool:
         return False
     if name.startswith("torch.nn.functional."):
         return True
+    if name in ALLOWED_ATEN_CALLS:
+        return False
     if name.startswith("torch.ops.aten."):
         return True
     # Bumps the autograd version counter after a direct device-kernel mutation;
