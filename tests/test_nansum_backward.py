@@ -382,12 +382,24 @@ def nansum_infinite_case(dtype, strided, reduction, upstream):
     "shape,strided,variant", list(accuracy_specs("nansum_backward"))
 )
 def test_backward(dtype, shape, strided, variant):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "device-reference gap: native torch.nansum segfaults on GCU "
+            "(aten::nansum has no working GCU kernel); run with --ref cpu "
+            "to exercise this case"
+        )
     check_case("nansum_backward", dtype, shape, strided, variant)
 
 
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize("dispatch,record", [(True, False), (False, True)])
 def test_dispatch_and_compute(dispatch, record):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "device-reference gap: native torch.nansum segfaults on GCU "
+            "(aten::nansum has no working GCU kernel); run with --ref cpu "
+            "to exercise this case"
+        )
     dtype = utils.FLOAT_DTYPES[1 if len(utils.FLOAT_DTYPES) > 1 else 0]
     shape, _, _ = next(accuracy_specs("nansum_backward"))
     check_case(
@@ -398,11 +410,26 @@ def test_dispatch_and_compute(dispatch, record):
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize("hooks", [False, True])
 def test_saved_hooks_and_fresh_data(hooks):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "device-reference gap: native torch.nansum segfaults on GCU "
+            "(aten::nansum has no working GCU kernel); run with --ref cpu "
+            "to exercise this case"
+        )
     check_saved_hooks_and_fresh_data("nansum_backward", hooks)
 
 
 @pytest.mark.nansum_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend", reason="This test inspects the CUDA stream"
+)
 def test_nondefault_stream():
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "device-reference gap: native torch.nansum segfaults on GCU "
+            "(aten::nansum has no working GCU kernel); run with --ref cpu "
+            "to exercise this case"
+        )
     check_stream("nansum_backward")
 
 
@@ -412,6 +439,12 @@ def test_nondefault_stream():
 @pytest.mark.parametrize("reduction", [0, 1, 2])
 @pytest.mark.parametrize("upstream", [1.0, float("nan"), float("inf"), -float("inf")])
 def test_infinite_input_gradient(dtype, strided, reduction, upstream):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "device-reference gap: native torch.nansum segfaults on GCU "
+            "(aten::nansum has no working GCU kernel); run with --ref cpu "
+            "to exercise this case"
+        )
     nansum_infinite_case(dtype, strided, reduction, upstream)
 
 
