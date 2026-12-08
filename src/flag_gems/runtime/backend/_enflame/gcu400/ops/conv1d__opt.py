@@ -45,98 +45,86 @@ def conv1d_implicit_gemm_kernel(
     w_ptr,
     b_ptr,
     out_ptr,
-    M,
     C_in_pg,
     C_out_pg,
     OL,
     IL,
-    KDIM: tl.constexpr,
+    GROUPS,
     KW: tl.constexpr,
-    S,
+    S: tl.constexpr,
     P,
     DL,
     x_ns,
     x_cs,
-    x_ls,
-    w_os,
-    w_cs,
-    w_ks,
+    w_ns,
     out_ns,
     out_cs,
-    out_ls,
     F32: tl.constexpr,
     HAS_BIAS: tl.constexpr,
-    EVEN_K: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    FULL_K: tl.constexpr,
+    CLAMP: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
+    pid_o = tl.program_id(0)
     pid_n = tl.program_id(1)
-    pid_g = tl.program_id(2)
+    pid_ng = tl.program_id(2)
+    bidx = pid_ng // GROUPS
+    grp = pid_ng % GROUPS
+    ci_base = grp * C_in_pg
+    co_base = grp * C_out_pg + pid_n * BN
 
-    offs_m = pid_m * BM + tl.arange(0, BM)
-    mask_m = offs_m < M
-    bidx = offs_m // OL
-    o = offs_m % OL
-    # Clamp every masked-lane address component: GCU touches the address of
-    # a masked load (unmasked-load+select lowering), so an unclamped index
-    # reads a neighbouring allocation instead of contributing zeros.
-    bidx_v = tl.where(mask_m, bidx, 0)
+    mo = pid_o * BM
+    offs_o = mo + tl.arange(0, BM)
+    mask_o = offs_o < OL
+    offs_n = tl.arange(0, BN)
+    mask_n = offs_n < (C_out_pg - pid_n * BN)
+    co = co_base + offs_n
+    ci = tl.arange(0, BK)
+    if not FULL_K:
+        mask_ci = ci < C_in_pg
+        ci_c = tl.where(mask_ci, ci, 0)
+    else:
+        mask_ci = ci >= 0
+        ci_c = ci
 
-    offs_n = pid_n * BN + tl.arange(0, BN)
-    mask_n = offs_n < C_out_pg
-    co_g = pid_g * C_out_pg + offs_n
-    ocv = tl.where(mask_n, co_g, 0)
-
-    acc = tl.zeros((BM, BN), dtype=tl.float32)
-    k_off = tl.arange(0, BK)
-
-    for kstart in tl.static_range(0, KDIM, BK):
-        ks = kstart + k_off
-        ci_loc = ks // KW
-        kw = ks % KW
-        # x channels are global (group offset), weight channels are local
-        # to the group: two different clamped vectors.
-        ci_g = pid_g * C_in_pg + ci_loc
-        if EVEN_K:
-            ci_loc_v = ci_loc
-            ci_g_v = ci_g
+    # Per-tap GEMM: A stays affine along the output-position axis (m * S).
+    acc = tl.zeros((BN, BM), dtype=tl.float32)
+    m = tl.arange(0, BM)
+    for tap in tl.static_range(0, KW):
+        ipos = (mo * S - P + tap * DL) + m * S
+        if CLAMP:
+            v = (ipos >= 0) & (ipos < IL)
+            ipos_a = tl.where(v, ipos, 0)
+            pv = v & mask_o
         else:
-            kmask = ks < KDIM
-            ci_loc_v = tl.where(kmask, ci_loc, 0)
-            ci_g_v = tl.where(kmask, ci_g, 0)
-            kw = tl.where(kmask, kw, 0)
-
-        ipos = o[:, None] * S - P + kw[None, :] * DL
-        v = (ipos >= 0) & (ipos < IL)
-        ipos_v = tl.where(v, ipos, 0)
-        aoff = (bidx_v * x_ns)[:, None] + (ci_g_v * x_cs)[None, :] + ipos_v * x_ls
-        amask = mask_m[:, None] & v
-        if not EVEN_K:
-            amask = amask & kmask[None, :]
-        a = tl.load(x_ptr + aoff, mask=amask, other=0.0)
-
-        woff = ci_loc_v[:, None] * w_cs + ocv[None, :] * w_os + kw[:, None] * w_ks
-        bmask = mask_n[None, :]
-        if not EVEN_K:
-            bmask = bmask & kmask[:, None]
-        b = tl.load(w_ptr + woff, mask=bmask, other=0.0)
-
+            ipos_a = ipos
+            pv = (ipos >= 0) & (ipos < IL) & mask_o
+        a = tl.load(
+            x_ptr + bidx * x_ns + (ci_base + ci_c)[:, None] * x_cs + ipos_a[None, :],
+            mask=mask_ci[:, None] & pv[None, :],
+            other=0.0,
+        )
+        bt = tl.load(
+            w_ptr + tap * w_ns + co[:, None] * C_in_pg + ci_c[None, :],
+            mask=mask_n[:, None] & mask_ci[None, :],
+            other=0.0,
+        )
         if F32:
-            acc = tl.dot(a, b, acc, input_precision="ieee")
+            acc = tl.dot(bt, a, acc, input_precision="ieee")
         else:
-            acc = tl.dot(a, b, acc)
+            acc = tl.dot(bt, a, acc)
 
     if HAS_BIAS:
-        # One fp32 rounding at the store: keep the conv2d-owned bias
-        # semantics (single rounding against the fp32-upcast reference).
-        bv = tl.load(b_ptr + ocv, mask=mask_n, other=0.0).to(tl.float32)
-        acc = acc + bv[None, :]
+        bv = tl.load(b_ptr + co, mask=mask_n, other=0.0).to(tl.float32)
+        acc = acc + bv[:, None]
 
-    ooff = (bidx * out_ns)[:, None] + (co_g * out_cs)[None, :] + (o * out_ls)[:, None]
-    smask = mask_m[:, None] & mask_n[None, :]
-    tl.store(out_ptr + ooff, acc.to(out_ptr.dtype.element_ty), mask=smask)
+    tl.store(
+        out_ptr + bidx * out_ns + co[:, None] * out_cs + offs_o[None, :],
+        acc.to(out_ptr.dtype.element_ty),
+        mask=mask_n[:, None] & mask_o[None, :],
+    )
 
 
 def _next_pow2(v, lo, hi):
@@ -378,64 +366,70 @@ def _select_tiles(M, C_out_pg, KDIM, is_f32):
 _STATIC_UNROLL_DSM_BUDGET = 300 * 1024
 
 
+def _select_tiles_1d(C_out_pg, C_in_pg, is_f32, clamp, stride_width):
+    bk = _next_pow2(C_in_pg, 16, 128)
+    bn = _next_pow2(C_out_pg, 16, 64)
+    bm = 256 if (is_f32 and clamp and stride_width > 1) else 512
+    return bm, bn, bk
+
+
 def _launch_conv1d_implicit_gemm(
     x, w, bias, stride_width, padding_width, dilation_width, groups
 ):
     if not _fast_path_eligible(x, w, bias, groups):
         return None
+    # Affine L-axis addressing needs a contiguous last dim and stride in {1,2,4}.
+    if stride_width not in (1, 2, 4) or x.stride(2) != 1:
+        return None
     N, C, L = x.shape
     C_out, C_in_pg, KW = w.shape
     C_out_pg = C_out // groups
+    if C_in_pg <= 0 or C_in_pg > 128 or C_out_pg <= 0:
+        return None
     OL = (L + 2 * padding_width - dilation_width * (KW - 1) - 1) // stride_width + 1
-    M = N * OL
-    KDIM = C_in_pg * KW
-
-    out = torch.empty((N, C_out, OL), device=x.device, dtype=x.dtype)
-    if M <= 0 or C_out_pg <= 0 or KDIM <= 0:
-        return out
-
-    has_bias = bias is not None and int(bias.numel()) > 0
-    b_ptr = bias if has_bias else x
-
-    is_f32 = x.dtype == torch.float32
-    BM, BN, BK = _select_tiles(M, C_out_pg, KDIM, is_f32)
-    iters = triton.cdiv(KDIM, BK)
-    itemsize = x.element_size()
-    dsm_est = iters * (BM * BK + BK * BN) * (4 + itemsize)
-    if dsm_est > _STATIC_UNROLL_DSM_BUDGET:
+    if OL <= 0:
         return None
 
-    grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), groups)
+    BM, BN, BK = _select_tiles_1d(
+        C_out_pg,
+        C_in_pg,
+        x.dtype == torch.float32,
+        padding_width > 0 or dilation_width > 1,
+        stride_width,
+    )
+    out = torch.empty((N, C_out, OL), device=x.device, dtype=x.dtype)
+    has_bias = bias is not None and int(bias.numel()) > 0
+    b_ptr = bias if has_bias else x
+    # (KW, C_out, C_in_pg) so each tap's weight block is contiguous along ic.
+    w2 = w.permute(2, 0, 1).contiguous()
+
+    grid = (triton.cdiv(OL, BM), triton.cdiv(C_out_pg, BN), N * groups)
     conv1d_implicit_gemm_kernel[grid](
         x,
-        w,
+        w2,
         b_ptr,
         out,
-        M,
         C_in_pg,
         C_out_pg,
         OL,
         L,
-        KDIM,
-        KW,
-        stride_width,
-        padding_width,
-        dilation_width,
-        x.stride(0),
-        x.stride(1),
-        x.stride(2),
-        w.stride(0),
-        w.stride(1),
-        w.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        F32=is_f32,
+        groups,
+        KW=KW,
+        S=stride_width,
+        P=padding_width,
+        DL=dilation_width,
+        x_ns=x.stride(0),
+        x_cs=x.stride(1),
+        w_ns=w2.stride(0),
+        out_ns=out.stride(0),
+        out_cs=out.stride(1),
+        F32=(x.dtype == torch.float32),
         HAS_BIAS=has_bias,
-        EVEN_K=(KDIM % BK) == 0,
         BM=BM,
         BN=BN,
         BK=BK,
+        FULL_K=(C_in_pg == BK),
+        CLAMP=(padding_width > 0 or dilation_width > 1),
         num_warps=1,
     )
     return out
@@ -596,40 +590,16 @@ class Conv1d(torch.autograd.Function):
         logger.debug("GEMS_ENFLAME CONV1D")
         output = None
         if _fast_path_eligible(input, weight, bias, groups):
-            _, _, in_len = input.shape
-            out_channels, in_channels_pg, kernel_width = weight.shape
-            out_len = (
-                in_len + 2 * padding_width - dilation_width * (kernel_width - 1) - 1
-            ) // stride_width + 1
-            path = _select_conv1d_path(
-                out_len,
-                out_channels // groups,
-                in_channels_pg,
-                kernel_width,
-                input.dtype == torch.float32,
+            output = _launch_conv1d_implicit_gemm(
+                input,
+                weight,
+                bias,
                 stride_width,
+                padding_width,
+                dilation_width,
+                groups,
             )
-            if path == "direct":
-                output = _launch_conv1d_direct_dte(
-                    input,
-                    weight,
-                    bias,
-                    stride_width,
-                    padding_width,
-                    dilation_width,
-                    groups,
-                )
-            elif path == "gemm":
-                output = _launch_conv1d_implicit_gemm(
-                    input,
-                    weight,
-                    bias,
-                    stride_width,
-                    padding_width,
-                    dilation_width,
-                    groups,
-                )
-            else:
+            if output is None:
                 output = _launch_conv1d_taps(
                     input,
                     weight,

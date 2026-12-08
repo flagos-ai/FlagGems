@@ -438,6 +438,10 @@ def _pick_config(M, N, K, qGroupSize):
         BLOCK_N = 16
     elif N <= 32:
         BLOCK_N = 32
+        # A single M-block leaves one program for N<=32; halving BLOCK_N splits
+        # the dot across two GCU400 SPs instead of leaving one SP underfilled.
+        if triton.cdiv(M, BLOCK_M) == 1:
+            BLOCK_N = 16
     elif N <= 64:
         BLOCK_N = 64
     elif N <= 128:
