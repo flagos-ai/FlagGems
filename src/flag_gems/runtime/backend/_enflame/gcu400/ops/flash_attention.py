@@ -12,4 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FlagGems repository tools and independently importable report helpers."""
+import logging
+
+from .attention import scaled_dot_product_attention
+
+logger = logging.getLogger(__name__)
+
+
+def flash_attention(
+    query,
+    key,
+    value,
+    attn_mask=None,
+    dropout_p=0.0,
+    is_causal=False,
+    scale=None,
+    enable_gqa=False,
+):
+    logger.debug("GEMS_ENFLAME FLASH_ATTENTION")
+    return scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        attn_mask=attn_mask,
+        dropout_p=dropout_p,
+        is_causal=is_causal,
+        scale=scale,
+        enable_gqa=enable_gqa,
+    )

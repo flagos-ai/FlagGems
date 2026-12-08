@@ -256,6 +256,11 @@ def test_cudnn_ctc_loss_empty_target():
     Only the valid time steps are compared, since cuDNN leaves the padded rows
     uninitialized.
     """
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "aten::_cudnn_ctc_loss has no PrivateUse1 kernel on enflame GCU, "
+            "so the native cuDNN reference cannot run here"
+        )
     if TO_CPU:
         pytest.skip("_cudnn_ctc_loss is CUDA-only, cannot run in quick-cpu mode")
 
