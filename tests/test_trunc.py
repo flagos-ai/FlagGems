@@ -64,6 +64,53 @@ def test_trunc_(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+def test_trunc_inplace_ascend(dtype, strided, caplog):
+    max_finite = torch.finfo(dtype).max
+    host = torch.tensor(
+        SPECIAL_VALUES + [max_finite, -max_finite, min(max_finite, 2.0**23)],
+        dtype=dtype,
+    ).repeat(4, 1)
+    target = host.to(flag_gems.device)
+    if strided:
+        ref_inp = host[1:, 1::2].T
+        inp = target[1:, 1::2].T
+    else:
+        ref_inp = host[1:, :]
+        inp = target[1:, :]
+    ref_inp.trunc_()
+    pointer, stride, offset = inp.data_ptr(), inp.stride(), inp.storage_offset()
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.trunc_)):
+        result = flag_gems.trunc_(inp)
+
+    assert f"{utils.gems_log_prefix(flag_gems.trunc_)} TRUNC_" in caplog.text
+    assert result is inp
+    assert (result.data_ptr(), result.stride(), result.storage_offset()) == (
+        pointer,
+        stride,
+        offset,
+    )
+    utils.gems_assert_equal(target, host, equal_nan=True)
+    assert torch.equal(target.cpu().signbit()[host == 0], host.signbit()[host == 0])
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+def test_trunc_inplace_integer_ascend():
+    host = torch.tensor([-(2**63), -16777217, 16777217, 2**63 - 1], dtype=torch.int64)
+    inp = host.to(flag_gems.device)
+    assert flag_gems.trunc_(inp) is inp
+    utils.gems_assert_equal(inp, host)
+
+
 @pytest.mark.trunc
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_trunc_special_values(dtype):
