@@ -529,9 +529,12 @@ def test_layer_norm_backward_from_forward(shape, normalized_shape, dtype, wb_non
     M = res_inp.numel() // N
     utils.gems_assert_close(res_out, ref_out, dtype)
 
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "nvidia"):
         # CPU low-precision backward under-accumulates the weight/bias reduction;
         # recompute an fp64 reference from the kernel's own forward statistics.
+        # nvidia hits the same problem under --ref cpu: torch's CPU bf16 path is
+        # ~1% off over M=8192, and with an in-dtype reference that error would be
+        # attributed to the backward kernel instead of the reference.
         ref_in_grad, ref_weight_grad, ref_bias_grad = (
             torch.ops.aten.native_layer_norm_backward(
                 utils.to_reference(res_grad, True),

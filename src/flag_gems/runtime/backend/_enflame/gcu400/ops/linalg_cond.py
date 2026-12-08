@@ -854,9 +854,14 @@ def linalg_cond(A, p=None):
             for d in batch_dims:
                 batch_size *= d
             batch_size = max(batch_size, 1)
-            return _compute_svd_cond(
+            out = _compute_svd_cond(
                 A.contiguous(), batch_size, m, n, p_mode=1 if p == -2 else 0
             )
+            if batch_dims:
+                out = out.reshape(batch_dims)
+            else:
+                out = out.squeeze()
+            return out
         if _NATIVE_COND is not None:
             return _NATIVE_COND.call_boxed(_DEVICE_KEYSET, A, p)
     elif _NATIVE_COND is not None and not isinstance(p, str):

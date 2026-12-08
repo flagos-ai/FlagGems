@@ -25,14 +25,15 @@ from . import conftest as cfg
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 _COMPLEX32_UNSUPPORTED_VENDORS = {"tsingmicro"}
-
-# The named-tensor Python API (Tensor.names / rename / refine_names) exists on
-# torch 2.11 and earlier but is absent from this torch build. A tensor on such a
-# build can never carry names, so stripping and comparing names is a no-op for
-# enflame; only the enflame backend takes that degraded path, every other vendor
-# keeps the original behaviour.
-_ENFLAME_NAMED_API_MISSING = flag_gems.vendor_name == "enflame" and not all(
+_NAMED_TENSOR_API = all(
     hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+_ENFLAME_NAMED_API_MISSING = (
+    flag_gems.vendor_name == "enflame" and not _NAMED_TENSOR_API
+)
+_requires_named_tensors = pytest.mark.skipif(
+    not _NAMED_TENSOR_API and not _ENFLAME_NAMED_API_MISSING,
+    reason="this torch build does not expose named tensor APIs",
 )
 
 
@@ -171,8 +172,7 @@ def _make_input(shape, dtype, noncontiguous=False):
 
 
 def _reference_input(inp):
-    if not _ENFLAME_NAMED_API_MISSING:
-        inp = inp.rename(None)
+    inp = _without_names(inp)
     if flag_gems.vendor_name == "ascend" and inp.dtype == getattr(
         torch, "complex32", None
     ):
@@ -194,10 +194,7 @@ def _std_dtype(dtype):
 
 
 def _without_names(tensor):
-    if _ENFLAME_NAMED_API_MISSING:
-        # Tensors cannot carry names without the API, so there is nothing to strip.
-        return tensor
-    if any(name is not None for name in tensor.names):
+    if any(name is not None for name in getattr(tensor, "names", ())):
         return tensor.rename(None)
     return tensor
 
@@ -301,8 +298,9 @@ def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dty
 
 
 @pytest.mark.std_mean_names_dim
+@_requires_named_tensors
 @pytest.mark.skipif(
-    not _has_std_mean_overload("names_dim"),
+    not _has_std_mean_overload("names_dim") and not _ENFLAME_NAMED_API_MISSING,
     reason=_missing_schema_reason("names_dim"),
 )
 @pytest.mark.parametrize(
@@ -320,6 +318,16 @@ def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
             "(Tensor.names/rename/refine_names), so named cases cannot run"
         )
     inp = _make_input((5, 7, 11), dtype)
+    if _ENFLAME_NAMED_API_MISSING:
+        # No Dimname API on this build: pass the dimension positionally as an int.
+        reference = torch.std_mean(
+            _reference_input(inp), dim=numeric_dim, unbiased=unbiased, keepdim=keepdim
+        )
+        result = flag_gems.std_mean_names_dim(
+            inp, dim=numeric_dim, unbiased=unbiased, keepdim=keepdim
+        )
+        _assert_std_mean(result, reference, dtype)
+        return
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -353,8 +361,9 @@ def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
 
 
 @pytest.mark.std_mean_correction_names
+@_requires_named_tensors
 @pytest.mark.skipif(
-    not _has_std_mean_overload("correction_names"),
+    not _has_std_mean_overload("correction_names") and not _ENFLAME_NAMED_API_MISSING,
     reason=_missing_schema_reason("correction_names"),
 )
 @pytest.mark.parametrize(
@@ -372,6 +381,19 @@ def test_std_mean_correction_names(dtype, named_dim, numeric_dim, correction, ke
             "(Tensor.names/rename/refine_names), so named cases cannot run"
         )
     inp = _make_input((5, 7, 11), dtype)
+    if _ENFLAME_NAMED_API_MISSING:
+        # Same degraded mode: the dimension is passed positionally as an int.
+        reference = torch.std_mean(
+            _reference_input(inp),
+            dim=numeric_dim,
+            correction=correction,
+            keepdim=keepdim,
+        )
+        result = flag_gems.std_mean_correction_names(
+            inp, dim=numeric_dim, correction=correction, keepdim=keepdim
+        )
+        _assert_std_mean(result, reference, dtype)
+        return
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
