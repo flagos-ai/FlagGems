@@ -395,24 +395,3 @@ def _ctc_loss_backward_out(
         out = grad_log_probs
 
     return out
-
-
-def _install():
-    """Wire the XPU implementation into the submodule entrypoint.
-
-    ``tests/test__ctc_loss_backward.py`` calls the op through the
-    ``flag_gems.ops`` namespace (``flag_gems.ops._ctc_loss_backward`` /
-    ``flag_gems.ops._ctc_loss_backward_out``). ``SpecOpRegistrar`` only
-    rewrites the top-level ``flag_gems`` globals, so it can not reach this
-    direct-import entrypoint. Replace the attribute on the already-imported
-    module, mirroring ``_kunlunxin.fused.mhc_pre._install``.
-    """
-    import sys
-
-    mod = sys.modules.get("flag_gems.ops")
-    if mod is not None:
-        mod._ctc_loss_backward = _ctc_loss_backward
-        mod._ctc_loss_backward_out = _ctc_loss_backward_out
-
-
-_install()
