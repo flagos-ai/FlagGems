@@ -6,9 +6,8 @@
 
 import json
 
+import _bench_call  # noqa: E402
 import torch
-
-import _recon  # noqa: E402
 
 OP_NAME = "upsample_bilinear2d"
 ATEN_OVERLOAD = "upsample_bilinear2d.default"
@@ -22,15 +21,26 @@ _BINDINGS = json.loads(
 )
 
 
+# The benchmark declares torch_op=torch._C._nn.upsample_bilinear2d, and the recorded call carries that
+# function's parameter names, not aten::upsample_bilinear2d's.
+# The call names the tensor `input`, leaving aten's `self` unmatched, so
+# _recon.fill_gaps fabricated a second tensor for it and the call arrived
+# with six arguments against a five-parameter schema.
+# base.py binds torch_op's signature to key the lookup, so native() has to be
+# that same callable for config() to key the record identically.
+TORCH_OP = "torch._C._nn.upsample_bilinear2d"
+
+
 def native():
     global NATIVE_UNAVAILABLE_REASON
-    base, _, overload = ATEN_OVERLOAD.rpartition(".")
+    obj = torch
     try:
-        op = getattr(getattr(torch.ops.aten, base), overload or "default")
+        for part in TORCH_OP.split(".")[1:]:
+            obj = getattr(obj, part)
     except (AttributeError, RuntimeError) as exc:
         NATIVE_UNAVAILABLE_REASON = str(exc)
         return None
-    return op if callable(op) else None
+    return obj if callable(obj) else None
 
 
 def grid():
@@ -45,7 +55,11 @@ def key_shape(binding):
 
 
 def build_inputs(binding, dtype, device):
-    return _recon.materialize(SCHEMA, binding["detail"], dtype, device)
+    # The reference is TORCH_OP, not an aten overload, so the record is replayed
+    # exactly as the benchmark made it; see _bench_call for why reconstructing
+    # it against the aten schema would both break the call and make the record
+    # unfindable.
+    return _bench_call.materialize(SCHEMA, binding["detail"], dtype, device)
 
 
 def unsupported_reason(binding, dtype):
