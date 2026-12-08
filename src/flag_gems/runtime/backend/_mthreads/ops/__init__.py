@@ -229,8 +229,6 @@ from .layernorm import layer_norm_backward
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
-from .lift_fresh import lift_fresh
-from .lift_out import lift_out
 from .linalg_cholesky import linalg_cholesky
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv_ex import linalg_inv_ex
@@ -249,6 +247,7 @@ from .log_softmax import (
     log_softmax_out,
 )
 from .logdet import logdet
+from .lstm import lstm
 from .max import max, max_dim
 from .max_pool2d_with_indices_backward import max_pool2d_with_indices_backward
 from .median import median, median_dim, median_dim_values, median_out
@@ -261,6 +260,7 @@ from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .new_zeros import new_zeros
+from .nll_loss2d import nll_loss2d
 from .nonzero_numpy import nonzero_numpy
 from .norm import norm, norm_scalar, norm_scalaropt_dim
 from .normal import normal_
@@ -273,6 +273,7 @@ from .permute_copy import permute_copy
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
+from .quantized_max_pool1d import quantized_max_pool1d
 from .quantized_max_pool1d_out import quantized_max_pool1d_out
 from .rad2deg_ import rad2deg_
 from .rand import rand
@@ -289,6 +290,7 @@ from .repeat_interleave import (
     repeat_interleave_tensor,
 )
 from .replication_pad2d import replication_pad2d
+from .replication_pad2d_out import replication_pad2d_out
 from .replication_pad3d_backward import replication_pad3d_backward
 from .resolve_conj import resolve_conj
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
@@ -333,6 +335,7 @@ from .upsample_trilinear3d_backward import upsample_trilinear3d_backward
 from .vander import vander
 from .var import var, var_correction, var_dim
 from .weight_int8pack_mm import weight_int8pack_mm
+from .weight_norm_interface_backward import weight_norm_interface_backward
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
@@ -572,8 +575,6 @@ __all__ = [
     "lcm_",
     "ldexp_",
     "ldl_factor_ex",
-    "lift_fresh",
-    "lift_out",
     "linalg_cholesky",
     "linalg_householder_product",
     "linalg_inv_ex",
@@ -591,6 +592,7 @@ __all__ = [
     "log_softmax_backward_out",
     "log_softmax_out",
     "logdet",
+    "lstm",
     "max",
     "max_dim",
     "max_pool2d_with_indices_backward",
@@ -612,6 +614,7 @@ __all__ = [
     "nanmedian_dim_values",
     "nanmedian_out",
     "new_zeros",
+    "nll_loss2d",
     "nonzero_numpy",
     "norm",
     "norm_scalar",
@@ -627,6 +630,7 @@ __all__ = [
     "prod",
     "prod_dim",
     "quantile",
+    "quantized_max_pool1d",
     "quantized_max_pool1d_out",
     "rad2deg_",
     "rand",
@@ -641,6 +645,7 @@ __all__ = [
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
     "replication_pad2d",
+    "replication_pad2d_out",
     "replication_pad3d_backward",
     "resolve_conj",
     "rms_norm_w8a16_fp8",
@@ -690,6 +695,7 @@ __all__ = [
     "var_correction",
     "var_dim",
     "weight_int8pack_mm",
+    "weight_norm_interface_backward",
     "zero_",
     "zeros",
     "zeros_like",
@@ -719,9 +725,7 @@ if get_device_capability(current_device())[0] >= 3:
             "_upsample_bilinear2d_aa",
             "ldl_factor_ex",
             "_thnn_fused_lstm_cell_backward_impl",
-            "lift_out",
             "lcm_",
-            "lift_fresh",
             "addmv_",
             "ormqr",
             "cholesky_inverse",
@@ -758,8 +762,6 @@ if get_device_capability(current_device())[0] >= 3:
             "kthvalue",
             "lcm",
             "lcm_",
-            "lift_fresh",
-            "lift_out",
             "ldl_factor_ex",
             "log2_",
             "mvlgamma",

@@ -549,11 +549,23 @@ _LNB_DX_TILE_FEW_ROWS = (1, 2048)
 _LNB_DX_TILE_WIDE = (8, 2048)
 _LNB_DX_TILE_DEFAULT = (4, 1024)
 _LNB_DW_TILE_LARGE_M = (32, 256)
-_LNB_DW_TILE_LARGE_M_F32 = (64, 256)
 _LNB_DW_TILE_DEFAULT = (16, 1024)
 _LNB_FEW_ROWS = 32
 _LNB_WIDE_COLS = 16384
 _LNB_DW_LARGE_M_ROWS = 256
+_LNB_NARROW_COLS = 512
+_LNB_DW_NARROW_COL_CAP = 16
+_LNB_TILE_MAX = 16384
+_LNB_ROW_CAP = 32
+_LNB_DX_ROW_CAP = 512
+_LNB_DW_ROW_CAP = 512
+
+
+def _lnb_narrow_col(row_width):
+    col = 1
+    while col < row_width:
+        col <<= 1
+    return col
 
 
 def _lnb_dx_tile(num_rows, row_width):
@@ -562,19 +574,25 @@ def _lnb_dx_tile(num_rows, row_width):
         return _LNB_DX_TILE_FEW_ROWS
     if row_width > _LNB_WIDE_COLS:
         return _LNB_DX_TILE_WIDE
+    if row_width <= _LNB_NARROW_COLS:
+        col = _lnb_narrow_col(row_width)
+        if col <= 32:
+            row = min(_LNB_DX_ROW_CAP, 8192 // col)
+        else:
+            row = min(_LNB_ROW_CAP, 8192 // col)
+        return (max(1, row), col)
     return _LNB_DX_TILE_DEFAULT
 
 
-def _lnb_dw_tile(num_rows, elem_size):
-    """Pick (BLOCK_ROW_SIZE, BLOCK_COL_SIZE) for ``weight_bias_backward_kernel``.
-
-    Long row batches are what pay off once the row loop is long, and the batch
-    that fits scales with the element size: four-byte rows need 64 rows to
-    reach 3.19ms on (32768, 128) where (32, 256) stalls at 5.10ms, while
-    two-byte rows peak at (32, 256) (4.59ms vs 8.62ms for (16, 256)).
-    """
+def _lnb_dw_tile(num_rows, elem_size, row_width):
+    """Pick (BLOCK_ROW_SIZE, BLOCK_COL_SIZE) for ``weight_bias_backward_kernel``."""
+    if row_width <= _LNB_NARROW_COLS:
+        col = _lnb_narrow_col(row_width)
+        col = min(_LNB_DW_NARROW_COL_CAP, col)
+        row = min(_LNB_DW_ROW_CAP, _LNB_TILE_MAX // col)
+        return (max(1, row), col)
     if num_rows >= _LNB_DW_LARGE_M_ROWS:
-        return _LNB_DW_TILE_LARGE_M if elem_size <= 2 else _LNB_DW_TILE_LARGE_M_F32
+        return _LNB_DW_TILE_LARGE_M
     return _LNB_DW_TILE_DEFAULT
 
 
@@ -938,7 +956,7 @@ def layer_norm_backward(
     # requested is dropped before returning.
     weight_grad = torch.empty_like(weight) if weight is not None else None
     bias_grad = torch.empty_like(bias) if bias is not None else None
-    block_rows, block_cols = _lnb_dw_tile(M, grad_out.element_size())
+    block_rows, block_cols = _lnb_dw_tile(M, grad_out.element_size(), N)
     grid = (triton.cdiv(N, block_cols), 1, 1)
     with torch_device_fn.device(input.device):
         _lnb_launch_pinned(
