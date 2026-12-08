@@ -418,13 +418,14 @@ def kron_row_kernel(
     num_programs = tl.num_programs(0)
     offs_n1 = tl.arange(0, N1P)
     offs_n2 = tl.arange(0, N2P)
+    offs_f = tl.arange(0, N1P * N2P)
     for row in tl.range(pid, M, num_programs):
         m1 = row // M2
         m2 = row - m1 * M2
         a_val = tl.load(a_ptr + m1 * N1 + offs_n1)
         b_val = tl.load(b_ptr + m2 * N2 + offs_n2)
         c = a_val[:, None] * b_val[None, :]
-        tl.store(c_ptr + row * N + offs_n1[:, None] * N2 + offs_n2[None, :], c)
+        tl.store(c_ptr + row * N + offs_f, tl.reshape(c, (N1P * N2P,)))
 
 
 @libentry()

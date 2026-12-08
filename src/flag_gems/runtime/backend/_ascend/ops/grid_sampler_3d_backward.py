@@ -28,13 +28,11 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _coordinate(g, size: tl.constexpr, align: tl.constexpr, padding: tl.constexpr):
-    center: tl.constexpr = (size - 1) * 0.5
-    scale: tl.constexpr = center if align else size * 0.5
+def _coordinate(g, size, align: tl.constexpr, padding: tl.constexpr):
+    center = (size - 1) * 0.5
+    scale = center if align else size * 0.5
     direction = tl.full(g.shape, 1.0, tl.float32)
-    if padding == 2 and align and size == 1:
-        zero = tl.full(g.shape, 0.0, tl.float32)
-        return g, zero, tl.full(g.shape, False, tl.int1), zero
+    original = g
     if padding == 2:
         # Reflection is a triangular wave of period four in normalized space.
         magnitude = tl.abs(g)
@@ -54,15 +52,20 @@ def _coordinate(g, size: tl.constexpr, align: tl.constexpr, padding: tl.constexp
         clamped = tl.minimum(tl.maximum(raw, 0.0), size - 1.0)
         mapped = tl.where(raw == raw, clamped, -2.0)
         interior = (raw > 0.0) & (raw < size - 1.0)
+    if padding == 2 and align:
+        singleton = size == 1
+        g = tl.where(singleton, original, g)
+        mapped = tl.where(singleton, 0.0, mapped)
+        interior &= ~singleton
     return g, mapped, interior, tl.where(interior, scale * direction, 0.0)
 
 
 @triton.jit
-def _linear_axis(g, size: tl.constexpr, align: tl.constexpr, padding: tl.constexpr):
+def _linear_axis(g, size, align: tl.constexpr, padding: tl.constexpr):
     folded, mapped, interior, multiplier = _coordinate(g, size, align, padding)
     floor = tl.floor(mapped)
-    center: tl.constexpr = (size - 1) * 0.5
-    scale: tl.constexpr = center if align else size * 0.5
+    center = (size - 1) * 0.5
+    scale = center if align else size * 0.5
     # Split the normalized coordinate before scaling. This retains the low
     # fractional bits when Ascend lowers FP32 multiply-add as separate operations.
     hi = tl.floor(folded * 4096.0) * (1.0 / 4096.0)
@@ -73,12 +76,12 @@ def _linear_axis(g, size: tl.constexpr, align: tl.constexpr, padding: tl.constex
 
 
 @triton.jit
-def _nearest_axis(g, size: tl.constexpr, align: tl.constexpr, padding: tl.constexpr):
+def _nearest_axis(g, size, align: tl.constexpr, padding: tl.constexpr):
     folded, mapped, interior, _ = _coordinate(g, size, align, padding)
     floor = tl.floor(mapped)
     midpoint = floor + 0.5
-    center: tl.constexpr = (size - 1) * 0.5
-    scale: tl.constexpr = center if align else size * 0.5
+    center = (size - 1) * 0.5
+    scale = center if align else size * 0.5
     residual = tl.fma(folded, scale, center - midpoint)
     diff = tl.where((mapped == midpoint) & interior, residual, mapped - midpoint)
     i = floor.to(tl.int32)
@@ -95,15 +98,15 @@ def _corner(
     x,
     weight,
     mask,
-    volume: tl.constexpr,
-    strides: tl.constexpr,
+    volume,
+    strides,
     index_type: tl.constexpr,
     scatter: tl.constexpr,
     sample: tl.constexpr,
 ):
-    d: tl.constexpr = volume[0]
-    h: tl.constexpr = volume[1]
-    w: tl.constexpr = volume[2]
+    d = volume[0]
+    h = volume[1]
+    w = volume[2]
     valid = (z >= 0) & (z < d) & (y >= 0) & (y < h) & (x >= 0) & (x < w)
     z = tl.where(valid, z, 0).to(index_type)[None, :]
     y = tl.where(valid, y, 0).to(index_type)[None, :]
@@ -115,9 +118,9 @@ def _corner(
             grad_base + offset, upstream * weight[None, :], active, sem="relaxed"
         )
     if sample:
-        sd: tl.constexpr = strides[2]
-        sh: tl.constexpr = strides[3]
-        sw: tl.constexpr = strides[4]
+        sd = strides[2]
+        sh = strides[3]
+        sw = strides[4]
         value = tl.load(input_base + z * sd + y * sh + x * sw, active, 0).to(tl.float32)
     else:
         value = upstream
@@ -130,22 +133,66 @@ def _blend(lo, hi, fraction):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "batch",
+        "channels",
+        "input_depth",
+        "input_height",
+        "input_width",
+        "output_depth",
+        "output_height",
+        "output_width",
+        "input_n",
+        "input_c",
+        "input_d",
+        "input_h",
+        "input_w",
+        "grid_n",
+        "grid_d",
+        "grid_h",
+        "grid_w",
+        "grid_xyz",
+        "grad_n",
+        "grad_c",
+        "grad_d",
+        "grad_h",
+        "grad_w",
+        "channel_tiles",
+        "spatial_tiles",
+    ]
+)
 def _backward(
     GradOutput,
     Input,
     Grid,
     GradInput,
     GradGrid,
-    batch: tl.constexpr,
-    channels: tl.constexpr,
-    volume: tl.constexpr,
-    output: tl.constexpr,
-    is_: tl.constexpr,
-    gs: tl.constexpr,
-    os: tl.constexpr,
-    channel_tiles: tl.constexpr,
-    spatial_tiles: tl.constexpr,
+    batch,
+    channels,
+    input_depth,
+    input_height,
+    input_width,
+    output_depth,
+    output_height,
+    output_width,
+    input_n,
+    input_c,
+    input_d,
+    input_h,
+    input_w,
+    grid_n,
+    grid_d,
+    grid_h,
+    grid_w,
+    grid_xyz,
+    grad_n,
+    grad_c,
+    grad_d,
+    grad_h,
+    grad_w,
+    channel_tiles,
+    spatial_tiles,
     block_c: tl.constexpr,
     block_s: tl.constexpr,
     nearest: tl.constexpr,
@@ -155,17 +202,23 @@ def _backward(
     grid_gradient: tl.constexpr,
     index_type: tl.constexpr,
 ):
-    id_: tl.constexpr = volume[0]
-    ih: tl.constexpr = volume[1]
-    iw: tl.constexpr = volume[2]
-    od: tl.constexpr = output[0]
-    oh: tl.constexpr = output[1]
-    ow: tl.constexpr = output[2]
-    points: tl.constexpr = od * oh * ow
+    volume = (input_depth, input_height, input_width)
+    output = (output_depth, output_height, output_width)
+    is_ = (input_n, input_c, input_d, input_h, input_w)
+    gs = (grid_n, grid_d, grid_h, grid_w, grid_xyz)
+    os = (grad_n, grad_c, grad_d, grad_h, grad_w)
+    id_ = volume[0]
+    ih = volume[1]
+    iw = volume[2]
+    od = output[0]
+    oh = output[1]
+    ow = output[2]
+    points = od * oh * ow
     for tile in range(
         tl.program_id(0), batch * channel_tiles * spatial_tiles, tl.num_programs(0)
     ):
-        n = (tile // (spatial_tiles * channel_tiles)).to(index_type)
+        tile = tile.to(index_type)
+        n = tile // (spatial_tiles.to(index_type) * channel_tiles)
         ct = (tile // spatial_tiles) % channel_tiles
         s = ((tile % spatial_tiles) * block_s + tl.arange(0, block_s)).to(index_type)
         c = (ct * block_c + tl.arange(0, block_c)).to(index_type)
@@ -358,13 +411,13 @@ def _backward(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total", "points", "tiles"])
 def _reduce_grid(
     Partial,
     GradGrid,
-    total: tl.constexpr,
-    points: tl.constexpr,
-    tiles: tl.constexpr,
+    total,
+    points,
+    tiles,
     block_t: tl.constexpr,
     block_s: tl.constexpr,
 ):
@@ -384,7 +437,7 @@ def _reduce_grid(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["size"])
 def _convert_grad_input(Accum, Output, size, block: tl.constexpr):
     for tile in range(tl.program_id(0), tl.cdiv(size, block), tl.num_programs(0)):
         i = tile * block + tl.arange(0, block)
@@ -392,17 +445,17 @@ def _convert_grad_input(Accum, Output, size, block: tl.constexpr):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["m", "c"])
 def _transpose_channels(
     From,
     To,
-    m: tl.constexpr,
-    c: tl.constexpr,
+    m,
+    c,
     padded: tl.constexpr,
     reverse: tl.constexpr,
     block: tl.constexpr,
 ):
-    pblocks: tl.constexpr = tl.cdiv(m, block)
+    pblocks = tl.cdiv(m, block)
     n = tl.program_id(0) // pblocks
     p = tl.program_id(0) % pblocks * block + tl.arange(0, block)
     ch = tl.arange(0, padded)
@@ -446,18 +499,18 @@ def _packed_corner(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["d", "h", "w", "points", "n_batch"])
 def _packed_backward(
     Volume,
     Upstream,
     Grid,
     Accum,
     Out,
-    d: tl.constexpr,
-    h: tl.constexpr,
-    w: tl.constexpr,
-    points: tl.constexpr,
-    n_batch: tl.constexpr,
+    d,
+    h,
+    w,
+    points,
+    n_batch,
     channels: tl.constexpr,
     align: tl.constexpr,
     padding: tl.constexpr,
@@ -465,7 +518,7 @@ def _packed_backward(
     scatter: tl.constexpr,
     gather: tl.constexpr,
 ):
-    pblocks: tl.constexpr = tl.cdiv(points, block)
+    pblocks = tl.cdiv(points, block)
     for tile in range(tl.program_id(0), n_batch * pblocks, tl.num_programs(0)):
         n = tile // pblocks
         start = (tile % pblocks) * block
@@ -876,11 +929,11 @@ def _dispatch_backward(
             partial,
             n,
             channels,
-            (depth, height, width),
-            (out_d, out_h, out_w),
-            input.stride(),
-            grid.stride(),
-            grad_output.stride(),
+            *(depth, height, width),
+            *(out_d, out_h, out_w),
+            *input.stride(),
+            *grid.stride(),
+            *grad_output.stride(),
             channel_tiles,
             spatial_tiles,
             block_c,
