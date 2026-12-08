@@ -210,7 +210,8 @@ def test_atan2_out_resizes_mixed_dtypes():
 
     assert res_out.shape == (8,)
     utils.gems_assert_close(res_out, ref_out, torch.float32)
-=======
+
+
 # ---------------------------------------------------------------------------
 # Domain-matrix additions: value-range coverage ([0,1], [-1,0], full domain and
 # the quadrant mix) crossed with shapes and dtypes.

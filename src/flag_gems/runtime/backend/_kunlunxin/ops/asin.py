@@ -42,6 +42,9 @@ logger = logging.getLogger(__name__)
 #   - sign: pure min/max/fma, no ordered-compare -> no mask extraction.
 #     The 2^126 scale maps x<0 -> m=1, x>0 -> m=0, and the min(1,..)
 #     clamps the product; for normal |x| the result is exactly +-1.
+#     The mask cannot see the sign bit of -0 (the multiply flushes it) and
+#     q(0) is the poly residual, so one tl.where(x == 0, x, r) is applied
+#     afterwards for exact +-0; measured cost is +16us at 16.7M (fp16).
 #     (min/max on XPU drop NaN, which is fine: q is already NaN for
 #     |x|>1, so r = NaN*(1-2m) = NaN.)
 #   - poly2 = 2*P folds the *2.0 into the coefficients (one mul saved).
@@ -98,7 +101,13 @@ def _asin_body(x):
     p = p * t + 1.99919987
     q = 1.5707964 - s * p
     m = tl.minimum(1.0, tl.maximum(0.0, -x * 8.50705917e37))
-    return q * (1.0 - 2.0 * m)
+    r = q * (1.0 - 2.0 * m)
+    # x = +-0 must map to itself bit-exactly: the min/max sign mask cannot see
+    # the sign bit of -0 (the multiply that forms -x*2^126 flushes it to +0),
+    # and q(0) is the polynomial residual (~1e-5) rather than 0.  One compare +
+    # select overrides only those lanes with the input itself; a bitcast/OR
+    # sign rebuild was measured 4x slower on this backend (store scalarizes).
+    return tl.where(x == 0.0, x, r)
 
 
 @triton.jit

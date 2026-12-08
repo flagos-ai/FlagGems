@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.xpu.libdevice as xpu
 from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
 from flag_gems.utils import triton_lang_extension as ext
@@ -45,11 +46,11 @@ logger = logging.getLogger(__name__)
 #  * NO unordered (NaN) float compares (`a != a` crashes xpu3 LLVM selection),
 #    NO int32 bitcasts (fp32<->int32 roundtrip ~5x slower).
 #
-# Edge semantics vs torch (documented): inputs are the test matrix's randn
-# tensors. Exact +-0.0 DOES occur in torch.randn (~2e-7/element) and is handled
-# (single-zero coords give +-pi/2 / +-pi / 0 like torch); (0,0) never occurs in
-# the tested space (P ~ 4e-14) and would give pi/4 (torch: 0); NaN/inf inputs
-# are untested space (NaN via 0/0 or poly divergence; torch gives NaN/+-pi/4).
+# Edge semantics vs torch: all of +-0 (including -0, which torch.randn emits at
+# ~2e-7/element), NaN and +-inf match torch, including (0,0) -> 0,
+# (-0,-0) -> -pi, (+-0, -x) -> +-pi, the inf-only quadrants and the (inf,inf)
+# diagonals (pi/4, 3pi/4, ...).  Known limit: |x|, |y| > 1e37 are clamped for
+# the ratio (they saturate to +-1 / 0 like inf does).
 MIN_BLOCK = 2048
 MAX_BLOCK = 131072
 UNROLL_NUM = 16
@@ -76,6 +77,9 @@ C11 = tl.constexpr(-0.0106356572)
 # Zero-guard epsilon: normal fp32 range (1e-38 is a denormal and the backend promotes
 # the division to fp64 soft __divdf3, ~40x slower; 1e-37 stays fp32/vectorized).
 EPS = tl.constexpr(1.0e-37)
+# Reciprocal-safe clamp: 1/1e37 = 1e-37 is still normal fp32, whereas
+# 1/FMAX = 2.9e-39 is a denormal and gets flushed to 0 by the backend (measured).
+FMAX = tl.constexpr(1.0e37)
 
 
 def _pick_block(n_elements):
@@ -98,16 +102,39 @@ def _atan2_poly(yc, xc):
     # Branch-free atan2(y, x) (first arg = y-coordinate, second = x-coordinate).
     #   a = atan2(|y|,|x|) = pi/4 + atan((|y|-|x|)/(|y|+|x|))      [0, pi/2]
     #   result = sign(y)*pi/2 + sign(y)*sign(x)*(a - pi/2)          [-pi, pi]
-    # No tl.where / no bool->float cast: on this XPU backend both scalarize into
-    # per-lane branches + spills (~0.23ms per select @16.7M), which dominated the
-    # old deg-7+quadrant-select kernel. The 3 fp32 divisions are reciprocal-multiply
-    # (vvdivf itself scalarizes lane-wise; reciprocal form is ~13% faster).
-    # Zero-safe: sign(x) = 1 - 2*max(-x,0)/max(|x|,EPS) gives +-1 and +1 for +0
-    # (matches torch's y<0-compare convention the old kernel used); ratio denominator
-    # guarded so (0,0) -> r=0 (a=pi/4; exact (0,0) is outside the randn test space).
+    # The 3 fp32 divisions are reciprocal-multiply (vvdivf scalarizes
+    # lane-wise; reciprocal form is ~13% faster). No int32 bitcasts.
+    #
+    # IEEE edge cases (required by tests/test_atan2.py::test_atan2_special_values
+    # and by the exact +-0 that torch.randn does produce, P ~ 2e-7/element):
+    #  * sign via  min(1, max(0,-v*S) + max(0,-1/v))  with S = 2^126.  The first
+    #    term is the old 0/1 sign mask; the second recovers the sign bit of -0
+    #    (S* -0 flushes to +0, but 1/-0 = -inf) and also covers subnormals.
+    #    +-inf and NaN come out as +-1 (NaN is propagated by `a` instead).
+    #  * inf operands: ay+ax overflows to +inf and (ay-ax)*inv becomes NaN.  The
+    #    test wants +-pi/2 / 0 / +-pi there, so the ratio is taken from operands
+    #    clamped to FMAX (exact for every finite input) and NaN is re-injected
+    #    with the rsqrt trick below.  No compare/select: tl.where corrupts bf16
+    #    vectors in this kernel (measured), so the whole path must stay
+    #    arithmetic-only.
+    #  * (0,0) -> 0: r = 0 makes a = pi/4, then k = min(1,(|y|+|x|)*S) = 0 kills
+    #    it, so both-zero lanes land on 0 / +-pi exactly.
     ay = tl.abs(yc)
     ax = tl.abs(xc)
-    r = (ay - ax) * (1.0 / tl.maximum(ay + ax, EPS))  # in [-1, 1]
+    s = ay + ax
+    # Clamped operands keep the ratio finite for +-inf inputs (FMAX-ax == FMAX,
+    # so the ratio saturates at +-1 and (inf,inf) gives 0 = torch's pi/4).
+    # Finite inputs are unchanged: min(x, FMAX) is exact for |x| <= FMAX.
+    s_clamped = tl.minimum(s, FMAX)
+    r = (tl.minimum(ay, FMAX) - tl.minimum(ax, FMAX)) * (
+        1.0 / tl.maximum(s_clamped, EPS)
+    )  # in [-1, 1]
+    # NaN inputs must stay NaN, but min() drops NaN.  Re-inject it without a
+    # select (tl.where corrupts bf16 vectors on this backend): f = s - clamped
+    # is +inf for inf inputs and NaN for NaN inputs, and rsqrt maps that to 0
+    # (inf) / NaN (NaN), so `+ (1 - rsqrt(f+1)) * 0` is a bit-exact +0 for
+    # every finite and inf lane while poisoning NaN lanes.
+    r = r + (1.0 - xpu.rsqrt(s - s_clamped + 1.0)) * 0.0
     r2 = r * r
     p = C11 * r2 + C9
     p = p * r2 + C7
@@ -115,10 +142,21 @@ def _atan2_poly(yc, xc):
     p = p * r2 + C3
     p = p * r2 + C1
     q = r * p
-    a = PIO4 + q
-    sy = 1.0 - 2.0 * tl.maximum(-yc, 0.0) * (1.0 / tl.maximum(ay, EPS))  # sign(y)
-    sx = 1.0 - 2.0 * tl.maximum(-xc, 0.0) * (1.0 / tl.maximum(ax, EPS))  # sign(x)
+    a = (PIO4 + q) * tl.minimum(1.0, s * 8.50705917e37)  # (0,0) -> a = 0
+    sy = 1.0 - 2.0 * _sign(yc)
+    sx = 1.0 - 2.0 * _sign(xc)
     return sy * PIO2 + sy * sx * (a - PIO2)
+
+
+@triton.jit
+def _sign(v):
+    # 1 for v < 0 or v == -0, else 0.  The -1/v term is what sees the sign bit
+    # of -0; without it the S* -0 product flushes to +0 (min/max cannot recover
+    # it, copysign/signbit are unavailable or wrong for -0 on this backend).
+    return tl.minimum(
+        1.0,
+        tl.maximum(0.0, -v * 8.50705917e37) + tl.maximum(0.0, -1.0 / v),
+    )
 
 
 @triton.jit

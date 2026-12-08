@@ -148,6 +148,10 @@ def test_arcsin_out_resizes(shape, dtype):
     res_out = flag_gems.arcsin_out(inp, out=out)
 
     assert res_out.shape == inp.shape
+    if IS_KUNLUNXIN:
+        utils.gems_assert_close(res_out, ref_out, dtype, True)
+
+
 # ---------------------------------------------------------------------------
 # Domain-matrix additions: value-range coverage ([-1,1], [0,1], [-1,0] and the
 # out-of-domain edges beyond both bounds) crossed with shapes and dtypes.
@@ -349,6 +353,8 @@ def test_arcsin_out_rejects_device_mismatch(dtype):
     out = torch.empty(8, dtype=dtype, device="cpu")
     with pytest.raises(RuntimeError):
         flag_gems.arcsin_out(inp, out=out)
+
+
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_arcsin_out_zero_size(dtype):
     for shape in [(0,), (0, 3), (2, 0, 4)]:

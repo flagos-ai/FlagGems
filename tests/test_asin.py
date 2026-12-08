@@ -113,6 +113,8 @@ def test_asin_out_rejects_device_mismatch(dtype):
     out = torch.empty(8, dtype=dtype, device="cpu")
     with pytest.raises(RuntimeError):
         flag_gems.asin(inp, out=out)
+
+
 # ---------------------------------------------------------------------------
 # Domain-matrix additions: value-range coverage ([-1,1], [0,1], [-1,0] and the
 # out-of-domain edges beyond both bounds) crossed with shapes and dtypes.
