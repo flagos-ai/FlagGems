@@ -458,6 +458,7 @@ from .cumsum import cumsum, cumsum_out, normed_cumsum
 from .cumsum_ import cumsum_
 from .deg2rad import deg2rad, deg2rad_, deg2rad_out
 from .dequantize import dequantize
+from .det import det
 from .detach_copy import detach_copy
 from .diag import diag
 from .diag_embed import diag_embed
@@ -525,6 +526,7 @@ from .fake_quantize_per_tensor_affine_cachemask_backward import (  # noqa: F401
 from .feature_alpha_dropout import feature_alpha_dropout
 from .feature_alpha_dropout_ import feature_alpha_dropout_
 from .feature_dropout import feature_dropout, feature_dropout_
+from .fft_rfft import fft_rfft  # noqa: F401
 from .fill import (
     fill_scalar,
     fill_scalar_,
@@ -1593,6 +1595,7 @@ __all__ = [
     "deg2rad_",
     "deg2rad_out",
     "dequantize",
+    "det",
     "detach_copy",
     "diag",
     "diag_embed",
@@ -1649,6 +1652,7 @@ __all__ = [
     "feature_alpha_dropout_",
     "feature_dropout",
     "feature_dropout_",
+    "fft_rfft",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
