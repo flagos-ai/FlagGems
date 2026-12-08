@@ -387,16 +387,64 @@ def _resident_solve_fused_kernel(
         )
 
 
+@triton.jit
+def _legacy_broadcast_copy_kernel(
+    SRC,
+    DST,
+    size,
+    SHAPE: tl.constexpr,
+    SRC_STRIDES: tl.constexpr,
+    DST_STRIDES: tl.constexpr,
+    SCALAR_SOURCE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    for tile in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
+        index = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        remaining = index
+        src_offset = tl.full((BLOCK,), 0, tl.int64)
+        dst_offset = tl.full((BLOCK,), 0, tl.int64)
+        for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
+            coordinate = remaining % SHAPE.value[dim]
+            remaining //= SHAPE.value[dim]
+            src_offset += coordinate * SRC_STRIDES.value[dim]
+            dst_offset += coordinate * DST_STRIDES.value[dim]
+        if SCALAR_SOURCE:
+            value = tl.load(SRC)
+        else:
+            value = tl.load(SRC + src_offset, mask=index < size, other=0.0)
+        tl.store(DST + dst_offset, value, mask=index < size)
+
+
+def _legacy_copy_matrix(dst, src):
+    if 0 not in src.stride()[-2:]:
+        _copy_matrix(dst, src)
+        return
+    # The 8.5.0 compiler rejects zero strides in tiled memrefs. Use indexed
+    # loads with the tuple representation available in Triton 3.2.
+    shape, strides = tuple(src.shape), tuple(src.stride())
+    scalar_source = all(
+        size == 1 or stride == 0 for size, stride in zip(shape, strides)
+    )
+    block = 1024
+    grid = (min(triton.cdiv(src.numel(), block), _num_cores()),)
+    _legacy_broadcast_copy_kernel[grid](
+        src, dst, src.numel(), shape, strides, tuple(dst.stride()), scalar_source, block
+    )
+
+
+_copy_solve_matrix = _legacy_copy_matrix if _USE_LEGACY_SOLVER else _copy_matrix
+
+
 def _legacy_solve(A, B, *, upper, unitriangular):
     # CANN 8.5.0 does not accept the sync-solver option used by the panel
     # solver's GEMM updates. Solve the full system in the serial row kernel.
     n, k = B.shape[-2:]
     if not A.is_contiguous():
         packed = torch.empty_like(A, memory_format=torch.contiguous_format)
-        _copy_matrix(packed, A)
+        _legacy_copy_matrix(packed, A)
         A = packed
     result = torch.empty_like(B, memory_format=torch.contiguous_format)
-    _copy_matrix(result, B)
+    _legacy_copy_matrix(result, B)
     _solve_diag_block(
         A.view(-1, n, n), result.view(-1, n, k), k, 0, n, upper, unitriangular
     )
@@ -410,7 +458,7 @@ def _resident_solve(
     streamed = _USE_STREAMED_SOLVER and n <= 1024
     if _USE_LEGACY_SOLVER or (_USE_STREAMED_SOLVER and not streamed):
         if coefficient is not None:
-            _copy_matrix(coefficient, original)
+            _copy_solve_matrix(coefficient, original)
         solve = _legacy_solve if _USE_LEGACY_SOLVER else linalg_solve_triangular
         result = solve(A, B, upper=upper, unitriangular=unitriangular)
         if out is not None:
@@ -525,6 +573,7 @@ def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
             _resident_solve,
             solver_out=True,
             solver_coeff=True,
+            copy_fn=_copy_solve_matrix,
         )
         # A nonempty B can broadcast to an empty output batch.
         if key is not None and outputs[0].numel():
@@ -583,4 +632,5 @@ def triangular_solve_out(
         M,
         solver_out=True,
         solver_coeff=True,
+        copy_fn=_copy_solve_matrix,
     )
