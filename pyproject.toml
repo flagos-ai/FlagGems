@@ -260,14 +260,14 @@ thead-ppu210 = [
     "flagtree==0.7.1+ppu3.6",
 ]
 
-tsingmicro-tsm260610 = [
-    "flagcx==0.14.0+tsm260610",
+tsingmicro-tsm563 = [
+    "flagcx==0.14.1+tsm5.6.3",
     "numpy==1.26.4",
-    "torch==2.11.0+cpu",
-    "torchvision==0.26.0+cpu",
+    "torch==2.13.0+cpu",
+    "torchvision==0.28.0+cpu",
     "torchaudio==2.11.0+cpu",
-    "torch_txda==0.1.0+20260728.f6fbdb71",
-    "txops==0.1.0+20260716.e94d9509",
+    "torch_txda==0.1.0+20261109.4367a021",
+    "txops==0.1.0+20261109.e94d9509",
     "flagtree==0.7.0+tsingmicro3.6",
 ]
 # --- END auto-generated from backends.yaml ---
