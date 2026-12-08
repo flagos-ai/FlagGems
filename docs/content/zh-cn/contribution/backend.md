@@ -171,33 +171,12 @@ from .gelu import gelu
 __all__= ["add", "gelu"]
 ```
 
-<!--
-## 4. Supporting Multiple Device Models in One Backend
-
-A single vendor backend can support multiple GPU generations through **arch-specialization
-directories**. The runtime automatically detects the current device's architecture and loads
-the matching subdirectory, falling back to the shared `ops/` layer for everything else.
--->
 ## 4. 在同一后端中支持多种设备型号
 
 一个厂商后端可以通过**架构特化目录（arch-specialization directory）**来支持多个世代的
 GPU。运行时会自动检测当前设备的架构并加载对应的子目录；没有特化实现的算子会回落到
 共享的 `ops/` 层。
 
-<!--
-### 4.1 How arch detection works
-
-When FlagGems initializes, `BackendArchEvent.get_arch()` resolves the current device to an
-entry in `ARCH_MAP`. The lookup uses these candidate keys, in order from most to least specific:
-
-1. `gcnArchName` stripped of feature suffixes, e.g. `"gfx938"` from `"gfx938:sramecc+:xnack-"`
-   (AMD/Hygon devices expose this attribute).
-2. `"{major}.{minor}"` from `torch.cuda.get_device_properties`, e.g. `"9.0"`.
-3. `"{major}"` alone, e.g. `"9"` (used by the NVIDIA backend to cover a whole generation).
-
-The first key that appears in `ARCH_MAP` wins. If none match, the arch-specialization layer
-is skipped and only the shared `ops/` implementations are used.
--->
 ### 4.1 架构识别的工作方式
 
 FlagGems 初始化时，`BackendArchEvent.get_arch()` 会将当前设备解析为 `ARCH_MAP` 中的
@@ -211,12 +190,6 @@ FlagGems 初始化时，`BackendArchEvent.get_arch()` 会将当前设备解析�
 第一个出现在 `ARCH_MAP` 中的 key 生效。如果都不匹配，则跳过架构特化层，
 只使用共享的 `ops/` 中的实现。
 
-<!--
-### 4.2 Registering a new device model
-
-Add an entry to `ARCH_MAP` in your backend's `__init__.py`. The key is the arch detection
-string (see above); the value is the name of the subdirectory to load.
--->
 ### 4.2 注册新的设备型号
 
 在后端 `__init__.py` 的 `ARCH_MAP` 中添加一个条目。key 是架构识别字符串
@@ -234,11 +207,6 @@ ARCH_MAP = {
 }
 ```
 
-<!--
-### 4.3 Directory layout
-
-Create the arch subdirectory alongside `ops/`:
--->
 ### 4.3 目录结构
 
 在 `ops/` 旁边创建架构子目录：
@@ -260,11 +228,6 @@ _<vendor>/
         └── __init__.py  # 在需要 gfx938 专属算子之前保持为空
 ```
 
-<!--
-Both `__init__.py` files at the arch level can start as empty files (or contain only the
-license header). The `ops/__init__.py` inside the arch directory exports only the functions
-that override or extend the shared layer:
--->
 架构层的两个 `__init__.py` 文件一开始可以是空文件（或只包含 license 头）。
 架构目录内的 `ops/__init__.py` 只导出覆盖或扩展共享层的函数：
 
@@ -275,20 +238,9 @@ from .flash_attention_backward import flash_attention_backward
 __all__ = ["flash_attention_backward"]
 ```
 
-<!--
-The runtime applies overrides in this order: shared `ops/` first, then arch-specialized
-`ops/`, so any function exported from the arch directory replaces the shared version.
--->
 运行时按以下顺序应用覆盖：先加载共享的 `ops/`，再加载架构特化的 `ops/`，
 因此架构目录中导出的任何函数都会替换共享层中的同名实现。
 
-<!--
-### 4.4 Hardcoded arch guards in shared ops
-
-Ops in the shared `ops/` layer sometimes gate an optimized code path behind a runtime arch
-check. When you add a new device model that should take the same path, extend the comparison
-from a string equality to a set membership test:
--->
 ### 4.4 共享算子中的硬编码架构守卫
 
 共享 `ops/` 层中的算子有时会在运行时做架构检查，以决定是否走某条优化路径。
@@ -303,9 +255,5 @@ return arch.split(":", 1)[0] == "gfx936"
 return arch.split(":", 1)[0] in {"gfx936", "gfx938"}
 ```
 
-<!--
-Search for `gcnArchName` comparisons across the backend's `ops/` tree and update each one
-that should apply to the new model.
--->
 请在后端 `ops/` 目录树中搜索所有 `gcnArchName` 比较，并逐一更新每一个
 应该作用于新型号的比较。
