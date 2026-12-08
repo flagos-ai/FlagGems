@@ -26,10 +26,11 @@ Architecture (vec-explicit TLE):
 """
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton import in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 _TILE_BYTES = 32768  # every dtype gets the same 32 KB tile (same bytes in flight)
 _TILE_MAX = 16384  # element cap for the tile (keeps the fp32 compute temp in UB)
@@ -47,7 +48,7 @@ def _num_vectorcore(dev_index):
         return v
     v = 0
     try:
-        props = torch_npu.npu.get_device_properties(key)
+        props = torch_device_fn.get_device_properties(key)
         v = int(getattr(props, "vector_core_num", 0) or 0)
     except Exception:  # noqa: BLE001
         v = 0

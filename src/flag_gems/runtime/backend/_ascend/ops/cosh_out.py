@@ -64,11 +64,6 @@ and recompute a few elements idempotently.  No physical-core constant appears
 here - the grid comes from the workload alone.
 """
 
-try:  # must precede triton on this target; harmless if already imported
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    torch_npu = None
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

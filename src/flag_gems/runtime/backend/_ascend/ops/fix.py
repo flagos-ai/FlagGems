@@ -46,9 +46,12 @@ trunc/rint 在 fp16 上没有实现，所以整数截断路线在本后端都不
 """
 
 import torch
-import torch_npu
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
+
+from .. import native_runtime
 
 _OK_DTYPE = frozenset((torch.float16, torch.bfloat16, torch.float32))
 _empty_like = torch.empty_like
@@ -57,11 +60,13 @@ _empty_like = torch.empty_like
 _MAX_BLOCK = 8192
 _LOOP_MIN_N = 8 * _MAX_BLOCK  # >= 8 tiles 才考虑 persistent 路径
 
-_RAW = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+_RAW = native_runtime.get_raw_stream_no_wait()
 if _RAW is None:
 
     def _raw_stream(dev):
-        return torch.npu.current_stream(dev).npu_stream
+        from triton.runtime import driver
+
+        return driver.active.get_current_stream(dev)
 
 else:
     _raw_stream = _RAW
@@ -189,7 +194,7 @@ def _vector_cores(dev):
         pass
     cores = 0
     try:
-        props = torch.npu.get_device_properties(dev)
+        props = torch_device_fn.get_device_properties(dev)
         for attr in ("vector_core_num", "multi_processor_count"):
             value = getattr(props, attr, None)
             if value:
@@ -208,7 +213,7 @@ def _l2_bytes(dev):
     except KeyError:
         pass
     try:
-        size = int(torch.npu.get_device_properties(dev).L2_cache_size)
+        size = int(torch_device_fn.get_device_properties(dev).L2_cache_size)
     except Exception:
         size = 0
     _L2[dev] = size

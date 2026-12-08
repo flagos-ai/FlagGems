@@ -40,7 +40,6 @@ scalarizes every element access.  BLOCK=8192 is the largest tile that fits the
 """
 
 import torch
-import torch_npu  # noqa: F401
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

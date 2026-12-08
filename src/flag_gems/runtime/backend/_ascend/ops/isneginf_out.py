@@ -25,7 +25,6 @@ plain ``torch.isneginf(inp)`` form is covered too, so ``out=None`` allocates.
 """
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

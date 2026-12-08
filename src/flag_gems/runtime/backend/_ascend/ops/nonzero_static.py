@@ -1416,7 +1416,7 @@ ASCEND_SPARSE_MAX_NUMEL = (
 
 try:
     ASCEND_CORE_NUM = triton.runtime.driver.active.utils.get_device_properties(
-        torch.npu.current_device()
+        torch_device_fn.current_device()
     )["num_vectorcore"]
 except (AttributeError, RuntimeError, KeyError):
     ASCEND_CORE_NUM = 40

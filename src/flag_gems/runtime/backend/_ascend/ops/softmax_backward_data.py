@@ -56,7 +56,6 @@ sizes, so fewer fatter blocks win until the per-block transfer term grows.
 """
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

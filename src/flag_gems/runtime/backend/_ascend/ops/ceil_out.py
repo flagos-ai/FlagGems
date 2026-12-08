@@ -27,12 +27,6 @@ masked tl.load/tl.store path, where no bulk DMA is expressible.
 """
 
 import torch
-
-try:  # noqa: F401  (must be imported before triton on the Ascend backend)
-    import torch_npu  # noqa: F401
-except ImportError:  # pragma: no cover
-    torch_npu = None
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

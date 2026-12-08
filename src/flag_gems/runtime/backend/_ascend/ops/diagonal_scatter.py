@@ -40,12 +40,6 @@ generic diagonal scatter over the host-computed flat source/destination strides.
 """
 
 import torch
-
-try:  # torch_npu must be imported before triton on Ascend builds.
-    import torch_npu  # noqa: F401
-except ImportError:  # pragma: no cover - non-Ascend hosts
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

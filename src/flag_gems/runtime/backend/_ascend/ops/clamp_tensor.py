@@ -52,10 +52,11 @@ Program shape
 """
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 # ---------------------------------------------------------------- device state
 # The only admissible cross-call state: a pure function of the device index,
@@ -68,13 +69,13 @@ def _vector_cores(dev):
     if n is None:
         n = 0
         try:
-            n = int(torch.npu.get_device_properties(dev).vector_core_num or 0)
+            n = int(torch_device_fn.get_device_properties(dev).vector_core_num or 0)
         except Exception:
             n = 0
         if n <= 0:
             try:
                 n = int(
-                    torch_npu.npu.npu_config.get_device_limit(dev).get(
+                    torch_device_fn.npu_config.get_device_limit(dev).get(
                         "vector_core_num", 0
                     )
                     or 0
@@ -203,7 +204,7 @@ def clamp_tensor(A, mini=None, maxi=None, **kwargs):
         nb = (n + (block - 1)) // block
         dev = A.device.index
         if dev is None:
-            dev = torch.npu.current_device()
+            dev = torch_device_fn.current_device()
         cores = _vector_cores(dev)
         grid = (nb if nb < cores else cores,)
 

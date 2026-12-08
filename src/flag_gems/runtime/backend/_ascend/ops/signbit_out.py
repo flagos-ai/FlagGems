@@ -41,12 +41,6 @@ Dispatch by size:
 """
 
 import torch
-
-try:  # documented Ascend import order: torch, torch_npu, then triton
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    torch_npu = None
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl

@@ -44,12 +44,6 @@ Kernel shape: vec-explicit.
 """
 
 import torch
-
-try:  # torch_npu must be imported before triton on this target
-    import torch_npu  # noqa: F401
-except Exception:  # pragma: no cover
-    pass
-
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
