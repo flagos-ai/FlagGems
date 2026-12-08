@@ -387,6 +387,7 @@ from .block_diag import block_diag  # noqa: F401
 from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
+from .cast_Char import cast_Char  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cat import cat, cat_out
@@ -1518,6 +1519,7 @@ __all__ = [
     "bmm_out",
     "bucketize",
     "cast_Byte",
+    "cast_Char",
     "cast_Float",
     "cast_Long",
     "cat",
