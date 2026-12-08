@@ -22,6 +22,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
+from .addmm import _addmm_contiguous_2d
+
 logger = logging.getLogger(__name__)
 
 # dtype codes handed to the kernel (plain int runtime args, so _tile_config
@@ -56,6 +58,21 @@ def _tile_config(M, N, dtype):
     else:
         warps = 16 if code == _FP32 else 8
     return bm, bn, bk, warps
+
+
+def _lacks_unit_inner_stride(x):
+    """True when a rank-2 operand's inner stride is not 1.
+
+    ``matmuladd_kernel`` keeps every stride out of the specialization set, so a
+    unit stride that sits on the *outer* axis is never folded into a constant
+    and the tile handed to ``tl.dot`` is mis-compiled. Only the inner axis can
+    carry the unit stride here. A size-1 axis does not exempt the operand: the
+    tile is still loaded at full width, so a size-1 axis with an inner stride
+    of 2 reads past the operand.
+    """
+    if x.dim() != 2:
+        return False
+    return x.stride(1) != 1
 
 
 @libentry()
@@ -184,6 +201,8 @@ def matmuladd(input, other, bias):
     _, N = other.shape
 
     input = input.contiguous()
+    if _lacks_unit_inner_stride(other):
+        other = _addmm_contiguous_2d(other)
     out = torch.empty((M, N), device=input.device, dtype=input.dtype)
     bias = bias.broadcast_to((M, N)).contiguous()
 
