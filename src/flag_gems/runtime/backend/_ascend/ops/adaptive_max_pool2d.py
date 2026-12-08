@@ -54,95 +54,116 @@ def _ordered_value(value):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "N_OUTPUTS",
+        "CHANNELS",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "STRIDE_N",
+        "STRIDE_C",
+        "STRIDE_H",
+        "STRIDE_W",
+        "MAX_H",
+        "MAX_W",
+    ]
+)
 def _adaptive_max_pool2d_window_kernel(
     source,
     output,
     indices,
     N_OUTPUTS,
-    CHANNELS: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    STRIDE_N: tl.constexpr,
-    STRIDE_C: tl.constexpr,
-    STRIDE_H: tl.constexpr,
-    STRIDE_W: tl.constexpr,
-    MAX_H: tl.constexpr,
-    MAX_W: tl.constexpr,
+    CHANNELS,
+    IH,
+    IW,
+    OH,
+    OW,
+    STRIDE_N,
+    STRIDE_C,
+    STRIDE_H,
+    STRIDE_W,
+    MAX_H,
+    MAX_W,
     CHANNELS_LAST: tl.constexpr,
     WIDE_INPUT: tl.constexpr,
     WIDE_OUTPUT: tl.constexpr,
     WIDE_INDEX: tl.constexpr,
     BLOCK_OUTPUTS: tl.constexpr,
 ):
-    pid = tl.program_id(0)
     if WIDE_OUTPUT:
-        pid = pid.to(tl.int64)
-    output_id = pid * BLOCK_OUTPUTS + tl.arange(0, BLOCK_OUTPUTS)
-    if CHANNELS_LAST:
-        channel = output_id % CHANNELS
-        ow = output_id // CHANNELS % OW
-        oh = output_id // (CHANNELS * OW) % OH
-        batch = output_id // (CHANNELS * OW * OH)
-    else:
-        ow = output_id % OW
-        oh = output_id // OW % OH
-        channel = output_id // (OW * OH) % CHANNELS
-        batch = output_id // (OW * OH * CHANNELS)
+        OW = OW.to(tl.int64)
+        OH = OH.to(tl.int64)
+    for tile in range(
+        tl.program_id(0), tl.cdiv(N_OUTPUTS, BLOCK_OUTPUTS), tl.num_programs(0)
+    ):
+        pid = tile.to(tl.int64) if WIDE_OUTPUT else tile
+        output_id = pid * BLOCK_OUTPUTS + tl.arange(0, BLOCK_OUTPUTS)
+        if CHANNELS_LAST:
+            channel = output_id % CHANNELS
+            ow = output_id // CHANNELS % OW
+            oh = output_id // (CHANNELS * OW) % OH
+            batch = output_id // (CHANNELS * OW * OH)
+        else:
+            ow = output_id % OW
+            oh = output_id // OW % OH
+            channel = output_id // (OW * OH) % CHANNELS
+            batch = output_id // (OW * OH * CHANNELS)
 
-    if WIDE_INPUT:
-        batch = batch.to(tl.int64)
-        channel = channel.to(tl.int64)
-    plane = batch * STRIDE_N + channel * STRIDE_C
-    if WIDE_INDEX:
-        oh = oh.to(tl.int64)
-        ow = ow.to(tl.int64)
-        index_type = tl.int64
-    else:
-        index_type = tl.int32
-    start_h = oh * IH // OH
-    start_w = ow * IW // OW
-    end_h = ((oh + 1) * IH + OH - 1) // OH
-    end_w = ((ow + 1) * IW + OW - 1) // OW
-
-    active = output_id < N_OUTPUTS
-    best_order = tl.full((BLOCK_OUTPUTS,), -0x80000000, tl.int32)
-    best_index = tl.full((BLOCK_OUTPUTS,), 0, index_type)
-    for step in range(MAX_H * MAX_W):
-        ih = start_h + step // MAX_W
-        iw = start_w + step % MAX_W
-        valid = active & (ih < end_h) & (iw < end_w)
         if WIDE_INPUT:
-            ih = ih.to(tl.int64)
-            iw = iw.to(tl.int64)
-        value = tl.load(source + plane + ih * STRIDE_H + iw * STRIDE_W, valid, other=0)
-        order, is_nan = _ordered_value(value)
-        choose = valid & ((order > best_order) | is_nan)
-        best_order = tl.where(choose, order, best_order)
-        best_index = tl.where(choose, ih.to(index_type) * IW + iw, best_index).to(
-            index_type
-        )
-    best_h, best_w = best_index // IW, best_index % IW
-    if WIDE_INPUT:
-        best_h = best_h.to(tl.int64)
-        best_w = best_w.to(tl.int64)
-    value = tl.load(source + plane + best_h * STRIDE_H + best_w * STRIDE_W, active)
-    tl.store(output + output_id, value, active)
-    tl.store(indices + output_id, best_index.to(tl.int64), active)
+            batch = batch.to(tl.int64)
+            channel = channel.to(tl.int64)
+        plane = batch * STRIDE_N + channel * STRIDE_C
+        if WIDE_INDEX:
+            oh = oh.to(tl.int64)
+            ow = ow.to(tl.int64)
+            index_type = tl.int64
+        else:
+            index_type = tl.int32
+        start_h = oh * IH // OH
+        start_w = ow * IW // OW
+        end_h = ((oh + 1) * IH + OH - 1) // OH
+        end_w = ((ow + 1) * IW + OW - 1) // OW
+
+        active = output_id < N_OUTPUTS
+        best_order = tl.full((BLOCK_OUTPUTS,), -0x80000000, tl.int32)
+        best_index = tl.full((BLOCK_OUTPUTS,), 0, index_type)
+        for step in range(MAX_H * MAX_W):
+            ih = start_h + step // MAX_W
+            iw = start_w + step % MAX_W
+            valid = active & (ih < end_h) & (iw < end_w)
+            if WIDE_INPUT:
+                ih = ih.to(tl.int64)
+                iw = iw.to(tl.int64)
+            value = tl.load(
+                source + plane + ih * STRIDE_H + iw * STRIDE_W, valid, other=0
+            )
+            order, is_nan = _ordered_value(value)
+            choose = valid & ((order > best_order) | is_nan)
+            best_order = tl.where(choose, order, best_order)
+            best_index = tl.where(choose, ih.to(index_type) * IW + iw, best_index).to(
+                index_type
+            )
+        best_h, best_w = best_index // IW, best_index % IW
+        if WIDE_INPUT:
+            best_h = best_h.to(tl.int64)
+            best_w = best_w.to(tl.int64)
+        value = tl.load(source + plane + best_h * STRIDE_H + best_w * STRIDE_W, active)
+        tl.store(output + output_id, value, active)
+        tl.store(indices + output_id, best_index.to(tl.int64), active)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS", "IW", "OH", "OW"])
 def _adaptive_max_pool2d_uniform_kernel(
     source,
     output,
     indices,
-    ROWS: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    ROWS,
+    IW,
+    OH,
+    OW,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_WIDTH: tl.constexpr,
     RELOAD_EXCEPTIONAL_ONLY: tl.constexpr,
@@ -216,9 +237,7 @@ def _merge_pool_winners(
 
 
 @triton.jit
-def _pool_row_pair(
-    source, offset, mask, IW: tl.constexpr, Y: tl.constexpr, VALUE: tl.constexpr
-):
+def _pool_row_pair(source, offset, mask, IW, Y: tl.constexpr, VALUE: tl.constexpr):
     even = tl.load(source + offset + Y * IW, mask, other=0)
     odd = tl.load(source + offset + (Y + 1) * IW, mask, other=0)
     if even.dtype == VALUE:
@@ -236,15 +255,15 @@ def _pool_row_pair(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["P", "IW", "OH", "OW"])
 def _balanced_uniform_kernel(
     source,
     values,
     indices,
-    P: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    P,
+    IW,
+    OH,
+    OW,
     BR: tl.constexpr,
     BW: tl.constexpr,
     VALUE: tl.constexpr,
@@ -316,16 +335,16 @@ def _balanced_uniform_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS", "IH", "IW", "OH", "OW"])
 def _adaptive_max_pool2d_small_kernel(
     source,
     output,
     out_index,
-    ROWS: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    ROWS,
+    IH,
+    IW,
+    OH,
+    OW,
     BLOCK_ROWS: tl.constexpr,
     WIDTH: tl.constexpr,
     POOL_H: tl.constexpr,
@@ -381,8 +400,8 @@ def _adaptive_max_pool2d_small_kernel(
         axis=1,
     )
 
-    index_bound: tl.constexpr = POOL_H * IW
-    if IH == 32 and IW == 32 and OH == 7 and OW == 7:
+    index_bound = POOL_H * IW
+    if WIDTH * OUT_W <= 256:
         # Reuse the contiguous width strip for the seven overlapping windows.
         ow = tl.arange(0, OUT_W)
         start_w = ow * IW // OW
@@ -494,6 +513,7 @@ def adaptive_max_pool2d(input: torch.Tensor, output_size):
 
     if (
         input.is_contiguous()
+        and triton.cdiv(n_outputs // ow, 16) <= 65535
         and (ih, iw) == (8 * oh, 8 * ow)
         and iw <= 128
         and input.numel() < 2**31
@@ -502,11 +522,16 @@ def adaptive_max_pool2d(input: torch.Tensor, output_size):
         planes = rows // oh
         block_rows = 32
         # Each program processes one output height across a tile of input planes.
-        # Use the checked spatial tiles and complete plane blocks to fit in UB.
+        # Aligned output rows let independent programs write values and indices
+        # without sharing a DMA block. The two existing unaligned layouts
+        # retain their previously validated dispatch.
+        row_aligned = (ow * output.element_size()) % 32 == 0 and (
+            ow * indices.element_size()
+        ) % 32 == 0
         if (
             planes >= 256
             and planes % block_rows == 0
-            and (oh, ow) in ((7, 7), (14, 14))
+            and (row_aligned or (oh, ow) in ((7, 7), (14, 14)))
         ):
             grid = (planes // block_rows, oh)
             source, target = input, output
@@ -599,7 +624,9 @@ def adaptive_max_pool2d(input: torch.Tensor, output_size):
     )
     block_outputs = min(128, triton.next_power_of_2(triton.cdiv(n_outputs, 40)))
     with torch_device_fn.device(input.device):
-        _adaptive_max_pool2d_window_kernel[(triton.cdiv(n_outputs, block_outputs),)](
+        _adaptive_max_pool2d_window_kernel[
+            (min(65535, triton.cdiv(n_outputs, block_outputs)),)
+        ](
             input,
             output,
             indices,
@@ -617,8 +644,8 @@ def adaptive_max_pool2d(input: torch.Tensor, output_size):
             max_w,
             channels_last,
             input_span >= 2**31,
-            n_outputs >= 2**31,
-            max(ih * iw, (ih + 1) * oh, (iw + 1) * ow) >= 2**31,
+            n_outputs + block_outputs >= 2**24,
+            max(ih * iw, (ih + 1) * oh, (iw + 1) * ow) >= 2**24,
             block_outputs,
         )
     return output, indices
