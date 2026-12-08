@@ -166,6 +166,39 @@ def trigamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
+# Ascend refuses a launch whose grid exceeds 65535 programs. The autotune space
+# includes a BLOCK=256 candidate, and at 2**24 elements that asks for
+# ``cdiv(2**24, 256) == 65536`` programs -- one past the cap. The refused launch
+# is asynchronous, so nothing is enqueued and the autotuner's own event timing
+# then fails inside ``do_bench`` with
+# ``elapsed_time ... event recorder null`` (aclrtEventElapsedTime 507000,
+# start_event_recorded=0, end_event_recorded=0). Prune, per call, the candidates
+# this device cannot launch.
+_MAX_PROGRAMS = 65535
+
+
+def _install_grid_cap(kernel):
+    previous = kernel.early_config_prune
+
+    def prune(configs, named_args, **kwargs):
+        if previous is not None:
+            configs = previous(configs, named_args, **kwargs)
+        n_elements = named_args.get("n_elements")
+        if n_elements is None:
+            return configs
+        return [
+            config
+            for config in configs
+            if triton.cdiv(n_elements, config.kwargs["BLOCK"]) <= _MAX_PROGRAMS
+        ]
+
+    kernel.early_config_prune = prune
+
+
+_install_grid_cap(digamma_kernel)
+_install_grid_cap(trigamma_kernel)
+
+
 def _launch_raw(k_fixed, k_auto, A, out):
     ne = A.numel()
     # In-place (out aliases A) MUST NOT use the autotuned kernel: autotune
@@ -173,15 +206,22 @@ def _launch_raw(k_fixed, k_auto, A, out):
     # buffer, so an in-place kernel would apply the transform repeatedly and
     # corrupt the data. Route aliased writes (and small N) through the
     # fixed-config kernel, which runs exactly once.
-    inplace = out.data_ptr() == A.data_ptr()
+    aliased = out.data_ptr() == A.data_ptr()
+    # An aliased write cannot go straight into ``out`` either: the kernel loads
+    # and stores the same flat offsets, and the codegen may hoist a store above
+    # a later load of that storage. On 910B4 that cost one 1024-element block
+    # (1024/1048576 elements mismatched, max |diff| 3.67e3). Stage it instead.
+    dst = torch.empty_like(A) if aliased else out
     with torch_device_fn.device(A.device):
-        if inplace or ne <= _SMALL_N_THRESHOLD:
+        if aliased or ne <= _SMALL_N_THRESHOLD:
             block = _SMALL_BLOCK if ne <= _SMALL_N_THRESHOLD else 1024
             grid = (triton.cdiv(ne, block),)
-            k_fixed.run(A, out, ne, BLOCK=block, num_warps=8, grid=grid, warmup=False)
+            k_fixed.run(A, dst, ne, BLOCK=block, num_warps=8, grid=grid, warmup=False)
         else:
             grid = lambda meta: (triton.cdiv(ne, meta["BLOCK"]),)
-            k_auto.run(A, out, ne, grid=grid, warmup=False)
+            k_auto.run(A, dst, ne, grid=grid, warmup=False)
+    if aliased:
+        out.copy_(dst)
     return out
 
 
@@ -322,8 +362,13 @@ def polygamma_(A, n):
             return _launch_raw(trigamma_kernel_small, trigamma_kernel, A, A)
         trigamma_func(A, out0=A)
     else:
+        # Same aliasing hazard as the raw path: this pointwise kernel writes the
+        # buffer it is still reading. Stage the result and copy it back, so the
+        # load and the store never share storage.
         s, sign = _polygamma_zeta_args(n)
-        polygamma_zeta_func(A, s, sign, out0=A)
+        stage = torch.empty_like(A)
+        polygamma_zeta_func(A, s, sign, out0=stage)
+        A.copy_(stage)
     return A
 
 
