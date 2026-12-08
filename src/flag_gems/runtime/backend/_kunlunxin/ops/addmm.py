@@ -286,7 +286,7 @@ def _addmm_contiguous_2d(x):
     rows, cols = x.shape
     out = torch.empty((rows, cols), dtype=x.dtype, device=x.device)
     if rows and cols:
-        block = 1024
+        block = 8192
         grid = (triton.cdiv(rows * cols, block),)
         with torch_device_fn.device(x.device):
             _addmm_gather_2d[grid](
@@ -299,6 +299,17 @@ def _addmm_contiguous_2d(x):
                 BLOCK=block,
             )
     return out
+
+
+def _lacks_unit_stride_axis(x):
+    """True when a rank-2 operand has no unit-stride axis."""
+    if x.dim() != 2:
+        return False
+    rows, cols = x.shape
+    if rows <= 1 or cols <= 1:
+        return False
+    s0, s1 = x.stride()
+    return s0 != 1 and s1 != 1
 
 
 def _bias_with_unit_inner_stride(bias, shape, beta):
@@ -365,7 +376,8 @@ def addmm(bias, mat1, mat2, *, beta=1.0, alpha=1.0):
 
     if not mat1.is_contiguous():
         mat1 = _addmm_contiguous_2d(mat1)
-    # mat2 = mat2.contiguous()
+    if _lacks_unit_stride_axis(mat2):
+        mat2 = _addmm_contiguous_2d(mat2)
     out = torch.empty((M, N), device=mat1.device, dtype=mat1.dtype)
     bias = _bias_with_unit_inner_stride(bias, out.shape, beta)
 
@@ -425,6 +437,8 @@ def addmm_out(bias, mat1, mat2, *, beta=1.0, alpha=1.0, out=None):
 
     if not mat1.is_contiguous():
         mat1 = _addmm_contiguous_2d(mat1)
+    if _lacks_unit_stride_axis(mat2):
+        mat2 = _addmm_contiguous_2d(mat2)
     bias = _bias_with_unit_inner_stride(bias, out.shape, beta)
 
     block_k_choice = 256 if mat1.dtype == torch.float16 else 128
@@ -508,6 +522,8 @@ def addmm_dtype_out(bias, mat1, mat2, out_dtype, *, beta=1, alpha=1, out):
     _, N = mat2.shape
     if not mat1.is_contiguous():
         mat1 = _addmm_contiguous_2d(mat1)
+    if _lacks_unit_stride_axis(mat2):
+        mat2 = _addmm_contiguous_2d(mat2)
     bias = _bias_with_unit_inner_stride(bias, out.shape, beta)
     block_k_choice = 256 if mat1.dtype == torch.float16 else 128
     grid = lambda META: (

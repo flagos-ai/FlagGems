@@ -18,7 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
-from .addmm import addmm
+from .addmm import _addmm_contiguous_2d as _contiguous_2d
+from .addmm import _lacks_unit_stride_axis, addmm
 from .mm import mm
 
 logger = logging.getLogger(__name__)
@@ -216,6 +217,8 @@ def _fused_linear(input_flat, weight, bias):
     """
     M, K = input_flat.shape
     N = weight.shape[0]
+    if _lacks_unit_stride_axis(weight):
+        weight = _contiguous_2d(weight)
     BM, BN, BK = _fused_blocks(M, N, K)
     # XPU miscompiles the fused bias epilogue for fp32 when the dot's rhs tile is
     # (BK=256, BN=256): the bias broadcast add is dropped entirely (the output is
