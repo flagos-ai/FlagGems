@@ -121,6 +121,7 @@ def _reduce(
     CAP: tl.constexpr,
     SHIFT: tl.constexpr,
     FIRST: tl.constexpr,
+    NVIDIA_LAYOUT: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if FIRST:
@@ -134,7 +135,12 @@ def _reduce(
     if active:
         g = tl.arange(0, G)
         b = tl.arange(0, 256)
-        hist = tl.sum(tl.load(H + row * G * 256 + g[:, None] * 256 + b[None, :]), 0)
+        shards = tl.load(H + row * G * 256 + g[:, None] * 256 + b[None, :])
+        if NVIDIA_LAYOUT:
+            # Give the reverse scan a fresh 1D layout after the shard reduction.
+            hist = tl.sum(shards.reshape(1, G, 256), 1).reshape(256)
+        else:
+            hist = tl.sum(shards, 0)
         prefix_counts = tl.cumsum(hist, 0, reverse=True) + above
         selected = (prefix_counts >= k) & (prefix_counts - hist < k)
         digit = tl.max(tl.where(selected, b, 0), 0)
@@ -235,6 +241,7 @@ def radix(x, k, largest=True, gs=64, b=512, only=False):
     # Keeping only one power-of-two run halves the large final sort.
     cap = max(256, kp if large_emit else kp * 2)
     g = min(gs, triton.next_power_of_2(triton.cdiv(n, b)))
+    nvidia_layout = x.device.type == "cuda" and torch.version.hip is None
     h = torch.empty((rows, g, 256), device=x.device, dtype=torch.int32)
     m = torch.empty((rows, 7), device=x.device, dtype=torch.int32)
     s = torch.empty((rows, cap), device=x.device, dtype=torch.int64)
@@ -258,7 +265,9 @@ def radix(x, k, largest=True, gs=64, b=512, only=False):
                 4 if use_tle else 0,
                 num_warps=4,
             )
-            _reduce[(rows,)](h, m, k, g, cap, shift, first, num_warps=8)
+            _reduce[(rows,)](
+                h, m, k, g, cap, shift, first, nvidia_layout, num_warps=8
+            )
         _collect[(triton.cdiv(n, b), rows)](x, m, s, n, k, cap, b, largest, num_warps=4)
         if use_tle:
             _emit_compact_bf16[(rows,)](
