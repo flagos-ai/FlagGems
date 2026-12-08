@@ -156,3 +156,59 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     _assert_close(res_out, ref_out, dtype)
+
+
+# aten::var(Tensor self, bool unbiased=True) and
+# aten::var.dim(Tensor self, int[1]? dim, bool unbiased=True, bool keepdim=False)
+# are registered to flag_gems.var / flag_gems.var_dim, and the dispatcher passes
+# ``unbiased`` and ``keepdim`` positionally. Call the entry points with exactly
+# that argument layout, e.g. what torch.var(x, unbiased=False) and
+# x.var(-1, keepdim=True) produce.
+@pytest.mark.var
+@pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
+@pytest.mark.parametrize("unbiased", [True, False])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_accuracy_var_aten_unbiased(shape, unbiased, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if unbiased and inp.numel() < 2:
+        return
+
+    ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = ref_inp.cpu()
+
+    res_out = flag_gems.var(inp, unbiased)
+    ref_out = torch.var(ref_inp, unbiased=unbiased)
+
+    _assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.var_dim
+@pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
+@pytest.mark.parametrize("dim", [[0], [-1], [0, 1], []])
+@pytest.mark.parametrize("unbiased", [True, False])
+@pytest.mark.parametrize("keepdim", KEEP_DIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_accuracy_var_dim_aten_args(shape, dim, unbiased, keepdim, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    reduction_size = 1
+    for d in dim or range(inp.ndim):
+        reduction_size *= shape[d]
+    if unbiased and reduction_size < 2:
+        return
+
+    ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = ref_inp.cpu()
+
+    res_out = flag_gems.var_dim(inp, dim, unbiased, keepdim)
+    ref_out = torch.var(ref_inp, dim, unbiased, keepdim)
+
+    _assert_close(res_out, ref_out, dtype)
