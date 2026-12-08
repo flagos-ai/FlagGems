@@ -780,6 +780,7 @@ from .mish_backward import mish_backward
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm, mm_out
 from .mode import mode
+from .moe_load_balance_loss import moe_load_balance_loss
 from .moe_sum import moe_sum
 from .mse_loss import mse_loss
 from .mse_loss_backward import mse_loss_backward
@@ -1959,6 +1960,7 @@ __all__ = [
     "mm",
     "mm_out",
     "mode",
+    "moe_load_balance_loss",
     "moe_sum",
     "mse_loss",
     "mse_loss_backward",
