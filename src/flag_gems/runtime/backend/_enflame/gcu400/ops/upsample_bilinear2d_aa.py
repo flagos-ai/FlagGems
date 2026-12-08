@@ -77,6 +77,8 @@ def _upsample_bilinear2d_aa_kernel(
     num_tiles,
     EXACT_H: tl.constexpr,
     EXACT_W: tl.constexpr,
+    WIDE_H: tl.constexpr,
+    WIDE_W: tl.constexpr,
     NUM_PROGRAMS: tl.constexpr,
     BLOCK_SIZE_X: tl.constexpr,
     BLOCK_SIZE_Y: tl.constexpr,
@@ -97,19 +99,44 @@ def _upsample_bilinear2d_aa_kernel(
         center_w = (ow + 0.5) * reciprocal_scale_w
         center_h = (oh + 0.5) * reciprocal_scale_h
         if EXACT_W:
-            start_num_w = (2 * ow + 1) * num_w - den_w
-            end_num_w = (2 * ow + 1) * num_w + 3 * den_w
-            span_start_w = tl.maximum(start_num_w, 0) // (2 * den_w)
-            span_end_w = tl.minimum(end_num_w // (2 * den_w), IW)
+            if WIDE_W:
+                # Widen before multiplying: long axes overflow int32 in the
+                # exact src/dst rational (e.g. IW=32768, OW=65536). Kept behind
+                # a host-side flag so normal sizes stay on int32 arithmetic.
+                ow64 = ow.to(tl.int64)
+                num_w64 = num_w.to(tl.int64)
+                den_w64 = den_w.to(tl.int64)
+                start_num_w = (2 * ow64 + 1) * num_w64 - den_w64
+                end_num_w = (2 * ow64 + 1) * num_w64 + 3 * den_w64
+                span_start_w = (tl.maximum(start_num_w, 0) // (2 * den_w64)).to(
+                    tl.int32
+                )
+                span_end_w = tl.minimum(end_num_w // (2 * den_w64), IW).to(tl.int32)
+            else:
+                start_num_w = (2 * ow + 1) * num_w - den_w
+                end_num_w = (2 * ow + 1) * num_w + 3 * den_w
+                span_start_w = tl.maximum(start_num_w, 0) // (2 * den_w)
+                span_end_w = tl.minimum(end_num_w // (2 * den_w), IW)
             span_size_w = span_end_w - span_start_w
         else:
             span_start_w = tl.maximum(center_w - 0.5, 0).to(tl.int32)
             span_size_w = (tl.minimum(center_w + 1.5, IW) - span_start_w).to(tl.int32)
         if EXACT_H:
-            start_num_h = (2 * oh + 1) * num_h - den_h
-            end_num_h = (2 * oh + 1) * num_h + 3 * den_h
-            span_start_h = tl.maximum(start_num_h, 0) // (2 * den_h)
-            span_end_h = tl.minimum(end_num_h // (2 * den_h), IH)
+            if WIDE_H:
+                oh64 = oh.to(tl.int64)
+                num_h64 = num_h.to(tl.int64)
+                den_h64 = den_h.to(tl.int64)
+                start_num_h = (2 * oh64 + 1) * num_h64 - den_h64
+                end_num_h = (2 * oh64 + 1) * num_h64 + 3 * den_h64
+                span_start_h = (tl.maximum(start_num_h, 0) // (2 * den_h64)).to(
+                    tl.int32
+                )
+                span_end_h = tl.minimum(end_num_h // (2 * den_h64), IH).to(tl.int32)
+            else:
+                start_num_h = (2 * oh + 1) * num_h - den_h
+                end_num_h = (2 * oh + 1) * num_h + 3 * den_h
+                span_start_h = tl.maximum(start_num_h, 0) // (2 * den_h)
+                span_end_h = tl.minimum(end_num_h // (2 * den_h), IH)
             span_size_h = span_end_h - span_start_h
         else:
             span_start_h = tl.maximum(center_h - 0.5, 0).to(tl.int32)
@@ -135,10 +162,13 @@ def _upsample_bilinear2d_aa_kernel(
         weight_x0 = weight_x0 / weight_x_total
         weight_x1 = weight_x1 / weight_x_total
 
-        mask_y0 = span_start_h[:, None] + 0 < IH
-        mask_y1 = span_start_h[:, None] + 1 < IH
-        mask_x0 = span_start_w[None, :] + 0 < IW
-        mask_x1 = span_start_w[None, :] + 1 < IW
+        # Gate the load by the support window as well as the image bounds:
+        # 0 * NaN/Inf is still NaN/Inf, so out-of-support non-finite values
+        # must never enter the accumulator.
+        mask_y0 = (span_start_h[:, None] + 0 < IH) & (0 < span_size_h[:, None])
+        mask_y1 = (span_start_h[:, None] + 1 < IH) & (1 < span_size_h[:, None])
+        mask_x0 = (span_start_w[None, :] + 0 < IW) & (0 < span_size_w[None, :])
+        mask_x1 = (span_start_w[None, :] + 1 < IW) & (1 < span_size_w[None, :])
 
         # 2D traversal of (n, c) and output tiles equals 1D plane traversal; merging loops reduces nesting and
         # multiplication.
@@ -225,6 +255,8 @@ def _upsample_bilinear2d_aa_general_kernel(
     num_tiles,
     EXACT_H: tl.constexpr,
     EXACT_W: tl.constexpr,
+    WIDE_H: tl.constexpr,
+    WIDE_W: tl.constexpr,
     DOWN_H: tl.constexpr,
     DOWN_W: tl.constexpr,
     NUM_PROGRAMS: tl.constexpr,
@@ -247,14 +279,29 @@ def _upsample_bilinear2d_aa_general_kernel(
         center_w = (ow + 0.5) * reciprocal_scale_w
         center_h = (oh + 0.5) * reciprocal_scale_h
         if EXACT_W:
-            if DOWN_W:
-                start_num_w = (2 * ow - 1) * num_w + den_w
-                end_num_w = (2 * ow + 3) * num_w + den_w
+            if WIDE_W:
+                ow64 = ow.to(tl.int64)
+                num_w64 = num_w.to(tl.int64)
+                den_w64 = den_w.to(tl.int64)
+                if DOWN_W:
+                    start_num_w = (2 * ow64 - 1) * num_w64 + den_w64
+                    end_num_w = (2 * ow64 + 3) * num_w64 + den_w64
+                else:
+                    start_num_w = (2 * ow64 + 1) * num_w64 - den_w64
+                    end_num_w = (2 * ow64 + 1) * num_w64 + 3 * den_w64
+                span_start_w = (tl.maximum(start_num_w, 0) // (2 * den_w64)).to(
+                    tl.int32
+                )
+                span_end_w = tl.minimum(end_num_w // (2 * den_w64), IW).to(tl.int32)
             else:
-                start_num_w = (2 * ow + 1) * num_w - den_w
-                end_num_w = (2 * ow + 1) * num_w + 3 * den_w
-            span_start_w = tl.maximum(start_num_w, 0) // (2 * den_w)
-            span_end_w = tl.minimum(end_num_w // (2 * den_w), IW)
+                if DOWN_W:
+                    start_num_w = (2 * ow - 1) * num_w + den_w
+                    end_num_w = (2 * ow + 3) * num_w + den_w
+                else:
+                    start_num_w = (2 * ow + 1) * num_w - den_w
+                    end_num_w = (2 * ow + 1) * num_w + 3 * den_w
+                span_start_w = tl.maximum(start_num_w, 0) // (2 * den_w)
+                span_end_w = tl.minimum(end_num_w // (2 * den_w), IW)
             span_size_w = span_end_w - span_start_w
         else:
             span_start_w = tl.maximum(center_w - support_w + 0.5, 0).to(tl.int32)
@@ -262,14 +309,29 @@ def _upsample_bilinear2d_aa_general_kernel(
                 tl.minimum(center_w + support_w + 0.5, IW) - span_start_w
             ).to(tl.int32)
         if EXACT_H:
-            if DOWN_H:
-                start_num_h = (2 * oh - 1) * num_h + den_h
-                end_num_h = (2 * oh + 3) * num_h + den_h
+            if WIDE_H:
+                oh64 = oh.to(tl.int64)
+                num_h64 = num_h.to(tl.int64)
+                den_h64 = den_h.to(tl.int64)
+                if DOWN_H:
+                    start_num_h = (2 * oh64 - 1) * num_h64 + den_h64
+                    end_num_h = (2 * oh64 + 3) * num_h64 + den_h64
+                else:
+                    start_num_h = (2 * oh64 + 1) * num_h64 - den_h64
+                    end_num_h = (2 * oh64 + 1) * num_h64 + 3 * den_h64
+                span_start_h = (tl.maximum(start_num_h, 0) // (2 * den_h64)).to(
+                    tl.int32
+                )
+                span_end_h = tl.minimum(end_num_h // (2 * den_h64), IH).to(tl.int32)
             else:
-                start_num_h = (2 * oh + 1) * num_h - den_h
-                end_num_h = (2 * oh + 1) * num_h + 3 * den_h
-            span_start_h = tl.maximum(start_num_h, 0) // (2 * den_h)
-            span_end_h = tl.minimum(end_num_h // (2 * den_h), IH)
+                if DOWN_H:
+                    start_num_h = (2 * oh - 1) * num_h + den_h
+                    end_num_h = (2 * oh + 3) * num_h + den_h
+                else:
+                    start_num_h = (2 * oh + 1) * num_h - den_h
+                    end_num_h = (2 * oh + 1) * num_h + 3 * den_h
+                span_start_h = tl.maximum(start_num_h, 0) // (2 * den_h)
+                span_end_h = tl.minimum(end_num_h // (2 * den_h), IH)
             span_size_h = span_end_h - span_start_h
         else:
             span_start_h = tl.maximum(center_h - support_h + 0.5, 0).to(tl.int32)
@@ -305,7 +367,13 @@ def _upsample_bilinear2d_aa_general_kernel(
                     weight_x_total += weight_x
                     data = tl.load(
                         ptr_i + (offset_base + y * IW + x),
-                        mask=(mask_y & (span_start_w[None, :] + x < IW) & out_mask),
+                        mask=(
+                            mask_y
+                            & (y < span_size_h[:, None])
+                            & (span_start_w[None, :] + x < IW)
+                            & (x < span_size_w[None, :])
+                            & out_mask
+                        ),
                         other=0,
                     ).to(tl.float32)
                     buffer += data * weight_x[None, :]
@@ -327,6 +395,11 @@ def _bilinear_aa_scale_params(src_size, dst_size, align_corners, scale):
     if scale is not None and scale > 0:
         return 1.0 / scale, 0, 1, False
     return src_size / dst_size, src_size, dst_size, True
+
+
+def _needs_wide_index(dst_size, num, den):
+    """int32 is enough unless the exact src/dst numerator can exceed INT32_MAX."""
+    return (2 * dst_size + 3) * num + 3 * den > 2147483647
 
 
 def _upsample_bilinear2d_aa(
@@ -357,6 +430,8 @@ def _upsample_bilinear2d_aa(
     )
     reciprocal_scale_h = float(reciprocal_scale_h)
     reciprocal_scale_w = float(reciprocal_scale_w)
+    wide_h = exact_h and _needs_wide_index(OH, num_h, den_h)
+    wide_w = exact_w and _needs_wide_index(OW, num_w, den_w)
 
     num_tiles_x = triton.cdiv(OW, BLOCK_X)
     num_tiles_y = triton.cdiv(OH, BLOCK_Y)
@@ -396,6 +471,8 @@ def _upsample_bilinear2d_aa(
                 num_tiles,
                 EXACT_H=exact_h,
                 EXACT_W=exact_w,
+                WIDE_H=wide_h,
+                WIDE_W=wide_w,
                 DOWN_H=reciprocal_scale_h >= 1.0,
                 DOWN_W=reciprocal_scale_w >= 1.0,
                 NUM_PROGRAMS=num_programs,
@@ -423,6 +500,8 @@ def _upsample_bilinear2d_aa(
                 num_tiles,
                 EXACT_H=exact_h,
                 EXACT_W=exact_w,
+                WIDE_H=wide_h,
+                WIDE_W=wide_w,
                 NUM_PROGRAMS=num_programs,
                 BLOCK_SIZE_X=BLOCK_X,
                 BLOCK_SIZE_Y=BLOCK_Y,
