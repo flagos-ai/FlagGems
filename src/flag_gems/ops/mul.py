@@ -234,6 +234,13 @@ def mul_scalar_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="broadcast_2d",
     policy="flagtune",
+    # mul_ runs this kernel in-place (out_ptr aliases a_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and the input overflows
+    # to inf (or underflows to 0) before the real launch. Restoring out_ptr
+    # between trials keeps the input pristine; it is harmless for out-of-place
+    # callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.jit
 def mul_broadcast_2d_kernel(
@@ -271,6 +278,13 @@ def mul_broadcast_2d_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the generic ND kernels in-place (out_ptr aliases a_ptr).
+    # Autotuning benchmarks each candidate repeatedly on that same buffer, so
+    # without restoring it every trial compounds the multiply and the input
+    # overflows to inf (or underflows to 0) before the real launch. Restoring
+    # out_ptr between trials keeps the input pristine; it is harmless for
+    # out-of-place callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.jit
 def mul_generic_nd_kernel(
@@ -316,6 +330,13 @@ def mul_generic_nd_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the generic ND kernels in-place (out_ptr aliases a_ptr).
+    # Autotuning benchmarks each candidate repeatedly on that same buffer, so
+    # without restoring it every trial compounds the multiply and the input
+    # overflows to inf (or underflows to 0) before the real launch. Restoring
+    # out_ptr between trials keeps the input pristine; it is harmless for
+    # out-of-place callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.jit
 def mul_generic_nd_runtime_meta_kernel(
@@ -362,6 +383,16 @@ def mul_generic_nd_runtime_meta_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the complex generic kernels in-place (out_r_ptr/out_i_ptr are
+    # the interleaved real/imag views of the aliasing complex output; each
+    # clone() materializes its own contiguous copy, so both views must be
+    # restored to rebuild the full storage). Autotuning benchmarks each
+    # candidate repeatedly on that same buffer, so without restoring it every
+    # trial compounds the multiply and the input overflows to inf (or
+    # underflows to 0) before the real launch. Restoring between trials keeps
+    # the input pristine; it is harmless for out-of-place callers that pass a
+    # fresh buffer.
+    restore_value=["out_r_ptr", "out_i_ptr"],
 )
 @triton.jit
 def mul_complex_generic_nd_kernel(
@@ -423,6 +454,12 @@ def mul_complex_generic_nd_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the complex generic kernels in-place (out_r_ptr/out_i_ptr are
+    # the interleaved real/imag views of the aliasing complex output; each
+    # clone() materializes its own contiguous copy, so both views must be
+    # restored to rebuild the full storage). Restoring between autotuning
+    # trials keeps the input pristine; harmless for out-of-place callers.
+    restore_value=["out_r_ptr", "out_i_ptr"],
 )
 @triton.jit
 def mul_complex_generic_nd_runtime_meta_kernel(
