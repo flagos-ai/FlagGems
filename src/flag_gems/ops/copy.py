@@ -141,7 +141,6 @@ def _flat_copy(
             _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK, need_mask)
 
 
-
 @triton.jit(do_not_specialize=["width", "src_row_stride", "dst_row_stride"])
 def _ppu_row_copy_kernel(
     src, dst, width, src_row_stride, dst_row_stride, BLOCK: tl.constexpr
