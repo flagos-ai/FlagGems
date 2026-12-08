@@ -515,9 +515,9 @@ def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd, dilated=False):
     if is_ieee_fp32:
         return 64, 64, 32, 1
     if nd == 1:
-        return 64, 256, 32, 1
+        return 64, 512, 32, 1
     if nd == 3:
-        return 64, 128, 32, 1
+        return _next_pow2(C_out_pg, 32, 64), 128, 32, 1
     if dilated:
         # A dilated 2-D tap widens the per-K pointer vectors; a 64-wide K block
         # amortizes that address math over twice as many MACs.
@@ -545,26 +545,26 @@ _PLAN_CACHE_MAX = 256
 def _ck(v):
     if v is None or isinstance(v, (int, float, bool)):
         return v
-    return tuple(v)
+    return v if isinstance(v, tuple) else tuple(v)
 
 
 def _conv_key(
     x, w, bias, stride, padding, dilation, transposed, output_padding, groups
 ):
     return (
-        tuple(x.shape),
-        tuple(x.stride()),
+        x.shape,
+        x.stride(),
         x.dtype,
-        tuple(w.shape),
-        tuple(w.stride()),
-        None if bias is None else (tuple(bias.shape), bias.dtype),
+        w.shape,
+        w.stride(),
+        None if bias is None else (bias.shape, bias.dtype),
         _ck(stride),
         _ck(padding),
         _ck(dilation),
         bool(transposed),
         _ck(output_padding),
         int(groups),
-        str(x.device),
+        x.device,
     )
 
 
