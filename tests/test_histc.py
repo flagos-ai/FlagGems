@@ -19,7 +19,7 @@ import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
-from .accuracy_utils import gems_assert_close, to_reference
+from .accuracy_utils import gems_assert_close
 
 if cfg.QUICK_MODE:
     HISTC_SHAPES = [(64,), (100, 100)]
