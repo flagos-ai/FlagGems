@@ -27,6 +27,11 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("transpose", [False, True])
 def test_long_kthvalue(n, dtype, transpose):
+    vendor = flag_gems.vendor_name
+    sm90 = vendor == "nvidia" and torch.cuda.get_device_capability() == (9, 0)
+    mp31 = vendor == "mthreads" and torch.musa.get_device_capability() == (3, 1)
+    if not (sm90 or mp31):
+        pytest.skip("The long-row radix kernel requires SM90 or MP31")
     generator = torch.Generator().manual_seed(234)
     data = torch.randint(-7, 8, (2, n), generator=generator).to(dtype)
     data[:, ::19] = float("nan")
@@ -71,3 +76,27 @@ def test_long_kthvalue_architecture_fallback(monkeypatch):
     values, indices = backend.kthvalue(row.to(flag_gems.device), 9)
     utils.gems_assert_equal(values.cpu(), torch.tensor([8.0]))
     utils.gems_assert_equal(indices.cpu(), torch.tensor([65527]))
+
+
+@pytest.mark.kthvalue
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_generic_kthvalue_value_matches_index_bits(dtype, transpose):
+    from flag_gems.ops.kthvalue import kthvalue
+
+    data = torch.arange(1, 1025, dtype=torch.float32).repeat(2, 1)
+    data[:, :2] = torch.tensor([-0.0, +0.0])
+    inp = data.to(flag_gems.device, dtype=dtype)
+    dim = 0 if transpose else 1
+    if transpose:
+        inp = inp.T
+    bits = torch.int32 if dtype == torch.float32 else torch.int16
+    for k in (1, 2):
+        for keepdim in (False, True):
+            values, indices = kthvalue(inp, k, dim=dim, keepdim=keepdim)
+            utils.gems_assert_equal(values, torch.zeros_like(values))
+            gathered = inp.view(bits).gather(
+                dim, indices if keepdim else indices.unsqueeze(dim)
+            )
+            expected = gathered if keepdim else gathered.squeeze(dim)
+            utils.gems_assert_equal(values.view(bits), expected)
