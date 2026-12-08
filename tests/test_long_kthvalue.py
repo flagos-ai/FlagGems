@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from importlib import import_module
+
 import pytest
 import torch
 
@@ -50,3 +52,22 @@ def test_long_kthvalue(n, dtype, transpose):
             sorted_values.select(dim, k - 1),
             equal_nan=True,
         )
+
+
+@pytest.mark.kthvalue
+def test_long_kthvalue_architecture_fallback(monkeypatch):
+    vendor = flag_gems.vendor_name
+    if vendor not in {"nvidia", "mthreads"}:
+        pytest.skip("Architecture guard is specific to NVIDIA and MThreads")
+    backend = import_module(f"flag_gems.runtime.backend._{vendor}.ops.kthvalue")
+    guard = "_is_sm90" if vendor == "nvidia" else "_is_mp31"
+    monkeypatch.setattr(backend, guard, lambda device: False)
+
+    def unexpected_radix(*args, **kwargs):
+        pytest.fail("radix kthvalue launched for an unsupported architecture")
+
+    monkeypatch.setattr(backend, "radix_kthvalue", unexpected_radix)
+    row = torch.arange(65535, -1, -1, dtype=torch.float32).unsqueeze(0)
+    values, indices = backend.kthvalue(row.to(flag_gems.device), 9)
+    utils.gems_assert_equal(values.cpu(), torch.tensor([8.0]))
+    utils.gems_assert_equal(indices.cpu(), torch.tensor([65527]))
