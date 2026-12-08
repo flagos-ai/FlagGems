@@ -274,15 +274,28 @@ def test_index_fill_backward(shape, dim, dtype):
     value = torch.tensor(2.0, dtype=dtype, device=flag_gems.device)
     value.requires_grad_(True)
 
-    ref_inp = utils.to_reference(inp, True)
-    ref_index = utils.to_reference(index)
-    ref_value = utils.to_reference(value, True)
+    # KLX device aten index_fill rejects an empty index (XDNN INVALID
+    # PARAMETER); use the same-interface CPU reference for that case. Other
+    # shapes keep the configured reference.
+    cpu_ref = not TO_CPU and flag_gems.vendor_name == "kunlunxin" and index.numel() == 0
+    if cpu_ref:
+        ref_inp = utils.to_reference(inp.cpu(), True)
+        ref_index = index.cpu()
+        ref_value = utils.to_reference(value.cpu(), True)
+    else:
+        ref_inp = utils.to_reference(inp, True)
+        ref_index = utils.to_reference(index)
+        ref_value = utils.to_reference(value, True)
 
     ref_out = torch.index_fill(ref_inp, dim, ref_index, ref_value)
     res_out = flag_gems.index_fill(inp, dim, index, value)
 
     out_grad = torch.randn_like(res_out)
-    ref_out_grad = utils.to_reference(out_grad, True)
+    ref_out_grad = (
+        utils.to_reference(out_grad.cpu(), True)
+        if cpu_ref
+        else utils.to_reference(out_grad, True)
+    )
 
     res_dinp, res_dval = torch.autograd.grad(res_out, (inp, value), out_grad)
     ref_dinp, ref_dval = torch.autograd.grad(
