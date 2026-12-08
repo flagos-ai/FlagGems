@@ -18,7 +18,6 @@ import operator
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cann.extension import extract_slice
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -26,31 +25,74 @@ from flag_gems.utils.shape_utils import can_use_int32_index
 
 logger = logging.getLogger(__name__)
 
+_SLAB_WIDTH_SHIFT = 23
+_SLAB_GRID_SHIFT = 16
+
 
 @triton.jit
-def _reflect(coordinate, pad: tl.constexpr, length: tl.constexpr):
+def _reflect(coordinate, pad, length):
     mirrored = tl.abs(coordinate - pad)
     return tl.minimum(mirrored, 2 * (length - 1) - mirrored)
 
 
-@libentry()
 @triton.jit
+def _slab_quotient(index, divisor, reciprocal, shift: tl.constexpr):
+    # Program indices fit in 16 bits. The rounded-up reciprocal overshoots
+    # the quotient by at most one, and the unsigned product fits in 32 bits.
+    estimate = ((index.to(tl.uint32) * reciprocal.to(tl.uint32)) >> shift).to(tl.int32)
+    return estimate - (estimate * divisor > index).to(tl.int32)
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=[
+        "elements",
+        "C",
+        "D",
+        "H",
+        "W",
+        "OD",
+        "OH",
+        "OW",
+        "FRONT",
+        "TOP",
+        "LEFT",
+        "SN",
+        "SC",
+        "SD",
+        "SH",
+        "SW",
+        "TN",
+        "TC",
+        "TD",
+        "TH",
+        "TW",
+    ]
+)
 def _reflection_pad3d_flat(
     source,
     destination,
     elements,
-    C: tl.constexpr,
-    D: tl.constexpr,
-    H: tl.constexpr,
-    W: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    FRONT: tl.constexpr,
-    TOP: tl.constexpr,
-    LEFT: tl.constexpr,
-    SRC: tl.constexpr,
-    DST: tl.constexpr,
+    C,
+    D,
+    H,
+    W,
+    OD,
+    OH,
+    OW,
+    FRONT,
+    TOP,
+    LEFT,
+    SN,
+    SC,
+    SD,
+    SH,
+    SW,
+    TN,
+    TC,
+    TD,
+    TH,
+    TW,
     PACK: tl.constexpr,
     DENSE: tl.constexpr,
     COPY: tl.constexpr,
@@ -92,11 +134,9 @@ def _reflection_pad3d_flat(
             else:
                 n = nc // C
                 c = nc % C
-                source_offset = (
-                    n * SRC[0] + c * SRC[1] + id_ * SRC[2] + ih * SRC[3] + iw * SRC[4]
-                ) * PACK
+                source_offset = (n * SN + c * SC + id_ * SD + ih * SH + iw * SW) * PACK
                 destination_offset = (
-                    n * DST[0] + c * DST[1] + d * DST[2] + h * DST[3] + w * DST[4]
+                    n * TN + c * TC + d * TD + h * TH + w * TW
                 ) * PACK + offset % PACK
             source_offset += offset % PACK
         mask = offset < elements
@@ -119,71 +159,99 @@ def _reflection_pad3d_flat(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "D",
+        "H",
+        "W",
+        "OD",
+        "OH",
+        "OW",
+        "FRONT",
+        "TOP",
+        "LEFT",
+        "OW_RECIPROCAL",
+        "TILES",
+        "TILES_RECIPROCAL",
+        "OD_RECIPROCAL",
+    ]
+)
 def _reflection_pad3d_slab(
     source,
     destination,
-    D: tl.constexpr,
-    H: tl.constexpr,
-    W: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    FRONT: tl.constexpr,
-    TOP: tl.constexpr,
-    LEFT: tl.constexpr,
+    D,
+    H,
+    W,
+    OD,
+    OH,
+    OW,
+    FRONT,
+    TOP,
+    LEFT,
+    OW_RECIPROCAL,
+    RECIP_SHIFT: tl.constexpr,
+    GRID_SHIFT: tl.constexpr,
     ROWS: tl.constexpr,
-    TILES: tl.constexpr,
+    TILES,
+    TILES_RECIPROCAL,
+    OD_RECIPROCAL,
     IN_W: tl.constexpr,
     OUT_W: tl.constexpr,
+    FULL_IN_WIDTH: tl.constexpr,
+    ONE_HEIGHT_TILE: tl.constexpr,
     PACKED: tl.constexpr,
 ):
     program = tl.program_id(0)
-    plane = program // TILES
-    h_start = (program % TILES) * ROWS
+    if ONE_HEIGHT_TILE:
+        plane = program
+        h_start = 0
+    else:
+        plane = _slab_quotient(program, TILES, TILES_RECIPROCAL, GRID_SHIFT)
+        h_start = (program - plane * TILES) * ROWS
     h_end = tl.minimum(h_start + ROWS, OH)
-    d = plane % OD
-    nc = plane // OD
+    nc = _slab_quotient(plane, OD, OD_RECIPROCAL, GRID_SHIFT)
+    d = plane - nc * OD
     id_ = _reflect(d, FRONT, D)
     # A reflected interval of ROWS spans at most ROWS source rows.
     h_first = _reflect(h_start, TOP, H)
     h_last = _reflect(h_end - 1, TOP, H)
     start = tl.minimum(h_first, h_last)
-    if TOP > 0:
-        start = tl.where((h_start <= TOP) & (TOP < h_end), 0, start)
+    start = tl.where((h_start <= TOP) & (TOP < h_end), 0, start)
 
+    row_stride = IN_W if FULL_IN_WIDTH else W
     src = tl.make_block_ptr(
-        base=source + (nc * D + id_) * H * W,
-        shape=(H, W),
-        strides=(W, 1),
+        base=source + (nc * D + id_) * H * row_stride,
+        shape=(H, row_stride),
+        strides=(row_stride, 1),
         offsets=(start, 0),
         block_shape=(ROWS, IN_W),
         order=(1, 0),
     )
-    value = tl.load(src, boundary_check=(0, 1), padding_option="zero")
+    if FULL_IN_WIDTH:
+        value = tl.load(src, boundary_check=(0,), padding_option="zero")
+    else:
+        value = tl.load(src, boundary_check=(0, 1), padding_option="zero")
     if value.dtype == tl.int16:
         # A3 gather accepts FP16 payloads. Bitcasting keeps the raw BF16 words
         # while giving gather a supported type.
         value = value.to(tl.float16, bitcast=True)
-    r = tl.arange(0, ROWS)
-    ow = tl.arange(0, OUT_W)
-    valid_r = r + h_start < OH
-    valid_w = ow < OW
-    ir = tl.where(valid_r, _reflect(r + h_start, TOP, H) - start, 0)
-    iw = tl.where(valid_w, _reflect(ow, LEFT, W), 0)
-    # Width and height address calculations stay on separate axes.
-    offsets = ir[:, None] * IN_W + iw[None, :]
     if PACKED:
-        # Keep only the valid columns in the UB gather and issue a single
-        # contiguous destination transfer for the resulting slab.
-        compact = extract_slice(offsets, (0, 0), (ROWS, OW), (1, 1))
-        data = tl.gather(value.reshape(ROWS * IN_W), compact.reshape(ROWS * OW), 0)
+        # Flatten the valid slab at runtime so different widths in the same
+        # tile share one binary and still write a contiguous output span.
+        position = tl.arange(0, ROWS * OUT_W)
+        local_row = (position * OW_RECIPROCAL) >> RECIP_SHIFT
+        row = h_start + local_row
+        column = position - local_row * OW
+        valid = row < h_end
+        ir = tl.where(valid, _reflect(row, TOP, H) - start, 0)
+        iw = tl.where(valid, _reflect(column, LEFT, row_stride), 0)
+        data = tl.gather(value.reshape(ROWS * IN_W), ir * IN_W + iw, 0)
         dst = tl.make_block_ptr(
             base=destination + (plane * OH + h_start) * OW,
             shape=((h_end - h_start) * OW,),
             strides=(1,),
             offsets=(0,),
-            block_shape=(ROWS * OW,),
+            block_shape=(ROWS * OUT_W,),
             order=(0,),
         )
         tl.store(
@@ -192,6 +260,13 @@ def _reflection_pad3d_slab(
             boundary_check=(0,),
         )
     else:
+        r = tl.arange(0, ROWS)
+        ow = tl.arange(0, OUT_W)
+        valid_r = r + h_start < OH
+        valid_w = ow < OW
+        ir = tl.where(valid_r, _reflect(r + h_start, TOP, H) - start, 0)
+        iw = tl.where(valid_w, _reflect(ow, LEFT, row_stride), 0)
+        offsets = ir[:, None] * IN_W + iw[None, :]
         data = tl.gather(value.reshape(ROWS * IN_W), offsets.reshape(ROWS * OUT_W), 0)
         dst = tl.make_block_ptr(
             base=destination + plane * OH * OW,
@@ -297,10 +372,19 @@ def _launch(input, out, front, top, left):
                 front,
                 top,
                 left,
+                # Rounded-up reciprocal is exact over the padded slab:
+                # position < 8192, width <= 256, and the error is < 1/width.
+                triton.cdiv(1 << _SLAB_WIDTH_SHIFT, out_width),
+                _SLAB_WIDTH_SHIFT,
+                _SLAB_GRID_SHIFT,
                 slab_rows,
                 height_tiles,
+                triton.cdiv(1 << _SLAB_GRID_SHIFT, height_tiles),
+                triton.cdiv(1 << _SLAB_GRID_SHIFT, out_depth),
                 in_width_tile,
                 out_width_tile,
+                width == in_width_tile,
+                height_tiles == 1,
                 out_width != out_width_tile and slab_rows * out_width >= 1024,
                 multibuffer=slab_rows * slab_width > 4096,
             )
@@ -321,8 +405,8 @@ def _launch(input, out, front, top, left):
             front,
             top,
             left,
-            _strides5(input) if not dense else (),
-            _strides5(out) if not dense else (),
+            *(_strides5(input) if not dense else (0,) * 5),
+            *(_strides5(out) if not dense else (0,) * 5),
             pack,
             dense,
             copy,
