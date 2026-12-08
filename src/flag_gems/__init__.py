@@ -2995,5 +2995,6 @@ __all__ = [
     "slow_conv2d_forward_backward",
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
+    "sparse_log_softmax_backward",
     "use_gems",
 ]

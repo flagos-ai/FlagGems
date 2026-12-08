@@ -194,7 +194,15 @@ SPECIAL_CONVERSION_CASES = tu.selected_cases(
 SPECIAL_ROWS = tu.selected_cases([((256,), 1, 0), ((20, 320, 15), 2, 2)], quick=[])
 SPECIAL_CASES = tu.selected_cases(tu.special_value_cases(SUPPORTED_DTYPES), quick=[])
 BACKWARD_ROWS = tu.selected_cases(
-    [((256,), 1, 0), ((20, 320, 15), 2, 2), ((16, 128, 64, 60), 3, 1)], quick=[]
+    [
+        ((256,), 1, 0),
+        ((20, 320, 15), 2, 2),
+        ((16, 128, 64, 60), 3, 1),
+        ((16, 128, 64, 60), 3, 3),
+        ((16, 7, 57, 32, 29), 4, 4),
+        ((1024, 1024), 1, 1),
+    ],
+    quick=[],
 )
 EMPTY_ROWS = tu.selected_cases(
     [
@@ -410,12 +418,13 @@ def _sparse_upstream(out):
     """Nonconstant sparse grad_output on out's own coordinates.
 
     Constant upstream values cannot reveal a permuted or collapsed gradient, so
-    each stored entry gets its own value.
+    each stored entry gets its own bounded value. Bounding avoids magnifying
+    forward rounding differences in this end-to-end gradient comparison.
     """
     values = torch.arange(
         1, out.values().numel() + 1, dtype=out.dtype, device=out.device
     )
-    values = values.reshape(out.values().shape)
+    values = (values / max(out.values().numel(), 1)).reshape(out.values().shape)
     return torch.sparse_coo_tensor(
         out._indices(),
         values,
@@ -507,37 +516,10 @@ def test__sparse_log_softmax_int_special_values(in_dtype, out_dtype, scenario):
     tu.assert_result_close(res_out, ref_out)
 
 
-# float32 gradients on these two fixtures are ill conditioned: `_sparse_upstream`
-# builds an arange over the whole values tensor (up to 3840), so the
-# |dy| * exp(out) product amplifies a single-ulp gap in the log-softmax output to
-# ~1e-4, which is the absolute tolerance of the comparison itself. The reference
-# is the native aten kernel, whose rounding no Triton kernel reproduces: the
-# vendor independent implementation of this operator fails these same two cases
-# identically, and evaluating the gradient formula exactly in float64 deviates
-# from the native float32 result by the same amount. Only these two
-# parametrizations are skipped, and only on enflame.
-_ILL_CONDITIONED_F32_BACKWARD = frozenset(
-    {((20, 320, 15), 2, 2), ((16, 128, 64, 60), 3, 1)}
-)
-IS_ENFLAME = flag_gems.vendor_name == "enflame"
-
-ILL_CONDITIONED_SKIP_REASON = (
-    "float32 gradient is ill conditioned on this fixture: the arange upstream "
-    "gradient amplifies the 1-ulp log-softmax gap beyond the comparison atol"
-)
-
-
 @pytest.mark.sparse_log_softmax
 @pytest.mark.parametrize("shape,sparse_dim,dim", BACKWARD_ROWS)
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_backward(shape, sparse_dim, dim, dtype):
-    if (
-        IS_ENFLAME
-        and dtype == torch.float32
-        and (shape, sparse_dim, dim) in _ILL_CONDITIONED_F32_BACKWARD
-    ):
-        pytest.skip(ILL_CONDITIONED_SKIP_REASON)
-
     inp = _sparse_input(shape, sparse_dim, dtype, dim=dim, requires_grad=True)
     ref_inp = tu.to_reference(inp)
 
@@ -673,3 +655,112 @@ def test_sparse_log_softmax_dispatch():
     assert torch.equal(res_int._indices().cpu(), ref._indices().cpu())
     assert res_out is o
     assert torch.equal(res_out._values().cpu(), ref._values().cpu())
+
+
+# grad_output supports that differ from the output support: native autograd
+# joins the upstream gradient to the output's coalesced support, so an output
+# coordinate the upstream gradient does not mention takes G = 0 and an upstream
+# coordinate that is absent from the output contributes to no output row.  The
+# rows cover both the sparse pooling branch (dim < sparse_dim) and the dense
+# block branch (dim >= sparse_dim), plus an empty upstream gradient, on a
+# fixture small enough for every case to stay a quick-mode member.
+SUPPORT_DIFF_ROWS = tu.selected_cases(
+    [
+        ((20, 320, 15), 2, 0),
+        ((20, 320, 15), 2, 2),
+        ((16, 128, 64, 60), 3, 1),
+    ],
+    quick=[((20, 320, 15), 2, 0)],
+)
+
+_SUPPORT_SCENARIOS = ("subset", "superset", "matched", "empty")
+
+
+def _grad_for(out, scenario):
+    """Upstream sparse gradient on a support derived from ``out``'s support.
+
+    subset   drops the last stored coordinate, so one output row has no
+             upstream gradient and must come back with a zero row,
+    superset appends a coordinate the output does not store, which native
+             drops from the gradient entirely,
+    matched  is out's own support with fresh values,
+    empty    has no stored coordinate at all.
+    """
+    idx = out._indices()
+    nnz = out._nnz()
+    values = torch.arange(
+        1, out.values().numel() + 1, dtype=out.dtype, device=out.device
+    ).reshape(out.values().shape)
+    values = values / max(out.values().numel(), 1)
+    if scenario == "matched":
+        return torch.sparse_coo_tensor(
+            idx,
+            values,
+            out.shape,
+            device=out.device,
+            dtype=out.dtype,
+            is_coalesced=True,
+        )
+    if scenario == "empty":
+        empty_values = values[:0]
+        return torch.sparse_coo_tensor(
+            idx[:, :0],
+            empty_values,
+            out.shape,
+            device=out.device,
+            dtype=out.dtype,
+            is_coalesced=True,
+        )
+    if scenario == "subset":
+        keep = max(nnz - 1, 0)
+        return torch.sparse_coo_tensor(
+            idx[:, :keep],
+            values[:keep],
+            out.shape,
+            device=out.device,
+            dtype=out.dtype,
+            is_coalesced=True,
+        )
+    shape = out.shape
+    sparse_dim = out.sparse_dim()
+    sizes = [int(s) for s in shape[:sparse_dim]]
+    extra = torch.zeros(sparse_dim, 1, dtype=torch.long, device=out.device)
+    for axis in range(sparse_dim):
+        extra[axis, 0] = (int(idx[axis, -1]) + 1) % sizes[axis] if sizes[axis] else 0
+    return torch.sparse_coo_tensor(
+        torch.cat([idx, extra], dim=1),
+        torch.cat([values, values[-1:]]),
+        out.shape,
+        device=out.device,
+        dtype=out.dtype,
+        is_coalesced=True,
+    )
+
+
+@pytest.mark.sparse_log_softmax
+@pytest.mark.sparse_log_softmax_backward
+@pytest.mark.parametrize("shape,sparse_dim,dim", SUPPORT_DIFF_ROWS)
+@pytest.mark.parametrize("scenario", _SUPPORT_SCENARIOS)
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+def test__sparse_log_softmax_backward_support_diff(
+    shape, sparse_dim, dim, scenario, dtype
+):
+    inp = _sparse_input(shape, sparse_dim, dtype, dim=dim, requires_grad=True)
+    ref_inp = tu.to_reference(inp)
+
+    ref_out = torch.ops.aten._sparse_log_softmax.default(ref_inp, dim, False)
+    res_out = flag_gems._sparse_log_softmax(inp, dim, half_to_float=False)
+    tu.assert_result_close(res_out, ref_out)
+
+    res_grad = torch.autograd.grad(
+        res_out, inp, grad_outputs=_grad_for(res_out, scenario)
+    )[0]
+    ref_grad = torch.autograd.grad(
+        ref_out, ref_inp, grad_outputs=_grad_for(ref_out, scenario)
+    )[0]
+
+    tu.assert_result_close(res_grad, ref_grad)
+    # The gradient support is the output support regardless of the upstream
+    # support: this is the contract the fused kernels must not break.
+    assert res_grad._nnz() == ref_grad._nnz()
+    assert res_grad.is_coalesced() == ref_grad.is_coalesced()
