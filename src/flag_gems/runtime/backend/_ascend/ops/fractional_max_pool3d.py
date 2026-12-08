@@ -38,25 +38,25 @@ def _sample_precision(value, dtype: tl.constexpr):
 def _window_start(
     position,
     sample,
-    length: tl.constexpr,
-    window: tl.constexpr,
-    output_size: tl.constexpr,
+    length,
+    window,
+    output_size,
 ):
+    # Both branches must have the window's broadcast shape.
+    position, sample = tl.broadcast(position, sample)
+    dtype: tl.constexpr = sample.dtype
+    sample = sample.to(tl.float32)
     if output_size == 1:
-        start = tl.full(position.shape, length - window, tl.int32)
+        start = tl.zeros(position.shape, tl.int32) + length - window
     elif output_size == 2:
         start = tl.where(position == 0, 0, length - window)
     else:
-        dtype: tl.constexpr = sample.dtype
-        sample = sample.to(tl.float32)
         if dtype == tl.float32:
             alpha = (length - window) / (output_size - 1)
             shifted = position.to(tl.float32) + sample
         else:
-            numerator = _sample_precision(tl.full((), length - window, tl.int32), dtype)
-            denominator = _sample_precision(
-                tl.full((), output_size - 1, tl.int32), dtype
-            )
+            numerator = _sample_precision((length - window).to(tl.int32), dtype)
+            denominator = _sample_precision((output_size - 1).to(tl.int32), dtype)
             alpha = _sample_precision(numerator / denominator, dtype)
             shifted = _sample_precision(
                 _sample_precision(position, dtype) + sample, dtype
@@ -68,94 +68,117 @@ def _window_start(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "total",
+        "channels",
+        "depth",
+        "height",
+        "width",
+        "out_d",
+        "out_h",
+        "out_w",
+        "sample_stride_n",
+        "sample_stride_c",
+        "sample_stride_axis",
+        "kernel_d",
+        "kernel_h",
+        "kernel_w",
+        "stride_n",
+        "stride_c",
+        "stride_d",
+        "stride_h",
+        "stride_w",
+    ]
+)
 def _fractional_max_pool3d_direct(
     inp,
     samples,
     output,
     indices,
     total,
-    channels: tl.constexpr,
-    depth: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
-    out_d: tl.constexpr,
-    out_h: tl.constexpr,
-    out_w: tl.constexpr,
-    kernel_d: tl.constexpr,
-    kernel_h: tl.constexpr,
-    kernel_w: tl.constexpr,
-    stride_n: tl.constexpr,
-    stride_c: tl.constexpr,
-    stride_d: tl.constexpr,
-    stride_h: tl.constexpr,
-    stride_w: tl.constexpr,
-    sample_stride_n: tl.constexpr,
-    sample_stride_c: tl.constexpr,
-    sample_stride_axis: tl.constexpr,
+    channels,
+    depth,
+    height,
+    width,
+    out_d,
+    out_h,
+    out_w,
+    kernel_d,
+    kernel_h,
+    kernel_w,
+    stride_n,
+    stride_c,
+    stride_d,
+    stride_h,
+    stride_w,
+    sample_stride_n,
+    sample_stride_c,
+    sample_stride_axis,
     return_indices: tl.constexpr,
     linear_type: tl.constexpr,
     address_type: tl.constexpr,
     index_type: tl.constexpr,
     block: tl.constexpr,
 ):
-    offset = tl.program_id(0).to(linear_type) * block + tl.arange(0, block)
-    valid = offset < total
-    plane = offset // (out_d * out_h * out_w)
-    z = (offset // (out_h * out_w)) % out_d
-    y = (offset // out_w) % out_h
-    x = offset % out_w
-    n = plane // channels
-    c = plane % channels
+    for tile in range(tl.program_id(0), tl.cdiv(total, block), tl.num_programs(0)):
+        offset = tile.to(linear_type) * block + tl.arange(0, block)
+        valid = offset < total
+        plane = offset // (out_d * out_h * out_w)
+        z = (offset // (out_h * out_w)) % out_d
+        y = (offset // out_w) % out_h
+        x = offset % out_w
+        n = plane // channels
+        c = plane % channels
 
-    n_addr = n.to(address_type)
-    c_addr = c.to(address_type)
-    sample_base = samples + n_addr * sample_stride_n + c_addr * sample_stride_c
-    sample_d = tl.load(sample_base, valid, other=0)
-    sample_h = tl.load(sample_base + sample_stride_axis, valid, other=0)
-    sample_w = tl.load(sample_base + 2 * sample_stride_axis, valid, other=0)
-    start_d = _window_start(z.to(tl.int32), sample_d, depth, kernel_d, out_d)
-    start_h = _window_start(y.to(tl.int32), sample_h, height, kernel_h, out_h)
-    start_w = _window_start(x.to(tl.int32), sample_w, width, kernel_w, out_w)
-    in_bounds = (
-        valid
-        & (start_d >= 0)
-        & (start_d <= depth - kernel_d)
-        & (start_h >= 0)
-        & (start_h <= height - kernel_h)
-        & (start_w >= 0)
-        & (start_w <= width - kernel_w)
-    )
-    base = inp + n_addr * stride_n + c_addr * stride_c
-    base += (
-        start_d.to(address_type) * stride_d
-        + start_h.to(address_type) * stride_h
-        + start_w.to(address_type) * stride_w
-    )
-    best = tl.load(base, in_bounds, other=-float("inf")).to(tl.float32)
-    best_offset = tl.full((block,), 0, index_type)
-    for tap in tl.range(1, kernel_d * kernel_h * kernel_w):
-        d = tap // (kernel_h * kernel_w)
-        h = (tap // kernel_w) % kernel_h
-        w = tap % kernel_w
-        value = tl.load(
-            base
-            + d.to(address_type) * stride_d
-            + h.to(address_type) * stride_h
-            + w.to(address_type) * stride_w,
-            in_bounds,
-            other=-float("inf"),
-        ).to(tl.float32)
-        take = (value > best) | (value != value)
-        best = tl.where(take, value, best)
+        n_addr = n.to(address_type)
+        c_addr = c.to(address_type)
+        sample_base = samples + n_addr * sample_stride_n + c_addr * sample_stride_c
+        sample_d = tl.load(sample_base, valid, other=0)
+        sample_h = tl.load(sample_base + sample_stride_axis, valid, other=0)
+        sample_w = tl.load(sample_base + 2 * sample_stride_axis, valid, other=0)
+        start_d = _window_start(z.to(tl.int32), sample_d, depth, kernel_d, out_d)
+        start_h = _window_start(y.to(tl.int32), sample_h, height, kernel_h, out_h)
+        start_w = _window_start(x.to(tl.int32), sample_w, width, kernel_w, out_w)
+        in_bounds = (
+            valid
+            & (start_d >= 0)
+            & (start_d <= depth - kernel_d)
+            & (start_h >= 0)
+            & (start_h <= height - kernel_h)
+            & (start_w >= 0)
+            & (start_w <= width - kernel_w)
+        )
+        base = inp + n_addr * stride_n + c_addr * stride_c
+        base += (
+            start_d.to(address_type) * stride_d
+            + start_h.to(address_type) * stride_h
+            + start_w.to(address_type) * stride_w
+        )
+        best = tl.load(base, in_bounds, other=-float("inf")).to(tl.float32)
+        best_offset = tl.full((block,), 0, index_type)
+        for tap in tl.range(1, kernel_d * kernel_h * kernel_w):
+            d = tap // (kernel_h * kernel_w)
+            h = (tap // kernel_w) % kernel_h
+            w = tap % kernel_w
+            value = tl.load(
+                base
+                + d.to(address_type) * stride_d
+                + h.to(address_type) * stride_h
+                + w.to(address_type) * stride_w,
+                in_bounds,
+                other=-float("inf"),
+            ).to(tl.float32)
+            take = (value > best) | (value != value)
+            best = tl.where(take, value, best)
+            if return_indices:
+                index = (d.to(index_type) * height + h) * width + w
+                best_offset = tl.where(take, index, best_offset)
+
+        tl.store(output + offset, best, valid)
         if return_indices:
-            index = (d.to(index_type) * height + h) * width + w
-            best_offset = tl.where(take, index, best_offset)
-
-    tl.store(output + offset, best, valid)
-    if return_indices:
-        start = (start_d.to(index_type) * height + start_h) * width + start_w
-        tl.store(indices + offset, start + best_offset, valid)
+            start = (start_d.to(index_type) * height + start_h) * width + start_w
+            tl.store(indices + offset, start + best_offset, valid)
 
 
 @triton.jit
@@ -178,56 +201,54 @@ def _pool_two_rows(top_left, top_right, bottom_left, bottom_right):
 
 
 @triton.jit
-def _read_depth_pair(
-    inp,
-    row_base,
-    row_valid,
-    start_x,
-    regular,
-    width: tl.constexpr,
-    block_in: tl.constexpr,
-    block_out: tl.constexpr,
-    split_columns: tl.constexpr,
-):
-    columns = tl.arange(0, block_in)
-    mask = row_valid[:, None] & (columns[None, :] < width)
-    top = tl.load(inp + row_base[:, None] + columns[None, :], mask, other=0)
-    bottom = tl.load(inp + row_base[:, None] + width + columns[None, :], mask, other=0)
-    top = top.to(tl.float32)
-    bottom = bottom.to(tl.float32)
-    if split_columns and regular:
-        shape: tl.constexpr = (row_base.shape[0], block_out, 2)
-        top_left, top_right = tl.split(tl.reshape(top, shape))
-        bottom_left, bottom_right = tl.split(tl.reshape(bottom, shape))
-    else:
-        top_left = tl.gather(top, start_x, axis=1)
-        top_right = tl.gather(top, start_x + 1, axis=1)
-        bottom_left = tl.gather(bottom, start_x, axis=1)
-        bottom_right = tl.gather(bottom, start_x + 1, axis=1)
+def _read_depth_pair(inp, row_base, row_valid, start_x, valid_x, width):
+    address = row_base[:, None] + start_x
+    mask = row_valid[:, None] & valid_x
+    top_left = tl.load(inp + address, mask, other=-float("inf")).to(tl.float32)
+    top_right = tl.load(inp + address + 1, mask, other=-float("inf")).to(tl.float32)
+    bottom_left = tl.load(inp + address + width, mask, other=-float("inf")).to(
+        tl.float32
+    )
+    bottom_right = tl.load(inp + address + width + 1, mask, other=-float("inf")).to(
+        tl.float32
+    )
     return _pool_two_rows(top_left, top_right, bottom_left, bottom_right)
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "channels",
+        "depth",
+        "height",
+        "width",
+        "out_d",
+        "out_h",
+        "out_w",
+        "sample_stride_n",
+        "sample_stride_c",
+        "sample_stride_axis",
+    ]
+)
 def _fractional_max_pool3d_rows(
     inp,
     samples,
     output,
     indices,
     rows,
-    channels: tl.constexpr,
-    depth: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
-    out_d: tl.constexpr,
-    out_h: tl.constexpr,
-    out_w: tl.constexpr,
-    sample_stride_n: tl.constexpr,
-    sample_stride_c: tl.constexpr,
-    sample_stride_axis: tl.constexpr,
+    channels,
+    depth,
+    height,
+    width,
+    out_d,
+    out_h,
+    out_w,
+    sample_stride_n,
+    sample_stride_c,
+    sample_stride_axis,
     return_indices: tl.constexpr,
     block_rows: tl.constexpr,
-    block_in: tl.constexpr,
     block_out: tl.constexpr,
 ):
     row = tl.program_id(0) * block_rows + tl.arange(0, block_rows)
@@ -242,25 +263,8 @@ def _fractional_max_pool3d_rows(
     start_d = _window_start((row // out_h) % out_d, sample_d, depth, 2, out_d)
     start_h = _window_start(row % out_h, sample_h, height, 2, out_h)
     x = tl.arange(0, block_out)
-    can_split: tl.constexpr = (
-        return_indices and height * width > 1024 and width == 2 * out_w
-    )
-    if can_split:
-        # For alpha=2, rounding can shift a window only by crossing the next
-        # fixed half-integer boundary. The distance to that boundary is
-        # independent of x, and the rounding interval grows with x here.
-        last = tl.full((block_rows,), out_w - 2, tl.int32)
-        last_start = _window_start(last, sample_w, width, 2, out_w)
-        shifted = (last_start != 2 * last) | (sample_w < 0) | (sample_w >= 1)
-        regular = tl.max((shifted & valid_row).to(tl.int32), axis=0) == 0
-    else:
-        regular = False
-
-    if regular:
-        start_x = tl.broadcast_to(2 * x[None, :], (block_rows, block_out))
-    else:
-        start_x = _window_start(x[None, :], sample_w[:, None], width, 2, out_w)
-        start_x = tl.broadcast_to(start_x, (block_rows, block_out))
+    start_x = _window_start(x[None, :], sample_w[:, None], width, 2, out_w)
+    start_x = tl.broadcast_to(start_x, (block_rows, block_out))
     legal_x = (x[None, :] < out_w) & (start_x >= 0) & (start_x <= width - 2)
     window_x = tl.where(legal_x, start_x, 0)
 
@@ -268,26 +272,10 @@ def _fractional_max_pool3d_rows(
     row_bounds = valid_row & (start_d >= 0) & (start_d <= depth - 2)
     row_bounds &= (start_h >= 0) & (start_h <= height - 2)
     front, front_dx, front_dy = _read_depth_pair(
-        inp,
-        row_address,
-        row_bounds,
-        window_x,
-        regular,
-        width,
-        block_in,
-        block_out,
-        can_split,
+        inp, row_address, row_bounds, window_x, legal_x, width
     )
     back, back_dx, back_dy = _read_depth_pair(
-        inp,
-        row_address + height * width,
-        row_bounds,
-        window_x,
-        regular,
-        width,
-        block_in,
-        block_out,
-        can_split,
+        inp, row_address + height * width, row_bounds, window_x, legal_x, width
     )
     choose_back = _choose_right(front, back)
     offset = row[:, None] * out_w + x[None, :]
@@ -305,29 +293,41 @@ def _fractional_max_pool3d_rows(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "channels",
+        "depth",
+        "height",
+        "width",
+        "out_d",
+        "out_h",
+        "out_w",
+        "sample_stride_n",
+        "sample_stride_c",
+        "sample_stride_axis",
+    ]
+)
 def _fractional_max_pool3d_owned_rows(
     inp,
     samples,
     output,
     indices,
-    channels: tl.constexpr,
-    depth: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
-    out_d: tl.constexpr,
-    out_h: tl.constexpr,
-    out_w: tl.constexpr,
-    sample_stride_n: tl.constexpr,
-    sample_stride_c: tl.constexpr,
-    sample_stride_axis: tl.constexpr,
+    channels,
+    depth,
+    height,
+    width,
+    out_d,
+    out_h,
+    out_w,
+    sample_stride_n,
+    sample_stride_c,
+    sample_stride_axis,
     return_indices: tl.constexpr,
     block_rows: tl.constexpr,
-    block_in: tl.constexpr,
     block_out: tl.constexpr,
 ):
-    slabs_per_plane: tl.constexpr = out_d * tl.cdiv(out_h, block_rows)
-    stripes_per_slab: tl.constexpr = tl.cdiv(out_h, block_rows)
+    slabs_per_plane = out_d * tl.cdiv(out_h, block_rows)
+    stripes_per_slab = tl.cdiv(out_h, block_rows)
     tile = tl.program_id(0)
     plane = tile // slabs_per_plane
     slab = (tile // stripes_per_slab) % out_d
@@ -341,16 +341,8 @@ def _fractional_max_pool3d_owned_rows(
     start_d = _window_start(slab, sample_d, depth, 2, out_d)
     start_h = _window_start(y, sample_h, height, 2, out_h)
     x = tl.arange(0, block_out)
-    # Each tile uses one sample to test whether the columns are regular.
-    last = tl.full((), out_w - 2, tl.int32)
-    last_start = _window_start(last, sample_w, width, 2, out_w)
-    regular = (last_start == 2 * last) & (sample_w >= 0) & (sample_w < 1)
-
-    if regular:
-        start_x = tl.broadcast_to(2 * x[None, :], (block_rows, block_out))
-    else:
-        start_x = _window_start(x[None, :], sample_w, width, 2, out_w)
-        start_x = tl.broadcast_to(start_x, (block_rows, block_out))
+    start_x = _window_start(x[None, :], sample_w, width, 2, out_w)
+    start_x = tl.broadcast_to(start_x, (block_rows, block_out))
     legal_x = (x[None, :] < out_w) & (start_x >= 0) & (start_x <= width - 2)
     window_x = tl.where(legal_x, start_x, 0)
 
@@ -358,26 +350,10 @@ def _fractional_max_pool3d_owned_rows(
     row_bounds = valid_row & (start_d >= 0) & (start_d <= depth - 2)
     row_bounds &= (start_h >= 0) & (start_h <= height - 2)
     front, front_dx, front_dy = _read_depth_pair(
-        inp,
-        row_address,
-        row_bounds,
-        window_x,
-        regular,
-        width,
-        block_in,
-        block_out,
-        True,
+        inp, row_address, row_bounds, window_x, legal_x, width
     )
     back, back_dx, back_dy = _read_depth_pair(
-        inp,
-        row_address + height * width,
-        row_bounds,
-        window_x,
-        regular,
-        width,
-        block_in,
-        block_out,
-        True,
+        inp, row_address + height * width, row_bounds, window_x, legal_x, width
     )
     choose_back = _choose_right(front, back)
     row = (plane * out_d + slab) * out_h + y
@@ -394,7 +370,7 @@ def _fractional_max_pool3d_owned_rows(
 
 
 @triton.jit
-def _pool_depth_plane(data, window, width: tl.constexpr):
+def _pool_depth_plane(data, window, width):
     return _pool_two_rows(
         tl.gather(data, window, axis=0),
         tl.gather(data, window + 1, axis=0),
@@ -404,22 +380,35 @@ def _pool_depth_plane(data, window, width: tl.constexpr):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "channels",
+        "depth",
+        "height",
+        "width",
+        "out_d",
+        "out_h",
+        "out_w",
+        "sample_stride_n",
+        "sample_stride_c",
+        "sample_stride_axis",
+    ]
+)
 def _fractional_max_pool3d_slabs(
     inp,
     samples,
     output,
     indices,
-    channels: tl.constexpr,
-    depth: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
-    out_d: tl.constexpr,
-    out_h: tl.constexpr,
-    out_w: tl.constexpr,
-    sample_stride_n: tl.constexpr,
-    sample_stride_c: tl.constexpr,
-    sample_stride_axis: tl.constexpr,
+    channels,
+    depth,
+    height,
+    width,
+    out_d,
+    out_h,
+    out_w,
+    sample_stride_n,
+    sample_stride_c,
+    sample_stride_axis,
     return_indices: tl.constexpr,
     block_in: tl.constexpr,
     block_out: tl.constexpr,
@@ -442,7 +431,7 @@ def _fractional_max_pool3d_slabs(
     location = tl.where(legal, spatial_start, 0)
 
     in_pos = tl.arange(0, block_in)
-    plane_size: tl.constexpr = height * width
+    plane_size = height * width
     base = inp + (plane * depth + start_d) * plane_size
     mask = (in_pos < plane_size) & (start_d >= 0) & (start_d <= depth - 2)
     front = tl.load(base + in_pos, mask, other=0).to(tl.float32)
@@ -564,17 +553,26 @@ def fractional_max_pool3d(
         wide_offsets = max(total, input.numel(), max_address) >= (1 << 24)
         stage_input = kernel == (2, 2, 2) and input.is_contiguous() and not wide_offsets
         out_d, out_h, out_w = output_size
-        stage_rows = stage_input and 4 <= out_w <= width <= 256
-        area = height * width
-        small_sparse_plane = 16 <= area <= 128 and max(output_size) <= 2
-        dense_small_plane = (
-            stage_rows and height == 2 * out_h and width == 2 * out_w and area <= 1024
+        # For the dynamic row kernel, only use transfers that start and end
+        # on DMA word boundaries. Odd/scattered geometry uses bounded gather.
+        element_bytes = input.element_size()
+        stage_rows = (
+            stage_input
+            and 4 <= out_w <= width <= 256
+            and width * element_bytes % 32 == 0
+            and out_w * element_bytes % 32 == 0
         )
+        area = height * width
+        plane_slabs = batches * channels * out_d
+        small_sparse_plane = 16 <= area <= 128 and max(output_size) <= 2
+        # Aligned planes can be transferred as contiguous spans and reused
+        # across all output rows. The tile capacities bound the UB footprint.
+        aligned_plane = stage_rows and area <= 2048 and out_h * out_w <= 512
         stage_slabs = (
             stage_input
             and return_indices
-            and (small_sparse_plane or dense_small_plane)
-            and batches * channels * out_d >= 32
+            and (aligned_plane or (small_sparse_plane and plane_slabs >= 32))
+            and plane_slabs <= 65535
         )
         with torch_device_fn.device(input.device):
             if stage_slabs:
@@ -592,7 +590,7 @@ def fractional_max_pool3d(
                     16 if small_sparse_plane else triton.next_power_of_2(out_h * out_w),
                     enable_fp_fusion=False,
                 )
-            elif stage_rows:
+            elif stage_rows and triton.cdiv(plane_slabs * out_h, 2) <= 65535:
                 rows = batches * channels * out_d * out_h
                 block_in = triton.next_power_of_2(width)
                 block_out = triton.next_power_of_2(out_w)
@@ -620,7 +618,6 @@ def fractional_max_pool3d(
                         *_random_samples.stride(),
                         return_indices,
                         block_rows,
-                        block_in,
                         block_out,
                         enable_fp_fusion=False,
                     )
@@ -637,13 +634,12 @@ def fractional_max_pool3d(
                     *_random_samples.stride(),
                     return_indices,
                     block_rows,
-                    block_in,
                     block_out,
                     enable_fp_fusion=False,
                 )
             else:
                 block = 256
-                _fractional_max_pool3d_direct[(triton.cdiv(total, block),)](
+                _fractional_max_pool3d_direct[(min(65535, triton.cdiv(total, block)),)](
                     input,
                     _random_samples,
                     output,

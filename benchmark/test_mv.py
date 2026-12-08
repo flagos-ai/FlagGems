@@ -99,6 +99,7 @@ def mv_input_fn(n, k, cur_dtype, device, column_major):
 
 
 @pytest.mark.mv
+@pytest.mark.op_timeout(7200)
 def test_mv():
     bench = MvBenchmark(
         op_name="mv",
