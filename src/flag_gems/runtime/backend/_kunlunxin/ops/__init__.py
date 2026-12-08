@@ -320,7 +320,8 @@ from .asin import asin, asin_
 from .asinh_ import asinh_  # noqa: F401
 from .assert_async import _assert_async
 from .atan import atan, atan_
-from .atan2 import atan2, atan2_, atan2_out
+from .atan2 import atan2, atan2_
+from .atan2_out import atan2_out
 from .atanh import atanh, atanh_  # noqa: F401
 from .attention import (  # noqa: F401
     ScaleDotProductAttention,
@@ -660,9 +661,7 @@ from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
 from .less_equal import less_equal, less_equal_scalar
 from .less_equal_ import less_equal_, less_equal_scalar_
 from .lgamma import lgamma, lgamma_
-from .lift_fresh import lift_fresh  # noqa: F401
 from .lift_fresh_copy import lift_fresh_copy
-from .lift_out import lift_out  # noqa: F401
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
@@ -689,6 +688,7 @@ from .linalg_solve_triangular import (
 from .linalg_svd import linalg_svd
 from .linalg_svdvals import linalg_svdvals
 from .linalg_tensorinv import linalg_tensorinv, linalg_tensorinv_out
+from .linalg_vander import linalg_vander
 from .linear import linear
 from .linear_backward import linear_backward
 from .linspace import linspace
@@ -1826,6 +1826,7 @@ __all__ = [
     "linalg_svdvals",
     "linalg_tensorinv",
     "linalg_tensorinv_out",
+    "linalg_vander",
     "linear",
     "linear_backward",
     "linspace",
