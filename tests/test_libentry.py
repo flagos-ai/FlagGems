@@ -75,12 +75,22 @@ def isolate_cost_model_state(monkeypatch):
     )
 
 
-def test_libentry_uses_platform_appropriate_lock():
-    if sys.platform == "darwin":
-        expected_lock_type = type(threading.Lock())
-    else:
-        expected_lock_type = type(multiprocessing.Lock())
-    assert type(softmax_kernel_inner.lock) is expected_lock_type
+def test_libentry_uses_process_local_lock():
+    assert type(softmax_kernel_inner.lock) is type(threading.Lock())
+
+
+def test_libentry_replaces_inherited_lock():
+    entry = libentry()(softmax_kernel_inner.jit_function)
+    inherited_lock = entry.lock
+    inherited_lock.acquire()
+    entry._lock_pid = -1
+    entry._cpu_cache["old-process"] = object()
+    entry._ensure_process_lock()
+    assert entry.lock is not inherited_lock
+    assert entry.lock.acquire(blocking=False)
+    entry.lock.release()
+    inherited_lock.release()
+    assert not entry._cpu_cache
 
 
 # not_raises is copied from https://gist.github.com/oisinmulvihill/45c14271fad7794a4a52516ecb784e69
@@ -2674,3 +2684,42 @@ def test_libcache_concurrent_write_on_signal():
                 cache_path.unlink()
             except sqlite3.Error:
                 pass
+
+
+@pytest.mark.parametrize("phase", ["launch", "pre_hook", "policy"])
+def test_tuner_releases_input_after_failure(monkeypatch, phase):
+    """Failed compile/tuning/launch calls cannot retain caller-owned storage."""
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected tuner failure")
+
+    config = triton.Config(
+        {"BLOCK": 16}, pre_hook=fail if phase == "pre_hook" else None
+    )
+
+    class FakeFn:
+        @staticmethod
+        def run(*args, **kwargs):
+            return fail()
+
+    class FakeTuner:
+        arg_names = ["x"]
+        configs = [config]
+        fn = FakeFn()
+        best_config = None
+
+    if phase == "policy":
+        monkeypatch.setattr(
+            libentry_mod, "_supports_flagtune_cost_model", lambda _: True
+        )
+        monkeypatch.setattr(cost_model_mod, "_COST_MODEL_DISABLED_OPS", {"failure"})
+        monkeypatch.setattr(cost_model_mod, "failure_key", fail)
+    tuner = FakeTuner()
+    tensor = torch.ones(16)
+    reference = weakref.ref(tensor)
+    with pytest.raises(RuntimeError, match="injected tuner failure"):
+        LibTuner.run(tuner, tensor)
+    assert tuner.nargs is None
+    del tensor
+    gc.collect()
+    assert reference() is None
