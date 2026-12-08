@@ -20,7 +20,6 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
-from .accuracy_utils import _SKIP_FP64
 from .conftest import QUICK_MODE
 
 HAS_NATIVE_LANCZOS = hasattr(torch.ops.aten, "_upsample_lanczos2d_aa")
@@ -42,8 +41,6 @@ else:
     DTYPES = [torch.float16, torch.bfloat16, torch.float32] + (
         [torch.float64] if flag_gems.vendor_name not in ("kunlunxin", "enflame") else []
     )
-    if IS_KUNLUNXIN:
-        DTYPES += [pytest.param(torch.float64, marks=_SKIP_FP64)]
 
 
 def _scale(input_size, output_size, align_corners, explicit_scale):
@@ -161,6 +158,33 @@ def test_upsample_lanczos2d_aa(dtype, shape, scale, align_corners):
     reference = _reference(reference_input, output_size, align_corners)
     result = _run_functional_candidate(input, output_size, align_corners)
     _assert_close(result, reference, dtype)
+
+
+@pytest.mark.upsample_lanczos2d_aa
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="the dense plan is a kunlunxin path")
+def test_upsample_lanczos2d_aa_large_upsample_axis():
+    from flag_gems.runtime.backend._kunlunxin.ops.upsample_lanczos2d_aa import (
+        _dense_plan,
+    )
+
+    input = torch.randn((16, 1, 16, 1024), device=flag_gems.device)
+    output_size = (1024, 48)
+    plan = _dense_plan(input, output_size, False, None, None)
+    assert plan is not None and plan[-1] is False
+    reference = _reference(utils.to_reference(input), output_size)
+    result = _run_functional_candidate(input, output_size)
+    _assert_close(result, reference, torch.float32)
+
+
+@pytest.mark.upsample_lanczos2d_aa
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="the dense plan is a kunlunxin path")
+def test_upsample_lanczos2d_aa_declines_oversized_tiles():
+    from flag_gems.runtime.backend._kunlunxin.ops.upsample_lanczos2d_aa import (
+        _dense_plan,
+    )
+
+    input = torch.randn((16, 1, 1024, 96), device=flag_gems.device)
+    assert _dense_plan(input, (64, 512), False, None, None) is None
 
 
 @pytest.mark.upsample_lanczos2d_aa

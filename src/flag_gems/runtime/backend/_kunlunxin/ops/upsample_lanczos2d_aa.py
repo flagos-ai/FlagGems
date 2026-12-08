@@ -23,7 +23,8 @@ and evaluates each separable pass as a block matrix product, so both passes
 stream contiguous tiles.  Geometries whose extents do not divide a power-of-two
 tile, small inputs, and dtypes whose matrix product loses too much precision
 (bfloat16 always) fall back to a static-tap kernel; fp16 and fp32 take the
-dense path.
+dense path.  The tap path accumulates in fp32: this target has no fp64 type,
+so there is no fp64 branch to keep.
 
 Antialiased resampling places the filter centre at half a pixel in both
 ``align_corners`` modes; the flag only changes the scale (see the reference's
@@ -37,6 +38,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clone import clone
+from flag_gems.ops.contiguous import contiguous
+
+# The vendor copy has to agree with the generic module on validation, scale and
+# tap rules, so it reuses those private helpers; a rename on the generic side
+# breaks this import at module load time.
 from flag_gems.ops.upsample_lanczos2d_aa import (
     _reciprocal_scale,
     _support_and_taps,
@@ -83,13 +90,11 @@ def _lanczos_weights_kernel(
     INVSCALE: tl.constexpr,
     MAX_TAPS: tl.constexpr,
     TAPS_BLOCK: tl.constexpr,
-    IS_FP64: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < output_size
-    compute_dtype: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
-    center = SCALE * (offsets.to(compute_dtype) + 0.5)
+    center = SCALE * (offsets.to(tl.float32) + 0.5)
     index_min = tl.maximum((center - SUPPORT + 0.5).to(tl.int64), 0)
     index_size = tl.minimum((center + SUPPORT + 0.5).to(tl.int64), input_size)
     index_size = tl.minimum(tl.maximum(index_size - index_min, 0), MAX_TAPS)
@@ -101,7 +106,7 @@ def _lanczos_weights_kernel(
     tap_index = taps[None, :]
     tap_lane = taps < MAX_TAPS
     tap_mask = mask[:, None] & tap_lane[None, :] & (tap_index < index_size[:, None])
-    distance = (tap_index + index_min[:, None]).to(compute_dtype) - center[:, None]
+    distance = (tap_index + index_min[:, None]).to(tl.float32) - center[:, None]
     weight = tl.where(tap_mask, _lanczos3((distance + 0.5) * INVSCALE), 0.0)
 
     total_weight = tl.sum(weight, axis=1)
@@ -130,7 +135,6 @@ def _lanczos_horizontal_kernel(
     INVSCALE: tl.constexpr,
     MAX_TAPS: tl.constexpr,
     IS_UINT8: tl.constexpr,
-    IS_FP64: tl.constexpr,
     PRECOMPUTED: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -138,17 +142,16 @@ def _lanczos_horizontal_kernel(
     mask = offsets < numel
     output_x = offsets % output_w
     row = offsets // output_w
-    compute_dtype: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
     if PRECOMPUTED:
         index_min = tl.load(index_mins + output_x, mask=mask).to(tl.int32)
         index_size = tl.load(index_sizes + output_x, mask=mask).to(tl.int32)
     else:
-        center = SCALE * (output_x.to(compute_dtype) + 0.5)
+        center = SCALE * (output_x.to(tl.float32) + 0.5)
         index_min = tl.maximum((center - SUPPORT + 0.5).to(tl.int32), 0)
         index_size = tl.minimum((center + SUPPORT + 0.5).to(tl.int32), input_w)
         index_size = tl.minimum(tl.maximum(index_size - index_min, 0), MAX_TAPS)
-    total_weight = tl.zeros((BLOCK_SIZE,), dtype=compute_dtype)
-    value = tl.zeros((BLOCK_SIZE,), dtype=compute_dtype)
+    total_weight = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    value = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     rows_in = (numel + output_w - 1) // output_w
     for tap in tl.static_range(MAX_TAPS):
         tap_mask = mask & (tap < index_size)
@@ -168,7 +171,7 @@ def _lanczos_horizontal_kernel(
             input + sample_row * input_w + sample_col,
             mask=tap_mask,
             other=0.0,
-        ).to(compute_dtype)
+        ).to(tl.float32)
         weight = tl.where(tap_mask, weight, 0.0)
         value += tl.where(tap_mask, sample * weight, 0.0)
         total_weight += weight
@@ -195,7 +198,6 @@ def _lanczos_vertical_kernel(
     INVSCALE: tl.constexpr,
     MAX_TAPS: tl.constexpr,
     IS_UINT8: tl.constexpr,
-    IS_FP64: tl.constexpr,
     PRECOMPUTED: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -204,17 +206,16 @@ def _lanczos_vertical_kernel(
     output_x = offsets % output_w
     output_y = (offsets // output_w) % output_h
     nc = offsets // (output_h * output_w)
-    compute_dtype: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
     if PRECOMPUTED:
         index_min = tl.load(index_mins + output_y, mask=mask).to(tl.int32)
         index_size = tl.load(index_sizes + output_y, mask=mask).to(tl.int32)
     else:
-        center = SCALE * (output_y.to(compute_dtype) + 0.5)
+        center = SCALE * (output_y.to(tl.float32) + 0.5)
         index_min = tl.maximum((center - SUPPORT + 0.5).to(tl.int32), 0)
         index_size = tl.minimum((center + SUPPORT + 0.5).to(tl.int32), input_h)
         index_size = tl.minimum(tl.maximum(index_size - index_min, 0), MAX_TAPS)
-    total_weight = tl.zeros((BLOCK_SIZE,), dtype=compute_dtype)
-    value = tl.zeros((BLOCK_SIZE,), dtype=compute_dtype)
+    total_weight = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    value = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
     nc_in = numel // (output_h * output_w)
     for tap in tl.static_range(MAX_TAPS):
         tap_mask = mask & (tap < index_size)
@@ -232,9 +233,7 @@ def _lanczos_vertical_kernel(
         input_offset = (
             tl.minimum(nc, nc_in - 1) * input_h + sample_row
         ) * output_w + output_x
-        sample = tl.load(input + input_offset, mask=tap_mask, other=0.0).to(
-            compute_dtype
-        )
+        sample = tl.load(input + input_offset, mask=tap_mask, other=0.0).to(tl.float32)
         weight = tl.where(tap_mask, weight, 0.0)
         value += tl.where(tap_mask, sample * weight, 0.0)
         total_weight += weight
@@ -269,6 +268,11 @@ def _lanczos_vertical_kernel(
 # ---------------------------------------------------------------------------
 
 _DENSE_MAX_ELEMS = 1 << 16
+# Largest activation tile one program may materialise, in fp32 elements.  The
+# per-axis bound above does not cover the cross-axis products a program holds
+# (e.g. block(output_h) x input_w in the fused pass); above this size the
+# kernel either fails to compile or spills.
+_DENSE_MAX_TILE = 2 * _DENSE_MAX_ELEMS
 _DENSE_MIN_LANES = 64
 # Small inputs still win on the dense path once the tile geometry is valid.
 _DENSE_MIN_INPUT = 1 << 10
@@ -315,6 +319,33 @@ def _dense_axis_ok(input_size: int, output_size: int) -> bool:
         and len(_dense_chunks(input_size)) <= 2
         and _dense_block(input_size) * _dense_block(output_size) <= _DENSE_MAX_ELEMS
     )
+
+
+def _dense_tiles(input_h: int, input_w: int, output_h: int, output_w: int, planes: int):
+    """Tile geometry of the two passes, or None when a tile would exceed the budget.
+
+    The axis bound above bounds each weight tile on its own; the tiles the
+    kernels hold are cross-axis products, so they are bounded here as well.
+    """
+    kpad_w = _dense_block(input_w)
+    bn = _dense_block(output_w)
+    kpad_h = _dense_block(input_h)
+    m_h = _dense_block(output_h)
+    kw_chunks = _dense_chunks(input_w)
+    kh_chunks = _dense_chunks(input_h)
+    # The fused pass needs the whole input width in one tile and enough planes
+    # to fill one program per plane; it holds an m_h x input_w intermediate.
+    fused = (
+        len(kw_chunks) == 1
+        and planes >= _DENSE_MIN_PLANES
+        and m_h * kpad_w <= _DENSE_MAX_TILE
+    )
+    # The vertical dot holds m_h x bn and reads kh_chunks[0] x bn of the
+    # intermediate.  The horizontal dot holds row_block x chunk, which the axis
+    # bound already caps.
+    if not fused and max(m_h, kh_chunks[0]) * bn > _DENSE_MAX_TILE:
+        return None
+    return fused, kpad_w, bn, kpad_h, m_h, kw_chunks, kh_chunks
 
 
 @triton.jit
@@ -520,6 +551,7 @@ def _dense_plan(input: torch.Tensor, output_size, align_corners, scales_h, scale
     output_h, output_w = output_size
     rows = n * c * input_h
     row_block = _dense_row_block(rows)
+    tiles = _dense_tiles(input_h, input_w, output_h, output_w, n * c)
     plan = None
     # An unchanged axis is skipped by the tap path; the dense plan would pay
     # for an identity pass instead, so it declines those geometries.
@@ -531,20 +563,20 @@ def _dense_plan(input: torch.Tensor, output_size, align_corners, scales_h, scale
         and row_block is not None
         and _dense_axis_ok(input_w, output_w)
         and _dense_axis_ok(input_h, output_h)
+        and tiles is not None
     ):
+        fused, kpad_w, bn, kpad_h, m_h, kw_chunks, kh_chunks = tiles
         scale_w = _reciprocal_scale(input_w, output_w, align_corners, scales_w)
         scale_h = _reciprocal_scale(input_h, output_h, align_corners, scales_h)
         support_w, taps_w = _support_and_taps(scale_w)
         support_h, taps_h = _support_and_taps(scale_h)
         invscale_w = 1.0 / scale_w if scale_w >= 1.0 else 1.0
         invscale_h = 1.0 / scale_h if scale_h >= 1.0 else 1.0
+        # fp16 keeps the weight tiles in fp16 so the contraction stays a
+        # half-precision dot; the ~5e-4 per-tap error it adds is covered by the
+        # fp16 tolerance, and it is the first knob to revisit if fp16 accuracy
+        # ever fails.
         w_dtype = torch.float16 if input.dtype == torch.float16 else torch.float32
-        kpad_w = _dense_block(input_w)
-        bn = _dense_block(output_w)
-        kpad_h = _dense_block(input_h)
-        m_h = _dense_block(output_h)
-        kw_chunks = _dense_chunks(input_w)
-        kh_chunks = _dense_chunks(input_h)
         with torch_device_fn.device(input.device):
             weights_w = torch.zeros((kpad_w, bn), device=input.device, dtype=w_dtype)
             _lanczos_dense_weights_kernel[(output_w,)](
@@ -582,9 +614,7 @@ def _dense_plan(input: torch.Tensor, output_size, align_corners, scales_h, scale
             kh_chunks,
             weights_w,
             weights_h,
-            # Both contractions in one program need the whole input width in a
-            # single tile, and one program per plane needs enough planes.
-            len(kw_chunks) == 1 and n * c >= _DENSE_MIN_PLANES,
+            fused,
         )
     if len(_DENSE_PLAN_CACHE) >= _DENSE_PLAN_CACHE_LIMIT:
         _DENSE_PLAN_CACHE.popitem(last=False)
@@ -603,14 +633,13 @@ def _lanczos_tap_contiguous(
     n, c, input_h, input_w = input.shape
     output_h, output_w = output_size
     if input_h == output_h and input_w == output_w:
-        return input.clone()
+        return clone(input)
 
     scale_w = _reciprocal_scale(input_w, output_w, align_corners, scales_w)
     scale_h = _reciprocal_scale(input_h, output_h, align_corners, scales_h)
     support_w, taps_w = _support_and_taps(scale_w)
     support_h, taps_h = _support_and_taps(scale_h)
     is_uint8 = input.dtype == torch.uint8
-    is_fp64 = input.dtype == torch.float64
     precompute_weights = n * c >= 128
     block_size = 256
 
@@ -624,7 +653,6 @@ def _lanczos_tap_contiguous(
                     support_w,
                     taps_w,
                     input.device,
-                    is_fp64,
                 )
             else:
                 weights_w = index_mins_w = index_sizes_w = input
@@ -646,7 +674,6 @@ def _lanczos_tap_contiguous(
                 INVSCALE=1.0 / scale_w if scale_w >= 1.0 else 1.0,
                 MAX_TAPS=taps_w,
                 IS_UINT8=is_uint8,
-                IS_FP64=is_fp64,
                 PRECOMPUTED=precompute_weights,
                 BLOCK_SIZE=block_size,
             )
@@ -662,7 +689,6 @@ def _lanczos_tap_contiguous(
                     support_h,
                     taps_h,
                     input.device,
-                    is_fp64,
                 )
             else:
                 weights_h = index_mins_h = index_sizes_h = input
@@ -685,7 +711,6 @@ def _lanczos_tap_contiguous(
                 INVSCALE=1.0 / scale_h if scale_h >= 1.0 else 1.0,
                 MAX_TAPS=taps_h,
                 IS_UINT8=is_uint8,
-                IS_FP64=is_fp64,
                 PRECOMPUTED=precompute_weights,
                 BLOCK_SIZE=block_size,
             )
@@ -701,12 +726,11 @@ def _make_lanczos_weights(
     support: float,
     taps: int,
     device: torch.device,
-    is_fp64: bool,
 ):
     weights = torch.empty(
         (output_size, taps),
         device=device,
-        dtype=torch.float64 if is_fp64 else torch.float32,
+        dtype=torch.float32,
     )
     index_mins = torch.empty(output_size, device=device, dtype=torch.int64)
     index_sizes = torch.empty(output_size, device=device, dtype=torch.int64)
@@ -722,7 +746,6 @@ def _make_lanczos_weights(
         INVSCALE=1.0 / scale if scale >= 1.0 else 1.0,
         MAX_TAPS=taps,
         TAPS_BLOCK=triton.next_power_of_2(taps),
-        IS_FP64=is_fp64,
         BLOCK_SIZE=block_size,
     )
     return weights, index_mins, index_sizes
@@ -820,6 +843,10 @@ def _lanczos_contiguous(
     output = padded.view(n, c, m_h, bn)
     if m_h == output_h and bn == output_w:
         return output
+    # Layout-only crop.  The in-tree contiguous() copies through the gems
+    # strided copy kernel, which is two orders of magnitude slower than the
+    # native strided copy for this narrowed tile (same trade-off as
+    # _native_contiguous in the kunlunxin softmax override).
     return output[:, :, :output_h, :output_w].contiguous()
 
 
@@ -839,14 +866,14 @@ def _upsample_lanczos2d_aa(
         )
     else:
         output = _lanczos_contiguous(
-            input.contiguous(),
+            contiguous(input),
             output_size,
             align_corners,
             scales_h,
             scales_w,
         )
-    if channels_last:
-        output = output.contiguous(memory_format=torch.channels_last)
+    if channels_last and not output.is_contiguous(memory_format=torch.channels_last):
+        output = clone(output, memory_format=torch.channels_last)
     return output
 
 
