@@ -100,3 +100,22 @@ def test_generic_kthvalue_value_matches_index_bits(dtype, transpose):
             )
             expected = gathered if keepdim else gathered.squeeze(dim)
             utils.gems_assert_equal(values.view(bits), expected)
+
+
+@pytest.mark.kthvalue
+def test_generic_kthvalue_long_row_signed_zero_witness():
+    from flag_gems.ops.kthvalue import kthvalue
+
+    n = 65536
+    generator = torch.Generator().manual_seed(234)
+    data = torch.randint(-7, 8, (2, n), generator=generator).to(torch.float16)
+    data[:, ::19] = float("nan")
+    data[:, 1::19] = -0.0
+    data[:, 2::19] = float("-inf")
+    data[:, 3::19] = float("inf")
+    values, indices = kthvalue(data.to(flag_gems.device), n // 2, keepdim=True)
+    assert bool(((indices >= 0) & (indices < n)).all())
+    utils.gems_assert_equal(values.cpu(), torch.zeros((2, 1), dtype=data.dtype))
+    utils.gems_assert_equal(
+        values.view(torch.int16).cpu(), data.view(torch.int16).gather(1, indices.cpu())
+    )
