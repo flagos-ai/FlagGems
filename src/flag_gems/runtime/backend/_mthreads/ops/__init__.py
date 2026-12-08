@@ -229,8 +229,6 @@ from .layernorm import layer_norm_backward
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
-from .lift_fresh import lift_fresh
-from .lift_out import lift_out
 from .linalg_cholesky import linalg_cholesky
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv_ex import linalg_inv_ex
@@ -249,6 +247,7 @@ from .log_softmax import (
     log_softmax_out,
 )
 from .logdet import logdet
+from .lstm import lstm
 from .max import max, max_dim
 from .max_pool2d_with_indices_backward import max_pool2d_with_indices_backward
 from .median import median, median_dim, median_dim_values, median_out
@@ -291,6 +290,7 @@ from .repeat_interleave import (
     repeat_interleave_tensor,
 )
 from .replication_pad2d import replication_pad2d
+from .replication_pad2d_out import replication_pad2d_out
 from .replication_pad3d_backward import replication_pad3d_backward
 from .resolve_conj import resolve_conj
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
@@ -575,8 +575,6 @@ __all__ = [
     "lcm_",
     "ldexp_",
     "ldl_factor_ex",
-    "lift_fresh",
-    "lift_out",
     "linalg_cholesky",
     "linalg_householder_product",
     "linalg_inv_ex",
@@ -594,6 +592,7 @@ __all__ = [
     "log_softmax_backward_out",
     "log_softmax_out",
     "logdet",
+    "lstm",
     "max",
     "max_dim",
     "max_pool2d_with_indices_backward",
@@ -646,6 +645,7 @@ __all__ = [
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
     "replication_pad2d",
+    "replication_pad2d_out",
     "replication_pad3d_backward",
     "resolve_conj",
     "rms_norm_w8a16_fp8",
@@ -725,9 +725,7 @@ if get_device_capability(current_device())[0] >= 3:
             "_upsample_bilinear2d_aa",
             "ldl_factor_ex",
             "_thnn_fused_lstm_cell_backward_impl",
-            "lift_out",
             "lcm_",
-            "lift_fresh",
             "addmv_",
             "ormqr",
             "cholesky_inverse",
@@ -764,8 +762,6 @@ if get_device_capability(current_device())[0] >= 3:
             "kthvalue",
             "lcm",
             "lcm_",
-            "lift_fresh",
-            "lift_out",
             "ldl_factor_ex",
             "log2_",
             "mvlgamma",

@@ -98,6 +98,20 @@ def _flat(t):
     return t if t.is_contiguous() else t.contiguous()
 
 
+def _coalesce_for_backward(t, full, sdim):
+    """Coalesce like triton_coalesce but skip the histogram pass when the entries
+    are already in strict row-major key order (their coalesced form)."""
+    if t.is_coalesced():
+        return t._indices().contiguous(), t._values().contiguous(), t._nnz()
+    nnz = t._nnz()
+    if nnz <= 1:
+        return _flat(t._indices()), _flat(t._values()), nnz
+    _, bad = _keys_counted(t._indices(), nnz, full, sdim)
+    if int(bad.item()) == 0:
+        return _flat(t._indices()), _flat(t._values()), nnz
+    return triton_coalesce(t)
+
+
 # ---------------------------------------------------------------------------
 # Kernels
 # ---------------------------------------------------------------------------
@@ -109,13 +123,21 @@ def _row_key_kernel(
     out_ptr,
     nnz,
     strides_ptr,
+    bad_ptr,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
+    COUNT_BAD: tl.constexpr,
 ):
-    """out[n] = sum_r idx[r, n] * s_r, i.e. torch's get_offsets."""
+    """out[n] = sum_r idx[r, n] * s_r, i.e. torch's get_offsets.
+
+    With ``COUNT_BAD`` the number of positions whose key is not strictly larger
+    than its predecessor is accumulated, so a caller can tell whether the raw
+    support is already in coalesced key order.
+    """
     # Grid-stride over the tiles: one program per 1024-element block overflows
     # grid.x (65535) once nnz passes ~67M, which the benchmark core shapes hit.
     nprog = tl.num_programs(0)
+    acc = 0
     for tile in tl.range(tl.program_id(0), tl.cdiv(nnz, BLOCK), nprog):
         n = tile * BLOCK + tl.arange(0, BLOCK)
         m = n < nnz
@@ -124,6 +146,16 @@ def _row_key_kernel(
             s_r = tl.load(strides_ptr + r)
             off += tl.load(idx_ptr + r * nnz + n, mask=m, other=0).to(tl.int64) * s_r
         tl.store(out_ptr + n, off, mask=m)
+        if COUNT_BAD:
+            pm = m & (n > 0)
+            poff = tl.zeros([BLOCK], dtype=tl.int64)
+            for r in tl.static_range(RANK):
+                s_r = tl.load(strides_ptr + r)
+                pc = tl.load(idx_ptr + r * nnz + (n - 1), mask=pm, other=0)
+                poff += pc.to(tl.int64) * s_r
+            acc += tl.sum(((off <= poff) & pm).to(tl.int32), axis=0)
+    if COUNT_BAD:
+        tl.atomic_add(bad_ptr, acc)
 
 
 @triton.jit
@@ -400,23 +432,34 @@ def _plain_strides(shape, sdim):
     return strides
 
 
-def _keys(idx, nnz, strides, rank):
+def _row_keys(idx, nnz, strides, rank, count_bad):
     out = torch.empty(nnz, dtype=torch.int64, device=idx.device)
+    bad = torch.zeros(1, dtype=torch.int32, device=idx.device)
     if rank == 0:
         out.zero_()
-        return out
+        return out, bad
     if nnz == 0:
-        return out
+        return out, bad
     s_t = torch.tensor(list(strides), dtype=torch.int64, device=idx.device)
     _row_key_kernel[(min(triton.cdiv(nnz, 1024), _MAX_GRID),)](
         _flat(idx),
         out,
         nnz,
         s_t,
+        bad,
         RANK=len(strides),
         BLOCK=1024,
+        COUNT_BAD=count_bad,
     )
-    return out
+    return out, bad
+
+
+def _keys(idx, nnz, strides, rank):
+    return _row_keys(idx, nnz, strides, rank, 0)[0]
+
+
+def _keys_counted(idx, nnz, strides, rank):
+    return _row_keys(idx, nnz, strides, rank, 1)
 
 
 def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None):
@@ -444,65 +487,51 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
     if dtypes[0] not in (torch.float32, torch.float64):
         raise _unsupported_dtype_error(dtypes[0])
 
-    g_idx, g_vals, g_nnz_c = triton_coalesce(grad_output)
-    y_idx, y_vals, y_nnz_c = triton_coalesce(output)
-    g = torch.sparse_coo_tensor(
-        g_idx,
-        g_vals,
-        grad_output.size(),
-        dtype=grad_output.dtype,
-        device=grad_output.device,
-        is_coalesced=True,
-    )
-    y = torch.sparse_coo_tensor(
-        y_idx,
-        y_vals,
-        output.size(),
-        dtype=output.dtype,
-        device=output.device,
-        is_coalesced=True,
-    )
-    if g.sparse_dim() != y.sparse_dim():
+    if grad_output.sparse_dim() != output.sparse_dim():
         raise RuntimeError("grad and output sparse dimensions must be equal")
+    sdim = output.sparse_dim()
+    shape = [int(s) for s in output.shape]
+    full = _plain_strides(shape, sdim)
+    g_idx, g_vals, g_nnz_c = _coalesce_for_backward(grad_output, full, sdim)
+    y_idx, y_vals, y_nnz_c = _coalesce_for_backward(output, full, sdim)
 
-    sdim = y.sparse_dim()
-    shape = [int(s) for s in y.shape]
     tail = tuple(shape[sdim:])
     cnumel = 1
     for s in tail:
         cnumel *= s
 
-    o_vals = torch.empty((y._nnz(),) + tail, dtype=y.dtype, device=y.device)
+    g_nnz = g_nnz_c
+    y_nnz = y_nnz_c
+    o_vals = torch.empty((y_nnz,) + tail, dtype=output.dtype, device=output.device)
     res = torch.sparse_coo_tensor(
-        y._indices().detach().clone(),
+        y_idx.detach().clone(),
         o_vals,
-        y.shape,
-        dtype=y.dtype,
-        device=y.device,
+        output.size(),
+        dtype=output.dtype,
+        device=output.device,
         is_coalesced=True,
     )
-    if y._nnz() > 0:
-        y_idx = _flat(y._indices())
-        g_idx = _flat(g._indices())
-        g_nnz = g._nnz()
-        y_nnz = y._nnz()
+    if y_nnz > 0:
+        y_idx = _flat(y_idx)
+        g_idx = _flat(g_idx)
         # The join is a binary search over the sorted grad keys, so identical
         # supports need no special case.
         match = False
         steps = max(1, min(62, (max(g_nnz, y_nnz, 2) - 1).bit_length() + 1))
-        g_vals = _flat(g._values())
-        y_vals = _flat(y._values())
+        g_vals = _flat(g_vals)
+        y_vals = _flat(y_vals)
         bc = max(min(_BLOCK_C, triton.next_power_of_2(max(cnumel, 1))), 1)
         bn = _pick_block_n(bc)
         dim_raw = int(dim)
 
         if dim_raw < sdim:
-            full = _plain_strides(shape, sdim)
             key, npools = _pool_key(shape, sdim, dim_raw)
-            s_ptr = torch.zeros(max(npools, 1) * cnumel, dtype=y.dtype, device=y.device)
-            g_key = torch.empty(max(g_nnz, 1), dtype=torch.int64, device=y.device)
-            f_t = torch.tensor(list(full), dtype=torch.int64, device=y.device)
-            k_t = torch.tensor(list(key), dtype=torch.int64, device=y.device)
+            s_ptr = torch.zeros(
+                max(npools, 1) * cnumel, dtype=output.dtype, device=output.device
+            )
+            g_key = torch.empty(max(g_nnz, 1), dtype=torch.int64, device=output.device)
+            f_t = torch.tensor(list(full), dtype=torch.int64, device=output.device)
+            k_t = torch.tensor(list(key), dtype=torch.int64, device=output.device)
             if g_nnz > 0:
                 _sparse_reduce_kernel[(min(triton.cdiv(g_nnz, bn), _MAX_GRID),)](
                     g_vals,
@@ -540,8 +569,7 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
                 BLOCK_C=bc,
             )
         else:
-            full = _plain_strides(shape, sdim)
-            f_t = torch.tensor(list(full), dtype=torch.int64, device=y.device)
+            f_t = torch.tensor(list(full), dtype=torch.int64, device=output.device)
             g_key = _keys(g_idx, g_nnz, full, sdim)
             dd = min(max(dim_raw - sdim, 0), max(len(tail) - 1, 0))
             dsize = tail[dd] if tail else 1
@@ -552,7 +580,9 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
             for s in tail[:dd]:
                 outer *= s
             r_ptr = torch.zeros(
-                max(y_nnz, 1) * max(outer, 1), dtype=y.dtype, device=y.device
+                max(y_nnz, 1) * max(outer, 1),
+                dtype=output.dtype,
+                device=output.device,
             )
             _dense_kernel[(min(triton.cdiv(y_nnz, _BLOCK_N), _MAX_GRID),)](
                 g_vals,
@@ -577,6 +607,13 @@ def _sparse_log_softmax_backward_data(grad_output, output, dim, self_, out=None)
 
     if out is not None:
         out.copy_(res)
+        # torch_gcu sparse copy_ resizes indices but not the values storage when the
+        # destination nnz is small or uncoalesced; finish the resize by hand.
+        out_vals = out._values()
+        res_vals = res._values()
+        if tuple(out_vals.shape) != tuple(res_vals.shape):
+            out_vals.resize_(res_vals.shape)
+            out_vals.copy_(res_vals)
         return out
     return res
 
