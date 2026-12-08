@@ -185,7 +185,14 @@ def _load_base_data(path):
 
 
 def _configure_baseline(config, item_path):
-    Config.base_data_path = config.getoption("--base-data")
+    configured = config.getoption("--base-data")
+    if not configured:
+        # The NVIDIA collector writes this repository-level artifact.  Loading
+        # it by convention is what lets non-NVIDIA backends use the measured
+        # NVIDIA row when they have no native torch baseline.
+        default_path = Path(__file__).resolve().parents[1] / "op_perf_baseline.json"
+        configured = str(default_path) if default_path.is_file() else None
+    Config.base_data_path = configured
     Config.base_data = _load_base_data(Config.base_data_path)
 
 
@@ -292,7 +299,8 @@ def pytest_addoption(parser):
         required=False,
         help=(
             "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
-            "Used for the optional 'vs Base' column."
+            "Used for the optional 'vs Base' column; defaults to the repository "
+            "root op_perf_baseline.json when present."
         ),
     )
     parser.addoption(

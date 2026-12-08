@@ -171,7 +171,8 @@ def pwarn(msg, **kwargs):
 def resolve_base_data_path(path):
     """Resolve a baseline path passed by CI to a file pytest can open later."""
     if not path:
-        return None
+        default = ROOT / "op_perf_baseline.json"
+        return str(default) if default.is_file() else None
 
     candidate = Path(path).expanduser()
     if candidate.is_absolute():
@@ -1532,8 +1533,8 @@ def main():
         metavar="FILE",
         help=(
             "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
-            "When provided, benchmarks show an extra 'vs Base' column. "
-            "If omitted, behavior is unchanged."
+            "When omitted, the repository root op_perf_baseline.json is used "
+            "when present. Benchmarks then show an extra 'vs Base' column."
         ),
     )
     parser.add_argument(
