@@ -79,7 +79,7 @@ def multi_margin_loss_kernel(
             other=0.0,
         ).to(acc_dtype)
 
-        loss_sum = tl.zeros((), dtype=acc_dtype)
+        loss_vec = tl.zeros((BLOCK_C,), dtype=acc_dtype)
         for class_start in range(0, C, BLOCK_C):
             classes = class_start + tl.arange(0, BLOCK_C)
             class_mask = classes < C
@@ -93,7 +93,8 @@ def multi_margin_loss_kernel(
             term = tl.where(active, z, 0.0)
             if P == 2:
                 term = term * term
-            loss_sum += tl.sum(term, axis=0)
+            loss_vec += term
+        loss_sum = tl.sum(loss_vec, axis=0)
 
         if HAS_WEIGHT:
             target_weight = tl.load(
@@ -158,7 +159,7 @@ def multi_margin_loss_backward_kernel(
         if REDUCTION == 1:
             scale /= N.to(acc_dtype)
 
-        target_grad = tl.zeros((), dtype=acc_dtype)
+        target_grad_vec = tl.zeros((BLOCK_C,), dtype=acc_dtype)
         for class_start in range(0, C, BLOCK_C):
             classes = class_start + tl.arange(0, BLOCK_C)
             class_mask = classes < C
@@ -173,13 +174,14 @@ def multi_margin_loss_backward_kernel(
                 grad = tl.where(active, scale, 0.0)
             else:
                 grad = tl.where(active, 2.0 * z * scale, 0.0)
-            target_grad -= tl.sum(grad, axis=0)
+            target_grad_vec -= grad
             tl.store(
                 grad_input_ptr + row_offset + classes,
                 grad,
                 mask=class_mask,
             )
 
+        target_grad = tl.sum(target_grad_vec, axis=0)
         tl.store(
             grad_input_ptr + row_offset + safe_target,
             target_grad,
