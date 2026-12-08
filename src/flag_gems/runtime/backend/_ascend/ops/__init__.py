@@ -76,6 +76,7 @@ from .attention import (
 )
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
+from .beam_search_score_ import beam_search_score_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
 from .bitwise_or_scalar_ import bitwise_or_scalar_
@@ -611,6 +612,7 @@ __all__ = [
     "atan2_",
     "baddbmm",
     "batch_norm_backward_elemt",
+    "beam_search_score_",
     "bilinear",
     "binary_cross_entropy_with_logits",
     "bitwise_or_scalar_",
