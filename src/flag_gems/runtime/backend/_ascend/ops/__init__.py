@@ -310,6 +310,7 @@ from .lerp_tensor import lerp_tensor
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
+from .less_scalar_ import less_scalar_
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
@@ -849,6 +850,7 @@ __all__ = [
     "less_",
     "less_equal",
     "less_equal_",
+    "less_scalar_",
     "linalg_cholesky",
     "linalg_cross",
     "linalg_cross_out",
