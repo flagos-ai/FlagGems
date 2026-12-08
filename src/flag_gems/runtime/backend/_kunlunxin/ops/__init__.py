@@ -22,6 +22,8 @@ from ._batch_norm_impl_index import batch_norm_impl_index as _batch_norm_impl_in
 from ._batch_norm_no_update import _batch_norm_no_update
 from ._batch_norm_with_update_functional import _batch_norm_with_update_functional
 from ._cholesky_solve_helper import _cholesky_solve_helper
+from ._compute_linear_combination import _compute_linear_combination
+from ._compute_linear_combination_out import _compute_linear_combination_out
 from ._conj import _conj  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
@@ -320,7 +322,8 @@ from .asin import asin, asin_
 from .asinh_ import asinh_  # noqa: F401
 from .assert_async import _assert_async
 from .atan import atan, atan_
-from .atan2 import atan2, atan2_, atan2_out
+from .atan2 import atan2, atan2_
+from .atan2_out import atan2_out
 from .atanh import atanh, atanh_  # noqa: F401
 from .attention import (  # noqa: F401
     ScaleDotProductAttention,
@@ -384,6 +387,7 @@ from .block_diag import block_diag  # noqa: F401
 from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
+from .cast_Char import cast_Char  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cat import cat, cat_out
@@ -572,6 +576,7 @@ from .fused_experts_impl import (
 from .fused_moving_avg_obs_fake_quant import (  # noqa: F401
     fused_moving_avg_obs_fake_quant,
 )
+from .fw_primal_copy import _fw_primal_copy, _fw_primal_copy_out  # noqa: F401
 from .gather import gather, gather_backward
 from .gcd import gcd, gcd_out
 from .gcd_inplace import gcd_
@@ -660,9 +665,7 @@ from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
 from .less_equal import less_equal, less_equal_scalar
 from .less_equal_ import less_equal_, less_equal_scalar_
 from .lgamma import lgamma, lgamma_
-from .lift_fresh import lift_fresh  # noqa: F401
 from .lift_fresh_copy import lift_fresh_copy
-from .lift_out import lift_out  # noqa: F401
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
@@ -689,6 +692,7 @@ from .linalg_solve_triangular import (
 from .linalg_svd import linalg_svd
 from .linalg_svdvals import linalg_svdvals
 from .linalg_tensorinv import linalg_tensorinv, linalg_tensorinv_out
+from .linalg_vander import linalg_vander
 from .linear import linear
 from .linear_backward import linear_backward
 from .linspace import linspace
@@ -1212,6 +1216,8 @@ __all__ = [
     "_cdist_backward",
     "_cholesky_solve_helper",
     "_chunk_cat",
+    "_compute_linear_combination",
+    "_compute_linear_combination_out",
     "_conj",
     "_conv_depthwise2d",
     "_ctc_loss",
@@ -1513,6 +1519,7 @@ __all__ = [
     "bmm_out",
     "bucketize",
     "cast_Byte",
+    "cast_Char",
     "cast_Float",
     "cast_Long",
     "cat",
@@ -1826,6 +1833,7 @@ __all__ = [
     "linalg_svdvals",
     "linalg_tensorinv",
     "linalg_tensorinv_out",
+    "linalg_vander",
     "linear",
     "linear_backward",
     "linspace",

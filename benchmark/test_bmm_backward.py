@@ -51,7 +51,6 @@ class BackwardBenchmark(base.Benchmark):
             yield (a, b)
 
 
-@pytest.mark.bmm
 @pytest.mark.bmm_backward
 def test_bmm_backward(monkeypatch):
     BackwardBenchmark("bmm", "bmm_backward").run()
