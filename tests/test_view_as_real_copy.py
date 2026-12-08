@@ -20,6 +20,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+pytestmark = utils._SKIP_COMPLEX
+
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 IS_ENFLAME = flag_gems.vendor_name == "enflame"
 
