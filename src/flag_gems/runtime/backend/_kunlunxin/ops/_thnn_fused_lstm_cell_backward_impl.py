@@ -284,7 +284,7 @@ def _thnn_fused_lstm_cell_backward_impl(
         and not fuse_b1
         and bias_width <= _BIAS_PAD
         and not (16 <= batch_size <= 64 and bias_width <= 16)
-        and batch_size >= 16
+        and (batch_size >= 8 or (batch_size >= 4 and bias_width >= 32))
     )
     pad = _BIAS_PAD if use_pad else 0
 
