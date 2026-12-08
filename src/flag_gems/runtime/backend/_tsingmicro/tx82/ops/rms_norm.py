@@ -19,9 +19,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.normalization_helpers import rms_norm_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +72,7 @@ def rms_norm_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
@@ -143,8 +145,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -229,7 +231,7 @@ def rms_norm_backward_fused_kernel(
     """
     cdtype = tl.float32
 
-    row_pid = tl.program_id(0)
+    row_pid = tl.program_id(0).to(tl.int64)
     row_start = row_pid * ROW_BLOCK_SIZE
 
     col_mask = tl.arange(0, BLOCK_SIZE) < N
@@ -315,7 +317,7 @@ def rmsnorm_fwd_kernel_multirow(
     BLOCK_N: tl.constexpr,
     ROWS_PER_PROGRAM: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
 
     # 该 program 负责的行号范围
     row_start = pid * ROWS_PER_PROGRAM
@@ -449,6 +451,11 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
+    if x.numel() == 0:
+        return default_rms_norm(x, normalized_shape, weight, eps)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     logger.debug("GEMS_TSINGMICRO RMS_NORM")
     return RmsNorm.apply(x, normalized_shape, weight, eps)

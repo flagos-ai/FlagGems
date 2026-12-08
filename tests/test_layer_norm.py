@@ -931,3 +931,48 @@ def test_layer_norm_empty_rows():
     assert out.shape == (0, 64)
     assert mean.numel() == rstd.numel() == 0
     assert mean.dtype == rstd.dtype == torch.float32
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize("width", [2, 130, 4097])
+def test_operator_contract_layer_norm_fp64(width):
+    x = ((torch.arange(width, dtype=torch.float64) % 2) + 1e10).reshape(1, width)
+    expected = torch.native_layer_norm(x, (width,), None, None, 1e-5)
+    actual = flag_gems.native_layer_norm(
+        x.to(flag_gems.device), (width,), None, None, 1e-5
+    )
+    for got, ref in zip(actual, expected):
+        assert got.dtype == torch.float64
+        torch.testing.assert_close(got.cpu(), ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize(
+    "shape,norm", [((2, 0), (0,)), ((0, 3), (3,)), ((2, 0, 3), (0, 3))]
+)
+def test_operator_contract_layer_norm_empty_statistics(shape, norm):
+    x = torch.empty(shape)
+    expected = torch.native_layer_norm(x, norm, None, None, 1e-5)
+    actual = flag_gems.native_layer_norm(x.to(flag_gems.device), norm, None, None, 1e-5)
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), ref, equal_nan=True)
+
+
+@pytest.mark.layer_norm_backward
+def test_operator_contract_layer_norm_fp64_backward():
+    x_ref = (torch.randn(2, 17, dtype=torch.float64) + 1e4).requires_grad_()
+    w_ref = torch.randn(17, dtype=torch.float64, requires_grad=True)
+    b_ref = torch.randn(17, dtype=torch.float64, requires_grad=True)
+    g_ref = torch.randn_like(x_ref)
+    expected = torch.autograd.grad(
+        torch.nn.functional.layer_norm(x_ref, (17,), w_ref, b_ref),
+        (x_ref, w_ref, b_ref),
+        g_ref,
+    )
+    x, w, b, g = [t.detach().to(flag_gems.device) for t in (x_ref, w_ref, b_ref, g_ref)]
+    _, mean, rstd = flag_gems.native_layer_norm(x, (17,), w, b, 1e-5)
+    actual = flag_gems.layer_norm_backward(
+        g, x, (17,), mean, rstd, w, b, (True, True, True)
+    )
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), ref, atol=1e-8, rtol=1e-8)
