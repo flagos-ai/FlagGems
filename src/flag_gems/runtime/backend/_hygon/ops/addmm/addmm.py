@@ -293,7 +293,7 @@ def _use_ring_addmm(bias, mat1, mat2, out):
     if max(m * k, k * n, gm * 256 * n) * 2 >= 2**31:
         return False
     arch = getattr(torch.cuda.get_device_properties(mat1.device), "gcnArchName", "")
-    return arch.split(":", 1)[0] == "gfx936"
+    return arch.split(":", 1)[0] in {"gfx936", "gfx938"}
 
 
 def _launch_addmm(bias, mat1, mat2, out, *, beta=1, alpha=1):
