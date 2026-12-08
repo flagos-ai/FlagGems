@@ -34,7 +34,11 @@ import torch
 OP_NAME = "amin_"
 DTYPES = [torch.float16, torch.float32, torch.bfloat16]
 IS_INPLACE = True
-NATIVE_UNAVAILABLE_REASON = "torch.amin is unavailable on this torch build"
+NATIVE_UNAVAILABLE_REASON = (
+    "torch has no in-place amin: aten exposes amin.default and amin.out "
+    "only, and no amin_ at all. The benchmark's reference composes amin "
+    "with copy_, and a stitched baseline is not permitted."
+)
 
 # Shapes mirror the matching benchmark entry; see module docstring.
 _SHAPES = [
@@ -83,15 +87,11 @@ def _resolve(path):
     return obj
 
 
-def _amin_inplace(operand, *dims):
-    """benchmark/test_amin.py's torch_op for amin_, as a named function."""
-    return operand.copy_(torch.amin(operand, *dims, keepdim=True))
-
-
 def native():
-    if _resolve("torch.amin") is None:
-        return None
-    return _amin_inplace
+    # No standard torch interface for this operator; see
+    # NATIVE_UNAVAILABLE_REASON.  Returning None makes the collector
+    # skip it rather than time a composition of other operators.
+    return None
 
 
 def grid():

@@ -32,7 +32,11 @@ import torch
 OP_NAME = "scaled_softmax_backward"
 DTYPES = [torch.float16, torch.bfloat16]
 IS_INPLACE = False
-NATIVE_UNAVAILABLE_REASON = "torch.softmax is unavailable on this torch build"
+NATIVE_UNAVAILABLE_REASON = (
+    "torch has no scaled-softmax backward operator: the benchmark's "
+    "reference composes multiplies, a sum and a subtract, and a stitched "
+    "baseline is not permitted."
+)
 
 # Shapes mirror the matching benchmark entry; see module docstring.
 _SHAPES = [
@@ -84,16 +88,11 @@ def _resolve(path):
     return obj
 
 
-def _scaled_softmax_backward(probabilities, grad_probabilities, scale_factor):
-    """benchmark/test_scaled_softmax.py::_torch_scaled_softmax_backward."""
-    reduced = (grad_probabilities * probabilities).sum(dim=-1, keepdim=True)
-    return (grad_probabilities - reduced) * probabilities * scale_factor
-
-
 def native():
-    if _resolve("torch.softmax") is None:
-        return None
-    return _scaled_softmax_backward
+    # No standard torch interface for this operator; see
+    # NATIVE_UNAVAILABLE_REASON.  Returning None makes the collector
+    # skip it rather than time a composition of other operators.
+    return None
 
 
 def grid():

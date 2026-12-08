@@ -35,7 +35,11 @@ import torch
 OP_NAME = "diagonal_scatter_backward"
 DTYPES = [torch.float16, torch.float32, torch.bfloat16]
 IS_INPLACE = False
-NATIVE_UNAVAILABLE_REASON = "torch.diagonal_scatter is unavailable on this torch build"
+NATIVE_UNAVAILABLE_REASON = (
+    "torch has no diagonal_scatter_backward operator -- it is a composite "
+    "derivative. The benchmark's reference composes diagonal_scatter with "
+    "diagonal, and a stitched baseline is not permitted."
+)
 
 # Shapes mirror the matching benchmark entry; see module docstring.
 _SHAPES = [
@@ -94,18 +98,11 @@ def _diagonal_shape(shape, offset, dim1, dim2):
     return rest + [max(extent, 0)]
 
 
-def _diagonal_scatter_backward(grad_output, src, offset, dim1, dim2):
-    """benchmark/test_diagonal_scatter_backward.py::_diagonal_scatter_backward_ref."""
-    zeros = torch.zeros_like(src)
-    grad_input = torch.diagonal_scatter(grad_output, zeros, offset, dim1, dim2)
-    grad_src = torch.diagonal(grad_output, offset, dim1, dim2).contiguous()
-    return grad_input, grad_src
-
-
 def native():
-    if _resolve("torch.diagonal_scatter") is None:
-        return None
-    return _diagonal_scatter_backward
+    # No standard torch interface for this operator; see
+    # NATIVE_UNAVAILABLE_REASON.  Returning None makes the collector
+    # skip it rather than time a composition of other operators.
+    return None
 
 
 def grid():
