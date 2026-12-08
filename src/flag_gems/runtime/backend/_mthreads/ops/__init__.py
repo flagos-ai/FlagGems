@@ -229,8 +229,6 @@ from .layernorm import layer_norm_backward
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
-from .lift_fresh import lift_fresh
-from .lift_out import lift_out
 from .linalg_cholesky import linalg_cholesky
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv_ex import linalg_inv_ex
@@ -577,8 +575,6 @@ __all__ = [
     "lcm_",
     "ldexp_",
     "ldl_factor_ex",
-    "lift_fresh",
-    "lift_out",
     "linalg_cholesky",
     "linalg_householder_product",
     "linalg_inv_ex",
@@ -729,9 +725,7 @@ if get_device_capability(current_device())[0] >= 3:
             "_upsample_bilinear2d_aa",
             "ldl_factor_ex",
             "_thnn_fused_lstm_cell_backward_impl",
-            "lift_out",
             "lcm_",
-            "lift_fresh",
             "addmv_",
             "ormqr",
             "cholesky_inverse",
@@ -768,8 +762,6 @@ if get_device_capability(current_device())[0] >= 3:
             "kthvalue",
             "lcm",
             "lcm_",
-            "lift_fresh",
-            "lift_out",
             "ldl_factor_ex",
             "log2_",
             "mvlgamma",
