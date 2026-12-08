@@ -211,6 +211,11 @@ Set `"enabled": false` while hardware runners are not yet available in CI; flip 
 `true` once a runner is provisioned. For containerized runners, add a `"container"` block
 following the pattern of existing entries such as `hygon-dtk2604`.
 
+An entry can also hold only container configuration. For example, `nvidia-a100` has
+`"enabled": false` and no `label`, so it is never a `backend-tests` target. The shared
+`python-op-test.yaml` workflow reads its `container` block (`runs_on_default`, `image`,
+`options`) to run the `python-op` job.
+
 ### 4.6 `.github/labeler.yml` — PR label rule
 
 Add a label rule so pull requests touching the new backend directory are automatically
