@@ -50,7 +50,10 @@ Notes carried over from the ATen implementation:
   gradient's shape); it carries no gradient semantics and exists to keep the
   historical ``(Tensor, Tensor)`` signature.
 * The native forward is float32-only, so the gradient chain is float32 in
-  practice, but the kernel is dtype-agnostic elementwise.
+  practice, but the kernel is dtype-agnostic elementwise: fp16/bf16 run the
+  mask math in fp32 and round the {0,1} multiply back (exact), fp32 runs it
+  natively, and fp64 keeps the whole mask computation in fp64 (a fp32
+  round-trip would destroy precision the caller's dtype represents).
 
 Per-channel broadcast follows the FlagGems forward contract: one qparam group
 per leading-dimension row (ch_axis == 0).
@@ -73,16 +76,17 @@ _MAX_GRID_X = 65535
 # BLOCK-sized steps with a bounds check (same shape as
 # fake_quantize_per_channel_affine_cachemask_backward).
 _BLOCK_MIN = 1024
-_BLOCK_MAX = 131072
-_BLOCK_MAX_HUGE = 262144
+# Measured on H20: BLOCK >= 131072 collapses occupancy (grid drops to a few
+# dozen programs) and the same elementwise pass runs ~20x slower than the
+# 1024-4096 range; keep the block small and let the grid grow instead (a
+# 16M-element fp32 tensor saturates at grid 4096 x BLOCK 4096, ~4 TB/s).
+_BLOCK_MAX = 4096
 
 
 def _pick_block(n):
     block = 1 << max(10, (n - 1).bit_length())
     if block > _BLOCK_MAX:
         block = _BLOCK_MAX
-    if (n + block - 1) // block > 256:
-        block = _BLOCK_MAX_HUGE
     while (n + block - 1) // block > _MAX_GRID_X:
         block *= 2
     return block
@@ -102,6 +106,7 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
     quant_max,
     PER_CHANNEL: tl.constexpr,
     FQ: tl.constexpr,
+    IS_FP64: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -109,23 +114,27 @@ def _fused_moving_avg_obs_fq_helper_backward_kernel(
     valid = offsets < n_elements
     grad = tl.load(grad_ptr + offsets, mask=valid, other=0.0)
     if FQ:
-        x = tl.load(self_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
+        # fp64 keeps the mask math in fp64 (the dtype-agnostic contract); the
+        # float32/bfloat16/float16 paths compute in float32, the native
+        # forward's dtype (exactly like the ATen ``mask * grad`` backward).
+        mask_ty = tl.float64 if IS_FP64 else tl.float32
+        x = tl.load(self_ptr + offsets, mask=valid, other=0.0).to(mask_ty)
         if PER_CHANNEL:
             c = offsets // inner
-            sc = tl.load(scale_ptr + c, mask=valid, other=1.0).to(tl.float32)
-            z = tl.load(zp_ptr + c, mask=valid, other=0).to(tl.float32)
+            sc = tl.load(scale_ptr + c, mask=valid, other=1.0).to(mask_ty)
+            z = tl.load(zp_ptr + c, mask=valid, other=0).to(mask_ty)
         else:
-            sc = tl.load(scale_ptr).to(tl.float32)
-            z = tl.load(zp_ptr).to(tl.float32)
+            sc = tl.load(scale_ptr).to(mask_ty)
+            z = tl.load(zp_ptr).to(mask_ty)
         # IEEE round-to-nearest division: the mask boundary can sit on an
         # exact quantization step, where the approximate div.full.f32
         # lowering of '/' would flip elements the ATen reference keeps
         # (same care as the FlagGems forward kernel).
         q = libdevice.rint(libdevice.div_rn(x, sc)) + z
         in_range = (q >= quant_min) & (q <= quant_max)
-        out = grad.to(tl.float32) * in_range.to(tl.float32)
+        out = grad.to(mask_ty) * in_range.to(mask_ty)
     else:
-        out = grad.to(tl.float32)
+        out = grad
     tl.store(
         out_ptr + offsets,
         out.to(out_ptr.dtype.element_ty),
@@ -182,11 +191,11 @@ def fused_moving_avg_obs_fq_helper_backward(
             "point grad/self dtypes"
         )
     fq = int(fake_quant_enabled) != 0
+    is_fp64 = grad.dtype is torch.float64
     grad_c = grad.contiguous()
     self_c = self.contiguous() if fq else grad_c
     out = torch.empty_like(grad_c)
     dummy = torch.ones_like(grad_c)
-    grad_f32 = grad_c
     n = grad_c.numel()
     if n == 0:
         return out, dummy
@@ -221,20 +230,24 @@ def fused_moving_avg_obs_fq_helper_backward(
             raise RuntimeError(
                 "scale and zero_point must be on the same device as grad"
             )
-        if grad_c.dtype is not torch.float32:
-            # The mask math is float32 (the native forward's dtype); the
-            # gradient result is cast back to the caller's dtype, matching
-            # the historical ATen backward's ``mask * grad`` rounding.
+        if grad_c.dtype is torch.float64:
+            # fp64 keeps the whole mask computation in fp64: the historical
+            # ATen backward was a dtype-local ``mask * grad`` multiply, so
+            # rounding the mask lanes through fp32 would lose precision the
+            # caller's dtype can represent.
+            pass
+        elif grad_c.dtype is not torch.float32:
+            # The mask math is float32 (the native forward's dtype); only the
+            # values feeding the mask are lifted to fp32 and the gradient
+            # result is rounded back to the caller's dtype (both exact for a
+            # {0,1} multiply), matching the historical ATen backward.
             self_c = self_c.to(torch.float32)
-            grad_c = grad_c.to(torch.float32)
-            grad_f32 = grad_c
-            out = torch.empty_like(grad_c).to(grad.dtype)
 
     block = _pick_block(n)
     nblocks = (n + block - 1) // block
-    with torch_device_fn.device(grad_f32.device):
+    with torch_device_fn.device(grad_c.device):
         _fused_moving_avg_obs_fq_helper_backward_kernel[(nblocks,)](
-            grad_f32,
+            grad_c,
             self_c,
             scale.contiguous() if fq else scale,
             zero_point.contiguous() if fq else zero_point,
@@ -245,6 +258,7 @@ def fused_moving_avg_obs_fq_helper_backward(
             int(quant_max),
             PER_CHANNEL=per_channel,
             FQ=fq,
+            IS_FP64=is_fp64,
             BLOCK=block,
         )
     return out, dummy
