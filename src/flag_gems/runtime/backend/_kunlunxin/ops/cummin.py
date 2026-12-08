@@ -387,9 +387,10 @@ def scan_part_min_abc_loop_kernel(
     for l_idx in tl.range(loop_num):
         b_idx = l_idx * BLOCK_SIZE + t_idx
         mask = b_idx < B
-        offset = ac_offset + b_idx * C
 
-        inp_vals = tl.load(inp + offset, mask=mask, other=max_value)
+        safe_offset = ac_offset + tl.minimum(b_idx, B - 1) * C
+        inp_vals = tl.load(inp + safe_offset)
+        inp_vals = tl.where(mask, inp_vals, max_value)
         if tl.constexpr(compute_dtype != inp.type.element_ty):
             vals = inp_vals.to(compute_dtype)
         else:
@@ -415,8 +416,8 @@ def scan_part_min_abc_loop_kernel(
         prev_min_val = tl.sum(tl.where(last_mask, final_vals, 0), axis=0)
         prev_min_val_idx = tl.sum(tl.where(last_mask, final_indices, 0), axis=0)
 
-        tl.store(out + offset, final_vals.to(out.type.element_ty), mask=mask)
-        tl.store(out_indices + offset, final_indices, mask=mask)
+        tl.store(out + safe_offset, final_vals.to(out.type.element_ty))
+        tl.store(out_indices + safe_offset, final_indices)
 
 
 def scan_then_fan_loop(inp, out, out_indices, A, B, C, dtype):
