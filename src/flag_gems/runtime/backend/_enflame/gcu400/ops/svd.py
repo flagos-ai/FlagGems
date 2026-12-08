@@ -242,8 +242,7 @@ def _can_use_singular_values_only(input, some=True, compute_uv=False):
     return (
         _is_float32_gcu_matrix(input)
         and not compute_uv
-        and k <= 512
-        and max(m, n) <= 1024
+        and ((k <= 512 and max(m, n) <= 1024) or _can_use_gram_svals(input))
     )
 
 
@@ -2419,16 +2418,21 @@ def _blocked_jacobi_rank_kernel(
     RANKS,
     S,
     K,
+    SQRT: tl.constexpr,
 ):
     # 1-D grid (batch*K) decoding to avoid exceeding grid.y when K>255 (K is a runtime parameter).
     pid = tl.program_id(0)
     batch = pid // K
     col = pid % K
     s_col = tl.load(S_WORK + batch * K + col)
+    if SQRT:
+        s_col = tl.sqrt(s_col)
     rank = tl.full((), 0, dtype=tl.int32)
     other = 0
     while other < K:
         s_other = tl.load(S_WORK + batch * K + other)
+        if SQRT:
+            s_other = tl.sqrt(s_other)
         rank += ((s_other > s_col) | ((s_other == s_col) & (other < col))).to(tl.int32)
         other += 1
     tl.store(RANKS + batch * K + col, rank)
@@ -2751,6 +2755,7 @@ def _projected_jacobi_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         _blocked_jacobi_store_projected_kernel[
@@ -2868,6 +2873,7 @@ def _blocked_jacobi_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         if m >= n:
@@ -2973,6 +2979,7 @@ def _blocked_jacobi_square_project_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         _blocked_jacobi_store_projected_kernel[(batch, k, triton.cdiv(m, block_r))](
@@ -3073,6 +3080,7 @@ def _hier_block_jacobi_square_project_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         _blocked_jacobi_store_projected_kernel[(batch, k, triton.cdiv(m, block_r))](
@@ -3287,12 +3295,128 @@ def _blocked_jacobi_singular_values(input):
                 ws["ranks"],
                 ws["s"],
                 k,
+                SQRT=False,
                 num_warps=1,
             )
 
     s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
     _svals_graph_run(
         ("blocked_svals", batch, m, n, input.dtype, sweeps, chunk),
+        input.device,
+        make_workspace,
+        copy_in,
+        run,
+        lambda ws: s.copy_(ws["s"]),
+    )
+    return s.reshape(*input.shape[:-2], k)
+
+
+_GRAM_SVALS_MIN_K = 512
+_GRAM_SVALS_MAX_K = 1024
+_GRAM_SVALS_MIN_ASPECT = 8
+_GRAM_SVALS_SWEEPS = 8
+_GRAM_SVALS_CHUNK = 8
+_GRAM_SVALS_PAIR_WARPS = 4
+_GRAM_SVALS_AUX_WARPS = 4
+_GRAM_SVALS_MAX_WORKSPACE_BYTES = 256 * 1024 * 1024
+
+
+def _can_use_gram_svals(input):
+    if not _is_float32_gcu_matrix(input):
+        return False
+    batch, m, n = _svd_shape(input)
+    k = min(m, n)
+    rows = max(m, n)
+    if not _GRAM_SVALS_MIN_K <= k <= _GRAM_SVALS_MAX_K:
+        return False
+    if rows < _GRAM_SVALS_MIN_ASPECT * k:
+        return False
+    return batch * k * k * 4 <= _GRAM_SVALS_MAX_WORKSPACE_BYTES
+
+
+def _gram_jacobi_singular_values(input):
+    # K x K Gram path: build plus Jacobi sweep the K axis, not the full ROWS axis, and the
+    # PSD Gram column norms are its eigenvalues, so sigma = sqrt(eigenvalue).
+    batch, m, n = _svd_shape(input)
+    k = min(m, n)
+    rows = max(m, n)
+    tall = m >= n
+    a = input.contiguous().reshape(batch, m, n)
+    block_r = triton.next_power_of_2(k)
+    round_size = k if k % 2 == 0 else k + 1
+    half_round = round_size // 2
+    chunk = _GRAM_SVALS_CHUNK
+    n_chunks = (half_round + chunk - 1) // chunk
+    sweeps = _GRAM_SVALS_SWEEPS
+
+    def make_workspace():
+        return {
+            "gram": torch.empty(
+                (batch, k, k), dtype=torch.float32, device=input.device
+            ),
+            "aw": torch.empty((batch, k, k), dtype=torch.float32, device=input.device),
+            "sw": torch.empty((batch, k), dtype=torch.float32, device=input.device),
+            "ranks": torch.empty((batch, k), dtype=torch.int32, device=input.device),
+            "s": torch.empty((batch, k), dtype=input.dtype, device=input.device),
+        }
+
+    def copy_in(ws):
+        with torch_device_fn.device(input.device):
+            _gram_build_tiled_kernel[(triton.cdiv(k, 64), triton.cdiv(k, 64), batch)](
+                a,
+                ws["gram"],
+                M=m,
+                N=n,
+                K=k,
+                ROWS=rows,
+                TALL=tall,
+                BLOCK_I=64,
+                BLOCK_J=64,
+                BLOCK_R=256,
+                num_warps=4,
+            )
+
+    def run(ws):
+        with torch_device_fn.device(input.device):
+            _cyclic_jacobi_init_a_kernel[(batch * k,)](
+                ws["gram"],
+                ws["aw"],
+                M=k,
+                N=k,
+                K=k,
+                ROWS=k,
+                TALL=True,
+                BLOCK_R=block_r,
+                num_warps=_GRAM_SVALS_AUX_WARPS,
+            )
+            for _ in range(sweeps):
+                for step in range(round_size - 1):
+                    _blocked_jacobi_pair_svals_kernel[(batch * n_chunks,)](
+                        ws["aw"],
+                        step,
+                        K=k,
+                        ROUND=round_size,
+                        ROWS=k,
+                        BLOCK_R=block_r,
+                        CHUNK=chunk,
+                        N_CHUNKS=n_chunks,
+                        num_warps=_GRAM_SVALS_PAIR_WARPS,
+                    )
+            _cyclic_jacobi_norm_kernel[(batch * k,)](
+                ws["aw"],
+                ws["sw"],
+                K=k,
+                ROWS=k,
+                BLOCK_R=block_r,
+                num_warps=_GRAM_SVALS_AUX_WARPS,
+            )
+            _blocked_jacobi_rank_kernel[(batch * k,)](
+                ws["sw"], ws["ranks"], ws["s"], k, SQRT=True, num_warps=1
+            )
+
+    s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
+    _svals_graph_run(
+        ("gram_svals", batch, m, n, input.dtype, sweeps, chunk),
         input.device,
         make_workspace,
         copy_in,
@@ -3576,7 +3700,7 @@ def _fused_jacobi_singular_values(input):
             STEPS=round_size - 1,
             num_warps=num_warps,
         )
-        _blocked_jacobi_rank_kernel[(batch * k,)](s_work, ranks, s_view, k)
+        _blocked_jacobi_rank_kernel[(batch * k,)](s_work, ranks, s_view, k, SQRT=False)
     return s.reshape(*input.shape[:-2], k)
 
 
@@ -4174,6 +4298,8 @@ def _singular_values_only(input):
         # Beyond this K the single program's serial loop stops scaling and the
         # blocked path wins (128x128: 6.1 ms vs 17.0 ms).
         return _fused_jacobi_singular_values(input)
+    if _can_use_gram_svals(input):
+        return _gram_jacobi_singular_values(input)
     if 4 < k <= 512 and largest <= 1024:
         # Chunked pairs (many pairs per program, small grid) plus a cached graph
         # replay: measured 256x256 60.3 -> 14.6 ms, 512x512 295.8 -> 61.7 ms

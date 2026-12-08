@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .linalg_eigvalsh import _eigvalsh_hql_kernel
+
 logger = logging.getLogger(__name__)
 
 
@@ -283,7 +285,7 @@ def _jacobi_eigenvalues_kernel(
 
                     # Skip if already zero (use tighter threshold for better convergence)
                     abs_apq = tl.abs(apq)
-                    do_rot = abs_apq > 1e-15
+                    do_rot = abs_apq > 1e-15 + 1e-7 * tl.sqrt(tl.abs(app * aqq))
                     # Column loads are unconditional and in-bounds (padded
                     # buffer): issuing them before the branch lets their
                     # latency overlap with the scalar rotation math.
@@ -638,70 +640,67 @@ def _triton_inverse(A_flat, batch_size, n):
 
 
 def _compute_svd_cond(A, batch_size, m, n, p_mode):
-    """Compute condition number via SVD (Jacobi eigenvalue decomposition).
-    p_mode: 0=p2, 1=p-2, 2=nuc
+    """Compute condition number via SVD (eigenvalues of A^T A).
+
+    Uses the Householder-tridiagonalization + implicit-QL eigensolver from
+    linalg_eigvalsh: O(n^3) work instead of the cyclic-Jacobi kernel's
+    O(n^2 * sweeps) serial rotations, which dominated at n >= 8. The Gram
+    matrix is built row-major and handed to the HQL kernel (its own triangle
+    reconstruction removes the column-major/mirror-store bookkeeping).
+    p_mode: 0=p2, 1=p-2
     """
     device = A.device
 
     # A is contiguous on entry (see linalg_cond); the reshape below is a view.
     A_flat = A.reshape(batch_size, m, n)
 
-    # Compute Gram matrix G = A^T A (shape: batch x n x n)
-    # or if m < n, use A A^T (shape: batch x m x m).
-    # G is stored column-major (Gt row-major with G = Gt^T): the Jacobi
-    # kernel reads/writes whole columns of G, which become contiguous rows
-    # of Gt. The gram kernels only need swapped strides, no data movement.
     if m >= n:
         gram_n = n
-        # G = A^T A: contraction over the m rows of A.
         ctr = m
         stride_ctr = A_flat.stride(1)
         stride_idx = A_flat.stride(2)
     else:
         gram_n = m
-        # G = A A^T: gram of A^T — swap the stride roles so the kernel loads
-        # X[k, i] = A[i, k]; no host-side transposed copy is needed.
         ctr = n
         stride_ctr = A_flat.stride(2)
         stride_idx = A_flat.stride(1)
     stride_ab = A_flat.stride(0)
 
     BLOCK_N_J = max(2, triton.next_power_of_2(gram_n))
-    max_iter = max(100, gram_n * 15)
 
-    if gram_n <= 32:
-        # Small matrices: one fused kernel for the whole pipeline
-        # (gram + Jacobi + cond), a single launch. G is padded to
-        # BLOCK_N_J x BLOCK_N_J (see kernel docstring).
+    if gram_n <= 4:
+        # Tiny matrices: the single fused launch beats the three-kernel
+        # gram->eigvalsh->cond pipeline, whose launch overhead dominates here.
         Gt = torch.empty(
             batch_size, BLOCK_N_J, BLOCK_N_J, dtype=torch.float32, device=device
         )
-        G = Gt.transpose(1, 2)
+        G_col = Gt.transpose(1, 2)
         out = torch.empty(batch_size, dtype=torch.float32, device=device)
         _cond_fused_kernel[(batch_size,)](
             A_flat,
-            G,
+            G_col,
             out,
             ctr,
             stride_ab,
             stride_ctr,
             stride_idx,
-            G.stride(0),
-            G.stride(1),
-            G.stride(2),
+            G_col.stride(0),
+            G_col.stride(1),
+            G_col.stride(2),
             out.stride(0),
             GN=gram_n,
             BLOCK_N=BLOCK_N_J,
-            MAX_ITER=max_iter,
+            MAX_ITER=max(100, gram_n * 15),
             p_mode=p_mode,
             num_warps=1,
         )
         return out
 
-    Gt = torch.empty(
+    # Row-major, padded so the tiled gram writes stay in bounds; the HQL
+    # kernel reads only the leading gram_n block and rebuilds from UPLO="L".
+    G = torch.empty(
         batch_size, BLOCK_N_J, BLOCK_N_J, dtype=torch.float32, device=device
     )
-    G = Gt.transpose(1, 2)
     BLOCK_N_G = min(64, BLOCK_N_J)
     grid = (
         batch_size,
@@ -722,30 +721,20 @@ def _compute_svd_cond(A, batch_size, m, n, p_mode):
         BLOCK_N=BLOCK_N_G,
     )
 
-    # Jacobi eigenvalue decomposition
-    # More iterations needed for convergence on larger/ill-conditioned matrices
     eigvals = torch.empty(batch_size, gram_n, dtype=torch.float32, device=device)
-    # GCU backend miscompiles this kernel with num_warps > 1 (silently wrong
-    # eigenvalues, see compiler problem record). Re-measured 2026-11-13: the
-    # corruption starts at BLOCK_N = 8 with any nw >= 2 (3-11% eigval error) and
-    # is intermittent even at BLOCK_N = 4 (the fused kernel hit a 44% cond error
-    # at GN = 3); only num_warps = 1 is correct at every width (2..128) and
-    # seed, so pin it unconditionally instead of gating by vector width.
-    _jacobi_eigenvalues_kernel[(batch_size,)](
+    _eigvalsh_hql_kernel[(batch_size,)](
         G,
         eigvals,
         G.stride(0),
         G.stride(1),
         G.stride(2),
         eigvals.stride(0),
-        eigvals.stride(1),
-        N=gram_n,
-        BLOCK_N=BLOCK_N_J,
-        MAX_ITER=max_iter,
+        NP=gram_n,
+        N=BLOCK_N_J,
+        UPLO_L=True,
         num_warps=1,
     )
 
-    # Compute condition number from eigenvalues
     out = torch.empty(batch_size, dtype=torch.float32, device=device)
     _cond_from_eigvals_kernel[(batch_size,)](
         eigvals,

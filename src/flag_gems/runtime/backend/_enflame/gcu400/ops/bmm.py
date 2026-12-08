@@ -118,7 +118,7 @@ def _fit_num_stages_with_acc(
 # pipeline stages in the DSM pool (384KiB per stage for 128x256x512 + the 128KiB
 # fp32 accumulator = 896KiB of the 917504B budget).
 _16BIT_TILE_LADDER = (
-    (128, 256, 512, 2),
+    (256, 128, 512, 2),
     (128, 256, 256, 2),
     (128, 128, 128, 2),
     (64, 64, 32, 4),
@@ -135,8 +135,8 @@ def _select_16bit_tiles(Batch, M, N, K):
         block_m = _clamp_tile(M, block_m)
         block_n = _clamp_tile(N, block_n)
         block_k = _clamp_tile(K, block_k, floor=16)
-        # GCU400 miscompiles asymmetric tiles with BLOCK_K >= 128; square or BLOCK_K <= 64 tiles are exact.
-        if block_m != block_n:
+        # GCU400 miscompiles asymmetric tiles with BLOCK_K in [128, 512); a 512-deep K block is exact.
+        if block_m != block_n and block_k < 512:
             block_k = min(block_k, 64)
         selected = (block_m, block_n, block_k, num_warps)
         programs = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
@@ -388,7 +388,7 @@ def _run_bmm_kernel(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        GROUP_M=8,
+        GROUP_M=4,
         EVEN=even,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -428,7 +428,7 @@ def _run_bmm_kernel(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
-            GROUP_M=8,
+            GROUP_M=4,
             EVEN=even,
             num_warps=num_warps,
             num_stages=num_stages,
