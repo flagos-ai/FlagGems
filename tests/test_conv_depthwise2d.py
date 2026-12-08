@@ -19,7 +19,10 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+# aten::_conv_depthwise2d is registered only on CUDA/Meta and similar backends;
+# neither kunlunxin nor enflame provides a reference implementation, so both use the
+# equivalent CPU F.conv2d(groups=C_in) to build the reference result.
+NEEDS_CPU_CONV_REF = flag_gems.vendor_name in ("kunlunxin", "enflame")
 
 SHAPE_DEPTHWISE = [
     ((32, 4, 8, 8), (32, 1, 2, 2), (2, 2)),
@@ -37,7 +40,34 @@ SHAPE_DEPTHWISE = [
 ]
 
 
+def _reference_tensor(value):
+    # Transfer actual target values before promoting: Enflame has no FP64
+    # storage, so a target-side double cast cannot provide this oracle.
+    if flag_gems.vendor_name == "enflame":
+        return value.to("cpu", dtype=torch.float64)
+    return utils.to_reference(value, True)
+
+
+def _reference_depthwise2d(inp, weight, kernel_size, bias, stride, padding, dilation):
+    if inp.device.type == "cpu" or flag_gems.vendor_name in ("enflame", "mthreads"):
+        if tuple(weight.shape[-2:]) != tuple(kernel_size):
+            raise RuntimeError("kernel_size must match the weight's spatial dimensions")
+        return torch.nn.functional.conv2d(
+            inp.to("cpu"),
+            weight.to("cpu"),
+            None if bias is None else bias.to("cpu"),
+            stride,
+            padding,
+            dilation,
+            groups=inp.shape[1],
+        )
+    return torch.ops.aten._conv_depthwise2d(
+        inp, weight, kernel_size, bias, stride, padding, dilation
+    )
+
+
 @pytest.mark.conv_depthwise2d
+@pytest.mark.underscore_conv_depthwise2d
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -50,20 +80,21 @@ SHAPE_DEPTHWISE = [
 def test_conv_depthwise2d(
     shape_input, shape_weight, kernel, stride, padding, dilation, dtype, bias
 ):
+    torch.manual_seed(0)
     inp = torch.randn(shape_input, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, False)
+    ref_inp = _reference_tensor(inp)
     torch.backends.cudnn.allow_tf32 = False
     weight = torch.randn(shape_weight, dtype=dtype, device=flag_gems.device)
-    ref_weight = utils.to_reference(weight, False)
+    ref_weight = _reference_tensor(weight)
 
     if bias:
         bias_tensor = torch.randn(shape_weight[0], dtype=dtype, device=flag_gems.device)
-        ref_bias = utils.to_reference(bias_tensor, False)
+        ref_bias = _reference_tensor(bias_tensor)
     else:
         bias_tensor = None
         ref_bias = None
 
-    if IS_KUNLUNXIN:
+    if NEEDS_CPU_CONV_REF:
         ref_out = torch.nn.functional.conv2d(
             ref_inp.float(),
             ref_weight.float(),
@@ -74,7 +105,7 @@ def test_conv_depthwise2d(
             groups=ref_inp.shape[1],
         ).to(dtype)
     else:
-        ref_out = torch.ops.aten._conv_depthwise2d(
+        ref_out = _reference_depthwise2d(
             ref_inp,
             ref_weight,
             kernel,
@@ -84,7 +115,12 @@ def test_conv_depthwise2d(
             dilation,
         )
 
+    expected_device = inp.device
     res_out = flag_gems._conv_depthwise2d(
         inp, weight, kernel, bias_tensor, stride, padding, dilation
     )
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    assert res_out.device == expected_device
+    assert res_out.dtype == dtype
+    assert res_out.shape == ref_out.shape
+    comparison = res_out.cpu() if ref_out.device.type == "cpu" else res_out
+    utils.gems_assert_close(comparison, ref_out, dtype)
