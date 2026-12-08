@@ -302,7 +302,7 @@ def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dty
 
 @pytest.mark.std_mean_names_dim
 @pytest.mark.skipif(
-    not _has_std_mean_overload("names_dim"),
+    not _has_std_mean_overload("names_dim") and not _ENFLAME_NAMED_API_MISSING,
     reason=_missing_schema_reason("names_dim"),
 )
 @pytest.mark.parametrize(
@@ -314,12 +314,17 @@ def test_std_mean_correction(shape, dim, correction, keepdim, noncontiguous, dty
 )
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES)
 def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
-    if _ENFLAME_NAMED_API_MISSING:
-        pytest.skip(
-            "enflame: this torch build removes the named-tensor API "
-            "(Tensor.names/rename/refine_names), so named cases cannot run"
-        )
     inp = _make_input((5, 7, 11), dtype)
+    if _ENFLAME_NAMED_API_MISSING:
+        # No Dimname API on this build: pass the dimension positionally as an int.
+        reference = torch.std_mean(
+            _reference_input(inp), dim=numeric_dim, unbiased=unbiased, keepdim=keepdim
+        )
+        result = flag_gems.std_mean_names_dim(
+            inp, dim=numeric_dim, unbiased=unbiased, keepdim=keepdim
+        )
+        _assert_std_mean(result, reference, dtype)
+        return
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",
@@ -354,7 +359,7 @@ def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
 
 @pytest.mark.std_mean_correction_names
 @pytest.mark.skipif(
-    not _has_std_mean_overload("correction_names"),
+    not _has_std_mean_overload("correction_names") and not _ENFLAME_NAMED_API_MISSING,
     reason=_missing_schema_reason("correction_names"),
 )
 @pytest.mark.parametrize(
@@ -366,12 +371,20 @@ def test_std_mean_names_dim(named_dim, numeric_dim, unbiased, keepdim, dtype):
 )
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES)
 def test_std_mean_correction_names(dtype, named_dim, numeric_dim, correction, keepdim):
-    if _ENFLAME_NAMED_API_MISSING:
-        pytest.skip(
-            "enflame: this torch build removes the named-tensor API "
-            "(Tensor.names/rename/refine_names), so named cases cannot run"
-        )
     inp = _make_input((5, 7, 11), dtype)
+    if _ENFLAME_NAMED_API_MISSING:
+        # Same degraded mode: the dimension is passed positionally as an int.
+        reference = torch.std_mean(
+            _reference_input(inp),
+            dim=numeric_dim,
+            correction=correction,
+            keepdim=keepdim,
+        )
+        result = flag_gems.std_mean_correction_names(
+            inp, dim=numeric_dim, correction=correction, keepdim=keepdim
+        )
+        _assert_std_mean(result, reference, dtype)
+        return
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",

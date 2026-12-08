@@ -51,6 +51,12 @@ _NATIVE_SPARSE_GRAD = {
     (torch.float64, "csr"),
 }
 
+# The enflame backend has no native gradient authority for `SparseCsr<gcu>`, so
+# only the float64-reference case covers the mathematics there.
+_NATIVE_SPARSE_GRAD_SUPPORTED = (
+    set() if flag_gems.vendor_name == "enflame" else _NATIVE_SPARSE_GRAD
+)
+
 # Bias broadcast forms exercised explicitly; ``mat2`` is always the second
 # input and ``mat1`` the sparse one.
 BROADCAST_SHAPES = ["none", "vector", "row", "col", "scalar"]
@@ -183,10 +189,15 @@ def test_sparse_addmm_backward(M, N, K, layout, sparsity, beta, alpha, dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_sparse_addmm_backward_matches_native_autograd(dtype):
     """Native CSR/COO gradients are the authority for the supported dtypes."""
+    if not _NATIVE_SPARSE_GRAD_SUPPORTED:
+        pytest.skip(
+            "GEMS_ENFLAME native sparse autograd is unavailable for the "
+            "SparseCsr<gcu> key; the float64 reference cases cover the math"
+        )
     device = flag_gems.device
     M, N, K = 32, 24, 16
     for layout in LAYOUTS:
-        if (dtype, layout) not in _NATIVE_SPARSE_GRAD:
+        if (dtype, layout) not in _NATIVE_SPARSE_GRAD_SUPPORTED:
             continue
         mat1 = _make_sparse(M, K, dtype, device, 0.5, layout)
         mat2 = torch.randn((K, N), dtype=dtype, device=device)

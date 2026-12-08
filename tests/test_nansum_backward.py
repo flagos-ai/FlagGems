@@ -376,7 +376,6 @@ def nansum_infinite_case(dtype, strided, reduction, upstream):
     assert_tree(actual_grad, expected_grad)
 
 
-@pytest.mark.nansum
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
@@ -386,7 +385,6 @@ def test_backward(dtype, shape, strided, variant):
     check_case("nansum_backward", dtype, shape, strided, variant)
 
 
-@pytest.mark.nansum
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize("dispatch,record", [(True, False), (False, True)])
 def test_dispatch_and_compute(dispatch, record):
@@ -397,14 +395,12 @@ def test_dispatch_and_compute(dispatch, record):
     )
 
 
-@pytest.mark.nansum
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize("hooks", [False, True])
 def test_saved_hooks_and_fresh_data(hooks):
     check_saved_hooks_and_fresh_data("nansum_backward", hooks)
 
 
-@pytest.mark.nansum
 @pytest.mark.nansum_backward
 @pytest.mark.skipif(
     flag_gems.vendor_name == "ascend", reason="This test inspects the CUDA stream"
@@ -413,7 +409,6 @@ def test_nondefault_stream():
     check_stream("nansum_backward")
 
 
-@pytest.mark.nansum
 @pytest.mark.nansum_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("strided", [False, True])

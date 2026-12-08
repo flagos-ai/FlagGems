@@ -69,6 +69,10 @@ else:
 
 
 def get_iter_count(fn):
+    if Config.mode not in (consts.BenchMode.OPERATOR, consts.BenchMode.WRAPPER):
+        raise ValueError("Unsupport Benchmark Mode.")
+    # Warm up once before probing so one-time JIT/dispatch setup does not skew n_warm/n_rep.
+    fn()
     if Config.mode == consts.BenchMode.OPERATOR:
         torch_device_fn.synchronize()
         start = time.time()
@@ -77,7 +81,7 @@ def get_iter_count(fn):
         torch_device_fn.synchronize()
         end = time.time()
         latency = (end - start) / 5 * 1000
-    elif Config.mode == consts.BenchMode.WRAPPER:
+    else:
         torch_device_fn.synchronize()
         start = time.time()
         for _ in range(5):
@@ -85,8 +89,6 @@ def get_iter_count(fn):
         end = time.time()
         torch_device_fn.synchronize()
         latency = (end - start) / 5 * 1000
-    else:
-        raise ValueError("Unsupport Benchmark Mode.")
     return max(1, int(Config.warm_up / latency)), max(
         1, int(Config.repetition / latency)
     )
