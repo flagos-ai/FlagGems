@@ -33,9 +33,11 @@ weight: 20
 
 - `cpp-op` —— 完整的 C++ 扩展测试套件。
 - `python-op` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，覆盖全部
-  `tests/test*.py` 测试用例。它以 4 个矩阵分片运行在自托管的 `jiuding` runner 上
-  （**NVIDIA A100-40G** 服务器，安装官方 upstream **Triton** 编译器而非 FlagTree），
-  用于检验官方 Triton 与 Ampere 架构下的基线兼容性。每个分片收集覆盖率数据，并作为
+  `tests/test*.py` 测试用例。它以 8 个矩阵分片，通过共享的 `python-op-test.yaml`
+  工作流运行在 `nvidia-a100-0` runner 上（一个配有一张 **NVIDIA A100-40G** GPU 的
+  Pod，运行镜像 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3`，由
+  `.github/backends.json` 中的 `nvidia-a100` 条目配置），使用官方 upstream
+  **Triton** 编译器而非 FlagTree，用于检验官方 Triton 与 Ampere 架构下的基线兼容性。每个分片收集覆盖率数据，并作为
   `op-ut-coverage-shard<N>` 构件（artifact）上传。
 - `ascend-op` —— 在 `cann9` runner 上以 4 个分片运行同一套完整测试，通过
   `backend-test.yaml` 使用 `ascend-cann900` 后端。
