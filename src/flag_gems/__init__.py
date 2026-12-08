@@ -95,6 +95,31 @@ def torch_has_aten_overload(operator, overload):
     return True
 
 
+def max_unpool3d_aten(self, indices, output_size, stride, padding):
+    """Entry point for aten::max_unpool3d.
+
+    The ATen schema is ``max_unpool3d(Tensor self, Tensor indices,
+    SymInt[3] output_size, int[3] stride, int[3] padding)``, whereas
+    ``max_unpool3d`` follows ``torch.nn.functional.max_unpool3d`` and takes
+    ``kernel_size`` in the third slot. Registering it directly made the
+    dispatcher's ``output_size`` be read as ``kernel_size``. ``max_unpool3d`` is
+    looked up at call time so vendor overrides are still used.
+    """
+    if len(output_size) != 3:
+        raise RuntimeError(
+            "max_unpool3d: output_size must have 3 elements, "
+            f"but got {len(output_size)}"
+        )
+    return max_unpool3d(
+        self,
+        indices,
+        kernel_size=stride,
+        stride=stride,
+        padding=padding,
+        output_size=tuple(output_size),
+    )
+
+
 _FULL_CONFIG = (
     ("__and__.Scalar", and_scalar),
     ("__and__.Tensor", and_tensor),
@@ -2064,7 +2089,7 @@ _FULL_CONFIG = (
     ("max_pool3d_with_indices", max_pool3d_with_indices),
     ("max_pool3d_with_indices_backward", max_pool3d_with_indices_backward),
     ("max_unpool2d", max_unpool2d),
-    ("max_unpool3d", max_unpool3d),
+    ("max_unpool3d", max_unpool3d_aten),
     ("maximum", maximum),
     ("mean", mean),
     ("mean.dim", mean_dim),
@@ -2803,6 +2828,7 @@ for _alias, _target in (
     ("softmax_backward", "softmax_backward_out"),
     ("log_softmax", "log_softmax_out"),
     ("log_softmax_backward", "log_softmax_backward_out"),
+    ("max_unpool3d", "max_unpool3d_aten"),
     ("rrelu_", rrelu_),
 ):
     if _target in FULL_CONFIG_BY_FUNC:

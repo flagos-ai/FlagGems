@@ -142,3 +142,47 @@ def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
     # the same public ABI the KernelGen seed and catalog use.
     direct_grad = max_unpool3d_backward(grad_out, indices)
     utils.gems_assert_close(direct_grad, ref_grad, dtype)
+
+
+# aten::max_unpool3d(Tensor self, Tensor indices, SymInt[3] output_size,
+# int[3] stride, int[3] padding) is what torch.nn.functional.max_unpool3d and
+# nn.MaxUnpool3d dispatch to. Call the registered entry point with exactly that
+# positional layout (output_size is always filled in by the functional API).
+MAX_UNPOOL3D_ATEN_CASES = [
+    ((2, 3, 8, 8, 8), 2, 2, 0),
+    ((1, 2, 8, 9, 8), (2, 3, 2), (2, 3, 2), 0),
+    ((1, 2, 7, 7, 7), 3, 2, 1),
+    ((2, 1, 9, 11, 13), (2, 3, 2), (2, 2, 3), 0),
+]
+
+
+@pytest.mark.max_unpool3d
+@pytest.mark.parametrize("shape, kernel_size, stride, padding", MAX_UNPOOL3D_ATEN_CASES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_max_unpool3d_aten_args(shape, kernel_size, stride, padding, dtype):
+    input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    pool = torch.nn.MaxPool3d(
+        kernel_size=kernel_size, stride=stride, padding=padding, return_indices=True
+    )
+    pooled, indices = pool(input)
+
+    ref_pooled = utils.to_reference(pooled)
+    ref_indices = utils.to_reference(indices)
+    ref_out = torch.nn.functional.max_unpool3d(
+        ref_pooled,
+        ref_indices,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        output_size=shape[2:],
+    )
+
+    def _triple(v):
+        return list(v) if isinstance(v, (list, tuple)) else [v] * 3
+
+    res_out = flag_gems.max_unpool3d_aten(
+        pooled, indices, list(shape[2:]), _triple(stride), _triple(padding)
+    )
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)
