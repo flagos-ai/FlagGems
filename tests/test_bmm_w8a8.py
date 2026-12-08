@@ -457,3 +457,32 @@ def test_channel_int8_bmm_input_contract(invalid_input):
         error_type = TypeError
     with pytest.raises(error_type):
         flag_gems.bmm_w8a8(activation, weight, activation_scale, weight_scale)
+
+
+@pytest.mark.bmm_w8a8
+@requires_channel_int8_bmm
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon strided INT8 path")
+@pytest.mark.parametrize("layout", ["NN", "TN", "TT"])
+def test_hygon_strided_int8_bmm(layout):
+    shape, dtype = (1, 32, 1024, 4096), torch.bfloat16
+    torch.manual_seed(1868)
+    batch, m, n, k = shape
+    a = torch.randint(
+        -128, 128, (batch, m, k), device=flag_gems.device, dtype=torch.int8
+    )
+    b = torch.randint(
+        -128, 128, (batch, k, n), device=flag_gems.device, dtype=torch.int8
+    )
+    if layout[0] == "T":
+        a = a.transpose(1, 2).contiguous().transpose(1, 2)
+    if layout[1] == "T":
+        b = b.transpose(1, 2).contiguous().transpose(1, 2)
+    sa = torch.rand((batch, m), device=flag_gems.device) * 0.01
+    sb = torch.rand((batch, n), device=flag_gems.device) * 0.01
+    expected = torch.bmm(a.cpu().long(), b.cpu().long()).float()
+    expected = (expected * sa.cpu()[:, :, None]) * sb.cpu()[:, None, :]
+    actual = flag_gems.bmm_w8a8(a, b, sa, sb, out_dtype=dtype)
+    gems_assert_close(actual.cpu(), expected.to(dtype), dtype=dtype, atol=0)
+    out = torch.empty_like(actual)
+    assert flag_gems.bmm_w8a8(a, b, sa, sb, out_dtype=dtype, out=out) is out
+    gems_assert_equal(out, actual)
