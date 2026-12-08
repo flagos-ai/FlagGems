@@ -795,8 +795,12 @@ class BmmFunction(torch.autograd.Function):
         A, B = ctx.saved_tensors
         # The engine disables grad during backward, so these calls take the
         # kernel path directly instead of re-entering BmmFunction.
-        grad_A = _bmm_forward(grad, B.transpose(-1, -2)) if ctx.needs_input_grad[0] else None
-        grad_B = _bmm_forward(A.transpose(-1, -2), grad) if ctx.needs_input_grad[1] else None
+        grad_A = (
+            _bmm_forward(grad, B.transpose(-1, -2)) if ctx.needs_input_grad[0] else None
+        )
+        grad_B = (
+            _bmm_forward(A.transpose(-1, -2), grad) if ctx.needs_input_grad[1] else None
+        )
         return grad_A, grad_B
 
 
