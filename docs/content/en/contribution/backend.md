@@ -103,3 +103,92 @@ from .gelu import gelu
 
 __all__= ["add", "gelu"]
 ```
+
+## 4. Supporting Multiple Device Models in One Backend
+
+A single vendor backend can support multiple GPU generations through **arch-specialization
+directories**. The runtime automatically detects the current device's architecture and loads
+the matching subdirectory, falling back to the shared `ops/` layer for everything else.
+
+### 4.1 How arch detection works
+
+When FlagGems initializes, `BackendArchEvent.get_arch()` resolves the current device to an
+entry in `ARCH_MAP`. The lookup uses these candidate keys, in order from most to least specific:
+
+1. `gcnArchName` stripped of feature suffixes, e.g. `"gfx938"` from `"gfx938:sramecc+:xnack-"`
+   (AMD/Hygon devices expose this attribute).
+2. `"{major}.{minor}"` from `torch.cuda.get_device_properties`, e.g. `"9.0"`.
+3. `"{major}"` alone, e.g. `"9"` (used by the NVIDIA backend to cover a whole generation).
+
+The first key that appears in `ARCH_MAP` wins. If none match, the arch-specialization layer
+is skipped and only the shared `ops/` implementations are used.
+
+### 4.2 Registering a new device model
+
+Add an entry to `ARCH_MAP` in your backend's `__init__.py`. The key is the arch detection
+string (see above); the value is the name of the subdirectory to load.
+
+```python
+# _<vendor>/__init__.py
+
+# Map each arch detection key to its specialization directory name.
+# Both keys below point to separate directories; use the same value
+# to share one directory between two generations.
+ARCH_MAP = {
+    "gfx936": "gfx936",   # bw1000
+    "gfx938": "gfx938",   # bw1100
+}
+```
+
+### 4.3 Directory layout
+
+Create the arch subdirectory alongside `ops/`:
+
+```none
+_<vendor>/
+├── __init__.py          # defines ARCH_MAP
+├── ops/                 # shared implementations (all devices)
+│   ├── __init__.py
+│   └── add.py
+├── gfx936/              # specializations for device model A
+│   ├── __init__.py
+│   └── ops/
+│       ├── __init__.py
+│       └── flash_attention_backward.py
+└── gfx938/              # specializations for device model B
+    ├── __init__.py
+    └── ops/
+        └── __init__.py  # empty until a gfx938-specific op is needed
+```
+
+Both `__init__.py` files at the arch level can start as empty files (or contain only the
+license header). The `ops/__init__.py` inside the arch directory exports only the functions
+that override or extend the shared layer:
+
+```python
+# gfx936/ops/__init__.py
+from .flash_attention_backward import flash_attention_backward
+
+__all__ = ["flash_attention_backward"]
+```
+
+The runtime applies overrides in this order: shared `ops/` first, then arch-specialized
+`ops/`, so any function exported from the arch directory replaces the shared version.
+
+### 4.4 Hardcoded arch guards in shared ops
+
+Ops in the shared `ops/` layer sometimes gate an optimized code path behind a runtime arch
+check. When you add a new device model that should take the same path, extend the comparison
+from a string equality to a set membership test:
+
+```python
+# Before — only covers the original device model
+arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+return arch.split(":", 1)[0] == "gfx936"
+
+# After — covers both models
+return arch.split(":", 1)[0] in {"gfx936", "gfx938"}
+```
+
+Search for `gcnArchName` comparisons across the backend's `ops/` tree and update each one
+that should apply to the new model.
