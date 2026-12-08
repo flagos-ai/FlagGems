@@ -744,7 +744,7 @@ def _l2_flat(x, out):
     n = x.numel()
     x1 = x if x.dim() == 1 else x.view(-1)
     if n <= _L2_SMALL_LIMIT:
-        _l2_flat_small_kernel[(1,)](x1, out, n, VEC=_l2_pick(n))
+        _l2_flat_small_kernel[(1,)](x1, out, n, VEC=_l2_pick(n, floor=64))
         return
 
     # Stage 1: wide (32768-wide) blocks; the residue is split into 8192-lane
@@ -1216,6 +1216,10 @@ def _tle_flat(x, out, dtype):
     if dtype != x.dtype:
         return False
     n = x.numel()
+    if n < 64:
+        # Very small flatten sizes do not need the descriptor path; the exact
+        # chunked kernel with a >= 64-lane vector handles them.
+        return False
     if n <= _TLE_FLAT_SINGLE_MAX:
         # Single-launch small flat L2: ONE program streams [1, YBLOCK] tiles
         # (XBLOCK=1 so the row axis never overruns), squares + reduces the
