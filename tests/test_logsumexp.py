@@ -25,6 +25,8 @@ from .accuracy_utils import (
 )
 from .conftest import QUICK_MODE
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 DIM_LIST = [0] if QUICK_MODE else [0, 1]
 
 # The end-to-end gradient comparison inherits the rounding of the *forward*
@@ -238,7 +240,10 @@ def test_accuracy_logsumexp_backward_empty_reduction(dtype):
     """
     inp = torch.randn((4, 0, 3), dtype=dtype, device=flag_gems.device)
     ref_inp = to_reference(inp)
-    ref_out = torch.logsumexp(ref_inp, dim=1)
+    if IS_KUNLUNXIN and ref_inp.device.type != "cpu":
+        ref_out = torch.logsumexp(ref_inp.cpu(), dim=1).to(flag_gems.device)
+    else:
+        ref_out = torch.logsumexp(ref_inp, dim=1)
     res_out = flag_gems.logsumexp(inp, dim=1)
     assert res_out.shape == ref_out.shape
     assert bool(torch.isinf(res_out).all()) and bool((res_out < 0).all())
