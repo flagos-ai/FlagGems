@@ -55,6 +55,10 @@ ALLOWED_TORCH_CALLS = {
     "ones_like",
     "arange",
     "from_numpy",
+    # Sparse tensor construction from indices and values.
+    "sparse_coo_tensor",
+    "sparse_csr_tensor",
+    "sparse_csc_tensor",
     "result_type",
     "promote_types",
     "is_grad_enabled",
