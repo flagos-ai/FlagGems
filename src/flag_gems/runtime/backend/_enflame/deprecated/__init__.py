@@ -42,11 +42,13 @@ if arch_version == 300:
     )
     from .gcu300.moe_sum import moe_sum  # noqa: F401
     from .gcu300.mrope import mrope  # noqa: F401
+    from .gcu300.per_token_group_quant_fp8 import per_token_group_quant_fp8
     from .gcu300.rotary_embedding import apply_rotary_pos_emb  # noqa: F401
     from .gcu300.silu_and_mul import silu_and_mul
     from .gcu300.skip_layernorm import skip_layer_norm
 
     __all__ = [
+        "per_token_group_quant_fp8",
         "apply_rotary_pos_emb",
         "silu_and_mul",
         "gelu_and_mul",
@@ -94,6 +96,8 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.fp8_fp4_mega_moe import fp8_fp4_mega_moe, fp8_fp4_mega_moe_torch_ref
     from .gcu400.fp8_fp4_mqa_logits import fp8_fp4_mqa_logits
     from .gcu400.fp8_fp4_paged_mqa_logits import fp8_fp4_paged_mqa_logits
+    from .gcu400.fp8_mqa_logits import fp8_mqa_logits
+    from .gcu400.fp8_paged_mqa_logits import cdiv, fp8_paged_mqa_logits
     from .gcu400.fused_add_rms_norm import fused_add_rms_norm
     from .gcu400.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert import (
         fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert,
@@ -109,6 +113,20 @@ elif arch_version == 400 or arch_version == 410:
     )
     from .gcu400.geglu import dgeglu, geglu
     from .gcu400.gelu_and_mul import gelu_and_mul
+    from .gcu400.get_paged_mqa_logits_metadata import get_paged_mqa_logits_metadata
+    from .gcu400.get_scheduler_metadata import (  # noqa: F401
+        get_num_splits,
+        get_optimal_block_mn,
+        get_pack_gqa,
+        get_pagedkv_tma,
+        get_scheduler_metadata,
+        round_up_headdim,
+        round_up_headdimv,
+        should_pack_gqa,
+        tile_size_fwd_sm8x,
+        tile_size_fwd_sm90,
+        use_one_mma_wg,
+    )
     from .gcu400.grouped_topk import (
         group_idx_and_topk_triton,
         grouped_topk,
@@ -125,6 +143,7 @@ elif arch_version == 400 or arch_version == 410:
     from .gcu400.moe_sum import moe_sum  # noqa: F401
     from .gcu400.mrope import mrope  # noqa: F401
     from .gcu400.outer import outer
+    from .gcu400.per_token_group_quant_fp8 import per_token_group_quant_fp8
     from .gcu400.post_layer_norm_residual import post_layer_norm_residual
     from .gcu400.reshape_and_cache import reshape_and_cache
     from .gcu400.rotary_embedding import apply_rotary_pos_emb  # noqa: F401
@@ -146,8 +165,16 @@ elif arch_version == 400 or arch_version == 410:
         top_k_per_row_prefill,
     )
     from .gcu400.topk_softmax import topk_softmax
+    from .gcu400.w8a8_block_fp8_matmul import w8a8_block_fp8_matmul
 
     __all__ = [
+        "cdiv",
+        "fp8_mqa_logits",
+        "fp8_paged_mqa_logits",
+        "get_paged_mqa_logits_metadata",
+        "get_scheduler_metadata",
+        "per_token_group_quant_fp8",
+        "w8a8_block_fp8_matmul",
         "dispatch_fused_moe_kernel",
         "fused_experts_impl",
         "inplace_fused_experts",

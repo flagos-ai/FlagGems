@@ -79,18 +79,25 @@ def _narrowed_i32_alias(t):
 @libentry()
 @triton.jit(do_not_specialize=["N"])
 def _lshift_flat_kernel(A, B, Out, N, BLOCK_SIZE: tl.constexpr, EVEN_N: tl.constexpr):
+    # ATen defines a count >= the element bit width as "shift every bit out",
+    # i.e. exactly 0. The backend instead masks the count to the element width
+    # (count 8 on int8 behaves like count 0), so out-of-range counts need an
+    # explicit select; in-range counts keep the plain shift.
+    bits: tl.constexpr = A.dtype.element_ty.primitive_bitwidth
     num_programs = tl.num_programs(0)
     for block in tl.range(tl.program_id(0), tl.cdiv(N, BLOCK_SIZE), num_programs):
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         if EVEN_N:
             a = tl.load(A + offsets)
             b = tl.load(B + offsets)
-            tl.store(Out + offsets, a << b)
+            shifted = tl.where(b.to(tl.int32) < bits, a << b, tl.zeros_like(a))
+            tl.store(Out + offsets, shifted)
         else:
             mask = offsets < N
             a = tl.load(A + offsets, mask=mask, other=0)
             b = tl.load(B + offsets, mask=mask, other=0)
-            tl.store(Out + offsets, a << b, mask=mask)
+            shifted = tl.where(b.to(tl.int32) < bits, a << b, tl.zeros_like(a))
+            tl.store(Out + offsets, shifted, mask=mask)
 
 
 @libentry()
@@ -123,6 +130,12 @@ def _lshift_i64_flat_kernel(
         carry = tl.where(kk == 0, 0, carry_u.to(tl.int32, bitcast=True))
         r_lo = tl.where(small, a_lo << kk, 0)
         r_hi = tl.where(small, (a_hi << kk) | carry, a_lo << kk)
+        # Same ATen saturation as the plain kernel: counts >= 64 clear the whole
+        # 64-bit value. b_lo is the low word of the int64 count, which is exact
+        # for every non-negative count the dtype can hold.
+        in_range = b_lo < 64
+        r_lo = tl.where(in_range, r_lo, tl.zeros_like(r_lo))
+        r_hi = tl.where(in_range, r_hi, tl.zeros_like(r_hi))
         if EVEN_N:
             tl.store(Out + o32, r_lo)
             tl.store(Out + o32 + 1, r_hi)
@@ -135,13 +148,17 @@ def _lshift_i64_flat_kernel(
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_func(x, y):
-    return x << y
+    # Counts >= the element width must zero the value (ATen semantics); the
+    # backend would otherwise mask the count and return x unchanged.
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    return tl.where(y < bits, x << y, tl.zeros_like(x))
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def bitwise_left_shift_func_scalar(x, y):
-    return x << y
+    bits: tl.constexpr = x.dtype.primitive_bitwidth
+    return tl.where(y < bits, x << y, tl.zeros_like(x))
 
 
 def _lshift_use_flat(A, B):
@@ -237,6 +254,45 @@ def bitwise_left_shift(A, B):
         return bitwise_left_shift_func_scalar(B, A)
     else:
         return torch.tensor(A * B)
+
+
+def bitwise_left_shift_out(A, B, out):
+    """``lshift`` with a preallocated ``out`` (aten ``__lshift__.*_out``).
+
+    The out variant must not allocate, so every branch below writes into the
+    caller's tensor through the same kernels used by the allocating path: the
+    1D flat kernel when the fast-path preconditions hold (same shape/dtype,
+    contiguous, int dtypes) and the codegen pointwise kernels otherwise.  The
+    int64 narrowing workaround (P17) is repeated here because ``out`` shares
+    the receiver's physical layout.
+    """
+    logger.debug("GEMS_ENFLAME BITWISE_LEFT_SHIFT_OUT")
+    if isinstance(B, torch.Tensor):
+        if A.dtype == torch.int64 and B.dtype == torch.int64 and _int64_narrowed(A):
+            a32 = _narrowed_i32_alias(A)
+            b32 = _narrowed_i32_alias(B)
+            out32 = _narrowed_i32_alias(out)
+            if _lshift_use_flat(a32, b32):
+                _lshift_flat_launch(a32, b32, out32)
+            else:
+                bitwise_left_shift_func(a32, b32, out0=out32)
+            return out
+        if (
+            _lshift_use_flat(A, B)
+            and out.dtype == A.dtype
+            and out.shape == A.shape
+            and out.is_contiguous()
+        ):
+            return _lshift_flat_launch(A, B, out)
+        bitwise_left_shift_func(A, B, out0=out)
+        return out
+
+    if A.dtype == torch.int64 and _int64_narrowed(A):
+        a32 = _narrowed_i32_alias(A)
+        bitwise_left_shift_func_scalar(a32, B, out0=_narrowed_i32_alias(out))
+        return out
+    bitwise_left_shift_func_scalar(A, B, out0=out)
+    return out
 
 
 def bitwise_left_shift_(A, B):

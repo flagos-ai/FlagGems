@@ -64,6 +64,22 @@ _FALLBACK_KEYSET = torch._C.DispatchKeySet(
 )
 
 
+def _next_power_of_2(n):
+    """Round a positive size up without relying on a mutable Triton global."""
+    n = n - 1
+    n = n | (n >> 1)
+    n = n | (n >> 2)
+    n = n | (n >> 4)
+    n = n | (n >> 8)
+    n = n | (n >> 16)
+    n = n | (n >> 32)
+    return n + 1
+
+
+if hasattr(triton, "constexpr_function"):
+    _next_power_of_2 = triton.constexpr_function(_next_power_of_2)
+
+
 def mul_get_configs():
     return [
         triton.Config({"BLOCK_SIZE": 1024}, num_warps=4, num_stages=3),
@@ -183,6 +199,13 @@ def mul_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="scalar",
     policy="flagtune",
+    # mul_ runs this kernel in-place (output_ptr aliases x_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and a small factor such
+    # as 0.001 underflows to 0. Restoring output_ptr between trials keeps the
+    # input pristine; it is harmless for out-of-place callers that pass a fresh
+    # buffer.
+    restore_value=["output_ptr"],
 )
 @triton.jit(do_not_specialize=["scalar"])
 def mul_scalar_kernel(
