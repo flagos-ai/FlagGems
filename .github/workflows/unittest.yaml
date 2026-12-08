@@ -152,7 +152,12 @@ jobs:
     concurrency:
       group: python-op-${{ needs.preprocess.outputs.pr_id }}
       cancel-in-progress: true
-    runs-on: jiuding
+    runs-on: nvidia-a100-0
+    # Runs in the container on the nvidia-a100-0 pod runner (one GPU), the same
+    # way as the hygon-bw1000-* runners in backend-test.yaml.
+    container:
+      image: nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3
+      options: --gpus all --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
@@ -160,6 +165,11 @@ jobs:
 
       - shell: bash
         run: tools/gpu_check_nvidia.sh
+
+      - name: Install FlagGems and test dependencies
+        shell: bash
+        # Keep the image's torch/triton; the base and [test] extras do not pin them.
+        run: pip install -e ".[test]"
 
       - shell: bash
         env:
