@@ -1263,3 +1263,16 @@ def _square_chain(dest, r0, r1, smax, grid, n, nt, block, direct, warps):
 def linalg_matrix_exp(A):
     """Batched matrix exponential (candidate replacement)."""
     return _linalg_matrix_exp_run(A)
+
+
+def linalg_matrix_exp_out(A, *, out=None):
+    """Out variant backed by the same validated tiled compute path.
+
+    The generic small-matrix kernel does not lower on this backend
+    ('sdnn.ds' mask-rank failure at ops/linalg_matrix_exp.py norm), so the out
+    dispatch reuses the vendor kernels instead of the generic implementation.
+    ``out`` is written in place (identity preserved) and returned.
+    """
+    if out is None:
+        raise TypeError("linalg_matrix_exp(): out must be provided for out variant")
+    return _linalg_matrix_exp_run(A, out=out)
