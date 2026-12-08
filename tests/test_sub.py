@@ -265,10 +265,27 @@ def test_sub_contract_allows_only_cpu_scalars_across_devices():
 
 
 @pytest.mark.sub
-def test_sub_contract_rejects_bool_subtraction():
-    a = torch.tensor([True, False], device=flag_gems.device)
-    with pytest.raises(RuntimeError):
-        flag_gems.sub(a, a)
+@pytest.mark.sub_
+@pytest.mark.parametrize(
+    "left_dtype,right_dtype",
+    [(torch.bool, torch.bool), (torch.bool, torch.int32), (torch.int32, torch.bool)],
+)
+def test_sub_contract_rejects_bool_subtraction(left_dtype, right_dtype):
+    left = torch.ones(2, dtype=left_dtype)
+    right = torch.ones(2, dtype=right_dtype)
+    a = left.to(flag_gems.device)
+    b = right.to(flag_gems.device)
+    orig = a.clone()
+    for native, actual in (
+        (torch.Tensor.sub, flag_gems.sub),
+        (torch.Tensor.sub_, flag_gems.sub_),
+    ):
+        with pytest.raises(NotImplementedError) as reference:
+            native(left, right)
+        with pytest.raises(NotImplementedError) as result:
+            actual(a, b)
+        assert str(result.value) == str(reference.value)
+        utils.gems_assert_equal(a, orig)
 
 
 @pytest.mark.sub

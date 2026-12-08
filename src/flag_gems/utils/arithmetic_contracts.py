@@ -12,15 +12,26 @@ def validate_alpha(a, b, alpha, *, inplace=False, subtract=False):
     # computation dtype. This also precedes the bool-subtraction check.
     if isinstance(alpha, numbers.Integral) and (alpha < -(2**63) or alpha > 2**64 - 1):
         raise OverflowError("alpha overflow: outside the ATen Scalar integer range")
-    if subtract and any(
-        (
-            value.dtype == torch.bool
-            if isinstance(value, torch.Tensor)
-            else isinstance(value, bool)
+    if subtract:
+        bool_operands = sum(
+            (
+                value.dtype == torch.bool
+                if isinstance(value, torch.Tensor)
+                else isinstance(value, bool)
+            )
+            for value in (a, b)
         )
-        for value in (a, b)
-    ):
-        raise RuntimeError("Subtraction with a bool operand is not supported")
+        if bool_operands == 2:
+            raise NotImplementedError(
+                "Subtraction, the `-` operator, with two bool tensors is not "
+                "supported. Use the `^` or `logical_xor()` operator instead."
+            )
+        if bool_operands:
+            raise NotImplementedError(
+                "Subtraction, the `-` operator, with a bool tensor is not supported. "
+                "If you are trying to invert a mask, use the `~` or "
+                "`logical_not()` operator instead."
+            )
     if not isinstance(alpha, numbers.Number):
         raise TypeError("alpha must be a number")
     dtype = torch.result_type(a, b)
