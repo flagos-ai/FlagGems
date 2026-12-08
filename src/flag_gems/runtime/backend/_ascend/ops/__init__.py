@@ -163,6 +163,7 @@ from .fill_diagonal_ import fill_diagonal_
 from .fill_scalar_out import fill_scalar_out
 from .fill_tensor_out import fill_tensor_out
 from .fix import fix
+from .fix_ import fix_
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
 from .flash_attention_backward import flash_attention_backward
 from .flip import flip
@@ -701,6 +702,7 @@ __all__ = [
     "fill_tensor_",
     "fill_tensor_out",
     "fix",
+    "fix_",
     "flash_attention_backward",
     "flash_attention_forward",
     "flash_attn_varlen_func",
