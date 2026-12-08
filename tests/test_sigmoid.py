@@ -102,3 +102,23 @@ def test_sigmoid_backward_fp64():
         grad.to(flag_gems.device), output.to(flag_gems.device)
     )
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-15, atol=0)
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head FP32 sigmoid")
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param("sigmoid", marks=pytest.mark.sigmoid),
+        pytest.param("sigmoid_", marks=pytest.mark.sigmoid_),
+    ],
+)
+@pytest.mark.parametrize("transpose", [False, True])
+def test_thead_sigmoid_fp32_matches_aten(name, transpose):
+    x = torch.linspace(-14, 12, 257 * 384, device=flag_gems.device).reshape(257, 384)
+    if transpose:
+        x = x.t()
+    expected = torch.sigmoid(x)
+    actual = getattr(flag_gems, name)(x)
+    if name == "sigmoid_":
+        assert actual is x
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
