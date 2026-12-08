@@ -15,6 +15,7 @@
 """Hygon baddbmm entry points and kernel dispatch."""
 
 import logging
+from contextlib import nullcontext
 
 import torch
 import triton
@@ -22,50 +23,25 @@ from torch.autograd.function import once_differentiable
 
 from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils.triton_version_utils import HAS_TLE
+from flag_gems.utils.libentry import LibTunerRunMode
 
-from ..bmm.bmm import check_out_autograd, copy_tensor, supports_isa
-from ..bmm.splitk import launch_small_splitk
-from .kernels import _TUNERS, _bias_kernel, _fp32_kernel, _pack_b
+from ..bmm.bmm import check_out_autograd, copy_tensor
+from ..bmm.gemm import launch_compact_gemm
+from ..bmm.splitk import launch_small_splitk, small_splitk_count
+from .kernels import _TUNERS, _bias_kernel, _pack_b, _small_contiguous_baddbmm
 
 logger = logging.getLogger(__name__)
 
 
-def _algorithm(a, b, out):
-    batch, m, k = a.shape
-    n = b.shape[2]
-    dtype = a.dtype
-    if (
+def _algorithm(batch, m, n, k, dtype):
+    packed = (
         dtype in (torch.float16, torch.bfloat16)
         and batch == 1
         and m >= 4096
         and n >= 1024
         and k >= 1024
-    ):
-        return "packed"
-    if not (
-        HAS_TLE
-        and min(m, n) >= 1024
-        and k >= 512
-        and all(t.is_contiguous() for t in (a, b, out))
-        and supports_isa(a)
-    ):
-        return "matmul"
-    if dtype == torch.float32 and m % 64 == n % 128 == k % 16 == 0:
-        return "fp32"
-    if (
-        dtype in (torch.float16, torch.bfloat16)
-        and batch > 1
-        and k % 64 == 0
-        and n % 8 == 0
-        and batch * triton.cdiv(m, 256) * triton.cdiv(n, 256) >= 24
-        and 2 * m * n >= triton.cdiv(m, 256) * triton.cdiv(n, 256) * 256**2
-        and max(batch * m * k, batch * k * n, batch * m * n) * 2 < 2**31
-        and triton.cdiv(m, 256) * 256 * n * 2 < 2**31
-        and all(t.data_ptr() % 16 == 0 for t in (a, b, out))
-    ):
-        return "ring"
-    return "matmul"
+    )
+    return "packed" if packed else "matmul"
 
 
 def _validate(bias, a, b):
@@ -106,46 +82,37 @@ def _launch(bias, a, b, beta, alpha, out, bias_strides):
     n = b.shape[2]
     if not batch or not m or not n:
         return out
-    with torch_device_fn.device(a.device):
+    device = a.device
+    guard = (
+        nullcontext()
+        if torch_device_fn.current_device() == device.index
+        else torch_device_fn.device(device)
+    )
+    with guard:
         if k == 0 or alpha == 0:
             _bias_kernel[(triton.cdiv(m * n, 256), batch)](
                 bias, out, m, n, *bias_strides, *out.stride(), beta, 256
             )
             return out
-        if launch_small_splitk(a, b, out, bias, alpha, beta, bias_strides=bias_strides):
-            return out
-        algorithm = _algorithm(a, b, out)
-        if algorithm == "ring":
-            _TUNERS["ring"][(triton.cdiv(m, 256) * triton.cdiv(n, 256), batch)](
-                a, b, bias, out, m, n, k, *bias_strides, alpha, beta, BATCH=batch
+        splits = small_splitk_count(batch, m, n, k, a.dtype)
+        if splits:
+            launch_small_splitk(
+                a, b, out, bias, alpha, beta, splits=splits, bias_strides=bias_strides
             )
             return out
-        if algorithm == "fp32":
-            _fp32_kernel[(m // 64 * (n // 128), batch)](
-                a,
-                b,
-                bias,
-                out,
-                m,
-                n,
-                k,
-                *bias_strides,
-                alpha,
-                beta,
-                num_warps=4,
-                num_stages=1,
-            )
+        if (
+            alpha == beta == 1
+            and _TUNERS["matmul"].fn._run_mode == LibTunerRunMode.NORMAL
+            and launch_compact_gemm(a, b, out, bias)
+        ):
             return out
-        b_strides = b.stride()
+        algorithm = _algorithm(batch, m, n, k, a.dtype)
         if algorithm == "packed":
-            packed_strides = (n * k, 1, k)
-            if b_strides != packed_strides or b.data_ptr() % 16 != 0:
-                packed = torch.empty((batch, n, k), device=b.device, dtype=b.dtype)
-                _pack_b[(triton.cdiv(k, 64), triton.cdiv(n, 64), batch)](
-                    b, packed, n, k, *b_strides, num_warps=4
-                )
-                b = packed
-            b_strides = packed_strides
+            packed = torch.empty((batch, n, k), device=b.device, dtype=b.dtype)
+            _pack_b[(triton.cdiv(k, 64), triton.cdiv(n, 64), batch)](
+                b, packed, n, k, *b.stride(), num_warps=4
+            )
+            b = packed.transpose(1, 2)
         _TUNERS[algorithm][
             lambda meta: (
                 triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),
@@ -160,7 +127,7 @@ def _launch(bias, a, b, beta, alpha, out, bias_strides):
             n,
             k,
             *a.stride(),
-            *b_strides,
+            *b.stride(),
             *bias_strides,
             *out.stride(),
             alpha,
@@ -171,6 +138,38 @@ def _launch(bias, a, b, beta, alpha, out, bias_strides):
 
 
 def _forward_checked(bias, a, b, beta, alpha, shape, bias_strides):
+    batch, m, n = shape
+    k = a.shape[2]
+    if (
+        0 < min(batch, m, n, k)
+        and max(m, n, k) <= 512
+        and batch * max(m * k, k * n, m * n) < 2**31
+        and alpha == beta == 1
+        and bias.shape == shape
+        and a.is_contiguous()
+        and bias.is_contiguous()
+        and (b.is_contiguous() or b.stride() == (k * n, 1, k))
+        and torch_device_fn.current_device() == a.device.index
+    ):
+        out = torch.empty(shape, device=a.device, dtype=a.dtype)
+        fp32 = a.dtype == torch.float32
+        tn = 32 if fp32 else 64
+        _small_contiguous_baddbmm[(triton.cdiv(m, 32) * triton.cdiv(n, tn), batch)](
+            a,
+            b,
+            bias,
+            out,
+            m,
+            n,
+            k,
+            batch,
+            tn,
+            not b.is_contiguous(),
+            num_warps=4 if fp32 else 2,
+            num_stages=2,
+            matrix_instr_nonkdim=16,
+        )
+        return out
     out = (
         torch.empty_like(bias, memory_format=torch.contiguous_format)
         if bias.shape == shape
@@ -229,8 +228,14 @@ class _Baddbmm(torch.autograd.Function):
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
     logger.debug("GEMS_HYGON BADDBMM")
     metadata = _validate(bias, A, B)
-    if torch.is_grad_enabled() and (
-        bias.requires_grad or A.requires_grad or B.requires_grad
+    # ATen redispatches its AutogradCUDA forward below ADInplaceOrView.
+    # The public Gems API supplies its own backward when called directly.
+    if (
+        torch.is_grad_enabled()
+        and (bias.requires_grad or A.requires_grad or B.requires_grad)
+        and not torch._C._dispatch_tls_is_dispatch_key_excluded(
+            torch._C.DispatchKey.ADInplaceOrView
+        )
     ):
         return _Baddbmm.apply(bias, A, B, beta, alpha, metadata)
     return _forward_checked(bias, A, B, beta, alpha, *metadata)
