@@ -1255,7 +1255,10 @@ def _tle_flat(x, out, dtype):
         x1 = x if x.dim() == 1 else x.view(-1)
         yb = 1 << (builtins.min(32768, n).bit_length() - 1)
         if yb < 64:
-            yb = 64  # n < 64: the zero-fill epilogue zeroes the OOB lanes
+            # A tile narrower than 64 lanes would have to be wider than the row
+            # itself (block larger than the tensor it describes); the legacy
+            # _l2_flat kernels cover these tiny tensors.
+            return False
         _tle_norm_row_kernel[(1,)](
             TensorDescriptor.from_tensor(x1.view(1, n), block_shape=[1, yb]),
             TensorDescriptor.from_tensor(out.view(-1), block_shape=[1]),
@@ -1297,8 +1300,12 @@ def _tle_flat(x, out, dtype):
     xb, yb, ns = plan
     # Cached f32 scratch (see the cache block comment above); `empty` is NOT
     # usable here -- it is intercepted by the gems empty op and JIT-recompiles
-    # per call on this XPU (~100ms/call class, see layernorm.py).
-    sq = _tle_sq_scratch(m2, x.device)
+    # per call on this XPU (~100ms/call class, see layernorm.py).  The buffer is
+    # padded to a whole number of XBLOCK rows: phase-1's last program writes a
+    # full block, so an exactly-(m2,) allocation would be written past its end
+    # on a build that does not clamp the result copy to the descriptor shape.
+    sq_pad = _tle_sq_scratch(triton.cdiv(m2, xb) * xb, x.device)
+    sq = sq_pad[:m2]
     # Cached descriptors: the phase-1/2 views are byte-identical on every call
     # of a steady-state loop, so don't rebuild them (~3us each, measured).
     x_v = x1[: R * ncols].view(R, ncols)
@@ -1361,8 +1368,8 @@ def _tle_flat(x, out, dtype):
     yb2 = 1 << (int(yb2).bit_length() - 1)
     if yb2 < 64:
         yb2 = 64
-    if yb2 > 32768:
-        yb2 = 32768
+    if yb2 > 16384:
+        yb2 = 16384
     sq_2 = sq.view(1, m2)
     out_v = out.view(-1)
     _tle_norm_row_kernel[(1,)](
