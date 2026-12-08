@@ -151,7 +151,10 @@ VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
 # Per-file exemptions for torch compute calls that dispatch to a vendor-native
 # kernel rather than falling back to CPU/CUDA.  Key: path suffix (posix);
 # value: set of fully-qualified call names that are allowed in that file.
-FILE_ALLOWLIST: dict[str, set[str]] = {}
+FILE_ALLOWLIST: dict[str, set[str]] = {
+    # Pure metadata query (no device compute) used to choose the strided-output path.
+    "_kunlunxin/ops/cast_Char.py": {"torch.ops.aten.is_non_overlapping_and_dense"},
+}
 
 
 def dotted(node: ast.AST) -> str | None:
