@@ -966,6 +966,7 @@ from flag_gems.ops.foreach_maximum_backward import (
     ForeachMaximumFunction,
     foreach_maximum_backward,
 )
+from flag_gems.ops.foreach_norm_backward import foreach_norm_backward
 from flag_gems.ops.fp8_matmul import fp8_matmul
 from flag_gems.ops.frac_ import frac, frac_
 from flag_gems.ops.fractional_max_pool2d import (
@@ -978,6 +979,7 @@ from flag_gems.ops.frexp import frexp
 from flag_gems.ops.frobenius_norm import frobenius_norm
 from flag_gems.ops.full import full
 from flag_gems.ops.full_like import full_like
+from flag_gems.ops.fused_dropout_backward import fused_dropout_backward
 from flag_gems.ops.fused_moving_avg_obs_fake_quant import (
     fused_moving_avg_obs_fake_quant,
 )
@@ -1017,6 +1019,7 @@ from flag_gems.ops.grid_sampler_2d_backward import grid_sampler_2d_backward
 from flag_gems.ops.grid_sampler_3d import grid_sampler_3d
 from flag_gems.ops.grid_sampler_3d_backward import grid_sampler_3d_backward
 from flag_gems.ops.group_gemm import group_mm
+from flag_gems.ops.grouped_mm_backward import grouped_mm_backward
 from flag_gems.ops.groupnorm import group_norm, group_norm_backward
 from flag_gems.ops.gru import gru, gru_data
 from flag_gems.ops.gru_cell import gru_cell
@@ -1075,6 +1078,7 @@ from flag_gems.ops.index_add import index_add, index_add_
 from flag_gems.ops.index_copy_ import index_copy, index_copy_
 from flag_gems.ops.index_fill import index_fill, index_fill_, index_fill_backward
 from flag_gems.ops.index_put import _index_put_impl_, index_put, index_put_
+from flag_gems.ops.index_put_impl_backward_ import index_put_impl_backward_
 from flag_gems.ops.index_reduce import (
     index_reduce,
     index_reduce_,
@@ -2738,6 +2742,7 @@ __all__ = [
     "fmod_tensor",
     "fmod_tensor_",
     "foreach_maximum_backward",
+    "foreach_norm_backward",
     "ForeachMaximumFunction",
     "fp8_matmul",
     "frac",
@@ -2750,6 +2755,7 @@ __all__ = [
     "frobenius_norm",
     "full",
     "full_like",
+    "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
     "gather",
     "gather_backward",
@@ -2792,6 +2798,7 @@ __all__ = [
     "group_mm",
     "group_norm",
     "group_norm_backward",
+    "grouped_mm_backward",
     "gru",
     "gru_cell",
     "gru_data",
@@ -2860,6 +2867,7 @@ __all__ = [
     "index_fill_backward",
     "index_put",
     "index_put_",
+    "index_put_impl_backward_",
     "index_reduce",
     "index_reduce_",
     "index_reduce_backward",
