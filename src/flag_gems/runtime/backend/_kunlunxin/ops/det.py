@@ -1,4 +1,4 @@
-# Copyright 2026 FlagOS Contributors
+# Copyright 2026, The FlagOS Contributors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,29 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 
-import pytest
 import torch
 
-from . import base, consts
+from .linalg_det import _linalg_det_impl
+
+logger = logging.getLogger(__name__)
 
 
-@pytest.mark.lift
-def test_lift():
-    bench = base.UnaryPointwiseBenchmark(
-        op_name="lift",
-        torch_op=torch.ops.aten.lift,
-        dtypes=consts.FLOAT_DTYPES,
-    )
-    bench.run()
-
-
-@pytest.mark.lift_out
-def test_lift_out():
-    # Uses UnaryPointwiseOutBenchmark (passes out= via get_input_iter)
-    bench = base.UnaryPointwiseOutBenchmark(
-        op_name="lift_out",
-        torch_op=torch.ops.aten.lift.out,
-        dtypes=consts.FLOAT_DTYPES,
-    )
-    bench.run()
+def det(A):
+    logger.debug("GEMS_KUNLUNXIN DET")
+    # aten::det is numerically equivalent to aten::linalg_det; both only
+    # support float32/float64 (LU decomposition). Reject other dtypes early.
+    if A.dtype not in (torch.float32, torch.float64):
+        raise ValueError(f"det only supports float32 and float64, got {A.dtype}")
+    return _linalg_det_impl(A)

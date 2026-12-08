@@ -1,4 +1,4 @@
-# Copyright 2026, The FlagOS Contributors.
+# Copyright 2026 FlagOS Contributors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,22 +11,3 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
-import pytest
-import torch
-
-from . import base, consts
-
-
-@pytest.mark.lift_fresh
-def test_lift_fresh():
-    bench = base.GenericBenchmark(
-        input_fn=lambda shape, dtype, device: (
-            iter([(torch.randn(shape, dtype=dtype, device=device),)])
-        ),
-        op_name="lift_fresh",
-        torch_op=torch.ops.aten.lift_fresh,
-        dtypes=consts.FLOAT_DTYPES,
-    )
-
-    bench.run()

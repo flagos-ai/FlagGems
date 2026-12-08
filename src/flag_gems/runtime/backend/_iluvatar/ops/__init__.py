@@ -74,8 +74,6 @@ from .int_repr import int_repr
 from .isreal import isreal
 from .kthvalue import kthvalue
 from .less_equal import less_equal
-from .lift_fresh import lift_fresh
-from .lift_out import lift_out
 from .linalg_cholesky import linalg_cholesky
 from .linalg_det import linalg_det
 from .linalg_householder_product import run as linalg_householder_product
@@ -232,8 +230,6 @@ __all__ = [
     "kthvalue",
     "ldl_factor_ex",
     "less_equal",
-    "lift_fresh",
-    "lift_out",
     "linalg_cholesky",
     "linalg_det",
     "linalg_householder_product",
