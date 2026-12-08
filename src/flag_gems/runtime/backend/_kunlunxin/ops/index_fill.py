@@ -303,8 +303,7 @@ def _fill_index_fill_master(inp, dim, index, value, value_is_tensor):
     return out
 
 
-def index_fill(inp, dim, index, value):
-    logger.debug("GEMS_KUNLUNXIN INDEX_FILL")
+def _index_fill_impl(inp, dim, index, value):
     dim, index = _prepare_index(inp, dim, index)
     if isinstance(value, torch.Tensor):
         value_is_tensor, value = _prepare_tensor_value(inp, value)
@@ -323,6 +322,41 @@ def index_fill(inp, dim, index, value):
 
     with torch_device_fn.device(inp.device):
         return _cand_run(inp, dim, index, value)
+
+
+class _IndexFillFunction(torch.autograd.Function):
+    """Make the Kunlunxin functional forward differentiable.
+
+    The fused forward writes into a fresh output with Triton kernels, which
+    autograd cannot see. The generic ``index_fill`` wraps its forward in the
+    same way (``IndexFillOpFunction``); the vendor override preserves that
+    contract by reusing the generic backward, which only calls
+    ``index_fill``/``index_select`` and therefore keeps the empty-index case
+    (grad_input is a clone of grad_output, grad_value is zero) correct.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, index, value):
+        ctx.dim = dim
+        ctx.value_is_tensor = isinstance(value, torch.Tensor)
+        ctx.save_for_backward(index)
+        return _index_fill_impl(inp, dim, index, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # Lazy import avoids a cycle during flag_gems backend initialization.
+        from flag_gems.ops.index_fill import index_fill_backward
+
+        (index,) = ctx.saved_tensors
+        grad_input, grad_value = index_fill_backward(
+            grad_output, ctx.dim, index, ctx.value_is_tensor
+        )
+        return grad_input, None, None, grad_value
+
+
+def index_fill(inp, dim, index, value):
+    logger.debug("GEMS_KUNLUNXIN INDEX_FILL")
+    return _IndexFillFunction.apply(inp, dim, index, value)
 
 
 def index_fill_(inp, dim, index, value):
