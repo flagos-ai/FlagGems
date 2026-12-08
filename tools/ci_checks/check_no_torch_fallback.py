@@ -192,9 +192,12 @@ def classify(name: str, aliases: set[str]) -> bool:
         return False
     if name.startswith("torch.nn.functional."):
         return True
-    if name in ALLOWED_ATEN_CALLS:
-        return False
     if name.startswith("torch.ops.aten."):
+        # torch.ops.aten.<op>[.<overload>]: allowed if <op> is a metadata/creation
+        # helper from ALLOWED_TORCH_CALLS or an explicit aten-only entry.
+        op = parts[3] if len(parts) > 3 else ""
+        if op in ALLOWED_TORCH_CALLS or f"torch.ops.aten.{op}" in ALLOWED_ATEN_CALLS:
+            return False
         return True
     # Bumps the autograd version counter after a direct device-kernel mutation;
     # it does not perform tensor computation.
