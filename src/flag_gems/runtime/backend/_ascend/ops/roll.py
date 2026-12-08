@@ -26,7 +26,7 @@ from ..utils import CORE_NUM
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "shift"])
 def _roll_flat_kernel(src, dst, n, shift, BLOCK: tl.constexpr, WIDE: tl.constexpr):
     if WIDE:
         n = n.to(tl.int64)
@@ -49,7 +49,7 @@ def _roll_flat_kernel(src, dst, n, shift, BLOCK: tl.constexpr, WIDE: tl.constexp
             tl.store(dst + start + first_count + lanes, second, second_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "shift"])
 def _roll_flat_chunk_kernel(src, dst, n, shift, BLOCK: tl.constexpr):
     tiles = n // BLOCK
     pid = tl.program_id(0)
@@ -69,12 +69,24 @@ def _roll_flat_chunk_kernel(src, dst, n, shift, BLOCK: tl.constexpr):
             tl.store(dst + start + lane, value)
 
 
+def _runtime_tuple(values):
+    # FlagTree specializes tuple members even when the outer argument is
+    # marked do_not_specialize. Odd values above one avoid those value and
+    # alignment specializations. Geometry and normalized shifts are nonnegative.
+    return tuple((value << 1) + 3 for value in values)
+
+
 @triton.jit
+def _runtime_value(encoded):
+    return (encoded >> 1) - 1
+
+
+@triton.jit(do_not_specialize=["n", "axes"])
 def _roll_contiguous_kernel(
     src,
     dst,
     n,
-    AXES: tl.constexpr,
+    axes,
     BLOCK: tl.constexpr,
     MOVES_IN_BLOCK: tl.constexpr,
     WIDE: tl.constexpr,
@@ -90,8 +102,11 @@ def _roll_contiguous_kernel(
         # A tile that divides every rolled stride has a single displacement.
         coordinate_base = index if MOVES_IN_BLOCK else start
         source = coordinate_base
-        for axis in tl.static_range(len(AXES)):
-            size, stride, shift = AXES[axis]
+        for axis in tl.static_range(len(axes)):
+            size, stride, shift = axes[axis]
+            size = _runtime_value(size)
+            stride = _runtime_value(stride)
+            shift = _runtime_value(shift)
             coord = coordinate_base // stride % size
             source += tl.where(coord < shift, size - shift, -shift) * stride
         offsets = source if MOVES_IN_BLOCK else source + lanes
@@ -99,100 +114,110 @@ def _roll_contiguous_kernel(
         tl.store(dst + index, values, index < n)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "axes", "row_size", "column_shift"])
 def _roll_last_axis_kernel(
     src,
     dst,
     n,
-    AXES: tl.constexpr,
-    ROW_SIZE: tl.constexpr,
-    SHIFT: tl.constexpr,
+    axes,
+    row_size,
+    column_shift,
     BLOCK: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     if WIDE:
         n = n.to(tl.int64)
     lanes = tl.arange(0, BLOCK)
+    if WIDE:
+        row_size = row_size.to(tl.int64)
+    tiles_per_row = row_size // BLOCK
     for tile in tl.range(
         tl.program_id(0), n // BLOCK, tl.num_programs(0), num_stages=1
     ):
         if WIDE:
             tile = tile.to(tl.int64)
-        start = tile * BLOCK
-        col_start = start % ROW_SIZE
-        row_start = start - col_start
+        row = tile // tiles_per_row
+        col_start = (tile % tiles_per_row) * BLOCK
+        row_start = row * row_size
+        start = row_start + col_start
         source_row = row_start
-        for axis in tl.static_range(len(AXES)):
-            size, stride, shift = AXES[axis]
+        for axis in tl.static_range(len(axes)):
+            size, stride, shift = axes[axis]
+            size = _runtime_value(size)
+            stride = _runtime_value(stride)
+            shift = _runtime_value(shift)
             coord = row_start // stride % size
             source_row += tl.where(coord < shift, size - shift, -shift) * stride
-        source_col = col_start - SHIFT
-        source_col = tl.where(source_col < 0, source_col + ROW_SIZE, source_col)
-        source = source_row + source_col + lanes
-        if source_col + BLOCK <= ROW_SIZE:
-            values = tl.load(src + source)
-        else:
-            # Only the tile containing the wrap needs two contiguous transfers.
-            wraps = source_col + lanes >= ROW_SIZE
-            head = tl.load(src + source, ~wraps, other=0)
-            tail = tl.load(src + source - ROW_SIZE, wraps, other=0)
-            values = tl.where(wraps, tail, head)
-        tl.store(dst + start + lanes, values)
+        source_col = col_start - column_shift
+        source_col = tl.where(source_col < 0, source_col + row_size, source_col)
+        first_count = tl.minimum(BLOCK, row_size - source_col)
+        first_mask = lanes < first_count
+        first = tl.load(src + source_row + source_col + lanes, first_mask, other=0)
+        tl.store(dst + start + lanes, first, first_mask)
+        if first_count < BLOCK:
+            second_mask = lanes < BLOCK - first_count
+            second = tl.load(src + source_row + lanes, second_mask, other=0)
+            tl.store(dst + start + first_count + lanes, second, second_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "axes", "plane", "wrap"])
 def _roll_suffix_kernel(
     src,
     dst,
     n,
-    AXES: tl.constexpr,
-    PLANE: tl.constexpr,
-    WRAP: tl.constexpr,
+    axes,
+    plane,
+    wrap,
     BLOCK: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     if WIDE:
         n = n.to(tl.int64)
-    first_tiles: tl.constexpr = triton.cdiv(WRAP, BLOCK)
-    last_tiles: tl.constexpr = triton.cdiv(PLANE - WRAP, BLOCK)
-    tiles_per_plane: tl.constexpr = first_tiles + last_tiles
-    tile_count = (n // PLANE) * tiles_per_plane
+        plane = plane.to(tl.int64)
+        wrap = wrap.to(tl.int64)
+    first_tiles = tl.cdiv(wrap, BLOCK)
+    last_tiles = tl.cdiv(plane - wrap, BLOCK)
+    tiles_per_plane = first_tiles + last_tiles
+    tile_count = (n // plane) * tiles_per_plane
     pid = tl.program_id(0)
     chunk = tl.cdiv(tile_count, tl.num_programs(0))
     lanes = tl.arange(0, BLOCK)
     for tile in range(pid * chunk, tl.minimum(tile_count, (pid + 1) * chunk)):
         if WIDE:
             tile = tile.to(tl.int64)
-        base = (tile // tiles_per_plane) * PLANE
+        base = (tile // tiles_per_plane) * plane
         source_base = base
-        for axis in tl.static_range(len(AXES)):
-            size, stride, shift = AXES[axis]
+        for axis in tl.static_range(len(axes)):
+            size, stride, shift = axes[axis]
+            size = _runtime_value(size)
+            stride = _runtime_value(stride)
+            shift = _runtime_value(shift)
             coord = base // stride % size
             source_base += tl.where(coord < shift, size - shift, -shift) * stride
         local_tile = tile % tiles_per_plane
         first = local_tile < first_tiles
         start = tl.where(
-            first, local_tile * BLOCK, WRAP + (local_tile - first_tiles) * BLOCK
+            first, local_tile * BLOCK, wrap + (local_tile - first_tiles) * BLOCK
         )
-        source = tl.where(first, start + PLANE - WRAP, start - WRAP)
-        if WRAP % BLOCK == 0 and (PLANE - WRAP) % BLOCK == 0:
+        source = tl.where(first, start + plane - wrap, start - wrap)
+        if wrap % BLOCK == 0 and (plane - wrap) % BLOCK == 0:
             values = tl.load(src + source_base + source + lanes)
             tl.store(dst + base + start + lanes, values)
         else:
-            valid = lanes < tl.where(first, WRAP, PLANE) - start
+            valid = lanes < tl.where(first, wrap, plane) - start
             values = tl.load(src + source_base + source + lanes, valid, other=0)
             tl.store(dst + base + start + lanes, values, valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "flat_shift", "shape", "strides", "axis_shifts"])
 def _roll_strided_kernel(
     src,
     dst,
     n,
-    SHIFT: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    AXIS_SHIFTS: tl.constexpr,
+    flat_shift,
+    shape,
+    strides,
+    axis_shifts,
     WORDS: tl.constexpr,
     BLOCK: tl.constexpr,
     WIDE: tl.constexpr,
@@ -205,57 +230,65 @@ def _roll_strided_kernel(
             tile = tile.to(tl.int64)
         index = tile * BLOCK + lanes
         logical = index // WORDS
-        remaining = logical - SHIFT
+        remaining = logical - flat_shift
         remaining = tl.where(remaining < 0, remaining + n, remaining)
         offsets = tl.full((BLOCK,), 0, tl.int64 if WIDE else tl.int32)
-        for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
-            size = SHAPE[dim]
-            shift = AXIS_SHIFTS[dim]
+        for dim in tl.static_range(len(shape) - 1, -1, -1):
+            size = _runtime_value(shape[dim])
+            shift = _runtime_value(axis_shifts[dim])
             coordinate = remaining % size
-            if shift:
-                coordinate += tl.where(coordinate < shift, size - shift, -shift)
-            offsets += coordinate * STRIDES[dim]
+            coordinate += tl.where(coordinate < shift, size - shift, -shift)
+            offsets += coordinate * _runtime_value(strides[dim])
             remaining = remaining // size
         offsets = offsets * WORDS + index % WORDS
         mask = logical < n
         tl.store(dst + index, tl.load(src + offsets, mask, other=0), mask)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "rows",
+        "row_shift",
+        "shape",
+        "strides",
+        "axis_shifts",
+        "row_size",
+    ]
+)
 def _roll_strided_rows_kernel(
     src,
     dst,
     rows,
-    ROW_SHIFT: tl.constexpr,
-    SHAPE: tl.constexpr,
-    STRIDES: tl.constexpr,
-    AXIS_SHIFTS: tl.constexpr,
+    row_shift,
+    shape,
+    strides,
+    axis_shifts,
     WORDS: tl.constexpr,
-    ROW_SIZE: tl.constexpr,
+    row_size,
     BLOCK: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     if WIDE:
         rows = rows.to(tl.int64)
-    tiles_per_row: tl.constexpr = triton.cdiv(ROW_SIZE, BLOCK)
+        row_size = row_size.to(tl.int64)
+    tiles_per_row = tl.cdiv(row_size, BLOCK)
     lanes = tl.arange(0, BLOCK)
     for tile in range(tl.program_id(0), rows * tiles_per_row, tl.num_programs(0)):
         row = tile // tiles_per_row
         col = (tile % tiles_per_row) * BLOCK + lanes
-        remaining = row - ROW_SHIFT
+        remaining = row - row_shift
         remaining = tl.where(remaining < 0, remaining + rows, remaining)
         source = row * 0
-        for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
-            size = SHAPE[dim]
-            shift = AXIS_SHIFTS[dim]
+        for dim in tl.static_range(len(shape) - 1, -1, -1):
+            size = _runtime_value(shape[dim])
+            shift = _runtime_value(axis_shifts[dim])
             coordinate = remaining % size
-            if shift:
-                coordinate += tl.where(coordinate < shift, size - shift, -shift)
-            source += coordinate * STRIDES[dim]
+            coordinate += tl.where(coordinate < shift, size - shift, -shift)
+            source += coordinate * _runtime_value(strides[dim])
             remaining = remaining // size
-        mask = col < ROW_SIZE
+        mask = col < row_size
         values = tl.load(src + source * WORDS + col, mask, other=0)
-        tl.store(dst + row * ROW_SIZE + col, values, mask)
+        tl.store(dst + row * row_size + col, values, mask)
 
 
 def _launch_strided(src, dst, n, flat_shift, shape, strides, shifts, words, word_bytes):
@@ -282,9 +315,9 @@ def _launch_strided(src, dst, n, flat_shift, shape, strides, shifts, words, word
             dst,
             rows,
             flat_shift // span,
-            shape[:prefix],
-            strides[:prefix],
-            shifts[:prefix],
+            _runtime_tuple(shape[:prefix]),
+            _runtime_tuple(strides[:prefix]),
+            _runtime_tuple(shifts[:prefix]),
             words,
             row_size,
             block,
@@ -297,9 +330,9 @@ def _launch_strided(src, dst, n, flat_shift, shape, strides, shifts, words, word
             dst,
             n,
             flat_shift,
-            shape,
-            strides,
-            shifts,
+            _runtime_tuple(shape),
+            _runtime_tuple(strides),
+            _runtime_tuple(shifts),
             words,
             block,
             max(n, highest + 1) * words + block >= 2**31,
@@ -377,6 +410,7 @@ def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
             count = n * words
             if axes:
                 size, stride, shift = axes[-1]
+                runtime_axes = tuple(_runtime_tuple(axis) for axis in axes)
                 row_size = size * words
                 word_bytes = inp.element_size() // words
                 copy_block = 16 * 1024 // word_bytes
@@ -388,7 +422,7 @@ def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
                         src,
                         dst,
                         count,
-                        axes[:-1],
+                        runtime_axes[:-1],
                         row_size,
                         shift * words,
                         row_block,
@@ -410,7 +444,7 @@ def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
                         src,
                         dst,
                         count,
-                        axes[:-1],
+                        runtime_axes[:-1],
                         plane,
                         wrap,
                         copy_block,
@@ -426,7 +460,7 @@ def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
                         src,
                         dst,
                         count,
-                        axes,
+                        runtime_axes,
                         block,
                         block > contiguous_tile,
                         count + block >= 2**31,
