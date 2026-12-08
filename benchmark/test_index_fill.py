@@ -172,4 +172,6 @@ def test_index_fill_backward():
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
+    # Measure the FlagGems autograd function through its public entry point.
+    bench.set_gems(flag_gems.index_fill)
     bench.run()

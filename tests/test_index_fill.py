@@ -280,3 +280,43 @@ def test_index_fill_backward(shape, dim, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+@pytest.mark.index_fill
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon dense fill path")
+def test_index_fill_hygon_dense():
+    inp = torch.arange(2048 * 4096, dtype=torch.float32, device=flag_gems.device)
+    inp = inp.reshape(2048, 4096)
+    index = torch.arange(-4096, 0, device=flag_gems.device)[::2]
+    index[-1] = index[0]
+    value = torch.tensor(-4.0, dtype=inp.dtype, device=inp.device)
+    expected = torch.index_fill(
+        to_reference(inp), 1, to_reference(index), to_reference(value)
+    )
+
+    gems_assert_equal(flag_gems.index_fill(inp, 1, index, value), expected)
+    assert flag_gems.index_fill_(inp, 1, index, value) is inp
+    gems_assert_equal(inp, expected)
+
+
+@pytest.mark.index_fill_backward
+@pytest.mark.parametrize(
+    "needs_input_grad, needs_value_grad", [(True, False), (False, True)]
+)
+def test_index_fill_backward_one_gradient(needs_input_grad, needs_value_grad):
+    inp = torch.randn(64, 16, device=flag_gems.device, requires_grad=needs_input_grad)
+    value = torch.tensor(2.0, device=flag_gems.device, requires_grad=needs_value_grad)
+    index = torch.tensor([1, 3, 15], device=flag_gems.device)
+    out_grad = torch.arange(16, dtype=inp.dtype, device=inp.device)
+    out_grad = out_grad.expand_as(inp).contiguous()
+    inputs = (inp,) if needs_input_grad else (value,)
+
+    ref_inp = to_reference(inp)
+    ref_value = to_reference(value)
+    ref_out = torch.index_fill(ref_inp, -1, to_reference(index), ref_value)
+    ref_inputs = (ref_inp,) if needs_input_grad else (ref_value,)
+    (expected,) = torch.autograd.grad(ref_out, ref_inputs, to_reference(out_grad))
+
+    out = flag_gems.index_fill(inp, -1, index, value)
+    (actual,) = torch.autograd.grad(out, inputs, out_grad)
+    gems_assert_equal(actual, expected)
