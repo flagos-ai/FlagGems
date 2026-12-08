@@ -695,13 +695,19 @@ def _get_topk_radix_tle_config(x_dtype, topk_elem_cnt, k, k_pad):
 
 
 _dispatch_topk_single_stage_kernel = (
-    _topk_single_stage_kernel_runtime if runtime_device.vendor_name == "thead" else topk_single_stage_kernel
+    _topk_single_stage_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_single_stage_kernel
 )
 _dispatch_topk_stage1_kernel = (
-    _topk_stage1_kernel_runtime if runtime_device.vendor_name == "thead" else topk_stage1_kernel
+    _topk_stage1_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_stage1_kernel
 )
 _dispatch_topk_stage2_kernel = (
-    _topk_stage2_kernel_runtime if runtime_device.vendor_name == "thead" else topk_stage2_kernel
+    _topk_stage2_kernel_runtime
+    if runtime_device.vendor_name == "thead"
+    else topk_stage2_kernel
 )
 
 

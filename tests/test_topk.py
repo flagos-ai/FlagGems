@@ -239,8 +239,10 @@ def test_topk_ascend_dsa(m, n, k):
 def test_thead_topk_runtime_width(width, k):
     # Many repeated scores, but no invalid input or backing indices.
     scores = (
-        (torch.arange(4 * width, device=flag_gems.device) * 17) % 127
-    ).float().reshape(4, width)
+        ((torch.arange(4 * width, device=flag_gems.device) * 17) % 127)
+        .float()
+        .reshape(4, width)
+    )
     expected = torch.topk(scores, k, dim=-1, sorted=True).values
     values, indices = flag_gems.topk(scores, k, dim=-1, sorted=False)
     assert bool(((indices >= 0) & (indices < width)).all())
