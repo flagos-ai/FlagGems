@@ -101,7 +101,7 @@ def select_kernel(dtype, batch, m, n, k):
 
 def supports_isa(a):
     props = torch.cuda.get_device_properties(a.device)
-    return getattr(props, "gcnArchName", "").split(":", 1)[0] == "gfx936"
+    return getattr(props, "gcnArchName", "").split(":", 1)[0] in {"gfx936", "gfx938"}
 
 
 def supports_vector_layout(a, b, out):
@@ -768,21 +768,48 @@ def _dispatch_bmm(A, B, out):
 def _validate_inputs(A, B):
     if A.ndim != 3 or B.ndim != 3:
         raise RuntimeError("bmm expects two 3-dimensional tensors")
-    if A.shape[0] != B.shape[0] or A.shape[2] != B.shape[1]:
-        raise RuntimeError("bmm input batch or reduction dimensions do not match")
+    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
+    assert A.shape[2] == B.shape[1], "K dim mismatch"
     if A.dtype != B.dtype or A.device != B.device:
         raise RuntimeError("bmm inputs must have the same dtype and device")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError(f"bmm does not support {A.dtype}")
 
 
-def bmm(A, B):
-    logger.debug("GEMS_HYGON BMM")
-    _validate_inputs(A, B)
+def _bmm_forward(A, B):
     batch, M, K = A.shape
     N = B.shape[2]
     out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
     return _dispatch_bmm(A, B, out)
+
+
+class BmmFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.save_for_backward(A, B)
+        return _bmm_forward(A, B)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        A, B = ctx.saved_tensors
+        # The engine disables grad during backward, so these calls take the
+        # kernel path directly instead of re-entering BmmFunction.
+        grad_A = (
+            _bmm_forward(grad, B.transpose(-1, -2)) if ctx.needs_input_grad[0] else None
+        )
+        grad_B = (
+            _bmm_forward(A.transpose(-1, -2), grad) if ctx.needs_input_grad[1] else None
+        )
+        return grad_A, grad_B
+
+
+def bmm(A, B):
+    logger.debug("GEMS_HYGON BMM")
+    _validate_inputs(A, B)
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        return BmmFunction.apply(A, B)
+    return _bmm_forward(A, B)
 
 
 @libentry()
