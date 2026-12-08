@@ -493,8 +493,6 @@ def nll_loss2d_backward(
 # smaller BLOCK_N / num_warps=1 so small-N launches get more programs.
 # ---------------------------------------------------------------------------
 
-import triton.language as tl  # noqa: E402
-
 from flag_gems.ops.nllloss import nll_loss_backward as _common_backward  # noqa: E402
 from flag_gems.ops.nllloss import (  # noqa: E402
     nll_loss_forward_raw as _common_forward_raw,

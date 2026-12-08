@@ -81,7 +81,7 @@ def test_mm_w8a8_int8(shape, dtype):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "ascend", "enflame"),
+    flag_gems.vendor_name not in ("hygon", "thead", "ascend", "enflame"),
     reason="INT8 strided matrices",
 )
 @pytest.mark.parametrize("layout", ["row_major", "sliced", "broadcast"])
