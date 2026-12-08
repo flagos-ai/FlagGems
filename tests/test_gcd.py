@@ -34,7 +34,7 @@ def make_gcd_tensor(shape, dtype, values):
 
 @pytest.mark.gcd
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd(shape, dtype):
     info = torch.iinfo(dtype)
     inp1 = make_gcd_tensor(shape, dtype, [0, -12, info.min, -27, 81])
@@ -50,7 +50,7 @@ def test_gcd(shape, dtype):
 
 @pytest.mark.gcd_out
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_out(shape, dtype):
     info = torch.iinfo(dtype)
     inp1 = make_gcd_tensor(shape, dtype, [0, -12, info.min, -27, 81])
@@ -68,7 +68,7 @@ def test_gcd_out(shape, dtype):
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_special_values(dtype):
     info = torch.iinfo(dtype)
     inp1 = torch.tensor(
@@ -91,7 +91,7 @@ def test_gcd_special_values(dtype):
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_empty(dtype):
     inp1 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
     inp2 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
@@ -105,7 +105,7 @@ def test_gcd_empty(dtype):
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_noncontiguous_broadcast(dtype):
     info = torch.iinfo(dtype)
     lhs = make_gcd_tensor((5, 7), dtype, [0, -12, info.min, -27, 81]).T

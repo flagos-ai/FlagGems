@@ -21,16 +21,39 @@ from . import accuracy_utils as utils
 
 HARDTANH_MIN_MAX = [(-1.0, 1.0), (0.0, 1.0), (-0.5, 0.5), (-2.0, 0.5)]
 
+# Byte dtypes are supported natively and by the gems kernel; uint8 cannot take
+# negative limits (ATen: "cannot do hardtanh on an unsigned type with negative
+# limits") and int8 cannot take limits outside [-128, 127], so byte dtypes only
+# see the in-range non-negative limits below. fp8 is rejected by the kernel
+# entrypoint (and by ATen) and is covered by the rejection test.
+HARDTANH_DTYPES = utils.FLOAT_DTYPES + utils.BYTE_DTYPES
+HARDTANH_UNSIGNED_MIN_MAX = [(0.0, 1.0), (0.0, 0.5)]
+
+
+def _hardtanh_input(shape, dtype):
+    if dtype is torch.uint8:
+        return torch.randint(0, 256, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+    if dtype is torch.int8:
+        return torch.randint(-128, 128, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+    return torch.randn(shape, dtype=dtype, device=flag_gems.device) * 3.0
+
 
 @pytest.mark.hardtanh_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", HARDTANH_DTYPES)
 def test_hardtanh_(shape, dtype):
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device) * 3.0
+    inp = _hardtanh_input(shape, dtype)
+    # Default limits [-1, 1] would be rejected for uint8; use a non-negative
+    # range there and the default elsewhere.
+    min_val, max_val = (0.0, 100.0) if dtype is torch.uint8 else (-1.0, 1.0)
     ref_inp = utils.to_reference(inp.clone())
 
-    ref_out = torch.ops.aten.hardtanh_(ref_inp)
-    res_out = flag_gems.hardtanh_(inp)
+    ref_out = torch.ops.aten.hardtanh_(ref_inp, min_val, max_val)
+    res_out = flag_gems.hardtanh_(inp, min_val, max_val)
 
     assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -38,11 +61,13 @@ def test_hardtanh_(shape, dtype):
 
 @pytest.mark.hardtanh_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.parametrize("min_max", HARDTANH_MIN_MAX)
+@pytest.mark.parametrize("dtype", HARDTANH_DTYPES)
+@pytest.mark.parametrize("min_max", HARDTANH_MIN_MAX + HARDTANH_UNSIGNED_MIN_MAX)
 def test_hardtanh__explicit(shape, dtype, min_max):
     min_val, max_val = min_max
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device) * 3.0
+    if dtype is torch.uint8 and min_val < 0:
+        pytest.skip("ATen rejects hardtanh on unsigned types with negative limits")
+    inp = _hardtanh_input(shape, dtype)
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardtanh_(ref_inp, min_val, max_val)
@@ -76,3 +101,13 @@ def test_hardtanh__special_values(dtype):
 
     assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.hardtanh_
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_hardtanh__unsupported_dtype(dtype):
+    # The gems entrypoint rejects fp8 with RuntimeError, mirroring ATen's
+    # NotImplementedError, instead of crashing inside Triton compilation.
+    inp = torch.zeros(8, dtype=dtype, device=flag_gems.device)
+    with pytest.raises((RuntimeError, TypeError)):
+        flag_gems.hardtanh_(inp)
