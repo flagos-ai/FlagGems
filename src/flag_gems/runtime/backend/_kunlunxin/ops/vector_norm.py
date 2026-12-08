@@ -1301,64 +1301,11 @@ def _tle_flat(x, out, dtype):
         isCloseCoreTiling=False,
     )
     if r:
-        yb_t = 1 << (
-            int(r).bit_length() - 1
-        )  # pow2 floor, <= r: zero-fill covers the rest
-        x_t = x1[R * ncols :].view(1, r)
-        sq_t = sq[R:]
-        _tle_norm_row_kernel[(1,)](
-            _tle_desc_cache.get(
-                (x_t.data_ptr(), (1, r), (r, 1), dtype, (1, yb_t)),
-                lambda: TensorDescriptor.from_tensor(x_t, block_shape=[1, yb_t]),
-            ),
-            _tle_desc_cache.get(
-                (sq_t.data_ptr(), (1,), (1,), torch.float32, (1,)),
-                lambda: TensorDescriptor.from_tensor(sq_t, block_shape=[1]),
-            ),
-            r,
-            1,
-            yb_t,
-            2,
-            _TLE_NORM_DTYPE[dtype],
-            r % yb_t != 0,
-            True,
-            isCloseCoreTiling=False,
+        _l2_flat_tail_kernel[(1,)](
+            x1[R * ncols :], sq[R:], r, SQUARED=True, VEC=_l2_pick(r, floor=64)
         )
-    # phase 2: scalarise f32 sq straight into `out` (XBLOCK=1 so no row
-    # overrun: every row counts). C_DTYPE = the output element type, so the
-    # kernel writes the final dtype directly -- no `to`/`copy_` after the
-    # launch, whose aten calls are intercepted by use_gems and recompile per
-    # call (~40-80us each, measured on this XPU).
-    yb2 = (128 * 1024) // 4  # f32: one row per 128KB stage
-    if yb2 > m2:
-        yb2 = m2
-    yb2 = 1 << (int(yb2).bit_length() - 1)
-    if yb2 < 64:
-        yb2 = 64
-    if yb2 > 32768:
-        yb2 = 32768
-    sq_2 = sq.view(1, m2)
-    out_v = out.view(-1)
-    _tle_norm_row_kernel[(1,)](
-        _tle_desc_cache.get(
-            (sq_2.data_ptr(), (1, m2), (m2, 1), torch.float32, (1, yb2)),
-            lambda: TensorDescriptor.from_tensor(sq_2, block_shape=[1, yb2]),
-        ),
-        _tle_desc_cache.get(
-            (out_v.data_ptr(), (1,), (1,), dtype, (1,)),
-            lambda: TensorDescriptor.from_tensor(out_v, block_shape=[1]),
-        ),
-        m2,
-        1,
-        yb2,
-        2,
-        tl.float32,
-        m2 % yb2 != 0,
-        False,
-        False,
-        C_DTYPE=_TLE_NORM_DTYPE[dtype],
-        isCloseCoreTiling=False,
-    )
+    # phase 2: scalarise the f32 row squares with the plain reduce kernel.
+    _l2_flat_final_kernel[(1,)](sq, out, m2, VEC=_l2_pick(m2, floor=64))
     return True
 
 
