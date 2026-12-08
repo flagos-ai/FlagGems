@@ -2988,6 +2988,7 @@ __all__ = [
     "linalg_svd_backward",
     "logaddexp2_backward",
     "maximum_backward",
+    "mean_backward",
     "minimum_backward",
     "native_batch_norm_legit_no_training_backward",
     "nested_from_padded_tensor_backward",
