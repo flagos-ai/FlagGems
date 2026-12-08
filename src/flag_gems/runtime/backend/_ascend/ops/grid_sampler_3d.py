@@ -119,12 +119,12 @@ def _trilinear(
     gy,
     gz,
     active,
-    depth: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
-    stride_d: tl.constexpr,
-    stride_h: tl.constexpr,
-    stride_w: tl.constexpr,
+    depth,
+    height,
+    width,
+    stride_d,
+    stride_h,
+    stride_w,
     offset_dtype: tl.constexpr,
     acc_dtype: tl.constexpr,
     align: tl.constexpr,
@@ -317,26 +317,39 @@ def _ub_pair(source, offsets, valid, x0, x1, mx0, mx1, fx, bf16: tl.constexpr):
     return a * (1.0 - fx) + b * fx
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "channels",
+        "points",
+        "width",
+        "height",
+        "depth",
+        "tiles_per_chunk",
+        "chunks",
+    ]
+)
 def _staged(
     inp,
     grid,
     out,
-    channels: tl.constexpr,
-    points: tl.constexpr,
-    width: tl.constexpr,
-    height: tl.constexpr,
-    depth: tl.constexpr,
+    channels,
+    points,
+    width,
+    height,
+    depth,
     align: tl.constexpr,
     input_block: tl.constexpr,
     output_block: tl.constexpr,
-    tiles_per_chunk: tl.constexpr,
-    chunks: tl.constexpr,
+    precise_x: tl.constexpr,
+    precise_y: tl.constexpr,
+    precise_z: tl.constexpr,
+    tiles_per_chunk,
+    chunks,
 ):
     plane = tl.program_id(0) // chunks
     chunk = tl.program_id(0) % chunks
     n = plane // channels
-    volume: tl.constexpr = depth * height * width
+    volume = depth * height * width
     src_lane = tl.arange(0, input_block)
     bf16: tl.constexpr = inp.dtype.element_ty == tl.bfloat16
     source = tl.load(inp + plane * volume + src_lane, src_lane < volume, other=0)
@@ -357,9 +370,9 @@ def _staged(
         gx = tl.gather(grid_values, out_lane * 3, axis=0).to(tl.float32)
         gy = tl.gather(grid_values, out_lane * 3 + 1, axis=0).to(tl.float32)
         gz = tl.gather(grid_values, out_lane * 3 + 2, axis=0).to(tl.float32)
-        x0, x1, fx, mx0, mx1, nx = _linear_axis(gx, width, align, 0, width > 32)
-        y0, y1, fy, my0, my1, ny = _linear_axis(gy, height, align, 0, height > 32)
-        z0, z1, fz, mz0, mz1, nz = _linear_axis(gz, depth, align, 0, depth > 32)
+        x0, x1, fx, mx0, mx1, nx = _linear_axis(gx, width, align, 0, precise_x)
+        y0, y1, fy, my0, my1, ny = _linear_axis(gy, height, align, 0, precise_y)
+        z0, z1, fz, mz0, mz1, nz = _linear_axis(gz, depth, align, 0, precise_z)
 
         m00 = mask & my0 & mz0
         m01 = mask & my1 & mz0
@@ -385,17 +398,17 @@ def _staged(
         tl.store(out + plane * points + point, value, mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["spatial", "channels"])
 def _transpose_channels(
     inp,
     out,
-    spatial: tl.constexpr,
-    channels: tl.constexpr,
+    spatial,
+    channels,
     transpose_back: tl.constexpr,
     space_block: tl.constexpr,
     channel_block: tl.constexpr,
 ):
-    tiles: tl.constexpr = tl.cdiv(spatial, space_block)
+    tiles = tl.cdiv(spatial, space_block)
     n = tl.program_id(0) // tiles
     tile = tl.program_id(0) % tiles
     p = tile * space_block + tl.arange(0, space_block)
@@ -422,21 +435,21 @@ def _transpose_channels(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["points", "batch", "w", "h", "d"])
 def _grid_descriptors(
     grid,
     indices,
     weights,
-    points: tl.constexpr,
-    batch: tl.constexpr,
-    w: tl.constexpr,
-    h: tl.constexpr,
-    d: tl.constexpr,
+    points,
+    batch,
+    w,
+    h,
+    d,
     align: tl.constexpr,
     block: tl.constexpr,
 ):
-    tiles: tl.constexpr = tl.cdiv(points, block)
-    total: tl.constexpr = batch * points
+    tiles = tl.cdiv(points, block)
+    total = batch * points
     n = tl.program_id(0) // tiles
     tile = tl.program_id(0) % tiles
     p = tile * block + tl.arange(0, block)
@@ -475,9 +488,7 @@ def _grid_descriptors(
 
 
 @triton.jit
-def _channels_value(
-    base, flags, fx, fy, fz, dx: tl.constexpr, dy: tl.constexpr, dz: tl.constexpr
-):
+def _channels_value(base, flags, fx, fy, fz, dx, dy, dz):
     a00 = _load_pair(
         base, 0, dx, (flags & 21) == 21, (flags & 22) == 22, fx, tl.float32
     )
@@ -495,22 +506,22 @@ def _channels_value(
     return a0 * (1.0 - fz) + a1 * fz
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["points", "batch", "w", "h", "d"])
 def _sample_packed_channels(
     inp,
     indices,
     weights,
     out,
-    points: tl.constexpr,
-    batch: tl.constexpr,
+    points,
+    batch,
     channels: tl.constexpr,
-    w: tl.constexpr,
-    h: tl.constexpr,
-    d: tl.constexpr,
+    w,
+    h,
+    d,
     block: tl.constexpr,
 ):
-    tiles: tl.constexpr = tl.cdiv(points, block)
-    total: tl.constexpr = batch * points
+    tiles = tl.cdiv(points, block)
+    total = batch * points
     n = tl.program_id(0) // tiles
     first = tl.program_id(0) % tiles * block
     c = tl.arange(0, channels)
@@ -659,6 +670,9 @@ def grid_sampler_3d(
                     align_corners,
                     triton.next_power_of_2(volume),
                     block,
+                    w > 32,
+                    h > 32,
+                    d > 32,
                     triton.cdiv(tiles, chunks),
                     chunks,
                     enable_fp_fusion=False,
