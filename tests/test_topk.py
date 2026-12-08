@@ -228,3 +228,21 @@ def test_topk_ascend_dsa(m, n, k):
         x.gather(1, res_index.to(torch.int64)),
         utils.to_reference(res_value.to(torch.float32)),
     )
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head runtime TopK")
+@pytest.mark.parametrize(
+    "width,k",
+    [(513, 512), (521, 512), (543, 512), (4096, 16), (4097, 16), (4103, 16)],
+)
+def test_thead_topk_runtime_width(width, k):
+    # Many repeated scores, but no invalid input or backing indices.
+    scores = (
+        (torch.arange(4 * width, device=flag_gems.device) * 17) % 127
+    ).float().reshape(4, width)
+    expected = torch.topk(scores, k, dim=-1, sorted=True).values
+    values, indices = flag_gems.topk(scores, k, dim=-1, sorted=False)
+    assert bool(((indices >= 0) & (indices < width)).all())
+    assert torch.equal(values, scores.gather(-1, indices))
+    assert torch.equal(values.sort(dim=-1, descending=True).values, expected)
