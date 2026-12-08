@@ -17,6 +17,11 @@ import torch
 
 from . import base
 
+# ``indices`` and ``_indices`` are metadata-only accessors: they return a
+# zero-copy view of the sparse coordinate buffer and never launch a device
+# kernel, so --kernel-check has nothing to profile for them.
+_KERNEL_CHECK = getattr(base.Config, "kernel_check", False)
+
 # ``indices`` reads the (sparse_dim, nnz) coordinate buffer of a coalesced
 # sparse COO tensor, so the workload axis is nnz alone; sparse_dim stays 2.
 # This file is shared with the private ``_indices`` benchmark (which carries
@@ -65,10 +70,38 @@ class IndicesBenchmark(base.Benchmark):
 
 
 @pytest.mark.indices
+@pytest.mark.skipif(_KERNEL_CHECK, reason="aten::indices launches no device kernel")
 def test_indices():
     bench = IndicesBenchmark(
         op_name="indices",
         torch_op=torch.ops.aten.indices,
+        # The result is an aliasing metadata view; the values dtype is fixed
+        # by the layout, so the dtype pool only drives input construction.
+        dtypes=[torch.float32],
+    )
+    bench.run()
+
+
+class UnderscoreIndicesBenchmark(base.Benchmark):
+    """Benchmark ``_indices`` over sparse COO coordinate buffers."""
+
+    def set_shapes(self, shape_file_path=None):
+        # The operator-specific (nnz, size) descriptors replace the inherited
+        # tensor-shape list, which is not valid geometry for sparse inputs.
+        self.shapes = [tuple(entry) for entry in SPARSE_INDICES_BENCH_SHAPES]
+
+    def get_input_iter(self, cur_dtype):
+        for nnz, size in self.shapes:
+            inp = _make_coo(nnz, size, self.device)
+            yield (inp,)
+
+
+@pytest.mark.underscore_indices
+@pytest.mark.skipif(_KERNEL_CHECK, reason="aten::_indices launches no device kernel")
+def test__indices():
+    bench = UnderscoreIndicesBenchmark(
+        op_name="_indices",
+        torch_op=torch.ops.aten._indices,
         # The result is an aliasing metadata view; the values dtype is fixed
         # by the layout, so the dtype pool only drives input construction.
         dtypes=[torch.float32],
