@@ -327,6 +327,7 @@ from .linalg_matrix_rank import (
     linalg_matrix_rank_tol_out,
 )
 from .linalg_multi_dot import linalg_multi_dot
+from .linalg_multi_dot_out import linalg_multi_dot_out
 from .linalg_norm import linalg_norm
 from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
@@ -871,6 +872,7 @@ __all__ = [
     "linalg_matrix_rank_tol",
     "linalg_matrix_rank_tol_out",
     "linalg_multi_dot",
+    "linalg_multi_dot_out",
     "linalg_norm",
     "linalg_qr",
     "linalg_qr_out",
