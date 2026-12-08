@@ -88,3 +88,201 @@ def test_subtract_(shape, alpha, dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(inp1, ref_inp1, dtype)
+
+
+# ---------------------------------------------------------------------------
+# Extended coverage: value-range grid x shape x dtype, scalar params, broadcast.
+# ---------------------------------------------------------------------------
+
+# Five value ranges per the coverage spec, over [-1, 1] plus the dtype edges.
+SUBTRACT_VALUE_RANGES = [
+    ("[-1,1]", -1.0, 1.0),
+    ("[0,1]", 0.0, 1.0),
+    ("[-1,0]", -1.0, 0.0),
+    ("[0,max]", 0.0, None),
+    ("[min,0]", None, 0.0),
+]
+
+
+def _make_subtract_input(shape, dtype, lo, hi):
+    """Build a float tensor in [lo, hi] on the active device."""
+    if lo is None or hi is None:
+        info = torch.finfo(dtype)
+        lo = info.min if lo is None else lo
+        hi = info.max if hi is None else hi
+    return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(lo, hi)
+
+
+@pytest.mark.subtract
+@pytest.mark.parametrize("rng", SUBTRACT_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_subtract_value_ranges(shape, rng, dtype):
+    _, lo, hi = rng
+    inp1 = _make_subtract_input(shape, dtype, lo, hi)
+    inp2 = _make_subtract_input(shape, dtype, lo, hi)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = torch.subtract(ref_inp1, ref_inp2)
+    res_out = flag_gems.subtract(inp1, inp2)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.subtract_
+@pytest.mark.parametrize("rng", SUBTRACT_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_subtract__value_ranges(shape, rng, dtype):
+    _, lo, hi = rng
+    inp1 = _make_subtract_input(shape, dtype, lo, hi)
+    inp2 = _make_subtract_input(shape, dtype, lo, hi)
+    ref_inp1 = utils.to_reference(inp1.clone(), True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = ref_inp1.subtract_(ref_inp2)
+    res_out = flag_gems.subtract_(inp1, inp2)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
+
+
+# Scalar alpha sweep: bool/int/float boundaries incl. nan/inf.
+SUBTRACT_ALPHAS = [
+    True,
+    False,
+    0,
+    1,
+    -1,
+    2**31 - 1,
+    -(2**31),
+    0.0,
+    -0.0,
+    1.0,
+    -1.0,
+    0.5,
+    -0.5,
+    2.5,
+    -2.5,
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+]
+
+
+@pytest.mark.subtract
+@pytest.mark.parametrize("alpha", SUBTRACT_ALPHAS)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_subtract_alpha_params(shape, alpha, dtype):
+    # int64-range scalars overflow at::Half on GPU init, matching ATen's
+    # integer-scalar conversion window; skip those combos.
+    if (
+        dtype is torch.float16
+        and isinstance(alpha, int)
+        and not isinstance(alpha, bool)
+    ):
+        if not -(2**15) <= alpha <= 2**15 - 1:
+            pytest.skip("int64-range scalar overflows fp16 in ATen")
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = torch.subtract(ref_inp1, ref_inp2, alpha=float(alpha))
+    res_out = flag_gems.subtract(inp1, inp2, alpha=alpha)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.subtract_
+@pytest.mark.parametrize("alpha", SUBTRACT_ALPHAS)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_subtract__alpha_params(shape, alpha, dtype):
+    if (
+        dtype is torch.float16
+        and isinstance(alpha, int)
+        and not isinstance(alpha, bool)
+    ):
+        if not -(2**15) <= alpha <= 2**15 - 1:
+            pytest.skip("int64-range scalar overflows fp16 in ATen")
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1.clone(), True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = ref_inp1.subtract_(ref_inp2, alpha=float(alpha))
+    res_out = flag_gems.subtract_(inp1, inp2, alpha=alpha)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
+
+
+# Integer dtype edges: wraparound semantics on int8/uint8, promotion on int32/64.
+@pytest.mark.subtract
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.ALL_INT_DTYPES)
+def test_subtract_int_dtype_edges(shape, dtype):
+    info = torch.iinfo(dtype)
+    if dtype == torch.uint8:
+        inp1 = torch.randint(
+            0, info.max + 1, shape, dtype=dtype, device=flag_gems.device
+        )
+        inp2 = torch.randint(
+            0, info.max + 1, shape, dtype=dtype, device=flag_gems.device
+        )
+    else:
+        inp1 = torch.randint(
+            info.min, info.max, shape, dtype=dtype, device=flag_gems.device
+        )
+        inp2 = torch.randint(
+            info.min, info.max, shape, dtype=dtype, device=flag_gems.device
+        )
+    # No upcast: int64 values lose precision in fp64 (>2^53), so the reference
+    # must compute in the native dtype where torch.subtract wraps identically.
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = torch.subtract(ref_inp1, ref_inp2)
+    res_out = flag_gems.subtract(inp1, inp2)
+    utils.gems_assert_close(res_out, ref_out.cpu(), dtype)
+
+
+# Broadcast shapes: 1-D and multi-D other against the wider base.
+SUBTRACT_BROADCAST_CASES = [
+    ((16, 128, 64, 60), (60,)),
+    ((16, 128, 64, 60), (1, 60)),
+    ((16, 128, 64, 60), (1, 1, 64, 60)),
+    ((16, 128, 64, 60), (16, 1, 1, 1)),
+    ((20, 320, 15), (15,)),
+    ((1024, 1024), (1,)),
+]
+
+
+@pytest.mark.subtract
+@pytest.mark.parametrize("shapes", SUBTRACT_BROADCAST_CASES, ids=lambda c: str(c))
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_subtract_broadcast(shapes, dtype):
+    shape, other_shape = shapes
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(other_shape, dtype=dtype, device=flag_gems.device).expand(shape)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = torch.subtract(ref_inp1, ref_inp2)
+    res_out = flag_gems.subtract(inp1, inp2)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.subtract_
+@pytest.mark.parametrize("shapes", SUBTRACT_BROADCAST_CASES, ids=lambda c: str(c))
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_subtract__broadcast(shapes, dtype):
+    shape, other_shape = shapes
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(other_shape, dtype=dtype, device=flag_gems.device).expand(shape)
+    ref_inp1 = utils.to_reference(inp1.clone(), True)
+    ref_inp2 = utils.to_reference(inp2, True)
+
+    ref_out = ref_inp1.subtract_(ref_inp2)
+    res_out = flag_gems.subtract_(inp1, inp2)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(inp1, ref_inp1, dtype)
