@@ -1612,7 +1612,12 @@ _FULL_CONFIG = (
     ("gelu_backward", gelu_backward),
     ("geometric", geometric),
     ("geometric_", geometric_),
-    ("geqrf", geqrf),
+    (
+        "geqrf",
+        geqrf,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("ger", ger),
     ("glu", glu),
     ("glu_backward", glu_backward),
