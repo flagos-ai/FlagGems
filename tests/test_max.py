@@ -416,7 +416,10 @@ def test_max_backward_full_reduction_nan(dtype):
             torch.max(ref_leaf), ref_leaf, utils.to_reference(out_grad, True)
         )[0]
 
-    result = torch.max(inp)
+    if flag_gems.vendor_name == "kunlunxin":
+        result = flag_gems.max(inp)
+    else:
+        result = torch.max(inp)
     assert torch.isnan(result)
     res_grad = evenly_distribute_backward(out_grad, inp, result)
 
