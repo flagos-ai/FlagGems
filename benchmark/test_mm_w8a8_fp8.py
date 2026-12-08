@@ -64,7 +64,45 @@ def mm_w8a8_fp8_input_fn(b, m, n, k, cur_dtype, device, b_column_major):
     yield a.to(cur_dtype), weight.to(cur_dtype), scale_a, scale_b
 
 
+def native_fp8_geometry(a, b):
+    m, k = a.shape
+    n = b.shape[1]
+    return (m, n, k), (m, n + (-n % 16), k + (-k % 16))
+
+
+def record_cuda_scaled_mm_geometry(metric, inputs):
+    logical, native = native_fp8_geometry(*inputs[:2])
+    if native != logical:
+        metric.case_metadata = dict(
+            metric.case_metadata or {}, native_padded_mnk=native
+        )
+    return metric
+
+
+def prepare_cuda_scaled_mm_inputs(a, b, scale_a, scale_b):
+    """Zero-pad the native FP8 GEMM outside timing. The candidate uses the logical shape."""
+    (_, n, k), (_, native_n, native_k) = native_fp8_geometry(a, b)
+    pad_k, pad_n = native_k - k, native_n - n
+    if not (pad_k or pad_n):
+        return a, b, scale_a, scale_b
+    if pad_k:
+        a = torch.nn.functional.pad(a, (0, pad_k))
+    b = torch.nn.functional.pad(b.T.contiguous(), (0, pad_k, 0, pad_n)).T
+    return a, b, scale_a, scale_b
+
+
 class MmW8A8Fp8Benchmark(base.BlasBenchmark):
+    def get_latency(self, op, *args, **kwargs):
+        if flag_gems.vendor_name == "nvidia" and op is self.torch_op:
+            args = prepare_cuda_scaled_mm_inputs(*args)
+        return super().get_latency(op, *args, **kwargs)
+
+    def _measure_input(self, input, case_id=None, dtype=None):
+        metric = super()._measure_input(input, case_id, dtype)
+        if flag_gems.vendor_name == "nvidia":
+            record_cuda_scaled_mm_geometry(metric, input)
+        return metric
+
     def get_input_iter(self, dtype):
         # Keep row-major A and column-major B for both benchmark paths.
         for b, m, n, k in self.shapes:
