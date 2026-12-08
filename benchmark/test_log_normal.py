@@ -17,6 +17,9 @@ class _RngInclusiveBenchmark(base.GenericBenchmark):
             base.Config.mode == base.consts.BenchMode.KERNEL
             and base.vendor_name == "ascend"
         ):
+            # A non-None prof_dir makes do_bench_npu skip the mspti kernel-only
+            # monitor and time with torch_npu.profiler's task_time, which also
+            # counts the non-kernel DSA RNG task.
             return base.triton.backends.ascend.testing.do_bench_npu(
                 fn,
                 prof_dir=os.path.join(tempfile.gettempdir(), "flag_gems_bench_prof"),
