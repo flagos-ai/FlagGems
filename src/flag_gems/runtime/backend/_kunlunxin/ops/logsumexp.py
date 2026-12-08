@@ -187,6 +187,10 @@ def _tle_logsumexp_row(inp, out, M, N):
     global _LSE_TLE_BROKEN
     if not _LSE_TLE_AVAILABLE or _LSE_TLE_BROKEN or N < _LSE_TLE_MIN_N:
         return False
+    if M < _LSE_TLE_XBLOCK:
+        # The tile path targets one row per core; with fewer rows than an
+        # XBLOCK it only warps a single program, so the stock kernels win.
+        return False
     if inp.dtype not in _LSE_TLE_TL_DTYPE or out.dtype not in _LSE_TLE_TL_DTYPE:
         return False
     if not inp.is_contiguous() or not out.is_contiguous():
