@@ -51,6 +51,7 @@ def _update_rule(handlers, target):
 
 @contextmanager
 def _scope_is_same_size_rule(enabled):
+    """Set the process-wide rule for a serialized or same-thread nested scope."""
     with _lock:
         handlers = _get_dynamo_handlers() if enabled or _scopes else None
         if handlers is not None:

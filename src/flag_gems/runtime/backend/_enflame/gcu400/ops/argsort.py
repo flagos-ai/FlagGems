@@ -64,7 +64,8 @@ def argsort(inp, dim=-1, descending=False, stable=False):
     # `stable=True` asks for; `stable=False` may return any tie order, so the
     # same kernel serves both.
     _ = stable
-    if (
+    i64_path = inp.dtype == torch.int64 and n <= _argsort_mradix.MAX_SORT_COLS
+    if i64_path or (
         _argsort_mradix.argsort_mradix_dtype_ok(inp.dtype)
         and n <= _argsort_mradix.MAX_SORT_COLS
     ):
@@ -83,7 +84,12 @@ def argsort(inp, dim=-1, descending=False, stable=False):
             # matters because a small row set only takes a few microseconds.
             out_shape = inp.shape
             flat = inp.contiguous().reshape(-1, n)
-        idx = _argsort_mradix.argsort_mradix(flat, descending)
+        if i64_path:
+            # int64 ranks through two 32-bit region passes per row (low word,
+            # then high word) instead of the generic 64-bit radix fallback.
+            idx = _argsort_mradix.argsort_mradix_i64(flat, descending)
+        else:
+            idx = _argsort_mradix.argsort_mradix(flat, descending)
         # The kernel returns int64 positions itself when the row fills the tile;
         # a partial row still comes back as int32 (a masked 64-bit store loses
         # lanes on GCU) and is widened here.

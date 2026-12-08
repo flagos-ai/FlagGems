@@ -68,3 +68,47 @@ def test_accuracy_masked_scatter_(shape, dtype, threshold):
     flag_gems.masked_scatter_(inp, mask, src)
 
     utils.gems_assert_equal(inp, ref_inp)
+
+
+# Zero-element inputs have nothing to scatter and must return without building a
+# kernel: ``triton.next_power_of_2(0)`` is 0, so the single-pass block size used
+# to become ``tl.arange(0, 0)``, which fails to compile. The mask is all-False
+# and the source empty; ``((0, 8), (1, 8))`` also covers mask broadcasting.
+EMPTY_CASES = [
+    ((0,), (0,)),
+    ((0, 8), (0, 8)),
+    ((2, 0, 8), (2, 0, 8)),
+    ((0, 8), (1, 8)),
+]
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.parametrize("shape, mask_shape", EMPTY_CASES)
+def test_accuracy_masked_scatter_empty(shape, mask_shape):
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    mask = torch.zeros(mask_shape, dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty((0,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_out = torch.masked_scatter(
+        utils.to_reference(inp), utils.to_reference(mask), utils.to_reference(src)
+    )
+    res_out = flag_gems.masked_scatter(inp, mask, src)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    assert res_out.shape == inp.shape
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("shape, mask_shape", EMPTY_CASES)
+def test_accuracy_masked_scatter_empty_(shape, mask_shape):
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    mask = torch.zeros(mask_shape, dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty((0,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp)
+    ref_mask = utils.to_reference(mask)
+    ref_src = utils.to_reference(src)
+    ref_inp.masked_scatter_(ref_mask, ref_src)
+    flag_gems.masked_scatter_(inp, mask, src)
+
+    utils.gems_assert_equal(inp, ref_inp)
