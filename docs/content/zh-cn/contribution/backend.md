@@ -19,33 +19,14 @@ weight: 40
  limitations under the License.
  -->
 
-
-<!--
-# Adding a New Backend
-
-## 1. Introduction
--->
 # 添加一种新的后端
 
 ## 1. 介绍
 
-<!--
-The `flag_gems` accelerated operators library from the *FlagGems* project can be used on multiple backends.
-If you are a chip vendor and wish to contribute backend-specific optimizations for your hardware,
-you can use this documentation to integrate the optimizations into *FlagGems*..
--->
 *FlagGems* 项目所提供的 `flag_gems` 加速算子库可以用在多种不同的后端平台上。
 如果您是一个芯片厂商并且贡献一些针对自己的硬件做了特定于后端的优化，
 您可以使用本文档来将自己所做的优化集成到 *FlagGems* 中。
 
-<!--
-## Create a backend directory
-
-All vendor-specific optimization code reside in the `src/flag_gems/runtime/backend` directory.
-You can start by creating a folder for identification under this directory,
-following the naming pattern `<_vendor-name>`. As an example, all NVIDIA-specific customization
-can be found at `src/flag_gems/runtime/backend/_nvidia`.
--->
 ## 2. 创建后端目录
 
 所有针对具体厂商作了优化的代码都保存在 `src/flag_gems/runtime/backend` 目录之下。
@@ -54,13 +35,6 @@ can be found at `src/flag_gems/runtime/backend/_nvidia`.
 例如，所有针对 NVIDIA 所定制的代码都位于目录 `src/flag_gems/runtime/backend/_nvidia`
 下面。
 
-<!--
-## 3. Initialize the directory
-
-Create the necessary files, including but not limited to the `__init__.py` file,
-the `heuristics_config_utils.py` file, the `tune_configs.yaml` file , as well as a folder named  `ops`.
-The expected directory layout is shown in the following example:
--->
 ## 3. 初始化后端目录
 
 您需要在新建的后端目录下创建一些必要的文件，包括但不限于 `__init__.py` 文件、
@@ -79,14 +53,6 @@ The expected directory layout is shown in the following example:
 └── tune_configs.yaml
 ```
 
-<!--
-### 3.1 About `__init__.py` file
-
-An easy way to to create this file is to copy one from existing vendors
-(say `src/flag_gems/runtime/backend/_nvidia/__init__.py`).
-After having created your `__init__.py` file, the **only change** you need to make is
-to configure the properties for the `VendorDescriptor` class:
--->
 ### 3.1 关于 `__init__.py` 文件
 
 创建 `__init__.py` 文件的一种简单方式是从现有的厂商目录下复制一份
@@ -102,16 +68,6 @@ vendor_info = VendorDescriptor(
 )
 ```
 
-<!--
-The important properties for `VendorDescriptor` are:
-
-- `vendor_name`: the vendor name at your choice, e.g. `nvidia`;
-- `device_name`: the name for your acclerator device, e.g. `cuda`;
-- `device_query_cmd`: the command line that is used to check the hardware devices
-  on the node, e.g. `nvidia-smi`.
-- `dispatch_key`: an optional property for registering operators to `torch.library.Library`
-  in PyTorch, e.g. `PrivateUse1`.
--->
 `VendorDescriptor` 类的主要属性如下：
 
 - `vendor_name`：按自己需要选择的厂商名字，例如 `nvidia`；
@@ -120,42 +76,18 @@ The important properties for `VendorDescriptor` are:
 - `dispatch_key`：这是一个可选的属性，用来将算子注册到 PyTorch 框架中的
   `torch.library.Library`，例如 `PrivateUse1`。
 
-<!--
-### 3.2 The `heuristics_config_utils.py` file
-
-In the `heuristics_config_utils.py` file, You will configure the `triton.heuristics` parameters.
-You can  refer to `src/flag_gems/runtime/backend/_nvidia/heuristics_config_utils.py`
-for an example.
--->
 ### 3.2 `heuristics_config_utils.py` 文件
 
 您可以在 `heuristics_config_utils.py` 文件中配置 `triton.heuristics` 相关参数。
 您可以参照 `src/flag_gems/runtime/backend/_nvidia/heuristics_config_utils.py`
 的内容根据自己的设备特点定制参数。
 
-<!--
-### 3.3 The `tune_configs.yaml` file
-
-In the `tune_configs.yaml` file, you can customize `triton.autotune` parameters.
-Similarly, you can refer to `src/flag_gems/runtime/backend/_nvidia/tune_configs.yaml`
-for an example.
--->
 ### 3.3 `tune_configs.yaml` 文件
 
 在 `tune_configs.yaml` 文件中，您可以定制 `triton.autotune` 相关的参数。
 不出意外，您可以参照 `src/flag_gems/runtime/backend/_nvidia/tune_configs.yaml`
 的内容完成配置。
 
-<!--
-### 3.4 The `ops` directory
-
-The `ops` directory is where vendor-customized operator implementations are stored.
-For instance, if you want to create a custom `add` operator, you will place the implementation
-in `ops/add.py`. Following that, you should update the `ops/__init__.py` accordingly
-as shown in the following example. The `__all__` list in the `ops/__init__.py` file
-ensures that your implementation for `add` and `gelu` is accessible from external
-packages.
--->
 ### 3.4 `ops` 目录
 
 目录 `ops` 用来存放厂商定制的算子实现代码。
@@ -198,9 +130,8 @@ FlagGems 初始化时，`BackendArchEvent.get_arch()` 会将当前设备解析�
 ```python
 # _<vendor>/__init__.py
 
-# Map each arch detection key to its specialization directory name.
-# Both keys below point to separate directories; use the same value
-# to share one directory between two generations.
+# 将架构识别 key 映射到对应的特化目录名。
+# 两个 key 指向不同目录；若想让两个型号共用一个目录，将 value 设为相同值即可。
 ARCH_MAP = {
     "gfx936": "gfx936",   # bw1000
     "gfx938": "gfx938",   # bw1100
@@ -213,26 +144,26 @@ ARCH_MAP = {
 
 ```none
 _<vendor>/
-├── __init__.py          # 定义 ARCH_MAP
-├── ops/                 # 共享实现（所有设备）
+├── __init__.py               # 定义 ARCH_MAP
+├── ops/                      # 共享实现（所有设备）
 │   ├── __init__.py
 │   └── add.py
-├── gfx936/              # 设备型号 A 的特化实现
+├── gfx936/                   # 设备型号 A 的特化实现
 │   ├── __init__.py
 │   └── ops/
 │       ├── __init__.py
 │       └── flash_attention_backward.py
-└── gfx938/              # 设备型号 B 的特化实现
+└── gfx938/                   # 设备型号 B 的特化实现
     ├── __init__.py
     └── ops/
-        └── __init__.py  # 在需要 gfx938 专属算子之前保持为空
+        └── __init__.py       # 暂无 gfx938 专属算子时保持为空
 ```
 
 架构层的两个 `__init__.py` 文件一开始可以是空文件（或只包含 license 头）。
 架构目录内的 `ops/__init__.py` 只导出覆盖或扩展共享层的函数：
 
 ```python
-# gfx936/ops/__init__.py
+# gfx936/ops/__init__.py —— 只导出需要覆盖共享层的函数
 from .flash_attention_backward import flash_attention_backward
 
 __all__ = ["flash_attention_backward"]
@@ -247,11 +178,11 @@ __all__ = ["flash_attention_backward"]
 当您添加的新设备型号应该走同一条路径时，请把字符串相等比较扩展为集合成员测试：
 
 ```python
-# 修改前 —— 只覆盖原始设备型号
+# 修改前——只覆盖原始设备型号
 arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
 return arch.split(":", 1)[0] == "gfx936"
 
-# 修改后 —— 覆盖两个型号
+# 修改后——同时覆盖两个型号
 return arch.split(":", 1)[0] in {"gfx936", "gfx938"}
 ```
 
