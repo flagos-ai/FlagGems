@@ -99,8 +99,10 @@ def test_generic_kthvalue_value_matches_index_bits(dtype, transpose):
                 values, torch.zeros(values.shape, dtype=dtype, device="cpu")
             )
             cpu_indices = indices.cpu()
-            gathered = inp.cpu().view(bits).gather(
-                dim, cpu_indices if keepdim else cpu_indices.unsqueeze(dim)
+            gathered = (
+                inp.cpu()
+                .view(bits)
+                .gather(dim, cpu_indices if keepdim else cpu_indices.unsqueeze(dim))
             )
             expected = gathered if keepdim else gathered.squeeze(dim)
             utils.gems_assert_equal(values.view(bits), expected)
