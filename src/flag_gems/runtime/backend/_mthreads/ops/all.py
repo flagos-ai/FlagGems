@@ -25,6 +25,7 @@ from flag_gems.ops.all import all_dims as default_all_dims
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.foreach import is_flat_addressable
 from flag_gems.utils.reduction_helpers import (
     contiguous_cast,
     fill_scalar_,
@@ -215,9 +216,7 @@ def all(inp):
         return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
     # A full reduction is order-independent. Dense permutations contain
     # exactly numel() consecutive values starting at the tensor's data pointer.
-    if not inp.is_contiguous() and not torch.ops.aten.is_non_overlapping_and_dense(
-        inp
-    ):  # allow-torch-compute (layout query)
+    if not is_flat_addressable(inp):
         inp = contiguous_cast(inp)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
     block_size = min(block_size * 2, 4096, triton.next_power_of_2(n_elements))
