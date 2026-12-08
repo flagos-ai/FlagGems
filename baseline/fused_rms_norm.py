@@ -40,6 +40,11 @@ NATIVE_UNAVAILABLE_REASON = (
     "torch.ops.aten._fused_rms_norm is unavailable on this torch build"
 )
 
+# The benchmark reference's own default. aten._fused_rms_norm declares eps as
+# float? but the collection host's torch 2.11 has no default for it, so it is
+# always passed.
+_EPS = 1e-5
+
 # Shapes mirror the matching benchmark entry; see module docstring.
 _SHAPES = [
     (64, 64),
@@ -97,7 +102,7 @@ def build_inputs(binding, dtype, device):
     shape = tuple(binding["shape"])
     inp = torch.randn(shape, dtype=dtype, device=device)
     weight = torch.randn(shape[-1], dtype=dtype, device=device)
-    return (inp, (shape[-1],), weight), {}
+    return (inp, (shape[-1],), weight, _EPS), {}
 
 
 def key_shape(binding):
@@ -113,6 +118,7 @@ def config(binding, dtype):
                 {"shape": shape, "dtype": dt},
                 [shape[-1]],
                 {"shape": [shape[-1]], "dtype": dt},
+                _EPS,
             ],
             "kwargs": {},
         },

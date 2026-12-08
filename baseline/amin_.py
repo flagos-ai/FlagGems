@@ -89,8 +89,9 @@ def _amin_inplace(operand, *dims):
 
 
 def native():
-    op = _resolve("torch.amin")
-    return op if callable(op) else None
+    if _resolve("torch.amin") is None:
+        return None
+    return _amin_inplace
 
 
 def grid():

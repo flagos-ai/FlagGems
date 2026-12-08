@@ -103,8 +103,9 @@ def _diagonal_scatter_backward(grad_output, src, offset, dim1, dim2):
 
 
 def native():
-    op = _resolve("torch.diagonal_scatter")
-    return op if callable(op) else None
+    if _resolve("torch.diagonal_scatter") is None:
+        return None
+    return _diagonal_scatter_backward
 
 
 def grid():

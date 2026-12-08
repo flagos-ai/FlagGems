@@ -91,8 +91,9 @@ def _scaled_softmax_forward(operand, scale_factor):
 
 
 def native():
-    op = _resolve("torch.softmax")
-    return op if callable(op) else None
+    if _resolve("torch.softmax") is None:
+        return None
+    return _scaled_softmax_forward
 
 
 def grid():
