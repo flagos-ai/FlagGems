@@ -387,7 +387,6 @@ def scan_part_min_abc_loop_kernel(
     for l_idx in tl.range(loop_num):
         b_idx = l_idx * BLOCK_SIZE + t_idx
         mask = b_idx < B
-        offset = ac_offset + b_idx * C
 
         safe_offset = ac_offset + tl.minimum(b_idx, B - 1) * C
         inp_vals = tl.load(inp + safe_offset)
