@@ -49,6 +49,7 @@ def mm_w8a8_fp8_kernel(
     ROW_A: tl.constexpr,
     ROW_B: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    EVEN: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -63,20 +64,29 @@ def mm_w8a8_fp8_kernel(
     n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     k = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
-    for start in range(tl.cdiv(K, BLOCK_K)):
-        kk = start * BLOCK_K + k
-        a = tl.load(
-            A + m[:, None] * AM + kk[None, :] * AK,
-            (m[:, None] < M) & (kk[None, :] < K),
-            other=0.0,
-        )
-        b = tl.load(
-            B + kk[:, None] * BK + n[None, :] * BN,
-            (kk[:, None] < K) & (n[None, :] < N),
-            other=0.0,
-        )
-        # Every finite E4M3/E5M2 value is exact in FP16; accumulate in FP32.
-        acc = tl.dot(a.to(tl.float16), b.to(tl.float16), acc)
+    if EVEN:
+        # Tiles divide M/N/K exactly: drop every load/store predicate so the
+        # K loop stays a pure load/dot pipeline without per-element masking.
+        for start in range(tl.cdiv(K, BLOCK_K)):
+            kk = start * BLOCK_K + k
+            a = tl.load(A + m[:, None] * AM + kk[None, :] * AK)
+            b = tl.load(B + kk[:, None] * BK + n[None, :] * BN)
+            acc = tl.dot(a.to(tl.float16), b.to(tl.float16), acc)
+    else:
+        for start in range(tl.cdiv(K, BLOCK_K)):
+            kk = start * BLOCK_K + k
+            a = tl.load(
+                A + m[:, None] * AM + kk[None, :] * AK,
+                (m[:, None] < M) & (kk[None, :] < K),
+                other=0.0,
+            )
+            b = tl.load(
+                B + kk[:, None] * BK + n[None, :] * BN,
+                (kk[:, None] < K) & (n[None, :] < N),
+                other=0.0,
+            )
+            # Every finite E4M3/E5M2 value is exact in FP16; accumulate in FP32.
+            acc = tl.dot(a.to(tl.float16), b.to(tl.float16), acc)
     if ROW_A:
         sa = tl.load(SA + m, m < M, other=0.0)
     else:
@@ -88,9 +98,14 @@ def mm_w8a8_fp8_kernel(
     acc = acc * sa[:, None] * sb[None, :]
     if HAS_BIAS:
         acc += tl.load(Bias + n, n < N, other=0.0)[None, :].to(tl.float32)
-    tl.store(
-        C + m[:, None] * CM + n[None, :] * CN, acc, (m[:, None] < M) & (n[None, :] < N)
-    )
+    if EVEN:
+        tl.store(C + m[:, None] * CM + n[None, :] * CN, acc)
+    else:
+        tl.store(
+            C + m[:, None] * CM + n[None, :] * CN,
+            acc,
+            (m[:, None] < M) & (n[None, :] < N),
+        )
 
 
 def _normalize_scale(scale, x, axis, name):
@@ -134,6 +149,7 @@ def _launch(a, b, sa, sb, bias, row_a, row_b, out, m, n, k):
             )
         )
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    even = m % block_m == 0 and n % block_n == 0 and k % block_k == 0
     num_warps = 2 if (block_m <= 16 and k >= 512) or grid[0] >= 48 else 4
     mm_w8a8_fp8_kernel[grid](
         a,
@@ -154,6 +170,7 @@ def _launch(a, b, sa, sb, bias, row_a, row_b, out, m, n, k):
         row_a,
         row_b,
         bias is not None,
+        even,
         block_m,
         block_n,
         block_k,

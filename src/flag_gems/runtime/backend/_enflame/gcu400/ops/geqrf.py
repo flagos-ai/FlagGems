@@ -97,11 +97,11 @@ _PANEL_WARPS = 1
 _LARFB_RM = 512
 _LARFB_RM_WIDE = 512
 _LARFB_RM_SPLIT = 256
-_LARFB_TN_SMALL = 16
+_LARFB_TN_SMALL = 8
 _LARFB_TN_LARGE = 32
 _LARFB_TN_SPLIT = 256
 _LARFB_WARPS = 1
-_LARFT_WARPS = 2
+_LARFT_WARPS = 1
 
 
 @libentry()
@@ -276,24 +276,25 @@ def _geqrf_panel_kernel(
         T = T - vj[None, :] * w[:, None]
 
     tl.store(TAUb + (kk + cn) * sTauN, tau_arr, mask=cmask)
-    # explicit Householder vectors rebuilt from the packed tile, flushed with
-    # ONE row-major store (tails below the diagonal, unit on it)
-    Vexp = tl.where(
-        rm[None, :] > cn[:, None],
-        T,
-        tl.where(rm[None, :] == cn[:, None], one, zero),
-    )
-    tl.store(
-        Vb + rows_g[:, None] * sVm + cols_g[None, :] * sVn,
-        tl.trans(Vexp),
-        mask=rmask[:, None] & cmask[None, :],
-    )
     # store back in row-major orientation with an explicit transpose: small
     # transposed-orientation 2D stores have a documented silent-miscompile
     # window on gcu400 (see orgqr), the row-major store avoids it
+    Tt = tl.trans(T)
     tl.store(
         Wb + rows_g[:, None] * sWm + cols_g[None, :] * sWn,
-        tl.trans(T),
+        Tt,
+        mask=rmask[:, None] & cmask[None, :],
+    )
+    # explicit Householder vectors rebuilt from the packed tile, flushed with
+    # ONE row-major store (tails below the diagonal, unit on it)
+    Vexp = tl.where(
+        rm[:, None] > cn[None, :],
+        Tt,
+        tl.where(rm[:, None] == cn[None, :], one, zero),
+    )
+    tl.store(
+        Vb + rows_g[:, None] * sVm + cols_g[None, :] * sVn,
+        Vexp,
         mask=rmask[:, None] & cmask[None, :],
     )
 
@@ -704,7 +705,7 @@ def geqrf(A):
             taup = tau[:, kk : kk + ib_active]
             Tp = Tbuf[:, kk : kk + ib_active, kk : kk + ib_active]
             _launch_larft(
-                Vp, taup, Tp, m, kk, ib_active, B, num_warps=_LARFT_WARPS, rm=128
+                Vp, taup, Tp, m, kk, ib_active, B, num_warps=_LARFT_WARPS, rm=512
             )
             C = a[:, kk:m, kk + ib_active : n]
             _launch_trailing(Vp, Tp, C, m - kk, n - (kk + ib_active), ib_active, B)

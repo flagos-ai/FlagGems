@@ -576,6 +576,9 @@ _KRON_OUTER_MIN_N = 8192
 # the 2-byte floor drops to 4K. 4-byte outputs keep the 8K floor.
 _KRON_OUTER_MIN_N_TWO_BYTE = 4096
 _KRON_OUTER_MAX_BLOCK = 16384
+# Keep the streaming tile near 32 KiB: a 64 KiB fp32 tile (BLOCK=16384) is
+# ~2x slower on GCU400 than the 32 KiB one, while 2-byte dtypes are unaffected.
+_KRON_OUTER_TILE_BYTES = 32768
 _KRON_OUTER_GRID = 48
 _KRON_EXPAND_GRID = 48
 _KRON_EXPAND_BLOCK_K = 16
@@ -725,7 +728,11 @@ def _launch_kron_outer(A2, B2, C_reshaped, M1, M2, N1, N2, M, N):
         BLOCK_L=_KRON_EXPAND_BLOCK_L,
         num_warps=1,
     )
-    block = min(triton.next_power_of_2(N), _KRON_OUTER_MAX_BLOCK)
+    block = min(
+        triton.next_power_of_2(N),
+        _KRON_OUTER_MAX_BLOCK,
+        _KRON_OUTER_TILE_BYTES // A2.element_size(),
+    )
     kron_outer_kernel[(_KRON_OUTER_GRID,)](
         expanded_a,
         expanded_b,

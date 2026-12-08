@@ -36,6 +36,7 @@ from ._foreach_log2 import _foreach_log2
 from ._foreach_log2_ import _foreach_log2_
 from ._foreach_log10 import _foreach_log10
 from ._foreach_maximum_List import _foreach_maximum_List
+from .foreach_maximum_backward import foreach_maximum_backward
 from ._foreach_minimum import (
     _foreach_minimum__Scalar,
     _foreach_minimum__ScalarList,
@@ -121,6 +122,7 @@ from .addmm import addmm, addmm_out
 from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
+from .alias import alias_backward
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .amin import amin, amin_, amin_backward
@@ -1087,6 +1089,7 @@ from .conj import conj
 from .conj_physical import conj_physical, conj_physical_backward_
 from .conj_physical_ import conj_physical_
 from .conv_depthwise2d import _conv_depthwise2d
+from .conv_depthwise2d_backward import conv_depthwise2d_backward
 from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d
@@ -2197,6 +2200,7 @@ __all__ = [
     "adjoint",
     "affine_grid_generator",
     "affine_grid_generator_backward",
+    "alias_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -2397,6 +2401,7 @@ __all__ = [
     "conv1d",
     "conv2d",
     "conv3d",
+    "conv_depthwise2d_backward",
     "conv_depthwise3d",
     "conv_tbc",
     "conv_tbc_backward",
@@ -2605,6 +2610,7 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_maximum_backward",
     "frac",
     "frac_",
     "fractional_max_pool2d",
@@ -3819,3 +3825,17 @@ import flag_gems.ops as _flag_gems_ops_sct3d  # noqa: E402
 
 _flag_gems_ops_sct3d.slow_conv_transpose3d = slow_conv_transpose3d
 del _flag_gems_ops_sct3d
+
+# The tests import the entry from `flag_gems.ops.foreach_maximum_backward`; mirror it to the gcu400 entry.
+_flag_gems_fmb_module = importlib.import_module(
+    "flag_gems.ops.foreach_maximum_backward"
+)
+
+_flag_gems_fmb_module.foreach_maximum_backward = foreach_maximum_backward
+del _flag_gems_fmb_module
+
+# Point `_foreach_maximum_Scalar` at the gcu400 flat kernel: the common 2D grid exceeds grid.y<=255 on large shapes.
+_flag_gems_fb_module = importlib.import_module("flag_gems.ops._foreach_binary")
+
+_flag_gems_fb_module._foreach_maximum_Scalar = _foreach_maximum_Scalar
+del _flag_gems_fb_module
