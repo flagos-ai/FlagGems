@@ -224,6 +224,12 @@ from ._scaled_dot_product_fused_attention_overrideable import (
 )
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
+from ._sparse_addmm import _sparse_addmm, _sparse_addmm_out  # noqa: F401
+from ._sparse_mask_projection import (  # noqa: F401
+    _sparse_mask_projection,
+    _sparse_mask_projection_out,
+)
+from ._sparse_mm import _sparse_mm  # noqa: F401
 from ._sparse_semi_structured_linear import _sparse_semi_structured_linear  # noqa: F401
 from ._sparse_semi_structured_mm import _sparse_semi_structured_mm  # noqa: F401
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
@@ -448,6 +454,7 @@ from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
+from .cudnn_convolution_transpose import cudnn_convolution_transpose  # noqa: F401
 from .cummax import cummax
 from .cummaxmin_backward import cummaxmin_backward
 from .cummin import cummin
@@ -2501,3 +2508,33 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
+
+# cudnn_convolution_transpose tests / benchmarks call ``flag_gems.ops.cudnn_convolution_transpose``
+# directly, while SpecOpRegistrar only rebinds flag_gems top-level globals; the ops module attribute
+# still points to the common gather-dot kernel, which triggers an illegal memory access on XPU.
+# Sync the kunlunxin specialization (composition of the vendor-bound conv_transpose2d) to
+# flag_gems.ops at backend load time so direct calls and aten dispatch use the same implementation;
+# no common operator source or test file is modified.
+_cudnn_conv_transpose_ops_patched = False
+
+
+def _patch_cudnn_conv_transpose_ops_module():
+    global _cudnn_conv_transpose_ops_patched
+    if _cudnn_conv_transpose_ops_patched:
+        return
+    _cudnn_conv_transpose_ops_patched = True
+
+    import flag_gems
+
+    # Guard against an unusual import order where flag_gems.ops is not yet
+    # bound; in that case the SpecOpRegistrar top-level swap still applies.
+    if getattr(flag_gems, "ops", None) is not None:
+        setattr(
+            flag_gems.ops,
+            "cudnn_convolution_transpose",
+            cudnn_convolution_transpose,
+        )
+
+
+_patch_cudnn_conv_transpose_ops_module()

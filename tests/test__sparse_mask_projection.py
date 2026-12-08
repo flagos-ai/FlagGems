@@ -54,6 +54,8 @@ from . import kernelgen_test_utils as tu
 
 _SPARSE_STRUCTURE_SUPPORTED = bool(utils.int64_is_supported)
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 def _payload_dtypes(*candidates):
     """Statically selected payload dtypes under the COO structure gate."""
@@ -160,6 +162,20 @@ def _stored_positions(shape, modulus, residue):
 def _coo_operand(values, positions):
     """Fully sparse COO storing ``positions`` with ``values[positions]``."""
     index = positions.nonzero().transpose(0, 1)
+    if IS_KUNLUNXIN:
+        # xdnn eager has no device kernels for bool-indexing or sparse COO
+        # construction of integer/bool payloads (scalar type kint16
+        # unsupported in the wrapper); select and build on the CPU where the
+        # native kernels exist, then move.  The tested positions are distinct
+        # and sorted, so coalescing (required by the device move) is
+        # order-preserving.
+        return (
+            torch.sparse_coo_tensor(
+                index.cpu(), values.cpu()[positions.cpu()], values.shape
+            )
+            .coalesce()
+            .to(values.device)
+        )
     return torch.sparse_coo_tensor(index, values[positions], values.shape)
 
 
@@ -381,6 +397,15 @@ def _layout_operand(shape, index_rows, values, coalesced, dtype):
         if values is None
         else torch.tensor(values, dtype=dtype, device=flag_gems.device)
     )
+    if IS_KUNLUNXIN:
+        # xdnn eager has no device coalesce kernel for integer/bool payloads
+        # (coalesce.cpp rejects kuint8); build and coalesce on the CPU, then
+        # move.  The stored index rows below are distinct per row, so
+        # coalescing is order-preserving.
+        operand = torch.sparse_coo_tensor(index.cpu(), stored.cpu(), torch.Size(shape))
+        if coalesced:
+            operand = operand.coalesce()
+        return operand.to(flag_gems.device)
     operand = torch.sparse_coo_tensor(index, stored, torch.Size(shape))
     return operand.coalesce() if coalesced else operand
 
