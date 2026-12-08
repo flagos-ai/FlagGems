@@ -291,7 +291,6 @@ from .ldexp import ldexp
 from .ldexp_ import ldexp_
 from .ldl_factor_ex import ldl_factor_ex
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
-from .lift_fresh import lift_fresh
 from .linalg_ldl_factor import ldl_factor, linalg_ldl_factor
 from .linalg_lstsq import linalg_lstsq
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
@@ -681,7 +680,6 @@ __all__ = [
     "lerp_scalar_",
     "lerp_tensor",
     "lerp_tensor_",
-    "lift_fresh",
     "linalg_ldl_factor",
     "linalg_lstsq",
     "linalg_matrix_norm",
