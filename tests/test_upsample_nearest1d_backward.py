@@ -17,6 +17,13 @@ DTYPES = (
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
+def _ref_upsample_nearest1d_backward_uint8(grad_output, output_size, input_size):
+    ref_grad_output = utils.to_reference(grad_output).cpu().to(torch.float32)
+    return torch.ops.aten.upsample_nearest1d_backward.default(
+        ref_grad_output, output_size, input_size
+    ).to(torch.uint8)
+
+
 # Core shapes exercised by SHAPES (mirrors worktree CI branch).
 SHAPES = (
     [(1, 2, 7, 13)]
@@ -197,7 +204,7 @@ def test_upsample_nearest1d_backward_uint8():
     )
     expected_abi = (grad_output.device, grad_output.dtype, (2, 3, 5))
     if IS_KUNLUNXIN:
-        reference = utils.ref_upsample_nearest1d_backward_uint8(
+        reference = _ref_upsample_nearest1d_backward_uint8(
             grad_output, (17,), (2, 3, 5)
         )
     else:

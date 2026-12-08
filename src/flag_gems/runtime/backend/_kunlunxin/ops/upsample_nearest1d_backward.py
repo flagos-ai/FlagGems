@@ -181,15 +181,15 @@ def upsample_nearest1d_backward_dense_kernel(
             contributor_mask = mask & (output_x < end)
             # Clamped address: a masked-off lane still performs its access.
             output_x_c = tl.minimum(output_x, output_w - 1)
-            value = tl.load(grad_output + plane * output_w + output_x_c)
-            accumulator += value.to(tl.float32) * contributor_mask.to(tl.float32)
+            value = tl.load(grad_output + plane * output_w + output_x_c).to(tl.float32)
+            accumulator += tl.where(contributor_mask, value, 0.0)
     else:
         for contributor in range(max_contributors):
             output_x = start + contributor
             contributor_mask = mask & (output_x < end)
             output_x_c = tl.minimum(output_x, output_w - 1)
-            value = tl.load(grad_output + plane * output_w + output_x_c)
-            accumulator += value.to(tl.float32) * contributor_mask.to(tl.float32)
+            value = tl.load(grad_output + plane * output_w + output_x_c).to(tl.float32)
+            accumulator += tl.where(contributor_mask, value, 0.0)
     tl.store(
         grad_input + offsets,
         accumulator.to(grad_input.dtype.element_ty),
@@ -251,8 +251,8 @@ def _upsample_nearest1d_backward_kernel(
             output_x_c = tl.minimum(output_x, output_w - 1)
             value = tl.load(
                 grad_output + output_base + output_x_c * grad_output_stride_w,
-            )
-            accumulator += value.to(acc_dtype) * contributor_mask.to(acc_dtype)
+            ).to(acc_dtype)
+            accumulator += tl.where(contributor_mask, value, 0.0)
     else:
         for contributor in range(max_contributors):
             output_x = start + contributor
@@ -260,8 +260,8 @@ def _upsample_nearest1d_backward_kernel(
             output_x_c = tl.minimum(output_x, output_w - 1)
             value = tl.load(
                 grad_output + output_base + output_x_c * grad_output_stride_w,
-            )
-            accumulator += value.to(acc_dtype) * contributor_mask.to(acc_dtype)
+            ).to(acc_dtype)
+            accumulator += tl.where(contributor_mask, value, 0.0)
     input_offset = (
         batch * grad_input_stride_n
         + channel * grad_input_stride_c
