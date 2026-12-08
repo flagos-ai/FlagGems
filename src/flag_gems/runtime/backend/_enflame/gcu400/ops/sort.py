@@ -23,6 +23,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 from . import sort_mradix as _sort_mradix
+from .sort_backward import index_autograd
 
 logger = logging.getLogger(__name__)
 
@@ -411,9 +412,9 @@ _SWEEP_BINS_PER_CTA = 4
 #   hist 2048 + sweep 8192 : 2.81+7.26 = 10.07ms  / 0.090+0.262 = 0.352ms
 #   hist 2048 + sweep 16384: 2.47+8.02 = 10.49ms  / 0.076+0.287 = 0.363ms
 # i.e. 1.5~1.7x overall for the 16-pass wide rows (1024x65536 fp32: 257ms -> 169ms).
-# Pushing sweep to 16384 regresses again because the per-CTA tile data grows, so
-# 8192 is used.
-_SWEEP_TILE_N = 8192
+# Pushing sweep beyond 16384 regresses again because the per-CTA tile data grows,
+# so 16384 is used.
+_SWEEP_TILE_N = 16384
 # The hist tile and the num_bins (TILE_R) dimension together decide the size of the
 # compare tensor inside a CTA. With the mask, 2048 is optimal (at 8192 the (4, 8192)
 # int32 accumulation tensor makes hist 4x slower); with full tiles (FULL_TILE, the
@@ -605,12 +606,27 @@ def sort_kernel(
 
 
 def sort(inp, dim=-1, descending=False):
-    # We only implement stable radix sort here
-    logger.debug("GEMS_ENFLAME SORT")
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
+    return index_autograd(
+        "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
+    )
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
+    return index_autograd(
+        "sort",
+        _sort_stable_forward_impl,
+        [inp],
+        {"dim": dim, "descending": descending, "stable": stable},
+    )
+
+
+def _sort_forward_impl(inp, dim=-1, descending=False):
+    # We only implement stable radix sort here
+    logger.debug("GEMS_ENFLAME SORT")
+    return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
+
+
+def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_ENFLAME SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable
