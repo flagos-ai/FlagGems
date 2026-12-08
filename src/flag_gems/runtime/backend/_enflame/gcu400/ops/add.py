@@ -353,8 +353,181 @@ def _add_complex(A, B, alpha):
     return torch.view_as_complex(_pair_add(Ar, Br, alpha))
 
 
-def add(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME ADD")
+@libentry()
+@triton.jit
+def _add_backward_kernel(
+    grad_output_ptr,
+    grad_self_ptr,
+    grad_other_ptr,
+    n_elements,
+    alpha_real,
+    alpha_imag,
+    BLOCK_SIZE: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+    GRAD_COMPLEX: tl.constexpr,
+    SELF_COMPLEX: tl.constexpr,
+    OTHER_COMPLEX: tl.constexpr,
+    STORE_SELF: tl.constexpr,
+    STORE_OTHER: tl.constexpr,
+    LARGE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_tiles = tl.cdiv(n_elements, BLOCK_SIZE)
+    for tile in tl.range(pid, num_tiles, GRID_SIZE):
+        if LARGE:
+            tile = tile.to(tl.int64)
+        offsets = tile * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+
+        if GRAD_COMPLEX:
+            grad_offsets = offsets * 2
+            grad_real = tl.load(grad_output_ptr + grad_offsets, mask=mask, other=0.0)
+            grad_imag = tl.load(
+                grad_output_ptr + grad_offsets + 1, mask=mask, other=0.0
+            )
+        else:
+            grad_real = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
+            grad_imag = tl.zeros((BLOCK_SIZE,), tl.float32)
+
+        if STORE_SELF:
+            if SELF_COMPLEX:
+                self_offsets = offsets * 2
+                tl.store(grad_self_ptr + self_offsets, grad_real, mask=mask)
+                tl.store(grad_self_ptr + self_offsets + 1, grad_imag, mask=mask)
+            else:
+                tl.store(grad_self_ptr + offsets, grad_real, mask=mask)
+
+        if STORE_OTHER:
+            # Second gradient is grad * conj(alpha); the store rounds to input dtype.
+            real = (
+                grad_real if grad_real.dtype == tl.float64 else grad_real.to(tl.float32)
+            )
+            imag = (
+                grad_imag if grad_imag.dtype == tl.float64 else grad_imag.to(tl.float32)
+            )
+            other_real = real * alpha_real + imag * alpha_imag
+            other_imag = imag * alpha_real - real * alpha_imag
+            if OTHER_COMPLEX:
+                other_offsets = offsets * 2
+                tl.store(grad_other_ptr + other_offsets, other_real, mask=mask)
+                tl.store(grad_other_ptr + other_offsets + 1, other_imag, mask=mask)
+            else:
+                tl.store(grad_other_ptr + offsets, other_real, mask=mask)
+
+
+def _allocate_add_grad(grad_output, dtype):
+    grad = torch.empty(grad_output.shape, dtype=dtype, device=grad_output.device)
+    return (
+        grad,
+        torch.view_as_real(grad) if dtype.is_complex else grad,
+    )
+
+
+def _add_backward_impl(
+    grad_output,
+    self_dtype,
+    other_dtype,
+    alpha,
+    needs_self=True,
+    needs_other=True,
+):
+    logger.debug("GEMS_ENFLAME ADD_BACKWARD")
+    if not needs_self and not needs_other:
+        return None, None
+
+    grad_output = grad_output.contiguous()
+    grad_view = (
+        torch.view_as_real(grad_output) if grad_output.is_complex() else grad_output
+    )
+
+    # Self-gradient is identity; reuse grad_output to avoid a copy kernel.
+    store_self = needs_self and self_dtype != grad_output.dtype
+    if not needs_self:
+        grad_self = None
+        grad_self_view = grad_view
+    elif store_self:
+        grad_self, grad_self_view = _allocate_add_grad(grad_output, self_dtype)
+    else:
+        grad_self = grad_output
+        grad_self_view = grad_view
+
+    if needs_other:
+        grad_other, grad_other_view = _allocate_add_grad(grad_output, other_dtype)
+    else:
+        grad_other = None
+        grad_other_view = grad_view
+
+    n_elements = grad_output.numel()
+    if n_elements == 0 or (not store_self and not needs_other):
+        return grad_self, grad_other
+
+    alpha_value = complex(alpha)
+    if n_elements <= 4096:
+        block_size = 2048
+    else:
+        if grad_output.is_complex():
+            max_block = 16384
+        elif grad_output.element_size() == 4:
+            max_block = 32768
+        else:
+            max_block = 65536
+        block_size = 4096
+        while block_size < max_block and block_size < n_elements:
+            block_size <<= 1
+    grid = (min(48, triton.cdiv(n_elements, block_size)),)
+    with torch_device_fn.device(grad_output.device):
+        _add_backward_kernel[grid](
+            grad_view.reshape(-1),
+            grad_self_view.reshape(-1),
+            grad_other_view.reshape(-1),
+            n_elements,
+            alpha_value.real,
+            alpha_value.imag,
+            BLOCK_SIZE=block_size,
+            GRID_SIZE=48,
+            GRAD_COMPLEX=grad_output.is_complex(),
+            SELF_COMPLEX=self_dtype.is_complex,
+            OTHER_COMPLEX=other_dtype.is_complex,
+            STORE_SELF=store_self,
+            STORE_OTHER=needs_other,
+            LARGE=n_elements > 2147483647,
+            num_warps=2,
+        )
+    return grad_self, grad_other
+
+
+def add_backward(grad_output, alpha=1):
+    """Return both add gradients using one fused Triton launch at most."""
+    return _add_backward_impl(
+        grad_output,
+        grad_output.dtype,
+        grad_output.dtype,
+        alpha,
+    )
+
+
+class AddFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, other, alpha):
+        ctx.self_dtype = input.dtype
+        ctx.other_dtype = other.dtype
+        ctx.alpha = alpha
+        return _add_impl(input, other, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_self, grad_other = _add_backward_impl(
+            grad_output,
+            ctx.self_dtype,
+            ctx.other_dtype,
+            ctx.alpha,
+            ctx.needs_input_grad[0],
+            ctx.needs_input_grad[1],
+        )
+        return grad_self, grad_other, None
+
+
+def _add_impl(A, B, *, alpha=1):
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             return _add_complex(A, B, alpha)
@@ -371,6 +544,18 @@ def add(A, B, *, alpha=1):
         return add_func_scalar_tensor(A, B, alpha)
     else:
         return torch.tensor(A + B * alpha)
+
+
+def add(A, B, *, alpha=1):
+    logger.debug("GEMS_ENFLAME ADD")
+    if (
+        torch.is_grad_enabled()
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return AddFunction.apply(A, B, alpha)
+    return _add_impl(A, B, alpha=alpha)
 
 
 def add_(A, B, *, alpha=1):

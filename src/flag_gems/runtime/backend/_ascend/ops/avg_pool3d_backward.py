@@ -28,18 +28,39 @@ logger = logging.getLogger(__name__)
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "elements",
+        "channels",
+        "ID",
+        "IH",
+        "IW",
+        "OD",
+        "OH",
+        "OW",
+        "IS0",
+        "IS1",
+        "IS2",
+        "IS3",
+        "IS4",
+        "OS0",
+        "OS1",
+        "OS2",
+        "OS3",
+        "OS4",
+    ]
+)
 def _avg_pool3d_backward_gather(
     grad_output,
     grad_input,
     elements,
     channels,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     IS0,
     IS1,
     IS2,
@@ -66,6 +87,10 @@ def _avg_pool3d_backward_gather(
     INDEX64: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
+    if INDEX64:
+        ID = ID.to(tl.int64)
+        IH = IH.to(tl.int64)
+        IW = IW.to(tl.int64)
     tiles = tl.cdiv(elements, BLOCK)
     for tile in range(tl.program_id(0), tiles, tl.num_programs(0)):
         pid = tile

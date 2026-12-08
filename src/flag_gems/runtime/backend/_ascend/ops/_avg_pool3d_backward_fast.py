@@ -29,7 +29,7 @@ except (ImportError, RuntimeError):
 @triton.jit
 def window_length(
     output,
-    size: tl.constexpr,
+    size,
     kernel: tl.constexpr,
     stride: tl.constexpr,
     pad: tl.constexpr,
@@ -46,9 +46,9 @@ def _stride_two_divisor(
     d,
     h,
     w,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
+    ID,
+    IH,
+    IW,
     INCLUDE_PAD: tl.constexpr,
 ):
     return (
@@ -59,24 +59,24 @@ def _stride_two_divisor(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["NC", "OD", "OH", "OW", "ID", "IH", "IW", "PITCH"])
 def _pack_grad(
     grad,
     packed,
-    NC: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    PITCH: tl.constexpr,
+    NC,
+    OD,
+    OH,
+    OW,
+    ID,
+    IH,
+    IW,
+    PITCH,
     INCLUDE_PAD: tl.constexpr,
     NORMALIZE: tl.constexpr,
     BC: tl.constexpr,
     BP: tl.constexpr,
 ):
-    volume: tl.constexpr = OD * OH * OW
+    volume = OD * OH * OW
     c = tl.program_id(0) * BC + tl.arange(0, BC)
     p = tl.program_id(1) * BP + tl.arange(0, BP)
     values = tl.load(
@@ -95,13 +95,13 @@ def _pack_grad(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["NC", "VOLUME", "PITCH"])
 def _unpack_grad(
     packed,
     grad,
-    NC: tl.constexpr,
-    VOLUME: tl.constexpr,
-    PITCH: tl.constexpr,
+    NC,
+    VOLUME,
+    PITCH,
     BC: tl.constexpr,
     BP: tl.constexpr,
 ):
@@ -124,14 +124,14 @@ def _load_stride_two_row(
     d,
     h,
     live,
-    NC: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    PITCH: tl.constexpr,
+    NC,
+    OD,
+    OH,
+    OW,
+    ID,
+    IH,
+    IW,
+    PITCH,
     INCLUDE_PAD: tl.constexpr,
     SCALE: tl.constexpr,
     PACKED: tl.constexpr,
@@ -141,12 +141,12 @@ def _load_stride_two_row(
     if PACKED:
         w = w[:, None]
         offset = ((d * OH + h) * OW + w) * PITCH + c[None, :]
-        step: tl.constexpr = PITCH
+        step = PITCH
     else:
         w = w[None, :]
         offset = ((c[:, None] * OD + d) * OH + h) * OW + w
         live = live & (c[:, None] < NC)
-        step: tl.constexpr = 1
+        step = 1
 
     left = tl.load(grad + offset, live & (w < OW), other=0).to(tl.float32)
     right = tl.load(grad + offset + step, live & (w + 1 < OW), other=0).to(tl.float32)
@@ -170,11 +170,11 @@ def _store_stride_two_row(
     even,
     odd,
     live,
-    NC: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    PITCH: tl.constexpr,
+    NC,
+    ID,
+    IH,
+    IW,
+    PITCH,
     PACKED: tl.constexpr,
     BC: tl.constexpr,
     BW: tl.constexpr,
@@ -199,18 +199,18 @@ def _store_stride_two_row(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["NC", "ID", "IH", "IW", "OD", "OH", "OW", "PITCH"])
 def _stride_two_rows(
     grad,
     out,
-    NC: tl.constexpr,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    PITCH: tl.constexpr,
+    NC,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
+    PITCH,
     INCLUDE_PAD: tl.constexpr,
     SCALE: tl.constexpr,
     PACKED: tl.constexpr,
@@ -218,7 +218,7 @@ def _stride_two_rows(
     BW: tl.constexpr,
     ROW_PAIRS: tl.constexpr,
 ):
-    height_tiles: tl.constexpr = tl.cdiv(tl.cdiv(IH, 2), ROW_PAIRS)
+    height_tiles = tl.cdiv(tl.cdiv(IH, 2), ROW_PAIRS)
     c = tl.program_id(0) * BC + tl.arange(0, BC)
     tile = tl.program_id(1)
     d = tile // height_tiles
@@ -367,10 +367,10 @@ def _load_stride_one_row(
     c,
     d,
     h,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    PITCH: tl.constexpr,
+    OD,
+    OH,
+    OW,
+    PITCH,
     SCALE: tl.constexpr,
     BW: tl.constexpr,
     BC: tl.constexpr,
@@ -386,23 +386,23 @@ def _load_stride_one_row(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ID", "IH", "IW", "OD", "OH", "OW", "PITCH"])
 def _stride_one_rows(
     grad,
     expanded,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    PITCH: tl.constexpr,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
+    PITCH,
     SCALE: tl.constexpr,
     BC: tl.constexpr,
     BW: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    ht: tl.constexpr = tl.cdiv(IH, ROWS)
+    ht = tl.cdiv(IH, ROWS)
     c = tl.program_id(0) * BC + tl.arange(0, BC)
     tile = tl.program_id(1)
     d = tile // ht
