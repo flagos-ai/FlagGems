@@ -27,6 +27,13 @@ _GATHER_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 # than a plain Triton gather, so keep the small-shape kernel.
 _SMALL_NUMEL = 1 << 16
 
+# The carrier runs one program per row, so a narrow row leaves each program with
+# a handful of lanes while the 1-D kernel below packs a full 1024-lane tile per
+# program.  Measured at 16.7M elements (fp16/fp32): row width 512 -> carrier
+# 2.07x/1.39x slower than the 1-D kernel; 1024 -> 0.85x/0.86x; 2048 -> 0.68x;
+# 4096 -> 0.64x.  Only take the carrier from 1024 columns up.
+_MIN_GATHER_WIDTH = 1024
+
 
 @triton.jit
 def take_along_dim_kernel(
@@ -149,7 +156,11 @@ def _launch(inp2d, idx2d, out2d):
     N = out2d.numel()
     if N == 0:
         return
-    if inp2d.dtype in _GATHER_DTYPES and N > _SMALL_NUMEL:
+    if (
+        inp2d.dtype in _GATHER_DTYPES
+        and N > _SMALL_NUMEL
+        and idx2d.shape[1] >= _MIN_GATHER_WIDTH
+    ):
         _launch_gather(inp2d, idx2d, out2d)
     else:
         _launch_triton(inp2d, idx2d, out2d)
