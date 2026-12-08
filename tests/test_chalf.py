@@ -5,6 +5,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = utils._SKIP_COMPLEX
+
 
 @pytest.mark.chalf
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -31,6 +33,12 @@ def test_chalf_real(shape, dtype):
 @pytest.mark.parametrize("shape", [(256,), (32, 64), (2, 3, 4), (1024, 1024)])
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_chalf_complex(shape, dtype):
+    if dtype == torch.complex32 and flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: torch.Tensor.to(complex32) aborts the process on this "
+            "backend, so a complex32 input cannot be constructed"
+        )
+
     real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     res_inp = torch.complex(real, imag).to(dtype)
