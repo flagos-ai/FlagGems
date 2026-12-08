@@ -129,8 +129,7 @@ def test_slice_scatter_normalized_bounds(dtype, dim, start, end, step):
 
     inp = ref_inp.to(flag_gems.device)
     src = ref_src.to(flag_gems.device)
-    with flag_gems.use_gems(include=["slice_scatter"]):
-        res_out = torch.slice_scatter(inp, src, dim, start, end, step)
+    res_out = flag_gems.slice_scatter(inp, src, dim, start, end, step)
 
     utils.gems_assert_equal(res_out, ref_out)
     utils.gems_assert_equal(inp, ref_inp)
@@ -152,8 +151,7 @@ def test_slice_scatter_empty_input(dtype, shape, dim, start, end):
 
     inp = ref_inp.to(flag_gems.device)
     src = ref_src.to(flag_gems.device)
-    with flag_gems.use_gems(include=["slice_scatter"]):
-        res_out = torch.slice_scatter(inp, src, dim, start, end)
+    res_out = flag_gems.slice_scatter(inp, src, dim, start, end)
 
     utils.gems_assert_equal(res_out, ref_out)
     assert res_out is not inp
@@ -177,6 +175,5 @@ def test_slice_scatter_normalized_src_shape(shape, src_shape, start, end):
 
     inp = ref_inp.to(flag_gems.device)
     src = ref_src.to(flag_gems.device)
-    with flag_gems.use_gems(include=["slice_scatter"]):
-        with pytest.raises(AssertionError, match="Expected src to have a size"):
-            torch.slice_scatter(inp, src, 1, start, end)
+    with pytest.raises(AssertionError, match="Expected src to have a size"):
+        flag_gems.slice_scatter(inp, src, 1, start, end)
