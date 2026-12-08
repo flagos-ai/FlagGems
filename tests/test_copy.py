@@ -1225,3 +1225,31 @@ def test_copy_rejects_expanded_destination():
     with pytest.raises(RuntimeError, match="single memory location"):
         flag_gems.copy_(dst, src)
     assert backing.item() == -19
+
+
+@pytest.mark.copy_
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head 2D copy path")
+@pytest.mark.parametrize(
+    "rows,width,src_pad,dst_pad,offset",
+    [(15, 512, 16, 32, 0), (67, 511, 25, 53, 0), (23, 513, 3, 5, 1)],
+)
+def test_thead_copy_runtime_row_strides(rows, width, src_pad, dst_pad, offset):
+    src_storage = torch.full(
+        (rows, offset + width + src_pad),
+        2,
+        device=flag_gems.device,
+        dtype=torch.bfloat16,
+    )
+    dst_storage = torch.full(
+        (rows, offset + width + dst_pad),
+        7,
+        device=src_storage.device,
+        dtype=src_storage.dtype,
+    )
+    src = src_storage[:, offset : offset + width]
+    dst = dst_storage[:, offset : offset + width]
+    expected = dst_storage.clone()
+    expected[:, offset : offset + width].copy_(src)
+
+    assert flag_gems.copy_(dst, src) is dst
+    torch.testing.assert_close(dst_storage, expected, rtol=0, atol=0)
