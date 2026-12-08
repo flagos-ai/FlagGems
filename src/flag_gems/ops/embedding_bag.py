@@ -594,7 +594,6 @@ def _embedding_bag_impl(
                     or n * per_sample_weights.stride(0) < 2**31
                 )
             ):
-                kernel = _embedding_bag_forward_kernel
                 index_block = average_length
                 block_l = min(32, average_length)
                 block_d = min(
