@@ -2989,6 +2989,7 @@ __all__ = [
     "logaddexp2_backward",
     "maximum_backward",
     "minimum_backward",
+    "mm_backward",
     "native_batch_norm_legit_no_training_backward",
     "nested_from_padded_tensor_backward",
     "only_enable",
