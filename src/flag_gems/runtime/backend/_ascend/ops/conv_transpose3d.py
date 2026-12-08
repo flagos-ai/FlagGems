@@ -30,40 +30,59 @@ _MAX_COLUMN_BYTES = 64 << 20
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "ID",
+        "IH",
+        "IW",
+        "CIN",
+        "COUT",
+        "GROUPS",
+        "WI",
+        "WO",
+        "WD",
+        "WH",
+        "WW",
+        "XN",
+        "XC",
+        "XD",
+        "XH",
+        "XW",
+    ]
+)
 def _conv_transpose3d_columns(
     X,
     W,
     Columns,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
+    ID,
+    IH,
+    IW,
     KD: tl.constexpr,
     KH: tl.constexpr,
     KW: tl.constexpr,
-    CIN: tl.constexpr,
-    COUT: tl.constexpr,
-    GROUPS: tl.constexpr,
-    XN: tl.constexpr,
-    XC: tl.constexpr,
-    XD: tl.constexpr,
-    XH: tl.constexpr,
-    XW: tl.constexpr,
-    WI: tl.constexpr,
-    WO: tl.constexpr,
-    WD: tl.constexpr,
-    WH: tl.constexpr,
-    WW: tl.constexpr,
+    CIN,
+    COUT,
+    GROUPS,
+    XN,
+    XC,
+    XD,
+    XH,
+    XW,
+    WI,
+    WO,
+    WD,
+    WH,
+    WW,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
     X_DENSE: tl.constexpr,
     W_DENSE: tl.constexpr,
 ):
-    SPACE: tl.constexpr = ID * IH * IW
+    SPACE = ID * IH * IW
     TAPS: tl.constexpr = KD * KH * KW
-    FILTERS: tl.constexpr = COUT * TAPS
-    SP_TILES: tl.constexpr = tl.cdiv(SPACE, BN)
+    FILTERS = COUT * TAPS
+    SP_TILES = tl.cdiv(SPACE, BN)
     pid = tl.program_id(0)
     batch_group = tl.program_id(1)
     batch = batch_group // GROUPS
@@ -101,17 +120,29 @@ def _conv_transpose3d_columns(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "ID",
+        "IH",
+        "IW",
+        "OD",
+        "OH",
+        "OW",
+        "COUT",
+        "GROUPS",
+        "BIAS_STRIDE",
+    ]
+)
 def _conv_transpose3d_fold(
     Columns,
     Bias,
     Y,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     KD: tl.constexpr,
     KH: tl.constexpr,
     KW: tl.constexpr,
@@ -124,16 +155,16 @@ def _conv_transpose3d_fold(
     DD: tl.constexpr,
     DH: tl.constexpr,
     DW: tl.constexpr,
-    COUT: tl.constexpr,
-    GROUPS: tl.constexpr,
-    BIAS_STRIDE: tl.constexpr,
+    COUT,
+    GROUPS,
+    BIAS_STRIDE,
     HAS_BIAS: tl.constexpr,
     BLOCK_P: tl.constexpr,
     BLOCK_T: tl.constexpr,
 ):
-    VOLUME: tl.constexpr = OD * OH * OW
+    VOLUME = OD * OH * OW
     TAPS: tl.constexpr = KD * KH * KW
-    SPACE: tl.constexpr = ID * IH * IW
+    SPACE = ID * IH * IW
     spatial_tile = tl.program_id(0)
     output_channel = tl.program_id(1)
     out = spatial_tile * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -170,7 +201,31 @@ def _conv_transpose3d_fold(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "ID",
+        "IH",
+        "IW",
+        "OD",
+        "OH",
+        "OW",
+        "XN",
+        "XC",
+        "XD",
+        "XH",
+        "XW",
+        "WI",
+        "WO",
+        "WD",
+        "WH",
+        "WW",
+        "BATCH",
+        "CIN",
+        "COUT",
+        "GROUPS",
+        "BIAS_STRIDE",
+    ]
+)
 def _conv_transpose3d_bounded(
     X,
     W,
@@ -178,12 +233,12 @@ def _conv_transpose3d_bounded(
     Y,
     WeightFlags,
     InputFlags,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
     KD: tl.constexpr,
     KH: tl.constexpr,
     KW: tl.constexpr,
@@ -196,21 +251,21 @@ def _conv_transpose3d_bounded(
     DD: tl.constexpr,
     DH: tl.constexpr,
     DW: tl.constexpr,
-    XN: tl.constexpr,
-    XC: tl.constexpr,
-    XD: tl.constexpr,
-    XH: tl.constexpr,
-    XW: tl.constexpr,
-    WI: tl.constexpr,
-    WO: tl.constexpr,
-    WD: tl.constexpr,
-    WH: tl.constexpr,
-    WW: tl.constexpr,
-    BATCH: tl.constexpr,
-    CIN: tl.constexpr,
-    COUT: tl.constexpr,
-    GROUPS: tl.constexpr,
-    BIAS_STRIDE: tl.constexpr,
+    XN,
+    XC,
+    XD,
+    XH,
+    XW,
+    WI,
+    WO,
+    WD,
+    WH,
+    WW,
+    BATCH,
+    CIN,
+    COUT,
+    GROUPS,
+    BIAS_STRIDE,
     HAS_BIAS: tl.constexpr,
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -218,8 +273,8 @@ def _conv_transpose3d_bounded(
     INPUT_TILES: tl.constexpr,
     INPUT_FLAG_BLOCK: tl.constexpr,
 ):
-    VOLUME: tl.constexpr = OD * OH * OW
-    SPATIAL_TILES: tl.constexpr = tl.cdiv(VOLUME, BLOCK_P)
+    VOLUME = OD * OH * OW
+    SPATIAL_TILES = tl.cdiv(VOLUME, BLOCK_P)
     TAPS: tl.constexpr = KD * KH * KW
     if WEIGHT_TILES:
         image_group = tl.program_id(1)

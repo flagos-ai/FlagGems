@@ -18,6 +18,15 @@ import torch
 from . import base, consts
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::log_normal_ (CPU kernel "
+        "only); its fallback is ~1500x slower than the kernel (9.97 s vs 6.5 ms for "
+        "2**28 fp32 elements), so the 1024**3 core shapes cannot finish inside the "
+        "benchmark timeout"
+    ),
+)
 @pytest.mark.log_normal_
 def test_log_normal_():
     bench = base.GenericBenchmark(

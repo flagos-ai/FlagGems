@@ -14,22 +14,24 @@ from .cudnn_convolution import _memset_kernel
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=["ID", "IH", "IW", "LD", "LH", "LW", "DP", "WP", "SP", "CI", "PC"]
+)
 def _copy_halo_interior(
     Source,
     Dest,
     Flags,
-    ID: tl.constexpr,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    LD: tl.constexpr,
-    LH: tl.constexpr,
-    LW: tl.constexpr,
-    DP: tl.constexpr,
-    WP: tl.constexpr,
-    SP: tl.constexpr,
-    CI: tl.constexpr,
-    PC: tl.constexpr,
+    ID,
+    IH,
+    IW,
+    LD,
+    LH,
+    LW,
+    DP,
+    WP,
+    SP,
+    CI,
+    PC,
     BD: tl.constexpr,
     BH: tl.constexpr,
     BW: tl.constexpr,
@@ -67,7 +69,7 @@ def _copy_halo_interior(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["SIZE"])
 def _cast_dense_input(X, Y, SIZE, BLOCK: tl.constexpr):
     pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     keep = pos < SIZE
@@ -89,10 +91,8 @@ def _contains_nonfinite(values):
 
 
 @libentry()
-@triton.jit
-def _extend_dense_input(
-    X, Y, Flags, INPUT: tl.constexpr, SP: tl.constexpr, BLOCK: tl.constexpr
-):
+@triton.jit(do_not_specialize=["INPUT", "SP"])
+def _extend_dense_input(X, Y, Flags, INPUT, SP, BLOCK: tl.constexpr):
     position = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     channel = tl.program_id(1)
     values = tl.load(
@@ -110,21 +110,22 @@ def _extend_dense_input(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["CI", "OC", "PC", "PO", "G", "TAPS", "ROW_TAPS"])
 def _pack_weights(
     W,
     Packed,
     Flags,
-    CI: tl.constexpr,
-    OC: tl.constexpr,
-    PC: tl.constexpr,
-    PO: tl.constexpr,
-    G: tl.constexpr,
-    TAPS: tl.constexpr,
+    CI,
+    OC,
+    PC,
+    PO,
+    G,
+    TAPS,
     BLOCK_I: tl.constexpr,
     BLOCK_O: tl.constexpr,
     BLOCK_T: tl.constexpr,
-    ROW_TAPS: tl.constexpr,
+    ROW_TAPS,
+    MERGED: tl.constexpr,
     CHECK_FINITE: tl.constexpr,
 ):
     block_i = tl.program_id(0) * BLOCK_I
@@ -147,7 +148,8 @@ def _pack_weights(
             _contains_nonfinite(value.reshape((BLOCK_I * BLOCK_O * BLOCK_T,))),
         )
     value = value.to(Packed.dtype.element_ty)
-    if ROW_TAPS:
+    # The two packed layouts require different block pointer types.
+    if MERGED:
         dest = tl.make_block_ptr(
             base=Packed + (group * PO + block_o) * ROW_TAPS * PC,
             shape=(BLOCK_O, ROW_TAPS, PC),
@@ -170,21 +172,38 @@ def _pack_weights(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "G",
+        "PC",
+        "PO",
+        "Q",
+        "SP",
+        "XP",
+        "XD",
+        "LD",
+        "LH",
+        "LW",
+        "OC",
+        "OD",
+        "OH",
+        "OW",
+    ]
+)
 def _affine_dot(
     X,
     W,
     Y,
-    G: tl.constexpr,
-    PC: tl.constexpr,
-    PO: tl.constexpr,
-    Q: tl.constexpr,
-    SP: tl.constexpr,
-    XP: tl.constexpr,
-    XD: tl.constexpr,
-    LD: tl.constexpr,
-    LH: tl.constexpr,
-    LW: tl.constexpr,
+    G,
+    PC,
+    PO,
+    Q,
+    SP,
+    XP,
+    XD,
+    LD,
+    LH,
+    LW,
     SD: tl.constexpr,
     SH: tl.constexpr,
     SW: tl.constexpr,
@@ -202,10 +221,10 @@ def _affine_dot(
     BK: tl.constexpr,
     CHECK_X_TAIL: tl.constexpr,
     DIRECT: tl.constexpr,
-    OC: tl.constexpr,
-    OD: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    OC,
+    OD,
+    OH,
+    OW,
 ):
     position = tl.program_id(0) * BN + tl.arange(0, BN)
     oc = tl.program_id(1) * BM + tl.arange(0, BM)
@@ -246,7 +265,7 @@ def _affine_dot(
             acc = tl.dot(a, b, acc, input_precision="ieee")
     if DIRECT == 2:
         output_channel = batch_group * OC + oc
-        volume: tl.constexpr = OD * OH * OW
+        volume = OD * OH * OW
         tl.store(
             Y + output_channel[:, None] * volume + position[None, :],
             acc.to(Y.dtype.element_ty),
@@ -281,18 +300,18 @@ def _pack_shared_phases(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["G", "SP", "Q", "WP", "DP"])
 def _shared_phase_dot(
     X,
     W,
     Y,
     CI: tl.constexpr,
     OC: tl.constexpr,
-    G: tl.constexpr,
-    SP: tl.constexpr,
-    Q: tl.constexpr,
-    WP: tl.constexpr,
-    DP: tl.constexpr,
+    G,
+    SP,
+    Q,
+    WP,
+    DP,
     BN: tl.constexpr,
 ):
     position = tl.program_id(0) * BN + tl.arange(0, BN)
@@ -317,27 +336,40 @@ def _shared_phase_dot(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "OC",
+        "PO",
+        "G",
+        "Q",
+        "OH",
+        "OW",
+        "OD",
+        "XP",
+        "XD",
+        "BIAS_STRIDE",
+    ]
+)
 def _extract_output(
     X,
     Bias,
     Y,
-    OC: tl.constexpr,
-    PO: tl.constexpr,
-    G: tl.constexpr,
-    Q: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    OD: tl.constexpr,
-    XP: tl.constexpr,
-    XD: tl.constexpr,
+    OC,
+    PO,
+    G,
+    Q,
+    OH,
+    OW,
+    OD,
+    XP,
+    XD,
     SD: tl.constexpr,
     SH: tl.constexpr,
     SW: tl.constexpr,
     FD: tl.constexpr,
     FH: tl.constexpr,
     FW: tl.constexpr,
-    BIAS_STRIDE: tl.constexpr,
+    BIAS_STRIDE,
     HAS_BIAS: tl.constexpr,
     BR: tl.constexpr,
     BW: tl.constexpr,
@@ -368,22 +400,22 @@ def _extract_output(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ID", "OC", "PAD_OC", "GROUPS", "Q", "BIAS_STRIDE"])
 def _write_stride_two(
     Phases,
     Bias,
     Output,
-    OC: tl.constexpr,
-    PAD_OC: tl.constexpr,
-    GROUPS: tl.constexpr,
-    Q: tl.constexpr,
-    ID: tl.constexpr,
+    OC,
+    PAD_OC,
+    GROUPS,
+    Q,
+    ID,
     IH: tl.constexpr,
     IW: tl.constexpr,
-    BIAS_STRIDE: tl.constexpr,
+    BIAS_STRIDE,
     HAS_BIAS: tl.constexpr,
 ):
-    OD: tl.constexpr = 2 * ID - 1
+    OD = 2 * ID - 1
     OH: tl.constexpr = 2 * IH - 1
     OW: tl.constexpr = 2 * IW - 1
     od = tl.program_id(0)
@@ -393,7 +425,7 @@ def _write_stride_two(
     lane = tl.arange(0, IH * IW)
     plane = od // 2 * (IH * IW)
     source = Phases + ((group_image * 8 + phase) * PAD_OC + output_channel % OC) * Q
-    phase_offset: tl.constexpr = PAD_OC * Q
+    phase_offset = PAD_OC * Q
     a = tl.load(source + plane + lane).reshape((IH, IW))
     b = tl.load(source + phase_offset + plane + lane).reshape((IH, IW))
     c = tl.load(source + 2 * phase_offset + plane + lane).reshape((IH, IW))
@@ -430,22 +462,37 @@ def _write_stride_two(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "G",
+        "PC",
+        "PO",
+        "OC",
+        "SP",
+        "Q",
+        "XP",
+        "XD",
+        "LD",
+        "LH",
+        "LW",
+        "OUT_VOLUME",
+    ]
+)
 def _merged_taps(
     X,
     W,
     Y,
-    G: tl.constexpr,
-    PC: tl.constexpr,
-    PO: tl.constexpr,
-    OC: tl.constexpr,
-    SP: tl.constexpr,
-    Q: tl.constexpr,
-    XP: tl.constexpr,
-    XD: tl.constexpr,
-    LD: tl.constexpr,
-    LH: tl.constexpr,
-    LW: tl.constexpr,
+    G,
+    PC,
+    PO,
+    OC,
+    SP,
+    Q,
+    XP,
+    XD,
+    LD,
+    LH,
+    LW,
     PD: tl.constexpr,
     PH: tl.constexpr,
     PW: tl.constexpr,
@@ -457,7 +504,7 @@ def _merged_taps(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    OUT_VOLUME: tl.constexpr,
+    OUT_VOLUME,
     DIRECT: tl.constexpr,
 ):
     p = tl.program_id(0) * BN + tl.arange(0, BN)
@@ -688,6 +735,7 @@ def launch_affine(
             4,
             triton.next_power_of_2(max(taps, padded_taps)),
             padded_taps,
+            merge,
             check_finite,
         )
         if shared_phases:

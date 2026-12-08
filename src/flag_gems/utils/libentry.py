@@ -1535,6 +1535,9 @@ def libtuner(
     return decorator
 
 
+_ASCEND_FIRST_RUN_LOCK = threading.RLock()
+
+
 class LibEntry(triton.KernelInterface):
     def __init__(
         self,
@@ -1564,7 +1567,9 @@ class LibEntry(triton.KernelInterface):
             for p in self.jit_function.params
             if not p.is_constexpr and p.do_not_specialize
         ]
-        if sys.platform == "darwin":
+        if device.vendor_name == "ascend":
+            self.lock = _ASCEND_FIRST_RUN_LOCK
+        elif sys.platform == "darwin":
             # A process-shared semaphore consumes one file descriptor per
             # decorated kernel and can exhaust macOS's low default limit. The
             # cache is process-local, so only threads need serialization here.
@@ -1714,6 +1719,12 @@ class LibEntry(triton.KernelInterface):
         def dns_arg(arg):
             if hasattr(arg, "data_ptr"):
                 return arg.dtype
+            # bool must be checked before int: isinstance(True, int) is True,
+            # but Triton compiles a bool scalar as "u1" while an int scalar
+            # becomes "i32". Keying both as "i32" lets an int-scalar launch
+            # reuse a bool-compiled kernel and corrupt the scalar value.
+            if isinstance(arg, bool):
+                return "u1"
             if not isinstance(arg, int):
                 return type(arg)
             if -(2**31) <= arg and arg <= 2**31 - 1:

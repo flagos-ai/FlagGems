@@ -66,6 +66,16 @@ def test_reshape_from_tensor(dtype, layout):
 @pytest.mark.underscore_reshape_from_tensor
 @pytest.mark.parametrize("conjugate", [False, True])
 @pytest.mark.parametrize("negative", [False, True])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "torch_gcu aten _reshape_from_tensor keeps the lazy conjugate/negative "
+        "bit on its copy path, while CPU and CUDA aten materialize the copy and "
+        "clear both bits; the device-side reference therefore disagrees with the "
+        "conforming result and the flag comparison is not meaningful in "
+        "device-reference mode (the CPU reference mode covers it)"
+    ),
+)
 def test_reshape_from_tensor_lazy_bits(conjugate, negative):
     # Triton moves complex values as real/imaginary pairs.
     inp = torch.randn((4, 6), dtype=torch.complex64, device=flag_gems.device).t()
