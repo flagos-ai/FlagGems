@@ -36,6 +36,40 @@ def test_rms_norm():
     bench.run()
 
 
+class RmsNormPitchedBenchmark(base.Benchmark):
+    DEFAULT_SHAPE_DESC = "rows, width, pitch"
+
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (64, 512, 576),
+            (256, 512, 576),
+            (2048, 512, 576),
+            (2048, 1024, 1152),
+        ]
+
+    def get_input_iter(self, dtype):
+        for rows, width, pitch in self.shapes:
+            x = torch.randn((rows, pitch), dtype=dtype, device=self.device)[:, :width]
+            weight = torch.randn(width, dtype=dtype, device=self.device)
+            yield x, (width,), weight
+
+
+@pytest.mark.rms_norm
+def test_rms_norm_pitched_rows():
+    from flag_gems.ops.rms_norm import rms_norm
+
+    def compact_then_normalize(x, normalized_shape, weight):
+        return rms_norm(x.contiguous(), normalized_shape, weight)
+
+    bench = RmsNormPitchedBenchmark(
+        op_name="rms_norm",
+        torch_op=compact_then_normalize,
+        dtypes=[torch.bfloat16],
+    )
+    bench.set_gems(rms_norm)
+    bench.run()
+
+
 GROUP_SIZE = 128
 
 
