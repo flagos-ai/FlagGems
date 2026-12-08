@@ -135,6 +135,9 @@ def _select_16bit_tiles(Batch, M, N, K):
         block_m = _clamp_tile(M, block_m)
         block_n = _clamp_tile(N, block_n)
         block_k = _clamp_tile(K, block_k, floor=16)
+        # GCU400 miscompiles asymmetric tiles with BLOCK_K >= 128; square or BLOCK_K <= 64 tiles are exact.
+        if block_m != block_n:
+            block_k = min(block_k, 64)
         selected = (block_m, block_n, block_k, num_warps)
         programs = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
         if programs >= _MIN_PROGRAMS_PER_TILE:
@@ -186,7 +189,8 @@ def _select_gemm_config(Batch, M, N, K, dtype):
         block_m, block_n, block_k, num_warps, num_stages = 64, 64, 32, 4, 2
     elif M <= 512 and N <= 512 and K <= 512:
         if dtype == torch.float32:
-            block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 4, 2
+            # The 128-wide-N fp32 tile miscompiles the masked path with 4 warps; 2 warps is exact.
+            block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 2, 2
         else:
             # (2,384^3) fp16/bf16: 64x128x128/w2/ns2 9.0us (1.35x) versus the
             # previous 256x256x128 15.2us (0.78x) and 128x128x128/w2 9.2us
