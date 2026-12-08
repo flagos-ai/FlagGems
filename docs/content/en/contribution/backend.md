@@ -104,13 +104,132 @@ from .gelu import gelu
 __all__= ["add", "gelu"]
 ```
 
-## 4. Supporting Multiple Device Models in One Backend
+## 4. Registering the backend across the codebase
+
+Creating the backend directory is only part of the work. A new backend also requires
+registration in several other places so the runtime can detect it, CI can test it,
+and the package manager can install the right dependencies.
+
+### 4.1 `src/flag_gems/runtime/common.py` — vendor enum and quick-detection map
+
+Add the vendor to the `vendors` enum and, if the vendor ships a custom torch extension
+that exposes a unique attribute on the `torch` module, add it to `_VENDOR_TORCH_ATTR`:
+
+```python
+# vendors enum — assign the next available integer
+class vendors(Enum):
+    ...
+    EVAS = 18   # new entry
+
+# _VENDOR_TORCH_ATTR — maps vendor name to torch.<attr> used for quick detection
+_VENDOR_TORCH_ATTR = {
+    ...
+    "evas": "lpu",   # torch.lpu presence signals this vendor
+}
+```
+
+If the vendor does not expose a torch attribute, omit the `_VENDOR_TORCH_ATTR` entry;
+the runtime falls back to running `device_query_cmd` (see §3.1) for detection.
+
+### 4.2 `src/flag_gems/runtime/backend/__init__.py` — `torch.backends` exclusion list
+
+`set_torch_backend_device_fn()` tries to import `torch.backends.<device_name>`. Devices
+that do not have such a module must be listed in the exclusion tuple to suppress the
+`ImportError`:
+
+```python
+if _state.device_name in (
+    "musa", "aipu", "npu", "txda", "raisa", "ptpu", "gcu", "ifwa",
+    "lpu",   # add your device_name here if torch.backends.<device_name> does not exist
+):
+    _state.torch_device_fn_device = None
+```
+
+Skip this step if `torch.backends.<your_device_name>` is a valid importable module.
+
+### 4.3 `src/flag_gems/backends.yaml` — dependency specification
+
+Add a backend entry that declares the Python version, Triton or FlagTree compiler,
+environment variables, and Python package dependencies:
+
+```yaml
+backends:
+  evas-epoch100:
+    python: "3.10"
+    flagtree: flagtree==0.7.0+evas3.6
+    env:
+      FLAGTREE_BACKEND: evas
+      GEMS_VENDOR: evas          # forces vendor detection without a torch attribute
+      GLIBC_TUNABLES: glibc.rtld.optional_static_tls=262144
+    deps:
+      - numpy==1.26.4
+      - torch==2.11.0+cpu
+      - torch_lpu==2.11.0+tag.cxx11.abi
+```
+
+Setting `GEMS_VENDOR` in `env:` is the recommended fallback when the vendor cannot be
+auto-detected via a torch attribute or a `device_query_cmd`.
+
+### 4.4 `pyproject.toml` — optional-dependency group
+
+The `[project.optional-dependencies]` section is auto-generated from `backends.yaml`.
+After updating `backends.yaml`, regenerate it with:
+
+```bash
+python tools/ci_checks/gen_pyproject_deps.py
+```
+
+The resulting entry mirrors the `deps:` list from `backends.yaml`:
+
+```toml
+evas-epoch100 = [
+    "numpy==1.26.4",
+    "torch==2.11.0+cpu",
+    "torch_lpu==2.11.0+tag.cxx11.abi",
+    "flagtree==0.7.0+evas3.6",
+]
+```
+
+### 4.5 `.github/backends.json` — CI runner configuration
+
+Add an entry so the CI system knows which runner label, command aliases, and PR label
+to use for this backend:
+
+```json
+{
+  "backend": "evas-epoch100",
+  "vendor": "evas",
+  "runner_label": "evas",
+  "command_aliases": ["evas"],
+  "label": "vendor/EVAS",
+  "gpu_check": "tools/gpu_check_evas.sh",
+  "enabled": false
+}
+```
+
+Set `"enabled": false` while hardware runners are not yet available in CI; flip it to
+`true` once a runner is provisioned. For containerized runners, add a `"container"` block
+following the pattern of existing entries such as `hygon-dtk2604`.
+
+### 4.6 `.github/labeler.yml` — PR label rule
+
+Add a label rule so pull requests touching the new backend directory are automatically
+labelled:
+
+```yaml
+vendor/EVAS:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/flag_gems/runtime/backend/_evas/**'
+```
+
+## 5. Supporting Multiple Device Models in One Backend
 
 A single vendor backend can support multiple GPU generations through **arch-specialization
 directories**. The runtime automatically detects the current device's architecture and loads
 the matching subdirectory, falling back to the shared `ops/` layer for everything else.
 
-### 4.1 How arch detection works
+### 5.1 How arch detection works
 
 When FlagGems initializes, `BackendArchEvent.get_arch()` resolves the current device to an
 entry in `ARCH_MAP`. The lookup uses these candidate keys, in order from most to least specific:
@@ -123,7 +242,7 @@ entry in `ARCH_MAP`. The lookup uses these candidate keys, in order from most to
 The first key that appears in `ARCH_MAP` wins. If none match, the arch-specialization layer
 is skipped and only the shared `ops/` implementations are used.
 
-### 4.2 Registering a new device model
+### 5.2 Registering a new device model
 
 Add an entry to `ARCH_MAP` in your backend's `__init__.py`. The key is the arch detection
 string (see above); the value is the name of the subdirectory to load.
@@ -140,7 +259,7 @@ ARCH_MAP = {
 }
 ```
 
-### 4.3 Directory layout
+### 5.3 Directory layout
 
 Create the arch subdirectory alongside `ops/`:
 
@@ -175,7 +294,7 @@ __all__ = ["flash_attention_backward"]
 The runtime applies overrides in this order: shared `ops/` first, then arch-specialized
 `ops/`, so any function exported from the arch directory replaces the shared version.
 
-### 4.4 Hardcoded arch guards in shared ops
+### 5.4 Hardcoded arch guards in shared ops
 
 Ops in the shared `ops/` layer sometimes gate an optimized code path behind a runtime arch
 check. When you add a new device model that should take the same path, extend the comparison

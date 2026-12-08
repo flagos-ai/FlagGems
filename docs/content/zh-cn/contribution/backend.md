@@ -103,13 +103,128 @@ from .gelu import gelu
 __all__= ["add", "gelu"]
 ```
 
-## 4. 在同一后端中支持多种设备型号
+## 4. 在仓库各处注册后端
+
+创建后端目录只是工作的一部分。新后端还需要在其他几处完成注册，
+运行时才能检测到它，CI 才能测试它，包管理器才能安装正确的依赖。
+
+### 4.1 `src/flag_gems/runtime/common.py` — 厂商枚举与快速检测映射
+
+在 `vendors` 枚举中添加新厂商，并在 `_VENDOR_TORCH_ATTR` 中注册其 torch 属性
+（如果该厂商的 torch 扩展在 `torch` 模块上暴露了唯一属性）：
+
+```python
+# vendors 枚举 —— 赋予下一个可用整数
+class vendors(Enum):
+    ...
+    EVAS = 18   # 新条目
+
+# _VENDOR_TORCH_ATTR —— 映射厂商名到用于快速检测的 torch.<attr>
+_VENDOR_TORCH_ATTR = {
+    ...
+    "evas": "lpu",   # torch.lpu 存在则判定为该厂商
+}
+```
+
+如果厂商不暴露 torch 属性，则省略 `_VENDOR_TORCH_ATTR` 条目；运行时会回落到
+执行 `device_query_cmd`（见第 3.1 节）来完成检测。
+
+### 4.2 `src/flag_gems/runtime/backend/__init__.py` — `torch.backends` 排除列表
+
+`set_torch_backend_device_fn()` 会尝试导入 `torch.backends.<device_name>`。
+如果该模块不存在，需要将 `device_name` 加入排除元组以避免 `ImportError`：
+
+```python
+if _state.device_name in (
+    "musa", "aipu", "npu", "txda", "raisa", "ptpu", "gcu", "ifwa",
+    "lpu",   # 若 torch.backends.<device_name> 不存在，在此添加
+):
+    _state.torch_device_fn_device = None
+```
+
+如果 `torch.backends.<your_device_name>` 是合法的可导入模块，则跳过此步骤。
+
+### 4.3 `src/flag_gems/backends.yaml` — 依赖声明
+
+添加一个后端条目，声明 Python 版本、Triton 或 FlagTree 编译器、环境变量以及
+Python 包依赖：
+
+```yaml
+backends:
+  evas-epoch100:
+    python: "3.10"
+    flagtree: flagtree==0.7.0+evas3.6
+    env:
+      FLAGTREE_BACKEND: evas
+      GEMS_VENDOR: evas          # 在无法通过 torch 属性或命令自动检测时强制指定厂商
+      GLIBC_TUNABLES: glibc.rtld.optional_static_tls=262144
+    deps:
+      - numpy==1.26.4
+      - torch==2.11.0+cpu
+      - torch_lpu==2.11.0+tag.cxx11.abi
+```
+
+在 `env:` 中设置 `GEMS_VENDOR` 是当厂商无法通过 torch 属性或 `device_query_cmd`
+自动检测时的推荐兜底方案。
+
+### 4.4 `pyproject.toml` — 可选依赖组
+
+`[project.optional-dependencies]` 段由 `backends.yaml` 自动生成。
+更新 `backends.yaml` 后，执行以下命令重新生成：
+
+```bash
+python tools/ci_checks/gen_pyproject_deps.py
+```
+
+生成的条目与 `backends.yaml` 中的 `deps:` 列表对应：
+
+```toml
+evas-epoch100 = [
+    "numpy==1.26.4",
+    "torch==2.11.0+cpu",
+    "torch_lpu==2.11.0+tag.cxx11.abi",
+    "flagtree==0.7.0+evas3.6",
+]
+```
+
+### 4.5 `.github/backends.json` — CI 运行器配置
+
+添加一个条目，让 CI 系统知道该后端使用哪个 runner 标签、命令别名和 PR 标签：
+
+```json
+{
+  "backend": "evas-epoch100",
+  "vendor": "evas",
+  "runner_label": "evas",
+  "command_aliases": ["evas"],
+  "label": "vendor/EVAS",
+  "gpu_check": "tools/gpu_check_evas.sh",
+  "enabled": false
+}
+```
+
+在 CI 中尚无可用的硬件 runner 时，将 `"enabled"` 设为 `false`；
+runner 就绪后改为 `true`。对于容器化 runner，参照现有条目（如 `hygon-dtk2604`）
+添加 `"container"` 块。
+
+### 4.6 `.github/labeler.yml` — PR 标签规则
+
+添加标签规则，使触碰新后端目录的 PR 自动打上对应标签：
+
+```yaml
+vendor/EVAS:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/flag_gems/runtime/backend/_evas/**'
+```
+
+## 5. 在同一后端中支持多种设备型号
 
 一个厂商后端可以通过**架构特化目录（arch-specialization directory）**来支持多个世代的
 GPU。运行时会自动检测当前设备的架构并加载对应的子目录；没有特化实现的算子会回落到
 共享的 `ops/` 层。
 
-### 4.1 架构识别的工作方式
+### 5.1 架构识别的工作方式
 
 FlagGems 初始化时，`BackendArchEvent.get_arch()` 会将当前设备解析为 `ARCH_MAP` 中的
 一个条目。查找按以下候选 key 依次进行（从最具体到最宽泛）：
@@ -122,7 +237,7 @@ FlagGems 初始化时，`BackendArchEvent.get_arch()` 会将当前设备解析�
 第一个出现在 `ARCH_MAP` 中的 key 生效。如果都不匹配，则跳过架构特化层，
 只使用共享的 `ops/` 中的实现。
 
-### 4.2 注册新的设备型号
+### 5.2 注册新的设备型号
 
 在后端 `__init__.py` 的 `ARCH_MAP` 中添加一个条目。key 是架构识别字符串
 （见上文），value 是要加载的子目录的名称。
@@ -138,7 +253,7 @@ ARCH_MAP = {
 }
 ```
 
-### 4.3 目录结构
+### 5.3 目录结构
 
 在 `ops/` 旁边创建架构子目录：
 
@@ -172,7 +287,7 @@ __all__ = ["flash_attention_backward"]
 运行时按以下顺序应用覆盖：先加载共享的 `ops/`，再加载架构特化的 `ops/`，
 因此架构目录中导出的任何函数都会替换共享层中的同名实现。
 
-### 4.4 共享算子中的硬编码架构守卫
+### 5.4 共享算子中的硬编码架构守卫
 
 共享 `ops/` 层中的算子有时会在运行时做架构检查，以决定是否走某条优化路径。
 当您添加的新设备型号应该走同一条路径时，请把字符串相等比较扩展为集合成员测试：
