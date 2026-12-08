@@ -34,12 +34,24 @@ def _paired_columns(x, partner, C: tl.constexpr, R: tl.constexpr):
 
 
 @triton.jit
+def _magnitude_bits(x):
+    return x.to(tl.uint32, bitcast=True) & 0x7FFFFFFF
+
+
+@triton.jit
 def _rotation(delta, ab, active, lower):
     sign = tl.where((delta > 0) | ((delta == 0) & lower), 1.0, -1.0)
     # Compute cos(theta) and sin(theta) using the double-angle formula.
     # Selecting opposite sine signs for the two partners applies the same
     # orthogonal plane rotation to the working matrix and its basis.
+    # Products from nearly null columns can underflow when squared. Scaling
+    # their Gram entries by a common power of two leaves the angle unchanged.
+    tiny = active & (tl.maximum(tl.abs(delta), tl.abs(ab)) < 1.0e-18)
+    rescale = tl.where(tiny, 2.0**96, 1.0)
+    delta = delta * rescale
+    ab = ab * rescale
     hypot2 = delta * delta + 4.0 * ab * ab
+    active = active & (hypot2 > 0.0)
     inv_hypot = tl.rsqrt(tl.where(active, hypot2, 1.0))
     cos2 = 0.5 * (1.0 + tl.abs(delta) * inv_hypot)
     inv_cos = tl.rsqrt(cos2)
@@ -75,32 +87,87 @@ def _orthogonalize(x, v, C: tl.constexpr, R: tl.constexpr, MAX_SWEEPS: tl.conste
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS", "K", "STRIDE_ROW", "STRIDE_COL"])
+def _count_input_support(
+    A, RankBound, ROWS, K, STRIDE_ROW, STRIDE_COL, BLOCK_ROWS: tl.constexpr
+):
+    batch = tl.program_id(0).to(tl.int64)
+    row = tl.arange(0, BLOCK_ROWS)
+    base = A + batch * ROWS * K + row * STRIDE_ROW
+    occupied_rows = tl.full((BLOCK_ROWS,), False, tl.int1)
+    occupied_cols = tl.full((), 0, tl.int32)
+    for col in range(K):
+        value = tl.load(base + col * STRIDE_COL, row < ROWS, other=0.0)
+        nonzero = _magnitude_bits(value) != 0
+        occupied_rows |= nonzero
+        occupied_cols += tl.max(nonzero.to(tl.int32), 0)
+    tl.store(
+        RankBound + batch,
+        tl.minimum(tl.sum(occupied_rows.to(tl.int32), 0), occupied_cols),
+    )
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=[
+        "ROWS",
+        "K",
+        "OUT",
+        "STRIDE_ROW",
+        "STRIDE_COL",
+        "LD_LONG",
+        "LD_SHORT",
+        "S_BATCH",
+    ]
+)
 def _jacobi_svd(
     A,
     LONG,
     S,
     SHORT,
-    ROWS: tl.constexpr,
-    K: tl.constexpr,
-    OUT: tl.constexpr,
-    STRIDE_ROW: tl.constexpr,
-    STRIDE_COL: tl.constexpr,
+    RankCount,
+    ROWS,
+    K,
+    OUT,
+    STRIDE_ROW,
+    STRIDE_COL,
     BLOCK_ROWS: tl.constexpr,
     BLOCK_COLS: tl.constexpr,
-    LD_LONG: tl.constexpr,
-    LD_SHORT: tl.constexpr,
-    S_BATCH: tl.constexpr,
+    LD_LONG,
+    LD_SHORT,
+    S_BATCH,
+    FULL_SQUARE_TILE: tl.constexpr,
+    PADDED_TILE: tl.constexpr,
 ):
+    STATIC_LAYOUT: tl.constexpr = FULL_SQUARE_TILE or PADDED_TILE
+    rows_count = BLOCK_ROWS if STATIC_LAYOUT else ROWS
+    columns_count = BLOCK_COLS if STATIC_LAYOUT else K
+    long_count = (
+        BLOCK_COLS if PADDED_TILE else (BLOCK_ROWS if FULL_SQUARE_TILE else OUT)
+    )
+    row_stride = BLOCK_COLS if STATIC_LAYOUT else STRIDE_ROW
+    column_stride = 1 if STATIC_LAYOUT else STRIDE_COL
+    long_stride = BLOCK_ROWS if STATIC_LAYOUT else LD_LONG
+    short_stride = BLOCK_COLS if STATIC_LAYOUT else LD_SHORT
+    singular_stride = BLOCK_COLS if STATIC_LAYOUT else S_BATCH
     batch = tl.program_id(0)
     columns = tl.arange(0, BLOCK_COLS)
     rows = tl.arange(0, BLOCK_ROWS)
-    offset = batch.to(tl.int64) * ROWS * K
+    offset = batch.to(tl.int64) * rows_count * columns_count
     x = tl.load(
-        A + offset + columns[:, None] * STRIDE_COL + rows[None, :] * STRIDE_ROW,
-        (columns[:, None] < K) & (rows[None, :] < ROWS),
+        A + offset + columns[:, None] * column_stride + rows[None, :] * row_stride,
+        (columns[:, None] < columns_count) & (rows[None, :] < rows_count),
         other=0.0,
     )
+    # Exact zero rows or columns put a mathematical upper bound on rank.
+    # Rounding residuals beyond that bound must not supply basis vectors.
+    if STATIC_LAYOUT:
+        nonzero = (_magnitude_bits(x) != 0).to(tl.float32)
+        occupied_rows = tl.sum((tl.sum(nonzero, 0) > 0).to(tl.int32), 0)
+        occupied_cols = tl.sum((tl.sum(nonzero, 1) > 0).to(tl.int32), 0)
+        rank_bound = tl.minimum(occupied_rows, occupied_cols)
+    else:
+        rank_bound = tl.load(RankCount + batch)
     scale = tl.max(tl.max(tl.abs(x), axis=1), axis=0)
     min_normal = tl.full((), 1.1754944e-38, tl.float32)
     scale = tl.maximum(scale, min_normal)
@@ -110,7 +177,7 @@ def _jacobi_svd(
 
     squares = tl.sum(x * x, axis=1)
     sigma = tl.sqrt(squares)
-    tiny = (columns < K) & (squares < 1.0e-30)
+    tiny = (columns < columns_count) & (squares < 1.0e-30)
     if tl.sum(tiny.to(tl.int32), axis=0) > 0:
         maximum = tl.max(tl.abs(x), axis=1)
         local_scale = tl.where(tiny & (maximum > 0.0), maximum, 1.0)
@@ -122,30 +189,39 @@ def _jacobi_svd(
         (sigma[:, None] == sigma[None, :]) & (columns[:, None] > columns[None, :])
     )
     rank = tl.sum(order.to(tl.int32), axis=1)
-    tl.store(S + batch * S_BATCH + rank, sigma * scale, columns < K)
+    values = tl.where(rank < rank_bound, sigma * scale, 0.0)
+    tl.store(S + batch * singular_stride + rank, values, columns < columns_count)
     tl.store(
-        SHORT + (batch.to(tl.int64) * K + rank[:, None]) * LD_SHORT + columns[None, :],
+        SHORT
+        + (batch.to(tl.int64) * columns_count + rank[:, None]) * short_stride
+        + columns[None, :],
         v,
-        (columns[:, None] < K) & (columns[None, :] < K),
+        (columns[:, None] < columns_count) & (columns[None, :] < columns_count),
     )
 
     q = x * (1.0 / tl.where(sigma > 0.0, sigma, 1.0))[:, None]
-    long_base = LONG + batch.to(tl.int64) * OUT * LD_LONG
+    long_base = LONG + batch.to(tl.int64) * long_count * long_stride
     tl.store(
-        long_base + rank[:, None] * LD_LONG + rows[None, :],
+        long_base + rank[:, None] * long_stride + rows[None, :],
         q,
-        (columns[:, None] < K) & (rows[None, :] < ROWS),
+        (columns[:, None] < columns_count) & (rows[None, :] < rows_count),
     )
-    count = tl.sum(((columns < K) & (sigma > 0.0)).to(tl.int32), 0)
-    _project_remaining(long_base, count, rows, ROWS, OUT, LD_LONG)
+    count = tl.minimum(
+        rank_bound, tl.sum(((columns < columns_count) & (sigma > 0.0)).to(tl.int32), 0)
+    )
+    if PADDED_TILE:
+        tl.store(RankCount + batch, count)
+    else:
+        _project_remaining(long_base, count, rows, rows_count, long_count, long_stride)
 
 
 @libentry()
-@triton.jit
-def _identity(Out, N: tl.constexpr, SIZE: tl.constexpr, TILE: tl.constexpr):
-    index = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    value = index // N % N == index % N
-    tl.store(Out + index, value.to(tl.float32), index < SIZE)
+@triton.jit(do_not_specialize=["N", "SIZE"])
+def _identity(Out, N, SIZE, TILE: tl.constexpr):
+    for tile in range(tl.program_id(0), tl.cdiv(SIZE, TILE), tl.num_programs(0)):
+        index = tile.to(tl.int64) * TILE + tl.arange(0, TILE)
+        value = index // N % N == index % N
+        tl.store(Out + index, value.to(tl.float32), index < SIZE)
 
 
 def linalg_svd(A, full_matrices=True, *, driver=None):
@@ -196,7 +272,7 @@ def _linalg_svd_forward(A, full_matrices):
         if A.numel() == 0:
             for factor in (u, vh):
                 if factor.numel():
-                    _identity[(triton.cdiv(factor.numel(), 1024),)](
+                    _identity[(min(65535, triton.cdiv(factor.numel(), 1024)),)](
                         factor, factor.shape[-1], factor.numel(), 1024
                     )
         else:
@@ -210,12 +286,25 @@ def _linalg_svd_forward(A, full_matrices):
             block_cols = max(8, triton.next_power_of_2(k))
             ld_long = triton.cdiv(rows, 8) * 8
             ld_short = triton.cdiv(k, 8) * 8
-            if rows <= 64:
-                _jacobi_svd[(math.prod(batch_shape),)](
+            # A full 64-square tile has known strides and no shape tails.
+            # Keeping that physical layout static fits the resident data in UB.
+            full_square_tile = rows == k == block_rows == 64
+            if block_rows <= 32 or full_square_tile:
+                batch = math.prod(batch_shape)
+                rank_bound = s
+                if not full_square_tile:
+                    rank_bound = torch.empty(
+                        (batch,), device=A.device, dtype=torch.int32
+                    )
+                    _count_input_support[(batch,)](
+                        A, rank_bound, rows, k, sr, sc, block_rows
+                    )
+                _jacobi_svd[(batch,)](
                     A,
                     long,
                     s,
                     short,
+                    rank_bound,
                     rows,
                     k,
                     out,
@@ -225,6 +314,25 @@ def _linalg_svd_forward(A, full_matrices):
                     block_cols,
                     ld_long,
                     ld_short,
+                    ld_short,
+                    full_square_tile,
+                    False,
+                )
+            elif block_rows == 64:
+                _run_padded_resident(
+                    A,
+                    long,
+                    s,
+                    short,
+                    math.prod(batch_shape),
+                    rows,
+                    k,
+                    out,
+                    sr,
+                    sc,
+                    block_rows,
+                    block_cols,
+                    ld_long,
                     ld_short,
                 )
             else:
@@ -255,16 +363,151 @@ def _empty_padded(a, batch_shape, shape):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS", "K", "STRIDE_ROW", "STRIDE_COL"])
+def _pack_resident_tile(
+    A,
+    Packed,
+    ROWS,
+    K,
+    STRIDE_ROW,
+    STRIDE_COL,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    batch = tl.program_id(0).to(tl.int64)
+    row = tl.arange(0, BLOCK_ROWS)
+    col = tl.arange(0, BLOCK_COLS)
+    offsets = row[:, None] * STRIDE_ROW + col[None, :] * STRIDE_COL
+    valid = (row[:, None] < ROWS) & (col[None, :] < K)
+    value = tl.load(A + batch * ROWS * K + offsets, valid, other=0)
+    tl.store(
+        Packed
+        + batch * BLOCK_ROWS * BLOCK_COLS
+        + row[:, None] * BLOCK_COLS
+        + col[None, :],
+        value,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["ROWS", "K", "OUT", "LD_LONG", "LD_SHORT"])
+def _unpack_resident_tile(
+    TileLong,
+    TileS,
+    TileShort,
+    RankCount,
+    Long,
+    S,
+    Short,
+    ROWS,
+    K,
+    OUT,
+    LD_LONG,
+    LD_SHORT,
+    BLOCK_ROWS: tl.constexpr,
+    BLOCK_COLS: tl.constexpr,
+):
+    batch = tl.program_id(0).to(tl.int64)
+    row = tl.arange(0, BLOCK_ROWS)
+    col = tl.arange(0, BLOCK_COLS)
+    long_base = Long + batch * OUT * LD_LONG
+    long_mask = (col[:, None] < K) & (row[None, :] < ROWS)
+    long_value = tl.load(
+        TileLong + (batch * BLOCK_COLS + col[:, None]) * BLOCK_ROWS + row[None, :],
+        long_mask,
+        other=0,
+    )
+    tl.store(long_base + col[:, None] * LD_LONG + row[None, :], long_value, long_mask)
+    short_mask = (col[:, None] < K) & (col[None, :] < K)
+    short_value = tl.load(
+        TileShort + (batch * BLOCK_COLS + col[:, None]) * BLOCK_COLS + col[None, :],
+        short_mask,
+        other=0,
+    )
+    tl.store(
+        Short + (batch * K + col[:, None]) * LD_SHORT + col[None, :],
+        short_value,
+        short_mask,
+    )
+    values = tl.load(TileS + batch * BLOCK_COLS + col, col < K, other=0)
+    tl.store(S + batch * LD_SHORT + col, values, col < K)
+    _project_remaining(long_base, tl.load(RankCount + batch), row, ROWS, OUT, LD_LONG)
+
+
+def _run_padded_resident(
+    a,
+    long,
+    s,
+    short,
+    batch,
+    rows,
+    k,
+    out,
+    sr,
+    sc,
+    block_rows,
+    block_cols,
+    ld_long,
+    ld_short,
+):
+    # Zero padding keeps the additional columns orthogonal to the active ones.
+    # The final projection is restricted to the real row extent.
+    options = {"device": a.device, "dtype": a.dtype}
+    packed = torch.empty((batch, block_rows, block_cols), **options)
+    tile_long = torch.empty((batch, block_cols, block_rows), **options)
+    tile_s = torch.empty((batch, block_cols), **options)
+    tile_short = torch.empty((batch, block_cols, block_cols), **options)
+    rank_count = torch.empty((batch,), device=a.device, dtype=torch.int32)
+    _pack_resident_tile[(batch,)](a, packed, rows, k, sr, sc, block_rows, block_cols)
+    _jacobi_svd[(batch,)](
+        packed,
+        tile_long,
+        tile_s,
+        tile_short,
+        rank_count,
+        block_rows,
+        block_cols,
+        block_cols,
+        block_cols,
+        1,
+        block_rows,
+        block_cols,
+        block_rows,
+        block_cols,
+        block_cols,
+        False,
+        True,
+    )
+    _unpack_resident_tile[(batch,)](
+        tile_long,
+        tile_s,
+        tile_short,
+        rank_count,
+        long,
+        s,
+        short,
+        rows,
+        k,
+        out,
+        ld_long,
+        ld_short,
+        block_rows,
+        block_cols,
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["ROWS", "K", "STRIDE_ROW", "STRIDE_COL"])
 def _initialize_work(
     A,
     Work,
     Basis,
     Scale,
-    ROWS: tl.constexpr,
-    K: tl.constexpr,
-    STRIDE_ROW: tl.constexpr,
-    STRIDE_COL: tl.constexpr,
+    RankBound,
+    ROWS,
+    K,
+    STRIDE_ROW,
+    STRIDE_COL,
     R: tl.constexpr,
     C: tl.constexpr,
 ):
@@ -275,29 +518,38 @@ def _initialize_work(
     rows = tl.arange(0, R)
     cols = tl.arange(0, C)
     vmax = tl.zeros((R,), tl.float32)
+    occupied_rows = tl.full((R,), False, tl.int1)
+    occupied_cols = tl.full((), 0, tl.int32)
     for j in range(K):
         values = tl.load(
             Base + rows * STRIDE_ROW + j * STRIDE_COL, rows < ROWS, other=0.0
         )
+        nonzero = _magnitude_bits(values) != 0
+        occupied_rows |= nonzero
+        occupied_cols += tl.max(nonzero.to(tl.int32), axis=0)
         vmax = tl.maximum(vmax, tl.abs(values))
         tl.store(work + j * R + rows, values)
         tl.store(basis + j * C + cols, (j == cols).to(tl.float32))
     minimum = tl.full((), 1.1754944e-38, tl.float32)
     scale = tl.maximum(tl.max(vmax, axis=0), minimum)
     tl.store(Scale + batch, scale)
+    tl.store(
+        RankBound + batch,
+        tl.minimum(tl.sum(occupied_rows.to(tl.int32), 0), occupied_cols),
+    )
     for j in range(K):
         values = tl.load(work + j * R + rows)
         tl.store(work + j * R + rows, values / scale)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["K"])
 def _streaming_jacobi(
     Work,
     Basis,
     R: tl.constexpr,
     C: tl.constexpr,
-    K: tl.constexpr,
+    K,
     BLOCK_PAIRS: tl.constexpr,
 ):
     batch = tl.program_id(0)
@@ -343,8 +595,8 @@ def _streaming_jacobi(
 
 
 @libentry()
-@triton.jit
-def _column_norms(Work, Norm, R: tl.constexpr, K: tl.constexpr):
+@triton.jit(do_not_specialize=["K"])
+def _column_norms(Work, Norm, R: tl.constexpr, K):
     batch, col = tl.program_id(0), tl.program_id(1)
     row = tl.arange(0, R)
     values = tl.load(Work + (batch.to(tl.int64) * K + col) * R + row)
@@ -359,23 +611,24 @@ def _column_norms(Work, Norm, R: tl.constexpr, K: tl.constexpr):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS", "K", "OUT", "LD_LONG", "LD_SHORT", "S_BATCH"])
 def _sort_columns(
     Work,
     Basis,
     Norm,
     Scale,
+    RankBound,
     Long,
     S,
     Short,
     R: tl.constexpr,
     C: tl.constexpr,
-    ROWS: tl.constexpr,
-    K: tl.constexpr,
-    OUT: tl.constexpr,
-    LD_LONG: tl.constexpr,
-    LD_SHORT: tl.constexpr,
-    S_BATCH: tl.constexpr,
+    ROWS,
+    K,
+    OUT,
+    LD_LONG,
+    LD_SHORT,
+    S_BATCH,
 ):
     batch, col = tl.program_id(0), tl.program_id(1)
     batch = batch.to(tl.int64)
@@ -389,37 +642,41 @@ def _sort_columns(
     x = tl.load(Work + (batch * K + col) * R + rows)
     v = tl.load(Basis + (batch * K + col) * C + cols)
     u = x / tl.where(norm > 0.0, norm, 1.0)
-    tl.store(S + batch * S_BATCH + rank, norm * scale)
+    tl.store(
+        S + batch * S_BATCH + rank,
+        tl.where(rank < tl.load(RankBound + batch), norm * scale, 0.0),
+    )
     tl.store(Long + (batch * OUT + rank) * LD_LONG + rows, u, rows < ROWS)
     tl.store(Short + (batch * K + rank) * LD_SHORT + cols, v, cols < K)
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS", "K", "OUT", "LD_LONG", "NORM_BATCH"])
 def _finish_basis(
     Long,
     Norm,
+    RankBound,
     R: tl.constexpr,
     C: tl.constexpr,
-    ROWS: tl.constexpr,
-    K: tl.constexpr,
-    OUT: tl.constexpr,
-    LD_LONG: tl.constexpr,
-    NORM_BATCH: tl.constexpr,
+    ROWS,
+    K,
+    OUT,
+    LD_LONG,
+    NORM_BATCH,
 ):
     batch = tl.program_id(0).to(tl.int64)
     base = Long + batch * OUT * LD_LONG
     rows, cols = tl.arange(0, R), tl.arange(0, C)
     norms = tl.load(Norm + batch * NORM_BATCH + cols, cols < K, 0.0)
-    count = tl.sum((norms > 0.0).to(tl.int32), axis=0)
+    count = tl.minimum(
+        tl.sum((norms > 0.0).to(tl.int32), axis=0), tl.load(RankBound + batch)
+    )
 
     _project_remaining(base, count, rows, ROWS, OUT, LD_LONG)
 
 
 @triton.jit
-def _project_remaining(
-    base, count, rows, ROWS: tl.constexpr, OUT: tl.constexpr, LD_LONG: tl.constexpr
-):
+def _project_remaining(base, count, rows, ROWS, OUT, LD_LONG):
     if count < OUT:
         leverage = tl.full(rows.shape, 0.0, tl.float32)
         for j in range(count):
@@ -459,11 +716,13 @@ def _run_streaming(
     basis = torch.empty((batch, k, c), **options)
     norm = torch.empty((batch, k), **options)
     scale = torch.empty((batch,), **options)
+    rank_bound = torch.empty((batch,), dtype=torch.int32, device=a.device)
     _initialize_work[(batch,)](
         a,
         work,
         basis,
         scale,
+        rank_bound,
         rows,
         k,
         stride_row,
@@ -479,6 +738,7 @@ def _run_streaming(
         basis,
         norm,
         scale,
+        rank_bound,
         long,
         s,
         short,
@@ -491,4 +751,4 @@ def _run_streaming(
         ld_short,
         ld_short,
     )
-    _finish_basis[(batch,)](long, norm, r, c, rows, k, out, ld_long, k)
+    _finish_basis[(batch,)](long, norm, rank_bound, r, c, rows, k, out, ld_long, k)

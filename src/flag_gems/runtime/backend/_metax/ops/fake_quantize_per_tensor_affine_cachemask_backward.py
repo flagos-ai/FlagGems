@@ -1,236 +1,142 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Triton implementation of fake_quantize_per_tensor_affine_cachemask_backward.
 
-"""fake_quantize_per_tensor_affine_cachemask_backward (FlagGems `run` entry).
+out[i] = grad[i] * mask[i]   (mask is a cached bool tensor promoted to grad.dtype)
 
-out = grad * mask with a boolean (0/1) mask, matching ATen bit-exactly:
-  * mask != 0 -> out is grad bit-for-bit (NaN/Inf/-0.0 preserved),
-  * mask == 0 -> out is IEEE `grad * 0`: signed zero following grad's sign and
-    NaN when grad is non-finite.
+Semantics preserved exactly:
+  * mask == True  -> out is bit-identical to grad (multiply by 1.0 is exact)
+  * mask == False -> out is grad * 0.0 in IEEE arithmetic: a *signed* zero with
+    the sign of grad for finite grad, and NaN for inf/nan grad.
+    The magnitude comes from the real multiply (so inf*0 -> NaN propagates),
+    while the sign bit is taken from grad, because the backend compiler may
+    ignore signed zeros (fast-math nsz) on a plain float multiply.
+    tl.where(mask, g, 0.0) is NOT used: it would lose -0.0 and NaN.
 
-On this target an arithmetic multiply, and a select between the literals
--0.0/0.0, both fold the sign of zero to +0.0 (verified numerically), which
-breaks the operator contract.  The zero result is therefore built by masking
-grad's sign bit and bitcasting back to float, which the compiler cannot fold.
-Mask is loaded through its own pointer dtype (bool -> *i1 is bitcast to i8 by
-the backend); no host-side dtype view or copy is needed.
+The op is a pure elementwise stream (9 B/elem fp32, 5 B/elem fp16/bf16).  Large
+shapes are bound by DRAM bandwidth, so the tile/warp configuration is searched
+with a small bounded autotune list for them; shapes small enough to be dominated
+by the fixed per-call launch cost keep a frozen 1024-element tile with no
+constexpr argument and no launch options, so that no tuning/option bookkeeping
+can add host work to the launch-bound workloads.
 """
+
+import logging
 
 import torch
 import triton
 import triton.language as tl
 
-_BLOCK = 2048  # must match the BLOCK literal inlined in the kernels below
-_NUM_WARPS = 8
-_MAX_DIMS = 8
+logger = logging.getLogger(__name__)
+
+# Size threshold between the launch-bound path and the bandwidth-bound path.
+_AUTO_MIN = 262144  # 2**18 elements
+
+_DEV = -1  # last device index verified to be the current device
+
+_CONFIGS = [
+    triton.Config({"BLOCK": block}, num_warps=warps)
+    for block in (1024, 2048, 4096, 8192)
+    for warps in (4, 8)
+]
 
 
 @triton.jit
-def _fq_bwd_flat(grad_ptr, mask_ptr, out_ptr, n):
-    offs = tl.program_id(0) * 2048 + tl.arange(0, 2048)
-    act = offs < n
-    g = tl.load(grad_ptr + offs, mask=act, other=0.0)
-    m = tl.load(mask_ptr + offs, mask=act, other=0)
+def _mul_flat_kernel(g_ptr, m_ptr, o_ptr, n_elements):
+    pid = tl.program_id(0)
+    offs = pid * 1024 + tl.arange(0, 1024)
+    active = offs < n_elements
+    g = tl.load(g_ptr + offs, mask=active)
+    k = tl.load(m_ptr + offs, mask=active)
     gf = g.to(tl.float32)
-    ib = tl.cast(gf, tl.int32, bitcast=True)
-    z = tl.cast(ib & -2147483648, tl.float32, bitcast=True)
-    z = tl.where(tl.abs(gf) < float("inf"), z, float("nan"))
-    y = tl.where(m != 0, gf, z)
-    tl.store(out_ptr + offs, y.to(g.dtype), mask=act)
+    mag = (gf * k.to(tl.float32)).to(tl.int32, bitcast=True)
+    sgn = gf.to(tl.int32, bitcast=True)
+    out = ((sgn & -2147483648) | (mag & 2147483647)).to(tl.float32, bitcast=True)
+    tl.store(o_ptr + offs, out.to(g.dtype), mask=active)
 
 
+@triton.autotune(configs=_CONFIGS, key=["n_elements", "DT"])
 @triton.jit
-def _fq_bwd_flat_exact(grad_ptr, mask_ptr, out_ptr):
-    offs = tl.program_id(0) * 2048 + tl.arange(0, 2048)
-    g = tl.load(grad_ptr + offs)
-    m = tl.load(mask_ptr + offs)
-    gf = g.to(tl.float32)
-    ib = tl.cast(gf, tl.int32, bitcast=True)
-    z = tl.cast(ib & -2147483648, tl.float32, bitcast=True)
-    z = tl.where(tl.abs(gf) < float("inf"), z, float("nan"))
-    y = tl.where(m != 0, gf, z)
-    tl.store(out_ptr + offs, y.to(g.dtype))
-
-
-@triton.jit
-def _fq_bwd_strided(
-    grad_ptr,
-    mask_ptr,
-    out_ptr,
-    n,
-    gs0,
-    gs1,
-    gs2,
-    gs3,
-    gs4,
-    gs5,
-    gs6,
-    gs7,
-    ms0,
-    ms1,
-    ms2,
-    ms3,
-    ms4,
-    ms5,
-    ms6,
-    ms7,
-    os0,
-    os1,
-    os2,
-    os3,
-    os4,
-    os5,
-    os6,
-    os7,
-    d0,
-    d1,
-    d2,
-    d3,
-    d4,
-    d5,
-    d6,
-    d7,
+def _mul_tuned_kernel(
+    g_ptr, m_ptr, o_ptr, n_elements, DT: tl.constexpr, BLOCK: tl.constexpr
 ):
-    offs = tl.program_id(0).to(tl.int64) * 2048 + tl.arange(0, 2048).to(tl.int64)
-    act = offs < n
-    rem = tl.where(act, offs, 0)
-    goff = rem * 0
-    moff = rem * 0
-    ooff = rem * 0
-    q = rem // d7
-    r = rem - q * d7
-    goff += r * gs7
-    moff += r * ms7
-    ooff += r * os7
-    rem = q
-    q = rem // d6
-    r = rem - q * d6
-    goff += r * gs6
-    moff += r * ms6
-    ooff += r * os6
-    rem = q
-    q = rem // d5
-    r = rem - q * d5
-    goff += r * gs5
-    moff += r * ms5
-    ooff += r * os5
-    rem = q
-    q = rem // d4
-    r = rem - q * d4
-    goff += r * gs4
-    moff += r * ms4
-    ooff += r * os4
-    rem = q
-    q = rem // d3
-    r = rem - q * d3
-    goff += r * gs3
-    moff += r * ms3
-    ooff += r * os3
-    rem = q
-    q = rem // d2
-    r = rem - q * d2
-    goff += r * gs2
-    moff += r * ms2
-    ooff += r * os2
-    rem = q
-    q = rem // d1
-    r = rem - q * d1
-    goff += r * gs1
-    moff += r * ms1
-    ooff += r * os1
-    rem = q
-    q = rem // d0
-    r = rem - q * d0
-    goff += r * gs0
-    moff += r * ms0
-    ooff += r * os0
-    g = tl.load(grad_ptr + goff, mask=act, other=0.0)
-    m = tl.load(mask_ptr + moff, mask=act, other=0)
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    active = offs < n_elements
+    g = tl.load(g_ptr + offs, mask=active)
+    k = tl.load(m_ptr + offs, mask=active)
     gf = g.to(tl.float32)
-    ib = tl.cast(gf, tl.int32, bitcast=True)
-    z = tl.cast(ib & -2147483648, tl.float32, bitcast=True)
-    z = tl.where(tl.abs(gf) < float("inf"), z, float("nan"))
-    y = tl.where(m != 0, gf, z)
-    tl.store(out_ptr + ooff, y.to(g.dtype), mask=act)
+    mag = (gf * k.to(tl.float32)).to(tl.int32, bitcast=True)
+    sgn = gf.to(tl.int32, bitcast=True)
+    out = ((sgn & -2147483648) | (mag & 2147483647)).to(tl.float32, bitcast=True)
+    tl.store(o_ptr + offs, out.to(g.dtype), mask=active)
 
 
-def _pad_stride(seq):
-    pad = _MAX_DIMS - len(seq)
-    return [0] * pad + list(seq)
+def _to_contig(t):
+    """Zero-copy: permute `t` into a contiguous view; return (view, perm)."""
+    nd = t.dim()
+    if t.is_contiguous():
+        return t, tuple(range(nd))
+    dims = [d for d in range(nd) if t.size(d) != 1]
+    dims.sort(key=lambda d: t.stride(d), reverse=True)
+    expected = 1
+    for d in reversed(dims):
+        if t.stride(d) != expected:
+            raise NotImplementedError(
+                "fake_quantize_per_tensor_affine_cachemask_backward: unsupported "
+                "non-dense input layout"
+            )
+        expected *= t.size(d)
+    perm = tuple(dims + [d for d in range(nd) if t.size(d) == 1])
+    view = t.permute(perm)
+    return view, perm
 
 
-def _pad_shape(seq):
-    pad = _MAX_DIMS - len(seq)
-    return [1] * pad + list(seq)
+def _launch(g, m, out, n):
+    if n >= _AUTO_MIN:
+        dt = 0 if g.dtype == torch.float32 else 1
+        _mul_tuned_kernel[lambda meta: ((n + meta["BLOCK"] - 1) // meta["BLOCK"],)](
+            g, m, out, n, DT=dt
+        )
+    elif n <= 8192:
+        # Launch-bound shapes: a single-warp launch is the leanest possible
+        # block, which is all the work of <= 8192 elements needs.
+        _mul_flat_kernel[((n + 1023) >> 10,)](g, m, out, n, num_warps=1)
+    else:
+        _mul_flat_kernel[((n + 1023) >> 10,)](g, m, out, n)
 
 
-def fake_quantize_per_tensor_affine_cachemask_backward(grad, mask, *args, **kwargs):
-    out = torch.empty_like(grad)
+def fake_quantize_per_tensor_affine_cachemask_backward(grad, mask):
+    logger.debug("GEMS_METAX FAKE_QUANTIZE_CACHEMASK_BACKWARD")
+    global _DEV
     n = grad.numel()
     if n == 0:
-        return out
-    if grad.is_contiguous() and mask.is_contiguous():
-        if n & (_BLOCK - 1) == 0:
-            _fq_bwd_flat_exact[(n // _BLOCK,)](grad, mask, out, num_warps=_NUM_WARPS)
+        return torch.empty_like(grad)
+
+    if grad.is_contiguous() and mask.is_contiguous() and grad.shape == mask.shape:
+        out = torch.empty_like(grad)
+        dev = grad.get_device()
+        if dev == _DEV:
+            _launch(grad, mask, out, n)
         else:
-            grid = ((n + _BLOCK - 1) // _BLOCK,)
-            _fq_bwd_flat[grid](grad, mask, out, n, num_warps=_NUM_WARPS)
+            _DEV = -1
+            if dev == torch.cuda.current_device():
+                _launch(grad, mask, out, n)
+            else:
+                with torch.cuda.device(grad.device):
+                    _launch(grad, mask, out, n)
+            _DEV = dev
         return out
-    if grad.dim() > _MAX_DIMS:
-        raise NotImplementedError("non-contiguous input with rank > 8")
-    gs = _pad_stride(grad.stride())
-    ms = _pad_stride(mask.stride())
-    os_ = _pad_stride(out.stride())
-    ds = _pad_shape(grad.shape)
-    grid = ((n + _BLOCK - 1) // _BLOCK,)
-    _fq_bwd_strided[grid](
-        grad,
-        mask,
-        out,
-        n,
-        gs[0],
-        gs[1],
-        gs[2],
-        gs[3],
-        gs[4],
-        gs[5],
-        gs[6],
-        gs[7],
-        ms[0],
-        ms[1],
-        ms[2],
-        ms[3],
-        ms[4],
-        ms[5],
-        ms[6],
-        ms[7],
-        os_[0],
-        os_[1],
-        os_[2],
-        os_[3],
-        os_[4],
-        os_[5],
-        os_[6],
-        os_[7],
-        ds[0],
-        ds[1],
-        ds[2],
-        ds[3],
-        ds[4],
-        ds[5],
-        ds[6],
-        ds[7],
-        num_warps=_NUM_WARPS,
-    )
-    return out
+
+    # Rare path: identical shapes but a non-contiguous (dense) layout.
+    view_g, perm_g = _to_contig(grad)
+    view_m, perm_m = _to_contig(mask)
+    if perm_g != perm_m:
+        raise NotImplementedError(
+            "fake_quantize_per_tensor_affine_cachemask_backward: grad and mask "
+            "have incompatible memory layouts"
+        )
+    flat_out = torch.empty(view_g.shape, dtype=grad.dtype, device=grad.device)
+    m = view_g.numel()
+    with torch.cuda.device(grad.device):
+        _launch(view_g, view_m, flat_out, m)
+    inv = tuple(sorted(range(len(perm_g)), key=lambda i: perm_g[i]))
+    return flat_out.permute(inv)

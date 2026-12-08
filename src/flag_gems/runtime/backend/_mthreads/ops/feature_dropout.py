@@ -26,7 +26,11 @@ from flag_gems.utils.random_utils import (
     uint_to_uniform_float,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(
+    f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
+)
+
+_SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 
 _PHASE_A_BLOCK = 1024
 _B2_MAX_TILE_AREA = 1024
@@ -328,203 +332,198 @@ def _feature_dropout_phase_b2(input, p, train=True):
 feature_dropout_ = _feature_dropout_phase_b2
 feature_dropout_.__name__ = "feature_dropout_"
 
-
-# ---------------------------------------------------------------------------
-# Out-of-place path (kept from the pre-#6458 implementation; the optimized
-# in-place path above replaced it in 9d798565, but aten::feature_dropout
-# (out-of-place) still needs a backend entry when the fused in-place kernels
-# do not apply).
-# ---------------------------------------------------------------------------
-_RNG_SEED = 1234
-
-_SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
+# Fixed streaming tiles keep copy and RNG paths within the register budget.
+_BLOCK_COPY = 4096
+_BLOCK_FLAT = 2048
+_TILE_AREA = 2048
 
 
 @libentry()
 @triton.jit
-def feature_dropout_uniform_kernel(
-    x_ptr,
-    out_ptr,
-    numel,
-    scale,
-    p,
-    seed,
-    SPATIAL: tl.constexpr,
-    BLOCK: tl.constexpr,
-    UNMASKED: tl.constexpr,
-):
-    # Requires SPATIAL % BLOCK == 0: every BLOCK-aligned tile lies entirely
-    # inside one channel, so a single scalar draw decides the whole tile.
-    pid = tl.program_id(0)
-    start = pid * BLOCK
-    offs = start + tl.arange(0, BLOCK)
-    ch = start // SPATIAL
-    r = tl.rand(seed, ch)
-    fac = tl.where(r < p, 0.0, scale)
-    if UNMASKED:
-        x = tl.load(
-            x_ptr + offs, cache_modifier=".cg", eviction_policy="evict_first"
-        ).to(tl.float32)
-        y = tl.fma(x, fac.to(tl.float32), 0.0)
-        tl.store(out_ptr + offs, y, cache_modifier=".cs", eviction_policy="evict_first")
-    else:
-        m = offs < numel
-        x = tl.load(
-            x_ptr + offs,
-            mask=m,
-            other=0.0,
-            cache_modifier=".cg",
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        y = tl.fma(x, fac.to(tl.float32), 0.0)
-        tl.store(
-            out_ptr + offs,
-            y,
-            mask=m,
-            cache_modifier=".cs",
-            eviction_policy="evict_first",
-        )
-
-
-@libentry()
-@triton.jit
-def feature_dropout_straddle_kernel(
-    x_ptr, out_ptr, numel, spatial, scale, p, seed, BLOCK: tl.constexpr
-):
-    # Tiles can span channel boundaries: the factor is drawn per element but
-    # keyed by channel = flat_index // spatial, so all elements of one channel
-    # still observe the same Bernoulli decision.
+def _fd_copy_kernel(X, Y, numel, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     m = offs < numel
-    ch = offs // spatial
-    r = tl.rand(seed, ch)
-    fac = tl.where(r < p, 0.0, scale)
-    x = tl.load(x_ptr + offs, mask=m, other=0.0).to(tl.float32)
-    y = tl.fma(x, fac.to(tl.float32), 0.0)
-    tl.store(out_ptr + offs, y, mask=m)
+    x = tl.load(X + offs, mask=m, other=0.0)
+    tl.store(Y + offs, x, mask=m)
 
 
 @libentry()
 @triton.jit
-def feature_dropout_channel1_kernel(
-    x_ptr, out_ptr, numel, scale, p, seed, BLOCK: tl.constexpr, UNMASKED: tl.constexpr
-):
-    # spatial == 1: every element is its own channel, so each element needs an
-    # independent draw. One Philox uint32 serves 8 consecutive elements via
-    # 4-bit nibbles, cutting RNG cost by 8x while keeping per-element
-    # determinism (element e reads nibble (e & 7) of rand(seed, e >> 3)).
+def _fd_zero_kernel(Y, numel, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    w = tl.randint(seed, offs >> 3)
-    n = (w >> ((offs & 7) * 4)) & 0xF
-    r = n.to(tl.float32) * 0.0625
-    fac = tl.where(r < p, 0.0, scale)
-    if UNMASKED:
-        x = tl.load(
-            x_ptr + offs, cache_modifier=".cg", eviction_policy="evict_first"
-        ).to(tl.float32)
-        y = tl.fma(x, fac.to(tl.float32), 0.0)
-        tl.store(out_ptr + offs, y, cache_modifier=".cs", eviction_policy="evict_first")
+    m = offs < numel
+    tl.store(Y + offs, tl.zeros([BLOCK], dtype=tl.float32), mask=m)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["p", "scale", "seed"])
+def _fd_flat_kernel(
+    X, Y, numel, p, scale, seed, BLOCK: tl.constexpr, SUB: tl.constexpr
+):
+    """S == 1: every channel holds a single element -> element-wise mask.
+
+    One philox invocation yields four uniforms (tl.rand4x); each is applied to
+    a contiguous quarter of the tile, so the RNG work per element is 4x lower
+    than calling tl.rand per element (which keeps only one of four words).
+    """
+    pid = tl.program_id(0)
+    base = pid * BLOCK
+    lane = tl.arange(0, SUB)
+    cnt = pid * SUB + lane
+    u0, u1, u2, u3 = tl.rand4x(seed, cnt)
+    offs = base + lane
+
+    m = offs < numel
+    x = tl.load(X + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(Y + offs, tl.where(u0 > p, x * scale, 0.0), mask=m)
+
+    offs = offs + SUB
+    m = offs < numel
+    x = tl.load(X + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(Y + offs, tl.where(u1 > p, x * scale, 0.0), mask=m)
+
+    offs = offs + SUB
+    m = offs < numel
+    x = tl.load(X + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(Y + offs, tl.where(u2 > p, x * scale, 0.0), mask=m)
+
+    offs = offs + SUB
+    m = offs < numel
+    x = tl.load(X + offs, mask=m, other=0.0).to(tl.float32)
+    tl.store(Y + offs, tl.where(u3 > p, x * scale, 0.0), mask=m)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["p", "scale", "seed", "zz"])
+def _fd_channel_kernel(
+    X,
+    Y,
+    R,
+    S,
+    num_s,
+    p,
+    scale,
+    zz,
+    seed,
+    ROUND: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+):
+    """One random draw per (n, c) row; the draw is shared by all S columns."""
+    pid = tl.program_id(0)
+    pid_r = pid // num_s
+    pid_s = pid % num_s
+
+    rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    cols = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+    rmask = rows < R
+    m = rmask[:, None] & (cols < S)[None, :]
+
+    u = tl.rand(seed, rows)
+    keep = (u > p) & rmask
+
+    row_base = rows.to(tl.int64) * S
+    offs = row_base[:, None] + cols[None, :]
+
+    # Dropped rows are not read at all (whole cache lines skipped).
+    x = tl.load(X + offs, mask=m & keep[:, None], other=0.0).to(tl.float32)
+    v = x * scale
+    if ROUND:
+        # Keep the fp32 product materialized so the fp32 -> fp16/bf16 store
+        # conversion rounds a rounded fp32 value (torch's vectorized scalar
+        # multiply semantics) instead of being fused into one rounding.
+        v = v + zz
+    y = tl.where(keep[:, None], v, 0.0)
+    tl.store(Y + offs, y, mask=m)
+
+
+def _specialized_feature_dropout(input, p, train=True):
+    if isinstance(p, torch.Tensor):
+        p = float(p.item())
     else:
-        m = offs < numel
-        x = tl.load(
-            x_ptr + offs,
-            mask=m,
-            other=0.0,
-            cache_modifier=".cg",
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        y = tl.fma(x, fac.to(tl.float32), 0.0)
-        tl.store(
-            out_ptr + offs,
-            y,
-            mask=m,
-            cache_modifier=".cs",
-            eviction_policy="evict_first",
+        p = float(p)
+
+    if (not bool(train)) or p <= 0.0:
+        out = torch.empty_like(input)
+        n = input.numel()
+        if n:
+            _fd_copy_kernel[(triton.cdiv(n, _BLOCK_COPY),)](
+                input, out, n, BLOCK=_BLOCK_COPY
+            )
+        return out
+
+    if p >= 1.0:
+        out = torch.empty_like(input)
+        n = input.numel()
+        if n:
+            _fd_zero_kernel[(triton.cdiv(n, _BLOCK_COPY),)](out, n, BLOCK=_BLOCK_COPY)
+        return out
+
+    if input.ndim < 2:
+        raise RuntimeError(
+            "Feature dropout requires at least 2 dimensions in the input"
         )
 
+    numel = input.numel()
+    if numel == 0:
+        return torch.empty_like(input)
 
-def _use_triton_kernel(x: torch.Tensor, p, train) -> bool:
-    if not isinstance(x, torch.Tensor):
-        return False
-    if x.device.type != "musa" or x.dtype not in _SUPPORTED_DTYPES:
-        return False
-    if not x.is_contiguous() or x.numel() == 0:
-        return False
-    if x.ndim < 2:
-        return False
-    try:
-        pv = float(p)
-    except Exception:
-        return False
-    if not 0.0 < pv < 1.0:
-        return False
-    return True
+    out = torch.empty_like(input)
+    rows = input.shape[0] * input.shape[1]
+    spatial = numel // rows
+    scale = 1.0 / (1.0 - p)
+    philox_seed, philox_offset = philox_backend_seed_offset(triton.cdiv(rows, 4) * 4)
+    seed = (philox_seed ^ philox_offset) & 0x7FFFFFFF
 
+    if spatial == 1:
+        grid = (triton.cdiv(numel, _BLOCK_FLAT),)
+        _fd_flat_kernel[grid](
+            input,
+            out,
+            numel,
+            p,
+            scale,
+            seed,
+            BLOCK=_BLOCK_FLAT,
+            SUB=_BLOCK_FLAT // 4,
+            num_warps=8,
+        )
+        return out
 
-def _launch(x: torch.Tensor, p: float, out: torch.Tensor):
-    numel = x.numel()
-    spatial = 1
-    for s in x.shape[2:]:
-        spatial *= s
-    raw_scale = 1.0 / (1.0 - p)
-    # MUSA uses a scalar kernel for one value per channel and a vector kernel
-    # for larger channels. The vector kernel casts the scalar to the tensor
-    # dtype first, while the scalar kernel keeps the fp32 value.
-    scale = raw_scale if spatial == 1 else torch.tensor(raw_scale, dtype=x.dtype).item()
-    BLOCK = 1024
-    unmasked = numel % BLOCK == 0
-    grid = (numel // BLOCK,) if unmasked else (triton.cdiv(numel, BLOCK),)
-    with torch_device_fn.device(x.device):
-        if spatial == 1:
-            feature_dropout_channel1_kernel[grid](
-                x,
-                out,
-                numel,
-                scale,
-                p,
-                _RNG_SEED,
-                BLOCK=BLOCK,
-                UNMASKED=unmasked,
-                num_warps=4,
-            )
-        elif spatial % BLOCK == 0:
-            feature_dropout_uniform_kernel[grid](
-                x,
-                out,
-                numel,
-                scale,
-                p,
-                _RNG_SEED,
-                SPATIAL=spatial,
-                BLOCK=BLOCK,
-                UNMASKED=unmasked,
-                num_warps=1,
-            )
-        else:
-            feature_dropout_straddle_kernel[grid](
-                x,
-                out,
-                numel,
-                spatial,
-                scale,
-                p,
-                _RNG_SEED,
-                BLOCK=BLOCK,
-                num_warps=4,
-            )
-
-
-def feature_dropout(x: torch.Tensor, p, train=True):
-    logger.debug("GEMS_MTHREADS FEATURE_DROPOUT")
-    p = float(p)
-    if not bool(train) or p == 0.0:
-        return x.clone()
-    if not _use_triton_kernel(x, p, train):
-        return default_feature_dropout(x, p, train)
-    if p == 1.0:
-        return torch.zeros_like(x)
-    out = torch.empty_like(x)
-    _launch(x, p, out)
+    block_s = min(triton.next_power_of_2(spatial), 1024)
+    block_r = max(1, _TILE_AREA // block_s)
+    num_s = triton.cdiv(spatial, block_s)
+    grid = (triton.cdiv(rows, block_r) * num_s,)
+    _fd_channel_kernel[grid](
+        input,
+        out,
+        rows,
+        spatial,
+        num_s,
+        p,
+        scale,
+        0.0,
+        seed,
+        ROUND=spatial >= 8,
+        BLOCK_R=block_r,
+        BLOCK_S=block_s,
+        num_warps=8 if block_r * block_s >= 2048 else 4,
+    )
     return out
+
+
+def feature_dropout(input, p, train=True):
+    logger.debug("GEMS_MTHREADS FEATURE_DROPOUT")
+    probability = float(p)
+    if (
+        input.device.type != "musa"
+        or input.dtype not in _SUPPORTED_DTYPES
+        or not input.is_contiguous()
+        or input.numel() == 0
+        or not 0.0 <= probability <= 1.0
+    ):
+        return default_feature_dropout(input, p, train)
+    with torch_device_fn.device(input.device):
+        return _specialized_feature_dropout(input, probability, train)
