@@ -1530,6 +1530,12 @@ def _tle_trailing_dim(x, m, n, dtype):
     # larger than the tensor it describes); keep those rows on the tuned path.
     if n < 64:
         return None
+    # Same on the row axis: a 32-row block (one program, 4 KB stage) faults on
+    # XRE 5.37.1 -- the first such launch after a 64-row one dies with status
+    # 719 -- while the 64-row tile is fine.  Rows shorter than one 64-lane
+    # block stay on the tuned l2_dim / generic path.
+    if m < 64:
+        return None
     # The descriptor copy needs a 16-byte-aligned row pitch; an odd row length
     # (e.g. n=561) faults on a misaligned address instead of falling back.
     if (n * x.element_size()) % 16:
