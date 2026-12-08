@@ -123,15 +123,11 @@ from importlib import metadata
 from multiprocessing import Process, Queue
 from pathlib import Path
 
+import consts
 import distro
 import yaml
 
 import flag_gems
-
-if __package__:
-    from .performance_report import parse_perf_data
-else:
-    from performance_report import parse_perf_data
 
 getcontext().prec = 18
 RED = "\033[31m"
@@ -170,6 +166,23 @@ def perror(msg, **kwargs):
 
 def pwarn(msg, **kwargs):
     print(f"{YELLOW}[WARN]{NC} {msg}", flush=True, **kwargs)
+
+
+def resolve_base_data_path(path):
+    """Resolve a baseline path passed by CI to a file pytest can open later."""
+    if not path:
+        return None
+
+    candidate = Path(path).expanduser()
+    if candidate.is_absolute():
+        return str(candidate)
+
+    for root in (ROOT, ROOT / "tools"):
+        resolved = root / candidate
+        if resolved.is_file():
+            return str(resolved)
+
+    return path
 
 
 def ensure_dir(p):
@@ -761,6 +774,125 @@ def parse_accuracy_data(result_file):
     return result
 
 
+def parse_perf_data(op, result_file):
+    raw_data = {}
+    try:
+        with result_file.open("r") as f:
+            raw_data = json.load(f)
+    except (json.JSONDecodeError, ValueError):
+        return {
+            "status": "Error",
+            "reason": f"Invalid JSON in {result_file}",
+        }
+
+    data = raw_data.get(op, {})
+    if not data:
+        return {"status": "NotFound"}
+
+    result = data.get("result", "NotFound")
+    if result in ["failed", "skipped"]:
+        return {
+            "status": result.title(),
+            "reason": data.get("reason", "Unknown"),
+            "test_case": data.get("test_case", "Unknown"),
+        }
+
+    bench_res = {}
+    records = data.get("details", [])
+
+    # Collect, deduplicated, every "no baseline match" reason reported by the
+    # benchmark layer (op / shape / dtype missing). Only populated when
+    # --base-data was passed and some shape failed to match.
+    base_miss_reasons = []
+    seen_reasons = set()
+
+    for item in records:
+        dtype = consts.DTYPE_MAP.get(item["dtype"], item["dtype"])
+        details = {}
+        total = 0.0
+        count = 0
+        for res in item.get("result", []):
+            shape = str(res.get("shape_detail", "Unknown")).replace(" ", "")
+            details.setdefault(shape, {})
+            details[shape]["base"] = res.get("latency_base", 0.0)
+            details[shape]["gems"] = res.get("latency", 0.0)
+            # Two ratios may be present: "speedup" is the on-machine
+            # gems-vs-torch ratio (always computed), "compared_speedup" is the
+            # vs-baseline ratio (only when --base-data matched this
+            # op/shape/dtype). summary.json reports a single value per shape; how
+            # we pick between the two is controlled by CFG.speedup_source:
+            #   - "speedup" (default): prefer the on-machine ratio, fall back to
+            #     compared_speedup only when speedup is missing.
+            #   - "compared_speedup": prefer the vs-baseline ratio, fall back to
+            #     the on-machine ratio when compared_speedup is missing.
+            # Without --base-data, compared_speedup is always None, so only the
+            # on-machine speedup is available regardless of the option.
+            # "origin" names the on-machine gems-vs-torch ratio (res["speedup"]);
+            # "nv_baseline" names the vs-baseline ratio (res["compared_speedup"],
+            # only present when --base-data matched). CFG.speedup_source picks
+            # which one to prefer; the other is a fallback. speedup_source below
+            # records the source actually used after fallback, so each shape says
+            # where its number came from.
+            measured = res.get("speedup", 0.0)
+            compared = res.get("compared_speedup", None)
+            if getattr(CFG, "speedup_source", "origin") == "nv_baseline":
+                if compared is not None:
+                    speedup, used = compared, "nv_baseline"
+                else:
+                    speedup, used = measured, "origin"
+            else:
+                if measured is not None:
+                    speedup, used = measured, "origin"
+                else:
+                    speedup, used = compared, "nv_baseline"
+            # Latency-only records (no reference implementation on this
+            # machine) carry speedup=None. Keep the None per shape and leave it
+            # out of the mean instead of counting it as 0; its source is unknown.
+            if speedup is None:
+                used = None
+            details[shape]["speedup"] = speedup
+            details[shape]["speedup_source"] = used
+            miss = res.get("base_miss_reason", None)
+            if miss:
+                details[shape]["base_miss_reason"] = miss
+                if miss not in seen_reasons:
+                    seen_reasons.add(miss)
+                    base_miss_reasons.append(miss)
+            if isinstance(speedup, (int, float)):
+                count += 1
+                total += speedup
+
+        if count:
+            bench_res[dtype] = {
+                "result": "OK",
+                "details": details,
+                "speedup": total / count,
+            }
+        elif details:
+            # Only latency was measured (no valid speedup for any shape):
+            # report Unknown with the latency details and no speedup.
+            bench_res[dtype] = {
+                "result": "Unknown",
+                "details": details,
+                "speedup": None,
+            }
+        else:
+            bench_res[dtype] = {
+                "result": "Unknown",
+                "details": {},
+                "speedup": 0,
+            }
+
+    record = {
+        "status": result.title(),
+        "data": bench_res,
+        "test_case": data.get("test_case", "Unknown"),
+    }
+    if base_miss_reasons:
+        record["base_miss_reasons"] = base_miss_reasons
+    return record
+
+
 def op_marker(op):
     """Return the pytest marker name for an operator id.
 
@@ -864,6 +996,14 @@ def run_benchmark_q(gpu_id, op):
         f"--output benchmark_{op}.json --continue-on-collection-errors"
     )
     if getattr(CFG, "base_data", None):
+        # Use "--base-data=<path>" (with '=') rather than a space-separated
+        # value. pytest resolves rootdir BEFORE conftest registers this option,
+        # so a space-separated absolute path (e.g. one living outside the repo)
+        # is mistaken for a positional test path, dragging rootdir to that
+        # path's directory. Then pytest.ini is not found and every custom option
+        # (--level/--record/--base-data) becomes "unrecognized". Gluing the
+        # value with '=' keeps it a single '--'-prefixed token that early
+        # parsing ignores, so rootdir stays inside the repo.
         cmd += f" --base-data={shlex.quote(CFG.base_data)}"
     code = run_cmd(op, cmd, cwd=benchmark_dir, env=env, flavor="performance")
     dur = time.time() - dur
@@ -1386,6 +1526,31 @@ def main():
         help="Save each test's stdout/stderr to log files (default: discard)",
     )
     parser.add_argument(
+        "--base-data",
+        required=False,
+        default=None,
+        metavar="FILE",
+        help=(
+            "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
+            "When provided, benchmarks show an extra 'vs Base' column. "
+            "If omitted, behavior is unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--speedup-source",
+        choices=["origin", "nv_baseline"],
+        default="origin",
+        help=(
+            "Which ratio summary.json reports per shape when --base-data is set. "
+            "'origin' (default): prefer the on-machine gems-vs-torch speedup and "
+            "fall back to the vs-baseline ratio only when the on-machine one is "
+            "absent. 'nv_baseline': prefer the vs-baseline ratio and fall back to "
+            "the on-machine speedup. Without --base-data only the on-machine ratio "
+            "exists, so this option has no effect. Each shape's "
+            "'speedup_source' field records the source actually used."
+        ),
+    )
+    parser.add_argument(
         "--quick",
         action="store_true",
         default=False,
@@ -1397,17 +1562,12 @@ def main():
         default="auto",
         help="ANSI color output mode: auto (TTY only), always, never. Default: auto",
     )
-    parser.add_argument(
-        "--base-data",
-        metavar="FILE",
-        default=None,
-        help="Optional ops-baseline JSON; matched external speedup wins in summaries.",
-    )
     OPTS = parser.parse_args()
-    CFG.base_data = str(Path(OPTS.base_data).resolve()) if OPTS.base_data else None
     CFG.dump_output = OPTS.dump_output
     CFG.quick = OPTS.quick
     CFG.start = OPTS.start
+    CFG.base_data = resolve_base_data_path(OPTS.base_data)
+    CFG.speedup_source = OPTS.speedup_source
 
     # Apply color mode (IS_TTY controls cursor-based footer, USE_COLORS controls ANSI colors)
     global USE_COLORS, RED, GREEN, YELLOW, CYAN, DIM, NC

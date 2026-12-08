@@ -22,11 +22,11 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
-_MAX_CORE_DIM = 65535
 _MAX_REDUCTION_BLOCK = 2048
 
 
@@ -70,7 +70,7 @@ def mean(inp, *, dtype=None):
     mid_block = min(triton.next_power_of_2(num_ctas), _MAX_REDUCTION_BLOCK)
 
     with torch_device_fn.device(inp.device):
-        mean_kernel_1[(min(num_ctas, _MAX_CORE_DIM),)](inp, mid, M, block_size)
+        mean_kernel_1[(min(num_ctas, CORE_NUM),)](inp, mid, M, block_size)
         mean_kernel_2[(1,)](mid, out, M, num_ctas, mid_block)
     return out
 
@@ -125,7 +125,7 @@ def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
     if M == 0:
         return out
     x = dim_compress(x, dims)
-    grid = lambda meta: (min(triton.cdiv(M, meta["BLOCK_M"]), _MAX_CORE_DIM),)
+    grid = lambda meta: (min(triton.cdiv(M, meta["BLOCK_M"]), CORE_NUM),)
 
     with torch_device_fn.device(x.device):
         mean_dim_kernel[grid](x, out, M, N)

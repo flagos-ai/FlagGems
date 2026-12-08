@@ -338,6 +338,11 @@ def test_sparse_addmm_backward_dispatch(dtype):
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_sparse_addmm_backward_single_kernel_attribution(dtype):
     """The FlagGems backward launches Triton kernels, not ATen's sparse ones."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "GEMS_ENFLAME torch.profiler reports zero device_time for every "
+            "GCU kernel event, so device-kernel attribution is unobservable"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     device = flag_gems.device
