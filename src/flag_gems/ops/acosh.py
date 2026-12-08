@@ -175,6 +175,10 @@ def _check_acosh_inplace(A):
         )
 
 
+# In-place acosh saves the original input and shares the out-of-place gradient.
+acosh_backward_ = acosh_backward
+
+
 class AcoshInplaceFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input):
@@ -188,7 +192,7 @@ class AcoshInplaceFunction(torch.autograd.Function):
         (input,) = ctx.saved_tensors
         if not ctx.needs_input_grad[0]:
             return None
-        return acosh_backward(grad_output, input)
+        return acosh_backward_(grad_output, input)
 
 
 def acosh_(A):

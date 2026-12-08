@@ -716,7 +716,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.5.0'
 - id: act_quant_triton
   description: This is a fused operator.
   for:

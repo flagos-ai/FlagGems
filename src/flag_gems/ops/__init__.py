@@ -534,7 +534,7 @@ from flag_gems.ops.abs import abs, abs_, abs_backward
 from flag_gems.ops.absolute import absolute, absolute_
 from flag_gems.ops.acos import acos, acos_backward
 from flag_gems.ops.acos_ import acos_
-from flag_gems.ops.acosh import acosh, acosh_, acosh_backward
+from flag_gems.ops.acosh import acosh, acosh_, acosh_backward, acosh_backward_
 from flag_gems.ops.adaptive_avg_pool1d import adaptive_avg_pool1d
 from flag_gems.ops.adaptive_avg_pool2d import (
     _adaptive_avg_pool2d_out as adaptive_avg_pool2d_out,
@@ -2296,6 +2296,7 @@ __all__ = [
     "acosh",
     "acosh_",
     "acosh_backward",
+    "acosh_backward_",
     "adaptive_avg_pool1d",
     "adaptive_avg_pool2d",
     "adaptive_avg_pool2d_out",
