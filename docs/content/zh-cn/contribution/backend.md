@@ -23,9 +23,9 @@ weight: 40
 
 ## 1. 介绍
 
-*FlagGems* 项目所提供的 `flag_gems` 加速算子库可以用在多种不同的后端平台上。
-如果您是一个芯片厂商并且贡献一些针对自己的硬件做了特定于后端的优化，
-您可以使用本文档来将自己所做的优化集成到 *FlagGems* 中。
+*FlagGems* 项目所提供的 `flag_gems` 加速算子库支持多种不同的硬件后端。
+如果您是芯片厂商，希望为自己的硬件贡献特定后端的优化实现，
+可以参考本文档将优化集成到 *FlagGems* 中。
 
 ## 2. 创建后端目录
 
@@ -206,6 +206,11 @@ evas-epoch100 = [
 在 CI 中尚无可用的硬件 runner 时，将 `"enabled"` 设为 `false`；
 runner 就绪后改为 `true`。对于容器化 runner，参照现有条目（如 `hygon-dtk2604`）
 添加 `"container"` 块。
+
+条目也可以只保存容器配置。例如 `nvidia-a100` 设置了 `"enabled": false` 且没有
+`label`，因此不会成为 `backend-tests` 的测试目标。共享的 `python-op-test.yaml`
+工作流会读取它的 `container` 块（`runs_on_default`、`image`、`options`）来运行
+`python-op` 作业。
 
 ### 4.6 `.github/labeler.yml` — PR 标签规则
 
