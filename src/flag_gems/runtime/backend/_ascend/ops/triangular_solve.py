@@ -72,8 +72,7 @@ _TRITON_VERSION = Version(triton.__version__)
 _USE_LEGACY_SOLVER = _TRITON_VERSION.release[:2] == (3, 2)
 _USE_PLAN_MEMORY_WORKAROUND = _TRITON_VERSION >= Version("3.5")
 
-# Older builds of the Triton 3.5.1 compiler need their existing recovery and
-# launch paths. Distribution metadata is optional for the supported paths.
+# Some Triton 3.5.1 builds need streamed substitution to avoid UB planning errors.
 try:
     _FLAGTREE_VERSION = version("flagtree")
 except PackageNotFoundError:
@@ -82,10 +81,7 @@ except PackageNotFoundError:
 _USE_STREAMED_SOLVER = (
     _TRITON_VERSION == Version("3.5.1") and _FLAGTREE_VERSION == "0.7.0+ascend3.5"
 )
-_USE_LAUNCH_CACHE = _TRITON_VERSION == Version("3.5.1") and _FLAGTREE_VERSION in (
-    "0.6.0+ascend3.5",
-    "0.7.0+ascend3.5",
-)
+_USE_LAUNCH_CACHE = _TRITON_VERSION == Version("3.5.1")
 
 
 def _wide_matrix_offsets(batch, strides, rows, cols):
