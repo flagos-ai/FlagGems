@@ -28,12 +28,17 @@ logger = logging.getLogger(__name__)
 # captured handle later bypasses the dispatcher entirely, so the fallback for
 # matrix orders beyond the Triton kernel's supported range never re-enters
 # FlagGems -- a plain ``torch.cholesky`` call here would recurse into this very
-# function. Guarded for older PyTorch versions without ``torch.library.get_kernel``.
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
+# function. Some newer PyTorch builds remove the legacy ATen schema, even
+# though torch.library.get_kernel still exists.
+_CHOLESKY_PACKET = getattr(torch.ops.aten, "cholesky", None)
+_CHOLESKY_OVERLOAD = getattr(_CHOLESKY_PACKET, "default", None)
+_CAN_CAPTURE_NATIVE_KERNEL = _CHOLESKY_OVERLOAD is not None and hasattr(
+    torch.library, "get_kernel"
+)
 
 if _CAN_CAPTURE_NATIVE_KERNEL:
     _NATIVE_CHOLESKY = torch.library.get_kernel(
-        torch.ops.aten.cholesky.default, runtime.device.dispatch_key
+        _CHOLESKY_OVERLOAD, runtime.device.dispatch_key
     )
     _DEVICE_KEYSET = torch._C.DispatchKeySet(
         getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
