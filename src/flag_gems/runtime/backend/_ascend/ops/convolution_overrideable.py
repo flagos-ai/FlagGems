@@ -32,7 +32,36 @@ _MAX_CORE_DIM = 65535
 
 
 @libentry()
-@triton.jit(do_not_specialize=["first_column", "first_row"])
+@triton.jit(
+    do_not_specialize=[
+        "first_column",
+        "first_row",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "CI",
+        "CO",
+        "G",
+        "KH",
+        "KW",
+        "SH",
+        "SW",
+        "PH",
+        "PW",
+        "DH",
+        "DW",
+        "input_n",
+        "input_c",
+        "input_h",
+        "input_w",
+        "weight_n",
+        "weight_c",
+        "weight_h",
+        "weight_w",
+        "BS",
+    ]
+)
 def _conv_row_kernel(
     X,
     W,
@@ -40,39 +69,47 @@ def _conv_row_kernel(
     Y,
     first_column,
     first_row,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
-    CI: tl.constexpr,
-    CO: tl.constexpr,
-    G: tl.constexpr,
-    KH: tl.constexpr,
-    KW: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
-    PH: tl.constexpr,
-    PW: tl.constexpr,
-    DH: tl.constexpr,
-    DW: tl.constexpr,
-    XS: tl.constexpr,
-    WS: tl.constexpr,
-    BS: tl.constexpr,
+    IH,
+    IW,
+    OH,
+    OW,
+    CI,
+    CO,
+    G,
+    KH,
+    KW,
+    SH,
+    SW,
+    PH,
+    PW,
+    DH,
+    DW,
+    input_n,
+    input_c,
+    input_h,
+    input_w,
+    weight_n,
+    weight_c,
+    weight_h,
+    weight_w,
+    BS,
     TRANSPOSED: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BW: tl.constexpr,
     BC: tl.constexpr,
 ):
+    XS = (input_n, input_c, input_h, input_w)
+    WS = (weight_n, weight_c, weight_h, weight_w)
     # One program owns adjacent output columns for a single (n, oc, oh).
     ox = (first_column + tl.program_id(0)) * BW + tl.arange(0, BW)
-    row = first_row + tl.program_id(1)
+    row = (first_row + tl.program_id(1)).to(tl.int64)
     oy = row % OH
     oc = (row // OH) % CO
     batch = row // (OH * CO)
     group = oc // (CO // G)
     result = tl.full((BW,), 0, tl.float32)
     for tile in range(tl.cdiv(CI, BC)):
-        c = tile * BC + tl.arange(0, BC)
+        c = tile.to(tl.int64) * BC + tl.arange(0, BC)
         acc = tl.full((BC, BW), 0, tl.float32)
         for tap in range(KH * KW):
             ky, kx = tap // KW, tap % KW
@@ -106,24 +143,24 @@ _CUBE_COLS = 16
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["IH", "IW", "OH", "OW", "CO", "PH", "PW", "BIAS_STRIDE"])
 def _conv2d_stride2_cube(
     X,
     W,
     B,
     Y,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    IH,
+    IW,
+    OH,
+    OW,
     CI: tl.constexpr,
-    CO: tl.constexpr,
-    PH: tl.constexpr,
-    PW: tl.constexpr,
+    CO,
+    PH,
+    PW,
     BR: tl.constexpr,
     BW: tl.constexpr,
     BO: tl.constexpr,
-    BIAS_STRIDE: tl.constexpr,
+    BIAS_STRIDE,
     HAS_BIAS: tl.constexpr,
 ):
     # Keep the column address program-relative for the unrolled tile.
@@ -250,9 +287,10 @@ def convolution_overrideable(
             and input.dtype in (torch.float16, torch.bfloat16)
             and (ph, pw) == (1, 1)
             and (ci, co) == (32, 24)
-            and n in (16, 32)
-            and ih in (16, 24)
-            and iw in (24, 32)
+            and 1 <= n <= 32
+            and 16 <= ih <= 32
+            and ih % 2 == 0
+            and iw % 2 == 0
         ):
             return _conv2d_stride2_phase(input, weight)
         packed = _prep_weight(weight, weight.dtype)
@@ -278,6 +316,11 @@ def convolution_overrideable(
             num_warps=4,
         )
         return output
+    # A short symmetric halo can keep the physical row pitch at 32 elements
+    # as long as the interior and both halo columns fit. The extra columns
+    # are bounded to the range where _flat_conv2d chooses aligned packing.
+    aligned_small_halo = 16 <= ih <= 32 and 0 < 32 - (iw + 2) <= 8 and iw % 2 == 0
+    compact_small_halo = ih in (16, 24, 32) and iw in (16, 32)
     if (
         1 <= n <= 32
         and not transposed
@@ -286,8 +329,7 @@ def convolution_overrideable(
         and (kh, kw, sh, sw, ph, pw, dh, dw) == (3, 3, 1, 1, 1, 1, 1, 1)
         and ci in (16, 32)
         and 16 <= co <= 32
-        and ih in (16, 24, 32)
-        and iw in (16, 24, 32)
+        and (aligned_small_halo or compact_small_halo)
         and input.is_contiguous()
         and weight.is_contiguous()
     ):
@@ -347,8 +389,8 @@ def convolution_overrideable(
                     pw,
                     dh,
                     dw,
-                    input.stride(),
-                    weight.stride(),
+                    *input.stride(),
+                    *weight.stride(),
                     bias.stride(0) if bias is not None else 0,
                     transposed,
                     bias is not None,

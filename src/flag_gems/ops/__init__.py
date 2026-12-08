@@ -339,6 +339,9 @@ from flag_gems.ops._nested_tensor_softmax_with_shape import (
 )
 from flag_gems.ops._nested_tensor_strides import _nested_tensor_strides
 from flag_gems.ops._nested_view_from_buffer import _nested_view_from_buffer
+from flag_gems.ops._nested_view_from_buffer_backward import (
+    _nested_view_from_buffer_backward,
+)
 from flag_gems.ops._nested_view_from_buffer_copy import _nested_view_from_buffer_copy
 from flag_gems.ops._nested_view_from_jagged import _nested_view_from_jagged
 from flag_gems.ops._nested_view_from_jagged_copy import _nested_view_from_jagged_copy
@@ -732,6 +735,7 @@ from flag_gems.ops.conv1d import conv1d
 from flag_gems.ops.conv2d import conv2d
 from flag_gems.ops.conv3d import conv3d
 from flag_gems.ops.conv_depthwise2d import _conv_depthwise2d
+from flag_gems.ops.conv_depthwise2d_backward import conv_depthwise2d_backward
 from flag_gems.ops.conv_depthwise3d import conv_depthwise3d
 from flag_gems.ops.conv_tbc import conv_tbc, conv_tbc_out
 from flag_gems.ops.conv_tbc_backward import conv_tbc_backward
@@ -957,6 +961,10 @@ from flag_gems.ops.fmax import fmax, fmax_out
 from flag_gems.ops.fmin import fmin, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
+from flag_gems.ops.foreach_maximum_backward import (
+    ForeachMaximumFunction,
+    foreach_maximum_backward,
+)
 from flag_gems.ops.fp8_matmul import fp8_matmul
 from flag_gems.ops.frac_ import frac, frac_
 from flag_gems.ops.fractional_max_pool2d import (
@@ -1129,8 +1137,6 @@ from flag_gems.ops.less_ import less_, less_scalar_
 from flag_gems.ops.less_equal import less_equal, less_equal_scalar
 from flag_gems.ops.less_equal_ import less_equal_, less_equal_scalar_
 from flag_gems.ops.lgamma_ import lgamma, lgamma_, lgamma_backward
-from flag_gems.ops.lift import lift, lift_out
-from flag_gems.ops.lift_fresh import lift_fresh
 from flag_gems.ops.lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out
 from flag_gems.ops.linalg__powsum import linalg__powsum
 from flag_gems.ops.linalg_cholesky import linalg_cholesky
@@ -1585,6 +1591,9 @@ from flag_gems.ops.sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe
 from flag_gems.ops.sparse_bsr_tensor import sparse_bsr_tensor
 from flag_gems.ops.sparse_bsr_tensor_unsafe import sparse_bsr_tensor_unsafe
 from flag_gems.ops.sparse_compressed_tensor import sparse_compressed_tensor
+from flag_gems.ops.sparse_compressed_tensor_unsafe import (
+    sparse_compressed_tensor_unsafe,
+)
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
 from flag_gems.ops.sparse_coo_tensor_unsafe import sparse_coo_tensor_unsafe
 from flag_gems.ops.sparse_coo_tensor_with_dims import (
@@ -1783,7 +1792,6 @@ from flag_gems.ops.trunc_ import trunc, trunc_
 from flag_gems.ops.unbind_copy import unbind_copy
 from flag_gems.ops.underscore_sobol_engine_draw import underscore_sobol_engine_draw
 from flag_gems.ops.unflatten_dense_tensors import unflatten_dense_tensors
-from flag_gems.ops.unfold import unfold
 from flag_gems.ops.unfold_backward import unfold_backward
 from flag_gems.ops.unfold_copy import unfold_copy
 from flag_gems.ops.uniform import uniform, uniform_
@@ -2162,6 +2170,7 @@ __all__ = [
     "_nested_tensor_softmax_with_shape",
     "_nested_tensor_strides",
     "_nested_view_from_buffer",
+    "_nested_view_from_buffer_backward",
     "_nested_view_from_buffer_copy",
     "_nested_view_from_jagged",
     "_nested_view_from_jagged_copy",
@@ -2521,6 +2530,7 @@ __all__ = [
     "conv1d",
     "conv2d",
     "conv3d",
+    "conv_depthwise2d_backward",
     "conv_depthwise3d",
     "conv_tbc",
     "conv_tbc_backward",
@@ -2725,6 +2735,8 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_maximum_backward",
+    "ForeachMaximumFunction",
     "fp8_matmul",
     "frac",
     "frac_",
@@ -2914,11 +2926,8 @@ __all__ = [
     "lgamma",
     "lgamma_",
     "lgamma_backward",
-    "lift",
-    "lift_fresh",
     "lift_fresh_copy",
     "lift_fresh_copy_out",
-    "lift_out",
     "linalg__powsum",
     "linalg_cholesky",
     "linalg_cholesky_ex",
@@ -3413,6 +3422,7 @@ __all__ = [
     "sparse_bsr_tensor",
     "sparse_bsr_tensor_unsafe",
     "sparse_compressed_tensor",
+    "sparse_compressed_tensor_unsafe",
     "sparse_coo_tensor",
     "sparse_coo_tensor_unsafe",
     "sparse_coo_tensor_with_dims",
@@ -3613,7 +3623,6 @@ __all__ = [
     "unbind_copy",
     "underscore_sobol_engine_draw",
     "unflatten_dense_tensors",
-    "unfold",
     "unfold_backward",
     "unfold_copy",
     "uniform",

@@ -22,15 +22,15 @@ from flag_gems.utils import libentry
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["H", "W", "HP"])
 def _pack_stride2_phases(
     X,
     Phases,
     C: tl.constexpr,
-    H: tl.constexpr,
-    W: tl.constexpr,
+    H,
+    W,
     PITCH: tl.constexpr,
-    HP: tl.constexpr,
+    HP,
     BR: tl.constexpr,
     BC: tl.constexpr,
     COMPACT: tl.constexpr,
@@ -99,18 +99,18 @@ def _pack_stride2_phase_filters(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["O", "PLANE", "OH", "OW"])
 def _stride2_phase_dot(
     Phases,
     Weight,
     Y,
     C: tl.constexpr,
-    O: tl.constexpr,
+    O,
     BO: tl.constexpr,
     PITCH: tl.constexpr,
-    PLANE: tl.constexpr,
-    OH: tl.constexpr,
-    OW: tl.constexpr,
+    PLANE,
+    OH,
+    OW,
     BM: tl.constexpr,
     COMPACT: tl.constexpr,
 ):
@@ -150,7 +150,7 @@ def _stride2_phase_dot(
     if COMPACT:
         oc = tl.arange(0, BO)[:, None]
         cols = pos + tl.arange(0, BM)[None, :]
-        size: tl.constexpr = OH * OW
+        size = OH * OW
         tl.store(Y + (batch * O + oc) * size + cols, acc, (oc < O) & (cols < size))
     else:
         rows_per_tile: tl.constexpr = BM // PITCH

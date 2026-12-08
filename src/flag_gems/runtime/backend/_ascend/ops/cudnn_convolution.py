@@ -1507,7 +1507,23 @@ def _slack(out_c_stride, block_oc, block_w):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "OC",
+        "OH",
+        "OW",
+        "in_n_stride",
+        "in_c_stride",
+        "in_h_stride",
+        "in_r_stride",
+        "in_w_stride",
+        "w_c_stride",
+        "out_n_stride",
+        "out_c_stride",
+        "out_h_stride",
+        "out_w_stride",
+    ]
+)
 def _direct_conv2d_kernel(
     input_ptr,
     weight_ptr,
@@ -1694,7 +1710,19 @@ def _direct_conv2d_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "in_n_stride",
+        "in_c_stride",
+        "out_n_stride",
+        "out_plane",
+        "tot_p",
+        "C_IN",
+        "OC",
+        "RSTRIDE",
+        "WQ",
+    ]
+)
 def _flat_conv2d_kernel(
     input_ptr,
     weight_ptr,
@@ -1711,8 +1739,8 @@ def _flat_conv2d_kernel(
     DH: tl.constexpr,
     DW: tl.constexpr,
     SW: tl.constexpr,
-    RSTRIDE: tl.constexpr,
-    WQ: tl.constexpr,
+    RSTRIDE,
+    WQ,
     GROUPS: tl.constexpr,
     BLOCK_OC: tl.constexpr,
     BLOCK_C: tl.constexpr,
@@ -1808,13 +1836,13 @@ def _flat_conv2d_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["OW", "ROWS", "WP"])
 def _compact_plane_kernel(
     src_ptr,
     dst_ptr,
     OW,
     ROWS,
-    WP: tl.constexpr,
+    WP,
     BLOCK_W: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
@@ -2611,25 +2639,25 @@ def _pad_small_symmetric_2d(input, tail):
     return halo
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["H", "W"])
 def _copy_small_halo_rows(
-    x, halo, H: tl.constexpr, W: tl.constexpr, PITCH: tl.constexpr, ROWS: tl.constexpr
+    x, halo, H, W, PITCH: tl.constexpr, ROWS: tl.constexpr, COLS: tl.constexpr
 ):
     plane = tl.program_id(1)
     row = tl.program_id(0) * ROWS
     source = tl.make_block_ptr(
-        x + plane * H * W, (H, W), (W, 1), (row, 0), (ROWS, W), (1, 0)
+        x + plane * H * W, (H, W), (W, 1), (row, 0), (ROWS, COLS), (1, 0)
     )
     dest = tl.make_block_ptr(
         halo + plane * (H + 2) * PITCH + PITCH + 1,
         (H, W),
         (PITCH, 1),
         (row, 0),
-        (ROWS, W),
+        (ROWS, COLS),
         (1, 0),
     )
-    tile = tl.load(source, boundary_check=(0,), padding_option="zero")
-    tl.store(dest, tile, boundary_check=(0,))
+    tile = tl.load(source, boundary_check=(0, 1), padding_option="zero")
+    tl.store(dest, tile, boundary_check=(0, 1))
 
 
 def _prepare_aligned_small_halo(input, weight, pitch, guard):
@@ -2670,6 +2698,7 @@ def _prepare_aligned_small_halo(input, weight, pitch, guard):
         w,
         pitch,
         rows,
+        triton.next_power_of_2(w),
         num_warps=_NUM_WARPS,
     )
     return halo, packed
