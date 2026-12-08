@@ -81,8 +81,9 @@ def argmax_kernel_2(mid_value, mid_index, out, mid_size, BLOCK_MID: tl.constexpr
     mask = offset < mid_size
     min_value = get_dtype_min(mid_value.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=min_value)
-    index_val = tl.argmax(mid_val, axis=0)
-    maxv = tl.max(mid_val, axis=0)
+    maxv, index_val = tl.max(
+        mid_val, axis=0, return_indices=True, return_indices_tie_break_left=True
+    )
     index_val = tl.where(maxv != maxv, 0, index_val)
     out_val = tl.load(mid_index + index_val, mask=index_val < mid_size, other=0)
     tl.store(out, out_val)
@@ -808,6 +809,20 @@ try:  # pragma: no cover - import guard
 except Exception:  # noqa: BLE001
     _tle = None
     _HAS_TLE = False
+
+if _HAS_TLE:
+    # FlagGems: the compiled XPU TLE runtime does not mark its
+    # @tle.raw.dialect handles as builtins, so Triton rejects `_gems_amax_*`
+    # globals referenced from @triton.jit kernels with a NameError.
+    try:
+        from triton.experimental.tle.raw import runtime as _tle_raw_runtime
+
+        for _cls_name in ("RawJITFunction", "XPUJITFunction", "XCNJITFunction"):
+            _cls = getattr(_tle_raw_runtime, _cls_name, None)
+            if _cls is not None and not getattr(_cls, "__triton_builtin__", False):
+                _cls.__triton_builtin__ = True
+    except Exception:
+        pass
 
 # LM (per-core local memory) budget: the compiler rejects a kernel whose
 # per-core stack exceeds 8000 B, so the staging buffer stays <= ~6 KB.
