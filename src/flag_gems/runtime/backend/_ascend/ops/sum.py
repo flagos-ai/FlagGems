@@ -127,12 +127,15 @@ def sum(inp, *, dtype=None):
     logger.debug("GEMS_ASCEND SUM")
     dtype = _sum_dtype(inp, dtype)
     out = torch.empty([], dtype=dtype, device=inp.device)
-    return sum_out(inp, dtype=dtype, out=out)
+    return _sum_into(inp, out, dtype)
 
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_ASCEND SUM_OUT")
-    dtype = _sum_dtype(inp, dtype, out)
+    return _sum_into(inp, out, _sum_dtype(inp, dtype, out))
+
+
+def _sum_into(inp, out, dtype):
     inp = _cast_accum_dtype(inp, dtype)
     inp = inp.contiguous()
     M = inp.numel()

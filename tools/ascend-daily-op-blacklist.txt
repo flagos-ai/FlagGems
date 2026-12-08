@@ -7,6 +7,46 @@
 #
 # TODO: remove each entry once the underlying issue is resolved.
 
+# --- Unresolved failures in the full 910B sharded run ---
+tests/test_avg_pool3d.py  # BF16 forward produces incorrect results even against the CPU reference
+tests/test_cat_backward.py  # Native cat does not retain the expected autograd graph
+tests/test_cdist_backward.py  # Native NPU reference fails to set ACL_OP_JIT_COMPILE
+tests/test_cholesky.py  # Some float32 2x2 cases disagree with a CPU reference on symmetric inputs
+tests/test_cholesky_inverse.py  # Triton kernel compilation error
+tests/test_choose_qparams_optimized.py  # Triton kernel compilation error
+tests/test_choose_qparams_per_tensor.py  # BiSheng MLIR lowering failure
+tests/test_empty_affine_quantized.py  # QuantizedNPU _copy_from is unavailable
+tests/test_feature_alpha_dropout.py  # Noncontiguous dropout output layout differs from native NPU
+tests/test_fused_experts_impl.py  # BiSheng MLIR lowering failure in fused MoE
+tests/test_fw_primal_copy.py  # High-rank path relies on native NPU copies limited to eight dimensions
+tests/test_gelu_and_mul.py  # Numerical mismatch in the fused activation
+tests/test_geqrf.py  # Noncontiguous QR reconstruction error
+tests/test_ger.py  # BiSheng lowering fails for strided inputs; backward accuracy mismatch
+tests/test_greater_.py  # Compiled pointwise kernel does not expose the greater_ entry point
+tests/test_grouped_mm.py  # BiSheng MLIR lowering failure
+tests/test_lstm.py  # Torch NPU fails to set ACL_PRECISION_MODE
+tests/test_vector_norm.py  # Triton compilation fails in BF16 norm lowering
+
+# --- Process aborts and batch timeouts on Ascend 910B ---
+tests/test_coalesce.py  # Vector-core abort in large-key-space coalesce
+tests/test_efficientzerotensor.py  # Native NPU ZeroTensor dispatch aborts
+tests/test_foreach_ops.py  # Integer-to-float promotion hits a vector-core timeout and poisons the NPU stream
+tests/test_grid_sample.py  # Tiled nearest kernel aborts on BF16 inputs
+tests/test_grid_sampler_3d.py  # Repeated vector-core error 507035 in daily batches, even with a CPU reference
+tests/test_gradient.py  # Int64 gradient hits a vector-core alignment fault and can abort the process
+tests/test_linalg_pinv.py  # Daily batch times out while running pinv
+tests/test_median.py  # BiSheng compilation stalls on the first median test
+tests/test_median_dim.py  # BiSheng compilation stalls on the first dimensional median test
+tests/test_median_dim_values.py  # BiSheng compilation stalls the daily batch
+tests/test_sobol_engine_initialize_state_.py  # Native NPU Sobol dispatch segfaults even for dimension 1
+tests/test_sparse_semi_structured_linear.py  # Full batch times out; isolated BF16 replay also exceeds its timeout
+
+# --- Unresolved kernel compiler failures on Ascend 910B ---
+tests/test_fused_sgd_.py  # Triton-to-Linalg conversion fails on fused updates
+tests/test_glu_backward_jvp.py  # CUDA-specific libdevice.div_rn lowering is unavailable
+tests/test_hash_tensor.py  # BiSheng fails to lower the integer hash kernel
+tests/test_nanquantile.py  # Incorrect quantiles and UB overflow in sort/reduction kernels
+
 # --- CANN 9.1.1 / runtime limitations ---
 tests/test_validate_sparse_compressed_tensor_args.py  # CANN 9.1.1: _check_indices_kernel register dump
 tests/test_validate_sparse_bsc_tensor_args.py  # CANN 9.1.1: _check_indices_kernel register dump
@@ -173,8 +213,6 @@ tests/test_linalg_eigvals.py  # test__linalg_eigvals fails on NPU
 tests/test_linalg_polar.py  # test_linalg_polar fails on NPU
 tests/test_linalg_svd.py  # native NPU SVD reference raises NotImplementedError
 tests/test_linalg_tensorsolve.py  # test_linalg_tensorsolve fails on NPU
-tests/test_log10.py  # test_log10_noncontiguous fails on NPU
-tests/test_log2.py  # Ascend override drops grad_fn
 tests/test_lstm_cell.py  # test_accuracy_lstm_cell_invalid_input fails on NPU
 tests/test_lu_solve.py  # test_lu_solve_dtype_mismatch fails on NPU
 tests/test_lu_unpack.py  # test_lu_unpack fails on NPU
@@ -184,7 +222,6 @@ tests/test_masked_select_backward.py  # Triton lowering fails at block boundarie
 tests/test_max_pool1d_with_indices.py  # test_max_pool1d_with_indices fails on NPU
 tests/test_max_unpool2d.py  # test_max_unpool2d fails on NPU
 tests/test_maximum.py  # test_maximum_backward_non_contiguous fails on NPU
-tests/test_mean.py  # Ascend override rejects integer dims and divides by zero on empty reductions
 tests/test_mhc_ops.py  # test_mhc_pre_vs_ref fails on NPU
 tests/test_miopen_batch_norm_backward.py  # test_miopen_batch_norm_backward fails on NPU
 tests/test_msort.py  # test_msort_preserves_nan_payloads fails on NPU

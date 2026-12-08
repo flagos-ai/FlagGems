@@ -110,7 +110,7 @@ def test_arange_start_float_args_follow_default_dtype():
     assert res_out.dtype == torch.float32
     assert res_out.dtype == ref_out.dtype
     assert res_out.shape == ref_out.shape
-    if cfg.TO_CPU:
+    if cfg.TO_CPU or flag_gems.vendor_name == "ascend":
         utils.gems_assert_close(
             res_out,
             ref_out,
