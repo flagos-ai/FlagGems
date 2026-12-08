@@ -46,7 +46,7 @@ _TILE_ELEMS = 30000
 _WIDE_ROW = 32768
 # Below this row length the tile kernel's short-row plans are not worth a special
 # path; the pointer kernel is exact and the shapes are tiny anyway.
-_TLE_MIN_D = 16
+_TLE_MIN_D = 1024
 
 
 def _npo2(x):
