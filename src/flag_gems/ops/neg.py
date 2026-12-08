@@ -45,6 +45,20 @@ def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
 
 
 @triton.jit
+def _flip_sign_bit_bf16(x):
+    # Kunlunxin's XPU lowering rejects a 16-bit bitcast of bf16
+    # ("Cannot bitcast data-type of size 32 to data-type of size 16"), which
+    # made every bf16 neg / foreach-neg call fail to compile there.  bf16 is
+    # exactly representable in fp32, so widen, flip the fp32 sign bit and
+    # narrow back.  The NaN lane keeps the original bf16 arithmetic result.
+    xf = x.to(tl.float32)
+    sign = tl.full((), 1, tl.uint32) << 31
+    flipped = (xf.to(tl.uint32, bitcast=True) ^ sign).to(tl.uint32)
+    flipped = flipped.to(tl.float32, bitcast=True)
+    return tl.where(x == x, flipped, (-x).to(tl.float32)).to(tl.bfloat16)
+
+
+@triton.jit
 def _negative_value(x):
     # Arithmetic 0-x may lose the sign of +0. Flip finite/inf sign bits
     # explicitly; keep the native, dtype-dependent arithmetic NaN behavior.
@@ -53,8 +67,10 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint64, 64)
     elif x.dtype == tl.float32:
         return _flip_sign_bit(x, tl.uint32, 32)
-    elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+    elif x.dtype == tl.float16:
         return _flip_sign_bit(x, tl.uint16, 16)
+    elif x.dtype == tl.bfloat16:
+        return _flip_sign_bit_bf16(x)
     else:
         return -x
 
