@@ -49,8 +49,17 @@ _ADDMM_LAYOUT_BIAS_VENDORS = (
     "thead",
     "mthreads",
     "metax",
+    "iluvatar",
 )
-_ADDMM_BETA_ZERO_VENDORS = ("ascend", "enflame", "nvidia", "hygon", "thead", "metax")
+_ADDMM_BETA_ZERO_VENDORS = (
+    "ascend",
+    "enflame",
+    "nvidia",
+    "hygon",
+    "thead",
+    "metax",
+    "iluvatar",
+)
 
 if IS_KUNLUNXIN:
     _ADDMM_LAYOUT_BIAS_VENDORS += ("kunlunxin",)
