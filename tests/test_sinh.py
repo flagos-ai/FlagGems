@@ -110,12 +110,17 @@ def test_sinh_spec_int_promote(shape, dtype, value_range):
     # Integer inputs promote to float32 exactly as ATen does. The kernel uses
     # libdevice.sinh (same primitive as ATen's ::sinh), so the full dtype
     # window including the [0,max]/[min,0] extremes compares at the standard
-    # fp32 resolution.
+    # fp32 resolution. The reference is computed in float64: the CPU
+    # vectorized fp32 sinh path (tensors of 32+ elements) returns inf for
+    # x = 89, where the true value 2.2448e38 still fits fp32 and both the
+    # kernel and ATen CUDA return it exactly; upcasting removes that
+    # intermediate-exp overflow artifact while preserving the real overflow
+    # boundary (true values above fp32 max still cast to inf).
     _, low, high = value_range
     inp = spec_int_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.sinh(ref_inp)
+    ref_out = torch.sinh(ref_inp.to(torch.float64)).to(torch.float32)
     res_out = flag_gems.sinh(inp)
 
     assert res_out.dtype == torch.float32
