@@ -1535,6 +1535,9 @@ def libtuner(
     return decorator
 
 
+_ASCEND_FIRST_RUN_LOCK = threading.RLock()
+
+
 class LibEntry(triton.KernelInterface):
     def __init__(
         self,
@@ -1564,7 +1567,9 @@ class LibEntry(triton.KernelInterface):
             for p in self.jit_function.params
             if not p.is_constexpr and p.do_not_specialize
         ]
-        if sys.platform == "darwin":
+        if device.vendor_name == "ascend":
+            self.lock = _ASCEND_FIRST_RUN_LOCK
+        elif sys.platform == "darwin":
             # A process-shared semaphore consumes one file descriptor per
             # decorated kernel and can exhaust macOS's low default limit. The
             # cache is process-local, so only threads need serialization here.

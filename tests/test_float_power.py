@@ -19,6 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend" and not utils.fp64_is_supported,
+    reason="float_power requires an FP64 output on Ascend",
+)
+
 DTYPES = utils.FLOAT_DTYPES + [torch.int32]
 TENSOR_TENSOR_SHAPES = [
     ((), ()),

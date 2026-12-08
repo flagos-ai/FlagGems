@@ -44,6 +44,9 @@ FP8_DTYPES = (
 _SKIP_FP64 = pytest.mark.skipif(
     not fp64_is_supported, reason="FP64 is not supported on this backend"
 )
+_SKIP_COMPLEX = pytest.mark.skipif(
+    not complex_is_supported, reason="Complex tensors are not supported on this backend"
+)
 
 
 def TestForwardOnly():

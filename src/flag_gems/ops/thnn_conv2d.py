@@ -313,6 +313,10 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
     bias_ptr = bias if bias is not None else x
 
     use_i64 = max(N * C_in * H * W, C_out * K_total, N * C_out * H_out * W_out) >= 2**31
+    if x.device.type == "npu":
+        precision = "ieee"
+    else:
+        precision = "tf32" if MODE == 1 and K_total >= 256 else "tf32x3"
 
     _thnn_conv2d_igemm[grid](
         x,
@@ -335,7 +339,7 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
         K_total,
         HAS_BIAS=bias is not None,
         MODE=MODE,
-        PRECISION="tf32" if (MODE == 1 and K_total >= 256) else "tf32x3",
+        PRECISION=precision,
         USE_I64=use_i64,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,

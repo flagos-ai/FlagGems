@@ -5,6 +5,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = utils._SKIP_COMPLEX
+
 
 @pytest.mark.chalf
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)

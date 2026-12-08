@@ -46,6 +46,9 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.nllloss import nll_loss_backward as _common_backward
+from flag_gems.ops.nllloss import nll_loss_forward_raw as _common_forward_raw
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 _common = importlib.import_module("flag_gems.ops.nll_loss2d")
@@ -492,15 +495,6 @@ def nll_loss2d_backward(
 # Python `not`/`and` on tl.tensor with explicit bitwise logic, and uses a
 # smaller BLOCK_N / num_warps=1 so small-N launches get more programs.
 # ---------------------------------------------------------------------------
-
-import triton.language as tl  # noqa: E402
-
-from flag_gems.ops.nllloss import nll_loss_backward as _common_backward  # noqa: E402
-from flag_gems.ops.nllloss import (  # noqa: E402
-    nll_loss_forward_raw as _common_forward_raw,
-)
-from flag_gems.runtime import torch_device_fn  # noqa: E402
-from flag_gems.utils import libentry  # noqa: E402
 
 _GCU400_BWD_BLOCK = 512
 # The sparse scatter kernel only touches N elements, so it is launch bound: a

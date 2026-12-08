@@ -23,7 +23,10 @@ from . import accuracy_utils as utils
 # ``runtime/backend/_kunlunxin/ops/log2.py``), which replaces the generic
 # implementation that carries the autograd bridge.  Those backends keep the
 # native ATen backward, so the backward cases below do not apply to them.
-_BACKWARD_BRIDGE = "runtime.backend" not in flag_gems.log2.__module__
+_BACKWARD_BRIDGE = (
+    "runtime.backend" not in flag_gems.log2.__module__
+    or flag_gems.vendor_name == "ascend"
+)
 _needs_bridge = pytest.mark.skipif(
     not _BACKWARD_BRIDGE,
     reason="this backend's log2 has no FlagGems autograd bridge",

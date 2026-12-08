@@ -76,6 +76,9 @@ def isolate_cost_model_state(monkeypatch):
 
 
 def test_libentry_uses_platform_appropriate_lock():
+    if flag_gems.vendor_name == "ascend":
+        assert softmax_kernel_inner.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
+        return
     if sys.platform == "darwin":
         expected_lock_type = type(threading.Lock())
     else:
