@@ -56,6 +56,28 @@ def test_accuracy_flipud_non_float(dtype, high):
     utils.gems_assert_equal(result, expected)
 
 
+def _make_flipud_low_precision_input(shape, dtype):
+    # randn only supports float dtypes, so build in fp32 and cast down.
+    x = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return x.to(dtype)
+
+
+@pytest.mark.flipud
+@pytest.mark.parametrize("shape", [(2, 3), (32, 64), (4, 3, 5)])
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_accuracy_flipud_low_precision(shape, dtype):
+    inp = _make_flipud_low_precision_input(shape, dtype)
+    # CPU flip is not implemented for fp8; flipping only reorders elements, so
+    # the reference computed after an upcast is exactly equivalent.
+    ref_dtype = torch.float32 if dtype in utils.FP8_DTYPES else dtype
+    expected = torch.flipud(utils.to_reference(inp, False).to(ref_dtype))
+
+    result = flag_gems.flipud(inp)
+
+    utils.gems_assert_equal(result.to(ref_dtype), expected)
+    assert result.shape == inp.shape
+
+
 @pytest.mark.flipud
 @pytest.mark.skipif(
     flag_gems.vendor_name == "kunlunxin",
