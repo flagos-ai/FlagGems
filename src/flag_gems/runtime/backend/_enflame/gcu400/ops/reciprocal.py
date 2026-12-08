@@ -123,15 +123,43 @@ def _flat_path_ok(A):
     )
 
 
-def reciprocal(A):
-    logger.debug("GEMS_ENFLAME RECIPROCAL")
+def _reciprocal_forward(A):
     if not _flat_path_ok(A):
-        from flag_gems.ops.reciprocal import reciprocal as _public
+        from flag_gems.ops.reciprocal import _reciprocal_impl
 
-        return _public(A)
+        return _reciprocal_impl(A)
     out = torch.empty_like(A)
     _launch_reciprocal(A, out)
     return out
+
+
+class ReciprocalFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        result = _reciprocal_forward(A)
+        ctx.save_for_backward(result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None
+        (result,) = ctx.saved_tensors
+        from flag_gems.ops.reciprocal import reciprocal_backward
+
+        return reciprocal_backward(grad_output, result)
+
+
+def reciprocal(A):
+    logger.debug("GEMS_ENFLAME RECIPROCAL | GEMS RECIPROCAL")
+    if (
+        isinstance(A, torch.Tensor)
+        and A.requires_grad
+        and torch.is_grad_enabled()
+        and not A.is_complex()
+    ):
+        return ReciprocalFunction.apply(A)
+    return _reciprocal_forward(A)
 
 
 def reciprocal_(A):
