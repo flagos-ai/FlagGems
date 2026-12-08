@@ -30,6 +30,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous as _gems_contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -116,6 +117,7 @@ def max_pool1d_forward_flat_kernel(
     padding_l: tl.constexpr,
     dilation_l: tl.constexpr,
     BLOCK: tl.constexpr,
+    WRITE_INDICES: tl.constexpr,
 ):
     ELEM16: tl.constexpr = (
         input_ptr.dtype.element_ty == tl.float16
@@ -180,22 +182,18 @@ def max_pool1d_forward_flat_kernel(
 
     if IS_BF16:
         # bf16 bitcast store hits XPU `TritonXPUDtypeConvert` "Cannot bitcast
-        # size 16 to size 32". Store the two bytes directly, symmetric to the
-        # byte loads above, to keep bit-exact NaNs/signed-zero.
-        out8 = output_ptr.to(tl.pointer_type(tl.uint8))
-        tl.store(out8 + offsets * 2, (max_bits & 0xFF).to(tl.uint8), mask=output_mask)
-        tl.store(
-            out8 + offsets * 2 + 1,
-            ((max_bits >> 8) & 0xFF).to(tl.uint8),
-            mask=output_mask,
-        )
+        # size 16 to size 32". Store the raw 16-bit pattern through a uint16
+        # pointer instead, which keeps bit-exact NaNs/signed-zero and coalesces.
+        out16 = output_ptr.to(tl.pointer_type(tl.uint16))
+        tl.store(out16 + offsets, max_bits.to(tl.uint16), mask=output_mask)
     else:
         tl.store(
             output_ptr + offsets,
             _pool_value(max_bits, ELEM16, IS_BF16, ELEM64),
             mask=output_mask,
         )
-    tl.store(indices_ptr + offsets, max_idx.to(tl.int64), mask=output_mask)
+    if WRITE_INDICES:
+        tl.store(indices_ptr + offsets, max_idx.to(tl.int64), mask=output_mask)
 
 
 @libentry()
@@ -214,6 +212,7 @@ def max_pool1d_forward_wide_kernel(
     ELEM16: tl.constexpr,
     IS_BF16: tl.constexpr,
     BLOCK: tl.constexpr,
+    WRITE_INDICES: tl.constexpr,
 ):
     """Pack two consecutive fp16/fp32 elements into one int32/int64 load.
 
@@ -275,20 +274,16 @@ def max_pool1d_forward_wide_kernel(
                 max_idx = tl.where(is_new, e.to(max_idx.dtype), max_idx)
 
     if IS_BF16:
-        out8 = output_ptr.to(tl.pointer_type(tl.uint8))
-        tl.store(out8 + offsets * 2, (max_bits & 0xFF).to(tl.uint8), mask=output_mask)
-        tl.store(
-            out8 + offsets * 2 + 1,
-            ((max_bits >> 8) & 0xFF).to(tl.uint8),
-            mask=output_mask,
-        )
+        out16 = output_ptr.to(tl.pointer_type(tl.uint16))
+        tl.store(out16 + offsets, max_bits.to(tl.uint16), mask=output_mask)
     else:
         tl.store(
             output_ptr + offsets,
             _pool_value(max_bits, ELEM16, IS_BF16),
             mask=output_mask,
         )
-    tl.store(indices_ptr + offsets, max_idx.to(tl.int64), mask=output_mask)
+    if WRITE_INDICES:
+        tl.store(indices_ptr + offsets, max_idx.to(tl.int64), mask=output_mask)
 
 
 def _parse_pool_params(kernel_size, stride, padding, dilation):
@@ -340,7 +335,7 @@ def max_pool1d_with_indices(
     if squeeze_batch:
         input = input.unsqueeze(0)
 
-    input = input.contiguous()
+    input = _gems_contiguous(input)
     in_n, in_c, in_l = input.shape
     out_l = max_pool1d_output_size(
         in_l, kernel_l, stride_l, padding_l, dilation_l, ceil_mode
@@ -381,6 +376,7 @@ def max_pool1d_with_indices(
                 input.dtype != torch.float32,
                 input.dtype == torch.bfloat16,
                 block,
+                WRITE_INDICES=True,
                 num_warps=1,
                 buffer_size_limit=2048,
                 isCloseVectorization=False,
@@ -399,6 +395,7 @@ def max_pool1d_with_indices(
                 padding_l,
                 dilation_l,
                 BLOCK=block,
+                WRITE_INDICES=True,
                 num_warps=1,
                 buffer_size_limit=2048,
                 isCloseVectorization=False,
@@ -411,59 +408,6 @@ def max_pool1d_with_indices(
     return output, indices
 
 
-@libentry()
-@triton.jit
-def max_pool1d_forward_value_kernel(
-    input_ptr,
-    output_ptr,
-    total: tl.constexpr,
-    in_l: tl.constexpr,
-    out_l: tl.constexpr,
-    kernel_l: tl.constexpr,
-    stride_l: tl.constexpr,
-    padding_l: tl.constexpr,
-    dilation_l: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Value-only variant of ``max_pool1d_forward_flat_kernel``.
-
-    ``max_pool1d`` does not return indices, so skipping the int64 index store
-    halves the output traffic.  Padding lanes use the same clamp-load-then-mask
-    pattern (the backend ignores ``other`` on masked loads).  Values compare in
-    fp32: every float16/bfloat16 input converts exactly, and
-    ``tl.maximum(..., propagate_nan=ALL)`` reproduces the ATen max-pool NaN
-    propagation at no measurable cost (the explicit compare/select form paid
-    ~15-20% on the core shapes).  ``maximum`` returns either operand on equal
-    values, so a signed-zero window can differ from ATen only in the zero's
-    sign, which compares equal.  A plain 16-bit load/store replaces the flat
-    kernel's byte-wise bf16 path (that path only exists to support the bitcast
-    bit-key comparison), which was ~10x slower for bfloat16 here.
-    """
-    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    if total > 0x7FFFFFFF or (total // out_l) * in_l > 0x7FFFFFFF:
-        offsets = offsets.to(tl.int64)
-    output_mask = offsets < total
-    nc_idx = offsets // out_l
-    ol = offsets % out_l
-    nc_safe = tl.where(output_mask, nc_idx, 0)
-    start = ol * stride_l - padding_l
-    max_val = tl.full((BLOCK,), float("-inf"), tl.float32)
-
-    for kl in tl.static_range(0, kernel_l):
-        il = start + kl * dilation_l
-        valid = output_mask & (il >= 0) & (il < in_l)
-        il_safe = tl.where(valid, il, 0)
-        val = tl.load(input_ptr + nc_safe * in_l + il_safe).to(tl.float32)
-        val = tl.where(valid, val, float("-inf"))
-        max_val = tl.maximum(max_val, val, propagate_nan=tl.PropagateNan.ALL)
-
-    tl.store(
-        output_ptr + offsets,
-        max_val.to(output_ptr.dtype.element_ty),
-        mask=output_mask,
-    )
-
-
 def max_pool1d(
     input: torch.Tensor,
     kernel_size,
@@ -472,12 +416,6 @@ def max_pool1d(
     dilation=1,
     ceil_mode=False,
 ):
-    """Kunlunxin ``max_pool1d``: value-only flat kernel.
-
-    The generic implementation's kernel relies on masked-load ``other`` for
-    the -inf padding, which this backend ignores; this override follows the
-    proven ``max_pool1d_with_indices`` clamp-load pattern instead.
-    """
     logger.debug("GEMS_KUNLUNXIN MAX_POOL1D")
 
     kernel_l, stride_l, padding_l, dilation_l = _parse_pool_params(
@@ -488,42 +426,67 @@ def max_pool1d(
     if squeeze_batch:
         input = input.unsqueeze(0)
 
-    input = input.contiguous()
+    input = _gems_contiguous(input)
     in_n, in_c, in_l = input.shape
     out_l = max_pool1d_output_size(
         in_l, kernel_l, stride_l, padding_l, dilation_l, ceil_mode
     )
 
     output = torch.empty((in_n, in_c, out_l), device=input.device, dtype=input.dtype)
+
     if output.numel() == 0:
         return output.squeeze(0) if squeeze_batch else output
 
     total = output.numel()
-    # Measured tile sweep on the core shapes: wide tiles with 8 warps win once
-    # the flattened output reaches ~32K lanes; smaller problems run faster at
-    # 512/2 where launch and tail overhead dominate.
-    if total >= 32768:
-        block, num_warps = 2048, 8
-    else:
-        block, num_warps = 512, 2
+    block = 1024
     grid = (triton.cdiv(total, block),)
 
-    with torch_device_fn.device(input.device):
-        max_pool1d_forward_value_kernel[grid](
-            input,
-            output,
-            total,
-            in_l,
-            out_l,
-            kernel_l,
-            stride_l,
-            padding_l,
-            dilation_l,
-            block,
-            num_warps=num_warps,
-            buffer_size_limit=2048,
-            isCloseVectorization=False,
-        )
+    if (
+        input.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and dilation_l == 1
+        and stride_l % 2 == 0
+        and in_l % 2 == 0
+        and input.data_ptr() % (2 * input.element_size()) == 0
+    ):
+        with torch_device_fn.device(input.device):
+            max_pool1d_forward_wide_kernel[grid](
+                input,
+                output,
+                output,
+                total,
+                input.numel() // 2,
+                in_l,
+                out_l,
+                kernel_l,
+                stride_l,
+                padding_l,
+                input.dtype != torch.float32,
+                input.dtype == torch.bfloat16,
+                block,
+                WRITE_INDICES=False,
+                num_warps=1,
+                buffer_size_limit=2048,
+                isCloseVectorization=False,
+            )
+    else:
+        with torch_device_fn.device(input.device):
+            max_pool1d_forward_flat_kernel[grid](
+                input,
+                output,
+                output,
+                total,
+                in_l,
+                out_l,
+                kernel_l,
+                stride_l,
+                padding_l,
+                dilation_l,
+                BLOCK=block,
+                WRITE_INDICES=False,
+                num_warps=1,
+                buffer_size_limit=2048,
+                isCloseVectorization=False,
+            )
 
     if squeeze_batch:
         output = output.squeeze(0)
