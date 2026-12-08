@@ -51,8 +51,7 @@ def _skip_if_device_ref_16bit_dim(dtype):
     # device references work. These cases stay covered by the --ref=cpu run.
     if not cfg.TO_CPU and dtype in (torch.float16, torch.bfloat16, torch.int16):
         pytest.skip(
-            f"XPU device reference aborts for min(dim) on {dtype}; "
-            "run with --ref=cpu"
+            f"XPU device reference aborts for min(dim) on {dtype}; run with --ref=cpu"
         )
 
 
@@ -238,38 +237,45 @@ def test_min_backward_ties(shape, dtype):
     assert torch.equal(tied_grad, tied_grad[0].expand_as(tied_grad))
 
 
+@pytest.mark.min
+@pytest.mark.parametrize("shape", [(4, 64), (4, 4096)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_min_nan_propagation(shape, dtype):
+    torch.manual_seed(0)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp[0, 5] = float("nan")
+    inp[1, shape[1] // 2] = float("nan")
+    inp[1, shape[1] // 2 + 17] = float("nan")
+
+    ref_global = torch.min(inp)
+    res_global = flag_gems.min(inp)
+    assert bool(torch.isnan(res_global)) == bool(torch.isnan(ref_global))
+
+    ref_vals, ref_idx = torch.min(inp, dim=1)
+    res_vals, res_idx = flag_gems.min_dim(inp, dim=1)
+    assert torch.equal(res_vals.isnan().cpu(), ref_vals.isnan().cpu())
+    assert torch.equal(res_idx.cpu(), ref_idx.cpu())
+    valid = ~ref_vals.isnan().cpu()
+    assert torch.equal(res_vals.cpu()[valid], ref_vals.cpu()[valid])
+
+
 @pytest.mark.min_backward
 @pytest.mark.parametrize("shape", [(2, 32), (4096, 256)])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-def test_min_backward_nan_forward_gap(shape, dtype):
-    # Known pre-existing limitation, not introduced by the backward: the
-    # FlagGems forward reductions use `tl.min`, whose combine rule drops NaN, so
-    # `flag_gems.min` returns the minimum of the non-NaN entries while
-    # `torch.min` returns NaN.  The adjoint must nevertheless stay consistent
-    # with whatever the forward returned: the upstream gradient is split evenly
-    # between the entries equal to that value and the gradient still sums to
-    # `grad_output`.  ATen's own NaN rule (NaN wins, split between the NaN
-    # entries) differs from the result produced by this forward kernel.
+def test_min_backward_nan(shape, dtype):
     inp = _nan_input(shape, dtype)
-    assert bool(torch.isnan(torch.min(inp)))
-
+    ref_inp = inp.detach().clone().requires_grad_(True)
     res_inp = inp.detach().clone().requires_grad_(True)
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
-    res_out = flag_gems.min(res_inp)
-    assert not bool(
-        torch.isnan(res_out)
-    ), "forward NaN handling changed; update this test"
 
+    ref_out = torch.min(ref_inp)
+    res_out = flag_gems.min(res_inp)
+    assert bool(torch.isnan(ref_out))
+    assert bool(torch.isnan(res_out))
+
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, grad)
     (res_dx,) = torch.autograd.grad(res_out, res_inp, grad)
-    tie_count = int((inp == res_out).sum())
-    assert tie_count >= 1
-    assert int(torch.count_nonzero(res_dx)) == tie_count
-    torch.testing.assert_close(
-        res_dx.sum().cpu(),
-        grad.cpu(),
-        atol=1e-4 * tie_count,
-        rtol=flag_gems.testing.RESOLUTION[dtype],
-    )
+    utils.gems_assert_close(res_dx, ref_dx, dtype, equal_nan=True)
 
 
 @pytest.mark.min_backward

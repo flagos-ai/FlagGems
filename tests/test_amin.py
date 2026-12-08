@@ -286,3 +286,23 @@ def test_amin_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "amin" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.amin
+@pytest.mark.parametrize("shape", [(4, 64), (4, 4096)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_amin_nan_propagation(shape, dtype):
+    torch.manual_seed(0)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp[0, 5] = float("nan")
+    inp[1, shape[1] // 2] = float("nan")
+
+    ref_global = torch.amin(inp)
+    res_global = flag_gems.amin(inp)
+    assert bool(torch.isnan(res_global)) == bool(torch.isnan(ref_global))
+
+    ref_dim = torch.amin(inp, dim=1)
+    res_dim = flag_gems.amin(inp, dim=1)
+    assert torch.equal(res_dim.isnan().cpu(), ref_dim.isnan().cpu())
+    valid = ~ref_dim.isnan().cpu()
+    assert torch.equal(res_dim.cpu()[valid], ref_dim.cpu()[valid])
