@@ -16,8 +16,16 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
+
+
+def _radix_entry(kernel):
+    # This multi-launch chain is host-bound on NVIDIA. Native Triton binding
+    # reuses the compiled kernels without the additional LibEntry lookup.
+    if device.vendor_name == "nvidia":
+        return kernel
+    return libentry(cache_binding=True)(kernel)
 
 
 @triton.jit
@@ -38,7 +46,7 @@ def _float_order(value):
     return tl.where(magnitude > infinity, mask, key).to(tl.uint32)
 
 
-@libentry(cache_binding=True)
+@_radix_entry
 @triton.jit(do_not_specialize=["width", "row_stride", "col_stride", "shift"])
 def _digit_histogram(
     X, State, Hist, width, row_stride, col_stride, shift, TILE: tl.constexpr
@@ -68,7 +76,7 @@ def _digit_histogram(
     tl.store(Hist + (row * shards + shard) * 256 + tl.arange(0, 256), histogram)
 
 
-@libentry(cache_binding=True)
+@_radix_entry
 @triton.jit(do_not_specialize=["k", "shift"])
 def _choose_digit(
     State, Hist, k, SHARDS: tl.constexpr, shift, FIRST_SHIFT: tl.constexpr
@@ -93,7 +101,7 @@ def _choose_digit(
     tl.store(State + 2 * row + 1, remaining - skipped)
 
 
-@libentry(cache_binding=True)
+@_radix_entry
 @triton.jit(do_not_specialize=["width", "row_stride", "col_stride"])
 def _find_index(X, State, Indices, width, row_stride, col_stride, TILE: tl.constexpr):
     shard = tl.program_id(0)
@@ -111,7 +119,7 @@ def _find_index(X, State, Indices, width, row_stride, col_stride, TILE: tl.const
     tl.store(Indices + row * shards + shard, best)
 
 
-@libentry(cache_binding=True)
+@_radix_entry
 @triton.jit(do_not_specialize=["row_stride", "col_stride"])
 def _emit_rank(
     X, Partial, Values, Indices, row_stride, col_stride, SHARDS: tl.constexpr
