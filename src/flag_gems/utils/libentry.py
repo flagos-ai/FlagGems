@@ -93,12 +93,21 @@ from flag_gems.utils.models import PersistantModel, SQLPersistantModel
 logger = logging.getLogger(__name__)
 
 _PROCESS_INIT_LOCK = threading.Lock()
+_ASCEND_FIRST_RUN_LOCK = threading.RLock()
 
 
 def _reset_process_init_lock():
-    global _PROCESS_INIT_LOCK
+    global _PROCESS_INIT_LOCK, _ASCEND_FIRST_RUN_LOCK
     # The parent may have forked while a different thread owned this lock.
     _PROCESS_INIT_LOCK = threading.Lock()
+    _ASCEND_FIRST_RUN_LOCK = threading.RLock()
+
+
+def _new_entry_lock():
+    # Ascend first-run compiler state is shared across entries in one process.
+    if device.vendor_name == "ascend":
+        return _ASCEND_FIRST_RUN_LOCK
+    return threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
@@ -1596,7 +1605,7 @@ class LibEntry(triton.KernelInterface):
             if not p.is_constexpr and p.do_not_specialize
         ]
         # Kernel caches are process-local; no OS semaphore is needed here.
-        self.lock = threading.Lock()
+        self.lock = _new_entry_lock()
         self._lock_pid = os.getpid()
         self.signature = fn.signature
         self._tensor_spec_fn = self._resolve_tensor_spec_fn()
@@ -1840,6 +1849,7 @@ class LibEntry(triton.KernelInterface):
             knobs_obj.adjust_block_size = previous
 
     def _ensure_process_lock(self):
+        """Reset inherited state; forked children do not reuse warm entry caches."""
         pid = os.getpid()
         if self._lock_pid == pid:
             return
@@ -1848,7 +1858,7 @@ class LibEntry(triton.KernelInterface):
                 return
             # A fork can inherit a lock held by a vanished parent thread.
             # Publish the new PID only after one thread resets all local state.
-            self.lock = threading.Lock()
+            self.lock = _new_entry_lock()
             for cache in self.kernel_cache:
                 cache.clear()
             self._cpu_cache.clear()

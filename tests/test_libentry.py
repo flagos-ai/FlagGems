@@ -76,10 +76,14 @@ def isolate_cost_model_state(monkeypatch):
 
 
 def test_libentry_uses_process_local_lock():
-    assert type(softmax_kernel_inner.lock) is type(threading.Lock())
+    if flag_gems.vendor_name == "ascend":
+        assert softmax_kernel_inner.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
+    else:
+        assert type(softmax_kernel_inner.lock) is type(threading.Lock())
 
 
-def test_libentry_replaces_inherited_lock():
+def test_libentry_replaces_inherited_lock(monkeypatch):
+    monkeypatch.setattr(libentry_mod, "_new_entry_lock", threading.Lock)
     entry = libentry()(softmax_kernel_inner.jit_function)
     inherited_lock = entry.lock
     inherited_lock.acquire()
@@ -96,10 +100,12 @@ def test_libentry_replaces_inherited_lock():
 @pytest.mark.skipif(
     "fork" not in multiprocessing.get_all_start_methods(), reason="requires fork"
 )
-def test_libentry_fork_child_first_calls_share_one_lock():
+@pytest.mark.parametrize("vendor", ["nvidia", "ascend"])
+def test_libentry_fork_child_first_calls_share_one_lock(monkeypatch, vendor):
+    monkeypatch.setattr(libentry_mod.device, "vendor_name", vendor)
     # Exercise the real run/initialization path without touching a device runtime.
     entry = object.__new__(libentry_mod.LibEntry)
-    entry.lock = threading.Lock()
+    entry.lock = libentry_mod._new_entry_lock()
     entry._lock_pid = os.getpid()
     entry._cache_binding = True
     entry._flagtune_state = object()
@@ -138,7 +144,11 @@ def test_libentry_fork_child_first_calls_share_one_lock():
             (
                 results,
                 clears,
-                entry.lock is not inherited_lock,
+                entry.lock is not inherited_lock
+                and (
+                    vendor != "ascend"
+                    or entry.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
+                ),
                 entry._lock_pid == os.getpid(),
                 entry._flagtune_state is None,
                 all(
