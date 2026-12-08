@@ -79,5 +79,5 @@ def test_fused_rms_norm_backward():
         torch_op=torch.ops.aten._fused_rms_norm_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.set_gems(flag_gems.ops._fused_rms_norm_backward)
+    bench.set_gems(flag_gems._fused_rms_norm_backward)
     bench.run()
