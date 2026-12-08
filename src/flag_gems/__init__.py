@@ -2992,6 +2992,7 @@ __all__ = [
     "native_batch_norm_legit_no_training_backward",
     "nested_from_padded_tensor_backward",
     "only_enable",
+    "pdist_backward",
     "slow_conv2d_forward_backward",
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
