@@ -6,6 +6,9 @@ import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.dense_fill import _fill_launch
+from flag_gems.utils.kernel_launch import CUDA_FAST_PATHS
+from flag_gems.utils.output_allocation import empty_output
 from flag_gems.utils.shape_utils import volume
 
 device_ = device
@@ -25,7 +28,7 @@ def zeros_kernel(
     tl.store(output_ptr + offsets, 0.0, mask=mask)
 
 
-def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
+def _zeros_fallback(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     logger.debug("GEMS ZEROS")
     if dtype is None:
         dtype = torch.get_default_dtype()
@@ -47,3 +50,23 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
     with torch_device_fn.device(x.device):
         zeros_kernel[grid_fn](x, N, BLOCK_SIZE=1024)
     return x
+
+
+def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
+    if not CUDA_FAST_PATHS:
+        return _zeros_fallback(
+            size, dtype=dtype, layout=layout, device=device, pin_memory=pin_memory
+        )
+    if dtype is None:
+        dtype = torch.get_default_dtype()
+    if device is None:
+        device = device_.name
+    kwargs = dict(dtype=dtype, device=device)
+    if layout is not None:
+        kwargs["layout"] = layout
+    if pin_memory is not None:
+        kwargs["pin_memory"] = pin_memory
+    output = empty_output(size, **kwargs)
+    if output.layout != torch.strided or output.is_complex():
+        return output.zero_()
+    return _fill_launch(output, 0)
