@@ -1228,7 +1228,10 @@ def _tle_flat(x, out, dtype):
         x1 = x if x.dim() == 1 else x.view(-1)
         yb = 1 << (builtins.min(32768, n).bit_length() - 1)
         if yb < 64:
-            yb = 64  # n < 64: the zero-fill epilogue zeroes the OOB lanes
+            # A tile narrower than 64 lanes would have to be wider than the row
+            # itself (block larger than the tensor it describes); the legacy
+            # _l2_flat kernels cover these tiny tensors.
+            return False
         _tle_norm_row_kernel[(1,)](
             TensorDescriptor.from_tensor(x1.view(1, n), block_shape=[1, yb]),
             TensorDescriptor.from_tensor(out.view(-1), block_shape=[1]),
@@ -1267,8 +1270,12 @@ def _tle_flat(x, out, dtype):
     m2 = R + (1 if r else 0)
     # Cached f32 scratch (see the cache block comment above); `empty` is NOT
     # usable here -- it is intercepted by the gems empty op and JIT-recompiles
-    # per call on this XPU (~100ms/call class, see layernorm.py).
-    sq = _tle_sq_scratch(m2, x.device)
+    # per call on this XPU (~100ms/call class, see layernorm.py).  The buffer is
+    # padded to a whole number of XBLOCK rows: phase-1's last program writes a
+    # full block, so an exactly-(m2,) allocation would be written past its end
+    # on a build that does not clamp the result copy to the descriptor shape.
+    sq_pad = _tle_sq_scratch(triton.cdiv(m2, xb) * xb, x.device)
+    sq = sq_pad[:m2]
     # Cached descriptors: the phase-1/2 views are byte-identical on every call
     # of a steady-state loop, so don't rebuild them (~3us each, measured).
     x_v = x1[: R * ncols].view(R, ncols)
@@ -1331,8 +1338,8 @@ def _tle_flat(x, out, dtype):
     yb2 = 1 << (int(yb2).bit_length() - 1)
     if yb2 < 64:
         yb2 = 64
-    if yb2 > 32768:
-        yb2 = 32768
+    if yb2 > 16384:
+        yb2 = 16384
     sq_2 = sq.view(1, m2)
     out_v = out.view(-1)
     _tle_norm_row_kernel[(1,)](
@@ -1454,6 +1461,15 @@ def _tle_norm_geom(m, n, itemsize):
     else:
         xb = min(512, max(256, 1 << (max(1, -(-m // 8)) - 1).bit_length()))
         want = 65536 // xb
+    # A descriptor block must never be taller than the tensor it describes.
+    # With XBLOCK > m (e.g. the (64, 64) case above, one 1024-row program for
+    # 64 rows) both descriptors get a block_shape[0] larger than their global
+    # shape[0]; a transfer that is only clamped by the descriptor shape is not
+    # guaranteed on every XRE build -- one that does not clamp faults the
+    # device (status 719 / unspecified launch failure) on the very first such
+    # launch.  Keep the largest power of two that fits in m instead.
+    if xb > m:
+        xb = 1 << (max(1, m).bit_length() - 1)
     yb = min(
         1 << (max(1, n) - 1).bit_length(),
         want,
@@ -1462,24 +1478,31 @@ def _tle_norm_geom(m, n, itemsize):
     )
     if yb < 64:
         yb = 64
+    # Same rule on the column axis: a block wider than the row it describes is
+    # not clamped on every XRE build either.
+    if yb > n:
+        yb = 1 << (max(1, n).bit_length() - 1)
     return (xb, yb)
 
 
 def _tle_trailing_launch(x, m, n, dtype):
     """Row norms of the logical (m, n) view of a contiguous x through the
-    tle.gpu row-reduce; tiles come from `_tle_norm_geom`. The output is exactly
-    (m,): rows past the last full block are clamped away by the result copy,
-    so no padded buffer and no slice are needed."""
+    tle.gpu row-reduce; tiles come from `_tle_norm_geom`. The result buffer is
+    padded up to a whole number of XBLOCK rows and sliced back to (m,), the
+    same way `_tle_norm_launch` does it: the last program's result copy covers
+    a full block, so without the padding it would write past the allocation on
+    a build that does not clamp the transfer to the descriptor shape."""
 
     xb, yb = _tle_norm_geom(m, n, x.element_size())
-    out = torch.empty(m, dtype=dtype, device=x.device)
+    mp = triton.cdiv(m, xb) * xb
+    out = torch.empty(mp, dtype=dtype, device=x.device)
     xv = x if (x.dim() == 2 and x.shape[0] == m and x.shape[1] == n) else x.view(m, n)
     a_desc = _tle_desc_cache.get(
         (xv.data_ptr(), (m, n), (n, 1), dtype, (xb, yb)),
         lambda: TensorDescriptor.from_tensor(xv, block_shape=[xb, yb]),
     )
     c_desc = _tle_desc_cache.get(
-        (out.data_ptr(), (m,), (1,), dtype, (xb,)),
+        (out.data_ptr(), (mp,), (1,), dtype, (xb,)),
         lambda: TensorDescriptor.from_tensor(out, block_shape=[xb]),
     )
     _tle_norm_row_kernel[(triton.cdiv(m, xb),)](
@@ -1493,7 +1516,7 @@ def _tle_trailing_launch(x, m, n, dtype):
         n % yb != 0,
         isCloseCoreTiling=False,
     )
-    return out
+    return out[:m]
 
 
 def _tle_trailing_dim(x, m, n, dtype):
@@ -1502,6 +1525,10 @@ def _tle_trailing_dim(x, m, n, dtype):
     if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE or dtype != x.dtype:
         return None
     if n < 2 or m < 1 or m * n < _TLE_TRAIL_MIN_WORK or m * n >= _DIM_MAX_INDEX:
+        return None
+    # Below 64 columns the tile would have to be wider than the row (a block
+    # larger than the tensor it describes); keep those rows on the tuned path.
+    if n < 64:
         return None
     # The descriptor copy needs a 16-byte-aligned row pitch; an odd row length
     # (e.g. n=561) faults on a misaligned address instead of falling back.
