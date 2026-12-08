@@ -659,5 +659,6 @@ def test_sum_dim_out_preserves_strided_buffer(shape, dim):
 
     assert result is out
     assert out.data_ptr() == pointer
-    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(backing[1::2].cpu(), torch.full_like(expected, -77))
+    utils.gems_assert_close(out, expected, expected.dtype, atol=0)
+    expected_gaps = torch.full_like(expected, -77)
+    utils.gems_assert_close(backing[1::2], expected_gaps, expected.dtype, atol=0)
