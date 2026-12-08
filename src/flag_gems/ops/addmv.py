@@ -25,8 +25,8 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
-# The outer-product region and transposed matrix-vector reduction share these
-# square tiles so every backward shape is emitted by one kernel launch.
+# Square tiles coalesce the outer-product writes. The matrix-vector reduction
+# can use a different tile in the same launch to spread work across more SMs.
 BACKWARD_BLOCK_M = 64
 BACKWARD_BLOCK_N = 64
 
@@ -112,6 +112,8 @@ def addmv_backward_kernel(
     NUM_MAT_TILES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    REDUCE_M: tl.constexpr,
+    REDUCE_N: tl.constexpr,
 ):
     pid = ext.program_id(0)
 
@@ -142,28 +144,30 @@ def addmv_backward_kernel(
                 mask=mask_m,
             )
     else:
-        pid_n = pid - NUM_MAT_TILES
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask_n = offs_n < N
-        accumulator = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for m_start in range(0, M, BLOCK_M):
-            offs_m = m_start + tl.arange(0, BLOCK_M)
-            mask_m = offs_m < M
+        reduce_pid_n = pid - NUM_MAT_TILES
+        reduce_offs_n = reduce_pid_n * REDUCE_N + tl.arange(0, REDUCE_N)
+        reduce_mask_n = reduce_offs_n < N
+        accumulator = tl.zeros((REDUCE_N,), dtype=tl.float32)
+        for m_start in range(0, M, REDUCE_M):
+            reduce_offs_m = m_start + tl.arange(0, REDUCE_M)
+            reduce_mask_m = reduce_offs_m < M
             mat = tl.load(
                 mat_ptr
-                + offs_m[:, None] * stride_mat_m
-                + offs_n[None, :] * stride_mat_n,
-                mask=mask_m[:, None] & mask_n[None, :],
+                + reduce_offs_m[:, None] * stride_mat_m
+                + reduce_offs_n[None, :] * stride_mat_n,
+                mask=reduce_mask_m[:, None] & reduce_mask_n[None, :],
                 other=0.0,
             ).to(tl.float32)
-            grad = tl.load(
-                grad_output_ptr + offs_m * stride_gm, mask=mask_m, other=0.0
+            reduce_grad = tl.load(
+                grad_output_ptr + reduce_offs_m * stride_gm,
+                mask=reduce_mask_m,
+                other=0.0,
             ).to(tl.float32)
-            accumulator += tl.sum(mat * grad[:, None], axis=0)
+            accumulator += tl.sum(mat * reduce_grad[:, None], axis=0)
         tl.store(
-            grad_vec_ptr + offs_n * stride_dv_n,
+            grad_vec_ptr + reduce_offs_n * stride_dv_n,
             accumulator * alpha,
-            mask=mask_n,
+            mask=reduce_mask_n,
         )
 
 
@@ -179,7 +183,13 @@ def addmv_backward(grad_output, mat, vec, beta=1.0, alpha=1.0):
     # Keep one masked column tile when N == 0 so grad_self is still produced.
     num_col_tiles = max(1, triton.cdiv(N, BACKWARD_BLOCK_N))
     num_mat_tiles = num_row_tiles * num_col_tiles
-    grid = (num_mat_tiles + num_col_tiles,)
+    reduce_m = BACKWARD_BLOCK_M
+    reduce_n = BACKWARD_BLOCK_N
+    if M >= 512 and N >= 512 and mat.stride(1) == 1:
+        # Narrow column tiles increase CTA count for row-major inputs, and
+        # taller tiles cut the number of serial reduction steps.
+        reduce_m, reduce_n = 512, 16
+    grid = (num_mat_tiles + max(1, triton.cdiv(N, reduce_n)),)
     with torch_device_fn.device(mat.device):
         addmv_backward_kernel[grid](
             grad_output,
@@ -204,6 +214,8 @@ def addmv_backward(grad_output, mat, vec, beta=1.0, alpha=1.0):
             NUM_MAT_TILES=num_mat_tiles,
             BLOCK_M=BACKWARD_BLOCK_M,
             BLOCK_N=BACKWARD_BLOCK_N,
+            REDUCE_M=reduce_m,
+            REDUCE_N=reduce_n,
             num_warps=4,
         )
     return grad_self, grad_mat, grad_vec

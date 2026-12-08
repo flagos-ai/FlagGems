@@ -83,8 +83,8 @@ def test_addmv_out(M, N, scalar, dtype):
     utils.gems_assert_close(out, ref_out, dtype, reduce_dim=N)
 
 
-# Compact aligned, rectangular and tail cases exercise both fused grid regions.
-ADDMV_BACKWARD_SHAPES = [(17, 31), (64, 64), (65, 129)]
+# The larger tail case covers the narrower reduction tiles with both axes masked.
+ADDMV_BACKWARD_SHAPES = [(17, 31), (64, 64), (65, 129), (513, 769)]
 
 
 @pytest.mark.addmv_backward
@@ -258,11 +258,12 @@ def test_addmv_backward_empty_dimensions(M, N, dtype):
 
 
 @pytest.mark.addmv_backward
-def test_addmv_backward_fused_kernel_count():
+@pytest.mark.parametrize("size", [64, 1024])
+def test_addmv_backward_fused_kernel_count(size):
     """Bias, matrix and vector gradients are emitted by one Triton launch."""
     from torch.profiler import ProfilerActivity, profile
 
-    M = N = 64
+    M = N = size
     dtype = torch.float16
     mat = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
     vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
