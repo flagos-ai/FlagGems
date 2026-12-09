@@ -878,9 +878,12 @@ def _backward_split_ok(grad_output, output, in_grad, M, N):
         and grad_output.is_contiguous()
         and output.is_contiguous()
         and in_grad.is_contiguous()
-        # The vendor tle row reduce only handles pow2 row lengths: a
-        # N % 4096 == 0 but non-pow2 N (e.g. (1000, 12288)) faults the device
-        # inside sum_dim_out (probed 2026-12-10, isolated subprocess).
+        # The vendor tle row reduce faults the device unless both extents are
+        # pow2: N % 4096 == 0 but non-pow2 N (e.g. (1000,12288)) and pow2 N
+        # with non-pow2 M (e.g. (300,65536), (3000,65536)) both abort inside
+        # sum_dim_out (probed 2026-12-10, isolated subprocess). Shapes outside
+        # the pow2 x pow2 domain take the per-row kernel instead.
+        and (M & (M - 1)) == 0
         and (N & (N - 1)) == 0
         and N % BWD_SPLIT_TILE == 0
         and M * N >= BWD_SPLIT_MIN_ELEMS
