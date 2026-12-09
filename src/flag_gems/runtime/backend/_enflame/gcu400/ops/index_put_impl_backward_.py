@@ -372,6 +372,19 @@ def index_put_impl_backward_(
     return grad_self, grad_values
 
 
+def _sum_to_shape(grad, shape):
+    """Reduce ``grad`` to ``shape`` by summing the broadcast dimensions."""
+    shape = tuple(shape)
+    if tuple(grad.shape) == shape:
+        return grad
+    while grad.ndim > len(shape):
+        grad = grad.sum(dim=0)
+    for dim, size in enumerate(shape):
+        if size == 1 and grad.shape[dim] != 1:
+            grad = grad.sum(dim=dim, keepdim=True)
+    return grad.reshape(shape)
+
+
 class IndexPutImplBackwardFunction(torch.autograd.Function):
     """Autograd bridge for ``index_put`` / ``index_put_``.
 
@@ -379,26 +392,51 @@ class IndexPutImplBackwardFunction(torch.autograd.Function):
     schema, so the input gradients are produced by the FlagGems kernel above
     instead of the native formula.  Only the differentiable forward path is
     routed through this bridge.
+
+    The forward reuses the exact index/values normalization of ``index_put_``
+    (bool-mask expansion, ``None`` padding, leading-``None`` transpose and
+    values reorder), so the kernel sees tensor indices only in the leading
+    dims.  The permutation is kept on ``ctx`` and inverted for both gradients
+    in ``backward``.
     """
 
     @staticmethod
     def forward(ctx, inp, indices, values, accumulate):
-        from .index_put import _index_put_impl_
+        from .index_put import _index_put_func, _prepare_index_put
 
-        _index_put_impl_(inp, indices, values, accumulate)
+        inp_view, tensors, values_k, unique_writer, perm_order, values_inv_perm = (
+            _prepare_index_put(inp, indices, values)
+        )
+        _index_put_func(inp_view, tensors, values_k, accumulate, unique_writer)
         ctx.accumulate = accumulate
-        ctx.tensor_indices = [
-            i for i in indices if i is not None and torch.is_tensor(i)
-        ]
+        ctx.tensor_indices = tensors
+        ctx.perm_order = perm_order
+        ctx.values_inv_perm = values_inv_perm
+        ctx.values_shape = tuple(values.shape)
         return inp
 
     @staticmethod
     def backward(ctx, grad_output):
         grad_self = grad_values = None
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
-            grad_self, grad_values = index_put_impl_backward_(
-                grad_output, None, ctx.tensor_indices, None, ctx.accumulate
+            perm_order = ctx.perm_order
+            if perm_order is not None:
+                grad_view = grad_output.permute(perm_order).contiguous()
+            else:
+                grad_view = grad_output.contiguous()
+            grad_self_view, grad_values = index_put_impl_backward_(
+                grad_view, None, ctx.tensor_indices, None, ctx.accumulate
             )
+            if perm_order is not None:
+                inverse = [0] * len(perm_order)
+                for i, position in enumerate(perm_order):
+                    inverse[position] = i
+                grad_self = grad_self_view.permute(inverse)
+            else:
+                grad_self = grad_self_view
+            if ctx.values_inv_perm is not None:
+                grad_values = grad_values.permute(ctx.values_inv_perm)
+            grad_values = _sum_to_shape(grad_values, ctx.values_shape)
         if not ctx.needs_input_grad[2]:
             grad_values = None
         return grad_self, None, grad_values, None

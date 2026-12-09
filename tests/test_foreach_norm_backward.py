@@ -57,7 +57,11 @@ def _test_data(shape, dtype, scale):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_norm_backward_ords(dtype, ord_):
     """The derivative formula of ``_foreach_norm.Scalar`` for every branch."""
-    if flag_gems.vendor_name == "enflame" and ord_ not in (2.0, 3.0):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and ord_ not in (2.0, 3.0)
+        and not utils.TO_CPU
+    ):
         pytest.skip(
             "enflame aten _foreach_norm.Scalar backward yields wrong gradients "
             "for these orders; the FlagGems kernel matches the CPU reference"
@@ -121,7 +125,7 @@ def test_foreach_norm_backward_zero_tensor(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_norm_backward_inf_tie(dtype):
     """Two elements share the max magnitude: each receives grad / 2 * sgn."""
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
             "enflame aten _foreach_norm.Scalar backward is wrong for ord=+-inf; "
             "the FlagGems kernel matches the CPU reference"
@@ -146,7 +150,7 @@ def test_foreach_norm_backward_inf_tie_large(dtype, ord_):
     ``grad / (total ties)``.  The two tied elements below sit in tile 1 and
     tile 3 (BLOCK = 1024), so a per-tile bug yields grad instead of grad / 2.
     """
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
             "enflame aten _foreach_norm.Scalar backward is wrong for ord=+-inf; "
             "the FlagGems kernel matches the CPU reference"

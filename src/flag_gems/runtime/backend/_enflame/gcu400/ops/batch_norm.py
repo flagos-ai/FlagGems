@@ -359,8 +359,8 @@ _BN_PARALLEL_BLOCK_N = 4096
 @triton.jit
 def batch_norm_parallel_stats_kernel(
     input_pointer,
-    part_sum_pointer,
-    part_sumsq_pointer,
+    part_mean_pointer,
+    part_m2_pointer,
     batch_dim,
     spatial_dim,
     input_batch_stride,
@@ -374,8 +374,16 @@ def batch_norm_parallel_stats_kernel(
     split_id = pid % NUM_SPLITS
     row_base = input_pointer + feat_pid * input_feat_stride
 
+    rows = tl.where(
+        split_id < batch_dim,
+        (batch_dim - split_id + NUM_SPLITS - 1) // NUM_SPLITS,
+        0,
+    )
+    count = rows * spatial_dim
+    denom = tl.where(count > 0, count.to(tl.float32), 1.0)
+
+    # First pass: per-split mean.
     acc_sum = tl.zeros((BLOCK_N,), dtype=tl.float32)
-    acc_sq = tl.zeros((BLOCK_N,), dtype=tl.float32)
     for i in range(0, tl.cdiv(batch_dim, NUM_SPLITS)):
         batch_id = split_id + i * NUM_SPLITS
         row_ptr = row_base + batch_id * input_batch_stride
@@ -386,10 +394,26 @@ def batch_norm_parallel_stats_kernel(
                 row_ptr + offsets * input_spatial_stride, mask=mask, other=0.0
             ).to(tl.float32)
             acc_sum += x
-            acc_sq += x * x
+    split_mean = tl.sum(acc_sum) / denom
 
-    tl.store(part_sum_pointer + feat_pid * NUM_SPLITS + split_id, tl.sum(acc_sum))
-    tl.store(part_sumsq_pointer + feat_pid * NUM_SPLITS + split_id, tl.sum(acc_sq))
+    # Second pass: per-split sum of squared deviations from the split mean.
+    # Centering before squaring avoids the catastrophic cancellation of the
+    # E[x^2] - mean^2 form when the values have a large common offset.
+    acc_var = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for i in range(0, tl.cdiv(batch_dim, NUM_SPLITS)):
+        batch_id = split_id + i * NUM_SPLITS
+        row_ptr = row_base + batch_id * input_batch_stride
+        for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
+            offsets = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
+            mask = (offsets < spatial_dim) & (batch_id < batch_dim)
+            x = tl.load(
+                row_ptr + offsets * input_spatial_stride, mask=mask, other=0.0
+            ).to(tl.float32)
+            diff = tl.where(mask, x - split_mean, 0.0)
+            acc_var += diff * diff
+
+    tl.store(part_mean_pointer + feat_pid * NUM_SPLITS + split_id, split_mean)
+    tl.store(part_m2_pointer + feat_pid * NUM_SPLITS + split_id, tl.sum(acc_var))
 
 
 @libentry()
@@ -403,8 +427,8 @@ def batch_norm_parallel_norm_kernel(
     output_pointer,
     running_mean_pointer,
     running_var_pointer,
-    part_sum_pointer,
-    part_sumsq_pointer,
+    part_mean_pointer,
+    part_m2_pointer,
     batch_dim,
     spatial_dim,
     input_batch_stride,
@@ -425,20 +449,28 @@ def batch_norm_parallel_norm_kernel(
 
     split_offsets = tl.arange(0, SPLIT_POW2)
     split_mask = split_offsets < NUM_SPLITS
-    part_sum = tl.load(
-        part_sum_pointer + feat_pid * NUM_SPLITS + split_offsets,
+    part_mean = tl.load(
+        part_mean_pointer + feat_pid * NUM_SPLITS + split_offsets,
         mask=split_mask,
         other=0.0,
     )
-    part_sumsq = tl.load(
-        part_sumsq_pointer + feat_pid * NUM_SPLITS + split_offsets,
+    part_m2 = tl.load(
+        part_m2_pointer + feat_pid * NUM_SPLITS + split_offsets,
         mask=split_mask,
         other=0.0,
     )
+    rows = tl.where(
+        split_mask & (split_offsets < batch_dim),
+        (batch_dim - split_offsets + NUM_SPLITS - 1) // NUM_SPLITS,
+        0,
+    )
+    split_count = (rows * spatial_dim).to(tl.float32)
     count = batch_dim * spatial_dim
-    mean = tl.sum(part_sum) / count
-    var = tl.sum(part_sumsq) / count - mean * mean
-    var = tl.maximum(var, 0.0)
+    total = tl.sum(split_count)
+    mean = tl.sum(part_mean * split_count) / total
+    delta = part_mean - mean
+    m2 = tl.sum(part_m2) + tl.sum(split_count * delta * delta)
+    var = tl.maximum(m2 / total, 0.0)
     inv_std = rsqrt(var + eps)
 
     if split_id == 0:
@@ -507,14 +539,14 @@ def batch_norm_parallel_forward(
     split_pow2 = triton.next_power_of_2(num_splits)
     block_n = max(2, min(_BN_PARALLEL_BLOCK_N, triton.next_power_of_2(spatial_dim)))
     device = input_3d.device
-    part_sum = torch.empty(feat_dim * num_splits, dtype=torch.float32, device=device)
-    part_sumsq = torch.empty(feat_dim * num_splits, dtype=torch.float32, device=device)
+    part_mean = torch.empty(feat_dim * num_splits, dtype=torch.float32, device=device)
+    part_m2 = torch.empty(feat_dim * num_splits, dtype=torch.float32, device=device)
     grid = (feat_dim * num_splits,)
     with torch_device_fn.device(device):
         batch_norm_parallel_stats_kernel[grid](
             input_3d,
-            part_sum,
-            part_sumsq,
+            part_mean,
+            part_m2,
             batch_dim,
             spatial_dim,
             *input_3d.stride(),
@@ -531,8 +563,8 @@ def batch_norm_parallel_forward(
             output,
             running_mean,
             running_var,
-            part_sum,
-            part_sumsq,
+            part_mean,
+            part_m2,
             batch_dim,
             spatial_dim,
             *input_3d.stride(),

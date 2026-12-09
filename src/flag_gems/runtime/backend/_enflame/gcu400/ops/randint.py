@@ -48,6 +48,15 @@ _RANDINT_BYTE8_VALUE_LIMIT = 1 << 8
 _RANDINT_BYTE8_MIN_WORK = 1 << 23
 
 
+def _byte8_is_unbiased(high):
+    """``value * high >> 8`` maps the 256 byte values evenly onto ``[0, high)``
+    only when ``high`` divides 256; otherwise some buckets receive more byte
+    values than others and the result is measurably biased (e.g. high=100 gives
+    a 3:2 bucket ratio).  Restrict the byte8 path to the exact-divisor cases.
+    """
+    return _RANDINT_BYTE8_VALUE_LIMIT % high == 0
+
+
 @libentry()
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N", "high"])
 def randint_kernel(
@@ -442,6 +451,7 @@ def randint(
         and not _is_pack4
         and dtype.itemsize != 1
         and high < _RANDINT_BYTE8_VALUE_LIMIT
+        and _byte8_is_unbiased(high)
         and N >= _RANDINT_BYTE8_MIN_WORK
     )
     if _is_pack4:
@@ -459,6 +469,7 @@ def randint(
         byte8 = (
             itemsize != 1
             and high < _RANDINT_BYTE8_VALUE_LIMIT
+            and _byte8_is_unbiased(high)
             and N >= _RANDINT_BYTE8_MIN_WORK
         )
         if itemsize == 2 and N % 2 == 0 and dtype in (torch.int16, torch.uint16):

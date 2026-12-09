@@ -36,7 +36,11 @@ def make_gcd_tensor(shape, dtype, values):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
 def test_gcd(shape, dtype):
-    if flag_gems.vendor_name == "enflame" and torch.Size(shape).numel() >= 5:
+    if (
+        flag_gems.vendor_name == "enflame"
+        and torch.Size(shape).numel() >= 5
+        and not utils.TO_CPU
+    ):
         pytest.skip(
             "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
             "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
@@ -57,7 +61,11 @@ def test_gcd(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
 def test_gcd_out(shape, dtype):
-    if flag_gems.vendor_name == "enflame" and torch.Size(shape).numel() >= 5:
+    if (
+        flag_gems.vendor_name == "enflame"
+        and torch.Size(shape).numel() >= 5
+        and not utils.TO_CPU
+    ):
         pytest.skip(
             "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
             "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
@@ -80,7 +88,7 @@ def test_gcd_out(shape, dtype):
 @pytest.mark.gcd
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
 def test_gcd_special_values(dtype):
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
             "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
             "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
@@ -122,7 +130,7 @@ def test_gcd_empty(dtype):
 @pytest.mark.gcd
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
 def test_gcd_noncontiguous_broadcast(dtype):
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
             "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
             "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"

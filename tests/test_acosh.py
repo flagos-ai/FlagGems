@@ -170,7 +170,7 @@ def test_acosh(shape, dtype, value_range):
 @pytest.mark.parametrize("value_range", ACOSH_VALUE_RANGES)
 def test_acosh_int_promote(shape, dtype, value_range):
     # Integer inputs are promoted to float32 by acosh, exactly as ATen does.
-    if flag_gems.vendor_name == "enflame" and dtype == torch.int64:
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
         pytest.skip(
             "enflame device aten torch.acosh on int64 aborts under "
             "TORCH_GCU_ENABLE_INT64_AND_UINT64=1; the FlagGems kernel result is "
