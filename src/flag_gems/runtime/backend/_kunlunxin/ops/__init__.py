@@ -230,6 +230,10 @@ from ._sparse_sparse_matmul import (  # noqa: F401
     _sparse_sparse_matmul,
     _sparse_sparse_matmul_out,
 )
+from ._sparse_sum_backward import (  # noqa: F401
+    _sparse_sum_backward,
+    _sparse_sum_backward_out,
+)
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
     _thnn_differentiable_gru_cell_backward,
 )
@@ -666,6 +670,7 @@ from .index_put_impl import _index_put_impl_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
+from .int_repr import int_repr
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
@@ -1425,6 +1430,8 @@ __all__ = [
     "_sparse_semi_structured_linear",
     "_sparse_sparse_matmul",
     "_sparse_sparse_matmul_out",
+    "_sparse_sum_backward",
+    "_sparse_sum_backward_out",
     "_thnn_fused_gru_cell",
     "_thnn_fused_gru_cell_out",
     "_thnn_fused_lstm_cell",
@@ -1820,6 +1827,7 @@ __all__ = [
     "index_select",
     "index_select_backward",
     "inplace_fused_experts",
+    "int_repr",
     "inverse",
     "ior_scalar",
     "ior_tensor",

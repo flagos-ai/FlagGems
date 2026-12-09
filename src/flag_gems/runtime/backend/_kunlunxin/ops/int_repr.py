@@ -1,0 +1,273 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Kunlunxin specialization of ``aten::int_repr`` / ``aten::int_repr.out``.
+
+The generic implementation copies the quantized storage bit-exactly with a flat
+kernel for dense spans and a rank-decomposing strided kernel otherwise.  On
+Kunlunxin the strided kernel lowers the per-lane address into a vector gather,
+and the XPU backend's VGather only accepts I16/FP16/BF16/I32/FP32: for a
+1-byte quantized dtype (``quint8`` / ``qint8``) with a non-dense layout whose
+innermost stride is a small constant (``inp[..., ::2]``) the compile crashes
+with "Only support I16/FP16/BF16/I32/FP32 in VGather!"
+(``LoadStoreOpToLLVM.cpp:2056`` UNREACHABLE).
+
+For the interleaved stride-2 layout this override copies through contiguous
+int32 words instead: each target element sits at byte ``2k`` of the storage,
+which is byte 0 or byte 2 of int32 word ``k // 2``, so a flat 4-byte load plus
+two byte extracts reproduces the codes with no discrete 1-byte load at all.
+The generic strided kernel stays in use for every other 1-byte non-dense
+layout (e.g. an ``expand``ed broadcast view, whose stride-0 reads compile
+fine), and all dense layouts / other dtypes keep the generic path unchanged.
+"""
+
+import logging
+
+import torch
+import triton
+import triton.language as tl
+
+from flag_gems.ops.int_repr import (
+    _ALIGN_BYTES,
+    _BLOCK,
+    _HEAD_BLOCK,
+    _MAX_RANK,
+    _Q_TO_INT,
+    _SPLIT_MIN_ELEMS,
+    _int_repr_flat_kernel,
+    _int_repr_strided_kernel,
+    _int_view,
+    _is_storage_dense,
+    _linear_alias,
+    _padded,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["int_repr"]
+
+# Flat-copy launch config.  On this target a wide masked tile with more warps
+# roughly halves the copy time vs the generic BLOCK=4096 (measured 0.22ms ->
+# 0.06ms for a 2**24-element quint8 copy), which matters because the flat path
+# is the one every contiguous quantized tensor takes.
+_FLAT_BLOCK = 65536
+_FLAT_WARPS = 16
+
+
+@triton.jit
+def _int_repr_i32_copy_kernel(w_in_ptr, w_out_ptr, nwords, BLOCK: tl.constexpr):
+    """Flat 4-byte word copy for contiguous 1-byte storage (one load/store per
+    4 elements instead of per element; measured at native-copy parity)."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < nwords
+    v = tl.load(w_in_ptr + offs, mask=mask)
+    tl.store(w_out_ptr + offs, v, mask=mask)
+
+
+@triton.jit
+def _int_repr_stride2_words_kernel(w_ptr, out16_ptr, nwords, BLOCK: tl.constexpr):
+    """Interleaved stride-2 1-byte view -> dense bytes.
+
+    Each target element sits at byte ``2k`` of the storage, i.e. bytes 0 and 2
+    of int32 word ``k // 2``.  Packing the two bytes into one int16 (``[b0, b2]``)
+    and storing it contiguously avoids both the unsupported 1-byte gather and
+    the two scalar byte stores of the naive word variant (measured ~0.09 ms vs
+    ~26 ms for a 2**23-element copy)."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < nwords
+    w = tl.load(w_ptr + offs, mask=mask)
+    packed = ((w & 0xFF) | ((w >> 16) << 8)).to(tl.int16)
+    tl.store(out16_ptr + offs, packed, mask=mask)
+
+
+def _is_stride2_interleaved(shape, strides):
+    """True for ``base[..., ::2]``-style views of a contiguous storage.
+
+    The last dimension strides by 2 bytes, every other dimension walks a dense
+    span of ``2 * inner`` bytes, and the byte offset is 4-aligned so the words
+    line up with the extracted bytes.
+    """
+    if not shape or strides[-1] != 2:
+        return False
+    inner = shape[-1]
+    if inner % 2:
+        return False
+    expect = 2 * inner
+    for n, s in sorted(zip(shape[:-1], strides[:-1]), key=lambda p: p[1]):
+        if n <= 1:
+            continue
+        if s != expect:
+            return False
+        expect *= n
+    return True
+
+
+def int_repr(self, out=None):
+    """Return the raw integer codes of the affine-quantized tensor ``self``.
+
+    Implements both ``aten::int_repr(Tensor self) -> Tensor`` and
+    ``aten::int_repr.out(Tensor self, *, Tensor(a!) out) -> Tensor(a!)``.
+    """
+    logger.debug("GEMS_KUNLUNXIN INT_REPR")
+    if not isinstance(self, torch.Tensor):
+        raise TypeError(
+            "int_repr(): argument 'self' must be a Tensor, not "
+            f"{type(self).__name__}"
+        )
+    if not self.is_quantized:
+        raise RuntimeError(
+            f"int_repr(): expected a quantized tensor, got dtype {self.dtype}"
+        )
+    out_dtype = _Q_TO_INT.get(self.dtype)
+    if out_dtype is None:
+        raise RuntimeError(f"int_repr(): unsupported quantized dtype {self.dtype}")
+
+    shape = self.shape
+    numel = self.numel()
+    stride = self.stride()
+    dense = _is_storage_dense(numel, shape, stride)
+    in_view = _int_view(self, out_dtype)
+
+    # XPU VGather has no 1-byte support: a discrete i8/u8 load crashes the
+    # compiler.  The interleaved stride-2 view is copied through contiguous
+    # int32 words instead (one load + two byte extracts per word).
+    if (
+        in_view.element_size() == 1
+        and not dense
+        and not in_view.is_contiguous()
+        and _is_stride2_interleaved(shape, stride)
+        and (self.storage_offset() % 4) == 0
+        and 2 * numel <= self.untyped_storage().size() - self.storage_offset()
+        and (out is None or out.is_contiguous())
+    ):
+        if out is None:
+            out = torch.empty(shape, dtype=out_dtype, device=self.device)
+        else:
+            if not isinstance(out, torch.Tensor) or out.dtype != out_dtype:
+                raise RuntimeError(
+                    "int_repr(): expected out tensor to have dtype "
+                    f"{out_dtype}, but got "
+                    f"{getattr(out, 'dtype', type(out).__name__)} instead"
+                )
+            if out.shape != shape:
+                out.resize_(shape)
+        if numel:
+            nwords = numel // 2
+            storage = self.untyped_storage()
+            w32 = torch.empty(0, dtype=torch.int32, device=self.device)
+            w32.set_(
+                storage,
+                self.storage_offset() // 4,
+                (nwords,),
+                (1,),
+            )
+            # The result is packed two bytes per int16, written contiguously.
+            out16 = torch.empty(0, dtype=torch.int16, device=self.device)
+            out16.set_(out.untyped_storage(), 0, (nwords,), (1,))
+            _int_repr_stride2_words_kernel[(triton.cdiv(nwords, _FLAT_BLOCK),)](
+                w32, out16, nwords, BLOCK=_FLAT_BLOCK, num_warps=_FLAT_WARPS
+            )
+        return out
+
+    if out is None:
+        if dense:
+            # Same strides as the input: element offsets from each data_ptr()
+            # are then the same linear span, so the copy is one flat pass.
+            out = torch.empty_strided(
+                shape, stride, dtype=out_dtype, device=self.device
+            )
+        else:
+            out = torch.empty(shape, dtype=out_dtype, device=self.device)
+    else:
+        if not isinstance(out, torch.Tensor) or out.dtype != out_dtype:
+            raise RuntimeError(
+                "int_repr(): expected out tensor to have dtype "
+                f"{out_dtype}, but got "
+                f"{getattr(out, 'dtype', type(out).__name__)} instead"
+            )
+        if out.shape != shape:
+            out.resize_(shape)
+
+    if numel == 0:
+        # Never launch a zero grid: one fully masked program is legal and the
+        # empty result is already correct.
+        _int_repr_flat_kernel[(1,)](in_view, out, 0, BLOCK=_FLAT_BLOCK)
+        return out
+
+    if stride == out.stride():
+        # 1-byte contiguous copies move four elements per int32 word (one
+        # load/store instead of four); measured at native-copy parity.
+        if (
+            in_view.element_size() == 1
+            and numel % 4 == 0
+            and in_view.storage_offset() % 4 == 0
+            and out.storage_offset() % 4 == 0
+        ):
+            nwords = numel // 4
+            win = torch.empty(0, dtype=torch.int32, device=self.device)
+            win.set_(
+                in_view.untyped_storage(),
+                in_view.storage_offset() // 4,
+                (nwords,),
+                (1,),
+            )
+            wout = torch.empty(0, dtype=torch.int32, device=self.device)
+            wout.set_(out.untyped_storage(), out.storage_offset() // 4, (nwords,), (1,))
+            _int_repr_i32_copy_kernel[(triton.cdiv(nwords, _FLAT_BLOCK),)](
+                win, wout, nwords, BLOCK=_FLAT_BLOCK, num_warps=_FLAT_WARPS
+            )
+            return out
+        # The kernel copies from in_view; base the split decision on its
+        # offset (for a fresh alias this equals self's, otherwise it is 0).
+        base = in_view.storage_offset()
+        misalign = (base * out.element_size()) % _ALIGN_BYTES
+        if misalign == 0 or numel < _SPLIT_MIN_ELEMS:
+            _int_repr_flat_kernel[(triton.cdiv(numel, _FLAT_BLOCK),)](
+                in_view, out, numel, BLOCK=_FLAT_BLOCK, num_warps=_FLAT_WARPS
+            )
+        else:
+            itemsize = out.element_size()
+            head = min(numel, (_ALIGN_BYTES - misalign) // itemsize)
+            rest = numel - head
+            bulk = rest - rest % _BLOCK
+            if head:
+                _int_repr_flat_kernel[(1,)](in_view, out, head, BLOCK=_HEAD_BLOCK)
+            if bulk:
+                # Shifted aliases keep the bulk base 16-byte aligned while the
+                # kernel address expression remains base + arange.
+                _int_repr_flat_kernel[(bulk // _FLAT_BLOCK,)](
+                    _linear_alias(in_view, out_dtype, head),
+                    _linear_alias(out, out_dtype, head),
+                    bulk,
+                    BLOCK=_FLAT_BLOCK,
+                    num_warps=_FLAT_WARPS,
+                )
+            if rest - bulk:
+                _int_repr_flat_kernel[(1,)](
+                    _linear_alias(in_view, out_dtype, head + bulk),
+                    _linear_alias(out, out_dtype, head + bulk),
+                    rest - bulk,
+                    BLOCK=_FLAT_BLOCK,
+                    num_warps=_FLAT_WARPS,
+                )
+        return out
+
+    sizes = _padded(_MAX_RANK, shape, 1)
+    istrides = _padded(_MAX_RANK, stride, 0)
+    ostrides = _padded(_MAX_RANK, out.stride(), 0)
+    grid = (triton.cdiv(numel, _BLOCK),)
+    _int_repr_strided_kernel[grid](
+        in_view, out, numel, *sizes, *istrides, *ostrides, BLOCK=_BLOCK
+    )
+    return out
