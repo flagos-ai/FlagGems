@@ -455,9 +455,11 @@ def _fold_column_layout(gate_size, rows):
         block_col = 1
         while block_col < gate_size and block_col < 1024:
             block_col *= 2
-        return block_col, triton.cdiv(gate_size, block_col), (
-            gate_size % block_col
-        ) != 0
+        return (
+            block_col,
+            triton.cdiv(gate_size, block_col),
+            (gate_size % block_col) != 0,
+        )
     divisor = gate_size & (-gate_size)
     cap = 512 if gate_size > 2048 else 1024
     if divisor >= 128:
