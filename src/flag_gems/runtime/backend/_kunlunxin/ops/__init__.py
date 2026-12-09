@@ -467,6 +467,7 @@ from .diagflat import diagflat
 from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
+from .diagonal_scatter_backward import diagonal_scatter_backward
 from .diff import diff
 from .digamma import digamma
 from .digamma_ import digamma_
@@ -1607,6 +1608,7 @@ __all__ = [
     "diagonal_backward",
     "diagonal_copy",
     "diagonal_scatter",
+    "diagonal_scatter_backward",
     "diff",
     "digamma",
     "digamma_",
