@@ -24,6 +24,26 @@ from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 
 
+def _device_cast_supported(dtype, source_dtype):
+    try:
+        torch.zeros(1, dtype=source_dtype, device=flag_gems.device).to(dtype)
+        return True
+    except Exception:
+        return False
+
+
+def _device_sparse_to_dense_supported():
+    indices = torch.tensor([[0]], device=flag_gems.device)
+    values = torch.ones(1, device=flag_gems.device)
+    try:
+        return (
+            torch.sparse_coo_tensor(indices, values, (1,)).to_dense().sum().item()
+            == 1.0
+        )
+    except Exception:
+        return False
+
+
 def _components(nnz=37, sparse_dim=2, dense_shape=(), dtype=torch.float32):
     indices = torch.randint(0, 13, (sparse_dim, nnz), device=flag_gems.device)
     values = torch.randn((nnz, *dense_shape), dtype=dtype, device=flag_gems.device)
@@ -80,6 +100,15 @@ def test_sparse_coo_tensor_infer_size(nnz, sparse_dim, dense_shape, dtype):
 )
 @pytest.mark.parametrize("explicit", [False, True])
 def test_sparse_coo_tensor_conversion_and_strides(index_dtype, dtype, explicit):
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and index_dtype == torch.complex64
+        and not (
+            _device_cast_supported(torch.complex64, torch.int64)
+            and _device_cast_supported(torch.int64, torch.complex64)
+        )
+    ):
+        pytest.skip("device cast between int64 and complex64 is not implemented")
     indices, values = _components(74, 2, (3,))
     indices = indices.to(index_dtype)[:, ::2]
     values = values[::2, ::2]
@@ -229,7 +258,10 @@ def test_sparse_coo_tensor_autograd(dtype):
     indices, values = _components()
     values.requires_grad_()
     result = flag_gems.sparse_coo_tensor(indices, values, dtype=dtype)
-    result.to_dense().sum().backward()
+    if flag_gems.vendor_name == "kunlunxin" and not _device_sparse_to_dense_supported():
+        result.sum().backward()
+    else:
+        result.to_dense().sum().backward()
     torch.testing.assert_close(values.grad, torch.ones_like(values))
 
 
