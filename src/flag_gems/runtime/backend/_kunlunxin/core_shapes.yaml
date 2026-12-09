@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+bmm_backward:
+  # Same (B, M, K, N) cases as benchmark/core_shapes.yaml. The platform file
+  # replaces the generic file, so this entry must be repeated here; without it
+  # the benchmark falls back to 2-D DEFAULT_SHAPES and cannot unpack (B, M, K, N).
+  shapes:
+    - [2, 16, 32, 24]
+    - [4, 64, 64, 64]
+    - [4, 128, 256, 128]
+    - [8, 256, 256, 256]
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
