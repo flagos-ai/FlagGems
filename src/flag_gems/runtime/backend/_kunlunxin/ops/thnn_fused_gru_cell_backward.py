@@ -439,19 +439,29 @@ def _column_blocks(gate_size):
 _FOLD_FANIN = 32
 
 
-def _fold_column_layout(gate_size):
+def _fold_column_layout(gate_size, rows):
     """Column block, block count and mask need for the bias fold.
 
-    Prefer the largest power-of-two that divides ``gate_size`` (capped at
-    1024) so the row is tiled exactly and the kernels load without a mask;
-    only wide tiles pay off, so narrow divisors fall back to the widest
-    covering block with a tail mask.
+    A short batch is best served by one wide block per gradient: many narrow
+    column tiles fragment into small transfers that cost more than they save,
+    so the whole gate row is covered by a single (masked when needed) block.
+    A long batch instead splits the row so that several programs keep the
+    device busy, preferring the widest power-of-two divisor (capped by the
+    gate width) so the row is tiled exactly and the loads need no mask.
     """
     if gate_size <= 0:
         return 1, 1, False
+    if rows <= 16:
+        block_col = 1
+        while block_col < gate_size and block_col < 1024:
+            block_col *= 2
+        return block_col, triton.cdiv(gate_size, block_col), (
+            gate_size % block_col
+        ) != 0
     divisor = gate_size & (-gate_size)
+    cap = 512 if gate_size > 2048 else 1024
     if divisor >= 128:
-        block_col = min(divisor, 1024)
+        block_col = min(divisor, cap)
         if block_col * (gate_size // block_col) == gate_size:
             return block_col, gate_size // block_col, False
     block_col = _column_blocks(gate_size)
@@ -481,9 +491,9 @@ def _bias_column_sums(
     released with it; no device buffer is kept across calls.
     """
     gate_size = grad_input_gates.shape[1]
-    block_col, column_blocks, need_mask = _fold_column_layout(gate_size)
-    device = grad_input_gates.device
     rows = grad_input_gates.shape[0]
+    block_col, column_blocks, need_mask = _fold_column_layout(gate_size, rows)
+    device = grad_input_gates.device
     simple = (
         grad_input_gates.stride(1) == 1
         and grad_hidden_gates.stride(1) == 1
