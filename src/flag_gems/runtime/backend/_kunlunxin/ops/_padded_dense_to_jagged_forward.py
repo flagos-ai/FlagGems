@@ -26,6 +26,67 @@ logger = logging.getLogger(__name__)
 _MAX_JAGGED_DIMS = 5
 _MAX_GRID = 65535
 _BLOCK = 4096
+# Single-level copy: one persistent program per few hundred KB keeps the
+# program count far below the per-program launch tax this backend pays (one
+# program per (sequence, chunk) measured ~1 us each), while a fat 16384-lane
+# tile is where a plain contiguous Triton copy reaches the memcpy ceiling.
+# The masked tail lanes cost no memory traffic, so a big tile stays optimal
+# even when a padded sequence is much shorter than the tile.
+_SINGLE_BLOCK = 16384
+_SINGLE_GRID_CAP = 32
+# INT32 offset tensors make this backend compile a markedly slower variant of
+# the copy loop (~40% on large shapes), while an INT64 offset pointer is fast.
+# Widening the offsets once (a 5 us pass) is far cheaper than the penalty.
+_WIDEN_MIN_OUTPUT = 500_000
+
+
+@triton.jit
+def _widen_offsets_kernel(source, destination, size, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < size
+    values = tl.load(source + offsets, mask=mask)
+    tl.store(destination + offsets, values.to(tl.int64), mask=mask)
+
+
+@triton.jit
+def _padded_dense_to_jagged_single_kernel(
+    dense,
+    offsets,
+    output,
+    batch,
+    CHUNKS: tl.constexpr,
+    MAX_ELEMS: tl.constexpr,
+    INNER: tl.constexpr,
+    BLOCK: tl.constexpr,
+    USE_INT64_INDEX: tl.constexpr,
+):
+    """Copy the first ``offsets[b+1] - offsets[b]`` rows of every dense row.
+
+    The grid is persistent: program ``pid`` walks the sequence ids with a
+    stride of ``num_programs``.  Each padding-free chunk of a sequence is a
+    contiguous run of lanes, so both the load and the store are dense.
+    """
+    pid = tl.program_id(0)
+    worker_count = tl.num_programs(0)
+    for raw_b in tl.range(pid, batch, worker_count):
+        start = tl.load(offsets + raw_b)
+        end = tl.load(offsets + raw_b + 1)
+        if USE_INT64_INDEX:
+            seq_index = raw_b.to(tl.int64)
+            start = start.to(tl.int64)
+            end = end.to(tl.int64)
+        else:
+            seq_index = raw_b.to(tl.int32)
+            start = start.to(tl.int32)
+            end = end.to(tl.int32)
+        sequence_elements = (end - start) * INNER
+        source_top = seq_index * MAX_ELEMS
+        output_top = start * INNER
+        for chunk in tl.range(0, CHUNKS):
+            local = chunk * BLOCK + tl.arange(0, BLOCK)
+            mask = local < sequence_elements
+            values = tl.load(dense + source_top + local, mask=mask)
+            tl.store(output + output_top + local, values, mask=mask)
 
 
 @triton.jit
@@ -302,25 +363,36 @@ def _padded_dense_to_jagged_kernel(
     tl.store(output + sequence_start * inner_size + local, values, mask=mask)
 
 
-def _packed_views(dense, output, inner_size):
+def _packed_views(dense, output, inner_size, extended=False):
     """Copy every bit, including NaN payloads and signed zeros.
 
     FP64 storage is reinterpreted as INT64 so no 64-bit float load is emitted,
-    and FP16 is widened so a single lane moves four adjacent elements.
+    and 16-bit values are widened so a single lane moves several adjacent
+    elements.  ``extended`` additionally packs BF16 and pairs of FP32 elements;
+    that is only used by the single-level copy, whose lane arithmetic is
+    expressed purely in packed units.  Wider lanes cut the number of executed
+    copy instructions, which is the limiting factor for those dtypes here.
     """
     kernel_dense = dense
     kernel_output = output
     kernel_inner_size = inner_size
+    pack16 = dense.dtype == torch.float16 or (
+        extended and dense.dtype == torch.bfloat16
+    )
     if dense.dtype == torch.float64:
         kernel_dense = dense.view(torch.int64)
         kernel_output = output.view(torch.int64)
-    elif dense.dtype == torch.float16 and inner_size % 4 == 0:
+    elif pack16 and inner_size % 4 == 0:
         kernel_dense = dense.view(torch.int64)
         kernel_output = output.view(torch.int64)
         kernel_inner_size = inner_size // 4
-    elif dense.dtype == torch.float16 and inner_size % 2 == 0:
+    elif pack16 and inner_size % 2 == 0:
         kernel_dense = dense.view(torch.int32)
         kernel_output = output.view(torch.int32)
+        kernel_inner_size = inner_size // 2
+    elif extended and dense.dtype == torch.float32 and inner_size % 2 == 0:
+        kernel_dense = dense.view(torch.int64)
+        kernel_output = output.view(torch.int64)
         kernel_inner_size = inner_size // 2
     return kernel_dense, kernel_output, kernel_inner_size
 
@@ -336,6 +408,43 @@ def _padded_dense_to_jagged_forward(dense, offsets, total_L=None):
     output = torch.empty((total_L, inner_size), dtype=dense.dtype, device=dense.device)
 
     if output.numel() == 0 or dense.size(0) == 0:
+        return output
+
+    if num_jagged_dims == 1:
+        kernel_dense, kernel_output, kernel_inner_size = _packed_views(
+            dense_contiguous, output, inner_size, extended=True
+        )
+        max_elems = max_lengths[0] * kernel_inner_size
+        if max_elems >= 4096:
+            block = min(_SINGLE_BLOCK, triton.next_power_of_2(max_elems))
+        else:
+            block = _SINGLE_BLOCK
+        chunks = triton.cdiv(max_elems, block)
+        use_int64_index = (
+            max(kernel_dense.numel(), kernel_output.numel()) >= 2**31
+        )
+        offsets_0 = offsets_contiguous[0]
+        grid = (min(dense.size(0), _SINGLE_GRID_CAP),)
+        with torch_device_fn.device(dense.device):
+            if offsets_0.dtype == torch.int32 and output.numel() >= _WIDEN_MIN_OUTPUT:
+                widened = torch.empty(
+                    offsets_0.numel(), dtype=torch.int64, device=offsets_0.device
+                )
+                _widen_offsets_kernel[(triton.cdiv(offsets_0.numel(), 1024),)](
+                    offsets_0, widened, offsets_0.numel(), BLOCK=1024, num_warps=4
+                )
+                offsets_0 = widened
+            _padded_dense_to_jagged_single_kernel[grid](
+                kernel_dense,
+                offsets_0,
+                kernel_output,
+                dense.size(0),
+                CHUNKS=chunks,
+                MAX_ELEMS=max_elems,
+                INNER=kernel_inner_size,
+                BLOCK=block,
+                USE_INT64_INDEX=use_int64_index,
+            )
         return output
 
     kernel_dense, kernel_output, kernel_inner_size = _packed_views(
