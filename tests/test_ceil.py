@@ -59,3 +59,33 @@ def test_ceil_out(shape, dtype):
     flag_gems.ceil_out(inp, out=out)
 
     utils.gems_assert_equal(out, ref_out)
+
+
+@pytest.mark.ceil
+@pytest.mark.ceil_
+@pytest.mark.ceil_out
+def test_ceil_metadata_only(monkeypatch):
+    from importlib import import_module
+
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    def forbid_device_launch(*args, **kwargs):
+        raise AssertionError("ceil with metadata-only tensors must not launch Triton")
+
+    monkeypatch.setattr(
+        import_module("flag_gems.ops.ceil"), "ceil_func", forbid_device_launch
+    )
+    inp = torch.randn((5, 3), dtype=torch.float32).t()
+    out = torch.empty_like(inp)
+    expected = torch.ceil(inp)
+    with FakeTensorMode() as mode:
+        fake_inp = mode.from_tensor(inp)
+        fake_out = mode.from_tensor(out)
+        result = flag_gems.ceil(fake_inp)
+        assert isinstance(result, FakeTensor)
+        assert result.shape == expected.shape
+        assert result.dtype == expected.dtype
+        assert result.stride() == expected.stride()
+        assert result.device == expected.device
+        assert flag_gems.ceil_out(fake_inp, out=fake_out) is fake_out
+        assert flag_gems.ceil_(fake_inp) is fake_inp
