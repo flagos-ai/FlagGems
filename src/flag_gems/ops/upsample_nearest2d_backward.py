@@ -40,6 +40,12 @@ _CEIL_BACKWARD = runtime_device.vendor_name in (
     "metax",
 )
 
+# The XPU MLIR unroll pass miscompiles the dynamic while-loop inverse used by
+# the floor path.  Kunlunxin corrects a fixed number of steps instead; the
+# inverse is evaluated in float32, so it is at most two integers away from the
+# first output index whose rounded product reaches the source coordinate.
+_BOUNDED_INVERSE = runtime_device.vendor_name == "kunlunxin"
+
 
 # Cache the installed CANN version once. Direct aclnn calls in 8.5.0 ignore
 # explicit scales; 9.0.0 honors them. This is independent of torch-npu version.
@@ -176,6 +182,7 @@ def _nearest2d_backward_bound(
     OUTPUT: tl.constexpr,
     SCALE: tl.constexpr,
     CEIL_BACKWARD: tl.constexpr,
+    BOUNDED_INVERSE: tl.constexpr,
 ):
     if CEIL_BACKWARD:
         bound = tl.minimum(tl.ceil(index.to(tl.float32) * SCALE), OUTPUT).to(
@@ -193,14 +200,34 @@ def _nearest2d_backward_bound(
         bound = tl.minimum(tl.ceil(tl.div_rn(index.to(tl.float32), SCALE)), OUTPUT).to(
             index.dtype
         )
-        left = (bound > 0) & ((bound - 1).to(tl.float32) * SCALE >= index)
-        while tl.max(left.to(tl.int32), 0) != 0:
-            bound -= left.to(index.dtype)
-            left = (bound > 0) & ((bound - 1).to(tl.float32) * SCALE >= index)
-        right = (bound < OUTPUT) & (bound.to(tl.float32) * SCALE < index)
-        while tl.max(right.to(tl.int32), 0) != 0:
-            bound += right.to(index.dtype)
-            right = (bound < OUTPUT) & (bound.to(tl.float32) * SCALE < index)
+        if BOUNDED_INVERSE:
+            for _ in tl.static_range(2):
+                left = (bound > 0) & (
+                    (bound - 1).to(tl.float32) * SCALE >= index.to(tl.float32)
+                )
+                bound -= left.to(index.dtype)
+            for _ in tl.static_range(2):
+                right = (bound < OUTPUT) & (
+                    bound.to(tl.float32) * SCALE < index.to(tl.float32)
+                )
+                bound += right.to(index.dtype)
+        else:
+            left = (bound > 0) & (
+                (bound - 1).to(tl.float32) * SCALE >= index.to(tl.float32)
+            )
+            while tl.max(left.to(tl.int32), 0) != 0:
+                bound -= left.to(index.dtype)
+                left = (bound > 0) & (
+                    (bound - 1).to(tl.float32) * SCALE >= index.to(tl.float32)
+                )
+            right = (bound < OUTPUT) & (
+                bound.to(tl.float32) * SCALE < index.to(tl.float32)
+            )
+            while tl.max(right.to(tl.int32), 0) != 0:
+                bound += right.to(index.dtype)
+                right = (bound < OUTPUT) & (
+                    bound.to(tl.float32) * SCALE < index.to(tl.float32)
+                )
         # Forward clamps every remaining output pixel to the last input pixel.
         bound = tl.where(index == INPUT, OUTPUT, bound)
     return bound
@@ -228,6 +255,7 @@ def _upsample_nearest2d_backward_kernel(
     SCALE_H: tl.constexpr,
     SCALE_W: tl.constexpr,
     CEIL_BACKWARD: tl.constexpr,
+    BOUNDED_INVERSE: tl.constexpr,
     CHANNELS_LAST: tl.constexpr,
     IDENTITY: tl.constexpr,
     INT64_INDEX: tl.constexpr,
@@ -250,16 +278,28 @@ def _upsample_nearest2d_backward_kernel(
         ih = index // IW % IH
         channel = index // (IW * IH) % C
         batch = index // (C * IW * IH)
+    if BOUNDED_INVERSE:
+        # Lanes past TOTAL still need an in-range address because the XPU
+        # backend ignores dense load predicates; their stores are masked.
+        batch = tl.minimum(batch, TOTAL // (C * IW * IH) - 1)
     output_offset = batch * GI_N + channel * GI_C + ih * GI_H + iw * GI_W
     input_base = batch * GO_N + channel * GO_C
     if IDENTITY:
         value = tl.load(GO + input_base + ih * GO_H + iw * GO_W, valid, other=0)
         tl.store(GI + output_offset, value, valid)
     else:
-        h0 = _nearest2d_backward_bound(ih, IH, OH, SCALE_H, CEIL_BACKWARD)
-        h1 = _nearest2d_backward_bound(ih + 1, IH, OH, SCALE_H, CEIL_BACKWARD)
-        w0 = _nearest2d_backward_bound(iw, IW, OW, SCALE_W, CEIL_BACKWARD)
-        w1 = _nearest2d_backward_bound(iw + 1, IW, OW, SCALE_W, CEIL_BACKWARD)
+        h0 = _nearest2d_backward_bound(
+            ih, IH, OH, SCALE_H, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
+        h1 = _nearest2d_backward_bound(
+            ih + 1, IH, OH, SCALE_H, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
+        w0 = _nearest2d_backward_bound(
+            iw, IW, OW, SCALE_W, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
+        w1 = _nearest2d_backward_bound(
+            iw + 1, IW, OW, SCALE_W, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
         if GI.dtype.element_ty == tl.float64:
             acc = tl.full((BLOCK,), 0, tl.float64)
         elif GI.dtype.element_ty == tl.uint8:
@@ -285,12 +325,22 @@ def _upsample_nearest2d_backward_kernel(
                 oy = h0 + dy
                 for dx in range(w_count):
                     ox = w0 + dx
-                    value = tl.load(
-                        GO + input_base + oy * GO_H + ox * GO_W,
-                        valid & (oy < h1) & (ox < w1),
-                        other=0,
-                    )
-                    acc += value.to(acc.dtype)
+                    if BOUNDED_INVERSE:
+                        inside = valid & (oy < h1) & (ox < w1)
+                        value = tl.load(
+                            GO
+                            + input_base
+                            + tl.minimum(oy, OH - 1) * GO_H
+                            + tl.minimum(ox, OW - 1) * GO_W
+                        )
+                        acc += tl.where(inside, value, 0).to(acc.dtype)
+                    else:
+                        value = tl.load(
+                            GO + input_base + oy * GO_H + ox * GO_W,
+                            valid & (oy < h1) & (ox < w1),
+                            other=0,
+                        )
+                        acc += value.to(acc.dtype)
         tl.store(GI + output_offset, acc, valid)
 
 
@@ -329,10 +379,10 @@ def _upsample_nearest2d_backward_scalar_kernel(
         if IDENTITY:
             value = tl.load(input_base + ih * GO_H + iw * GO_W)
         else:
-            h0 = _nearest2d_backward_bound(ih, IH, OH, SCALE_H, True)
-            h1 = _nearest2d_backward_bound(ih + 1, IH, OH, SCALE_H, True)
-            w0 = _nearest2d_backward_bound(iw, IW, OW, SCALE_W, True)
-            w1 = _nearest2d_backward_bound(iw + 1, IW, OW, SCALE_W, True)
+            h0 = _nearest2d_backward_bound(ih, IH, OH, SCALE_H, True, False)
+            h1 = _nearest2d_backward_bound(ih + 1, IH, OH, SCALE_H, True, False)
+            w0 = _nearest2d_backward_bound(iw, IW, OW, SCALE_W, True, False)
+            w1 = _nearest2d_backward_bound(iw + 1, IW, OW, SCALE_W, True, False)
             if GI.dtype.element_ty == tl.float64:
                 value = tl.full((), 0, tl.float64)
             elif GI.dtype.element_ty == tl.uint8:
@@ -661,6 +711,7 @@ def _upsample_nearest2d_backward(
             scale_h,
             scale_w,
             _CEIL_BACKWARD,
+            _BOUNDED_INVERSE,
             grad_input.stride(1) == 1,
             identity,
             int64_index,

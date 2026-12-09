@@ -467,7 +467,14 @@ def test_upsample_nearest2d_backward_grad_input_mismatch(mismatch):
         dtype=torch.float16 if mismatch == "dtype" else torch.float32,
         device="cpu" if mismatch == "device" else flag_gems.device,
     )
-    with pytest.raises(RuntimeError):
+    # The XPU aten wrapper validates the out dtype before dispatch, so the
+    # mismatch surfaces as ValueError; Gems itself raises RuntimeError below.
+    native_error = (
+        (RuntimeError, ValueError)
+        if flag_gems.vendor_name == "kunlunxin"
+        else RuntimeError
+    )
+    with pytest.raises(native_error):
         torch.ops.aten.upsample_nearest2d_backward.grad_input(
             grad_output, (4, 6), (1, 1, 2, 3), grad_input=output
         )
