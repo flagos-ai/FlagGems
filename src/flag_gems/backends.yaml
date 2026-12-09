@@ -117,6 +117,19 @@ backends:
       - attrs==25.3.0
       - psutil==7.0.0
 
+  ascend-flagos:
+    python: "3.11"
+    cmake_backend: NPU
+    flagtree: flagtree==0.7.1a1+ascend3.5
+    env_source:
+      - /usr/local/Ascend/cann/set_env.sh
+    deps:
+      - numpy==1.26.4
+      - torch==2.10.0+cpu
+      - decorator==5.2.1
+      - attrs==25.3.0
+      - psutil==7.0.0
+
   biren-br2xx:
     python: "3.10"
     triton: triton==3.4.0+br2xx

@@ -108,6 +108,12 @@ to `pip` otherwise. Override the installer explicitly with `--pip`:
 flaggems-setup nvidia-cuda128 --pip "pip"
 ```
 
+For CANN 9.0 deployments using [Torch-FL](https://github.com/flagos-ai/Torch-FL),
+use `flaggems-setup ascend-flagos` or install the `flag-gems[ascend-flagos]`
+extra. Install the matching Torch-FL CANN wheel and use a FlagTree wheel with
+the Torch-FL Ascend launcher policy. This profile selects CPU PyTorch and
+FlagTree, with Torch-FL providing the accelerator device module.
+
 `flaggems-setup` also installs a Triton-family compiler for you. By default it
 selects **FlagTree** when the backend provides one, and falls back to **Triton**
 otherwise — the same policy as `setup.sh`. Override the choice with the
