@@ -153,6 +153,13 @@ def test_alias_view_mutation_propagates(dtype):
     # alias is a view, not a copy: writes through it must reach the original
     # tensor (the _copy variant behaves the other way).
     inp = _make_input((4, 8), dtype)
+    # Pin two distinct source values: with random byte inputs the two sampled
+    # elements are equal ~1/256 of the time, which would make the mutation
+    # assertion below flaky.
+    if inp.numel() >= 2:
+        flat = inp.view(-1)
+        flat[0] = 0
+        flat[1] = 1
     res = flag_gems.alias(inp)
     snapshot = inp.clone()
     res.view(-1)[0] = res.view(-1)[1]

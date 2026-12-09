@@ -62,3 +62,15 @@ def test_arctan_byte_promote(shape, dtype):
 
     assert res_out.dtype == torch.float32
     utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.arctan_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arctan__integer_rejects(shape, dtype):
+    # ATen raises for in-place arctan on integer inputs (the float result
+    # cannot be cast back into the buffer); FlagGems mirrors that instead of
+    # silently truncating.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.arctan_(inp)
