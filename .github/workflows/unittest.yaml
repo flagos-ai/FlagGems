@@ -146,14 +146,14 @@ jobs:
     if: contains(needs.preprocess.outputs.labels, 'ops/cpp')
     uses: ./.github/workflows/cpp-op-test.yaml
 
-  python-op:
+  triton-test:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'tests')
-    uses: ./.github/workflows/python-op-test.yaml
+    uses: ./.github/workflows/triton-test.yaml
     with:
       run_tag: ${{ needs.preprocess.outputs.pr_id }}
       changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
-      concurrency_group: python-op-${{ needs.preprocess.outputs.pr_id }}
+      concurrency_group: triton-test-${{ needs.preprocess.outputs.pr_id }}
       kernel_check: true
 
   examples:
@@ -222,7 +222,7 @@ jobs:
     needs:
       - preprocess
       - cpp-op
-      - python-op
+      - triton-test
       - examples
       - backend-tests
       - alpha-ops
