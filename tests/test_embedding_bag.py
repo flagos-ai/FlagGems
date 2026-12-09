@@ -132,7 +132,7 @@ getattr(suite, name)(*args)
         capture_output=True,
         text=True,
         errors="replace",
-        timeout=180,
+        timeout=360 if ASCEND_ABI else 180,
     )
     output = result.stdout + result.stderr
     target = (
