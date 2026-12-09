@@ -905,6 +905,7 @@ from .replication_pad2d_backward import (
 from .replication_pad3d import replication_pad3d  # noqa: F401
 from .replication_pad3d_backward import replication_pad3d_backward  # noqa: F401
 from .resize import resize, resize_
+from .resize_as import resize_as  # noqa: F401
 from .resize_output import _resize_output, _resize_output_  # noqa: F401
 from .resolve_conj import resolve_conj
 from .resolve_neg import resolve_neg
@@ -2096,6 +2097,7 @@ __all__ = [
     "replication_pad2d_out",
     "resize",
     "resize_",
+    "resize_as",
     "resolve_conj",
     "resolve_neg",
     "rms_norm",
