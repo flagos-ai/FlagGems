@@ -508,4 +508,7 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
     return _linalg_cholesky_ex_forward(self, upper=upper, check_errors=check_errors)
 
 
-__all__ = ["linalg_cholesky_ex"]
+__all__ = [
+    "linalg_cholesky_ex",
+    "linalg_cholesky_ex_backward",
+]
