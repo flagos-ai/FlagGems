@@ -1,3 +1,4 @@
+import itertools
 import logging
 import math
 
@@ -538,6 +539,53 @@ def _ds_sqrt(ah, al):
 
 
 @libentry()
+@triton.jit(do_not_specialize=["B", "N", "R", "SPITCH", "RP", "PROW"])
+def _bidiag_load_kernel(SRC, DST, B, N, R, SPITCH, RP, PROW, BLOCK: tl.constexpr):
+    """Copy ``SRC`` (B, N/R, R) into row-major rows of ``DST`` (row stride RP).
+
+    Replaces ``tle_copy`` here: its TMA/DSA paths fault on this device for the
+    small block copies this pipeline issues.
+    """
+    pid = tl.program_id(0)
+    b = tl.program_id(1)
+    i = tl.minimum(pid * BLOCK + tl.arange(0, BLOCK), N - 1)
+    tl.store(
+        DST + b * PROW + (i // R) * RP + (i % R),
+        tl.load(SRC + b * SPITCH + i),
+    )
+
+
+@libentry()
+@triton.jit(do_not_specialize=["B", "N", "OFF", "RP", "PROW", "DS"])
+def _bidiag_diag_pair_kernel(
+    SH, SL, DH, DL, B, N, OFF, RP, PROW, DS, BLOCK: tl.constexpr
+):
+    """Copy the (OFF)-th diagonal of both W halves into DH/DL (B, DS)."""
+    pid = tl.program_id(0)
+    b = tl.program_id(1)
+    i = tl.minimum(pid * BLOCK + tl.arange(0, BLOCK), N - 1)
+    off = b * PROW + i * (RP + 1) + OFF
+    tl.store(DH + b * DS + i, tl.load(SH + off))
+    tl.store(DL + b * DS + i, tl.load(SL + off))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["B", "OFF", "STRIDE", "PITCH"])
+def _bidiag_col_pair_kernel(WH, WL, SH, SL, B, OFF, STRIDE, PITCH, BLOCK: tl.constexpr):
+    """Copy column ``OFF`` of both W halves into the (B, BLOCK) scratch.
+
+    ``tle_copy`` on this strided source (row stride = RP) goes through the DSA
+    row path, which faults for RP=128 on this device; a plain strided load is
+    safe and costs one launch for both halves.
+    """
+    b = tl.program_id(0)
+    r = tl.arange(0, BLOCK)
+    off = b * PITCH + r * STRIDE + OFF
+    tl.store(SH + b * BLOCK + r, tl.load(WH + off))
+    tl.store(SL + b * BLOCK + r, tl.load(WL + off))
+
+
+@libentry()
 @triton.jit(do_not_specialize=["B", "J"])
 def _bidiag_col_h_kernel(SC_H, SC_L, VH, VL, TH, TL, B, J):
     """Householder on column J: column has been copied to SC (B, 512).
@@ -863,7 +911,9 @@ def _svd_bidiag_sturm(Ab, B, M, N, mode):
         Wt = _native_contiguous(Ab.transpose(-2, -1))
     else:
         Wt = Ab
-    tle_copy(Wt, Wh[:, :K, :R])
+    _bidiag_load_kernel[(triton.cdiv(K * R, 256), B)](
+        Wt, Wh, B, K * R, R, K * R, RP, PROW, BLOCK=256, buffer_size_limit=2048
+    )
 
     sc_h = torch.empty((B, _BD_L), dtype=torch.float32, device=dev)
     sc_l = torch.empty_like(sc_h)
@@ -882,8 +932,9 @@ def _svd_bidiag_sturm(Ab, B, M, N, mode):
 
     with torch_device_fn.device(dev):
         for j in range(min(K, R - 1)):
-            tle_copy(Wh[:, :, j], sc_h)
-            tle_copy(Wl[:, :, j], sc_l)
+            _bidiag_col_pair_kernel[(B,)](
+                Wh, Wl, sc_h, sc_l, B, j, int(RP), int(PROW), BLOCK=int(_BD_L)
+            )
             _bidiag_col_h_kernel[(B,)](sc_h, sc_l, v_h, v_l, th, tl_, B, j)
             _bidiag_left_w_kernel[(B, int(RP // _BD_C))](
                 Wh, Wl, v_h, v_l, th, tl_, wh_b, wl_b, B, j, RP, PROW
@@ -903,12 +954,16 @@ def _svd_bidiag_sturm(Ab, B, M, N, mode):
         eh = torch.zeros_like(dh)
         el = torch.zeros_like(dh)
         nd = min(_BD_L, RP)
-        tle_copy(Wh.diagonal(0, 1, 2), dh[:, :nd])
-        tle_copy(Wl.diagonal(0, 1, 2), dl[:, :nd])
+        _bidiag_diag_pair_kernel[(triton.cdiv(nd, 256), B)](
+            Wh, Wl, dh, dl, B, nd, 0, RP, PROW, int(_BD_L), BLOCK=256,
+            buffer_size_limit=2048,
+        )
         ne = min(_BD_L, RP - 1)
         if ne > 0:
-            tle_copy(Wh.diagonal(1, 1, 2), eh[:, :ne])
-            tle_copy(Wl.diagonal(1, 1, 2), el[:, :ne])
+            _bidiag_diag_pair_kernel[(triton.cdiv(ne, 256), B)](
+                Wh, Wl, eh, el, B, ne, 1, RP, PROW, int(_BD_L), BLOCK=256,
+                buffer_size_limit=2048,
+            )
         td = torch.empty((B, _BD_L), dtype=torch.float32, device=dev)
         tdl = torch.empty_like(td)
         te = torch.empty_like(td)
@@ -926,8 +981,8 @@ def _svd_bidiag_sturm(Ab, B, M, N, mode):
 def _absmax_norm(Ab, B, M, N, is_min, along_rows):
     """|A| row/column sums followed by a max (or min) over the survivors.
 
-    ``along_rows=True``  -> ord = +/-inf (sum over N, then max/min over M)
-    ``along_rows=False`` -> ord = +/-1   (sum over M, then max/min over N)
+    Kept for the SVD ``k <= 1`` fallback only; the non-SVD ords use the fused
+    ``_norm_*`` kernels below.
     """
     if along_rows:
         base, R, C = Ab, B * M, N
@@ -937,6 +992,424 @@ def _absmax_norm(Ab, B, M, N, is_min, along_rows):
     sums = _row_reduce(base.reshape(R, C), R, C, _OP_SUMABS)
     inner = R // B
     return _row_reduce(sums.reshape(B, inner), B, inner, _OP_MIN if is_min else _OP_MAX)
+
+
+# ===========================================================================
+# Fused non-SVD path (ord = +/-1, +/-inf, fro).
+#
+# On this backend a Triton kernel costs ~5us to dispatch and programs with
+# scalar-only bodies are serialized (~12us each), so the old pad + two-stage
+# ``_row_reduce`` path (plus tle_copy padding, whose DSA row-copy faults on
+# small padded copies) was 5-20x slower than the native baseline.  These
+# kernels read the matrix in place with pointer clamping (no masks, no copies,
+# no padding) and use exactly one dispatch per batch when the per-matrix work
+# is small, two dispatches otherwise.  Programs are vectorized (>=64 lanes)
+# and capped at 32 so the dispatch/launch overhead stays bounded.
+# ===========================================================================
+
+# Host-side plain ints (used for dispatch) and the matching constexprs the
+# kernels compare against.  Mixing a tl.constexpr into host `if` conditions is
+# always truthy, so dispatch must use the plain ints.
+_NM_MAX_P = 0
+_NM_MIN_P = 1
+_MODE_COLMAX_P = 0
+_MODE_COLMIN_P = 1
+_MODE_ROWMAX_P = 2
+_MODE_ROWMIN_P = 3
+_MODE_FRO_P = 4
+_NM_MAX = tl.constexpr(_NM_MAX_P)
+_NM_MIN = tl.constexpr(_NM_MIN_P)
+_MODE_COLMAX = tl.constexpr(_MODE_COLMAX_P)
+_MODE_COLMIN = tl.constexpr(_MODE_COLMIN_P)
+_MODE_ROWMAX = tl.constexpr(_MODE_ROWMAX_P)
+_MODE_ROWMIN = tl.constexpr(_MODE_ROWMIN_P)
+_MODE_FRO = tl.constexpr(_MODE_FRO_P)
+_NM_BN = 128
+_NM_TARGET_PROGS = 32
+_NM_SIMPLE_WORK = 64
+
+
+@libentry()
+@triton.jit(do_not_specialize=["B", "M", "N", "SB", "SM", "SN", "PN"])
+def _norm_simple_kernel(
+    X,
+    OFF,
+    OUT,
+    B,
+    M,
+    N,
+    SB,
+    SM,
+    SN,
+    PN,
+    MODE: tl.constexpr,
+    HAS_OFF: tl.constexpr,
+    EXACT: tl.constexpr,
+    SN_ONE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Whole matrix norm for one batch in one program (small matrices)."""
+    b = tl.program_id(0)
+    if HAS_OFF:
+        base = X + tl.load(OFF + b)
+    else:
+        base = X + b * SB
+    cols0 = tl.arange(0, BLOCK_N)
+    if MODE == _MODE_COLMAX or MODE == _MODE_COLMIN:
+        if MODE == _MODE_COLMAX:
+            best = float("-inf")
+        else:
+            best = float("inf")
+        for nb in range(0, PN):
+            cols = nb * BLOCK_N + cols0
+            if EXACT and SN_ONE:
+                cc = cols
+            else:
+                cc = tl.minimum(cols, N - 1) * SN
+            acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+            for i in range(0, M):
+                acc += tl.abs(tl.load(base + i * SM + cc).to(tl.float32))
+            if EXACT:
+                if MODE == _MODE_COLMAX:
+                    best = tl.maximum(best, tl.max(acc, axis=0))
+                else:
+                    best = tl.minimum(best, tl.min(acc, axis=0))
+            elif MODE == _MODE_COLMAX:
+                acc = tl.where(cols < N, acc, float("-inf"))
+                best = tl.maximum(best, tl.max(acc, axis=0))
+            else:
+                acc = tl.where(cols < N, acc, float("inf"))
+                best = tl.minimum(best, tl.min(acc, axis=0))
+        tl.store(OUT + b, best.to(OUT.dtype.element_ty))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["B", "M", "N", "SB", "SM", "SN", "PN"])
+def _colsum_part_kernel(
+    X,
+    OFF,
+    P,
+    B,
+    M,
+    N,
+    SB,
+    SM,
+    SN,
+    PN,
+    OP: tl.constexpr,
+    HAS_OFF: tl.constexpr,
+    EXACT: tl.constexpr,
+    SN_ONE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Per-(batch, column-block) |column| sum extremum.
+
+    One program owns ``BLOCK_N`` columns and walks every row, so the whole
+    reduction lands in one scalar per block (a [BLOCK_N] vector store in this
+    shape trips the XPU tiler's uni_sram budget; the scalar-reduce form does
+    not).  The final kernel folds the ``PN`` block values of each batch.
+    """
+    t = tl.program_id(0)
+    b = t // PN
+    nb = t % PN
+    cols = nb * BLOCK_N + tl.arange(0, BLOCK_N)
+    if EXACT and SN_ONE:
+        cc = cols
+    else:
+        cc = tl.minimum(cols, N - 1) * SN
+    if HAS_OFF:
+        base = X + tl.load(OFF + b)
+    else:
+        base = X + b * SB
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for i in range(0, M):
+        acc += tl.abs(tl.load(base + i * SM + cc).to(tl.float32))
+    if EXACT:
+        if OP == _NM_MAX:
+            r = tl.max(acc, axis=0)
+        else:
+            r = tl.min(acc, axis=0)
+    elif OP == _NM_MAX:
+        acc = tl.where(cols < N, acc, float("-inf"))
+        r = tl.max(acc, axis=0)
+    else:
+        acc = tl.where(cols < N, acc, float("inf"))
+        r = tl.min(acc, axis=0)
+    tl.store(P + t, r)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["B", "PN"])
+def _colsum_final_kernel(P, OUT, B, PN, OP: tl.constexpr, BLOCK: tl.constexpr):
+    b = tl.program_id(0)
+    idx = tl.arange(0, BLOCK)
+    v = tl.load(P + b * PN + tl.minimum(idx, PN - 1))
+    if OP == _NM_MAX:
+        v = tl.where(idx < PN, v, float("-inf"))
+        r = tl.max(v, axis=0)
+    else:
+        v = tl.where(idx < PN, v, float("inf"))
+        r = tl.min(v, axis=0)
+    tl.store(OUT + b, r.to(OUT.dtype.element_ty))
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=["B", "M", "N", "SB", "SM", "SN", "MB", "NTASK"]
+)
+def _rowsum_part_kernel(
+    X,
+    OFF,
+    P,
+    B,
+    M,
+    N,
+    SB,
+    SM,
+    SN,
+    MB,
+    NTASK,
+    HAS_OFF: tl.constexpr,
+    FRO: tl.constexpr,
+    EXACT: tl.constexpr,
+    SN_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Per-(batch, row-block) partial row sums.
+
+    ``EXACT`` means both ``BLOCK_M`` divides ``M`` and ``BLOCK_N`` divides
+    ``N``, so no lane is clamped and every tile row is a contiguous vector load.
+    """
+    pid = tl.program_id(0)
+    gsz = tl.num_programs(0)
+    rows = tl.arange(0, BLOCK_M)
+    ar = tl.arange(0, BLOCK_N)
+    nblk = (N + BLOCK_N - 1) // BLOCK_N
+    for t in range(pid, NTASK, gsz):
+        b = t // MB
+        mb = t % MB
+        if HAS_OFF:
+            base = X + tl.load(OFF + b)
+        else:
+            base = X + b * SB
+        if EXACT:
+            rr = mb * BLOCK_M + rows
+        else:
+            rr = tl.minimum(mb * BLOCK_M + rows, M - 1)
+        bm = base + rr[:, None] * SM
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for nb in range(0, nblk):
+            c = nb * BLOCK_N + ar
+            if EXACT and SN_ONE:
+                v = tl.load(bm + c).to(tl.float32)
+            else:
+                cc = tl.minimum(c, N - 1) * SN
+                v = tl.load(bm + cc).to(tl.float32)
+                v = tl.where(c < N, v, 0.0)
+            if FRO:
+                acc += v * v
+            else:
+                acc += tl.abs(v)
+        s = tl.sum(acc, axis=1)
+        tl.store(P + t * BLOCK_M + rows, s)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["B", "K", "PS"])
+def _rowsum_final_kernel(
+    P,
+    OUT,
+    B,
+    K,
+    PS,
+    OP: tl.constexpr,
+    SUM: tl.constexpr,
+    SQRT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    b = tl.program_id(0)
+    ar = tl.arange(0, BLOCK)
+    n = (K + BLOCK - 1) // BLOCK
+    if SUM:
+        acc = 0.0
+    elif OP == _NM_MAX:
+        acc = float("-inf")
+    else:
+        acc = float("inf")
+    for c in range(0, n):
+        idx = c * BLOCK + ar
+        v = tl.load(P + b * PS + tl.minimum(idx, K - 1))
+        if SUM:
+            v = tl.where(idx < K, v, 0.0)
+            acc += tl.sum(v, axis=0)
+        elif OP == _NM_MAX:
+            v = tl.where(idx < K, v, float("-inf"))
+            acc = tl.maximum(acc, tl.max(v, axis=0))
+        else:
+            v = tl.where(idx < K, v, float("inf"))
+            acc = tl.minimum(acc, tl.min(v, axis=0))
+    if SQRT:
+        acc = tl.sqrt(acc)
+    tl.store(OUT + b, acc.to(OUT.dtype.element_ty))
+
+
+def _next_pow2(n):
+    n = int(n)
+    return 1 << max(0, (n - 1).bit_length())
+
+
+def _mat_view(A, dim):
+    """Describe A as B matrices of shape (M, N) without materialising a copy.
+
+    Returns ``(B, M, N, SB, SM, SN, boff)`` where ``SB`` is a uniform batch
+    stride (``boff`` is ``None``) or ``boff`` is an int64 device tensor of
+    per-batch element offsets for layouts without one.
+    """
+    d0, d1 = dim
+    ndim = A.ndim
+    M, N = A.size(d0), A.size(d1)
+    SM, SN = A.stride(d0), A.stride(d1)
+    rem = [d for d in range(ndim) if d != d0 and d != d1]
+    sizes = [A.size(d) for d in rem]
+    strides = [A.stride(d) for d in rem]
+    B = 1
+    for s in sizes:
+        B *= s
+    if not rem:
+        return B, M, N, 0, SM, SN, None
+    # A single batch stride exists when the surviving dims, in output order,
+    # advance by ``stride_{j+1} * size_{j+1}``.
+    ok = True
+    for k in range(len(rem) - 2, -1, -1):
+        if strides[k] != strides[k + 1] * sizes[k + 1]:
+            ok = False
+            break
+    if ok:
+        return B, M, N, strides[-1], SM, SN, None
+    offs = []
+    for idx in itertools.product(*[range(s) for s in sizes]):
+        off = 0
+        for k, i in enumerate(idx):
+            off += i * strides[k]
+        offs.append(off)
+    boff = torch.tensor(offs, dtype=torch.int64, device=A.device)
+    return B, M, N, 0, SM, SN, boff
+
+
+def _fro_flat(A, dim, out_dtype):
+    """Frobenius norm of the matrices selected by ``dim``, flat ``(B,)``."""
+    B, M, N, SB, SM, SN, boff = _mat_view(A, dim)
+    return _norm_flat(A, B, M, N, SB, SM, SN, boff, _MODE_FRO_P, out_dtype)
+
+
+def _norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out_dtype):
+    """Dispatch the fused non-SVD kernels; returns a flat ``(B,)`` tensor."""
+    dev = A.device
+    out = torch.empty((B,), dtype=out_dtype, device=dev)
+    out_dtype = out.dtype
+    bn = min(_NM_BN, max(32, _next_pow2(N)))
+    pn = (N + bn - 1) // bn
+    sn_one = SN == 1
+    exact_n = sn_one and (N % bn == 0)
+    has_off = boff is not None
+    off = boff if has_off else A
+    work = M * pn
+    col_mode = mode == _MODE_COLMAX_P or mode == _MODE_COLMIN_P
+    if col_mode and B <= 64 and work <= _NM_SIMPLE_WORK:
+        _norm_simple_kernel[(B,)](
+            A,
+            off,
+            out,
+            B,
+            M,
+            N,
+            SB,
+            SM,
+            SN,
+            pn,
+            MODE=mode,
+            HAS_OFF=has_off,
+            EXACT=exact_n,
+            SN_ONE=sn_one,
+            BLOCK_N=bn,
+            buffer_size_limit=2048,
+        )
+        return out
+
+    if col_mode:
+        op = _NM_MAX_P if mode == _MODE_COLMAX_P else _NM_MIN_P
+        part = torch.empty((B * pn,), dtype=torch.float32, device=dev)
+        _colsum_part_kernel[(B * pn,)](
+            A,
+            off,
+            part,
+            B,
+            M,
+            N,
+            SB,
+            SM,
+            SN,
+            pn,
+            OP=op,
+            HAS_OFF=has_off,
+            EXACT=exact_n,
+            SN_ONE=sn_one,
+            BLOCK_N=bn,
+            buffer_size_limit=2048,
+        )
+        _colsum_final_kernel[(B,)](
+            part,
+            out,
+            B,
+            pn,
+            OP=op,
+            BLOCK=64,
+            buffer_size_limit=2048,
+        )
+        return out
+
+    is_fro = mode == _MODE_FRO_P
+    op = _NM_MAX_P if mode == _MODE_ROWMAX_P else _NM_MIN_P
+    per = max(1, (_NM_TARGET_PROGS + B - 1) // B)
+    bm = min(64, max(1, _next_pow2((M + per - 1) // per)))
+    mb = (M + bm - 1) // bm
+    exact = exact_n and (M % bm == 0)
+    ntasks = B * mb
+    part = torch.empty((ntasks * bm,), dtype=torch.float32, device=dev)
+    _rowsum_part_kernel[(ntasks,)](
+        A,
+        off,
+        part,
+        B,
+        M,
+        N,
+        SB,
+        SM,
+        SN,
+        mb,
+        ntasks,
+        HAS_OFF=has_off,
+        FRO=is_fro,
+        EXACT=exact,
+        SN_ONE=sn_one,
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        buffer_size_limit=2048,
+    )
+    _rowsum_final_kernel[(B,)](
+        part,
+        out,
+        B,
+        M,
+        mb * bm,
+        OP=op,
+        SUM=is_fro,
+        SQRT=is_fro,
+        BLOCK=64,
+        buffer_size_limit=2048,
+    )
+    return out
 
 
 def linalg_matrix_norm(
@@ -993,7 +1466,9 @@ def linalg_matrix_norm(
             A = A.to(dtype)
         Ab, B, M, N = _batched_view(A, dim)
         if k <= 1:
-            res = _fro(Ab, B, M, N)
+            res = _norm_flat(
+                Ab, B, M, N, M * N, N, 1, None, _MODE_FRO_P, out_dtype
+            )
         elif k == 2:
             mode = 2 if is_str else (0 if ord_val > 0 else 1)
             res = _rank2_sigma_norm(Ab, B, M, N, mode)
@@ -1002,15 +1477,17 @@ def linalg_matrix_norm(
             res = _svd_bidiag_sturm(Ab, B, M, N, mode)
         return _store_out(_reshape_result(res, A, dim, keepdim, out_dtype), out)
 
-    out_dtype = dtype if dtype is not None else A.dtype
-    Ab, B, M, N = _batched_view(A, dim)
-
     if is_str:
-        res = _fro(Ab, B, M, N)
+        mode = _MODE_FRO_P
+    elif math.isinf(ord_val):
+        mode = _MODE_ROWMAX_P if ord_val > 0 else _MODE_ROWMIN_P
     else:
-        res = _absmax_norm(Ab, B, M, N, ord_val < 0, math.isinf(ord_val))
+        mode = _MODE_COLMAX_P if ord_val > 0 else _MODE_COLMIN_P
+    req_dtype = dtype if dtype is not None else A.dtype
+    B, M, N, SB, SM, SN, boff = _mat_view(A, dim)
+    res = _norm_flat(A, B, M, N, SB, SM, SN, boff, mode, req_dtype)
 
-    return _store_out(_reshape_result(res, A, dim, keepdim, out_dtype), out)
+    return _store_out(_reshape_result(res, A, dim, keepdim, res.dtype), out)
 
 
 def linalg_matrix_norm_out(

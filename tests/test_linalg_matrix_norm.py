@@ -319,8 +319,12 @@ def test_dtype_param(ord):
     A = _make_input((3, 4), torch.float32, flag_gems.device)
     out_dtype = (
         torch.float32
-        # The backend of ASCEND and iluvatar do not support f64
-        if flag_gems.vendor_name in ("ascend", "iluvatar")
+        # ascend/iluvatar/kunlunxin have no fp64 compute path.  kunlunxin
+        # reports fp64_enabled=False and the device runtime silently downcasts
+        # an fp64 tensor to fp32, so an fp64 output cannot be produced there;
+        # the fp32 upcast still exercises the dtype= parameter on those
+        # backends.
+        if flag_gems.vendor_name in ("ascend", "iluvatar", "kunlunxin")
         else torch.float64
     )
     ref = _compute_ref(A, ord, dtype=out_dtype)
