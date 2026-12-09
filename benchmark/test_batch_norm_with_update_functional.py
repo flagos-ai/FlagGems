@@ -94,18 +94,5 @@ def test__batch_norm_with_update_functional():
     )
     import flag_gems
 
-    if flag_gems.vendor_name == "kunlunxin":
-        # XPU3: the generic _bn_fused_kernel does not compile once the
-        # innermost axis spans more than one BLOCK ('arith.addi' op requires
-        # the same type for all operands and results, at the `rowbase + cols`
-        # accumulation), so the generic module path cannot be benchmarked at
-        # all. The registered kunlunxin override (vendor batch_norm path) is
-        # the implementation that actually runs for this op on this backend.
-        bench.set_gems(flag_gems._batch_norm_with_update_functional)
-    else:
-        from flag_gems.ops._batch_norm_with_update_functional import (
-            _batch_norm_with_update_functional as gems_bn,
-        )
-
-        bench.set_gems(gems_bn)
+    bench.set_gems(flag_gems._batch_norm_with_update_functional)
     bench.run()
