@@ -311,22 +311,26 @@ def _gru_bias_backward_kernel(
 def _gru_bias_fold_kernel(
     source,
     target,
-    batch_size,
-    out_plane,
+    source_rows,
+    base_row,
+    out_rows,
+    out_row,
     GATE_SIZE: tl.constexpr,
     COLUMN_BLOCKS: tl.constexpr,
     ROW_BLOCKS: tl.constexpr,
     BLOCK_COL: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
-    CAST_OUTPUT: tl.constexpr,
     NEED_MASK: tl.constexpr,
 ):
-    """Fold ``BLOCK_ROW`` rows of one gate gradient into one column row.
+    """Fold ``BLOCK_ROW`` exact rows of one gate gradient into one row.
 
-    One program owns a single gradient, so the unrolled fan-in stays at
-    ``BLOCK_ROW`` loads instead of ``2 * BLOCK_ROW``; the second gradient is
-    covered by its own half of the grid. Both gradients sit next to each other
-    in the caller's buffer, so the ``which`` half is a constant pointer offset.
+    ``base_row`` is the first row of the whole fold and ``BLOCK_ROW`` the exact
+    row count of this launch, so the row address is always in bounds and never
+    needs a clamp; a clamp in the address would turn the load into a gather.
+    The two gradients are adjacent in the caller's buffer, so ``which`` is a
+    constant pointer offset and the second gradient is covered by its own half
+    of the grid. Results land at row ``out_row + row_block`` of the output
+    plane ``which``, whose plane stride is ``out_rows`` rows.
     """
     pid = tl.program_id(0)
     span = ROW_BLOCKS * COLUMN_BLOCKS
@@ -335,30 +339,27 @@ def _gru_bias_fold_kernel(
     row_block = rest // COLUMN_BLOCKS
     column_block = rest % COLUMN_BLOCKS
     cols = column_block * BLOCK_COL + tl.arange(0, BLOCK_COL)
-    col_mask = cols < GATE_SIZE
+    base = (
+        source
+        + which * source_rows * GATE_SIZE
+        + (base_row + row_block * BLOCK_ROW) * GATE_SIZE
+    )
     accumulator = tl.zeros((BLOCK_COL,), tl.float32)
-    base = source + which * batch_size * GATE_SIZE
-    for index in tl.static_range(BLOCK_ROW):
-        row = row_block * BLOCK_ROW + index
-        clamped = tl.minimum(row, batch_size - 1)
-        keep = tl.where(row < batch_size, 1.0, 0.0)
-        if NEED_MASK:
-            # Lanes past GATE_SIZE are masked out of the matching store, so the
-            # load does not need ``other``; keeping it off avoids a large
-            # regression on this backend.
-            value = tl.load(base + clamped * GATE_SIZE + cols, mask=col_mask)
-        else:
-            value = tl.load(base + clamped * GATE_SIZE + cols)
-        accumulator += value.to(tl.float32) * keep
-    offset = which * out_plane + (cols if CAST_OUTPUT else row_block * GATE_SIZE + cols)
-    if CAST_OUTPUT:
-        value = accumulator.to(target.dtype.element_ty)
-    else:
-        value = accumulator
     if NEED_MASK:
-        tl.store(target + offset, value, mask=col_mask)
+        col_mask = cols < GATE_SIZE
+        for index in tl.static_range(BLOCK_ROW):
+            accumulator += tl.load(
+                base + index * GATE_SIZE + cols, mask=col_mask, other=0.0
+            ).to(tl.float32)
+        offset = (which * out_rows + out_row + row_block) * GATE_SIZE + cols
+        tl.store(
+            target + offset, accumulator.to(target.dtype.element_ty), mask=col_mask
+        )
     else:
-        tl.store(target + offset, value)
+        for index in tl.static_range(BLOCK_ROW):
+            accumulator += tl.load(base + index * GATE_SIZE + cols).to(tl.float32)
+        offset = (which * out_rows + out_row + row_block) * GATE_SIZE + cols
+        tl.store(target + offset, accumulator.to(target.dtype.element_ty))
 
 
 def _validate_inputs(grad_hy, workspace):
@@ -434,8 +435,8 @@ def _column_blocks(gate_size):
     return block_col
 
 
-# Rows one fold program may cover when it owns a single gradient.
-_FOLD_FANIN = 64
+# Row fan-in of one fold program once the batch is larger than one block.
+_FOLD_FANIN = 32
 
 
 def _fold_column_layout(gate_size):
@@ -449,7 +450,7 @@ def _fold_column_layout(gate_size):
     if gate_size <= 0:
         return 1, 1, False
     divisor = gate_size & (-gate_size)
-    if divisor >= 128:
+    if divisor >= 32:
         block_col = min(divisor, 1024)
         if block_col * (gate_size // block_col) == gate_size:
             return block_col, gate_size // block_col, False
@@ -497,44 +498,68 @@ def _bias_column_sums(
         and grad_input_bias.stride(0) == 1
         and grad_hidden_bias.stride(0) == 1
     )
-    if split_ok and rows <= _FOLD_FANIN:
-        # One level: both gradients, one program per (gradient, column block).
-        _gru_bias_fold_kernel[(2 * column_blocks,)](
-            grad_input_gates,
-            grad_input_bias,
-            rows,
-            gate_size,
-            GATE_SIZE=gate_size,
-            COLUMN_BLOCKS=column_blocks,
-            ROW_BLOCKS=1,
-            BLOCK_COL=block_col,
-            BLOCK_ROW=rows,
-            CAST_OUTPUT=True,
-            NEED_MASK=need_mask,
-        )
-        return
     if split_ok:
-        row_blocks = triton.cdiv(rows, _FOLD_FANIN)
-        span = row_blocks * gate_size
+        # Exact row blocks keep every address in bounds, so the fold never
+        # clamps a row index onto the last row. The last block may be shorter;
+        # it gets its own launch with an exact (constexpr) row count. A batch
+        # that fits one fan-in needs neither scratch nor a second launch.
+        fanin = rows if rows <= 64 else _FOLD_FANIN
+        full = rows // fanin
+        rem = rows - full * fanin
+        partials = full + (1 if rem else 0)
+        if partials == 1:
+            _gru_bias_fold_kernel[(2 * column_blocks,)](
+                grad_input_gates,
+                grad_input_bias,
+                rows,
+                0,
+                1,
+                0,
+                GATE_SIZE=gate_size,
+                COLUMN_BLOCKS=column_blocks,
+                ROW_BLOCKS=1,
+                BLOCK_COL=block_col,
+                BLOCK_ROW=rows,
+                NEED_MASK=need_mask,
+            )
+            return
+        span = partials * gate_size
         scratch = torch.empty(2 * span, dtype=torch.float32, device=device)
-        _gru_bias_fold_kernel[(2 * row_blocks * column_blocks,)](
-            grad_input_gates,
-            scratch,
-            rows,
-            span,
-            GATE_SIZE=gate_size,
-            COLUMN_BLOCKS=column_blocks,
-            ROW_BLOCKS=row_blocks,
-            BLOCK_COL=block_col,
-            BLOCK_ROW=_FOLD_FANIN,
-            CAST_OUTPUT=False,
-            NEED_MASK=need_mask,
-        )
-        # The partial sums are one row per folded block; keep folding them
-        # until a single row is left (a batch above 2048 needs more than one).
+        if full:
+            _gru_bias_fold_kernel[(2 * full * column_blocks,)](
+                grad_input_gates,
+                scratch,
+                rows,
+                0,
+                partials,
+                0,
+                GATE_SIZE=gate_size,
+                COLUMN_BLOCKS=column_blocks,
+                ROW_BLOCKS=full,
+                BLOCK_COL=block_col,
+                BLOCK_ROW=fanin,
+                NEED_MASK=need_mask,
+            )
+        if rem:
+            _gru_bias_fold_kernel[(2 * column_blocks,)](
+                grad_input_gates,
+                scratch,
+                rows,
+                full * fanin,
+                partials,
+                full,
+                GATE_SIZE=gate_size,
+                COLUMN_BLOCKS=column_blocks,
+                ROW_BLOCKS=1,
+                BLOCK_COL=block_col,
+                BLOCK_ROW=rem,
+                NEED_MASK=need_mask,
+            )
+        # The partial sums are one row per folded block; fold them in one more
+        # level (``partials`` is below one fan-in for any batch this path sees).
         _bias_column_sums(
-            scratch[:span].view(row_blocks, gate_size),
-            scratch[span:].view(row_blocks, gate_size),
+            scratch[:span].view(partials, gate_size),
+            scratch[span:].view(partials, gate_size),
             grad_input_bias,
             grad_hidden_bias,
         )
