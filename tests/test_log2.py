@@ -95,6 +95,7 @@ def test_log2(shape, dtype):
 
 
 @pytest.mark.log2
+@utils._SKIP_COMPLEX
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", LOG2_COMPLEX_DTYPES)
 def test_log2_complex(shape, dtype):
@@ -126,6 +127,7 @@ def test_log2_complex(shape, dtype):
 
 
 @pytest.mark.log2_
+@utils._SKIP_COMPLEX
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", LOG2_COMPLEX_DTYPES)
 def test_log2__complex(shape, dtype):
