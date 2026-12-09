@@ -13,7 +13,7 @@ def test_addmm_basic():
     out = ilu_addmm(input, mat1, mat2)
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
 
-def test_addmm_broadcast():
+def test_addmm_broadcast_bias():
     torch.manual_seed(1)
     M, N, K = 32, 32, 32
     input = torch.tensor([2.0])
