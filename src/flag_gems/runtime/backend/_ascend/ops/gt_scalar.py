@@ -150,7 +150,7 @@ def _gt_strided(
 
 
 def gt_scalar(A, B):
-    logger.debug("GEMS GT_SCALAR")
+    logger.debug("GEMS_ASCEND GT_SCALAR")
     if isinstance(B, torch.Tensor):
         B = B.item()
     out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
