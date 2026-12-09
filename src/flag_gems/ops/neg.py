@@ -21,9 +21,12 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+
+_NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
 
 
 @triton.jit
@@ -38,18 +41,25 @@ def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
 @triton.jit
 def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
     sign = tl.full((), 1, integer_type) << (width - 1)
-    flipped = (
-        (x.to(integer_type, bitcast=True) ^ sign)
-        .to(integer_type)
-        .to(x.dtype, bitcast=True)
-    )
+    bits = x.to(integer_type, bitcast=True)
+    if _NVIDIA_NAN_SEMANTICS:
+        # CUDA neg canonicalizes fp16/bf16/fp32 NaNs. FP64 retains sign/payload
+        # and quiets signaling NaNs. Do not rely on Triton's unary-minus lowering:
+        # newer versions use fneg, whereas older versions computed 0 - x.
+        if width == 64:
+            nan_bits = bits | tl.full((), 1 << 51, integer_type)
+        else:
+            nan_bits = tl.full((), (1 << (width - 1)) - 1, integer_type)
+        result = tl.where(x == x, bits ^ sign, nan_bits).to(integer_type)
+        return result.to(x.dtype, bitcast=True)
+    flipped = (bits ^ sign).to(integer_type).to(x.dtype, bitcast=True)
     return tl.where(x == x, flipped, -x)
 
 
 @triton.jit
 def _negative_value(x):
     # Arithmetic 0-x may lose the sign of +0. Flip finite/inf sign bits
-    # explicitly; keep the native, dtype-dependent arithmetic NaN behavior.
+    # explicitly and preserve the backend's dtype-dependent NaN behavior.
     # Every branch returns, so no variable is defined on only some of them.
     if x.dtype == tl.float64:
         return _flip_sign_bit(x, tl.uint64, 64)

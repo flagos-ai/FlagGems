@@ -738,3 +738,68 @@ torch.testing.assert_close(grad.cpu(), -torch.ones_like(x.cpu()), rtol=0, atol=0
         timeout=180,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="Exact CUDA NaN canonicalization is specific to the NVIDIA backend",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + [torch.float64])
+@pytest.mark.parametrize("offset", [False, True])
+def test_neg_nan_payloads_and_signaling_bits(dtype, offset):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.neg")
+    if dtype in (torch.float16, torch.bfloat16):
+        integer_dtype, width = torch.int16, 16
+        # Exhaust every bit pattern, including both signs and all signaling NaNs.
+        patterns = list(range(1 << width))
+    else:
+        if dtype == torch.float32:
+            integer_dtype, width, mantissa = torch.int32, 32, 23
+            exponent = 0x7F800000
+        else:
+            integer_dtype, width, mantissa = torch.int64, 64, 52
+            exponent = 0x7FF0000000000000
+        quiet = 1 << (mantissa - 1)
+        positive = [
+            0,
+            1,
+            exponent,
+            exponent | 1,
+            exponent | 0x123,
+            exponent | quiet,
+            exponent | quiet | 0x123,
+            exponent | ((1 << mantissa) - 1),
+        ]
+        patterns = positive + [value | (1 << (width - 1)) for value in positive]
+    sign = 1 << (width - 1)
+    signed = [value - (1 << width) if value & sign else value for value in patterns]
+    bits = torch.tensor(signed, device=flag_gems.device, dtype=integer_dtype)
+    if offset:
+        backing = torch.full(
+            (2 * bits.numel() + 3,), 17, dtype=integer_dtype, device=flag_gems.device
+        )
+        backing[1:-2:2] = bits
+        values = backing[1:-2:2].view(dtype)
+    else:
+        backing = bits
+        values = bits.view(dtype)
+    expected = torch.neg(values)
+    leaf = torch.ones_like(values, requires_grad=True)
+    grad = torch.autograd.grad(flag_gems.neg(leaf), leaf, values)[0]
+    for actual in [flag_gems.neg(values), module._neg_graph(values), grad]:
+        utils.gems_assert_equal(
+            actual.view(integer_dtype), utils.to_reference(expected.view(integer_dtype))
+        )
+    reference_backing = backing.clone()
+    reference_values = (
+        reference_backing[1:-2:2].view(dtype)
+        if offset
+        else reference_backing.view(dtype)
+    )
+    torch.neg_(reference_values)
+    assert flag_gems.neg_(values) is values
+    utils.gems_assert_equal(backing, utils.to_reference(reference_backing))
