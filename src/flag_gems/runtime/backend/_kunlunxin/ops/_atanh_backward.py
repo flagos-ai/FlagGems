@@ -15,6 +15,10 @@ the division saves at that size.
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
+from torch.autograd.graph import increment_version
+
+from flag_gems.utils._atanh_autograd import check_inplace
 
 _MAXDIM = 8
 
@@ -57,6 +61,26 @@ def _atanh_fwd_inv(x_ptr, y_ptr, inv_ptr, n, BLOCK: tl.constexpr, UPCAST: tl.con
 
 
 @triton.jit
+def _atanh_fwd_inv_(x_ptr, inv_ptr, n, BLOCK: tl.constexpr, UPCAST: tl.constexpr):
+    """In-place forward: atanh(x) overwrites ``x``; the reciprocal of 1-x*x is
+    saved for the backward.  Only one pointer touches ``x`` so the load/store
+    aliasing is explicit."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    a = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    if UPCAST:
+        af = a.to(tl.float32)
+    else:
+        af = a
+    y = 0.5 * (tl.log(1.0 + af) - tl.log(1.0 - af))
+    d = 1.0 - a * a
+    inv = 1.0 / d.to(tl.float32)
+    tl.store(x_ptr + offs, y.to(x_ptr.dtype.element_ty), mask=mask)
+    tl.store(inv_ptr + offs, inv, mask=mask)
+
+
+@triton.jit
 def _atanh_bwd_flat(x_ptr, g_ptr, y_ptr, n, BLOCK: tl.constexpr, UPCAST: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -89,6 +113,76 @@ def _atanh_bwd_mul_exact(inv_ptr, g_ptr, y_ptr, BLOCK: tl.constexpr):
     g = tl.load(g_ptr + offs)
     r = g.to(tl.float32) * inv
     tl.store(y_ptr + offs, r.to(y_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _atanh_bwd_mul_strided(
+    inv_ptr,
+    g_ptr,
+    y_ptr,
+    n,
+    e0,
+    e1,
+    e2,
+    e3,
+    e4,
+    e5,
+    e6,
+    e7,
+    m0,
+    m1,
+    m2,
+    m3,
+    m4,
+    m5,
+    m6,
+    m7,
+    u0,
+    u1,
+    u2,
+    u3,
+    u4,
+    u5,
+    u6,
+    u7,
+    NDIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    goff = _lin_off(
+        i,
+        e0,
+        e1,
+        e2,
+        e3,
+        e4,
+        e5,
+        e6,
+        e7,
+        m0,
+        m1,
+        m2,
+        m3,
+        m4,
+        m5,
+        m6,
+        m7,
+        u0,
+        u1,
+        u2,
+        u3,
+        u4,
+        u5,
+        u6,
+        u7,
+        NDIM,
+    )
+    inv = tl.load(inv_ptr + i, mask=mask, other=0.0)
+    g = tl.load(g_ptr + goff, mask=mask, other=0.0)
+    r = g.to(tl.float32) * inv
+    tl.store(y_ptr + i, r.to(y_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -207,6 +301,82 @@ def _atanh_fwd_strided(
         a = a.to(tl.float32)
     y = 0.5 * (tl.log(1.0 + a) - tl.log(1.0 - a))
     tl.store(y_ptr + i, y.to(y_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _atanh_fwd_inv_strided_(
+    x_ptr,
+    inv_ptr,
+    n,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    d5,
+    d6,
+    d7,
+    n0,
+    n1,
+    n2,
+    n3,
+    n4,
+    n5,
+    n6,
+    n7,
+    t0,
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
+    NDIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+    UPCAST: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    i = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    off = _lin_off(
+        i,
+        d0,
+        d1,
+        d2,
+        d3,
+        d4,
+        d5,
+        d6,
+        d7,
+        n0,
+        n1,
+        n2,
+        n3,
+        n4,
+        n5,
+        n6,
+        n7,
+        t0,
+        t1,
+        t2,
+        t3,
+        t4,
+        t5,
+        t6,
+        t7,
+        NDIM,
+    )
+    a = tl.load(x_ptr + off, mask=mask, other=0.0)
+    if UPCAST:
+        af = a.to(tl.float32)
+    else:
+        af = a
+    y = 0.5 * (tl.log(1.0 + af) - tl.log(1.0 - af))
+    d = 1.0 - a * a
+    inv = 1.0 / d.to(tl.float32)
+    tl.store(x_ptr + off, y.to(x_ptr.dtype.element_ty), mask=mask)
+    tl.store(inv_ptr + i, inv, mask=mask)
 
 
 @triton.jit
@@ -474,6 +644,41 @@ def _atanh_backward_mul(inv, g):
     return out
 
 
+def _atanh_forward_inplace(x):
+    """atanh(x) written back into ``x``; returns the saved reciprocal 1/(1-x*x).
+
+    The in-place form has to keep something for the backward either way, so it
+    always saves the fp32 reciprocal: one fused pass for forward+saved value,
+    and the backward becomes a single multiply.
+    """
+    n = x.numel()
+    inv_dtype = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
+    inv = torch.empty(x.shape, dtype=inv_dtype, device=x.device)
+    if x.is_contiguous():
+        block = _flat_block(n, x.dtype, True)
+        _atanh_fwd_inv_[(max(1, triton.cdiv(n, block)),)](
+            x, inv, n, BLOCK=block, UPCAST=_upcast(x), num_warps=_WARPS
+        )
+    else:
+        ndim, tri = _layout(x)
+        kw = _kw(tri, "d", "n", "t")
+        kw.update(
+            {"NDIM": ndim, "BLOCK": _SBLOCK, "UPCAST": _upcast(x), "num_warps": _SWARPS}
+        )
+        _atanh_fwd_inv_strided_[(max(1, triton.cdiv(n, _SBLOCK)),)](x, inv, n, **kw)
+    return inv
+
+
+def _atanh_backward_mul_gstrided(inv, g):
+    out = torch.empty(g.shape, dtype=g.dtype, device=g.device)
+    n = out.numel()
+    ndim, gtri = _layout(g)
+    kw = _kw(gtri, "e", "m", "u")
+    kw.update({"NDIM": ndim, "BLOCK": _SBLOCK, "num_warps": _SWARPS})
+    _atanh_bwd_mul_strided[(max(1, triton.cdiv(n, _SBLOCK)),)](inv, g, out, n, **kw)
+    return out
+
+
 class _AtanhFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x):
@@ -493,7 +698,40 @@ class _AtanhFn(torch.autograd.Function):
         return _atanh_backward(x, grad_out)
 
 
-# --------------------------------------------------------------- entrypoint --
+class _AtanhInplaceFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        inv = _atanh_forward_inplace(x)
+        # Saving the mutated input makes a later version bump (another
+        # in-place write) visible to the engine's saved-tensor check.
+        ctx.save_for_backward(inv, x)
+        ctx.mark_dirty(x)
+        return x
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        inv = ctx.saved_tensors[0]
+        if grad_out.is_contiguous():
+            return _atanh_backward_mul(inv, grad_out)
+        return _atanh_backward_mul_gstrided(inv, grad_out)
+
+
+def run_inplace(x, forward):
+    """Autograd-aware in-place atanh_ entry.
+
+    ``forward`` is the plain in-place kernel used when no graph is recorded
+    (the benchmarked forward path); the differentiable path runs the fused
+    forward + saved-reciprocal kernel instead.
+    """
+    check_inplace(x)
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _AtanhInplaceFn.apply(x)
+    result = forward(x)
+    increment_version(x)
+    return result
+
+
 def run(self, *extra, **kwargs):
     grad = None
     if extra:

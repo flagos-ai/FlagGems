@@ -525,3 +525,14 @@ conv_depthwise2d:
     - [1, 64, 224, 224, 3, 3, 1, 1, 1]
     - [1, 128, 112, 112, 5, 5, 2, 2, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
+
+# In-place atanh backward autograd benchmark shapes; mirrors the generic
+# benchmark/core_shapes.yaml entry (the KLX platform file replaces the generic
+# one, so the entry must be repeated here).
+atanh_backward_:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "backward input shape"

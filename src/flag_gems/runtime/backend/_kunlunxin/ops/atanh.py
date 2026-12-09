@@ -9,6 +9,7 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 # KLX vendor override shadows the generic atanh autograd rule; use the
 # specialized forward+backward implementation for the atanh_backward operator.
 from ._atanh_backward import run as _atanh_autograd_run
+from ._atanh_backward import run_inplace as _atanh_autograd_run_inplace
 
 logger = logging.getLogger(__name__)
 
@@ -37,5 +38,11 @@ def atanh(A):
 
 
 def atanh_(A):
-    atanh_func(A, out0=A)
-    return A
+    # ATen rejects in-place atanh on integer and bool inputs (the float result
+    # cannot be cast back into the output buffer); mirror that instead of
+    # silently truncating.
+    if not A.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{A.dtype}"
+        )
+    return _atanh_autograd_run_inplace(A, lambda x: atanh_func(x, out0=x))
