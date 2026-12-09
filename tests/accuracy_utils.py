@@ -15,6 +15,7 @@
 import importlib
 import itertools
 import random
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -543,3 +544,15 @@ def gems_log_logger(fn):
     packages are imported under their short name.
     """
     return fn.__module__
+
+
+@contextmanager
+def scoped_reduction_registration(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
