@@ -47,15 +47,9 @@ def pool3d_output_size(
 @libentry()
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK_H": 16, "BLOCK_W": 16}, num_stages=4, num_warps=4),
-        triton.Config({"BLOCK_H": 32, "BLOCK_W": 16}, num_stages=3, num_warps=4),
-        triton.Config({"BLOCK_H": 16, "BLOCK_W": 32}, num_stages=3, num_warps=4),
-        triton.Config({"BLOCK_H": 32, "BLOCK_W": 32}, num_stages=2, num_warps=8),
-        triton.Config({"BLOCK_H": 8, "BLOCK_W": 8}, num_stages=5, num_warps=2),
-        triton.Config({"BLOCK_H": 8, "BLOCK_W": 16}, num_stages=5, num_warps=2),
-        triton.Config({"BLOCK_H": 16, "BLOCK_W": 8}, num_stages=5, num_warps=2),
-        triton.Config({"BLOCK_H": 64, "BLOCK_W": 16}, num_stages=2, num_warps=8),
-        triton.Config({"BLOCK_H": 16, "BLOCK_W": 64}, num_stages=2, num_warps=8),
+        triton.Config({}, num_stages=1, num_warps=1),
+        triton.Config({}, num_stages=1, num_warps=2),
+        triton.Config({}, num_stages=1, num_warps=4),
     ],
     key=["out_d", "out_h", "out_w", "kernel_d", "kernel_h", "kernel_w"],
 )
@@ -63,20 +57,15 @@ def pool3d_output_size(
 def avg_pool3d_forward_kernel(
     input_ptr,
     output_ptr,
-    # Input tensor strides
-    in_stride_n,
-    in_stride_c,
-    in_stride_d,
-    in_stride_h,
-    in_stride_w,
+    nc_stride,
     # Input/Output shapes
-    in_c,
     in_d,
     in_h,
     in_w,
-    out_d,
-    out_h,
-    out_w,
+    NC,
+    out_d: tl.constexpr,
+    out_h: tl.constexpr,
+    out_w: tl.constexpr,
     # Pooling parameters
     kernel_d: tl.constexpr,
     kernel_h: tl.constexpr,
@@ -94,56 +83,57 @@ def avg_pool3d_forward_kernel(
     COUNT_INCLUDE_PAD: tl.constexpr,
     divisor_override,
     # Tiling meta-parameters
-    BLOCK_H: tl.constexpr,
-    BLOCK_W: tl.constexpr,
+    BLOCK_NC: tl.constexpr,
+    BLOCK_O: tl.constexpr,
 ):
-    # Grid: (N*C, out_d * cdiv(out_h, BLOCK_H) * cdiv(out_w, BLOCK_W))
+    # Grid: (cdiv(NC, BLOCK_NC), cdiv(out_d*out_h*out_w, BLOCK_O))
     pid_nc = tl.program_id(0)
-    pid_dhw = tl.program_id(1)
+    pid_o = tl.program_id(1)
 
-    num_w_blocks = tl.cdiv(out_w, BLOCK_W)
-    num_h_blocks = tl.cdiv(out_h, BLOCK_H)
-    num_hw_blocks = num_h_blocks * num_w_blocks
+    out_hw = out_h * out_w
+    out_total = out_d * out_hw
+    in_hw = in_h * in_w
 
-    # Decompose pid_dhw into d_idx, h_block_idx, w_block_idx
-    d_idx = pid_dhw // num_hw_blocks
-    hw_remainder = pid_dhw % num_hw_blocks
-    h_block_idx = hw_remainder // num_w_blocks
-    w_block_idx = hw_remainder % num_w_blocks
+    nc_offsets = pid_nc * BLOCK_NC + tl.arange(0, BLOCK_NC)
+    nc_mask = nc_offsets < NC
 
-    n_idx = pid_nc // in_c
-    c_idx = pid_nc % in_c
+    o_offsets = pid_o * BLOCK_O + tl.arange(0, BLOCK_O)
+    o_mask = o_offsets < out_total
 
-    h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
+    d_idx = o_offsets // out_hw
+    hw_rem = o_offsets % out_hw
+    h_idx = hw_rem // out_w
+    w_idx = hw_rem % out_w
 
-    sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
-    count_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
+    sum_acc = tl.zeros((BLOCK_NC, BLOCK_O), dtype=tl.float32)
+    count_acc = tl.zeros((BLOCK_O,), dtype=tl.int32)
 
-    input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
+    input_row = nc_offsets * nc_stride
 
     for kd in range(0, kernel_d):
         d_in = d_idx * stride_d - padding_d + kd * dilation_d
         d_valid = (d_in >= 0) & (d_in < in_d)
         for kh in range(0, kernel_h):
+            h_in = h_idx * stride_h - padding_h + kh * dilation_h
+            h_valid = (h_in >= 0) & (h_in < in_h)
             for kw in range(0, kernel_w):
-                h_in = h_out_offsets[:, None] * stride_h - padding_h + kh * dilation_h
-                w_in = w_out_offsets[None, :] * stride_w - padding_w + kw * dilation_w
-                hw_mask = (h_in >= 0) & (h_in < in_h) & (w_in >= 0) & (w_in < in_w)
-                in_mask = hw_mask & d_valid
+                w_in = w_idx * stride_w - padding_w + kw * dilation_w
+                in_mask = d_valid & h_valid & (w_in >= 0) & (w_in < in_w)
 
-                input_offset = (
-                    d_in * in_stride_d + h_in * in_stride_h + w_in * in_stride_w
-                )
+                input_offset = d_in * in_hw + h_in * in_w + w_in
+                addr = input_row[:, None] + input_offset[None, :]
                 current_val = tl.load(
-                    input_base_ptr + input_offset, mask=in_mask, other=0.0
+                    input_ptr + addr,
+                    mask=nc_mask[:, None] & in_mask[None, :],
+                    other=0.0,
                 )
 
-                sum_acc += tl.where(in_mask, current_val, 0.0)
+                sum_acc += current_val
                 count_acc += in_mask.to(tl.int32)
 
     if divisor_override != 0:
-        divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32)
+        divisor = tl.full((BLOCK_O,), divisor_override, dtype=tl.float32)
+        output_vals = tl.where(divisor[None, :] != 0, sum_acc / divisor[None, :], 0.0)
     elif COUNT_INCLUDE_PAD:
         # Count positions within padded boundary (correct for ceil_mode edges)
         d_start_fwd = d_idx * stride_d - padding_d
@@ -152,34 +142,30 @@ def avg_pool3d_forward_kernel(
         )
         d_padded_count = tl.maximum(d_padded_count, 0)
 
-        h_start_fwd = h_out_offsets[:, None] * stride_h - padding_h
+        h_start_fwd = h_idx * stride_h - padding_h
         h_padded_count = tl.minimum(h_start_fwd + kernel_h, in_h + padding_h) - (
             tl.maximum(h_start_fwd, -padding_h)
         )
         h_padded_count = tl.maximum(h_padded_count, 0)
 
-        w_start_fwd = w_out_offsets[None, :] * stride_w - padding_w
+        w_start_fwd = w_idx * stride_w - padding_w
         w_padded_count = tl.minimum(w_start_fwd + kernel_w, in_w + padding_w) - (
             tl.maximum(w_start_fwd, -padding_w)
         )
         w_padded_count = tl.maximum(w_padded_count, 0)
 
         divisor = (d_padded_count * h_padded_count * w_padded_count).to(tl.float32)
+        output_vals = tl.where(divisor[None, :] != 0, sum_acc / divisor[None, :], 0.0)
     else:
         divisor = count_acc.to(tl.float32)
+        output_vals = tl.where(divisor[None, :] != 0, sum_acc / divisor[None, :], 0.0)
 
-    output_vals = tl.where(divisor != 0, sum_acc / divisor, 0.0)
-
-    out_base_ptr = output_ptr + pid_nc * out_d * out_h * out_w + d_idx * out_h * out_w
-    out_h_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    out_w_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
-    output_block_ptr = (
-        out_base_ptr + out_h_offsets[:, None] * out_w + out_w_offsets[None, :]
-    )
-
-    out_mask = (out_h_offsets[:, None] < out_h) & (out_w_offsets[None, :] < out_w)
+    output_row = nc_offsets * out_total
+    output_addr = output_row[:, None] + o_offsets[None, :]
     tl.store(
-        output_block_ptr, output_vals.to(output_ptr.type.element_ty), mask=out_mask
+        output_ptr + output_addr,
+        output_vals.to(output_ptr.type.element_ty),
+        mask=nc_mask[:, None] & o_mask[None, :],
     )
 
 
@@ -399,6 +385,14 @@ def _parse_pool3d_params(kernel_size, stride, padding):
     )
 
 
+def _pow2_cap(value, cap):
+    """Smallest power of two >= value, clamped to cap (value >= 1)."""
+    block = 1
+    while block < value and block < cap:
+        block <<= 1
+    return block
+
+
 def avg_pool3d(
     input: torch.Tensor,
     kernel_size,
@@ -431,6 +425,9 @@ def avg_pool3d(
         raise ValueError("divisor_override cannot be zero")
 
     input = input.contiguous()
+    unbatched = input.dim() == 4
+    if unbatched:
+        input = input.unsqueeze(0)
 
     (
         kernel_d,
@@ -462,27 +459,41 @@ def avg_pool3d(
     )
 
     if output.numel() == 0:
-        return output
+        return output.squeeze(0) if unbatched else output
 
-    grid = lambda meta: (
-        in_n * in_c,
-        out_d
-        * triton.cdiv(out_h, meta["BLOCK_H"])
-        * triton.cdiv(out_w, meta["BLOCK_W"]),
+    nc = in_n * in_c
+    out_total = out_d * out_h * out_w
+    if out_total <= 64:
+        # Small per-plane output: widen the plane batch so each program still
+        # issues large DTE transfers rather than many tiny per-plane tiles.
+        block_o = _pow2_cap(out_total, 64)
+        block_nc = _pow2_cap(nc, 256)
+        while block_nc * block_o > 8192 and block_nc > 1:
+            block_nc //= 2
+    else:
+        block_nc = _pow2_cap(nc, 32)
+        block_o = _pow2_cap(out_total, 64)
+        while block_nc * block_o > 2048 and block_nc * block_o > 1:
+            if block_nc >= block_o and block_nc > 1:
+                block_nc //= 2
+            elif block_o > 1:
+                block_o //= 2
+            else:
+                break
+
+    grid = (
+        triton.cdiv(nc, block_nc),
+        triton.cdiv(out_total, block_o),
     )
 
     avg_pool3d_forward_kernel[grid](
         input,
         output,
-        input.stride(0),
         input.stride(1),
-        input.stride(2),
-        input.stride(3),
-        input.stride(4),
-        in_c,
         in_d,
         in_h,
         in_w,
+        nc,
         out_d,
         out_h,
         out_w,
@@ -500,8 +511,12 @@ def avg_pool3d(
         dilation_w,
         COUNT_INCLUDE_PAD=count_include_pad,
         divisor_override=divisor_override if divisor_override is not None else 0.0,
+        BLOCK_NC=block_nc,
+        BLOCK_O=block_o,
     )
 
+    if unbatched:
+        output = output.squeeze(0)
     return output
 
 

@@ -42,10 +42,16 @@ from .consts import (
     BenchmarkMetrics,
     BenchmarkResult,
     OperationAttribute,
+    lookup_base_record_ex,
+    lookup_scaling_factor,
     model_shapes,
 )
 from .gemm_shapes import blas_cases, gemm_layouts, input_metadata
 from .test_baddbmm import baddbmm_input_fn
+from .test_mm_w8a8_fp8 import (
+    prepare_cuda_scaled_mm_inputs,
+    record_cuda_scaled_mm_geometry,
+)
 from .test_mv import mv_input_fn
 
 try:
@@ -556,21 +562,14 @@ class ParallelBenchmarkMixin:
             if self.gems_op:
                 metric.latency = self.get_latency(self.gems_op, *args, **kwargs)
             else:
-                if self.op_name == "zero_":
-                    with flag_gems.use_gems():
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
-                elif self.op_name in ("mm", "mm_out"):
-                    with flag_gems.use_gems(include=[self.op_name]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                if self.op_name in ("mm", "mm_out"):
+                    dispatch = flag_gems.use_gems(include=[self.op_name])
                 else:
-                    with flag_gems.use_gems(exclude=["zero_"]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                    dispatch = flag_gems.use_gems(
+                        exclude=self._cache_flush_exclusions()
+                    )
+                with dispatch:
+                    metric.latency = self.get_latency(self.torch_op, *args, **kwargs)
         if "speedup" in self.to_bench_metrics:
             metric.speedup = metric.latency_base / metric.latency
         if "gbps" in self.to_bench_metrics:
@@ -596,12 +595,47 @@ class ParallelBenchmarkMixin:
             current_shape = next(expected_shapes, None)
             metric = BenchmarkMetrics()
             try:
-                args, kwargs = self.unpack_to_args_kwargs(
-                    self._baseline_input(input_item)
-                )
-                context = self._capture_external_baseline(args, kwargs)
                 metric = self._build_metric_from_input(input_item)
-                self._apply_external_baseline(metric, dtype, context)
+                if Config.base_data is not None and metric.latency:
+                    base_rec, miss_reason = lookup_base_record_ex(
+                        Config.base_data,
+                        self.op_name,
+                        dtype,
+                        metric.shape_detail,
+                        self.base_variant,
+                    )
+                    base_ms = base_rec.get("latency_ms") if base_rec else None
+                    if base_ms is not None:
+                        # Both baseline (latency_ms) and metric.latency are in
+                        # milliseconds, so the raw ratio is dimensionless.
+                        speedup = base_ms / metric.latency
+                        # Normalize away the hardware peak gap: divide by this
+                        # vendor's scaling factor for the baseline's bottleneck
+                        # resource. factor = vendor_peak / H800_peak, so a
+                        # weaker chip (factor<1) is credited accordingly; the
+                        # result is "achievement vs the chip's due share",
+                        # 1.0 meaning it hits its hardware potential. Missing
+                        # factor -> keep the raw ratio.
+                        factor = lookup_scaling_factor(
+                            Config.base_data,
+                            flag_gems.vendor_name,
+                            base_rec.get("bottle_neck_unit"),
+                            dtype,
+                        )
+                        if factor:
+                            speedup /= factor
+                        metric.compared_speedup = speedup
+                        print(
+                            f"[vs Base] {self.op_name} shape={metric.shape_detail} "
+                            f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
+                            f"factor={factor} vs_base={speedup:.3f}"
+                        )
+                    else:
+                        # No baseline match: record and print the precise
+                        # reason (op / shape / dtype missing) so it can be
+                        # aggregated later.
+                        metric.base_miss_reason = miss_reason
+                        print(f"[vs Base][MISS] {miss_reason}")
             except Exception as e:
                 metric.error_msg = str(e)
                 self._record_failed_shape(current_shape)
@@ -786,8 +820,8 @@ class ParallelBenchmarkMixin:
             "--shape_file",
             tmp_shape_path,
         ]
-        if Config.base_data is not None:
-            cmd.extend(["--base-data", str(Path(Config.base_data.source).resolve())])
+        if Config.base_data is not None and Config.base_data_path:
+            cmd.extend(["--base-data", str(Path(Config.base_data_path).resolve())])
         if self.should_forward_parallel_dtype(dtype_name):
             cmd.extend(["--dtypes", dtype_name])
         if Config.user_desired_metrics:
@@ -1023,8 +1057,17 @@ class ParallelMmW8A8Fp8Benchmark(ParallelBlasBenchmark):
     def get_parallel_metric_group_size(self, shape):
         return 1
 
+    def _build_metric_from_input(self, input_item):
+        metric = super()._build_metric_from_input(input_item)
+        if flag_gems.vendor_name == "nvidia":
+            record_cuda_scaled_mm_geometry(metric, input_item)
+        return metric
+
     def get_latency(self, op, *args, **kwargs):
-        if op is not self.torch_op:
+        if op is self.torch_op:
+            if flag_gems.vendor_name == "nvidia":
+                args = prepare_cuda_scaled_mm_inputs(*args)
+        else:
             # Populate descriptor, output, and autotune caches
             # before CUDA Graph capture so replay measures the FP8 GEMM only.
             for _ in range(2):
@@ -1132,7 +1175,12 @@ class ParallelMulBenchmark(ParallelBenchmarkMixin, Benchmark):
 
 class ParallelRouterGemmBenchmark(ParallelBenchmarkMixin, RouterGemmBenchmark):
     # NVIDIA and Cambricon report through the dedicated Router GEMM benchmark.
-    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name == "thead"
+    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name in (
+        "thead",
+        "mthreads",
+        "ascend",
+        "hygon",
+    )
 
     def get_parallel_metric_group_size(self, shape):
         return len(
@@ -1330,6 +1378,7 @@ def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
     bench = bench_cls(
         input_fn=input_fn,
         op_name=op_name,
+        hygon_native_cache_flush=op_name in ("addmm", "bmm", "baddbmm"),
         torch_op=torch_op,
         dtypes=consts.FP16_BF16_DTYPES,
     )
