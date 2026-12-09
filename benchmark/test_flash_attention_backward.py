@@ -123,7 +123,7 @@ def sdp_flash_attn_forward_native(
 
     scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(D))
 
-    output, lse, rng_state, _, _ = torch.ops.aten._flash_attention_forward(
+    output, lse, rng_state, philox_offset, _ = torch.ops.aten._flash_attention_forward(
         Q_fa,
         K_fa,
         V_fa,
@@ -136,8 +136,11 @@ def sdp_flash_attn_forward_native(
         False,
         scale=scale,
     )
-    philox_seed = rng_state[0]
-    philox_offset = rng_state[1]
+    if flag_gems.vendor_name == "iluvatar" and rng_state.ndim == 0:
+        # CoreX returns the scalar seed and offset in separate slots.
+        philox_seed = rng_state
+    else:
+        philox_seed, philox_offset = rng_state[0], rng_state[1]
 
     out = output.transpose(1, 2).contiguous()
     return out, lse.float(), philox_seed, philox_offset
