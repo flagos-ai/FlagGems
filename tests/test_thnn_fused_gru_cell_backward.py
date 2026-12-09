@@ -117,10 +117,10 @@ def _manual_reference(grad_hy, workspace, has_bias):
 
 
 def _reference(grad_hy, workspace, has_bias):
+    if flag_gems.vendor_name == "kunlunxin" and not utils.TO_CPU and not has_bias:
+        pytest.skip("Kunlunxin native GRU backward returns biases when has_bias=False")
     ref_grad_hy = utils.to_reference(grad_hy)
     ref_workspace = utils.to_reference(workspace)
-    if flag_gems.vendor_name == "kunlunxin":
-        return _manual_reference(ref_grad_hy.cpu(), ref_workspace.cpu(), has_bias)
     if ref_grad_hy.device.type == "cpu":
         return _manual_reference(ref_grad_hy, ref_workspace, has_bias)
     return torch.ops.aten._thnn_fused_gru_cell_backward(
@@ -155,7 +155,14 @@ def test_thnn_fused_gru_cell_backward(dtype, shape, has_bias):
     batch_size, hidden_size = shape
     workspace = _make_workspace(batch_size, hidden_size, dtype)
     grad_hy = torch.randn(batch_size, hidden_size, device=flag_gems.device, dtype=dtype)
-    reference = _reference(grad_hy, workspace, has_bias)
+    if flag_gems.vendor_name == "kunlunxin":
+        reference = _manual_reference(
+            utils.to_reference(grad_hy).cpu(),
+            utils.to_reference(workspace).cpu(),
+            has_bias,
+        )
+    else:
+        reference = _reference(grad_hy, workspace, has_bias)
 
     result = flag_gems._thnn_fused_gru_cell_backward(grad_hy, workspace, has_bias)
 
@@ -178,7 +185,14 @@ def test_thnn_fused_gru_cell_backward_noncontiguous(dtype):
     )[:, ::2]
     workspace.copy_(workspace_value)
     assert not grad_hy.is_contiguous() and not workspace.is_contiguous()
-    reference = _reference(grad_hy, workspace, True)
+    if flag_gems.vendor_name == "kunlunxin":
+        reference = _manual_reference(
+            utils.to_reference(grad_hy).cpu(),
+            utils.to_reference(workspace).cpu(),
+            True,
+        )
+    else:
+        reference = _reference(grad_hy, workspace, True)
 
     result = flag_gems._thnn_fused_gru_cell_backward(grad_hy, workspace, True)
 
@@ -191,7 +205,14 @@ def test_thnn_fused_gru_cell_backward_empty(shape):
     batch_size, hidden_size = shape
     grad_hy = torch.empty(shape, device=flag_gems.device)
     workspace = torch.empty(batch_size, 5 * hidden_size, device=flag_gems.device)
-    reference = _reference(grad_hy, workspace, True)
+    if flag_gems.vendor_name == "kunlunxin":
+        reference = _manual_reference(
+            utils.to_reference(grad_hy).cpu(),
+            utils.to_reference(workspace).cpu(),
+            True,
+        )
+    else:
+        reference = _reference(grad_hy, workspace, True)
 
     result = flag_gems._thnn_fused_gru_cell_backward(grad_hy, workspace, True)
 
@@ -223,7 +244,14 @@ def test_thnn_fused_gru_cell_backward_out(dtype, shape):
     batch_size, hidden_size = shape
     workspace = _make_workspace(batch_size, hidden_size, dtype)
     grad_hy = torch.randn(batch_size, hidden_size, device=flag_gems.device, dtype=dtype)
-    reference = _reference(grad_hy, workspace, True)
+    if flag_gems.vendor_name == "kunlunxin":
+        reference = _manual_reference(
+            utils.to_reference(grad_hy).cpu(),
+            utils.to_reference(workspace).cpu(),
+            True,
+        )
+    else:
+        reference = _reference(grad_hy, workspace, True)
     outputs = _make_noncontiguous_outputs(batch_size, hidden_size, dtype)
 
     result = flag_gems._thnn_fused_gru_cell_backward_out(
