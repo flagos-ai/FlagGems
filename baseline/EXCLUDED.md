@@ -1,0 +1,98 @@
+# 不采集的算子记录
+
+`collect_baseline_nvidia.py` 的 `_discover_ops` 直接 `glob("baseline/*.py")`，所以
+`baseline/` 下有模块就会排成一个采集任务。本文件记录**已经删掉模块、不再排队**的算子，
+以及为什么。删掉的都是 21 行的生成壳子（只有一句 `install(globals(), '<name>')`），
+没有任何契约信息，删除不丢东西。
+
+判定依据是 run 48219196084 的采集日志加上对 `benchmark/` 的核对，核对方法见
+`skills/[临时]flaggems更新流程`。**注意采集器的 `No exact benchmark entry found` 不能
+直接当证据**：它只认字面量 `op_name`，不套 `base.py:133` 的 `_backward` 后缀规则，也看不见
+在类里计算的 `op_name`，本轮就误报了 4 个（见文末）。所以每一个都另外查过
+`@pytest.mark.<name>` 和 `op_name=` 两处。
+
+---
+
+## A. 重名：已发布的是另一个拼写（4 个）
+
+模块名和 benchmark 的生效 `op_name` 差一个下划线，去掉下划线的那个已经有数据。
+按这个名字再采一份只会产生两条匹配同一次调用的记录，把两边都变成 `ambiguous_match`。
+
+| 删掉的模块 | 已发布的 |
+|---|---|
+| `_adaptive_avg_pool3d` | `adaptive_avg_pool3d` |
+| `_adaptive_avg_pool3d_out` | `adaptive_avg_pool3d_out` |
+| `_linalg_eigh` | `linalg_eigh` |
+| `_linalg_eigvals` | `linalg_eigvals` |
+
+## B. `operators.yaml` 有 id，但 `benchmark/` 里没有任何入口（4 个）
+
+FlagGems 认这个算子，但没写性能测试。`benchmark/` 里既没有 `@pytest.mark.<name>`
+也没有 `op_name=` 命中（算子名在 benchmark 里出现过的，都是 `.unsqueeze(` 这类**调用**，
+不是入口）。
+
+- `foreach_max`
+- `foreach_zero_`
+- `nnpack_spatial_convolution_out`
+- `scaled_dot_product_attention_backward`
+
+没有 benchmark 就无从知道该在什么形状、dtype、参数上测。编一组输入采出来的数字，
+匹配时会因为 `config.inputs` 对不上而永远查不到（`shape_or_dtype_missing`）；万一碰巧
+撞上，等于把错误工况的数字当成真基线发布。要覆盖它们，得先给 FlagGems 加
+`benchmark/test_<op>_perf.py`，走正常算子开发流程（`operators.yaml` 已有 id，还要加
+`tests/` 的 marker 和 `tools/ci_checks/` 的四项检查）。那是上游开发任务，不是采集任务。
+
+## C. `operators.yaml` 没有 id，`benchmark/` 里也没有入口（13 个）
+
+壳子是从比 FlagGems 算子清单更宽的那份（验收看板口径）生成的，FlagGems 本身没声明
+要支持。补 benchmark 之前得先定要不要进 FlagGems，是产品范围问题。
+
+- `dunder_ior_scalar`
+- `dunder_ior_tensor`
+- `expand_`
+- `functional_assert_async`
+- `hsplit`
+- `lshift`
+- `row_indices`
+- `silu_and_mul_out`
+- `sparse_attn_triton`
+- `unsafe_split_with_sizes`
+- `unsqueeze`
+- `unsqueeze_`
+- `transpose`（真算子是 `transpose_copy`，`test_transpose_copy.py` 里两处 `op_name`
+  都是 `"transpose_copy"`）
+
+---
+
+## 没有排除、仍在队列里的
+
+### 采集器误报"无 benchmark 入口"，实际可修（4 个）
+
+这四个有 benchmark，只是 `op_name` 不是同名字面量。**没有删，等着写模块。**
+
+| 算子 | benchmark 入口 | 为什么解析不到 |
+|---|---|---|
+| `median_backward` | `test_median.py:213` `op_name="median", is_backward=True` | `base.py:133` 补 `_backward` 后缀，解析器没套这条规则 |
+| `margin_ranking_loss_backward` | `test_margin_ranking_loss.py:71` `op_name="margin_ranking_loss", is_backward=True` | 同上 |
+| `scaled_grouped_mm_v2` | `test_scaled_grouped_mm_v2.py:154` `ScaledGroupedMMV2Benchmark()` | `op_name` 在类里设，没有字面量 |
+| `histogram` | `test_histogram.py:67,91` `op_name="histogram.bin_ct"` / `"histogram.bins_tensor"` | 生效名带点，和模块名不同；要写两个模块，`OP_NAME` 用带点的名字 |
+
+### 有入口但采不了，已写成带原因的拒绝模块
+
+`exponential_backward_` —— `test_exponential_.py` 里有入口，`aten::exponential_` 也存在，
+但两条腿都在计时闭包里 clone，计时单元不是单个算子。见 `baseline/exponential_backward_.py`。
+
+### 别名，生效名已有数据（12 个，暂未排除）
+
+`batch_norm_with_update`→`_batch_norm_with_update`、`has_same_storage_numel`→
+`_has_same_storage_numel`、`pad_circular`→`_pad_circular`，以及采集器报
+`Effective operator name differs` 的 9 个（`expand`→`expand_copy`、`unbind`→`unbind_copy`、
+`view_as_complex`→`view_as_complex_copy`、`flatten`→`flatten_dense_tensors`、
+`huber_loss_out`→`huber_loss`、`lu_unpack_out`→`lu_unpack`、`special_erfinv_`→
+`special_erfinv`、`trilinear_out`→`trilinear`、
+`upsample_bilinear2d_backward_grad_input`→`upsample_bilinear2d_backward`）。
+
+这些每轮都会产生一条 skip。按 A 类的同样理由，它们也永远不会有数据。没有一并删除是因为
+它们和 A 类的区别在于：A 类连 benchmark 都没有，这 12 个是 benchmark 存在但挂在另一个名字
+下，采集器的 `Effective operator name differs` 是**故意的名称保护**，删掉就看不到这层保护
+生效了。要一并排除是一句话的事，但那是另一个决定。
