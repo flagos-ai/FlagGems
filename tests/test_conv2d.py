@@ -209,3 +209,33 @@ def test_conv2d_padding(
     )
     if bias is not None:
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype)
+
+
+@pytest.mark.conv2d
+@pytest.mark.skipif(vendor_name != "hygon", reason="Hygon BF16 bias rounding")
+@pytest.mark.parametrize(
+    "groups, channels, size, out_channels, kernel_size",
+    [(1, 2, 4, 1, 1), (2, 2, 4, 6, 1), (1, 32, 130, 16, 3), (1, 32, 130, 32, 3)],
+    ids=["minimal", "grouped", "packed-cout16", "packed"],
+)
+def test_conv2d_bf16_bias_matches_separate_add(
+    groups, channels, size, out_channels, kernel_size
+):
+    dtype = torch.bfloat16
+    center = kernel_size // 2
+    inp = torch.ones((2, groups * channels, size, size), dtype=dtype)
+    inp[:, 1::channels] = 2**-9
+    weight = torch.zeros(
+        (out_channels, channels, kernel_size, kernel_size), dtype=dtype
+    )
+    weight[:, :2, center, center] = 1
+    bias_storage = torch.zeros(2 * out_channels, dtype=dtype)
+    bias_storage[::2] = -1
+    inp, weight, bias_storage = (
+        tensor.to(flag_gems.device) for tensor in (inp, weight, bias_storage)
+    )
+    bias = bias_storage[::2]
+
+    fused = flag_gems.conv2d(inp, weight, bias, groups=groups).cpu()
+    no_bias = flag_gems.conv2d(inp, weight, groups=groups).cpu()
+    torch.testing.assert_close(fused, no_bias + bias.cpu()[None, :, None, None])
