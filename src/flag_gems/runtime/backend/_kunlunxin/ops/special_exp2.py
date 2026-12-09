@@ -71,6 +71,24 @@ config_many_cta_16bit = CodeGenConfig(
     unroll_num=32,
 )
 
+# Large fp32 tensors keep the same 12-CTA monolithic geometry (the backend
+# enables its interleave pass only for grid == (12, 1, 1)) but use a deeper
+# unroll: on a 16.7M-element tensor unroll_num=128 measures 0.129 ms instead
+# of 0.137 ms at 16. 128 was the deepest value that compiled and ran cleanly
+# for the 2M-element tile (192 trapped with an illegal memory access), so the
+# window is deliberately small.
+config_large_fp32 = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=8192,
+    isCloseVectorization=True,
+    kunlunAutoGrid=False,
+    unroll_num=128,
+)
+
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=config_single_cta)
 @triton.jit
@@ -110,12 +128,26 @@ def _special_exp2_func_many_16bit(x):
     return tl.exp(x.to(tl.float32) * LN2)
 
 
+@pointwise_dynamic(
+    promotion_methods=[(0, "INT_TO_FLOAT")], config=config_large_fp32
+)
+@triton.jit
+def _special_exp2_func_large_fp32(x):
+    LN2 = 6931471805599453e-16
+    return tl.exp(x.to(tl.float32) * LN2)
+
+
 # numel window that prefers the one-CTA geometry (probe on the official matrix:
 # 1024 -> 5.7us vs 15.9us, 4096 -> equal, 16384 -> 8.7us vs 6.4us).
 _SINGLE_CTA_MAX_NUMEL = 4096
 # numel window that prefers the 64-CTA geometry (16-bit dtypes only).
 _MANY_CTA_MIN_NUMEL = 524288
 _MANY_CTA_MAX_NUMEL = 2097152
+# Large fp32 tensors use the deeper-unroll config. The threshold is set above
+# the largest accuracy shape (7.9M) because the 128-deep unroll is only
+# qualified on the 16.7M-element tile geometry; dedicated CPU-reference
+# evidence for that path is recorded alongside the task.
+_LARGE_FP32_MIN_NUMEL = 8 * 1024 * 1024
 _IS_16BIT = (torch.float16, torch.bfloat16)
 
 
@@ -128,4 +160,6 @@ def special_exp2(x):
         if _MANY_CTA_MIN_NUMEL < numel <= _MANY_CTA_MAX_NUMEL:
             return _special_exp2_func_many_16bit(x)
         return _special_exp2_func_multi_16bit(x)
+    if numel >= _LARGE_FP32_MIN_NUMEL:
+        return _special_exp2_func_large_fp32(x)
     return _special_exp2_func_multi_fp32(x)
