@@ -17,10 +17,7 @@ import logging
 
 import torch
 
-from flag_gems.ops._pin_memory import (
-    _copy_to_pinned_memory,
-    _validate_pin_memory_input,
-)
+from flag_gems.ops._pin_memory import _copy_to_pinned_memory, _validate_pin_memory_input
 
 logger = logging.getLogger(__name__)
 
