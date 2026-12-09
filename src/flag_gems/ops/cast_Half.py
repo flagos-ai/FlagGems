@@ -44,6 +44,7 @@ import triton.language as tl
 
 from flag_gems.ops.empty import empty as gems_empty
 from flag_gems.ops.empty_permuted import empty_permuted as gems_empty_permuted
+from flag_gems.runtime import device as runtime_device
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,78 @@ def _cast_strided(
     tl.store(dst + dst_off, _convert(x, OUT_MODE), mask=mask)
 
 
+def _flat_config(source, n):
+    """Tile for the contiguous/flat-storage kernel.
+
+    Kunlunxin P800 is dominated by per-CTA fixed cost: measured on the 1209
+    master, a 1024-element tile takes 0.065 ms for 1 M elements while an
+    8192-element tile takes 0.0127 ms (native 0.0091 ms); at 16.7 M elements it
+    is 0.96 ms vs 0.122 ms (native 0.055 ms).  4096 is the sweet spot around
+    64 K elements.  Other vendors keep the NVIDIA-tuned mapping.
+    """
+    if runtime_device.vendor_name == "kunlunxin":
+        # The large P800 tiles are only used for the dtypes the performance
+        # suite measures.  The flagtree compiler miscompiles (and later aborts
+        # on) int8/int16/int32/int64 pointer arithmetic at 4096+ element tiles,
+        # so integer and complex sources keep the conservative generic tile;
+        # those dtypes are correctness-only for this operator.
+        if source.dtype in (torch.float32, torch.bfloat16, torch.float64):
+            if n <= 2048:
+                return 1024, 4
+            if n <= 131072:
+                return 4096, 8
+            return 8192, 16
+    if source.dtype == torch.bfloat16:
+        # bfloat16 prefers the 2048-element tile at every size: repeated
+        # measurement on both 1 G-element shapes puts it 0.4-0.6% ahead of
+        # the wide tile, and it already wins at 16.7 M elements.
+        return _FLAT_BLOCK_MID_BF16, _FLAT_WARPS_MID_BF16
+    if n <= _FLAT_SMALL_LIMIT:
+        # Tiny inputs are dominated by per-CTA fixed cost, so keep the
+        # shorter tile that yields more (cheaper) CTAs.
+        return _FLAT_BLOCK_SMALL, _FLAT_WARPS_SMALL
+    if n <= _FLAT_MID_LIMIT:
+        # Mid-size shapes prefer many narrow CTAs: the wave ramp plus tail
+        # of a 2048-CTA wide-tile grid costs a few percent against the
+        # native reference.
+        return _FLAT_BLOCK_MID, _FLAT_WARPS_MID
+    return _FLAT_BLOCK, _FLAT_WARPS
+
+
+def _strided_config(n):
+    """Tile for the index-unraveling kernel.  P800 prefers 4096 elements up to
+    2 M inputs (0.018 ms at 512 K vs 0.026 ms at 2048 and 0.083 ms at 8192);
+    other vendors keep the existing tile."""
+    if runtime_device.vendor_name == "kunlunxin":
+        if n <= 8192:
+            return 1024, 4
+        if n <= (1 << 21):
+            return 4096, 8
+        return 8192, 16
+    return _STRIDED_BLOCK, _STRIDED_WARPS
+
+
+def _is_dense_layout(t):
+    """True when ``t``'s storage holds exactly its elements, with no gaps or
+    overlap (the non-overlapping-and-dense predicate).
+
+    This torch build does not expose ``Tensor.is_non_overlapping_and_dense``,
+    so re-derive it: walking the dimensions from the smallest stride to the
+    largest, each non-unit dimension must start exactly where the previous one
+    ended.
+    """
+    shape = t.shape
+    strides = t.stride()
+    accumulated = 1
+    for dim in sorted(range(len(shape)), key=lambda d: strides[d]):
+        if shape[dim] == 1:
+            continue
+        if strides[dim] != accumulated:
+            return False
+        accumulated *= shape[dim]
+    return True
+
+
 def _cast_into(source, out, out_mode, complex_input=False):
     """Run the elementwise conversion of ``source`` into ``out``."""
     n = source.numel()
@@ -169,23 +242,23 @@ def _cast_into(source, out, out_mode, complex_input=False):
     if complex_input:
         component_dtype = tl.float64 if source.dtype == torch.complex128 else tl.float32
         source_ptr = triton.reinterpret(source, component_dtype)
-    if source.is_contiguous() and out.is_contiguous():
-        if source.dtype == torch.bfloat16:
-            # bfloat16 prefers the 2048-element tile at every size: repeated
-            # measurement on both 1 G-element shapes puts it 0.4-0.6% ahead of
-            # the wide tile, and it already wins at 16.7 M elements.
-            block, warps = _FLAT_BLOCK_MID_BF16, _FLAT_WARPS_MID_BF16
-        elif n <= _FLAT_SMALL_LIMIT:
-            # Tiny inputs are dominated by per-CTA fixed cost, so keep the
-            # shorter tile that yields more (cheaper) CTAs.
-            block, warps = _FLAT_BLOCK_SMALL, _FLAT_WARPS_SMALL
-        elif n <= _FLAT_MID_LIMIT:
-            # Mid-size shapes prefer many narrow CTAs: the wave ramp plus tail
-            # of a 2048-CTA wide-tile grid costs a few percent against the
-            # native reference.
-            block, warps = _FLAT_BLOCK_MID, _FLAT_WARPS_MID
-        else:
-            block, warps = _FLAT_BLOCK, _FLAT_WARPS
+    if runtime_device.vendor_name == "kunlunxin":
+        # A flat kernel is valid whenever both dense tensors have the same
+        # strides: a dense storage covers element offsets 0..n-1 exactly once,
+        # so walking those offsets in storage order touches the same element in
+        # both tensors and the elementwise conversion does not care about
+        # logical order.  On KLX this also covers dense transpose/permute views
+        # whose preserve_format output has the same compacted strides.
+        flat = (
+            _is_dense_layout(source)
+            and _is_dense_layout(out)
+            and source.stride() == out.stride()
+        )
+    else:
+        # Other vendors keep the original master condition.
+        flat = source.is_contiguous() and out.is_contiguous()
+    if flat:
+        block, warps = _flat_config(source, n)
         # An exactly covered tile lets the kernel drop its per-lane mask, which
         # the sweep shows is worth a few percent on the mid-size shapes.
         aligned = (
@@ -206,7 +279,8 @@ def _cast_into(source, out, out_mode, complex_input=False):
             num_warps=warps,
         )
     else:
-        grid = (triton.cdiv(n, _STRIDED_BLOCK),)
+        block, warps = _strided_config(n)
+        grid = (triton.cdiv(n, block),)
         _cast_strided[grid](
             source_ptr,
             out,
@@ -216,25 +290,57 @@ def _cast_into(source, out, out_mode, complex_input=False):
             DST_STRIDES=tuple(out.stride()),
             OUT_MODE=out_mode,
             COMPLEX_INPUT=complex_input,
-            BLOCK=_STRIDED_BLOCK,
-            num_warps=_STRIDED_WARPS,
+            BLOCK=block,
+            num_warps=warps,
         )
     return out
 
 
 def _empty_like_gems(source, dtype, preserve_format=True):
-    """Allocate through FlagGems while preserving dense input layouts."""
+    """Allocate the output with the layout ``empty_like(preserve_format)`` uses.
+
+    Only the kunlunxin branch bypasses the FlagGems allocators: their
+    ``empty``/``empty_permuted`` helpers launch a trivial "touch" kernel with a
+    *callable* grid, and on the kunlunxin Triton backend a callable grid costs
+    ~150 ms per launch (the same kernel with a tuple grid takes ~0.02 ms).  The
+    conversion kernel writes every element, so KLX allocates the same layout
+    directly with ``empty_strided``.  Other vendors keep the original master
+    allocation path unchanged.
+    """
     shape = tuple(source.shape)
+    if runtime_device.vendor_name != "kunlunxin":
+        if preserve_format and source.numel() and source.ndim > 1:
+            # empty_like(preserve_format) compacts sliced strides while
+            # retaining the dimension order of non-overlapping views; expanded
+            # views overlap and instead receive a contiguous allocation.
+            if all(source.stride(d) > 0 or shape[d] == 1 for d in range(source.ndim)):
+                layout = sorted(
+                    range(source.ndim), key=lambda d: source.stride(d), reverse=True
+                )
+                return gems_empty_permuted(
+                    shape, layout, dtype=dtype, device=source.device
+                )
+        return gems_empty(shape, dtype=dtype, device=source.device)
     if preserve_format and source.numel() and source.ndim > 1:
-        # empty_like(preserve_format) compacts sliced strides while retaining
-        # the dimension order of non-overlapping views; expanded views overlap
-        # and instead receive a contiguous allocation.
+        # Same preserve_format layout as above, computed directly.
         if all(source.stride(d) > 0 or shape[d] == 1 for d in range(source.ndim)):
             layout = sorted(
                 range(source.ndim), key=lambda d: source.stride(d), reverse=True
             )
-            return gems_empty_permuted(shape, layout, dtype=dtype, device=source.device)
-    return gems_empty(shape, dtype=dtype, device=source.device)
+            strides = [0] * source.ndim
+            accumulated = 1
+            for dim in reversed(layout):
+                strides[dim] = accumulated
+                accumulated *= shape[dim]
+            return torch.empty_strided(
+                shape, tuple(strides), dtype=dtype, device=source.device
+            )
+    # Contiguous metadata is still taken from a meta tensor so zero-size
+    # dimensions keep exactly the strides empty_like would produce.
+    contiguous = torch.empty(shape, dtype=dtype, device="meta").stride()
+    return torch.empty_strided(
+        shape, tuple(contiguous), dtype=dtype, device=source.device
+    )
 
 
 @triton.jit
@@ -274,7 +380,13 @@ class _CastHalf(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         if ctx.complex_input:
-            out = gems_empty(grad.shape, dtype=ctx.input_dtype, device=grad.device)
+            if runtime_device.vendor_name == "kunlunxin":
+                # Every component is written by _complex_grad below; allocate
+                # directly to avoid gems_empty's callable-grid touch kernel.
+                out = torch.empty(grad.shape, dtype=ctx.input_dtype, device=grad.device)
+            else:
+                # Other vendors keep the original master allocation.
+                out = gems_empty(grad.shape, dtype=ctx.input_dtype, device=grad.device)
             if grad.numel():
                 component_dtype = (
                     tl.float64 if ctx.input_dtype == torch.complex128 else tl.float32
