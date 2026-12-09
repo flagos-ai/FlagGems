@@ -207,8 +207,15 @@ def bmm_kernel(
 
 def bmm(A, B):
     logger.debug("GEMS_ASCEND BMM")
+    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
+    assert A.shape[2] == B.shape[1], "K dim mismatch"
     batch, M, K = A.shape
     _, _, N = B.shape
+    if batch == 0 or M == 0 or N == 0:
+        return torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+    if K == 0:
+        return torch.zeros((batch, M, N), dtype=A.dtype, device=A.device)
+
     A = A.contiguous()
     B = B.contiguous()
     out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)

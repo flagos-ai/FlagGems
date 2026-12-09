@@ -137,6 +137,7 @@ def test_amax_backward_noncontiguous_and_nan():
 
 
 @pytest.mark.amax_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_amax_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
