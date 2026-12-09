@@ -965,6 +965,7 @@ from flag_gems.ops.foreach_maximum_backward import (
     ForeachMaximumFunction,
     foreach_maximum_backward,
 )
+from flag_gems.ops.foreach_norm_backward import foreach_norm_backward
 from flag_gems.ops.fp8_matmul import fp8_matmul
 from flag_gems.ops.frac_ import frac, frac_
 from flag_gems.ops.fractional_max_pool2d import (
@@ -977,6 +978,7 @@ from flag_gems.ops.frexp import frexp
 from flag_gems.ops.frobenius_norm import frobenius_norm
 from flag_gems.ops.full import full
 from flag_gems.ops.full_like import full_like
+from flag_gems.ops.fused_dropout_backward import fused_dropout_backward
 from flag_gems.ops.fused_moving_avg_obs_fake_quant import (
     fused_moving_avg_obs_fake_quant,
 )
@@ -1016,6 +1018,7 @@ from flag_gems.ops.grid_sampler_2d_backward import grid_sampler_2d_backward
 from flag_gems.ops.grid_sampler_3d import grid_sampler_3d
 from flag_gems.ops.grid_sampler_3d_backward import grid_sampler_3d_backward
 from flag_gems.ops.group_gemm import group_mm
+from flag_gems.ops.grouped_mm_backward import grouped_mm_backward
 from flag_gems.ops.groupnorm import group_norm, group_norm_backward
 from flag_gems.ops.gru import gru, gru_data
 from flag_gems.ops.gru_cell import gru_cell
@@ -1074,6 +1077,7 @@ from flag_gems.ops.index_add import index_add, index_add_
 from flag_gems.ops.index_copy_ import index_copy, index_copy_
 from flag_gems.ops.index_fill import index_fill, index_fill_, index_fill_backward
 from flag_gems.ops.index_put import _index_put_impl_, index_put, index_put_
+from flag_gems.ops.index_put_impl_backward_ import index_put_impl_backward_
 from flag_gems.ops.index_reduce import (
     index_reduce,
     index_reduce_,
@@ -1137,8 +1141,6 @@ from flag_gems.ops.less_ import less_, less_scalar_
 from flag_gems.ops.less_equal import less_equal, less_equal_scalar
 from flag_gems.ops.less_equal_ import less_equal_, less_equal_scalar_
 from flag_gems.ops.lgamma_ import lgamma, lgamma_, lgamma_backward
-from flag_gems.ops.lift import lift, lift_out
-from flag_gems.ops.lift_fresh import lift_fresh
 from flag_gems.ops.lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out
 from flag_gems.ops.linalg__powsum import linalg__powsum
 from flag_gems.ops.linalg_cholesky import linalg_cholesky
@@ -1794,7 +1796,6 @@ from flag_gems.ops.trunc_ import trunc, trunc_
 from flag_gems.ops.unbind_copy import unbind_copy
 from flag_gems.ops.underscore_sobol_engine_draw import underscore_sobol_engine_draw
 from flag_gems.ops.unflatten_dense_tensors import unflatten_dense_tensors
-from flag_gems.ops.unfold import unfold
 from flag_gems.ops.unfold_backward import unfold_backward
 from flag_gems.ops.unfold_copy import unfold_copy
 from flag_gems.ops.uniform import uniform, uniform_
@@ -2739,6 +2740,7 @@ __all__ = [
     "fmod_tensor",
     "fmod_tensor_",
     "foreach_maximum_backward",
+    "foreach_norm_backward",
     "ForeachMaximumFunction",
     "fp8_matmul",
     "frac",
@@ -2751,6 +2753,7 @@ __all__ = [
     "frobenius_norm",
     "full",
     "full_like",
+    "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
     "gather",
     "gather_backward",
@@ -2793,6 +2796,7 @@ __all__ = [
     "group_mm",
     "group_norm",
     "group_norm_backward",
+    "grouped_mm_backward",
     "gru",
     "gru_cell",
     "gru_data",
@@ -2861,6 +2865,7 @@ __all__ = [
     "index_fill_backward",
     "index_put",
     "index_put_",
+    "index_put_impl_backward_",
     "index_reduce",
     "index_reduce_",
     "index_reduce_backward",
@@ -2929,11 +2934,8 @@ __all__ = [
     "lgamma",
     "lgamma_",
     "lgamma_backward",
-    "lift",
-    "lift_fresh",
     "lift_fresh_copy",
     "lift_fresh_copy_out",
-    "lift_out",
     "linalg__powsum",
     "linalg_cholesky",
     "linalg_cholesky_ex",
@@ -3629,7 +3631,6 @@ __all__ = [
     "unbind_copy",
     "underscore_sobol_engine_draw",
     "unflatten_dense_tensors",
-    "unfold",
     "unfold_backward",
     "unfold_copy",
     "uniform",
