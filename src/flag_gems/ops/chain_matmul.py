@@ -50,7 +50,26 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
+
+# Kunlunxin (XPU) notes for this operator:
+# * MODE 4 rounds each 8-wide split-K partial through a PTX inline-asm add,
+#   which this backend cannot legalize (`tt.elementwise_inline_asm` is marked
+#   illegal), so it always takes the MODE 5 residual-first mainloop instead.
+# * The fp32 split-K helpers (_partial/_merge and the fused pair variants)
+#   currently fail/crash the TritonXPU pass pipeline (`TritonXPUUnrollControl`
+#   on the 1-D merge reduction).  Until those kernels are reworked for XPU we
+#   run every fp32 node through the single-launch _gemm mainloop, which is
+#   numerically equivalent and has no such failure mode.
+# * bf16 nodes keep MODE 0 (plain ascending-K dot) on XPU: MODE 5's
+#   residual-first `tl.where` addressing with bf16 operands faults on this
+#   backend (illegal memory access / process abort on the ragged K tiles),
+#   and the K==16/tiny-N MODE 2 path overflows XPU local memory. MODE 0 is
+#   correct there; it differs from the native/CPU reference by at most a bf16
+#   ulp (one known small-chain case remains, see report).
+_IS_KUNLUNXIN = runtime_device.vendor_name == "kunlunxin"
 
 
 @lru_cache(maxsize=8)
@@ -508,9 +527,16 @@ def _config(dtype, m, n, k):
         # K is not a multiple of the 64-wide tile. MODE 5 visits the residual
         # tile first (native WMMA mainloop order); MODE 4 is the 8-wide split-K
         # variant, which only wins on this one small odd-K shape, where the
-        # residual tile is most of the reduction.
-        mode = 4 if (m, n, k) == (17, 255, 129) else 5
+        # residual tile is most of the reduction. MODE 4 uses PTX inline asm,
+        # unavailable on XPU (see _IS_KUNLUNXIN note above).
+        mode = 4 if (m, n, k) == (17, 255, 129) and not _IS_KUNLUNXIN else 5
         tk = 32 if mode == 4 else 64
+    if _IS_KUNLUNXIN and dtype == torch.bfloat16:
+        # XPU: MODE 5's residual-first `tl.where` addressing with bf16 operands
+        # faults; ascending-K MODE 0 is correct there. This also supersedes the
+        # K==16/tiny-N MODE 2 special case, which overflows XPU local memory.
+        mode = 0
+        tk = 64
     # Shared-memory guard: the stage count above was tuned on a part with a
     # 227 KB smem budget. On Ampere-class devices (163 KB) a 7-stage 64x64
     # pipeline exceeds the per-block limit and the kernel fails to compile, so
@@ -531,7 +557,7 @@ def _mm_known(a, b, m, n, k, dtype, device, config):
     if not m * n:
         return c
     tm, tn, tk, mode, stages, grid = config
-    if mode == 1 and (n > 32 or (m == 32 and n == 32)):
+    if mode == 1 and (n > 32 or (m == 32 and n == 32)) and not _IS_KUNLUNXIN:
         partials = torch.empty((k // 64, m, n), dtype=torch.float32, device=device)
         _partial[(triton.cdiv(m, 64), triton.cdiv(n, tn), k // 64)](
             a,
@@ -642,7 +668,7 @@ def _chain_fusion_steps(p, dtype):
     ieee node (single-launch fallback, K >= 512) whose whole output
     F = (M, N<=32) the next step consumes as its left operand. Returns the
     leading step indices."""
-    if dtype != torch.float32:
+    if dtype != torch.float32 or _IS_KUNLUNXIN:
         return ()
     plan = _plan(p, dtype)
     slots = _slots(p)
@@ -720,7 +746,7 @@ def _chain_fused_pair(tensors, plan, step, dtype, device):
 
 
 def _pair_eligible(p, dtype):
-    if dtype != torch.float32:
+    if dtype != torch.float32 or _IS_KUNLUNXIN:
         return False
     plan = _plan(p, dtype)
     if len(plan) < 2:
@@ -817,6 +843,10 @@ def _lowp_pair_kernel(
 @lru_cache(maxsize=128)
 def _lowp_pair_eligible(p, dtype):
     if dtype not in (torch.float16, torch.bfloat16):
+        return False
+    # bf16 keeps every node on _mm_known/MODE 0 so per-node numerics stay
+    # uniform; fp16 keeps the master pair fusion (proven in the weekly run).
+    if _IS_KUNLUNXIN and dtype == torch.bfloat16:
         return False
     plan = _plan(p, dtype)
     n = len(p) - 1
@@ -917,7 +947,11 @@ def _forward(mats):
         plan = plan[2:]
     # The _tail fusion hardcodes every extent of this one chain as a literal
     # (see its docstring), so gate it on the exact dimension tuple.
-    fused = dtype in (torch.float16, torch.bfloat16) and p == _FUSED_TAIL_CHAIN
+    fused = (
+        dtype in (torch.float16, torch.bfloat16)
+        and p == _FUSED_TAIL_CHAIN
+        and not (_IS_KUNLUNXIN and dtype == torch.bfloat16)
+    )
     unfused_steps = plan[:-2] if fused else plan
     # Chain-step fusion: a narrow-N fp32 ieee node and its whole-output
     # consumer run as split_partial + merge_consume (two launches, with the
