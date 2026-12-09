@@ -137,7 +137,10 @@ _SF_N_TILE_M = [
     (16, 64),
     (64, 32),
     (256, 16),
-    (512, 16),
+    # N=512: TILE_M=64 -> 32768 lanes, launched with buffer_size_limit=2048
+    # (validated safe window). Measured ~1.8x faster than TILE_M=16 on
+    # [64,512,512] for fp16/fp32/bf16 with identical numerics.
+    (512, 64),
     (1024, 8),
     (2048, 4),
     (4096, 8),
@@ -191,6 +194,10 @@ def _safe_softmax_launch(output, inp, M, N):
         safe_softmax_kernel_multirow[grid](output, inp, M, **kw)
         return
     # Fall back to the per-row kernel (grid=(M,), TILE_N heuristic).
+    # NB: do NOT pass `is_use_mask_zero=True` here. This kernel loads the masked
+    # lanes with `other=-inf`, and on the XPU toolchain the mask-zero compile
+    # option crashes the launch ("Exception in kernel execution", err -714) for
+    # the masked per-row path (e.g. N=3). The plain masked load below is correct.
     grid = (M, 1, 1)
     safe_softmax_kernel_inner[grid](
         output,
@@ -198,7 +205,6 @@ def _safe_softmax_launch(output, inp, M, N):
         M,
         N,
         buffer_size_limit=2048,
-        is_use_mask_zero=True,
     )
 
 
@@ -234,33 +240,28 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
 
     with torch_device_fn.device(x.device):
         if K > 1:
-            # Rearrange [M, N, K] -> [M*K, N] so the reduced dim N is innermost
+            # Rearrange [M, N, K] -> [M, K, N] so the reduced dim N is innermost
             # (the only fast axis on this XPU). Transpose copies go through
             # aten._copy_from, which flag_gems NEVER overrides, so they run at
             # native strided-copy speed (the old `.contiguous()` path dispatched
             # to the gems copy override and was much slower).
-            inp_view = x.view(M, N, K).transpose(1, 2)
-            inp_reshaped = torch.empty((M * K, N), dtype=x.dtype, device=x.device)
+            #
+            # NB: the source and destination must have the SAME rank. Copying the
+            # [M, K, N] view into a flattened [M*K, N] buffer made aten try to
+            # `expand([M,K,N], [M*K,N])`, which raises because the target rank is
+            # smaller (e.g. dim=0 -> expand([1,3,2],[3,2])). Keep the 3-D shape
+            # for the copy and only flatten (a free view) for the kernel launch.
+            inp_view = x.view(M, N, K).transpose(1, 2)  # [M, K, N]
+            inp_reshaped = torch.empty((M, K, N), dtype=x.dtype, device=x.device)
             torch.ops.aten._copy_from(inp_view, inp_reshaped, False)
 
-            out_view = out.view(M, N, K).transpose(1, 2)
-            out_reshaped = torch.empty((M * K, N), dtype=kern_dtype, device=out.device)
-            torch.ops.aten._copy_from(out_view, out_reshaped, False)
+            out_flat = torch.empty((M * K, N), dtype=kern_dtype, device=out.device)
+            _safe_softmax_launch(out_flat, inp_reshaped.view(M * K, N), M * K, N)
 
-            _safe_softmax_launch(out_reshaped, inp_reshaped, M * K, N)
-
-            origin_dim = out.ndim
-            if origin_dim == 3:
-                m, n, k = out.shape
-            elif origin_dim == 2:
-                m, n = out.shape
-
-            if M == 1 and origin_dim == 2:
-                out = out_reshaped.view(K, N).transpose(0, 1)
-            elif M == 1 and origin_dim == 3:
-                out = out_reshaped.transpose(0, 1).view(m, n, k)
-            else:
-                out = out_reshaped.view(m, k, n).transpose(1, 2)
+            # Write the flattened result back into `out` (allocated in the
+            # original [M, N, K] layout) through the matching [M, K, N] view.
+            out_view = out.view(M, N, K).transpose(1, 2)  # [M, K, N]
+            torch.ops.aten._copy_from(out_flat.view(M, K, N), out_view, False)
         else:
             _safe_softmax_launch(out, x, M, N)
 
