@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -26,6 +27,18 @@ LOGCUMSUMEXP_SHAPES = (
     if utils.QUICK_MODE
     else utils.REDUCTION_SHAPES + [(2637,), (16, 1025, 255)]
 )
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.logcumsumexp
@@ -318,3 +331,90 @@ def test_logcumsumexp_backward_use_gems_entry():
     assert type(res_out.grad_fn).__name__ == "LogcumsumexpFunctionBackward"
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
     utils.gems_assert_close(res_grad, ref_grad.to(dtype), dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.logcumsumexp
+@pytest.mark.parametrize(
+    "values",
+    [
+        [0.0, 1000.0],
+        [-float("inf"), -float("inf"), 0.0, float("inf"), float("inf")],
+        [1.0, float("nan"), 2.0],
+    ],
+)
+@pytest.mark.parametrize("dim", [0, 1])
+def test_operator_contract_logcumsumexp_stable_prefix(values, dim):
+    x = torch.tensor(values, device=flag_gems.device).reshape(-1, 1).expand(-1, 2)
+    if dim == 1:
+        x = x.T
+    expected = torch.logcumsumexp(x.cpu(), dim)
+    torch.testing.assert_close(
+        flag_gems.logcumsumexp(x, dim).cpu(), expected, equal_nan=True
+    )
+
+
+@pytest.mark.logcumsumexp_out
+def test_operator_contract_logcumsumexp_long_strided_out():
+    x = torch.linspace(-1000, 1000, 17001, device=flag_gems.device)
+    backing = torch.full((17001, 2), -7.0, device=flag_gems.device)
+    out = backing[:, 1]
+    expected = torch.logcumsumexp(x.cpu(), 0)
+    actual = flag_gems.logcumsumexp_out(x, 0, out=out)
+    assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected, atol=2e-4, rtol=2e-5)
+    assert torch.all(backing[:, 0].cpu() == -7)
+
+
+@pytest.mark.logcumsumexp_out
+@pytest.mark.parametrize("shape", [(), (0,), (2, 3)])
+def test_review_logcumsumexp_out_dtype_guard(shape, monkeypatch):
+    source = torch.ones(shape, dtype=torch.float32)
+    cpu_out = torch.full(shape, -7.0, dtype=torch.float16)
+    with pytest.raises(RuntimeError):
+        torch.ops.aten.logcumsumexp.out(source, 0, out=cpu_out)
+    x = source.to(flag_gems.device)
+    out = cpu_out.to(flag_gems.device)
+    before = out.cpu().clone()
+    original = flag_gems.logcumsumexp_out
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, "logcumsumexp_out", observed)
+    with _registered_dispatch("logcumsumexp_out"):
+        assert "logcumsumexp.out" in flag_gems.all_registered_keys()
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.logcumsumexp.out(x, 0, out=out)
+    assert calls == [True]
+    torch.testing.assert_close(out.cpu(), before, rtol=0, atol=0)
+
+
+@pytest.mark.logcumsumexp_out
+def test_review_logcumsumexp_public_out_stride():
+    source = torch.arange(12, dtype=torch.float32).reshape(3, 4).T
+    expected = torch.ops.aten.logcumsumexp.default(source, 0)
+    x = source.T.to(flag_gems.device).T
+    backing = torch.full((4, 7), -17.0, device=flag_gems.device)
+    out = backing[:, 1::2]
+    with _registered_dispatch("logcumsumexp_out"):
+        result = torch.ops.aten.logcumsumexp.out(x, 0, out=out)
+    assert result is out
+    torch.testing.assert_close(result.cpu(), expected)
+    assert torch.all(backing[:, ::2].cpu() == -17)
+
+
+@pytest.mark.logcumsumexp_out
+@pytest.mark.parametrize("shape,dim", [((), 0), ((0,), 0), ((2, 0, 3), 1)])
+def test_review_logcumsumexp_public_out_scalar_empty(shape, dim):
+    source = torch.full(shape, 1.25, dtype=torch.float32)
+    expected = torch.ops.aten.logcumsumexp.default(source, dim)
+    x = source.to(flag_gems.device)
+    out = torch.empty(shape, dtype=x.dtype, device=x.device)
+    with _registered_dispatch("logcumsumexp_out"):
+        assert "logcumsumexp.out" in flag_gems.all_registered_keys()
+        actual = torch.ops.aten.logcumsumexp.out(x, dim, out=out)
+    assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected)

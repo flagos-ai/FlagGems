@@ -207,6 +207,15 @@ def test_mean_dim_large_innerdim(shape, dim, keepdim, dtype):
 
 
 @pytest.mark.mean_dim
+@pytest.mark.parametrize("dim", [0, 1, [0, 1], None])
+def test_reduction_mean_explicit_dtype(dim):
+    x = torch.full((2, 2), 2**30, dtype=torch.int32, device=flag_gems.device)
+    expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=torch.float64)
+    actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=torch.float64)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.mean_dim
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend",
     reason="only the Ascend mean_dim accepts dim=None; the generic mean_dim"
