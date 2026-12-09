@@ -124,6 +124,7 @@ from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
 from .alias import alias_backward
+from .alias import alias
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .amin import amin, amin_, amin_backward
@@ -2205,6 +2206,7 @@ __all__ = [
     "adjoint",
     "affine_grid_generator",
     "affine_grid_generator_backward",
+    "alias",
     "alias_backward",
     "alias_copy",
     "alias_copy_out",

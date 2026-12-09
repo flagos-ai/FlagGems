@@ -60,6 +60,7 @@ def _compute_linear_combination_dot_kernel(
     T4S: tl.constexpr,
     ACCUM: tl.constexpr,  # add into an existing ``out`` buffer
     NTAIL: tl.constexpr,  # number of (extent, stride) slots describing the tail
+    OUT_BYTE: tl.constexpr,  # 1: int8 wrap, 2: uint8 wrap, 0: native cast
     BLOCK_M: tl.constexpr,
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -116,7 +117,17 @@ def _compute_linear_combination_dot_kernel(
     store_mask = m_mask[:, None] & p_mask[None, :]
     if ACCUM:
         acc += tl.load(out_ptrs, mask=store_mask, other=0.0).to(tl.float32)
-    tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
+    if OUT_BYTE != 0:
+        # aten keeps the integer dtype and wraps the sum mod 2**bits; a
+        # narrowing float cast would saturate instead.
+        byte_val = acc.to(tl.int32) & 0xFF
+        if OUT_BYTE == 1:
+            byte_val = tl.where(byte_val >= 128, byte_val - 256, byte_val)
+            tl.store(out_ptrs, byte_val.to(tl.int8), mask=store_mask)
+        else:
+            tl.store(out_ptrs, byte_val.to(tl.uint8), mask=store_mask)
+    else:
+        tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
 
 
 @triton.jit(do_not_specialize=["M", "K", "P", "NUM_P"])
@@ -140,6 +151,7 @@ def _compute_linear_combination_kernel(
     T4S: tl.constexpr,
     ACCUM: tl.constexpr,  # add into an existing ``out`` buffer
     NTAIL: tl.constexpr,  # number of (extent, stride) slots describing the tail
+    OUT_BYTE: tl.constexpr,  # 1: int8 wrap, 2: uint8 wrap, 0: native cast
     BLOCK_M: tl.constexpr,
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -192,7 +204,17 @@ def _compute_linear_combination_kernel(
     store_mask = m_mask[:, None] & p_mask[None, :]
     if ACCUM:
         acc += tl.load(out_ptrs, mask=store_mask, other=0.0).to(tl.float32)
-    tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
+    if OUT_BYTE != 0:
+        # aten keeps the integer dtype and wraps the sum mod 2**bits; a
+        # narrowing float cast would saturate instead.
+        byte_val = acc.to(tl.int32) & 0xFF
+        if OUT_BYTE == 1:
+            byte_val = tl.where(byte_val >= 128, byte_val - 256, byte_val)
+            tl.store(out_ptrs, byte_val.to(tl.int8), mask=store_mask)
+        else:
+            tl.store(out_ptrs, byte_val.to(tl.uint8), mask=store_mask)
+    else:
+        tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
 
 
 def _next_pow2(x):
@@ -277,6 +299,13 @@ def _compute_linear_combination(input, coefficients, *, out=None):
     # supplied most-rapidly-varying-first.
     ntail = len(extents)
 
+    if write_out.dtype == torch.int8:
+        out_byte_mode = 1
+    elif write_out.dtype == torch.uint8:
+        out_byte_mode = 2
+    else:
+        out_byte_mode = 0
+
     use_dot = (
         _dot_usable and input.dtype == coefficients.dtype and input.dtype in _DOT_DTYPES
     )
@@ -313,6 +342,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
                     T4S=slots[3][1],
                     ACCUM=accum,
                     NTAIL=ntail,
+                    OUT_BYTE=out_byte_mode,
                     BLOCK_M=block_m,
                     BLOCK_P=block_p,
                     BLOCK_K=block_k,
@@ -369,6 +399,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
             T4S=slots[3][1],
             ACCUM=accum,
             NTAIL=ntail,
+            OUT_BYTE=out_byte_mode,
             BLOCK_M=block_m,
             BLOCK_P=block_p,
             BLOCK_K=block_k,

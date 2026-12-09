@@ -212,6 +212,7 @@ def baddbmm_kernel(
             a = tl.load(a_bp)
             b = tl.load(b_bp)
             acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            tl.debug_barrier()
             a_bp = tl.advance(a_bp, (0, BLOCK_K))
             b_bp = tl.advance(b_bp, (BLOCK_K, 0))
     else:
@@ -219,6 +220,7 @@ def baddbmm_kernel(
             a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
             b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
             acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            tl.debug_barrier()
             a_bp = tl.advance(a_bp, (0, BLOCK_K))
             b_bp = tl.advance(b_bp, (BLOCK_K, 0))
 
