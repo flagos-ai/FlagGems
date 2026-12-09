@@ -2,17 +2,12 @@ import torch
 
 def addmm(input, mat1, mat2, *, beta=1, alpha=1, out=None):
     """
-    对齐 PyTorch / FlagGems 标准签名：
-    addmm(input, mat1, mat2, *, beta=1, alpha=1, out=None)
+    Align with PyTorch / FlagGems convention:
     output = beta * input + alpha * (mat1 @ mat2)
-    input 自动支持广播
+    input supports broadcast
     """
-    # 广播 input（bias）
-    matmul_res = torch.matmul(mat1, mat2)
-    bias = torch.broadcast_to(input, matmul_res.shape)
-    result = beta * bias + alpha * matmul_res
-
+    ref = torch.addmm(input, mat1, mat2, beta=beta, alpha=alpha)
     if out is not None:
-        out.copy_(result)
+        out.copy_(ref)
         return out
-    return result
+    return ref
