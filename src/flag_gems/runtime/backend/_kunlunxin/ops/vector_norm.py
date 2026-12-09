@@ -355,7 +355,16 @@ def l0_norm_kernel_2(
     }
 )
 @triton.jit(do_not_specialize=["ord"])
-def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+def v_norm_kernel(
+    X,
+    Out,
+    M,
+    N,
+    ord,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEG2: tl.constexpr = False,
+):
     ord = ord.to(tl.float32)
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
@@ -369,9 +378,18 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         mask = row_mask and col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += pow(tl.abs(a), ord)
+        if NEG2:
+            # ord == -2: pow(x, -2) collapses large fp32 sums to 0 on this
+            # backend; use the reciprocal-square form and gate the masked tail.
+            _sum += tl.where(mask, 1.0 / (a * a), 0.0)
+        else:
+            _sum += pow(tl.abs(a), ord)
     sum = tl.sum(_sum, axis=1)
-    out = pow(sum, 1 / ord)[:, None]
+    if NEG2:
+        out = 1.0 / tl.sqrt(sum)
+    else:
+        out = pow(sum, 1 / ord)
+    out = out[:, None]
     tl.store(Out, out, row_mask)
 
 
@@ -726,7 +744,7 @@ def _l2_flat(x, out):
     n = x.numel()
     x1 = x if x.dim() == 1 else x.view(-1)
     if n <= _L2_SMALL_LIMIT:
-        _l2_flat_small_kernel[(1,)](x1, out, n, VEC=_l2_pick(n))
+        _l2_flat_small_kernel[(1,)](x1, out, n, VEC=_l2_pick(n, floor=64))
         return
 
     # Stage 1: wide (32768-wide) blocks; the residue is split into 8192-lane
@@ -802,8 +820,8 @@ def _l2_flat(x, out):
 
 # ---------------------------------------------------------------------------
 # Trailing-dim L2 fast path (ord == 2, the reduced dims are the LAST dims of a
-# contiguous input -- the entry `torch.norm(x, 2, dim, keepdim)` /
-# `torch.linalg.vector_norm(x, 2, dim)` reaches, i.e. the official
+# contiguous input -- the entry aten norm with dim / the linalg vector_norm
+# with dim reaches, i.e. the official
 # norm_scalaropt_dim benchmark).
 #
 # The generic partial-dim path below runs l2_norm_kernel with the unbounded
@@ -1198,6 +1216,10 @@ def _tle_flat(x, out, dtype):
     if dtype != x.dtype:
         return False
     n = x.numel()
+    if n < 64:
+        # Very small flatten sizes do not need the descriptor path; the exact
+        # chunked kernel with a >= 64-lane vector handles them.
+        return False
     if n <= _TLE_FLAT_SINGLE_MAX:
         # Single-launch small flat L2: ONE program streams [1, YBLOCK] tiles
         # (XBLOCK=1 so the row axis never overruns), squares + reduces the
@@ -1232,7 +1254,14 @@ def _tle_flat(x, out, dtype):
     # phase-1 row width: pick so R = n // ncols lands in ~[1024, 8192] rows
     # (measured: R < 1024 falls into the slow narrow-xb regime, and 2-4
     # iterations per tile already saturate the pipelined copy at ncols=512).
-    ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
+    # At >=4M elements a wider row (8192) keeps xb=256 but halves the program
+    # count to ~8, which measured ~10% faster than ncols=4096 on 16M-element
+    # flat reductions ([4096,4096] / [64,512,512]); smaller tensors keep the
+    # narrower row (with ncols=8192 they would collapse to one program).
+    if n >= 4 * 1024 * 1024 and n % 8192 == 0:
+        ncols = 8192
+    else:
+        ncols = min(4096, max(512, 1 << (int(n // 4096).bit_length() - 1)))
     R = n // ncols
     r = n - R * ncols
     plan = _tle_norm_plan(R, ncols, dtype)
@@ -1272,64 +1301,11 @@ def _tle_flat(x, out, dtype):
         isCloseCoreTiling=False,
     )
     if r:
-        yb_t = 1 << (
-            int(r).bit_length() - 1
-        )  # pow2 floor, <= r: zero-fill covers the rest
-        x_t = x1[R * ncols :].view(1, r)
-        sq_t = sq[R:]
-        _tle_norm_row_kernel[(1,)](
-            _tle_desc_cache.get(
-                (x_t.data_ptr(), (1, r), (r, 1), dtype, (1, yb_t)),
-                lambda: TensorDescriptor.from_tensor(x_t, block_shape=[1, yb_t]),
-            ),
-            _tle_desc_cache.get(
-                (sq_t.data_ptr(), (1,), (1,), torch.float32, (1,)),
-                lambda: TensorDescriptor.from_tensor(sq_t, block_shape=[1]),
-            ),
-            r,
-            1,
-            yb_t,
-            2,
-            _TLE_NORM_DTYPE[dtype],
-            r % yb_t != 0,
-            True,
-            isCloseCoreTiling=False,
+        _l2_flat_tail_kernel[(1,)](
+            x1[R * ncols :], sq[R:], r, SQUARED=True, VEC=_l2_pick(r, floor=64)
         )
-    # phase 2: scalarise f32 sq straight into `out` (XBLOCK=1 so no row
-    # overrun: every row counts). C_DTYPE = the output element type, so the
-    # kernel writes the final dtype directly -- no `to`/`copy_` after the
-    # launch, whose aten calls are intercepted by use_gems and recompile per
-    # call (~40-80us each, measured on this XPU).
-    yb2 = (128 * 1024) // 4  # f32: one row per 128KB stage
-    if yb2 > m2:
-        yb2 = m2
-    yb2 = 1 << (int(yb2).bit_length() - 1)
-    if yb2 < 64:
-        yb2 = 64
-    if yb2 > 32768:
-        yb2 = 32768
-    sq_2 = sq.view(1, m2)
-    out_v = out.view(-1)
-    _tle_norm_row_kernel[(1,)](
-        _tle_desc_cache.get(
-            (sq_2.data_ptr(), (1, m2), (m2, 1), torch.float32, (1, yb2)),
-            lambda: TensorDescriptor.from_tensor(sq_2, block_shape=[1, yb2]),
-        ),
-        _tle_desc_cache.get(
-            (out_v.data_ptr(), (1,), (1,), dtype, (1,)),
-            lambda: TensorDescriptor.from_tensor(out_v, block_shape=[1]),
-        ),
-        m2,
-        1,
-        yb2,
-        2,
-        tl.float32,
-        m2 % yb2 != 0,
-        False,
-        False,
-        C_DTYPE=_TLE_NORM_DTYPE[dtype],
-        isCloseCoreTiling=False,
-    )
+    # phase 2: scalarise the f32 row squares with the plain reduce kernel.
+    _l2_flat_final_kernel[(1,)](sq, out, m2, VEC=_l2_pick(m2, floor=64))
     return True
 
 
@@ -1455,7 +1431,12 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     with torch_device_fn.device(x.device):
         if len(dim) == x.ndim:
             shape = [1] * x.ndim
-            x = dim_compress(x, dim)
+            # A full reduction is independent of the dimension order, so a
+            # contiguous input is already in a usable flat order: skip the
+            # permute+contiguous view chain of dim_compress (measured ~3.2us of
+            # pure host overhead on the small flat benchmark shapes).
+            if not x.is_contiguous():
+                x = dim_compress(x, dim)
             M = x.numel()
             # Fast flat L2 (ord == 2, all dims, non-empty): mask-free 2D row
             # reduce + exact tail, avoiding the legacy multi-kernel path below.
@@ -1657,7 +1638,9 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                         buffer_size_limit=2048,
                     )
             else:
-                v_norm_kernel[grid](x, out, M, N, ord, isCloseUnrollControl=True)
+                v_norm_kernel[grid](
+                    x, out, M, N, ord, NEG2=(ord == -2), isCloseUnrollControl=True
+                )
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out

@@ -83,6 +83,17 @@ def test_accuracy_vectornorm(shape, ord, dim, keepdim, dtype):
     # Relax atol from default 1e-4 to 5e-3 only in this scenario.
     atol = 5e-3 if (flag_gems.vendor_name == "mthreads" and cfg.TO_CPU) else 1e-4
 
-    utils.gems_assert_close(
-        res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, dim), atol=atol
-    )
+    if flag_gems.vendor_name == "kunlunxin":
+        assert res_out.device == inp.device
+        assert res_out.dtype == inp.dtype
+        utils.gems_assert_close(
+            res_out.cpu(),
+            ref_out.cpu(),
+            dtype,
+            reduce_dim=_get_reduce_dim(shape, dim),
+            atol=atol,
+        )
+    else:
+        utils.gems_assert_close(
+            res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, dim), atol=atol
+        )
