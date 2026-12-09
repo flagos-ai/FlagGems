@@ -108,6 +108,10 @@ def cost_model_boundary(phase: str) -> Iterator[None]:
         yield
 
 
+class NoLegalConfigError(RuntimeError):
+    """Signal that the caller needs a different kernel for this launch."""
+
+
 class NoModelBundleMissingError(Exception):
     """Placeholder for FlagTree versions without ModelBundleMissingError."""
 
@@ -249,14 +253,12 @@ def failure_key(tuner: Any, arguments: Dict[str, Any]) -> Tuple[str, str, str, s
 
 
 def runtime_candidates(tuner: Any, op_name: str, kwargs: Dict[str, Any]):
-    """Resolve Cost Model's Expanded + Default runtime candidate domain."""
+    """Resolve and prune the runtime Expanded space used by Cost Model."""
     runtime_configs, _ = tuner._flagtune_configs_for_mode(
         op_name, runtime.TuningMode.EXPANDED
     )
     if not runtime_configs:
-        raise RuntimeError(
-            f"FlagTune runtime Expanded + Default config space is empty for {op_name}"
-        )
+        raise RuntimeError(f"FlagTune runtime config space is empty for {op_name}")
     candidate_configs = list(runtime_configs)
     early_config_prune = getattr(tuner, "early_config_prune", None)
     if early_config_prune is not None:
@@ -266,6 +268,8 @@ def runtime_candidates(tuner: Any, op_name: str, kwargs: Dict[str, Any]):
             )
         )
     if not candidate_configs:
+        if getattr(tuner, "strict_early_config_prune", False):
+            raise NoLegalConfigError(tuner.__name__)
         raise RuntimeError(
             f"FlagTune early_config_prune returned no legal configs for {op_name}"
         )
@@ -464,10 +468,17 @@ def run_policy(
     intent_required = intent is runtime.CostModelIntent.REQUIRED
     identity_key = identity_cache_key(self, arguments, runtime.device.vendor_name)
 
+    # An unsupported launch shape is independent of model availability.
+    candidates = (
+        runtime_candidates(self, op_name, kwargs)
+        if getattr(self, "strict_early_config_prune", False)
+        else None
+    )
     phase = "preload"
     try:
         with cost_model_boundary(phase):
-            candidates = runtime_candidates(self, op_name, kwargs)
+            if candidates is None:
+                candidates = runtime_candidates(self, op_name, kwargs)
             # A single legal runtime candidate needs neither identity discovery
             # nor a model. Its ordinary benchmark failure is not a CM failure.
             loaded = (
@@ -487,6 +498,7 @@ def run_policy(
                     result = run_proposer(self, bench_fn, candidates, arguments, loaded)
                 _COST_MODEL_DISABLED_OPS.discard(disabled_key)
                 _COST_MODEL_RETRY_AFTER.pop(disabled_key, None)
+                self._flagtune_retry_configs = candidates
                 return result
             finally:
                 self._flagtune_strict_benchmark = previous_strict
@@ -528,5 +540,6 @@ def run_policy(
     else:
         _COST_MODEL_DISABLED_OPS.discard(disabled_key)
         _COST_MODEL_RETRY_AFTER.pop(disabled_key, None)
+        self._flagtune_retry_configs = candidates
         return default_policy(self, bench_fn, candidates, args, kwargs)
     return legacy_fallback(self, bench_fn, args, kwargs, op_name)
