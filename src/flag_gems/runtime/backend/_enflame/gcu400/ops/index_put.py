@@ -444,6 +444,22 @@ _index_put_func = IndexPutFunction()
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ENFLAME INDEX_PUT")
 
+    if (
+        torch.is_grad_enabled()
+        and isinstance(inp, torch.Tensor)
+        and (
+            inp.requires_grad
+            or (isinstance(values, torch.Tensor) and values.requires_grad)
+        )
+    ):
+        # No aten backward schema exists, so route differentiable forwards through the FlagGems bridge.
+        from .index_put_impl_backward_ import IndexPutImplBackwardFunction
+
+        out = inp.clone()
+        return IndexPutImplBackwardFunction.apply(
+            out, list(indices), values, accumulate
+        )
+
     out = inp.clone()
     return index_put_(out, indices, values, accumulate)
 

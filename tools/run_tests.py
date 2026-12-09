@@ -117,6 +117,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import types
 from decimal import getcontext
 from importlib import metadata
@@ -1038,6 +1039,37 @@ def run_benchmark_q(gpu_id, op):
     return record
 
 
+def _flush_worker_summary(gpu_id, worker_result):
+    """Atomically persist one worker's accumulated results."""
+    json_path = CFG.output_dir.joinpath(f"summary{gpu_id}.json")
+    tmp_path = json_path.with_suffix(".tmp")
+    with open(tmp_path, "w") as f:
+        json.dump(worker_result, f, indent=2)
+    os.replace(tmp_path, json_path)
+
+
+def _record_internal_error(gpu_id, op, error):
+    """Append a bookkeeping failure to internal_errors.jsonl for triage.
+
+    Worker stdout/stderr are redirected to /dev/null, so a swallowed exception
+    would otherwise leave no trace at all. This file is diagnostic only and is
+    not part of summary.json.
+    """
+    try:
+        ensure_dir(CFG.output_dir)
+        path = CFG.output_dir.joinpath("internal_errors.jsonl")
+        record = {
+            "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "gpu": gpu_id,
+            "op": op,
+            "error": error,
+        }
+        with open(path, "a") as f:
+            f.write(json.dumps(record, default=str) + "\n")
+    except Exception:
+        pass
+
+
 def worker_proc(gpu_id, work_queue, display_queue):
     # Redirect stdout/stderr to /dev/null to avoid file handle issues in subprocesses.
     # Open file handles in forked processes can cause deadlocks.
@@ -1070,6 +1102,11 @@ def worker_proc(gpu_id, work_queue, display_queue):
 
             op_dir = CFG.output_dir.joinpath(op)
             ensure_dir(op_dir)
+
+            # Reset per-op state: the except branch below must not attribute a
+            # previous operator's results to the one that just failed.
+            acc = None
+            perf = None
 
             # Wrap per-op execution in try/except to prevent one bad op from
             # crashing the entire worker and orphaning remaining ops in the queue.
@@ -1124,14 +1161,39 @@ def worker_proc(gpu_id, work_queue, display_queue):
                 }
                 worker_result.setdefault(op, result)
 
-                json_path = CFG.output_dir.joinpath(f"summary{gpu_id}.json")
-                tmp_path = json_path.with_suffix(".tmp")
-                with open(tmp_path, "w") as f:
-                    json.dump(worker_result, f, indent=2)
-                os.replace(tmp_path, json_path)
+                _flush_worker_summary(gpu_id, worker_result)
 
             except Exception:
-                # Mark op as Error and continue with next op
+                # A bookkeeping failure must not drop an operator that was
+                # already measured from summary.json: keep the accuracy and
+                # performance records this iteration produced, record the
+                # traceback for triage, then report the op as Error.
+                tb = traceback.format_exc()
+                _record_internal_error(gpu_id, op, tb)
+                if op not in worker_result:
+                    acc_record = acc if isinstance(acc, dict) else None
+                    if acc_record is None:
+                        acc_record = dict(notfound_result, status="Error")
+                    perf_record = perf if isinstance(perf, dict) else None
+                    if perf_record is None:
+                        perf_record = {
+                            "status": "Error",
+                            "exit_code": -1,
+                            "duration": 0,
+                            "data": {},
+                        }
+                    worker_result[op] = {
+                        "customized": None,
+                        "accuracy": acc_record,
+                        "performance": perf_record,
+                        "bookkeeping_error": tb.strip().splitlines()[-1][:500],
+                    }
+                try:
+                    _flush_worker_summary(gpu_id, worker_result)
+                except Exception as flush_err:
+                    _record_internal_error(
+                        gpu_id, op, f"summary flush failed: {flush_err!r}"
+                    )
                 display_queue.put(("done", gpu_id, "accuracy", op, "Error", 0))
                 display_queue.put(("done", gpu_id, "benchmark", op, "Error", 0))
 

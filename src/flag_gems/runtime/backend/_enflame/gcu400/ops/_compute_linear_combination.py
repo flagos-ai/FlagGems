@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 # lowers to the matrix units for fp16/bf16/fp32 and is far faster than the
 # unrolled outer-product formulation, which was limited by scalar address
 # bookkeeping and by an output tile capped at 4096 elements.
-@triton.jit(do_not_specialize=["M", "K", "P"])
+@triton.jit(do_not_specialize=["M", "K", "P", "NUM_P"])
 def _compute_linear_combination_dot_kernel(
     In,  # input, viewed as (K, P) through its strides
     Coeff,  # coefficients, (M, K)
@@ -47,6 +47,7 @@ def _compute_linear_combination_dot_kernel(
     M,
     K,  # contraction length
     P,
+    NUM_P,  # number of P tiles; tiles are folded into a single flat grid axis
     IN_S0: tl.constexpr,  # stride of input dim 0
     COEFF_SM: tl.constexpr,
     COEFF_SK: tl.constexpr,
@@ -63,8 +64,9 @@ def _compute_linear_combination_dot_kernel(
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_p = tl.program_id(1)
+    pid = tl.program_id(0)
+    pid_m = pid // NUM_P
+    pid_p = pid % NUM_P
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -117,7 +119,7 @@ def _compute_linear_combination_dot_kernel(
     tl.store(out_ptrs, acc.to(Out.dtype.element_ty), mask=store_mask)
 
 
-@triton.jit(do_not_specialize=["M", "K", "P"])
+@triton.jit(do_not_specialize=["M", "K", "P", "NUM_P"])
 def _compute_linear_combination_kernel(
     In,  # input, viewed as (n0, P) through its strides
     Coeff,  # coefficients, (m, n)
@@ -125,6 +127,7 @@ def _compute_linear_combination_kernel(
     M,
     K,  # contraction length
     P,
+    NUM_P,  # number of P tiles; tiles are folded into a single flat grid axis
     IN_S0: tl.constexpr,  # stride of input dim 0
     COEFF_SM: tl.constexpr,
     COEFF_SK: tl.constexpr,
@@ -141,8 +144,9 @@ def _compute_linear_combination_kernel(
     BLOCK_P: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_p = tl.program_id(1)
+    pid = tl.program_id(0)
+    pid_m = pid // NUM_P
+    pid_p = pid % NUM_P
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
@@ -285,7 +289,8 @@ def _compute_linear_combination(input, coefficients, *, out=None):
         block_k_cap = 256 if input.dtype == torch.float32 else 512
         block_k = min(max(_next_pow2(n), 16), block_k_cap)
         num_stages = 3 if n >= 128 else 2
-        grid = (triton.cdiv(m, block_m), triton.cdiv(N, block_p))
+        num_p_blocks = triton.cdiv(N, block_p)
+        grid = (triton.cdiv(m, block_m) * num_p_blocks,)
         try:
             with torch_device_fn.device(input.device):
                 _compute_linear_combination_dot_kernel[grid](
@@ -295,6 +300,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
                     m,
                     n,
                     N,
+                    num_p_blocks,
                     IN_S0=input.stride(0),
                     COEFF_SM=coefficients.stride(0),
                     COEFF_SK=coefficients.stride(1),
@@ -340,7 +346,8 @@ def _compute_linear_combination(input, coefficients, *, out=None):
     else:
         num_warps = 4
 
-    grid = (triton.cdiv(m, block_m), triton.cdiv(N, block_p))
+    num_p_blocks = triton.cdiv(N, block_p)
+    grid = (triton.cdiv(m, block_m) * num_p_blocks,)
     with torch_device_fn.device(input.device):
         _compute_linear_combination_kernel[grid](
             input,
@@ -349,6 +356,7 @@ def _compute_linear_combination(input, coefficients, *, out=None):
             m,
             n,
             N,
+            num_p_blocks,
             IN_S0=input.stride(0),
             COEFF_SM=coefficients.stride(0),
             COEFF_SK=coefficients.stride(1),

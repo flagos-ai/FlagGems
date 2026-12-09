@@ -345,6 +345,207 @@ def batch_norm_backward_kernel(
             )
 
 
+# Parallel two-pass forward for training: with few features the one-program-per-
+# feature grid leaves most of the 48 GCU400 SIPs idle, so the per-feature
+# reduction is split across programs and normalisation runs as a second pass
+# (Triton has no device-wide barrier to fuse both passes into one kernel).
+_BN_PARALLEL_MIN_WORK = 1 << 17
+_BN_PARALLEL_MAX_FEAT = 24
+_BN_PARALLEL_MAX_SPLITS = 16
+_BN_PARALLEL_BLOCK_N = 4096
+
+
+@libentry()
+@triton.jit
+def batch_norm_parallel_stats_kernel(
+    input_pointer,
+    part_sum_pointer,
+    part_sumsq_pointer,
+    batch_dim,
+    spatial_dim,
+    input_batch_stride,
+    input_feat_stride,
+    input_spatial_stride,
+    NUM_SPLITS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    feat_pid = pid // NUM_SPLITS
+    split_id = pid % NUM_SPLITS
+    row_base = input_pointer + feat_pid * input_feat_stride
+
+    acc_sum = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    acc_sq = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for i in range(0, tl.cdiv(batch_dim, NUM_SPLITS)):
+        batch_id = split_id + i * NUM_SPLITS
+        row_ptr = row_base + batch_id * input_batch_stride
+        for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
+            offsets = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
+            mask = (offsets < spatial_dim) & (batch_id < batch_dim)
+            x = tl.load(
+                row_ptr + offsets * input_spatial_stride, mask=mask, other=0.0
+            ).to(tl.float32)
+            acc_sum += x
+            acc_sq += x * x
+
+    tl.store(part_sum_pointer + feat_pid * NUM_SPLITS + split_id, tl.sum(acc_sum))
+    tl.store(part_sumsq_pointer + feat_pid * NUM_SPLITS + split_id, tl.sum(acc_sq))
+
+
+@libentry()
+@triton.jit
+def batch_norm_parallel_norm_kernel(
+    input_pointer,
+    weight_pointer,
+    bias_pointer,
+    mean_pointer,
+    inv_std_pointer,
+    output_pointer,
+    running_mean_pointer,
+    running_var_pointer,
+    part_sum_pointer,
+    part_sumsq_pointer,
+    batch_dim,
+    spatial_dim,
+    input_batch_stride,
+    input_feat_stride,
+    input_spatial_stride,
+    output_batch_stride,
+    output_feat_stride,
+    output_spatial_stride,
+    momentum,
+    eps,
+    NUM_SPLITS: tl.constexpr,
+    SPLIT_POW2: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    feat_pid = pid // NUM_SPLITS
+    split_id = pid % NUM_SPLITS
+
+    split_offsets = tl.arange(0, SPLIT_POW2)
+    split_mask = split_offsets < NUM_SPLITS
+    part_sum = tl.load(
+        part_sum_pointer + feat_pid * NUM_SPLITS + split_offsets,
+        mask=split_mask,
+        other=0.0,
+    )
+    part_sumsq = tl.load(
+        part_sumsq_pointer + feat_pid * NUM_SPLITS + split_offsets,
+        mask=split_mask,
+        other=0.0,
+    )
+    count = batch_dim * spatial_dim
+    mean = tl.sum(part_sum) / count
+    var = tl.sum(part_sumsq) / count - mean * mean
+    var = tl.maximum(var, 0.0)
+    inv_std = rsqrt(var + eps)
+
+    if split_id == 0:
+        tl.store(mean_pointer + feat_pid, mean)
+        tl.store(inv_std_pointer + feat_pid, inv_std)
+        running_mean = tl.load(running_mean_pointer + feat_pid)
+        running_var = tl.load(running_var_pointer + feat_pid)
+        tl.store(
+            running_mean_pointer + feat_pid,
+            (1 - momentum) * running_mean + momentum * mean,
+        )
+        tl.store(
+            running_var_pointer + feat_pid,
+            (1 - momentum) * running_var + momentum * var * count / (count - 1),
+        )
+
+    if weight_pointer:
+        weight = tl.load(weight_pointer + feat_pid).to(tl.float32)
+    else:
+        weight = 1.0
+    if bias_pointer:
+        bias = tl.load(bias_pointer + feat_pid).to(tl.float32)
+    else:
+        bias = 0.0
+
+    in_row_base = input_pointer + feat_pid * input_feat_stride
+    out_row_base = output_pointer + feat_pid * output_feat_stride
+    for i in range(0, tl.cdiv(batch_dim, NUM_SPLITS)):
+        batch_id = split_id + i * NUM_SPLITS
+        in_row_ptr = in_row_base + batch_id * input_batch_stride
+        out_row_ptr = out_row_base + batch_id * output_batch_stride
+        for n_step in range(0, tl.cdiv(spatial_dim, BLOCK_N)):
+            offsets = n_step * BLOCK_N + tl.arange(0, BLOCK_N)
+            mask = (offsets < spatial_dim) & (batch_id < batch_dim)
+            x = tl.load(
+                in_row_ptr + offsets * input_spatial_stride, mask=mask, other=0.0
+            ).to(tl.float32)
+            out = weight * (x - mean) * inv_std + bias
+            tl.store(out_row_ptr + offsets * output_spatial_stride, out, mask=mask)
+
+
+def use_parallel_bn(batch_dim, feat_dim, spatial_dim, training):
+    return (
+        training
+        and feat_dim <= _BN_PARALLEL_MAX_FEAT
+        and batch_dim * spatial_dim >= _BN_PARALLEL_MIN_WORK
+    )
+
+
+def batch_norm_parallel_forward(
+    input_3d,
+    weight,
+    bias,
+    mean,
+    inv_std,
+    output,
+    running_mean,
+    running_var,
+    batch_dim,
+    feat_dim,
+    spatial_dim,
+    momentum,
+    eps,
+):
+    num_splits = min(_BN_PARALLEL_MAX_SPLITS, 48 // feat_dim)
+    split_pow2 = triton.next_power_of_2(num_splits)
+    block_n = max(2, min(_BN_PARALLEL_BLOCK_N, triton.next_power_of_2(spatial_dim)))
+    device = input_3d.device
+    part_sum = torch.empty(feat_dim * num_splits, dtype=torch.float32, device=device)
+    part_sumsq = torch.empty(feat_dim * num_splits, dtype=torch.float32, device=device)
+    grid = (feat_dim * num_splits,)
+    with torch_device_fn.device(device):
+        batch_norm_parallel_stats_kernel[grid](
+            input_3d,
+            part_sum,
+            part_sumsq,
+            batch_dim,
+            spatial_dim,
+            *input_3d.stride(),
+            NUM_SPLITS=num_splits,
+            BLOCK_N=block_n,
+            num_warps=2,
+        )
+        batch_norm_parallel_norm_kernel[grid](
+            input_3d,
+            weight,
+            bias,
+            mean,
+            inv_std,
+            output,
+            running_mean,
+            running_var,
+            part_sum,
+            part_sumsq,
+            batch_dim,
+            spatial_dim,
+            *input_3d.stride(),
+            *output.stride(),
+            momentum,
+            eps,
+            NUM_SPLITS=num_splits,
+            SPLIT_POW2=split_pow2,
+            BLOCK_N=block_n,
+            num_warps=2,
+        )
+
+
 def batch_norm(
     input: Tensor,
     weight=None,
@@ -365,12 +566,23 @@ def batch_norm(
     mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
     inv_std = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
 
-    running_mean = input if running_mean is None else running_mean
-    running_var = input if running_var is None else running_var
+    if (running_mean is None) != (running_var is None):
+        raise ValueError(
+            "running_mean and running_var must either both be None or neither be None"
+        )
 
-    # Launches 1D grid where each program operates over one feature.
-    with torch_device_fn.device(input.device):
-        batch_norm_forward_kernel[(feat_dim,)](
+    if running_mean is None:
+        if training:
+            # Training overwrites the running estimates, so the initial contents are
+            # irrelevant and can be left uninitialised, avoiding two extra launches.
+            running_mean = torch.empty(feat_dim, dtype=input.dtype, device=input.device)
+            running_var = torch.empty(feat_dim, dtype=input.dtype, device=input.device)
+        else:
+            running_mean = torch.zeros(feat_dim, dtype=input.dtype, device=input.device)
+            running_var = torch.ones(feat_dim, dtype=input.dtype, device=input.device)
+
+    if use_parallel_bn(batch_dim, feat_dim, spatial_dim, training):
+        batch_norm_parallel_forward(
             input_3d,
             weight,
             bias,
@@ -380,13 +592,31 @@ def batch_norm(
             running_mean,
             running_var,
             batch_dim,
+            feat_dim,
             spatial_dim,
-            *input_3d.stride(),
-            *output.stride(),
             momentum,
             eps,
-            is_train=training,
         )
+    else:
+        # Launches 1D grid where each program operates over one feature.
+        with torch_device_fn.device(input.device):
+            batch_norm_forward_kernel[(feat_dim,)](
+                input_3d,
+                weight,
+                bias,
+                mean,
+                inv_std,
+                output,
+                running_mean,
+                running_var,
+                batch_dim,
+                spatial_dim,
+                *input_3d.stride(),
+                *output.stride(),
+                momentum,
+                eps,
+                is_train=training,
+            )
 
     return output.view_as(input), mean, inv_std
 

@@ -145,6 +145,20 @@ def _select_16bit_tiles(Batch, M, N, K):
     return selected
 
 
+def _masked_safe_tiles(
+    block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+):
+    # GCU400 drops the last valid output column of a masked epilogue whose store
+    # tile exceeds 128 on M/N (BLOCK_K>128 also corrupts it) when the output base
+    # address falls in a fixed 768-byte band; cap the masked path at 128x128x128.
+    block_m = min(block_m, 128)
+    block_n = min(block_n, 128)
+    block_k = min(block_k, 128)
+    num_stages = _fit_num_stages(block_m, block_n, block_k, elem_bytes, num_stages)
+    even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    return block_m, block_n, block_k, num_warps, num_stages, even
+
+
 def _select_gemm_config(Batch, M, N, K, dtype):
     # Single source of truth for the GEMM tile table, shared by bmm / bmm_out /
     # baddbmm / baddbmm_out / baddbmm_ (all of them compute the same batched
@@ -210,6 +224,10 @@ def _select_gemm_config(Batch, M, N, K, dtype):
             block_m, block_n, block_k, elem_bytes, num_stages
         )
         even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+        if not even:
+            return _masked_safe_tiles(
+                block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+            )
         return block_m, block_n, block_k, num_warps, num_stages, even
 
     block_m = _clamp_tile(M, block_m)
@@ -225,6 +243,10 @@ def _select_gemm_config(Batch, M, N, K, dtype):
     # free of out-of-bounds access, in which case an unmasked fast path is compiled; otherwise use the masked generic
     # path.
     even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    if not even:
+        return _masked_safe_tiles(
+            block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+        )
     return block_m, block_n, block_k, num_warps, num_stages, even
 
 

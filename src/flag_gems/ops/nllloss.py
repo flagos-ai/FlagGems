@@ -100,9 +100,9 @@ def _gradient(
     selected = (i < N * C * D) & (target != IGNORE) & (cls == target)
     if RED == 0:
         goff = row if GC else linear_offset(row, SH, GS)
-        g = tl.load(G + goff, selected, other=0).to(tl.float32)
     else:
-        g = tl.load(G).to(tl.float32)
+        goff = tl.full((B,), 0, tl.int32)
+    g = tl.load(G + goff, selected, other=0).to(tl.float32)
     if HAS_WEIGHT:
         weight = tl.load(W + target * WS, selected, other=0).to(tl.float32)
     else:
