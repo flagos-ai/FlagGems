@@ -235,6 +235,8 @@ def block_n_splitkv_heuristic_spec_args(args):
 
 
 def is_even_mn_spec_args(args):
+    if args["seqlen_q"] == 0 or args["seqlen_k"] == 0:
+        return False
     if (
         args["seqlen_q"] % args["BLOCK_M"] == 0
         and args["seqlen_k"] % args["BLOCK_N"] == 0
