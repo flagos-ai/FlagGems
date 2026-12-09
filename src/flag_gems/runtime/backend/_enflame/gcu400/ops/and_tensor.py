@@ -117,24 +117,54 @@ def _launch(kern, grid, args, block, num_warps=2, **constexprs):
             )
 
 
-def _use_fast_path(x, y):
-    # Fast path covers the common case: same-shape, same-dtype, contiguous
-    # device tensors with 1/2/4-byte integer or bool lanes that fit the
-    # kernel's int32 indexing.  Everything else (broadcasting, mixed dtypes,
-    # strided inputs, int64/uint16 lanes, huge tensors) falls back to the
-    # enflame-local bitwise_and ladder / generated pointwise kernels.
+def _fast_eligible(x, y):
+    # Same-shape, same-dtype device tensors with 1/2/4-byte integer or bool
+    # lanes that fit the kernel's int32 indexing.  Broadcasting, mixed dtypes,
+    # int64/uint16 lanes and huge tensors fall back to the enflame-local
+    # bitwise_and ladder / generated pointwise kernels.
     return (
         isinstance(x, torch.Tensor)
         and isinstance(y, torch.Tensor)
         and x.dtype == y.dtype
         and x.dtype in _FAST_DTYPES
-        and x.is_contiguous()
-        and y.is_contiguous()
         and x.shape == y.shape
         and x.device == y.device
         and x.is_cuda
+        and y.is_cuda
         and x.numel() <= _INT32_MAX
     )
+
+
+def _use_fast_path(x, y):
+    return _fast_eligible(x, y) and x.is_contiguous() and y.is_contiguous()
+
+
+def _run_flat_and(x, y):
+    numel = x.numel()
+    out = torch.empty_like(x)
+    if numel == 0:
+        return out
+    # Bool rides the int8 lane: 0/1 bytes AND identically and the i1
+    # lowering is far off the byte-stream memory floor.
+    if x.dtype == torch.bool:
+        x_lanes = x.view(torch.int8)
+        y_lanes = y.view(torch.int8)
+        out_lanes = out.view(torch.int8)
+    else:
+        x_lanes = x
+        y_lanes = y
+        out_lanes = out
+    block, cap = _flat_config(numel, x_lanes.element_size())
+    grid = (min(triton.cdiv(numel, block), cap),)
+    _launch(
+        and_tensor_kernel,
+        grid,
+        (x_lanes, y_lanes, out_lanes, numel),
+        block,
+        num_warps=2,
+        EXACT=numel % block == 0,
+    )
+    return out
 
 
 def and_tensor(self, other):
@@ -153,29 +183,9 @@ def and_tensor(self, other):
     """
     logger.debug("GEMS_ENFLAME AND")
     if _use_fast_path(self, other):
-        numel = self.numel()
-        if numel == 0:
-            return torch.empty_like(self)
-        out = torch.empty_like(self)
-        # Bool rides the int8 lane: 0/1 bytes AND identically and the i1
-        # lowering is far off the byte-stream memory floor.
-        if self.dtype == torch.bool:
-            x_lanes = self.view(torch.int8)
-            y_lanes = other.view(torch.int8)
-            out_lanes = out.view(torch.int8)
-        else:
-            x_lanes = self
-            y_lanes = other
-            out_lanes = out
-        block, cap = _flat_config(numel, x_lanes.element_size())
-        grid = (min(triton.cdiv(numel, block), cap),)
-        _launch(
-            and_tensor_kernel,
-            grid,
-            (x_lanes, y_lanes, out_lanes, numel),
-            block,
-            num_warps=2,
-            EXACT=numel % block == 0,
-        )
-        return out
+        return _run_flat_and(self, other)
+    if _fast_eligible(self, other):
+        # The generic strided pointwise kernel misindexes column-major rank>=3
+        # inputs and overflows DSM on large shapes; normalize layout first.
+        return _run_flat_and(self.contiguous(), other.contiguous())
     return bitwise_and_tensor(self, other)

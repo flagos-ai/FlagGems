@@ -187,7 +187,7 @@ def _descriptor_cache_key(arg):
     function-local `import` here measured ~1.1 us per call on this machine
     (~95% of the whole helper, cascading to ~16 us/launch on small-shape ops).
     Resolve the descriptor type once instead; the common path is then a single
-    isinstance check. Semantics unchanged.
+    isinstance check. Include the base dtype because Triton specializes on it.
     """
     global _TENSOR_DESCRIPTOR_TYPE
     descriptor_type = _TENSOR_DESCRIPTOR_TYPE
@@ -203,6 +203,7 @@ def _descriptor_cache_key(arg):
         return arg
     return (
         "TensorDescriptor",
+        arg.base.dtype,
         tuple(arg.shape),
         tuple(arg.strides),
         tuple(arg.block_shape),
@@ -1535,6 +1536,9 @@ def libtuner(
     return decorator
 
 
+_ASCEND_FIRST_RUN_LOCK = threading.RLock()
+
+
 class LibEntry(triton.KernelInterface):
     def __init__(
         self,
@@ -1564,7 +1568,9 @@ class LibEntry(triton.KernelInterface):
             for p in self.jit_function.params
             if not p.is_constexpr and p.do_not_specialize
         ]
-        if sys.platform == "darwin":
+        if device.vendor_name == "ascend":
+            self.lock = _ASCEND_FIRST_RUN_LOCK
+        elif sys.platform == "darwin":
             # A process-shared semaphore consumes one file descriptor per
             # decorated kernel and can exhaust macOS's low default limit. The
             # cache is process-local, so only threads need serialization here.
