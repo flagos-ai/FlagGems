@@ -416,7 +416,7 @@ def multi_margin_loss_out(
     *,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    logger.debug("GEMS_GCU400 MULTI_MARGIN_LOSS_OUT")
+    logger.debug("GEMS_ENFLAME MULTI_MARGIN_LOSS_OUT")
     if FALLBACK_TO_PUBLIC:
         return _public_multi_margin_loss_out(
             input, target, p, margin, weight, reduction, out=out
