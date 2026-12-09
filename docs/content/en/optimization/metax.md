@@ -167,6 +167,30 @@ The MACA C++ low-level builtins for the base FP16/BF16 atoms are:
 
 Concisely: thread T holds rows `{(T/16)*4, (T/16)*4+1, (T/16)*4+2, (T/16)*4+3}` at column `T%16`. For multi-atom tiles the N-dimension is extended by tiling atoms along N; thread T's column extends to `T%16 + atom_n_idx*16`.
 
+**TV diagram — which thread owns each element of the 16×16 C accumulator:**
+
+```text
+      col:   0    1    2    3    4    5    6    7    8    9   10   11   12   13   14   15
+ row  0:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
+ row  1:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
+ row  2:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
+ row  3:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
+ row  4:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
+ row  5:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
+ row  6:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
+ row  7:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
+ row  8:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
+ row  9:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
+ row 10:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
+ row 11:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
+ row 12:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
+ row 13:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
+ row 14:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
+ row 15:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
+```
+
+Each thread holds 4 consecutive rows in a single column: the column is `T%16`, the row group is `T/16`. The 4 values per thread form a contiguous vector in the M-dimension, so writing back to shared memory requires no extra shuffles when the store stride matches this layout.
+
 **Triton usage.** `tl.dot(a, b)` maps to these atoms automatically. Two flags affect which path is taken:
 
 ```python
