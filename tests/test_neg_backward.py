@@ -435,3 +435,233 @@ def test_backward_has_gradient_with_respect_to_incoming_gradient(dtype):
     second = torch.autograd.grad(first, incoming, torch.ones_like(first))[0]
     utils.gems_assert_equal(first, utils.to_reference(torch.neg(incoming)))
     utils.gems_assert_equal(second, utils.to_reference(-torch.ones_like(incoming)))
+
+
+@pytest.fixture
+def _neg_compile_registration(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    def reject_fake_pointer(self):
+        # Older torch may only warn and return a null pointer. Never allow a
+        # regression to launch a kernel with that pointer in this test process.
+        raise AssertionError("neg accessed FakeTensor.data_ptr() during tracing")
+
+    monkeypatch.setattr(FakeTensor, "data_ptr", reject_fake_pointer)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["neg", "neg_"])
+        yield
+    finally:
+        torch._dynamo.reset()
+        lib._destroy()
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+def test_neg_fake_tensor_never_reads_storage(
+    _neg_compile_registration, requires_grad, strided, direct
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        x = torch.empty((3, 5), device=flag_gems.device, requires_grad=requires_grad)
+        if strided:
+            x = x.transpose(0, 1)
+        actual = flag_gems.neg(x) if direct else torch.neg(x)
+        assert actual.shape == x.shape
+        assert actual.dtype == x.dtype
+        assert actual.device == x.device
+        assert actual.requires_grad == requires_grad
+        if requires_grad:
+            grad = torch.autograd.grad(actual, x, torch.ones_like(actual))[0]
+            assert grad.shape == x.shape
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "eager",
+        "aot_eager",
+        pytest.param(
+            "inductor",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "nvidia",
+                reason="This Inductor integration regression is tested on NVIDIA",
+            ),
+        ),
+    ],
+)
+def test_neg_compile_forward_and_backward(
+    _neg_compile_registration, dtype, requires_grad, dynamic, backend
+):
+    def fn(x):
+        return torch.neg(x) * 2.0
+
+    compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=dynamic)
+    for shape, strided in [((2, 8, 16), False), ((3, 5, 7), True)]:
+        x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        if strided:
+            x = x.transpose(-1, -2)
+        x.requires_grad_(requires_grad)
+        # CPU remains native while only accelerator neg/neg_ is registered.
+        expected = torch.neg(x.detach().cpu()) * 2.0
+        actual = compiled(x)
+        utils.gems_assert_equal(actual.detach(), expected)
+        if requires_grad:
+            (grad,) = torch.autograd.grad(actual, x, torch.ones_like(actual))
+            utils.gems_assert_equal(grad, torch.full_like(expected, -2.0))
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+def test_neg_functionalization_preserves_inplace_update(
+    _neg_compile_registration, direct, strided
+):
+    storage = torch.arange(31, device=flag_gems.device, dtype=torch.float32)
+    reference_storage = torch.arange(31, dtype=torch.float32)
+    x = storage[1::2] if strided else storage
+    reference = reference_storage[1::2] if strided else reference_storage
+    expected = reference.neg_() * 2.0
+
+    def fn(t):
+        actual = flag_gems.neg_(t) if direct else torch.neg_(t)
+        assert actual is t
+        return t * 2.0
+
+    actual = torch.func.functionalize(fn)(x)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(storage, reference_storage)
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_neg_direct_meta_metadata_and_gradient(requires_grad):
+    x = torch.empty((3, 5), device="meta", requires_grad=requires_grad)
+    actual = flag_gems.neg(x)
+    assert actual.is_meta
+    assert actual.shape == x.shape
+    assert actual.dtype == x.dtype
+    assert actual.requires_grad == requires_grad
+    if requires_grad:
+        grad = torch.autograd.grad(actual, x, torch.ones_like(actual))[0]
+        assert grad.is_meta and grad.shape == x.shape
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("requires_grad", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "eager",
+        "aot_eager",
+        pytest.param(
+            "inductor",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "nvidia",
+                reason="This Inductor integration regression is tested on NVIDIA",
+            ),
+        ),
+    ],
+)
+def test_neg_compile_inplace_preserves_values_and_gradient(
+    _neg_compile_registration, dtype, requires_grad, dynamic, direct, backend
+):
+    def fn(x):
+        value = x.clone()
+        if direct:
+            flag_gems.neg_(value)
+        else:
+            torch.neg_(value)
+        return value * 2.0
+
+    compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=dynamic)
+    for shape, strided in [((2, 8, 16), False), ((3, 5, 7), True)]:
+        x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        if strided:
+            x = x.transpose(-1, -2)
+        x.requires_grad_(requires_grad)
+        original = x.detach().cpu()
+        actual = compiled(x)
+        expected = torch.neg(original) * 2.0
+        utils.gems_assert_equal(actual.detach(), expected)
+        utils.gems_assert_equal(x.detach(), original)
+        if requires_grad:
+            grad = torch.autograd.grad(actual, x, torch.ones_like(actual))[0]
+            utils.gems_assert_equal(grad, torch.full_like(expected, -2.0))
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_neg_graph_operator_registration(_neg_compile_registration, strided, inplace):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.neg")
+    x = torch.randn((3, 5), device=flag_gems.device)
+    if strided:
+        x = x.transpose(0, 1)
+    if inplace:
+        op = torch.ops.flag_gems._neg_inplace_graph_v1.default
+    else:
+        x.requires_grad_(True)
+        op = module._neg_graph
+    result = torch.library.opcheck(op, (x,))
+    assert all(value == "SUCCESS" for value in result.values())
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="This CUDA Graph/Inductor integration regression requires NVIDIA",
+)
+def test_neg_compiled_cuda_graph_replays_new_values(_neg_compile_registration):
+    def fn(x):
+        return torch.neg(x) * 2.0
+
+    compiled = torch.compile(fn, backend="inductor", fullgraph=True)
+    x = torch.randn((3, 5), device=flag_gems.device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        compiled(x)
+        compiled(x)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = compiled(x)
+    for value in [1.0, -3.0]:
+        x.fill_(value)
+        graph.replay()
+        utils.gems_assert_equal(actual, torch.full((3, 5), -2.0 * value))
+
+
+@pytest.mark.neg
+@pytest.mark.neg_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_neg_graph_keeps_higher_order_gradient(dtype):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.neg")
+    x = torch.randn((17,), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    incoming = torch.randn_like(x, requires_grad=True)
+    first = torch.autograd.grad(module._neg_graph(x), x, incoming, create_graph=True)[0]
+    second = torch.autograd.grad(first, incoming, torch.ones_like(first))[0]
+    utils.gems_assert_equal(first, torch.neg(incoming.detach().cpu()))
+    utils.gems_assert_equal(second, -torch.ones_like(incoming.detach().cpu()))

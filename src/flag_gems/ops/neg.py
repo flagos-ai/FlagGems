@@ -147,7 +147,96 @@ def neg_func(x):
     return _negative_value(x)
 
 
+try:
+    from torch._subclasses.functional_tensor import FunctionalTensor
+except ImportError:
+    FunctionalTensor = ()
+
+
+def _needs_graph_op(inp):
+    return (
+        torch.compiler.is_compiling()
+        or inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or isinstance(inp, FunctionalTensor)
+        or torch._C._functorch.is_functionaltensor(inp)
+    )
+
+
+@torch.library.custom_op("flag_gems::_neg_graph_v1", mutates_args=())
+def _neg_graph(inp: torch.Tensor) -> torch.Tensor:
+    # Opaque to tracing: only real tensors reach the original Triton wrapper.
+    return neg_func(inp)
+
+
+@_neg_graph.register_fake
+def _neg_graph_fake(inp):
+    return torch.empty_like(inp)
+
+
+def _neg_graph_backward(ctx, grad):
+    return _neg_graph(grad)
+
+
+_neg_graph.register_autograd(_neg_graph_backward)
+
+
+def _neg_inplace_graph_impl(inp):
+    neg_func(inp, out0=inp)
+    return inp
+
+
+def _neg_inplace_graph_fake(inp):
+    return inp
+
+
+def _neg_inplace_graph_autograd(inp):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        if inp.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return NegInplaceFunction.apply(inp)
+    with torch._C._AutoDispatchBelowAutograd():
+        return torch.ops.flag_gems._neg_inplace_graph_v1.default(inp)
+
+
+def _neg_inplace_functionalize(inp):
+    from torch._subclasses.functional_tensor import CppFunctionalizeAPI
+
+    # Update functionalization's alias state; all values come from Triton.
+    api = CppFunctionalizeAPI()
+    api.sync(inp)
+    unwrapped = api.unwrap_tensors(inp)
+    with api.redispatch_to_next():
+        result = _neg_graph(unwrapped)
+    api.replace(inp, result)
+    api.commit_update(inp)
+    return inp
+
+
+# Unlike custom_op's non-aliasing outputs, this internal mutable operator must
+# return its input alias so ignored-return calls still rebase autograd history.
+_NEG_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
+_NEG_GRAPH_LIBRARY.define(
+    "_neg_inplace_graph_v1(Tensor(a!) inp) -> Tensor(a!)",
+    tags=(torch.Tag.pt2_compliant_tag,),
+)
+_NEG_GRAPH_LIBRARY.impl(
+    "_neg_inplace_graph_v1", _neg_inplace_graph_impl, "CompositeExplicitAutograd"
+)
+_NEG_GRAPH_LIBRARY.impl("_neg_inplace_graph_v1", _neg_inplace_graph_fake, "Meta")
+_NEG_GRAPH_LIBRARY.impl(
+    "_neg_inplace_graph_v1", _neg_inplace_graph_autograd, "Autograd"
+)
+_NEG_GRAPH_LIBRARY.impl(
+    "_neg_inplace_graph_v1", _neg_inplace_functionalize, "Functionalize"
+)
+
+
 def neg(A):
+    if _needs_graph_op(A):
+        return _neg_graph(A)
     logger.debug("GEMS NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
@@ -155,18 +244,40 @@ def neg(A):
 
 
 def neg_(A):
+    if _needs_graph_op(A):
+        return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS NEG_")
     return neg_func(A, out0=A)
+
+
+class NegInplaceFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(A):
+        with torch._C._AutoDispatchBelowAutograd():
+            return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.mark_dirty(inputs[0])
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return _neg_graph(grad_output)
 
 
 class NegFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
+        if _needs_graph_op(A):
+            ctx.backward_plan = None
+            return _neg_graph(A)
         ctx.backward_plan = _make_negative_backward(A)
         return neg_func(A)
 
     @staticmethod
     def backward(ctx, grad_output):
+        if _needs_graph_op(grad_output) or ctx.backward_plan is None:
+            return _neg_graph(grad_output)
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
         return ctx.backward_plan(grad_output)
