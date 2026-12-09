@@ -9,7 +9,6 @@ def benchmark_addmm():
     ]
     from flag_gems.runtime.backend._iluvatar.ops.addmm import addmm as ilu_addmm
 
-    # 后续改成 Iluvatar 设备
     dev = torch.device("cpu")
 
     for M, N, K in shapes:
@@ -22,7 +21,6 @@ def benchmark_addmm():
             ilu_addmm(input, mat1, mat2)
             torch.addmm(input, mat1, mat2)
 
-        # Iluvatar path
         t0 = time.time()
         for _ in range(100):
             ilu_addmm(input, mat1, mat2)
@@ -30,7 +28,6 @@ def benchmark_addmm():
             torch.cuda.synchronize()
         t_ilu = time.time() - t0
 
-        # torch reference
         t0 = time.time()
         for _ in range(100):
             torch.addmm(input, mat1, mat2)
