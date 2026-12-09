@@ -220,6 +220,17 @@ def test_keepdim_dtype(keepdim, case):
         if flag_gems.vendor_name in ("iluvatar", "ascend")
         else torch.float64
     )
+    if flag_gems.vendor_name == "kunlunxin" and out_dtype == torch.float64:
+        # Keep the master FP64 requirement unchanged.  kunlunxin has no fp64
+        # tensor support: torch.empty(..., dtype=torch.float64, device=...)
+        # returns a float32 tensor, so the device can never produce the fp64
+        # output this case requires.  Skip only this case on KLX and count it
+        # as a platform skip (never as a pass); other platforms keep the FP64
+        # assertion.
+        pytest.skip(
+            "kunlunxin device has no fp64 support "
+            "(float64 tensor coerced to float32)"
+        )
     if case == "vector":
         ord, dim = 2, 1
         A = _make_input((4, 8, 16), torch.float32, flag_gems.device)
