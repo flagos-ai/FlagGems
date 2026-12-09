@@ -40,7 +40,9 @@ tests/test_grouped_gemm_w8a8.py. Historical reference=deep_gemm remains explicit
 
 NVIDIA uses the same shape/input loop with block-scaled FP8 operands. Its
 DeepGEMM baseline receives prepacked, aligned inputs; padding and scale layout
-preparation stay outside timing. The candidate includes its task preparation.
+preparation stay outside timing. MThreads uses the same shape/input loop with
+block-scaled FP8 operands against mate.gemm.ragged_m_moe_gemm_8bit. The
+candidate includes its task preparation.
 """
 
 import json
@@ -59,16 +61,6 @@ from tests.test_grouped_gemm_w8a8 import (
 
 from . import base, consts
 from .base import Benchmark
-
-GROUPED_GEMM_FP8 = "grouped_gemm_w8a8_fp8" in vars(flag_gems)
-GROUPED_GEMM_OP_NAME = (
-    "grouped_gemm_w8a8_fp8" if GROUPED_GEMM_FP8 else "grouped_gemm_w8a8"
-)
-GROUPED_GEMM_MARK = (
-    pytest.mark.grouped_gemm_w8a8_fp8
-    if GROUPED_GEMM_FP8
-    else pytest.mark.grouped_gemm_w8a8
-)
 
 
 @triton.jit
@@ -328,7 +320,6 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
 
 
 class GroupedGemmBenchmark(Benchmark):
-    DEFAULT_SHAPE_FILES = Path(__file__).resolve().with_name("core_shapes.yaml")
     DEFAULT_SHAPES = [(45, 512, 6144, 257), (45, 6144, 256, 257)]
     DEFAULT_SHAPE_DESC = "M,N,K,E"
 
@@ -345,11 +336,15 @@ class GroupedGemmBenchmark(Benchmark):
                 yield make_grouped_gemm_case(lengths, n, k, self.device)
                 continue
 
-            import deep_gemm
-
             args = make_grouped_gemm_case(
                 lengths, n, k, self.device, seed=42, dtype=cur_dtype, block_scaled=True
             )
+            if flag_gems.vendor_name == "mthreads":
+                yield args
+                continue
+
+            import deep_gemm
+
             # DeepGEMM requires aligned expert segments and column-major A scales.
             # Prepack once outside timing; only the native FP8 GEMM is measured.
             alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
@@ -400,32 +395,6 @@ def mate_grouped_fp8(a, sa, b, sb, out, m_indices, m_rows):
     )
 
 
-class GroupedGemmMThreadsFp8Benchmark(GroupedGemmBenchmark):
-    def get_input_iter(self, cur_dtype):
-        for shape in self.shapes:
-            m, n, k, e = shape[:4]
-            lengths = (
-                shape[4]
-                if len(shape) == 5
-                else [m // e + (expert < m % e) for expert in range(e)]
-            )
-            if (
-                len(lengths) != e
-                or sum(lengths) != m
-                or any(length < 0 for length in lengths)
-            ):
-                raise ValueError("expert row lengths must match M and E")
-            yield make_grouped_gemm_case(
-                lengths,
-                n,
-                k,
-                self.device,
-                seed=42,
-                dtype=cur_dtype,
-                block_scaled=True,
-            )
-
-
 _EXPERT_SPAN_CACHE = {}
 
 
@@ -461,6 +430,7 @@ def aten_int8_grouped_gemm_baseline(A, As, B, Bs, C, m_indices, m_rows):
         )
 
 
+@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
     not (
         flag_gems.vendor_name in ("ascend", "enflame", "metax", "thead")
@@ -470,12 +440,11 @@ def aten_int8_grouped_gemm_baseline(A, As, B, Bs, C, m_indices, m_rows):
     ),
     reason="requires a registered grouped GEMM implementation",
 )
-@GROUPED_GEMM_MARK
 def test_grouped_gemm_w8a8():
     if flag_gems.vendor_name == "mthreads":
         pytest.importorskip("mate.gemm")
-        bench = GroupedGemmMThreadsFp8Benchmark(
-            op_name=GROUPED_GEMM_OP_NAME,
+        bench = GroupedGemmBenchmark(
+            op_name="grouped_gemm_w8a8",
             torch_op=mate_grouped_fp8,
             gems_op=flag_gems.grouped_gemm_w8a8_fp8,
             dtypes=[torch.float8_e4m3fn],
@@ -503,7 +472,7 @@ def test_grouped_gemm_w8a8():
         else:
             torch_op = get_grouped_gemm_int8_reference()
         bench = GroupedGemmBenchmark(
-            op_name=GROUPED_GEMM_OP_NAME,
+            op_name="grouped_gemm_w8a8",
             torch_op=torch_op,
             gems_op=(
                 flag_gems.grouped_gemm_w8a8_fp8

@@ -158,11 +158,6 @@ def assert_grouped_gemm_result(
 
 
 BLOCK_SCALED_FP8 = "grouped_gemm_w8a8_fp8" in vars(flag_gems)
-GROUPED_GEMM_MARK = (
-    pytest.mark.grouped_gemm_w8a8_fp8
-    if BLOCK_SCALED_FP8
-    else pytest.mark.grouped_gemm_w8a8
-)
 
 
 @pytest.fixture
@@ -220,7 +215,7 @@ def grouped_gemm_inputs():
     return _make
 
 
-@GROUPED_GEMM_MARK
+@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.parametrize("strided", [False, True] if BLOCK_SCALED_FP8 else [False])
 @pytest.mark.parametrize("scale_factor", [1.0, 100.0] if BLOCK_SCALED_FP8 else [1.0])
 @pytest.mark.parametrize(
@@ -282,7 +277,7 @@ def test_grouped_gemm_w8a8(
     )
 
 
-@GROUPED_GEMM_MARK
+@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
     not BLOCK_SCALED_FP8 and flag_gems.vendor_name != "metax",
     reason="requires a registered FP8 grouped GEMM backend",
@@ -360,7 +355,7 @@ def test_grouped_gemm_w8a8_dtypes_tails(
     )
 
 
-@GROUPED_GEMM_MARK
+@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
     not BLOCK_SCALED_FP8 and flag_gems.vendor_name != "metax",
     reason="requires a registered FP8 grouped GEMM backend",
@@ -425,7 +420,7 @@ def test_grouped_gemm_w8a8_changing_expert_rows(
         )
 
 
-@pytest.mark.grouped_gemm_w8a8_fp8
+@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
     not BLOCK_SCALED_FP8, reason="requires block-scaled FP8 grouped GEMM"
 )
