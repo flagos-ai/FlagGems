@@ -22,15 +22,12 @@ from flag_gems.runtime import device as runtime_device
 logger = logging.getLogger(__name__)
 
 
-def _pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
-    """Return a pinned-memory copy of a strided CPU tensor."""
-    logger.debug("GEMS _PIN_MEMORY")
+def _validate_pin_memory_input(self: torch.Tensor, device) -> None:
     if self.device.type != "cpu":
         raise RuntimeError("cannot pin a tensor that is not on the CPU")
     if device is not None:
         requested = torch.device(device).type
-        supported = {runtime_device.name}
-        if requested not in supported:
+        if requested != runtime_device.name:
             raise RuntimeError(
                 f"pin_memory device {requested} does not match the active accelerator "
                 f"{runtime_device.name}"
@@ -38,6 +35,8 @@ def _pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     if self.layout != torch.strided:
         raise RuntimeError("_pin_memory currently supports strided tensors only")
 
+
+def _copy_to_pinned_memory(self: torch.Tensor) -> torch.Tensor:
     result = torch.empty_strided(
         self.size(),
         self.stride(),
@@ -48,3 +47,10 @@ def _pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     )
     result.copy_(self)
     return result
+
+
+def _pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
+    """Return a pinned-memory copy of a strided CPU tensor."""
+    logger.debug("GEMS _PIN_MEMORY")
+    _validate_pin_memory_input(self, device)
+    return _copy_to_pinned_memory(self)
