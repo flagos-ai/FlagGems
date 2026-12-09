@@ -13,7 +13,7 @@ import _recon  # noqa: E402
 OP_NAME = "segment_reduce_backward_out"
 ATEN_OVERLOAD = "_segment_reduce_backward.out"
 SCHEMA = "aten::_segment_reduce_backward.out(Tensor grad, Tensor output, Tensor data, str reduce, *, Tensor? lengths=None, Tensor? offsets=None, int axis=0, Scalar? initial=None, Tensor(a!) out) -> Tensor(a!)"  # noqa: E501
-DTYPES = [torch.float16, torch.float32, torch.bfloat16]
+DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 IS_INPLACE = True
 NATIVE_UNAVAILABLE_REASON = None
 
@@ -49,6 +49,16 @@ def build_inputs(binding, dtype, device):
 
 
 def unsupported_reason(binding, dtype):
+    # _check_one_op probes grid()[0] with DTYPES[0] only and does not
+    # consult this function, so a supported dtype has to come first in
+    # DTYPES or the whole operator is skipped before this gate is read.
+    if str(dtype) == "torch.float16":
+        return (
+            '"_segment_reduce_cuda_lengths_offsets_backward_kernel1" has no '
+            "Half implementation on this host, so the benchmark's own "
+            "native leg fails on float16 too and there is nothing to "
+            "compare a float16 record against. "
+        )
     # Only the (shape, dtype) pairs the benchmark actually ran are valid;
     # e.g. cdist appears in the logs for float32 only.
     if str(dtype) not in binding["dtypes"]:

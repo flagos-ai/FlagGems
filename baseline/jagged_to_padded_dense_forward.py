@@ -13,7 +13,7 @@ import _recon  # noqa: E402
 OP_NAME = "jagged_to_padded_dense_forward"
 ATEN_OVERLOAD = "_jagged_to_padded_dense_forward.default"
 SCHEMA = "aten::_jagged_to_padded_dense_forward(Tensor values, Tensor[] offsets, SymInt[] max_lengths, float padding_value=0.) -> Tensor"  # noqa: E501
-DTYPES = [torch.float16, torch.float32, torch.bfloat16]
+DTYPES = [torch.float32, torch.bfloat16, torch.float16]
 IS_INPLACE = False
 NATIVE_UNAVAILABLE_REASON = None
 
@@ -49,6 +49,15 @@ def build_inputs(binding, dtype, device):
 
 
 def unsupported_reason(binding, dtype):
+    # _check_one_op probes grid()[0] with DTYPES[0] only and does not
+    # consult this function, so a supported dtype has to come first in
+    # DTYPES or the whole operator is skipped before this gate is read.
+    if str(dtype) == "torch.float16":
+        return (
+            '"jagged_indices" has no Half implementation on this host, so '
+            "the benchmark's own native leg fails on float16 too and there "
+            "is nothing to compare a float16 record against. "
+        )
     # Only the (shape, dtype) pairs the benchmark actually ran are valid;
     # e.g. cdist appears in the logs for float32 only.
     if str(dtype) not in binding["dtypes"]:

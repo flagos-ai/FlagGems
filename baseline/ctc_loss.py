@@ -13,7 +13,7 @@ import _recon  # noqa: E402
 OP_NAME = "ctc_loss"
 ATEN_OVERLOAD = "ctc_loss.IntList"
 SCHEMA = "aten::ctc_loss.IntList(Tensor log_probs, Tensor targets, int[] input_lengths, int[] target_lengths, int blank=0, int reduction=1, bool zero_infinity=False) -> Tensor"  # noqa: E501
-DTYPES = [torch.float16, torch.float32]
+DTYPES = [torch.float32, torch.float16]
 IS_INPLACE = False
 NATIVE_UNAVAILABLE_REASON = None
 
@@ -49,6 +49,19 @@ def build_inputs(binding, dtype, device):
 
 
 def unsupported_reason(binding, dtype):
+    # _check_one_op probes grid()[0] with DTYPES[0] only and does not
+    # consult this function, so a supported dtype has to come first in
+    # DTYPES or the whole operator is skipped before this gate is read.
+    if str(dtype) == "torch.float16":
+        return (
+            "the benchmark does not time the operator on float16: "
+            "_ctc_loss_reference (test_ctc_loss.py:26) upcasts a half "
+            "log_probs with .float(), calls F.ctc_loss, then casts the "
+            'result back, because "ctc_loss_cuda" has no Half '
+            "implementation. Its float16 timing is therefore cast + fp32 "
+            "operator + cast, not one operator, and a bare "
+            "aten::ctc_loss.IntList call on half raises. "
+        )
     # Only the (shape, dtype) pairs the benchmark actually ran are valid;
     # e.g. cdist appears in the logs for float32 only.
     if str(dtype) not in binding["dtypes"]:

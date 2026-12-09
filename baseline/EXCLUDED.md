@@ -144,6 +144,48 @@ backward overload，而不是 benchmark 里有 `is_backward=True` 的入口。
 四个受保护方法里，所以它们会消费这条记录；`latency_base` 会少掉每轮 clone 的开销，这正是
 基线要的——测算子本身。
 
+### dtype 没 kernel：壳子被预检卡死，不是算子不行（6 个）
+
+`collect_baseline_nvidia.py` 的 `_check_one_op` 只拿 `grid()[0]` 和 **`DTYPES[0]`** 探一次，
+而且**不读 `unsupported_reason`**。所以 `DTYPES[0]` 那个 dtype 没 kernel，整个算子就在
+正式采集前被判 skip，其余 dtype 一条都采不到。这是采集器的设计缺陷——更一般的修法是让
+`_check_one_op` 逐个 dtype 试、或者让它也读 `unsupported_reason`（在 optest 里改一处）。
+
+模块侧的修法：把有 kernel 的 dtype 排到 `DTYPES` 第一位，再用 `unsupported_reason` 把没
+kernel 的那个挡掉。已这样改了 5 个：
+
+| 算子 | 挡掉的 dtype | 保留 | 缺的 kernel |
+|---|---|---|---|
+| `segment_reduce_out` | float16 | float32, bfloat16 | `_segment_reduce_cuda_kernel1` |
+| `segment_reduce_backward` | float16 | float32, bfloat16 | `_segment_reduce_cuda_lengths_offsets_backward_kernel1` |
+| `segment_reduce_backward_out` | float16 | float32, bfloat16 | 同上 |
+| `jagged_to_padded_dense_forward` | float16 | float32, bfloat16 | `jagged_indices` |
+| `ctc_loss` | float16 | float32 | `ctc_loss_cuda` |
+
+`ctc_loss` 的 float16 另有一层：benchmark 的 `_ctc_loss_reference`
+（`test_ctc_loss.py:26`）在 half 下先 `.float()` 再算再转回去，所以它的 float16 计时是
+cast + fp32 算子 + cast，本来就不是单个算子。
+
+**bfloat16 没有验证**。报错只点了 `'Half'`，bf16 是按"同一个 dispatch 宏通常带上它"推的。
+下一轮采集若 bf16 也挂，整个算子会再失败一次，那时把 gate 扩到 bf16。
+
+还有一个同类但**没修**：`embedding_bag_per_sample_weights_backward`。它的
+benchmark（`test_embedding_bag_per_sample_weights_backward.py:51`）注释写明
+"only supports float32"，`dtypes=[torch.float32]`，而本机报的恰恰是
+`"_embedding_bag_per_sample_weights_backward_cuda" not implemented for 'Float'`。
+唯一的 dtype 就是报错那个，挡掉就什么都不剩。两边说法矛盾，大概是壳子重建的参数和
+benchmark 实际传的不一致，需要一次诊断性采集才能定位。
+
+### 另一类壳子解析错了 native（1 个）
+
+`special_modified_bessel_i0` 的壳子取 `ATEN_OVERLOAD =
+"special_modified_bessel_i0.default"`，报
+`"modified_bessel_i0_cuda" not implemented for 'Half'`。但 benchmark 的 `torch_op` 是
+`torch.i0`（`test_special_modified_bessel_i0.py:27`），和 aten 的 special 函数族入口是**两个
+不同算子**，`torch.i0` 有 Half kernel。同一个测试文件里 `_out` 那条（`:37`）也是 `torch.i0`，
+它生成的模块就用了 `torch.i0`，三个 float dtype 全采到了——这是不用加 gate 的证据。
+已改写成 `native()` 返回 `torch.i0`，5 shape × 3 dtype。
+
 ### 计时闭包里带 clone/view，按 kernel 口径仍可采（1 个）
 
 `exponential_backward_` —— `test_exponential_.py` 里有入口，`aten::exponential_` 也存在
