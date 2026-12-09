@@ -1,6 +1,8 @@
+import sys
 import torch
-import pytest
-from flag_gems.runtime.backend._iluvatar.ops.addmm import addmm
+# 直接把源码根目录加入 path，绕过包顶层自动 import 连锁加载
+sys.path.insert(0, "./src")
+from flag_gems.runtime.backend._iluvatar.ops.mm_impl.addmm import addmm
 
 def test_addmm_basic():
     torch.manual_seed(0)
@@ -33,4 +35,4 @@ if __name__ == "__main__":
     test_addmm_basic()
     test_addmm_bias_broadcast()
     test_addmm_beta_alpha()
-    print("All addmm tests passed!")
+    print("✅ All addmm tests passed")
