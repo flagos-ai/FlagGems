@@ -809,7 +809,7 @@ def _lu_factor_ex_permute(X, pivots, batch, m, n):
     return out
 
 
-def _lu_factor_ex_backward(grad, LU, pivots, *, pivot=True):
+def linalg_lu_factor_ex_backward(grad, LU, pivots, *, pivot=True):
     """First-order gradient of compact LU factorization w.r.t. ``A``.
 
     Mirrors ``FunctionsManual::lu_factor_ex_backward``:
@@ -1022,7 +1022,7 @@ class _LinalgLUFactorExBackward(torch.autograd.Function):
     native PyTorch differentiates it with the engine-generated
     ``LinalgLuFactorExBackward0`` node.  The forward keeps the existing Triton
     factorization and the gradient w.r.t. ``A`` is produced by
-    ``_lu_factor_ex_backward``.
+    ``linalg_lu_factor_ex_backward``.
     """
 
     @staticmethod
@@ -1038,7 +1038,7 @@ class _LinalgLUFactorExBackward(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_lu, grad_pivots, grad_info):
         lu, pivots = ctx.saved_tensors
-        return _lu_factor_ex_backward(grad_lu, lu, pivots, pivot=ctx.pivot), None
+        return linalg_lu_factor_ex_backward(grad_lu, lu, pivots, pivot=ctx.pivot), None
 
 
 # ---------------------------------------------------------------------------
