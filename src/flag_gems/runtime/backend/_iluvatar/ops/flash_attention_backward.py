@@ -25,6 +25,7 @@ from flag_gems.ops.flash_attention_backward import (
     _parse_philox,
     flash_attn_backward,
 )
+from flag_gems.ops.flash_kernel import philox_
 from flag_gems.utils import tl_extra_shim as libdevice
 
 logger = logging.getLogger(__name__)
@@ -43,11 +44,22 @@ def _corex_flash_dropout(
     threshold,
     drop_scale,
     POSITION_WRAP32: tl.constexpr = False,
+    GEMS_STATE: tl.constexpr = False,
 ):
     # CoreX native probes: Philox7, four words assigned to four-row groups.
     seed = tl.load(RNG).to(tl.uint64)
     offset = tl.load(RNG_OFFSET).to(tl.uint64)
     sequence = offset + tl.cast(batch * HQ + head, tl.uint64)
+    if GEMS_STATE:
+        # Match flash_kernel.apply_dropout: four adjacent keys per counter,
+        # then interleave the four words and test their low bytes.
+        cols = tl.min(n, 0) // 4 + tl.arange(0, n.shape[0] // 4)
+        counter = m[:, None].to(tl.uint64) * sk + cols[None, :].to(tl.uint64)
+        r0, r1, r2, r3 = philox_(seed, counter, sequence + counter * 0)
+        words = tl.join(tl.join(r0, r1), tl.join(r2, r3)).reshape(
+            m.shape[0], n.shape[0]
+        )
+        return ((words & 0xFF) < threshold).to(tl.float32) * drop_scale
     position = ((m[:, None] // 16 * 16 + m[:, None] % 4) * sk + n[None, :]).to(
         tl.uint64
     )
@@ -81,7 +93,7 @@ def _corex_flash_probability(
     sk,
     scale,
     scale_log2,
-    LSE_SCALE: tl.constexpr,
+    STATE_FORMAT: tl.constexpr,
     WL: tl.constexpr,
     WR: tl.constexpr,
     TOP_LEFT_CAUSAL: tl.constexpr,
@@ -97,7 +109,9 @@ def _corex_flash_probability(
         valid &= distance >= -WR
     # Native forward uses +inf for empty rows; mathematical oracles may use -inf.
     valid &= (lse[:, None] != float("inf")) & (lse[:, None] != -float("inf"))
-    if TWO_STEP_SCALE:
+    if STATE_FORMAT == "gems":
+        probability = libdevice.exp(scores * scale - lse[:, None])
+    elif TWO_STEP_SCALE:
         probability = libdevice.exp2(
             (scores * scale) * 1.4426950408889634 + lse[:, None]
         )
@@ -106,7 +120,7 @@ def _corex_flash_probability(
         # host-computed scale*log2(e) once before reconstructing probabilities.
         probability = (
             libdevice.exp(scores * scale + lse[:, None])
-            if LSE_SCALE < -1.1
+            if STATE_FORMAT == "corex_ln"
             else libdevice.exp2(scores * scale_log2 + lse[:, None])
         )
     return tl.where(valid, probability, 0.0)
@@ -188,7 +202,7 @@ def _corex_flash_bwd_dq(
     BD: tl.constexpr,
     scale,
     scale_log2,
-    LSE_SCALE: tl.constexpr,
+    STATE_FORMAT: tl.constexpr,
     LB: tl.constexpr,
     LH: tl.constexpr,
     LT: tl.constexpr,
@@ -248,7 +262,9 @@ def _corex_flash_bwd_dq(
     lse = tl.load(LSE + lbase + m * LT, m < sq, float("inf"))
     # For D80/D96 dropout the short kernel uses the precombined scale
     # and a single FP32 accumulator. The split kernels round partials.
-    SPLIT_DROPOUT: tl.constexpr = (DROPOUT and WRITE_DELTA) and LSE_SCALE == -1.0
+    SPLIT_DROPOUT: tl.constexpr = (
+        DROPOUT and WRITE_DELTA
+    ) and STATE_FORMAT == "corex_log2"
     ROUND_PARTIAL: tl.constexpr = (
         DIM == 128
         or (DIM == 80 and not DROPOUT)
@@ -279,7 +295,7 @@ def _corex_flash_bwd_dq(
             sk,
             scale,
             scale_log2,
-            LSE_SCALE,
+            STATE_FORMAT,
             WL,
             WR,
             TOP_LEFT_CAUSAL,
@@ -291,7 +307,18 @@ def _corex_flash_bwd_dq(
         dp = tl.where(dp_valid, dp, 0.0)
         if DROPOUT:
             dp *= _corex_flash_dropout(
-                RNG, RNG_OFFSET, batch, head, m, kn, sk, HQ, threshold, 1.0, DIM == 128
+                RNG,
+                RNG_OFFSET,
+                batch,
+                head,
+                m,
+                kn,
+                sk,
+                HQ,
+                threshold,
+                1.0,
+                DIM == 128,
+                STATE_FORMAT == "gems",
             )
         ds = _corex_flash_ds(
             p, dp, delta, threshold, drop_scale, SPLIT_DROPOUT and DIM == 80, DROPOUT
@@ -348,7 +375,7 @@ def _corex_flash_bwd_dkv(
     BD: tl.constexpr,
     scale,
     scale_log2,
-    LSE_SCALE: tl.constexpr,
+    STATE_FORMAT: tl.constexpr,
     LB: tl.constexpr,
     LH: tl.constexpr,
     LT: tl.constexpr,
@@ -409,7 +436,9 @@ def _corex_flash_bwd_dkv(
     # Native stores each query head's contribution in the input dtype before
     # reducing the GQA group. Keep that rounding boundary, with a fixed-order
     # FP32 group reduction and no expanded KV workspace or atomics.
-    SPLIT_DROPOUT: tl.constexpr = (DROPOUT and not COMPUTE_DELTA) and LSE_SCALE == -1.0
+    SPLIT_DROPOUT: tl.constexpr = (
+        DROPOUT and not COMPUTE_DELTA
+    ) and STATE_FORMAT == "corex_log2"
     GROUPS: tl.constexpr = HQ // HK
     for group in range(GROUPS):
         head = head_k * (HQ // HK) + group
@@ -446,7 +475,7 @@ def _corex_flash_bwd_dkv(
                 sk,
                 scale,
                 scale_log2,
-                LSE_SCALE,
+                STATE_FORMAT,
                 WL,
                 WR,
                 TOP_LEFT_CAUSAL,
@@ -469,6 +498,7 @@ def _corex_flash_bwd_dkv(
                     threshold,
                     1.0,
                     DIM == 128,
+                    STATE_FORMAT == "gems",
                 )
                 dp *= keep
                 p_drop = (p * keep) * drop_scale
@@ -560,7 +590,7 @@ def _corex_flash_bwd_small(
     BD: tl.constexpr,
     scale,
     scale_log2,
-    LSE_SCALE: tl.constexpr,
+    STATE_FORMAT: tl.constexpr,
     LB: tl.constexpr,
     LH: tl.constexpr,
     LT: tl.constexpr,
@@ -606,7 +636,7 @@ def _corex_flash_bwd_small(
                 BD,
                 scale,
                 scale_log2,
-                LSE_SCALE,
+                STATE_FORMAT,
                 LB,
                 LH,
                 LT,
@@ -649,7 +679,7 @@ def _corex_flash_bwd_small(
                 BD,
                 scale,
                 scale_log2,
-                LSE_SCALE,
+                STATE_FORMAT,
                 LB,
                 LH,
                 LT,
@@ -721,8 +751,24 @@ def flash_attention_backward(
         )
     if not 0.0 <= dropout_p < 1.0:
         raise ValueError("dropout_p must be in [0, 1)")
+    # Even at p=0 Gems forward returns int64[2] and an unused scalar. The
+    # tensor metadata identifies the LSE convention without reading RNG values.
+    gems_state = (
+        isinstance(rng_state, torch.Tensor)
+        and rng_state.shape == (2,)
+        and rng_state.dtype == torch.int64
+        and rng_state.device == query.device
+        and isinstance(unused, torch.Tensor)
+        and unused.ndim == 0
+        and unused.dtype == torch.int64
+        and unused.device == query.device
+    )
     threshold, drop_scale = 0.0, 1.0
-    if dropout_p:
+    if dropout_p and gems_state:
+        rng_state, unused = rng_state.unbind()
+        keep = 1.0 - dropout_p
+        threshold, drop_scale = math.floor(keep * 255.0), 1.0 / keep
+    elif dropout_p:
         for state in (rng_state, unused):
             if (
                 not isinstance(state, torch.Tensor)
@@ -798,6 +844,7 @@ def flash_attention_backward(
     # when causal or dropout is active. Unpadded local uses the math mask.
     if (
         legacy
+        and not gems_state
         and (dropout_p > 0 or is_causal)
         and (
             not varlen
@@ -818,9 +865,12 @@ def flash_attention_backward(
     scale = dim**-0.5 if scale is None else scale
     # CoreX 4.5 and 5 save negative log2 LSE even for the dimensions
     # that used natural logs on the Torch 2.7 build.
-    lse_scale = (
-        -math.log2(math.e) if legacy and dim in (32, 96, 160, 192, 256) else -1.0
-    )
+    if gems_state:
+        state_format = "gems"
+    elif legacy and dim in (32, 96, 160, 192, 256):
+        state_format = "corex_ln"
+    else:
+        state_format = "corex_log2"
     try:
         scale32 = struct.unpack("f", struct.pack("f", scale))[0]
         scale_log2 = struct.unpack("f", struct.pack("f", scale32 * math.log2(math.e)))[
@@ -857,7 +907,7 @@ def flash_attention_backward(
         max(16, triton.next_power_of_2(dim)),
         scale,
         scale_log2,
-        lse_scale,
+        state_format,
         lb,
         lh,
         lt,

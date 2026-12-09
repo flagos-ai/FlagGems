@@ -1049,6 +1049,62 @@ _FLASH_BWD_ORACLE_CASES = [
 ]
 
 
+@pytest.mark.flash_attention_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar", reason="IX saved-state formats"
+)
+@pytest.mark.parametrize("dropout_p", [0.0, 0.25], ids=["no_dropout", "dropout"])
+def test_flash_attention_backward_iluvatar_gems_forward(dropout_p):
+    dtype = torch.float16
+    batch, seq, heads, dim = 2, 64, 2, 64
+    generator = torch.Generator().manual_seed(1701)
+    q, k, v, grad_out = (
+        (torch.randn(batch, seq, heads, dim, generator=generator) * 0.5)
+        .to(dtype)
+        .to(flag_gems.device)
+        for _ in range(4)
+    )
+    with torch.random.fork_rng(
+        devices=[torch_device_fn.current_device()], device_type=q.device.type
+    ):
+        set_philox_state(12345, 64, torch_device_fn.current_device())
+        out, lse, rng, unused, debug = flag_gems._flash_attention_forward(
+            q, k, v, None, None, seq, seq, dropout_p, False, dropout_p > 0
+        )
+        got = flag_gems.flash_attention_backward(
+            grad_out,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            None,
+            None,
+            seq,
+            seq,
+            dropout_p,
+            False,
+            rng,
+            unused,
+        )
+
+    q_ref, k_ref, v_ref = (
+        t.cpu().double().transpose(1, 2).requires_grad_() for t in (q, k, v)
+    )
+    probs = ((q_ref @ k_ref.transpose(-1, -2)) * dim**-0.5).softmax(-1)
+    if dropout_p:
+        # Forward encodes dropped entries with a negative sign in its debug output.
+        keep = ~debug[..., :seq, :seq].cpu().signbit()
+        assert keep.any() and (~keep).any()
+        probs = probs * keep / (1.0 - dropout_p)
+    expected = torch.autograd.grad(
+        (probs @ v_ref).transpose(1, 2), (q_ref, k_ref, v_ref), grad_out.cpu().double()
+    )
+    _assert_flash_gradients(
+        got, [g.transpose(1, 2) for g in expected], (q, k, v), dtype
+    )
+
+
 @_plan_references(_FLASH)
 @pytest.mark.flash_attention_backward
 @pytest.mark.skipif(
