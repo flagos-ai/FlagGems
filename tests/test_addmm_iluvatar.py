@@ -9,7 +9,6 @@ def test_addmm_basic():
     mat2 = torch.randn(K, N)
 
     ref = torch.addmm(input, mat1, mat2)
-    # 替换为你后端注册的 iluvatar addmm
     from flag_gems.runtime.backend._iluvatar.ops.addmm import addmm as ilu_addmm
     out = ilu_addmm(input, mat1, mat2)
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
@@ -17,7 +16,6 @@ def test_addmm_basic():
 def test_addmm_broadcast():
     torch.manual_seed(1)
     M, N, K = 32, 32, 32
-    # bias 是标量，广播
     input = torch.tensor([2.0])
     mat1 = torch.randn(M, K)
     mat2 = torch.randn(K, N)
