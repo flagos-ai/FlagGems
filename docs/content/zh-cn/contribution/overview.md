@@ -19,62 +19,13 @@ weight: 10
  limitations under the License.
  -->
 
-<!--
-# Overview
-
-In pull requests, contributor should describe what changed and why.
-Please also provide test cases if applicable.
-Pull requests require approvals from **one member** before merging.
-Additionally, they must pass continuous integration checks.
-
-Currently, continuous integration checks include three jobs.
--->
-
 # 概述
 
 在拉取请求（Pull Request）中，贡献者应就所提议的变更进行描述，包括变更的原因。如有需要，请一并提交单元测试用例。拉取请求被合入之前，需要**一个项目成员**的审批。此外，所有拉取请求都必须通过持续集成（Continuous Integration，CI）检查。
 
-<!--
-## 1. Dev Container (Recommended)
-If you use VS Code and your code runs inside a container, the recommended way to set up
-your development environment is through the provided Dev Container configurations.
-See the dedicated [Dev Container](devcontainer.md) page for setup
-instructions, including local and SSH remote workflows.
--->
-
 ## 1. 开发容器（推荐） {#dev-container}
 
 如果您使用 VS Code 进行开发，且程序运行在容器中，推荐参考项目提供的 Dev Container 配置来搭建开发环境。详细的环境搭建步骤（包括本地和 SSH 远端两种使用场景）请参阅独立页面[开发容器](devcontainer.md)。
-
-<!--
-## 2. Device isolation and visibility
-
-On a node shared by several people, you usually want a test or benchmark run to use only
-a subset of the available devices. FlagGems does not implement its own device allocation;
-it relies on each backend's own visibility environment variable to do the isolation.
-
-A visibility variable must be set **before** the process starts, and the name differs
-from one backend to another:
-
-| Backend | Vendor name | Variable                    |
-| ------- | ----------- | --------------------------- |
-| NVIDIA  | `nvidia`    | `CUDA_VISIBLE_DEVICES`      |
-| Ascend  | `ascend`    | `ASCEND_RT_VISIBLE_DEVICES` |
-| Enflame | `enflame`   | `TOPS_VISIBLE_DEVICES`      |
-
-For example, to run the test suite on GCUs 4 and 6 only:
-
-```shell
-TOPS_VISIBLE_DEVICES=4,6 pytest tests/
-```
-
-Note that the runtime renumbers the devices that survive the filter, so in the command
-above the two remaining GCUs appear inside the process as `0` and `1`, not as `4` and `6`.
-
-For the common pitfalls around each backend's variable name, the full mapping, and how to
-verify that a setting took effect, see
-[Selecting Visible Devices](device-visibility.md).
--->
 
 ## 2. 设备隔离与可见性 {#device-visibility}
 
@@ -106,14 +57,6 @@ FlagGems 主要提供 PyTorch ATen 算子库的替代实现，其算子注册表
 * 采用 snake_case 命名风格；
 * 算子名不能以下划线开头；
 * 算子名不包含点号。
-
-<!--
-## 2. Operator inventory
-
-Starting from v4.2, the FlagGems project introduced an operator inventory which can be found
-as the `conf/operators.yaml` file. Each operator has a unique ID denoted as the `id` field.
-Other fields for an operator include:
--->
 
 因此，对于一个 ATen 算子，可通过以下步骤得到对应的 FlagGems 算子名称：
 
@@ -218,14 +161,6 @@ pre-commit install
 pre-commit
 ```
 
-<!--
-## 4. Operator unit tests
-
-The unit tests check the correctness of operators.
-When adding new operators, you need to add unit test cases in the corresponding file
-under the `tests` directory.
--->
-
 ## 8. 算子单元测试 {#operator-unit-tests}
 
 单元测试用于检验算子实现的正确性。在添加新算子时，需要在 `tests` 目录下的对应文件中添加单元测试用例。
@@ -291,27 +226,9 @@ assert f"{utils.gems_log_prefix(flag_gems.special_i1e_out)} SPECIAL_I1E_OUT" in 
 - **算子名称格式严格匹配**：日志断言中的算子名称须为大写 snake_case 格式，并严格与 Host 函数中 `logger.debug(...)` 输出保持一致（包括下划线后缀，如 `ADD_` 或 `_FLASH_ATTENTION_FORWARD`）。
 - **静态 CI 规则检查**：提交 PR 前，可运行 `python tools/ci_checks/check_api_logs.py --operators '["<op_id>"]'` 验证算子源文件中的日志定义是否符合规范。
 
-<!--
-### Model test
-
-Model tests check the correctness of models.
-Adding a new model follows a process similar to adding a new operator.
--->
-
 ### 模型测试 {#model-test}
 
 模型测试用于检验模型的正确性，添加新模型的流程与添加新算子类似。
-
-<!--
-### Test Coverage
-
-Python test coverage checks the unit test coverage on an operator.
-The `coverage` tool is used when invoking a unit test and the tool
-will collect lines covered by unit tests and compute a coverage rate.
-
-Test coverage are summarized during an unit test and the daily full unit test job.
-The unit test coverage data are reported on the FlagGems website.
--->
 
 ### 测试覆盖率 {#test-coverage}
 
@@ -319,43 +236,13 @@ Python 测试覆盖率用于检测算子单元测试的代码覆盖情况。执�
 
 测试覆盖率数据会在单元测试和每日全量单元测试任务中进行汇总，并通过 FlagGems 项目网站公布。
 
-<!--
-## 5. Operator Performance Benchmarking
-
-An *operator benchmark* is used to evaluate the performance of operators.
-If you are adding a new operator or optimizing an existing operator,
-you need to add performance test cases in the corresponding file
-under the `benchmark` directory.
--->
-
 ## 9. 算子性能基准测试 {#operator-performance-benchmarking}
 
 **算子基准测试（Operator Benchmark）** 用于评估算子实现的性能。在添加新算子或优化现有算子时，需要在 `benchmark/` 目录下的对应文件中添加性能测试用例。
 
-<!--
-When new test cases are added to the `benchmark/` subdirectory, or existing
-test cases are modified, the CI pipeline can automatically detect these changes
-and trigger a benchmark operation.
--->
-
 当有新的测试用例添加到 `benchmark/` 目录，或已有测试用例被修改时，CI 流水线会自动检测到相关变更并触发对应的性能测试。
 
-<!--
-For detailed instructions on writing performance test case, please refer to
-[Python performance tests](../performance/benchmark.md).
--->
-
 关于如何编写性能测试用例的详细说明，请参阅 [Python 性能测试](../performance/benchmark.md) 一节。
-
-<!--
-## 6. About test case marking
-
-The `pytest` tool we used for driving accuracy tests (unit tests) and performance
-tests (benchmarks) provides a mechanism to annotate a test case with *custom marks*.
-The FlagGems project makes uses of this facility for testing/benchmarking operators
-selectively. In the example below, test case is annotated with `@pytest.mark.abs`
-to indicate that this test case is for the `abs` operator.
--->
 
 ## 10. 关于测例的标记（marks） {#test-case-marking}
 
@@ -369,10 +256,5 @@ def test_abs(shape, dtype):
    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
    # ...
 ```
-
-<!--
-Note that the custom mark (`abs` here) is treated as the identifier (ID) of the operator.
-Each unit test and performance benchmark has to be marked with an operator ID.
--->
 
 注意，定制标记（此处为 `abs`）即算子的标识符（ID）。每一个单元测试用例或性能测试用例都必须使用算子 ID 进行标记。

@@ -24,6 +24,8 @@ from .accuracy_utils import _SKIP_FP64
 
 
 def _reference_cholesky(inp, upper=False):
+    if flag_gems.vendor_name == "ascend":
+        inp = inp.cpu()
     if (
         flag_gems.vendor_name == "mthreads"
         and inp.device.type == "cpu"
@@ -51,13 +53,7 @@ def _reference_cholesky(inp, upper=False):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_cholesky(shape, dtype):
-    # Create a positive-definite matrix: A = B @ B^T + I
-    n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    A = _spd(shape, dtype)
 
     ref_A = utils.to_reference(A)
     ref_out = _reference_cholesky(ref_A)
@@ -74,13 +70,7 @@ def test_cholesky(shape, dtype):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_cholesky_upper(shape, dtype):
-    # Test with upper=True
-    n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    A = _spd(shape, dtype)
 
     ref_A = utils.to_reference(A)
     ref_out = _reference_cholesky(ref_A, upper=True)
@@ -97,13 +87,7 @@ def test_cholesky_upper(shape, dtype):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 def test_cholesky_batch(shape, dtype):
-    # Create positive-definite matrices for batched input: A = B @ B^T + I
-    n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    A = _spd(shape, dtype)
 
     ref_A = utils.to_reference(A)
     ref_out = _reference_cholesky(ref_A)
@@ -121,12 +105,7 @@ def test_cholesky_batch(shape, dtype):
 def test_cholesky_non_contiguous(shape, dtype):
     # Transposed views are the most common way to build a symmetric matrix and
     # must not produce NaNs (the old kernel assumed contiguous strides).
-    n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    A = _spd(shape, dtype)
 
     ref_A = utils.to_reference(A.transpose(-2, -1))
     ref_out = _reference_cholesky(ref_A)
@@ -142,12 +121,7 @@ def test_cholesky_non_contiguous(shape, dtype):
 def test_cholesky_non_contiguous_batch(shape, dtype):
     # Batched inputs whose batch dims are permuted/sliced stay dense but lose
     # the standard layout; the kernel must still index through real strides.
-    n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    A = _spd(shape, dtype)
 
     for view in (A.transpose(1, 2), A[::2] if A.shape[0] >= 2 else A):
         if view.shape[-2] != view.shape[-1]:
@@ -164,12 +138,7 @@ def test_cholesky_non_contiguous_batch(shape, dtype):
 )
 def test_cholesky_batched_4d(shape, dtype):
     shape = (2, 3) + shape
-    n = shape[-1]
-    B = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    A = (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+    A = _spd(shape, dtype)
 
     ref_A = utils.to_reference(A)
     ref_out = _reference_cholesky(ref_A)
@@ -179,12 +148,12 @@ def test_cholesky_batched_4d(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
-def _spd(n, dtype=torch.float32):
-    B = torch.randn(n, n, dtype=dtype, device=flag_gems.device)
-    return (
-        B @ B.transpose(-2, -1)
-        + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.1
-    )
+def _spd(shape, dtype):
+    input_device = "cpu" if flag_gems.vendor_name == "ascend" else flag_gems.device
+    factors = torch.randn(shape, dtype=dtype, device=input_device)
+    identity = torch.eye(shape[-1], dtype=dtype, device=input_device)
+    matrix = factors @ factors.transpose(-2, -1) + identity * 0.1
+    return matrix.to(flag_gems.device)
 
 
 @pytest.mark.cholesky
@@ -193,7 +162,7 @@ def _spd(n, dtype=torch.float32):
 )
 def test_cholesky_not_positive_definite_raises(dtype):
     # A non-positive pivot must surface as LinAlgError, not silent NaNs.
-    inp = -_spd(4, dtype)
+    inp = -_spd((4, 4), dtype)
     with pytest.raises(torch.linalg.LinAlgError):
         flag_gems.cholesky(inp)
     # torch must raise the same class of error for the same input
@@ -226,7 +195,7 @@ def test_cholesky_large_n_fallback(dtype):
     # N > 64 is out of scope for the blocked kernel; the operator delegates to
     # the native ``aten::cholesky`` captured at import time and must return the
     # same result as torch instead of raising.
-    inp = _spd(128, dtype)
+    inp = _spd((128, 128), dtype)
     ref_out = _reference_cholesky(utils.to_reference(inp))
 
     res_out = flag_gems.cholesky(inp)
