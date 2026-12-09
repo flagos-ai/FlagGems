@@ -45,7 +45,12 @@ config_ = CodeGenConfig(
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=config_)
 @triton.jit
 def log1p_func(x):
-    return tl.log(1.0 + x.to(tl.float32)).to(x.dtype)
+    # No trailing .to(x.dtype): INT_TO_FLOAT promotes only the *output* tensor,
+    # while the loaded x keeps the input dtype. Casting back to x.dtype would
+    # truncate the fp32 result to int8/uint8 (log1p(44) -> 3 instead of 3.8067)
+    # before the store widens it to the promoted float output. For float inputs
+    # the store performs the same final rounding as an explicit cast.
+    return tl.log(1.0 + x.to(tl.float32))
 
 
 def log1p(A):
