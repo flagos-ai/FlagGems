@@ -25,54 +25,49 @@ test_exponential_backward_):
     inputs      = _backward_input_fn, one empty(shape).clone() per shape
 
 The generated shell refused with "No exact benchmark entry found", which is
-not the real reason: this entry does exist, and the operator behind it exists
-too.  conf/operators.yaml declares `for: ['exponential_']`, and
-aten::exponential_ is registered.  So unlike amin_ or scaled_softmax_forward
-next to it, there is nothing missing from torch here.
+not the real reason: the entry exists and so does the operator.
+conf/operators.yaml declares `for: ['exponential_']` and aten::exponential_
+is registered, so unlike amin_ or scaled_softmax_forward next to it there is
+a single standard interface here.
 
-What blocks it is the timed unit.  Both legs clone inside the closure that is
-being timed, so neither measures one operator:
+What is worth recording is that the benchmark's timed closure is not just the
+operator.  Both legs clone inside it:
 
     torch_op = lambda x: x.clone().exponential_()
     gems_op  = lambda x: flag_gems.exponential_(x.clone())
 
-The clone is not incidental.  exponential_ writes in place, and base.py reuses
-the same args for the baseline and the candidate, so without it the second leg
-would sample from an operand the first leg had already overwritten.  This is
-the same shape of problem as cudnn_rnn_flatten_weight, which clones its
-weights every iteration to keep the operator off its no-op fast path: the
-number is clone + operator, not operator.
+The clone is deliberate -- exponential_ writes in place and base.py reuses one
+`args` for both legs, so without it the second leg would sample from an
+operand the first had overwritten.
 
-Timing bare aten::exponential_ here would publish a number smaller than what
-the benchmark measures on its own native leg, and comparing it against a
-gems number that does include the clone would bias every speedup.  Putting the
-clone inside native() instead would make the baseline faithful but would be
-input construction inside the timed call, which the collection flow excludes
-for the same reason.  Either way it is not a single-operator baseline, so
-native() returns None.
+The collector does not need the clone and does not include it.
+_build_profile_script_ops rebuilds inputs from build_inputs before the
+sampled call and wraps exactly one call in the "kiro_target" NVTX range, so
+each measured call gets a freshly allocated tensor and ncu attributes only
+the kernels inside the range.  The published number is therefore
+aten::exponential_ alone, narrower than the benchmark's own native leg, which
+charges itself a device-to-device copy as well.
 
-The shapes and inputs are kept so that only native() has to change if the
-benchmark ever moves the clone out of the timed section.  They come from
-core_shapes.yaml's generic `Benchmark:` list -- op_name "exponential_backward_"
-has no key of its own and GenericBenchmark's MRO falls through to it -- after
-the is_backward filter drops everything above MAX_BACKWARD_ELEMENTS (2**27),
-which removes the two billion-element entries.  base.py leaves op_name alone
-because it already contains "_backward".
+native() calls `detach()` before the operator.  base.py sets
+requires_grad_(True) in place on floating arguments of an is_backward
+benchmark, and an in-place write to a leaf that requires grad raises; detach
+returns a view and launches no kernel, so it does not enter the measurement.
+config() still records requires_grad=True, because that is what the benchmark
+passes and what the matcher compares.
+
+The shapes come from core_shapes.yaml's generic `Benchmark:` list -- op_name
+"exponential_backward_" has no key of its own and GenericBenchmark's MRO
+falls through to it -- after the is_backward filter drops everything above
+MAX_BACKWARD_ELEMENTS (2**27), which removes the two billion-element entries.
+base.py leaves op_name alone because it already contains "_backward".
 """
 
 import torch
 
 OP_NAME = "exponential_backward_"
 DTYPES = [torch.float16, torch.float32, torch.bfloat16]
-IS_INPLACE = False
-NATIVE_UNAVAILABLE_REASON = (
-    "aten::exponential_ exists, but the benchmark times x.clone().exponential_() "
-    "on the native leg and flag_gems.exponential_(x.clone()) on the candidate "
-    "leg: the clone is inside both timed closures because exponential_ writes "
-    "in place over args that base.py shares between the two legs. The number is "
-    "clone + operator, not a single operator, so there is nothing here that can "
-    "be published as this operator's baseline."
-)
+IS_INPLACE = True
+NATIVE_UNAVAILABLE_REASON = None
 
 # core_shapes.yaml `Benchmark:` after the is_backward MAX_BACKWARD_ELEMENTS
 # (2**27) filter drops [1073741824] and [1024, 1024, 1024].
@@ -84,9 +79,25 @@ _SHAPES = [
 
 
 def native():
-    # The operator exists; the benchmark's timed unit is not the operator.
-    # See NATIVE_UNAVAILABLE_REASON.
-    return None
+    global NATIVE_UNAVAILABLE_REASON
+    try:
+        op = torch.ops.aten.exponential_.default
+    except (AttributeError, RuntimeError) as exc:
+        NATIVE_UNAVAILABLE_REASON = str(exc)
+        return None
+    if not callable(op):
+        NATIVE_UNAVAILABLE_REASON = (
+            "aten::exponential_ is unavailable on this torch build"
+        )
+        return None
+
+    def torch_exponential_(x):
+        # detach() is a view and launches no kernel; it is here only because
+        # the argument arrives with requires_grad=True and an in-place write
+        # to a leaf requiring grad raises.
+        return op(x.detach())
+
+    return torch_exponential_
 
 
 def grid():
@@ -107,13 +118,10 @@ def build_inputs(binding, dtype, device):
 
 
 def config(binding, dtype):
-    shape = list(binding["shape"])
+    from _common import describe as describe_call
+
+    args, kwargs = build_inputs(binding, dtype, "cuda")
     return {
-        "inputs": {
-            "args": [
-                {"shape": shape, "dtype": str(dtype), "requires_grad": True},
-            ],
-            "kwargs": {},
-        },
-        "dims": {"shape": shape},
+        "inputs": describe_call(args, kwargs),
+        "dims": {"shape": list(binding["shape"])},
     }

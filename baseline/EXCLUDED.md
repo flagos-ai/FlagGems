@@ -104,16 +104,22 @@ native，没有可采的 native 基线。这些算子也不该由 FlagGems 的�
 
 ## 没有排除、仍在队列里的
 
-### 采集器误报"无 benchmark 入口"，实际可修（4 个）
+### 采集器误报"无 benchmark 入口"，逐个核过（4 个）
 
-这四个有 benchmark，只是 `op_name` 不是同名字面量。**没有删，等着写模块。**
+采集器只认字面量 `op_name`，不套 `base.py:133` 的 `_backward` 后缀规则，也看不见在类里
+计算的 `op_name`，所以把这四个报成"无 benchmark 入口"。入口都在。但按"torch 有原生接口
+\+ benchmark 有对应 shape"这两条判，只有一个能采。
 
-| 算子 | benchmark 入口 | 为什么解析不到 |
+| 算子 | benchmark 入口 | 能否采 |
 |---|---|---|
-| `median_backward` | `test_median.py:213` `op_name="median", is_backward=True` | `base.py:133` 补 `_backward` 后缀，解析器没套这条规则 |
-| `margin_ranking_loss_backward` | `test_margin_ranking_loss.py:71` `op_name="margin_ranking_loss", is_backward=True` | 同上 |
-| `scaled_grouped_mm_v2` | `test_scaled_grouped_mm_v2.py:154` `ScaledGroupedMMV2Benchmark()` | `op_name` 在类里设，没有字面量 |
-| `histogram` | `test_histogram.py:67,91` `op_name="histogram.bin_ct"` / `"histogram.bins_tensor"` | 生效名带点，和模块名不同；要写两个模块，`OP_NAME` 用带点的名字 |
+| `scaled_grouped_mm_v2` | `test_scaled_grouped_mm_v2.py:154`，`op_name` 在 `__init__` 里设 | **可采，已写模块**。`torch_op` 就是 `torch._scaled_grouped_mm_v2`，5 shape × 1 dtype(fp8_e4m3) |
+| `histogram` | `test_histogram.py:67,91`，生效名 `histogram.bin_ct` / `histogram.bins_tensor` | **不能采**。`torch.histogram` 没有 CUDA 实现，benchmark 的 `torch_op` 把输入搬到 CPU 算完再拷回来（`_bin_ct_torch_cpu`, `:37`）。本机没有可计时的 CUDA native 算子，同 `sspaddmm`，归第四类 |
+| `median_backward` | `test_median.py:213` `op_name="median", is_backward=True` | **不能采**。aten 没有 `median_backward`；`conf/operators.yaml:14398` 的 `for:` 是 `median` / `median.dim`，description 写明"exercised through the autograd of the forward operator"。计时单元是 `torch.autograd.grad`（`_benchmark_callable`, `:195`），走的是 autograd 引擎而不是单个算子，归第六类 |
+| `margin_ranking_loss_backward` | `test_margin_ranking_loss.py:71` `op_name="margin_ranking_loss", is_backward=True` | **不能采**。同上，`conf/operators.yaml:13860` 的 `for:` 只有 `margin_ranking_loss`，没有 backward 重载 |
+
+对比一下能采的 backward：`log_sigmoid_backward_out` 能采是因为 aten 真有
+`log_sigmoid_backward.grad_input` 这个重载。backward 算子可采的充分条件是 aten 有显式的
+backward overload，而不是 benchmark 里有 `is_backward=True` 的入口。
 
 ### 采集器报"自定义计时契约"，实际可采，已写成模块（4 个）
 
@@ -138,8 +144,22 @@ native，没有可采的 native 基线。这些算子也不该由 FlagGems 的�
 四个受保护方法里，所以它们会消费这条记录；`latency_base` 会少掉每轮 clone 的开销，这正是
 基线要的——测算子本身。
 
-### 有入口但采不了，已写成带原因的拒绝模块
+### 计时闭包里带 clone/view，按 kernel 口径仍可采（1 个）
 
-`exponential_backward_` —— `test_exponential_.py` 里有入口，`aten::exponential_` 也存在，
-但两条腿都在计时闭包里 clone，计时单元不是单个算子。见 `baseline/exponential_backward_.py`。
+`exponential_backward_` —— `test_exponential_.py` 里有入口，`aten::exponential_` 也存在
+（`conf/operators.yaml` 的 `for: ['exponential_']`）。benchmark 两条腿都在计时闭包里
+`clone()`，因为 `exponential_` 原地写、base.py 两条腿共用 `args`。
 
+采集侧不需要这个 clone：`_build_profile_script_ops` 在 NVTX range 之前重建输入，range 里
+只包一次调用，ncu 只归因 range 内的 kernel。所以采到的是 `aten::exponential_` 本身，比
+benchmark 自己的 native 腿窄一次拷贝。已按这个口径写成模块。
+
+`native()` 里有一次 `detach()`：base.py 对 is_backward 的浮点参数原地设
+`requires_grad_(True)`，而对 requires-grad 的 leaf 做原地写会报错。`detach()` 返回 view、
+不发 kernel，不进计量；`config()` 仍记 `requires_grad=True`，因为那是 benchmark 实际传的。
+
+### 仍然不能采：没有单个 native 接口（2 个）
+
+`beam_search_score`、`beam_search_score_` —— torch 里没有叫这个名字的算子，benchmark 的
+参考是 `log_probs + beam_scores.unsqueeze(-1)`。`[B, V]` 和 `[B]` 不广播，`torch.add`
+单独调不通，必须带 `unsqueeze`，不满足"torch 有原生接口"这一条。
