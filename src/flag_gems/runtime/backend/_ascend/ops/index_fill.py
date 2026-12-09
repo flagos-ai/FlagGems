@@ -1661,7 +1661,22 @@ def _index_fill_impl(
             has_negative,
             host_index,
         )
-    return _index_fill_strided(out, dim, index, value, value_is_tensor)
+    # The generated strided kernel currently fails the TritonToLinalgIncubated
+    # pass for rank-2 Ascend views. Materialize the logical tensor, use the
+    # stable contiguous kernels, then copy the result back through the view.
+    work = out.contiguous()
+    _index_fill_contiguous(
+        work,
+        dim,
+        index,
+        value,
+        value_is_tensor,
+        bounds_checked,
+        has_negative,
+        host_index,
+    )
+    out.copy_(work)
+    return out
 
 
 def _index_fill_functional(

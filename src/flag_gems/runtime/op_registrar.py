@@ -188,7 +188,11 @@ class GeneralOpRegistrar:
             self._normalized_config(item)
             for item in self.config
             if self._config_enabled(item)
-            and item[1].__name__ not in self.exclude_ops
+            and not {
+                item[0],
+                item[0].split(".", 1)[0],
+                item[1].__name__,
+            }.intersection(self.exclude_ops)
             and item[0] not in self.cpp_patched_ops
         ]
 
