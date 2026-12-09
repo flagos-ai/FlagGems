@@ -493,9 +493,7 @@ def _cumprod_backward_kernel(
     go = g * out
 
     # Reverse cumulative sum: rev_cs[i] = sum_{j=i}^{N-1} go[j]
-    total_go = tl.sum(go, axis=0)
-    inc_cs = tl.cumsum(go, axis=0)
-    rev_cs = total_go - inc_cs + go
+    rev_cs = tl.cumsum(go, axis=0, reverse=True)
 
     safe_inp = tl.where(inp == 0.0, 1.0, inp)
     grad_input = tl.where(mask, rev_cs / safe_inp, 0.0)
@@ -559,9 +557,7 @@ def _cumprod_backward_kernel_2d_batch(
 
     go = g * out
 
-    total_go = tl.sum(go, axis=0)
-    inc_cs = tl.cumsum(go, axis=0)
-    rev_cs = total_go - inc_cs + go
+    rev_cs = tl.cumsum(go, axis=0, reverse=True)
 
     safe_inp = tl.where(inp == 0.0, 1.0, inp)
     grad_input = tl.where(mask, rev_cs / safe_inp, 0.0)
@@ -627,9 +623,7 @@ def _cumprod_backward_kernel_3d_batch(
 
     go = g * out
 
-    total_go = tl.sum(go, axis=0)
-    inc_cs = tl.cumsum(go, axis=0)
-    rev_cs = total_go - inc_cs + go
+    rev_cs = tl.cumsum(go, axis=0, reverse=True)
 
     safe_inp = tl.where(inp == 0.0, 1.0, inp)
     grad_input = tl.where(mask, rev_cs / safe_inp, 0.0)
