@@ -140,7 +140,36 @@ FlagGems 的 MetaX MM 算子（`src/flag_gems/runtime/backend/_metax/`）提供�
 | `"reduceSmemUsage"` | 编译器减少共享内存占用；当大 Tile（BM=BN=256）耗尽单个 AP 共享内存时使用。 |
 | `"unprefetch"` | 对特定形状禁用软件预取；对不需要完整流水级的小批量 GEMM 有帮助。 |
 
-### 4.3 MMA 指令形状与 Thread-Value 映射
+### 4.3 代表性分块配置
+
+下表来自 `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml` 中经过验证的配置，作为 LibTuner 的调优起点：
+
+| 形状类别 | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
+| :------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
+| 大型方阵 | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
+| 中型方阵 | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
+| 高窄矩阵（推理） | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
+| 宽矮矩阵 | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
+| 小批量 | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
+
+> [!TIP]
+> `GROUP_M = 8` 是方阵的良好默认值——将 8 个连续 M-Tile 分组，使它们共享 L2 中缓存的 B 矩阵切片，充分利用 8 MiB 共享 L2。对于高度矩形（N 很大、M 很小）的场景，`GROUP_M = 1` 可避免不完整分组带来的 L2 浪费。
+
+### 4.4 分组调度（Grouped Scheduling）提升 L2 复用
+
+```python
+pid = tl.program_id(0)
+num_pid_m = tl.cdiv(M, BLOCK_M)
+num_pid_n = tl.cdiv(N, BLOCK_N)
+num_pid_in_group = GROUP_M * num_pid_n
+group_id = pid // num_pid_in_group
+first_pid_m = group_id * GROUP_M
+group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+pid_n = (pid % num_pid_in_group) // group_size_m
+```
+
+### 4.5 MMA 指令形状与 Thread-Value 映射
 
 MetaX C 系列 GPU 通过 `mctlass` 库提供矩阵乘累加指令，命名规范为 `MACA_{M}x{N}x{K}_{D}{A}{B}{C}`，其中 M/N/K 为元素维度，D/A/B/C 分别为累加器类型、左操作数类型、右操作数类型和输出类型。以下 MMA Atom 已在 C 系列硬件上确认支持：
 
@@ -167,42 +196,6 @@ MetaX C 系列 GPU 通过 `mctlass` 库提供矩阵乘累加指令，命名规�
 
 简洁描述：线程 T 持有行 `{(T/16)*4, (T/16)*4+1, (T/16)*4+2, (T/16)*4+3}`，列为 `T%16`。多 Atom Tile 中，N 维通过沿 N 方向叠放 Atom 扩展，线程 T 的列扩展为 `T%16 + atom_n_idx*16`。
 
-**TV 视图（16×16 累加器矩阵的线程归属）：** 每 16 个 Lane 组成一个行组，每个线程在列方向占 1 列、行方向占 4 行：
-
-```text
-                 列: 0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
-              ┌───────────────────────────────────────────────────────────────────┐
- 行  0–3   →  │  Lane 0–15：线程 T 持有 (row = T%4 组内偏移, col = T%16)          │
- 行  4–7   →  │  Lane 16–31：线程 T 持有 (row = 4 + T%4 组内偏移, col = T%16)     │
- 行  8–11  →  │  Lane 32–47：线程 T 持有 (row = 8 + T%4 组内偏移, col = T%16)     │
- 行 12–15  →  │  Lane 48–63：线程 T 持有 (row = 12 + T%4 组内偏移, col = T%16)    │
-              └───────────────────────────────────────────────────────────────────┘
-```
-
-具体展开（以 Lane 0–15 组为例，每组内 4 行）：
-
-```text
-      col:   0    1    2    3    4    5    6    7    8    9   10   11   12   13   14   15
- row  0:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
- row  1:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
- row  2:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
- row  3:   T0   T1   T2   T3   T4   T5   T6   T7   T8   T9  T10  T11  T12  T13  T14  T15
- row  4:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
- row  5:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
- row  6:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
- row  7:  T16  T17  T18  T19  T20  T21  T22  T23  T24  T25  T26  T27  T28  T29  T30  T31
- row  8:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
- row  9:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
- row 10:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
- row 11:  T32  T33  T34  T35  T36  T37  T38  T39  T40  T41  T42  T43  T44  T45  T46  T47
- row 12:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
- row 13:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
- row 14:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
- row 15:  T48  T49  T50  T51  T52  T53  T54  T55  T56  T57  T58  T59  T60  T61  T62  T63
-```
-
-即：同一列上的 4 个连续行元素由一个线程持有（列内 4 值向量），列号由 `T%16` 决定，行组由 `T/16` 决定。从共享内存加载 A/B 分片时按此映射计算地址即可避免额外 shuffle。
-
 **Triton 中的用法。** `tl.dot(a, b)` 会自动映射到上述 Atom。有两个标志影响实际走的代码路径：
 
 ```python
@@ -216,35 +209,6 @@ c = tl.dot(a, b, allow_tf32=True)
 
 > [!TIP]
 > BF16 MMA 的 FLOP/s 显著高于 C 系列的 FP32 模拟路径。对计算受限的 Kernel，使用 BF16 输入 + FP32 累加，或对 FP32 输入开启 `allow_tf32=True`。目标 MetaX C 系列 GPU（如 C550）的具体峰值 TFLOP/s 需在硬件上实测。
-
-### 4.4 代表性分块配置
-
-下表来自 `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml` 中经过验证的配置，作为 LibTuner 的调优起点：
-
-| 形状类别 | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
-| :------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
-| 大型方阵 | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
-| 中型方阵 | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
-| 高窄矩阵（推理） | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
-| 宽矮矩阵 | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
-| 小批量 | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
-
-> [!TIP]
-> `GROUP_M = 8` 是方阵的良好默认值——将 8 个连续 M-Tile 分组，使它们共享 L2 中缓存的 B 矩阵切片，充分利用 8 MiB 共享 L2。对于高度矩形（N 很大、M 很小）的场景，`GROUP_M = 1` 可避免不完整分组带来的 L2 浪费。
-
-### 4.5 分组调度（Grouped Scheduling）提升 L2 复用
-
-```python
-pid = tl.program_id(0)
-num_pid_m = tl.cdiv(M, BLOCK_M)
-num_pid_n = tl.cdiv(N, BLOCK_N)
-num_pid_in_group = GROUP_M * num_pid_n
-group_id = pid // num_pid_in_group
-first_pid_m = group_id * GROUP_M
-group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-pid_n = (pid % num_pid_in_group) // group_size_m
-```
 
 ## 5. Packed FP32 向量运算
 
