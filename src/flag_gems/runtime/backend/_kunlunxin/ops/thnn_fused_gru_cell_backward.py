@@ -450,7 +450,7 @@ def _fold_column_layout(gate_size):
     if gate_size <= 0:
         return 1, 1, False
     divisor = gate_size & (-gate_size)
-    if divisor >= 32:
+    if divisor >= 128:
         block_col = min(divisor, 1024)
         if block_col * (gate_size // block_col) == gate_size:
             return block_col, gate_size // block_col, False
