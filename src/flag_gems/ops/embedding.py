@@ -164,14 +164,15 @@ def embedding_backward(
     M = indices.numel()
     N = grad_outputs.shape[-1]
 
+    # bf16 and fp16 have no usable vector half-precision atomic add on every
+    # backend (Hygon's clang rejects the v2f16 BUFFER_ATOMIC_FADD that Triton
+    # emits), so accumulate those in fp32 and narrow once at the end. bf16
+    # already worked this way; fp16 previously asked for the half2 atomic.
+    low_precision = grad_outputs.dtype in (torch.bfloat16, torch.float16)
     grad_inputs = torch.zeros(
         (num_weights, grad_outputs.shape[-1]),
         device=grad_outputs.device,
-        dtype=(
-            torch.float32
-            if grad_outputs.dtype is torch.bfloat16
-            else grad_outputs.dtype
-        ),
+        dtype=torch.float32 if low_precision else grad_outputs.dtype,
     )
 
     if scale_grad_by_freq:
@@ -210,8 +211,4 @@ def embedding_backward(
             embedding_grad_scale_kernel[M,](
                 grad_inputs, indice_freq, num_weights, N, BLOCK_SIZE
             )
-    return (
-        grad_inputs.to(torch.bfloat16)
-        if grad_outputs.dtype is torch.bfloat16
-        else grad_inputs
-    )
+    return grad_inputs.to(grad_outputs.dtype) if low_precision else grad_inputs
