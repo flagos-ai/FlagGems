@@ -12,6 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+amin_backward:
+  # Mirror the generic master entry: row, tail, square and batched reductions
+  # exercise the fused tie-count path. Without this entry the platform file
+  # falls back to the UnaryReductionBenchmark defaults.
+  shapes:
+    - [64, 64]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
