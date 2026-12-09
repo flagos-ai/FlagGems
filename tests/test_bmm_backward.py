@@ -22,6 +22,55 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
+# The CPU-reference graph is a Kunlunxin-only adjustment: other platforms keep
+# master's on-device reference path even when they run with --ref cpu.
+KLX_CPU_REF = utils.TO_CPU and flag_gems.vendor_name == "kunlunxin"
+
+
+def _copy_preserving_stride(t, device):
+    """Copy ``t`` to ``device`` keeping its storage strides.
+
+    ``Tensor.to``/``cpu`` compact non-contiguous inputs, which would silently
+    drop the stride-2 upstream gradients this test deliberately uses.  A direct
+    cross-device ``copy_`` into a non-contiguous destination also compacts on
+    this torch build, so stage through a compact same-dtype temporary and then
+    do a same-device copy into the strided destination.
+    """
+    target = torch.device(device)
+    src = t.detach()
+    if src.device != target:
+        src = src.to(target)
+    out = torch.empty_strided(
+        tuple(t.shape), tuple(t.stride()), dtype=t.dtype, device=target
+    )
+    out.copy_(src)
+    assert tuple(out.stride()) == tuple(t.stride()), (out.stride(), t.stride())
+    return out
+
+
+def reference_leaf(x):
+    """Independent reference leaf on the device selected by ``--ref``.
+
+    The test convention is not a device redirect: on Kunlunxin under
+    ``--ref cpu`` the graph that produces the expected values must itself live
+    on CPU. Preserve the candidate's (possibly non-contiguous) strides so
+    layout-sensitive checks still exercise an equivalent CPU tensor.
+    """
+    if not KLX_CPU_REF:
+        return x.detach().clone().requires_grad_()
+    if x.is_contiguous():
+        return x.detach().cpu().requires_grad_()
+    return _copy_preserving_stride(x, "cpu").requires_grad_()
+
+
+def reference_grad(grad):
+    """Same upstream gradient values on the reference device (KLX only)."""
+    if KLX_CPU_REF and grad.device.type != "cpu":
+        out = _copy_preserving_stride(grad, "cpu")
+        assert torch.equal(out, grad.detach().cpu())
+        return out
+    return grad
+
 
 def compare_gradients(
     actual_out, expected_out, inputs, refs, dtype, reduce_dim=1, forward_reference=None
@@ -35,11 +84,25 @@ def compare_gradients(
         reduce_dim=reduce_dim,
         equal_nan=True,
     )
-    grad = torch.randn(
-        (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
-    )[..., 1]
+    if KLX_CPU_REF:
+        # One set of values, one leaf copy per graph: the CPU reference cannot
+        # consume a device gradient (and vice versa).  The upstream gradient is
+        # the original stride-2 view on both sides, not a compacted copy.
+        base = torch.randn((*actual_out.shape, 2)).to(actual_out.dtype)[..., 1]
+        grad = _copy_preserving_stride(base, actual_out.device)
+        ref_grad = base
+        assert grad.stride() == ref_grad.stride(), (
+            grad.stride(),
+            ref_grad.stride(),
+        )
+        assert torch.equal(grad.cpu(), ref_grad)
+    else:
+        grad = torch.randn(
+            (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
+        )[..., 1]
+        ref_grad = grad
     actual = torch.autograd.grad(actual_out, inputs, grad)
-    expected = torch.autograd.grad(expected_out, refs, grad)
+    expected = torch.autograd.grad(expected_out, refs, ref_grad)
     for got, want, source in zip(actual, expected, inputs):
         assert got.shape == source.shape
         assert got.dtype == source.dtype
@@ -75,7 +138,7 @@ def test_bmm_backward(dtype, shape, strided):
         return x.detach().requires_grad_()
 
     inputs = [tensor((batch, m, k)), tensor((batch, k, n))]
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    refs = [reference_leaf(x) for x in inputs]
     output = flag_gems.bmm(*inputs)
     reference = torch.bmm(*refs)
     compare_gradients(
@@ -113,10 +176,11 @@ def marker(name):
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
 def test_backward_real_dispatch(name):
     inputs, call = build_case(name)
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    refs = [reference_leaf(x) for x in inputs]
     reference = call(getattr(torch, name), refs)
-    grad = torch.randn_like(reference)
-    expected = torch.autograd.grad(reference, refs, grad)
+    ref_grad = torch.randn_like(reference)
+    actual_grad = ref_grad.to(inputs[0].device) if KLX_CPU_REF else ref_grad
+    expected = torch.autograd.grad(reference, refs, ref_grad)
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=[name])
@@ -124,10 +188,12 @@ def test_backward_real_dispatch(name):
         out = call(target, inputs)
         assert out.grad_fn is not None
         assert not type(out.grad_fn).__name__.endswith("Backward0")
-        actual = torch.autograd.grad(out, inputs, grad)
+        actual = torch.autograd.grad(out, inputs, actual_grad)
     finally:
         lib._destroy()
     for got, want in zip(actual, expected):
+        if KLX_CPU_REF:
+            got = got.cpu()
         torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
 
 
@@ -184,7 +250,7 @@ def build(name, dtype, shape=(2, 17, 31, 23)):
     batch, m, k, n = shape
     inputs = [rand((batch, m, k)), rand((batch, k, n))]
     kwargs = {}
-    refs = [x.detach().clone().requires_grad_() for x in inputs]
+    refs = [reference_leaf(x) for x in inputs]
     return (
         getattr(flag_gems, name)(*inputs, **kwargs),
         getattr(torch, name)(*refs, **kwargs),
@@ -209,7 +275,9 @@ def test_cached_numeric_backward_uses_new_gradients(name, dtype):
         )
         grad = grad[..., 1] if strided else grad
         actual = torch.autograd.grad(out, inputs, grad, retain_graph=True)
-        expected = torch.autograd.grad(ref, refs, grad, retain_graph=True)
+        expected = torch.autograd.grad(
+            ref, refs, reference_grad(grad), retain_graph=True
+        )
         compare(actual, expected, dtype, reduction)
 
 
@@ -223,7 +291,7 @@ def test_matrix_backward_full_benchmark_sizes(name, dtype, shape):
     grad = torch.randn_like(out)
     compare(
         torch.autograd.grad(out, inputs, grad),
-        torch.autograd.grad(ref, refs, grad),
+        torch.autograd.grad(ref, refs, reference_grad(grad)),
         dtype,
         reduction,
     )
@@ -244,7 +312,7 @@ def test_matrix_backward_saved_tensor_hooks_restore_strides(name, dtype):
         out, ref, inputs, refs, reduction = build(name, dtype)
         grad = torch.randn_like(out)
         actual = torch.autograd.grad(out, inputs, grad)
-        expected = torch.autograd.grad(ref, refs, grad)
+        expected = torch.autograd.grad(ref, refs, reference_grad(grad))
     compare(actual, expected, dtype, reduction)
 
 
@@ -263,7 +331,9 @@ def test_matrix_backward_single_matrix_requires_grad(name, dtype, needs):
     incoming = torch.randn_like(out)
     compare(
         torch.autograd.grad(out, [x for x in inputs if x.requires_grad], incoming),
-        torch.autograd.grad(ref, [x for x in refs if x.requires_grad], incoming),
+        torch.autograd.grad(
+            ref, [x for x in refs if x.requires_grad], reference_grad(incoming)
+        ),
         dtype,
         reduction,
     )
@@ -298,7 +368,7 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
     assert torch_device_fn.current_stream() == caller
     stream.synchronize()
     assert launches and all(raw == forward_stream for _, raw in launches)
-    expected = torch.autograd.grad(ref, refs, incoming)
+    expected = torch.autograd.grad(ref, refs, reference_grad(incoming))
     compare(actual, expected, dtype, reduction)
 
 
@@ -307,8 +377,12 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
 @pytest.mark.parametrize("shape", [(2, 3, 5, 7), (2, 17, 31, 23)])
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("tf32", [False, True])
-def test_backward_matches_cpu_fp64_with_tf32(dtype, shape, strided, tf32, monkeypatch):
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
+def test_backward_matches_cpu_fp64_with_tf32(dtype, shape, strided, tf32):
+    # The autouse ``_ieee_matmul_reference`` fixture saves and restores the
+    # original value, so no monkeypatch is needed here. (pytest 9.2's
+    # monkeypatch cannot undo a setattr on torch's cuBLASModule wrapper: it
+    # records the old value as "missing" and then fails on delattr.)
+    torch.backends.cuda.matmul.allow_tf32 = tf32
     generator = torch.Generator().manual_seed(2)
     batch, m, k, n = shape
 

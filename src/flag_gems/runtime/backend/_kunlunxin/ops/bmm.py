@@ -165,7 +165,7 @@ def bmm_kernel(
     tl.store(o_ptrs, o, mask_c)
 
 
-def bmm(A, B):
+def _bmm_forward(A, B):
     logger.debug("GEMS_KUNLUNXIN BMM")
     assert A.shape[0] == B.shape[0], "Batch dim mismatch"
     assert A.shape[2] == B.shape[1], "K dim mismatch"
@@ -201,6 +201,151 @@ def bmm(A, B):
     with torch_device_fn.device(A.device):
         bmm_kernel[grid_fn](A, B, out, M, N, K)
     return out
+
+
+def _unit_inner_stride(t):
+    # The XPU backend mis-reads 2-D tensors with no unit-stride dimension
+    # (gapped views such as stride-2 slices) in the tiled loaders. Compact
+    # copies preserve the values and are only on the correctness path.
+    return t.stride(1) == 1 or t.stride(2) == 1
+
+
+def _empty_grad(shape, dtype, device):
+    return torch.empty(shape, dtype=dtype, device=device)
+
+
+_FUSED_GRAD_LAUNCHERS = {}
+
+
+def _fused_matrix_grad(A, B, grad, need_a, need_b):
+    """One-launch dA/dB using the generic stride-aware gradient kernels.
+
+    Computing both gradients in a single launch matters here: on this backend
+    every Python-level kernel launch costs more than the small GEMMs, so the
+    two-launch formulation measured ~2x slower end-to-end.
+    """
+    import triton as _triton
+    from flag_gems.ops.bmm import _bind_matrix_launch, _matrix_gradients_kernel
+
+    ga = None
+    gb = None
+    want_a = need_a
+    want_b = need_b
+    if want_a:
+        if A.numel() == 0:
+            ga = _empty_grad(A.shape, A.dtype, A.device)
+            want_a = False
+        elif grad.shape[2] == 0:
+            # dA = grad @ B^T contracts over an empty N; the kernel cannot
+            # compile a zero-length contraction.
+            ga = torch.zeros(A.shape, dtype=A.dtype, device=A.device)
+            want_a = False
+    if want_b:
+        if B.numel() == 0:
+            gb = _empty_grad(B.shape, B.dtype, B.device)
+            want_b = False
+        elif grad.shape[1] == 0:
+            gb = torch.zeros(B.shape, dtype=B.dtype, device=B.device)
+            want_b = False
+    if not (want_a or want_b):
+        return ga, gb
+
+    if not (
+        _unit_inner_stride(A) and _unit_inner_stride(B) and _unit_inner_stride(grad)
+    ):
+        A = A.detach().contiguous()
+        B = B.detach().contiguous()
+        grad = grad.detach().contiguous()
+
+    batch, m, k = A.shape
+    n = B.shape[2]
+    flags = (want_a, want_b, False)
+    meta = (batch, m, k, n, *A.stride(), *B.stride(), *grad.stride())
+    tile = 256 if min(m, k, n) >= 256 else 128
+    num_warps = 8 if tile == 256 else 4
+    num_stages = 2
+    grid = batch * (
+        (_triton.cdiv(m, tile) * _triton.cdiv(k, tile) if want_a else 0)
+        + (_triton.cdiv(k, tile) * _triton.cdiv(n, tile) if want_b else 0)
+    )
+    key = (A.dtype, A.device.index, meta, flags, tile, num_warps, num_stages)
+    launch = _FUSED_GRAD_LAUNCHERS.get(key)
+    if launch is None:
+        shape_a = (batch, m, k)
+        shape_b = (batch, k, n)
+        ga_t = torch.empty(shape_a, dtype=A.dtype, device=A.device)
+        gb_t = torch.empty(shape_b, dtype=B.dtype, device=B.device)
+        kernel = _matrix_gradients_kernel[(grid,)](
+            A,
+            B,
+            grad,
+            ga_t,
+            gb_t,
+            None,
+            meta,
+            1.0,
+            1.0,
+            want_a,
+            want_b,
+            False,
+            tile,
+            tile,
+            32,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        launch = _bind_matrix_launch(
+            kernel,
+            grid,
+            meta,
+            1.0,
+            1.0,
+            flags,
+            tile,
+            A.dtype,
+            A.device,
+            (shape_a, shape_b, None),
+            None,
+        )
+        if len(_FUSED_GRAD_LAUNCHERS) >= 256:
+            _FUSED_GRAD_LAUNCHERS.pop(next(iter(_FUSED_GRAD_LAUNCHERS)))
+        _FUSED_GRAD_LAUNCHERS[key] = launch
+    res_a, res_b, _ = launch(A, B, grad)
+    if want_a:
+        ga = res_a
+    if want_b:
+        gb = res_b
+    return ga, gb
+
+
+class BmmFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.save_for_backward(A, B)
+        return _bmm_forward(A, B)
+
+    @staticmethod
+    def backward(ctx, grad):
+        if torch.is_grad_enabled():
+            return BmmFunction._backward_once(ctx, grad)
+        return BmmFunction._backward_impl(ctx, grad)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def _backward_once(ctx, grad):
+        return BmmFunction._backward_impl(ctx, grad)
+
+    @staticmethod
+    def _backward_impl(ctx, grad):
+        A, B = ctx.saved_tensors
+        need_a, need_b = ctx.needs_input_grad
+        return _fused_matrix_grad(A, B, grad, need_a, need_b)
+
+
+def bmm(A, B):
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        return BmmFunction.apply(A, B)
+    return _bmm_forward(A, B)
 
 
 # --- p80 bmm_out candidate (source sha256 5ac9a90de16e6b61fc5491c2f302434542d42a6321044c49c4437469d803a398) ---
