@@ -12795,6 +12795,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_lu_solve_backward
+  description: |
+    Computes gradients for the packed LU factors and right-hand side of linalg_lu_solve.
+  for:
+    - linalg_lu_solve
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - beta: '5.6'
 - id: linalg_matmul
   description: Triton kernel implementation for linalg_matmul.
   for:
