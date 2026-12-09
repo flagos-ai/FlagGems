@@ -44,6 +44,7 @@ from .cross_attention import cross_attention
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward, make_3d_for_bn
 from .cudnn_convolution import cudnn_convolution
 from .diagonal_scatter import diagonal_scatter
+from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_dense_backward import embedding_dense_backward
 from .erfc import erfc
 from .flash_attention_backward import flash_attention_backward
@@ -134,6 +135,8 @@ __all__ = [
     "_adaptive_avg_pool3d_backward",
     "_compute_linear_combination",
     "_conv_depthwise2d",
+    "_embedding_bag",
+    "_embedding_bag_forward_only",
     "_flash_attention_forward",
     "_fused_rms_norm_backward",
     "_resize_output_",
