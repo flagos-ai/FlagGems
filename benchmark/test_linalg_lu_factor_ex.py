@@ -9,6 +9,7 @@ from . import base
 
 DEVICE = flag_gems.device
 VENDOR = flag_gems.vendor_name
+IS_KUNLUNXIN = VENDOR == "kunlunxin"
 
 if VENDOR == "nvidia":
     _TEST_DTYPES = [torch.float32, torch.float64]
@@ -217,6 +218,18 @@ class LinalgLuFactorExBenchmark(base.Benchmark):
         for inp_shape in self.shapes:
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
+                if IS_KUNLUNXIN and not pivot:
+                    # Kunlunxin reports device_name="cuda", but its vendor
+                    # lu_factor_ex primitive has no no-pivot kernel: pivot=False
+                    # falls through to the CPU implementation and raises "LU
+                    # without pivoting is not implemented on the CPU".  Skip
+                    # that input on this platform only and keep timing the
+                    # valid pivot=True shapes.
+                    print(
+                        f"SKIP linalg_lu_factor_ex shape={inp_shape} pivot=False "
+                        "(not supported by Kunlunxin native)"
+                    )
+                    continue
                 # Only test check_errors variations for pivot=True to keep
                 # the benchmark size manageable.
                 check_errors_list = _CHECK_ERRORS_VALUES if pivot else [False]
