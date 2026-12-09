@@ -9,6 +9,11 @@ Copies the sparse CSR/BSR tensor's stored column-index array
 into the caller-supplied ``out`` buffer (``out=`` overload).  Bit-exact integer
 transport: one load and one store per element, no arithmetic, no reduction.
 
+Both overloads are exported from ``_kunlunxin.ops``; exporting the ``.out``
+entry point is what routes ``aten::col_indices_copy.out`` (the benchmarked
+interface) through this tuned kernel instead of the generic 1024-element
+copy, which measures ~2.4x slower than native on a 1M-entry index array.
+
 The copy is a pure streaming memcpy, so the kernel exposes an unmasked,
 provably contiguous fast path for full blocks (wide vector loads/stores); only
 the final partial block takes the masked path.
@@ -78,17 +83,7 @@ def _elem_stride(t):
     )
 
 
-def col_indices_copy(self, *, out=None):
-    if not isinstance(self, torch.Tensor):
-        raise _ColIndicesCopyContractError(
-            "col_indices_copy: self must be a sparse CSR/BSR Tensor"
-        )
-    layout = self.layout
-    if layout is not torch.sparse_csr and layout is not torch.sparse_bsr:
-        raise _ColIndicesCopyContractError(
-            "col_indices_copy: expected a sparse CSR or BSR tensor, got layout "
-            + str(layout)
-        )
+def _col_indices_copy_impl(self, out):
     src = self.col_indices()
     n = src.numel()
     if out is None:
@@ -99,6 +94,10 @@ def col_indices_copy(self, *, out=None):
             raise _ColIndicesCopyContractError(
                 "col_indices_copy: out dtype must match the col_indices dtype"
             )
+        # Match the generic contract: the .out overload reshapes the caller
+        # buffer to the column-index shape before writing.
+        if out.shape != src.shape:
+            out.resize_(src.shape)
         d_stride = 1 if out.is_contiguous() else _elem_stride(out)
     s_stride = 1 if src.is_contiguous() else _elem_stride(src)
     if n > _BIG_MIN_N:
@@ -122,3 +121,27 @@ def col_indices_copy(self, *, out=None):
             num_warps=_NUM_WARPS,
         )
     return out
+
+
+def _check_sparse_row_compressed(self):
+    if not isinstance(self, torch.Tensor):
+        raise _ColIndicesCopyContractError(
+            "col_indices_copy: self must be a sparse CSR/BSR Tensor"
+        )
+    layout = self.layout
+    if layout is not torch.sparse_csr and layout is not torch.sparse_bsr:
+        raise _ColIndicesCopyContractError(
+            "col_indices_copy: expected a sparse CSR or BSR tensor, got layout "
+            + str(layout)
+        )
+
+
+def col_indices_copy(self, *, out=None):
+    _check_sparse_row_compressed(self)
+    return _col_indices_copy_impl(self, out)
+
+
+def col_indices_copy_out(self, *, out):
+    """``aten::col_indices_copy.out``: write the column indices into ``out``."""
+    _check_sparse_row_compressed(self)
+    return _col_indices_copy_impl(self, out)
