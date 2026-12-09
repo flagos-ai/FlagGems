@@ -118,7 +118,7 @@ def _fit_num_stages_with_acc(
 # pipeline stages in the DSM pool (384KiB per stage for 128x256x512 + the 128KiB
 # fp32 accumulator = 896KiB of the 917504B budget).
 _16BIT_TILE_LADDER = (
-    (128, 256, 512, 2),
+    (256, 128, 512, 2),
     (128, 256, 256, 2),
     (128, 128, 128, 2),
     (64, 64, 32, 4),
@@ -135,6 +135,9 @@ def _select_16bit_tiles(Batch, M, N, K):
         block_m = _clamp_tile(M, block_m)
         block_n = _clamp_tile(N, block_n)
         block_k = _clamp_tile(K, block_k, floor=16)
+        # GCU400 miscompiles asymmetric tiles with BLOCK_K in [128, 512); a 512-deep K block is exact.
+        if block_m != block_n and block_k < 512:
+            block_k = min(block_k, 64)
         selected = (block_m, block_n, block_k, num_warps)
         programs = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
         if programs >= _MIN_PROGRAMS_PER_TILE:
@@ -186,7 +189,8 @@ def _select_gemm_config(Batch, M, N, K, dtype):
         block_m, block_n, block_k, num_warps, num_stages = 64, 64, 32, 4, 2
     elif M <= 512 and N <= 512 and K <= 512:
         if dtype == torch.float32:
-            block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 4, 2
+            # The 128-wide-N fp32 tile miscompiles the masked path with 4 warps; 2 warps is exact.
+            block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 2, 2
         else:
             # (2,384^3) fp16/bf16: 64x128x128/w2/ns2 9.0us (1.35x) versus the
             # previous 256x256x128 15.2us (0.78x) and 128x128x128/w2 9.2us
@@ -384,7 +388,7 @@ def _run_bmm_kernel(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
-        GROUP_M=8,
+        GROUP_M=4,
         EVEN=even,
         num_warps=num_warps,
         num_stages=num_stages,
@@ -424,7 +428,7 @@ def _run_bmm_kernel(
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             BLOCK_K=block_k,
-            GROUP_M=8,
+            GROUP_M=4,
             EVEN=even,
             num_warps=num_warps,
             num_stages=num_stages,
