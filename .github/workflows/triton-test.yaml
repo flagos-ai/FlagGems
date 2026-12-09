@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: python-ops
+name: triton-test
 
 permissions:
   contents: read
 
-# Shared python-op job for unittest.yaml (PR CI) and daily.yaml (daily).
+# Shared triton-test job for unittest.yaml (PR CI) and daily.yaml (daily).
 # Runs in a container on a pod runner (one GPU), the same way as the
 # hygon-bw1000-* runners in backend-test.yaml. The runner label, image and
 # docker options come from the "nvidia-a100" entry in .github/backends.json.
@@ -113,7 +113,7 @@ jobs:
           TOTAL_SHARDS: ${{ inputs.total_shards }}
           SHARD_INDEX: ${{ inputs.shard_index }}
           QUICK_TESTS: ${{ inputs.daily && '1' || '' }}
-          DAILY_PYTHON_OP: ${{ inputs.daily && '1' || '' }}
+          DAILY_TRITON_TEST: ${{ inputs.daily && '1' || '' }}
           # sys.monitoring-based tracing (Python >= 3.12) adds far less overhead
           # than the default C tracer when importing flag_gems under coverage.
           COVERAGE_CORE: ${{ inputs.daily && 'sysmon' || '' }}
