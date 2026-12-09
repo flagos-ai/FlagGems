@@ -140,36 +140,7 @@ FlagGems's MetaX MM operator (`src/flag_gems/runtime/backend/_metax/`) exposes t
 | `"reduceSmemUsage"` | Reduces shared-memory footprint; use when BM=BN=256 tiles exhaust per-AP shared memory. |
 | `"unprefetch"` | Disables software prefetch for shapes where full pipeline stages are unnecessary. |
 
-### 4.3 Representative Tile Configurations
-
-Starting points derived from the MetaX MM tuning search space in `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml`:
-
-| Shape Class | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
-| :---------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
-| Dense square (large) | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
-| Dense square (medium) | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
-| Tall-thin (inference) | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
-| Wide-short | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
-| Small-batch | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
-
-> [!TIP]
-> `GROUP_M = 8` is a good default for square matrices — it groups 8 consecutive M-tiles to reuse the corresponding B-slice in the 8 MiB L2. For highly rectangular shapes (large N, small M), `GROUP_M = 1` avoids wasted L2 pressure.
-
-### 4.4 Grouped Scheduling for L2 Reuse
-
-```python
-pid = tl.program_id(0)
-num_pid_m = tl.cdiv(M, BLOCK_M)
-num_pid_n = tl.cdiv(N, BLOCK_N)
-num_pid_in_group = GROUP_M * num_pid_n
-group_id = pid // num_pid_in_group
-first_pid_m = group_id * GROUP_M
-group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-pid_n = (pid % num_pid_in_group) // group_size_m
-```
-
-### 4.5 MMA Instruction Shapes and Thread-Value Mapping
+### 4.3 MMA Instruction Shapes and Thread-Value Mapping
 
 MetaX C-series GPUs expose matrix multiply-accumulate instructions through the `mctlass` library under the naming scheme `MACA_{M}x{N}x{K}_{D}{A}{B}{C}`, where M/N/K are tile dimensions in elements and D/A/B/C are accumulator, left operand, right operand, and output types respectively. The following atoms are confirmed available on C-series hardware:
 
@@ -208,7 +179,36 @@ c = tl.dot(a, b, allow_tf32=True)
 ```
 
 > [!TIP]
-> BF16 MMA delivers substantially higher FLOP/s than the FP32 simulation path on C-series. For compute-bound kernels, use BF16 inputs with FP32 accumulation, or enable `allow_tf32=True` for FP32 inputs. Exact peak TFLOP/s for target MetaX C-series GPUs (e.g., C550) should be measured on hardware.
+> BF16 MMA delivers substantially higher FLOP/s than the FP32 simulation path on C-series. For compute-bound kernels, use BF16 inputs with FP32 accumulation, or enable `allow_tf32=True` for FP32 inputs. Exact peak TFLOP/s for C550 should be measured on target hardware.
+
+### 4.4 Representative Tile Configurations
+
+Starting points derived from the MetaX MM tuning search space in `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml`:
+
+| Shape Class | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
+| :---------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
+| Dense square (large) | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
+| Dense square (medium) | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
+| Tall-thin (inference) | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
+| Wide-short | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
+| Small-batch | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
+
+> [!TIP]
+> `GROUP_M = 8` is a good default for square matrices — it groups 8 consecutive M-tiles to reuse the corresponding B-slice in the 8 MiB L2. For highly rectangular shapes (large N, small M), `GROUP_M = 1` avoids wasted L2 pressure.
+
+### 4.5 Grouped Scheduling for L2 Reuse
+
+```python
+pid = tl.program_id(0)
+num_pid_m = tl.cdiv(M, BLOCK_M)
+num_pid_n = tl.cdiv(N, BLOCK_N)
+num_pid_in_group = GROUP_M * num_pid_n
+group_id = pid // num_pid_in_group
+first_pid_m = group_id * GROUP_M
+group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+pid_n = (pid % num_pid_in_group) // group_size_m
+```
 
 ## 5. Packed FP32 Vector Operations
 
