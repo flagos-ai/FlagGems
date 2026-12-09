@@ -118,10 +118,6 @@ class SparseMmBenchmark(base.BlasBenchmark):
 
 @pytest.mark.sparse_mm
 def test_sparse_mm(monkeypatch):
-    if flag_gems.vendor_name == "kunlunxin":
-        pytest.skip(
-            "kunlunxin XPU: the native torch baseline leg is unavailable (no cuSPARSE/cuDNN device kernels for aten::_sparse_mm / _sparse_addmm / cudnn_convolution_transpose / _sparse_mask_projection), so the torch-vs-gems speedup is undefined; the FlagGems candidate is still accuracy-validated"
-        )
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "aten defect: the case builds its CSR input through torch.ops.aten.to_sparse_csr, and "

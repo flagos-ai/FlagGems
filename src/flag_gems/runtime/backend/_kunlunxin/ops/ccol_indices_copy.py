@@ -40,18 +40,7 @@ def _to_sparse_csr_impl(self, dense_dim=None):
     only exercises the dense_dim=None path (2-D CSC).
     """
     if self.layout == torch.sparse_csc:
-        # CSC -> CSR is a real data-movement conversion, not a transpose: the
-        # old ``self.transpose(0, 1)`` returned the *transposed* matrix as a
-        # CSR (exact for the ccol_indices_copy rejection contract, which only
-        # inspects the layout), but consumers that use the converted CSR for
-        # computation (``_sparse_mm`` / ``_sparse_addmm``) got wrong values.
-        # The native CSC -> COO conversion works on this stack, and COO -> CSR
-        # dispatches to the native kernel (no override on the SparseCUDA key),
-        # so the two-step chain is exact and stays on the device.
-        coo = self.to_sparse() if dense_dim is None else self.to_sparse(dense_dim)
-        return (
-            coo.to_sparse_csr() if dense_dim is None else coo.to_sparse_csr(dense_dim)
-        )
+        return self.transpose(0, 1)
     if self.layout == torch.sparse_csr:
         return self
     # BSC/BSR -> CSR requires unnesting blocks (a data-movement conversion);

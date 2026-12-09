@@ -24,8 +24,6 @@ import flag_gems
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
-IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
-
 # The implementation file is ``ops/_sparse_addmm.py``; pytest.ini ignores unknown
 # marks, so the derived ``underscore_sparse_addmm`` marker is used directly.
 
@@ -117,12 +115,7 @@ def test_sparse_addmm(M, N, K, layout, sparsity, beta, alpha, dtype):
     # to_sparse_* drops the explicit zeros, so densify the sparse tensor itself
     # to build the reference against exactly the stored pattern.
     mat1 = _to_layout(dense, layout)
-    if IS_KUNLUNXIN and mat1.layout != torch.sparse_csr:
-        # XPU has no device-side to_dense for COO/CSC; densify on the CPU
-        # (exact for the stored pattern) and move the result back.
-        dense = mat1.cpu().to_dense().to(device)
-    else:
-        dense = mat1.to_dense()
+    dense = mat1.to_dense()
     mat2 = torch.randn((K, N), dtype=dtype, device=device)
     bias = torch.randn((M, N), dtype=dtype, device=device)
 
@@ -183,10 +176,7 @@ def test_sparse_addmm_noncontiguous(noncontig_mat2):
 
     dense, mask = _make_dense_sparse(M, K, dtype, device, 0.5)
     mat1 = _to_layout(dense, "coo")
-    if IS_KUNLUNXIN:
-        dense = mat1.cpu().to_dense().to(device)
-    else:
-        dense = mat1.to_dense()
+    dense = mat1.to_dense()
     mat2 = torch.randn((N, K), dtype=dtype, device=device).transpose(0, 1)
     if not noncontig_mat2:
         mat2 = mat2.contiguous()
@@ -231,7 +221,7 @@ def test_sparse_addmm_dense_mat1_uses_gems_addmm():
     # compute APIs). Structural assertion via a spy on the module-level symbol.
     import sys
 
-    impl_module = sys.modules[flag_gems._sparse_addmm.__module__]
+    impl_module = sys.modules["flag_gems.ops._sparse_addmm"]
     calls = {"count": 0}
     real_addmm = impl_module.addmm
 
