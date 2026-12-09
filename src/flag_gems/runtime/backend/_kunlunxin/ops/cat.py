@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -132,6 +133,17 @@ def cat_out_slab_kernel(
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
+    if any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat as common_cat
+
+        return common_cat(A, dim)
     logger.debug("GEMS_KUNLUNXIN CAT")
 
     if len(A) == 0:
@@ -352,6 +364,26 @@ def cat_out(
     # the exact same tuned StridedBuffer + pointwise_dynamic `copy_func` path
     # that the kunlunxin `cat` override already uses (bounded tiles + autoGrid +
     # libentry cache), just writing into the caller-provided `out`.
+    if not out.is_contiguous() or any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.device != out.device
+        or t.dtype != out.dtype
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    output_numel = sum(t.numel() for t in A)
+    for tensor in A:
+        assert_no_overlap(out, tensor)
+        if output_numel != out.numel():
+            assert_no_overlap(out, tensor, destination_numel=output_numel)
     logger.debug("GEMS_KUNLUNXIN CAT_OUT")
 
     if len(A) == 0:
