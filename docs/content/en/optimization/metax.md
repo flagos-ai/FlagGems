@@ -275,6 +275,13 @@ For typical global-memory latency (~300–360 cycles measured on the L2 miss cur
 
 ## 11. References
 
-- MetaX MACA SDK documentation (installed under `/opt/maca/`)
-- FlagGems MetaX backend heuristics: `src/flag_gems/runtime/backend/_metax/heuristics_config_utils.py`
-- FlagGems MetaX MM tuning search space: `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml`
+- [沐曦通用GPU MXMACA C++编程指南](https://developer.metax-tech.com/api/client/document/preview/1293/index.html)
+- [沐曦通用GPU MXMACA 编译器内建函数编程指南](https://developer.metax-tech.com/api/client/document/preview/1395/index.html)
+- [沐曦通用GPU运行时API编程指南](https://developer.metax-tech.com/api/client/document/preview/1289/index.html)
+- [沐曦通用GPU mcTracer用户手册](https://developer.metax-tech.com/api/client/document/preview/%E6%80%A7%E8%83%BD%E6%B5%8B%E8%AF%95%E5%8F%8A%E5%88%86%E6%9E%90%E5%B7%A5%E5%85%B7/mcTracer%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C/MXC500/3.9.1/index.html#)
+- [沐曦通用GPU mcTriton用户指南](https://developer.metax-tech.com/api/client/document/preview/1329/index.html#)
+- [沐曦通用GPU mcProfiler用户手册](https://developer.metax-tech.com/api/client/document/preview/%E6%80%A7%E8%83%BD%E6%B5%8B%E8%AF%95%E5%8F%8A%E5%88%86%E6%9E%90%E5%B7%A5%E5%85%B7/mcProfiler%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C/MXC500/3.9.1/index.html)
+- [沐曦通用GPU mxcc编译器用户指南](https://developer.metax-tech.com/api/client/document/preview/1101/index.html#)
+- [曦云系列通用GPU mxvs测试工具套件使用手册](https://developer.metax-tech.com/api/client/document/preview/996/index.html#)
+- [GitHub - QingCheng-AI/muxi_native_layout_kernels](https://github.com/QingCheng-AI/muxi_native_layout_kernels)
+- [11.国产GPU核心架构与硬件加速指令对比解析-MetaX-C系列概览与编程模型·线程层级与SIMT_哔哩哔哩_bilibili](https://www.bilibili.com/video/BV182Ko6fE9A/?spm_id_from=333.788.videopod.episodes&p=11)

@@ -140,7 +140,36 @@ FlagGems 的 MetaX MM 算子（`src/flag_gems/runtime/backend/_metax/`）提供�
 | `"reduceSmemUsage"` | 编译器减少共享内存占用；当大 Tile（BM=BN=256）耗尽单个 AP 共享内存时使用。 |
 | `"unprefetch"` | 对特定形状禁用软件预取；对不需要完整流水级的小批量 GEMM 有帮助。 |
 
-### 4.3 MMA 指令形状与 Thread-Value 映射
+### 4.3 代表性分块配置
+
+下表来自 `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml` 中经过验证的配置，作为 LibTuner 的调优起点：
+
+| 形状类别 | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
+| :------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
+| 大型方阵 | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
+| 中型方阵 | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
+| 高窄矩阵（推理） | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
+| 宽矮矩阵 | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
+| 小批量 | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
+
+> [!TIP]
+> `GROUP_M = 8` 是方阵的良好默认值——将 8 个连续 M-Tile 分组，使它们共享 L2 中缓存的 B 矩阵切片，充分利用 8 MiB 共享 L2。对于高度矩形（N 很大、M 很小）的场景，`GROUP_M = 1` 可避免不完整分组带来的 L2 浪费。
+
+### 4.4 分组调度（Grouped Scheduling）提升 L2 复用
+
+```python
+pid = tl.program_id(0)
+num_pid_m = tl.cdiv(M, BLOCK_M)
+num_pid_n = tl.cdiv(N, BLOCK_N)
+num_pid_in_group = GROUP_M * num_pid_n
+group_id = pid // num_pid_in_group
+first_pid_m = group_id * GROUP_M
+group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+pid_n = (pid % num_pid_in_group) // group_size_m
+```
+
+### 4.5 MMA 指令形状与 Thread-Value 映射
 
 MetaX C 系列 GPU 通过 `mctlass` 库提供矩阵乘累加指令，命名规范为 `MACA_{M}x{N}x{K}_{D}{A}{B}{C}`，其中 M/N/K 为元素维度，D/A/B/C 分别为累加器类型、左操作数类型、右操作数类型和输出类型。以下 MMA Atom 已在 C 系列硬件上确认支持：
 
@@ -180,35 +209,6 @@ c = tl.dot(a, b, allow_tf32=True)
 
 > [!TIP]
 > BF16 MMA 的 FLOP/s 显著高于 C 系列的 FP32 模拟路径。对计算受限的 Kernel，使用 BF16 输入 + FP32 累加，或对 FP32 输入开启 `allow_tf32=True`。目标 MetaX C 系列 GPU（如 C550）的具体峰值 TFLOP/s 需在硬件上实测。
-
-### 4.4 代表性分块配置
-
-下表来自 `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml` 中经过验证的配置，作为 LibTuner 的调优起点：
-
-| 形状类别 | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
-| :------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
-| 大型方阵 | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
-| 中型方阵 | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
-| 高窄矩阵（推理） | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
-| 宽矮矩阵 | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
-| 小批量 | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
-
-> [!TIP]
-> `GROUP_M = 8` 是方阵的良好默认值——将 8 个连续 M-Tile 分组，使它们共享 L2 中缓存的 B 矩阵切片，充分利用 8 MiB 共享 L2。对于高度矩形（N 很大、M 很小）的场景，`GROUP_M = 1` 可避免不完整分组带来的 L2 浪费。
-
-### 4.5 分组调度（Grouped Scheduling）提升 L2 复用
-
-```python
-pid = tl.program_id(0)
-num_pid_m = tl.cdiv(M, BLOCK_M)
-num_pid_n = tl.cdiv(N, BLOCK_N)
-num_pid_in_group = GROUP_M * num_pid_n
-group_id = pid // num_pid_in_group
-first_pid_m = group_id * GROUP_M
-group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-pid_n = (pid % num_pid_in_group) // group_size_m
-```
 
 ## 5. Packed FP32 向量运算
 
@@ -275,6 +275,13 @@ $$\text{所需活跃 Warp 数} \geq \lceil L / T_e \rceil$$
 
 ## 11. 参考资料
 
-- MetaX MACA SDK 文档（安装路径 `/opt/maca/`）
-- FlagGems MetaX 后端启发式规则：`src/flag_gems/runtime/backend/_metax/heuristics_config_utils.py`
-- FlagGems MetaX MM 调优搜索空间：`src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml`
+- [沐曦通用GPU MXMACA C++编程指南](https://developer.metax-tech.com/api/client/document/preview/1293/index.html)
+- [沐曦通用GPU MXMACA 编译器内建函数编程指南](https://developer.metax-tech.com/api/client/document/preview/1395/index.html)
+- [沐曦通用GPU运行时API编程指南](https://developer.metax-tech.com/api/client/document/preview/1289/index.html)
+- [沐曦通用GPU mcTracer用户手册](https://developer.metax-tech.com/api/client/document/preview/%E6%80%A7%E8%83%BD%E6%B5%8B%E8%AF%95%E5%8F%8A%E5%88%86%E6%9E%90%E5%B7%A5%E5%85%B7/mcTracer%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C/MXC500/3.9.1/index.html#)
+- [沐曦通用GPU mcProfiler用户手册](https://developer.metax-tech.com/api/client/document/preview/%E6%80%A7%E8%83%BD%E6%B5%8B%E8%AF%95%E5%8F%8A%E5%88%86%E6%9E%90%E5%B7%A5%E5%85%B7/mcProfiler%E4%BD%BF%E7%94%A8%E6%89%8B%E5%86%8C/MXC500/3.9.1/index.html)
+- [沐曦通用GPU mcTriton用户指南](https://developer.metax-tech.com/api/client/document/preview/1329/index.html#)
+- [沐曦通用GPU mxcc编译器用户指南](https://developer.metax-tech.com/api/client/document/preview/1101/index.html#)
+- [曦云系列通用GPU mxvs测试工具套件使用手册](https://developer.metax-tech.com/api/client/document/preview/996/index.html#)
+- [GitHub - QingCheng-AI/muxi_native_layout_kernels](https://github.com/QingCheng-AI/muxi_native_layout_kernels)
+- [11.国产GPU核心架构与硬件加速指令对比解析-MetaX-C系列概览与编程模型·线程层级与SIMT_哔哩哔哩_bilibili](https://www.bilibili.com/video/BV182Ko6fE9A/?spm_id_from=333.788.videopod.episodes&p=11)
