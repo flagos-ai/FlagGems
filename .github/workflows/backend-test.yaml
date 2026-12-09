@@ -350,7 +350,6 @@ jobs:
           pip config set global.extra-index-url "https://mirrors.aliyun.com/pypi/simple/ https://mirrors.cloud.tencent.com/pypi/simple/"
           pip config set global.trusted-host "pypi.tuna.tsinghua.edu.cn mirrors.aliyun.com mirrors.cloud.tencent.com"
           pip install --no-deps .
-          python3 -m pip install 'PyYAML==6.0.1'
           python3 tools/reconcile_backend_deps.py "${{ inputs.backend }}"
           BACKEND="${{ inputs.backend }}" VIRTUAL_ENV="${VIRTUAL_ENV:-}" \
             python3 tools/enforce_pinned_compiler.py "${{ inputs.backend }}"
