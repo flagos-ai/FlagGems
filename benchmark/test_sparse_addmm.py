@@ -117,6 +117,10 @@ _ENFLAME_NO_SPARSE_BASELINE = (
 
 @pytest.mark.sparse_addmm
 def test_sparse_addmm(monkeypatch):
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin XPU: the native torch baseline leg is unavailable (no cuSPARSE/cuDNN device kernels for aten::_sparse_mm / _sparse_addmm / cudnn_convolution_transpose / _sparse_mask_projection), so the torch-vs-gems speedup is undefined; the FlagGems candidate is still accuracy-validated"
+        )
     if flag_gems.vendor_name == "enflame":
         pytest.skip(_ENFLAME_NO_SPARSE_BASELINE)
     bench = SparseAddmmBenchmark(
@@ -142,6 +146,10 @@ def _input_fn_out(m, n, k, dtype, device, b_column_major=False, sparsity=0.9):
 
 @pytest.mark.sparse_addmm_out
 def test_sparse_addmm_out(monkeypatch):
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin XPU: the native torch baseline leg is unavailable (no cuSPARSE/cuDNN device kernels for aten::_sparse_mm / _sparse_addmm / cudnn_convolution_transpose / _sparse_mask_projection), so the torch-vs-gems speedup is undefined; the FlagGems candidate is still accuracy-validated"
+        )
     if flag_gems.vendor_name == "enflame":
         pytest.skip(_ENFLAME_NO_SPARSE_BASELINE)
     bench = SparseAddmmBenchmark(
@@ -235,6 +243,13 @@ class SparseAddmmBackwardBenchmark(SparseAddmmBenchmark):
     ),
 )
 def test_sparse_addmm_backward():
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin XPU: the native torch baseline leg is unavailable (no "
+            "cuSPARSE device kernels for aten::_sparse_addmm), so the "
+            "torch-vs-gems speedup is undefined; the FlagGems candidate is "
+            "still accuracy-validated"
+        )
     """Latency of the FlagGems autograd backward for ``_sparse_addmm``.
 
     The default M/N/K cases come from ``SparseAddmmBenchmark`` in

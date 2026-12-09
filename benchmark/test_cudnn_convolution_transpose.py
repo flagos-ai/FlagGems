@@ -88,6 +88,10 @@ class CudnnConvTransposeBenchmark(base.GenericBenchmark):
     ),
 )
 def test_cudnn_convolution_transpose():
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin XPU: the native torch baseline leg is unavailable (no cuSPARSE/cuDNN device kernels for aten::_sparse_mm / _sparse_addmm / cudnn_convolution_transpose / _sparse_mask_projection), so the torch-vs-gems speedup is undefined; the FlagGems candidate is still accuracy-validated"
+        )
     torch.backends.cudnn.allow_tf32 = False
     bench = CudnnConvTransposeBenchmark(
         input_fn=cudnn_conv_transpose_input_fn,

@@ -350,6 +350,10 @@ class SparseMaskProjectionBenchmark(OperatorBenchmark):
 
 @pytest.mark.sparse_mask_projection
 def test_sparse_mask_projection():
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin XPU: the native torch baseline leg is unavailable (no cuSPARSE/cuDNN device kernels for aten::_sparse_mm / _sparse_addmm / cudnn_convolution_transpose / _sparse_mask_projection), so the torch-vs-gems speedup is undefined; the FlagGems candidate is still accuracy-validated"
+        )
     bench = SparseMaskProjectionBenchmark(
         op_name="sparse_mask_projection",
         case_fn=_case_fn,
