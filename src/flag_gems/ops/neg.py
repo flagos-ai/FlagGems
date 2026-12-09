@@ -15,6 +15,7 @@
 
 import logging
 import threading
+from dataclasses import replace
 
 import torch
 import triton
@@ -22,6 +23,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 
 @triton.jit
@@ -141,7 +143,12 @@ def _make_negative_backward(inp):
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+# Triton 3.9 keeps make_block_ptr as a raising stub. Use the existing masked
+# pointer codegen on all versions, without mutating the shared backend policy.
+_NEG_CODEGEN_CONFIG = replace(get_codegen_config(), prefer_block_pointer=False)
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_NEG_CODEGEN_CONFIG)
 @triton.jit
 def neg_func(x):
     return _negative_value(x)
