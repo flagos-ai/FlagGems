@@ -1,13 +1,12 @@
 import torch
 
-def addmm(input, mat1, mat2, *, beta=1, alpha=1, out=None):
+def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
     """
-    FlagGems / PyTorch standard addmm
-    Formula: output = beta * input + alpha * (mat1 @ mat2)
-    input supports broadcasting
+    Standard signature: addmm(bias, mat1, mat2, *, beta=1, alpha=1)
+    Formula: out = beta * bias + alpha * (mat1 @ mat2)
+    Support bias broadcasting, consistent with PyTorch.
     """
-    ref = torch.addmm(input, mat1, mat2, beta=beta, alpha=alpha)
-    if out is not None:
-        out.copy_(ref)
-        return out
-    return ref
+    mm_out = torch.matmul(mat1, mat2)
+    out_shape = mm_out.shape
+    bias_broad = torch.broadcast_to(bias, out_shape)
+    return beta * bias_broad + alpha * mm_out
