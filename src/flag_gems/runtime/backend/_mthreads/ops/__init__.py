@@ -225,7 +225,7 @@ from .isin import isin
 from .kaiser_window import kaiser_window, kaiser_window_beta, kaiser_window_periodic
 from .kl_div import kl_div
 from .kthvalue import kthvalue
-from .layernorm import layer_norm_backward
+from .layernorm import layer_norm, layer_norm_backward, native_layer_norm
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
@@ -570,6 +570,7 @@ __all__ = [
     "kaiser_window_periodic",
     "kl_div",
     "kthvalue",
+    "layer_norm",
     "layer_norm_backward",
     "lcm",
     "lcm_",
@@ -613,6 +614,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "native_layer_norm",
     "new_zeros",
     "nll_loss2d",
     "nonzero_numpy",

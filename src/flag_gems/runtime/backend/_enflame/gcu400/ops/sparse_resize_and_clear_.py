@@ -54,7 +54,6 @@ def sparse_resize_and_clear_(
             "a leaf Variable that requires grad is being used in an in-place operation"
         )
 
-    size = tuple(size)
     if len(size) != sparse_dim + dense_dim:
         raise RuntimeError(
             f"number of dimensions must be sparse_dim ({sparse_dim}) + "

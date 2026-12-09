@@ -434,7 +434,7 @@ _SINGLE_BLOCK_TILE_N = 2048
 _LARGE_ROW_BITS_PER_PASS = 2
 
 
-def radix_sort(arr, k_bits=8, descending=False):
+def radix_sort(arr, k_bits=8, descending=False, with_indices=True):
     n = arr.shape[-1]
     m = arr.numel() // n
     assert n < (1 << 30), "we have not implemented 2**30 per launch"
@@ -481,13 +481,17 @@ def radix_sort(arr, k_bits=8, descending=False):
         # (measured idx_match_ratio of just 0.4%). n < 2**30 is guaranteed by the
         # assert above, so int32 is used on the wire and the result is converted back
         # to int64. This also halves the per-pass memory traffic of associate.
-        indices_in = (
-            torch.arange(0, n, dtype=torch.int32, device=arr_in.device)
-            .broadcast_to(arr.shape)
-            .contiguous()
-        )
+        if single_block or with_indices:
+            indices_in = (
+                torch.arange(0, n, dtype=torch.int32, device=arr_in.device)
+                .broadcast_to(arr.shape)
+                .contiguous()
+            )
+            indices_out = torch.empty_like(indices_in)
+        else:
+            indices_in = None
+            indices_out = None
         arr_out = torch.empty_like(arr)
-        indices_out = torch.empty_like(indices_in)
 
         if single_block:
             # One CTA per row: all n_passes rounds ping-pong inside a single kernel,
@@ -508,6 +512,8 @@ def radix_sort(arr, k_bits=8, descending=False):
                 descending,
                 TILE_N_SWEEP,
             )
+            if not with_indices:
+                return sorted_arr, None
             return sorted_arr, sorted_idx.to(torch.int64)
 
         # Multi-block path: each pass = hist (exclusive writes) + reduce_sum prefix +
@@ -568,6 +574,8 @@ def radix_sort(arr, k_bits=8, descending=False):
             arr_in, arr_out = arr_out, arr_in
             indices_in, indices_out = indices_out, indices_in
 
+    if not with_indices:
+        return arr_in, None
     return arr_in, indices_in.to(torch.int64)
 
 
