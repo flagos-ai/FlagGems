@@ -78,6 +78,35 @@ class CudnnConvTransposeBenchmark(base.GenericBenchmark):
             yield from cudnn_conv_transpose_input_fn(shape, dtype, self.device)
 
 
+def _kunlunxin_conv_transpose_baseline(
+    input,
+    weight,
+    padding=(0, 0),
+    output_padding=(0, 0),
+    stride=(1, 1),
+    dilation=(1, 1),
+    groups=1,
+    **kwargs,
+):
+    """XPU-native baseline for the cudnn wrapper.
+
+    aten::cudnn_convolution_transpose is a cuDNN-only entry with no kernel on
+    this stack, but the plain ``F.conv_transpose2d`` device path exists
+    (native xpudnn), so the speedup is measurable against it -- the same
+    reference the accuracy tests use.
+    """
+    return torch.nn.functional.conv_transpose2d(
+        input,
+        weight,
+        bias=None,
+        stride=stride,
+        padding=padding,
+        output_padding=output_padding,
+        groups=groups,
+        dilation=dilation,
+    )
+
+
 @pytest.mark.cudnn_convolution_transpose
 @pytest.mark.skip_native(
     vendors=["enflame"],
@@ -88,15 +117,15 @@ class CudnnConvTransposeBenchmark(base.GenericBenchmark):
     ),
 )
 def test_cudnn_convolution_transpose():
-    if flag_gems.vendor_name == "kunlunxin":
-        pytest.skip(
-            "kunlunxin XPU: the native torch baseline leg is unavailable (no cuSPARSE/cuDNN device kernels for aten::_sparse_mm / _sparse_addmm / cudnn_convolution_transpose / _sparse_mask_projection), so the torch-vs-gems speedup is undefined; the FlagGems candidate is still accuracy-validated"
-        )
     torch.backends.cudnn.allow_tf32 = False
     bench = CudnnConvTransposeBenchmark(
         input_fn=cudnn_conv_transpose_input_fn,
         op_name="cudnn_convolution_transpose",
-        torch_op=torch.cudnn_convolution_transpose,
+        torch_op=(
+            _kunlunxin_conv_transpose_baseline
+            if flag_gems.vendor_name == "kunlunxin"
+            else torch.cudnn_convolution_transpose
+        ),
         # NOTE: cuDNN does not support bfloat16 for conv_transpose
         dtypes=[torch.float16, torch.float32],
     )

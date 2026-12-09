@@ -82,6 +82,35 @@ def _conv_transpose2d_strided(
     sh, sw = stride
     ph, pw = padding
     hop, wop = output_padding
+    if hop == 0 and wop == 0:
+        # No output_padding: the vendor stride-2 binding is exact for fp32 and
+        # only the fp16 GEMM accumulation needs widening; take the direct
+        # vendor call (fp16 rides a host fp32 computation, single rounding on
+        # the way out) instead of the upsampled-input reconstruction, which is
+        # several times slower on these small shapes.
+        orig_dtype = input.dtype
+        if orig_dtype == torch.float16:
+            out = _conv_transpose2d_kunlunxin(
+                input.float(),
+                weight.float(),
+                None,
+                stride=stride,
+                padding=padding,
+                output_padding=(0, 0),
+                groups=groups,
+                dilation=dilation,
+            )
+            return out.to(orig_dtype).contiguous()
+        return _conv_transpose2d_kunlunxin(
+            input,
+            weight,
+            None,
+            stride=stride,
+            padding=padding,
+            output_padding=(0, 0),
+            groups=groups,
+            dilation=dilation,
+        )
     hup = (hin - 1) * sh + 1
     wup = (win - 1) * sw + 1
     x_up = torch.zeros(n, c, hup, wup, dtype=input.dtype, device=input.device)
