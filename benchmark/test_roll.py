@@ -18,15 +18,22 @@ import torch
 import flag_gems
 
 from . import base, consts, utils
+from .cases import BenchmarkCasePlan
 
 
-def _input_fn(shape, cur_dtype, device):
-    inp = utils.generate_tensor_input(shape, cur_dtype, device)
-
+def _case_fn(shape, dtype):
     if len(shape) > 1:
-        yield inp, {"shifts": (1, 2), "dims": (0, 1)}
+        params = {"shifts": (1, 2), "dims": (0, 1)}
     else:
-        yield inp, {"shifts": 1, "dims": 0}
+        params = {"shifts": 1, "dims": 0}
+    yield BenchmarkCasePlan(
+        shape={"input": shape}, params=params, builder_args=(shape,)
+    )
+
+
+def _build_inputs(plan, dtype, device):
+    (shape,) = plan.builder_args
+    return utils.generate_tensor_input(shape, dtype, device), plan.params
 
 
 @pytest.mark.skipif(
@@ -40,7 +47,8 @@ def _input_fn(shape, cur_dtype, device):
 def test_roll():
     bench = base.GenericBenchmark(
         op_name="roll",
-        input_fn=_input_fn,
+        case_fn=_case_fn,
+        build_inputs_fn=_build_inputs,
         torch_op=torch.roll,
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES,
     )
