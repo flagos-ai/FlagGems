@@ -59,7 +59,10 @@ def arange_start(
     grid = min(triton.cdiv(size, BLOCK_SIZE), 65535)
 
     if dtype is None:
-        dtype = torch.int64
+        integer_args = all(
+            isinstance(value, (int, torch.SymInt)) for value in (start, end, step)
+        )
+        dtype = torch.int64 if integer_args else torch.get_default_dtype()
 
     if pin_memory is None:
         pin_memory = False
@@ -70,7 +73,8 @@ def arange_start(
         )  # Note(Zhengzekang): Torch default value is CPU, but triton is target to GPU.
 
     result = torch.empty((size,), device=device, dtype=dtype, pin_memory=pin_memory)
-    arange_func[grid,](result, start, end, step, size, BLOCK_SIZE)
+    if size:
+        arange_func[grid,](result, start, end, step, size, BLOCK_SIZE)
     return result
 
 
