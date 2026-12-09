@@ -70,13 +70,10 @@ def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
     assert step > 0, "slice step must be positive"
     dim = dim % inp.ndim
 
-    start = start or 0
-    end = end or inp.size(dim)
-    if end < 0:
-        end = end % inp.size(dim)
+    start, end, step = slice(start, end, step).indices(inp.size(dim))
 
     valid_shape = list(inp.shape)
-    valid_shape[dim] = triton.cdiv(end - start, step)
+    valid_shape[dim] = triton.cdiv(max(end - start, 0), step)
     assert (
         list(src.shape) == valid_shape
     ), "Expected src to have a size equal to the slice of self"
@@ -87,6 +84,9 @@ def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
         out = torch.empty_strided(
             inp.size(), inp.stride(), dtype=inp.dtype, device=inp.device
         )
+
+    if inp.numel() == 0:
+        return out
 
     inp = inp.contiguous()
     src = src.contiguous()
