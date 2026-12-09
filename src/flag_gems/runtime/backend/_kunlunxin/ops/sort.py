@@ -79,25 +79,29 @@ def int_to_uint(x, descending: tl.constexpr = False):
 @triton.jit
 def floating_to_uint(x, descending: tl.constexpr = False):
     num_bits: tl.constexpr = x.dtype.primitive_bitwidth
-    sdtype = get_int_t(num_bits, True)
     udtype = get_int_t(num_bits, False)
-    sx = x.to(sdtype, bitcast=True)
     ux = x.to(udtype, bitcast=True)
 
     sign_bit_mask_v: tl.constexpr = one_zeros(num_bits)
     sign_bit_mask = tl.full((), value=sign_bit_mask_v, dtype=udtype)
-    # mind the dtype, right_shift for signed is arithmetic right shift
-    # Fix for triton 3.1 or else `sx >> rshift_bits` is promoted to int32
-    rshift_bits = tl.full((), value=num_bits - 1, dtype=sdtype)
-    mask = sign_bit_mask | (sx >> rshift_bits).to(udtype, bitcast=True)
-    tl.static_assert(mask.dtype == udtype, "type mismatch")
-    # 1000000000...0 for positive
-    # 1111111111...1 for negative
+    all_ones = sign_bit_mask | tl.full((), value=zero_ones(num_bits), dtype=udtype)
+    # Ascending order key: 1000...0 for positive, 1111...1 for negative.
+    negative = (ux & sign_bit_mask) != 0
+    key = tl.where(negative, ux ^ all_ones, ux ^ sign_bit_mask)
+    # torch's stable sort treats -0.0 and +0.0 as equal and keeps their input
+    # order (both ascending and descending); map both onto the +0.0 key.  Test
+    # the raw bits: on XPU a floating `x == 0` flushes subnormals and would
+    # otherwise also canonicalize tiny/2 and -tiny/2 onto the zero key.
+    key = tl.where(ux == 0, sign_bit_mask, key)
+    key = tl.where(ux == sign_bit_mask, sign_bit_mask, key)
+    # Every NaN compares greater than +inf and equal to every other NaN, so a
+    # canonical maximum key keeps the stable order among NaNs.  Without this,
+    # a negative NaN (sign bit set) would sort as the smallest value.
+    key = tl.where(x != x, all_ones, key)
+    # Descending is the exact reverse of the ascending key order.
     if descending:
-        out = ux ^ (~mask)
-    else:
-        out = ux ^ mask
-    return out.to(udtype, bitcast=True)
+        key = key ^ all_ones
+    return key.to(udtype, bitcast=True)
 
 
 @triton.jit
@@ -355,9 +359,24 @@ def _copy_bitview(t):
     return t
 
 
+def _check_dim(dim, ndim):
+    """Reject out-of-range dims exactly like torch (also for 0-d inputs)."""
+    if dim < -max(ndim, 1) or dim >= max(ndim, 1):
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-max(ndim, 1)}, {max(ndim, 1) - 1}], but got {dim})"
+        )
+
+
 def _permute_copy_to_last(inp, dim):
     """Materialize a dim-last view without routing a strided copy through copy_."""
     order = [i for i in range(inp.ndim) if i != dim] + [dim]
+    if inp.dtype in (torch.int8, torch.uint8):
+        # The pointwise StridedBuffer copy emits a VGather for 8-bit elements,
+        # which this XPU compiler rejects at some strided shapes ("Only support
+        # I16/FP16/BF16/I32/FP32 in VGather").  The scatter-slice copy_ path
+        # behind contiguous() handles 8-bit strided reads.
+        return inp.permute(order).contiguous(), order
     shape = tuple(inp.shape[i] for i in order)
     strides = tuple(inp.stride()[i] for i in order)
     out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
@@ -418,6 +437,7 @@ def sort_kernel(
 
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT")
+    _check_dim(dim, inp.ndim)
     if inp.ndim == 0:
         return inp.clone(), torch.zeros_like(inp, dtype=torch.int64)
     sort_elem_cnt = inp.shape[dim]
@@ -438,6 +458,7 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable
+    _check_dim(dim, inp.ndim)
     if inp.ndim == 0:
         return inp.clone(), torch.zeros_like(inp, dtype=torch.int64)
     sort_elem_cnt = inp.shape[dim]
