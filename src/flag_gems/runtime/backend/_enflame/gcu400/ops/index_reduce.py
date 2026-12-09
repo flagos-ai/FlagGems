@@ -18,6 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.div import true_divide
+from flag_gems.ops.eq import eq
+from flag_gems.ops.index_select import index_select
+from flag_gems.ops.ones_like import ones_like
+from flag_gems.ops.scatter_add import scatter_add
+from flag_gems.ops.where import where_self
+from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 
@@ -33,6 +40,38 @@ REDUCE_AMIN = 3
 # program walk blocks with a grid-stride loop.
 _INDEX_REDUCE_MAX_GRID_X = 32768
 
+# gcu400 scattered atomics run ~3.3ns/element (vs ~0.06-0.2ns for plain
+# scattered stores), so index_reduce is atomic-bound whenever the flat kernel
+# uses tl.atomic_*. When the index vector has no duplicates, every output
+# slot is touched at most once and the reduction collapses to a single
+# load-combine-store with no atomics, no count buffer and no finalize pass.
+# The duplicate-free check itself costs a device-side unique() call whose
+# runtime grows super-linearly with the index length, so only pay it while the
+# index is small enough for the check to stay far below the atomic path.
+_INDEX_REDUCE_UNIQUE_CHECK_MAX_ELEMS = 4 * 1024 * 1024
+
+# Exact duplicate detection for short index vectors: one program, one
+# pairwise [BLOCK, BLOCK] compare. Measured DSM at BLOCK=256 is 1705984B >
+# 917504B hardware limit (compile-time OutOfResources), BLOCK=128 scales to
+# ~426KB and fits; longer indexes fall back to the aten unique gate.
+_INDEX_REDUCE_DUP_GATE_MAX_ELEMS = 128
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N"])
+def _index_reduce_dup_gate_kernel(index, flag, N, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    valid = offs < N
+    idx = tl.load(index + offs, mask=valid, other=-1).to(tl.int32)
+    eq = (
+        (idx[:, None] == idx[None, :])
+        & (offs[:, None] != offs[None, :])
+        & valid[:, None]
+        & valid[None, :]
+    )
+    dup = tl.sum(eq.to(tl.int32)) > 0
+    tl.store(flag, dup.to(tl.int32))
+
 
 def _heur_block_m(args):
     M = args["M"]
@@ -46,7 +85,19 @@ def _heur_block_n(args):
 
 def _heur_flat_block(args):
     total = args["TOTAL"] if "TOTAL" in args else args["N"]
-    return max(1, min(256, triton.next_power_of_2(total)))
+    if args.get("DISTINCT"):
+        # duplicate-free fast path is a scattered load-combine-store; wide
+        # blocks amortize the per-program index/pre-post arithmetic and push
+        # the store wall (measured 16G elem-stores/s at BLOCK=4096).
+        return max(1, min(4096, triton.next_power_of_2(total)))
+    # atomic scatter path, 1D-2^30 sweep (ms): REDUCE!=prod (atomic_add /
+    # atomic_max): B256 7186/4188, B1024 6969/3885, B4096 6515/3629,
+    # B8192 7877/3633 -> 4096. REDUCE==prod (atomic_cas retry loop): the
+    # per-round BLOCK-wide stop reduction taxes wide blocks, B256 2331 vs
+    # B4096 3044 -> keep 256. num_warps 4 vs 8 WITHIN-NOISE.
+    if args.get("REDUCE") == 0:
+        return max(1, min(256, triton.next_power_of_2(total)))
+    return max(1, min(4096, triton.next_power_of_2(total)))
 
 
 @libentry()
@@ -137,6 +188,8 @@ def _index_reduce_flat_kernel(
     USE_TOUCHED: tl.constexpr,
     USE_CAS: tl.constexpr,
     INDEX_MAJOR: tl.constexpr,
+    DISTINCT: tl.constexpr,
+    INCLUDE_SELF: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -158,7 +211,26 @@ def _index_reduce_flat_kernel(
         out_offsets = rows * OUT_N + dst_cols
         values = tl.load(src + src_offsets, mask=mask, other=0.0)
 
-        if REDUCE == 1:
+        if DISTINCT:
+            values_f = values.to(tl.float32)
+            if INCLUDE_SELF:
+                base_f = tl.load(out + out_offsets, mask=mask, other=0.0).to(tl.float32)
+                if REDUCE == 0:
+                    acc_f = base_f * values_f
+                elif REDUCE == 1:
+                    acc_f = (base_f + values_f) * 0.5
+                elif REDUCE == 2:
+                    acc_f = tl.maximum(base_f, values_f)
+                else:
+                    acc_f = tl.minimum(base_f, values_f)
+            else:
+                acc_f = values_f
+            tl.store(
+                out + out_offsets,
+                acc_f.to(out.dtype.element_ty),
+                mask=mask,
+            )
+        elif REDUCE == 1:
             tl.atomic_add(out + out_offsets, values, mask=mask, sem="relaxed")
             ones_i = tl.full((BLOCK,), 1, dtype=tl.int32)
             tl.atomic_add(count + out_offsets, ones_i, mask=mask, sem="relaxed")
@@ -217,6 +289,8 @@ def _index_reduce_contiguous_flat_kernel(
     USE_TOUCHED: tl.constexpr,
     USE_CAS: tl.constexpr,
     INDEX_MAJOR: tl.constexpr,
+    DISTINCT: tl.constexpr,
+    INCLUDE_SELF: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
@@ -242,7 +316,26 @@ def _index_reduce_contiguous_flat_kernel(
         out_offsets = pre * OUT_N * POST + dst_cols * POST + post
         values = tl.load(src + src_offsets, mask=mask, other=0.0)
 
-        if REDUCE == 1:
+        if DISTINCT:
+            values_f = values.to(tl.float32)
+            if INCLUDE_SELF:
+                base_f = tl.load(out + out_offsets, mask=mask, other=0.0).to(tl.float32)
+                if REDUCE == 0:
+                    acc_f = base_f * values_f
+                elif REDUCE == 1:
+                    acc_f = (base_f + values_f) * 0.5
+                elif REDUCE == 2:
+                    acc_f = tl.maximum(base_f, values_f)
+                else:
+                    acc_f = tl.minimum(base_f, values_f)
+            else:
+                acc_f = values_f
+            tl.store(
+                out + out_offsets,
+                acc_f.to(out.dtype.element_ty),
+                mask=mask,
+            )
+        elif REDUCE == 1:
             tl.atomic_add(out + out_offsets, values, mask=mask, sem="relaxed")
             ones_i = tl.full((BLOCK,), 1, dtype=tl.int32)
             tl.atomic_add(count + out_offsets, ones_i, mask=mask, sem="relaxed")
@@ -579,7 +672,7 @@ def _restore_dim(out, inp, dim):
 
 
 def index_reduce_(inp, dim, index, source, reduce, *, include_self=True):
-    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE_")
+    logger.debug("GEMS_ENFLAME INDEX_REDUCE_")
     return _index_reduce_impl(
         inp,
         dim,
@@ -588,6 +681,112 @@ def index_reduce_(inp, dim, index, source, reduce, *, include_self=True):
         reduce,
         include_self=include_self,
     )
+
+
+def _index_distinct_gate(index, out_dim):
+    # Exact duplicate-free test with a cost model: metadata shortcut first
+    # (pigeonhole), then the single-program pairwise gate for short indexes,
+    # then a device-side unique composition for medium ones. Any gate failure
+    # falls back to the conservative atomic path (duplicate assumption).
+    n = index.numel()
+    if n > out_dim:
+        return False
+    if n <= 1:
+        return True
+    if n <= _INDEX_REDUCE_DUP_GATE_MAX_ELEMS:
+        flag = torch.empty(1, dtype=torch.int32, device=index.device)
+        _index_reduce_dup_gate_kernel[(1,)](
+            index, flag, n, BLOCK=triton.next_power_of_2(n)
+        )
+        return flag.item() == 0
+    # Medium indexes: device-side aten unique (measured 0.146ms @ N=2048 vs
+    # 0.556ms for flag_gems.unique_dim, which also raises on 1-D inputs and
+    # would silently kill the fast path through the except-fallback). The
+    # aten entry follows the _index_is_unique precedent in this file.
+    return index.unique().numel() == n
+
+
+def _index_reduce_distinct(inp, dim, index, source, reduce_id, include_self):
+    # Duplicate-free index: every output slot is written at most once, so the
+    # reduction collapses to a single load-combine-store kernel. No atomics
+    # (gcu400 scattered atomics cost ~3.3ns/element vs ~0.2ns for stores),
+    # no count buffer, no finalize pass, and no fp32 round-trip copies for
+    # 16-bit dtypes (the combine promotes to fp32 in registers instead).
+    dummy = torch.empty(1, dtype=torch.int32, device=inp.device)
+    if inp.is_contiguous() and source.is_contiguous():
+        pre = _prod(inp.shape[:dim])
+        post = _prod(inp.shape[dim + 1 :])
+        N = index.numel()
+        out_n = inp.size(dim)
+        total = pre * post * N
+        index_major = post > 1 or dim == 0
+        with torch_device_fn.device(inp.device):
+            _index_reduce_contiguous_flat_kernel[
+                (
+                    lambda meta: (
+                        min(
+                            triton.cdiv(total, meta["BLOCK"]),
+                            _INDEX_REDUCE_MAX_GRID_X,
+                        ),
+                    )
+                )
+            ](
+                inp,
+                index,
+                source,
+                dummy,
+                dummy,
+                total,
+                pre,
+                post,
+                N,
+                out_n,
+                reduce_id,
+                False,
+                False,
+                False,
+                index_major,
+                True,
+                include_self,
+            )
+        return inp
+
+    inp_work = dim_compress(inp, dim)
+    source_work = dim_compress(source, dim)
+    M = source_work.numel() // index.numel()
+    N = index.numel()
+    out_n = inp_work.size(-1)
+    total = M * N
+    index_major = dim == 0
+    with torch_device_fn.device(inp.device):
+        _index_reduce_flat_kernel[
+            (
+                lambda meta: (
+                    min(
+                        triton.cdiv(total, meta["BLOCK"]),
+                        _INDEX_REDUCE_MAX_GRID_X,
+                    ),
+                )
+            )
+        ](
+            inp_work,
+            index,
+            source_work,
+            dummy,
+            dummy,
+            total,
+            M,
+            N,
+            out_n,
+            reduce_id,
+            False,
+            False,
+            False,
+            index_major,
+            True,
+            include_self,
+        )
+    return _restore_dim(inp_work, inp, dim)
 
 
 def _index_reduce_impl(
@@ -605,6 +804,17 @@ def _index_reduce_impl(
     if index.numel() == 0:
         return inp
 
+    dim = dim % inp.ndim
+    index = index.contiguous()
+    reduce_id = _reduce_id(reduce)
+
+    if (
+        inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and index.numel() <= _INDEX_REDUCE_UNIQUE_CHECK_MAX_ELEMS
+        and _index_distinct_gate(index, inp.size(dim))
+    ):
+        return _index_reduce_distinct(inp, dim, index, source, reduce_id, include_self)
+
     if inp.dtype in (torch.float16, torch.bfloat16):
         # gcu400: tl.atomic_max/min reject fp16/bf16 and tl.atomic_cas only
         # lowers for 32/64-bit elements, so 16-bit atomics cannot run.
@@ -621,9 +831,6 @@ def _index_reduce_impl(
         inp.copy_(res32.to(inp.dtype))
         return inp
 
-    dim = dim % inp.ndim
-    index = index.contiguous()
-    reduce_id = _reduce_id(reduce)
     use_fp32_workspace = (
         reduce == "mean"
         and inp.dtype == torch.bfloat16
@@ -707,6 +914,8 @@ def _index_reduce_impl(
                 not include_self,
                 use_cas,
                 index_major,
+                False,
+                include_self,
             )
 
         if reduce == "mean":
@@ -790,6 +999,8 @@ def _index_reduce_impl(
             not include_self,
             use_cas,
             index_major,
+            False,
+            include_self,
         )
 
     if reduce == "mean":
@@ -851,14 +1062,200 @@ def _index_reduce_out(
 
 
 def index_reduce(inp, dim, index, source, reduce, *, include_self=True):
-    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE")
-    return _index_reduce_functional(
-        index_reduce_, inp, dim, index, source, reduce, include_self=include_self
+    logger.debug("GEMS_ENFLAME INDEX_REDUCE")
+    return IndexReduceOpFunction.apply(inp, dim, index, source, reduce, include_self)
+
+
+class IndexReduceOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, source, reduce, include_self):
+        ctx.dim = dim
+        ctx.reduce = reduce
+        ctx.include_self = include_self
+        ctx.input_size = tuple(inp.shape)
+        out = _index_reduce_functional(
+            index_reduce_,
+            inp,
+            dim,
+            index,
+            source,
+            reduce,
+            include_self=include_self,
+        )
+        ctx.index = index
+        ctx.save_for_backward(inp, source, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        inp, source, out = ctx.saved_tensors
+        grad_inp, grad_source = index_reduce_backward(
+            grad_out,
+            out,
+            inp,
+            source,
+            ctx.dim,
+            ctx.index.to(torch.int64),
+            ctx.reduce,
+            ctx.include_self,
+        )
+        return grad_inp, None, None, grad_source, None, None
+
+
+def _axis_view(v, ndim, d):
+    shape = [1] * ndim
+    shape[d] = v.numel()
+    return v.view(shape)
+
+
+def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, include_self):
+    """Gradient of index_reduce for prod / mean / amax / amin."""
+    logger.debug("GEMS_ENFLAME INDEX_REDUCE_BACKWARD")
+    ndim = inp.ndim
+    d = dim % ndim
+    M = inp.size(d)
+    N = index.numel()
+    device = inp.device
+    index = index.to(torch.int64)
+
+    src_count = scatter_add(
+        torch.zeros(M, dtype=torch.float32, device=device),
+        0,
+        index,
+        ones_like(index).to(torch.float32),
     )
+    contrib = src_count + (1.0 if include_self else 0.0)
+    no_contrib = eq(contrib, zeros_like(contrib))
+    safe_contrib = where_self(no_contrib, ones_like(contrib), contrib)
+
+    at_index = index_select(grad_out, d, index)
+    out_at_index = index_select(out, d, index)
+
+    if reduce == "mean":
+        contrib_at_index = index_select(
+            _axis_view(safe_contrib, grad_out.ndim, d), d, index
+        )
+        grad_source = true_divide(at_index, contrib_at_index)
+        if include_self:
+            grad_inp = true_divide(grad_out, _axis_view(safe_contrib, grad_out.ndim, d))
+        else:
+            grad_inp = where_self(
+                _axis_view(no_contrib, grad_out.ndim, d),
+                grad_out,
+                zeros_like(grad_out),
+            )
+    elif reduce == "prod":
+        masked_source = where_self(
+            eq(source, zeros_like(source)), ones_like(source), source
+        ).to(torch.float32)
+        unit = torch.ones(M, dtype=torch.float32, device=device)
+        prod_masked_src = index_reduce(
+            _axis_view(unit, ndim, d).expand(inp.shape).contiguous(),
+            d,
+            index,
+            masked_source,
+            "prod",
+            include_self=False,
+        )
+        idx_shape = [1] * source.ndim
+        idx_shape[d] = N
+        idx_expanded = index.view(idx_shape).expand_as(source)
+        zero_src_count = scatter_add(
+            _axis_view(torch.zeros(M, dtype=torch.float32, device=device), ndim, d)
+            .expand(inp.shape)
+            .contiguous(),
+            d,
+            idx_expanded,
+            eq(source, zeros_like(source)).to(torch.float32),
+        )
+        self_zero = eq(inp, zeros_like(inp)).to(torch.float32)
+        if include_self:
+            zero_count = zero_src_count + self_zero
+            masked_self = where_self(eq(inp, zeros_like(inp)), ones_like(inp), inp).to(
+                torch.float32
+            )
+            total_masked = masked_self * prod_masked_src
+        else:
+            zero_count = zero_src_count
+            total_masked = prod_masked_src
+        zero_count_at_index = index_select(zero_count, d, index)
+        single_zero = eq(zero_count_at_index, ones_like(zero_count_at_index))
+        no_zero_at_index = eq(zero_count_at_index, zeros_like(zero_count_at_index))
+        total_masked_at_index = index_select(total_masked, d, index)
+
+        grad_source = where_self(
+            eq(source, zeros_like(source)),
+            where_self(
+                single_zero,
+                at_index * total_masked_at_index,
+                zeros_like(at_index),
+            ),
+            where_self(
+                no_zero_at_index,
+                at_index * true_divide(total_masked_at_index, source),
+                zeros_like(at_index),
+            ),
+        )
+        if include_self:
+            grad_inp = where_self(
+                eq(inp, zeros_like(inp)),
+                where_self(
+                    eq(zero_count, ones_like(zero_count)),
+                    grad_out * total_masked,
+                    zeros_like(grad_out),
+                ),
+                where_self(
+                    eq(zero_count, zeros_like(zero_count)),
+                    grad_out * true_divide(total_masked, inp),
+                    zeros_like(grad_out),
+                ),
+            )
+        else:
+            grad_inp = where_self(
+                _axis_view(no_contrib, grad_out.ndim, d),
+                grad_out,
+                zeros_like(grad_out),
+            )
+    else:  # amax / amin
+        tied_src = eq(source, out_at_index)
+        idx_shape = [1] * source.ndim
+        idx_shape[d] = N
+        idx_expanded = index.view(idx_shape).expand_as(source)
+        tied_src_count = scatter_add(
+            _axis_view(torch.zeros(M, dtype=torch.float32, device=device), ndim, d)
+            .expand(inp.shape)
+            .contiguous(),
+            d,
+            idx_expanded,
+            tied_src.to(torch.float32),
+        )
+        tie_count = tied_src_count + eq(inp, out).to(torch.float32)
+        tie_count_safe = where_self(
+            eq(tie_count, zeros_like(tie_count)),
+            ones_like(tie_count),
+            tie_count,
+        )
+        tie_count_at_index = index_select(tie_count_safe, d, index)
+        grad_source = true_divide(at_index, tie_count_at_index)
+        grad_source = where_self(tied_src, grad_source, zeros_like(grad_source))
+        if include_self:
+            grad_inp = where_self(
+                eq(inp, out),
+                true_divide(grad_out, tie_count_safe),
+                zeros_like(grad_out),
+            )
+        else:
+            grad_inp = where_self(
+                _axis_view(no_contrib, grad_out.ndim, d),
+                grad_out,
+                zeros_like(grad_out),
+            )
+
+    return grad_inp, grad_source
 
 
 def index_reduce_out(inp, dim, index, source, reduce, *, include_self=True, out=None):
-    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE_OUT")
+    logger.debug("GEMS_ENFLAME INDEX_REDUCE_OUT")
     return _index_reduce_out(
         index_reduce_,
         inp,
@@ -869,56 +1266,3 @@ def index_reduce_out(inp, dim, index, source, reduce, *, include_self=True, out=
         include_self=include_self,
         out=out,
     )
-
-
-# gcu400 native topsatenIndexReduce hard-CHECKs int32 index tensors and aborts
-# the process (rc=134) on the PyTorch-default int64 index (P21 family; see
-# compiler_problems/P21_torch_gcu_aten_runtime_defects). Route aten-dispatched
-# index_reduce* calls on this backend to the FlagGems kernels instead, the same
-# pattern as values_copy/sparse_resize_/_upsample_nearest_exact1d_backward in
-# this directory. index_reduce_/index_reduce have no direct native kernel (they
-# resolve through the composite fallback into the aborting .out kernel), while
-# index_reduce.out carries a direct torch_gcu PrivateUse1 kernel, so every
-# registration uses allow_override=True to replace whatever is registered.
-_INDEX_REDUCE_ATEN_FLAG = "_flag_gems_gcu400_index_reduce_aten_registered"
-_INDEX_REDUCE_ATEN_LIBRARY = None
-
-
-def _register_index_reduce_aten_impls():
-    global _INDEX_REDUCE_ATEN_LIBRARY
-    if getattr(torch, _INDEX_REDUCE_ATEN_FLAG, False):
-        return
-
-    from flag_gems.runtime import device as _device_info
-
-    dispatch_key = _device_info.dispatch_key
-    library = torch.library.Library("aten", "IMPL")
-    for op_name, kernel in (
-        ("index_reduce_", index_reduce_),
-        ("index_reduce", index_reduce),
-        ("index_reduce.out", index_reduce_out),
-    ):
-        try:
-            library.impl(op_name, kernel, dispatch_key, allow_override=True)
-        except TypeError:
-            try:
-                library.impl(op_name, kernel, dispatch_key)
-            except RuntimeError as error:
-                logger.warning(
-                    "index_reduce: aten registration %s@%s skipped: %s",
-                    op_name,
-                    dispatch_key,
-                    error,
-                )
-        except RuntimeError as error:
-            logger.warning(
-                "index_reduce: aten registration %s@%s skipped: %s",
-                op_name,
-                dispatch_key,
-                error,
-            )
-    _INDEX_REDUCE_ATEN_LIBRARY = library
-    setattr(torch, _INDEX_REDUCE_ATEN_FLAG, True)
-
-
-_register_index_reduce_aten_impls()

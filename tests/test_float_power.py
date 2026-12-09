@@ -19,6 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend" and not utils.fp64_is_supported,
+    reason="float_power requires an FP64 output on Ascend",
+)
+
 DTYPES = utils.FLOAT_DTYPES + [torch.int32]
 TENSOR_TENSOR_SHAPES = [
     ((), ()),
@@ -47,6 +52,13 @@ def _assert_result(result, reference):
     if flag_gems.vendor_name == "kunlunxin":
         assert result.dtype == torch.float32
         utils.gems_assert_close(result, reference, torch.float32, equal_nan=True)
+    elif flag_gems.vendor_name == "enflame":
+        # gcu400 has no fp64 datapath (torch_gcu stores a "float64" as fp32),
+        # so the values only carry fp32 precision; the dtype tag stays
+        # float64, hence the explicit .float() casts for the fp32 comparison.
+        utils.gems_assert_close(
+            result.float(), reference.float(), torch.float32, equal_nan=True
+        )
     else:
         assert result.dtype == torch.float64
         utils.gems_assert_close(

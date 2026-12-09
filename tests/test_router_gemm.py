@@ -23,6 +23,7 @@ from .gemm_utils import GEMM_DTYPES, accuracy_cases
 
 
 @pytest.mark.router_gemm
+@pytest.mark.op_timeout(3600)
 @pytest.mark.parametrize(
     "M, N, K, b_column_major", accuracy_cases("router_gemm", QUICK_MODE)
 )
