@@ -208,6 +208,54 @@ stock torch 只注册了 schema，kernel 由 FlagGems 提供（`conf/operators.y
 没有 native 可比。已改回带原因的拒绝模块，grid 和 inputs 保留，将来 torch 带上 kernel
 只需改 `native()`。
 
+### 归在"本机缺 kernel"里的 5 个，核过之后都不是缺 kernel
+
+`max_unpool3d_backward`、`wrapped_quantized_linear_prepacked`、`nested_tensor_size`、
+`nested_tensor_strides`、`nested_tensor_storage_offsets` 的 skip 文本读起来像后端问题，
+逐个核过 benchmark 之后没有一个是。
+
+**`max_unpool3d_backward` —— aten 没有 backward 重载（归第六类）**
+
+schema 全量扫描只有 `aten::max_unpool3d` 和 `aten::max_unpool3d.out`，没有
+`max_unpool3d_backward`。benchmark（`test_max_unpool3d.py:53`）是
+`op_name="max_unpool3d", is_backward=True`，计时单元是基类对前向输出做的
+`torch.autograd.grad`。和 `median_backward`、`margin_ranking_loss_backward` 同一族。
+前向 `max_unpool3d` 已发布。
+
+壳子报的 `aten::max_unpool3d() expected at most 5 argument(s) but received 6` 是假象：
+benchmark 的 `get_input_iter` 产出的是 `torch.nn.functional.max_unpool3d` 的参数
+（input, indices, kernel_size, stride, padding, output_size，6 个），而 aten 前向的签名是
+`(self, indices, output_size, stride, padding)`，5 个且顺序不同。壳子把 F 层参数直接喂给
+了 aten。
+
+**`wrapped_quantized_linear_prepacked` —— 参考实现是拼接的（归第六类）**
+
+`torch_op` 是 `torch_wrapped_quantized_linear_prepacked`
+（`test_wrapped_quantized_linear_prepacked.py:24`），手写的组合：unpack 权重、
+round/clamp 量化输入、matmul、乘 scale 加 bias、再 round/clamp。而且 `packed_weight` 是
+`flag_gems._wrapped_linear_prepack` 产出的，建输入就要 FlagGems。
+
+`aten::_wrapped_quantized_linear_prepacked` 存在，但它要的是 prepack 过的不透明 C++
+对象，壳子传了普通张量，于是报 `Expected temporary cpp type wrapper`。
+
+**nested_tensor 三个 —— 算子没问题，是匹配层描述不了输入**
+
+aten 算子都在（`aten::_nested_tensor_size` / `_strides` / `_storage_offsets`），本地
+CPU 上直接调也正常：
+
+    nt = torch.nested.nested_tensor([randn(3), randn(4), randn(2)])
+    torch.ops.aten._nested_tensor_size(nt)  ->  tensor([[3], [4], [2]])
+
+卡住的是 `benchmark/baseline.py::describe_call`，它对张量做 `list(value.shape)`，而
+nested tensor 的 `.shape` 和 `.stride()` 都抛
+`Internal error: NestedTensorImpl doesn't support sizes`。`baseline/_common.py::describe`
+同样。所以采集侧产不出 `config`，消费侧 `_capture_external_baseline` 也会抛——采到也查
+不到。benchmark 自己是靠重写 `record_shapes`（`test_nested_tensor_size.py:39`）绕开的。
+
+要收这三个，得给两边的 `describe` 各加一个 nested 分支（照 benchmark 的
+`record_shapes` 那样，用 `unbind()` 逐个描述）。那是纯增量分支，不影响非 nested 的记录，
+但改的是所有 1323 个算子共用的匹配代码，**没有动，等决定**。
+
 ### 计时闭包里带 clone/view，按 kernel 口径仍可采（1 个）
 
 `exponential_backward_` —— `test_exponential_.py` 里有入口，`aten::exponential_` 也存在
