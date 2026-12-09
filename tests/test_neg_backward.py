@@ -346,6 +346,9 @@ def test_saved_hooks_and_fresh_data(hooks):
 
 @pytest.mark.neg
 @pytest.mark.neg_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend", reason="Stream check uses CUDA launcher APIs"
+)
 def test_nondefault_stream():
     check_stream("neg_backward")
 
