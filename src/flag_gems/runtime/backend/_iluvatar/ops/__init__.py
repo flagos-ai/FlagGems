@@ -1,3 +1,3 @@
-from .binary_add import binary_add
+from .mm import mm_kernel, addmm_kernel
 
-__all__ = ["binary_add"]
+__all__ = ["mm_kernel", "addmm_kernel"]
