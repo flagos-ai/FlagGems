@@ -68,6 +68,11 @@ FULL_MATRIX_DTYPES = (
 # dtype list is gated on the actual device capability in accuracy_utils
 # (fp8e4nv pointers only lower to Triton kernels on sm89+).
 FP8_DTYPES = utils.FP8_DTYPES if not QUICK_MODE else []
+if (
+    flag_gems.vendor_name == "ascend"
+    and "910b" in flag_gems.runtime.torch_device_fn.get_device_name().lower()
+):
+    FP8_DTYPES = []
 
 
 def _make_input(shape, dtype, value_range):

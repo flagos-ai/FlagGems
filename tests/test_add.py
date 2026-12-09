@@ -367,6 +367,7 @@ def test_add_backward_empty(dtype):
 
 
 @pytest.mark.add_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_fused_kernel_count(dtype):
     """Identity self-grad plus the scaled other-grad use one Triton launch."""

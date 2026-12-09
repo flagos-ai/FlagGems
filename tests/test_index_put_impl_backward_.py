@@ -22,7 +22,12 @@ from . import accuracy_utils as utils
 
 def _reference(grad_output, indices, values, accumulate):
     """ATen formula of the ``_index_put_impl_`` backward (derivatives.yaml)."""
-    if utils.TO_CPU:
+    use_cpu = utils.TO_CPU or (
+        flag_gems.vendor_name == "ascend"
+        and not accumulate
+        and any(index is None for index in indices)
+    )
+    if use_cpu:
         grad_output = grad_output.cpu()
         indices = [i.cpu() if i is not None else None for i in indices]
         values = values.cpu()
