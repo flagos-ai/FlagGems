@@ -294,6 +294,9 @@ metax = [
 ]
 
 mthreads = [
+    # tvm_ffi imports ml_dtypes during test collection; 0.6 wheels require
+    # the NumPy 2 ABI, but the prepared MUSA image uses NumPy 1.26.
+    "ml_dtypes<0.6",
     "scikit-learn>=1.4,<2.0",
     # optest prepares the image-provided torchada before installing this extra.
     "xgboost==3.2.0; python_version < '3.12'",
