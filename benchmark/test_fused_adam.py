@@ -50,6 +50,7 @@ def fused_adam_input_fn(shape, dtype, device):
     yield param, grad, exp_avg, exp_avg_sq, max_exp_avg_sq, state_step
 
 
+@base.torch_reference
 def torch_op(param, grad, exp_avg, exp_avg_sq, max_exp_avg_sq, state_step):
     # Reference: compute manually using Adam formula
     lr = 0.001

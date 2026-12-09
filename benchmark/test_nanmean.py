@@ -6,6 +6,7 @@ import flag_gems
 from . import base, consts
 
 
+@base.torch_reference
 def _decomposed_nanmean(x, dim=None):
     """Baseline for enflame: nan-aware mean built from aten primitives.
 
@@ -23,6 +24,7 @@ def _decomposed_nanmean(x, dim=None):
     return total / valid
 
 
+@base.torch_reference
 def _decomposed_nanmean_out(x, dim=None, *, out=None):
     value = _decomposed_nanmean(x, dim)
     out.resize_(value.shape)

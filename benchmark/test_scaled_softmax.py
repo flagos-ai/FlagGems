@@ -46,10 +46,12 @@ except RuntimeError:
     TE_SCALED_SOFTMAX_BACKWARD = None
 
 
+@base.torch_reference
 def _torch_scaled_softmax_forward(S, scale_factor):
     return torch.softmax(S * scale_factor, dim=-1)
 
 
+@base.torch_reference
 def _torch_scaled_softmax_backward(P, dP, scale_factor):
     return (dP - (dP * P).sum(dim=-1, keepdim=True)) * P * scale_factor
 

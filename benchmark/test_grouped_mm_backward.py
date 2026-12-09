@@ -78,6 +78,7 @@ def test_grouped_mm_backward(monkeypatch):
     bench.run()
 
 
+@base.torch_reference
 def _aten_grouped_mm_backward(grad, mat1, mat2, offs):
     """ATen row-major fast paths of the _grouped_mm backward helpers."""
     grad_mat1 = torch.ops.aten._grouped_mm(grad, mat2.transpose(-2, -1), offs)

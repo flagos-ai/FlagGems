@@ -84,6 +84,7 @@ def test_flash_mla(monkeypatch):
         attn_weight = torch.softmax(attn_weight, dim=-1, dtype=torch.float32)
         return attn_weight @ value, lse
 
+    @base.torch_reference
     def ref_mla(
         q,
         block_table,

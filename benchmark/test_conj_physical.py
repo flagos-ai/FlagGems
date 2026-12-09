@@ -132,6 +132,7 @@ def conj_physical_backward__build_inputs_fn(plan, dtype, device):
     return grad_output, inp
 
 
+@base.torch_reference
 def conj_physical_backward__torch_op(grad_output, inp):
     inp = inp.detach().requires_grad_(True)
     (ref_in_grad,) = torch.autograd.grad(torch.conj_physical(inp), inp, grad_output)

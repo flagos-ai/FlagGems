@@ -24,6 +24,7 @@ from . import base, consts
 def test__saturate_weight_to_fp16():
     # Note: PyTorch's _saturate_weight_to_fp16 has a broken CPU implementation
     # that crashes, so we benchmark against torch.clamp as the reference
+    @base.torch_reference
     def reference_op(x):
         return torch.clamp(x, -65504.0, 65504.0)
 

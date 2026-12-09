@@ -30,6 +30,7 @@ def test_add_rms_norm():
         yield (inp1, inp2, (N,), weight)
 
     # Use a custom wrapper for torch implementation
+    @base.torch_reference
     def torch_add_rms_norm(x1, x2, normalized_shape, weight, eps=1e-5):
         x = x1 + x2
         variance = x.pow(2).mean(-1, keepdim=True)

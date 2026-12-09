@@ -91,7 +91,7 @@ class MHCPostBenchmark(base.Benchmark):
 def test_mhc_post():
     bench = MHCPostBenchmark(
         op_name="mhc_post",
-        torch_op=mhc_post_ref,
+        torch_op=base.torch_reference(mhc_post_ref),
         gems_op=mhc_post,
         dtypes=[torch.bfloat16],
     )
@@ -164,7 +164,7 @@ class MHCPreBenchmark(base.Benchmark):
 def test_mhc_pre():
     bench = MHCPreBenchmark(
         op_name="mhc_pre",
-        torch_op=mhc_pre_ref,
+        torch_op=base.torch_reference(mhc_pre_ref),
         gems_op=mhc_pre,
         dtypes=[torch.bfloat16],
     )
@@ -213,7 +213,7 @@ class MHCSplitSinkhornBenchmark(base.Benchmark):
 def test_hc_split_sinkhorn_forward():
     bench = MHCSplitSinkhornBenchmark(
         op_name="hc_split_sinkhorn_forward",
-        torch_op=mhc_split_sinkhorn_torch_ref,
+        torch_op=base.torch_reference(mhc_split_sinkhorn_torch_ref),
         dtypes=[torch.float32],
     )
     bench.set_gems(hc_split_sinkhorn)
@@ -258,7 +258,7 @@ class MHCBwdBenchmark(base.Benchmark):
 def test_mhc_bwd():
     bench = MHCBwdBenchmark(
         op_name="mhc_bwd",
-        torch_op=mhc_bwd_ref,
+        torch_op=base.torch_reference(mhc_bwd_ref),
         gems_op=mhc_bwd,
         dtypes=[torch.float32],
     )
@@ -322,7 +322,7 @@ def _hc_head_fused_kernel_ref(
 )
 def test_hc_head_fused_kernel():
     if flag_gems.vendor_name == "kunlunxin":
-        torch_op = hc_head_fused_kernel_ref
+        torch_op = base.torch_reference(hc_head_fused_kernel_ref)
     else:
         torch_op = _hc_head_fused_kernel_ref
     bench = HCHeadFusedBenchmark(

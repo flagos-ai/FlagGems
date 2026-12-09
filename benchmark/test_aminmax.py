@@ -106,6 +106,7 @@ def test__aminmax_out():
     bench.run()
 
 
+@base.torch_reference
 def aminmax_backward_reference(inp, dim=None, keepdim=False):
     return torch.amin(inp, dim=dim, keepdim=keepdim) + torch.amax(
         inp, dim=dim, keepdim=keepdim

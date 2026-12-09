@@ -286,6 +286,7 @@ class FP8PagedMQACompareBenchmark(base.Benchmark):
         )
 
     @staticmethod
+    @base.torch_reference
     def _torch_wrapper(
         q_fp8,
         kv_cache_fp8_deepgemm,

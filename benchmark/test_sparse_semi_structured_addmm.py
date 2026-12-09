@@ -14,6 +14,7 @@ SPARSE_SEMI_STRUCTURED_ADDMM_SHAPES = [
 ]
 
 
+@base.torch_reference
 def _sparse_semi_structured_addmm_ref(
     input_tensor: torch.Tensor,
     mat1: torch.Tensor,

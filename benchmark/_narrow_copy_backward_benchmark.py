@@ -42,7 +42,9 @@ class BackwardBenchmark(base.Benchmark):
         for shape in self.shapes:
             case = make_case(self.task_id, dtype, tuple(shape), benchmark=True)
             self.current_case = case
-            self.torch_op = lambda *args, **kw: case.call(False, *args, **kw)
+            self.torch_op = base.torch_reference(
+                lambda *args, **kw: case.call(False, *args, **kw)
+            )
             self.gems_op = lambda *args, **kw: case.call(True, *args, **kw)
             yield (*case.args, case.kwargs)
 

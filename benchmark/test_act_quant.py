@@ -44,6 +44,7 @@ def is_support_fp8e4nv():
     return major * 10 + minor >= 89
 
 
+@base.torch_reference
 def torch_act_quant(
     x: torch.Tensor, block_size: int = 128, scale_fmt: Optional[str] = None
 ) -> Tuple[torch.Tensor, torch.Tensor]:

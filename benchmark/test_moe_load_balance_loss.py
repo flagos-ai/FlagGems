@@ -20,6 +20,7 @@ import flag_gems
 from . import base, consts
 
 
+@base.torch_reference
 def _torch_reference(gate_logits, top_k, attention_mask):
     """Same-device eager PyTorch performance baseline."""
     num_tokens, num_experts = gate_logits.shape

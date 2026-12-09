@@ -34,12 +34,14 @@ def _small_ops_matrix_exp(A):
     return out.reshape(batch_shape + (n, n) if batch_shape else (n, n))
 
 
+@base.torch_reference(enabled=flag_gems.device == "npu")
 def _torch_matrix_exp(A):
     if A.device.type == "npu":
         return _small_ops_matrix_exp(A)
     return torch.linalg.matrix_exp(A)
 
 
+@base.torch_reference
 def _torch_matrix_exp_out(A, *, out):
     out.copy_(_torch_matrix_exp(A))
     return out

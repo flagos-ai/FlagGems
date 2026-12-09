@@ -28,6 +28,7 @@ from . import base, consts
 def test_fused_rms_norm():
     """Benchmark for _fused_rms_norm which returns (output, inv_rms)."""
 
+    @base.torch_reference
     def _torch_fused_rms_norm(x, normalized_shape, weight=None, eps=1e-5):
         """Reference implementation for comparison."""
         upcast_x = x.to(torch.float32)

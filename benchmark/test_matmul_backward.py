@@ -28,6 +28,7 @@ MATMUL_BACKWARD_SHAPES = [
 ]
 
 
+@base.torch_reference
 def matmul_backward_baseline(grad, self, other, mask):
     """PyTorch baseline using component operations.
 

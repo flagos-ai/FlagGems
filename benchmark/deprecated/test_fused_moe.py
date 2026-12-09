@@ -75,6 +75,7 @@ def _dispatch_fused_moe_compute_type(dtype):
     raise ValueError(f"Unsupported dispatch_fused_moe_kernel dtype: {dtype}")
 
 
+@base.torch_reference
 def _torch_dispatch_fused_moe_kernel_wrapper(
     A,
     B,
@@ -282,6 +283,7 @@ def _unfused_moe_experts_device_baseline(hidden_states, w1, w2, topk_weights, to
     return out
 
 
+@base.torch_reference(enabled=IS_KUNLUNXIN)
 def _vllm_fused_moe_wrapper(hidden_states, w1, w2, topk_weights, topk_ids):
     """Wrapper to call vllm fused_experts_impl."""
     if IS_KUNLUNXIN:

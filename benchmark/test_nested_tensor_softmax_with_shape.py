@@ -27,6 +27,7 @@ NESTED_SOFTMAX_SHAPES = [
 ]
 
 
+@base.torch_reference
 def _torch_ref(self_nt, query_nt):
     """Reference masked softmax implemented with native torch ops."""
     attn = self_nt.to_padded_tensor(0.0)

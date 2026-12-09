@@ -39,6 +39,7 @@ def rwkv_ka_fusion_input_fn(shape, dtype, device):
     yield k, kk, a, ka, H, N
 
 
+@base.torch_reference
 def torch_rwkv_ka(k, kk, a, ka, H, N):
     T, C = k.shape
     assert C == H * N and kk.shape == (C,) and a.shape == (T, C) and ka.shape == (C,)

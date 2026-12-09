@@ -25,6 +25,7 @@ from .. import base, consts, utils
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_silu_and_mul():
+    @base.torch_reference
     def torch_op(x, y):
         return torch.mul(torch.nn.functional.silu(x), y)
 
@@ -47,6 +48,7 @@ def test_silu_and_mul_out():
         out = torch.empty_like(x)
         return flag_gems.silu_and_mul_out(x, y, out)
 
+    @base.torch_reference
     def torch_op(x, y):
         out = torch.empty_like(x)
         return torch.mul(torch.nn.functional.silu(x), y, out=out)

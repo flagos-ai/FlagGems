@@ -22,6 +22,7 @@ import flag_gems
 from . import base
 
 
+@base.torch_reference
 def _torch_reference(
     weights, scales_zeros, bias, block_size, in_features, out_features
 ):

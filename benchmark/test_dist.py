@@ -10,6 +10,7 @@ from . import base, consts, utils
 P_LIST = (float("-inf"), float("inf"), 0.0, 1.0, 2.0, 6.6)
 
 
+@base.torch_reference(when=lambda x, y, p=2.0: p not in (0.0, 1.0, 2.0))
 def composed_dist(x, y, p=2.0):
     # torch_npu's native dist only supports p in {0, 1, 2}; compose the other
     # norms from basic torch ops (same approach as benchmark pairwise_distance).

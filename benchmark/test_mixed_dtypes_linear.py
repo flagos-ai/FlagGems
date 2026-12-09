@@ -69,6 +69,7 @@ def mixed_dtypes_linear_input_fn(shape, dtype, device):
     yield inp, weight, scale, {"bias": bias, "activation": activation}
 
 
+@base.torch_reference
 def mixed_dtypes_linear_torch(inp, weight, scale, *, bias=None, activation=None):
     """Torch baseline: dequantize uint8 weights and compute matmul.
 

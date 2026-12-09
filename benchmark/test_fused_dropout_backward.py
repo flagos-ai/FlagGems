@@ -28,6 +28,7 @@ def fused_dropout_backward_input_fn(shape, dtype, device):
     yield grad, mask, 0.5
 
 
+@base.torch_reference
 def _fused_dropout_backward_ref(grad, mask, p):
     """Eager formula with the same signature as the FlagGems entry.
 

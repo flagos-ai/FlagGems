@@ -29,6 +29,7 @@ CASES = [
 ]
 
 
+@base.torch_reference
 def torch_op(input, residual, normalized_shape, weight, bias, eps):
     return torch.layer_norm(input, normalized_shape, weight, bias, eps) + residual
 

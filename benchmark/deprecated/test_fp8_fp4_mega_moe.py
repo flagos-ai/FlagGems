@@ -145,6 +145,7 @@ def _vllm_wrapper(
     )
 
 
+@base.torch_reference
 def _torch_ref_wrapper(
     x_fp8,
     x_scale,

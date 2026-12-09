@@ -103,6 +103,7 @@ def _quantize_to_mxfp4(x):
     return packed, scales
 
 
+@base.torch_reference
 def _reference_op(
     positions,
     q,

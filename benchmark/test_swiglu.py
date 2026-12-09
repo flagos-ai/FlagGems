@@ -109,6 +109,7 @@ def npu_swiglu_golden(input_tensor: torch.Tensor) -> torch.Tensor:
     return torch_npu.npu_swiglu(input_tensor, dim=-1)
 
 
+@base.torch_reference
 def enflame_swiglu_golden(input_tensor: torch.Tensor, quantizer=None) -> torch.Tensor:
     """Eager torch SwiGLU: silu on the gate half times the shift half."""
     gate, shift = input_tensor.chunk(2, dim=-1)

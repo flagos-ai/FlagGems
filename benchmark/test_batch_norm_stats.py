@@ -36,6 +36,7 @@ class NormStatsBenchmark(base.GenericBenchmarkExcluse1D):
         ]
 
 
+@base.torch_reference
 def _substituted_batch_norm_stats(inp, eps):
     """Substituted (non-contract) torch baseline for vendors without an aten kernel.
 

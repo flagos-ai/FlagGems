@@ -28,6 +28,7 @@ class EmbeddingSpmdmGradBenchmark(base.GenericBenchmark):
         return []
 
 
+@base.torch_reference
 def _torch_backward(grad_output, table, indices, weights):
     """Compose the reference backward from PyTorch primitive ops.
 

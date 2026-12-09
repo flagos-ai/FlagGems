@@ -69,3 +69,82 @@ def test_timer_must_actually_invoke_reference(config, monkeypatch):
     monkeypatch.setattr(bench, "get_latency", lambda *args, **kwargs: 1.0)
     with pytest.raises(pytest.fail.Exception, match="did not invoke"):
         bench._measure_input((2,))
+
+
+def test_torch_reference_skips_native_ratio(config, monkeypatch):
+    calls = []
+    reference = base.torch_reference(lambda value: calls.append(value))
+    bench = base.Benchmark(
+        "example", torch_op=reference, gems_op=lambda value: calls.append(value)
+    )
+    bench.to_bench_metrics = ["latency_base", "latency", "speedup"]
+
+    def timer(op, *args, **kwargs):
+        op(*args, **kwargs)
+        return 2.0
+
+    monkeypatch.setattr(bench, "get_latency", timer)
+    metric = bench._measure_input((2,))
+
+    assert calls == [2]
+    assert metric.latency_base is None
+    assert metric.speedup is None
+    assert bench.native_baseline_skip_reason
+
+
+def test_torch_reference_keeps_candidate_and_external_ratio(monkeypatch):
+    config = conftest.BenchConfig()
+    config.base_data = {}
+    monkeypatch.setattr(base, "Config", config)
+    monkeypatch.setattr(base, "vendor_name", "nvidia")
+    monkeypatch.setattr(
+        base,
+        "lookup_base_record_ex",
+        lambda *args: ({"latency_ms": 12.0, "bottle_neck_unit": "mem"}, None),
+    )
+    monkeypatch.setattr(base, "lookup_scaling_factor", lambda *args: 2.0)
+    calls = []
+    reference = base.torch_reference(forbidden)
+    bench = base.Benchmark(
+        "example", torch_op=reference, gems_op=lambda value: calls.append(value)
+    )
+    bench.to_bench_metrics = ["latency_base", "latency", "speedup"]
+
+    def timer(op, *args, **kwargs):
+        op(*args, **kwargs)
+        return 2.0
+
+    monkeypatch.setattr(bench, "get_latency", timer)
+    metric = bench._measure_input((3,))
+    assert calls == [3]
+    assert metric.latency == 2.0
+    assert metric.latency_base is None
+    assert metric.speedup is None
+    assert metric.compared_speedup == 3.0
+
+
+def test_conditional_reference_does_not_disable_later_native_case(monkeypatch):
+    monkeypatch.setattr(base, "Config", conftest.BenchConfig())
+    calls = []
+
+    @base.torch_reference(when=lambda value: value < 0)
+    def reference(value):
+        calls.append(("baseline", value))
+
+    bench = base.Benchmark(
+        "example",
+        torch_op=reference,
+        gems_op=lambda value: calls.append(("candidate", value)),
+    )
+    bench.to_bench_metrics = ["latency_base", "latency", "speedup"]
+
+    def timer(op, *args, **kwargs):
+        op(*args, **kwargs)
+        return 2.0
+
+    monkeypatch.setattr(bench, "get_latency", timer)
+    ref_metric = bench._measure_input((-1,))
+    native_metric = bench._measure_input((1,))
+    assert ref_metric.speedup is None
+    assert native_metric.speedup == 1.0
+    assert calls == [("candidate", -1), ("baseline", 1), ("candidate", 1)]

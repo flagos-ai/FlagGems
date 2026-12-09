@@ -195,6 +195,7 @@ def max_pool2d_backward_input_fn(shape, dtype, device):
         yield grad_output, inp, indices, params
 
 
+@base.torch_reference
 def torch_max_pool2d_backward_wrapper(grad_output, input, indices, **kwargs):
     # For torch baseline, we use torch forward to get compatible indices
     output, _ = torch.nn.functional.max_pool2d_with_indices(input, **kwargs)
@@ -244,6 +245,7 @@ def max_pool2d_with_indices_backward_input_fn(shape, dtype, device):
         )
 
 
+@base.torch_reference
 def torch_max_pool2d_with_indices_backward_wrapper(
     grad_output, input, kernel_size, stride, padding, dilation, ceil_mode, indices
 ):

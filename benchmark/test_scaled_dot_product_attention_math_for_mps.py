@@ -49,6 +49,7 @@ def test_scaled_dot_product_attention_math_for_mps(is_causal):
         value = torch.randn(shape, device=device, dtype=dtype)
         yield (query, key, value, None, 0.0, is_causal, None)
 
+    @base.torch_reference
     def torch_ref(
         query,
         key,

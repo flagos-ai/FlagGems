@@ -30,6 +30,7 @@ def test_silu_and_mul_with_clamp():
     def gems_op(x, y):
         return flag_gems.silu_and_mul_with_clamp(x, y, limit)
 
+    @base.torch_reference
     def torch_op(x, y):
         gate = torch.clamp(x, max=limit)
         up = torch.clamp(y, min=-limit, max=limit)
@@ -56,6 +57,7 @@ def test_silu_and_mul_with_clamp_out():
         out = torch.empty_like(x)
         return flag_gems.silu_and_mul_with_clamp_out(x, y, out, limit)
 
+    @base.torch_reference
     def torch_op(x, y):
         gate = torch.clamp(x, max=limit)
         up = torch.clamp(y, min=-limit, max=limit)

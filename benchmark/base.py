@@ -34,6 +34,8 @@ from flag_gems.testing.reference import (
 from flag_gems.utils import shape_utils
 
 from . import consts
+from .baseline_policy import TORCH_REFERENCE_REASON, is_torch_reference
+from .baseline_policy import torch_reference as torch_reference  # noqa: F401
 from .conftest import Config, emit_record_logger, update_case_list, update_result
 from .consts import (
     MAX_BACKWARD_ELEMENTS,
@@ -169,6 +171,7 @@ class Benchmark:
         self._input_iter = None
         # Baseline sub-entry for operators that merge several precisions.
         self.base_variant = None
+        self.external_baseline_only = False
         # Precision used when picking the hardware scaling factor for the
         # "vs Base" column. None means "same as the benchmarked io dtype";
         # ops whose kernels compute in another precision set this to that
@@ -362,6 +365,12 @@ class Benchmark:
 
     def set_gems(self, gems_op):
         self.gems_op = gems_op
+
+    @property
+    def native_baseline_skip_reason(self):
+        if self.external_baseline_only or is_torch_reference(self.torch_op):
+            return TORCH_REFERENCE_REASON
+        return Config.native_baseline_skip_reason
 
     def get_latency(self, op, *args, **kwargs):
         fn, xs = self._benchmark_callable(op, *args, **kwargs)
@@ -570,13 +579,13 @@ class Benchmark:
             mode=Config.mode.value,
             result=metrics,
         )
-        if Config.native_baseline_skip_reason:
-            result.native_baseline_skip_reason = Config.native_baseline_skip_reason
+        if self.native_baseline_skip_reason:
+            result.native_baseline_skip_reason = self.native_baseline_skip_reason
         print(result)
         result_dict = asdict(result)
-        if Config.native_baseline_skip_reason:
+        if self.native_baseline_skip_reason:
             result_dict["native_baseline_skip_reason"] = (
-                Config.native_baseline_skip_reason
+                self.native_baseline_skip_reason
             )
         update_result(
             self.op_name,
@@ -1020,6 +1029,107 @@ class Benchmark:
                 break
         return executed
 
+    def _compare_baseline(self, metric, dtype):
+        """Fill the external comparison without timing a Torch reference."""
+        # Baseline priority (user rule, 2026-11-24): when the
+        # vendor's own package ships this interface, the on-machine
+        # vendor measurement IS the baseline -- no scaling factor,
+        # no NV row. Only when the vendor lacks the interface
+        # (or we are the reference chip ourselves) do we fall back
+        # to the collected NV baseline and its scaling factor.
+        # ``torch_op is None`` means "no vendor-native op here".
+        # FGV_BASELINE_SOURCE=nvidia forces the H100 ruler even on a
+        # vendor card: the vendor kernel may be runnable, but the number
+        # we want is the one measured against the H100 baseline / factor.
+        _force_nv_ruler = os.environ.get("FGV_BASELINE_SOURCE", "").strip().lower() in (
+            "nvidia",
+            "nv",
+            "h100",
+        )
+        _vendor_baseline = (
+            not _force_nv_ruler
+            and metric.latency_base is not None
+            and metric.latency
+            and vendor_name != "nvidia"
+        )
+        if _vendor_baseline:
+            speedup = metric.latency_base / metric.latency
+            metric.compared_speedup = speedup
+            print(
+                f"[vs Base] {self.op_name} "
+                f"shape={metric.shape_detail} "
+                f"base={metric.latency_base:.6f}ms "
+                f"gems={metric.latency:.6f}ms "
+                f"factor=1.0 vs_base={speedup:.3f} "
+                f"source=vendor-native"
+            )
+        if not _vendor_baseline and Config.base_data is not None and metric.latency:
+            base_rec, miss_reason = lookup_base_record_ex(
+                Config.base_data,
+                self.op_name,
+                dtype,
+                metric.shape_detail,
+                self.base_variant,
+            )
+            base_ms = base_rec.get("latency_ms") if base_rec else None
+            if base_ms is not None:
+                # Both baseline (latency_ms) and metric.latency are in
+                # ms, so the raw ratio is dimensionless. Divide by this
+                # chip's scaling factor for the baseline's bottleneck
+                # resource (bandwidth for mem, compute peak for tensor
+                # points, using the precision the kernels actually run
+                # in when the op overrides scaling_dtype) to normalize
+                # away the hardware peak gap; missing factor -> raw
+                # ratio.
+                speedup = base_ms / metric.latency
+                factor = lookup_scaling_factor(
+                    Config.base_data,
+                    vendor_name,
+                    base_rec.get("bottle_neck_unit"),
+                    self.scaling_dtype or dtype,
+                )
+                if factor:
+                    speedup /= factor
+                metric.compared_speedup = speedup
+                print(
+                    f"[vs Base] {self.op_name} shape={metric.shape_detail} "
+                    f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
+                    f"factor={factor} vs_base={speedup:.3f} "
+                    f"source=nv-baseline"
+                )
+            else:
+                # No baseline match: record and print the precise
+                # reason (op / shape / dtype missing) so it can be
+                # aggregated later.
+                metric.base_miss_reason = miss_reason
+                print(f"[vs Base][MISS] {miss_reason}")
+                # A baseline row explicitly marked unsupported is not
+                # a missing baseline: the shape was measured on the
+                # reference chip and deliberately excluded from
+                # like-for-like comparison (e.g. the NV native skips
+                # RoPE for padded rows, so it is not the same
+                # operator). Skip scoring this shape instead of
+                # failing the whole benchmark file -- same policy as
+                # tools/run_tests.py, which reports such rows as
+                # 'unsupported'.
+                if miss_reason.startswith(_UNSUPPORTED_ROW_PREFIX):
+                    print(f"[vs Base][SKIP] {miss_reason}")
+                    metric.unsupported_reason = miss_reason
+                    return metric
+                # Method A hard error: when there is no on-machine
+                # reference (torch_op is None, i.e. the vendor has no
+                # native implementation) AND the NV baseline has no
+                # matching record, there is no usable baseline at all
+                # -> fail this case instead of silently yielding a
+                # speedup/compared_speedup that are both None.
+                if self.torch_op is None:
+                    raise RuntimeError(
+                        f"no baseline available for '{self.op_name}'"
+                        f" (dtype={dtype}): vendor-native missing and"
+                        f" NV baseline unmatched ({miss_reason})"
+                    )
+        return metric
+
     def _measure_input(self, input, case_id=None, dtype=None):
         metric = BenchmarkMetrics(case_id=case_id)
         # Attach profiling time-share metadata when --model-profile was
@@ -1037,6 +1147,7 @@ class Benchmark:
             if (
                 "latency_base" in self.to_bench_metrics
                 and not Config.skip_native
+                and not is_torch_reference(self.torch_op, *args, **kwargs)
                 and self.torch_op is not None
             ):
                 # A failing native baseline must not discard the candidate
@@ -1057,6 +1168,8 @@ class Benchmark:
                         f"\033[33mBASELINE FAILED\033[0m: Operator={self.op_name} "
                         f"dtype={dtype} err=<<<{e}>>>"
                     )
+            if is_torch_reference(self.torch_op, *args, **kwargs):
+                self.external_baseline_only = True
             if "latency" in self.to_bench_metrics:
                 op, dispatch, overridden = self._candidate_call()
                 registry = Config.override_registry
@@ -1086,105 +1199,9 @@ class Benchmark:
                         metric.latency + self.EPS
                     )
 
-            # Baseline priority (user rule, 2026-11-24): when the
-            # vendor's own package ships this interface, the on-machine
-            # vendor measurement IS the baseline -- no scaling factor,
-            # no NV row. Only when the vendor lacks the interface
-            # (or we are the reference chip ourselves) do we fall back
-            # to the collected NV baseline and its scaling factor.
-            # ``torch_op is None`` means "no vendor-native op here".
-            # FGV_BASELINE_SOURCE=nvidia forces the H100 ruler even on a
-            # vendor card: the vendor kernel may be runnable, but the number
-            # we want is the one measured against the H100 baseline / factor.
-            _force_nv_ruler = os.environ.get(
-                "FGV_BASELINE_SOURCE", ""
-            ).strip().lower() in (
-                "nvidia",
-                "nv",
-                "h100",
-            )
-            _vendor_baseline = (
-                not _force_nv_ruler
-                and metric.latency_base is not None
-                and metric.latency
-                and vendor_name != "nvidia"
-            )
-            if _vendor_baseline:
-                speedup = metric.latency_base / metric.latency
-                metric.compared_speedup = speedup
-                print(
-                    f"[vs Base] {self.op_name} "
-                    f"shape={metric.shape_detail} "
-                    f"base={metric.latency_base:.6f}ms "
-                    f"gems={metric.latency:.6f}ms "
-                    f"factor=1.0 vs_base={speedup:.3f} "
-                    f"source=vendor-native"
-                )
-            if not _vendor_baseline and Config.base_data is not None and metric.latency:
-                base_rec, miss_reason = lookup_base_record_ex(
-                    Config.base_data,
-                    self.op_name,
-                    dtype,
-                    metric.shape_detail,
-                    self.base_variant,
-                )
-                base_ms = base_rec.get("latency_ms") if base_rec else None
-                if base_ms is not None:
-                    # Both baseline (latency_ms) and metric.latency are in
-                    # ms, so the raw ratio is dimensionless. Divide by this
-                    # chip's scaling factor for the baseline's bottleneck
-                    # resource (bandwidth for mem, compute peak for tensor
-                    # points, using the precision the kernels actually run
-                    # in when the op overrides scaling_dtype) to normalize
-                    # away the hardware peak gap; missing factor -> raw
-                    # ratio.
-                    speedup = base_ms / metric.latency
-                    factor = lookup_scaling_factor(
-                        Config.base_data,
-                        vendor_name,
-                        base_rec.get("bottle_neck_unit"),
-                        self.scaling_dtype or dtype,
-                    )
-                    if factor:
-                        speedup /= factor
-                    metric.compared_speedup = speedup
-                    print(
-                        f"[vs Base] {self.op_name} shape={metric.shape_detail} "
-                        f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
-                        f"factor={factor} vs_base={speedup:.3f} "
-                        f"source=nv-baseline"
-                    )
-                else:
-                    # No baseline match: record and print the precise
-                    # reason (op / shape / dtype missing) so it can be
-                    # aggregated later.
-                    metric.base_miss_reason = miss_reason
-                    print(f"[vs Base][MISS] {miss_reason}")
-                    # A baseline row explicitly marked unsupported is not
-                    # a missing baseline: the shape was measured on the
-                    # reference chip and deliberately excluded from
-                    # like-for-like comparison (e.g. the NV native skips
-                    # RoPE for padded rows, so it is not the same
-                    # operator). Skip scoring this shape instead of
-                    # failing the whole benchmark file -- same policy as
-                    # tools/run_tests.py, which reports such rows as
-                    # 'unsupported'.
-                    if miss_reason.startswith(_UNSUPPORTED_ROW_PREFIX):
-                        print(f"[vs Base][SKIP] {miss_reason}")
-                        metric.unsupported_reason = miss_reason
-                        return metric
-                    # Method A hard error: when there is no on-machine
-                    # reference (torch_op is None, i.e. the vendor has no
-                    # native implementation) AND the NV baseline has no
-                    # matching record, there is no usable baseline at all
-                    # -> fail this case instead of silently yielding a
-                    # speedup/compared_speedup that are both None.
-                    if self.torch_op is None:
-                        raise RuntimeError(
-                            f"no baseline available for '{self.op_name}'"
-                            f" (dtype={dtype}): vendor-native missing and"
-                            f" NV baseline unmatched ({miss_reason})"
-                        )
+            self._compare_baseline(metric, dtype)
+            if metric.unsupported_reason:
+                return metric
 
             if "gbps" in self.to_bench_metrics:
                 if metric.latency_base is not None:

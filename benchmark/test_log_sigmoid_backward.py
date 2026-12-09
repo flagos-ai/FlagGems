@@ -28,6 +28,7 @@ _SHAPE_REPLACEMENTS = {
 _MIN_PERFORMANCE_ELEMENTS = 1024 * 1024
 
 
+@base.torch_reference(enabled=not _HAS_NATIVE_ASCEND_KERNEL)
 def torch_log_sigmoid_backward(grad_output, inp, buffer):
     if _HAS_NATIVE_ASCEND_KERNEL:
         return torch.ops.aten.log_sigmoid_backward(grad_output, inp, buffer)
@@ -37,6 +38,7 @@ def torch_log_sigmoid_backward(grad_output, inp, buffer):
     return grad_output * torch.sigmoid(-inp)
 
 
+@base.torch_reference(enabled=not _HAS_NATIVE_ASCEND_KERNEL)
 def torch_log_sigmoid_backward_out(grad_output, inp, buffer, *, grad_input):
     if _HAS_NATIVE_ASCEND_KERNEL:
         return torch.ops.aten.log_sigmoid_backward.grad_input(

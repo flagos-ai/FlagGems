@@ -72,6 +72,7 @@ class SparseSemiStructuredLinearBenchmark(base.Benchmark):
         return 2 * M * N * K // 2
 
 
+@base.torch_reference
 def _torch_ref(input, weight, meta):
     """Reference: dense matmul with the 2:4 meta applied to the weight."""
     K4 = weight.shape[1] // 4
@@ -90,6 +91,7 @@ def _torch_ref(input, weight, meta):
     return torch.matmul(input, masked.t())
 
 
+@base.torch_reference
 def _torch_ref_with_bias(input, weight, meta, bias):
     return _torch_ref(input, weight, meta) + bias
 

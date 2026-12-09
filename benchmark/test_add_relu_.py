@@ -10,7 +10,7 @@ from . import base, consts
 def test_add_relu_():
     bench = base.BinaryPointwiseBenchmark(
         op_name="add_relu_",
-        torch_op=lambda a, b: a.copy_(torch.relu(a + b)),
+        torch_op=base.torch_reference(lambda a, b: a.copy_(torch.relu(a + b))),
         dtypes=consts.FLOAT_DTYPES,
         is_inplace=True,
         gems_op=flag_gems._add_relu_,

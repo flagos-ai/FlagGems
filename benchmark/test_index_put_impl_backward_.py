@@ -20,6 +20,7 @@ import flag_gems
 from . import base, consts
 
 
+@base.torch_reference
 def _aten_index_put_impl_backward(grad_output, self, indices, values, accumulate=False):
     """ATen formula of the ``_index_put_impl_`` backward (derivatives.yaml)."""
     if accumulate:

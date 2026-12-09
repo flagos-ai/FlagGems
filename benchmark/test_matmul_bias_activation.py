@@ -39,6 +39,7 @@ def matmul_bias_activation_input_fn(b, m, n, k, cur_dtype, device, b_column_majo
 
 @pytest.mark.matmul_bias_activation
 def test_matmul_bias_activation():
+    @base.torch_reference
     def mma_torch_op(input, weight, bias):
         return torch.relu(torch.mm(input, weight) + bias)
 

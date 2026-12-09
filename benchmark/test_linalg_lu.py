@@ -168,6 +168,7 @@ def ops_lu(input, *, pivot=True):
 
 if VENDOR == "ascend":
 
+    @base.torch_reference(enabled=flag_gems.vendor_name == "ascend")
     def _torch_lu(inp, *, pivot=True, out=None):
         """Vendor-aware wrapper: uses manual ops on Ascend, native on other vendors.
 

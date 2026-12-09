@@ -33,6 +33,7 @@ def matmuladd_input_fn(b, m, n, k, cur_dtype, device, b_column_major):
     yield inp1, inp2, bias
 
 
+@base.torch_reference
 def matmuladd_torch_wrapper(inp1, inp2, bias):
     """Wrapper to use torch.matmul + bias as reference for MatMulAdd"""
     return torch.matmul(inp1, inp2) + bias

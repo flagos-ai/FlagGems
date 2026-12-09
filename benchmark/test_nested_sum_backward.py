@@ -36,6 +36,7 @@ class NestedSumBackwardBenchmark(base.GenericBenchmark):
         return None
 
 
+@base.torch_reference
 def _torch_nested_sum_backward(grad, self, dim, keepdim):
     if not keepdim:
         d = dim[0] if isinstance(dim, (list, tuple)) else dim

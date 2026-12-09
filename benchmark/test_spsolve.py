@@ -24,6 +24,7 @@ from . import base, consts
 SPSOLVE_SIZES = [64, 128, 256, 512, 1024]
 
 
+@base.torch_reference
 def _spsolve_torch_dense(A_csr, b):
     """Dense baseline: torch has no runnable native _spsolve here (CPU lacks a
     kernel, CUDA needs cuDSS), so compare against the equivalent dense solve.

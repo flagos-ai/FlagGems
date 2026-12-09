@@ -77,6 +77,7 @@ def _gptj_rope(x, cos_sin_cache, position_ids, nope_dim=448):
     return result
 
 
+@base.torch_reference
 def _pytorch_ref(
     q,
     kv,

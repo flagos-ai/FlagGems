@@ -86,6 +86,7 @@ def convolution_overrideable_backward_build_inputs_fn(plan, dtype, device):
     )
 
 
+@base.torch_reference
 def convolution_overrideable_backward_torch_op(
     grad_output,
     inp,

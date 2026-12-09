@@ -54,6 +54,7 @@ def _vllm_topk_softplus_sqrt_wrapper(
     )
 
 
+@base.torch_reference
 def _torch_topk_softplus_sqrt_ref(
     topk_weights,
     topk_indices,

@@ -76,6 +76,7 @@ def weight_int8pack_mm_input_fn(shape, dtype, device):
     yield (A, B, scales)
 
 
+@base.torch_reference
 def weight_int8pack_mm_torch(A, B, scales):
     """Torch baseline: dequantize int8 weights and compute matmul with scaling."""
     B_fp = B.to(A.dtype)

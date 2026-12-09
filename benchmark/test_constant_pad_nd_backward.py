@@ -57,6 +57,7 @@ def constant_pad_nd_backward_build_inputs_fn(plan, dtype, device):
     return grad_output, inp, list(pad), PAD_BACKWARD_VALUE
 
 
+@base.torch_reference
 def constant_pad_nd_backward_torch_op(grad_output, inp, pad, value):
     ref_inp = inp.detach().requires_grad_(True)
     ref_out = torch.constant_pad_nd(ref_inp, pad, value)

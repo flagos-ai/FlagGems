@@ -17,10 +17,11 @@ import torch
 import torch.nn.functional as F
 
 import flag_gems
-from benchmark.base import Benchmark
+from benchmark.base import Benchmark, torch_reference
 from flag_gems.deprecated.FLA.chunk import naive_chunk_gated_delta_rule_fwd
 
 
+@torch_reference
 def torch_chunk_gated_delta_rule_fwd(
     q, k, v, g, beta, scale, initial_state, output_final_state, cu_seqlens=None
 ):

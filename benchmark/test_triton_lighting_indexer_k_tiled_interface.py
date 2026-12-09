@@ -34,6 +34,7 @@ LIGHTING_INDEXER_SHAPES = [
 ]
 
 
+@base.torch_reference
 def reference_lighting_indexer_logits(q, kv, weights, ks, ke):
     # tests/ reference returns (logits, cost); the operator returns logits only.
     logits, _ = reference_lighting_indexer_implementation(q, kv, weights, ks, ke)

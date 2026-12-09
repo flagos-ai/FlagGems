@@ -60,6 +60,7 @@ except Exception:
     logger.info("DeepGEMM not available, falling back to PyTorch reference")
 
 
+@base.torch_reference
 def _pytorch_ref(
     q,
     kv_cache,

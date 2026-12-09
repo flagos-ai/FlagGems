@@ -64,6 +64,7 @@ def rotate_fn(x):
     return torch.cat((-x2, x1), dim=-1)
 
 
+@base.torch_reference
 def torch_apply_rotary_pos_emb(
     q,
     k,

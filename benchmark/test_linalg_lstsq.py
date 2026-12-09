@@ -73,6 +73,7 @@ if flag_gems.runtime.device.support_fp64:
     LINALG_LSTSQ_DTYPE += [torch.float64]
 
 
+@base.torch_reference
 def _lstsq_via_qr(A, b, driver="gels"):
     """Least-squares from primitives that run ON DEVICE.
 
@@ -118,6 +119,7 @@ def _lstsq_via_qr(A, b, driver="gels"):
     return X.squeeze(-1) if vec else X
 
 
+@base.torch_reference(when=lambda A, b, driver="gels": A.shape[-2] < A.shape[-1])
 def _lstsq_ref(A, b, driver="gels"):
     """torch.linalg.lstsq where the device build has it, composition where not.
 

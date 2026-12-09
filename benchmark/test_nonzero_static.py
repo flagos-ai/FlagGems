@@ -51,6 +51,7 @@ BENCH_CASES = [
 ]
 
 
+@base.torch_reference
 def _composed_nonzero_static_baseline(input, size, fill_value=-1):
     if size < 0:
         raise RuntimeError("nonzero_static: size must be non-negative")

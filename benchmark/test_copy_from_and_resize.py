@@ -44,6 +44,7 @@ RESIZE_SHAPE_PAIRS = [
 ]
 
 
+@base.torch_reference
 def _aten_copy_from_and_resize(src, dst):
     # Native CUDA kernel is absent; the eager recipe used by the Lazy
     # native implementations is the baseline. After warmup, both paths reuse
@@ -89,6 +90,7 @@ def _gems_out_candidate(src, dst, *, out):
     return flag_gems._copy_from_and_resize_out(src, dst, out=out)
 
 
+@base.torch_reference
 def _aten_copy_from_and_resize_out(src, dst, *, out):
     # Native CUDA kernel is absent; the eager recipe used by the Lazy
     # native implementations is the baseline (dst resized in place, then the

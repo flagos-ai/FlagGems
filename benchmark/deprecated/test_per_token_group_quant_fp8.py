@@ -46,6 +46,7 @@ def _input_fn(shape, dtype, device):
     yield (x, group_size, scale_ue8m0)
 
 
+@base.torch_reference
 def torch_per_token_group_quant_fp8_ref(x, group_size, scale_ue8m0):
     dtype = flag_gems.SUPPORTED_FP8_DTYPE
     eps = 1e-10

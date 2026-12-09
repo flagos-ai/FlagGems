@@ -130,6 +130,7 @@ def _igammac_composed(a, x):
     return torch.clamp(q, 0.0, 1.0)
 
 
+@base.torch_reference(enabled=_DEVICE_REF)
 def _torch_igammac(a, x, out=None):
     if not _DEVICE_REF:
         return torch.igammac(a, x) if out is None else torch.igammac(a, x, out=out)

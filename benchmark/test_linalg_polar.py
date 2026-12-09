@@ -20,6 +20,7 @@ import flag_gems
 from . import base, consts
 
 
+@base.torch_reference
 def _reference_linalg_polar(inp):
     svd_U, singular_values, Vh = torch.linalg.svd(inp, full_matrices=False)
     polar_U = svd_U @ Vh
@@ -27,6 +28,7 @@ def _reference_linalg_polar(inp):
     return polar_U, 0.5 * (polar_H + polar_H.mH)
 
 
+@base.torch_reference
 def _reference_linalg_polar_out(inp, *, U, H):
     result_U, result_H = _reference_linalg_polar(inp)
     U.resize_as_(result_U).copy_(result_U)

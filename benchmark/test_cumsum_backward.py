@@ -20,6 +20,7 @@ import flag_gems
 from . import base, consts, utils
 
 
+@base.torch_reference
 def _cumsum_backward_ref(grad, input, dim):
     """Eager baseline with the same signature as ``flag_gems.cumsum_backward``.
 

@@ -27,6 +27,7 @@ class _RngInclusiveBenchmark(base.GenericBenchmark):
         return super()._time_callable(fn, xs)
 
 
+@base.torch_reference
 def npu_log_normal(x, mean=1.0, std=2.0):
     out = torch.empty_like(x)
     out.normal_(mean=0.0, std=1.0)

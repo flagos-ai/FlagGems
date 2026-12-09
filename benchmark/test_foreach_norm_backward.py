@@ -54,6 +54,7 @@ def test_perf_foreach_norm_backward():
     bench.run()
 
 
+@base.torch_reference
 def _reference_autograd(grad_list, x_list, ord_=2.0):
     """The native backward of ``_foreach_norm.Scalar`` for one tensor."""
     x = x_list[0]
