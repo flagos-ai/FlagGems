@@ -19,38 +19,11 @@ weight: 20
  limitations under the License.
  -->
 
-<!--
-# Scheduled and On-Demand Testing
-
-Beyond per-PR checks, FlagGems runs broader test sweeps on a schedule to
-catch regressions that only show up across the full operator suite or across
-vendors that aren't touched by a given PR.
--->
 # 定时与按需测试
 
 除了针对每个 PR 的检查外，FlagGems 还会按计划运行更大范围的测试，
 以捕获那些只在全量算子测试或某个 PR 未涉及的厂商后端上才会暴露的回归问题。
 
-<!--
-## `daily.yaml` — full-suite regression on NVIDIA and Ascend
-
-**Trigger:** cron `3 16 * * *` (00:03 Beijing time, daily); also manual
-`workflow_dispatch`.
-
-Runs the entire operator test suite (not just changed operators):
-
-- `cpp-op` — the full C++ extension test suite.
-- `python-op` — `tools/test-op.sh` with `CHANGED_FILES=__ALL__`, which
-  expands to every `tests/test*.py` file. It runs as 4 matrix shards on the
-  self-hosted `jiuding` runner (an **NVIDIA A100-40G** server with the
-  official upstream **Triton** compiler installed, rather than FlagTree), to
-  test baseline compatibility on official Triton and the Ampere architecture.
-  Each shard collects coverage and uploads it as an
-  `op-ut-coverage-shard<N>` artifact.
-- `ascend-op` — the same full suite in 4 shards on the `cann9` runner, run
-  through `backend-test.yaml` with the `ascend-cann900` backend.
-- `examples` — `tools/test-examples.sh` against all example/model tests.
--->
 ## `daily.yaml` — NVIDIA 与 Ascend 平台全量回归测试
 
 **触发条件：** cron 表达式 `3 16 * * *`（每天北京时间 00:03）；此外支持手动
@@ -59,33 +32,17 @@ Runs the entire operator test suite (not just changed operators):
 运行完整的算子测试套件（而非仅测试变更的算子）：
 
 - `cpp-op` —— 完整的 C++ 扩展测试套件。
-- `python-op` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，覆盖全部
-  `tests/test*.py` 测试用例。它以 4 个矩阵分片运行在自托管的 `jiuding` runner 上
-  （**NVIDIA A100-40G** 服务器，安装官方 upstream **Triton** 编译器而非 FlagTree），
-  用于检验官方 Triton 与 Ampere 架构下的基线兼容性。每个分片收集覆盖率数据，并作为
+- `triton-test` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，覆盖全部
+  `tests/test*.py` 测试用例。它以 8 个矩阵分片，通过共享的 `triton-test.yaml`
+  工作流运行在 `nvidia-a100-0` runner 上（一个配有一张 **NVIDIA A100-40G** GPU 的
+  Pod，运行镜像 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3`，由
+  `.github/backends.json` 中的 `nvidia-a100` 条目配置），使用官方 upstream
+  **Triton** 编译器而非 FlagTree，用于检验官方 Triton 与 Ampere 架构下的基线兼容性。每个分片收集覆盖率数据，并作为
   `op-ut-coverage-shard<N>` 构件（artifact）上传。
 - `ascend-op` —— 在 `cann9` runner 上以 4 个分片运行同一套完整测试，通过
   `backend-test.yaml` 使用 `ascend-cann900` 后端。
 - `examples` —— 对所有示例/模型测试运行 `tools/test-examples.sh`。
 
-<!--
-## `coverage.yaml` — publish coverage to the docs site
-
-**Trigger:** `workflow_run` after `daily` completes; also manual
-`workflow_dispatch` with a `run_id` input.
-
-Downloads every artifact in the `daily` run whose name is `op-ut-coverage` or
-starts with `op-ut-coverage-` (one per NVIDIA or Ascend shard). If there are
-none, it publishes nothing. Each artifact holds the HTML report of its own
-shard and the raw coverage data is not uploaded, so the reports are not merged.
-Each one is published separately: its HTML report goes to
-`docs/static/coverage/<COVERAGE_ID>` and its summary markdown to
-`docs/content/en/references/test/unit/<COVERAGE_ID>-summary.md`, where
-`COVERAGE_ID` comes from a file in the artifact and starts with the date (for
-example `20261113-shard0`). The commits are pushed directly to the `gh-pages`
-branch. `hugo-site.yaml` rebuilds and republishes the site when `coverage`
-completes and on pushes to `gh-pages`.
--->
 ## `coverage.yaml` — 将覆盖率发布到文档站点
 
 **触发条件：** `daily` 工作流执行完成后触发（`workflow_run`）；此外支持手动
@@ -99,43 +56,6 @@ HTML 报告放到 `docs/static/coverage/<COVERAGE_ID>`，汇总 markdown 放到
 构件中的一个文件，开头为日期（例如 `20261113-shard0`）。提交会直接推送到 `gh-pages`
 分支。`coverage` 完成后以及 `gh-pages` 收到推送时，`hugo-site.yaml` 会重新构建并发布站点。
 
-<!--
-## `ops-test.yaml` — multi-vendor QA acceptance testing
-
-**Trigger:** `workflow_dispatch` only, with optional `branch`, `vendors`,
-`ops`, `upload_log`, and `send_feishu` inputs. GitHub Actions' native
-`schedule` trigger isn't used — it was observed to delay or drop runs by
-1-5 hours under load, which isn't acceptable for GPU test scheduling.
-Instead, `.github/scripts/trigger_workflow.sh` is installed as a crontab job
-on an always-on control-plane server; by default it fires `30 21 * * 3,6`
-(Beijing time, Wednesday and Saturday) and calls the GitHub API to dispatch
-this workflow, so GitHub still allocates the runners and executes it. The
-script retries on failure and checks for a duplicate run before retrying, to
-avoid double-triggering.
-
-Runs the full (or a filtered) operator suite across every enabled vendor
-backend for QA acceptance testing — of a scheduled sweep via the external
-dispatcher, or of a specific branch/vendor/operator set via a manual run
-before a release. The `prepare` job resolves the checkout ref (defaulting
-to `master`) and builds the backend matrix from
-`.github/configs/backends/config.yaml` plus one YAML file per backend,
-filtered by the `vendors` input (case-insensitive, empty = all enabled
-vendors); the `ops` input likewise narrows the run to specific operators
-(empty = every stage via `--stages all`).
-
-Every backend runs in the single `test-container` job, inside the backend's
-Docker image. Its job timeout is 1440 minutes (24h), the only timeout for the
-test run, to accommodate the longest vendor runs (e.g. Ascend 910B).
-
-Each matrix job attempts checkout up to three times (the initial attempt plus
-at most two retries, waiting 30s before each retry),
-installs FlagGems, checks GPU availability, runs `tools/run_tests.py`
-scoped by `--ops` or `--stages all`, summarizes results with
-`add_labels`/`psum_text`/`psum_html`, packages them into a per-vendor
-archive, and — unless disabled via the `upload_log`/`send_feishu` inputs —
-uploads the archive to the internal op-monitor service and posts a Feishu
-notification with the outcome.
--->
 ## `ops-test.yaml` —— 多厂商 QA 验收测试
 
 **触发条件：** 仅支持手动触发（`workflow_dispatch`），可选参数包括
@@ -168,12 +88,6 @@ FlagGems、检查 GPU 可用性、运行 `tools/run_tests.py`（通过 `--ops` �
 对应的压缩包；除非通过 `upload_log`/`send_feishu` 输入参数禁用，还会将
 压缩包上传到内部 op-monitor 服务，并发送包含结果的飞书通知。
 
-<!--
-## Manually dispatched utility workflows
-
-These workflows only have a `workflow_dispatch` trigger (`random-test.yaml`,
-`probe-node.yaml`, `review-stats.yaml`); see the English documentation.
--->
 ## 手动触发的辅助工作流
 
 以下工作流只有 `workflow_dispatch` 触发器，需要在 **Actions** 页面点击
@@ -242,33 +156,12 @@ gh workflow run review-stats.yaml \
   -f report_date_start=01/09/2026 -f report_date_end=30/09/2026
 ```
 
-<!--
-## Comment-triggered PR commands
-
-`command.yaml` (`/test <operator>:<runner>`) and `fix-sort.yaml` (`/fix-sort`)
-are started by commenting on a pull request rather than by `workflow_dispatch`
-or a schedule, so they are documented in
-[Pull request checks](pull-request.md) together with the
-checks they complement.
--->
 ## 由评论触发的 PR 命令
 
 `command.yaml`（`/test <算子名>:<runner>`）和 `fix-sort.yaml`（`/fix-sort`）
 是通过在 PR 下评论启动的，而非 `workflow_dispatch` 或定时触发，因此它们与各自
 配合的检查一并记录在[拉取请求检查](pull-request.md)中。
 
-<!--
-## Feishu and monitoring integrations
-
-- `ci-report-feishu.yaml` reports every `rule-check` completion to a Feishu
-  Bitable for tracking pass/fail trends over time.
-- `ops-test.yaml` sends Feishu chat
-  notifications via `.github/scripts/notify_feishu.py`.
-- `ops-test.yaml` also uploads results to an internal "op-monitor" HTTP
-  service for longer-term dashboards.
-
-These are observability workflows; they do not gate merges.
--->
 ## 飞书与监控集成
 
 - `ci-report-feishu.yaml` 会将每一次 `rule-check` 的执行结果上报到飞书

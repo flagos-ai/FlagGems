@@ -316,6 +316,7 @@ from .arctan2 import arctan2, arctan2_
 from .argmax import argmax
 from .argmin import argmin
 from .argsort import argsort, argsort_stable
+from .argwhere import argwhere
 from .as_strided_copy import as_strided_copy, as_strided_copy_out
 from .as_strided_scatter import as_strided_scatter
 from .asin import asin, asin_
@@ -387,6 +388,7 @@ from .block_diag import block_diag  # noqa: F401
 from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
+from .cast_Char import cast_Char  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cat import cat, cat_out
@@ -457,9 +459,11 @@ from .cumsum import cumsum, cumsum_out, normed_cumsum
 from .cumsum_ import cumsum_
 from .deg2rad import deg2rad, deg2rad_, deg2rad_out
 from .dequantize import dequantize
+from .det import det
 from .detach_copy import detach_copy
 from .diag import diag
 from .diag_embed import diag_embed
+from .diagflat import diagflat
 from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
@@ -524,6 +528,7 @@ from .fake_quantize_per_tensor_affine_cachemask_backward import (  # noqa: F401
 from .feature_alpha_dropout import feature_alpha_dropout
 from .feature_alpha_dropout_ import feature_alpha_dropout_
 from .feature_dropout import feature_dropout, feature_dropout_
+from .fft_rfft import fft_rfft  # noqa: F401
 from .fill import (
     fill_scalar,
     fill_scalar_,
@@ -828,6 +833,7 @@ from .ones import ones
 from .ones_like import ones_like
 from .or_scalar import or_scalar
 from .or_tensor import or_tensor
+from .orgqr import orgqr, orgqr_out
 from .ormqr import ormqr
 from .pad import constant_pad_nd, pad
 from .pad_sequence import pad_sequence
@@ -1086,6 +1092,10 @@ from .upsample_lanczos2d_aa import (  # noqa: F401
 from .upsample_linear1d import upsample_linear1d
 from .upsample_linear1d_backward import upsample_linear1d_backward
 from .upsample_nearest1d import upsample_nearest1d
+from .upsample_nearest1d_backward import (  # noqa: F401
+    upsample_nearest1d_backward,
+    upsample_nearest1d_backward_grad_input,
+)
 from .upsample_nearest2d import upsample_nearest2d
 from .upsample_nearest3d import upsample_nearest3d
 from .upsample_nearest3d_backward import (
@@ -1466,6 +1476,7 @@ __all__ = [
     "argmin",
     "argsort",
     "argsort_stable",
+    "argwhere",
     "as_strided_copy",
     "as_strided_copy_out",
     "as_strided_scatter",
@@ -1518,6 +1529,7 @@ __all__ = [
     "bmm_out",
     "bucketize",
     "cast_Byte",
+    "cast_Char",
     "cast_Float",
     "cast_Long",
     "cat",
@@ -1587,9 +1599,11 @@ __all__ = [
     "deg2rad_",
     "deg2rad_out",
     "dequantize",
+    "det",
     "detach_copy",
     "diag",
     "diag_embed",
+    "diagflat",
     "diagonal_backward",
     "diagonal_copy",
     "diagonal_scatter",
@@ -1643,6 +1657,7 @@ __all__ = [
     "feature_alpha_dropout_",
     "feature_dropout",
     "feature_dropout_",
+    "fft_rfft",
     "fill_scalar",
     "fill_scalar_",
     "fill_scalar_out",
@@ -1989,6 +2004,8 @@ __all__ = [
     "ones_like",
     "or_scalar",
     "or_tensor",
+    "orgqr",
+    "orgqr_out",
     "ormqr",
     "outplace_fused_experts",
     "pad",
@@ -2273,6 +2290,8 @@ __all__ = [
     "upsample_linear1d",
     "upsample_linear1d_backward",
     "upsample_nearest1d",
+    "upsample_nearest1d_backward",
+    "upsample_nearest1d_backward_grad_input",
     "upsample_nearest2d",
     "upsample_nearest3d",
     "upsample_nearest3d_backward",
