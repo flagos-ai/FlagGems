@@ -163,30 +163,3 @@ def _native_batch_norm_legit_no_stats_out(
         eps,
     )
     return _copy_outputs(result, out, save_mean, save_invstd)
-
-
-# ``benchmark/test_native_batch_norm_legit.py`` imports the four entry points
-# from the generic module path, bypassing the registrar; on XPU3 the generic
-# kernels do not lower (``TritonXPUUnrollControl`` / ``convert_layout`` shape
-# mismatch).  Rebinding the generic attributes keeps the benchmark and
-# ``flag_gems.<op>`` on the same runnable vendor path; the generic source stays
-# untouched for other backends.
-def _patch_generic_module():
-    import sys
-
-    try:
-        generic_module = sys.modules.get("flag_gems.ops._native_batch_norm_legit")
-        if generic_module is not None:
-            generic_module._native_batch_norm_legit = _native_batch_norm_legit
-            generic_module._native_batch_norm_legit_no_stats = (
-                _native_batch_norm_legit_no_stats
-            )
-            generic_module._native_batch_norm_legit_out = _native_batch_norm_legit_out
-            generic_module._native_batch_norm_legit_no_stats_out = (
-                _native_batch_norm_legit_no_stats_out
-            )
-    except ImportError:
-        pass
-
-
-_patch_generic_module()
