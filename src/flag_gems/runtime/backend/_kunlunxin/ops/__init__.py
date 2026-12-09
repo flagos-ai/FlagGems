@@ -450,6 +450,10 @@ from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
+from .cudnn_grid_sampler_backward import (  # noqa: F401
+    cudnn_grid_sampler_backward,
+    cudnn_grid_sampler_backward_out,
+)
 from .cummax import cummax
 from .cummaxmin_backward import cummaxmin_backward
 from .cummin import cummin
@@ -467,6 +471,7 @@ from .diagflat import diagflat
 from .diagonal import diagonal_backward
 from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
+from .diagonal_scatter_backward import diagonal_scatter_backward
 from .diff import diff
 from .digamma import digamma
 from .digamma_ import digamma_
@@ -684,6 +689,7 @@ from .linalg_lu import linalg_lu, linalg_lu_out  # noqa: F401
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
 from .linalg_lu_factor_ex import linalg_lu_factor_ex, linalg_lu_factor_ex_out
 from .linalg_lu_solve import linalg_lu_solve
+from .linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
 from .linalg_multi_dot import linalg_multi_dot_out
 from .linalg_multi_dot_kernel import linalg_multi_dot
@@ -1586,6 +1592,8 @@ __all__ = [
     "cos_",
     "count_nonzero",
     "cov",
+    "cudnn_grid_sampler_backward",
+    "cudnn_grid_sampler_backward_out",
     "cummax",
     "cummaxmin_backward",
     "cummin",
@@ -1607,6 +1615,7 @@ __all__ = [
     "diagonal_backward",
     "diagonal_copy",
     "diagonal_scatter",
+    "diagonal_scatter_backward",
     "diff",
     "digamma",
     "digamma_",
@@ -1833,6 +1842,8 @@ __all__ = [
     "linalg_lu_factor_out",
     "linalg_lu_out",
     "linalg_lu_solve",
+    "linalg_matrix_exp",
+    "linalg_matrix_exp_out",
     "linalg_matrix_norm",
     "linalg_matrix_norm_out",
     "linalg_multi_dot",
