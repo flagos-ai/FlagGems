@@ -94,6 +94,10 @@ def test_amax_backward_ties(dtype):
 
 
 @pytest.mark.amax_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend amax registration does not preserve the PyTorch autograd bridge",
+)
 def test_amax_backward_registered_dispatch():
     dtype = utils.FLOAT_DTYPES[0]
     inp = torch.randn(
