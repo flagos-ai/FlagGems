@@ -157,8 +157,11 @@ def _launch_pow_tt_fast(x, e, out):
 
 def pow_tensor_tensor_(A, exponent):
     logger.debug("GEMS_KUNLUNXIN POW_TENSOR_TENSOR_")
-    if _use_generic_fallback(A, exponent):
-        return _generic_pow().pow_tensor_tensor_(A, exponent)
+    # The hand-written `pow_tt_fast_kernel` is a raw @triton.jit kernel: it does
+    # not go through the pointwise_dynamic 1-D tile codegen that fails to lower
+    # fp16 conversion kernels on xpu3, so it is safe for fp16 too.  Check the
+    # fast-path predicate first so fp16 (uniform same-shape/contiguous, the
+    # benchmark and test domain) avoids the ~0.02x generic libdevice fallback.
     if (
         A.shape == exponent.shape
         and A.is_contiguous()
@@ -169,6 +172,8 @@ def pow_tensor_tensor_(A, exponent):
     ):
         _launch_pow_tt_fast(A, exponent, A)
         return A
+    if _use_generic_fallback(A, exponent):
+        return _generic_pow().pow_tensor_tensor_(A, exponent)
     return pow_func(A, exponent, out0=A)
 
 
