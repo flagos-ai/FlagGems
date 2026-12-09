@@ -37,30 +37,53 @@ def _atol(dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_slow_conv_transpose2d_backward(shape, kernel_size, stride, padding, output_padding, dilation, dtype):
+def test_slow_conv_transpose2d_backward(
+    shape, kernel_size, stride, padding, output_padding, dilation, dtype
+):
     saved_tf32 = torch.backends.cuda.matmul.allow_tf32
     torch.backends.cuda.matmul.allow_tf32 = False
     try:
         x = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
-        w = torch.randn((shape[1], 3, *kernel_size), dtype=dtype, device=flag_gems.device, requires_grad=True)
+        w = torch.randn(
+            (shape[1], 3, *kernel_size),
+            dtype=dtype,
+            device=flag_gems.device,
+            requires_grad=True,
+        )
 
         out = torch.ops.aten.slow_conv_transpose2d(
-            x, w, list(kernel_size), stride=list(stride), padding=list(padding),
-            output_padding=list(output_padding), dilation=list(dilation)
+            x,
+            w,
+            list(kernel_size),
+            stride=list(stride),
+            padding=list(padding),
+            output_padding=list(output_padding),
+            dilation=list(dilation),
         )
         out_grad = torch.randn_like(out)
 
         cpu_x = x.detach().cpu().double().requires_grad_(True)
         cpu_w = w.detach().cpu().double().requires_grad_(True)
         cpu_out = torch.ops.aten.slow_conv_transpose2d(
-            cpu_x, cpu_w, list(kernel_size), stride=list(stride), padding=list(padding),
-            output_padding=list(output_padding), dilation=list(dilation)
+            cpu_x,
+            cpu_w,
+            list(kernel_size),
+            stride=list(stride),
+            padding=list(padding),
+            output_padding=list(output_padding),
+            dilation=list(dilation),
         )
         cpu_grad = out_grad.cpu().double()
         ref_grads = torch.autograd.grad(cpu_out, (cpu_x, cpu_w), cpu_grad)
 
         gi, gw = flag_gems.slow_conv_transpose2d_backward(
-            out_grad, x, w, list(kernel_size), list(stride), list(padding), list(dilation)
+            out_grad,
+            x,
+            w,
+            list(kernel_size),
+            list(stride),
+            list(padding),
+            list(dilation),
         )
         utils.gems_assert_close(gi, ref_grads[0], dtype, atol=_atol(dtype))
         utils.gems_assert_close(gw, ref_grads[1], dtype, atol=_atol(dtype))
