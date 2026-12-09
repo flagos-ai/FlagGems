@@ -308,42 +308,236 @@ def _foreach_div__List(self, other):
     return None
 
 
+# ``.Tensor`` broadcast.  The scalar divides every element, so its reciprocal
+# is formed once per program and multiplied out: on P800 the per-element
+# division dominates, and 16 x (4096, 4096) measured 3.2-4.5 ms dividing each
+# element against 0.9-2.5 ms multiplying by the precomputed reciprocal.  The
+# reciprocal's error (<= ~1 ulp of fp32, far under one half-precision ulp) sits
+# inside the master tolerances, and the IEEE corner cases fall out of the same
+# multiply: ``1/0 = +-inf`` and ``1/inf = 0`` make ``a * inv`` reproduce
+# ``a / s`` including ``0 * inf = NaN`` and ``inf * 0 = NaN``.
+#
+# Every data pointer is a kernel argument.  A pointer read back from the
+# device-side metadata table carries no alignment information, so the backend
+# lowers ``loaded_ptr + idx`` to a per-element gather and the block-DMA path is
+# lost; that is what kept this overload at 0.28-0.52x of native.
+#
+# Two launch shapes: up to sixteen equal small tensors ride one launch whose
+# outputs share a single allocation (launch-bound regime), while a larger
+# tensor gets its own grid-stride launch (bandwidth-bound regime, where the
+# sixteen-chain kernel loses above ~2^19 elements per tensor).
+_TENSOR_SMALL_NUMEL = 1 << 19
+_TENSOR_SLOTS = 16
+_TENSOR_TILE = 1 << 16
+
+
 @triton.jit
-def _foreach_div_tensor_meta_kernel(
-    meta,
-    scalar_ptr,
-    NT: tl.constexpr,
-    A_DT: tl.constexpr,
-    OUT_DT: tl.constexpr,
-    BLOCK: tl.constexpr,
-    NEED_MASK: tl.constexpr,
+def _tensor_slot_store(
+    a_ptr, s_ptr, o_ptr, base, idx, n, OT: tl.constexpr, MASK: tl.constexpr
 ):
-    """One launch: list tensors divided by a single device-resident scalar."""
-    t = tl.program_id(0)
-    offset = tl.program_id(1) * BLOCK
-    a_ptr = tl.load(meta + t).to(tl.pointer_type(A_DT))
-    out_ptr = tl.load(meta + NT + t).to(tl.pointer_type(OUT_DT))
-    n = tl.load(meta + 2 * NT + t)
-    s = tl.load(scalar_ptr).to(tl.float32)
-    idx = offset + tl.arange(0, BLOCK)
-    if NEED_MASK:
+    # The reciprocal is formed inside the slot rather than once for the whole
+    # kernel: TritonXPUUnrollControl CSEs the conversion of a scalar SSA that
+    # sixteen straight-line sites share and then misplaces the single result
+    # ("operand #0 does not dominate this use").  Distinct per-slot loads keep
+    # sixteen distinct SSA values and compile.
+    s = tl.load(s_ptr)
+    inv = 1.0 / (s.to(tl.float64) if OT == tl.float64 else s.to(tl.float32))
+    if MASK:
         m = idx < n
-        a = tl.load(a_ptr + idx, mask=m, other=0).to(tl.float32)
-        tl.store(out_ptr + idx, (a / s).to(OUT_DT), mask=m)
+        v = tl.load(a_ptr + idx, mask=m, other=0)
+        v = v.to(tl.float64) if OT == tl.float64 else v.to(tl.float32)
+        tl.store(o_ptr + base + idx, (v * inv).to(OT), mask=m)
     else:
-        a = tl.load(a_ptr + idx).to(tl.float32)
-        tl.store(out_ptr + idx, (a / s).to(OUT_DT))
+        v = tl.load(a_ptr + idx)
+        v = v.to(tl.float64) if OT == tl.float64 else v.to(tl.float32)
+        tl.store(o_ptr + base + idx, (v * inv).to(OT))
+
+
+@triton.jit
+def _foreach_div_tensor_16_kernel(
+    a0,
+    a1,
+    a2,
+    a3,
+    a4,
+    a5,
+    a6,
+    a7,
+    a8,
+    a9,
+    a10,
+    a11,
+    a12,
+    a13,
+    a14,
+    a15,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    s8,
+    s9,
+    s10,
+    s11,
+    s12,
+    s13,
+    s14,
+    s15,
+    o_ptr,
+    n,
+    NT: tl.constexpr,
+    OT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    MASK: tl.constexpr,
+):
+    """One launch for up to ``NT`` equal tensors divided by one scalar.
+
+    Slot ``i``'s output is at ``o_ptr + i * n``: the caller hands over one flat
+    allocation, so the outputs cost one pointer argument instead of sixteen and
+    the result tensors are its ``unbind(0)`` views.  The shared scalar tensor
+    is passed once per slot on purpose (see ``_tensor_slot_store``).
+    """
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if NT > 0:
+        _tensor_slot_store(a0, s0, o_ptr, 0 * n, idx, n, OT, MASK)
+    if NT > 1:
+        _tensor_slot_store(a1, s1, o_ptr, 1 * n, idx, n, OT, MASK)
+    if NT > 2:
+        _tensor_slot_store(a2, s2, o_ptr, 2 * n, idx, n, OT, MASK)
+    if NT > 3:
+        _tensor_slot_store(a3, s3, o_ptr, 3 * n, idx, n, OT, MASK)
+    if NT > 4:
+        _tensor_slot_store(a4, s4, o_ptr, 4 * n, idx, n, OT, MASK)
+    if NT > 5:
+        _tensor_slot_store(a5, s5, o_ptr, 5 * n, idx, n, OT, MASK)
+    if NT > 6:
+        _tensor_slot_store(a6, s6, o_ptr, 6 * n, idx, n, OT, MASK)
+    if NT > 7:
+        _tensor_slot_store(a7, s7, o_ptr, 7 * n, idx, n, OT, MASK)
+    if NT > 8:
+        _tensor_slot_store(a8, s8, o_ptr, 8 * n, idx, n, OT, MASK)
+    if NT > 9:
+        _tensor_slot_store(a9, s9, o_ptr, 9 * n, idx, n, OT, MASK)
+    if NT > 10:
+        _tensor_slot_store(a10, s10, o_ptr, 10 * n, idx, n, OT, MASK)
+    if NT > 11:
+        _tensor_slot_store(a11, s11, o_ptr, 11 * n, idx, n, OT, MASK)
+    if NT > 12:
+        _tensor_slot_store(a12, s12, o_ptr, 12 * n, idx, n, OT, MASK)
+    if NT > 13:
+        _tensor_slot_store(a13, s13, o_ptr, 13 * n, idx, n, OT, MASK)
+    if NT > 14:
+        _tensor_slot_store(a14, s14, o_ptr, 14 * n, idx, n, OT, MASK)
+    if NT > 15:
+        _tensor_slot_store(a15, s15, o_ptr, 15 * n, idx, n, OT, MASK)
+
+
+@triton.jit
+def _foreach_div_tensor_stride_kernel(
+    a_ptr, s_ptr, o_ptr, n, TPC, TILE: tl.constexpr, OT: tl.constexpr
+):
+    """One tensor per launch, walked with a grid-stride loop over ``TPC`` tiles.
+
+    A flat ``cdiv(n, TILE)`` grid is launch-bound here: 16 x (4096, 4096)
+    measured 2.8-4.0 ms at 32K-element tiles against 0.9-2.5 ms when 64 CTAs
+    walk 64K-element tiles.  The last tile of a tensor takes the masked path;
+    every other tile is mask-free so the backend can widen the access.
+    """
+    pid = tl.program_id(0)
+    ncta = tl.num_programs(0)
+    s = tl.load(s_ptr)
+    inv = 1.0 / (s.to(tl.float64) if OT == tl.float64 else s.to(tl.float32))
+    for j in range(0, TPC):
+        off = (pid + j * ncta) * TILE
+        idx = off + tl.arange(0, TILE)
+        if off + TILE <= n:
+            v = tl.load(a_ptr + idx)
+            v = v.to(tl.float64) if OT == tl.float64 else v.to(tl.float32)
+            tl.store(o_ptr + idx, (v * inv).to(OT))
+        else:
+            m = idx < n
+            v = tl.load(a_ptr + idx, mask=m, other=0)
+            v = v.to(tl.float64) if OT == tl.float64 else v.to(tl.float32)
+            tl.store(o_ptr + idx, (v * inv).to(OT), mask=m)
+
+
+def _pick_block_16(n):
+    # Same ladder as the tuned ``.Scalar`` kernels: the widest tile that
+    # divides the element count, so the single-launch path stays mask-free.
+    for block in (8192, 4096, 2048, 1024):
+        if n % block == 0:
+            return block, False
+    return 1024, True
+
+
+def _launch_tensor_flat(srcs, flat, s_tensor, out_dt):
+    n = srcs[0].numel()
+    block, need_mask = _pick_block_16(n)
+    padded = list(srcs) + [srcs[0]] * (_TENSOR_SLOTS - len(srcs))
+    _foreach_div_tensor_16_kernel[(triton.cdiv(n, block),)](
+        *padded,
+        *([s_tensor] * _TENSOR_SLOTS),
+        flat,
+        n,
+        len(srcs),
+        tl_dtype(out_dt),
+        block,
+        need_mask,
+        num_warps=8,
+        unroll_num=UNROLL_NUM,
+        isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+    )
+
+
+def _launch_tensor_one(src, dst, s_tensor, out_dt):
+    n = src.numel()
+    if n == 0:
+        return
+    num_tiles = triton.cdiv(n, _TENSOR_TILE)
+    # bf16 has no hardware ALU on XPU3; a wider grid hides the fp32 conversion
+    # better (measured 2.40 ms at 128 CTAs against 2.52 ms at 64 on 16.7M).
+    cap = 128 if out_dt is torch.bfloat16 else 64
+    num_ctas = min(cap, num_tiles)
+    tiles_per_cta = triton.cdiv(num_tiles, num_ctas)
+    kwargs = dict(
+        num_warps=8,
+        unroll_num=UNROLL_NUM,
+        isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        buffer_size_limit=8192,
+    )
+    _foreach_div_tensor_stride_kernel[(num_ctas,)](
+        src, s_tensor, dst, n, tiles_per_cta, _TENSOR_TILE, tl_dtype(out_dt), **kwargs
+    )
 
 
 def _run_scalar_tensor(self, other, inplace):
     """``.Tensor`` overload: one (0-dim) tensor broadcast across the list."""
-    results = []
+    count = len(self)
+    results = [None] * count
     writebacks = []
-    buckets = {}  # (device, a_dt, out_dt) -> (a_list, d_list)
-    for a in self:
-        out_dtype = torch.result_type(a, other)
-        if not out_dtype.is_floating_point:
-            out_dtype = torch.float32
+    if count == 0:
+        return results
+    buckets = {}  # (device, a_dt, out_dt) -> (indices, a_list)
+    # ``torch.result_type`` is a C++ dispatch; a list whose entries share one
+    # dtype (the optimizer hot case) resolves it once instead of sixteen times.
+    first = self[0]
+    uniform_dtype = all(t.dtype is first.dtype for t in self)
+    uniform_out = None
+    if uniform_dtype:
+        uniform_out = torch.result_type(first, other)
+        if not uniform_out.is_floating_point:
+            uniform_out = torch.float32
+    for i, a in enumerate(self):
+        if uniform_dtype:
+            out_dtype = uniform_out
+        else:
+            out_dtype = torch.result_type(a, other)
+            if not out_dtype.is_floating_point:
+                out_dtype = torch.float32
         src_a = _dense(a)
         if inplace:
             if out_dtype != a.dtype:
@@ -358,49 +552,45 @@ def _run_scalar_tensor(self, other, inplace):
                     "written-to tensor refers to a single memory location. "
                     "Please clone() the tensor before performing the operation."
                 )
-            dst = src_a
-            if dst is not a:
-                writebacks.append((a, dst))
-            results.append(a)
-        else:
-            dst = torch.empty_like(src_a, dtype=out_dtype)
-            results.append(dst)
-        key = (a.device, src_a.dtype, dst.dtype)
+            if src_a is not a:
+                writebacks.append((a, src_a))
+            results[i] = a
+        key = (a.device, src_a.dtype, out_dtype)
         bucket = buckets.setdefault(key, ([], []))
-        bucket[0].append(src_a)
-        bucket[1].append(dst)
+        bucket[0].append(i)
+        bucket[1].append(src_a)
 
-    for (device, a_dt, out_dt), (a_list, d_list) in buckets.items():
-        numels = [t.numel() for t in a_list]
-        max_numel = max(numels)
-        if max_numel == 0:
+    for (device, a_dt, out_dt), (indices, srcs) in buckets.items():
+        flat = None
+        if inplace:
+            dsts = srcs
+        else:
+            head = srcs[0]
+            n = head.numel()
+            homogeneous = (
+                len(srcs) <= _TENSOR_SLOTS
+                and n <= _TENSOR_SMALL_NUMEL
+                and all(t.numel() == n and t.shape == head.shape for t in srcs)
+            )
+            if homogeneous:
+                # One allocation + unbind replaces sixteen allocator calls,
+                # which is most of the host time at the launch-bound shapes.
+                flat = torch.empty(
+                    (len(srcs),) + tuple(head.shape), dtype=out_dt, device=device
+                )
+                dsts = list(flat.unbind(0))
+            else:
+                dsts = [torch.empty_like(t, dtype=out_dt) for t in srcs]
+            for i, d in zip(indices, dsts):
+                results[i] = d
+        if not srcs or srcs[0].numel() == 0:
             continue
-        nt = len(a_list)
-        block, num_warps, bsl = _pick_block(max_numel, d_list[0].element_size())
-        homogeneous = all(n == max_numel for n in numels)
-        need_mask = (not homogeneous) or (max_numel % block != 0)
-        meta = torch.tensor(
-            [t.data_ptr() for t in a_list] + [t.data_ptr() for t in d_list] + numels,
-            dtype=torch.int64,
-        ).to(device, non_blocking=True)
-        grid = (nt, triton.cdiv(max_numel, block))
-        kwargs = dict(
-            num_warps=num_warps,
-            unroll_num=UNROLL_NUM,
-            isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
-        )
-        if bsl:
-            kwargs["buffer_size_limit"] = bsl
-        _foreach_div_tensor_meta_kernel[grid](
-            meta,
-            other,
-            nt,
-            tl_dtype(a_dt),
-            tl_dtype(out_dt),
-            block,
-            need_mask,
-            **kwargs,
-        )
+        if not inplace and flat is not None:
+            _launch_tensor_flat(srcs, flat, other, out_dt)
+        else:
+            for src, dst in zip(srcs, dsts):
+                _launch_tensor_one(src, dst, other, out_dt)
+
     _finish_inplace(results, writebacks)
     return results
 
