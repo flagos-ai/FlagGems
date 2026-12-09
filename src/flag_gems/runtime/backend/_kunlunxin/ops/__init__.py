@@ -151,6 +151,7 @@ from ._foreach_sign import _foreach_sign
 from ._foreach_sign_ import _foreach_sign_
 from ._foreach_sin import _foreach_sin  # noqa: F401
 from ._foreach_sin_ import _foreach_sin_  # noqa: F401
+from ._foreach_sinh import _foreach_sinh  # noqa: F401
 from ._foreach_sinh_ import _foreach_sinh_  # noqa: F401
 from ._foreach_sqrt import _foreach_sqrt
 from ._foreach_sub_list_ import _foreach_sub__List
