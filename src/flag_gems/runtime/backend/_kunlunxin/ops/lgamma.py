@@ -122,7 +122,115 @@ def lgamma_func(x):
     return _lgamma_pos(x.to(tl.float32))
 
 
+# ---------------------------------------------------------------------------
+# p80 screening: in-place lgamma_ candidate kernel.
+#
+# Integrated from generation166 .best_kernel.py
+# (sha256 7162d24a60bb22aa257d6833fb54f07b3cf65e3105d1fd47f5d2e63baa039f65).
+# Single Triton pointwise kernel computing log|Gamma(x)| fully on-device and
+# writing the result back into the caller's storage. Only the contiguous
+# in-place path uses it; non-contiguous inputs keep the existing
+# pointwise_dynamic implementation so the previous behaviour is preserved.
+# ---------------------------------------------------------------------------
+_P80_SUPPORTED_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
+
+
+@triton.jit
+def _p80_lgam_stirling(zz):
+    """(zz-1/2)log zz - zz + log(2pi)/2 + Binet series, accurate for zz >= 3."""
+    t = 1.0 / zz
+    t2 = t * t
+    se = 7.936507936507937e-04  # B6 / (6*5)
+    se = se * t2 - 2.777777777777778e-03  # B4 / (4*3)
+    se = se * t2 + 8.333333333333333e-02  # B2 / (2*1)
+    return (zz - 0.5) * tl.log(zz) - zz + 0.91893853320467274178 + t * se
+
+
+@triton.jit
+def _p80_lgam_shift(z):
+    """Two-step recurrence shift: L(z) = L(z+2) - log(z(z+1))."""
+    return z + 2.0
+
+
+@triton.jit
+def _p80_lgamma_f32(x):
+    """log|Gamma(x)| in float32 for arbitrary real x."""
+    refl = x < 0.5
+    z = tl.where(refl, 1.0 - x, x)
+    zz = _p80_lgam_shift(z)
+    logst = _p80_lgam_stirling(zz)
+
+    # D(u) = sin(pi r) / (pi r), u = r^2 in [0, 0.25]; truncation ~1e-6.
+    r = x - tl.floor(x + 0.5)
+    u = r * r
+    d = 2.614784781765481e-02
+    d = d * u - 1.907518241220842e-01
+    d = d * u + 8.117424252833534e-01
+    d = d * u - 1.644934066848226e00
+    d = d * u + 1.0
+    # |sin(pi x)| = pi * s_abs, so log(pi) cancels in the reflection term.
+    s_abs = tl.abs(r) * d
+
+    # Keep log(z(z+1)) in the log domain: forming z*(z+1) in fp32 overflows
+    # for |z| > ~1.8e19 and turns a finite lgamma into -inf.
+    logcp = tl.log(z) + tl.log(z + 1.0)
+    logw = tl.where(refl, logcp - tl.log(s_abs), logcp)
+    sgn = tl.where(refl, -1.0, 1.0)
+    res = sgn * (logst - logw)
+
+    res = tl.where(tl.abs(x) == float("inf"), float("inf"), res)
+    return res
+
+
+@triton.jit
+def _p80_lgamma_kernel(x_ptr, n_elements, BLOCK: tl.constexpr, EVEN: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        xv = tl.load(x_ptr + offs)
+        res = _p80_lgamma_f32(xv.to(tl.float32))
+        tl.store(x_ptr + offs, res.to(xv.dtype))
+    else:
+        msk = offs < n_elements
+        xv = tl.load(x_ptr + offs, mask=msk, other=1.0)
+        res = _p80_lgamma_f32(xv.to(tl.float32))
+        tl.store(x_ptr + offs, res.to(xv.dtype), mask=msk)
+
+
+def _p80_lgamma_inplace(self):
+    dt = self.dtype
+    if dt not in _P80_SUPPORTED_DTYPES:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " + str(dt)
+        )
+    n = self.numel()
+    if n == 0:
+        return self
+    flat = self.view(-1)
+    # Small single-wave launches are latency bound; large launches are
+    # throughput bound. Both branches execute the identical kernel body.
+    if n <= 32768:
+        BLOCK = 512
+        warps = 8
+    else:
+        BLOCK = 8192
+        warps = 8
+    grid = ((n + BLOCK - 1) // BLOCK,)
+    _p80_lgamma_kernel[grid](
+        flat, n, BLOCK=BLOCK, EVEN=(n % BLOCK == 0), num_warps=warps
+    )
+    return self
+
+
 def lgamma_(A):
     logger.debug("GEMS_KUNLUNXIN LGAMMA_")
+    if A.is_contiguous():
+        return _p80_lgamma_inplace(A)
+    # Preserve the previous strided behaviour for non-contiguous inputs.
     lgamma_func(A, out0=A)
     return A
