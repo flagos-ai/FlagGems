@@ -14,6 +14,7 @@
 
 import random
 import time
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -36,6 +37,18 @@ else:
 
 # Make sure every thread has same seed.
 random.seed(time.time() // 100)
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.std
@@ -80,3 +93,67 @@ def test_std(shape, dim, correction, keepdim, dtype):
     ref_out = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "values,dtype,correction",
+    [
+        ([9999.0, 10001.0], torch.float32, 1),
+        ([400.0, -400.0], torch.float16, 0),
+        ([1.0, 2.0], torch.float32, 3),
+        ([1.0, 1.0], torch.float32, 3),
+        ([float("inf")], torch.float32, 0),
+        ([float("nan"), 1.0], torch.float32, 0),
+    ],
+)
+def test_operator_contract_std_cancellation_and_correction(values, dtype, correction):
+    x_ref = torch.tensor(values, dtype=dtype)
+    expected = torch.std(x_ref, correction=correction)
+    actual = flag_gems.std(x_ref.to(flag_gems.device), correction=correction)
+    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+
+
+@pytest.mark.std
+@pytest.mark.var_mean
+@pytest.mark.parametrize("name", ["std", "var_mean"])
+@pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
+def test_operator_contract_variance_strided_fp64(name, dim):
+    x_ref = (torch.arange(34, dtype=torch.float64).reshape(2, 17) % 3 + 1e10).T
+    x = x_ref.T.to(flag_gems.device).T
+    expected = getattr(torch, name)(x_ref, dim=dim, keepdim=True)
+    actual = getattr(flag_gems, name)(x, dim=dim, keepdim=True)
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    actual = actual if isinstance(actual, tuple) else (actual,)
+    for got, ref in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), ref, equal_nan=True, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.std
+@pytest.mark.var_mean
+@pytest.mark.parametrize("name", ["std", "var_mean"])
+@pytest.mark.parametrize("size", [1, 1025, 4097])
+def test_review_welford_empty_partial_identity(name, size, monkeypatch):
+    # This finite FP32 value has an overflowing square, while the variance of
+    # a constant input is exactly zero. Non-power-of-two sizes pad partials.
+    source = torch.full((size,), float(2**70), dtype=torch.float32)
+    expected = getattr(torch.ops.aten, name).correction(source, correction=0)
+    x = source.to(flag_gems.device)
+    original = getattr(flag_gems, name)
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, name, observed)
+    with _registered_dispatch(name):
+        assert name + ".correction" in flag_gems.all_registered_keys()
+        actual = getattr(torch.ops.aten, name).correction(x, correction=0)
+    assert calls == [True]
+    if name == "std":
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    else:
+        for got, ref in zip(actual, expected):
+            torch.testing.assert_close(got.cpu(), ref, rtol=0, atol=0)
