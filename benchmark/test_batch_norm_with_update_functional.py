@@ -92,17 +92,7 @@ def test__batch_norm_with_update_functional():
         torch_op=torch.ops.aten._batch_norm_with_update_functional,
         dtypes=consts.FLOAT_DTYPES,
     )
-    if flag_gems.vendor_name == "kunlunxin":
-        # Registered entry point: the ``flag_gems.ops`` submodule holds the
-        # vendor-agnostic kernel, which does not lower on XPU; ``flag_gems.<op>``
-        # resolves to the Kunlunxin override, i.e. the path the accuracy test
-        # uses.  Other backends keep the submodule binding they benchmarked so
-        # far.
-        gems_bn = flag_gems._batch_norm_with_update_functional
-    else:
-        from flag_gems.ops._batch_norm_with_update_functional import (
-            _batch_norm_with_update_functional as gems_bn,
-        )
+    import flag_gems
 
-    bench.set_gems(gems_bn)
+    bench.set_gems(flag_gems._batch_norm_with_update_functional)
     bench.run()
