@@ -31,28 +31,33 @@ torch.ops.aten._weight_int4pack_mm_with_scales_and_zeros at
 test_weight_int4pack_mm_with_scales_and_zeros.py:52.  So there is a single
 standard interface to time, and this module times it.
 
-Two things about the benchmark are worth recording, because they decide
-whether the number collected here is ever read:
+Run 48254122255 settled what the benchmark could only hint at: the operator
+has no CUDA kernel in this torch build.  The pre-check failed with
 
-  * Its `torch_op` is _naive_dequant_mm, a Python loop that unpacks the int4
-    bytes row by row, dequantizes to fp32 and calls torch.mm.  That is what
-    its `latency_base` measures, and it is orders of magnitude slower than
-    the fused kernel this module times.
-  * Its `run()` is overridden (`:70`) and calls self.get_latency directly,
-    so it never reaches base.Benchmark._measure_input and therefore never
-    calls _capture_external_baseline / _apply_external_baseline
-    (base.py:1005, base.py:1053).
+    Could not run 'aten::_weight_int4pack_mm_with_scales_and_zeros' with
+    arguments from the 'CUDA' backend
 
-While both hold, the record published here is inert: the benchmark cannot
-read it.  If the override is ever removed so that it does, `torch_op` must be
-changed to aten::_weight_int4pack_mm_with_scales_and_zeros in the same edit.
-Leaving _naive_dequant_mm in place while consuming this baseline would swap a
-Python-loop timing for a kernel timing inside `speedup` and silently inflate
-it.
+That is why the benchmark's `torch_op` is _naive_dequant_mm, a Python loop
+that unpacks the int4 bytes row by row, dequantizes to fp32 and calls
+torch.mm: there is no native kernel to compare against, so the author wrote a
+reference by hand.  FlagGems supplies the kernel; stock torch registers only
+the schema.  conf/operators.yaml labels it KernelGen for the same reason.
 
-The inputs come from _input_fn (`:125`).  The int4 packing loop there runs
-over K and is pure input construction, so build_inputs does the same work
-with vectorized indexing instead; only the five arguments it yields matter.
+So this operator belongs with linear_backward and quantized_batch_norm: the
+name resolves, the schema exists, and the host still has nothing to time.
+native() returns None.
+
+The grid and inputs below are kept so that only native() has to change if a
+later torch build ships the CUDA kernel.  They are the benchmark's own
+(_input_fn, `:125`), with the int4 packing loop replaced by strided indexing
+-- that loop is pure input construction.
+
+The benchmark also overrides run() (`:70`) and calls self.get_latency
+directly, so it never reaches base.Benchmark._measure_input and never calls
+_capture_external_baseline / _apply_external_baseline (base.py:1005,
+base.py:1053).  Both things would have to change before a record here could
+be read: the override removed, and `torch_op` pointed at the aten operator
+instead of the Python loop.
 """
 
 import torch
@@ -60,7 +65,13 @@ import torch
 OP_NAME = "weight_int4pack_mm_with_scales_and_zeros"
 DTYPES = [torch.float16, torch.float32, torch.bfloat16]
 IS_INPLACE = False
-NATIVE_UNAVAILABLE_REASON = None
+NATIVE_UNAVAILABLE_REASON = (
+    "aten::_weight_int4pack_mm_with_scales_and_zeros has no CUDA kernel in this "
+    "torch build -- run 48254122255 pre-check: Could not run it with arguments "
+    "from the 'CUDA' backend. FlagGems supplies the kernel; stock torch registers "
+    "only the schema, which is why the benchmark compares against a hand-written "
+    "Python dequantize-then-mm reference rather than a native call."
+)
 
 # MM_SHAPES, (M, K, N) with K even and K % qGroupSize == 0.
 _SHAPES = [
@@ -74,25 +85,9 @@ _QGROUP_SIZES = (2, 4, 8, 16)
 
 
 def native():
-    global NATIVE_UNAVAILABLE_REASON
-    try:
-        op = torch.ops.aten._weight_int4pack_mm_with_scales_and_zeros
-    except (AttributeError, RuntimeError) as exc:
-        NATIVE_UNAVAILABLE_REASON = str(exc)
-        return None
-    if not callable(op):
-        NATIVE_UNAVAILABLE_REASON = (
-            "torch.ops.aten._weight_int4pack_mm_with_scales_and_zeros is not callable "
-            "on this torch build"
-        )
-        return None
-
-    def torch_weight_int4pack_mm_with_scales_and_zeros(
-        A, mat2, qGroupSize, qScale, qZeros
-    ):
-        return op(A, mat2, qGroupSize, qScale, qZeros)
-
-    return torch_weight_int4pack_mm_with_scales_and_zeros
+    # The schema resolves but the CUDA backend has no kernel; see
+    # NATIVE_UNAVAILABLE_REASON.
+    return None
 
 
 def grid():

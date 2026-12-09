@@ -121,19 +121,21 @@ native，没有可采的 native 基线。这些算子也不该由 FlagGems 的�
 `log_sigmoid_backward.grad_input` 这个重载。backward 算子可采的充分条件是 aten 有显式的
 backward overload，而不是 benchmark 里有 `is_backward=True` 的入口。
 
-### 采集器报"自定义计时契约"，实际可采，已写成模块（4 个）
+### 采集器报"自定义计时契约"，3 个已采到（run 48254122255 实测）
 
 生成壳子的 `custom timing/run contract requires a dedicated adapter` 说的是 benchmark
 的 `run()` / `_benchmark_callable` 重写，不是算子本身。这四个的 native 算子都是单个标准
 接口，采集器 `_build_profile_script_ops` 在 NVTX range 之前重建输入、range 里只包一次调用，
 所以 benchmark 为了避开原地算子快路径而在计时闭包里 clone 的那套，采集侧不需要。
 
-| 算子 | native 算子 | 记录数 |
-|---|---|---|
-| `weight_int4pack_mm_with_scales_and_zeros` | `aten::_weight_int4pack_mm_with_scales_and_zeros` | 16 × 3 dtype |
-| `convert_weight_to_int4pack` | `torch._convert_weight_to_int4pack` | 12 × 1 dtype |
-| `cudnn_rnn_flatten_weight` | `aten::_cudnn_rnn_flatten_weight.default` | 60 × 2 dtype |
-| `cudnn_rnn_flatten_weight_out` | `aten::_cudnn_rnn_flatten_weight.out` | 60 × 2 dtype |
+| 算子 | native 算子 | 预计 | 实采 |
+|---|---|---|---|
+| `convert_weight_to_int4pack` | `torch._convert_weight_to_int4pack` | 12 × 1 dtype | **12 ✓** |
+| `cudnn_rnn_flatten_weight` | `aten::_cudnn_rnn_flatten_weight.default` | 60 × 2 dtype | **120 ✓** |
+| `cudnn_rnn_flatten_weight_out` | `aten::_cudnn_rnn_flatten_weight.out` | 60 × 2 dtype | **120 ✓** |
+| `weight_int4pack_mm_with_scales_and_zeros` | — | 16 × 3 dtype | **无 CUDA kernel，见下** |
+
+预计数和实采数完全一致，三个模块的 grid 和 build_inputs 都对上了 benchmark。
 
 `weight_int4pack_mm_with_scales_and_zeros` 和 `convert_weight_to_int4pack` 重写了 `run()`，
 不走 `_measure_input`，所以记录暂时是惰性的——benchmark 读不到。前者还有一层：它的
@@ -144,47 +146,67 @@ backward overload，而不是 benchmark 里有 `is_backward=True` 的入口。
 四个受保护方法里，所以它们会消费这条记录；`latency_base` 会少掉每轮 clone 的开销，这正是
 基线要的——测算子本身。
 
-### dtype 没 kernel：壳子被预检卡死，不是算子不行（6 个）
+### 报"dtype 没 kernel"的，根因是索引张量的 dtype 建错了（run 48254122255 定位）
 
-`collect_baseline_nvidia.py` 的 `_check_one_op` 只拿 `grid()[0]` 和 **`DTYPES[0]`** 探一次，
-而且**不读 `unsupported_reason`**。所以 `DTYPES[0]` 那个 dtype 没 kernel，整个算子就在
-正式采集前被判 skip，其余 dtype 一条都采不到。这是采集器的设计缺陷——更一般的修法是让
-`_check_one_op` 逐个 dtype 试、或者让它也读 `unsupported_reason`（在 optest 里改一处）。
+上一轮我按"本机 kernel 不支持 Half"处理，把 float16 用 `unsupported_reason` 挡掉、
+把 float32 排到 `DTYPES[0]`。run 48254122255 证明这个判断是错的：错误信息从
+`not implemented for 'Half'` 变成了 `not implemented for 'Float'`——不是某个 dtype
+没 kernel，是**每个** dtype 都报同样的错。
 
-模块侧的修法：把有 kernel 的 dtype 排到 `DTYPES` 第一位，再用 `unsupported_reason` 把没
-kernel 的那个挡掉。已这样改了 5 个：
+真因在 `baseline/_recon.py` 的 `_INDEX_NAMES`。它列出"无论 case dtype 是什么都必须建成
+整型索引"的参数名，而 `lengths`、`offsets`、`offset2bag` 都不在里面，于是这些张量被按
+case dtype 建成了浮点，算子把索引 kernel 分派到浮点张量上。报错点名的是 **case dtype**，
+读起来就像"本机没有这个 dtype 的 kernel"，其实不是。本地 CPU 上一行就能复现：
 
-| 算子 | 挡掉的 dtype | 保留 | 缺的 kernel |
+    aten::segment_reduce.out(data, "sum", lengths=<float32>, axis=0, unsafe=True, out=...)
+      -> NotImplementedError: "_segment_reduce_lengths_cpu_kernel1" not implemented for 'Float'
+    同样的调用，lengths 换成 int64  -> 正常返回
+
+修法是在 `_INDEX_NAMES` 里补上这三个名字，上一轮的 dtype gate 全部撤掉。CPU 上验过，
+三个 `segment_reduce` 变体在 float16 / float32 / bfloat16 下都能跑：
+
+| 算子 | 预计记录数 |
+|---|---|
+| `segment_reduce_out` | 25 binding × 3 dtype = 75 |
+| `segment_reduce_backward` | 25 × 3 = 75 |
+| `segment_reduce_backward_out` | 25 × 3 = 75 |
+| `embedding_bag_per_sample_weights_backward` | 4 × 1 = 4 |
+
+`embedding_bag_per_sample_weights_backward` 顺带解决了。它的 benchmark 注释写明
+"only supports float32"，而本机报 `'Float'` 没实现，上一轮我记下这是"矛盾，需要诊断"。
+矛盾不存在：壳子把 `offsets` / `offset2bag` 建成了 float32，所以报的是 float32。补完名字
+CPU 上直接通过。
+
+**排查顺序**：skip 的原因如果点了某个 dtype，先查 `_INDEX_NAMES`，再怀疑 kernel。
+
+### 三个壳子解析错了目标（run 48254122255）
+
+| 算子 | 壳子取的 | benchmark 实际用的 | 结果 |
 |---|---|---|---|
-| `segment_reduce_out` | float16 | float32, bfloat16 | `_segment_reduce_cuda_kernel1` |
-| `segment_reduce_backward` | float16 | float32, bfloat16 | `_segment_reduce_cuda_lengths_offsets_backward_kernel1` |
-| `segment_reduce_backward_out` | float16 | float32, bfloat16 | 同上 |
-| `jagged_to_padded_dense_forward` | float16 | float32, bfloat16 | `jagged_indices` |
-| `ctc_loss` | float16 | float32 | `ctc_loss_cuda` |
+| `special_modified_bessel_i0` | `aten::special_modified_bessel_i0.default`（无 Half kernel） | `torch.i0`（有） | 已改写，本轮采到 5 shape × 3 dtype = 15 条 |
+| `ctc_loss` | `aten::ctc_loss.IntList`（lengths 是 `int[]`） | lengths 传的是 int64 **张量**，走 `aten::ctc_loss.Tensor` | 已手写模块，12 binding × float32 |
+| `jagged_to_padded_dense_forward` | `offsets` 用随机索引值 | `offsets` 必须是**累积**的，末位等于 `values` 的行数 | 已手写模块，7 shape × 3 dtype = 21 条，CPU 验过 |
 
-`ctc_loss` 的 float16 另有一层：benchmark 的 `_ctc_loss_reference`
-（`test_ctc_loss.py:26`）在 half 下先 `.float()` 再算再转回去，所以它的 float16 计时是
+`ctc_loss` 的 float16 仍然挡着，但不是因为缺 kernel：`_ctc_loss_reference`
+（`test_ctc_loss.py:26`）在 half 下先 `.float()` 再算再转回去，它的 float16 计时是
 cast + fp32 算子 + cast，本来就不是单个算子。
 
-**bfloat16 没有验证**。报错只点了 `'Half'`，bf16 是按"同一个 dispatch 宏通常带上它"推的。
-下一轮采集若 bf16 也挂，整个算子会再失败一次，那时把 gate 扩到 bf16。
+`jagged_to_padded_dense_forward` 的输入必须用 numpy 复现
+（`np.random.seed(42)` + `np.random.randint`），因为 `values` 的长度是那次抽样的和。
+numpy 本来就是 benchmark 的依赖，`native()` 里做了 import 守卫。
 
-还有一个同类但**没修**：`embedding_bag_per_sample_weights_backward`。它的
-benchmark（`test_embedding_bag_per_sample_weights_backward.py:51`）注释写明
-"only supports float32"，`dtypes=[torch.float32]`，而本机报的恰恰是
-`"_embedding_bag_per_sample_weights_backward_cuda" not implemented for 'Float'`。
-唯一的 dtype 就是报错那个，挡掉就什么都不剩。两边说法矛盾，大概是壳子重建的参数和
-benchmark 实际传的不一致，需要一次诊断性采集才能定位。
+### 确认没有 CUDA kernel（run 48254122255）
 
-### 另一类壳子解析错了 native（1 个）
+`weight_int4pack_mm_with_scales_and_zeros` —— 上一轮我按"单个标准接口"写了模块，
+本轮预检给出结论：
 
-`special_modified_bessel_i0` 的壳子取 `ATEN_OVERLOAD =
-"special_modified_bessel_i0.default"`，报
-`"modified_bessel_i0_cuda" not implemented for 'Half'`。但 benchmark 的 `torch_op` 是
-`torch.i0`（`test_special_modified_bessel_i0.py:27`），和 aten 的 special 函数族入口是**两个
-不同算子**，`torch.i0` 有 Half kernel。同一个测试文件里 `_out` 那条（`:37`）也是 `torch.i0`，
-它生成的模块就用了 `torch.i0`，三个 float dtype 全采到了——这是不用加 gate 的证据。
-已改写成 `native()` 返回 `torch.i0`，5 shape × 3 dtype。
+    Could not run 'aten::_weight_int4pack_mm_with_scales_and_zeros'
+    with arguments from the 'CUDA' backend
+
+stock torch 只注册了 schema，kernel 由 FlagGems 提供（`conf/operators.yaml` 的 labels
+带 `KernelGen`）。这也解释了 benchmark 为什么用手写的 `_naive_dequant_mm` 做参考——
+没有 native 可比。已改回带原因的拒绝模块，grid 和 inputs 保留，将来 torch 带上 kernel
+只需改 `native()`。
 
 ### 计时闭包里带 clone/view，按 kernel 口径仍可采（1 个）
 

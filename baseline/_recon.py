@@ -53,6 +53,15 @@ _DTYPE_BY_NAME = {
 _REDUCTION = {"none": 0, "mean": 1, "sum": 2}
 
 # Tensors that must be integer indices regardless of the benchmark dtype.
+#
+# A name missing from this set is materialized in the case dtype, and the
+# operator then dispatches its index kernel on a float tensor.  That surfaces
+# as a dtype error about the *case* dtype, which reads like "this host has no
+# kernel for float16" and is not: segment_reduce.out with a float32 lengths
+# raises `"_segment_reduce_lengths_cpu_kernel1" not implemented for 'Float'`
+# (CUDA: `_segment_reduce_cuda_kernel1`), and with an int64 lengths it runs.
+# `lengths`, `offsets` and `offset2bag` were missing and cost four operators a
+# full collection round, so check this set first when a skip blames a dtype.
 _INDEX_NAMES = {
     "index",
     "indices",
@@ -60,6 +69,9 @@ _INDEX_NAMES = {
     "targets",
     "input_lengths",
     "target_lengths",
+    "lengths",
+    "offsets",
+    "offset2bag",
 }
 
 

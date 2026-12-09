@@ -66,7 +66,15 @@ import torch
 
 OP_NAME = "exponential_backward_"
 DTYPES = [torch.float16, torch.float32, torch.bfloat16]
-IS_INPLACE = True
+# False although aten::exponential_ writes in place: with IS_INPLACE the
+# collector's _measure_latency snapshots the inputs and restores them
+# between repeats with tensor.copy_(initial), which raises on this
+# operand -- base.py gives the is_backward float argument
+# requires_grad=True and it is a leaf. Nothing needs restoring anyway:
+# _build_profile_script_ops rebuilds inputs before the sampled call, and
+# the operator refills the tensor with fresh samples every time, so a
+# repeat costs the same whatever the previous contents were.
+IS_INPLACE = False
 NATIVE_UNAVAILABLE_REASON = None
 
 # core_shapes.yaml `Benchmark:` after the is_backward MAX_BACKWARD_ELEMENTS
