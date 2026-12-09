@@ -33,6 +33,18 @@ logger = logging.getLogger(__name__)
 # One program covers a BLOCK_M x BLOCK_N tile of the (batch, hidden) domain.
 _CELL_ROWS = 8
 _CELL_COLS = 512
+# Partial tiles leave masked lanes addressing past the tensor, which faults on
+# the backend CI, so the fused kernel only takes hidden extents it can tile
+# exactly; every other shape uses the in-tree device composite.
+_MIN_FUSED_HIDDEN = 32
+
+
+def _pow2_divisor(extent, cap):
+    """Largest power of two that divides ``extent`` and does not exceed ``cap``."""
+    tile = 1
+    while tile * 2 <= cap and extent % (tile * 2) == 0:
+        tile *= 2
+    return tile
 
 
 @triton.jit
@@ -619,6 +631,17 @@ def _thnn_differentiable_lstm_cell_backward(
         return _differentiable_lstm_cell_backward(*differentiable_inputs)
 
     batch_size, hidden_size = cx.shape
+    if hidden_size < _MIN_FUSED_HIDDEN or (hidden_size & (hidden_size - 1)) != 0:
+        return _differentiable_lstm_cell_backward(
+            grad_hy,
+            grad_cy,
+            input_gates,
+            hidden_gates,
+            input_bias,
+            hidden_bias,
+            cx,
+            cy,
+        )
     gate_size = 4 * hidden_size
     grad_gates = torch.empty(
         (batch_size, gate_size),
@@ -633,10 +656,9 @@ def _thnn_differentiable_lstm_cell_backward(
         hidden_bias_arg = hidden_bias if hidden_bias is not None else hidden_gates
         grad_hy_arg = grad_hy if grad_hy is not None else cx
         grad_cy_arg = grad_cy if grad_cy is not None else cx
-        block_cols = min(_CELL_COLS, triton.next_power_of_2(hidden_size))
-        block_rows = _CELL_ROWS
-        # Exact tiles drop every mask predicate; masks only appear when the
-        # batch/hidden extent does not divide the tile.
+        block_rows = _pow2_divisor(batch_size, _CELL_ROWS)
+        block_cols = min(_CELL_COLS, hidden_size)
+        # Exact tiles drop every mask predicate.
         masked = batch_size % block_rows != 0 or hidden_size % block_cols != 0
         grid = (
             triton.cdiv(batch_size, block_rows),
