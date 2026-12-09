@@ -25,4 +25,6 @@ logger = logging.getLogger(__name__)
 def pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     """Public ATen entry for pinning a strided CPU tensor into page-locked memory."""
     logger.debug("GEMS PIN_MEMORY")
+    if self.is_pinned(device=device):
+        return self
     return _pin_memory(self, device)
