@@ -62,6 +62,44 @@ FlagGems 认这个算子，但没写性能测试。`benchmark/` 里既没有 `@p
 - `transpose`（真算子是 `transpose_copy`，`test_transpose_copy.py` 里两处 `op_name`
   都是 `"transpose_copy"`）
 
+## D. 参考实现依赖第三方库/三方扩展（17 个）
+
+benchmark 的参考实现 import 了采集环境里装不上的东西，参考实现本身就不是 torch
+native，没有可采的 native 基线。这些算子也不该由 FlagGems 的通用基线覆盖
+（vLLM 相关的已迁到 FlagGems-vllm，TE 相关的在 `src/flag_gems/deprecated/`）。
+
+| 依赖 | 算子 |
+| --- | --- |
+| TransformerEngine（`TE_OP` / `tex`） | `te_rmsnorm_fwd`、`te_rmsnorm_bwd`、`geglu`、`reglu`、`dgeglu`、`dreglu`、`dswiglu` |
+| vLLM | `flash_attn_varlen_opt_func`、`fp8_mqa_logits` |
+| DeepGEMM | `get_paged_mqa_logits_metadata` |
+| flag_gems 自身的 triton 实现 | `bmm_w8a8_fp8`、`hc_split_sinkhorn_forward`、`max_pool2d_backward`、`dyn_quant_matmul_4bit`、`sobol_engine_draw`、`sobol_engine_initialize_state_` |
+| 嵌套的本地 import | `weight_int4pack_mm` |
+
+只删了 `baseline/` 下的采集壳子。算子本体、`benchmark/test_*.py` 和
+`conf/operators.yaml` 的 id 都没动——那是上游产品范围的决定。
+
+## E. 别名：benchmark 挂在另一个名字下（12 个）
+
+和 A 类同理，这些名字永远不会有数据，只是 A 类是拼写重复、这 12 个是 benchmark
+存在但生效 `op_name` 是另一个。采集器的 `Effective operator name differs` 就是这层
+名称保护；保护的事实记在这里，不必每轮再产生一条 skip。
+
+| 删除的壳子 | 生效名 |
+| --- | --- |
+| `expand` | `expand_copy` |
+| `unbind` | `unbind_copy` |
+| `view_as_complex` | `view_as_complex_copy` |
+| `flatten` | `flatten_dense_tensors` |
+| `huber_loss_out` | `huber_loss` |
+| `lu_unpack_out` | `lu_unpack` |
+| `special_erfinv_` | `special_erfinv` |
+| `trilinear_out` | `trilinear` |
+| `upsample_bilinear2d_backward_grad_input` | `upsample_bilinear2d_backward` |
+| `batch_norm_with_update` | `_batch_norm_with_update` |
+| `has_same_storage_numel` | `_has_same_storage_numel` |
+| `pad_circular` | `_pad_circular` |
+
 ---
 
 ## 没有排除、仍在队列里的
@@ -82,17 +120,3 @@ FlagGems 认这个算子，但没写性能测试。`benchmark/` 里既没有 `@p
 `exponential_backward_` —— `test_exponential_.py` 里有入口，`aten::exponential_` 也存在，
 但两条腿都在计时闭包里 clone，计时单元不是单个算子。见 `baseline/exponential_backward_.py`。
 
-### 别名，生效名已有数据（12 个，暂未排除）
-
-`batch_norm_with_update`→`_batch_norm_with_update`、`has_same_storage_numel`→
-`_has_same_storage_numel`、`pad_circular`→`_pad_circular`，以及采集器报
-`Effective operator name differs` 的 9 个（`expand`→`expand_copy`、`unbind`→`unbind_copy`、
-`view_as_complex`→`view_as_complex_copy`、`flatten`→`flatten_dense_tensors`、
-`huber_loss_out`→`huber_loss`、`lu_unpack_out`→`lu_unpack`、`special_erfinv_`→
-`special_erfinv`、`trilinear_out`→`trilinear`、
-`upsample_bilinear2d_backward_grad_input`→`upsample_bilinear2d_backward`）。
-
-这些每轮都会产生一条 skip。按 A 类的同样理由，它们也永远不会有数据。没有一并删除是因为
-它们和 A 类的区别在于：A 类连 benchmark 都没有，这 12 个是 benchmark 存在但挂在另一个名字
-下，采集器的 `Effective operator name differs` 是**故意的名称保护**，删掉就看不到这层保护
-生效了。要一并排除是一句话的事，但那是另一个决定。
