@@ -111,6 +111,7 @@ class Benchmark:
     # host-side view/metadata ops). --kernel-check records an exempt entry
     # instead of failing; it never fabricates an invoked kernel.
     kernel_check_exempt = False
+    hygon_native_cache_flush = False
     DEFAULT_METRICS = consts.DEFAULT_METRICS
     DEFAULT_DTYPES = consts.FLOAT_DTYPES
     DEFAULT_SHAPES = consts.DEFAULT_SHAPES
@@ -644,6 +645,14 @@ class Benchmark:
         Config.executed_case_ids.update(executed)
         return results
 
+    def _cache_flush_exclusions(self):
+        if self.op_name == "zero_":
+            return []
+        if vendor_name == "hygon" and self.hygon_native_cache_flush:
+            # Hygon's native zero_ redispatches to fill_ during cache flushing.
+            return ["zero_", "fill_scalar_", "fill_tensor_"]
+        return ["zero_"]
+
     def _candidate_call(self):
         """Resolve the same callable and dispatch scope for candidate-only modes."""
         if getattr(Config, "ref_as_candidate", False):
@@ -661,9 +670,7 @@ class Benchmark:
         dispatch = (
             nullcontext()
             if override is not None or self.gems_op
-            else flag_gems.use_gems(
-                exclude=[] if self.op_name == "zero_" else ["zero_"]
-            )
+            else flag_gems.use_gems(exclude=self._cache_flush_exclusions())
         )
         return op, dispatch, override is not None
 
