@@ -23438,7 +23438,6 @@ ops:
 - id: to_sparse_backward
   description: Backward of to_sparse. The forward re-wraps the payload in a sparse layout, so the
     gradient flows back to the input unchanged.
-  
   for:
   - to_sparse
   labels:
