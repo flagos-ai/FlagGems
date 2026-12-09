@@ -26,13 +26,13 @@ from flag_gems.ops.thnn_differentiable_lstm_cell_backward import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
-from .sum import sum_dim as _sum_dim
-
 logger = logging.getLogger(__name__)
 
 # One program covers a BLOCK_M x BLOCK_N tile of the (batch, hidden) domain.
 _CELL_ROWS = 8
 _CELL_COLS = 512
+_BIAS_COLUMNS = 32
+_BIAS_BATCH = 256
 # Partial tiles leave masked lanes addressing past the tensor, which faults on
 # the backend CI, so the fused kernel only takes hidden extents it can tile
 # exactly; every other shape uses the in-tree device composite.
@@ -568,6 +568,44 @@ def _lstm_cell_backward_contiguous_kernel(
     _st(grad_cx, state_offsets, next_grad_cx, MASKED, mask)
 
 
+@libentry()
+@triton.jit
+def _lstm_bias_backward_kernel(
+    grad_gates,
+    grad_bias,
+    batch_size,
+    gate_size,
+    COLUMNS: tl.constexpr,
+    BLOCK_BATCH: tl.constexpr,
+    NCHUNK: tl.constexpr,
+    IS_FP64: tl.constexpr,
+):
+    col_start = tl.program_id(0) * COLUMNS
+    batch_offsets = tl.arange(0, BLOCK_BATCH)
+    for i in tl.static_range(COLUMNS):
+        column = col_start + i
+        if IS_FP64:
+            accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float64)
+        else:
+            accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float32)
+        for chunk in tl.static_range(NCHUNK):
+            rows = chunk * BLOCK_BATCH + batch_offsets
+            tail = rows < batch_size
+            # Clamp instead of masking: a masked load keeps whatever was in the
+            # register file on the masked-off lanes, so those lanes cannot be summed.
+            rows = tl.minimum(rows, batch_size - 1)
+            values = tl.load(grad_gates + rows * gate_size + column)
+            if IS_FP64:
+                accumulator += tl.where(tail, values, 0.0).to(tl.float64)
+            else:
+                accumulator += tl.where(tail, values, 0.0).to(tl.float32)
+        tl.store(
+            grad_bias + column,
+            tl.sum(accumulator, axis=0).to(grad_bias.dtype.element_ty),
+            mask=column < gate_size,
+        )
+
+
 def _validate_inputs(
     grad_hy, grad_cy, input_gates, hidden_gates, input_bias, hidden_bias, cx, cy
 ):
@@ -758,5 +796,19 @@ def _thnn_differentiable_lstm_cell_backward(
     if input_bias is None:
         return grad_gates, grad_gates, grad_cx, None, None
 
-    grad_bias = _sum_dim(grad_gates, [0])
+    grad_bias = torch.empty(
+        (gate_size,), dtype=input_gates.dtype, device=input_gates.device
+    )
+    if gate_size != 0:
+        with torch_device_fn.device(input_gates.device):
+            _lstm_bias_backward_kernel[(triton.cdiv(gate_size, _BIAS_COLUMNS),)](
+                grad_gates,
+                grad_bias,
+                batch_size,
+                gate_size,
+                COLUMNS=_BIAS_COLUMNS,
+                BLOCK_BATCH=_BIAS_BATCH,
+                NCHUNK=triton.cdiv(batch_size, _BIAS_BATCH),
+                IS_FP64=input_gates.dtype == torch.float64,
+            )
     return grad_gates, grad_gates, grad_cx, grad_bias, grad_bias
