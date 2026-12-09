@@ -212,16 +212,17 @@ def test_lgamma_negative_poles(shape, dtype):
         ("zeros", [0.0, -0.0, 0.5, -0.5, 1.0]),
         ("inf", [float("inf"), float("-inf"), 1.0, 2.0, 0.5]),
         ("mixed", [float("nan"), float("inf"), float("-inf"), -1.0, 0.0]),
-        ("subnormal", [1e-46, -1e-46, 1e-30, 0.5, 1.0]),
+        ("subnormal", [1e-40, -1e-40, 1e-30, 0.5, 1.0]),
     ],
 )
 def test_lgamma_special_values(dtype, scenario, payload):
     # Special float values: 0/-0 pole to +inf, inf stays inf, nan propagates.
-    # The "subnormal" payload uses values that round to 0.0 in every dtype, so
-    # both sides agree on the pole behavior (the kernel flushes subnormal
-    # inputs to zero, which diverges from the CPU reference for values that
-    # stay subnormal in fp32 — pinned here at the round-to-zero boundary
-    # instead). Computed at native resolution.
+    # 1e-40 stays subnormal in fp32/bf16 and exercises the kernel's tiny branch
+    # (libdevice's lgamma flushes it to zero and poles to +inf, while ATen
+    # returns the finite ~92.10 log magnitude from the lgamma(x) ~ -log|x| -
+    # gamma*x expansion); in fp16 it rounds to 0.0 where both sides agree on
+    # the pole. 1e-30 is a normal fp32 and sanity-checks the branch boundary.
+    # Computed at native resolution.
     inp = torch.tensor(payload, dtype=dtype, device=flag_gems.device)
     ref_out = torch.lgamma(inp.cpu().double()).to(dtype)
     res_out = flag_gems.lgamma(inp)

@@ -22,8 +22,11 @@ def wrap_scalar_to_dtype(scalar, dtype):
     tensor's own dtype: before an elementwise op the scalar is converted to
     that dtype, so an out-of-range value wraps modulo 2**bits (e.g. an
     int8 tensor compared against 2147483647 actually compares against -1).
-    Floating-point scalars are unaffected (they promote the comparison), and
-    so are floating-point and bool tensors.
+    For a floating-point tensor the conversion follows IEEE round-to-nearest
+    (e.g. tensor([2048.], float16) >= 2049 compares against the fp16 value of
+    2049, which rounds to 2048.0) and saturates to ±inf on overflow, exactly
+    as torch.tensor(scalar, dtype=...) would. Floating-point scalars are
+    unaffected (they promote the comparison), and so are bool tensors.
 
     Comparison operators convert silently; arithmetic operators follow the
     same rule (add(int8_tensor, 200) == -55), so this helper applies to any
@@ -31,7 +34,13 @@ def wrap_scalar_to_dtype(scalar, dtype):
     """
     if not isinstance(scalar, int) or isinstance(scalar, bool):
         return scalar
-    if dtype.is_floating_point or dtype == torch.bool:
+    if dtype == torch.bool:
+        return scalar
+    if dtype.is_floating_point:
+        if dtype in (torch.float16, torch.bfloat16):
+            # fp32 holds any Python int exactly, so only the low-precision
+            # float dtypes actually change the value (round or overflow).
+            return torch.tensor(scalar, dtype=dtype).item()
         return scalar
     info = torch.iinfo(dtype)
     bits = info.bits

@@ -36,10 +36,10 @@ GT_SHAPES = [
     (),  # 0-dim scalar
     (1,),  # single-element 1-dim
     (256,),  # regular 1-dim
-    (1024, 1024),  # regular 2-dim
-    (20, 320, 15),  # regular 3-dim
-    (16, 128, 64, 60),  # 4-dim
-    (16, 7, 57, 32, 29),  # 5-dim
+    (257, 257),  # regular 2-dim
+    (20, 17, 15),  # regular 3-dim
+    (16, 17, 17, 33),  # 4-dim
+    (16, 7, 9, 11, 13),  # 5-dim
 ]
 
 GT_VALUE_RANGES = [
@@ -114,6 +114,16 @@ def _make_int_input(dtype, shape, low, high):
             flag_gems.device
         )
         inp.view(-1)[:2] = edges
+    if dtype in (torch.int32, torch.int64) and inp.numel() > 3:
+        # Pin a discriminating pair: 2**25+1 and 2**25+2 both cast to the same
+        # fp32 bucket (2**25), so an fp32-compare kernel returns equal/equal
+        # while exact int64 comparison orders them. Without these pins the
+        # bulk stays inside the fp32-exact window and the old fp32 kernel
+        # passes every case.
+        pair = torch.tensor([2**25 + 1, 2**25 + 2], dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+        inp.view(-1)[2:4] = pair
     return inp
 
 

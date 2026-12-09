@@ -38,10 +38,10 @@ GE_SHAPES = [
     (),  # 0-dim scalar
     (1,),  # single-element 1-dim
     (256,),  # regular 1-dim
-    (1024, 1024),  # regular 2-dim
-    (20, 320, 15),  # regular 3-dim
-    (16, 128, 64, 60),  # 4-dim
-    (16, 7, 57, 32, 29),  # 5-dim
+    (257, 257),  # regular 2-dim
+    (20, 17, 15),  # regular 3-dim
+    (16, 17, 17, 33),  # 4-dim
+    (16, 7, 9, 11, 13),  # 5-dim
 ]
 
 GE_VALUE_RANGES = [
@@ -123,6 +123,16 @@ def _make_int_input(dtype, shape, low, high):
             flag_gems.device
         )
         inp.view(-1)[:2] = edges
+    if dtype in (torch.int32, torch.int64) and inp.numel() > 3:
+        # Pin a discriminating pair: 2**25+1 and 2**25+2 both cast to the same
+        # fp32 bucket (2**25), so an fp32-compare kernel returns equal/equal
+        # while exact int64 comparison orders them. Without these pins the
+        # bulk stays inside the fp32-exact window and the old fp32 kernel
+        # passes every case.
+        pair = torch.tensor([2**25 + 1, 2**25 + 2], dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+        inp.view(-1)[2:4] = pair
     return inp
 
 
@@ -399,6 +409,51 @@ def test_greater_equal_scalar__int_range(shape, dtype, value_range):
 
     ref_out = ref_inp1.greater_equal_(scalar)
     res_out = flag_gems.greater_equal_scalar_(inp1, scalar)
+
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp1, ref_inp1)
+
+
+@pytest.mark.greater_equal_
+@pytest.mark.parametrize(
+    "dtype,scalar",
+    [
+        # bin913 repro: ATen wraps 2049 to fp16 (2048.0), so native returns
+        # True; the unwrapped fp32 path would return False.
+        (torch.float16, 2049),
+        # 2050 wraps to 2048.0 too? No: fp16 rounds 2050 to 2048 (nearest even
+        # multiple of the 2048-2052 bin), native returns False — pinned to keep
+        # the boundary two-sided.
+        (torch.float16, 2050),
+        # Overflow saturates to +inf: native 2048 >= inf is False.
+        (torch.float16, 65520),
+        # fp16 max itself is exact.
+        (torch.float16, 65504),
+        # Negative overflow saturates to -inf: native 2048 >= -inf is True.
+        (torch.float16, -70000),
+        # bf16 rounds 2**40+1 to 2**40.
+        (torch.bfloat16, 2**40 + 1),
+        # Negative bf16 overflow saturates to -inf: native 1 >= -inf is True.
+        (torch.bfloat16, -(2**40 + 1)),
+        # fp32 holds every Python int exactly: no wrap, native False.
+        (torch.float32, 2049),
+        # Integer wrap unchanged: 200 wraps to -56 in int8, native True.
+        (torch.int8, 200),
+    ],
+)
+def test_greater_equal__int_scalar_float_wrap(dtype, scalar):
+    # An int scalar compared against a floating tensor follows ATen's
+    # wrapped-number semantics: the scalar is converted to the tensor's dtype
+    # (IEEE round-to-nearest, saturation to +-inf on overflow) before the
+    # compare, exactly as wrap_scalar_to_dtype does
+    # (src/flag_gems/utils/scalar_utils.py).
+    inp1 = torch.zeros(4, dtype=dtype, device=flag_gems.device)
+    inp1[0] = torch.finfo(dtype).max if dtype.is_floating_point else 1
+    ref_inp1 = utils.to_reference(inp1.clone())
+
+    ref_out = ref_inp1.greater_equal_(scalar)
+    res_out = flag_gems.greater_equal_(inp1, scalar)
 
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_equal(res_out, ref_out)

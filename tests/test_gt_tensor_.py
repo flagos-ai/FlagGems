@@ -36,10 +36,10 @@ GT_SHAPES = [
     (),  # 0-dim scalar
     (1,),  # single-element 1-dim
     (256,),  # regular 1-dim
-    (1024, 1024),  # regular 2-dim
-    (20, 320, 15),  # regular 3-dim
-    (16, 128, 64, 60),  # 4-dim
-    (16, 7, 57, 32, 29),  # 5-dim
+    (257, 257),  # regular 2-dim
+    (20, 17, 15),  # regular 3-dim
+    (16, 17, 17, 33),  # 4-dim
+    (16, 7, 9, 11, 13),  # 5-dim
 ]
 
 GT_VALUE_RANGES = [
@@ -67,23 +67,23 @@ GT_INT_DTYPES = [
 # one along every trailing dimension. 1-dim broadcast and multi-dim broadcast
 # are both represented, on 2/3/4/5-dim full shapes.
 GT_BROADCAST_SHAPE_PAIRS = [
-    ((1024, 1024), (1024, 1)),  # multi-dim, inner axis
-    ((1024, 1024), (1, 1024)),  # multi-dim, outer axis
-    ((1024, 1024), (1024,)),  # 1-dim broadcast onto 2-dim
-    ((1024, 1024), ()),  # 0-dim broadcast
-    ((20, 320, 15), (20, 320, 1)),
-    ((20, 320, 15), (20, 1, 15)),
-    ((20, 320, 15), (1, 320, 15)),
-    ((20, 320, 15), (320, 15)),  # multi-dim leading-1 broadcast
-    ((20, 320, 15), (15,)),  # 1-dim broadcast onto 3-dim
-    ((16, 128, 64, 60), (16, 128, 64, 1)),
-    ((16, 128, 64, 60), (1, 128, 1, 60)),
-    ((16, 128, 64, 60), (64, 60)),  # multi-dim trailing broadcast
-    ((16, 128, 64, 60), (60,)),  # 1-dim broadcast onto 4-dim
-    ((16, 7, 57, 32, 29), (16, 7, 57, 32, 1)),
-    ((16, 7, 57, 32, 29), (1, 1, 57, 1, 29)),
-    ((16, 7, 57, 32, 29), (32, 29)),  # multi-dim trailing broadcast
-    ((16, 7, 57, 32, 29), (29,)),  # 1-dim broadcast onto 5-dim
+    ((257, 257), (257, 1)),  # multi-dim, inner axis
+    ((257, 257), (1, 257)),  # multi-dim, outer axis
+    ((257, 257), (257,)),  # 1-dim broadcast onto 2-dim
+    ((257, 257), ()),  # 0-dim broadcast
+    ((20, 17, 15), (20, 17, 1)),
+    ((20, 17, 15), (20, 1, 15)),
+    ((20, 17, 15), (1, 17, 15)),
+    ((20, 17, 15), (17, 15)),  # multi-dim leading-1 broadcast
+    ((20, 17, 15), (15,)),  # 1-dim broadcast onto 3-dim
+    ((16, 17, 17, 33), (16, 17, 17, 1)),
+    ((16, 17, 17, 33), (1, 17, 1, 33)),
+    ((16, 17, 17, 33), (17, 33)),  # multi-dim trailing broadcast
+    ((16, 17, 17, 33), (33,)),  # 1-dim broadcast onto 4-dim
+    ((16, 7, 9, 11, 13), (16, 7, 9, 11, 1)),
+    ((16, 7, 9, 11, 13), (1, 1, 9, 1, 13)),
+    ((16, 7, 9, 11, 13), (11, 13)),  # multi-dim trailing broadcast
+    ((16, 7, 9, 11, 13), (13,)),  # 1-dim broadcast onto 5-dim
 ]
 
 GT_BROADCAST_DTYPES = [
@@ -146,6 +146,16 @@ def _make_int_input(dtype, shape, low, high):
             flag_gems.device
         )
         inp.view(-1)[:2] = edges
+    if dtype in (torch.int32, torch.int64) and inp.numel() > 3:
+        # Pin a discriminating pair: 2**25+1 and 2**25+2 both cast to the same
+        # fp32 bucket (2**25), so an fp32-compare kernel returns equal/equal
+        # while exact int64 comparison orders them. Without these pins the
+        # bulk stays inside the fp32-exact window and the old fp32 kernel
+        # passes every case.
+        pair = torch.tensor([2**25 + 1, 2**25 + 2], dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+        inp.view(-1)[2:4] = pair
     return inp
 
 

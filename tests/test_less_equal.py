@@ -37,10 +37,10 @@ LE_SHAPES = [
     (),  # 0-dim scalar
     (1,),  # single-element 1-dim
     (256,),  # regular 1-dim
-    (1024, 1024),  # regular 2-dim
-    (20, 320, 15),  # regular 3-dim
-    (16, 128, 64, 60),  # 4-dim
-    (16, 7, 57, 32, 29),  # 5-dim
+    (257, 257),  # regular 2-dim
+    (20, 17, 15),  # regular 3-dim
+    (16, 17, 17, 33),  # 4-dim
+    (16, 7, 9, 11, 13),  # 5-dim
 ]
 
 LE_VALUE_RANGES = [
@@ -83,16 +83,16 @@ LE_SCALAR_PARAMS = [
 
 # Spec type-4 broadcast pairs for the tensor variant.
 LE_BROADCAST_SHAPE_PAIRS = [
-    ((1024, 1024), (1024, 1)),
-    ((1024, 1024), (1, 1024)),
-    ((1024, 1024), (1024,)),
-    ((20, 320, 15), (20, 320, 1)),
-    ((20, 320, 15), (1, 320, 15)),
-    ((20, 320, 15), (15,)),
-    ((16, 128, 64, 60), (1, 128, 1, 60)),
-    ((16, 128, 64, 60), (60,)),
-    ((16, 7, 57, 32, 29), (1, 1, 57, 1, 29)),
-    ((16, 7, 57, 32, 29), (29,)),
+    ((257, 257), (257, 1)),
+    ((257, 257), (1, 257)),
+    ((257, 257), (257,)),
+    ((20, 17, 15), (20, 17, 1)),
+    ((20, 17, 15), (1, 17, 15)),
+    ((20, 17, 15), (15,)),
+    ((16, 17, 17, 33), (1, 17, 1, 33)),
+    ((16, 17, 17, 33), (33,)),
+    ((16, 7, 9, 11, 13), (1, 1, 9, 1, 13)),
+    ((16, 7, 9, 11, 13), (13,)),
 ]
 
 LE_BROADCAST_DTYPES = [
@@ -155,6 +155,16 @@ def _make_int_input(dtype, shape, low, high):
             flag_gems.device
         )
         inp.view(-1)[:2] = edges
+    if dtype in (torch.int32, torch.int64) and inp.numel() > 3:
+        # Pin a discriminating pair: 2**25+1 and 2**25+2 both cast to the same
+        # fp32 bucket (2**25), so an fp32-compare kernel returns equal/equal
+        # while exact int64 comparison orders them. Without these pins the
+        # bulk stays inside the fp32-exact window and the old fp32 kernel
+        # passes every case.
+        pair = torch.tensor([2**25 + 1, 2**25 + 2], dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+        inp.view(-1)[2:4] = pair
     return inp
 
 

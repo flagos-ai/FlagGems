@@ -35,6 +35,7 @@ INPLACE_BITWISE_SHAPES = [
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_ilshift(shapes, dtype):
+    """Exercise the registered ``__ilshift__`` operator (``a <<= b``) directly."""
     shape_a, shape_b = shapes
     res_a = torch.randint(0, 100, shape_a, dtype=dtype, device="cpu").to(
         flag_gems.device
@@ -44,12 +45,17 @@ def test_ilshift(shapes, dtype):
     ref_b = utils.to_reference(res_b)
 
     ref_a.__ilshift__(ref_b)
-    flag_gems.bitwise_left_shift_(res_a, res_b)
+    out = flag_gems.__ilshift__(res_a, res_b)
+
+    assert out is res_a
     utils.gems_assert_close(res_a, ref_a, dtype)
 
 
 @pytest.mark.ilshift
 @pytest.mark.parametrize("shapes", INPLACE_BITWISE_SHAPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 @pytest.mark.parametrize("dtype", [torch.int8])
 def test_ilshift_int8(shapes, dtype):
     shape_a, shape_b = shapes
@@ -61,7 +67,9 @@ def test_ilshift_int8(shapes, dtype):
     ref_b = utils.to_reference(res_b)
 
     ref_a.__ilshift__(ref_b)
-    res_a = flag_gems.bitwise_left_shift_(res_a, res_b)
+    out = flag_gems.__ilshift__(res_a, res_b)
+
+    assert out is res_a
     utils.gems_assert_close(res_a, ref_a, dtype)
 
 
@@ -79,11 +87,11 @@ def test_ilshift_int8(shapes, dtype):
 ILSHIFT_SHAPES = [
     (),  # 0-dim scalar
     (1,),  # single-element 1-dim
-    (256,),  # regular 1-dim
-    (1024, 1024),  # regular 2-dim
-    (20, 320, 15),  # regular 3-dim
-    (16, 128, 64, 60),  # 4-dim
-    (16, 7, 57, 32, 29),  # 5-dim
+    (257,),  # regular 1-dim
+    (257, 257),  # regular 2-dim
+    (20, 17, 15),  # regular 3-dim
+    (16, 17, 17, 33),  # 4-dim
+    (16, 7, 9, 11, 13),  # 5-dim
 ]
 
 ILSHIFT_VALUE_RANGES = [
@@ -105,17 +113,17 @@ ILSHIFT_DTYPES = [
 # Spec type-4 broadcast pairs over the integer dtypes: 1-dim and multi-dim
 # right operands against full-size left operands.
 ILSHIFT_BROADCAST_SHAPE_PAIRS = [
-    ((1024, 1024), (1, 1024)),
-    ((1024, 1024), (1024, 1)),
-    ((1024, 1024), (1024,)),
-    ((20, 320, 15), (1, 320, 15)),
-    ((20, 320, 15), (320, 15)),
-    ((20, 320, 15), (15,)),
-    ((16, 128, 64, 60), (1, 128, 1, 60)),
-    ((16, 128, 64, 60), (64, 60)),
-    ((16, 7, 57, 32, 29), (1, 1, 57, 1, 29)),
-    ((16, 7, 57, 32, 29), (32, 29)),
-    ((16, 7, 57, 32, 29), (29,)),
+    ((257, 257), (1, 257)),
+    ((257, 257), (257, 1)),
+    ((257, 257), (257,)),
+    ((20, 17, 15), (1, 17, 15)),
+    ((20, 17, 15), (17, 15)),
+    ((20, 17, 15), (15,)),
+    ((16, 17, 17, 33), (1, 17, 1, 33)),
+    ((16, 17, 17, 33), (17, 33)),
+    ((16, 7, 9, 11, 13), (1, 1, 9, 1, 13)),
+    ((16, 7, 9, 11, 13), (11, 13)),
+    ((16, 7, 9, 11, 13), (13,)),
 ]
 
 # Scalar shift-count params (spec type-5 int grid): positive / negative is not

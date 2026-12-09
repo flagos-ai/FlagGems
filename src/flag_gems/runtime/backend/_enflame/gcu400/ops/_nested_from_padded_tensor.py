@@ -38,6 +38,10 @@ except (
 # and takes the always-correct synchronous path when an inference tensor has no version counter.
 from flag_gems.ops._nested_from_padded_tensor import _SUM_S_CACHE
 
+# The tuned GCU400 backward lives in its own module so the launch geometry can
+# be specialised independently of the shared public implementation.
+from .nested_from_padded_tensor_backward import nested_from_padded_tensor_backward
+
 logger = logging.getLogger(__name__)
 
 # GCU400 topology: 4 DIE × 6 SIP × 8 sub-thread; a fixed grid cap of 48 programs is enough
@@ -164,6 +168,14 @@ def _nested_from_padded_tensor(
     """
     logger.debug("GEMS_ENFLAME _NESTED_FROM_PADDED_TENSOR")
 
+    # Route the differentiable path through the autograd wrapper so the packed
+    # nested tensor keeps a grad_fn and exposes the Triton-backed backward; the
+    # non-differentiable path below stays on the plain packing kernel.
+    if torch.is_grad_enabled() and padded.requires_grad:
+        return NestedFromPaddedTensorFunction.apply(
+            padded, offsets, dummy, ragged_idx, min_seqlen, max_seqlen, sum_S
+        )
+
     # Materialize only for non-contiguous inputs: for contiguous inputs .contiguous() is a no-op, but it still incurs
     # Python dispatch overhead on every call (~2us/call); after the null check, reuse directly with zero semantic
     # change.
@@ -240,6 +252,60 @@ def _nested_from_padded_tensor(
     return torch._nested_view_from_jagged(
         values, offsets, dummy, None, ragged_idx, min_seqlen, max_seqlen
     )
+
+
+class NestedFromPaddedTensorFunction(torch.autograd.Function):
+    """Autograd wrapper so the FlagGems forward also provides a backward.
+
+    ``padded`` is the only differentiable input; ``offsets``, ``dummy`` and the
+    length metadata are non-differentiable, exactly as in the ATen derivative
+    for ``_nested_from_padded_tensor``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        padded,
+        offsets,
+        dummy,
+        ragged_idx,
+        min_seqlen,
+        max_seqlen,
+        sum_S,
+    ):
+        out = _nested_from_padded_tensor(
+            padded,
+            offsets,
+            dummy,
+            ragged_idx,
+            min_seqlen,
+            max_seqlen,
+            sum_S,
+        )
+        ctx.ragged_idx = ragged_idx
+        ctx.padded_shape = tuple(padded.shape)
+        ctx.save_for_backward(offsets)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (offsets,) = ctx.saved_tensors
+        if grad_output.is_nested:
+            # ``values()`` routes through ``aten::_nested_get_values`` and the
+            # jagged dispatch layer; the raw buffer is the same storage and
+            # skips that host-side dispatch on the hot backward path.
+            grad_values = getattr(grad_output, "_values", None)
+            if grad_values is None:
+                grad_values = grad_output.values()
+        else:
+            grad_values = grad_output
+        grad_padded = nested_from_padded_tensor_backward(
+            grad_values.contiguous(),
+            offsets,
+            ctx.padded_shape,
+            ctx.ragged_idx,
+        )
+        return grad_padded, None, None, None, None, None, None
 
 
 __all__ = ["_nested_from_padded_tensor"]
