@@ -630,12 +630,17 @@ def build_nd_trident_wrapper(
                     )
 
                     if r == 1 and not prefer_1d:
+                        expected_strides = [
+                            (0 if t < len(in_ndims) and in_ndims[t] == 0 else 1)
+                            for t in range(n_tensors_total)
+                        ]
                         all_ones_cond = " and ".join(
-                            f"c_strides[{t}][0] == 1" for t in range(n_tensors_total)
+                            f"c_strides[{t}][0] == {st}"
+                            for t, st in enumerate(expected_strides)
                         )
                         ones = comma_sep(
-                            ("1, 0" if config.prefer_block_pointer else "1")
-                            for _ in range(n_tensors_total)
+                            (f"{st}, 0" if config.prefer_block_pointer else f"{st}")
+                            for st in expected_strides
                         )
                         code.writeline(f"if {all_ones_cond}:")
                         with code.indent():
