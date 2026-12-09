@@ -253,8 +253,7 @@ nested tensor 的 `.shape` 和 `.stride()` 都抛
 不到。benchmark 自己是靠重写 `record_shapes`（`test_nested_tensor_size.py:39`）绕开的。
 
 要收这三个，得给两边的 `describe` 各加一个 nested 分支（照 benchmark 的
-`record_shapes` 那样，用 `unbind()` 逐个描述）。那是纯增量分支，不影响非 nested 的记录，
-但改的是所有 1323 个算子共用的匹配代码，**没有动，等决定**。
+`record_shapes` 那样，用 `unbind()` 逐个描述）。**已经加了**，见下一节。
 
 ### 计时闭包里带 clone/view，按 kernel 口径仍可采（1 个）
 
@@ -275,3 +274,65 @@ benchmark 自己的 native 腿窄一次拷贝。已按这个口径写成模块�
 `beam_search_score`、`beam_search_score_` —— torch 里没有叫这个名字的算子，benchmark 的
 参考是 `log_probs + beam_scores.unsqueeze(-1)`。`[B, V]` 和 `[B]` 不广播，`torch.add`
 单独调不通，必须带 `unsqueeze`，不满足"torch 有原生接口"这一条。
+
+
+## 第八轮：逐个核完剩下的算子，能改的都改了
+
+这一轮把"只要 torch 有原生接口 + benchmark 里有对应 shape 就该采"这条原则套到剩下每一个
+算子上，逐个看 benchmark 的 `torch_op` 到底调了什么。结果是 7 个算子可以采（已写成模块），
+其余的不是壳子的问题，是 benchmark 的 native 腿本身就不是一个 native 调用。
+
+### 改了共用的 describe：加一个 nested 分支
+
+`benchmark/baseline.py::describe_call` 和 `baseline/_common.py::_describe_value` 各加一个
+分支：张量 `is_nested` 时不走 `list(value.shape)`（会抛
+`NestedTensorImpl doesn't support sizes`），而是 `unbind()` 后逐个描述，产出
+
+    {"nested": [{"shape": ..., "dtype": ..., ...}, ...], "dtype": ..., "requires_grad": ...}
+
+这和 benchmark 自己重写 `record_shapes` 的做法一致。`_matches` 对没有 `shape` 键的 dict
+走全键相等比较，所以 nested 记录和 strided 记录不会互相撞上。
+
+分支只在 `is_nested` 为真时才进，对非 nested 的张量一行代码都不改。拿已发布的 22322 条记录
+跑了一遍 `lookup`（`verify_ambiguity2.py`）：`matched 15610 / invalid_latency 3818 /
+shape_or_dtype_missing 2001 / ambiguous_match 893`，`changed: 0`，和改之前完全一致。
+
+### 新增/重写的 7 个模块
+
+| 算子 | 壳子为什么失败 | 怎么改的 | 预期记录数 |
+| --- | --- | --- | --- |
+| `nested_tensor_size` | describe 抛 `NestedTensorImpl doesn't support sizes` | 手写，输入照 `get_input_iter` 建 nested tensor | 3 × 6 = 18 |
+| `nested_tensor_strides` | 同上 | 同上 | 18 |
+| `nested_tensor_storage_offsets` | 同上 | 同上 | 18 |
+| `transpose_copy` | `"random_update_from_to" not implemented for 'Float8_e4m3fn'` | benchmark 用 `torch.empty` 不填值（拷贝的耗时与数值无关），壳子用了 `random_`；改成 `torch.empty`。两个 test 共用 `op_name`，complex32/64/128 一并扫 | 6 × 8 = 48 |
+| `dequantize` | `Could not run 'aten::random_.from'`（QuantizedCUDA） | 量化张量本来就不能 `random_` 填；照 `_input_fn` 在 CPU 上 `quantize_per_tensor` 再 `.to(device)` | 5 |
+| `nested_compute_contiguous_strides_offsets` | 采集器 SIGSEGV | 这个算子解引用的是**主机**指针，CUDA 上的 sizes 矩阵会直接段错误；benchmark 就是为此把 sizes 建在 CPU 上的。模块里显式忽略传入的 device，固定建在 CPU | 6 |
+| `convolution_overrideable_out` | 壳子解到 `aten::convolution_overrideable.out`（只注册了 PrivateUse1 的 stub） | benchmark 计的是 `torch.ops.aten.convolution`（`test_convolution_overrideable.py:150` 复用同一个 Benchmark，只有 `_out_gems` 给 gems 腿分配 `out`）；照已发布的 `convolution_overrideable.py` 写，保留 `ATEN_OVERLOAD = "convolution"` | 5 × 3 = 15 |
+
+本地（torch 2.15 CPU）逐个核过契约：每个 (binding, dtype) 都能建输入、能跑、`config` 两两
+不同（`uniq_cfg` 等于组合数），`key_shape` 无重复。合计约 128 条新记录。
+
+`nested_compute_contiguous_strides_offsets` 有一个保留意见：它计的是主机算术，可能一个
+device kernel 都不发。采集报"没有 kernel"而不是报错的话，那是算子本身的性质，不是壳子的问题。
+
+### 核过之后确认不能采的，以及为什么
+
+都是同一类原因：**benchmark 的 native 腿不是一个 native 调用**，所以没有可采的 native 基线。
+
+- `resize_output`、`resize_output_` —— `torch_op` 是 `dummy_torch_op`，里面调
+  `gems_resize_output`。native 腿本身就是 FlagGems 的实现，设计上就没有 native 基线。
+- `scaled_dot_product_fused_attention_overrideable`、`..._backward` —— `torch_ref` 调
+  `flag_gems.ops.scaled_dot_product_attention_forward`（`_backward` 的 `torch_op` 直接是
+  `None`）。同上。
+- `quantized_gru` —— `torch_gru_baseline` 调的是 `aten::gru.input`，而且参数是从
+  `_FLOAT_PARAMS[id(params[0])]` 这张以 Python 对象 id 为键的旁表里取出来的**浮点**参数。
+  既不是量化算子，也无法在 benchmark 之外复现这张旁表。
+- `quantized_max_pool1d` —— `_torch_op` 是
+  `torch.quantized_max_pool1d(_cpu_input(q_tensor), **kwargs)`，参考实现跑在 **CPU** 上。
+- `nested_sum_backward` —— 参考是 `grad.unsqueeze(d).expand_as(self).contiguous()`，aten
+  里没有对应的 backward 算子，属于拼接。
+- `sparse_mask` —— `aten::sparse_mask` 只注册了 SparseCPU，没有 CUDA/SparseCUDA。
+- `histogramdd` —— `_histogramdd_baseline` 里 `.float().cpu()`。
+- `sspaddmm` —— `_torch_sspaddmm` 在 CPU 上以 fp32 跑完再转回来。
+- `sparse_mm_reduce_impl_backward` —— `_TorchSparseMmReduceImplBackward` 在 CPU 副本上跑
+  CPU kernel，还做了 fp32 升精度。

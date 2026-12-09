@@ -35,6 +35,16 @@ def describe_call(args, kwargs):
 
     def describe(value):
         if isinstance(value, torch.Tensor):
+            if getattr(value, "is_nested", False):
+                # `list(value.shape)` raises `NestedTensorImpl doesn't support
+                # sizes`, so describe the components. `baseline/_common.py`
+                # emits the same envelope and `_matches` compares it key by
+                # key, so this never collides with a strided record.
+                return {
+                    "nested": [describe(item) for item in value.unbind()],
+                    "dtype": str(value.dtype),
+                    "requires_grad": value.requires_grad,
+                }
             result = {"shape": list(value.shape), "dtype": str(value.dtype)}
             if value.layout == torch.strided:
                 result["stride"] = list(value.stride())
