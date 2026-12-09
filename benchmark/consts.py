@@ -495,6 +495,28 @@ def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None)
                 if reason:
                     return None, f"baseline row is marked unsupported: {reason}"
                 return rec, None
+        # KLX: some collectors key multi-tensor operators by the full tensor
+        # signature (e.g. "[[64, 64], [64, 64]]") rather than the first
+        # tensor shape and store that exact string as the shape key.  Try it
+        # directly before the generic signature index, which additionally
+        # requires the collector's config.inputs to be flat.  Kept
+        # vendored-scoped so other platforms keep their existing lookup
+        # behaviour.
+        if flag_gems.vendor_name == "kunlunxin":
+            signature_key = str(
+                [
+                    list(shape)
+                    for shape in _all_tensor_shapes_from_record(shape_detail)
+                ]
+            )
+            per_dtype = shapes.get(signature_key)
+            if per_dtype:
+                rec = per_dtype.get(str(dtype))
+                if rec is not None:
+                    reason = _unsupported_baseline_reason(rec)
+                    if reason:
+                        return None, f"baseline row is marked unsupported: {reason}"
+                    return rec, None
         # Direct lookup missed: most complex operators use a semantic composite
         # key (for example flash_mla's [B,S_q,H_q,D,seqlen]) or a string key
         # (for example t1_e8_h4096...), which differs from the first tensor
