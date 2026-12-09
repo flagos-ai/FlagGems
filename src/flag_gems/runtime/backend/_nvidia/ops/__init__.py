@@ -16,6 +16,7 @@ from .cudnn_batch_norm import cudnn_batch_norm, cudnn_batch_norm_out
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .embedding_bag_backward import _embedding_bag_backward
 from .layernorm import layer_norm, native_layer_norm
+from .platform_topk import topk
 
 __all__ = [
     "_embedding_bag_backward",
@@ -24,4 +25,5 @@ __all__ = [
     "cudnn_batch_norm_out",
     "layer_norm",
     "native_layer_norm",
+    "topk",
 ]

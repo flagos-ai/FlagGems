@@ -165,7 +165,7 @@ def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic():
 @pytest.mark.topk
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_topk_radix_tle_large_fp32_k256_correctness():
-    topk_op = import_module(flag_gems.topk.__module__)
+    topk_op = import_module("flag_gems.ops.topk")
     if not topk_op.HAS_TLE:
         pytest.skip("TLE topk path is unavailable")
 
@@ -179,7 +179,7 @@ def test_topk_radix_tle_large_fp32_k256_correctness():
         utils.to_reference(x), topk, dim=-1, largest=True, sorted=True
     )
 
-    res_value, res_index = flag_gems.topk(x, topk, dim=-1, largest=True, sorted=True)
+    res_value, res_index = topk_op.topk(x, topk, dim=-1, largest=True, sorted=True)
 
     utils.gems_assert_close(res_value, ref_value, torch.float32)
     utils.gems_assert_equal(res_index, ref_index)
@@ -228,3 +228,23 @@ def test_topk_ascend_dsa(m, n, k):
         x.gather(1, res_index.to(torch.int64)),
         utils.to_reference(res_value.to(torch.float32)),
     )
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="T-Head runtime TopK")
+@pytest.mark.parametrize(
+    "width,k",
+    [(513, 512), (521, 512), (543, 512), (4096, 16), (4097, 16), (4103, 16)],
+)
+def test_thead_topk_runtime_width(width, k):
+    # Many repeated scores, but no invalid input or backing indices.
+    scores = (
+        ((torch.arange(4 * width, device=flag_gems.device) * 17) % 127)
+        .float()
+        .reshape(4, width)
+    )
+    expected = torch.topk(scores, k, dim=-1, sorted=True).values
+    values, indices = flag_gems.topk(scores, k, dim=-1, sorted=False)
+    assert bool(((indices >= 0) & (indices < width)).all())
+    assert torch.equal(values, scores.gather(-1, indices))
+    assert torch.equal(values.sort(dim=-1, descending=True).values, expected)
