@@ -33,11 +33,14 @@ vendors that aren't touched by a given PR.
 Runs the entire operator test suite (not just changed operators):
 
 - `cpp-op` — the full C++ extension test suite.
-- `python-op` — `tools/test-op.sh` with `CHANGED_FILES=__ALL__`, which
-  expands to every `tests/test*.py` file. It runs as 4 matrix shards on the
-  self-hosted `jiuding` runner (an **NVIDIA A100-40G** server with the
-  official upstream **Triton** compiler installed, rather than FlagTree), to
-  test baseline compatibility on official Triton and the Ampere architecture.
+- `triton-test` — `tools/test-op.sh` with `CHANGED_FILES=__ALL__`, which
+  expands to every `tests/test*.py` file. It runs as 8 matrix shards through
+  the shared `triton-test.yaml` workflow on the `nvidia-a100-0` runner
+  (a pod with one **NVIDIA A100-40G** GPU, running the
+  `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3` image, configured by the
+  `nvidia-a100` entry in `.github/backends.json`) with the official upstream
+  **Triton** compiler rather than FlagTree, to test baseline compatibility on
+  official Triton and the Ampere architecture.
   Each shard collects coverage and uploads it as an
   `op-ut-coverage-shard<N>` artifact.
 - `ascend-op` — the same full suite in 4 shards on the `cann9` runner, run

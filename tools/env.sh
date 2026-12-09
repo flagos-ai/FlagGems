@@ -110,7 +110,7 @@ case $BACKEND in
     # The envsetup.sh is provided by the PPU SDK
     source /usr/local/PPU_SDK/envsetup.sh
     ;;
-  tsingmicro|tsingmicro-tsm260610)
+  tsingmicro|tsingmicro-tsm563)
     export TX8_DEPS_ROOT=/opt/tx8_deps
     export LLVM_SYSPATH=/opt/llvm
     export LLVM_BINARY_DIR=${LLVM_SYSPATH}/bin
