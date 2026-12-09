@@ -26,7 +26,13 @@ from flag_gems.ops.thnn_differentiable_lstm_cell_backward import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
+from .sum import sum_dim as _sum_dim
+
 logger = logging.getLogger(__name__)
+
+# One program covers a BLOCK_M x BLOCK_N tile of the (batch, hidden) domain.
+_CELL_ROWS = 8
+_CELL_COLS = 512
 
 
 @triton.jit
@@ -59,9 +65,24 @@ def _mul_narrow(a, b, DT: tl.constexpr, IS_FP16: tl.constexpr, IS_BF16: tl.const
     return _round_half(a * b, DT, IS_FP16, IS_BF16)
 
 
+@triton.jit
+def _ld(ptr, offsets, MASKED: tl.constexpr, mask):
+    if MASKED:
+        return tl.load(ptr + offsets, mask=mask, other=0.0)
+    return tl.load(ptr + offsets)
+
+
+@triton.jit
+def _st(ptr, offsets, value, MASKED: tl.constexpr, mask):
+    if MASKED:
+        tl.store(ptr + offsets, value, mask=mask)
+    else:
+        tl.store(ptr + offsets, value)
+
+
 @libentry()
 @triton.jit
-def _lstm_cell_backward_kernel(
+def _lstm_cell_backward_strided_kernel(
     grad_hy,
     grad_cy,
     input_gates,
@@ -88,7 +109,10 @@ def _lstm_cell_backward_kernel(
     cx_stride_1,
     cy_stride_0,
     cy_stride_1,
-    BLOCK_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MASKED: tl.constexpr,
+    UNIT_STRIDE: tl.constexpr,
     HAS_GRAD_HY: tl.constexpr,
     HAS_GRAD_CY: tl.constexpr,
     HAS_INPUT_BIAS: tl.constexpr,
@@ -97,60 +121,66 @@ def _lstm_cell_backward_kernel(
     IS_FP16: tl.constexpr,
     IS_BF16: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    n_elements = batch_size * hidden_size
-    mask = offsets < n_elements
-    rows = offsets // hidden_size
-    cols = offsets % hidden_size
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    # Row and column tiles keep every address affine in the lane id, which is
+    # what lets the backend issue block transfers instead of per-lane gathers.
+    row_mask = rows < batch_size
+    col_mask = cols < hidden_size
+    if MASKED:
+        mask = row_mask[:, None] & col_mask[None, :]
+    else:
+        mask = None
 
     if IS_FP64:
         DT = tl.float64
     else:
         DT = tl.float32
 
-    input_offsets = rows * input_gates_stride_0 + cols * input_gates_stride_1
-    hidden_offsets = rows * hidden_gates_stride_0 + cols * hidden_gates_stride_1
+    if UNIT_STRIDE:
+        col_off = cols[None, :]
+        gate_stride_1 = hidden_size
+        hidden_gate_stride_1 = hidden_size
+        state_col_off = cols[None, :]
+        grad_hy_col_off = cols[None, :]
+        grad_cy_col_off = cols[None, :]
+    else:
+        col_off = cols[None, :] * input_gates_stride_1
+        gate_stride_1 = hidden_size * input_gates_stride_1
+        hidden_gate_stride_1 = hidden_size * hidden_gates_stride_1
+        state_col_off = cols[None, :] * cx_stride_1
+        grad_hy_col_off = cols[None, :] * grad_hy_stride_1
+        grad_cy_col_off = cols[None, :] * grad_cy_stride_1
+    input_offsets = rows[:, None] * input_gates_stride_0 + col_off
+    hidden_offsets = rows[:, None] * hidden_gates_stride_0 + (
+        col_off if UNIT_STRIDE else cols[None, :] * hidden_gates_stride_1
+    )
 
-    gate_i = tl.load(input_gates + input_offsets, mask=mask, other=0.0).to(DT)
-    gate_f = tl.load(
-        input_gates + input_offsets + hidden_size * input_gates_stride_1,
-        mask=mask,
-        other=0.0,
-    ).to(DT)
-    gate_c = tl.load(
-        input_gates + input_offsets + 2 * hidden_size * input_gates_stride_1,
-        mask=mask,
-        other=0.0,
-    ).to(DT)
-    gate_o = tl.load(
-        input_gates + input_offsets + 3 * hidden_size * input_gates_stride_1,
-        mask=mask,
-        other=0.0,
-    ).to(DT)
+    gate_i = _ld(input_gates, input_offsets, MASKED, mask).to(DT)
+    gate_f = _ld(input_gates, input_offsets + gate_stride_1, MASKED, mask).to(DT)
+    gate_c = _ld(input_gates, input_offsets + 2 * gate_stride_1, MASKED, mask).to(DT)
+    gate_o = _ld(input_gates, input_offsets + 3 * gate_stride_1, MASKED, mask).to(DT)
     gate_i = _add_narrow(
         gate_i,
-        tl.load(hidden_gates + hidden_offsets, mask=mask, other=0.0).to(DT),
+        _ld(hidden_gates, hidden_offsets, MASKED, mask).to(DT),
         DT,
         IS_FP16,
         IS_BF16,
     )
     gate_f = _add_narrow(
         gate_f,
-        tl.load(
-            hidden_gates + hidden_offsets + hidden_size * hidden_gates_stride_1,
-            mask=mask,
-            other=0.0,
-        ).to(DT),
+        _ld(hidden_gates, hidden_offsets + hidden_gate_stride_1, MASKED, mask).to(DT),
         DT,
         IS_FP16,
         IS_BF16,
     )
     gate_c = _add_narrow(
         gate_c,
-        tl.load(
-            hidden_gates + hidden_offsets + 2 * hidden_size * hidden_gates_stride_1,
-            mask=mask,
-            other=0.0,
+        _ld(
+            hidden_gates,
+            hidden_offsets + 2 * hidden_gate_stride_1,
+            MASKED,
+            mask,
         ).to(DT),
         DT,
         IS_FP16,
@@ -158,53 +188,59 @@ def _lstm_cell_backward_kernel(
     )
     gate_o = _add_narrow(
         gate_o,
-        tl.load(
-            hidden_gates + hidden_offsets + 3 * hidden_size * hidden_gates_stride_1,
-            mask=mask,
-            other=0.0,
+        _ld(
+            hidden_gates,
+            hidden_offsets + 3 * hidden_gate_stride_1,
+            MASKED,
+            mask,
         ).to(DT),
         DT,
         IS_FP16,
         IS_BF16,
     )
 
+    bias_offsets = cols * input_bias_stride
+    hidden_bias_offsets = cols * hidden_bias_stride
     if HAS_INPUT_BIAS:
         gate_i = _add_narrow(
             gate_i,
-            tl.load(input_bias + cols * input_bias_stride, mask=mask, other=0.0).to(DT),
+            _ld(input_bias, bias_offsets, MASKED, col_mask).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
         )
         gate_f = _add_narrow(
             gate_f,
-            tl.load(
-                input_bias + (hidden_size + cols) * input_bias_stride,
-                mask=mask,
-                other=0.0,
-            ).to(DT),
+            _ld(
+                input_bias,
+                bias_offsets + hidden_size * input_bias_stride,
+                MASKED,
+                col_mask,
+            ).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
         )
         gate_c = _add_narrow(
             gate_c,
-            tl.load(
-                input_bias + (2 * hidden_size + cols) * input_bias_stride,
-                mask=mask,
-                other=0.0,
-            ).to(DT),
+            _ld(
+                input_bias,
+                bias_offsets + 2 * hidden_size * input_bias_stride,
+                MASKED,
+                col_mask,
+            ).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
         )
         gate_o = _add_narrow(
             gate_o,
-            tl.load(
-                input_bias + (3 * hidden_size + cols) * input_bias_stride,
-                mask=mask,
-                other=0.0,
-            ).to(DT),
+            _ld(
+                input_bias,
+                bias_offsets + 3 * hidden_size * input_bias_stride,
+                MASKED,
+                col_mask,
+            ).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
@@ -213,42 +249,43 @@ def _lstm_cell_backward_kernel(
     if HAS_HIDDEN_BIAS:
         gate_i = _add_narrow(
             gate_i,
-            tl.load(hidden_bias + cols * hidden_bias_stride, mask=mask, other=0.0).to(
-                DT
-            ),
+            _ld(hidden_bias, hidden_bias_offsets, MASKED, col_mask).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
         )
         gate_f = _add_narrow(
             gate_f,
-            tl.load(
-                hidden_bias + (hidden_size + cols) * hidden_bias_stride,
-                mask=mask,
-                other=0.0,
-            ).to(DT),
+            _ld(
+                hidden_bias,
+                hidden_bias_offsets + hidden_size * hidden_bias_stride,
+                MASKED,
+                col_mask,
+            ).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
         )
         gate_c = _add_narrow(
             gate_c,
-            tl.load(
-                hidden_bias + (2 * hidden_size + cols) * hidden_bias_stride,
-                mask=mask,
-                other=0.0,
-            ).to(DT),
+            _ld(
+                hidden_bias,
+                hidden_bias_offsets + 2 * hidden_size * hidden_bias_stride,
+                MASKED,
+                col_mask,
+            ).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
         )
         gate_o = _add_narrow(
             gate_o,
-            tl.load(
-                hidden_bias + (3 * hidden_size + cols) * hidden_bias_stride,
-                mask=mask,
-                other=0.0,
-            ).to(DT),
+            _ld(
+                hidden_bias,
+                hidden_bias_offsets + 3 * hidden_size * hidden_bias_stride,
+                MASKED,
+                col_mask,
+            ).to(DT)[None, :],
             DT,
             IS_FP16,
             IS_BF16,
@@ -259,20 +296,19 @@ def _lstm_cell_backward_kernel(
     cell_gate = _round_half(tl_extra_shim.tanh(gate_c), DT, IS_FP16, IS_BF16)
     output_gate = _round_half(tl.sigmoid(gate_o), DT, IS_FP16, IS_BF16)
 
-    state_offsets = rows * cx_stride_0 + cols * cx_stride_1
-    cx_value = tl.load(cx + state_offsets, mask=mask, other=0.0).to(DT)
-    cy_value = tl.load(
-        cy + rows * cy_stride_0 + cols * cy_stride_1,
-        mask=mask,
-        other=0.0,
+    cx_offsets = rows[:, None] * cx_stride_0 + state_col_off
+    cx_value = _ld(cx, cx_offsets, MASKED, mask).to(DT)
+    cy_value = _ld(
+        cy, rows[:, None] * cy_stride_0 + cols[None, :] * cy_stride_1, MASKED, mask
     ).to(DT)
     cy_tanh = _round_half(tl_extra_shim.tanh(cy_value), DT, IS_FP16, IS_BF16)
 
     if HAS_GRAD_HY:
-        grad_hy_value = tl.load(
-            grad_hy + rows * grad_hy_stride_0 + cols * grad_hy_stride_1,
-            mask=mask,
-            other=0.0,
+        grad_hy_value = _ld(
+            grad_hy,
+            rows[:, None] * grad_hy_stride_0 + grad_hy_col_off,
+            MASKED,
+            mask,
         ).to(DT)
         grad_output_seed = _mul_narrow(grad_hy_value, cy_tanh, DT, IS_FP16, IS_BF16)
         grad_cell_seed = _mul_narrow(grad_hy_value, output_gate, DT, IS_FP16, IS_BF16)
@@ -291,21 +327,23 @@ def _lstm_cell_backward_kernel(
         if HAS_GRAD_CY:
             grad_cell = _add_narrow(
                 grad_cell,
-                tl.load(
-                    grad_cy + rows * grad_cy_stride_0 + cols * grad_cy_stride_1,
-                    mask=mask,
-                    other=0.0,
+                _ld(
+                    grad_cy,
+                    rows[:, None] * grad_cy_stride_0 + grad_cy_col_off,
+                    MASKED,
+                    mask,
                 ).to(DT),
                 DT,
                 IS_FP16,
                 IS_BF16,
             )
     else:
-        grad_output = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-        grad_cell = tl.load(
-            grad_cy + rows * grad_cy_stride_0 + cols * grad_cy_stride_1,
-            mask=mask,
-            other=0.0,
+        grad_output = tl.zeros((BLOCK_M, BLOCK_N), dtype=DT)
+        grad_cell = _ld(
+            grad_cy,
+            rows[:, None] * grad_cy_stride_0 + grad_cy_col_off,
+            MASKED,
+            mask,
         ).to(DT)
 
     grad_input_seed = _mul_narrow(grad_cell, cell_gate, DT, IS_FP16, IS_BF16)
@@ -317,51 +355,205 @@ def _lstm_cell_backward_kernel(
     grad_forget = grad_forget_seed * (1.0 - forget_gate) * forget_gate
     grad_candidate = grad_candidate_seed * (1.0 - cell_gate * cell_gate)
 
-    output_offsets = rows * (4 * hidden_size) + cols
-    tl.store(grad_gates + output_offsets, grad_input, mask=mask)
-    tl.store(grad_gates + output_offsets + hidden_size, grad_forget, mask=mask)
-    tl.store(
-        grad_gates + output_offsets + 2 * hidden_size,
-        grad_candidate,
-        mask=mask,
+    output_offsets = rows[:, None] * (4 * hidden_size) + cols[None, :]
+    _st(grad_gates, output_offsets, grad_input, MASKED, mask)
+    _st(grad_gates, output_offsets + hidden_size, grad_forget, MASKED, mask)
+    _st(grad_gates, output_offsets + 2 * hidden_size, grad_candidate, MASKED, mask)
+    _st(grad_gates, output_offsets + 3 * hidden_size, grad_output, MASKED, mask)
+    _st(
+        grad_cx, rows[:, None] * hidden_size + cols[None, :], next_grad_cx, MASKED, mask
     )
-    tl.store(
-        grad_gates + output_offsets + 3 * hidden_size,
-        grad_output,
-        mask=mask,
-    )
-    tl.store(grad_cx + rows * hidden_size + cols, next_grad_cx, mask=mask)
 
 
 @libentry()
 @triton.jit
-def _lstm_bias_backward_kernel(
+def _lstm_cell_backward_contiguous_kernel(
+    grad_hy,
+    grad_cy,
+    input_gates,
+    hidden_gates,
+    input_bias,
+    hidden_bias,
+    cx,
+    cy,
     grad_gates,
-    grad_bias,
+    grad_cx,
     batch_size,
-    gate_size,
-    BLOCK_BATCH: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    MASKED: tl.constexpr,
+    HAS_GRAD_HY: tl.constexpr,
+    HAS_GRAD_CY: tl.constexpr,
+    HAS_INPUT_BIAS: tl.constexpr,
+    HAS_HIDDEN_BIAS: tl.constexpr,
     IS_FP64: tl.constexpr,
+    IS_FP16: tl.constexpr,
+    IS_BF16: tl.constexpr,
 ):
-    gate_offset = tl.program_id(0)
-    batch_offsets = tl.arange(0, BLOCK_BATCH)
-    if IS_FP64:
-        accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float64)
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_mask = rows < batch_size
+    col_mask = cols < H
+    if MASKED:
+        mask = row_mask[:, None] & col_mask[None, :]
     else:
-        accumulator = tl.zeros((BLOCK_BATCH,), dtype=tl.float32)
+        mask = None
 
-    for batch_start in range(0, batch_size, BLOCK_BATCH):
-        rows = batch_start + batch_offsets
-        tail = rows < batch_size
-        # Clamp instead of masking: a masked load keeps whatever was in the
-        # register file on the masked-off lanes, so those lanes cannot be summed.
-        rows = tl.minimum(rows, batch_size - 1)
-        values = tl.load(grad_gates + rows * gate_size + gate_offset)
-        if IS_FP64:
-            accumulator += tl.where(tail, values, 0.0).to(tl.float64)
-        else:
-            accumulator += tl.where(tail, values, 0.0).to(tl.float32)
-    tl.store(grad_bias + gate_offset, tl.sum(accumulator, axis=0))
+    if IS_FP64:
+        DT = tl.float64
+    else:
+        DT = tl.float32
+
+    row_off = rows[:, None] * (4 * H)
+    input_offsets = row_off + cols[None, :]
+    hidden_offsets = input_offsets
+
+    gate_i = _ld(input_gates, input_offsets, MASKED, mask).to(DT)
+    gate_f = _ld(input_gates, input_offsets + H, MASKED, mask).to(DT)
+    gate_c = _ld(input_gates, input_offsets + 2 * H, MASKED, mask).to(DT)
+    gate_o = _ld(input_gates, input_offsets + 3 * H, MASKED, mask).to(DT)
+    gate_i = _add_narrow(
+        gate_i,
+        _ld(hidden_gates, hidden_offsets, MASKED, mask).to(DT),
+        DT,
+        IS_FP16,
+        IS_BF16,
+    )
+    gate_f = _add_narrow(
+        gate_f,
+        _ld(hidden_gates, hidden_offsets + H, MASKED, mask).to(DT),
+        DT,
+        IS_FP16,
+        IS_BF16,
+    )
+    gate_c = _add_narrow(
+        gate_c,
+        _ld(hidden_gates, hidden_offsets + 2 * H, MASKED, mask).to(DT),
+        DT,
+        IS_FP16,
+        IS_BF16,
+    )
+    gate_o = _add_narrow(
+        gate_o,
+        _ld(hidden_gates, hidden_offsets + 3 * H, MASKED, mask).to(DT),
+        DT,
+        IS_FP16,
+        IS_BF16,
+    )
+
+    if HAS_INPUT_BIAS:
+        gate_i = _add_narrow(
+            gate_i,
+            _ld(input_bias, cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        gate_f = _add_narrow(
+            gate_f,
+            _ld(input_bias, H + cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        gate_c = _add_narrow(
+            gate_c,
+            _ld(input_bias, 2 * H + cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        gate_o = _add_narrow(
+            gate_o,
+            _ld(input_bias, 3 * H + cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+
+    if HAS_HIDDEN_BIAS:
+        gate_i = _add_narrow(
+            gate_i,
+            _ld(hidden_bias, cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        gate_f = _add_narrow(
+            gate_f,
+            _ld(hidden_bias, H + cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        gate_c = _add_narrow(
+            gate_c,
+            _ld(hidden_bias, 2 * H + cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        gate_o = _add_narrow(
+            gate_o,
+            _ld(hidden_bias, 3 * H + cols, MASKED, col_mask).to(DT)[None, :],
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+
+    input_gate = _round_half(tl.sigmoid(gate_i), DT, IS_FP16, IS_BF16)
+    forget_gate = _round_half(tl.sigmoid(gate_f), DT, IS_FP16, IS_BF16)
+    cell_gate = _round_half(tl_extra_shim.tanh(gate_c), DT, IS_FP16, IS_BF16)
+    output_gate = _round_half(tl.sigmoid(gate_o), DT, IS_FP16, IS_BF16)
+
+    state_offsets = rows[:, None] * H + cols[None, :]
+    cx_value = _ld(cx, state_offsets, MASKED, mask).to(DT)
+    cy_value = _ld(cy, state_offsets, MASKED, mask).to(DT)
+    cy_tanh = _round_half(tl_extra_shim.tanh(cy_value), DT, IS_FP16, IS_BF16)
+
+    if HAS_GRAD_HY:
+        grad_hy_value = _ld(grad_hy, state_offsets, MASKED, mask).to(DT)
+        grad_output_seed = _mul_narrow(grad_hy_value, cy_tanh, DT, IS_FP16, IS_BF16)
+        grad_cell_seed = _mul_narrow(grad_hy_value, output_gate, DT, IS_FP16, IS_BF16)
+        grad_output = _round_half(
+            grad_output_seed * (1.0 - output_gate) * output_gate,
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        grad_cell = _round_half(
+            grad_cell_seed * (1.0 - cy_tanh * cy_tanh),
+            DT,
+            IS_FP16,
+            IS_BF16,
+        )
+        if HAS_GRAD_CY:
+            grad_cell = _add_narrow(
+                grad_cell,
+                _ld(grad_cy, state_offsets, MASKED, mask).to(DT),
+                DT,
+                IS_FP16,
+                IS_BF16,
+            )
+    else:
+        grad_output = tl.zeros((BLOCK_M, BLOCK_N), dtype=DT)
+        grad_cell = _ld(grad_cy, state_offsets, MASKED, mask).to(DT)
+
+    grad_input_seed = _mul_narrow(grad_cell, cell_gate, DT, IS_FP16, IS_BF16)
+    grad_forget_seed = _mul_narrow(grad_cell, cx_value, DT, IS_FP16, IS_BF16)
+    grad_candidate_seed = _mul_narrow(grad_cell, input_gate, DT, IS_FP16, IS_BF16)
+    next_grad_cx = _mul_narrow(grad_cell, forget_gate, DT, IS_FP16, IS_BF16)
+
+    grad_input = grad_input_seed * (1.0 - input_gate) * input_gate
+    grad_forget = grad_forget_seed * (1.0 - forget_gate) * forget_gate
+    grad_candidate = grad_candidate_seed * (1.0 - cell_gate * cell_gate)
+
+    _st(grad_gates, input_offsets, grad_input, MASKED, mask)
+    _st(grad_gates, input_offsets + H, grad_forget, MASKED, mask)
+    _st(grad_gates, input_offsets + 2 * H, grad_candidate, MASKED, mask)
+    _st(grad_gates, input_offsets + 3 * H, grad_output, MASKED, mask)
+    _st(grad_cx, state_offsets, next_grad_cx, MASKED, mask)
 
 
 def _validate_inputs(
@@ -437,64 +629,112 @@ def _thnn_differentiable_lstm_cell_backward(
 
     n_elements = batch_size * hidden_size
     if n_elements != 0:
-        block_size = 256
         input_bias_arg = input_bias if input_bias is not None else input_gates
         hidden_bias_arg = hidden_bias if hidden_bias is not None else hidden_gates
         grad_hy_arg = grad_hy if grad_hy is not None else cx
         grad_cy_arg = grad_cy if grad_cy is not None else cx
+        block_cols = min(_CELL_COLS, triton.next_power_of_2(hidden_size))
+        block_rows = _CELL_ROWS
+        # Exact tiles drop every mask predicate; masks only appear when the
+        # batch/hidden extent does not divide the tile.
+        masked = batch_size % block_rows != 0 or hidden_size % block_cols != 0
+        grid = (
+            triton.cdiv(batch_size, block_rows),
+            triton.cdiv(hidden_size, block_cols),
+        )
+        # The dense kernel turns the hidden extent into a compile-time constant,
+        # which is what lets the backend prove block transfers. Strided inputs
+        # keep the general kernel because their row/column split is not dense.
+        dense = (
+            input_gates.is_contiguous()
+            and hidden_gates.is_contiguous()
+            and cx.is_contiguous()
+            and cy.is_contiguous()
+            and grad_hy_arg.is_contiguous()
+            and grad_cy_arg.is_contiguous()
+            and (input_bias is None or input_bias.is_contiguous())
+            and (hidden_bias is None or hidden_bias.is_contiguous())
+        )
         with torch_device_fn.device(input_gates.device):
-            _lstm_cell_backward_kernel[(triton.cdiv(n_elements, block_size),)](
-                grad_hy_arg,
-                grad_cy_arg,
-                input_gates,
-                hidden_gates,
-                input_bias_arg,
-                hidden_bias_arg,
-                cx,
-                cy,
-                grad_gates,
-                grad_cx,
-                batch_size,
-                hidden_size,
-                grad_hy_arg.stride(0),
-                grad_hy_arg.stride(1),
-                grad_cy_arg.stride(0),
-                grad_cy_arg.stride(1),
-                input_gates.stride(0),
-                input_gates.stride(1),
-                hidden_gates.stride(0),
-                hidden_gates.stride(1),
-                input_bias_arg.stride(0),
-                hidden_bias_arg.stride(0),
-                cx.stride(0),
-                cx.stride(1),
-                cy.stride(0),
-                cy.stride(1),
-                BLOCK_SIZE=block_size,
-                HAS_GRAD_HY=grad_hy is not None,
-                HAS_GRAD_CY=grad_cy is not None,
-                HAS_INPUT_BIAS=input_bias is not None,
-                HAS_HIDDEN_BIAS=hidden_bias is not None,
-                IS_FP64=input_gates.dtype == torch.float64,
-                IS_FP16=input_gates.dtype == torch.float16,
-                IS_BF16=input_gates.dtype == torch.bfloat16,
-            )
+            if dense:
+                _lstm_cell_backward_contiguous_kernel[grid](
+                    grad_hy_arg,
+                    grad_cy_arg,
+                    input_gates,
+                    hidden_gates,
+                    input_bias_arg,
+                    hidden_bias_arg,
+                    cx,
+                    cy,
+                    grad_gates,
+                    grad_cx,
+                    batch_size,
+                    hidden_size,
+                    BLOCK_M=block_rows,
+                    BLOCK_N=block_cols,
+                    MASKED=masked,
+                    HAS_GRAD_HY=grad_hy is not None,
+                    HAS_GRAD_CY=grad_cy is not None,
+                    HAS_INPUT_BIAS=input_bias is not None,
+                    HAS_HIDDEN_BIAS=hidden_bias is not None,
+                    IS_FP64=input_gates.dtype == torch.float64,
+                    IS_FP16=input_gates.dtype == torch.float16,
+                    IS_BF16=input_gates.dtype == torch.bfloat16,
+                )
+            else:
+                _lstm_cell_backward_strided_kernel[grid](
+                    grad_hy_arg,
+                    grad_cy_arg,
+                    input_gates,
+                    hidden_gates,
+                    input_bias_arg,
+                    hidden_bias_arg,
+                    cx,
+                    cy,
+                    grad_gates,
+                    grad_cx,
+                    batch_size,
+                    hidden_size,
+                    grad_hy_arg.stride(0),
+                    grad_hy_arg.stride(1),
+                    grad_cy_arg.stride(0),
+                    grad_cy_arg.stride(1),
+                    input_gates.stride(0),
+                    input_gates.stride(1),
+                    hidden_gates.stride(0),
+                    hidden_gates.stride(1),
+                    input_bias_arg.stride(0),
+                    hidden_bias_arg.stride(0),
+                    cx.stride(0),
+                    cx.stride(1),
+                    cy.stride(0),
+                    cy.stride(1),
+                    BLOCK_M=block_rows,
+                    BLOCK_N=block_cols,
+                    MASKED=masked,
+                    UNIT_STRIDE=all(
+                        tensor.stride(1) == 1
+                        for tensor in (
+                            grad_hy_arg,
+                            grad_cy_arg,
+                            input_gates,
+                            hidden_gates,
+                            cx,
+                            cy,
+                        )
+                    ),
+                    HAS_GRAD_HY=grad_hy is not None,
+                    HAS_GRAD_CY=grad_cy is not None,
+                    HAS_INPUT_BIAS=input_bias is not None,
+                    HAS_HIDDEN_BIAS=hidden_bias is not None,
+                    IS_FP64=input_gates.dtype == torch.float64,
+                    IS_FP16=input_gates.dtype == torch.float16,
+                    IS_BF16=input_gates.dtype == torch.bfloat16,
+                )
 
     # ATen intentionally keys both optional bias gradients on input_bias.
     if input_bias is None:
         return grad_gates, grad_gates, grad_cx, None, None
 
-    grad_bias = torch.empty(
-        (gate_size,), dtype=input_gates.dtype, device=input_gates.device
-    )
-    if gate_size != 0:
-        with torch_device_fn.device(input_gates.device):
-            _lstm_bias_backward_kernel[(gate_size,)](
-                grad_gates,
-                grad_bias,
-                batch_size,
-                gate_size,
-                BLOCK_BATCH=256,
-                IS_FP64=input_gates.dtype == torch.float64,
-            )
+    grad_bias = _sum_dim(grad_gates, [0])
     return grad_gates, grad_gates, grad_cx, grad_bias, grad_bias
