@@ -25,11 +25,22 @@ from . import base, consts
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_pow_tensor_tensor():
-    bench = base.ScalarBinaryPointwiseBenchmark(
-        op_name="pow_tensor_tensor",
-        torch_op=torch.pow,
-        dtypes=consts.FLOAT_DTYPES,
-    )
+    if flag_gems.vendor_name == "kunlunxin":
+        # ScalarBinaryPointwiseBenchmark feeds torch.pow(0.001, tensor), which
+        # dispatches to aten::pow.Scalar (flag_gems.pow_scalar) under use_gems,
+        # so it times a different operator. Benchmark the tensor-tensor
+        # overload here; other vendors keep the stock harness unchanged.
+        bench = base.BinaryPointwiseBenchmark(
+            op_name="pow_tensor_tensor",
+            torch_op=torch.pow,
+            dtypes=consts.FLOAT_DTYPES,
+        )
+    else:
+        bench = base.ScalarBinaryPointwiseBenchmark(
+            op_name="pow_tensor_tensor",
+            torch_op=torch.pow,
+            dtypes=consts.FLOAT_DTYPES,
+        )
     bench.run()
 
 
