@@ -90,12 +90,14 @@ _TLE_CTYPE = {
 _TLE_CACHE = {}
 
 
-# # `_nz_count_kernel`'s tail mask is unreliable on this backend: for a partial
+# `_nz_count_kernel`'s tail mask is unreliable on this backend: for a partial
 # last block the `(w != 0) & (cols < n)` predicate is *not* applied (measured
 # on (200,300) int16: partial[last] == 128 with only 96 valid lanes, i.e. the
-# full tile is counted, and OOB lanes read live heap data).  The count is
-# therefore produced by a `tle.raw` payload with exact C bounds instead
-# (payload/src/nz_cnt_*.xpu -> payload/obj/nonzero.o, entry `nz_cnt_<tag>`).
+# full tile is counted, and OOB lanes read live heap data).  The kernel now
+# clamps its addresses instead of masking them, so the generic fallback is
+# exact; the `tle.raw` payload (payload/src/nz_cnt_*.xpu ->
+# payload/obj/nonzero.o, entry `nz_cnt_<tag>`) remains the fast path with
+# exact C bounds.
 def _tle_payload_obj():
     """Absolute path of the packed, secrecy-hardened payload object.
 
@@ -215,8 +217,14 @@ def _nz_count_kernel(inp, partial, n_elements, TILE: tl.constexpr, K: tl.constex
     for k in range(K):
         cols = base + k * TILE + tl.arange(0, TILE)
         m = cols < n_elements
-        w = tl.load(inp + cols, mask=m, other=0)
-        acc += ((w != 0) & m).to(tl.int32)
+        # A masked load is unreliable on this backend for a partial last tile:
+        # the out-of-range lanes are still counted (they read live heap data),
+        # so e.g. n=96000 counts the 4096-lane tail instead of its 1792 valid
+        # lanes.  Clamp every address into the tensor and zero the duplicate
+        # lanes instead, which keeps all accesses in bounds and exact.
+        w = tl.load(inp + tl.minimum(cols, n_elements - 1))
+        w = tl.where(m, w, 0)
+        acc += (w != 0).to(tl.int32)
     tl.store(partial + pid, tl.sum(acc, axis=0))
 
 
