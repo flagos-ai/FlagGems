@@ -91,6 +91,11 @@ def test_alias_backward_preserves_forward_view_semantics():
 
 @pytest.mark.alias_backward
 def test_alias_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler reports device_time_total=0 for every GCU event, "
+            "so the kernel launch count is not observable on this backend"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     grad = torch.randn((4096,), dtype=torch.float16, device=flag_gems.device)

@@ -205,12 +205,235 @@ def _conv_kernel(
     tl.store(out_ptr + ooff, acc.to(out_ptr.dtype.element_ty), mask=smask)
 
 
+@triton.jit
+def _conv_spatial_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    N,
+    C_in_pg,
+    C_out_pg,
+    OUT0,
+    OUT1,
+    OUT2,
+    IN0,
+    IN1,
+    IN2,
+    KVOL,
+    K12,
+    K2,
+    S0,
+    S1,
+    S2,
+    P0,
+    P1,
+    P2,
+    DL0,
+    DL1,
+    DL2,
+    KDIM,
+    x_ns,
+    x_cs,
+    x_0s,
+    x_1s,
+    x_2s,
+    w_ic_s,
+    w_oc_s,
+    w_k0_s,
+    w_k1_s,
+    w_k2_s,
+    out_ns,
+    out_cs,
+    out_0s,
+    out_1s,
+    out_2s,
+    F32: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    pid_g = tl.program_id(2)
+
+    M = N * OUT0 * OUT1 * OUT2
+
+    offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+    mask_s = offs_s < M
+
+    o2 = offs_s % OUT2
+    t1 = offs_s // OUT2
+    o1 = t1 % OUT1
+    t0 = t1 // OUT1
+    o0 = t0 % OUT0
+    bidx = t0 // OUT0
+
+    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask_c = offs_c < C_out_pg
+    co_g = pid_g * C_out_pg + offs_c
+
+    acc = tl.zeros((BLOCK_C, BLOCK_S), dtype=tl.float32)
+
+    k_off = tl.arange(0, BLOCK_K)
+
+    for kstart in range(0, KDIM, BLOCK_K):
+        ks = kstart + k_off
+        kmask = ks < KDIM
+
+        ci_loc = ks // KVOL
+        rem = ks % KVOL
+        ka = rem // K12
+        rem2 = rem % K12
+        kb = rem2 // K2
+        kc = rem2 % K2
+
+        ci_g = pid_g * C_in_pg + ci_loc
+
+        ci_loc_v = tl.where(kmask, ci_loc, 0)
+        ci_g_v = tl.where(kmask, ci_g, 0)
+
+        i0 = o0[None, :] * S0 - P0 + ka[:, None] * DL0
+        v0 = (i0 >= 0) & (i0 < IN0)
+        i1 = o1[None, :] * S1 - P1 + kb[:, None] * DL1
+        v1 = (i1 >= 0) & (i1 < IN1)
+        i2 = o2[None, :] * S2 - P2 + kc[:, None] * DL2
+        v2 = (i2 >= 0) & (i2 < IN2)
+
+        i0 = tl.where(v0, i0, 0)
+        i1 = tl.where(v1, i1, 0)
+        i2 = tl.where(v2, i2, 0)
+
+        xmask = kmask[:, None] & mask_s[None, :] & v0 & v1 & v2
+        xoff = (
+            (ci_g_v * x_cs)[:, None]
+            + (bidx * x_ns)[None, :]
+            + i0 * x_0s
+            + i1 * x_1s
+            + i2 * x_2s
+        )
+        xt = tl.load(x_ptr + xoff, mask=xmask, other=0.0)
+
+        ocv = tl.where(mask_c, co_g, 0)
+        woff = (
+            ocv[:, None] * w_oc_s
+            + ci_loc_v[None, :] * w_ic_s
+            + ka[None, :] * w_k0_s
+            + kb[None, :] * w_k1_s
+            + kc[None, :] * w_k2_s
+        )
+        wmask = mask_c[:, None] & kmask[None, :]
+        wt = tl.load(w_ptr + woff, mask=wmask, other=0.0)
+
+        if F32:
+            acc = tl.dot(wt, xt, acc, input_precision="ieee")
+        else:
+            acc = tl.dot(wt, xt, acc)
+
+    if HAS_BIAS:
+        bv = tl.load(b_ptr + tl.where(mask_c, co_g, 0), mask=mask_c, other=0.0).to(
+            tl.float32
+        )
+        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[:, None]
+
+    ooff = (
+        (co_g * out_cs)[:, None]
+        + (bidx * out_ns)[None, :]
+        + (o0 * out_0s)[None, :]
+        + (o1 * out_1s)[None, :]
+        + (o2 * out_2s)[None, :]
+    )
+    smask = mask_c[:, None] & mask_s[None, :]
+    tl.store(out_ptr + ooff, acc.to(out_ptr.dtype.element_ty), mask=smask)
+
+
 def _next_pow2(v, lo, hi):
     """Clamp ``v`` up to a power of two inside ``[lo, hi]``."""
     p = lo
     while p < v and p < hi:
         p *= 2
     return p
+
+
+@triton.jit
+def _conv_1x1_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    N,
+    C_in_pg,
+    C_out_pg,
+    HW,
+    g,
+    x_ns,
+    x_cs,
+    w_oc_s,
+    w_ic_s,
+    out_ns,
+    out_cs,
+    F32: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    pid_ng = tl.program_id(2)
+
+    n = pid_ng // g
+    gi = pid_ng % g
+
+    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask_c = offs_c < C_out_pg
+    co_g = gi * C_out_pg + offs_c
+    ci_base = gi * C_in_pg
+
+    x_base = n * x_ns + ci_base * x_cs
+    w_base = gi * C_out_pg * w_oc_s + ci_base * w_ic_s
+
+    acc = tl.zeros((BLOCK_C, BLOCK_S), dtype=tl.float32)
+    for kstart in range(0, C_in_pg, BLOCK_K):
+        x_bp = tl.make_block_ptr(
+            base=x_ptr + x_base,
+            shape=(C_in_pg, HW),
+            strides=(x_cs, 1),
+            offsets=(kstart, pid_s * BLOCK_S),
+            block_shape=(BLOCK_K, BLOCK_S),
+            order=(1, 0),
+        )
+        w_bp = tl.make_block_ptr(
+            base=w_ptr + w_base,
+            shape=(C_out_pg, C_in_pg),
+            strides=(w_oc_s, w_ic_s),
+            offsets=(pid_c * BLOCK_C, kstart),
+            block_shape=(BLOCK_C, BLOCK_K),
+            order=(1, 0),
+        )
+        xt = tl.load(x_bp, boundary_check=(0, 1), padding_option="zero")
+        wt = tl.load(w_bp, boundary_check=(0, 1), padding_option="zero")
+        if F32:
+            acc = tl.dot(wt, xt, acc, input_precision="ieee")
+        else:
+            acc = tl.dot(wt, xt, acc)
+
+    if HAS_BIAS:
+        bv = tl.load(b_ptr + tl.where(mask_c, co_g, 0), mask=mask_c, other=0.0).to(
+            tl.float32
+        )
+        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[:, None]
+
+    o_bp = tl.make_block_ptr(
+        base=out_ptr + n * out_ns + gi * C_out_pg * out_cs,
+        shape=(C_out_pg, HW),
+        strides=(out_cs, 1),
+        offsets=(pid_c * BLOCK_C, pid_s * BLOCK_S),
+        block_shape=(BLOCK_C, BLOCK_S),
+        order=(1, 0),
+    )
+    tl.store(o_bp, acc.to(out_ptr.dtype.element_ty), boundary_check=(0, 1))
 
 
 # Below this many implicit-GEMM MACs the kernel retires inside its own launch
@@ -275,9 +498,31 @@ def _select_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd):
     # loses everywhere (stem 52ms vs 46ms at w4, 15.5ms vs 5.3ms at w1), and
     # BK=16 wins 1.06x in a probe yet regressed 41% on the 3-D gather under
     # the official bench protocol, so 32 stays.
+    if KDIM <= 32:
+        # Single-block reduction: a deeper BM tile halves the per-program gather setup.
+        return 256, _next_pow2(C_out_pg, 64, 128), 32, 1
     if nd == 3:
         return 64, 64, 32, 1
     return 128, _next_pow2(C_out_pg, 64, 128), 32, 1
+
+
+def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd, dilated=False):
+    """Tiles for the spatial-major forward kernel: (BLOCK_C, BLOCK_S, BLOCK_K)."""
+    if M * C_out_pg * KDIM < _COMPUTE_BOUND_MACS:
+        if C_out_pg >= 4:
+            return 16, 32, 32, 1
+        return 16, 64, 32, 1
+    if is_ieee_fp32:
+        return 64, 64, 32, 1
+    if nd == 1:
+        return 64, 512, 32, 1
+    if nd == 3:
+        return _next_pow2(C_out_pg, 32, 64), 128, 32, 1
+    if dilated:
+        # A dilated 2-D tap widens the per-K pointer vectors; a 64-wide K block
+        # amortizes that address math over twice as many MACs.
+        return 64, 128, 64, 1
+    return 64, 128, 32, 1
 
 
 def _gv(v, i, d):
@@ -292,10 +537,70 @@ def _gv(v, i, d):
     return int(v[i])
 
 
+# Cache launch geometry; tensor pointers are still read per call.
+_PLAN_CACHE = {}
+_PLAN_CACHE_MAX = 256
+
+
+def _ck(v):
+    if v is None or isinstance(v, (int, float, bool)):
+        return v
+    return v if isinstance(v, tuple) else tuple(v)
+
+
+def _conv_key(
+    x, w, bias, stride, padding, dilation, transposed, output_padding, groups
+):
+    return (
+        x.shape,
+        x.stride(),
+        x.dtype,
+        w.shape,
+        w.stride(),
+        None if bias is None else (bias.shape, bias.dtype),
+        _ck(stride),
+        _ck(padding),
+        _ck(dilation),
+        bool(transposed),
+        _ck(output_padding),
+        int(groups),
+        x.device,
+    )
+
+
+def _launch_plan(plan, x, w, bias):
+    kind, out_shape, runtimes, grid, ce, nw = plan
+    out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
+    b_ptr = bias if ce["HAS_BIAS"] else x
+    if kind == "transposed":
+        kernel = _conv_kernel
+    elif kind == "1x1":
+        kernel = _conv_1x1_kernel
+    else:
+        kernel = _conv_spatial_kernel
+    kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
+    return out
+
+
 def convolution(
     input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
 ):
     logger.debug("GEMS_ENFLAME CONVOLUTION")
+    key = _conv_key(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+    )
+    plan = _PLAN_CACHE.get(key)
+    if plan is not None:
+        return _launch_plan(plan, input, weight, bias)
+
     x = input
     w = weight
     nd = x.dim() - 2
@@ -492,16 +797,9 @@ def convolution(
     has_bias = bias is not None and getattr(bias, "numel", lambda: 0)() > 0
     b_ptr = bias if has_bias else x
 
-    BM, BN, BK, num_warps = _select_tiles(
-        M, C_out_pg, KDIM, x.dtype == torch.float32, nd
-    )
-
-    grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
-    _conv_kernel[grid](
-        x,
-        w,
-        b_ptr,
-        out,
+    out_ns = int(out.stride(0))
+    out_cs = int(out.stride(1))
+    runtimes = (
         n_,
         C_in_pg,
         C_out_pg,
@@ -534,19 +832,95 @@ def convolution(
         w_k0_s,
         w_k1_s,
         w_k2_s,
-        int(out.stride(0)),
-        int(out.stride(1)),
+        out_ns,
+        out_cs,
         out_0s,
         out_1s,
         out_2s,
-        F32=(x.dtype == torch.float32),
-        HAS_BIAS=has_bias,
-        TRANSPOSED=is_transposed,
-        BLOCK_M=BM,
-        BLOCK_N=BN,
-        BLOCK_K=BK,
-        num_warps=num_warps,
     )
+    out_shape = tuple(out.shape)
+
+    if (
+        not is_transposed
+        and KVOL == 1
+        and S[0] == 1
+        and S[1] == 1
+        and S[2] == 1
+        and P[0] == 0
+        and P[1] == 0
+        and P[2] == 0
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and n_ * g <= 255
+    ):
+        HW = OUT[0] * OUT[1] * OUT[2]
+        BC = _next_pow2(C_out_pg, 16, 64)
+        BKC = _next_pow2(C_in_pg, 16, 64)
+        BS = _next_pow2(HW, 16, 1024)
+        grid = (triton.cdiv(HW, BS), triton.cdiv(C_out_pg, BC), n_ * g)
+        r1 = (
+            n_,
+            C_in_pg,
+            C_out_pg,
+            HW,
+            g,
+            int(x.stride(0)),
+            int(x.stride(1)),
+            int(w.stride(0)),
+            int(w.stride(1)),
+            out_ns,
+            out_cs,
+        )
+        ce = {
+            "F32": x.dtype == torch.float32,
+            "HAS_BIAS": has_bias,
+            "BLOCK_C": BC,
+            "BLOCK_S": BS,
+            "BLOCK_K": BKC,
+        }
+        nw = 1
+        _conv_1x1_kernel[grid](x, w, b_ptr, out, *r1, **ce, num_warps=nw)
+        if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
+            _PLAN_CACHE.clear()
+        _PLAN_CACHE[key] = ("1x1", out_shape, r1, grid, ce, nw)
+        return out
+
+    if is_transposed:
+        BM, BN, BK, nw = _select_tiles(M, C_out_pg, KDIM, x.dtype == torch.float32, nd)
+        grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
+        ce = {
+            "F32": x.dtype == torch.float32,
+            "HAS_BIAS": has_bias,
+            "TRANSPOSED": True,
+            "BLOCK_M": BM,
+            "BLOCK_N": BN,
+            "BLOCK_K": BK,
+        }
+        _conv_kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
+        kind = "transposed"
+    else:
+        BC, BS, BK, nw = _select_spatial_tiles(
+            M,
+            C_out_pg,
+            KDIM,
+            x.dtype == torch.float32,
+            nd,
+            any(DL[i] > 1 for i in range(nd)),
+        )
+        grid = (triton.cdiv(M, BS), triton.cdiv(C_out_pg, BC), g)
+        ce = {
+            "F32": x.dtype == torch.float32,
+            "HAS_BIAS": has_bias,
+            "BLOCK_C": BC,
+            "BLOCK_S": BS,
+            "BLOCK_K": BK,
+        }
+        _conv_spatial_kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
+        kind = "spatial"
+
+    if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
+        _PLAN_CACHE.clear()
+    _PLAN_CACHE[key] = (kind, out_shape, runtimes, grid, ce, nw)
     return out
 
 
