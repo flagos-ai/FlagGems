@@ -19,8 +19,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.normalization_helpers import rms_norm_parameters
 
 from ..utils import MAX_GRID_SIZE_X
 
@@ -334,8 +336,10 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0) + tl.program_id(1) * tl.num_programs(0)
-    col_pid = tl.program_id(2)
+    row_pid = tl.program_id(0).to(tl.int64) + tl.program_id(1).to(
+        tl.int64
+    ) * tl.num_programs(0)
+    col_pid = tl.program_id(2).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -392,5 +396,10 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
+    if x.numel() == 0:
+        return default_rms_norm(x, normalized_shape, weight, eps)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)
