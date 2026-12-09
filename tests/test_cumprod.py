@@ -257,6 +257,11 @@ def test_cumprod_backward(shape_dim, dtype, with_zero):
     [
         pytest.param([1.0] + [0.5] * 27, [1.0] * 28, id="geometric_decay"),
         pytest.param([1e8, 2.0, 3.0], [1.0, 0.0, 1e-8], id="large_leading_term"),
+        pytest.param(
+            [1.0, 1.0, 1.0],
+            [-16777216.0, -1.0, 16777216.0],
+            id="signed_cancellation",
+        ),
     ],
 )
 def test_cumprod_backward_suffix_cancellation(batch_shape, values, gradients, caplog):
