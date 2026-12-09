@@ -29,6 +29,7 @@ SDPA_BACKWARD_SHAPES = [
 ]
 
 
+@base.torch_reference
 def sdpa_backward_autograd_reference(
     do,
     query,

@@ -108,12 +108,14 @@ def _input_fn_dtype(b, m, n, k, dtype, device, b_column_major):
         yield bias, inp1, inp2, torch.float32
 
 
+@base.torch_reference
 def _native_addmm_dtype(bias, mat1, mat2, out_dtype, *, beta=1.0, alpha=1.0):
     return torch.addmm(bias.to(mat1.dtype), mat1, mat2, beta=beta, alpha=alpha).to(
         out_dtype
     )
 
 
+@base.torch_reference
 def _native_addmm_dtype_out(bias, mat1, mat2, out_dtype, out, beta=1.0, alpha=1.0):
     out.copy_(_native_addmm_dtype(bias, mat1, mat2, out_dtype, beta=beta, alpha=alpha))
     return out

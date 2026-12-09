@@ -90,6 +90,7 @@ def _apply_interleaved_rope(x, mrope_section):
     return x_t
 
 
+@base.torch_reference
 def torch_mrope(
     query,
     key,

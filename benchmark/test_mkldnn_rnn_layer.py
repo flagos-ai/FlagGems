@@ -59,6 +59,7 @@ def mkldnn_rnn_layer_input_fn(shape, dtype, device):
     )
 
 
+@base.torch_reference
 def _torch_lstm_layer_baseline(inp, w_ih, w_hh, b_ih, b_hh, hx, cx, *rest):
     """Same-device LSTM baseline.
 

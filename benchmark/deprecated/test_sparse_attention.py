@@ -39,6 +39,7 @@ SPARSE_ATTENTION_SHAPES = [
 ]
 
 
+@base.torch_reference
 def torch_sparse_attention(q, kv, attn_sink, topk_idxs, softmax_scale):
     batch, seq_len, heads, dim = q.shape
     topk = topk_idxs.shape[-1]

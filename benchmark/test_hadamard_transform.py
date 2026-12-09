@@ -87,6 +87,7 @@ def _hadamard_transform_ref(x, scale=1.0):
     return out[..., :dim].reshape(*x_shape)
 
 
+@base.torch_reference
 def torch_ht(x):
     """Benchmark baseline: same scipy Hadamard ref as correctness tests."""
     return _hadamard_transform_ref(x)
@@ -168,6 +169,7 @@ def ht_mn_input_fn(shape, dtype, device):
     yield (torch.randn(batch, dim, dtype=dtype, device=device),)
 
 
+@base.torch_reference
 def torch_ht_mn(x):
     """Benchmark baseline: pad to next power of 2, then same scipy ref (not gems)."""
     dim = x.shape[-1]

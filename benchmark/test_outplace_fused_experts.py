@@ -113,6 +113,7 @@ class OutplaceFusedExpertsBenchmark(base.Benchmark):
         yield (hidden_states, w1, w2, topk_weights, topk_ids)
 
 
+@base.torch_reference
 def _unfused_moe_experts_device_baseline(hidden_states, w1, w2, topk_weights, topk_ids):
     num_experts = w1.shape[0]
     top_k = topk_ids.shape[1]

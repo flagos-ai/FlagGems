@@ -25,6 +25,7 @@ from . import base, consts, utils
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_gelu_and_mul():
+    @base.torch_reference
     def torch_op(x, y):
         return torch.mul(torch.nn.functional.gelu(x), y)
 

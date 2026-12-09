@@ -30,6 +30,7 @@ def _input_fn(shape, dtype, device):
     yield inp, residual, layer_shape, weight, bias
 
 
+@base.torch_reference
 def torch_op(inp, residual, layer_shape, weight, bias):
     return torch.layer_norm(inp + residual, layer_shape, weight, bias)
 

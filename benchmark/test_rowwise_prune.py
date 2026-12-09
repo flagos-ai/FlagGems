@@ -23,6 +23,7 @@ from flag_gems.utils import shape_utils
 from . import base, consts, utils
 
 
+@base.torch_reference
 def _torch_rowwise_prune(weight, mask, compressed_indices_dtype):
     # torch's native CUDA _rowwise_prune kernel segfaults, so the baseline is
     # the equivalent composite of working CUDA ops.

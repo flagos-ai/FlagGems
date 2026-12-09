@@ -40,6 +40,7 @@ def _input_fn(shape, dtype, device):
 
 @pytest.mark.moe_sum
 def test_moe_sum():
+    @base.torch_reference
     def torch_op(input_tensor, output_tensor):
         output_tensor.copy_(input_tensor.sum(dim=1))
 

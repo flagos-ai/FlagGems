@@ -410,6 +410,7 @@ def _expert_spans(A, m_rows):
     return spans
 
 
+@base.torch_reference
 def aten_int8_grouped_gemm_baseline(A, As, B, Bs, C, m_indices, m_rows):
     """Baseline: per-expert aten INT8 matmul plus the FP32 scale epilogue.
 

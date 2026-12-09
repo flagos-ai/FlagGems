@@ -58,6 +58,7 @@ def _weight_matrix(input_size, output_size, device):
     return weight
 
 
+@base.torch_reference
 def _composite_reference(
     grad_output,
     output_size,
@@ -77,6 +78,7 @@ def _composite_reference(
     return result.to(grad_output.dtype)
 
 
+@base.torch_reference
 def _composite_reference_out(
     grad_output,
     output_size,

@@ -38,6 +38,7 @@ def _copysign_backward_build_inputs_fn(plan, dtype, device):
     return grad_output, inp, other
 
 
+@base.torch_reference
 def _copysign_backward_torch_op(grad_output, inp, other):
     inp = inp.detach().requires_grad_(True)
     (ref_in_grad,) = torch.autograd.grad(torch.copysign(inp, other), inp, grad_output)

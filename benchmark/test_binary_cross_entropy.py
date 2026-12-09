@@ -47,6 +47,7 @@ def binary_cross_entropy_out_input_fn(shape, dtype, device):
         }
 
 
+@base.torch_reference
 def torch_binary_cross_entropy_out(inp, target, **kwargs):
     out = kwargs.pop("out")
     result = torch.nn.functional.binary_cross_entropy(inp, target, **kwargs)

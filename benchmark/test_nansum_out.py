@@ -50,6 +50,7 @@ class _NansumOutBenchmark(base.UnaryReductionBenchmark):
                 }
 
 
+@base.torch_reference
 def _nansum_out_baseline(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     # The aten baseline writes into the caller's out via the .out overload.
     result = torch.nansum(inp, dim=dim, keepdim=keepdim, dtype=dtype)

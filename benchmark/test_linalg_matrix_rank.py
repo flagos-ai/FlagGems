@@ -170,6 +170,7 @@ class MatrixRankOverloadBenchmark(base.GenericBenchmark):
         self.shapes = MATRIX_RANK_CORE_SHAPES.copy()
 
 
+@base.torch_reference
 def _composed_matrix_rank(matrix, atol=None, rtol=None, hermitian=False):
     """matrix_rank composed from native NPU ops (svdvals + reduction).
 

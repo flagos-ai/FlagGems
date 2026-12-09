@@ -32,6 +32,7 @@ def diag_embed_backward_input_fn(shape, dtype, device):
     yield grad_output, inp
 
 
+@base.torch_reference
 def _diag_embed_backward_ref(grad_output, x):
     """Eager reference with the same signature as the FlagGems wrapper.
 

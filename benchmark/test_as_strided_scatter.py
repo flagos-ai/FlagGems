@@ -55,6 +55,7 @@ class AsStridedScatterBackwardBenchmark(base.Benchmark):
             )
 
 
+@base.torch_reference
 def _as_strided_scatter_backward_ref(
     grad_output, inp, src, size, stride, storage_offset
 ):

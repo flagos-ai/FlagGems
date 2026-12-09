@@ -20,6 +20,7 @@ import flag_gems
 from . import base, consts
 
 
+@base.torch_reference
 def torch_normed_cumsum(inp, dim=-1):
     return torch.cumsum(inp, dim=dim) / inp.sum(dim=dim, keepdim=True)
 

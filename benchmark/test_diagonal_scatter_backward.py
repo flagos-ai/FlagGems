@@ -52,6 +52,7 @@ def diagonal_scatter_backward_input_fn(shape, dtype, device):
     yield grad_output, src, 0, -2, -1
 
 
+@base.torch_reference
 def _diagonal_scatter_backward_ref(grad_output, src, offset, dim1, dim2):
     """Eager reference following ATen's ``DiagonalScatterBackward0`` formula."""
     zeros = torch.zeros_like(src)

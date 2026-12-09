@@ -27,6 +27,7 @@ class ConcatAndCacheMLABenchmark(base.GenericBenchmark):
         return None
 
 
+@base.torch_reference
 def torch_concat_and_cache_mla_ref(
     kv_c: torch.Tensor,
     k_pe: torch.Tensor,

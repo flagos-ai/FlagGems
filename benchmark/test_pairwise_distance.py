@@ -6,6 +6,9 @@ import flag_gems
 from . import base, consts, utils
 
 
+@base.torch_reference(
+    when=lambda x1, x2, p=2.0, eps=1e-6, keepdim=False: p not in (0.0, 1.0, 2.0)
+)
 def composed_pairwise_distance(x1, x2, p=2.0, eps=1e-6, keepdim=False):
     if p == float("inf"):
         diff = torch.abs(x1 - x2 + eps)

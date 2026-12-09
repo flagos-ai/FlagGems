@@ -85,6 +85,7 @@ def cudnn_convolution_backward_build_inputs_fn(plan, dtype, device):
     )
 
 
+@base.torch_reference
 def cudnn_convolution_backward_torch_op(
     grad_output,
     inp,

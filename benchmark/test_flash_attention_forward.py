@@ -60,6 +60,7 @@ def gems_flash_attention_forward(
     )
 
 
+@base.torch_reference
 def fp32_math_attention_forward(
     q,
     k,

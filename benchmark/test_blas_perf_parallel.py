@@ -33,6 +33,7 @@ import flag_gems
 
 from . import consts
 from .base import Benchmark, GenericBenchmark2DOnly
+from .baseline_policy import is_torch_reference, torch_reference
 from .conftest import Config, emit_record_logger
 from .consts import (
     COMPLEX_DTYPES,
@@ -551,7 +552,11 @@ class ParallelBenchmarkMixin:
         )
         sys.stderr.flush()
 
-    def _build_metric_from_input(self, input_item):
+    def _build_metric_from_input(self, input_item, dtype=None):
+        args, kwargs = self.unpack_to_args_kwargs(input_item)
+        if is_torch_reference(self.torch_op, *args, **kwargs):
+            self.external_baseline_only = True
+            return self._measure_input(input_item, dtype=dtype)
         metric = BenchmarkMetrics()
         args, kwargs = self.unpack_to_args_kwargs(input_item)
         metric.shape_detail = self.record_shapes(*args, **kwargs)
@@ -602,8 +607,13 @@ class ParallelBenchmarkMixin:
             current_shape = next(expected_shapes, None)
             metric = BenchmarkMetrics()
             try:
-                metric = self._build_metric_from_input(input_item)
-                if Config.base_data is not None and metric.latency:
+                metric = self._build_metric_from_input(input_item, dtype=dtype)
+                args, kwargs = self.unpack_to_args_kwargs(input_item)
+                if (
+                    not is_torch_reference(self.torch_op, *args, **kwargs)
+                    and Config.base_data is not None
+                    and metric.latency
+                ):
                     base_rec, miss_reason = lookup_base_record_ex(
                         Config.base_data,
                         self.op_name,
@@ -982,6 +992,8 @@ class ParallelBenchmarkMixin:
                 mode=Config.mode.value,
                 result=metrics,
             )
+            if self.native_baseline_skip_reason:
+                result.native_baseline_skip_reason = self.native_baseline_skip_reason
             print(result)
             emit_record_logger(result.to_json())
             if os.environ.get(PARALLEL_RESULT_FILE_ENV):
@@ -1534,6 +1546,7 @@ def test_addr_benchmark():
 
 @pytest.mark.router_gemm
 def test_perf_router_gemm():
+    @torch_reference
     def torch_router_gemm(x, weight):
         return torch.mm(x, weight.t()).to(torch.float32)
 

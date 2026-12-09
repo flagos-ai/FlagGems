@@ -1,14 +1,9 @@
-import gc
-from dataclasses import asdict
-
 import pytest
 import torch
 
 import flag_gems
 
 from . import base, consts
-from .conftest import Config, emit_record_logger, update_result
-from .consts import BenchmarkMetrics, BenchmarkResult, OperationAttribute
 
 # Representative shapes for the int4 matmul with scales and zeros.
 # (M, K, N) where K must be even and K % qGroupSize == 0.
@@ -23,6 +18,7 @@ MM_SHAPES = [
 QGROUP_SIZES = (2, 4, 8, 16)
 
 
+@base.torch_reference
 def _naive_dequant_mm(A, mat2, qGroupSize, qScale, qZeros):
     """Baseline: naive dequantize then matmul in PyTorch."""
     M, K = A.shape
@@ -67,64 +63,6 @@ class WeightInt4packMmWithScalesAndZerosBenchmark(base.Benchmark):
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
             yield from _input_fn(shape, self.device, cur_dtype)
-
-    def run(self):
-        if Config.query:
-            self.init_default_config()
-            attri = OperationAttribute(
-                op_name=self.op_name,
-                recommended_core_shapes=self.shapes,
-                shape_desc=self.shape_desc,
-            )
-            print(attri)
-            emit_record_logger(attri.to_dict())
-            return
-
-        self.init_user_config()
-        for dtype in self.to_bench_dtypes:
-            metrics = []
-            input_iter = self.get_input_iter(dtype)
-            done = False
-            while not done:
-                try:
-                    input_item = next(input_iter)
-                except StopIteration:
-                    done = True
-                    continue
-                except (RuntimeError, Exception) as e:
-                    print(
-                        f"\033[31mFAILED\033[0m: Operator={self.op_name} "
-                        f"dtype={dtype} err=<<<{e}>>>"
-                    )
-                    pytest.fail(str(e))
-
-                metric = BenchmarkMetrics()
-                try:
-                    args = input_item
-                    metric.shape_detail = self.record_shapes(*args)
-                    if "latency_base" in self.to_bench_metrics:
-                        metric.latency_base = self.get_latency(self.torch_op, *args)
-                    if "latency" in self.to_bench_metrics:
-                        metric.latency = self.get_latency(self.gems_op, *args)
-                    if "speedup" in self.to_bench_metrics:
-                        metric.speedup = metric.latency_base / metric.latency
-                except (RuntimeError, Exception) as e:
-                    metric.error_msg = str(e)
-                    pytest.fail(str(e))
-
-                metrics.append(metric)
-                gc.collect()
-
-            result = BenchmarkResult(
-                level=Config.bench_level.value,
-                op_name=self.op_name,
-                dtype=str(dtype),
-                mode=Config.mode.value,
-                result=metrics,
-            )
-            print(result)
-            update_result(self.op_name, asdict(result))
-            emit_record_logger(result.to_json())
 
 
 def _input_fn(shape, device, dtype):

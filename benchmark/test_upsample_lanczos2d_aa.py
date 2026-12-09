@@ -62,6 +62,7 @@ def _weight_matrix(input_size, output_size, device):
     return weights
 
 
+@base.torch_reference
 def _composite_reference(
     input, output_size, align_corners=False, scales_h=None, scales_w=None
 ):
@@ -74,6 +75,7 @@ def _composite_reference(
     return torch.einsum("nciw,oi->ncow", value.float(), weights_h).to(input.dtype)
 
 
+@base.torch_reference
 def _composite_reference_out(
     input,
     output_size,
@@ -89,6 +91,7 @@ def _composite_reference_out(
     return out
 
 
+@base.torch_reference
 def _composite_reference_vec(input, output_size, align_corners, scale_factors):
     if output_size is None:
         output_size = (

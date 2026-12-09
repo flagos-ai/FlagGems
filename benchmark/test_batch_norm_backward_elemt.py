@@ -23,6 +23,7 @@ IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
 # substituted / non-contract baseline: the native aten op has no device kernel
+@base.torch_reference
 def _substituted_batch_norm_backward_elemt(
     grad_out, input, mean, invstd, weight, sum_dy, sum_dy_xmu, count
 ):

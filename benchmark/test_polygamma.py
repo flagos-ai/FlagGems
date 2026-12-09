@@ -60,6 +60,7 @@ def _trigamma_composed(x):
     return torch.where(reflect, -result, result)
 
 
+@base.torch_reference(enabled=_DEVICE_REF)
 def _torch_polygamma1(a, out=None):
     if not _DEVICE_REF:
         return torch.polygamma(1, a) if out is None else torch.polygamma(1, a, out=out)
@@ -82,8 +83,11 @@ def test_polygamma():
 def test_polygamma_inplace():
     bench = _UnaryBenchmark(
         op_name="polygamma_",
-        torch_op=lambda a: (
-            a.copy_(_torch_polygamma1(a)) if _DEVICE_REF else a.polygamma_(1)
+        torch_op=base.torch_reference(
+            lambda a: (
+                a.copy_(_torch_polygamma1(a)) if _DEVICE_REF else a.polygamma_(1)
+            ),
+            enabled=_DEVICE_REF,
         ),
         gems_op=(lambda a: flag_gems.polygamma_(a, 1)) if _DEVICE_REF else None,
         dtypes=consts.FLOAT_DTYPES,

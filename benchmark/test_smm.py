@@ -36,6 +36,7 @@ def _make_sparse_coo(M, K, dtype, device, density=0.3, seed=0):
     return (dense * mask).to_sparse().coalesce()
 
 
+@base.torch_reference
 def _torch_smm_ref(self, mat):
     """A native-CUDA baseline for ``torch.smm``.
 

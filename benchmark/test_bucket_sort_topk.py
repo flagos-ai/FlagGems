@@ -54,7 +54,7 @@ def test_bucket_sort_topk():
         # tests/test_DSA/test_bin_topk.py (per-row torch.topk over [start:end]):
         # the same semantic reference the accuracy gate uses, so benchmark and
         # acceptance share one definition.
-        torch_op=reference_topk_implementation,
+        torch_op=base.torch_reference(reference_topk_implementation),
         dtypes=[torch.float32],
     )
     bench.set_gems(flag_gems.bucket_sort_topk)

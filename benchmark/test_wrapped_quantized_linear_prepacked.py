@@ -21,6 +21,7 @@ from flag_gems.ops._wrapped_linear_prepack import unpack_linear_weight
 from . import base
 
 
+@base.torch_reference
 def torch_wrapped_quantized_linear_prepacked(
     input,
     input_scale,

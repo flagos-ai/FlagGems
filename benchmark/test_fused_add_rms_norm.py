@@ -28,6 +28,7 @@ def _input_fn(shape, dtype, device):
     yield inp, residual, layer_shape, weight, 1e-5
 
 
+@base.torch_reference
 def torch_op(x, residual, layer_shape, weight, eps):
     x = x + residual
     variance = x.pow(2).mean(-1, keepdim=True)

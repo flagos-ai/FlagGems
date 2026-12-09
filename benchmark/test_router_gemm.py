@@ -35,6 +35,7 @@ ROUTER_GEMM_SHAPES = [
 ]
 
 
+@base.torch_reference
 def torch_router_gemm(x, weight):
     return torch.mm(x, weight.t()).to(torch.float32)
 

@@ -24,6 +24,7 @@ IS_ENFLAME = flag_gems.vendor_name == "enflame"
 
 
 # substituted / non-contract baseline: the native aten op has no device kernel
+@base.torch_reference
 def _substituted_batch_norm_gather_stats_with_counts(
     input, mean, invstd, running_mean, running_var, momentum, eps, counts
 ):

@@ -127,6 +127,7 @@ class CholeskySolveOutBenchmark(CholeskySolveBenchmark):
             yield rhs, factor, upper, {"out": torch.empty_like(rhs)}
 
 
+@base.torch_reference
 def _composed_cholesky_solve(rhs, factor, upper=False):
     """Reference composed from two native triangular solves on Ascend."""
     if upper:
@@ -137,6 +138,7 @@ def _composed_cholesky_solve(rhs, factor, upper=False):
     return torch.linalg.solve_triangular(factor.mH, y, upper=True)
 
 
+@base.torch_reference
 def _composed_cholesky_solve_out(rhs, factor, upper=False, *, out):
     out.copy_(_composed_cholesky_solve(rhs, factor, upper=upper))
     return out

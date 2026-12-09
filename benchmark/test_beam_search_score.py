@@ -66,6 +66,7 @@ def test_beam_search_score(dtype):
         pytest.skip("Metax backend CI validates correctness; skip backend benchmark.")
 
     # Reference implementation: PyTorch broadcasting addition
+    @base.torch_reference
     def torch_op(log_probs, beam_scores):
         return log_probs + beam_scores.unsqueeze(-1)
 
@@ -85,6 +86,7 @@ def test_beam_search_score_(dtype):
         pytest.skip("Metax backend CI validates correctness; skip backend benchmark.")
 
     # Reference implementation: PyTorch broadcasting addition
+    @base.torch_reference
     def torch_op(log_probs, beam_scores):
         return log_probs + beam_scores.unsqueeze(-1)
 

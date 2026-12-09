@@ -50,6 +50,7 @@ def _te_dswiglu(grad_output, inp, quantizer=None):
     return TE_OP(grad_output, inp, quantizer)
 
 
+@base.torch_reference
 def enflame_dswiglu_golden(grad_output, inp, quantizer=None):
     """Eager torch dSwiGLU through autograd (silu/mul forward and backward)."""
     x = inp.detach().clone().requires_grad_(True)

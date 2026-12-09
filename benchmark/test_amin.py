@@ -36,7 +36,9 @@ def test_amin(dtype):
 def test_amin_(dtype):
     bench = base.UnaryReductionBenchmark(
         op_name="amin_",
-        torch_op=lambda *a: a[0].copy_(torch.amin(*a, keepdim=True)),
+        torch_op=base.torch_reference(
+            lambda *a: a[0].copy_(torch.amin(*a, keepdim=True))
+        ),
         dtypes=[dtype],
         is_inplace=True,
         gems_op=flag_gems.amin_,

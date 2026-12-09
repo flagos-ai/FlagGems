@@ -35,6 +35,13 @@ def _make_sparse_input(shape, dtype, device, sparsity=0.9):
     return csr
 
 
+@base.torch_reference(
+    when=lambda input, *args, **kwargs: input.device.type != "cpu"
+    and not (
+        input.device.type == "cuda"
+        and flag_gems.vendor_name in ("nvidia", "metax", "hygon")
+    )
+)
 def _torch_sampled_addmm(input, mat1, mat2, *, alpha=1.0, beta=1.0, out=None):
     native_ok = input.device.type == "cpu" or (
         input.device.type == "cuda"

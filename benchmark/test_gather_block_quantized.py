@@ -51,6 +51,7 @@ class GatherBlockQuantizedBenchmark(base.Benchmark):
             yield quantized_data, scales, None, block_size
 
 
+@base.torch_reference
 def _aten_gather_block_quantized(quantized_data, scales, indices, block_size):
     """Reference composed from native aten ops (no native block-quantized
     gather exists in PyTorch): expand per-block scales to element level,

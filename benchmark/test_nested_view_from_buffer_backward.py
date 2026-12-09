@@ -20,6 +20,7 @@ import flag_gems
 from . import base, consts
 
 
+@base.torch_reference
 def _eager_reference(grad_output, buffer, sizes, strides, offsets):
     """Eager baseline with the same signature as the FlagGems wrapper.
 

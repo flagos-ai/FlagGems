@@ -38,12 +38,14 @@ def _small_ops_det(A):
     return det.reshape(batch_shape)
 
 
+@base.torch_reference(enabled=flag_gems.device == "npu")
 def _torch_det(A):
     if A.device.type == "npu":
         return _small_ops_det(A)
     return torch.linalg.det(A)
 
 
+@base.torch_reference(enabled=flag_gems.device == "npu")
 def _torch_det_out(A, *, out):
     if A.device.type == "npu":
         out.copy_(_torch_det(A))
