@@ -391,6 +391,7 @@ from .cast_Byte import cast_Byte  # noqa: F401
 from .cast_Char import cast_Char  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
+from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .cauchy import cauchy, cauchy_  # noqa: F401
 from .ccol_indices_copy import ccol_indices_copy, ccol_indices_copy_out  # noqa: F401
@@ -584,7 +585,15 @@ from .fw_primal_copy import _fw_primal_copy, _fw_primal_copy_out  # noqa: F401
 from .gather import gather, gather_backward
 from .gcd import gcd, gcd_out
 from .gcd_inplace import gcd_
-from .ge import ge, ge_scalar, greater_equal_
+from .ge import (
+    ge,
+    ge_scalar,
+    greater_equal,
+    greater_equal_,
+    greater_equal_scalar,
+    greater_equal_scalar_,
+    greater_equal_tensor_,
+)
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
@@ -1532,6 +1541,7 @@ __all__ = [
     "cast_Char",
     "cast_Float",
     "cast_Long",
+    "cast_Short",
     "cat",
     "cat_out",
     "cauchy",
@@ -1712,7 +1722,11 @@ __all__ = [
     "glu_backward",
     "gradient",
     "greater",
+    "greater_equal",
     "greater_equal_",
+    "greater_equal_scalar",
+    "greater_equal_scalar_",
+    "greater_equal_tensor_",
     "greater_out",
     "greater_scalar",
     "greater_scalar_out",
