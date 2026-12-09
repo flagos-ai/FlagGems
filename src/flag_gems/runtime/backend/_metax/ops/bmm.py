@@ -555,7 +555,10 @@ def _bmm_small_kernel(
     ids = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mi, ni = ids // N, ids % N
     ki = tl.arange(0, BK)
-    acc = tl.zeros((BLOCK, BK), tl.float32)
+    acc_dtype: tl.constexpr = (
+        tl.float64 if A.dtype.element_ty == tl.float64 else tl.float32
+    )
+    acc = tl.zeros((BLOCK, BK), acc_dtype)
     for step in range(tl.cdiv(K, BK)):
         kk = ki + step * BK
         a = tl.load(
@@ -565,7 +568,7 @@ def _bmm_small_kernel(
             + kk[None, :].to(tl.int64) * SAK,
             (mi[:, None] < M) & (kk[None, :] < K),
             0,
-        ).to(tl.float32)
+        ).to(acc_dtype)
         b = tl.load(
             B
             + batch * SBB
@@ -573,7 +576,7 @@ def _bmm_small_kernel(
             + kk[None, :].to(tl.int64) * SBK,
             (ids[:, None] < M * N) & (kk[None, :] < K),
             0,
-        ).to(tl.float32)
+        ).to(acc_dtype)
         acc = tl.fma(a, b, acc)
     tl.store(
         C + batch * SCB + mi.to(tl.int64) * SCM + ni.to(tl.int64) * SCN,
@@ -774,6 +777,9 @@ def _select_bmm_route(a, b, out=None):
     n = b.shape[2]
     if not batch or not m or not n or not k:
         return "empty", 1, False
+    # The per-output reduction keeps double operands and accumulation.
+    if a.dtype == torch.float64:
+        return "small", 1, False
     a_strides, b_strides = a.stride(), b.stride()
     half = a.dtype in (torch.float16, torch.bfloat16)
     out_dtype = a.dtype if out is None else out.dtype
