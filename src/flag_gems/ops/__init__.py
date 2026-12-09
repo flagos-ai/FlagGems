@@ -3541,3 +3541,5 @@ __all__ = [
     "zeros",
     "zeros_like",
 ]
+from .addmm import addmm
+if 'addmm' not in __all__: __all__.append('addmm')
