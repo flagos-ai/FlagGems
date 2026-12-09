@@ -462,6 +462,7 @@ from .cumprod import cumprod, cumprod_
 from .cumprod_backward import cumprod_backward
 from .cumsum import cumsum, cumsum_out, normed_cumsum
 from .cumsum_ import cumsum_
+from .cumsum_backward import cumsum_backward
 from .deg2rad import deg2rad, deg2rad_, deg2rad_out
 from .dequantize import dequantize
 from .det import det
@@ -1612,6 +1613,7 @@ __all__ = [
     "cumprod_backward",
     "cumsum",
     "cumsum_",
+    "cumsum_backward",
     "cumsum_out",
     "deg2rad",
     "deg2rad_",
@@ -2545,3 +2547,41 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
+
+# --- Route flag_gems.ops.cumsum_backward.cumsum_backward to the vendor kernel ----
+# ``aten::cumsum`` has no dedicated backward op, so the gradient comes from the
+# ``CumsumFunction`` autograd node in ``flag_gems.ops.cumsum_backward``, which
+# resolves ``cumsum_backward`` through its own module globals.  SpecOpRegistrar
+# only swaps the top-level ``flag_gems.cumsum_backward``, so
+# ``tests/test_cumsum_backward.py`` and ``benchmark/test_cumsum_backward.py``
+# would otherwise keep the common kernel (whose 2D axis-0 ``tl.cumsum``
+# mis-computes on this backend).  Same pattern as the gcu400 backend.
+_cumsum_backward_ops_patched = False
+
+
+def _patch_cumsum_backward_ops_module():
+    global _cumsum_backward_ops_patched
+    if _cumsum_backward_ops_patched:
+        return
+    _cumsum_backward_ops_patched = True
+
+    import importlib
+
+    try:
+        # ``flag_gems.ops`` re-exports the *function* under the same name, which
+        # shadows the submodule attribute (``import flag_gems.ops.cumsum_backward
+        # as m`` would bind the function), so resolve the module through
+        # ``sys.modules`` instead.
+        _cumsum_backward_module = importlib.import_module(
+            "flag_gems.ops.cumsum_backward"
+        )
+    except ImportError:
+        # ``flag_gems.ops`` is not bound yet when a backend is imported
+        # directly as a package; the SpecOpRegistrar top-level swap still
+        # applies in that case.
+        return
+    _cumsum_backward_module.cumsum_backward = cumsum_backward
+
+
+_patch_cumsum_backward_ops_module()
