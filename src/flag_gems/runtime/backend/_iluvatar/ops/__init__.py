@@ -17,6 +17,7 @@ import importlib
 from ..utils.pointwise_dynamic import ModuleGenerator
 from ._ctc_loss import _ctc_loss
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
+from ._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functional
 from .acos_ import acos_
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -175,6 +176,8 @@ __all__ = [
     "_embedding_bag",
     "_embedding_bag_backward",
     "_embedding_bag_forward_only",
+    "_fused_adamw_",
+    "_fused_adamw__tensor_lr",
     "_native_batch_norm_legit_functional",
     "_thnn_fused_lstm_cell_backward_impl",
     "_unsafe_masked_index_put_accumulate",
