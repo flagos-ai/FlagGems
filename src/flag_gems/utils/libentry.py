@@ -187,7 +187,7 @@ def _descriptor_cache_key(arg):
     function-local `import` here measured ~1.1 us per call on this machine
     (~95% of the whole helper, cascading to ~16 us/launch on small-shape ops).
     Resolve the descriptor type once instead; the common path is then a single
-    isinstance check. Semantics unchanged.
+    isinstance check. Include the base dtype because Triton specializes on it.
     """
     global _TENSOR_DESCRIPTOR_TYPE
     descriptor_type = _TENSOR_DESCRIPTOR_TYPE
@@ -203,6 +203,7 @@ def _descriptor_cache_key(arg):
         return arg
     return (
         "TensorDescriptor",
+        arg.base.dtype,
         tuple(arg.shape),
         tuple(arg.strides),
         tuple(arg.block_shape),
