@@ -853,10 +853,8 @@ def _dispatch_bmm(A, B, out):
 def _validate_inputs(A, B):
     if A.ndim != 3 or B.ndim != 3:
         raise RuntimeError("bmm expects two 3-dimensional tensors")
-    if A.shape[0] != B.shape[0]:
-        raise AssertionError("Batch dim mismatch")
-    if A.shape[2] != B.shape[1]:
-        raise AssertionError("K dim mismatch")
+    if A.shape[0] != B.shape[0] or A.shape[2] != B.shape[1]:
+        raise RuntimeError("incompatible matrix dimensions")
     if A.dtype != B.dtype or A.device != B.device:
         raise RuntimeError("bmm inputs must have the same dtype and device")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
