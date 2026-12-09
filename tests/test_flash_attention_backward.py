@@ -1064,12 +1064,16 @@ def test_flash_attention_backward_iluvatar_gems_forward(dropout_p):
         .to(flag_gems.device)
         for _ in range(4)
     )
+    if dropout_p:
+        # With V = I, each output coordinate is the probability of one key
+        # after dropout. This exposes the actual forward mask without debug mode.
+        v = torch.eye(seq, dtype=dtype).view(1, seq, 1, dim).expand_as(v).to(q.device)
     with torch.random.fork_rng(
         devices=[torch_device_fn.current_device()], device_type=q.device.type
     ):
         set_philox_state(12345, 64, torch_device_fn.current_device())
-        out, lse, rng, unused, debug = flag_gems._flash_attention_forward(
-            q, k, v, None, None, seq, seq, dropout_p, False, dropout_p > 0
+        out, lse, rng, unused, _ = flag_gems._flash_attention_forward(
+            q, k, v, None, None, seq, seq, dropout_p, False, False
         )
         got = flag_gems.flash_attention_backward(
             grad_out,
@@ -1093,8 +1097,7 @@ def test_flash_attention_backward_iluvatar_gems_forward(dropout_p):
     )
     probs = ((q_ref @ k_ref.transpose(-1, -2)) * dim**-0.5).softmax(-1)
     if dropout_p:
-        # Forward encodes dropped entries with a negative sign in its debug output.
-        keep = ~debug[..., :seq, :seq].cpu().signbit()
+        keep = out.cpu().transpose(1, 2) != 0
         assert keep.any() and (~keep).any()
         probs = probs * keep / (1.0 - dropout_p)
     expected = torch.autograd.grad(
