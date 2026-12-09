@@ -1,7 +1,6 @@
 import torch
 import pytest
 
-# 直接导入 iluvatar 后端内的 addmm，避开顶层 ops 全局加载
 from flag_gems.runtime.backend._iluvatar.ops.addmm import addmm
 
 dtypes = [torch.float32, torch.float16, torch.bfloat16]
