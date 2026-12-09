@@ -14,7 +14,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import get_device_properties, libentry, libtuner
 
-from .mv import mv
+from .mv import _mv_strided
 
 logger = logging.getLogger(__name__)
 EXPAND_CONFIG_FILENAME = os.path.normpath(
@@ -1332,11 +1332,12 @@ def mm(a, b, *, out=None):
             out.zero_()
             return out
         if n == 1:
-            mv(a, b[:, 0], out=out[:, 0])
-            return out
+            return _mv_strided(a, b, out, m, k, a_strides, b_strides[0], c_strides[0])
         if m == 1:
-            mv(b.transpose(0, 1), a[0], out=out[0])
-            return out
+            # B.T @ A[0] uses the same pointers with the matrix strides reversed.
+            return _mv_strided(
+                b, a, out, n, k, b_strides[::-1], a_strides[1], c_strides[1]
+            )
 
         properties = get_device_properties(a.device.index)
         tuned, split_k, pack_rhs = _dispatch_mm(
