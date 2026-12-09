@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.fill import fill_scalar_
 from flag_gems.ops.mm_streamk import streamk_mm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
@@ -2765,6 +2766,7 @@ def cluster_remote_mm(a, b, c, M, N, K):
 
 
 def mm(a, b):
+    logger.debug("GEMS_NVIDIA MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
@@ -2780,6 +2782,8 @@ def mm(a, b):
     c = torch.empty((M, N), device=device, dtype=c_dtype)
     if M == 0 or N == 0:
         return c
+    if K == 0:
+        return fill_scalar_(c, 0)
 
     # Optimize for N=1 case (matrix-vector multiplication)
     if N == 1:
@@ -2822,6 +2826,7 @@ def mm(a, b):
 
 
 def mm_out(a, b, *, out):
+    logger.debug("GEMS_NVIDIA MM_OUT")
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
         a = a.contiguous()
@@ -2833,6 +2838,8 @@ def mm_out(a, b, *, out):
     _, N = b.shape
     if M == 0 or N == 0:
         return out
+    if K == 0:
+        return fill_scalar_(out, 0)
 
     # Optimize for N=1 case (matrix-vector multiplication)
     if N == 1:

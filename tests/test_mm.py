@@ -74,6 +74,41 @@ def test_mm(M, N, K, dtype, b_column_major):
 
 
 @pytest.mark.mm
+@pytest.mark.mm_out
+@pytest.mark.parametrize("M, N", [(256, 64), (17, 13)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("out_layout", [None, "contiguous", "strided"])
+def test_mm_empty_reduction(M, N, dtype, out_layout, caplog):
+    mat1 = torch.empty((M, 0), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.empty((0, N), dtype=dtype, device=flag_gems.device)
+    expected = torch.mm(mat1.cpu(), mat2.cpu())
+
+    kwargs = {}
+    op = flag_gems.mm
+    op_name = "MM"
+    if out_layout is not None:
+        shape = (M, 2 * N + 1) if out_layout == "strided" else (M, N)
+        storage = torch.full(shape, float("nan"), dtype=dtype, device=mat1.device)
+        out = storage[:, 1::2] if out_layout == "strided" else storage
+        kwargs["out"] = out
+        op = flag_gems.mm_out
+        op_name = "MM_OUT"
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        result = op(mat1, mat2, **kwargs)
+
+    assert f"{utils.gems_log_prefix(op)} {op_name}" in caplog.text
+    assert result.shape == expected.shape
+    assert result.dtype == dtype
+    assert result.device == mat1.device
+    utils.gems_assert_equal(result, expected)
+    if out_layout is not None:
+        assert result is out
+    if out_layout == "strided":
+        assert torch.isnan(storage[:, ::2]).all()
+
+
+@pytest.mark.mm
 @pytest.mark.parametrize("dtype", GEMM_DTYPES)
 def test_mm_broadcast_stride_zero(dtype):
     """Regression test: broadcast tensors (stride=0) must not crash TMA path."""
