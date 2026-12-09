@@ -26,6 +26,18 @@ from .accuracy_utils import _SKIP_FP64
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
+def _device_sparse_to_dense_supported():
+    indices = torch.tensor([[0]], device=flag_gems.device)
+    values = torch.ones(1, device=flag_gems.device)
+    try:
+        return (
+            torch.sparse_coo_tensor(indices, values, (1,)).to_dense().sum().item()
+            == 1.0
+        )
+    except Exception:
+        return False
+
+
 def _components(nnz=37, sparse_dim=2, dense_shape=(), dtype=torch.float32):
     indices = torch.randint(0, 13, (sparse_dim, nnz), device=flag_gems.device)
     values = torch.randn((nnz, *dense_shape), dtype=dtype, device=flag_gems.device)
@@ -249,7 +261,7 @@ def test_sparse_coo_tensor_autograd(dtype):
     indices, values = _components()
     values.requires_grad_()
     result = flag_gems.sparse_coo_tensor(indices, values, dtype=dtype)
-    if IS_KUNLUNXIN:
+    if IS_KUNLUNXIN and not _device_sparse_to_dense_supported():
         result.backward(
             torch.ones(result.shape, device=result.device, dtype=result.dtype)
         )
