@@ -115,6 +115,29 @@ native，没有可采的 native 基线。这些算子也不该由 FlagGems 的�
 | `scaled_grouped_mm_v2` | `test_scaled_grouped_mm_v2.py:154` `ScaledGroupedMMV2Benchmark()` | `op_name` 在类里设，没有字面量 |
 | `histogram` | `test_histogram.py:67,91` `op_name="histogram.bin_ct"` / `"histogram.bins_tensor"` | 生效名带点，和模块名不同；要写两个模块，`OP_NAME` 用带点的名字 |
 
+### 采集器报"自定义计时契约"，实际可采，已写成模块（4 个）
+
+生成壳子的 `custom timing/run contract requires a dedicated adapter` 说的是 benchmark
+的 `run()` / `_benchmark_callable` 重写，不是算子本身。这四个的 native 算子都是单个标准
+接口，采集器 `_build_profile_script_ops` 在 NVTX range 之前重建输入、range 里只包一次调用，
+所以 benchmark 为了避开原地算子快路径而在计时闭包里 clone 的那套，采集侧不需要。
+
+| 算子 | native 算子 | 记录数 |
+|---|---|---|
+| `weight_int4pack_mm_with_scales_and_zeros` | `aten::_weight_int4pack_mm_with_scales_and_zeros` | 16 × 3 dtype |
+| `convert_weight_to_int4pack` | `torch._convert_weight_to_int4pack` | 12 × 1 dtype |
+| `cudnn_rnn_flatten_weight` | `aten::_cudnn_rnn_flatten_weight.default` | 60 × 2 dtype |
+| `cudnn_rnn_flatten_weight_out` | `aten::_cudnn_rnn_flatten_weight.out` | 60 × 2 dtype |
+
+`weight_int4pack_mm_with_scales_and_zeros` 和 `convert_weight_to_int4pack` 重写了 `run()`，
+不走 `_measure_input`，所以记录暂时是惰性的——benchmark 读不到。前者还有一层：它的
+`torch_op` 是 `_naive_dequant_mm`（Python 循环），上游若改走基类消费基线，必须同时把
+`torch_op` 换成那个 aten 算子，否则 `speedup` 会被悄悄放大。两个模块的 docstring 都写了这条。
+
+`cudnn_rnn_flatten_weight(_out)` 重写的是 `_benchmark_callable`，不在 `base.py:127` 的
+四个受保护方法里，所以它们会消费这条记录；`latency_base` 会少掉每轮 clone 的开销，这正是
+基线要的——测算子本身。
+
 ### 有入口但采不了，已写成带原因的拒绝模块
 
 `exponential_backward_` —— `test_exponential_.py` 里有入口，`aten::exponential_` 也存在，
