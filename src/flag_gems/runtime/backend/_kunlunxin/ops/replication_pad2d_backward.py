@@ -292,7 +292,7 @@ def _replication_pad2d_backward_impl(
     if pl == 0 and pr == 0 and pt == 0 and pb == 0:
         res = go.view(N, C, H, W)
         if out is not None:
-            torch.ops.aten._copy_from(res, out)
+            torch.ops.aten._copy_from(res.view(self.shape), out)
             return out
         return res.view(self.shape)
 
@@ -444,7 +444,7 @@ def _replication_pad2d_backward_impl(
     res = gi.view(N, C, H, W)
 
     if out is not None:
-        torch.ops.aten._copy_from(res, out)
+        torch.ops.aten._copy_from(res.view(self.shape), out)
         return out
     return res.view(self.shape) if is_3d else res
 
