@@ -67,8 +67,8 @@ logger = logging.getLogger(__name__)
 #   residual-first `tl.where` addressing with bf16 operands faults on this
 #   backend (illegal memory access / process abort on the ragged K tiles),
 #   and the K==16/tiny-N MODE 2 path overflows XPU local memory. MODE 0 is
-#   correct there; it differs from the native/CPU reference by at most a bf16
-#   ulp (one known small-chain case remains, see report).
+#   correct there; its fp32 accumulator is then rounded to bf16 by an exact
+#   host cast because the in-kernel f32->bf16 store truncates (see _mm_known).
 _IS_KUNLUNXIN = runtime_device.vendor_name == "kunlunxin"
 
 
@@ -553,10 +553,36 @@ def _mm(a, b):
 
 
 def _mm_known(a, b, m, n, k, dtype, device, config):
-    c = torch.empty((m, n), dtype=dtype, device=device)
     if not m * n:
-        return c
+        return torch.empty((m, n), dtype=dtype, device=device)
     tm, tn, tk, mode, stages, grid = config
+    if _IS_KUNLUNXIN and dtype == torch.bfloat16:
+        # The XPU in-kernel fp32 -> bf16 store rounds the mantissa down by up
+        # to 4 bf16 ULPs (same finding as _kunlunxin/ops/linalg_multi_dot.py):
+        # it compounds through a chain and breaks the bf16 tolerance.  Keep
+        # the accumulator in fp32 and round once with an exact host dtype
+        # cast, matching the native/CPU reference.
+        out32 = torch.empty((m, n), dtype=torch.float32, device=device)
+        _gemm[grid](
+            a,
+            b,
+            out32,
+            m,
+            n,
+            k,
+            *a.stride(),
+            *b.stride(),
+            n,
+            1,
+            tm,
+            tn,
+            tk,
+            mode,
+            num_warps=4,
+            num_stages=stages,
+        )
+        return out32.to(dtype)
+    c = torch.empty((m, n), dtype=dtype, device=device)
     if mode == 1 and (n > 32 or (m == 32 and n == 32)) and not _IS_KUNLUNXIN:
         partials = torch.empty((k // 64, m, n), dtype=torch.float32, device=device)
         _partial[(triton.cdiv(m, 64), triton.cdiv(n, tn), k // 64)](
@@ -842,11 +868,10 @@ def _lowp_pair_kernel(
 
 @lru_cache(maxsize=128)
 def _lowp_pair_eligible(p, dtype):
-    if dtype not in (torch.float16, torch.bfloat16):
-        return False
-    # bf16 keeps every node on _mm_known/MODE 0 so per-node numerics stay
-    # uniform; fp16 keeps the master pair fusion (proven in the weekly run).
-    if _IS_KUNLUNXIN and dtype == torch.bfloat16:
+    # XPU: the fused pair kernel (two inlined pipelined mainloops) is not
+    # validated on this backend and faulted a device in testing; every chain
+    # node is launched separately through _mm_known instead.
+    if dtype not in (torch.float16, torch.bfloat16) or _IS_KUNLUNXIN:
         return False
     plan = _plan(p, dtype)
     n = len(p) - 1
@@ -950,7 +975,7 @@ def _forward(mats):
     fused = (
         dtype in (torch.float16, torch.bfloat16)
         and p == _FUSED_TAIL_CHAIN
-        and not (_IS_KUNLUNXIN and dtype == torch.bfloat16)
+        and not _IS_KUNLUNXIN
     )
     unfused_steps = plan[:-2] if fused else plan
     # Chain-step fusion: a narrow-N fp32 ieee node and its whole-output
