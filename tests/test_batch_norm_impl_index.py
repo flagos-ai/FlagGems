@@ -5,6 +5,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.batch_norm_impl_index
 @pytest.mark.parametrize(
@@ -42,6 +44,13 @@ def test__batch_norm_impl_index(shape, dtype, affine):
     ref_bias = utils.to_reference(bias, True)
     ref_running_mean = utils.to_reference(running_mean, True)
     ref_running_var = utils.to_reference(running_var, True)
+
+    if IS_KUNLUNXIN and ref_inp.device.type != "cpu":
+        ref_inp = ref_inp.cpu()
+        ref_weight = ref_weight.cpu() if ref_weight is not None else None
+        ref_bias = ref_bias.cpu() if ref_bias is not None else None
+        ref_running_mean = ref_running_mean.cpu()
+        ref_running_var = ref_running_var.cpu()
 
     (
         ref_out,

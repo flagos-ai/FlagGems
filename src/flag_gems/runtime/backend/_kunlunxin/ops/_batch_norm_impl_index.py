@@ -53,6 +53,30 @@ def batch_norm_impl_index(
         training,
         momentum,
         eps,
+        update_running_all_dtypes=True,
+        unbiased_running_var=True,
     )
     reserve = torch.empty((0,), dtype=torch.uint8, device=input.device)
     return output, save_mean, save_var, reserve, 0
+
+
+def _install():
+    """Route the ``flag_gems.ops`` entry points to this backend.
+
+    ``benchmark/test_batch_norm_impl_index.py`` imports
+    ``batch_norm_impl_index`` from ``flag_gems.ops._batch_norm_impl_index``
+    directly, which ``SpecOpRegistrar`` does not rewrite. Patch the generic
+    submodule and the package namespace (where it is aliased to
+    ``_batch_norm_impl_index``) at import time.
+    """
+    import sys
+
+    submodule = sys.modules.get("flag_gems.ops._batch_norm_impl_index")
+    if submodule is not None:
+        submodule.batch_norm_impl_index = batch_norm_impl_index
+    package = sys.modules.get("flag_gems.ops")
+    if package is not None:
+        package._batch_norm_impl_index = batch_norm_impl_index
+
+
+_install()
