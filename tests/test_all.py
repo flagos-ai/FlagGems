@@ -506,3 +506,72 @@ def test_all_dim_tail_masks_review(
         global_reduce=False,
     )
     assert launches == [True]
+
+
+@pytest.mark.all_dim
+@pytest.mark.parametrize("dtype", [torch.float32, torch.uint8, torch.bool])
+@pytest.mark.parametrize("dim", [0, 1])
+def test_operator_contract_all_transposed(dtype, dim):
+    x = torch.tensor([[1, 0], [1, 1], [1, 1]], dtype=dtype, device=flag_gems.device).T
+    expected = torch.all(x.cpu(), dim=dim)
+    actual = flag_gems.all_dim(x, dim=dim)
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.all_dims
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1]), ((2, 3), []), ((), [0])]
+)
+def test_operator_contract_all_empty_axes(shape, dim):
+    x = torch.ones(shape, dtype=torch.uint8, device=flag_gems.device)
+    expected = torch.all(x.cpu(), dim=dim)
+    actual = flag_gems.all_dims(x, dim=dim)
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.all
+@pytest.mark.parametrize("data", [[], [1, 2], [0, 2]])
+def test_operator_contract_all_uint8_global(data):
+    cpu = torch.tensor(data, dtype=torch.uint8)
+    actual = flag_gems.all(cpu.to(flag_gems.device))
+    expected = torch.all(cpu)
+    assert actual.dtype == torch.uint8
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.all_dims
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend launch guard")
+@pytest.mark.parametrize("shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1])])
+def test_operator_contract_all_empty_axes_no_reduce_launch(
+    checked_launches, shape, dim
+):
+    cpu = torch.empty(shape, dtype=torch.uint8)
+    actual = flag_gems.all_dims(cpu.to(flag_gems.device), dim=dim, keepdim=True)
+    torch.testing.assert_close(actual.cpu(), torch.all(cpu, dim=dim, keepdim=True))
+    assert not checked_launches
+
+
+@pytest.mark.all
+@pytest.mark.parametrize("dtype", [torch.float32, torch.uint8])
+@pytest.mark.parametrize("layout", ["dense_offset", "channels_last", "gapped"])
+@pytest.mark.parametrize("has_zero", [False, True])
+def test_all_global_layout_includes_only_logical_values(dtype, layout, has_zero):
+    def view(x):
+        if layout == "dense_offset":
+            return x[1:3].T
+        if layout == "channels_last":
+            return x.contiguous(memory_format=torch.channels_last)
+        return x[:, 1::2]
+
+    shape = (2, 3, 4, 5) if layout == "channels_last" else (4, 8)
+    cpu = torch.zeros(shape, dtype=dtype)
+    dev = cpu.to(flag_gems.device)
+    ref, actual = view(cpu), view(dev)
+    ref.fill_(1)
+    actual.fill_(1)
+    if has_zero:
+        index = (0,) * ref.ndim
+        ref[index] = 0
+        actual[index] = 0
+    torch.testing.assert_close(flag_gems.all(actual).cpu(), torch.all(ref))
