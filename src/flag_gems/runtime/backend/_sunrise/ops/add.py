@@ -18,6 +18,10 @@ import torch
 import triton
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 
@@ -187,6 +191,8 @@ def _scalar_complex_as_real_ptpu_safe(
 
 def add(A, B, *, alpha=1):
     logger.debug("GEMS_SUNRISE ADD")
+    validate_alpha(A, B, alpha)
+    A, B = normalize_binary_devices(A, B)
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
         A, complex
     )
@@ -222,8 +228,6 @@ def add(A, B, *, alpha=1):
             out_real = add_func(Ar, Br, alpha)
             return _view_as_complex_ptpu_safe(out_real).to(torch.result_type(A, B))
     elif isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        if B.device != A.device:
-            B = B.to(A.device)
         if should_use_broadcast_configs(A, B):
             out = get_best_strided_output_tensor(A, B)
             add_func_broadcast(A, B, alpha, out0=out)
@@ -240,9 +244,9 @@ def add(A, B, *, alpha=1):
 
 def add_(A, B, *, alpha=1):
     logger.debug("GEMS_SUNRISE ADD_")
+    validate_alpha(A, B, alpha, inplace=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        if B.device != A.device:
-            B = B.to(A.device)
         return add_func(A, B, alpha, out0=A)
     elif isinstance(A, torch.Tensor):
         return add_func_tensor_scalar(A, B, alpha, out0=A)

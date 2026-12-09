@@ -20,6 +20,10 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 
 logger = logging.getLogger(__name__)
 _PREWARM_SUB_DONE = False
@@ -530,6 +534,8 @@ def _maybe_prewarm_sub_kernels():
 
 def sub(A, B, *, alpha=1):
     logger.debug("GEMS_ARM SUB")
+    validate_alpha(A, B, alpha, subtract=True)
+    A, B = normalize_binary_devices(A, B)
     _maybe_prewarm_sub_kernels()
 
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
@@ -586,6 +592,8 @@ def sub(A, B, *, alpha=1):
 
 def sub_(A, B, *, alpha=1):
     logger.debug("GEMS_ARM SUB_")
+    validate_alpha(A, B, alpha, inplace=True, subtract=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     _maybe_prewarm_sub_kernels()
 
     if isinstance(B, torch.Tensor):
