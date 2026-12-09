@@ -12627,6 +12627,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_inv_ex_backward
+  description: |
+    Computes input gradients through the inverse returned by linalg_inv_ex.
+  for:
+    - linalg_inv_ex
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_ldl_factor
   description: 'Computes the compact LDL factorization of a Hermitian or symmetric
     matrix.
