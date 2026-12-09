@@ -249,6 +249,7 @@ def _bias_grad_broadcast_kernel(
     BLOCK_OUT: tl.constexpr,
     BLOCK_REDUCE: tl.constexpr,
     SPLITS: tl.constexpr,
+    BETA_ONE: tl.constexpr,
 ):
     """Reduce a right-aligned broadcast bias entirely in Triton."""
     output_offsets = ext.program_id(0) * BLOCK_OUT + tl.arange(0, BLOCK_OUT)
@@ -297,6 +298,10 @@ def _bias_grad_broadcast_kernel(
             mask=load_mask,
             other=0.0,
         ).to(tl.float32)
+        if not BETA_ONE:
+            # Autograd scales the gradient in its original dtype before reducing.
+            scaled = (beta * values).to(grad_output_ptr.dtype.element_ty)
+            values = tl.where(load_mask, scaled.to(tl.float32), 0.0)
         accumulator += values
     totals = tl.sum(accumulator, axis=0)
     if SPLITS > 1:
@@ -306,14 +311,13 @@ def _bias_grad_broadcast_kernel(
             mask=valid_output,
         )
     else:
-        tl.store(grad_input_ptr + output_offsets, beta * totals, mask=valid_output)
+        tl.store(grad_input_ptr + output_offsets, totals, mask=valid_output)
 
 
-@triton.jit(do_not_specialize=["beta"])
+@triton.jit
 def _bias_grad_combine(
     partials,
     grad_input,
-    beta,
     NUMEL: tl.constexpr,
     SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
@@ -326,7 +330,7 @@ def _bias_grad_combine(
         (splits[:, None] < SPLITS) & (outputs[None, :] < NUMEL),
         other=0.0,
     )
-    tl.store(grad_input + outputs, beta * tl.sum(values, axis=0), outputs < NUMEL)
+    tl.store(grad_input + outputs, tl.sum(values, axis=0), outputs < NUMEL)
 
 
 def bias_gradient(
@@ -335,7 +339,7 @@ def bias_gradient(
     *,
     beta,
 ) -> torch.Tensor:
-    """Return beta * sum_to_size(grad_output, input.shape) via Triton."""
+    """Scale then reduce to the bias shape with FP32 accumulation."""
     batch, m, n = grad_output.shape
     padded_shape = (1,) * (3 - input.ndim) + tuple(input.shape)
     if len(padded_shape) != 3:
@@ -412,7 +416,9 @@ def bias_gradient(
                 BLOCK_OUT=block_out,
                 BLOCK_REDUCE=block_reduce,
                 SPLITS=splits,
+                BETA_ONE=beta_value == 1.0,
                 num_warps=4,
+                enable_fp_fusion=False,
             )
             if splits > 1:
                 block_splits = triton.next_power_of_2(splits)
@@ -420,7 +426,6 @@ def bias_gradient(
                 _bias_grad_combine[(triton.cdiv(output_size, combine_block),)](
                     destination,
                     grad_input,
-                    beta_value,
                     output_size,
                     splits,
                     block_splits,

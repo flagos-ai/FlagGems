@@ -23,6 +23,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from flag_gems import runtime
 from flag_gems.ops.add import add, add_func
 from flag_gems.ops.mul import mul
+from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -570,20 +571,12 @@ def compute_bias_grad(d_output, beta, bias):
     if d_output.numel() == 0:
         return torch.zeros_like(bias)
     if (
-        d_output.dtype in (torch.float16, torch.bfloat16)
+        d_output.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and d_output.shape != bias.shape
     ):
         return bias_gradient(d_output, bias, beta=beta)
 
-    grad_bias = mul(d_output, beta)
-    if grad_bias.shape != bias.shape:
-        # Sum over broadcasted dimensions
-        while grad_bias.dim() > bias.dim():
-            grad_bias = grad_bias.sum(dim=0)
-        for i in range(bias.dim()):
-            if bias.shape[i] == 1 and grad_bias.shape[i] > 1:
-                grad_bias = grad_bias.sum(dim=i, keepdim=True)
-    return grad_bias.view(bias.shape)
+    return sum_to_size(mul(d_output, beta), bias.shape)
 
 
 def compute_A_grad(d_output, B, alpha):

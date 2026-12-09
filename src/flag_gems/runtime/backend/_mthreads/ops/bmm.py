@@ -21,6 +21,7 @@ import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_gems import runtime
+from flag_gems.ops.bmm import BmmFunction, _zero_bmm_output, matrix_plan
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -869,13 +870,31 @@ def _try_bmm_fast_path(a, b, out=None):
     return None
 
 
-@matrix_contract(3)
+@matrix_contract(3, handle_empty=False)
 def bmm(a, b):
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _MThreadsBmmFunction.apply(a, b)
+    return _bmm_forward(a, b)
+
+
+class _MThreadsBmmFunction(BmmFunction):
+    @staticmethod
+    def forward(ctx, a, b):
+        out = _bmm_forward(a, b)
+        ctx.save_for_backward(a, b)
+        ctx.matrix_plan = matrix_plan(a, b, ctx.needs_input_grad)
+        return out
+
+
+def _bmm_forward(a, b):
     a_dtype = a.dtype
     batch, M, K = a.shape
     batch_b, K_b, N = b.shape
     assert batch == batch_b, "Batch dim mismatch"
     assert K == K_b, "K dim mismatch"
+    if batch == 0 or M == 0 or N == 0 or K == 0:
+        out = torch.empty((batch, M, N), dtype=a_dtype, device=a.device)
+        return _zero_bmm_output(out) if out.numel() else out
     fast_out = _try_bmm_fast_path(a, b)
     if fast_out is not None:
         return fast_out
@@ -887,8 +906,8 @@ def bmm(a, b):
         return bmm_fma(a, b)
 
 
-@matrix_contract(3, out=True, contiguous_out=True)
-def bmm_out(a, b, *, out):
+@matrix_contract(3, out=True, contiguous_out=True, handle_empty=False)
+def bmm_out(a, b, out):
     logger.debug("GEMS_MTHREADS BMM_OUT")
     batch, M, K = a.shape
     batch_b, K_b, N = b.shape
@@ -897,6 +916,10 @@ def bmm_out(a, b, *, out):
     assert (
         out.shape == (batch, M, N) and out.dtype == a.dtype
     ), "Incompatible output shape or dtype for bmm.out"
+    if out.numel() == 0:
+        return out
+    if K == 0:
+        return _zero_bmm_output(out)
     fast_out = _try_bmm_fast_path(a, b, out)
     if fast_out is not None:
         return fast_out
@@ -910,5 +933,5 @@ def bmm_out(a, b, *, out):
             if is_sqmma_compatible(a, b, N, K) and M >= 128:
                 return bmm_sqmma(a, b, a.dtype, batch, M, N, K, C=out)
             return bmm_fma(a, b, C=out)
-    out.copy_(bmm(a, b))
+    out.copy_(_bmm_forward(a, b))
     return out
