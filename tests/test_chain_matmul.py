@@ -444,8 +444,16 @@ def test_chain_matmul_rejects_int_dtype():
             "aten::chain_matmul with int32 inputs aborts the process on enflame"
         )
     # On the accelerator the integer addmm is not implemented.
-    with pytest.raises(RuntimeError):
-        torch.ops.aten.chain_matmul(inp)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU's common_matmul rejects int32 with ValueError
+        # ("not supported type in common_matmul, just support float, half,
+        # bfloat16, int8") instead of raising RuntimeError. The check still
+        # asserts that the native op refuses the call.
+        with pytest.raises((TypeError, ValueError, RuntimeError)):
+            torch.ops.aten.chain_matmul(inp)
+    else:
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.chain_matmul(inp)
     with pytest.raises((TypeError, ValueError, RuntimeError)):
         flag_gems.chain_matmul(inp)
 
