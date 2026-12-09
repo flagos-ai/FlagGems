@@ -12444,6 +12444,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_cholesky_ex_backward
+  description: |
+    Computes input gradients through the Cholesky factor returned by linalg_cholesky_ex.
+  for:
+    - linalg_cholesky_ex
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_cond
   description: Compute the condition number of a matrix with respect to various norms.
   for:
