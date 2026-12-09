@@ -43,6 +43,14 @@ tests/test_scaled_mm.py gates every case behind a dtype_reason device probe and
 _scaled_mm rejects them on CUDA, so the benchmark skips those rows on this host
 and no baseline of them would ever be looked up.
 
+cuBLAS will not multiply two float8_e5m2 matrices -- at least one operand has
+to be e4m3.  The benchmark never hits this because tests/test_scaled_mm.py
+probes every case with native_reason before running it, and skips the rows the
+device rejects.  A collector module has no such probe, so the pair is gated in
+unsupported_reason instead: without it the whole operator aborts on the first
+e5m2 x e5m2 case ("Multiplication of two Float8_e5m2 matrices is not
+supported", run 48219196084) and every record collected before it is lost.
+
 make_inputs is reproduced below rather than imported, because the collector
 blocks the repository import it lives behind.  Its details matter to the
 measurement and to the key:
@@ -163,6 +171,26 @@ def build_inputs(binding, dtype, device):
     if USE_OUT:
         kwargs["out"] = torch.empty((m, n), dtype=out_dtype or a_dtype, device=device)
     return (a, b, scale_a, scale_b), kwargs
+
+
+def unsupported_reason(binding, dtype):
+    """cuBLAS FP8 matmul needs at least one e4m3 operand.
+
+    e5m2 x e5m2 raises "Multiplication of two Float8_e5m2 matrices is not
+    supported", which would abort the whole operator rather than one record.
+    The benchmark skips these rows through its own native_reason probe, so no
+    lookup of them is ever made.
+    """
+    e5m2 = getattr(torch, "float8_e5m2", None)
+    if e5m2 is None:
+        return None
+    if dtype is e5m2 and binding["b_dtype"] == str(e5m2):
+        return (
+            "cuBLAS does not support multiplying two float8_e5m2 matrices; at "
+            "least one operand must be e4m3, and the benchmark's native_reason "
+            "probe skips this case on every device."
+        )
+    return None
 
 
 def config(binding, dtype):
