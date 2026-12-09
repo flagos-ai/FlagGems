@@ -17,7 +17,10 @@ import logging
 
 import torch
 
-from flag_gems.ops._pin_memory import _pin_memory
+from flag_gems.ops._pin_memory import (
+    _copy_to_pinned_memory,
+    _validate_pin_memory_input,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +28,7 @@ logger = logging.getLogger(__name__)
 def pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     """Public ATen entry for pinning a strided CPU tensor into page-locked memory."""
     logger.debug("GEMS PIN_MEMORY")
+    _validate_pin_memory_input(self, device)
     if self.is_pinned(device=device):
         return self
-    return _pin_memory(self, device)
+    return _copy_to_pinned_memory(self)

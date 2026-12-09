@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -66,3 +68,44 @@ def test_pin_memory_preserves_already_pinned_storage():
     result = flag_gems.pin_memory(inp)
     assert result is inp
     assert result.data_ptr() == inp.data_ptr()
+
+
+@contextmanager
+def _registered_pin_memory():
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["pin_memory", "_pin_memory"])
+        assert {"pin_memory", "_pin_memory"} <= set(flag_gems.all_registered_keys())
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+
+@pytest.mark.pin_memory
+@pytest.mark.parametrize("device", [None, "musa", "musa:0"])
+def test_pin_memory_musa_input_ids(device):
+    if torch.device(flag_gems.device).type != "musa":
+        pytest.skip("Requires a MUSA pinned-memory allocator")
+
+    inp = torch.arange(273, dtype=torch.int64, device="cpu")
+    ref = inp.pin_memory(device=device) if device is not None else inp.pin_memory()
+
+    with _registered_pin_memory():
+        result = (
+            inp.pin_memory(device=device) if device is not None else inp.pin_memory()
+        )
+        assert result.device.type == "cpu"
+        assert result.dtype == inp.dtype
+        assert result.data_ptr() != inp.data_ptr()
+        assert result.is_pinned(device="musa")
+        utils.gems_assert_equal(result, ref)
+        assert result.pin_memory() is result
+        private = torch.ops.aten._pin_memory.default(inp, device)
+        assert private.is_pinned(device="musa")
+        utils.gems_assert_equal(private, ref)
+
+    copied = result.to("musa:0", non_blocking=True)
+    torch.musa.synchronize()
+    utils.gems_assert_equal(copied.cpu(), inp)
