@@ -22,16 +22,13 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.libentry import libentry
 
-from .sort import radix_sort
+from .sort import radix_sort, sort_small_kernel
 
 logger = logging.getLogger(__name__)
 
-# Tile / CTA config of the three unique paths; module constants ease shape tiering and
-# batch sweeps. Defaults keep the original behavior, with SIMPLE_TILE_FLOOR as a GCU400 fix.
+# Tile / CTA config of the three unique paths; module constants ease shape tiering.
 _UNIQUE_TILE_CAP = 8192
-# 15 sweeps + 14 alternating A/B rounds: a tile floor of 64 gives a 3-case total latency median of
-# 7.929 ms, ~4.4% faster than 32's 8.297 ms; it also removes the
-# tile_size=1 compiler assertion for 0-d/1-element inputs (the floor must be >=32).
+# Floor must be >= 32: a tile_size of 1 trips a GCU400 abort on 1-element cumsum.
 _UNIQUE_TILE_FLOOR = 64
 _UNIQUE_CTA_HARD_LIMIT = 65536
 _UNIQUE_CTA_FALLBACK = 2048
@@ -39,14 +36,9 @@ _UNIQUE_INV_CTA_LIMIT = 32768
 _UNIQUE_INV_CTA_FALLBACK = 8192
 _UNIQUE_NUM_WARPS = 4
 _UNIQUE_SIMPLE_MAX_NUMEL = 8192
-# unique2 always sorts a flat 1-D row, so the radix pass size can be tuned for
-# that shape class instead of reusing sort's generic choice.
-#  - numel <= 2048: radix_sort's fused single-block kernel (all passes in one
-#    launch) is the cheapest option, hence route through torch.sort there.
-#  - numel  > 2048: the multi-block path is used and the pass count dominates
-#    at these row widths; 4 bits/pass measured 1.49x faster than sort's default
-#    2 bits/pass (int16 n=16384: 1.242ms -> 0.834ms).
 _UNIQUE_FUSED_SORT_MAX_NUMEL = 2048
+_UNIQUE_FUSED_SORT_CAP = 16384
+_UNIQUE_FUSED_SORT_BITS = 2
 _UNIQUE_RADIX_BITS = 4
 
 
@@ -251,10 +243,8 @@ def local_quick_unique_flat_impl(
             i0,
             mask=origin_idx_mask,
         )
-    # The deduplicated values are always written compacted in place: with
-    # return_counts, local_unique is written as well so the downstream step compacts
-    # directly instead of doing another gather by idx (measured saving of 200~400us
-    # on 262144 elements).
+    # The deduplicated values are always written compacted in place so the downstream step
+    # compacts directly instead of doing another gather by idx.
     tl.store(
         local_unique_ptr + (offset + local_unique_offset), a, mask=local_unique_mask
     )
@@ -373,10 +363,6 @@ def sorted_quick_unique_flat(
     logger.debug("GEMS_ENFLAME SORTED_QUICK_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
-    # The tile depends only on the data size and no longer shrinks with the CTA count:
-    # the old heuristic pushed the 262144-element tile down to 64, so 4096 CTAs each
-    # handled just 64 elements (measured 1288us, 2.5x the idx path). A large tile plus
-    # grid-stride is the memory-friendly form.
     tile_size = min(_quick_tile_cap(), next_power_num_tasks)
     tile_size = max(_UNIQUE_TILE_FLOOR, tile_size)
     global_ctas_num = triton.cdiv(num_tasks, tile_size)
@@ -611,11 +597,7 @@ def sorted_indices_unique_flat(
     logger.debug("GEMS_ENFLAME SORTED_INDICES_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
-    # The inverse path scans every tile twice (run diff + global cumsum carry),
-    # so its tile wants to be small: 12-config sweep on fp32 (do_bench median,
-    # speedup of the whole _unique2 call) put n/16 clamped to [1024, 4096] ahead
-    # of the flat 8192 cap at every size - n=16384: 0.875x vs 0.725x, n=65536:
-    # 1.154x vs 1.101x, n=262144: 1.271x vs 1.238x.
+    # The inverse path scans every tile twice, so its tile wants to be small.
     size_cap = max(1024, min(4096, next_power_num_tasks // 16))
     tile_size = min(_idx_tile_cap(), size_cap, next_power_num_tasks)
     tile_size = max(_UNIQUE_TILE_FLOOR, tile_size)
@@ -723,9 +705,7 @@ def simple_unique_flat(
             return_inverse,
             return_counts,
             num_tasks,
-            # 0-d / 1-element inputs make tile_size=1, and the GCU400 compiler triggers an MLIR TypeRange assertion
-            # on tl.cumsum(1-element tensor) and abort(134);
-            # a floor of 32 does not change semantics (out-of-range elements are masked, cumsum is preserved).
+            # tile_size=1 trips a GCU400 abort on 1-element cumsum; the floor is semantics-preserving.
             tile_size=max(_UNIQUE_TILE_FLOOR, triton.next_power_of_2(num_tasks)),
             num_warps=_UNIQUE_NUM_WARPS,
             NAN_AS_UNIQUE=nan_as_unique,
@@ -748,12 +728,48 @@ def simple_unique_flat(
     return data_out[:out_size], inverse_indices, counts
 
 
-def _sorted_flat(inp: torch.Tensor):
+def _fused_sorted_flat(flat: torch.Tensor):
+    """Sort a small flat row with the single-CTA fused radix kernel.
+
+    The per-pass cost is dominated by the per-bin cumsum, so a 2-bit radix
+    (4 bins x 16 passes) beats the 4-bit scheme (16 bins x 8 passes) on this
+    single-CTA path.
+    """
+    n = flat.numel()
+    n_passes = triton.cdiv(flat.itemsize * 8, _UNIQUE_FUSED_SORT_BITS)
+    tile = triton.next_power_of_2(n)
+    src = torch.clone(flat)  # allow-torch-compute
+    indices = torch.arange(0, n, dtype=torch.int32, device=flat.device)
+    tmp_vals = torch.empty_like(flat)
+    tmp_idx = torch.empty_like(indices)
+    sorted_vals = torch.empty_like(flat)
+    sorted_idx = torch.empty_like(indices)
+    with torch_device_fn.device(flat.device):
+        sort_small_kernel[(1,)](
+            src,
+            indices,
+            tmp_vals,
+            tmp_idx,
+            sorted_vals,
+            sorted_idx,
+            1,
+            n,
+            n_passes,
+            _UNIQUE_FUSED_SORT_BITS,
+            False,
+            tile,
+        )
+    return sorted_vals, sorted_idx.to(torch.int64)
+
+
+def _sorted_flat(inp: torch.Tensor, with_indices: bool = True):
     """Return (sorted_values, sorted_indices) for a flat 1-D input."""
     flat = inp.ravel()
     if flat.numel() <= _UNIQUE_FUSED_SORT_MAX_NUMEL:
         return torch.sort(flat)
-    return radix_sort(flat, _UNIQUE_RADIX_BITS, False)
+    if flat.numel() <= _UNIQUE_FUSED_SORT_CAP:
+        return _fused_sorted_flat(flat)
+    return radix_sort(flat, _UNIQUE_RADIX_BITS, False, with_indices)
 
 
 def _unique2(
@@ -776,11 +792,10 @@ def _unique2(
         )
         counts = torch.empty(0, dtype=torch.int64, device=in0.device)
         return data_out, inverse_indices, counts
-    # NaN handling follows the ATen reference the test suite compares against:
-    # aten::_unique2 keeps one unique slot per NaN occurrence (NaN != NaN) and
-    # folds -0.0/+0.0 into a single value, i.e. nan_as_unique=True.
-    if in0.numel() <= _UNIQUE_SIMPLE_MAX_NUMEL:
-        sorted_data, sorted_indices = _sorted_flat(in0)
+    # GCU lacks native FP64; compute in FP32 and widen the result back.
+    compute_inp = in0.to(torch.float32) if in0.dtype == torch.float64 else in0
+    if compute_inp.numel() <= _UNIQUE_SIMPLE_MAX_NUMEL:
+        sorted_data, sorted_indices = _sorted_flat(compute_inp)
         data_out, inverse_indices, counts = simple_unique_flat(
             sorted_data,
             sorted_indices,
@@ -789,15 +804,17 @@ def _unique2(
             nan_as_unique=True,
         )
     elif return_inverse:
-        sorted_data, sorted_indices = _sorted_flat(in0)
+        sorted_data, sorted_indices = _sorted_flat(compute_inp)
         data_out, inverse_indices, counts = sorted_indices_unique_flat(
             sorted_data, sorted_indices, return_counts, nan_as_unique=True
         )
     else:
-        sorted_data, _ = _sorted_flat(in0)
+        sorted_data, _ = _sorted_flat(compute_inp, with_indices=False)
         data_out, inverse_indices, counts = sorted_quick_unique_flat(
             sorted_data, return_counts, nan_as_unique=True
         )
+    if in0.dtype == torch.float64:
+        data_out = data_out.to(torch.float64)
     # aten::_unique2 always returns three tensors: when return_inverse /
     # return_counts are False the corresponding output is an empty (0,) int64
     # tensor rather than None. Mirror that contract so callers can rely on the
