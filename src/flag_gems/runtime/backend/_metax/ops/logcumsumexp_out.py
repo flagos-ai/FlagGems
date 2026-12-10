@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.logcumsumexp import logcumsumexp_out as default_logcumsumexp_out
+
 logger = logging.getLogger(__name__)
 
 
@@ -463,6 +465,22 @@ def _lce_generic32(
 
 
 def logcumsumexp_out(inp, dim=1, *, dtype=None, out):
+    expected_dtype = inp.dtype if dtype is None else dtype
+    if (
+        inp.ndim == 0
+        or inp.numel() == 0
+        or not isinstance(dim, int)
+        or dim < -inp.ndim
+        or dim >= inp.ndim
+        or not expected_dtype.is_floating_point
+        or inp.is_complex()
+        or expected_dtype != inp.dtype
+        or out.dtype != expected_dtype
+        or out.device != inp.device
+        or out.shape != inp.shape
+        or not out.is_contiguous()
+    ):
+        return default_logcumsumexp_out(inp, dim, dtype=dtype, out=out)
     nd = inp.dim()
     dim = dim % nd
     shp = inp.shape

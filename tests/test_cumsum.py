@@ -121,3 +121,42 @@ def test_cumsum_out(shape, dtype):
     flag_gems.cumsum_out(inp, dim=dim, out=out)
 
     utils.gems_assert_close(out, ref_out_buf, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize("width", [65535, 65536, 65537])
+def test_operator_contract_cumsum_column_grid(width):
+    x = torch.full((2, width), 2**30, dtype=torch.int32, device=flag_gems.device)
+    expected = torch.cumsum(x.cpu(), 0)
+    actual = flag_gems.cumsum(x, 0)
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.cumsum_out
+@pytest.mark.parametrize("layout", ["empty", "strided", "alias"])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_operator_contract_cumsum_out(layout, dtype):
+    x = torch.arange(12, dtype=dtype, device=flag_gems.device).reshape(3, 4).T
+    if layout == "empty":
+        out = torch.empty(0, dtype=dtype, device=flag_gems.device)
+    elif layout == "alias":
+        out = x
+    else:
+        backing = torch.full((4, 7), -7, dtype=dtype, device=flag_gems.device)
+        out = backing[:, 1::2]
+    expected = torch.cumsum(x.cpu(), 0, dtype=dtype)
+    actual = flag_gems.cumsum_out(x, 0, out=out)
+    assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    if layout == "strided":
+        assert torch.all(backing[:, ::2].cpu() == -7)
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), 1), ((), 0), ((3, 8193), 1), ((8193, 2), 0)]
+)
+def test_operator_contract_cumsum_empty_scalar_and_chunks(shape, dim):
+    x = torch.ones(shape, dtype=torch.float16, device=flag_gems.device)
+    expected = torch.cumsum(x.cpu(), dim)
+    torch.testing.assert_close(flag_gems.cumsum(x, dim).cpu(), expected)
