@@ -1188,7 +1188,7 @@ def scatter_reduce_row_atomic_kernel(
             stop = tl.where(mask, 0, 1).to(tl.int1)
             block_stop = False
             out_ptr_i32 = (accumulator_ptr + out_offsets).to(
-                tl.pointer_type(tl.int32, 1), bitcast=True
+                tl.pointer_type(tl.int32), bitcast=True
             )
             while not block_stop:
                 current_bits = tl.load(out_ptr_i32, mask=mask, other=0)
@@ -1776,7 +1776,7 @@ def scatter_reduce_prod_2d_kernel(
                 # point inside the allocation. Their zero-to-zero CAS is a no-op.
                 safe_offsets = tl.where(mask, out_offsets, 0)
                 out_ptr_i32 = (out_ptr + safe_offsets).to(
-                    tl.pointer_type(tl.int32, 1), bitcast=True
+                    tl.pointer_type(tl.int32), bitcast=True
                 )
                 while not block_stop:
                     cur_bits = tl.load(out_ptr_i32, mask=mask, other=0)
@@ -2216,7 +2216,7 @@ def scatter_reduce_prod_kernel(
                 # point inside the allocation. Their zero-to-zero CAS is a no-op.
                 safe_offsets = tl.where(mask, out_offsets, 0)
                 out_ptr_i32 = (out_ptr + safe_offsets).to(
-                    tl.pointer_type(tl.int32, 1), bitcast=True
+                    tl.pointer_type(tl.int32), bitcast=True
                 )
                 while not block_stop:
                     cur_bits = tl.load(out_ptr_i32, mask=mask, other=0)
