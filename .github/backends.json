@@ -146,7 +146,7 @@
     "gpu_check": "tools/gpu_check_nvidia.sh",
     "enabled": false,
     "container": {
-      "image": "nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3",
+      "image": "nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3",
       "options": "--gpus all --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "nvidia-a100-0"
