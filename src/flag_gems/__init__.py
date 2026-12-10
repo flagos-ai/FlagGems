@@ -1842,6 +1842,12 @@ _FULL_CONFIG = (
         (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
     ),
     ("index_add_", index_add_),
+    (
+        "index_backward",
+        index_backward,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("index_copy", index_copy),
     ("index_copy_", index_copy_),
     ("index_fill.int_Scalar", index_fill),

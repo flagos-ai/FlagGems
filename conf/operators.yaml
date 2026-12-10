@@ -11454,6 +11454,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: index_backward
+  description: Backward of index. Accumulates the output gradient at the indexed positions into the
+    input gradient.
+  for:
+  - index
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.6'
 - id: index_copy
   description: 'Copies the elements from `source` into `input` at the positions specified
     by
