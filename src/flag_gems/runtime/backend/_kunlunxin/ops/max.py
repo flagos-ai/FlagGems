@@ -16,12 +16,15 @@ import builtins
 import logging
 import math
 import os
+import sys
 from collections import namedtuple
+from contextlib import nullcontext
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous as _contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -428,8 +431,132 @@ def _reduce_mid(mid, out, device):
     out[()] = tmp_v[0]
 
 
+_orig_max_backward = None
+
+
+def _generic_ops_module():
+    """The generic ``flag_gems.ops.max`` module.
+
+    The backward helpers live there (and tests import them from that module),
+    so the autograd wrappers below look them up as attributes at call time.
+    Looking the names up on the module keeps this override backend-local and
+    leaves the generic source untouched.
+    """
+    module = sys.modules.get("flag_gems.ops.max")
+    if module is None:
+        import flag_gems.ops.max  # noqa: F401
+
+        module = sys.modules["flag_gems.ops.max"]
+    return module
+
+
+def _generic_max_backward(*args):
+    return _generic_ops_module().max_backward(*args)
+
+
+def _generic_evenly_distribute_backward(*args):
+    return _generic_ops_module().evenly_distribute_backward(*args)
+
+
+class MaxFunction(torch.autograd.Function):
+    """Autograd wrapper for the full ``torch.max`` reduction."""
+
+    @staticmethod
+    def forward(ctx, inp):
+        out = max(inp)
+        ctx.save_for_backward(inp, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None
+        inp, result = ctx.saved_tensors
+        return _generic_evenly_distribute_backward(grad_output, inp, result)
+
+
+class MaxDimFunction(torch.autograd.Function):
+    """Autograd wrapper for the ``torch.max`` dim overload."""
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        values, indices = max_dim(inp, dim, keepdim)
+        ctx.save_for_backward(inp, values, indices)
+        ctx.dim = dim % inp.ndim
+        ctx.mark_non_differentiable(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        inp, values, indices = ctx.saved_tensors
+        return (
+            _generic_max_backward(grad_values, inp, values, indices, ctx.dim),
+            None,
+            None,
+        )
+
+
+_NAN_BLOCK = 8192
+
+
+@triton.jit
+def _nan_partial_kernel(
+    inp_ptr,
+    part_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    if NEED_MASK:
+        mask = offs < n_elements
+        values = tl.load(inp_ptr + offs, mask=mask, other=0.0)
+        values = tl.where(mask, values, 0.0)
+    else:
+        values = tl.load(inp_ptr + offs)
+    tl.store(part_ptr + pid, tl.max((values != values).to(tl.int32), axis=0))
+
+
+@triton.jit
+def _nan_apply_kernel(
+    part_ptr,
+    out_ptr,
+    n_partials,
+    BLOCK: tl.constexpr,
+):
+    acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for base in range(0, n_partials, BLOCK):
+        acc = tl.maximum(acc, tl.load(part_ptr + base + tl.arange(0, BLOCK)))
+    has_nan = tl.max(acc, axis=0)
+    nan_value = tl.full([], float("nan"), dtype=out_ptr.dtype.element_ty)
+    value = tl.load(out_ptr)
+    tl.store(out_ptr, tl.where(has_nan != 0, nan_value, value))
+
+
+def _apply_nan_result(out, inp):
+    """Make a floating-point full-reduction result NaN when the input holds one."""
+    n_elements = inp.numel()
+    if n_elements == 0:
+        return
+    block = min(triton.next_power_of_2(n_elements), _NAN_BLOCK)
+    n_partials = triton.cdiv(n_elements, block)
+    padded = triton.next_power_of_2(n_partials)
+    partials_block = min(padded, 4096)
+    partial = torch.zeros(padded, dtype=torch.int32, device=inp.device)
+    with torch_device_fn.device(inp.device):
+        _nan_partial_kernel[(n_partials,)](
+            inp, partial, n_elements, BLOCK=block, NEED_MASK=(n_elements % block) != 0
+        )
+        _nan_apply_kernel[(1,)](partial, out, padded, BLOCK=partials_block)
+
+
 def max(inp):
     logger.debug("GEMS_KUNLUNXIN MAX")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return MaxFunction.apply(inp)
     inp = inp.contiguous().reshape(-1)  # 1-D flat view (3-D kernel args crash on XPU)
     M = inp.numel()
     dtype = inp.dtype
@@ -438,9 +565,13 @@ def max(inp):
         return inp.reshape([])
 
     # Fast path: hand-written cluster-C payload (per-core partials + combine)
-    # beats the Triton packed-key full reduction on the measured dtypes.
+    # beats the Triton packed-key full reduction on the measured dtypes.  It
+    # computes a plain maximum, so floating-point inputs still need the NaN
+    # override below to follow the reduction contract.
     raw_out = _raw_max_full(inp) if _TLE_OK else None
     if raw_out is not None:
+        if inp.dtype.is_floating_point:
+            _apply_nan_result(raw_out, inp)
         return raw_out
 
     with torch_device_fn.device(inp.device):
@@ -529,14 +660,17 @@ def max_dim_triton_kernel(
     rows = pid * BM + tl.arange(0, BM)
     ncols = tl.arange(0, BN)
     ncmask = ncols < N
+    # Fill the padded columns explicitly so the reduce below only sees the
+    # real elements of a non power-of-two row.
+    floor = get_dtype_min(inp.type.element_ty)
     if NEED_MASK:
         rmask = rows < M
         m2d = rmask[:, None] & ncmask[None, :]
-        x = tl.load(
-            inp + rows[:, None] * N + ncols[None, :], mask=m2d, other=-float("inf")
-        )
+        x = tl.load(inp + rows[:, None] * N + ncols[None, :], mask=m2d, other=floor)
+        x = tl.where(m2d, x, floor)
     else:
         x = tl.load(inp + rows[:, None] * N + ncols[None, :])
+        x = tl.where(ncmask[None, :], x, floor)
     max_val = tl.max(x, axis=1)
     eq = (x == max_val[:, None]) & ncmask[None, :]
     max_idx = tl.min(tl.where(eq, ncols[None, :], N), axis=1)
@@ -561,6 +695,9 @@ def _triton_dim_bm(M):
 def max_dim(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN MAX_DIM")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+    if torch.is_grad_enabled() and inp.requires_grad:
+        values, indices = MaxDimFunction.apply(inp, dim, keepdim)
+        return Max_out(values=values, indices=indices)
 
     # Pure-Triton path. For the contiguous inner-dim reduction (K == 1) use
     # the single-tile max_dim_triton_kernel (no tle.raw); other dims fall back
@@ -641,3 +778,303 @@ def max_dim(inp, dim=None, keepdim=False):
         del os.environ["TRITONXPU_STORE_MASK_SIM"]
     out = Max_out(values=out_value, indices=out_index)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Gradient of a full reduction (the full ``torch.max`` overload): every position that holds
+# the maximum receives ``grad_output / count``.  The count is produced by one
+# branch-free pass that stores a per-block partial; the fill pass re-reads the
+# small partial vector and reduces it inside every program, so the common case
+# runs as two launches with one small zero-padded scratch vector.  The block is
+# chosen large enough to keep one wide, unmasked tile per program (masked tiles
+# and many tiny programs both lose bandwidth on this backend).
+#
+# Above ``_EVENLY_MAX_FUSED_PARTIALS`` the redundant per-program reduction would
+# cost more than a dedicated launch, so the count is reduced once by a tiny
+# kernel and broadcast through a scalar.
+_EVENLY_BLOCK = 8192
+_EVENLY_PARTIALS_BLOCK = 4096
+_EVENLY_MAX_FUSED_PARTIALS = 1024
+
+
+@triton.jit
+def _evenly_scaled_share(grad, count, out_ptr):
+    acc_type = tl.float64 if out_ptr.dtype.element_ty is tl.float64 else tl.float32
+    return grad.to(acc_type) / count.to(acc_type)
+
+
+@triton.jit
+def _evenly_count_kernel(
+    inp_ptr,
+    result_ptr,
+    partial_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    result = tl.load(result_ptr)
+    nan_result = result != result
+    if NEED_MASK:
+        mask = offsets < n_elements
+        values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
+        hits = ((values == result) | ((values != values) & nan_result)) & mask
+    else:
+        values = tl.load(inp_ptr + offsets)
+        hits = (values == result) | ((values != values) & nan_result)
+    tl.store(partial_ptr + pid, tl.sum(hits.to(tl.int32), axis=0))
+
+
+@triton.jit
+def _evenly_fill_fused_kernel(
+    inp_ptr,
+    grad_ptr,
+    result_ptr,
+    partial_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    PARTIALS_BLOCK: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    # ``partial_ptr`` is zero padded to ``PARTIALS_BLOCK``, so this load stays
+    # in bounds and a tail lane contributes nothing.
+    count = tl.sum(tl.load(partial_ptr + tl.arange(0, PARTIALS_BLOCK)), axis=0)
+    offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    result = tl.load(result_ptr)
+    nan_result = result != result
+    scaled = _evenly_scaled_share(tl.load(grad_ptr), count, out_ptr)
+    if NEED_MASK:
+        mask = offsets < n_elements
+        values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
+        match = ((values == result) | ((values != values) & nan_result)) & mask
+        tl.store(
+            out_ptr + offsets,
+            tl.where(match, scaled, tl.zeros_like(scaled)).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+    else:
+        values = tl.load(inp_ptr + offsets)
+        match = (values == result) | ((values != values) & nan_result)
+        tl.store(
+            out_ptr + offsets,
+            tl.where(match, scaled, tl.zeros_like(scaled)).to(out_ptr.dtype.element_ty),
+        )
+
+
+@triton.jit
+def _evenly_reduce_partials_kernel(
+    partial_ptr,
+    count_ptr,
+    n_partials,
+    BLOCK: tl.constexpr,
+):
+    # ``partial_ptr`` is padded with zeros to a multiple of BLOCK, so the
+    # unmasked tail load is safe and contributes nothing.
+    acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for base in range(0, n_partials, BLOCK):
+        acc += tl.load(partial_ptr + base + tl.arange(0, BLOCK))
+    tl.store(count_ptr, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def _evenly_fill_kernel(
+    inp_ptr,
+    grad_ptr,
+    result_ptr,
+    count_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    result = tl.load(result_ptr)
+    nan_result = result != result
+    scaled = _evenly_scaled_share(tl.load(grad_ptr), tl.load(count_ptr), out_ptr)
+    if NEED_MASK:
+        mask = offsets < n_elements
+        values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
+        match = ((values == result) | ((values != values) & nan_result)) & mask
+        tl.store(
+            out_ptr + offsets,
+            tl.where(match, scaled, tl.zeros_like(scaled)).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+    else:
+        values = tl.load(inp_ptr + offsets)
+        match = (values == result) | ((values != values) & nan_result)
+        tl.store(
+            out_ptr + offsets,
+            tl.where(match, scaled, tl.zeros_like(scaled)).to(out_ptr.dtype.element_ty),
+        )
+
+
+def _active_device_context(device):
+    """Guard ``device`` only when it is not the current one.
+
+    The autograd engine has already selected the input device before it calls
+    ``backward``, so entering the guard on every launch only adds host cost.
+    """
+    index = device.index
+    lookup = getattr(torch_device_fn, "current_device", None)
+    if index is None or lookup is None or lookup() == index:
+        return nullcontext()
+    return torch_device_fn.device(device)
+
+
+def evenly_distribute_backward(grad_output, self, result):
+    """Vendor override of ``flag_gems.ops.max.evenly_distribute_backward``."""
+    logger.debug("GEMS_KUNLUNXIN EVENLY_DISTRIBUTE_BACKWARD")
+    inp = _contiguous(self)
+    n_elements = inp.numel()
+    out = torch.empty_like(inp)
+    if n_elements == 0:
+        return out
+    grad = _contiguous(grad_output).reshape(())
+    value = _contiguous(result).reshape(())
+    block = builtins.max(
+        64, builtins.min(_EVENLY_BLOCK, triton.next_power_of_2(n_elements))
+    )
+    need_mask = (n_elements % block) != 0
+    n_partials = triton.cdiv(n_elements, block)
+    with _active_device_context(inp.device):
+        if n_partials <= _EVENLY_MAX_FUSED_PARTIALS:
+            partials_block = builtins.max(64, triton.next_power_of_2(n_partials))
+            partial = torch.zeros(partials_block, dtype=torch.int32, device=inp.device)
+            _evenly_count_kernel[(n_partials,)](
+                inp, value, partial, n_elements, block, need_mask
+            )
+            _evenly_fill_fused_kernel[(n_partials,)](
+                inp,
+                grad,
+                value,
+                partial,
+                out,
+                n_elements,
+                block,
+                partials_block,
+                need_mask,
+            )
+        else:
+            padded = (
+                triton.cdiv(n_partials, _EVENLY_PARTIALS_BLOCK) * _EVENLY_PARTIALS_BLOCK
+            )
+            partial = torch.zeros(padded, dtype=torch.int32, device=inp.device)
+            count = torch.empty([], dtype=torch.int32, device=inp.device)
+            _evenly_count_kernel[(n_partials,)](
+                inp, value, partial, n_elements, block, need_mask
+            )
+            _evenly_reduce_partials_kernel[(1,)](
+                partial, count, n_partials, _EVENLY_PARTIALS_BLOCK
+            )
+            _evenly_fill_kernel[(n_partials,)](
+                inp, grad, value, count, out, n_elements, block, need_mask
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Gradient of the ``torch.max`` dim overload: zero the slab, then scatter the upstream
+# gradient onto the argmax position saved by the forward.
+def _backward_geometry(inp, dim):
+    ndim = inp.ndim
+    dim = dim + ndim if dim < 0 else dim
+    assert 0 <= dim < ndim, f"Invalid dim {dim} for a {ndim}-D tensor"
+    shape = inp.shape
+    outer = math.prod(shape[:dim])
+    reduction = shape[dim]
+    inner = math.prod(shape[dim + 1 :])
+    return outer, reduction, inner
+
+
+@libentry()
+@triton.jit
+def _max_backward_scatter_lastdim_kernel(
+    grad_ptr,
+    index_ptr,
+    out_ptr,
+    reduction,
+    BLOCK: tl.constexpr,
+):
+    # The launcher only takes this path when ``outer`` is a multiple of BLOCK,
+    # so no lane ever leaves the index tensor or the output slab.
+    pid = ext.program_id(0)
+    rows = pid * BLOCK + tl.arange(0, BLOCK)
+    idx = tl.load(index_ptr + rows)
+    grad = tl.load(grad_ptr + rows)
+    tl.store(out_ptr + rows.to(tl.int64) * reduction + idx, grad)
+
+
+@libentry()
+@triton.jit
+def _max_backward_scatter_tile_kernel(
+    grad_ptr,
+    index_ptr,
+    out_ptr,
+    reduction,
+    inner,
+    BLOCK: tl.constexpr,
+):
+    # Launched only when ``inner`` is a multiple of BLOCK.
+    pid_o = ext.program_id(0)
+    pid_j = ext.program_id(1)
+    cols = pid_j * BLOCK + tl.arange(0, BLOCK)
+    base = pid_o.to(tl.int64) * inner
+    idx = tl.load(index_ptr + base + cols)
+    grad = tl.load(grad_ptr + base + cols)
+    dst = out_ptr + pid_o.to(tl.int64) * (reduction * inner) + idx * inner + cols
+    tl.store(dst, grad)
+
+
+def max_backward(grad_output, self, result, indices, dim):
+    """Vendor override of ``flag_gems.ops.max.max_backward``."""
+    logger.debug("GEMS_KUNLUNXIN MAX_BACKWARD")
+    outer, reduction, inner = _backward_geometry(self, dim)
+    if inner == 1:
+        block = 1024
+        aligned = outer % block == 0
+    else:
+        block = builtins.min(triton.next_power_of_2(inner), 1024)
+        aligned = inner % block == 0
+    if not aligned:
+        # Resolve the shared implementation before touching the inputs so the
+        # common fallback pays neither a redundant contiguous pass nor the
+        # vendor geometry.
+        fallback = _orig_max_backward or _generic_max_backward
+        return fallback(grad_output, self, result, indices, dim)
+    grad = _contiguous(grad_output)
+    index = _contiguous(indices)
+    out = torch.zeros_like(self)
+    if out.numel() == 0:
+        return out
+    with _active_device_context(self.device):
+        if inner == 1:
+            _max_backward_scatter_lastdim_kernel[(outer // block,)](
+                grad, index, out, reduction, block
+            )
+        else:
+            _max_backward_scatter_tile_kernel[(outer, inner // block)](
+                grad, index, out, reduction, inner, block
+            )
+    return out
+
+
+# The generic backward helpers are imported directly by tests, so route its
+# module attributes to the vendor implementation (the generic source stays
+# untouched and other vendors keep their implementation).
+def _patch_generic_backward():
+    global _orig_max_backward
+    try:
+        module = _generic_ops_module()
+    except ImportError:
+        return
+    _orig_max_backward = module.max_backward
+    module.evenly_distribute_backward = evenly_distribute_backward
+    module.max_backward = max_backward
+
+
+_patch_generic_backward()
