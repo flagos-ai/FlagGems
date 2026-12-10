@@ -472,8 +472,16 @@ def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
     values = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     target = _make_target(shape, "middle", flag_gems.device)
 
-    ref_input = values.detach().clone().requires_grad_()
-    ref_loss, _ = torch.ops.aten.multilabel_margin_loss_forward(ref_input, target, 1)
+    if flag_gems.vendor_name == "kunlunxin" and dtype == torch.bfloat16:
+        ref_input = values.detach().cpu().to(torch.float64).requires_grad_()
+        ref_loss, _ = torch.ops.aten.multilabel_margin_loss_forward(
+            ref_input, target.cpu(), 1
+        )
+    else:
+        ref_input = values.detach().clone().requires_grad_()
+        ref_loss, _ = torch.ops.aten.multilabel_margin_loss_forward(
+            ref_input, target, 1
+        )
     (ref_grad,) = torch.autograd.grad(ref_loss, (ref_input,), torch.ones_like(ref_loss))
 
     input = values.detach().clone().requires_grad_()
