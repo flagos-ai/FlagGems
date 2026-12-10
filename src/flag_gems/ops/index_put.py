@@ -19,6 +19,9 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.ops.cat import cat
+from flag_gems.ops.index_fill import index_fill
+from flag_gems.ops.index_select import index_select
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -345,6 +348,22 @@ def index_put(inp, indices, values, accumulate=False):
 
     out = inp.clone()
     return index_put_(out, indices, values, accumulate)
+
+
+def index_put_backward(grad_output, indices, inp_size, accumulate=False):
+    """Backward of ``index_put`` with respect to ``inp`` and ``values``.
+
+    With accumulation the ``inp`` gradient is the output gradient unchanged
+    and the ``values`` gradient gathers it at the indices; without
+    accumulation the ``inp`` gradient zeroes the assigned positions first.
+    """
+    logger.debug("GEMS INDEX_PUT_BACKWARD")
+    if accumulate:
+        grad_inp = grad_output
+    else:
+        grad_inp = index_fill(grad_output, 0, cat(list(indices), dim=0), 0)
+    grad_values = index_select(grad_output, 0, cat(list(indices), dim=0))
+    return grad_inp, grad_values
 
 
 def index_put_(inp, indices, values, accumulate=False):
