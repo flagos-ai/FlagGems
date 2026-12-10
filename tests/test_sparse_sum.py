@@ -143,13 +143,16 @@ def _reference_values(sparse, upcast=True):
 def _ref_cpu(sparse):
     """Reference input on the CPU in the widest reference dtype.
 
-    On the enflame backend the device-side ATen sparse reference aborts the
-    process for the ``.dtype``/complex/integer overloads (torch_gcu ships no
-    device kernel for them) and its low-precision accumulation is coarser than
-    this implementation's float32 accumulator, so the reference runs on the
-    CPU in float64.  Other backends keep the plain ``to_reference`` contract.
+    On the enflame and kunlunxin backends the device-side ATen sparse
+    reference is unusable: enflame aborts the process for the
+    ``.dtype``/complex/integer overloads and its low-precision accumulation is
+    coarser than this implementation's float32 accumulator; kunlunxin does not
+    implement ``coalesce``/``fill`` for integer and complex payloads and also
+    reports float64 tensors as float32.  Both therefore run the reference on
+    the CPU in float64, which is also the ``--ref cpu`` contract.  Other
+    backends keep the plain ``to_reference`` contract.
     """
-    if flag_gems.vendor_name != "enflame":
+    if flag_gems.vendor_name not in ("enflame", "kunlunxin"):
         return utils.to_reference(sparse)
     sparse = sparse.to("cpu")
     # Complex keeps its own dtype: the test asserts the result dtype against
@@ -161,26 +164,55 @@ def _ref_cpu(sparse):
 
 
 def _ref_input(sparse):
-    """Device-side reference input, CPU on the enflame backend."""
-    if flag_gems.vendor_name == "enflame":
+    """Device-side reference input, CPU on the enflame/kunlunxin backends."""
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
         return _ref_cpu(sparse)
     return sparse
+
+
+def _coalesce(tensor):
+    """Coalesce a freshly built COO without the device-side op if needed.
+
+    The kunlunxin eager coalesce is not implemented for integer and complex
+    payloads (``coalesce.cpp: NOT IMPLEMENTED``); these test tensors are
+    already ordered, so fold on the CPU and move the finished tensor back.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        return tensor.to("cpu").coalesce().to(tensor.device)
+    return tensor.coalesce()
 
 
 def _low_prec_atol(dtype, ref):
     """Absolute tolerance for a low-precision comparison.
 
     ``ref`` is the high-precision reference, so a correctly rounded result can
-    differ from it by up to half an ulp.  The enflame kernels round once from
-    their float32 accumulator, so allow one ulp of the result dtype at the
-    largest reference magnitude instead of a fixed value; other backends keep
-    the fixed tolerance.
+    differ from it by up to half an ulp.  The enflame/kunlunxin kernels round
+    once from their float32 accumulator, so allow one ulp of the result dtype
+    at the largest reference magnitude instead of a fixed value; other
+    backends keep the fixed tolerance (their device reference rounds
+    identically, so no ulp budget is needed).
     """
     atol = 6e-3
-    if flag_gems.vendor_name != "enflame" or not ref.numel():
+    if flag_gems.vendor_name not in ("enflame", "kunlunxin") or not ref.numel():
         return atol
     scale = float(ref.abs().max())
     return max(atol, float(torch.finfo(dtype).eps) * scale)
+
+
+def _float_atol(dtype, ref64):
+    """Absolute tolerance for a float comparison against the high-precision ref.
+
+    ``_low_prec_atol`` covers the low-precision rounding budget.  kunlunxin
+    additionally accumulates in float32 with a different summation order than
+    the float64 CPU reference, so allow a small number of float32 ulps at the
+    largest reference magnitude (the kernel result itself is still float32
+    exact to a few ulps).
+    """
+    atol = _low_prec_atol(dtype, ref64) if dtype in _LOW_PREC_DTYPES else 1e-5
+    if flag_gems.vendor_name == "kunlunxin" and ref64.numel():
+        scale = float(ref64.abs().max())
+        atol = max(atol, float(torch.finfo(torch.float32).eps) * scale * 64)
+    return atol
 
 
 def _compare_dense(result, ref, dtype):
@@ -198,7 +230,7 @@ def _compare_dense(result, ref, dtype):
     # aten's fp32 accumulation (observed ~2e-6 abs diff).
     got = utils.to_reference(result, upcast=True).to(torch.float64)
     ref64 = utils.to_reference(ref, upcast=True).to(torch.float64)
-    atol = _low_prec_atol(dtype, ref64) if dtype in _LOW_PREC_DTYPES else 1e-5
+    atol = _float_atol(dtype, ref64)
     utils.gems_assert_close(got, ref64, torch.float64, atol=atol)
 
 
@@ -225,7 +257,7 @@ def _compare_sparse(result, ref, dtype):
     # as ``_compare_dense``.
     got = utils.to_reference(result._values(), upcast=True).to(torch.float64)
     ref64 = utils.to_reference(ref._values(), upcast=True).to(torch.float64)
-    atol = _low_prec_atol(dtype, ref64) if dtype in _LOW_PREC_DTYPES else 1e-5
+    atol = _float_atol(dtype, ref64)
     utils.gems_assert_close(got, ref64, torch.float64, atol=atol)
 
 
@@ -283,6 +315,11 @@ def test_sparse_sum_default_uncoalesced(dtype):
 @pytest.mark.parametrize("out_dtype", [torch.float64, torch.float32])
 def test_sparse_sum_dtype(dtype, out_dtype):
     """``.dtype`` casts the accumulator; integers accumulate in int64 first."""
+    if out_dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip(
+            "float64 result is not representable on this backend "
+            "(fp64_enabled=False); the request is kept in the case list"
+        )
     device = flag_gems.device
     sparse = _make_sparse((13, 17), dtype, device, seed=11)
     ref = torch.ops.aten._sparse_sum.dtype(_ref_input(sparse), dtype=out_dtype)
@@ -327,6 +364,10 @@ def test_sparse_sum_dim_all(shape, dtype):
     _compare(result, ref, dtype)
 
 
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="this case requests a float64 result, which this backend does not support",
+)
 @pytest.mark.sparse_sum
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [(5, 7, 6), (9, 4, 8)])
@@ -484,7 +525,7 @@ def test_sparse_sum_integer_promotion(dtype):
     device = flag_gems.device
     indices = torch.tensor([[0, 1, 2]], dtype=torch.int64, device=device)
     values = torch.tensor([100, 100, 100], device=device).to(dtype)
-    sparse = torch.sparse_coo_tensor(indices, values, (4,), device=device).coalesce()
+    sparse = _coalesce(torch.sparse_coo_tensor(indices, values, (4,), device=device))
 
     ref_sparse = _ref_input(sparse)
     ref = torch.ops.aten._sparse_sum(ref_sparse)
@@ -542,7 +583,10 @@ def test_sparse_sum_csr_input_raises():
 def test_sparse_sum_dim_out_dtype_mismatch_raises():
     device = flag_gems.device
     sparse = _make_sparse((4, 5), torch.float32, device)
-    out = torch.empty((), dtype=torch.float64, device=device)
+    # A supported but different dtype: float64 cannot be materialized on a
+    # backend with fp64_enabled=False, which would hide the mismatch check.
+    mismatch = torch.float64 if utils.fp64_is_supported else torch.float16
+    out = torch.empty((), dtype=mismatch, device=device)
     with pytest.raises(RuntimeError, match="Expected out tensor to have dtype"):
         flag_gems._sparse_sum_dim_out(sparse, [0, 1], out=out)
 
@@ -552,6 +596,11 @@ def test_sparse_sum_dtype_accumulator_precision():
     # The requested dtype must drive the ACCUMULATOR, not just the final cast:
     # [1e8, 1, -1e8] summed in fp32 cancels to 0.0, while aten's fp64
     # accumulator returns 1.0.
+    if not utils.fp64_is_supported:
+        pytest.skip(
+            "this case requires float64 accumulation, which this backend "
+            "does not support"
+        )
     device = flag_gems.device
     vals = torch.tensor([1e8, 1.0, -1e8], dtype=torch.float32, device=device)
     indices = torch.tensor([[0, 1, 2]], dtype=torch.int64, device=device)
@@ -570,7 +619,7 @@ def test_sparse_sum_complex():
     device = flag_gems.device
     vals = torch.tensor([1 + 2j, 3 - 1j, -2 + 5j], dtype=torch.complex64, device=device)
     idx = torch.tensor([[0, 1, 2]], dtype=torch.int64, device=device)
-    sp = torch.sparse_coo_tensor(idx, vals, (3,)).coalesce()
+    sp = _coalesce(torch.sparse_coo_tensor(idx, vals, (3,)))
     res = flag_gems._sparse_sum(sp)
     ref = torch.ops.aten._sparse_sum(_ref_input(sp))
     assert res.dtype == ref.dtype
