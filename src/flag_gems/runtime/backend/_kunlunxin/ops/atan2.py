@@ -18,10 +18,17 @@ import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
+from torch.autograd.function import once_differentiable
 
+from flag_gems.ops.atan2 import Atan2Function as _GenericAtan2Function
+from flag_gems.ops.atan2 import strided_offset as _strided_offset
+from flag_gems.ops.atan2 import unary_backward as _unary_backward
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 
 from .atan2_fast import run as _atan2_fast_run
+from .sum import sum as _klx_sum
+from .sum import sum_dim as _klx_sum_dim
 
 logger = logging.getLogger(__name__)
 
@@ -195,11 +202,333 @@ def _launch_impl(x, y, out):
         )
 
 
+# One-shot row-sum tile budget.  The XPU reduction constraints in
+# _kunlunxin/ops/sum.py: `tl.sum` is exact for tiles <= 8192 lanes, and a
+# single-shot masked tile of that width is the reliable shape (masked loads
+# inside runtime loops and `tl.sum(axis=0)` on 2-D tiles are not).
+_MAX_ROW_TILE = 8192
+
+
+@triton.jit
+def _round_to_dtype(v, dt: tl.constexpr):
+    """fp32 -> dt -> fp32, with round-to-nearest-even for bf16.
+
+    This backend lowers a bf16 cast with half-away-from-zero tie breaking
+    (verified on exact ties: low mantissa bits 0x8000 round a different way
+    than torch), while ATen's composite atan2 backward rounds bf16 with RNE.
+    The difference is one ULP on ties only, but the broadcast-rounding
+    regression test is built to catch it.  bf16 is therefore rounded in
+    integer bit space; every non-tie value gets the same result as the
+    hardware cast.
+    """
+    if dt == tl.bfloat16:
+        u = v.to(tl.int32, bitcast=True)
+        u = u + 0x7FFF + ((u >> 16) & 1)
+        u = u & -65536
+        return u.to(tl.float32, bitcast=True)
+    else:
+        return v.to(dt).to(tl.float32)
+
+
+@triton.jit
+def _row_sum_kernel(X, O, M, R, BM: tl.constexpr, BN: tl.constexpr):
+    """`O[m] = sum(X[m, :])` for a contiguous [M, R] input, fp32 accumulate."""
+    pid = tl.program_id(0)
+    rows = pid * BM + tl.arange(0, BM)[:, None]
+    cols = tl.arange(0, BN)[None, :]
+    mask = (rows < M) & (cols < R)
+    value = tl.load(X + rows * R + cols, mask=mask, other=0.0).to(tl.float32)
+    total = tl.sum(value, axis=1)
+    out_rows = pid * BM + tl.arange(0, BM)
+    out_dtype: tl.constexpr = O.dtype.element_ty
+    tl.store(O + out_rows, _round_to_dtype(total, out_dtype), out_rows < M)
+
+
+@triton.jit
+def _atan2_backward_rne(
+    X,
+    Y,
+    G,
+    GX,
+    GY,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    YS: tl.constexpr,
+    GS: tl.constexpr,
+    NEED_X: tl.constexpr,
+    NEED_Y: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Same arithmetic as the generic backward kernel, with bf16 RNE rounding.
+
+    ATen's atan2 backward is a composite of elementwise ops, so each product,
+    sum and reciprocal is rounded to the operand dtype between steps.  The
+    generic kernel reproduces that with `.to(dtype)` casts; on this backend a
+    bf16 cast rounds ties away from zero instead of to even, so the casts go
+    through `_round_to_dtype` here.
+    """
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x0 = tl.load(X + _strided_offset(i, SHAPE, XS), i < N, other=0)
+    y0 = tl.load(Y + _strided_offset(i, SHAPE, YS), i < N, other=0)
+    g0 = tl.load(G + _strided_offset(i, SHAPE, GS), i < N, other=0)
+    x, y, g = x0.to(tl.float32), y0.to(tl.float32), g0.to(tl.float32)
+    g_dtype: tl.constexpr = g0.dtype
+    xx = _round_to_dtype(x * x, x0.dtype)
+    yy = _round_to_dtype(y * y, y0.dtype)
+    den = _round_to_dtype(xx + yy, g_dtype)
+    inv = _round_to_dtype(1.0 / den, g_dtype)
+    if NEED_X:
+        value = _round_to_dtype(g * y, g_dtype) * inv
+        tl.store(GX + i, _round_to_dtype(value, g_dtype), i < N)
+    if NEED_Y:
+        value = _round_to_dtype(g * -x, g_dtype) * inv
+        tl.store(GY + i, _round_to_dtype(value, g_dtype), i < N)
+
+
+@triton.jit
+def _atan2_backward_flat(
+    X,
+    Y,
+    G,
+    GX,
+    GY,
+    N,
+    NEED_X: tl.constexpr,
+    NEED_Y: tl.constexpr,
+    EVEN: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Flat equal-shape backward: same arithmetic, no per-lane offset math.
+
+    The generic kernel rebuilds an n-D offset from SHAPE/strides for every
+    element; on this XPU that int64 div/mod stream is what makes a 1M-element
+    backward several times slower than the native composite.  Equal-shape
+    contiguous inputs need none of it, and the tile sizes follow the
+    measured policy of the forward kernel (wide unmasked tiles when the shape
+    divides the block, because many small programs are far worse here).
+    """
+    pid = tl.program_id(0)
+    off = pid * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        x0 = tl.load(X + off)
+        y0 = tl.load(Y + off)
+        g0 = tl.load(G + off)
+    else:
+        mask = off < N
+        x0 = tl.load(X + off, mask=mask, other=0)
+        y0 = tl.load(Y + off, mask=mask, other=0)
+        g0 = tl.load(G + off, mask=mask, other=0)
+    x, y, g = x0.to(tl.float32), y0.to(tl.float32), g0.to(tl.float32)
+    g_dtype: tl.constexpr = g0.dtype
+    xx = _round_to_dtype(x * x, x0.dtype)
+    yy = _round_to_dtype(y * y, y0.dtype)
+    den = _round_to_dtype(xx + yy, g_dtype)
+    inv = _round_to_dtype(1.0 / den, g_dtype)
+    if NEED_X:
+        value = _round_to_dtype(g * y, g_dtype) * inv
+        if EVEN:
+            tl.store(GX + off, _round_to_dtype(value, g_dtype))
+        else:
+            tl.store(GX + off, _round_to_dtype(value, g_dtype), mask)
+    if NEED_Y:
+        value = _round_to_dtype(g * -x, g_dtype) * inv
+        if EVEN:
+            tl.store(GY + off, _round_to_dtype(value, g_dtype))
+        else:
+            tl.store(GY + off, _round_to_dtype(value, g_dtype), mask)
+
+
+def _pick_backward_block(n):
+    """Tile + warps for the flat backward (same measured table as the forward)."""
+    if n >= 1048576 and n % 32768 == 0:
+        return 32768, 32, True
+    if n >= 262144 and n % 32768 == 0:
+        return 32768, 8, True
+    if n >= 16384 and n % 16384 == 0:
+        return 16384, 8, True
+    if n <= 65536:
+        return 2048, 4, False
+    return 16384, 8, False
+
+
+def _launch_flat_backward(x, y, grad, gx, gy, need_x, need_y):
+    n = grad.numel()
+    block, warps, even = _pick_backward_block(n)
+    grid = (n // block,) if even else (triton.cdiv(n, block),)
+    _atan2_backward_flat[grid](
+        x,
+        y,
+        grad,
+        gx,
+        gy,
+        n,
+        NEED_X=need_x,
+        NEED_Y=need_y,
+        EVEN=even,
+        BLOCK=block,
+        num_warps=warps,
+        unroll_num=UNROLL_NUM,
+        buffer_size_limit=BUFFER_SIZE_LIMIT,
+        isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
+        enable_fp_fusion=False,
+    )
+
+
+def _row_sum(perm, rows, cols):
+    out = torch.empty(rows, dtype=perm.dtype, device=perm.device)
+    block_n = min(triton.next_power_of_2(cols), _MAX_ROW_TILE)
+    block_m = max(1, _MAX_ROW_TILE // block_n)
+    _row_sum_kernel[(triton.cdiv(rows, block_m),)](
+        perm,
+        out,
+        rows,
+        cols,
+        BM=block_m,
+        BN=block_n,
+        num_warps=4,
+        buffer_size_limit=2048,
+    )
+    return out
+
+
+def _sum_to_size(inp, shape):
+    """Reduce a broadcast gradient back to the input shape.
+
+    ``flag_gems.ops.sum_to_size`` cannot be used on this backend: its two-stage
+    flat reduce loses part of the last block (measured ~1.9/6.1/4.6 absolute
+    error for fp32/fp16/bf16 on 561 elements) and its partial path calls the
+    *generic* ``sum_dim`` kernels, whose non-inner kernel does not compile here
+    (``tl.sum(axis=0)`` on a 2-D tile) and returns wrong values.  The backend's
+    registered ``sum_dim`` is not an option either: on this driver its TLE row
+    reduce (and the pointer fallback) faults the card for the small broadcast
+    shapes this backward produces, while a plain one-shot row tile (axis=1
+    reduce, fp32 accumulate) is stable and exact.
+
+    Reductions are therefore permuted so the reduced axes are trailing, then
+    summed row-wise.  A scalar target uses the backend's exact flat ``sum``.
+    """
+    target_shape = tuple(shape)
+    if tuple(inp.shape) == target_shape:
+        return inp
+    target_numel = 1
+    for size in target_shape:
+        target_numel *= size
+    if target_numel <= 1:
+        # torch's broadcast reduction accumulates in float32 for 16-bit inputs
+        # and rounds once to the input dtype; the one-shot row kernel (or the
+        # backend flat sum for bigger inputs) does the same.
+        n = inp.numel()
+        if 0 < n <= _MAX_ROW_TILE:
+            return _row_sum(inp.contiguous().view(1, n), 1, n).reshape(
+                target_shape
+            )
+        return _klx_sum(inp).reshape(target_shape)
+    leading_dims = inp.ndim - len(target_shape)
+    reduce_dims = list(range(leading_dims))
+    for i in range(leading_dims, inp.ndim):
+        if target_shape[i - leading_dims] == 1 and inp.shape[i] != 1:
+            reduce_dims.append(i)
+    if not reduce_dims:
+        return inp.reshape(target_shape)
+    if target_numel > 1 and inp.numel() // target_numel > _MAX_ROW_TILE:
+        # Out of the one-shot tile's range; the backend's tuned reduction is
+        # the only general path left.
+        return _klx_sum_dim(inp, reduce_dims, keepdim=True).reshape(target_shape)
+    kept_dims = [i for i in range(inp.ndim) if i not in reduce_dims]
+    rows = 1
+    for i in kept_dims:
+        rows *= inp.shape[i]
+    cols = inp.numel() // rows
+    order = kept_dims + reduce_dims
+    if order != list(range(inp.ndim)):
+        inp = inp.permute(order)
+    perm = inp.contiguous().view(rows, cols)
+    return _row_sum(perm, rows, cols).reshape(target_shape)
+
+
+class Atan2Function(_GenericAtan2Function):
+    """Autograd node for the fast KLX forward.
+
+    The generic ``flag_gems.ops.atan2.Atan2Function`` already owns the tested
+    backward: a fused Triton kernel plus ``sum_to_size`` for broadcast
+    reduction.  Only the forward is replaced here so differentiable calls keep
+    the repaired branch-free kernel instead of the generic per-tile atan2
+    lowering.  The launcher itself is autograd free, so it must be executed
+    inside a Function (grad mode is disabled in ``forward``).
+    """
+
+    @staticmethod
+    def forward(ctx, x, y):
+        ctx.save_for_backward(x, y)
+        return _atan2_fast_run(x, y)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, y = ctx.saved_tensors
+        need_x, need_y = ctx.needs_input_grad
+        if not grad.numel():
+            return (
+                _unary_backward(x, x, "zero") if need_x else None,
+                _unary_backward(y, y, "zero") if need_y else None,
+            )
+        gx = (
+            torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
+            if need_x
+            else None
+        )
+        gy = (
+            torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
+            if need_y
+            else None
+        )
+
+        def strides(t):
+            padded = (1,) * (grad.ndim - t.ndim) + tuple(t.shape)
+            raw = (0,) * (grad.ndim - t.ndim) + tuple(t.stride())
+            return tuple(0 if n == 1 else st for n, st in zip(padded, raw))
+
+        with torch_device_fn.device(grad.device):
+            flat = (
+                grad.is_contiguous()
+                and x.is_contiguous()
+                and y.is_contiguous()
+                and x.shape == grad.shape
+                and y.shape == grad.shape
+            )
+            if flat:
+                _launch_flat_backward(x, y, grad, gx, gy, need_x, need_y)
+            else:
+                _atan2_backward_rne[(triton.cdiv(grad.numel(), 512),)](
+                    x,
+                    y,
+                    grad,
+                    gx,
+                    gy,
+                    grad.numel(),
+                    tuple(grad.shape),
+                    strides(x),
+                    strides(y),
+                    tuple(grad.stride()),
+                    need_x,
+                    need_y,
+                    512,
+                    enable_fp_fusion=False,
+                )
+        return (
+            _sum_to_size(gx, x.shape) if need_x else None,
+            _sum_to_size(gy, y.shape) if need_y else None,
+        )
+
+
 def atan2(input, other):
     logger.debug("GEMS_KUNLUNXIN ATAN2")
     # The functional atan2 uses the repaired fast path (branch-free polynomial
     # with exact signs and IEEE special-value handling). atan2_ and atan2_out
     # keep the in-tree implementation below.
+    if torch.is_grad_enabled() and (input.requires_grad or other.requires_grad):
+        return Atan2Function.apply(input, other)
     return _atan2_fast_run(input, other)
 
 
