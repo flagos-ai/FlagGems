@@ -152,6 +152,12 @@ MetaX C 系列 GPU 通过 `mctlass` 库提供矩阵乘累加指令，命名规�
 | `MACA_16x16x32_F32BF16BF16F32` | 16 | 16 | 32 | BF16 | BF16 | FP32 | — （双 K 变体） |
 | `MACA_16x16x32_I32I8I8I32` | 16 | 16 | 32 | INT8 | INT8 | INT32 | `tl.int8` |
 
+**A/B 操作数的 TV 随 K 深度变化。** C/D 累加器布局（16×16，每线程 4 个值）在全部 5 个 Atom 间完全一致。A 操作数布局在 K=16 与 K=32 Atom 之间存在差异：
+
+![MACA MMA A/B 操作数 TV — K=16 与 K=32 对比](/images/metax-mma-tv-ab-comparison.svg)
+
+每个色带对应一个 16 线程组（T0–15、T16–31、T32–47、T48–63）。K=16 Atom 中，每组持有其 M 行的 4 个连续 K 列（4 个 FP16/BF16 元素 = 2 个寄存器字）。K=32 Atom 中，每组持有 8 个 K 列（8 个元素 = FP16/BF16 为 4 个寄存器字；INT8 每字打包 4 字节，故仅 2 个寄存器字）。B 操作数沿 N 维镜像此布局。
+
 基础 FP16/BF16 Atom 对应的 MACA C++ 低级内建函数为：
 - `__builtin_mxc_mma_16x16x16f16(a, b, c)` — FP16 输入，FP32 累加
 - `__builtin_mxc_mma_16x16x16bf16(a, b, c)` — BF16 输入，FP32 累加
