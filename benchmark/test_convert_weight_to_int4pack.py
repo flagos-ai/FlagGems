@@ -24,6 +24,10 @@ CONVERT_WEIGHT_SHAPES = [
 INNER_K_TILES = (2, 4, 8)
 
 
+def _kunlunxin_base(x, inner_k_tiles):
+    return ((x[:, 1::2] << 4) | x[:, 0::2]).to(torch.uint8)
+
+
 def _convert_weight_input_fn(shape, device):
     """Yield paired inputs for native and gems from one int4 weight source.
 
@@ -73,7 +77,9 @@ class ConvertWeightBenchmark(base.Benchmark):
             # Honor the skip_native marker: on vendors whose torch stack has no
             # PrivateUse1 kernel for aten::_convert_weight_to_int4pack the native
             # baseline cannot be timed, so only the gems leg is measured.
-            if "latency_base" in self.to_bench_metrics and not Config.skip_native:
+            if flag_gems.vendor_name == "kunlunxin":
+                metric.latency_base = self.get_latency(_kunlunxin_base, *gems_args)
+            elif "latency_base" in self.to_bench_metrics and not Config.skip_native:
                 metric.latency_base = self.get_latency(self.torch_op, *base_args)
             if "latency" in self.to_bench_metrics:
                 metric.latency = self.get_latency(self.gems_op, *gems_args)
@@ -97,9 +103,11 @@ class ConvertWeightBenchmark(base.Benchmark):
         """
         executed = []
         for shape in self.shapes:
-            for base_input, _gems_input in _convert_weight_input_fn(shape, self.device):
+            for base_input, gems_input in _convert_weight_input_fn(shape, self.device):
                 n, k_half = shape
                 inner_k_tiles = base_input[1]
+                if flag_gems.vendor_name == "kunlunxin":
+                    base_input = gems_input
                 case_id = f"{self.op_name}-kernel-check-{n}x{k_half}x{inner_k_tiles}"
                 record = {
                     "operator": self.op_name,
@@ -110,7 +118,12 @@ class ConvertWeightBenchmark(base.Benchmark):
                 }
                 Config.kernel_check_records.append(record)
                 try:
-                    fn, _ = self._benchmark_callable(self.torch_op, *base_input)
+                    base_fn = (
+                        _kunlunxin_base
+                        if flag_gems.vendor_name == "kunlunxin"
+                        else self.torch_op
+                    )
+                    fn, _ = self._benchmark_callable(base_fn, *base_input)
                     record["invoked_kernel"] = self._profile_invokes_kernel(fn)
                 except Exception as exc:
                     record["error"] = str(exc)
