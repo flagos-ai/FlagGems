@@ -447,3 +447,47 @@ dtype——key 模式干净，机制也清楚：`transpose(0, 0)` 是恒等变�
 85 个模块、3884 条记录。本地已验证：每个模块都能解析到 native、每个
 (case, dtype) 都能构造且描述唯一、`key_shape` 无碰撞、最小几个 case 能跑通。
 有数据的算子数 1337 → 预期 1422，按历史采集损耗 ~15% 兜底也过 1400。
+
+## 删掉 run 48266340986 里 skip 掉的 35 个模块
+
+那一轮排了 54 个任务：4 个不是算子的辅助模块（`_common`、`_recon`、`_bench_call`、
+`_benchmark_602`，采集器按缺少 contract 字段跳过，本来就该跳），14 个采到并合入，
+剩下 35 个全部 skip。这 35 个这一轮一个都没改动，也都没有已发布的数据条目，
+所以删掉它们不影响算子数，只是让采集不再每轮白排一遍队。
+
+每个的原因早在 `no_need_ops.md` 里逐个定过性，这里只记分类和名单。
+
+**native() 解析不到可计时的 callable（23 个）**
+
+`act_quant_triton` `amin_` `beam_search_score` `beam_search_score_`
+`diagonal_scatter_backward` `embedding_spmdm_grad` `histogram`
+`linalg_matrix_sqrth` `linalg_matrix_sqrth_out` `linalg_polar` `linalg_polar_out`
+`linear_backward` `margin_ranking_loss_backward` `median_backward`
+`mixed_dtypes_linear` `philox_normal_` `quantized_batch_norm`
+`scaled_dot_product_fused_attention_overrideable`
+`scaled_dot_product_fused_attention_overrideable_backward`
+`scaled_softmax_backward` `scaled_softmax_forward` `sparse_semi_structured_mm`
+`sspaddmm` `weight_int4pack_mm_with_scales_and_zeros`
+
+**pre-check 在本机跑不过（11 个）**
+
+`histogramdd` `max_unpool3d_backward` `miopen_batch_norm` `nested_sum_backward`
+`quantized_gru` `quantized_max_pool1d` `resize_output` `resize_output_`
+`sparse_mask` `sparse_mm_reduce_impl_backward` `wrapped_quantized_linear_prepacked`
+
+### 其中 8 个是"换环境就能采"，不是永久不能采
+
+`mixed_dtypes_linear`、`sparse_semi_structured_mm` 要 sm80（kernel 只对 compute
+capability 8.x 编，采集机是 H800/sm90）；`linalg_polar`、`linalg_polar_out`、
+`linalg_matrix_sqrth`、`linalg_matrix_sqrth_out`、`philox_normal_` 要 torch 2.15
+（2.11 没有这些 aten 重载）；`miopen_batch_norm` 要 ROCm。
+
+这 8 个的模块本身是对的，换了机器或升了 torch 就能采。删掉是因为在当前采集环境下
+它们每轮都白排一次队，要恢复直接从 git 历史取回来即可。
+
+### `copy_op` 没有删
+
+它不在这 35 个里——日志里是 `--ops operators not found, ignored: copy_op`，
+skip 原因为空。这是 optest 的派发 bug：采集任务按文件名派发，采集器按 `OP_NAME`
+匹配，而这个模块的 `OP_NAME` 是 `copy`（文件必须叫 `copy_op.py`，否则会遮蔽标准库
+`copy`，连 `dataclasses` 都受影响）。模块是好的，要改的是 optest 那边。
