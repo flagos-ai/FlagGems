@@ -31,13 +31,13 @@ explicit ``device`` (it fails its internal device check when the kwarg is
 omitted), both of which this wrapper handles.
 """
 
-import logging
-
 import torch
 import triton
 import triton.language as tl
 
-logger = logging.getLogger(__name__)
+_COMPRESSED_UNSAFE = torch.ops.aten._sparse_compressed_tensor_unsafe
+_COMPRESSED_UNSAFE_OP = _COMPRESSED_UNSAFE.default
+_BSC_LAYOUT = torch.sparse_bsc
 
 _BLOCK = 512
 
@@ -63,19 +63,31 @@ def sparse_bsc_tensor_unsafe(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS_ENFLAME SPARSE BSC TENSOR UNSAFE")
+    if dtype is None and device is None and pin_memory is None and layout is None:
+        return _COMPRESSED_UNSAFE_OP(
+            ccol_indices,
+            row_indices,
+            values,
+            size,
+            dtype=values.dtype,
+            layout=_BSC_LAYOUT,
+            device=values.device,
+        )
 
     out_values = values
     if dtype is not None and out_values.dtype != dtype:
         out_values = torch.empty(
             out_values.shape, dtype=dtype, device=out_values.device
         )
-        n = values.numel()
-        grid = (triton.cdiv(n, _BLOCK),)
-        _cast_kernel[grid](values, out_values, n, BLOCK=_BLOCK)
+        n = out_values.numel()
+        _cast_kernel[(triton.cdiv(n, _BLOCK),)](values, out_values, n, BLOCK=_BLOCK)
 
-    if device is not None and out_values.device != torch.device(device):
-        out_values = out_values.to(device)
+    out_device = out_values.device
+    if device is not None:
+        target_device = torch.device(device)
+        if out_device != target_device:
+            out_values = out_values.to(target_device)
+            out_device = target_device
 
     # Assemble through the sibling unsafe compressed constructor rather than
     # ``_sparse_bsc_tensor_unsafe`` itself: the FlagGems dispatch table
@@ -89,13 +101,23 @@ def sparse_bsc_tensor_unsafe(
     # defaults the sparse tensor to float32 and then rejects any other values
     # dtype.  Pass the (possibly converted) values' device and dtype whenever
     # the caller did not specify one.
-    return torch.ops.aten._sparse_compressed_tensor_unsafe(
+    if pin_memory is None:
+        return _COMPRESSED_UNSAFE_OP(
+            ccol_indices,
+            row_indices,
+            out_values,
+            size,
+            dtype=out_values.dtype,
+            layout=layout if layout is not None else _BSC_LAYOUT,
+            device=out_device,
+        )
+    return _COMPRESSED_UNSAFE(
         ccol_indices,
         row_indices,
         out_values,
         size,
-        dtype=out_values.dtype if dtype is None else dtype,
-        layout=torch.sparse_bsc if layout is None else layout,
-        device=out_values.device if device is None else device,
+        dtype=out_values.dtype,
+        layout=layout if layout is not None else _BSC_LAYOUT,
+        device=out_device,
         pin_memory=pin_memory,
     )
