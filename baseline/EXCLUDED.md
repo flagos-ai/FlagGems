@@ -388,3 +388,62 @@ dtype——key 模式干净，机制也清楚：`transpose(0, 0)` 是恒等变�
 （`alias_copy_out`、`expand_copy` 等）profiling 为空是同一个原因。
 
 按流程"能找出共同特征 → 保留全部记录、不写 `skip_reason`、不删"，48 条全留。
+
+## 第十轮：补 85 个顶层算子名（目标凑到 1400）
+
+前九轮都在修已有模块，这一轮补的是从来没有模块的名字。差口的性质和之前判断的一致：
+已有的 1378 个模块覆盖的是 aten 的重载拼写（`mm_out`、`sum_dim`、`abs_out`），
+而顶层算子名（`mm`、`sum`、`abs`）一个模块都没有。按
+"torch 有原生接口 + benchmark 中有对应 shape" 这条判据筛，benchmark 里 1647 个
+`op_name` 有 450 个没有模块，其中 446 个注册未被 vendor 分支门控。
+
+### 13 个关键算子（644 条）
+
+`addmm` 124、`mm` 124、`bmm` 90、`baddbmm` 90、`mul` 54(30)、`mv` 44、`topk` 42、
+`sort` 25、`argmax`/`conv2d`/`glu`/`layer_norm`/`rms_norm` 各 15。
+
+每个模块独立手写，不走 `tools/_common_generator_data.json`，docstring 里点名抄的是
+哪个 benchmark。几处需要专门记一笔：
+
+- GEMM 家族按 `gemm_layouts` 扫两种 B 布局，`min(shape[-2:]) == 1` 时第二种和第一种
+  是同一个张量，跳过。两种布局只差 stride，`key_shape` 必须带上布局位，否则 JSON
+  记录互相覆盖。`mv` 的判据是 `min(shape)`，不是后两维。
+- `conv2d` 要跟 benchmark 一样关掉 cuDNN TF32，否则 float32 测到的是另一个 kernel。
+- `mul` 保留 benchmark 对第一个形状额外产出的 `out=` 别名输出 case；它和普通 case
+  的输入形状相同，靠 `key_shape` 里的 `shared_out` 区分。
+- `topk` 的 `(4, 128, 64)` 出现两次、k 不同，k 进 key。
+
+### 72 个普通算子（3240 条）
+
+一元 pointwise 37、二元 pointwise 24、一元 reduction 11。形状按 `base.set_shapes`
+的顺序算出来：先取算子自己的 core_shapes.yaml 条目，没有就取 benchmark 基类的条目，
+再把基类 `set_more_shapes()` 的结果用 `dict.fromkeys` 去重合并——顺序和 benchmark
+完全一致，所以记录描述的就是 `--base-data` 要比的那个 case。
+
+定义域受限的（`log`、`log10`、`sqrt`、`rsqrt`）在 GRID 里标 `T!positive`。
+`describe` 只记形状、dtype、stride，不记数值，所以约束数值不改变记录能匹配到什么。
+
+`softmax` 砍掉 3 个一维 case（`[1048576]`、`[1049600]`、`[1073741824]`）：
+`UnaryReductionBenchmark` 对一维输入不传 `dim`，而 `torch.softmax` 必须要 `dim`，
+这几个 case 在 benchmark 里本身就抛错，没有可测的 workload。14 个 case 保留。
+
+### 这一轮没有纳入的
+
+- `is_backward=True` 的（`amin_backward`、`gelu_backward`、`mul_backward`、
+  `deg2rad_backward`）：按既有判据，`*_backward` 只有在 aten 有显式 backward
+  重载时才可采。
+- `_saturate_weight_to_fp16`（native 腿是 `reference_op`，解析不出来）、
+  `dropout`（`torch.nn.Dropout(p=0.5)` 是 Module 实例且不确定）、
+  `equal`（benchmark 的 native 腿写的是 `torch.sub`，不是这个算子）、
+  `add_relu_`（`a.copy_(torch.relu(a + b))` 是拼接）、
+  `multiply_scalar`（另一个基类）。
+- `floor_divide`、`floor_divide_`、`remainder`：整数除零。默认整数填充是
+  `[-100, 100]`，含 0。
+- `clone`、`alias_copy`：和 copy 家族同理，很可能落在 `cudaMemcpyAsync` 上采不到
+  kernel，先不占名额。
+
+### 预期
+
+85 个模块、3884 条记录。本地已验证：每个模块都能解析到 native、每个
+(case, dtype) 都能构造且描述唯一、`key_shape` 无碰撞、最小几个 case 能跑通。
+有数据的算子数 1337 → 预期 1422，按历史采集损耗 ~15% 兜底也过 1400。
