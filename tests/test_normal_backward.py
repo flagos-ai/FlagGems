@@ -490,3 +490,85 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+# The retained launcher ABI interception below is NVIDIA-specific; the new
+# backend stream regression exercises the portable runtime on every backend.
+test_nondefault_stream = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available(),
+    reason="raw CUDA stream handle assertions require NVIDIA",
+)(test_nondefault_stream)
+
+
+@pytest.mark.normal
+@pytest.mark.normal_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(), (0,), (3, 17), (4097,)])
+@pytest.mark.parametrize("kind", [0, 1, 2])
+def test_zero_gradients_have_dense_writable_storage(dtype, shape, kind):
+    mean = torch.randn(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    std = torch.ones_like(mean, requires_grad=True)
+    args = (mean, std) if kind == 0 else ((mean, 1.0) if kind == 1 else (0.0, std))
+    inputs = tuple(t for t in args if isinstance(t, torch.Tensor))
+    funcs = (
+        flag_gems.normal_tensor_tensor,
+        flag_gems.normal_tensor_float,
+        flag_gems.normal_float_tensor,
+    )
+    y = funcs[kind](*args)
+    first = torch.autograd.grad(
+        y, inputs, torch.full_like(y, float("nan")), retain_graph=True
+    )
+    for g in first:
+        assert g.is_contiguous()
+        assert g.untyped_storage().nbytes() == g.numel() * g.element_size()
+        torch.testing.assert_close(g, torch.zeros_like(g), atol=0, rtol=0)
+        g.add_(1)
+        torch.testing.assert_close(g, torch.ones_like(g), atol=0, rtol=0)
+    second = torch.autograd.grad(y, inputs, torch.ones_like(y))
+    for g in second:
+        torch.testing.assert_close(g, torch.zeros_like(g), atol=0, rtol=0)
+    if len(first) == 2 and first[0].numel():
+        assert first[0].data_ptr() != first[1].data_ptr()
+
+
+@pytest.mark.normal
+@pytest.mark.normal_backward
+@pytest.mark.parametrize("kind", [0, 1, 2])
+def test_inference_does_not_prepare_backward(kind, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.normal")
+
+    def forbidden(*unused):
+        raise AssertionError("inference prepared an unused backward plan")
+
+    monkeypatch.setattr(module, "make_zero_plan", forbidden)
+    mean = torch.randn(17, device=flag_gems.device, requires_grad=True)
+    std = torch.ones_like(mean, requires_grad=True)
+    funcs = (
+        flag_gems.normal_tensor_tensor,
+        flag_gems.normal_tensor_float,
+        flag_gems.normal_float_tensor,
+    )
+    args = (mean, std) if kind == 0 else ((mean, 1.0) if kind == 1 else (0.0, std))
+    with torch.no_grad():
+        assert not funcs[kind](*args).requires_grad
+    detached = tuple(x.detach() if isinstance(x, torch.Tensor) else x for x in args)
+    assert not funcs[kind](*detached).requires_grad
+
+
+@pytest.mark.normal
+@pytest.mark.normal_backward
+def test_zero_gradients_on_active_backend_stream():
+    from flag_gems.runtime import torch_device_fn
+
+    stream = torch_device_fn.Stream()
+    x = torch.randn(4097, device=flag_gems.device, requires_grad=True)
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        y = flag_gems.normal_tensor_float(x, 1.0)
+        g = torch.autograd.grad(y, x, torch.ones_like(y))[0]
+        g.add_(1)
+    torch_device_fn.current_stream().wait_stream(stream)
+    torch.testing.assert_close(g, torch.ones_like(g), atol=0, rtol=0)
