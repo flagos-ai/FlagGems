@@ -20421,7 +20421,6 @@ ops:
 - id: slow_conv_dilated2d_backward
   description: Backward of slow_conv_dilated2d. Computes the input and weight gradients of the 2-D
     dilated convolution.
-  
   for:
   - slow_conv_dilated2d
   labels:
@@ -20468,7 +20467,6 @@ ops:
 - id: slow_conv_dilated3d_backward
   description: Backward of slow_conv_dilated3d. Computes the input and weight gradients of the 3-D
     dilated convolution.
-  
   for:
   - slow_conv_dilated3d
   labels:
@@ -20520,7 +20518,6 @@ ops:
 - id: slow_conv_transpose2d_backward
   description: Backward of slow_conv_transpose2d. Computes the input and weight gradients of the 2-D
     transposed convolution.
-  
   for:
   - slow_conv_transpose2d
   labels:
@@ -20553,7 +20550,6 @@ ops:
 - id: slow_conv_transpose3d_backward
   description: Backward of slow_conv_transpose3d. Computes the input and weight gradients of the 3-D
     transposed convolution.
-  
   for:
   - slow_conv_transpose3d
   labels:
