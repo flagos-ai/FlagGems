@@ -2344,7 +2344,12 @@ _FULL_CONFIG = (
     ("remainder.Tensor", remainder),
     ("remainder_.Scalar", remainder_),
     ("remainder_.Tensor", remainder_),
-    ("renorm", renorm),
+    (
+        "renorm",
+        renorm,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("renorm_", renorm_),
     (
         "repeat",
