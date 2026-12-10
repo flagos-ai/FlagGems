@@ -3686,7 +3686,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: cholesky_solve
   description: 'Solves a system of linear equations with a symmetric positive-definite
     matrix
