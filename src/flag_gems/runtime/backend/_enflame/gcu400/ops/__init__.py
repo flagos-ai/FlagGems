@@ -36,6 +36,8 @@ from ._foreach_log2 import _foreach_log2
 from ._foreach_log2_ import _foreach_log2_
 from ._foreach_log10 import _foreach_log10
 from ._foreach_maximum_List import _foreach_maximum_List
+from .foreach_maximum_backward import foreach_maximum_backward
+from .foreach_norm_backward import foreach_norm_backward
 from ._foreach_minimum import (
     _foreach_minimum__Scalar,
     _foreach_minimum__ScalarList,
@@ -121,6 +123,8 @@ from .addmm import addmm, addmm_out
 from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
+from .alias import alias_backward
+from .alias import alias
 from .alias_copy import alias_copy, alias_copy_out
 from .all import all, all_dim, all_dims
 from .amin import amin, amin_, amin_backward
@@ -326,6 +330,7 @@ from .greater_scalar_out__opt import greater_scalar_out
 from .grid_sample import grid_sample
 from .group_mm import group_mm
 from .grouped_matmul import grouped_matmul
+from .grouped_mm_backward import grouped_mm_backward
 from .grouped_mm_w8a8 import grouped_mm_w8a8
 from .groupnorm import group_norm, group_norm_backward
 from .gt import gt, gt_scalar, gt_tensor_
@@ -347,6 +352,7 @@ from .index import index
 from .index_add import index_add, index_add_
 from .index_copy import index_copy, index_copy_
 from .index_put import _index_put_impl_, index_put, index_put_
+from .index_put_impl_backward_ import index_put_impl_backward_
 from .index_select import index_select
 from .instance_norm import instance_norm
 from .isclose import allclose, isclose
@@ -829,6 +835,7 @@ from ._fused_adam import _fused_adam, _fused_adam_
 from ._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from ._fused_dropout import _fused_dropout
 from ._fused_dropout import _fused_dropout as fused_dropout
+from .fused_dropout_backward import fused_dropout_backward
 from ._fused_moving_avg_obs_fq_helper import _fused_moving_avg_obs_fq_helper
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward
 from ._fw_primal import _fw_primal
@@ -1087,6 +1094,7 @@ from .conj import conj
 from .conj_physical import conj_physical, conj_physical_backward_
 from .conj_physical_ import conj_physical_
 from .conv_depthwise2d import _conv_depthwise2d
+from .conv_depthwise2d_backward import conv_depthwise2d_backward
 from .conv_depthwise3d import conv_depthwise3d
 from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import conv_transpose1d
@@ -1299,8 +1307,6 @@ from .le_ import le_, le_scalar_
 from .leaky_relu__common import leaky_relu_backward
 from .less_ import less_, less_scalar_
 from .less_equal_ import less_equal_, less_equal_scalar_
-from .lift import lift, lift_out
-from .lift_fresh import lift_fresh
 from .linalg__powsum import linalg__powsum
 from .linalg_cholesky_ex import linalg_cholesky_ex
 from .linalg_cond import linalg_cond, linalg_cond_p_str
@@ -1658,6 +1664,7 @@ from .swapaxes_ import swapaxes_
 from .swapdims import swapdims
 from .swapdims_ import swapdims_
 from .sym_size import sym_size_int
+from .sym_size import sym_size
 from .take import take, take_out
 from .take_along_dim import take_along_dim, take_along_dim_out
 from .tensordot import tensordot, tensordot_out
@@ -1684,7 +1691,6 @@ from .true_divide_ import true_divide_tensor_
 from .unbind_copy import unbind_copy
 from .underscore_sobol_engine_draw import underscore_sobol_engine_draw
 from .unflatten_dense_tensors import unflatten_dense_tensors
-from .unfold import unfold
 from .unfold_backward import unfold_backward
 from .unfold_copy import unfold_copy
 from .uniform__common import uniform
@@ -2200,6 +2206,8 @@ __all__ = [
     "adjoint",
     "affine_grid_generator",
     "affine_grid_generator_backward",
+    "alias",
+    "alias_backward",
     "alias_copy",
     "alias_copy_out",
     "all",
@@ -2400,6 +2408,7 @@ __all__ = [
     "conv1d",
     "conv2d",
     "conv3d",
+    "conv_depthwise2d_backward",
     "conv_depthwise3d",
     "conv_tbc",
     "conv_tbc_backward",
@@ -2608,6 +2617,8 @@ __all__ = [
     "fmod_scalar_",
     "fmod_tensor",
     "fmod_tensor_",
+    "foreach_maximum_backward",
+    "foreach_norm_backward",
     "frac",
     "frac_",
     "fractional_max_pool2d",
@@ -2621,6 +2632,7 @@ __all__ = [
     "full_like",
     "fused_deepseek_v4_qnorm_rope_kv_rope_insert",
     "fused_dropout",
+    "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
     "gather",
     "gather_backward",
@@ -2665,6 +2677,7 @@ __all__ = [
     "group_norm_backward",
     "grouped_gemm_w8a8",
     "grouped_matmul",
+    "grouped_mm_backward",
     "grouped_mm_w8a8",
     "gru",
     "gru_cell",
@@ -2735,6 +2748,7 @@ __all__ = [
     "index_fill_",
     "index_put",
     "index_put_",
+    "index_put_impl_backward_",
     "index_reduce",
     "index_reduce_",
     "index_reduce_backward",
@@ -2802,11 +2816,8 @@ __all__ = [
     "less_scalar_",
     "lgamma",
     "lgamma_",
-    "lift",
-    "lift_fresh",
     "lift_fresh_copy",
     "lift_fresh_copy_out",
-    "lift_out",
     "linalg__powsum",
     "linalg_cholesky",
     "linalg_cholesky_ex",
@@ -3455,6 +3466,7 @@ __all__ = [
     "swapaxes_",
     "swapdims",
     "swapdims_",
+    "sym_size",
     "sym_size_int",
     "t_copy",
     "t_copy_out",
@@ -3509,7 +3521,6 @@ __all__ = [
     "unbind_copy",
     "underscore_sobol_engine_draw",
     "unflatten_dense_tensors",
-    "unfold",
     "unfold_backward",
     "unfold_copy",
     "uniform",
@@ -3826,3 +3837,17 @@ import flag_gems.ops as _flag_gems_ops_sct3d  # noqa: E402
 
 _flag_gems_ops_sct3d.slow_conv_transpose3d = slow_conv_transpose3d
 del _flag_gems_ops_sct3d
+
+# The tests import the entry from `flag_gems.ops.foreach_maximum_backward`; mirror it to the gcu400 entry.
+_flag_gems_fmb_module = importlib.import_module(
+    "flag_gems.ops.foreach_maximum_backward"
+)
+
+_flag_gems_fmb_module.foreach_maximum_backward = foreach_maximum_backward
+del _flag_gems_fmb_module
+
+# Point `_foreach_maximum_Scalar` at the gcu400 flat kernel: the common 2D grid exceeds grid.y<=255 on large shapes.
+_flag_gems_fb_module = importlib.import_module("flag_gems.ops._foreach_binary")
+
+_flag_gems_fb_module._foreach_maximum_Scalar = _foreach_maximum_Scalar
+del _flag_gems_fb_module

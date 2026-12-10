@@ -3,9 +3,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -351,9 +352,7 @@ _SMALL_N = 16384
 _BULK_BLOCK = 16384
 
 
-def binary_cross_entropy_with_logits(
-    self, target, weight=None, pos_weight=None, reduction=1
-):
+def _bce_forward_kunlunxin(self, target, weight=None, pos_weight=None, reduction=1):
     logger.debug("GEMS_KUNLUNXIN BINARY_CROSS_ENTROPY_WITH_LOGITS")
     has_w = weight is not None
     has_pw = pos_weight is not None
@@ -544,3 +543,342 @@ def binary_cross_entropy_with_logits(
     if reduction == 2:
         return total.to(self.dtype)
     return (total / N).to(self.dtype)
+
+
+@triton.jit
+def _bce_backward_offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += index % shape[axis] * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
+def _bce_round_dtype(x, IS_BF16: tl.constexpr, IS_FP16: tl.constexpr):
+    # ATen's composite backward (FunctionsManual.cpp) rounds every elementwise
+    # intermediate to the io dtype. The shared Gems kernel reproduces that with
+    # `x.to(dtype).to(tl.float32)` casts, but the XPU Triton compiler folds the
+    # bf16 round-trip away, so bf16 silently computes in pure f32 there (one to
+    # two bf16 ULP away from ATen). bf16 therefore uses explicit
+    # round-to-nearest-even bit arithmetic; the f16 round-trip is preserved and
+    # keeps its cast form.
+    if IS_BF16:
+        u = x.to(tl.int32, bitcast=True)
+        u = u + (0x7FFF + ((u >> 16) & 1))
+        u = u & -65536
+        x = u.to(tl.float32, bitcast=True)
+    elif IS_FP16:
+        x = x.to(tl.float16).to(tl.float32)
+    return x
+
+
+@triton.jit
+def _bce_backward_kernel(
+    X,
+    T,
+    W,
+    P,
+    G,
+    DX,
+    DT,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    TS: tl.constexpr,
+    WS: tl.constexpr,
+    PS: tl.constexpr,
+    GS: tl.constexpr,
+    HAS_W: tl.constexpr,
+    HAS_P: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    NEED_X: tl.constexpr,
+    NEED_T: tl.constexpr,
+    IS_BF16: tl.constexpr,
+    IS_FP16: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x0 = tl.load(X + _bce_backward_offset(i, SHAPE, XS), i < N, other=0)
+    t0 = tl.load(T + _bce_backward_offset(i, SHAPE, TS), i < N, other=0)
+    x, target = x0.to(tl.float32), t0.to(tl.float32)
+    if REDUCTION == 0:
+        grad = tl.load(G + _bce_backward_offset(i, SHAPE, GS), i < N, other=0).to(
+            tl.float32
+        )
+    else:
+        grad = tl.load(G).to(tl.float32)
+    if HAS_W:
+        weight = tl.load(W + _bce_backward_offset(i, SHAPE, WS), i < N, other=0).to(
+            tl.float32
+        )
+    if HAS_P:
+        positive = tl.load(P + _bce_backward_offset(i, SHAPE, PS), i < N, other=0).to(
+            tl.float32
+        )
+    if NEED_X:
+        sigmoid = _bce_round_dtype(
+            tl_extra_shim.div_rn(1.0, 1.0 + tl_extra_shim.exp(-x)), IS_BF16, IS_FP16
+        )
+        if HAS_P:
+            t = _bce_round_dtype(positive * target, IS_BF16, IS_FP16)
+            a = _bce_round_dtype(t + 1.0, IS_BF16, IS_FP16)
+            a = _bce_round_dtype(a - target, IS_BF16, IS_FP16)
+            a = _bce_round_dtype(a * sigmoid, IS_BF16, IS_FP16)
+            dx = _bce_round_dtype(a - t, IS_BF16, IS_FP16)
+        else:
+            dx = _bce_round_dtype(sigmoid - target, IS_BF16, IS_FP16)
+        dx = _bce_round_dtype(dx * grad, IS_BF16, IS_FP16)
+        if HAS_W:
+            dx = _bce_round_dtype(dx * weight, IS_BF16, IS_FP16)
+        if REDUCTION == 1:
+            dx = dx / N
+        tl.store(DX + i, dx, i < N)
+    if NEED_T:
+        if HAS_P:
+            log_term = tl_extra_shim.log1p(tl_extra_shim.exp(-tl.abs(x)))
+            log_s = _bce_round_dtype(-tl.maximum(-x, 0.0) - log_term, IS_BF16, IS_FP16)
+            log_not_s = _bce_round_dtype(
+                -tl.maximum(x, 0.0) - log_term, IS_BF16, IS_FP16
+            )
+            weighted = _bce_round_dtype(positive * log_s, IS_BF16, IS_FP16)
+            dt = _bce_round_dtype(log_not_s - weighted, IS_BF16, IS_FP16)
+            dt = _bce_round_dtype(dt * grad, IS_BF16, IS_FP16)
+        else:
+            dt = _bce_round_dtype(-x * grad, IS_BF16, IS_FP16)
+        if HAS_W:
+            dt = _bce_round_dtype(dt * weight, IS_BF16, IS_FP16)
+        if REDUCTION == 1:
+            dt = dt / N
+        tl.store(DT + i, dt, i < N)
+
+
+@triton.jit
+def _bce_backward_flat_kernel(
+    X,
+    T,
+    W,
+    P,
+    G,
+    DX,
+    DT,
+    N,
+    INV_N,
+    HAS_W: tl.constexpr,
+    HAS_P: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    NEED_X: tl.constexpr,
+    NEED_T: tl.constexpr,
+    FOLD_N: tl.constexpr,
+    IS_BF16: tl.constexpr,
+    IS_FP16: tl.constexpr,
+    BLOCK: tl.constexpr,
+    U: tl.constexpr,
+):
+    # Contiguous tile-aligned path: flat offsets, no masks. Masked bulk loads
+    # are unreliable on this backend for some tail geometries, so the caller
+    # only selects this kernel when N is a multiple of BLOCK * U.
+    #
+    # When FOLD_N is set (reduction=mean, N a power of two, no weight) the mean
+    # divisor is folded into the upstream gradient. Scaling by 2^-k is exact, so
+    # round(x * g / 2^k) == round(x * g) / 2^k and the per-element division and
+    # its rounding boundary are both preserved.
+    base = tl.program_id(0) * BLOCK * U
+    for u in tl.static_range(U):
+        i = base + u * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(X + i).to(tl.float32)
+        target = tl.load(T + i).to(tl.float32)
+        if REDUCTION == 0:
+            grad = tl.load(G + i).to(tl.float32)
+        else:
+            grad = tl.load(G).to(tl.float32)
+        if FOLD_N:
+            grad = grad * INV_N
+        if HAS_W:
+            weight = tl.load(W + i).to(tl.float32)
+        if HAS_P:
+            positive = tl.load(P + i).to(tl.float32)
+        if NEED_X:
+            sigmoid = _bce_round_dtype(1.0 / (1.0 + tl.exp(-x)), IS_BF16, IS_FP16)
+            if HAS_P:
+                t = _bce_round_dtype(positive * target, IS_BF16, IS_FP16)
+                a = _bce_round_dtype(t + 1.0, IS_BF16, IS_FP16)
+                a = _bce_round_dtype(a - target, IS_BF16, IS_FP16)
+                a = _bce_round_dtype(a * sigmoid, IS_BF16, IS_FP16)
+                dx = _bce_round_dtype(a - t, IS_BF16, IS_FP16)
+            else:
+                dx = _bce_round_dtype(sigmoid - target, IS_BF16, IS_FP16)
+            if FOLD_N:
+                dx = dx * grad
+            else:
+                dx = _bce_round_dtype(dx * grad, IS_BF16, IS_FP16)
+                if HAS_W:
+                    dx = _bce_round_dtype(dx * weight, IS_BF16, IS_FP16)
+                if REDUCTION == 1:
+                    dx = dx / N
+            tl.store(DX + i, dx)
+        if NEED_T:
+            if HAS_P:
+                log_term = tl_extra_shim.log1p(tl_extra_shim.exp(-tl.abs(x)))
+                log_s = _bce_round_dtype(
+                    -tl.maximum(-x, 0.0) - log_term, IS_BF16, IS_FP16
+                )
+                log_not_s = _bce_round_dtype(
+                    -tl.maximum(x, 0.0) - log_term, IS_BF16, IS_FP16
+                )
+                weighted = _bce_round_dtype(positive * log_s, IS_BF16, IS_FP16)
+                dt = _bce_round_dtype(log_not_s - weighted, IS_BF16, IS_FP16)
+                if FOLD_N:
+                    dt = dt * grad
+                else:
+                    dt = _bce_round_dtype(dt * grad, IS_BF16, IS_FP16)
+            else:
+                dt = (
+                    -x * grad
+                    if FOLD_N
+                    else _bce_round_dtype(-x * grad, IS_BF16, IS_FP16)
+                )
+            if not FOLD_N:
+                if HAS_W:
+                    dt = _bce_round_dtype(dt * weight, IS_BF16, IS_FP16)
+                if REDUCTION == 1:
+                    dt = dt / N
+            tl.store(DT + i, dt)
+
+
+def _bce_backward_flat_cfg(n, is_fp32):
+    # Tile shape measured on P800; the fp32 tile spills at 16384 lanes.
+    candidates = (
+        ((8192, 2), (4096, 1)) if is_fp32 else ((16384, 1), (8192, 1), (4096, 1))
+    )
+    for blk, u in candidates:
+        if n % (blk * u) == 0:
+            return blk, u
+    for blk in (4096, 2048, 1024, 512):
+        if n % blk == 0:
+            return blk, 1
+    return None
+
+
+class BCEWithLogitsFunction(torch.autograd.Function):
+    """Autograd wrapper around the backend-local forward.
+
+    A bare kernel wrapper would silently drop the graph on this backend
+    (``flag_gems.binary_cross_entropy_with_logits`` under ``torch.is_grad_enabled``
+    returned a tensor without ``grad_fn``), so mirror the generic op's
+    ``torch.autograd.Function``.
+    """
+
+    @staticmethod
+    def forward(ctx, x, target, weight, pos_weight, reduction):
+        ctx.save_for_backward(x, target, weight, pos_weight)
+        ctx.reduction = reduction
+        return _bce_forward_kunlunxin(x, target, weight, pos_weight, reduction)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, target, weight, pos_weight = ctx.saved_tensors
+        dx = (
+            torch.empty(x.shape, dtype=x.dtype, device=x.device)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        dt = (
+            torch.empty(target.shape, dtype=target.dtype, device=target.device)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+
+        def strides(t):
+            if t is None:
+                return ()
+            shape = (1,) * (x.ndim - t.ndim) + tuple(t.shape)
+            raw = (0,) * (x.ndim - t.ndim) + tuple(t.stride())
+            return tuple(0 if n == 1 else st for n, st in zip(shape, raw))
+
+        if x.numel():
+            n = x.numel()
+            cfg = (
+                _bce_backward_flat_cfg(n, x.dtype == torch.float32)
+                if x.is_contiguous()
+                and target.is_contiguous()
+                and (weight is None or (weight.is_contiguous() and weight.numel() == n))
+                and (
+                    pos_weight is None
+                    or (pos_weight.is_contiguous() and pos_weight.numel() == n)
+                )
+                and (ctx.reduction != 0 or (grad.is_contiguous() and grad.numel() == n))
+                else None
+            )
+            with torch_device_fn.device(x.device):
+                if cfg is not None:
+                    blk, unroll = cfg
+                    fold_n = ctx.reduction == 1 and weight is None and n & (n - 1) == 0
+                    _bce_backward_flat_kernel[(triton.cdiv(n, blk * unroll),)](
+                        x,
+                        target,
+                        weight,
+                        pos_weight,
+                        grad,
+                        dx,
+                        dt,
+                        n,
+                        1.0 / n if fold_n else 1.0,
+                        weight is not None,
+                        pos_weight is not None,
+                        ctx.reduction,
+                        dx is not None,
+                        dt is not None,
+                        fold_n,
+                        x.dtype == torch.bfloat16,
+                        x.dtype == torch.float16,
+                        blk,
+                        unroll,
+                        enable_fp_fusion=False,
+                    )
+                else:
+                    _bce_backward_kernel[(triton.cdiv(n, 512),)](
+                        x,
+                        target,
+                        weight,
+                        pos_weight,
+                        grad,
+                        dx,
+                        dt,
+                        n,
+                        tuple(x.shape),
+                        tuple(x.stride()),
+                        tuple(target.stride()),
+                        strides(weight),
+                        strides(pos_weight),
+                        tuple(grad.stride()),
+                        weight is not None,
+                        pos_weight is not None,
+                        ctx.reduction,
+                        dx is not None,
+                        dt is not None,
+                        x.dtype == torch.bfloat16,
+                        x.dtype == torch.float16,
+                        512,
+                        enable_fp_fusion=False,
+                    )
+        return dx, dt, None, None, None
+
+
+def binary_cross_entropy_with_logits(
+    self, target, weight=None, pos_weight=None, reduction=1
+):
+    if self.shape != target.shape:
+        raise ValueError("Target size must be the same as input size")
+    if torch.is_grad_enabled():
+        for parameter in (weight, pos_weight):
+            if parameter is not None and parameter.requires_grad:
+                raise RuntimeError(
+                    "binary_cross_entropy_with_logits is not differentiable with respect to weight or pos_weight"
+                )
+        if self.requires_grad or target.requires_grad:
+            return BCEWithLogitsFunction.apply(
+                self, target, weight, pos_weight, reduction
+            )
+    return _bce_forward_kunlunxin(self, target, weight, pos_weight, reduction)
