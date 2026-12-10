@@ -17399,7 +17399,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: poisson_nll_loss
   description: Computes the Poisson negative log likelihood loss.
   for:

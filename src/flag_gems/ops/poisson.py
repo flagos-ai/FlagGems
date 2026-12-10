@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import (
@@ -42,20 +43,16 @@ def _zeros(A, B, N: tl.constexpr, M: tl.constexpr, BLOCK: tl.constexpr):
 def make_zero_plan(*inputs):
     specs = tuple(((tuple(x.shape), x.dtype, x.device) for x in inputs))
     sizes = tuple((math.prod(s[0]) for s in specs))
-    strides = tuple(((0,) * len(shape) for (shape, _, _) in specs))
     assert 1 <= len(specs) <= 2
-    n, m = (int(sizes[0] > 0), int(len(sizes) == 2 and sizes[1] > 0))
-    grid = int(bool(n or m))
+    n, m = sizes[0], sizes[1] if len(sizes) == 2 else 0
+    grid = triton.cdiv(max(n, m), 1024)
     key = (specs, n, m)
     launch = _CODE.get(key)
 
     def backward():
         nonlocal launch
         outputs = tuple(
-            (
-                torch.empty_strided(spec[0], stride, dtype=spec[1], device=spec[2])
-                for (spec, stride) in zip(specs, strides)
-            )
+            (torch.empty(spec[0], dtype=spec[1], device=spec[2]) for spec in specs)
         )
         if grid:
             with torch_device_fn.device(specs[0][2]):
@@ -173,7 +170,9 @@ def poisson(input, generator=None):
     from a Poisson distribution with rate parameter given by the corresponding
     element in input.
     """
-    return Poisson.apply(input, generator)
+    if torch.is_grad_enabled() and input.requires_grad:
+        return Poisson.apply(input, generator)
+    return _poisson_forward_impl(input, generator)
 
 
 def _poisson_forward_impl(input, generator=None):
@@ -187,7 +186,7 @@ def _poisson_forward_impl(input, generator=None):
         torch.float64,
     ), f"Unsupported dtype: {input.dtype}"
 
-    inp = input.contiguous()
+    inp = contiguous(input)
     n = volume(inp.shape)
     out = torch.empty_like(inp)
     if n == 0:
@@ -220,12 +219,10 @@ class Poisson(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, generator=None):
         out = _poisson_forward_impl(input, generator)
-        ctx.save_for_backward(input)
         ctx.zero = make_zero_plan(input)
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        (_,) = ctx.saved_tensors
         grad_lam = ctx.zero()[0]
         return (grad_lam, None)

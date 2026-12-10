@@ -402,3 +402,89 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+# Keep the existing raw CUDA launcher check and its assertions on NVIDIA.
+test_nondefault_stream = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available(),
+    reason="raw CUDA stream assertions require NVIDIA",
+)(test_nondefault_stream)
+
+
+@pytest.mark.poisson
+@pytest.mark.poisson_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(), (0,), (3, 17), (4097,)])
+def test_zero_gradient_is_dense_writable_and_fresh(dtype, shape):
+    x = torch.ones(shape, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    y = flag_gems.poisson(x)
+    first = torch.autograd.grad(
+        y, x, torch.full_like(y, float("nan")), retain_graph=True
+    )[0]
+    assert first.is_contiguous()
+    assert first.untyped_storage().nbytes() == first.numel() * first.element_size()
+    torch.testing.assert_close(first, torch.zeros_like(first), atol=0, rtol=0)
+    first.add_(1)
+    torch.testing.assert_close(first, torch.ones_like(first), atol=0, rtol=0)
+    second = torch.autograd.grad(y, x, torch.ones_like(y))[0]
+    torch.testing.assert_close(second, torch.zeros_like(second), atol=0, rtol=0)
+
+
+@pytest.mark.poisson
+@pytest.mark.poisson_backward
+def test_input_value_mutation_does_not_invalidate_zero_derivative():
+    x = torch.ones((3, 17), device=flag_gems.device, requires_grad=True)
+    ref = x.detach().clone().requires_grad_()
+    y = flag_gems.poisson(x)
+    expected = torch.poisson(ref)
+    with torch.no_grad():
+        x.add_(1)
+        ref.add_(1)
+    actual_grad = torch.autograd.grad(y, x, torch.ones_like(y))[0]
+    expected_grad = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
+    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
+
+
+@pytest.mark.poisson
+@pytest.mark.poisson_backward
+def test_inference_has_no_backward_plan_or_saved_input(monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.poisson")
+
+    def forbidden(*unused):
+        raise AssertionError("inference prepared an unused backward plan")
+
+    x = torch.ones(17, device=flag_gems.device, requires_grad=True)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(module, "make_zero_plan", forbidden)
+        with torch.no_grad():
+            assert not flag_gems.poisson(x).requires_grad
+        assert not flag_gems.poisson(x.detach()).requires_grad
+    captured = []
+
+    def pack(tensor):
+        captured.append(tensor)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        y = flag_gems.poisson(x)
+        grad = torch.autograd.grad(y, x, torch.ones_like(y))[0]
+    assert not captured
+    torch.testing.assert_close(grad, torch.zeros_like(grad), atol=0, rtol=0)
+
+
+@pytest.mark.poisson
+@pytest.mark.poisson_backward
+def test_zero_backward_active_backend_stream():
+    from flag_gems.runtime import torch_device_fn
+
+    x = torch.ones(4097, device=flag_gems.device, requires_grad=True)
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        y = flag_gems.poisson(x)
+        grad = torch.autograd.grad(y, x, torch.ones_like(y))[0]
+        grad.add_(1)
+    torch_device_fn.current_stream().wait_stream(stream)
+    torch.testing.assert_close(grad, torch.ones_like(grad), atol=0, rtol=0)
