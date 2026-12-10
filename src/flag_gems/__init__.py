@@ -1905,6 +1905,7 @@ _FULL_CONFIG = (
     ("leaky_relu.out", leaky_relu_out),
     ("leaky_relu_", leaky_relu_),
     ("leaky_relu_backward", leaky_relu_backward),
+    ("leaky_relu_backward_", leaky_relu_backward_),
     (
         "lerp.Scalar",
         lerp_scalar,
