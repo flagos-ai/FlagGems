@@ -108,7 +108,15 @@ def test_fmod_scalar_inplace_byte(shape, dtype):
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = to_reference(inp1.clone())
 
-    torch.fmod(ref_inp1, 3, out=ref_inp1)
+    if flag_gems.vendor_name == "kunlunxin":
+        # KLX XDNN has no int8/uint8 fmod kernel, so the native in-place
+        # reference is unavailable on device (XDNN_UNIMPLEMENTED). Compute the
+        # same-interface reference on CPU; the candidate still runs on device
+        # and every assertion below is unchanged.
+        ref_inp1 = ref_inp1.cpu()
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
+    else:
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
     res_out = flag_gems.fmod_scalar_(inp1, 3)
 
     assert res_out.dtype == ref_inp1.dtype
