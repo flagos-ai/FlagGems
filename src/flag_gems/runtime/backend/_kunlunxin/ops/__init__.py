@@ -424,6 +424,7 @@ from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
 from .conj_physical_ import conj_physical_  # noqa: F401
+from .conj_physical_backward_ import conj_physical_backward_
 from .contiguous import contiguous
 from .conv1d import conv1d
 from .conv2d import conv2d
@@ -1584,6 +1585,7 @@ __all__ = [
     "column_stack_out",
     "concatenate",
     "conj_physical",
+    "conj_physical_backward_",
     "constant_pad_nd",
     "contiguous",
     "conv1d",
