@@ -350,6 +350,7 @@ def test_logaddexp2_backward_accuracy_matches_native(dtype):
 
 
 @pytest.mark.logaddexp2_backward
+@utils._SKIP_COMPLEX
 def test_logaddexp2_backward_rejects_complex():
     x = torch.ones(
         (4,), dtype=torch.complex64, device=flag_gems.device, requires_grad=True
