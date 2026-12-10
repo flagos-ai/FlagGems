@@ -63,3 +63,41 @@ def test_geqrf():
     )
     bench.set_gems(flag_gems.geqrf)
     bench.run()
+
+
+def _ref_geqrf_autograd(A):
+    """ATen geqrf wrapped so the backward benchmark can time a derivative
+    chain: aten::geqrf itself has no implemented derivative, so the reference
+    uses the same exact adjoint of the packed Householder recursion."""
+
+    class _RefGeqrf(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, A):
+            a, tau = torch.ops.aten.geqrf(A)
+            ctx.save_for_backward(A)
+            return a, tau
+
+        @staticmethod
+        def backward(ctx, ga, gt):
+            (A,) = ctx.saved_tensors
+            m, n = A.shape[-2], A.shape[-1]
+            k = min(m, n)
+            if gt is None:
+                gt = torch.zeros(A.shape[:-2] + (k,), dtype=A.dtype, device=A.device)
+            if ga is None:
+                ga = torch.zeros_like(A)
+            return flag_gems.ops.geqrf._geqrf_bwd_single(A, ga, gt)
+
+    return _RefGeqrf.apply(A)
+
+
+@pytest.mark.geqrf_backward
+def test_geqrf_backward():
+    bench = GeqrfBenchmark(
+        op_name="geqrf",
+        torch_op=_ref_geqrf_autograd,
+        input_fn=None,
+        dtypes=GEQRF_DTYPES,
+    )
+    bench.set_gems(flag_gems.geqrf)
+    bench.run()
