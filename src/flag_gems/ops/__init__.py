@@ -1083,7 +1083,6 @@ from flag_gems.ops.index_put import (
     index_put_,
     index_put_backward,
 )
-from flag_gems.ops.index_put import _index_put_impl_, index_put, index_put_
 from flag_gems.ops.index_put_impl_backward_ import index_put_impl_backward_
 from flag_gems.ops.index_reduce import (
     index_reduce,
