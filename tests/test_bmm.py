@@ -271,7 +271,18 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
     flag_gems.vendor_name != "mthreads",
     reason="MUSA channel-wise FP8 Graph regression",
 )
-@pytest.mark.parametrize("batch, M, K", [(1, 384, 4096), (2, 496, 2048)])
+@pytest.mark.parametrize(
+    "batch, M, K",
+    [
+        (1, 16, 4096),
+        (3, 64, 4096),
+        (1, 128, 4096),
+        (1, 200, 4096),
+        (1, 64, 8192),
+        (1, 384, 4096),
+        (2, 496, 2048),
+    ],
+)
 def test_bmm_w8a8_fp8_long_k_graph(batch, M, K):
     torch.manual_seed(0)
     N = 1024
@@ -310,6 +321,35 @@ def test_bmm_w8a8_fp8_long_k_graph(batch, M, K):
             torch.bmm(a.cpu().float(), b.cpu().float()) * sa.cpu() * sb.cpu()
         ).to(torch.bfloat16)
         utils.gems_assert_close(out.cpu(), expected, torch.bfloat16, reduce_dim=K)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MUSA channel-wise FP8 layouts"
+)
+@pytest.mark.parametrize("batch", [1, 3])
+@pytest.mark.parametrize("k", [128, 4097])
+@pytest.mark.parametrize("padded_inputs", [False, True])
+@pytest.mark.parametrize("strided_out", [False, True])
+def test_bmm_w8a8_fp8_channel_layouts(batch, k, padded_inputs, strided_out):
+    torch.manual_seed(23)
+    m, n = 33, 80
+    pitch = k + 16 if padded_inputs else k
+    a = torch.randn((batch, m, pitch), device=flag_gems.device).to(FP8_DTYPE)
+    b = torch.randn((batch, n, pitch), device=flag_gems.device).to(FP8_DTYPE)
+    a = a[:, :, :k]
+    b = b[:, :, :k].transpose(1, 2)
+    sa = torch.rand((batch, m * 2, 1), device=a.device)[:, ::2, :]
+    sb = torch.rand((batch, 1, n * 3), device=a.device)[:, :, ::3]
+    width = n * 2 if strided_out else n
+    storage = torch.empty((batch, m, width), dtype=torch.bfloat16, device=a.device)
+    out = storage[:, :, ::2] if strided_out else storage
+    expected = (torch.bmm(a.cpu().float(), b.cpu().float()) * sa.cpu() * sb.cpu()).to(
+        out.dtype
+    )
+    actual = flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, k), out=out)
+    assert actual is out
+    utils.gems_assert_close(actual.cpu(), expected, out.dtype, reduce_dim=k)
 
 
 EMPTY_BMM_SHAPES = [
