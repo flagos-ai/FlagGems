@@ -37,7 +37,11 @@ def test_to_sparse_backward(shape, dtype):
 
     res = flag_gems.to_sparse_backward(grad_sparse, input)
     # the forward is a metadata re-wrap, so the dense gradient equals the
-    # gradient materialised back to dense
-    ref = grad_sparse.to_dense()
+    # gradient materialised back to dense; build the expected value as a
+    # reference copy so both sides live on the same device in quick-cpu mode
+    ref_index = utils.to_reference(grad_sparse._indices(), False)
+    ref_values = utils.to_reference(values, False)
+    ref_sparse = torch.sparse_coo_tensor(ref_index, ref_values, sparse.shape).coalesce()
+    ref = ref_sparse.to_dense()
     utils.gems_assert_close(res, ref, dtype)
     assert res.shape == input.shape
