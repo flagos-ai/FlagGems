@@ -9,6 +9,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+from .logaddexp2_backward import _logaddexp2_backward_impl
 
 logger = logging.getLogger(__name__)
 
@@ -333,12 +334,41 @@ def _logaddexp2_impl(self, other):
     return _lad2_nd_launch(a, b, out, n)
 
 
+class Logaddexp2Function(torch.autograd.Function):
+    """``logaddexp2`` with a fused Triton backward for both inputs.
+
+    The backend override used to return the raw kernel output, which dropped
+    the generic autograd.Function; the result had no ``grad_fn`` and every
+    backward path (autograd tests, the backward benchmark) was skipped or
+    failed. Keeping the function here restores the same contract as the
+    generic op while the forward/backward stay on the tuned XPU kernels.
+    """
+
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        with torch_device_fn.device(self.device):
+            return _logaddexp2_impl(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logger.debug("GEMS_KUNLUNXIN LOGADDEXP2_BACKWARD")
+        self_, other_ = ctx.saved_tensors
+        return _logaddexp2_backward_impl(
+            grad_output, self_, other_, ctx.needs_input_grad
+        )
+
+
 def logaddexp2(self, other):
     logger.debug("GEMS_KUNLUNXIN LOGADDEXP2")
+    if self.is_complex() or other.is_complex():
+        raise NotImplementedError("FlagGems logaddexp2 does not support complex inputs")
     if self.device != other.device:
         raise RuntimeError("logaddexp2: inputs must be on the same device")
     supported = (torch.float16, torch.bfloat16, torch.float32)
     if self.dtype not in supported or other.dtype not in supported:
         raise RuntimeError("logaddexp2: unsupported input dtype on Kunlunxin")
+    if torch.is_grad_enabled() and (self.requires_grad or other.requires_grad):
+        return Logaddexp2Function.apply(self, other)
     with torch_device_fn.device(self.device):
         return _logaddexp2_impl(self, other)

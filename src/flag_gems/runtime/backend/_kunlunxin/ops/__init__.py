@@ -731,6 +731,7 @@ from .log_softmax import (
 )
 from .logaddexp import logaddexp, logaddexp_out
 from .logaddexp2 import logaddexp2
+from .logaddexp2_backward import logaddexp2_backward
 from .logaddexp2_out import logaddexp2_out
 from .logcumsumexp import logcumsumexp, logcumsumexp_out
 from .logdet import logdet
@@ -1890,6 +1891,7 @@ __all__ = [
     "log_softmax_out",
     "logaddexp",
     "logaddexp2",
+    "logaddexp2_backward",
     "logaddexp2_out",
     "logaddexp_out",
     "logcumsumexp",
