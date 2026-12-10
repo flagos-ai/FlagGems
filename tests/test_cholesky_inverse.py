@@ -35,8 +35,11 @@ _SKIP_FP64_ON_VENDORS = pytest.mark.skipif(
 )
 CHOLESKY_INVERSE_DTYPES = [
     torch.float32,
-    pytest.param(torch.float64, marks=_SKIP_FP64_ON_VENDORS),
-]
+] + (
+    [pytest.param(torch.float64, marks=_SKIP_FP64_ON_VENDORS)]
+    if utils.fp64_is_supported
+    else []
+)
 
 
 def _factor_metadata(factor):

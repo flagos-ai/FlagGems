@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 
+from .clamp_min_backward import clamp_min_backward
+
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
@@ -232,9 +234,28 @@ def _flat_eligible(A, mini):
     )
 
 
+class ClampMinFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, mini):
+        ctx.save_for_backward(A)
+        ctx.mini = mini
+        return _clamp_min_forward(A, mini)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        return clamp_min_backward(grad_output, A, ctx.mini), None
+
+
 def clamp_min(A, mini):
     if mini is None:
         raise ValueError("Mini must not be None")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return ClampMinFunction.apply(A, mini)
+    return _clamp_min_forward(A, mini)
+
+
+def _clamp_min_forward(A, mini):
     if _flat_eligible(A, mini):
         out = torch.empty_like(A)
         n_total = A.numel()
