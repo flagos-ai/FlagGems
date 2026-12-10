@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.ops.contiguous import contiguous
+from flag_gems.ops.layernorm import layer_norm_backward as _generic_layer_norm_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -469,6 +470,12 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_METAX LAYERNORM_BACKWARD")
+
+    # Empty normalized dimensions use the generic allocation-only contract.
+    if math.prod(normalized_shape) == 0:
+        return _generic_layer_norm_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
 
     grad_out = contiguous(grad_out)
     input = contiguous(input)
