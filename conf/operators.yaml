@@ -6734,7 +6734,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.5.0'
 - id: exp_
   description: The in-place version of `exp()`.
   for:
