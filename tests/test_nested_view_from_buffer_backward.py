@@ -20,8 +20,11 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+# The CPU-reference plumbing (copies of the operands on the reference device)
+# is wired for kunlunxin only; other backends keep the previous behavior.
 pytestmark = pytest.mark.skipif(
-    cfg.TO_CPU, reason="CUDA-only op; no CPU reference implementation"
+    cfg.TO_CPU and flag_gems.vendor_name != "kunlunxin",
+    reason="CUDA-only op; no CPU reference implementation",
 )
 
 if cfg.QUICK_MODE:
@@ -36,9 +39,8 @@ else:
 # carries a zero-size component, case 4 has inter-component gaps (uncovered
 # storage must restore as zero gradient) and case 5 covers non-contiguous
 # component strides. Small shapes keep the per-case cost comparable to the
-# sibling nested backward tests while still exercising every kernel path
-# (identity fast path, contiguous decode, general stride decode, fused and
-# two-kernel variants across the C <= 64 threshold).
+# sibling nested backward tests while still exercising every restore layout
+# (packed copy, contiguous scatter and strided scatter).
 NESTED_VIEW_BACKWARD_CASES = [
     (13, [[3, 3], [1, 4]], [[3, 1], [4, 1]], [0, 9]),
     (8000, [[1000, 4], [1000, 4]], [[4, 1], [4, 1]], [0, 4000]),
@@ -72,6 +74,17 @@ def _eager_reference(grad_output, buffer, sizes, strides, offsets):
     return out
 
 
+def _reference_operands(grad_output, buffer):
+    """Move the eager reference operands to the configured reference device.
+
+    ``--ref cpu`` (``cfg.TO_CPU``) is a test convention, not an implicit CPU
+    redirect: the reference has to be computed on copies that actually live on
+    the reference device.  Values, dtype and layout are preserved; the
+    candidate still runs on (and its output is checked against) the device.
+    """
+    return utils.to_reference(grad_output), utils.to_reference(buffer)
+
+
 def _make_case(case, dtype):
     buffer_size, sizes_data, strides_data, offsets_data = case
     total = sum(torch.tensor(s).prod().item() for s in sizes_data)
@@ -89,7 +102,8 @@ def _make_case(case, dtype):
 def test_nested_view_from_buffer_backward(case, dtype):
     grad_output, buffer, sizes, strides, offsets = _make_case(case, dtype)
 
-    ref_out = _eager_reference(grad_output, buffer, sizes, strides, offsets)
+    ref_grad, ref_buffer = _reference_operands(grad_output, buffer)
+    ref_out = _eager_reference(ref_grad, ref_buffer, sizes, strides, offsets)
     res_out = flag_gems._nested_view_from_buffer_backward(
         grad_output, buffer, sizes, strides, offsets
     )
@@ -180,7 +194,10 @@ def test_nested_view_from_buffer_backward_autograd_chain(dtype):
     restored = flag_gems._nested_view_from_buffer_backward(
         packed, res_buffer.detach(), sizes, strides, offsets
     )
-    utils.gems_assert_close(restored, res_buffer_grad, dtype)
+    # Compare against the reference-side native autograd gradient: it is the
+    # reference device's result (CPU under --ref cpu) and is value-identical to
+    # the device-side one, so the restore contract is checked either way.
+    utils.gems_assert_close(restored, ref_buffer_grad, dtype)
 
 
 @pytest.mark.nested_view_from_buffer_backward
@@ -207,7 +224,7 @@ def test_nested_view_from_buffer_backward_bridge(dtype):
     # component gradients of the same chain are the upstream input of the
     # restore; the restore must reproduce the native buffer gradient. The
     # buffer gradient is taken last so the graph is freed only once.
-    ref_buffer = buffer.detach().requires_grad_(True)
+    ref_buffer = utils.to_reference(buffer).detach().requires_grad_(True)
     ref_nt = torch.ops.aten._nested_view_from_buffer.default(
         ref_buffer, sizes, strides, offsets
     )
@@ -225,6 +242,9 @@ def test_nested_view_from_buffer_backward_bridge(dtype):
     grad_output = torch.cat(
         [ref_c0_grad.contiguous().reshape(-1), ref_c1_grad.contiguous().reshape(-1)]
     )
+    # The reference gradient lives on the reference device; the candidate
+    # consumes the same values on the device under test.
+    grad_output = grad_output.to(flag_gems.device)
 
     res_out = flag_gems._nested_view_from_buffer_backward(
         grad_output, buffer, sizes, strides, offsets
