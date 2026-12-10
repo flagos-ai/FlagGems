@@ -16,13 +16,46 @@
 import logging
 
 import torch
+import triton
 
 # Use the gcu400 copy_ (flat, address-clamped tiles): the generic
 # pointwise block-pointer copy rounds its tail tile up and is what took the
 # card down on 2026-11-10.
-from flag_gems.runtime.backend._enflame.gcu400.ops.copy import copy_
+from flag_gems.runtime.backend._enflame.gcu400.ops.copy import _flat_copy_kernel, copy_
 
 logger = logging.getLogger(__name__)
+
+# A single-CTA grid-stride pass fits at most 16 KB of int32 words; above it the deeper copy_ tiling wins.
+_SMALL_FLAT_MAX_WORDS = 4096
+
+
+def _try_small_flat(out: torch.Tensor, src: torch.Tensor) -> bool:
+    """Single-CTA flat word copy for tiny contiguous same-shape operands."""
+    if not src.is_contiguous() or not out.is_contiguous():
+        return False
+    esize = src.element_size()
+    if (src.numel() * esize) % 4 != 0:
+        return False
+    if (src.storage_offset() * esize) % 4 or (out.storage_offset() * esize) % 4:
+        return False
+    n_words = src.numel() * esize // 4
+    if n_words == 0 or n_words > _SMALL_FLAT_MAX_WORDS:
+        return False
+    try:
+        src_view = src.reshape(-1).view(torch.int32)
+        out_view = out.reshape(-1).view(torch.int32)
+    except (RuntimeError, TypeError, NotImplementedError):
+        return False
+    block = triton.next_power_of_2(n_words)
+    _flat_copy_kernel[(1,)](
+        src_view,
+        out_view,
+        n_words,
+        BLOCK_SIZE=block,
+        GRID_SIZE=1,
+        num_warps=2,
+    )
+    return True
 
 
 def expand_copy(x: torch.Tensor, size) -> torch.Tensor:
@@ -39,6 +72,7 @@ def expand_copy(x: torch.Tensor, size) -> torch.Tensor:
     device = x.device
 
     # Create output tensor with target shape on the same device
+    same_shape = size_tuple == x.shape
     out = torch.empty(size_tuple, dtype=x.dtype, device=device)
 
     # Handle empty tensors
@@ -46,11 +80,16 @@ def expand_copy(x: torch.Tensor, size) -> torch.Tensor:
         return out
 
     # Use torch.expand to get a broadcasted view with correct strides
-    expanded_src = x.expand(size_tuple)
+    if same_shape:
+        expanded_src = x
+    else:
+        expanded_src = x.expand(size_tuple)
+        # Ensure expanded_src is on the right device (expand preserves device)
+        if expanded_src.device != device:
+            expanded_src = expanded_src.to(device)
 
-    # Ensure expanded_src is on the right device (expand preserves device)
-    if expanded_src.device != device:
-        expanded_src = expanded_src.to(device)
+    if _try_small_flat(out, expanded_src):
+        return out
 
     # Use FlagGems copy_ which properly handles broadcasting
     return copy_(out, expanded_src)

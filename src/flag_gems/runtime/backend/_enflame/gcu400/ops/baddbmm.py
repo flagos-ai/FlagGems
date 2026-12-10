@@ -24,10 +24,11 @@ from flag_gems.utils import libentry
 from .bmm import (
     _16BIT_TILE_LADDER,
     _DSM_HARD_LIMIT_BYTES,
+    _MIN_PROGRAMS_PER_TILE,
     _SAFE_FALLBACK_CONFIG,
     _clamp_tile,
+    _fit_num_stages,
     _select_gemm_config,
-    bmm,
 )
 from .mul import mul
 from .sum_to_size import sum_to_size
@@ -52,6 +53,16 @@ logger = logging.getLogger(__name__)
 # the hardware grid.x limit -- so the operator failed instead of just running
 # slower.
 _ACC_BYTES = 4
+
+# The bias epilogue needs a second accumulator buffer, so this ladder trades K depth for pipeline stages.
+_BADDBMM_16BIT_LADDER = (
+    (256, 128, 256, 2),
+    (128, 256, 256, 2),
+    (256, 128, 256, 2),
+    (128, 256, 512, 2),
+    (128, 128, 256, 2),
+    (64, 64, 512, 4),
+)
 
 
 def _tile_fits(block_m, block_n, block_k):
@@ -80,8 +91,36 @@ def _select_baddbmm_config(Batch, M, N, K, dtype):
     # That table also clamps every tile to the problem dimensions and fits the
     # software pipeline into the DSM budget, which is what used to make the
     # N == 1 accuracy cases fail to compile.
+    # The bias epilogue's second accumulator buffer caps the pipeline depth of bmm's deep-K tile.
+    if dtype in (torch.float16, torch.bfloat16) and not (
+        K < 128 or (M <= 512 and N <= 512 and K <= 512)
+    ):
+        for cand_m, cand_n, cand_k, cand_warps in _BADDBMM_16BIT_LADDER:
+            cand_m = _clamp_tile(M, cand_m)
+            cand_n = _clamp_tile(N, cand_n)
+            cand_k = _clamp_tile(K, cand_k, floor=16)
+            if not _tile_fits(cand_m, cand_n, cand_k):
+                continue
+            programs = Batch * triton.cdiv(M, cand_m) * triton.cdiv(N, cand_n)
+            if programs < _MIN_PROGRAMS_PER_TILE:
+                continue
+            num_stages = _baddbmm_stages(cand_m, cand_n, cand_k)
+            even = M % cand_m == 0 and N % cand_n == 0 and K % cand_k == 0
+            return cand_m, cand_n, cand_k, cand_warps, num_stages, even
     config = _select_gemm_config(Batch, M, N, K, dtype)
     block_m, block_n, block_k, num_warps, num_stages, even = config
+    # Tall-K shapes with a tiny program count otherwise loop hundreds of latency-bound K
+    # iterations; deepen BLOCK_K to 512 (symmetric tile only: asymmetric BLOCK_K in [128,512) miscompiles).
+    programs = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    if block_k < 512 and K > 512 and programs < 48 and block_m == block_n:
+        deep_k = _clamp_tile(K, 512, floor=16)
+        block_k = deep_k
+        if dtype in (torch.float16, torch.bfloat16):
+            num_stages = _baddbmm_stages(block_m, block_n, block_k)
+        else:
+            num_stages = _fit_num_stages(block_m, block_n, block_k, 4, num_stages)
+        even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+        config = (block_m, block_n, block_k, num_warps, num_stages, even)
     if dtype not in (torch.float16, torch.bfloat16) or _tile_fits(
         block_m, block_n, block_k
     ):
@@ -132,6 +171,7 @@ def baddbmm_kernel(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     EVEN: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
 ):
     pid = tl.program_id(0)
     grid_m = tl.cdiv(M, BLOCK_M)
@@ -147,19 +187,21 @@ def baddbmm_kernel(
     pid_m = group_id * GROUP_M + (pid_mn % group_size)
     pid_n = (pid_mn % width) // group_size
 
-    offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
-
-    a_ptrs = (
-        A
-        + pid_b * stride_ab
-        + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    a_bp = tl.make_block_ptr(
+        base=A + pid_b * stride_ab,
+        shape=(M, K),
+        strides=(stride_am, stride_ak),
+        offsets=(pid_m * BLOCK_M, 0),
+        block_shape=(BLOCK_M, BLOCK_K),
+        order=(1, 0),
     )
-    b_ptrs = (
-        B
-        + pid_b * stride_bb
-        + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+    b_bp = tl.make_block_ptr(
+        base=B + pid_b * stride_bb,
+        shape=(K, N),
+        strides=(stride_bk, stride_bn),
+        offsets=(0, pid_n * BLOCK_N),
+        block_shape=(BLOCK_K, BLOCK_N),
+        order=(1, 0),
     )
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
@@ -167,27 +209,20 @@ def baddbmm_kernel(
     # avoiding a runtime branch interrupting the tl.dot pipeline (a runtime branch degrades dot to scalar compute).
     if EVEN:
         for k in range(0, tl.cdiv(K, BLOCK_K)):
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
-            acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a = tl.load(a_bp)
+            b = tl.load(b_bp)
+            acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            tl.debug_barrier()
+            a_bp = tl.advance(a_bp, (0, BLOCK_K))
+            b_bp = tl.advance(b_bp, (BLOCK_K, 0))
     else:
         for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_remaining = K - k * BLOCK_K
-            a = tl.load(
-                a_ptrs,
-                mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
-                other=0.0,
-            )
-            b = tl.load(
-                b_ptrs,
-                mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
-                other=0.0,
-            )
-            acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
+            b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
+            acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            tl.debug_barrier()
+            a_bp = tl.advance(a_bp, (0, BLOCK_K))
+            b_bp = tl.advance(b_bp, (BLOCK_K, 0))
 
     offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -199,26 +234,98 @@ def baddbmm_kernel(
     )
     # bias participates in the epilogue with its original stride (0-stride is broadcast), avoiding broadcast_to+
     # contiguous full materialization of a whole (B,M,N) copy.
-    bias_ptrs = (
-        bias
-        + pid_b * stride_bias_b
-        + offs_cm[:, None] * stride_bias_m
-        + offs_cn[None, :] * stride_bias_n
-    )
-
-    if EVEN:
-        bi = tl.load(bias_ptrs)
-        out = acc * alpha + bi * beta
-        tl.store(c_ptrs, out.to(C.dtype.element_ty))
+    if HAS_BIAS:
+        bias_ptrs = (
+            bias
+            + pid_b * stride_bias_b
+            + offs_cm[:, None] * stride_bias_m
+            + offs_cn[None, :] * stride_bias_n
+        )
+        if EVEN:
+            bi = tl.load(bias_ptrs)
+            out = acc * alpha + bi * beta
+            tl.store(c_ptrs, out.to(C.dtype.element_ty))
+        else:
+            c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+            bi = tl.load(bias_ptrs, mask=c_mask, other=0.0)
+            out = acc * alpha + bi * beta
+            tl.store(c_ptrs, out.to(C.dtype.element_ty), mask=c_mask)
     else:
-        c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-        bi = tl.load(bias_ptrs, mask=c_mask, other=0.0)
-        out = acc * alpha + bi * beta
-        tl.store(c_ptrs, out.to(C.dtype.element_ty), mask=c_mask)
+        if EVEN:
+            tl.store(c_ptrs, (acc * alpha).to(C.dtype.element_ty))
+        else:
+            c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+            tl.store(c_ptrs, (acc * alpha).to(C.dtype.element_ty), mask=c_mask)
+
+
+@triton.jit(do_not_specialize=["beta"])
+def baddbmm_bias_only_kernel(
+    C,
+    bias,
+    beta,
+    n_elements,
+    M,
+    N,
+    stride_cb: tl.constexpr,
+    stride_cm: tl.constexpr,
+    stride_cn: tl.constexpr,
+    stride_bias_b: tl.constexpr,
+    stride_bias_m: tl.constexpr,
+    stride_bias_n: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # K == 0 leaves the result exactly beta * bias; write it with a plain
+    # elementwise pass, since the GEMM epilogue drops stores on a zero-trip K loop.
+    pid = tl.program_id(0)
+    num_ctas = tl.num_programs(0)
+    n_tiles = tl.cdiv(n_elements, BLOCK)
+    for tile in range(pid, n_tiles, num_ctas):
+        idx = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < n_elements
+        b_n = idx % N
+        rows = idx // N
+        b_m = rows % M
+        b_b = rows // M
+        c_off = b_b * stride_cb + b_m * stride_cm + b_n * stride_cn
+        bias_off = b_b * stride_bias_b + b_m * stride_bias_m + b_n * stride_bias_n
+        bi = tl.load(bias + bias_off, mask=mask, other=0.0)
+        tl.store(C + c_off, (bi * beta).to(C.dtype.element_ty), mask=mask)
+
+
+def _launch_bias_only(out, bbias, beta):
+    n = out.numel()
+    block = min(1024, max(2, triton.next_power_of_2(n)))
+    grid = (min(24, triton.cdiv(n, block)),)
+    with torch_device_fn.device(out.device):
+        baddbmm_bias_only_kernel[grid](
+            out,
+            bbias,
+            beta,
+            n,
+            out.shape[1],
+            out.shape[2],
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            bbias.stride(0),
+            bbias.stride(1),
+            bbias.stride(2),
+            BLOCK=block,
+            num_warps=4,
+        )
 
 
 def _launch_baddbmm(A, B, bias, out, Batch, M, N, K, alpha, beta):
     # Centralize config dispatch and kernel launch, shared by baddbmm / baddbmm_out.
+    if out.numel() == 0:
+        return
+    if K == 0:
+        if bias.dim() == 3 and bias.shape == (Batch, M, N):
+            bbias = bias
+        else:
+            bbias = bias.broadcast_to((Batch, M, N))
+        _launch_bias_only(out, bbias, beta)
+        return
     block_m, block_n, block_k, num_warps, num_stages, even = _select_baddbmm_config(
         Batch, M, N, K, A.dtype
     )
@@ -264,6 +371,7 @@ def _launch_baddbmm(A, B, bias, out, Batch, M, N, K, alpha, beta):
             BLOCK_K=bk,
             GROUP_M=8,
             EVEN=ev,
+            HAS_BIAS=True,
             num_warps=warps,
             num_stages=stages,
         )
@@ -326,6 +434,26 @@ class BaddbmmFunction(torch.autograd.Function):
 
 
 def compute_bias_grad(d_output, beta, bias):
+    if bias.numel() == 0:
+        # Zero elements: there is nothing to reduce, and sum_to_size's scalar
+        # fast path cannot reshape an empty reduction back to a size-0 target.
+        return torch.empty(bias.shape, dtype=bias.dtype, device=bias.device)
+    if isinstance(beta, (int, float)) and beta == 1.0 and d_output.dtype == bias.dtype:
+        # 1.0 scaling is exact in every dtype, so the native fp32-opmath
+        # product round-trips to d_output; reduce it directly.
+        # A contiguous last-dim bias reduces through the cheaper 2-D row-sum
+        # path instead of the generic multi-dim dim_compress path.
+        if (
+            bias.dim() == 1
+            and d_output.ndim >= 2
+            and d_output.is_contiguous()
+            and d_output.shape[-1] == bias.shape[0]
+            and d_output.numel() <= 2**31 - 1
+        ):
+            return sum_to_size(
+                d_output.reshape(-1, d_output.shape[-1]), (bias.shape[0],)
+            )
+        return sum_to_size(d_output, bias.shape)
     # Native baddbmm backward scales grad_output by beta elementwise in the
     # input dtype (so each product is rounded to fp16/bf16) and only then
     # reduces over the broadcast dims.  Reproduce that order here: multiply
@@ -335,10 +463,6 @@ def compute_bias_grad(d_output, beta, bias):
     # backward tests exercise.  The reduction goes through the Triton
     # sum_to_size op so the whole backward path stays aten-free (a torch
     # .sum() reduction is rejected by test_backward_uses_gems_compute).
-    if bias.numel() == 0:
-        # Zero elements: there is nothing to reduce, and sum_to_size's scalar
-        # fast path cannot reshape an empty reduction back to a size-0 target.
-        return torch.empty(bias.shape, dtype=bias.dtype, device=bias.device)
     work_dtype = (
         torch.float32
         if d_output.dtype in (torch.float16, torch.bfloat16)
@@ -355,32 +479,97 @@ def compute_bias_grad(d_output, beta, bias):
     return sum_to_size(grad_bias, bias.shape).to(bias.dtype)
 
 
+def _launch_bwd_gemm(A, B, out, alpha, Batch, M, N, K):
+    # Backward gradients are alpha-scaled batched GEMMs with no bias term: reuse
+    # the baddbmm core with HAS_BIAS=False on the strided operands (no copy).
+    if out.numel() == 0:
+        return
+    if K == 0:
+        from flag_gems.runtime.backend._enflame.gcu400.ops.fill import fill_scalar_
+
+        fill_scalar_(out, 0)
+        return
+    block_m, block_n, block_k, num_warps, num_stages, even = _select_gemm_config(
+        Batch, M, N, K, A.dtype
+    )
+    if A.dtype in (torch.float32, torch.float64) and block_k >= 128 and K > block_k:
+        # fp32 dot over the transposed backward operands races once the K loop
+        # runs more than one iteration: only the 64x64x64 tile is bitwise exact.
+        block_m = _clamp_tile(M, 64)
+        block_n = _clamp_tile(N, 64)
+        block_k = 64
+        num_warps = 4
+        num_stages = 2
+        even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    dot_dtype = tl.float64 if A.dtype == torch.float64 else tl.float32
+    args = (
+        A,
+        B,
+        out,
+        out,
+        alpha,
+        0.0,
+        Batch,
+        M,
+        N,
+        K,
+        A.stride(0),
+        A.stride(1),
+        A.stride(2),
+        B.stride(0),
+        B.stride(1),
+        B.stride(2),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        0,
+        0,
+        0,
+    )
+
+    def _issue(bm, bn, bk, warps, stages, ev):
+        grid = (Batch * triton.cdiv(M, bm) * triton.cdiv(N, bn),)
+        baddbmm_kernel[grid](
+            *args,
+            dot_out_dtype=dot_dtype,
+            BLOCK_M=bm,
+            BLOCK_N=bn,
+            BLOCK_K=bk,
+            GROUP_M=8,
+            EVEN=ev,
+            HAS_BIAS=False,
+            num_warps=warps,
+            num_stages=stages,
+        )
+
+    with torch_device_fn.device(A.device):
+        try:
+            _issue(block_m, block_n, block_k, num_warps, num_stages, even)
+        except triton.runtime.errors.OutOfResources:
+            block_m, block_n, block_k, num_warps, num_stages = _SAFE_FALLBACK_CONFIG
+            block_m = _clamp_tile(M, block_m)
+            block_n = _clamp_tile(N, block_n)
+            block_k = _clamp_tile(K, block_k, floor=16)
+            even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+            _issue(block_m, block_n, block_k, num_warps, num_stages, even)
+
+
 def compute_A_grad(d_output, B, alpha):
     B_T = B.transpose(1, 2)
-    if B.dtype == torch.float16:
-        Bcopy = B_T.to(torch.float32)
-        dcopye = d_output.to(torch.float32)
-        mul1 = bmm(dcopye, Bcopy)
-        grad_A = mul(mul1, alpha)
-        grad_A = grad_A.to(torch.float16)
-    else:
-        mul1 = bmm(d_output, B_T)
-        grad_A = mul(mul1, alpha)
-    return grad_A
+    batch, Mo, No = d_output.shape
+    Ko = B.shape[1]
+    out = torch.empty((batch, Mo, Ko), dtype=d_output.dtype, device=d_output.device)
+    _launch_bwd_gemm(d_output, B_T, out, alpha, batch, Mo, Ko, No)
+    return out
 
 
 def compute_B_grad(A, d_output, alpha):
     A_T = A.transpose(1, 2)
-    if A.dtype == torch.float16:
-        Acopy = A_T.to(torch.float32)
-        dcopye = d_output.to(torch.float32)
-        mul2 = bmm(Acopy, dcopye)
-        grad_B = mul(mul2, alpha)
-        grad_B = grad_B.to(torch.float16)
-    else:
-        mul2 = bmm(A_T, d_output)
-        grad_B = mul(mul2, alpha)
-    return grad_B
+    batch, Mo, Ko = A.shape
+    N = d_output.shape[2]
+    out = torch.empty((batch, Ko, N), dtype=A.dtype, device=A.device)
+    _launch_bwd_gemm(A_T, d_output, out, alpha, batch, Ko, N, Mo)
+    return out
 
 
 def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
@@ -390,6 +579,12 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
     assert (
         out.shape == (batch, M, N) and out.dtype == A.dtype
     ), "Incompatible output shape or dtype for baddbmm.out"
+    # Non-row-major out needs contiguous staging: the masked GCU store only writes each tile's first row.
+    if out.numel() != 0 and out.stride(-1) != 1:
+        staged = torch.empty(out.shape, dtype=out.dtype, device=out.device)
+        _launch_baddbmm(A, B, bias, staged, batch, M, N, K, alpha, beta)
+        out.copy_(staged)
+        return out
     _launch_baddbmm(A, B, bias, out, batch, M, N, K, alpha, beta)
     return out
 
