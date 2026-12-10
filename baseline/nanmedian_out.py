@@ -20,10 +20,6 @@ Grid: 12 collection point(s) over 7 dtype(s), taken from the shapes and inputs
 this operator's benchmark uses (N or M, N).
 """
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
 import _common
 import torch
 

@@ -24,10 +24,6 @@ Mirrors benchmark/test_special_airy_ai.py (base.UnaryPointwiseOutBenchmark):
 airy_ai CUDA is float32-only.
 """
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
 import torch
 
 OP_NAME = "special_airy_ai_out"

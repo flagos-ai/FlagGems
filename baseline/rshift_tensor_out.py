@@ -28,10 +28,6 @@ for the .Tensor_out overload.
 int64 is in the pool because the NVIDIA backend reports int64_enabled=True.
 """
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
 import torch
 
 OP_NAME = "rshift_tensor_out"

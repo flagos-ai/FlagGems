@@ -21,10 +21,6 @@ this operator's benchmark uses (sorted_sequence shape, values shape, sorter,
 right, out_int32).
 """
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
 import _common
 import torch
 

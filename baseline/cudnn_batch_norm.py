@@ -31,10 +31,6 @@ eps 1e-5.
 float64 is listed because the NVIDIA backend reports fp64_enabled=True.
 """
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
 import torch
 
 OP_NAME = "cudnn_batch_norm"

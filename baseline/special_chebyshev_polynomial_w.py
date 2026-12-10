@@ -31,10 +31,6 @@ with `x * 2 - 1`.
 float32 only: the chebyshev_polynomial CUDA kernels support no other dtype.
 """
 
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-from _common_generator import install
 import torch
 
 OP_NAME = "special_chebyshev_polynomial_w"
