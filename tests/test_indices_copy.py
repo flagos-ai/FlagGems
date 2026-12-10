@@ -67,10 +67,10 @@ def _make_coo(nnd, nnz, size, device, seed=0):
 def _ref_device():
     """Device that must hold the reference tensor.
 
-    Only reached on the enflame backend under ``--ref cpu`` (every other vendor
-    keeps the upstream skip); there the reference lives on the CPU. Otherwise
-    it stays on ``flag_gems.device`` so the default lane keeps its device-side
-    comparison.
+    Only reached on the enflame/kunlunxin backend under ``--ref cpu`` (every
+    other vendor keeps the upstream skip); there the reference lives on the
+    CPU. Otherwise it stays on ``flag_gems.device`` so the default lane keeps
+    its device-side comparison.
     """
     return "cpu" if utils.TO_CPU else flag_gems.device
 
@@ -79,8 +79,9 @@ def _ref_device():
 @pytest.mark.parametrize("nnd, nnz, size", SPARSE_INDICES_SHAPES)
 def test_indices_copy(nnd, nnz, size):
     # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+    # reference to CPU; kunlunxin runs this lane too, comparing after the
+    # result is moved to the CPU reference's device.
+    if utils.TO_CPU and flag_gems.vendor_name not in ("enflame", "kunlunxin"):
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     # The native CUDA op has no sparse-COO kernel, so the reference is the
     # plain indices accessor copied on device.
@@ -101,8 +102,9 @@ def test_indices_copy(nnd, nnz, size):
 @pytest.mark.indices_copy
 def test_indices_copy_empty():
     # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+    # reference to CPU; kunlunxin runs this lane too, comparing after the
+    # result is moved to the CPU reference's device.
+    if utils.TO_CPU and flag_gems.vendor_name not in ("enflame", "kunlunxin"):
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = torch.sparse_coo_tensor(
         torch.zeros((2, 0), dtype=torch.int64, device=flag_gems.device),
