@@ -81,8 +81,6 @@ def _tensordot_out_kernel(
     stride_bn,
     stride_cm,
     stride_cn,
-    offset_a,
-    offset_b,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -113,8 +111,10 @@ def _tensordot_out_kernel(
     rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
-    Aptr = A + offset_a + rm[:, None] * stride_am + rk[None, :] * stride_ak
-    Bptr = B + offset_b + rk[:, None] * stride_bk + rn[None, :] * stride_bn
+    # Triton passes a tensor's data_ptr, which already includes its storage
+    # offset, so the collapsed (M, K)/(K, N) views need no extra base offset.
+    Aptr = A + rm[:, None] * stride_am + rk[None, :] * stride_ak
+    Bptr = B + rk[:, None] * stride_bk + rn[None, :] * stride_bn
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_remaining = K - k * BLOCK_K
@@ -286,8 +286,6 @@ def _gemm_into(a2d, b2d, out2d, M, N, K):
         b2d.stride(1),
         out2d.stride(0),
         out2d.stride(1),
-        a2d.storage_offset(),
-        b2d.storage_offset(),
         BLOCK_M=blk_m,
         BLOCK_N=blk_n,
         BLOCK_K=blk_k,
