@@ -1075,7 +1075,7 @@ from flag_gems.ops.igammac_ import igammac_
 from flag_gems.ops.im2col import im2col, im2col_backward
 from flag_gems.ops.index import index
 from flag_gems.ops.index_add import index_add, index_add_, index_add_backward
-from flag_gems.ops.index_copy_ import index_copy, index_copy_
+from flag_gems.ops.index_copy_ import index_copy, index_copy_, index_copy_backward
 from flag_gems.ops.index_fill import index_fill, index_fill_, index_fill_backward
 from flag_gems.ops.index_put import _index_put_impl_, index_put, index_put_
 from flag_gems.ops.index_put_impl_backward_ import index_put_impl_backward_
@@ -2870,6 +2870,7 @@ __all__ = [
     "index_add_backward",
     "index_copy",
     "index_copy_",
+    "index_copy_backward",
     "index_fill",
     "index_fill_",
     "index_fill_backward",
