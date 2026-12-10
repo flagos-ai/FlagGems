@@ -1320,30 +1320,24 @@ def _launch_mm_gemm(a, b, out, tuned, split_k):
 
 def mm(a, b, *, out=None):
     logger.debug("GEMS METAX MM")
+    assert a.shape[1] == b.shape[0], "incompatible dimensions"
     m, k = a.shape
-    other_k, n = b.shape
-    assert k == other_k, "incompatible dimensions"
+    n = b.shape[1]
     if out is None:
         out = torch.empty((m, n), device=a.device, dtype=a.dtype)
-    if not m or not n or not k:
-        with torch_device_fn.device(a.device):
-            out.zero_()
-        return out
-    if n == 1:
-        return mv(
-            a, b, out=out, _mm_layout=(m, k, a.stride(), b.stride(0), out.stride(0))
-        )
-    if m == 1:
-        # B.T @ A[0] uses the original pointers with the weight strides reversed.
-        return mv(
-            b,
-            a,
-            out=out,
-            _mm_layout=(n, k, b.stride()[::-1], a.stride(1), out.stride(1)),
-        )
-
     a_strides, b_strides, c_strides = a.stride(), b.stride(), out.stride()
+
     with torch_device_fn.device(a.device):
+        if not m or not n or not k:
+            out.zero_()
+            return out
+        if n == 1:
+            mv(a, b.squeeze(1), out=out.squeeze(1))
+            return out
+        if m == 1:
+            mv(b.transpose(0, 1), a[0], out=out[0])
+            return out
+
         properties = get_device_properties(a.device.index)
         tuned, split_k, pack_rhs = _dispatch_mm(
             m,
