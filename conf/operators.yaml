@@ -17356,7 +17356,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: pixel_unshuffle
   description: 'Rearranges elements from a low-resolution feature map with many channels
 
