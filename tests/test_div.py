@@ -702,3 +702,104 @@ def test_div_mode_scalar_(shape, scalar, rounding_mode, dtype):
         utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True, atol=5)
     else:
         utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+# div.Tensor / div.Scalar on low-precision dtypes.
+# Native true division promotes int8/uint8 operands to float32; fp8 division is
+# not implemented natively on CUDA, so the reference runs through float32.
+@pytest.mark.div_tensor
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_div_tensor_low_precision(shape, dtype):
+    if dtype in utils.BYTE_DTYPES:
+        if dtype == torch.uint8:
+            inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
+            inp2 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
+        else:
+            inp1 = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+            inp2 = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+            inp2 = torch.where(inp2 == 0, 1, inp2)
+        ref_inp1 = utils.to_reference(inp1, False)
+        ref_inp2 = utils.to_reference(inp2, False)
+
+        ref_out = torch.div(ref_inp1, ref_inp2)
+        res_out = flag_gems.true_divide(inp1, inp2)
+
+        assert res_out.dtype == torch.float32
+        utils.gems_assert_close(res_out, ref_out, torch.float32)
+    else:
+        inp1 = (
+            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            .clamp(-4, 4)
+            .to(dtype)
+        )
+        inp2 = (
+            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            .clamp(-4, 4)
+            .to(dtype)
+        )
+        inp2 = torch.where(inp2 == 0, 1, inp2)
+        ref_inp1 = utils.to_reference(inp1.float())
+        ref_inp2 = utils.to_reference(inp2.float())
+
+        ref_out = torch.div(ref_inp1, ref_inp2)
+        res_out = flag_gems.true_divide(inp1, inp2)
+
+        assert res_out.dtype == torch.float32
+        utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.div_scalar
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("scalar", utils.SCALARS)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_div_scalar_low_precision(shape, scalar, dtype):
+    if dtype in utils.BYTE_DTYPES:
+        if dtype == torch.uint8:
+            inp = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
+        else:
+            inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+        ref_inp = utils.to_reference(inp, False)
+
+        ref_out = torch.div(ref_inp, scalar)
+        res_out = flag_gems.true_divide(inp, scalar)
+
+        assert res_out.dtype == torch.float32
+        utils.gems_assert_close(res_out, ref_out, torch.float32)
+    else:
+        inp = (
+            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            .clamp(-4, 4)
+            .to(dtype)
+        )
+        ref_out = torch.div(utils.to_reference(inp.float()), scalar)
+        res_out = flag_gems.true_divide(inp, scalar)
+
+        assert res_out.dtype == torch.float32
+        utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.div_scalar_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("scalar", [s for s in utils.SCALARS if abs(s) >= 0.01])
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_div_scalar__low_precision(shape, scalar, dtype):
+    # In-place div keeps the self tensor's dtype. Native div_ on integer
+    # tensors rejects the float promotion outright ("result type Float can't
+    # be cast to ...") and is not implemented for fp8; FlagGems keeps the fp8
+    # in-place path working, so only fp8 is covered here with a float32
+    # reference. Scalars are restricted so the quotient stays inside the fp8
+    # representable range: float8_e4m3fn saturates to NaN on overflow in the
+    # reference cast while the gems kernel saturates to the dtype max, and
+    # values beyond that are implementation-defined on both sides.
+    inp = (
+        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        .clamp(-4, 4)
+        .to(dtype)
+    )
+    ref_out = torch.div(utils.to_reference(inp.float()), scalar).to(dtype)
+    res_out = flag_gems.true_divide_(inp, scalar)
+
+    assert res_out is inp
+    assert res_out.dtype == dtype
+    utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)

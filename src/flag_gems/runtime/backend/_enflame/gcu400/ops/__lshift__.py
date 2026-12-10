@@ -25,12 +25,21 @@ vs local flat 40.2us = 4.57x) and lacks the int64 narrowing platform emulation.
 
 import logging
 
-from .bitwise_left_shift import bitwise_left_shift
+from .bitwise_left_shift import bitwise_left_shift, bitwise_left_shift_out
 
 logger = logging.getLogger(__name__)
 
 
-def __lshift__(self, other):
+def __lshift__(self, other, *, out=None):
+    """Dunder left shift, including the ``out=`` overloads.
+
+    ``aten::__lshift__.Scalar_out`` / ``.Tensor_out`` are registered to this
+    same symbol, so the ``out`` keyword must be honoured instead of raising
+    ``TypeError``; with ``out`` given the result is written into that tensor
+    and returned.
+    """
     if logger.getEffectiveLevel() <= 10:
         logger.debug("GEMS_ENFLAME LSHIFT")
-    return bitwise_left_shift(self, other)
+    if out is None:
+        return bitwise_left_shift(self, other)
+    return bitwise_left_shift_out(self, other, out)

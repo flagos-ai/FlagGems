@@ -1394,8 +1394,18 @@ def _real_dtype(dtype):
     return dtype
 
 
+# Probe the named-tensor Python API once at import time. Builds that expose it
+# (torch 2.11 and earlier) execute exactly the original code path; builds that
+# removed it (torch 2.13 drops Tensor.names / rename / rename_ / refine_names
+# and the aten::rename* schemas) fall back to the unnamed-tensor path instead of
+# raising AttributeError from every reduction call.
+_NAMED_TENSOR_API = all(
+    hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+
+
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    return _NAMED_TENSOR_API and any(name is not None for name in inp.names)
 
 
 def _canonical_dim(ndim, dim):
@@ -1429,14 +1439,28 @@ def _normalize_dims(dim, ndim):
 
 
 def _normalize_named_dims(inp, dim):
-    raw_dims = [dim] if isinstance(dim, str) else list(dim)
+    # The aten schemas declare the named overloads as ``Dimname[1] dim`` and the
+    # Python argument parser resolves an ``int`` positionally (dimname_to_position),
+    # so ``std_mean.names_dim(t, 1)`` is legal on an unnamed tensor. Only an
+    # actual name lookup needs the named-tensor API; request it lazily so the
+    # numeric form keeps working on builds that dropped Tensor.names.
+    raw_dims = [dim] if isinstance(dim, (int, str)) else list(dim)
     if not raw_dims:
         return list(range(inp.ndim))
+    names = tuple(inp.names) if _NAMED_TENSOR_API else (None,) * inp.ndim
     numeric_dims = []
-    for name in raw_dims:
-        if name not in inp.names:
-            raise RuntimeError(f"Name '{name}' not found in Tensor{list(inp.names)}.")
-        numeric_dims.append(inp.names.index(name))
+    for entry in raw_dims:
+        if isinstance(entry, int):
+            numeric_dims.append(entry)
+            continue
+        if not _NAMED_TENSOR_API:
+            raise RuntimeError(
+                f"std_mean named-dimension reduction on dim {entry!r} requires the "
+                "named-tensor API, which this torch build does not provide"
+            )
+        if entry not in names:
+            raise RuntimeError(f"Name '{entry}' not found in Tensor{list(names)}.")
+        numeric_dims.append(names.index(entry))
     return _normalize_dims(numeric_dims, inp.ndim)
 
 

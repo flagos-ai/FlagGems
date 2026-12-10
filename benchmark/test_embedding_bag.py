@@ -50,9 +50,17 @@ DTYPES = [
 FORWARD_MODES = [(0, False), (1, False), (2, False), (0, True)]
 
 # Optest selects the alias but reads outcomes and timings under _embedding_bag.
-_embedding_bag_result_mark = pytest.MarkDecorator(
-    pytest.Mark("_embedding_bag", (), {}, _ispytest=True), _ispytest=True
-)
+# pytest 6 neither re-exports Mark/MarkDecorator nor accepts the private
+# ``_ispytest`` keyword, so fall back to the internal structures module; the
+# marker name is unchanged, so every vendor records under the same id.
+try:
+    _embedding_bag_result_mark = pytest.MarkDecorator(
+        pytest.Mark("_embedding_bag", (), {}, _ispytest=True), _ispytest=True
+    )
+except (AttributeError, TypeError):
+    from _pytest.mark.structures import Mark, MarkDecorator
+
+    _embedding_bag_result_mark = MarkDecorator(Mark("_embedding_bag", (), {}))
 
 
 class EmbeddingBagBenchmark(base.Benchmark):

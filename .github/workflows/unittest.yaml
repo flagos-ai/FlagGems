@@ -48,9 +48,11 @@ jobs:
       - id: changed-files
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
       - id: wait-for-triage
+        continue-on-error: true
         uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
         with:
-          workflow: .github/workflows/triage.yaml
+          workflow: .github/workflows/triage-collect.yaml
+          allowed-conclusions: success,skipped
       - id: get-pr-id
         shell: bash
         run: |
@@ -144,26 +146,15 @@ jobs:
     if: contains(needs.preprocess.outputs.labels, 'ops/cpp')
     uses: ./.github/workflows/cpp-op-test.yaml
 
-  python-op:
+  triton-test:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'tests')
-    concurrency:
-      group: python-op-${{ needs.preprocess.outputs.pr_id }}
-      cancel-in-progress: true
-    runs-on: jiuding
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
-      - shell: bash
-        env:
-          CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
-        run: |
-          bash tools/test-op.sh ${{ needs.preprocess.outputs.pr_id }} --kernel-check
+    uses: ./.github/workflows/triton-test.yaml
+    with:
+      run_tag: ${{ needs.preprocess.outputs.pr_id }}
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      concurrency_group: triton-test-${{ needs.preprocess.outputs.pr_id }}
+      kernel_check: true
 
   examples:
     needs: preprocess
@@ -231,7 +222,7 @@ jobs:
     needs:
       - preprocess
       - cpp-op
-      - python-op
+      - triton-test
       - examples
       - backend-tests
       - alpha-ops
