@@ -1,0 +1,186 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import torch
+import triton
+
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
+
+from ..gemm_common import (
+    small_m_nn_gemv_kernel,
+    small_m_nt_gemv_kernel,
+    strided_gemm_kernel,
+)
+
+_cached_strided_gemm = libentry()(strided_gemm_kernel)
+
+
+def _direct_config(batch, m, n, k, transposed_b):
+    """Return the direct algorithm and tile for a bounded shape family."""
+
+    if not 2 <= batch <= 8 or m <= 0 or n <= 0 or k <= 0:
+        return None
+
+    # A column group per row exposes more parallelism for narrow, long-K products.
+    if 16 <= m <= 128 and n <= 4 and 8192 <= k <= 16384:
+        return ("row_gemv", 1, 2, 2048 if transposed_b else 1024, 8)
+
+    # With one or two rows, a reduction avoids doing work for padded MMA rows.
+    if m <= 2 and n <= 64 and 1024 <= k <= 16384:
+        if m == 2 and transposed_b and n <= 16 and k <= 4096:
+            return ("row_gemv", 1, 1, 1024, 8)
+        if transposed_b:
+            block_k, num_warps = (2048, 4) if m == 1 else (1024, 2)
+            return ("nt_gemv", 1, 1, block_k, num_warps)
+        if n >= 8 and k <= 4096:
+            block_n, max_block_k = (4, 4096) if m == 1 else (1, 2048)
+            return (
+                "row_gemv",
+                1,
+                block_n,
+                min(triton.next_power_of_2(k), max_block_k),
+                8,
+            )
+        if m == 1:
+            return ("direct_tiled", 16, 64, 64, 4)
+        return None
+
+    # These regimes correspond to distinct tiling strategies, rather than to
+    # individual benchmark tuples.  Bounds prevent this specialized path from
+    # intercepting unmeasured large problems.
+    if 3 <= m <= 16384 and n <= 4 and 1024 <= k <= 16384:
+        return ("direct_tiled", 64, 16, 128, 4)
+    if 3 <= m <= 32 and 128 <= n <= 512 and 1024 <= k <= 4096:
+        return ("direct_tiled", 32, 128, 64, 8)
+    if 64 <= m <= 256 and 64 <= n <= 256 and k <= 64:
+        return ("direct_tiled", 32, 32, 32, 4)
+    if 64 <= m <= 512 and 128 <= n <= 512 and 1024 <= k <= 4096:
+        return ("direct_tiled", 64, 128, 64, 8)
+    if 1024 <= m <= 16384 and n <= 16 and 1024 <= k <= 4096:
+        return ("direct_tiled", 128, 16, 64, 4)
+    return None
+
+
+def select_config(bias, a, b, alpha, beta, out=None):
+    if (
+        float(alpha) != 1.0
+        or float(beta) != 1.0
+        or a.ndim != 3
+        or b.ndim != 3
+        or bias.ndim != 3
+        or a.shape[0] != b.shape[0]
+        or a.shape[2] != b.shape[1]
+        or tuple(bias.shape) != (a.shape[0], a.shape[1], b.shape[2])
+        or a.dtype not in (torch.float16, torch.bfloat16)
+        or bias.dtype != a.dtype
+        or b.dtype != a.dtype
+        or not bias.is_contiguous()
+        or not a.is_contiguous()
+        or bias.device != a.device
+        or b.device != a.device
+        or a.device.type != "musa"
+    ):
+        return None
+    batch, m, k = a.shape
+    n = b.shape[2]
+    transposed = not b.is_contiguous()
+    if transposed and b.stride() != (n * k, 1, k):
+        return None
+    config = _direct_config(batch, m, n, k, transposed)
+    if config is None or (
+        out is not None
+        and (
+            tuple(out.shape) != tuple(bias.shape)
+            or out.dtype != a.dtype
+            or out.device != a.device
+            or not out.is_contiguous()
+            or any(torch._C._overlaps(out, tensor) for tensor in (bias, a, b))
+        )
+    ):
+        return None
+    return config
+
+
+def launch(config, bias, a, b, out=None, *, alpha=1.0, beta=1.0):
+    batch, m, k = a.shape
+    n = b.shape[2]
+    if out is None:
+        out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
+    algorithm, block_m, block_n, block_k, num_warps = config
+    if algorithm in ("row_gemv", "nt_gemv"):
+        columns = triton.cdiv(n, block_n)
+        if algorithm == "row_gemv":
+            gemv_kernel = small_m_nn_gemv_kernel
+            grid = (columns, m, batch)
+        else:
+            gemv_kernel = small_m_nt_gemv_kernel
+            grid = (columns, batch)
+        with torch_device_fn.device(a.device):
+            gemv_kernel[grid](
+                a,
+                b,
+                bias,
+                out,
+                alpha,
+                beta,
+                a.stride(0),
+                a.stride(1),
+                a.stride(2),
+                b.stride(0),
+                b.stride(1),
+                b.stride(2),
+                bias.stride(0),
+                bias.stride(1),
+                bias.stride(2),
+                out.stride(0),
+                out.stride(1),
+                out.stride(2),
+                M=m,
+                N=n,
+                K=k,
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                FUSE_BIAS=True,
+                BETA_ZERO=float(beta) == 0.0,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+        return out
+    grid = (batch * triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
+    with torch_device_fn.device(a.device):
+        _cached_strided_gemm[grid](
+            a,
+            b,
+            bias,
+            out,
+            alpha,
+            beta,
+            *a.stride(),
+            *b.stride(),
+            *bias.stride(),
+            *out.stride(),
+            M=m,
+            N=n,
+            K=k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            FUSE_BIAS=True,
+            BETA_ZERO=float(beta) == 0.0,
+            LINEAR_GRID=True,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+    return out

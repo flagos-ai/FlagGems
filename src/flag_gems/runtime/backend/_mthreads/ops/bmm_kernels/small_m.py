@@ -12,13 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""FP16/BF16 MThreads BMM kernel for B=4, M=15, N=160, K=1024.
+"""FP16/BF16 MThreads BMM kernel for small-M shapes.
 
-The kernel mirrors the geometry selected by the native MUSA library:
-BM64 x BN64 x BK128 payloads and one CTA per (batch, N tile).  SQMMA on
-MTT S5000 consumes K=64 fragments, so every BK128 payload is sliced into two
-K64 issues.  Both NN (contiguous B) and NT (transpose-view B) are supported
-without materializing a copy.
+The kernel uses BM64 x BN64 x BK64 payloads and one CTA per (batch, N tile).
+Each tile is consumed by one SQMMA. A and B share one CTA pipe because
+both tiles are produced and consumed together. Both NN (contiguous B) and NT
+(transpose-view B) are supported without materializing a copy.
 """
 
 from __future__ import annotations
@@ -33,13 +32,12 @@ from flag_gems.runtime import torch_device_fn
 
 BM = tl.constexpr(64)
 BN = tl.constexpr(64)
-K_FRAG = tl.constexpr(64)
+BK = 64
 
 
 @triton.jit
-def _bm64_bn64_bk128_s2_producer(
-    a_writer,
-    b_writer,
+def _bm64_bn64_bk64_s2_producer(
+    writer,
     a_desc,
     b_desc,
     pid_b,
@@ -55,25 +53,22 @@ def _bm64_bn64_bk128_s2_producer(
     n_offset = (pid_n * BN).to(tl.int32)
     for k_iter in tl.range(0, K_TILES, num_stages=1):
         k_offset = (k_iter * BLOCK_K).to(tl.int32)
-        a_slot = a_writer.acquire(k_iter)
-        b_slot = b_writer.acquire(k_iter)
-        tle.gpu.copy(a_desc, a_slot.a, (BM, BLOCK_K), (a_row, k_offset))
+        slot = writer.acquire(k_iter)
+        tle.gpu.copy(a_desc, slot.a, (BM, BLOCK_K), (a_row, k_offset))
         if TRANS_B:
             # Physical B is [batch, N, K].
             b_row = (pid_b * N + n_offset).to(tl.int32)
-            tle.gpu.copy(b_desc, b_slot.b, (BN, BLOCK_K), (b_row, k_offset))
+            tle.gpu.copy(b_desc, slot.b, (BN, BLOCK_K), (b_row, k_offset))
         else:
             # Physical/logical B is [batch, K, N].
             b_row = (pid_b * K + k_offset).to(tl.int32)
-            tle.gpu.copy(b_desc, b_slot.b, (BLOCK_K, BN), (b_row, n_offset))
-        a_writer.commit(k_iter)
-        b_writer.commit(k_iter)
+            tle.gpu.copy(b_desc, slot.b, (BLOCK_K, BN), (b_row, n_offset))
+        writer.commit(k_iter)
 
 
 @triton.jit
-def _bm64_bn64_bk128_s2_consumer(
-    a_reader,
-    b_reader,
+def _bm64_bn64_bk64_s2_consumer(
+    reader,
     out_ptr,
     pid_b,
     pid_n,
@@ -83,7 +78,6 @@ def _bm64_bn64_bk128_s2_consumer(
     M: tl.constexpr,
     N: tl.constexpr,
     K_TILES: tl.constexpr,
-    K_PARTS: tl.constexpr,
     TRANS_B: tl.constexpr,
     UNROLL: tl.constexpr,
 ):
@@ -94,18 +88,11 @@ def _bm64_bn64_bk128_s2_consumer(
         num_stages=1,
         loop_unroll_factor=UNROLL,
     ):
-        a_wait = a_reader.wait(k_iter)
-        b_wait = b_reader.wait(k_iter)
-        for k_part in tl.static_range(K_PARTS):
-            a_k = a_wait.slot.a.subslice(k_part * K_FRAG, K_FRAG, dim=1)
-            if TRANS_B:
-                b_k = b_wait.slot.b.subslice(k_part * K_FRAG, K_FRAG, dim=1)
-            else:
-                b_k = b_wait.slot.b.subslice(k_part * K_FRAG, K_FRAG, dim=0)
-            acc = tle.gpu.wgmma(a_k, b_k, acc, trans_b=TRANS_B)
-            acc = tle.gpu.wgmma_wait(0, acc)
-        a_reader.release(k_iter)
-        b_reader.release(k_iter)
+        ready = reader.wait(k_iter)
+        # A single SQMMA per tile keeps the loop-carried accumulator layout consistent.
+        acc = tle.gpu.wgmma(ready.slot.a, ready.slot.b, acc, trans_b=TRANS_B)
+        acc = tle.gpu.wgmma_wait(0, acc)
+        reader.release(k_iter)
 
     rows = tl.arange(0, BM)
     cols = pid_n * BN + tl.arange(0, BN)
@@ -123,7 +110,7 @@ def _bm64_bn64_bk128_s2_consumer(
 
 
 @triton.jit
-def _bmm_bm64_bn64_bk128_s2_small_m_ws_kernel(
+def _bmm_bm64_bn64_bk64_s2_small_m_ws_kernel(
     a_desc,
     b_desc,
     out_ptr,
@@ -154,27 +141,20 @@ def _bmm_bm64_bn64_bk128_s2_small_m_ws_kernel(
         scope=tle.gpu.smem,
         nv_mma_shared_layout=True,
     )
-    a_pipe = tle.pipe(
+    pipe = tle.pipe(
         capacity=NUM_SLOTS,
         scope="cta",
-        name="bmm_small_m_bm64_bn64_bk128_s2_a",
+        name="bmm_small_m",
         a=a_smem,
-    )
-    b_pipe = tle.pipe(
-        capacity=NUM_SLOTS,
-        scope="cta",
-        name="bmm_small_m_bm64_bn64_bk128_s2_b",
         b=b_smem,
     )
-    k_tiles: tl.constexpr = K // BLOCK_K
-    k_parts: tl.constexpr = BLOCK_K // K_FRAG
+    k_tiles: tl.constexpr = tl.cdiv(K, BLOCK_K)
     tle.gpu.warp_specialize(
         [
             (
-                _bm64_bn64_bk128_s2_consumer,
+                _bm64_bn64_bk64_s2_consumer,
                 (
-                    a_pipe.reader(),
-                    b_pipe.reader(),
+                    pipe.reader(),
                     out_ptr,
                     pid_b,
                     pid_n,
@@ -184,16 +164,14 @@ def _bmm_bm64_bn64_bk128_s2_small_m_ws_kernel(
                     M,
                     N,
                     k_tiles,
-                    k_parts,
                     TRANS_B,
                     UNROLL,
                 ),
             ),
             (
-                _bm64_bn64_bk128_s2_producer,
+                _bm64_bn64_bk64_s2_producer,
                 (
-                    a_pipe.writer(),
-                    b_pipe.writer(),
+                    pipe.writer(),
                     a_desc,
                     b_desc,
                     pid_b,
@@ -215,12 +193,12 @@ def _bmm_bm64_bn64_bk128_s2_small_m_ws_kernel(
 def _descriptors(a: torch.Tensor, b: torch.Tensor, *, trans_b: bool):
     batch, m, k = a.shape
     n = b.shape[2]
-    a_desc = TensorDescriptor(a, [batch * m, k], [k, 1], [64, 128])
+    a_desc = TensorDescriptor(a, [batch * m, k], [k, 1], [64, BK])
     if trans_b:
         # The logical transpose-view has storage physically arranged B,N,K.
-        b_desc = TensorDescriptor(b, [batch * n, k], [k, 1], [64, 128])
+        b_desc = TensorDescriptor(b, [batch * n, k], [k, 1], [64, BK])
     else:
-        b_desc = TensorDescriptor(b, [batch * k, n], [n, 1], [128, 64])
+        b_desc = TensorDescriptor(b, [batch * k, n], [n, 1], [BK, 64])
     return a_desc, b_desc
 
 
@@ -230,19 +208,23 @@ def _launch_with_descriptors(
     out: torch.Tensor,
     *,
     trans_b: bool,
+    batch: int,
+    m: int,
+    n: int,
+    k: int,
 ) -> torch.Tensor:
-    grid = (triton.cdiv(160, 64), 4)
-    _bmm_bm64_bn64_bk128_s2_small_m_ws_kernel[grid](
+    grid = (triton.cdiv(n, 64), batch)
+    _bmm_bm64_bn64_bk64_s2_small_m_ws_kernel[grid](
         a_desc,
         b_desc,
         out,
         out.stride(0),
         out.stride(1),
         out.stride(2),
-        M=15,
-        N=160,
-        K=1024,
-        BLOCK_K=128,
+        M=m,
+        N=n,
+        K=k,
+        BLOCK_K=BK,
         NUM_SLOTS=2,
         TRANS_B=trans_b,
         UNROLL=1,
@@ -254,12 +236,14 @@ def _launch_with_descriptors(
     return out
 
 
-def bmm_bm64_bn64_bk128_s2_small_m_ws_out(
+def bmm_bm64_bn64_bk64_s2_small_m_ws_out(
     a: torch.Tensor,
     b: torch.Tensor,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    trans_b = b.stride(0) == 160 * 1024 and b.stride(1) == 1 and b.stride(2) == 1024
+    batch, m, k = a.shape
+    n = b.shape[2]
+    trans_b = b.stride(0) == n * k and b.stride(1) == 1 and b.stride(2) == k
     a_desc, b_desc = _descriptors(a, b, trans_b=trans_b)
     with torch_device_fn.device(a.device):
         _launch_with_descriptors(
@@ -267,5 +251,9 @@ def bmm_bm64_bn64_bk128_s2_small_m_ws_out(
             b_desc,
             out,
             trans_b=trans_b,
+            batch=batch,
+            m=m,
+            n=n,
+            k=k,
         )
     return out
