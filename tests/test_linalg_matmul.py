@@ -276,6 +276,11 @@ def _test_linalg_matmul_double_grad(dtype):
     if dtype in (torch.float16, torch.bfloat16):
         res_sum = res_dd.float().sum()
         ref_sum = ref_dd.float().sum()
+        if flag_gems.vendor_name == "kunlunxin":
+            # --ref=cpu leaves the reference scalar on CPU. Compare both
+            # reduced scalars there; XPU le cannot mix device and CPU tensors.
+            res_sum = res_sum.cpu()
+            ref_sum = ref_sum.cpu()
         assert abs(res_sum - ref_sum) <= 0.05 * ref_sum.abs()
     else:
         utils.gems_assert_close(res_dd, ref_dd, dtype)
