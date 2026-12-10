@@ -21,6 +21,7 @@ import triton
 
 lib = importlib.import_module("flag_gems.utils.libentry")
 cm = lib.cost_model
+_REAL_AVAILABILITY = cm.available
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ def models(monkeypatch):
     )
     configs = [triton.Config({"BLOCK": 1}), triton.Config({"BLOCK": 2})]
     monkeypatch.setattr(cm, "runtime_candidates", lambda *a: configs)
-    attempts, broken = [], set()
+    attempts, fallbacks, broken = [], [], set()
 
     def ensure(model):
         key = (model.platform_key, model.op_id, model.variant, model.dtype_key)
@@ -78,6 +79,10 @@ def models(monkeypatch):
         return current
 
     def run(current):
+        def fallback(_tuner, _bench, _args, _kwargs, op_name):
+            fallbacks.append(op_name)
+            return configs[0], {}
+
         return cm.run_policy(
             current,
             None,
@@ -87,7 +92,7 @@ def models(monkeypatch):
             supports_cost_model=True,
             infer_tensor_dtypes=lib._infer_tensor_dtypes,
             default_policy=lambda *a: (configs[0], {}),
-            legacy_fallback=lambda *a: (configs[0], {}),
+            legacy_fallback=fallback,
         )[0]
 
     return SimpleNamespace(
@@ -97,9 +102,52 @@ def models(monkeypatch):
         platform=platform,
         broken=broken,
         attempts=attempts,
+        fallbacks=fallbacks,
         configs=configs,
         error=errors.ModelUnavailableError,
     )
+
+
+@pytest.mark.parametrize(
+    "module, distribution",
+    [("xgboost", "xgboost"), ("sklearn", "scikit-learn")],
+)
+def test_missing_predictor_dependency_is_shared_across_models(
+    models, monkeypatch, module, distribution
+):
+    errors = importlib.import_module("triton.flagtune.runtime.errors")
+    monkeypatch.setattr(cm, "available", _REAL_AVAILABILITY)
+    monkeypatch.setattr(cm, "_FLAGTUNE_AVAILABILITY", None)
+    imports = []
+
+    def import_dependency(name):
+        imports.append(name)
+        if name == module:
+            raise ModuleNotFoundError(name, name=name)
+
+    monkeypatch.setattr(cm, "import_module", import_dependency)
+    mm = models.tuner()
+    mul = models.tuner()
+    mul._flagtune_op_name = "mul"
+    mul._flagtune_op_id = "flaggems/mul"
+    mul._flagtune_variant = "scalar"
+
+    assert models.run(mm) is models.configs[0]
+    models.now[0] = cm._AUTO_RETRY_SECONDS
+    assert models.run(mul) is models.configs[0]
+    assert imports.count(module) == 1
+    assert models.attempts == []
+    assert models.fallbacks == ["mm", "mul"]
+    assert not cm._COST_MODEL_IDENTITIES
+    assert not cm._COST_MODEL_RETRY_AFTER
+    assert not cm._COST_MODEL_DISABLED_OPS
+
+    monkeypatch.setenv("USE_FLAGTUNE_COST_MODEL", "1")
+    with pytest.raises(errors.ModelValidationError, match=f"requires {distribution}"):
+        models.run(mm)
+    assert imports.count(module) == 1
+    assert models.attempts == []
+    assert models.fallbacks == ["mm", "mul"]
 
 
 def test_unbound_failure_lookup_does_not_resolve_tensor_dtypes(models, monkeypatch):

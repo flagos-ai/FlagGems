@@ -25,6 +25,7 @@ import math
 import os
 import time
 from contextlib import contextmanager
+from importlib import import_module
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Type
 
@@ -338,7 +339,23 @@ def run_proposer(
     return best_config, timings
 
 
+class _PredictorDependencyError(ImportError):
+    """A dependency shared by all Cost Models is unavailable in this process."""
+
+
+def _require_predictor_dependencies() -> None:
+    for module, distribution in (("xgboost", "xgboost"), ("sklearn", "scikit-learn")):
+        try:
+            import_module(module)
+        except (ImportError, OSError) as exc:
+            raise _PredictorDependencyError(
+                f"FlagTune Cost Model requires {distribution}: {exc}. "
+                "Install FlagTree with the 'flagtune' extra."
+            ) from exc
+
+
 def available() -> Tuple[bool, Optional[BaseException]]:
+    """Check the FlagTree runtime and predictor dependencies once per process."""
     global _FLAGTUNE_AVAILABILITY
     if _FLAGTUNE_AVAILABILITY is None:
         try:
@@ -347,9 +364,13 @@ def available() -> Tuple[bool, Optional[BaseException]]:
                 make_config_proposer,
             )
 
-            _FLAGTUNE_AVAILABILITY = (True, None)
+            _require_predictor_dependencies()
         except Exception as exc:
             _FLAGTUNE_AVAILABILITY = (False, exc)
+            if isinstance(exc, _PredictorDependencyError):
+                logger.warning("%s", exc)
+        else:
+            _FLAGTUNE_AVAILABILITY = (True, None)
     return _FLAGTUNE_AVAILABILITY
 
 
@@ -389,6 +410,13 @@ def load_model(self, identity_key, arguments, infer_tensor_dtypes):
     variant = getattr(self, "_flagtune_variant", None)
     is_available, exc = available()
     if not is_available:
+        if isinstance(exc, _PredictorDependencyError):
+            if (
+                runtime.resolve_cost_model_intent(supports_cost_model=True)
+                is runtime.CostModelIntent.AUTO
+            ):
+                return None
+            raise _PredictorDependencyError(str(exc)) from exc
         raise RuntimeError(
             "FlagTune is enabled but the FlagTree runtime is unavailable"
         ) from exc
