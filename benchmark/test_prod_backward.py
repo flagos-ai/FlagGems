@@ -15,11 +15,20 @@
 
 from dataclasses import dataclass
 
+import pytest
 import torch
 
 import flag_gems
 
-from ._narrow_copy_backward_specs import TASKS
+from . import base, consts
+
+OP_SPEC = {
+    "id": "prod_backward",
+    "forward": "prod",
+    "schemas": ["prod", "prod.dim_int"],
+    "mode": "autograd",
+    "dtypes": ["float16", "float32", "bfloat16"],
+}
 
 
 @dataclass
@@ -44,34 +53,9 @@ class Case:
         return result[0] if self.select else result
 
 
-def shape_family(op):
-    return "narrow"
-    return "pointwise"
-
-
-def accuracy_specs(op):
-    family = shape_family(op)
-    shapes = {
-        "pointwise": [(), (0,), (257,), (5, 7), (2, 3, 5)],
-        "reduction": [(), (0,), (257,), (5, 7), (2, 3, 5)],
-        "native_norm": [(2, 8, 3, 5), (3, 4, 1, 1)],
-        "layer_norm": [(2, 3, 5), (1, 17), (0, 5)],
-        "nll": [(3, 7), (1, 2), (0, 7)],
-        "nll2d": [(2, 5, 3, 4), (1, 3, 1, 1), (0, 5, 3, 4)],
-        "narrow": [(5, 7), (2, 3, 5), (0, 7)],
-        "pixel": [(2, 8, 4, 6), (2, 1, 8, 4, 6), (0, 8, 4, 6)],
-        "ormqr": [(4, 3, 2), (8, 4, 3)],
-    }[family]
-    for shape in shapes:
-        for strided in (False, True):
-            for variant in (0, 1, 2):
-                yield (shape, strided, variant)
-
-
 def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
     device = flag_gems.device
-    spec = TASKS[op]
-    name = spec["forward"]
+    name = "prod"
 
     def tensor(size, positive=False):
         value = torch.rand(size, device=device, dtype=dtype)
@@ -97,14 +81,60 @@ def make_case(op, dtype, shape, strided=False, variant=0, benchmark=False):
         return Case(tuple(args), kwargs or {}, name, reference, **options)
 
     value = tensor(shape)
-    dim = -1 if variant != 1 else 0
-    size = shape[dim]
-    length = 0 if variant == 2 else size // 2
-    start = size // 4 if size else 0
-    if variant == 1 and size:
-        start = -size
-    return case(
-        (value, dim, start, length),
-        lambda a, d, s, length: a.narrow(d, s, length).clone(),
-    )
-    raise KeyError(op)
+    value = 1.0 + value * 0.001
+    if not benchmark and variant and value.numel():
+        value.flatten()[0] = 0
+        if variant == 2 and value.numel() > 1:
+            value.flatten()[1] = 0
+    if variant and shape:
+        result = case((value,), torch.prod, {"dim": -1, "keepdim": variant == 2})
+        result.candidate = "prod_dim"
+        return result
+    return case((value,), torch.prod)
+
+
+class BackwardBenchmark(base.Benchmark):
+
+    def __init__(self, op):
+        self.task_id = op
+        self.spec = OP_SPEC
+        dtypes = (
+            consts.FLOAT_DTYPES
+            if self.spec["dtypes"] == ["float16", "float32", "bfloat16"]
+            else [getattr(torch, name) for name in self.spec["dtypes"]]
+        )
+        super().__init__(
+            op_name=op,
+            torch_op=lambda *args: None,
+            gems_op=lambda *args: None,
+            dtypes=dtypes,
+            is_backward=self.spec["mode"] != "direct",
+        )
+
+    def get_input_iter(self, dtype):
+        for shape in self.shapes:
+            case = make_case(self.task_id, dtype, tuple(shape), benchmark=True)
+            self.current_case = case
+            self.torch_op = lambda *args, **kw: case.call(False, *args, **kw)
+            self.gems_op = lambda *args, **kw: case.call(True, *args, **kw)
+            yield (*case.args, case.kwargs)
+
+    def unpack_to_args_kwargs(self, values):
+        args, kwargs = super().unpack_to_args_kwargs(values)
+        if self.is_backward:
+            args = [
+                (
+                    x.detach()
+                    if isinstance(x, torch.Tensor)
+                    and i not in self.current_case.grad_inputs
+                    else x
+                )
+                for (i, x) in enumerate(args)
+            ]
+        return (args, kwargs)
+
+
+@pytest.mark.prod
+@pytest.mark.prod_backward
+def test_backward():
+    BackwardBenchmark("prod_backward").run()
