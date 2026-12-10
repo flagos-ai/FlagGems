@@ -5,9 +5,12 @@
 # aten: aten::_addmm_activation.out(Tensor self, Tensor mat1, Tensor mat2, *, Scalar beta=1, Scalar alpha=1, bool use_gelu=False, Tensor(a!) out) -> Tensor(a!)  # noqa: E501
 
 import json
+import os
+import sys
 
 import torch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _recon  # noqa: E402
 
 OP_NAME = "addmm_activation_out"

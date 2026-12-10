@@ -5,9 +5,12 @@
 # aten: aten::_foreach_expm1(Tensor[] self) -> Tensor[]
 
 import json
+import os
+import sys
 
 import torch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _recon  # noqa: E402
 
 OP_NAME = "foreach_expm1"

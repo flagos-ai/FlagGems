@@ -248,17 +248,6 @@ def build_value(value, dtype, device):
 
 def _describe_value(value):
     if isinstance(value, torch.Tensor):
-        if getattr(value, "is_nested", False):
-            # `list(value.shape)` raises `NestedTensorImpl doesn't support
-            # sizes` on a nested tensor, so describe the components instead.
-            # The benchmark side (`benchmark/baseline.py::describe_call`) emits
-            # the same `{"nested": [...]}` envelope, and the matcher compares it
-            # key by key, so nested and strided records never collide.
-            return {
-                "nested": [_describe_value(item) for item in value.unbind()],
-                "dtype": str(value.dtype),
-                "requires_grad": value.requires_grad,
-            }
         described = {"shape": list(value.shape), "dtype": str(value.dtype)}
         if value.layout == torch.strided:
             described["stride"] = list(value.stride())

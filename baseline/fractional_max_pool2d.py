@@ -5,9 +5,13 @@
 # aten: aten::fractional_max_pool2d(Tensor self, int[2] kernel_size, int[2] output_size, Tensor random_samples) -> (Tensor, Tensor)  # noqa: E501
 
 import json
+import os
+import sys
 
-import _bench_call  # noqa: E402
 import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _recon  # noqa: E402
 
 OP_NAME = "fractional_max_pool2d"
 ATEN_OVERLOAD = "fractional_max_pool2d.default"
@@ -21,25 +25,15 @@ _BINDINGS = json.loads(
 )
 
 
-# The benchmark declares torch_op=torch.nn.functional.fractional_max_pool2d, and the recorded call carries that
-# function's parameter names, not aten::fractional_max_pool2d's.
-# The functional takes an int kernel_size and draws random_samples itself;
-# aten requires List[int] plus an explicit random_samples tensor.
-# base.py binds torch_op's signature to key the lookup, so native() has to be
-# that same callable for config() to key the record identically.
-TORCH_OP = "torch.nn.functional.fractional_max_pool2d"
-
-
 def native():
     global NATIVE_UNAVAILABLE_REASON
-    obj = torch
+    base, _, overload = ATEN_OVERLOAD.rpartition(".")
     try:
-        for part in TORCH_OP.split(".")[1:]:
-            obj = getattr(obj, part)
+        op = getattr(getattr(torch.ops.aten, base), overload or "default")
     except (AttributeError, RuntimeError) as exc:
         NATIVE_UNAVAILABLE_REASON = str(exc)
         return None
-    return obj if callable(obj) else None
+    return op if callable(op) else None
 
 
 def grid():
@@ -54,11 +48,7 @@ def key_shape(binding):
 
 
 def build_inputs(binding, dtype, device):
-    # The reference is TORCH_OP, not an aten overload, so the record is replayed
-    # exactly as the benchmark made it; see _bench_call for why reconstructing
-    # it against the aten schema would both break the call and make the record
-    # unfindable.
-    return _bench_call.materialize(SCHEMA, binding["detail"], dtype, device)
+    return _recon.materialize(SCHEMA, binding["detail"], dtype, device)
 
 
 def unsupported_reason(binding, dtype):

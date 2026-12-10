@@ -2,20 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Native benchmark contract for fractional_max_pool3d_backward (acceptance entries 1–602).
 
-Sources and exact dependency snapshots: _common_generator_data.json.
+Sources and exact dependency snapshots: _benchmark_602_data.json.
 No benchmark, pytest, Triton or FlagGems imports occur during collection.
 Unresolved contracts report UNSUPPORTED, never a synthetic unary workload.
 """
 
 try:
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-    from _common_generator import install
+    from ._benchmark_602 import install
 except ImportError:
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).parents[1] / "tools"))
-    from _common_generator import install
+    from _benchmark_602 import install
 
 install(globals(), 'fractional_max_pool3d_backward')

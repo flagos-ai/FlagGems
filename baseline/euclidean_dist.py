@@ -5,9 +5,12 @@
 # aten: aten::_euclidean_dist(Tensor x1, Tensor x2) -> Tensor
 
 import json
+import os
+import sys
 
 import torch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _recon  # noqa: E402
 
 OP_NAME = "euclidean_dist"

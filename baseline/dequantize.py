@@ -5,8 +5,13 @@
 # aten: aten::dequantize.self(Tensor self) -> Tensor
 
 import json
+import os
+import sys
 
 import torch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _recon  # noqa: E402
 
 OP_NAME = "dequantize"
 ATEN_OVERLOAD = "dequantize.self"
@@ -46,33 +51,7 @@ def key_shape(binding):
 
 
 def build_inputs(binding, dtype, device):
-    """The benchmark's `_input_fn`, reproduced.
-
-    `_recon` built the input with `random_`, which has no QuantizedCUDA
-    kernel (`Could not run 'aten::random_.from'`), and a quantized tensor
-    cannot be filled that way at all.  benchmark/test_dequantize.py quantizes
-    a CPU float tensor and moves the result to the device:
-
-        fp = torch.randn(shape, device="cpu")
-        q  = torch.quantize_per_tensor(fp, scale=0.1, zero_point=0,
-                                       dtype=torch.qint8).to(device)
-    """
-    shape = tuple(int(d) for d in binding["detail"][0])
-    fp_tensor = torch.randn(shape, device="cpu")
-    q_tensor = torch.quantize_per_tensor(
-        fp_tensor, scale=0.1, zero_point=0, dtype=torch.qint8
-    ).to(device)
-    return (q_tensor,), {}
-
-
-def config(binding, dtype):
-    from _common import describe as describe_call
-
-    args, kwargs = build_inputs(binding, dtype, "cuda")
-    return {
-        "inputs": describe_call(args, kwargs),
-        "dims": {"shape": list(binding["detail"][0])},
-    }
+    return _recon.materialize(SCHEMA, binding["detail"], dtype, device)
 
 
 def unsupported_reason(binding, dtype):
