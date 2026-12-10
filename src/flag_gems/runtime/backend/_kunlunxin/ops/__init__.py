@@ -463,6 +463,7 @@ from .cumprod_backward import cumprod_backward
 from .cumsum import cumsum, cumsum_out, normed_cumsum
 from .cumsum_ import cumsum_
 from .deg2rad import deg2rad, deg2rad_, deg2rad_out
+from .deg2rad_backward import deg2rad_backward
 from .dequantize import dequantize
 from .det import det
 from .detach_copy import detach_copy
@@ -1615,6 +1616,7 @@ __all__ = [
     "cumsum_out",
     "deg2rad",
     "deg2rad_",
+    "deg2rad_backward",
     "deg2rad_out",
     "dequantize",
     "det",
