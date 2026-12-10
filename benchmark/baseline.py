@@ -333,8 +333,11 @@ class BaselineData:
         factor = self.scaling_factor(
             vendor, chip, record.get("bottle_neck_unit"), dtype
         )
+        if factor is None:
+            metric.base_miss_reason = "scaling_factor_missing"
+            return
         raw_ratio = record["latency_ms"] / metric.latency
-        compared = raw_ratio / (factor or 1.0)
+        compared = raw_ratio / factor
         if not positive_number(compared):
             metric.base_miss_reason = "invalid_speedup"
             return
