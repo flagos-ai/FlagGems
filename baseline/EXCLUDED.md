@@ -336,3 +336,55 @@ device kernel 都不发。采集报"没有 kernel"而不是报错的话，那是
 - `sspaddmm` —— `_torch_sspaddmm` 在 CPU 上以 fp32 跑完再转回来。
 - `sparse_mm_reduce_impl_backward` —— `_TorchSparseMmReduceImplBackward` 在 CPU 副本上跑
   CPU kernel，还做了 fp32 升精度。
+
+## 第九轮（run 48266340986）：前两轮修的 14 个全部采到
+
+这一轮的采集队列正好是前两轮修好的 14 个算子（加上 8 个环境受限的、1 个派发丢掉的、
+和已确认无需处理的那些，一共 54 个任务）。**14 个全部有结果，预计数和实采数一致。**
+
+| 算子 | 预计 | 实采 |
+| --- | --- | --- |
+| `segment_reduce_out` | 75 | 75 |
+| `segment_reduce_backward` | 75 | 75 |
+| `segment_reduce_backward_out` | 75 | 75 |
+| `transpose_copy` | 48 | 48（40 条带 kernel） |
+| `ctc_loss` | 12 + float16 挡住 | 12 measured + 12 unsupported |
+| `jagged_to_padded_dense_forward` | 21 | 21 |
+| `convolution_overrideable_out` | 15 | 15 |
+| `exponential_backward_` | 9 | 9 |
+| `dequantize` | 5 | 5 |
+| `embedding_bag_per_sample_weights_backward` | 4 | 4 |
+| `nested_tensor_size` | 18 | 18，但全部无 kernel |
+| `nested_tensor_strides` | 18 | 同上 |
+| `nested_tensor_storage_offsets` | 18 | 同上 |
+| `nested_compute_contiguous_strides_offsets` | 6 | 6，同上 |
+
+基线 1323 → 1337 个算子，measured 记录 20980 → 21319，带指标 20246 → 20577，没有一个
+算子掉记录；压缩后 91.5 MiB，`verify_ambiguity2` 22673 条 `changed: 0`。
+
+### 四个算子确认真的不发 kernel，数据侧写 skip_reason
+
+`nested_tensor_size` / `_strides` / `_storage_offsets` /
+`nested_compute_contiguous_strides_offsets` 四个，三条判据同时成立：
+
+- 全部记录 `num_kernels == 0`；
+- 延迟平在底噪上，从最小形状到最大形状 `max/min ≤ 1.01`（2.94–3.07 µs）；
+- 语义上确实只读 nested 元数据、或者只做主机算术。
+
+所以数据侧按流程写 `skip_reason: "no CUDA kernel is launched, so NCU has nothing to
+profile"` 并清空 `shapes`，留在文件里让增量模式不再排队。
+
+**模块本身是对的，保留不动。** 上一轮给
+`nested_compute_contiguous_strides_offsets` 留的那个保留意见（"可能一个 device kernel
+都不发"）得到了证实；nested 三个也是同一回事——它们返回的是 CPU int64 张量。
+给两边 `describe` 加的 nested 分支仍然是必要的：没有它这三个连记录都产不出来，
+现在能产出记录、能判定、能标掉，而不是每轮都重排一次队。
+
+### `transpose_copy` 有 8 条无 kernel，是 memcpy，不是漏采
+
+48 条里 8 条 `num_kernels == 0`，而且正好是 `dim0 == dim1` 这一个 case 的全部 8 个
+dtype——key 模式干净，机制也清楚：`transpose(0, 0)` 是恒等变换，源张量仍然连续，
+于是这次拷贝落到 `cudaMemcpyAsync` 上，不是 kernel。这和 copy 家族
+（`alias_copy_out`、`expand_copy` 等）profiling 为空是同一个原因。
+
+按流程"能找出共同特征 → 保留全部记录、不写 `skip_reason`、不删"，48 条全留。
