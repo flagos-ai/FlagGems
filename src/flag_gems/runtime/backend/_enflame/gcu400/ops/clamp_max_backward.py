@@ -31,9 +31,11 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
+NUM_SIPS = 24
+
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "max_value"])
 def _clamp_max_bwd_kernel(
     grad_ptr,
     self_ptr,
@@ -42,15 +44,19 @@ def _clamp_max_bwd_kernel(
     max_value,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < n_elements
-    g = tl.load(grad_ptr + offs, mask=mask, other=0.0)
-    x = tl.load(self_ptr + offs, mask=mask, other=0.0)
-    # PyTorch's clamp_max VJP keeps the gradient at the boundary (inclusive)
-    # and drops it for NaN, which fails the comparison.
-    out = tl.where(x <= max_value, g, 0.0)
-    tl.store(out_ptr + offs, out, mask=mask)
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    arange = tl.arange(0, BLOCK_SIZE)
+    num_blocks = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        offs = block_id * BLOCK_SIZE + arange
+        mask = offs < n_elements
+        g = tl.load(grad_ptr + offs, mask=mask, other=0.0)
+        x = tl.load(self_ptr + offs, mask=mask, other=0.0)
+        # PyTorch's clamp_max VJP keeps the gradient at the boundary (inclusive)
+        # and drops it for NaN, which fails the comparison.
+        out = tl.where(x <= max_value, g, 0.0)
+        tl.store(out_ptr + offs, out, mask=mask)
 
 
 def clamp_max_backward(grad_output, self, max_value):
@@ -78,10 +84,14 @@ def clamp_max_backward(grad_output, self, max_value):
     # and it keeps integer bounds working (they promote through the same
     # tensor conversion as float ones).
     bound = torch.tensor(max_value, dtype=x.dtype).item()
-    # 1024 elements per program keeps four 128-bit vector loads in flight per warp,
-    # which saturates HBM on H20 for this read-heavy elementwise pass.
-    BLOCK = 1024
-    grid = (triton.cdiv(n, BLOCK),)
+    # Cap the grid at 2x the SIP count; one-block-per-program grids launch thousands of CTAs.
+    if n <= 8192:
+        BLOCK = 1024
+        num_warps = 4
+    else:
+        BLOCK = 32768
+        num_warps = 2
+    grid = (min(triton.cdiv(n, BLOCK), NUM_SIPS * 2),)
     with torch_device_fn.device(x.device):
         _clamp_max_bwd_kernel[grid](
             g,
@@ -90,6 +100,6 @@ def clamp_max_backward(grad_output, self, max_value):
             n,
             bound,
             BLOCK_SIZE=BLOCK,
-            num_warps=4,
+            num_warps=num_warps,
         )
     return out

@@ -22,7 +22,7 @@ vendor_info = VendorDescriptor(
     tle_enabled=True,
 )
 
-ARCH_MAP = {"gfx936": "gfx936"}
+ARCH_MAP = {"gfx936": "gfx936", "gfx938": "gfx938"}
 
 CUSTOMIZED_UNUSED_OPS = ()
 

@@ -190,7 +190,7 @@ def _as_strided_scatter_kernel(
     tl.store(out + target, values, mask=mask & is_selected_writer)
 
 
-def as_strided_scatter(
+def _as_strided_scatter_impl(
     self: torch.Tensor,
     src: torch.Tensor,
     size,
@@ -336,3 +336,45 @@ def as_strided_scatter(
     return torch.as_strided(
         out_storage, self.size(), self.stride(), self.storage_offset()
     )
+
+
+class AsStridedScatterFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, src, size, stride, storage_offset):
+        ctx.size = size
+        ctx.stride = stride
+        ctx.storage_offset = storage_offset
+        ctx.save_for_backward(self, src)
+        return _as_strided_scatter_impl(self, src, size, stride, storage_offset)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self, src = ctx.saved_tensors
+        # Resolve the live registration so an architecture override is honored.
+        from flag_gems import as_strided_scatter_backward
+
+        grad_self, grad_src = as_strided_scatter_backward(
+            grad_output,
+            self,
+            src,
+            ctx.size,
+            ctx.stride,
+            ctx.storage_offset,
+        )
+        return grad_self, grad_src, None, None, None
+
+
+def as_strided_scatter(
+    self: torch.Tensor,
+    src: torch.Tensor,
+    size,
+    stride,
+    storage_offset=None,
+) -> torch.Tensor:
+    """Clone ``self`` storage and scatter ``src`` through an as-strided view."""
+    logger.debug("GEMS_ENFLAME AS_STRIDED_SCATTER")
+    if torch.is_grad_enabled() and (self.requires_grad or src.requires_grad):
+        return AsStridedScatterFunction.apply(
+            self, src, tuple(size), tuple(stride), storage_offset
+        )
+    return _as_strided_scatter_impl(self, src, size, stride, storage_offset)
