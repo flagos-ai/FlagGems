@@ -5130,10 +5130,20 @@ ops:
   stages:
   - alpha: '5.4'
 - id: cudnn_convolution_transpose_backward
-  description: Computes the gradient of a transposed cuDNN convolution with respect
-    to its input tensor, returning only `grad_input`.
+  description: |
+    Gradient of a transposed cuDNN convolution with respect to its input tensor,
+    returning only `grad_input`. This Torch build exposes no
+    `aten::cudnn_convolution_transpose_backward` schema (only the forward
+    `aten::cudnn_convolution_transpose`), so the operator is a package-level
+    helper rather than a dispatcher registration: it is reached through the
+    `CudnnConvolutionTranspose` autograd bridge in
+    `flag_gems/ops/cudnn_convolution_transpose.py`, whose `backward` calls it to
+    produce the input gradient, and it stays directly callable as
+    `flag_gems.cudnn_convolution_transpose_backward`. The ATen op it stands in
+    for returns `(grad_input, grad_weight)`; this helper serves the
+    `grad_input` half that autograd consumes.
   for:
-    - cudnn_convolution_transpose_backward
+    - cudnn_convolution_transpose
   labels:
     - aten
     - KernelGen

@@ -43,6 +43,22 @@ def _grad_input_reduction_dim(weight_shape, groups):
     return max(reduce_dim, 1)
 
 
+@pytest.fixture(autouse=True)
+def isolate_cudnn_tf32():
+    """Pin cuDNN TF32 off for each case, then restore the caller's setting.
+
+    The reference gradient has to be computed with cuDNN TF32 disabled, but the
+    switch is process-global: leaving it off after the test changes how every
+    later conv in the session runs. Save and restore it instead.
+    """
+    previous = torch.backends.cudnn.allow_tf32
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.allow_tf32 = previous
+
+
 @pytest.mark.cudnn_convolution_transpose_backward
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
@@ -56,7 +72,6 @@ def test_cudnn_convolution_transpose_backward(
     shape, kernel, padding, output_padding, stride, dilation, groups, dtype
 ):
     torch.manual_seed(0)
-    torch.backends.cudnn.allow_tf32 = False
 
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
     weight = torch.randn(kernel, dtype=dtype, device=flag_gems.device)
@@ -106,3 +121,85 @@ def test_cudnn_convolution_transpose_backward(
         dtype,
         reduce_dim=_grad_input_reduction_dim(kernel, groups),
     )
+
+
+@pytest.mark.cudnn_convolution_transpose_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
+)
+def test_cudnn_convolution_transpose_backward_empty_batch():
+    """A zero-batch input yields a correctly shaped, empty gradient."""
+    dtype = torch.float32
+    inp = torch.randn((0, 2, 4, 4), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn((2, 3, 3, 3), dtype=dtype, device=flag_gems.device)
+    grad_output = torch.randn((0, 3, 7, 7), dtype=dtype, device=flag_gems.device)
+
+    res = flag_gems.cudnn_convolution_transpose_backward(
+        grad_output,
+        inp,
+        weight,
+        padding=(1, 1),
+        output_padding=(0, 0),
+        stride=(2, 2),
+        dilation=(1, 1),
+        groups=1,
+        benchmark=False,
+        deterministic=False,
+        allow_tf32=False,
+    )
+
+    assert res.shape == inp.shape
+    assert res.dtype == dtype
+    assert res.numel() == 0
+
+
+@pytest.mark.cudnn_convolution_transpose_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
+)
+def test_cudnn_convolution_transpose_backward_reaches_autograd():
+    """Autograd enters this kernel, not a functional conv2d.
+
+    There is no ``aten::cudnn_convolution_transpose_backward`` schema on this
+    Torch build, so the kernel is only reachable through the
+    ``CudnnConvolutionTranspose`` autograd bridge. Pin that wiring: if the
+    bridge stops calling it, this test fails rather than silently passing
+    through some other implementation.
+    """
+    from flag_gems.ops import cudnn_convolution_transpose as forward_mod
+
+    dtype = torch.float32
+    inp = torch.randn(
+        (2, 2, 6, 6), dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    weight = torch.randn((2, 3, 3, 3), dtype=dtype, device=flag_gems.device)
+
+    calls = []
+    original = forward_mod.cudnn_convolution_transpose_backward
+
+    def _spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    forward_mod.cudnn_convolution_transpose_backward = _spy
+    try:
+        res = flag_gems.ops.cudnn_convolution_transpose(
+            inp,
+            weight,
+            padding=(1, 1),
+            output_padding=(1, 1),
+            stride=(2, 2),
+            dilation=(1, 1),
+            groups=1,
+            benchmark=False,
+            deterministic=False,
+            allow_tf32=False,
+        )
+        out_grad = torch.randn(res.shape, dtype=dtype, device=flag_gems.device)
+        res.backward(out_grad)
+    finally:
+        forward_mod.cudnn_convolution_transpose_backward = original
+
+    assert len(calls) == 1, "backward did not route through the Triton kernel"
+    assert inp.grad is not None
+    assert inp.grad.shape == inp.shape

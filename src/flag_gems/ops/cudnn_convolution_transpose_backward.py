@@ -43,6 +43,11 @@ from flag_gems import runtime
 
 logger = logging.getLogger(__name__)
 
+# The kernel indexes with the default int32 pointer arithmetic, so grad_input
+# has to stay addressable as flat int32. Larger shapes are legal for
+# conv_transpose2d but cannot be served by this kernel.
+_INT32_MAX = 2**31 - 1
+
 
 def _pair(value, default):
     if value is None:
@@ -272,10 +277,14 @@ def cudnn_convolution_transpose_backward(
     reflected in ``grad_output``'s shape, so it does not appear in the formula;
     it is accepted for ABI symmetry with the forward operator and ignored.
 
-    Only the ``grad_input`` output is produced. The aten
-    ``cudnn_convolution_transpose_backward`` returns a ``(grad_input,
-    grad_weight)`` tuple, which the single-Tensor benchmark/override harness
-    cannot express, so this ABI exposes the most commonly consumed half.
+    Only the ``grad_input`` output is produced. This Torch build has no
+    ``aten::cudnn_convolution_transpose_backward`` dispatcher op to register
+    against -- only the forward ``aten::cudnn_convolution_transpose`` exists --
+    and the ATen backward that does exist returns a ``(grad_input,
+    grad_weight)`` tuple that a single-Tensor helper cannot express. So this is
+    a package-level helper, not a dispatcher registration: ``backward`` of
+    ``CudnnConvolutionTranspose`` calls it for the ``grad_input`` half, and it
+    remains directly callable.
     """
     logger.debug("GEMS CUDNN_CONVOLUTION_TRANSPOSE_BACKWARD")
     groups = int(groups)
@@ -301,6 +310,15 @@ def cudnn_convolution_transpose_backward(
     # "tf32x3" recovers fp32-level accuracy on tensor cores instead of falling
     # back to the much slower plain-FMA "ieee" lowering.
     prec = "tf32x3" if input.dtype == torch.float32 else "ieee"
+
+    # grad_input is (N, C_in, H, W) and indexed as flat int32, so its element
+    # count has to fit. Reject rather than silently truncate addresses.
+    if out.numel() > _INT32_MAX:
+        raise NotImplementedError(
+            "cudnn_convolution_transpose_backward: grad_input has "
+            f"{out.numel()} elements, which exceeds int32 indexing; split the "
+            "batch."
+        )
 
     grid = lambda META: (
         triton.cdiv(m_total, META["BLOCK_M"]),
