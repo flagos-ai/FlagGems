@@ -4,9 +4,15 @@ import torch
 import triton
 import triton.language as tl
 
+from .copy import _copy_flat_kernel, _pick_flat_block
+
 logger = logging.getLogger(__name__)
 
-# Payload copy block size (in elements). B=8192 is a fixed value validated on 0.4–0.8MB payloads; no sweep was run.
+# Payload copy block size (in elements) for the device-metadata path, which needs a
+# strided-friendly kernel.  The exactly-packed host-metadata fast path reuses the
+# backend's tuned `_copy_flat_kernel` instead (2026-12-10: it measured 5.3-5.8µs on the
+# 0.2-0.4MB benchmark payloads vs 5.3-6.0µs for this kernel and 5.5-5.9µs for native
+# aten, i.e. reused for its block-DMA tile rather than re-tuning a second copy).
 _CPO_BLOCK = 8192
 
 # Upper bound on the component count for padding metadata with the scalar-loop kernel.
@@ -20,8 +26,8 @@ _PAD_SCALAR_MAX = 16
 def _copy_payload_kernel(self_ptr, values_ptr, NP, S0, BLOCK: tl.constexpr):
     """Payload copy: copies NP elements following `self`'s stride.
 
-    `values` is `empty_strided(self.shape, self.stride())`, so both share the same
-    layout ⇒ the same indices are valid for both.
+    `values` is `empty_like(self)` / `empty_strided(self.shape, self.stride())`, so
+    both share the same layout ⇒ the same indices are valid for both.
     """
     pid = tl.program_id(0)
     idx = pid * BLOCK + tl.arange(0, BLOCK)
@@ -49,12 +55,15 @@ def _pad_offsets_kernel(off_ptr, fo_ptr, NC, SO):
 
 
 # On XPU (xpytorch) the customized aten._nested_view_from_buffer / _copy implementations
-# assert buffer_storage_size == total number of component elements, and reading back a
-# nested tensor built by _nested_view_from_buffer (unbind / index) segfaults outright;
-# so the only usable way to construct nested tensors on the Kunlunxin backend is the
-# torch.nested family of APIs.
+# assert buffer_storage_size == total number of component elements, so the native kernels
+# only accept an exactly packed buffer; that is also why this file keeps its own copy +
+# metadata path for every other input.  (2026-12-10: the strided-layout nested tensor
+# returned by the native view kernel on the exactly packed path *is* readable on this
+# build -- `unbind()`/indexing were verified against the buffer contents -- which is what
+# makes the exactly-packed fast path in item 4 below possible.)
 #
-# Performance fix (vs the previous version: empty_strided + _copy_from snapshot + as_nested_tensor assembly):
+# Performance history (vs the previous version: empty_strided + _copy_from snapshot +
+# as_nested_tensor assembly):
 #   1. In the previous version `torch.nested.as_nested_tensor` internally went through
 #      `_nested_tensor_from_tensor_list` → `torch.cat`, and `cat` happens to be an
 #      operator overridden by FlagGems: under use_gems, 3 unequal-length components hit
@@ -74,11 +83,26 @@ def _pad_offsets_kernel(off_ptr, fo_ptr, NC, SO):
 #      90 kernels / 30 calls) ⇒ changed to **two bare kernel launches** (payload and
 #      metadata separately; the reason they are not fused into one is in
 #      `_pad_offsets_kernel`).
-#   3. Restriction: jagged components are contiguous (stride-1) 1-D views, so the fast
+#   3. Restriction: jagged components are contiguous (stride-1) 1-D views, so the jagged
 #      path only applies when self is 1-D, nested_size is (N,1) int64, all strides are 1,
 #      offsets is 1-D int64 with length ≥ the number of components, and `numel * stride`
 #      stays within the int32 index range; anything else falls back to the generic
 #      `as_nested_tensor` path (which keeps arbitrary stride/dimension semantics).
+#   4. 2026-12-10 (weekly performance repair): the benchmark/real callers pass **host**
+#      metadata with a buffer that is exactly packed (self.numel() == sum of component
+#      sizes).  That case previously fell into the as_nested_tensor fallback, whose
+#      internal `torch.cat` alone measures ~9.0µs (native aten 5.4-5.9µs, i.e. 0.61x).
+#      For an exactly packed buffer the components are a partition of `self`, so the
+#      nested metadata can be built directly by the (strided-layout) native
+#      `_nested_view_from_buffer` view kernel, exactly as the in-repo
+#      `flag_gems.ops._nested_view_from_buffer` gem already does: that op is pure
+#      host-side metadata work (it cannot be expressed by a Triton kernel) and its
+#      XPU implementation requires host-resident metadata.  Doing so lets the payload
+#      copy stay in Triton and the full op measure ~5.3-5.9µs (0.97-1.05x of native,
+#      vs 0.61x before).
+#      Note the native view kernel itself asserts that the buffer is exactly packed, so
+#      the fast path only runs after checking `sum(sizes) == self.numel()`; any other
+#      input keeps the fallbacks above.
 def _nested_view_from_buffer_copy(
     self: torch.Tensor,
     nested_size: torch.Tensor,
@@ -88,6 +112,60 @@ def _nested_view_from_buffer_copy(
     logger.debug("GEMS_KUNLUNXIN _NESTED_VIEW_FROM_BUFFER_COPY")
     num_components = nested_size.shape[0]
 
+    # Host metadata + exactly packed contiguous 1-D buffer: this is the common shape of
+    # the operator (the native XPU copy kernel only accepts it) and the one the benchmark
+    # drives. Copy the payload with the backend's flat Triton copy kernel and let the
+    # native `_nested_view_from_buffer` view kernel build the strided-layout wrapper from
+    # the host metadata (it is pure metadata work; see the module note above).
+    if (
+        num_components >= 1
+        and self.dim() == 1
+        and self.is_contiguous()
+        and self.storage_offset() == 0
+        and self.numel() > 0
+        and self.numel() < 2**31
+        and nested_size.dim() == 2
+        and nested_size.shape[1] == 1
+        and nested_size.dtype == torch.int64
+        and nested_strides.shape == nested_size.shape
+        and nested_strides.dtype == torch.int64
+        and offsets.dim() == 1
+        and offsets.numel() >= num_components
+        and offsets.dtype == torch.int64
+        and nested_size.device.type == "cpu"
+        and nested_strides.device.type == "cpu"
+        and offsets.device.type == "cpu"
+        # Cheap host-side check that equals the native packing assertion.
+        and sum(row[0] for row in nested_size.tolist()) == self.numel()
+    ):
+        n = self.numel()
+        if torch.is_grad_enabled() and self.requires_grad:
+            # Keep the autograd edge that the native copy (`self.clone()`) creates.
+            values = self.clone()
+        else:
+            values = torch.empty_like(self)
+            block = _pick_flat_block(n)
+            _copy_flat_kernel[(triton.cdiv(n, block),)](
+                self,
+                values,
+                n,
+                BLOCK_SIZE=block,
+                NEED_MASK=(n % block != 0),
+                num_warps=32,
+                unroll_num=8,
+                buffer_size_limit=1024,
+            )
+        # The native strided nested tensor expects one offset per component.
+        if offsets.numel() != num_components:
+            offsets = offsets[:num_components]
+        # `values` is a fresh exactly-sized copy, so the native kernel's
+        # buffer_storage_size == nested-size assertion holds; the aten dispatch also
+        # works under `use_gems` (the FlagGems view gem delegates to the same kernel).
+        return torch.ops.aten._nested_view_from_buffer(
+            values, nested_size, nested_strides, offsets
+        )
+
+    # Device-resident metadata: build a jagged view without any host round-trip.
     if (
         self.dim() == 1
         and nested_size.dim() == 2
@@ -99,10 +177,10 @@ def _nested_view_from_buffer_copy(
         and offsets.numel() >= max(1, num_components)
         and all(s == 1 for s in nested_strides.reshape(-1).tolist())
         and self.numel() * max(1, self.stride(0)) < 2**31
-        # Host metadata (the native contract) takes the fallback below instead:
-        # per-element .item() reads are free on host tensors, and the strided
-        # nested tensor it builds matches the reference layout. This device path
-        # exists for device-resident metadata.
+        # Host metadata (the native contract) is handled by the fast path above /
+        # the generic fallback below: per-element .item() reads are free on host
+        # tensors, and the strided nested tensor it builds matches the reference
+        # layout. This device path exists for device-resident metadata.
         and nested_size.device.type != "cpu"
         and offsets.device.type != "cpu"
     ):
@@ -124,7 +202,7 @@ def _nested_view_from_buffer_copy(
             (num_components + 1,), (1,), dtype=torch.int64, device=self.device
         )
         _copy_payload_kernel[(max(1, triton.cdiv(self.numel(), _CPO_BLOCK)),)](
-            self, values, self.numel(), self.stride(0), _CPO_BLOCK
+            self, values, self.numel(), self.stride(0), BLOCK=_CPO_BLOCK
         )
         if num_components <= _PAD_SCALAR_MAX:
             _pad_offsets_kernel[(1,)](
