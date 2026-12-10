@@ -36,6 +36,20 @@ def _make_inputs(n, nrhs, dtype, batch=()):
     A = M @ M^T + n * I keeps the condition number small so that the reference
     and the Triton result agree to close to machine precision.
     """
+    if flag_gems.vendor_name == "kunlunxin":
+        # The XPU build hangs on a native matmul whose transposed operand
+        # aliases its source tensor, and a host->device copy of the
+        # column-major (non-contiguous) LU returned by CPU lu_factor never
+        # completes.  Build the same A and factorization on the host, then
+        # move contiguous tensors to the device.
+        M = torch.randn(batch + (n, n), dtype=dtype)
+        A = M @ M.transpose(-2, -1) + torch.eye(n, dtype=dtype) * n
+        LU, pivots = torch.linalg.lu_factor(A)
+        LU = LU.contiguous().to(flag_gems.device)
+        pivots = pivots.contiguous().to(flag_gems.device)
+        B = torch.randn(batch + (n, nrhs), dtype=dtype, device=flag_gems.device)
+        return B, LU, pivots
+
     eye = torch.eye(n, dtype=dtype, device=flag_gems.device)
     M = torch.randn(batch + (n, n), dtype=dtype, device=flag_gems.device)
     A = M @ M.transpose(-2, -1) + eye * n
