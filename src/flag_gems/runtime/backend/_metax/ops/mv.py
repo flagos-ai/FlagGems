@@ -286,21 +286,20 @@ def _launch_column(call, split_k=-1):
         )
 
 
-def _mv_strided(a, x, out, m, k, a_strides, x_stride, out_stride):
-    """Run GEMV on the caller's active device using the logical operand strides."""
-    call = _MvCall(a, x, out, m, k, a_strides, x_stride, out_stride)
-    plan = _dispatch_mv(call)
-    plan.launch(call, plan.split_k)
-    return out
-
-
-def mv(input, vec, *, out=None):
+def mv(input, vec, *, out=None, _mm_layout=None):
     """Dispatch the workload from tensor metadata, then launch the selected plan."""
-    logger.debug("GEMS_METAX MV")
-    m, k = input.shape
-    if out is None:
-        out = torch.empty((m,), device=input.device, dtype=input.dtype)
-    with torch_device_fn.device(input.device):
-        return _mv_strided(
+    if _mm_layout is None:
+        logger.debug("GEMS_METAX MV")
+        m, k = input.shape
+        if out is None:
+            out = torch.empty((m,), device=input.device, dtype=input.dtype)
+        call = _MvCall(
             input, vec, out, m, k, input.stride(), vec.stride(0), out.stride(0)
         )
+    else:
+        # MM supplies the logical rows, reduction size, matrix strides and vector/output strides.
+        call = _MvCall(input, vec, out, *_mm_layout)
+    with torch_device_fn.device(input.device):
+        plan = _dispatch_mv(call)
+        plan.launch(call, plan.split_k)
+        return call.out
