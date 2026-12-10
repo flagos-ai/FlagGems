@@ -303,17 +303,45 @@ def test_native_layer_norm_statistics(shape, dtype):
 
 
 @pytest.mark.layer_norm
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_layer_norm_statistics_dtype_matches_aten(dtype):
+@pytest.mark.parametrize(
+    "dtype,rtol",
+    [(torch.float16, 1e-3), (torch.bfloat16, 1.6e-2)],
+)
+def test_layer_norm_saved_stats_precision(dtype, rtol):
+    # Regression test for #9175, built from the issue's minimal reproduction:
+    # the statistics returned by the forward pass drive the backward pass, so
+    # they must stay in the accumulation dtype and keep the weight gradient
+    # within the tolerances reported there.
     if flag_gems.vendor_name not in ("metax", "nvidia"):
         pytest.skip("backend follows its own statistics dtype contract")
-    inp = torch.randn((64, 32), dtype=dtype, device=flag_gems.device)
-    _, mean, rstd = flag_gems.layer_norm(inp, (32,), None, None, 1e-5)
+
+    torch.manual_seed(1234)
+    x = torch.rand(96, 32, dtype=torch.float64).to(flag_gems.device).to(dtype)
+    weight = torch.rand(32, dtype=torch.float64).to(flag_gems.device).to(dtype)
+    bias = torch.rand(32, dtype=torch.float64).to(flag_gems.device).to(dtype)
+    grad_out = torch.rand(96, 32, dtype=torch.float64).to(flag_gems.device).to(dtype)
+
+    # FP64 reference computed from the same rounded low-precision inputs.
+    x_ref = x.double().cpu().requires_grad_()
+    weight_ref = weight.double().cpu().requires_grad_()
+    bias_ref = bias.double().cpu().requires_grad_()
+    torch.nn.functional.layer_norm(x_ref, (32,), weight_ref, bias_ref, 0.3).backward(
+        grad_out.double().cpu()
+    )
+
+    _, mean, rstd = flag_gems.layer_norm(x, (32,), weight, bias, 0.3)
     _, ref_mean, ref_rstd = torch.ops.aten.native_layer_norm(
-        inp, (32,), None, None, 1e-5
+        x, (32,), weight, bias, 0.3
     )
     assert mean.dtype == ref_mean.dtype == torch.float32
     assert rstd.dtype == ref_rstd.dtype == torch.float32
+
+    _, weight_grad, _ = flag_gems.layer_norm_backward(
+        grad_out, x, (32,), mean, rstd, weight, bias, [True, True, True]
+    )
+    torch.testing.assert_close(
+        weight_grad.double().cpu(), weight_ref.grad, rtol=rtol, atol=1e-5
+    )
 
 
 @pytest.mark.layer_norm_backward
