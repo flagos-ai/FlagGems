@@ -12,7 +12,7 @@ and layout choices are cached; partial results are always call-local.
 import copy
 import logging
 import os
-from typing import NamedTuple
+from contextlib import nullcontext
 
 import torch
 import triton
@@ -197,19 +197,6 @@ def _mv_reduce_kernel(
     tl.store(Y + batch * SYB + rows * SYM, tl.sum(values, axis=0), rows < M)
 
 
-class _MvCall(NamedTuple):
-    """Tensors and strides shared by the column launches."""
-
-    a: torch.Tensor
-    x: torch.Tensor
-    out: torch.Tensor
-    m: int
-    k: int
-    a_strides: tuple
-    x_stride: int
-    out_stride: int
-
-
 def _split_count(m, k):
     """Estimate parallelism using a 128-row tile and about four CTAs per SM."""
     if k < 1024:
@@ -228,61 +215,57 @@ def _ceil_div(value, divisor):
     return (value + divisor - 1) // divisor
 
 
-def _launch_column(call, split_k):
-    if split_k > 1:
-        target = torch.empty(
-            (split_k, call.m), device=call.a.device, dtype=torch.float32
-        )
-        target_strides = (split_k * call.m, 1)
-    else:
-        target, target_strides = call.out, (0, call.out_stride)
-    kernel = _mv_column_partial_entry if split_k > 1 else _mv_column_entry
-    kernel[lambda cfg: (_ceil_div(call.m, cfg["BLOCK_N"]), split_k, 1)](
-        call.a,
-        call.x,
-        target,
-        call.m,
-        call.k,
-        1,
-        0,
-        *call.a_strides,
-        0,
-        call.x_stride,
-        *target_strides,
-        SPLIT_K=split_k,
-    )
-    if split_k > 1:
-        _mv_reduce_kernel[lambda cfg: (_ceil_div(call.m, cfg["BLOCK"]), 1)](
-            target,
-            call.out,
-            call.m,
-            1,
-            split_k,
-            0,
-            call.out_stride,
-        )
-
-
-def _mv_on_device(a, x, out):
-    m, k = a.shape
-    if out is None:
-        out = torch.empty((m,), device=a.device, dtype=a.dtype)
-    a_strides = a.stride()
-    x_stride, out_stride = x.stride(0), out.stride(0)
-    if a_strides[0] >= a_strides[1]:
-        _mv_row_kernel[lambda cfg: (_ceil_div(m, cfg["BLOCK_N"]),)](
-            a, x, out, m, k, *a_strides, x_stride, out_stride
-        )
-    else:
-        # Split long column reductions to expose more parallelism.
-        call = _MvCall(a, x, out, m, k, a_strides, x_stride, out_stride)
-        _launch_column(call, _split_count(m, k))
-    return out
+# Reuse the stateless context on the same-device hot path.
+_NO_DEVICE_GUARD = nullcontext()
 
 
 def mv(input, vec, *, out=None):
     logger.debug("GEMS_METAX MV")
-    if input.device.index == torch_device_fn.current_device():
-        return _mv_on_device(input, vec, out)
-    with torch_device_fn.device(input.device):
-        return _mv_on_device(input, vec, out)
+    device_guard = _NO_DEVICE_GUARD
+    if input.get_device() != torch_device_fn.current_device():
+        device_guard = torch_device_fn.device(input.device)
+    with device_guard:
+        m, k = input.shape
+        if out is None:
+            out = torch.empty((m,), device=input.device, dtype=input.dtype)
+        stride_m, stride_k = input.stride()
+        vec_stride, out_stride = vec.stride(0), out.stride(0)
+
+        if stride_m >= stride_k:
+            _mv_row_kernel[lambda cfg: (_ceil_div(m, cfg["BLOCK_N"]),)](
+                input, vec, out, m, k, stride_m, stride_k, vec_stride, out_stride
+            )
+            return out
+
+        # Split long column reductions to expose more parallelism.
+        split_k = _split_count(m, k)
+        if split_k == 1:
+            kernel = _mv_column_entry
+            target = out
+            batch_stride, row_stride = 0, out_stride
+        else:
+            kernel = _mv_column_partial_entry
+            target = torch.empty((split_k, m), device=input.device, dtype=torch.float32)
+            batch_stride, row_stride = split_k * m, 1
+
+        kernel[lambda cfg: (_ceil_div(m, cfg["BLOCK_N"]), split_k, 1)](
+            input,
+            vec,
+            target,
+            m,
+            k,
+            1,
+            0,
+            stride_m,
+            stride_k,
+            0,
+            vec_stride,
+            batch_stride,
+            row_stride,
+            SPLIT_K=split_k,
+        )
+        if split_k > 1:
+            _mv_reduce_kernel[lambda cfg: (_ceil_div(m, cfg["BLOCK"]), 1)](
+                target, out, m, 1, split_k, 0, out_stride
+            )
+        return out
