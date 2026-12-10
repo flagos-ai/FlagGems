@@ -197,6 +197,15 @@ grouped_mm:
     - [64, 2048, 128]
   shape_desc: "Groups, N, K"
 
+grouped_mm_backward:
+  # Without this key the generic single-element DEFAULT_SHAPES is used and the
+  # 3-tuple unpack in get_input_iter fails.
+  shapes:
+    - [16, 512, 2048]
+    - [16, 2560, 2048]
+    - [64, 2048, 128]
+  shape_desc: "Groups, N, K"
+
 grouped_gemm_w8a8:
   # Cases from GroupedGemmInt8Benchmark.DEFAULT_SHAPES; without this key the
   # generic Benchmark shapes are picked and the 4-tuple unpack in
@@ -892,3 +901,14 @@ IntMMBenchmark:
     - [64, 1024, 1024]
     - [256, 2048, 2048]
   shape_desc: "M, N, K"
+
+# The shared DEFAULT_SHAPES include 1-D tensors of 1024**3 elements; the native
+# autograd reference for this op costs minutes per call at that size, so the
+# benchmark would time out. Use the 2-D/3-D ladder the test file declares.
+foreach_norm_backward:
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+    - [1024, 4096]
+  shape_desc: "self shape"
