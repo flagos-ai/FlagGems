@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -27,32 +28,12 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_max_func(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
-def _convert_scalar(max_value, dtype):
-    # torch converts an integral scalar to the tensor's dtype before the op:
-    # values outside the dtype's range raise "value cannot be converted ...
-    # without overflow"; unsigned dtypes wrap negatives modulo 2**bits.
-    # Floating-point scalars are unaffected (they promote the result instead).
-    if not isinstance(max_value, int) or torch.is_tensor(max_value):
-        return max_value
-    if dtype.is_floating_point or dtype == torch.bool:
-        return max_value
-    info = torch.iinfo(dtype)
-    if dtype == torch.uint8:
-        # torch accepts unsigned scalars in [-255, 255] (mod 256), and rejects
-        # values outside that range including 0's ambiguous multiples.
-        if max_value < -255 or max_value > 255:
-            raise RuntimeError(
-                f"value cannot be converted to type {dtype} without overflow"
-            )
-        return max_value % 256
-    if max_value < info.min or max_value > info.max:
-        raise RuntimeError(
-            f"value cannot be converted to type {dtype} without overflow"
-        )
-    return max_value
+# Shared with clip/clamp (see flag_gems.utils.type_utils); kept as an alias
+# because the ascend backend imports _convert_scalar from this module.
+_convert_scalar = convert_scalar_to_dtype
 
 
 class ClampMaxFunction(torch.autograd.Function):

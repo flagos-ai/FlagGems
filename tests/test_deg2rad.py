@@ -251,3 +251,19 @@ def test_deg2rad_broadcast(shapes, dtype):
     ref_out = torch.deg2rad(ref_inp)
     res_out = flag_gems.deg2rad(expanded)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.deg2rad
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_deg2rad_byte(shape, dtype):
+    # The main-form deg2rad also promotes integral inputs to float32 (only the
+    # _out overload had a byte test above); pin that promotion here too.
+    inp = torch.randint(1, 8, shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.deg2rad(ref_inp)
+    res_out = flag_gems.deg2rad(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
