@@ -375,6 +375,24 @@ def _probe_torch():
     except Exception:
         pass
 
+    if dev_count > 0:
+        return
+
+    try:
+        # Is this an EVAS LPU?
+        import torch_lpu  # noqa: F401
+
+        if hasattr(torch, "lpu"):
+            dev_count = torch.lpu.device_count()
+            ENV_INFO["torch"]["device_count"] = dev_count
+            pinfo(f"Torch LPU device count ... {dev_count}")
+            if dev_count > 0:
+                dev_name = torch.lpu.get_device_name()
+                ENV_INFO["torch"]["device_name"] = dev_name
+                pinfo(f"Torch LPU device name ... {dev_name}")
+    except Exception:
+        pass
+
 
 def _probe_triton():
     try:
@@ -539,6 +557,29 @@ def _read_ppu_version():
     return None
 
 
+def _read_evas_version():
+    """Read EVAS runtime version from the ``Runtime_Version:`` field of ``ev-smi``."""
+    ev_smi = shutil.which("ev-smi")
+    if not ev_smi:
+        sdk_root = os.environ.get("EVAS_SDK_ROOT")
+        if sdk_root:
+            candidate = Path(sdk_root) / "tools" / "ev-smi" / "bin" / "ev-smi"
+            if candidate.is_file():
+                ev_smi = str(candidate)
+    if not ev_smi:
+        return None
+    try:
+        out = subprocess.run(
+            [ev_smi], capture_output=True, text=True, timeout=30
+        ).stdout
+        m = re.search(r"Runtime_Version:\s*([\d.]+)", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def _probe_sdk():
     """Probe the accelerator SDK version.
 
@@ -580,6 +621,9 @@ def _probe_sdk():
         elif vendor == "enflame":
             name = "TOPS"
             version = _read_tops_version()
+        elif vendor == "evas":
+            name = "EVAS"
+            version = _read_evas_version()
         elif vendor == "thead":
             name = "PPU"
             version = _read_ppu_version()
@@ -623,6 +667,7 @@ def get_env(gpu_ids):
         "kunlunxin": ["CUDA_VISIBLE_DEVICES"],
         "sunrise": ["TANG_VISIBLE_DEVICES"],
         "enflame": ["TOPS_VISIBLE_DEVICES"],
+        "evas": ["EV_SET_DEVICES"],
     }
 
     env_vars = vendor_env_map.get(vendor, None)
