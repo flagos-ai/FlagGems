@@ -26,7 +26,7 @@ This document lists all experimental operators in FlagGems that have achieved an
 
 ## Performance Overview
 
-- **Total Operators**: 141
+- **Total Operators**: 138
 - **Average Speedup Range**: 0.81x - 7.23x
 - **Test Environment**: Hopper GPU
 - **Filtering Criteria**: Average speedup ≥ 0.8x
@@ -136,46 +136,43 @@ This document lists all experimental operators in FlagGems that have achieved an
 |  99 | `log1p_`                      | **1.00x** 📈  | Math       |
 | 100 | `frac`                        | **1.00x** ⚡  | Math       |
 | 101 | `_functional_sym_constrain_range_for_size` | **1.00x** ⚡  | Internal   |
-| 102 | `expand`                      | **1.00x** ⚡  | Shape      |
-| 103 | `lift`                        | **1.00x** ⚡  | Other      |
-| 104 | `unsqueeze`                   | **1.00x** ⚡  | Shape      |
-| 105 | `softshrink`                  | **1.00x** ⚡  | Activation |
-| 106 | `log2_`                       | **1.00x** ⚡  | Math       |
-| 107 | `permute`                     | **1.00x** ⚡  | Shape      |
-| 108 | `leaky_relu_`                 | **1.00x** ⚡  | Activation |
-| 109 | `atanh_`                      | **1.00x** ⚡  | Math       |
-| 110 | `permute_copy`                | **1.00x** ⚡  | Shape      |
-| 111 | `fft_ifftshift`               | **1.00x** ⚡  | Other      |
-| 112 | `copy_`                       | **1.00x** ⚡  | Other      |
-| 113 | `fix_`                        | **1.00x** ⚡  | Math       |
-| 114 | `slice_scatter`               | **0.99x** ⚡  | Other      |
-| 115 | `exp2_`                       | **0.99x** ⚡  | Math       |
-| 116 | `rsqrt_`                      | **0.99x** ⚡  | Math       |
-| 117 | `threshold`                   | **0.98x** ⚡  | Activation |
-| 118 | `reciprocal`                  | **0.97x** ⚡  | Math       |
-| 119 | `maximum`                     | **0.97x** ⚡  | Arithmetic |
-| 120 | `abs`                         | **0.96x** ⚡  | Math       |
-| 121 | `arccosh`                     | **0.96x** ⚡  | Math       |
-| 122 | `multiply`                    | **0.95x** ⚡  | Arithmetic |
-| 123 | `margin_ranking_loss`         | **0.95x** ⚡  | Loss       |
-| 124 | `celu_`                       | **0.92x** ⚡  | Activation |
-| 125 | `hardswish`                   | **0.91x** ⚡  | Activation |
-| 126 | `soft_margin_loss`            | **0.90x** ⚡  | Loss       |
-| 127 | `replication_pad2d`           | **0.90x** ⚡  | Padding    |
-| 128 | `unsqueeze_copy`              | **0.89x** ⚡  | Shape      |
-| 129 | `native_dropout_backward`     | **0.89x** ⚡  | Other      |
-| 130 | `slice_backward`              | **0.88x** ⚡  | Other      |
-| 131 | `relu_`                       | **0.86x** ⚡  | Activation |
-| 132 | `negative_`                   | **0.86x** ⚡  | Math       |
-| 133 | `abs_`                        | **0.86x** ⚡  | Math       |
-| 134 | `take`                        | **0.86x** ⚡  | Other      |
-| 135 | `sgn`                         | **0.86x** ⚡  | Math       |
-| 136 | `erf_`                        | **0.82x** ⚡  | Math       |
-| 137 | `gelu_`                       | **0.82x** ⚡  | Activation |
-| 138 | `erfinv_`                     | **0.82x** ⚡  | Math       |
-| 139 | `_log_softmax_backward_data`  | **0.82x** ⚡  | Internal   |
-| 140 | `log10_`                      | **0.81x** ⚡  | Math       |
-| 141 | `rmsnorm`                     | **special** ⚡ | Normalization |
+| 102 | `softshrink`                  | **1.00x** ⚡  | Activation |
+| 103 | `log2_`                       | **1.00x** ⚡  | Math       |
+| 104 | `permute`                     | **1.00x** ⚡  | Shape      |
+| 105 | `leaky_relu_`                 | **1.00x** ⚡  | Activation |
+| 106 | `atanh_`                      | **1.00x** ⚡  | Math       |
+| 107 | `permute_copy`                | **1.00x** ⚡  | Shape      |
+| 108 | `fft_ifftshift`               | **1.00x** ⚡  | Other      |
+| 109 | `copy_`                       | **1.00x** ⚡  | Other      |
+| 110 | `fix_`                        | **1.00x** ⚡  | Math       |
+| 111 | `slice_scatter`               | **0.99x** ⚡  | Other      |
+| 112 | `exp2_`                       | **0.99x** ⚡  | Math       |
+| 113 | `rsqrt_`                      | **0.99x** ⚡  | Math       |
+| 114 | `threshold`                   | **0.98x** ⚡  | Activation |
+| 115 | `reciprocal`                  | **0.97x** ⚡  | Math       |
+| 116 | `maximum`                     | **0.97x** ⚡  | Arithmetic |
+| 117 | `abs`                         | **0.96x** ⚡  | Math       |
+| 118 | `arccosh`                     | **0.96x** ⚡  | Math       |
+| 119 | `multiply`                    | **0.95x** ⚡  | Arithmetic |
+| 120 | `margin_ranking_loss`         | **0.95x** ⚡  | Loss       |
+| 121 | `celu_`                       | **0.92x** ⚡  | Activation |
+| 122 | `hardswish`                   | **0.91x** ⚡  | Activation |
+| 123 | `soft_margin_loss`            | **0.90x** ⚡  | Loss       |
+| 124 | `replication_pad2d`           | **0.90x** ⚡  | Padding    |
+| 125 | `unsqueeze_copy`              | **0.89x** ⚡  | Shape      |
+| 126 | `native_dropout_backward`     | **0.89x** ⚡  | Other      |
+| 127 | `slice_backward`              | **0.88x** ⚡  | Other      |
+| 128 | `relu_`                       | **0.86x** ⚡  | Activation |
+| 129 | `negative_`                   | **0.86x** ⚡  | Math       |
+| 130 | `abs_`                        | **0.86x** ⚡  | Math       |
+| 131 | `take`                        | **0.86x** ⚡  | Other      |
+| 132 | `sgn`                         | **0.86x** ⚡  | Math       |
+| 133 | `erf_`                        | **0.82x** ⚡  | Math       |
+| 134 | `gelu_`                       | **0.82x** ⚡  | Activation |
+| 135 | `erfinv_`                     | **0.82x** ⚡  | Math       |
+| 136 | `_log_softmax_backward_data`  | **0.82x** ⚡  | Internal   |
+| 137 | `log10_`                      | **0.81x** ⚡  | Math       |
+| 138 | `rmsnorm`                     | **special** ⚡ | Normalization |
 **Legend**:
 
 - 🏆 **Outstanding**: Speedup ≥ 2.0x

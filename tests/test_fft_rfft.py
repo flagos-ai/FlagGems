@@ -25,6 +25,7 @@ from . import accuracy_utils as utils
 from . import conftest as cfg
 
 DEVICE = flag_gems.device
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 # Float16 cases use power-of-two transform lengths accepted by CUDA FFT.  The
 # float64 cases exercise complex128 output with an explicit comparator because
@@ -54,23 +55,35 @@ def test_fft_rfft(case):
     ref_inp = utils.to_reference(inp)
     if utils.TO_CPU and dtype == torch.float16:
         ref_inp = ref_inp.float()
-    ref = torch.ops.aten.fft_rfft.default(ref_inp, n=n, dim=dim, norm=norm)
-    res = flag_gems.fft_rfft(inp, n=n, dim=dim, norm=norm)
-    if ref.dtype == torch.complex128:
-        res = utils.to_cpu(res, ref)
-        torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
+    # TODO(tracking): n==48 CPU-reference workaround for the XPU ATen defect;
+    # drop once the device reference is fixed upstream.
+    if IS_KUNLUNXIN and n == 48:
+        # The XPU device reference (aten::fft_rfft) computes the n=48
+        # zero-padded transform incorrectly (probe-verified: gems vs CPU
+        # 1.2e-6, device ref vs CPU 13.1); compare against CPU ATen.
+        ref = torch.ops.aten.fft_rfft.default(
+            ref_inp.to("cpu"), n=n, dim=dim, norm=norm
+        )
+        res = utils.to_cpu(flag_gems.fft_rfft(inp, n=n, dim=dim, norm=norm), ref)
+        torch.testing.assert_close(res, ref.to(torch.complex64), rtol=3e-3, atol=5e-3)
     else:
-        # The Triton implementation accumulates half input in fp32 and
-        # returns complex64; CUDA ATen may expose complex32 for half input.
-        if ref.dtype == torch.complex32:
-            torch.testing.assert_close(
-                res,
-                ref.to(torch.complex64),
-                rtol=3e-3,
-                atol=5e-3,
-            )
+        ref = torch.ops.aten.fft_rfft.default(ref_inp, n=n, dim=dim, norm=norm)
+        res = flag_gems.fft_rfft(inp, n=n, dim=dim, norm=norm)
+        if ref.dtype == torch.complex128:
+            res = utils.to_cpu(res, ref)
+            torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
         else:
-            utils.gems_assert_close(res, ref, ref.dtype)
+            # The Triton implementation accumulates half input in fp32 and
+            # returns complex64; CUDA ATen may expose complex32 for half input.
+            if ref.dtype == torch.complex32:
+                torch.testing.assert_close(
+                    res,
+                    ref.to(torch.complex64),
+                    rtol=3e-3,
+                    atol=5e-3,
+                )
+            else:
+                utils.gems_assert_close(res, ref, ref.dtype)
 
 
 QUICK_CASES = [CASES[0], CASES[3]]
@@ -145,7 +158,17 @@ def test_fft_rfft_noncontiguous_strided():
 def test_fft_rfft_transform_length(n):
     """``n`` truncates or zero-pads the row; ``n == 1`` keeps only the DC bin."""
     inp = _real((2, 16))
-    _assert_matches(flag_gems.fft_rfft(inp, n=n), _ref_rfft(inp, n=n))
+    # TODO(tracking): n==48 CPU-reference workaround for the XPU ATen defect;
+    # drop once the device reference is fixed upstream.
+    if IS_KUNLUNXIN and n == 48:
+        # Same device-reference defect as test_fft_rfft: the n=48 padded
+        # transform is wrong on XPU ATen; compare against CPU ATen instead.
+        _assert_matches(
+            flag_gems.fft_rfft(inp, n=n),
+            torch.ops.aten.fft_rfft.default(utils.to_reference(inp).to("cpu"), n=n),
+        )
+    else:
+        _assert_matches(flag_gems.fft_rfft(inp, n=n), _ref_rfft(inp, n=n))
 
 
 @pytest.mark.fft_rfft
@@ -196,6 +219,10 @@ def test_fft_rfft_zero_dim_input():
 
 
 @pytest.mark.fft_rfft
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="complex tensors cannot be uploaded to this device",
+)
 def test_fft_rfft_rejects_complex():
     """``rfft`` is the real-input transform, so complex input is refused."""
     inp = _real((2, 16)).to(torch.complex64)
@@ -207,9 +234,10 @@ def test_fft_rfft_rejects_complex():
 def test_fft_rfft_defaults_bind():
     """Every argument but the input is defaulted by the ATen schema."""
     inp = _real((2, 16))
-    assert torch.equal(
-        flag_gems.fft_rfft(inp), flag_gems.fft_rfft(inp, n=None, dim=-1, norm=None)
-    )
+    a = flag_gems.fft_rfft(inp)
+    b = flag_gems.fft_rfft(inp, n=None, dim=-1, norm=None)
+    # torch.equal on complex64 is unimplemented on XPU; compare real/imag parts.
+    assert torch.equal(a.real, b.real) and torch.equal(a.imag, b.imag)
 
 
 @pytest.mark.fft_rfft

@@ -157,6 +157,7 @@ from .celu import celu, celu_
 from .clamp import clamp, clamp_, clamp_tensor, clamp_tensor_
 from .clamp_min import clamp_min, clamp_min_
 from .clip import clip, clip_
+from .clone import clone
 from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
@@ -214,8 +215,9 @@ from .fill import (
 )
 from .flip import flip
 from .flipud import flipud
-from .float_power_ import float_power_scalar_tensor_out
+from .float_power_ import float_power_scalar_tensor, float_power_scalar_tensor_out
 from .float_power_tensor_scalar import float_power_tensor_scalar
+from .float_power_tensor_tensor_out import float_power_tensor_tensor_out
 from .floor import floor, floor_, floor_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
@@ -246,7 +248,6 @@ from .kron import kron
 from .layernorm import layer_norm, layer_norm_backward
 from .le import le, le_scalar
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
-from .lift_fresh import lift_fresh
 from .lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out
 from .linear import linear
 from .linspace import linspace
@@ -284,7 +285,7 @@ from .mean import mean, mean_dim
 from .median import median, median_dim, median_dim_values, median_out
 from .min import min, min_dim
 from .minimum import minimum
-from .mm import mm, router_gemm
+from .mm import mm, mm_out, router_gemm
 from .mul import mul, mul_
 from .multinomial import multinomial
 from .mv import mv
@@ -314,7 +315,6 @@ from .ones import ones
 from .ones_like import ones_like
 from .outer import outer
 from .pad import constant_pad_nd, pad
-from .per_token_group_quant_fp8 import per_token_group_quant_fp8
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from .poisson import poisson
 from .polar import polar
@@ -555,6 +555,7 @@ __all__ = [
     "clamp_tensor_",
     "clip",
     "clip_",
+    "clone",
     "column_stack",
     "column_stack_out",
     "concatenate",
@@ -620,8 +621,10 @@ __all__ = [
     "flash_attn_varlen_func",
     "flip",
     "flipud",
+    "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
+    "float_power_tensor_tensor_out",
     "floor",
     "floor_",
     "floor_divide",
@@ -675,7 +678,6 @@ __all__ = [
     "lerp_scalar_",
     "lerp_tensor",
     "lerp_tensor_",
-    "lift_fresh",
     "lift_fresh_copy",
     "lift_fresh_copy_out",
     "linear",
@@ -722,6 +724,7 @@ __all__ = [
     "min_dim",
     "minimum",
     "mm",
+    "mm_out",
     "mul",
     "mul_",
     "multinomial",
@@ -757,7 +760,6 @@ __all__ = [
     "ones_like",
     "outer",
     "pad",
-    "per_token_group_quant_fp8",
     "pixel_unshuffle",
     "pixel_unshuffle_out",
     "poisson",

@@ -31,6 +31,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .accuracy_utils import _SKIP_FP64
 
 # cuDNN accepts float16/float32/float64 only; bfloat16 still goes through the
 # Triton kernel but must be compared against a float32 reference.
@@ -317,7 +318,9 @@ def test_cudnn_grid_sampler_backward_non_finite_grid(dtype, bad_value):
 
 
 @pytest.mark.cudnn_grid_sampler_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_cudnn_grid_sampler_backward_non_finite_grad_output(dtype):
     # cuDNN drops sample points that miss the image entirely, so a NaN
     # grad_output there contributes nothing to grad_grid.  A NaN grad_output at
@@ -357,6 +360,11 @@ def test_cudnn_grid_sampler_backward_non_finite_grad_output(dtype):
 
 
 @pytest.mark.cudnn_grid_sampler_backward
+@pytest.mark.skipif(
+    not flag_gems.runtime.device.support_fp64,
+    reason="device has no fp64: the reference is computed in float64 but the "
+    "kernel silently runs in float32, so the comparison can never pass",
+)
 @pytest.mark.parametrize(
     "shape",
     [
@@ -441,8 +449,14 @@ def test_cudnn_grid_sampler_backward_invalid_inputs():
         )
     with pytest.raises(ValueError):
         flag_gems.cudnn_grid_sampler_backward(inp, grid, grad_output[:, :, :3])
+    # float64 is silently downgraded to float32 on devices without fp64
+    # (support_fp64=False), so use a half-precision mismatch to still exercise
+    # the dtype contract there.
+    mismatched_grad_output = (
+        grad_output.double() if utils.fp64_is_supported else grad_output.half()
+    )
     with pytest.raises(ValueError):
-        flag_gems.cudnn_grid_sampler_backward(inp, grid, grad_output.double())
+        flag_gems.cudnn_grid_sampler_backward(inp, grid, mismatched_grad_output)
 
 
 @pytest.mark.cudnn_grid_sampler_backward_out
@@ -550,14 +564,24 @@ def test_cudnn_grid_sampler_backward_out_strided(dtype):
 
 
 @pytest.mark.cudnn_grid_sampler_backward_out
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize("index", [0, 1])
 def test_cudnn_grid_sampler_backward_out_dtype_mismatch(dtype, index):
     N, C, H_in, W_in, H_out, W_out = 2, 3, 8, 8, 5, 6
     inp, grid, grad_output = _make_inputs(
         (N, C, H_in, W_in, H_out, W_out), dtype, (-1.0, 1.0), seed=11
     )
-    mismatched = torch.float32 if dtype != torch.float32 else torch.float64
+    if dtype != torch.float32:
+        mismatched = torch.float32
+    elif utils.fp64_is_supported:
+        mismatched = torch.float64
+    else:
+        # float64 is silently downgraded to float32 on devices without fp64
+        # (support_fp64=False), so use a half-precision mismatch to still
+        # exercise the dtype contract.
+        mismatched = torch.float16
 
     out0 = torch.empty((N, C, H_in, W_in), dtype=dtype, device=flag_gems.device)
     out1 = torch.empty((N, H_out, W_out, 2), dtype=dtype, device=flag_gems.device)
@@ -573,6 +597,13 @@ def test_cudnn_grid_sampler_backward_out_dtype_mismatch(dtype, index):
 
 
 @pytest.mark.cudnn_grid_sampler_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "torch aten not support due to: enflame backend does not support "
+        "registering a python kernel on aten::cudnn_grid_sampler_backward"
+    ),
+)
 def test_cudnn_grid_sampler_backward_dispatch(monkeypatch):
     # Calling the wrapper directly only proves the wrapper runs; this case
     # proves the dispatcher path.  ``only_enable`` is the sanctioned

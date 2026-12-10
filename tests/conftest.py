@@ -32,6 +32,7 @@ from flag_gems.testing.reference import validate_ref_as_candidate_options
 
 BUILTIN_MARKS = {
     "filterwarnings",
+    "op_timeout",
     "parametrize",
     "skip",
     "skipif",
@@ -57,6 +58,11 @@ REPORT_FILE = "accuracy_result.json"
 
 
 def pytest_addoption(parser):
+    parser.addoption(
+        "--repro-dispatch-report",
+        default=None,
+        help="JSON file for same-process native/FlagGems dispatch reproduction",
+    )
     parser.addoption(
         "--ref",
         action="store",
@@ -133,6 +139,20 @@ def pytest_configure(config):
     QUICK_MODE = config.getoption("--quick") is True
     FIRST_PARAMETER_ONLY = config.getoption("--first-parameter-only") is True
 
+    # On Ascend, ATen conv runs with HF32 operands by default (ALLOW_CONV_HF32
+    # is enabled by default while ALLOW_MATMUL_HF32 is not). Unless --ref cpu
+    # is given, the accuracy tests' reference conv runs in fp32 on the device
+    # (no fp64 to upcast to), so the reference would carry ~1e-3 error while
+    # the kernels under test compute ieee fp32 (~1e-7) -- fp32 conv cases then
+    # fail at atol=1e-4 over a difference that lives entirely in the reference.
+    if flag_gems.vendor_name == "ascend":
+        import torch
+
+        try:
+            torch.npu.conv.allow_hf32 = False
+        except AttributeError:
+            pass
+
     if RECORD_JSON:
         report_file = config.getoption("--output")
         if report_file:
@@ -189,6 +209,25 @@ def pytest_runtest_teardown(item, nextitem):
 
 
 def pytest_sessionfinish(session, exitstatus):
+    report_path = session.config.getoption("--repro-dispatch-report")
+    if report_path:
+        existing = (
+            json.loads(open(report_path).read()) if os.path.exists(report_path) else {}
+        )
+        mode = os.environ.get("FLAGGEMS_REPRO_MODE", "native")
+        existing[mode] = {
+            "exit_status": int(exitstatus),
+            "nodes": {
+                nodeid: {
+                    key: value
+                    for key, value in result.items()
+                    if key in ("result", "reason")
+                }
+                for nodeid, result in TEST_RESULTS.items()
+            },
+        }
+        with open(report_path, "w") as report:
+            json.dump(existing, report, indent=2, sort_keys=True, default=str)
     if RECORD_LOG:
         logging.info(json.dumps(RUNTEST_INFO, indent=2))
 
@@ -309,6 +348,40 @@ def _float64_available():
     )
 
 
+_PROFILER_KERNEL_TIME = None
+
+
+def _profiler_reports_kernel_time():
+    """Whether device profiler events carry a nonzero kernel time.
+
+    Launch-count checks select events with ``device_time_total > 0``.  Some XPU
+    stacks expose the profiler API (so ``_profiler_available`` is true) but
+    never populate CUPTI-equivalent device times, leaving every event at zero
+    even for native aten kernels.  Probe that capability with a native kernel
+    instead of treating the empty event list as a kernel-count failure.
+    """
+    global _PROFILER_KERNEL_TIME
+    if _PROFILER_KERNEL_TIME is None:
+        _PROFILER_KERNEL_TIME = False
+        if _profiler_available():
+            import torch
+
+            try:
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CUDA]
+                ) as prof:
+                    inp = torch.ones(4096, device=flag_gems.device)
+                    (inp * 2).sum().item()
+                    flag_gems.runtime.torch_device_fn.synchronize()
+            except RuntimeError:
+                pass
+            else:
+                _PROFILER_KERNEL_TIME = any(
+                    event.device_time_total > 0 for event in prof.key_averages()
+                )
+    return _PROFILER_KERNEL_TIME
+
+
 def _skip_unmeasurable_launch_count_tests(items):
     """Skip the launch-count cases whose measuring tool is missing here."""
     for item in items:
@@ -323,6 +396,16 @@ def _skip_unmeasurable_launch_count_tests(items):
             if not _float64_available():
                 item.add_marker(
                     pytest.mark.skip(reason="float64 is not supported on this platform")
+                )
+        elif getattr(item, "originalname", item.name) == (
+            "test_abs_backward_fused_kernel_count"
+        ):
+            if not _profiler_reports_kernel_time():
+                item.add_marker(
+                    pytest.mark.skip(
+                        reason="device profiler reports no kernel device time on "
+                        "this platform"
+                    )
                 )
 
 
@@ -359,6 +442,47 @@ def _skip_unavailable_integral_foreach_reference(items):
         item.add_marker(
             pytest.mark.skip(
                 reason="integral ceil has no device reference on this platform"
+            )
+        )
+
+
+def _skip_unavailable_compressed_backward_reference(items):
+    """Skip compressed-layout to_dense_backward cases that have no reference.
+
+    For a CSR/CSC/BSR/BSC operand, ``aten::to_dense_backward`` needs a kernel for
+    the SparseCsr device backend (to read ``sparse_dim``) and the masked branch
+    needs ``aten::sparse_mask``.  Neither is registered on this platform, so
+    both the expected and the actual value of these four cases are
+    unobtainable; the check below probes the operator instead of hardcoding a
+    vendor name.
+    """
+    import torch
+
+    targets = [
+        item
+        for item in items
+        if getattr(item, "originalname", item.name)
+        == "test_to_dense_backward_sparse_compressed"
+    ]
+    if not targets:
+        return
+
+    grad = torch.zeros(2, 2, device=flag_gems.device)
+    probe = torch.zeros(2, 2, device=flag_gems.device).to_sparse_csr()
+    try:
+        torch.ops.aten.to_dense_backward(grad, probe, True)
+    except (RuntimeError, NotImplementedError):
+        available = False
+    else:
+        available = True
+    if available:
+        return
+
+    for item in targets:
+        item.add_marker(
+            pytest.mark.skip(
+                reason="compressed sparse to_dense_backward has no device "
+                "reference on this platform"
             )
         )
 
@@ -416,6 +540,7 @@ def pytest_collection_modifyitems(session, config, items):
         _skip_unavailable_integral_foreach_reference(items)
     if flag_gems.vendor_name == "enflame":
         _adjust_enflame_foreach_items(items)
+        _skip_unavailable_compressed_backward_reference(items)
 
     if first_parameter_only:
         # Group items by test function (module + class + function name)

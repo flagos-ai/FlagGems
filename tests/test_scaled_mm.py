@@ -91,6 +91,16 @@ def _unsupported_reason(exc, *, dtype=None, other_dtype=None, stage=None, scalin
         and "f8E5M2 type" in text
     ):
         return f"Ascend {stage} does not support {dtype}: {text[-1600:]}"
+
+    # TX8 has no fp8e5m2 -> f32 lowering: the E5M2 probe dies in --mk-to-tx81.
+    if (
+        flag_gems.vendor_name == "tsingmicro"
+        and str(dtype) == "torch.float8_e5m2"
+        and "failed to legalize" in text
+        and "f8E5M2" in text
+    ):
+        return f"TX8 {stage} does not support {dtype}: {text[-1600:]}"
+
     # MACA rejects these generated, aligned native FP8 inputs. Record an
     # unavailable baseline, not a skipped Gems benchmark or a claim that the
     # device cannot run FP8. Require both operand types and the native stage;
@@ -349,6 +359,7 @@ def test_scaled_mm_schema(case):
 def test_scaled_mm_fast_route(monkeypatch):
     import importlib
 
+    # The CUTLASS hook belongs to the generic implementation.
     module = importlib.import_module("flag_gems.ops.scaled_mm")
     case = (torch.float8_e4m3fn, torch.float8_e4m3fn, torch.bfloat16, "scalar", True)
     reason = case_reason(case)
@@ -453,7 +464,10 @@ def _load_modules(monkeypatch):
         "flag_gems.runtime", torch_device_fn=SimpleNamespace(current_device=unexpected)
     )
     module("tests.conftest", QUICK_MODE=False)
-    base = module("benchmark.base", Benchmark=type("Benchmark", (), {}))
+    base = module(
+        "benchmark.base",
+        Benchmark=type("Benchmark", (), {"aggregate_results_by_dtype": False}),
+    )
     consts = module("benchmark.consts", DEFAULT_METRICS=[])
     # Load the real report dataclasses/renderer without importing device config.
     tree = ast.parse((ROOT / "benchmark/consts.py").read_text())
@@ -510,7 +524,9 @@ def _load_modules(monkeypatch):
         Config=config,
         BenchmarkResult=consts.BenchmarkResult,
         asdict=asdict,
-        update_result=lambda name, result: conftest.results.append(result),
+        update_result=lambda name, result, *, aggregate_by_dtype: conftest.results.append(
+            result
+        ),
         emit_record_logger=conftest.records.append,
     )
     exec(compile(tree, "benchmark/base.py", "exec"), namespace)
