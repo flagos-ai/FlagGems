@@ -116,8 +116,15 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
 
     When ``symmetric_only`` is False the matrix is made asymmetric so that the
     UPLO selection (which triangle is used) is actually exercised.
+
+    Complex construction on kunlunxin: the XPU eager path cannot copy/negate a
+    conjugated view, so ``(A + A.mH) / 2`` fails before the operator is even
+    called.  Build the same values on the host and move the finished tensor to
+    the device; the candidate still runs on KLX with the original dtype/shape.
     """
-    A = torch.randn(shape, dtype=dtype, device=device)
+    host_complex = dtype.is_complex and flag_gems.vendor_name == "kunlunxin"
+    build_device = "cpu" if host_complex else device
+    A = torch.randn(shape, dtype=dtype, device=build_device)
     if A.is_complex():
         A = (A + A.mH) / 2
     else:
@@ -126,6 +133,8 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
         # Perturb the upper triangle only; UPLO="L" must ignore it, "U" must
         # use it. The reference is built with the matching UPLO below.
         A = A + torch.triu(0.1 * torch.randn_like(A), diagonal=1)
+    if host_complex:
+        A = A.to(device)
     return A
 
 
@@ -165,7 +174,13 @@ def symmetrise(inp, UPLO):
     Used as the reconstruction target for asymmetric UPLO inputs: eigh returns
     eigenpairs of the symmetrised matrix, so the reconstruction must be checked
     against that matrix, not the raw asymmetric input.
+
+    For complex inputs on kunlunxin this auxiliary construction is evaluated on
+    the host (the XPU eager path cannot transpose/negate a conj view); the
+    values, dtype and Hermitian layout are unchanged.
     """
+    if inp.is_complex() and flag_gems.vendor_name == "kunlunxin":
+        inp = inp.detach().to("cpu")
     idx = torch.arange(inp.shape[-1], device=inp.device)
     if UPLO == "U":
         tri_mask = idx[None, :] >= idx[:, None]
@@ -185,7 +200,28 @@ def check_eigh_decomposition(A, eigenvalues, eigenvectors, atol=1e-3):
     V diag(w) Vᴴ (conjugate transpose). This is sign-ambiguous-free: any valid
     eigenbasis reconstructs A and is orthonormal, regardless of per-vector sign
     choices. Works for all Triton paths.
+
+    On kunlunxin the complex eager path cannot run the reconstruction matmul
+    on the device, so the auxiliary validation is evaluated on the host after
+    checking that the candidate output kept its device/dtype/shape contract.
+    The operator itself is still executed on KLX.
     """
+    if eigenvectors.is_complex() and flag_gems.vendor_name == "kunlunxin":
+        assert eigenvectors.device.type != "cpu"
+        assert eigenvalues.device.type != "cpu"
+        A_h = A.detach().to("cpu")
+        w_h = eigenvalues.detach().to("cpu")
+        v_h = eigenvectors.detach().to("cpu")
+        with ieee_float32_matmul():
+            v_t = v_h.mH
+            reconstructed = v_h @ torch.diag_embed(w_h).to(v_h.dtype) @ v_t
+            assert_close(reconstructed, A_h, reconstructed.dtype, atol=atol)
+            n = v_h.shape[-1]
+            gram = v_h.mH @ v_h
+            expected = torch.eye(n, dtype=v_h.dtype).expand_as(gram)
+            assert_close(gram, expected, gram.dtype, atol=1e-2)
+        return
+
     with ieee_float32_matmul():
         v_t = (
             eigenvectors.mH
@@ -569,7 +605,13 @@ def test_linalg_eigh_non_contiguous(dtype):
     n = 8
     A = make_symmetric_matrix((n, n), dtype, flag_gems.device)
     # A transposed view is non-contiguous but still symmetric (A == A.T/mH).
-    view = A.transpose(-2, -1).contiguous().transpose(-2, -1)
+    # On kunlunxin the complex round-trip through contiguous() cannot run on
+    # the device; A is Hermitian, so a plain transpose view already holds the
+    # same values with non-contiguous strides, which is what this case tests.
+    if dtype == torch.complex64 and flag_gems.vendor_name == "kunlunxin":
+        view = A.transpose(-2, -1)
+    else:
+        view = A.transpose(-2, -1).contiguous().transpose(-2, -1)
     assert not view.is_contiguous()
 
     ref_inp = utils.to_reference(view)
