@@ -21,6 +21,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
+    next_pow2,
     tensorview_call,
     tile_fits_ub,
     tile_rows_for_ub,
@@ -291,10 +292,10 @@ if HAS_TENSORVIEW:
         if block_t is None:
             # One tile of values is live between the load and the store.
             block_t = tile_rows_for_ub(
-                triton.next_power_of_2(width) * out.element_size(), 1, TV_BLOCK_T
+                next_pow2(width) * out.element_size(), 1, TV_BLOCK_T
             )
         num_indices = index.numel()
-        grid = (triton.cdiv(num_indices, block_t),)
+        grid = (-(-num_indices // block_t),)
         with torch_device_fn.device(out.device):
             index_copy_tv_kernel[grid](
                 out,
@@ -304,7 +305,7 @@ if HAS_TENSORVIEW:
                 num_rows,
                 WIDTH=width,
                 BLOCK_T=block_t,
-                BLOCK_WIDTH=triton.next_power_of_2(width),
+                BLOCK_WIDTH=next_pow2(width),
             )
         return out
 
@@ -335,7 +336,7 @@ if HAS_TENSORVIEW:
         # row too wide to stage and UB overflow is a compile error. Same
         # row_bytes and live_tiles the launch uses.
         width = math.prod(inp.shape[1:]) if inp.dim() > 1 else 1
-        return tile_fits_ub(triton.next_power_of_2(width) * inp.element_size(), 1)
+        return tile_fits_ub(next_pow2(width) * inp.element_size(), 1)
 
     def index_copy(inp, dim, index, src):
         if not _tv_eligible(inp, dim, index, src):
