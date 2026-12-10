@@ -238,6 +238,30 @@ def test_validate_sparse_bsr_tensor_args_blocks_and_long_rows(
 
 @pytest.mark.validate_sparse_bsr_tensor_args
 @pytest.mark.underscore_validate_sparse_bsr_tensor_args
+@pytest.mark.parametrize("index_dtype", _INDEX_DTYPES)
+@pytest.mark.parametrize("cdim,per_row", [(64, 257), (256, 129)])
+def test_validate_sparse_bsr_tensor_args_partial_tail(index_dtype, cdim, per_row):
+    # nnz spans at least one full 1024-entry program plus a partial tail. The
+    # host-readback validator used to read past the plain-index buffer in that
+    # tail program and reject these valid descriptors on Kunlunxin.
+    comp = torch.arange(cdim + 1, dtype=index_dtype, device=flag_gems.device) * per_row
+    plain = torch.arange(per_row, dtype=index_dtype, device=flag_gems.device).repeat(
+        cdim
+    )
+    values = torch.zeros((cdim * per_row, 2, 3), device=flag_gems.device)
+    size = (cdim * 2, 512 * 3)
+    assert (
+        torch.ops.aten._validate_sparse_bsr_tensor_args.default(
+            comp, plain, values, size
+        )
+        is None
+    )
+    assert flag_gems._validate_sparse_bsr_tensor_args(comp, plain, values, size) is None
+    flag_gems.runtime.torch_device_fn.synchronize()
+
+
+@pytest.mark.validate_sparse_bsr_tensor_args
+@pytest.mark.underscore_validate_sparse_bsr_tensor_args
 @pytest.mark.parametrize(
     "case",
     [

@@ -254,6 +254,9 @@ from ._validate_compressed_sparse_indices import (  # noqa: F401
 from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
     _validate_sparse_bsc_tensor_args,
 )
+from ._validate_sparse_bsr_tensor_args import (  # noqa: F401
+    _validate_sparse_bsr_tensor_args,
+)
 from ._validate_sparse_compressed_tensor_args import (  # noqa: F401
     _validate_sparse_compressed_tensor_args,
 )
@@ -1426,6 +1429,7 @@ __all__ = [
     "_upsample_nearest_exact3d_backward_grad_input",
     "_validate_compressed_sparse_indices",
     "_validate_sparse_bsc_tensor_args",
+    "_validate_sparse_bsr_tensor_args",
     "_validate_sparse_compressed_tensor_args",
     "_validate_sparse_csc_tensor_args",
     "_weight_norm",
