@@ -53,18 +53,95 @@ def addcmul_forward(x, t1, t2, value):
     return x + value * t1 * t2
 
 
-def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
-    logger.debug("GEMS_KUNLUNXIN ADDCMUL")
-    if out is None:
-        broadcast_shape = torch.broadcast_shapes(
-            inp.shape, tensor1.shape, tensor2.shape
-        )
-        dtype = torch.promote_types(
-            inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)
-        )
-        out = torch.empty(broadcast_shape, device=inp.device, dtype=dtype)
+def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
+    broadcast_shape = torch.broadcast_shapes(inp.shape, tensor1.shape, tensor2.shape)
+    dtype = torch.promote_types(
+        inp.dtype, torch.promote_types(tensor1.dtype, tensor2.dtype)
+    )
+    out = torch.empty(broadcast_shape, device=inp.device, dtype=dtype)
     addcmul_forward(inp, tensor1, tensor2, value, out0=out)
     return out
+
+
+def _sum_to_shape(grad, shape):
+    """Reduce a broadcast-shaped gradient back to an input's shape.
+
+    ``addcmul`` broadcasts its three inputs, but ``torch.autograd.Function``
+    requires backward to return gradients that already match each input. Sum
+    over the leading and size-1 dimensions that the input did not have.
+    """
+    shape = tuple(shape)
+    if tuple(grad.shape) == shape:
+        return grad
+    if not shape:
+        return grad.sum()
+    while grad.dim() > len(shape):
+        grad = grad.sum(dim=0)
+    dims = [i for i, size in enumerate(shape) if size == 1 and grad.shape[i] != 1]
+    if dims:
+        grad = grad.sum(dim=dims, keepdim=True)
+    return grad
+
+
+_BACKWARD_OP = None
+
+
+def _backward_op():
+    """Resolve the fused backward once.
+
+    The import stays out of the module import list: pointwise_dynamic's codegen
+    copies top-level relative imports into generated kernel sources, where they
+    do not resolve.
+    """
+    global _BACKWARD_OP
+    op = _BACKWARD_OP
+    if op is None:
+        from .addcmul_backward import addcmul_backward as op
+
+        _BACKWARD_OP = op
+    return op
+
+
+class AddcmulFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, tensor1, tensor2, value):
+        ctx.save_for_backward(tensor1, tensor2)
+        ctx.value = value
+        ctx.input_shapes = (inp.shape, tensor1.shape, tensor2.shape)
+        return _addcmul_impl(inp, tensor1, tensor2, value=value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_self, grad_tensor1, grad_tensor2 = _backward_op()(
+            grad_output,
+            ctx.saved_tensors[0],
+            ctx.saved_tensors[1],
+            value=ctx.value,
+        )
+        shapes = ctx.input_shapes
+        if (
+            grad_output.shape == shapes[0]
+            and grad_tensor1.shape == shapes[1]
+            and grad_tensor2.shape == shapes[2]
+        ):
+            return grad_self, grad_tensor1, grad_tensor2, None
+        return (
+            _sum_to_shape(grad_self, shapes[0]),
+            _sum_to_shape(grad_tensor1, shapes[1]),
+            _sum_to_shape(grad_tensor2, shapes[2]),
+            None,
+        )
+
+
+def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
+    logger.debug("GEMS_KUNLUNXIN ADDCMUL")
+    if out is not None:
+        return addcmul_out(inp, tensor1, tensor2, value=value, out=out)
+    if torch.is_grad_enabled() and (
+        inp.requires_grad or tensor1.requires_grad or tensor2.requires_grad
+    ):
+        return AddcmulFunction.apply(inp, tensor1, tensor2, value)
+    return _addcmul_impl(inp, tensor1, tensor2, value=value)
 
 
 def addcmul_out(inp, tensor1, tensor2, *, value=1.0, out):
