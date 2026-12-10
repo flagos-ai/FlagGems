@@ -17,6 +17,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
+
+from flag_gems.ops.add import _add_backward_impl
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -169,6 +172,21 @@ def add_func_scalar_tensor(x, y, alpha):
 
 def add(A, B, *, alpha=1):
     logger.debug("GEMS_KUNLUNXIN ADD")
+    # Gradient tracking must stay on the autograd path: the fast/pointwise
+    # implementations below are plain kernel launches and would otherwise drop
+    # the graph (the previous vendor override returned a tensor without a
+    # grad_fn, unlike the generic flag_gems.add).
+    if (
+        torch.is_grad_enabled()
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return AddFunction.apply(A, B, alpha)
+    return _add_impl(A, B, alpha=alpha)
+
+
+def _add_impl(A, B, *, alpha=1):
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         out = _try_fast_add(A, B, alpha, None)
         if out is not None:
@@ -225,6 +243,126 @@ def add(A, B, *, alpha=1):
         return add_func_scalar_tensor(A, B, alpha)
     else:
         return torch.tensor(A + B * alpha)
+
+
+_ADD_BWD_MAX_BLOCK = {
+    torch.float16: 131072,
+    torch.bfloat16: 131072,
+    torch.float32: 65536,
+}
+
+
+@triton.jit(do_not_specialize=["n", "alpha"])
+def _add_backward_scale_kernel(X, OUT, n, alpha, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    tl.store(OUT + offs, tl.load(X + offs, mask=mask) * alpha, mask=mask)
+
+
+def _add_backward_scaled(grad_output, alpha):
+    """Allocate and fill grad_output * alpha with one tuned launch."""
+    dtype = grad_output.dtype
+    grad_other = torch.empty_like(grad_output)
+    n = grad_output.numel()
+    if n == 0:
+        return grad_other
+    max_block = _ADD_BWD_MAX_BLOCK.get(dtype, 65536)
+    block = max_block if n >= max_block else max(1024, triton.next_power_of_2(n))
+    grid = ((n + block - 1) // block,)
+    # bf16 stores use the fast hardware-rounded lowering; its only numeric
+    # difference from the default path is the RNE tie bias (mantissa bit 16
+    # vs bit 0), which stays inside the test tolerance.
+    with bf16_fast_store(dtype):
+        _add_backward_scale_kernel[grid](
+            grad_output,
+            grad_other,
+            n,
+            float(alpha),
+            BLOCK=block,
+            num_warps=8,
+            buffer_size_limit=2048,
+        )
+    return grad_other
+
+
+def _add_backward_lean(grad_output, alpha, needs_self, needs_other):
+    """Same-dtype real backward: alias the self grad and scale the other."""
+    if not needs_self and not needs_other:
+        return None, None
+    if not grad_output.is_contiguous():
+        grad_output = grad_output.contiguous()
+    grad_self = grad_output if needs_self else None
+    grad_other = _add_backward_scaled(grad_output, alpha) if needs_other else None
+    return grad_self, grad_other
+
+
+class AddFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, other, alpha):
+        ctx.self_dtype = input.dtype
+        ctx.other_dtype = other.dtype
+        ctx.self_shape = input.shape
+        ctx.other_shape = other.shape
+        ctx.alpha = alpha
+        return _add_impl(input, other, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        needs_self = ctx.needs_input_grad[0]
+        needs_other = ctx.needs_input_grad[1]
+        self_bcast = needs_self and tuple(grad_output.shape) != tuple(ctx.self_shape)
+        other_bcast = needs_other and tuple(grad_output.shape) != tuple(ctx.other_shape)
+        # The autograd engine reduces broadcasted inputs itself (torch's native
+        # sum_to_size), so return the full-shape gradient. For that shape the
+        # scaled gradient is built with torch's elementwise multiply: the fp32
+        # product is rounded to the input dtype once, which matches torch and
+        # keeps the reduction within tolerance (a Triton bf16 store truncates
+        # on the default lowering, drifting past the bf16 tolerance).
+        if (self_bcast or other_bcast) and not grad_output.is_complex():
+            grad_self = None
+            if needs_self:
+                grad_self = grad_output
+                if ctx.self_dtype != grad_output.dtype:
+                    grad_self = grad_self.to(ctx.self_dtype)
+            grad_other = None
+            if needs_other:
+                grad_other = (grad_output.to(torch.float32) * ctx.alpha).to(
+                    ctx.other_dtype
+                )
+            return grad_self, grad_other, None
+
+        if (
+            not grad_output.is_complex()
+            and ctx.self_dtype == grad_output.dtype
+            and ctx.other_dtype == grad_output.dtype
+        ):
+            grad_self, grad_other = _add_backward_lean(
+                grad_output, ctx.alpha, needs_self, needs_other
+            )
+            return grad_self, grad_other, None
+
+        grad_self, grad_other = _add_backward_impl(
+            grad_output,
+            ctx.self_dtype,
+            ctx.other_dtype,
+            ctx.alpha,
+            needs_self,
+            needs_other,
+        )
+        return grad_self, grad_other, None
+
+
+def add_backward(grad_output, alpha=1):
+    """Return both add gradients using one tuned Triton launch at most."""
+    if grad_output.is_complex():
+        return _add_backward_impl(
+            grad_output,
+            grad_output.dtype,
+            grad_output.dtype,
+            alpha,
+        )
+    return _add_backward_lean(grad_output, alpha, True, True)
 
 
 def add_(A, B, *, alpha=1):

@@ -279,7 +279,7 @@ from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
-from .add import add, add_
+from .add import add, add_, add_backward
 from .add_relu import _add_relu, _add_relu_  # noqa: F401
 from .addbmm import addbmm, addbmm_  # noqa: F401
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
@@ -1440,6 +1440,7 @@ __all__ = [
     "adaptive_max_pool3d_backward",
     "add",
     "add_",
+    "add_backward",
     "addbmm",
     "addbmm_",
     "addcdiv",

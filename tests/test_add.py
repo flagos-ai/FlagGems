@@ -371,8 +371,12 @@ def test_add_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_fused_kernel_count(dtype):
     """Identity self-grad plus the scaled other-grad use one Triton launch."""
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
+        pytest.skip(
+            "torch.profiler reports no device kernel events on this backend "
+            "(kunlunxin: ProfilerActivity.XPU is unavailable and the CUDA "
+            "activity records no device_time_total; verified on P800)"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()
