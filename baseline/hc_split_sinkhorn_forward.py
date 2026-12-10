@@ -1,15 +1,28 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Native benchmark contract for hc_split_sinkhorn_forward (acceptance entries 1–602).
 
-Sources and exact dependency snapshots: _benchmark_602_data.json.
-No benchmark, pytest, Triton or FlagGems imports occur during collection.
-Unresolved contracts report UNSUPPORTED, never a synthetic unary workload.
+"""Baseline for hc_split_sinkhorn_forward - UNSUPPORTED
+
+Reason: benchmark/test_mhc.py: repository/external import: from flag_gems.deprecated.mhc.hc_split_sinkhorn import mhc_split_sinkhorn_torch_ref
 """
 
-try:
-    from ._benchmark_602 import install
-except ImportError:
-    from _benchmark_602 import install
+OP_NAME = "hc_split_sinkhorn_forward"
+DTYPES = []
+IS_INPLACE = False
+NATIVE_UNAVAILABLE_REASON = "benchmark/test_mhc.py: repository/external import: from flag_gems.deprecated.mhc.hc_split_sinkhorn import mhc_split_sinkhorn_torch_ref"
+BASELINE_STATUS = "UNSUPPORTED"
 
-install(globals(), 'hc_split_sinkhorn_forward')
+def native():
+    return None
+
+def grid():
+    return []
+
+def build_inputs(binding, dtype, device):
+    raise RuntimeError("Unsupported")
+
+def key_shape(binding):
+    return str(binding)
+
+def config(binding, dtype):
+    return {"unsupported": True}

@@ -1,15 +1,28 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Native benchmark contract for embedding_bag_backward (acceptance entries 1–602).
 
-Sources and exact dependency snapshots: _benchmark_602_data.json.
-No benchmark, pytest, Triton or FlagGems imports occur during collection.
-Unresolved contracts report UNSUPPORTED, never a synthetic unary workload.
+"""Baseline for embedding_bag_backward - UNSUPPORTED
+
+Reason: benchmark/test_embedding_bag_backward.py: parameterized benchmark constructor
 """
 
-try:
-    from ._benchmark_602 import install
-except ImportError:
-    from _benchmark_602 import install
+OP_NAME = "embedding_bag_backward"
+DTYPES = []
+IS_INPLACE = False
+NATIVE_UNAVAILABLE_REASON = "benchmark/test_embedding_bag_backward.py: parameterized benchmark constructor"
+BASELINE_STATUS = "UNSUPPORTED"
 
-install(globals(), 'embedding_bag_backward')
+def native():
+    return None
+
+def grid():
+    return []
+
+def build_inputs(binding, dtype, device):
+    raise RuntimeError("Unsupported")
+
+def key_shape(binding):
+    return str(binding)
+
+def config(binding, dtype):
+    return {"unsupported": True}
