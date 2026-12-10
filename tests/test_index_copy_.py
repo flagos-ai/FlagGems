@@ -92,7 +92,7 @@ def test_index_copy_int32_dim0_views(layout):
     planes = [plane.view(torch.int32) for plane in _cache_planes(inp, layout)]
     ref_planes = [plane.view(torch.int32) for plane in _cache_planes(ref_inp, layout)]
     index = torch.tensor([1, 2], dtype=torch.long, device=flag_gems.device)
-    ref_index = to_reference(index, False)
+    ref_index = index.cpu()
     snapshots = [plane[[0, 1]].clone() for plane in planes]
     ref_snapshots = [plane[[0, 1]].clone() for plane in ref_planes]
 
@@ -102,4 +102,4 @@ def test_index_copy_int32_dim0_views(layout):
         result = flag_gems.index_copy_(plane, 0, index, snapshot)
         assert result is plane
 
-    torch.testing.assert_close(to_reference(inp, False), ref_inp, rtol=0, atol=0)
+    torch.testing.assert_close(inp.cpu(), ref_inp, rtol=0, atol=0)
