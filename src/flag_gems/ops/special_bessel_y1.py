@@ -359,8 +359,14 @@ def _launch(x, out, n):
         )
         return
     ndim = x.ndim
-    dims = list(x.shape) + [1] * (8 - ndim)
-    strides = list(x.stride()) + [0] * (8 - ndim)
+    if ndim > 8:
+        x = x.contiguous()
+        _bessel_y1_kernel[grid](
+            x, out, n, BLOCK=block, SPLIT=_SPLIT, num_warps=_NUM_WARPS
+        )
+        return
+    dims = list(reversed(x.shape)) + [1] * (8 - ndim)
+    strides = list(reversed(x.stride())) + [0] * (8 - ndim)
     _bessel_y1_strided_kernel[grid](
         x,
         out,
