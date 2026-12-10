@@ -23681,6 +23681,19 @@ ops:
   stages:
   - stable: '2.1'
   cpp: '4.0'
+- id: topk_backward
+  description: Backward of topk. Scatters the output gradient to the k positions selected by the
+    forward's indices; other positions are zero.
+
+  for:
+  - topk
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: topk_w8a16
   description: 'Returns the k largest (or smallest) elements of a group-wise FP8 E4M3FN/E5M2
     tensor along the last dimension, dequantizing with per-group scales.

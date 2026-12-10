@@ -2760,6 +2760,7 @@ _FULL_CONFIG = (
     ("tile", tile),
     ("to_dense_backward", to_dense_backward, None, ["CompositeImplicitAutograd"]),
     ("topk", topk),
+    ("topk_backward", topk_backward),
     ("trace", trace),
     ("trace_backward", trace_backward),
     ("transpose_", transpose_),
