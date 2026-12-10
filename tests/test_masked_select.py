@@ -46,3 +46,25 @@ def test_masked_select(shape, dtype, threshold):
     res_out = flag_gems.masked_select(inp, mask)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.masked_select
+@pytest.mark.parametrize("mask_dtype", [torch.uint8, torch.int32, torch.float32])
+def test_masked_select_non_bool_mask_raises(mask_dtype):
+    inp = torch.randn(8192, device=flag_gems.device, dtype=torch.float32)
+    mask = torch.ones(8192, device=flag_gems.device, dtype=mask_dtype)
+    if mask_dtype == torch.float32:
+        mask.fill_(float("-inf"))
+    with pytest.raises(RuntimeError, match="expected BoolTensor for mask"):
+        flag_gems.masked_select(inp, mask)
+
+
+@pytest.mark.masked_select
+@pytest.mark.parametrize("shape", [(0,), (0, 8), (4, 0)])
+def test_masked_select_empty(shape):
+    inp = torch.empty(shape, device=flag_gems.device, dtype=torch.float32)
+    mask = torch.empty(shape, device=flag_gems.device, dtype=torch.bool)
+    res_out = flag_gems.masked_select(inp, mask)
+    assert res_out.shape == (0,)
+    assert res_out.dtype == inp.dtype
+    assert res_out.device == inp.device
