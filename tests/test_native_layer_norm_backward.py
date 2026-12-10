@@ -452,3 +452,42 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.native_layer_norm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,normalized", [((2, 0), (0,)), ((2, 0, 3), (0, 3)), ((0, 0), (0,))]
+)
+@pytest.mark.parametrize("affine", [False, True])
+@pytest.mark.parametrize(
+    "mask",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+        (True, True, True),
+    ],
+)
+def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
+    x = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    w = torch.empty(normalized, dtype=dtype, device=x.device) if affine else None
+    b = torch.empty_like(w) if affine else None
+    grad, mean, rstd = torch.ops.aten.native_layer_norm(x, normalized, w, b, 1e-5)
+    args = (grad, x, normalized, mean, rstd, w, b, mask)
+    if not affine and (mask[1] or mask[2]):
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.native_layer_norm_backward(*args)
+        with pytest.raises(RuntimeError):
+            flag_gems.layer_norm_backward(*args)
+    else:
+        expected = torch.ops.aten.native_layer_norm_backward(*args)
+        actual = flag_gems.layer_norm_backward(*args)
+        for got, ref in zip(actual, expected):
+            if ref is None:
+                assert got is None
+            else:
+                assert got.shape == ref.shape and got.dtype == ref.dtype
+                assert got.device == ref.device and got.is_contiguous()
+                torch.testing.assert_close(got, ref, atol=0, rtol=0)

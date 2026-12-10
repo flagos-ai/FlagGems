@@ -330,6 +330,28 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
     if output_mask is None:
         output_mask = (True, weight is not None, bias is not None)
     N = math.prod(normalized_shape)
+    if N == 0:
+        # All requested tensors are empty: no reduction or GPU launch is needed.
+        # Native still requires the corresponding affine tensor when requested.
+        if (output_mask[1] and weight is None) or (output_mask[2] and bias is None):
+            raise RuntimeError("tensor does not have a device")
+        return (
+            (
+                torch.empty_like(input, memory_format=torch.contiguous_format)
+                if output_mask[0]
+                else None
+            ),
+            (
+                torch.empty_like(weight, memory_format=torch.contiguous_format)
+                if output_mask[1]
+                else None
+            ),
+            (
+                torch.empty_like(bias, memory_format=torch.contiguous_format)
+                if output_mask[2]
+                else None
+            ),
+        )
     M = input.numel() // N
     if (
         M > 0
