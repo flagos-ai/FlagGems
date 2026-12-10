@@ -407,3 +407,103 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+# These retained tests inspect the NVIDIA raw CUDA stream handle.
+test_zero_backward_cached_launch_uses_forward_stream = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available(),
+    reason="raw CUDA stream handle assertions require NVIDIA",
+)(test_zero_backward_cached_launch_uses_forward_stream)
+test_bernoulli_tensor_backward_cached_stream = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available(),
+    reason="raw CUDA stream handle assertions require NVIDIA",
+)(test_bernoulli_tensor_backward_cached_stream)
+
+
+@pytest.mark.bernoulli_backward_
+@pytest.mark.bernoulli_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_zero_backward_active_backend_stream(dtype, monkeypatch):
+    import triton
+
+    from flag_gems.runtime import torch_device_fn
+
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        leaf = torch.randn(
+            (3, 17), device=flag_gems.device, dtype=dtype, requires_grad=True
+        )
+        output = flag_gems.bernoulli_(leaf.clone())
+        incoming = torch.ones_like(output)
+        expected = triton.runtime.driver.active.get_current_stream(
+            torch_device_fn.current_device()
+        )
+    stream.synchronize()
+    original = triton.runtime.driver.active.get_current_stream
+    launches = []
+
+    def observe(device):
+        raw = original(device)
+        launches.append(raw)
+        return raw
+
+    monkeypatch.setattr(triton.runtime.driver.active, "get_current_stream", observe)
+    caller = torch_device_fn.current_stream()
+    actual = torch.autograd.grad(output, leaf, incoming)[0]
+    assert torch_device_fn.current_stream() == caller
+    stream.synchronize()
+    assert launches and all(raw == expected for raw in launches)
+    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
+
+
+@pytest.mark.bernoulli_tensor_backward_
+@pytest.mark.bernoulli_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("probability_shape", ["vector", "full"])
+def test_tensor_zero_backward_active_backend_stream(
+    dtype, probability_shape, monkeypatch
+):
+    import triton
+
+    from flag_gems.runtime import torch_device_fn
+
+    def graph():
+        x = torch.rand(
+            (3, 17), device=flag_gems.device, dtype=dtype, requires_grad=True
+        )
+        p = torch.rand(
+            (17,) if probability_shape == "vector" else x.shape,
+            device=x.device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        return flag_gems.bernoulli_(x.clone(), p), (x, p)
+
+    warm, inputs = graph()
+    torch.autograd.grad(warm, inputs, torch.ones_like(warm))
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        output, inputs = graph()
+        incoming = torch.ones_like(output)
+        expected = triton.runtime.driver.active.get_current_stream(
+            torch_device_fn.current_device()
+        )
+    stream.synchronize()
+    original = triton.runtime.driver.active.get_current_stream
+    launches = []
+
+    def observe(device):
+        raw = original(device)
+        launches.append(raw)
+        return raw
+
+    monkeypatch.setattr(triton.runtime.driver.active, "get_current_stream", observe)
+    caller = torch_device_fn.current_stream()
+    gradients = torch.autograd.grad(output, inputs, incoming)
+    assert torch_device_fn.current_stream() == caller
+    stream.synchronize()
+    assert launches and all(raw == expected for raw in launches)
+    for actual in gradients:
+        utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
