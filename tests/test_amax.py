@@ -148,6 +148,12 @@ def test_amax_backward_single_kernel():
             "enflame GCU torch.profiler does not populate device_time_total, "
             "so kernel launch counts cannot be observed on this backend"
         )
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "torch.profiler on kunlunxin emits no XPU device-kernel events "
+            "(0 events for a known Triton launch), so kernel launch counts "
+            "cannot be observed on this backend"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((64, 512), dtype=torch.float16, device=flag_gems.device)

@@ -74,8 +74,16 @@ def amax_backward_kernel(
             reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
         )
         value = tl.load(inp + input_offset, mask=mask)
-        count += tl.sum((value == maximum).to(tl.int32), axis=0)
-        nan_count += tl.sum((value != value).to(tl.int32), axis=0)
+        # Mask the comparisons: lanes outside the valid range hold undefined
+        # values (masked-out lanes are not guaranteed to be zeroed or to honor
+        # `other`), and a masked lane whose garbage happens to equal the row
+        # maximum inflates the tie count, scaling the gradient down. Build the
+        # int32 terms before tl.sum rather than ANDing the predicates: XPU
+        # miscompiles a masked one-lane reduction (see the N == 1 kernel below).
+        is_maximum = (value == maximum).to(tl.int32)
+        is_nan = (value != value).to(tl.int32)
+        count += tl.sum(tl.where(mask, is_maximum, 0), axis=0)
+        nan_count += tl.sum(tl.where(mask, is_nan, 0), axis=0)
 
     grad = tl.load(grad_output + grad_offset, mask=row_mask).to(tl.float32)
     count = tl.where(nan_count > 0, 0, count)
@@ -96,6 +104,36 @@ def amax_backward_kernel(
         # scale_grad_by_count consequently returns NaN for the whole group.
         result = tl.where(count == 0, float("nan"), result)
         tl.store(grad_input + output_offset, result, mask=mask)
+
+
+@triton.jit
+def amax_backward_single_kernel(
+    grad_output,
+    inp,
+    grad_input,
+    M,
+    BATCH_SHAPES: tl.constexpr,
+    BATCH_INPUT_STRIDES: tl.constexpr,
+    BATCH_GRAD_STRIDES: tl.constexpr,
+    BATCH_OUTPUT_STRIDES: tl.constexpr,
+):
+    """N == 1 fast path: no reduction, hence no tie counting.
+
+    Every reduced axis has size 1, so the reduction contributes no offset and
+    the gradient is `grad_output` broadcast back to the input layout, NaN
+    preserved (PyTorch's scale_grad_by_count yields NaN for a NaN maximum).
+    Keeping this branch reduction-free also avoids the XPU one-lane
+    masked-reduce miscompile that zeroes the tie count.
+    """
+    row = tl.program_id(0)
+    row_mask = row < M
+    input_offset = _logical_offset(row, BATCH_SHAPES, BATCH_INPUT_STRIDES)
+    grad_offset = _logical_offset(row, BATCH_SHAPES, BATCH_GRAD_STRIDES)
+    output_offset = _logical_offset(row, BATCH_SHAPES, BATCH_OUTPUT_STRIDES)
+    grad = tl.load(grad_output + grad_offset, mask=row_mask).to(tl.float32)
+    value = tl.load(inp + input_offset, mask=row_mask)
+    result = tl.where(value != value, float("nan"), grad)
+    tl.store(grad_input + output_offset, result, mask=row_mask)
 
 
 def _contiguous_strides(shape):
@@ -139,6 +177,21 @@ def amax_backward(grad_output, inp, output, dim=None, keepdim=False):
     M = math.prod(batch_shapes)
     N = math.prod(reduce_shapes)
     grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+    if N == 1:
+        # Single-element groups: no ties and no reduction to count.
+        with torch_device_fn.device(inp.device):
+            amax_backward_single_kernel[(M,)](
+                grad_output,
+                inp,
+                grad_input,
+                M,
+                BATCH_SHAPES=batch_shapes,
+                BATCH_INPUT_STRIDES=batch_input_strides,
+                BATCH_GRAD_STRIDES=batch_grad_strides,
+                BATCH_OUTPUT_STRIDES=batch_output_strides,
+                num_warps=4,
+            )
+        return grad_input
     # A 512-element tile keeps register pressure modest while amortizing the
     # two passes (tie count and gradient write) over each reduction group.
     block_n = min(512, triton.next_power_of_2(N))

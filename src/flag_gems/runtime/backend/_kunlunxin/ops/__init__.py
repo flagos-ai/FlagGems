@@ -298,6 +298,7 @@ from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout  # noqa: F401
 from .alpha_dropout_ import alpha_dropout_  # noqa: F401
 from .amax import amax
+from .amax_backward import amax_backward
 from .amin import amin, amin_
 from .aminmax import aminmax
 from .aminmax_reduce_all import _aminmax
@@ -1469,6 +1470,7 @@ __all__ = [
     "alpha_dropout",
     "alpha_dropout_",
     "amax",
+    "amax_backward",
     "amin",
     "amin_",
     "aminmax",

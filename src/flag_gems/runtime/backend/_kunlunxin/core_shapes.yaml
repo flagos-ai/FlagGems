@@ -21,6 +21,16 @@ fractional_max_pool2d_backward:
     - [128, 512, 7, 7]
   shape_desc: "N, C, H, W"
 
+amax_backward:
+  # Same shapes as the generic benchmark/core_shapes.yaml entry.
+  shapes:
+    - [64, 64]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
+
 fractional_max_pool2d:
   shapes:
     - [4, 3, 32, 32]
