@@ -242,8 +242,7 @@ def _can_use_singular_values_only(input, some=True, compute_uv=False):
     return (
         _is_float32_gcu_matrix(input)
         and not compute_uv
-        and k <= 512
-        and max(m, n) <= 1024
+        and ((k <= 512 and max(m, n) <= 1024) or _can_use_gram_svals(input))
     )
 
 
@@ -2419,16 +2418,21 @@ def _blocked_jacobi_rank_kernel(
     RANKS,
     S,
     K,
+    SQRT: tl.constexpr,
 ):
     # 1-D grid (batch*K) decoding to avoid exceeding grid.y when K>255 (K is a runtime parameter).
     pid = tl.program_id(0)
     batch = pid // K
     col = pid % K
     s_col = tl.load(S_WORK + batch * K + col)
+    if SQRT:
+        s_col = tl.sqrt(s_col)
     rank = tl.full((), 0, dtype=tl.int32)
     other = 0
     while other < K:
         s_other = tl.load(S_WORK + batch * K + other)
+        if SQRT:
+            s_other = tl.sqrt(s_other)
         rank += ((s_other > s_col) | ((s_other == s_col) & (other < col))).to(tl.int32)
         other += 1
     tl.store(RANKS + batch * K + col, rank)
@@ -2751,6 +2755,7 @@ def _projected_jacobi_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         _blocked_jacobi_store_projected_kernel[
@@ -2868,6 +2873,7 @@ def _blocked_jacobi_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         if m >= n:
@@ -2973,6 +2979,7 @@ def _blocked_jacobi_square_project_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         _blocked_jacobi_store_projected_kernel[(batch, k, triton.cdiv(m, block_r))](
@@ -3073,6 +3080,7 @@ def _hier_block_jacobi_square_project_svd(input):
             ranks,
             s,
             k,
+            SQRT=False,
             num_warps=1,
         )
         _blocked_jacobi_store_projected_kernel[(batch, k, triton.cdiv(m, block_r))](
@@ -3207,6 +3215,17 @@ def _svals_graph_run(key, device, make_workspace, copy_in, run, copy_out):
         copy_out(ws)
 
 
+def _sval_sweep_count(k):
+    # 16 is an upper bound, not a fixed cost: the fused Jacobi kernels exit
+    # early once a full sweep applies no rotation. This keeps the smallest
+    # singular value within 1e-3 for matrices conditioned up to 1e3 without
+    # penalizing well-conditioned shapes that converge in fewer sweeps.
+    return 16
+
+
+_BLOCKED_SVALS_TARGET_PROGS = 16
+
+
 def _blocked_jacobi_singular_values(input):
     batch, m, n = _svd_shape(input)
     k = min(m, n)
@@ -3214,12 +3233,13 @@ def _blocked_jacobi_singular_values(input):
     a = input.contiguous().reshape(batch, m, n)
 
     block_r = triton.next_power_of_2(rows)
-    sweeps = 14 if k > 256 else 10
+    sweeps = 16
     round_size = k if k % 2 == 0 else k + 1
     half_round = round_size // 2
-    # ~16 pairs per program measured best for k >= 128 on GCU400; the rotation
-    # is bandwidth cheap, so the win comes from shrinking the grid.
-    chunk = min(half_round, 16)
+    # Spread each rotation step over about 16 programs; per-step latency tracks program count.
+    chunk = 1
+    while chunk * _BLOCKED_SVALS_TARGET_PROGS < half_round and chunk < 16:
+        chunk *= 2
     n_chunks = (half_round + chunk - 1) // chunk
     pair_warps = 1 if block_r <= 64 else 2
     aux_warps = 1 if block_r <= 64 else 4
@@ -3277,12 +3297,128 @@ def _blocked_jacobi_singular_values(input):
                 ws["ranks"],
                 ws["s"],
                 k,
+                SQRT=False,
                 num_warps=1,
             )
 
     s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
     _svals_graph_run(
-        ("blocked_svals", batch, m, n, input.dtype, sweeps),
+        ("blocked_svals", batch, m, n, input.dtype, sweeps, chunk),
+        input.device,
+        make_workspace,
+        copy_in,
+        run,
+        lambda ws: s.copy_(ws["s"]),
+    )
+    return s.reshape(*input.shape[:-2], k)
+
+
+_GRAM_SVALS_MIN_K = 512
+_GRAM_SVALS_MAX_K = 1024
+_GRAM_SVALS_MIN_ASPECT = 8
+_GRAM_SVALS_SWEEPS = 8
+_GRAM_SVALS_CHUNK = 8
+_GRAM_SVALS_PAIR_WARPS = 4
+_GRAM_SVALS_AUX_WARPS = 4
+_GRAM_SVALS_MAX_WORKSPACE_BYTES = 256 * 1024 * 1024
+
+
+def _can_use_gram_svals(input):
+    if not _is_float32_gcu_matrix(input):
+        return False
+    batch, m, n = _svd_shape(input)
+    k = min(m, n)
+    rows = max(m, n)
+    if not _GRAM_SVALS_MIN_K <= k <= _GRAM_SVALS_MAX_K:
+        return False
+    if rows < _GRAM_SVALS_MIN_ASPECT * k:
+        return False
+    return batch * k * k * 4 <= _GRAM_SVALS_MAX_WORKSPACE_BYTES
+
+
+def _gram_jacobi_singular_values(input):
+    # K x K Gram path: build plus Jacobi sweep the K axis, not the full ROWS axis, and the
+    # PSD Gram column norms are its eigenvalues, so sigma = sqrt(eigenvalue).
+    batch, m, n = _svd_shape(input)
+    k = min(m, n)
+    rows = max(m, n)
+    tall = m >= n
+    a = input.contiguous().reshape(batch, m, n)
+    block_r = triton.next_power_of_2(k)
+    round_size = k if k % 2 == 0 else k + 1
+    half_round = round_size // 2
+    chunk = _GRAM_SVALS_CHUNK
+    n_chunks = (half_round + chunk - 1) // chunk
+    sweeps = _GRAM_SVALS_SWEEPS
+
+    def make_workspace():
+        return {
+            "gram": torch.empty(
+                (batch, k, k), dtype=torch.float32, device=input.device
+            ),
+            "aw": torch.empty((batch, k, k), dtype=torch.float32, device=input.device),
+            "sw": torch.empty((batch, k), dtype=torch.float32, device=input.device),
+            "ranks": torch.empty((batch, k), dtype=torch.int32, device=input.device),
+            "s": torch.empty((batch, k), dtype=input.dtype, device=input.device),
+        }
+
+    def copy_in(ws):
+        with torch_device_fn.device(input.device):
+            _gram_build_tiled_kernel[(triton.cdiv(k, 64), triton.cdiv(k, 64), batch)](
+                a,
+                ws["gram"],
+                M=m,
+                N=n,
+                K=k,
+                ROWS=rows,
+                TALL=tall,
+                BLOCK_I=64,
+                BLOCK_J=64,
+                BLOCK_R=256,
+                num_warps=4,
+            )
+
+    def run(ws):
+        with torch_device_fn.device(input.device):
+            _cyclic_jacobi_init_a_kernel[(batch * k,)](
+                ws["gram"],
+                ws["aw"],
+                M=k,
+                N=k,
+                K=k,
+                ROWS=k,
+                TALL=True,
+                BLOCK_R=block_r,
+                num_warps=_GRAM_SVALS_AUX_WARPS,
+            )
+            for _ in range(sweeps):
+                for step in range(round_size - 1):
+                    _blocked_jacobi_pair_svals_kernel[(batch * n_chunks,)](
+                        ws["aw"],
+                        step,
+                        K=k,
+                        ROUND=round_size,
+                        ROWS=k,
+                        BLOCK_R=block_r,
+                        CHUNK=chunk,
+                        N_CHUNKS=n_chunks,
+                        num_warps=_GRAM_SVALS_PAIR_WARPS,
+                    )
+            _cyclic_jacobi_norm_kernel[(batch * k,)](
+                ws["aw"],
+                ws["sw"],
+                K=k,
+                ROWS=k,
+                BLOCK_R=block_r,
+                num_warps=_GRAM_SVALS_AUX_WARPS,
+            )
+            _blocked_jacobi_rank_kernel[(batch * k,)](
+                ws["sw"], ws["ranks"], ws["s"], k, SQRT=True, num_warps=1
+            )
+
+    s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
+    _svals_graph_run(
+        ("gram_svals", batch, m, n, input.dtype, sweeps, chunk),
         input.device,
         make_workspace,
         copy_in,
@@ -3311,6 +3447,7 @@ _FUSED_SVALS_MAX_K = 64
 def _fused_jacobi_svals_kernel(
     A,
     A_WORK,
+    PARTNERS,
     S_WORK,
     M: tl.constexpr,
     N: tl.constexpr,
@@ -3320,6 +3457,8 @@ def _fused_jacobi_svals_kernel(
     ROUND: tl.constexpr,
     BLOCK_R: tl.constexpr,
     CHUNK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    DOT_MODE: tl.constexpr,
     N_INIT_CHUNKS,
     N_PAIR_CHUNKS,
     SWEEPS,
@@ -3328,6 +3467,60 @@ def _fused_jacobi_svals_kernel(
     # One program per batch matrix: stage the K columns, run every sweep, then
     # write the column norms (the singular values) into S_WORK for ranking.
     batch = tl.program_id(0)
+    if DOT_MODE:
+        # K columns stay register-resident; a single dot applies the row permutation.
+        rk = tl.arange(0, BLOCK_K)
+        rr = tl.arange(0, BLOCK_R)
+        k_mask = rk < K
+        drow_mask = rr < ROWS
+        da_base = A + batch * M * N
+        if TALL:
+            daw = tl.load(
+                da_base + rr[None, :] * N + rk[:, None],
+                mask=k_mask[:, None] & drow_mask[None, :],
+                other=0.0,
+            )
+        else:
+            daw = tl.load(
+                da_base + rk[:, None] * N + rr[None, :],
+                mask=k_mask[:, None] & drow_mask[None, :],
+                other=0.0,
+            )
+        daw = daw.to(tl.float32)
+        finished = 0
+        for _dsweep in range(0, SWEEPS):
+            if finished == 0:
+                rotated = tl.zeros((BLOCK_K,), dtype=tl.int32)
+                for dstep in range(0, STEPS):
+                    dpartner = tl.load(PARTNERS + dstep * K + rk, mask=k_mask, other=0)
+                    dperm = (rk[None, :] == dpartner[:, None]).to(tl.float32)
+                    dawp = tl.dot(dperm, daw, input_precision="ieee")
+                    dalpha = tl.sum(daw * daw, axis=1)
+                    dbeta = tl.sum(dawp * dawp, axis=1)
+                    dgamma = tl.sum(daw * dawp, axis=1)
+                    deps = 1.0e-20
+                    dag = tl.abs(dgamma)
+                    dthr = 1.0e-7 * tl.sqrt(dalpha * dbeta + deps)
+                    dactive = (dag > dthr) & (dpartner != rk)
+                    rotated |= dactive.to(tl.int32)
+                    dsafe = tl.where(dactive, dgamma, 1.0)
+                    dtau = (dbeta - dalpha) / (2.0 * dsafe)
+                    dst = tl.where(dtau >= 0.0, 1.0, -1.0)
+                    dt = dst / (tl.abs(dtau) + tl.sqrt(1.0 + dtau * dtau))
+                    dcos = tl.rsqrt(1.0 + dt * dt)
+                    dsin = dt * dcos
+                    dcos = tl.where(dactive, dcos, 1.0)
+                    dsin = tl.where(dactive, dsin, 0.0)
+                    daw = dcos[:, None] * daw - dsin[:, None] * dawp
+                if tl.sum(rotated, axis=0) == 0:
+                    finished = 1
+        dnorms = tl.sqrt(tl.sum(daw * daw, axis=1))
+        si = dnorms[:, None]
+        sj = dnorms[None, :]
+        beats = (sj > si) | ((sj == si) & (rk[None, :] < rk[:, None]))
+        dranks = tl.sum(beats.to(tl.int32), axis=1)
+        tl.store(S_WORK + batch * K + dranks, dnorms, mask=k_mask)
+        return
     rows = tl.arange(0, BLOCK_R)
     row_mask = rows < ROWS
     a_base = A + batch * M * N
@@ -3353,42 +3546,48 @@ def _fused_jacobi_svals_kernel(
 
     ring = ROUND - 1
     half_round = ROUND // 2
+    finished = 0
     for _sweep in range(0, SWEEPS):
-        for step in range(0, STEPS):
-            for chunk in range(0, N_PAIR_CHUNKS):
-                pairs = chunk * CHUNK + tl.arange(0, CHUNK)
-                pos_p = pairs
-                pos_q = ROUND - 1 - pairs
-                p = tl.where(pos_p == 0, 0, ((pos_p + ring - step - 1) % ring) + 1)
-                q = tl.where(pos_q == 0, 0, ((pos_q + ring - step - 1) % ring) + 1)
-                valid = (p < K) & (q < K) & (pairs < half_round)
-                swap = p > q
-                p2 = tl.where(swap, q, p)
-                q2 = tl.where(swap, p, q)
-                mask = valid[:, None] & row_mask[None, :]
-                offsets_p = aw_base + p2[:, None] * ROWS + rows[None, :]
-                offsets_q = aw_base + q2[:, None] * ROWS + rows[None, :]
-                ap = tl.load(offsets_p, mask=mask, other=0.0)
-                aq = tl.load(offsets_q, mask=mask, other=0.0)
-                alpha = tl.sum(ap * ap, axis=1)
-                beta = tl.sum(aq * aq, axis=1)
-                gamma = tl.sum(ap * aq, axis=1)
-                eps = 1.0e-20
-                abs_gamma = tl.abs(gamma)
-                threshold = 1.0e-7 * tl.sqrt(alpha * beta + eps)
-                active = abs_gamma > threshold
-                safe_gamma = tl.where(active, gamma, 1.0)
-                tau = (beta - alpha) / (2.0 * safe_gamma)
-                sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)
-                t = sign_tau / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
-                cos_rot = tl.rsqrt(1.0 + t * t)
-                sin_rot = t * cos_rot
-                cos_rot = tl.where(active & valid, cos_rot, 1.0)
-                sin_rot = tl.where(active & valid, sin_rot, 0.0)
-                c2 = cos_rot[:, None]
-                s2 = sin_rot[:, None]
-                tl.store(offsets_p, c2 * ap - s2 * aq, mask=mask)
-                tl.store(offsets_q, s2 * ap + c2 * aq, mask=mask)
+        if finished == 0:
+            rotated = tl.zeros((CHUNK,), dtype=tl.int32)
+            for step in range(0, STEPS):
+                for chunk in range(0, N_PAIR_CHUNKS):
+                    pairs = chunk * CHUNK + tl.arange(0, CHUNK)
+                    pos_p = pairs
+                    pos_q = ROUND - 1 - pairs
+                    p = tl.where(pos_p == 0, 0, ((pos_p + ring - step - 1) % ring) + 1)
+                    q = tl.where(pos_q == 0, 0, ((pos_q + ring - step - 1) % ring) + 1)
+                    valid = (p < K) & (q < K) & (pairs < half_round)
+                    swap = p > q
+                    p2 = tl.where(swap, q, p)
+                    q2 = tl.where(swap, p, q)
+                    mask = valid[:, None] & row_mask[None, :]
+                    offsets_p = aw_base + p2[:, None] * ROWS + rows[None, :]
+                    offsets_q = aw_base + q2[:, None] * ROWS + rows[None, :]
+                    ap = tl.load(offsets_p, mask=mask, other=0.0)
+                    aq = tl.load(offsets_q, mask=mask, other=0.0)
+                    alpha = tl.sum(ap * ap, axis=1)
+                    beta = tl.sum(aq * aq, axis=1)
+                    gamma = tl.sum(ap * aq, axis=1)
+                    eps = 1.0e-20
+                    abs_gamma = tl.abs(gamma)
+                    threshold = 1.0e-7 * tl.sqrt(alpha * beta + eps)
+                    active = abs_gamma > threshold
+                    rotated |= (active & valid).to(tl.int32)
+                    safe_gamma = tl.where(active, gamma, 1.0)
+                    tau = (beta - alpha) / (2.0 * safe_gamma)
+                    sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)
+                    t = sign_tau / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
+                    cos_rot = tl.rsqrt(1.0 + t * t)
+                    sin_rot = t * cos_rot
+                    cos_rot = tl.where(active & valid, cos_rot, 1.0)
+                    sin_rot = tl.where(active & valid, sin_rot, 0.0)
+                    c2 = cos_rot[:, None]
+                    s2 = sin_rot[:, None]
+                    tl.store(offsets_p, c2 * ap - s2 * aq, mask=mask)
+                    tl.store(offsets_q, s2 * ap + c2 * aq, mask=mask)
+            if tl.sum(rotated, axis=0) == 0:
+                finished = 1
 
     # Column norms are the singular values; ordering is left to the shared rank
     # kernel so the sort never races with these stores inside one program.
@@ -3404,10 +3603,75 @@ def _fused_jacobi_svals_kernel(
         tl.store(S_WORK + batch * K + cols, norms, mask=col_mask)
 
 
+_DOT_SVALS_MAX_K = 32
+_DOT_SVALS_MAX_ROWS = 128
+_DOT_SVALS_PARTNER_TABLES = {}
+
+
+def _dot_svals_partner_table(k, device):
+    key = (k, device)
+    table = _DOT_SVALS_PARTNER_TABLES.get(key)
+    if table is None:
+        round_size = k if k % 2 == 0 else k + 1
+        ring = round_size - 1
+        half_round = round_size // 2
+        rows = []
+        for step in range(round_size - 1):
+            partner = list(range(k))
+            for pos in range(half_round):
+                pos_p = pos
+                pos_q = round_size - 1 - pos
+                p = 0 if pos_p == 0 else ((pos_p + ring - step - 1) % ring) + 1
+                q = 0 if pos_q == 0 else ((pos_q + ring - step - 1) % ring) + 1
+                if p < k and q < k and p != q:
+                    partner[p] = q
+                    partner[q] = p
+            rows.append(partner)
+        table = torch.tensor(rows, dtype=torch.int32, device=device)
+        _DOT_SVALS_PARTNER_TABLES[key] = table
+    return table
+
+
+def _dot_jacobi_singular_values(input):
+    batch, m, n = _svd_shape(input)
+    k = min(m, n)
+    rows = max(m, n)
+    a = input.contiguous().reshape(batch, m, n)
+    partners = _dot_svals_partner_table(k, input.device)
+    s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
+    block_k = triton.next_power_of_2(k)
+    block_r = triton.next_power_of_2(rows)
+    with torch_device_fn.device(input.device):
+        _fused_jacobi_svals_kernel[(batch,)](
+            a,
+            a,
+            partners,
+            s,
+            M=m,
+            N=n,
+            K=k,
+            ROWS=rows,
+            TALL=m >= n,
+            ROUND=0,
+            BLOCK_R=block_r,
+            CHUNK=1,
+            BLOCK_K=block_k,
+            DOT_MODE=True,
+            N_INIT_CHUNKS=0,
+            N_PAIR_CHUNKS=0,
+            SWEEPS=_sval_sweep_count(k),
+            STEPS=partners.shape[0],
+            num_warps=1,
+        )
+    return s.reshape(*input.shape[:-2], k)
+
+
 def _fused_jacobi_singular_values(input):
     batch, m, n = _svd_shape(input)
     k = min(m, n)
     rows = max(m, n)
+    if 16 <= k <= _DOT_SVALS_MAX_K and rows <= _DOT_SVALS_MAX_ROWS:
+        return _dot_jacobi_singular_values(input)
     a = input.contiguous().reshape(batch, m, n)
     a_work = torch.empty((batch, k, rows), dtype=torch.float32, device=input.device)
     s_work = torch.empty((batch, k), dtype=torch.float32, device=input.device)
@@ -3415,7 +3679,7 @@ def _fused_jacobi_singular_values(input):
     s = torch.empty((batch, k), dtype=input.dtype, device=input.device)
 
     block_r = triton.next_power_of_2(rows)
-    sweeps = 10
+    sweeps = _sval_sweep_count(k)
     round_size = k if k % 2 == 0 else k + 1
     half_round = round_size // 2
     chunk = max(1, min(32, _FUSED_SVALS_TILE_ELEMENTS // block_r))
@@ -3432,6 +3696,7 @@ def _fused_jacobi_singular_values(input):
         _fused_jacobi_svals_kernel[(batch,)](
             a,
             a_work,
+            a_work,
             s_work,
             M=m,
             N=n,
@@ -3441,13 +3706,15 @@ def _fused_jacobi_singular_values(input):
             ROUND=round_size,
             BLOCK_R=block_r,
             CHUNK=chunk,
+            BLOCK_K=block_r,
+            DOT_MODE=False,
             N_INIT_CHUNKS=n_init_chunks,
             N_PAIR_CHUNKS=n_pair_chunks,
             SWEEPS=sweeps,
             STEPS=round_size - 1,
             num_warps=num_warps,
         )
-        _blocked_jacobi_rank_kernel[(batch * k,)](s_work, ranks, s_view, k)
+        _blocked_jacobi_rank_kernel[(batch * k,)](s_work, ranks, s_view, k, SQRT=False)
     return s.reshape(*input.shape[:-2], k)
 
 
@@ -4045,6 +4312,8 @@ def _singular_values_only(input):
         # Beyond this K the single program's serial loop stops scaling and the
         # blocked path wins (128x128: 6.1 ms vs 17.0 ms).
         return _fused_jacobi_singular_values(input)
+    if _can_use_gram_svals(input):
+        return _gram_jacobi_singular_values(input)
     if 4 < k <= 512 and largest <= 1024:
         # Chunked pairs (many pairs per program, small grid) plus a cached graph
         # replay: measured 256x256 60.3 -> 14.6 ms, 512x512 295.8 -> 61.7 ms

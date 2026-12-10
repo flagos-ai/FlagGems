@@ -144,13 +144,64 @@ def _launch(x, y, out):
         )
 
 
-def logaddexp2(self, other):
-    logger.debug("GEMS_ENFLAME LOGADDEXP2")
+def _logaddexp2_forward(self, other):
     if _fast_path_eligible(self, other, None):
         out = torch.empty_like(self)
         _launch(self, other, out)
         return out
     return logaddexp2_func(self, other)
+
+
+class Logaddexp2Function(torch.autograd.Function):
+    """``logaddexp2`` with the fused enflame Triton backward for both inputs."""
+
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        return _logaddexp2_forward(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logger.debug("GEMS_ENFLAME LOGADDEXP2_BACKWARD")
+        # Imported lazily: logaddexp2_backward is loaded right after this module
+        # in ops/__init__.py, so a top-level import would cycle.
+        from .logaddexp2_backward import (
+            _can_use_backward_fast_path,
+            _launch_backward_fast_path,
+            _unbroadcast,
+            logaddexp2_backward_func,
+            logaddexp2_backward_other_func,
+            logaddexp2_backward_self_func,
+        )
+
+        self_, other_ = ctx.saved_tensors
+        need_self, need_other = ctx.needs_input_grad
+        grad_self = None
+        grad_other = None
+        if _can_use_backward_fast_path(grad_output, self_, other_):
+            grad_self, grad_other = _launch_backward_fast_path(
+                grad_output, self_, other_, need_self, need_other
+            )
+        elif need_self and need_other:
+            grad_self, grad_other = logaddexp2_backward_func(grad_output, self_, other_)
+        elif need_self:
+            grad_self = logaddexp2_backward_self_func(grad_output, self_, other_)
+        elif need_other:
+            grad_other = logaddexp2_backward_other_func(grad_output, self_, other_)
+        if grad_self is not None:
+            grad_self = _unbroadcast(grad_self, self_.shape).to(self_.dtype)
+        if grad_other is not None:
+            grad_other = _unbroadcast(grad_other, other_.shape).to(other_.dtype)
+        return grad_self, grad_other
+
+
+def logaddexp2(self, other):
+    logger.debug("GEMS_ENFLAME LOGADDEXP2")
+    if self.is_complex() or other.is_complex():
+        raise NotImplementedError("FlagGems logaddexp2 does not support complex inputs")
+    if torch.is_grad_enabled() and (self.requires_grad or other.requires_grad):
+        return Logaddexp2Function.apply(self, other)
+    return _logaddexp2_forward(self, other)
 
 
 def logaddexp2_out(self, other, out):
