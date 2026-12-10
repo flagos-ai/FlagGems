@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import threading
 
 import torch
 import triton
@@ -26,6 +27,40 @@ logger = logging.getLogger(__name__)
 NUM_SIPS = 24
 
 _INT32_SAFE_LIMIT = 0x7FFFFFFF
+
+
+@triton.jit
+def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += index % shape[axis] * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
+def _flip_sign_bit(x, integer_type: tl.constexpr, width: tl.constexpr):
+    sign = tl.full((), 1, integer_type) << (width - 1)
+    flipped = (
+        (x.to(integer_type, bitcast=True) ^ sign)
+        .to(integer_type)
+        .to(x.dtype, bitcast=True)
+    )
+    return tl.where(x == x, flipped, -x)
+
+
+@triton.jit
+def _negative_value(x):
+    # Native negation flips the sign of +/-0 exactly, while a NaN operand is
+    # canonicalized by the arithmetic path; match both on every float width.
+    if x.dtype == tl.float64:
+        return _flip_sign_bit(x, tl.uint64, 64)
+    elif x.dtype == tl.float32:
+        return _flip_sign_bit(x, tl.uint32, 32)
+    elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+        return _flip_sign_bit(x, tl.uint16, 16)
+    else:
+        return -x
 
 
 # GCU400 retune (2026-11-16, topsprof kernel-only A/B, L600): the old
@@ -46,23 +81,31 @@ def neg_flat_kernel(
     N_total,
     BLOCK: tl.constexpr,
     NS: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
 
-    num_blocks = (N_total + BLOCK - 1) // BLOCK
-    for block_id in tl.range(pid, num_blocks, num_pids, num_stages=NS):
-        off = block_id * BLOCK + arange
-        mask = off < N_total
-        x = tl.load(x_ptr + off, mask=mask)
-        tl.store(out_ptr + off, -x, mask=mask)
+    if EVEN:
+        num_blocks = N_total // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids, num_stages=NS):
+            off = block_id * BLOCK + arange
+            x = tl.load(x_ptr + off)
+            tl.store(out_ptr + off, _negative_value(x))
+    else:
+        num_blocks = (N_total + BLOCK - 1) // BLOCK
+        for block_id in tl.range(pid, num_blocks, num_pids, num_stages=NS):
+            off = block_id * BLOCK + arange
+            mask = off < N_total
+            x = tl.load(x_ptr + off, mask=mask)
+            tl.store(out_ptr + off, _negative_value(x), mask=mask)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def neg_func(x):
-    return -x
+    return _negative_value(x)
 
 
 def _choose_block(n_total, itemsize):
@@ -92,6 +135,7 @@ def _run_neg(inp, out):
         return
 
     grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
+    even = n_total % block == 0
     # The external llvm converter intermittently fails on cold compiles
     # (nondeterministic, host-level userland flake windows on shared
     # nodes); retrying the launch recompiles and succeeds. 3 attempts
@@ -106,6 +150,7 @@ def _run_neg(inp, out):
                     n_total,
                     BLOCK=block,
                     NS=2,
+                    EVEN=even,
                     num_warps=2,
                 )
             return
@@ -119,8 +164,76 @@ def _run_neg(inp, out):
             )
 
 
-def neg(A):
-    logger.debug("GEMS_ENFLAME NEG")
+@triton.jit
+def _negative_kernel(
+    G,
+    O,
+    N,
+    SHAPE: tl.constexpr,
+    GS: tl.constexpr,
+    CONTIGUOUS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    offset = i if CONTIGUOUS else _offset(i, SHAPE, GS)
+    g = tl.load(G + offset, i < N, other=0)
+    tl.store(O + i, _negative_value(g), i < N)
+
+
+_NEGATIVE_CODE = {}
+_NEGATIVE_CACHE_LIMIT = 256
+_NEGATIVE_CACHE_LOCK = threading.Lock()
+
+
+def _cache_negative_launcher(key, launch):
+    with _NEGATIVE_CACHE_LOCK:
+        if key not in _NEGATIVE_CODE and len(_NEGATIVE_CODE) >= _NEGATIVE_CACHE_LIMIT:
+            _NEGATIVE_CODE.pop(next(iter(_NEGATIVE_CODE)))
+        _NEGATIVE_CODE[key] = launch
+
+
+def _execute(kernel, key, grid, args):
+    launch = _NEGATIVE_CODE.get(key)
+    if launch is None:
+        compiled = kernel[grid,](*args, num_warps=4)
+        _cache_negative_launcher(key, compiled[grid, 1, 1])
+    else:
+        launch(*args)
+
+
+def _make_negative_backward(inp):
+    shape, dtype, device = (tuple(inp.shape), inp.dtype, inp.device)
+    n = inp.numel()
+    generic_block = 1024
+    generic_grid = (n + generic_block - 1) // generic_block
+    base = (device, dtype, shape)
+
+    def backward(grad):
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if n:
+            contiguous = grad.is_contiguous()
+            alignment = grad.data_ptr() & 15
+            out_alignment = out.data_ptr() & 15
+            with torch_device_fn.device(device):
+                if contiguous and alignment == 0 and out_alignment == 0:
+                    # Reuse the tuned flat grid-stride launch; the strided
+                    # kernel's per-element grid tanks large contiguous grads.
+                    _run_neg(grad, out)
+                else:
+                    strides = () if contiguous else tuple(grad.stride())
+                    key = (base, strides, alignment, out_alignment)
+                    _execute(
+                        _negative_kernel,
+                        key,
+                        generic_grid,
+                        (grad, out, n, shape, strides, contiguous, generic_block),
+                    )
+        return out
+
+    return backward
+
+
+def _neg_forward(A):
     if not A.is_contiguous():
         # Single strided kernel instead of a contiguous() copy plus a
         # second pass over the data.
@@ -128,6 +241,13 @@ def neg(A):
     out = torch.empty_like(A)
     _run_neg(A, out)
     return out
+
+
+def neg(A):
+    logger.debug("GEMS_ENFLAME NEG")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return NegFunction.apply(A)
+    return _neg_forward(A)
 
 
 def neg_(A):
@@ -139,3 +259,16 @@ def neg_(A):
         return A
     _run_neg(A, A)
     return A
+
+
+class NegFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        ctx.backward_plan = _make_negative_backward(A)
+        return _neg_forward(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if torch.is_grad_enabled() and grad_output.requires_grad:
+            return NegFunction.apply(grad_output)
+        return ctx.backward_plan(grad_output)
