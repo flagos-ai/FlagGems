@@ -14,6 +14,7 @@ from flag_gems.ops.index_fill import (
     _native_clone,
     _prepare_index,
     _prepare_tensor_value,
+    index_fill_backward,
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -1752,11 +1753,10 @@ def _index_fill_functional(
     )
 
 
-def index_fill(inp, dim, index, value):
+def _index_fill_forward(inp, dim, index, value):
     # Entry for both `index_fill.int_Scalar` and `index_fill.int_Tensor`: the
     # dispatcher routes by value type, so a 0-dimensional tensor value arrives
     # as a Tensor and a plain number as a Python scalar.
-    logger.debug("GEMS_ASCEND INDEX_FILL")
     dim, index, bounds_checked, has_negative, host_index = _prepare_ascend_index(
         inp, dim, index
     )
@@ -1774,6 +1774,28 @@ def index_fill(inp, dim, index, value):
         has_negative,
         host_index,
     )
+
+
+class _IndexFillOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, value):
+        ctx.dim = dim
+        ctx.value_is_tensor = isinstance(value, torch.Tensor)
+        ctx.save_for_backward(index)
+        return _index_fill_forward(inp, dim, index, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        grad_input, grad_value = index_fill_backward(
+            grad_output, ctx.dim, index, ctx.value_is_tensor
+        )
+        return grad_input, None, None, grad_value
+
+
+def index_fill(inp, dim, index, value):
+    logger.debug("GEMS_ASCEND INDEX_FILL")
+    return _IndexFillOpFunction.apply(inp, dim, index, value)
 
 
 def index_fill_(inp, dim, index, value):

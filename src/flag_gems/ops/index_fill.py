@@ -370,6 +370,13 @@ def index_fill_backward(grad_output, dim, index, value_is_tensor):
     gradient sums the output gradient over the filled positions.
     """
     logger.debug("GEMS INDEX_FILL_BACKWARD")
+    if index.numel() == 0:
+        grad_value = None
+        if value_is_tensor:
+            grad_value = torch.zeros(
+                (), dtype=grad_output.dtype, device=grad_output.device
+            )
+        return _native_clone(grad_output), grad_value
     grad_input = index_fill(grad_output, dim, index, 0)
     grad_value = None
     if value_is_tensor:
