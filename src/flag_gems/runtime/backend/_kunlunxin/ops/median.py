@@ -1030,6 +1030,328 @@ def _median_key_select_chunked(rows, N, key_bits):
     return out_values, out_indices
 
 
+_MEDIAN_BWD_SINGLE_PROGRAM = 4096
+_MEDIAN_BWD_BLOCK = 2048
+_MEDIAN_BWD_LAUNCH_CACHE = {}
+
+
+@triton.jit
+def _median_bwd_store(out, offsets, valid, grad, count, match):
+    """Store ``grad / count`` at the matching positions.
+
+    16-bit inputs are scaled in fp32; wider types keep their own precision so
+    an fp64 backward is not rounded through fp32.
+    """
+    if grad.dtype.primitive_bitwidth < 32:
+        scale = grad.to(tl.float32) / count.to(tl.float32)
+        value = (scale * match.to(tl.float32)).to(out.dtype.element_ty)
+    else:
+        scale = grad / count.to(grad.dtype)
+        value = (scale * match.to(grad.dtype)).to(out.dtype.element_ty)
+    tl.store(out + offsets, value, mask=valid)
+
+
+@libentry()
+@triton.jit
+def median_bwd_small_kernel(
+    inp,
+    grad_output,
+    value,
+    out,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    """One-program global-median backward: split ``grad`` over the matches."""
+    offsets = tl.arange(0, BLOCK)
+    valid = offsets < n_elements
+    grad = tl.load(grad_output)
+    median_value = tl.load(value)
+    data = tl.load(inp + offsets, mask=valid, other=0.0)
+    nan_value = median_value != median_value
+    match = valid & ((data == median_value) | ((data != data) & nan_value))
+    count = tl.sum(match.to(tl.int32), axis=0)
+    _median_bwd_store(out, offsets, valid, grad, count, match)
+
+
+@libentry()
+@triton.jit
+def median_bwd_count_kernel(
+    inp,
+    value,
+    parts,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < n_elements
+    data = tl.load(inp + offsets, mask=valid, other=0.0)
+    median_value = tl.load(value)
+    nan_value = median_value != median_value
+    match = valid & ((data == median_value) | ((data != data) & nan_value))
+    # XPU atomics are not reliable here, so each program records its own
+    # partial count and a separate program reduces the partial array.
+    tl.store(parts + pid, tl.sum(match.to(tl.int32), axis=0))
+
+
+@libentry()
+@triton.jit
+def median_bwd_reduce_parts_kernel(
+    parts,
+    total,
+    n_parts,
+    BLOCK: tl.constexpr,
+):
+    acc = tl.zeros((), dtype=tl.int32)
+    for start in range(0, n_parts, BLOCK):
+        offsets = start + tl.arange(0, BLOCK)
+        acc += tl.sum(tl.load(parts + offsets, mask=offsets < n_parts, other=0), axis=0)
+    tl.store(total, acc)
+
+
+@libentry()
+@triton.jit
+def median_bwd_write_kernel(
+    inp,
+    grad_output,
+    value,
+    total_ptr,
+    out,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < n_elements
+    data = tl.load(inp + offsets, mask=valid, other=0.0)
+    median_value = tl.load(value)
+    nan_value = median_value != median_value
+    match = valid & ((data == median_value) | ((data != data) & nan_value))
+    grad = tl.load(grad_output)
+    total = tl.load(total_ptr)
+    _median_bwd_store(out, offsets, valid, grad, total, match)
+
+
+@libentry()
+@triton.jit
+def median_dim_bwd_row_kernel(
+    grad_values,
+    indices,
+    out,
+    reduction_size,
+    n_rows,
+    BLOCK: tl.constexpr,
+):
+    """Scatter fast path for a reduction over the last dim (inner_size == 1).
+
+    Every row stores exactly one element, so a block of rows can be handled by
+    one program without the per-row programs that dominate launch time.
+    """
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < n_rows
+    selected = tl.load(indices + offsets, mask=valid, other=0)
+    grad = tl.load(grad_values + offsets, mask=valid, other=0.0)
+    dst = offsets.to(tl.int64) * reduction_size + selected
+    tl.store(out + dst, grad, mask=valid)
+
+
+@libentry()
+@triton.jit
+def median_dim_bwd_scatter_kernel(
+    grad_values,
+    indices,
+    out,
+    reduction_size,
+    inner_size,
+    n_inner_blocks,
+    BLOCK: tl.constexpr,
+):
+    """``value_selecting_reduction_backward`` for the saved median index.
+
+    ``out`` is pre-zeroed, so each program only stores the elements the
+    forward selected.  ``outer``/block are derived from the one-dimensional
+    program id, which keeps the element addressing affine (no per-element
+    div/mod) and avoids program_id(1).
+    """
+    pid = tl.program_id(0)
+    outer = pid // n_inner_blocks
+    block = pid % n_inner_blocks
+    offsets = block * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < inner_size
+    src = outer * inner_size + offsets
+    selected = tl.load(indices + src, mask=valid, other=0)
+    grad = tl.load(grad_values + src, mask=valid, other=0.0)
+    dst = outer * (reduction_size * inner_size) + selected * inner_size + offsets
+    tl.store(out + dst, grad, mask=valid)
+
+
+def _median_bwd_launch_config(n_elements):
+    config = _MEDIAN_BWD_LAUNCH_CACHE.get(n_elements)
+    if config is None:
+        block = triton.next_power_of_2(n_elements)
+        config = (block, min(32, max(1, block // 128)))
+        _MEDIAN_BWD_LAUNCH_CACHE[n_elements] = config
+    return config
+
+
+def _median_flat_backward(grad_output, flat, value):
+    n_elements = flat.numel()
+    grad_input = torch.empty_like(flat)
+    if n_elements == 0:
+        return grad_input
+    with torch_device_fn.device(flat.device):
+        if n_elements <= _MEDIAN_BWD_SINGLE_PROGRAM:
+            block, num_warps = _median_bwd_launch_config(n_elements)
+            median_bwd_small_kernel[(1,)](
+                flat,
+                grad_output,
+                value,
+                grad_input,
+                n_elements,
+                BLOCK=block,
+                num_warps=num_warps,
+            )
+        else:
+            n_parts = triton.cdiv(n_elements, _MEDIAN_BWD_BLOCK)
+            parts = torch.empty(n_parts, dtype=torch.int32, device=flat.device)
+            total = torch.empty((), dtype=torch.int32, device=flat.device)
+            grid = (n_parts,)
+            median_bwd_count_kernel[grid](
+                flat,
+                value,
+                parts,
+                n_elements,
+                BLOCK=_MEDIAN_BWD_BLOCK,
+                num_warps=4,
+            )
+            median_bwd_reduce_parts_kernel[(1,)](
+                parts,
+                total,
+                n_parts,
+                BLOCK=1024,
+                num_warps=4,
+            )
+            median_bwd_write_kernel[grid](
+                flat,
+                grad_output,
+                value,
+                total,
+                grad_input,
+                n_elements,
+                BLOCK=_MEDIAN_BWD_BLOCK,
+                num_warps=4,
+            )
+    return grad_input
+
+
+def _median_dim_backward(grad_values, indices, input_shape, reduction_size, inner_size):
+    if len(input_shape) == 0:
+        # 0-dim input: mean/median over dim 0 is the identity
+        return grad_values.clone()
+    grad_input = torch.zeros(
+        input_shape, dtype=grad_values.dtype, device=grad_values.device
+    )
+    if grad_input.numel() == 0:
+        return grad_input
+    grad_values = grad_values.contiguous().reshape(-1)
+    indices = indices.contiguous().reshape(-1)
+    with torch_device_fn.device(grad_values.device):
+        if inner_size == 1:
+            # One store per row: a per-row grid costs more in CTA launch than
+            # the stores themselves for the common (M, N) dim=1 reduction.
+            n_rows = indices.numel()
+            block = 1024
+            median_dim_bwd_row_kernel[(triton.cdiv(n_rows, block),)](
+                grad_values,
+                indices,
+                grad_input,
+                reduction_size,
+                n_rows,
+                BLOCK=block,
+                num_warps=4,
+            )
+            return grad_input
+        outer_count = indices.numel() // inner_size
+        block = max(32, min(256, triton.next_power_of_2(inner_size)))
+        n_inner_blocks = triton.cdiv(inner_size, block)
+        median_dim_bwd_scatter_kernel[(outer_count * n_inner_blocks,)](
+            grad_values,
+            indices,
+            grad_input,
+            reduction_size,
+            inner_size,
+            n_inner_blocks,
+            BLOCK=block,
+            num_warps=min(8, max(1, block // 32)),
+        )
+    return grad_input
+
+
+def _median_flat_for_backward(inp):
+    flat = inp.reshape(-1)
+    if not flat.is_contiguous():
+        staged = torch.empty(flat.shape, dtype=flat.dtype, device=flat.device)
+        _gems_copy_(staged, flat)
+        flat = staged
+    return flat
+
+
+class _Median(torch.autograd.Function):
+    """Autograd entry for the global reduction ``median``.
+
+    ATen distributes the incoming scalar gradient over every element equal to
+    the median (``evenly_distribute_backward``); NaN elements match a NaN
+    median.
+    """
+
+    @staticmethod
+    def forward(ctx, inp):
+        logger.debug("GEMS_KUNLUNXIN MEDIAN_FORWARD")
+        flat = _median_flat_for_backward(inp)
+        value = _median_dim_impl(flat, 0, False).values
+        ctx.input_shape = tuple(inp.shape)
+        ctx.save_for_backward(flat, value)
+        return value
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logger.debug("GEMS_KUNLUNXIN MEDIAN_BACKWARD")
+        flat, value = ctx.saved_tensors
+        grad_input = _median_flat_backward(grad_output, flat, value)
+        return grad_input.reshape(ctx.input_shape)
+
+
+class _MedianDim(torch.autograd.Function):
+    """Autograd entry for ``median(input, dim, keepdim)``.
+
+    ``indices`` carries no gradient; the gradient of ``values`` is scattered
+    back to the element each saved index selected.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        logger.debug("GEMS_KUNLUNXIN MEDIAN_DIM_FORWARD")
+        values, indices = _median_dim_impl(inp, dim, keepdim)
+        ctx.input_shape = tuple(inp.shape)
+        ctx.reduction_size = inp.shape[dim] if inp.ndim else 0
+        ctx.inner_size = math.prod(inp.shape[dim + 1 :]) if inp.ndim else 1
+        ctx.mark_non_differentiable(indices)
+        ctx.save_for_backward(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        logger.debug("GEMS_KUNLUNXIN MEDIAN_DIM_BACKWARD")
+        (indices,) = ctx.saved_tensors
+        grad_input = _median_dim_backward(
+            grad_values,
+            indices,
+            ctx.input_shape,
+            ctx.reduction_size,
+            ctx.inner_size,
+        )
+        return grad_input, None, None
+
+
 def _median_dim_impl(inp, dim, keepdim, out=None):
     dim = _normalize_dim(dim, inp.ndim)
 
@@ -1087,6 +1409,15 @@ def _median_dim_impl(inp, dim, keepdim, out=None):
     with torch_device_fn.device(inp.device):
         rows = _reduction_rows(inp, dim, M, N)
         out_values, out_indices = _median_key_select(rows, N)
+        # The select kernels return flat (M,) results.  ``_copy_from`` expands
+        # the source to the destination shape, which fails whenever a trailing
+        # output dim is 1 and the reduction is not the last input dim (e.g.
+        # (19, 23) dim=1 -> (19, 1)).  Re-view the results in the allocated
+        # shape first; the element count is identical.
+        if tuple(out_values.shape) != tuple(compute_shape):
+            out_values = out_values.reshape(compute_shape)
+        if tuple(out_indices.shape) != tuple(compute_shape):
+            out_indices = out_indices.reshape(compute_shape)
         torch.ops.aten._copy_from(out_values, values, False)
         torch.ops.aten._copy_from(out_indices, indices, False)
 
@@ -1137,6 +1468,8 @@ def median(inp):
     logger.debug("GEMS_KUNLUNXIN MEDIAN")
     if inp.numel() != 0:
         _check_supported_dtype(inp)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Median.apply(inp)
     return _median_flat_impl(inp)
 
 
@@ -1172,6 +1505,20 @@ def median_dim(inp, dim=-1, keepdim=False):
     if inp.numel() != 0:
         _check_supported_dtype(inp)
     dim_res, dim_was_name = _resolve_dim_name(inp, dim)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        canonical_dim = _normalize_dim(dim_res, inp.ndim)
+        values, indices = _MedianDim.apply(
+            inp.rename(None) if dim_was_name else inp, canonical_dim, keepdim
+        )
+        if dim_was_name:
+            names = list(inp.names)
+            if keepdim:
+                out_names = tuple(names)
+            else:
+                out_names = tuple(names[:canonical_dim] + names[canonical_dim + 1 :])
+            values = values.rename(*out_names)
+            indices = indices.rename(*out_names)
+        return MedianResult(values=values, indices=indices)
     if dim_was_name:
         names = list(inp.names)
         result = _median_dim_impl(inp.rename(None), dim_res, keepdim)

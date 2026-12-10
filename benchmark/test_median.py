@@ -159,7 +159,7 @@ class _ForwardShapeBenchmark:
         if op_name.endswith("_backward"):
             self.op_name = op_name[: -len("_backward")]
         try:
-            if flag_gems.vendor_name == "enflame" and self.is_backward:
+            if self.is_backward and flag_gems.vendor_name in ("enflame", "kunlunxin"):
                 # `Benchmark.set_shapes` applies its backward VRAM filter with
                 # `math.prod()` over every core-shape entry. `median_dim` also
                 # ships argument tuples such as `[[32, 384, 128], 1, false]`,
