@@ -147,6 +147,13 @@ enflame-tops1910 = [
     "flagtree==0.6.0+enflame3.6",
 ]
 
+evas-epoch100 = [
+    "numpy==1.26.4",
+    "torch==2.11.0+cpu",
+    "torch_lpu==2.11.0+tag.cxx11.abi",
+    "flagtree==0.7.0+evas3.6",
+]
+
 hygon-dtk2604 = [
     "torch==2.9.0+das.opt1.dtk2604",
     "flash_attn==2.8.3+das.opt1.dtk2604.torch290",
@@ -260,19 +267,23 @@ thead-ppu210 = [
     "flagtree==0.7.1+ppu3.6",
 ]
 
-tsingmicro-tsm260610 = [
-    "flagcx==0.14.0+tsm260610",
+tsingmicro-tsm563 = [
+    "flagcx==0.14.1+tsm5.6.3",
     "numpy==1.26.4",
-    "torch==2.11.0+cpu",
-    "torchvision==0.26.0+cpu",
+    "torch==2.13.0+cpu",
+    "torchvision==0.28.0+cpu",
     "torchaudio==2.11.0+cpu",
-    "torch_txda==0.1.0+20260728.f6fbdb71",
-    "txops==0.1.0+20260716.e94d9509",
+    "torch_txda==0.1.0+20261109.4367a021",
+    "txops==0.1.0+20261109.e94d9509",
     "flagtree==0.7.0+tsingmicro3.6",
 ]
 # --- END auto-generated from backends.yaml ---
 
 # Test packages group for flagos-ai/flagos-optest
+nvidia = [
+    "deep-gemm==2.8.2+5081f85",  # Grouped FP8 GEMM reference in the H800 OPTest image.
+]
+
 ascend = [
     "decorator==5.2.1",  # used for gru operator test
     "numpy>=1.26.4,<2.0",
@@ -282,12 +293,16 @@ ascend = [
 ]
 
 hygon = [
+    "lmslim==0.3.1+dtk2610.torch2130.2611131431.gf9a687",
+    "lightop==0.6.0+dtk2610.torch2130.2611272129.g183d21",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
 ]
 
 metax = [
+    # ContinuousGroupedGEMM reference for the C550 OPTest image (MACA 3.8, torch 2.10).
+    "mctlassEx==0.1.1+metax3.8.1.0torch2.10; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -301,6 +316,8 @@ mthreads = [
 ]
 
 thead = [
+    # Benchmark provider for optest SDK 2.2.1 and its native Torch 2.13.0 stack.
+    "deep-gemm @ https://pkg.flytiger-eco.com/artifactory/pypi_generic/deep_gemm/1.1.0+v1.1.0.ppu2.2.1/deep_gemm-1.1.0+cu130torch2.13.0ubuntu2404oe-cp312-cp312-linux_x86_64.whl#sha256=e42a871992a434fe102e0a3a8a72b4da4b3b9be1197368cfbc990c635a751404",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -377,3 +394,18 @@ version_scheme = "only-version"
 # in other words, don't treat the first index with a matching package
 # as the best one.
 index-strategy = "unsafe-best-match"
+
+[tool.uv.sources]
+lmslim = { index = "hygon-dtk2610", extra = "hygon" }
+lightop = { index = "hygon-dtk2610", extra = "hygon" }
+mctlassex = { index = "metax", extra = "metax" }
+
+[[tool.uv.index]]
+name = "hygon-dtk2610"
+url = "https://pypi.sourcefind.cn/nightly/dtk2610/+simple/"
+explicit = true
+
+[[tool.uv.index]]
+name = "metax"
+url = "https://repos.metax-tech.com/r/maca-pypi/simple/"
+explicit = true
