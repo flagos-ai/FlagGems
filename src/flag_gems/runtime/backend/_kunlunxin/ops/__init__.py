@@ -112,13 +112,15 @@ from ._foreach_floor import _foreach_floor
 from ._foreach_floor_ import _foreach_floor_
 from ._foreach_frac_ import _foreach_frac_  # noqa: F401
 from ._foreach_log import _foreach_log, _foreach_log_  # noqa: F401
+
+# In-place log2 is replaced by the frozen candidate (see _foreach_log2_.py).
+from ._foreach_log2_ import _foreach_log2_  # noqa: F401
 from ._foreach_math import (
     _foreach_asin,
     _foreach_asin_,
     _foreach_lgamma,
     _foreach_lgamma_,
     _foreach_log2,
-    _foreach_log2_,
 )
 from ._foreach_maximum_list import _foreach_maximum_List
 from ._foreach_maximum_list_ import _foreach_maximum__List  # noqa: F401
