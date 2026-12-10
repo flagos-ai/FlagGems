@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # byte DSM budget of a program, and the block is additionally clamped to the
 # row length so small inputs do not reserve a huge tile.
 _TILE_BYTES = 524288
+_TILE2D_BYTES = 262144
 _MIN_BLOCK_SIZE = 1024
 # The generic gather path keeps the block width that the 2-D masked load path
 # was verified with; it is only used for layouts whose rows cannot be merged.
@@ -112,6 +113,44 @@ def _view_as_complex_copy_rows_kernel(
     mask = (offset < row_len) & (pid < total_blocks)
     values = tl.load(src_ptr + row * src_row_stride + offset, mask=mask)
     tl.store(dst_ptr + row * row_len + offset, values, mask=mask)
+
+
+@triton.jit
+def _view_as_complex_copy_rows2d_kernel(
+    src_ptr,
+    dst_ptr,
+    n_rows,
+    row_len,
+    src_row_stride,
+    BLOCK_R: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Copy dense rows with a row pitch larger than the row length.
+
+    A 2-D block descriptor lets the DMA engine move a tile of ``BLOCK_R`` rows
+    in one strided transfer instead of one small vector load per row, which is
+    what the flat rows kernel degenerates to when the source rows are gapped.
+    """
+    pid_r = tl.program_id(axis=0)
+    pid_n = tl.program_id(axis=1)
+    src_block = tl.make_block_ptr(
+        base=src_ptr,
+        shape=(n_rows, row_len),
+        strides=(src_row_stride, 1),
+        offsets=(pid_r * BLOCK_R, pid_n * BLOCK_N),
+        block_shape=(BLOCK_R, BLOCK_N),
+        order=(1, 0),
+    )
+    dst_block = tl.make_block_ptr(
+        base=dst_ptr,
+        shape=(n_rows, row_len),
+        strides=(row_len, 1),
+        offsets=(pid_r * BLOCK_R, pid_n * BLOCK_N),
+        block_shape=(BLOCK_R, BLOCK_N),
+        order=(1, 0),
+    )
+    values = tl.load(src_block, boundary_check=(0, 1), padding_option="zero")
+    tl.store(dst_block, values, boundary_check=(0, 1))
 
 
 _COMPLEX_DTYPE = {
@@ -267,7 +306,27 @@ def view_as_complex_copy(self: torch.Tensor) -> torch.Tensor:
             block_size = min(block_size, triton.next_power_of_2(row_len))
             blocks_per_row = triton.cdiv(row_len, block_size)
             total_blocks = n_rows * blocks_per_row
-        if layout is not None and total_blocks <= _MAX_LAUNCH:
+        use_rows2d = False
+        if layout is not None and n_rows > 1 and src_row_stride >= row_len:
+            tile_elems = max(_MIN_BLOCK_SIZE, _TILE2D_BYTES // src_view.element_size())
+            block_n = min(triton.next_power_of_2(row_len), tile_elems)
+            block_r = max(1, tile_elems // block_n)
+            block_r = 1 << (block_r.bit_length() - 1)
+            grid_n = triton.cdiv(row_len, block_n)
+            grid_r = triton.cdiv(n_rows, block_r)
+            use_rows2d = grid_n <= _MAX_GRID_Y and grid_r <= _MAX_GRID_X
+        if use_rows2d:
+            _view_as_complex_copy_rows2d_kernel[(grid_r, grid_n, 1)](
+                src_view,
+                dst_view,
+                n_rows,
+                row_len,
+                src_row_stride,
+                BLOCK_R=block_r,
+                BLOCK_N=block_n,
+                num_warps=1,
+            )
+        elif layout is not None and total_blocks <= _MAX_LAUNCH:
             _view_as_complex_copy_rows_kernel[_launch_grid(total_blocks)](
                 src_view,
                 dst_view,
