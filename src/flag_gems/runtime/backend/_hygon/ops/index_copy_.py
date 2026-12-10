@@ -44,16 +44,18 @@ def index_copy_kernel_1d(
     src_ptr,
     out_ptr,
     N,
+    index_stride_0,
+    src_stride_0,
     inp_stride_dim,
     inp_shape_dim,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < N
 
-    idx = tl.load(index_ptr + offsets, mask=mask, other=0).to(tl.int64)
-    src_val = tl.load(src_ptr + offsets, mask=mask, other=0)
+    idx = tl.load(index_ptr + offsets * index_stride_0, mask=mask, other=0).to(tl.int64)
+    src_val = tl.load(src_ptr + offsets * src_stride_0, mask=mask, other=0)
 
     out_offset = idx * inp_stride_dim
     store_mask = mask & (idx >= 0) & (idx < inp_shape_dim)
@@ -68,6 +70,7 @@ def index_copy_kernel_2d(
     src_ptr,
     out_ptr,
     N,
+    index_stride_0,
     inp_stride_0,
     inp_stride_1,
     src_stride_0,
@@ -77,8 +80,8 @@ def index_copy_kernel_2d(
     dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < N
 
     src_offset_1 = offsets % src_shape_1
@@ -87,10 +90,14 @@ def index_copy_kernel_2d(
     src_linear = src_offset_0 * src_stride_0 + src_offset_1 * src_stride_1
 
     if dim == 0:
-        idx = tl.load(index_ptr + src_offset_0, mask=mask, other=0).to(tl.int64)
+        idx = tl.load(index_ptr + src_offset_0 * index_stride_0, mask=mask, other=0).to(
+            tl.int64
+        )
         out_linear = idx * inp_stride_0 + src_offset_1 * inp_stride_1
     else:
-        idx = tl.load(index_ptr + src_offset_1, mask=mask, other=0).to(tl.int64)
+        idx = tl.load(index_ptr + src_offset_1 * index_stride_0, mask=mask, other=0).to(
+            tl.int64
+        )
         out_linear = src_offset_0 * inp_stride_0 + idx * inp_stride_1
 
     store_mask = mask & (idx >= 0) & (idx < inp_shape_dim)
@@ -106,6 +113,7 @@ def index_copy_kernel_3d(
     src_ptr,
     out_ptr,
     N,
+    index_stride_0,
     inp_stride_0,
     inp_stride_1,
     inp_stride_2,
@@ -118,8 +126,8 @@ def index_copy_kernel_3d(
     dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < N
 
     src_offset_2 = offsets % src_shape_2
@@ -134,21 +142,27 @@ def index_copy_kernel_3d(
     )
 
     if dim == 0:
-        idx = tl.load(index_ptr + src_offset_0, mask=mask, other=0).to(tl.int64)
+        idx = tl.load(index_ptr + src_offset_0 * index_stride_0, mask=mask, other=0).to(
+            tl.int64
+        )
         out_linear = (
             idx * inp_stride_0
             + src_offset_1 * inp_stride_1
             + src_offset_2 * inp_stride_2
         )
     elif dim == 1:
-        idx = tl.load(index_ptr + src_offset_1, mask=mask, other=0).to(tl.int64)
+        idx = tl.load(index_ptr + src_offset_1 * index_stride_0, mask=mask, other=0).to(
+            tl.int64
+        )
         out_linear = (
             src_offset_0 * inp_stride_0
             + idx * inp_stride_1
             + src_offset_2 * inp_stride_2
         )
     else:
-        idx = tl.load(index_ptr + src_offset_2, mask=mask, other=0).to(tl.int64)
+        idx = tl.load(index_ptr + src_offset_2 * index_stride_0, mask=mask, other=0).to(
+            tl.int64
+        )
         out_linear = (
             src_offset_0 * inp_stride_0
             + src_offset_1 * inp_stride_1
@@ -184,16 +198,27 @@ def _launch(inp, dim, index, src):
     if N == 0:
         return inp
 
+    index_stride_0 = index.stride(0) if index.ndim > 0 else 0
     grid = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
 
     if inp.ndim == 1:
-        index_copy_kernel_1d[grid](index, src, inp, N, inp.stride(0), inp.size(0))
+        index_copy_kernel_1d[grid](
+            index,
+            src,
+            inp,
+            N,
+            index_stride_0,
+            src.stride(0),
+            inp.stride(0),
+            inp.size(0),
+        )
     elif inp.ndim == 2:
         index_copy_kernel_2d[grid](
             index,
             src,
             inp,
             N,
+            index_stride_0,
             inp.stride(0),
             inp.stride(1),
             src.stride(0),
@@ -208,6 +233,7 @@ def _launch(inp, dim, index, src):
             src,
             inp,
             N,
+            index_stride_0,
             inp.stride(0),
             inp.stride(1),
             inp.stride(2),
@@ -313,6 +339,7 @@ def _try_small_index_copy(inp, dim, index, src):
         or inp.numel() > 262144
         or not inp.is_contiguous()
         or not src.is_contiguous()
+        or not index.is_contiguous()
     ):
         return None
 
