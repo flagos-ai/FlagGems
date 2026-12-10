@@ -148,6 +148,252 @@ flag_gems.runtime.torch_device_fn.synchronize()
     assert "invalid sparse compressed indices" in result.stderr, result.stderr[-2000:]
 
 
+def _nested_list(shape, flat):
+    """Build a nested Python list of ``shape`` from a flat row-major list."""
+    if not shape:
+        return flat[0]
+    step = 1
+    for extent in shape[1:]:
+        step *= extent
+    return [
+        _nested_list(shape[1:], flat[i * step : (i + 1) * step])
+        for i in range(shape[0])
+    ]
+
+
+def _make_batched_inputs(
+    batch_shape, index_dtype, device, corrupt_batch=None, corrupt_kind=None
+):
+    """Batched CSR description with identical contents per batch.
+
+    A single late batch can be corrupted so that a validator which truncates or
+    reorders the flattened batch index silently misses it.
+    """
+    cdim, dim, per_segment = 2, 3, 2
+    nnz = cdim * per_segment
+    nb = 1
+    for extent in batch_shape:
+        nb *= extent
+    crow = [0, 2, 4] * nb
+    col = [0, 1, 0, 1] * nb
+    if corrupt_batch is not None:
+        if corrupt_kind == "head":
+            crow[corrupt_batch * (cdim + 1)] = 1
+        elif corrupt_kind == "bounds":
+            col[corrupt_batch * nnz] = dim
+        else:
+            raise AssertionError(corrupt_kind)
+    comp = torch.tensor(
+        _nested_list(batch_shape + (cdim + 1,), crow),
+        dtype=index_dtype,
+        device=device,
+    )
+    plain = torch.tensor(
+        _nested_list(batch_shape + (nnz,), col),
+        dtype=index_dtype,
+        device=device,
+    )
+    values = torch.zeros(batch_shape + (nnz,), dtype=torch.float32, device=device)
+    size = batch_shape + (cdim, dim)
+    return comp, plain, values, size
+
+
+@pytest.mark.validate_sparse_csr_tensor_args
+@pytest.mark.underscore_validate_sparse_csr_tensor_args
+@pytest.mark.parametrize(
+    "batch_shape, corrupt_batch",
+    [((2, 3), 3), ((1,) * 8 + (2,), 1)],
+)
+@pytest.mark.parametrize("corrupt_kind", ["head", "bounds"])
+def test_validate_sparse_csr_tensor_args_batched_invalid_indices(
+    batch_shape, corrupt_batch, corrupt_kind
+):
+    # A description that is invalid only in one late batch must be rejected for
+    # every batch shape, including ranks above eight.
+    child_code = """
+import sys
+import torch
+import flag_gems
+
+def nested(shape, flat):
+    if not shape:
+        return flat[0]
+    step = 1
+    for extent in shape[1:]:
+        step *= extent
+    return [nested(shape[1:], flat[i * step:(i + 1) * step]) for i in range(shape[0])]
+
+batch_shape = tuple(int(x) for x in sys.argv[1].split(","))
+corrupt_batch = int(sys.argv[2])
+corrupt_kind = sys.argv[3]
+cdim, dim, per_segment = 2, 3, 2
+nnz = cdim * per_segment
+nb = 1
+for extent in batch_shape:
+    nb *= extent
+crow = [0, 2, 4] * nb
+col = [0, 1, 0, 1] * nb
+if corrupt_kind == "head":
+    crow[corrupt_batch * (cdim + 1)] = 1
+else:
+    col[corrupt_batch * nnz] = dim
+dev = flag_gems.device
+comp = torch.tensor(nested(batch_shape + (cdim + 1,), crow), dtype=torch.int64, device=dev)
+plain = torch.tensor(nested(batch_shape + (nnz,), col), dtype=torch.int64, device=dev)
+values = torch.zeros(batch_shape + (nnz,), device=dev)
+flag_gems._validate_sparse_csr_tensor_args(
+    comp, plain, values, batch_shape + (cdim, dim)
+)
+flag_gems.runtime.torch_device_fn.synchronize()
+"""
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            (
+                str(Path(__file__).resolve().parents[1] / "src"),
+                child_env.get("PYTHONPATH"),
+            ),
+        )
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child_code,
+            ",".join(str(extent) for extent in batch_shape),
+            str(corrupt_batch),
+            corrupt_kind,
+        ],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0, "invalid batched index content was silently accepted"
+    assert "invalid sparse compressed indices" in result.stderr, result.stderr[-2000:]
+
+
+@pytest.mark.validate_sparse_csr_tensor_args
+@pytest.mark.underscore_validate_sparse_csr_tensor_args
+@pytest.mark.parametrize("columns", [[0, 2], [2, 0]])
+def test_validate_sparse_csr_tensor_args_zero_rows_nonzero_nnz(columns):
+    # With no rows, ATen's compressed-index iterator is empty: head/tail and
+    # ordering invariants do not apply, while plain-index bounds still do.
+    crow = torch.tensor([0], dtype=torch.int64)
+    plain = torch.tensor(columns, dtype=torch.int64)
+    values = torch.zeros(len(columns))
+    assert (
+        torch.ops.aten._validate_sparse_csr_tensor_args.default(
+            crow, plain, values, (0, 3)
+        )
+        is None
+    )
+
+    dev = flag_gems.device
+    dev_crow = torch.tensor([0], dtype=torch.int64, device=dev)
+    dev_plain = torch.tensor(columns, dtype=torch.int64, device=dev)
+    dev_values = torch.zeros(len(columns), device=dev)
+    snapshots = [t.clone() for t in (dev_crow, dev_plain, dev_values)]
+    assert (
+        flag_gems._validate_sparse_csr_tensor_args(
+            dev_crow, dev_plain, dev_values, (0, 3)
+        )
+        is None
+    )
+    flag_gems.runtime.torch_device_fn.synchronize()
+    for tensor, snapshot in zip((dev_crow, dev_plain, dev_values), snapshots):
+        utils.gems_assert_equal(tensor, utils.to_reference(snapshot))
+
+
+@pytest.mark.validate_sparse_csr_tensor_args
+@pytest.mark.underscore_validate_sparse_csr_tensor_args
+def test_validate_sparse_csr_tensor_args_zero_rows_invalid_bounds():
+    crow = torch.tensor([0], dtype=torch.int64)
+    plain = torch.tensor([0, 3], dtype=torch.int64)
+    values = torch.zeros(2)
+    with pytest.raises(RuntimeError):
+        torch.ops.aten._validate_sparse_csr_tensor_args.default(
+            crow, plain, values, (0, 3)
+        )
+    child_code = """
+import torch
+import flag_gems
+dev = flag_gems.device
+crow = torch.tensor([0], dtype=torch.int64, device=dev)
+plain = torch.tensor([0, 3], dtype=torch.int64, device=dev)
+values = torch.zeros(2, device=dev)
+flag_gems._validate_sparse_csr_tensor_args(crow, plain, values, (0, 3))
+flag_gems.runtime.torch_device_fn.synchronize()
+"""
+    child_env = os.environ.copy()
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            (
+                str(Path(__file__).resolve().parents[1] / "src"),
+                child_env.get("PYTHONPATH"),
+            ),
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child_code],
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    assert result.returncode != 0, "out-of-bounds content was silently accepted"
+    assert "invalid sparse compressed indices" in result.stderr, result.stderr[-2000:]
+
+
+@pytest.mark.validate_sparse_csr_tensor_args
+@pytest.mark.underscore_validate_sparse_csr_tensor_args
+def test_validate_sparse_csr_tensor_args_int32_overflow():
+    comp = torch.tensor([0, 1], dtype=torch.int32)
+    plain = torch.tensor([0], dtype=torch.int32)
+    values = torch.zeros(1)
+    with pytest.raises(RuntimeError):
+        torch.ops.aten._validate_sparse_csr_tensor_args.default(
+            comp, plain, values, (1, 2**31)
+        )
+
+    dev = flag_gems.device
+    dev_comp = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    dev_plain = torch.tensor([0], dtype=torch.int32, device=dev)
+    dev_values = torch.zeros(1, device=dev)
+    with pytest.raises(RuntimeError):
+        flag_gems._validate_sparse_csr_tensor_args(
+            dev_comp, dev_plain, dev_values, (1, 2**31)
+        )
+
+
+@pytest.mark.validate_sparse_csr_tensor_args
+@pytest.mark.underscore_validate_sparse_csr_tensor_args
+def test_validate_sparse_csr_tensor_args_meta():
+    comp = torch.empty(2, dtype=torch.int64, device="meta")
+    plain = torch.empty(0, dtype=torch.int64, device="meta")
+    values = torch.empty(0, device="meta")
+    assert (
+        torch.ops.aten._validate_sparse_csr_tensor_args.default(
+            comp, plain, values, (1, 3)
+        )
+        is None
+    )
+    assert (
+        flag_gems._validate_sparse_csr_tensor_args(comp, plain, values, (1, 3)) is None
+    )
+
+    plain_nnz = torch.empty(1, dtype=torch.int64, device="meta")
+    values_nnz = torch.empty(1, device="meta")
+    with pytest.raises(RuntimeError):
+        torch.ops.aten._validate_sparse_csr_tensor_args.default(
+            comp, plain_nnz, values_nnz, (1, 3)
+        )
+    with pytest.raises(RuntimeError):
+        flag_gems._validate_sparse_csr_tensor_args(comp, plain_nnz, values_nnz, (1, 3))
+
+
 @pytest.mark.validate_sparse_csr_tensor_args
 @pytest.mark.underscore_validate_sparse_csr_tensor_args
 def test_validate_sparse_csr_tensor_args_invalid_metadata():
