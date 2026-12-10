@@ -263,7 +263,7 @@ from ._weight_norm_differentiable_backward import (  # noqa: F401
 from ._wrapped_quantized_linear_prepacked import (  # noqa: F401
     _wrapped_quantized_linear_prepacked,
 )
-from .abs import abs, abs_
+from .abs import abs, abs_, abs_backward
 from .absolute import absolute, absolute_
 from .acos import acos, acos_
 from .acosh import acosh, acosh_  # noqa: F401
@@ -1426,6 +1426,7 @@ __all__ = [
     "_wrapped_quantized_linear_prepacked",
     "abs",
     "abs_",
+    "abs_backward",
     "absolute",
     "absolute_",
     "acos",
