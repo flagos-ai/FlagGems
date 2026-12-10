@@ -12322,7 +12322,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - beta: '5.3'
+  - alpha: '5.6'
 - id: leaky_relu_out
   description: A variant of `leaky_relu()`.
   for:
