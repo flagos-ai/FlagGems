@@ -22,7 +22,20 @@ from . import accuracy_utils as utils
 # Orders exercised by the autograd reference.  ``inf`` selects the argmax
 # branch of ``norm_backward``; ``-inf`` the argmin branch; the negative
 # finite orders run through the ``p < 1`` branch like ``0.5``.
-ORDS = [1.0, 2.0, 3.0, 0.5, float("inf"), float("-inf"), -1.0, -2.0]
+_SKIP_FP64_POW_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend" and not utils.fp64_is_supported,
+    reason="This norm order uses FP64 pow in the backward kernel",
+)
+ORDS = [
+    1.0,
+    2.0,
+    3.0,
+    pytest.param(0.5, marks=_SKIP_FP64_POW_ON_ASCEND),
+    float("inf"),
+    float("-inf"),
+    pytest.param(-1.0, marks=_SKIP_FP64_POW_ON_ASCEND),
+    pytest.param(-2.0, marks=_SKIP_FP64_POW_ON_ASCEND),
+]
 SHAPES = [(1024,), (512, 512), (20, 320, 15)]
 
 
