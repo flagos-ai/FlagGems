@@ -64,13 +64,17 @@ def _as_strided_copy_2d_kernel(
     out_stride_1,
     dim_0,
     dim_1,
+    grid_n,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    offsets_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    offsets_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
-    offsets_m = offsets_m.to(tl.int64)[:, None]
-    offsets_n = offsets_n.to(tl.int64)[None, :]
+    pid = tl.program_id(0).to(tl.int64)
+    pid_m = pid // grid_n
+    pid_n = pid % grid_n
+    offsets_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offsets_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offsets_m = offsets_m[:, None]
+    offsets_n = offsets_n[None, :]
     mask = (offsets_m < dim_0) & (offsets_n < dim_1)
     input_offsets = offsets_m * input_stride_0 + offsets_n * input_stride_1
     out_offsets = offsets_m * out_stride_0 + offsets_n * out_stride_1
@@ -213,7 +217,9 @@ def _launch_as_strided_copy(view: torch.Tensor, out: torch.Tensor):
         )
     elif dim == 2:
         dim_0, dim_1 = view.shape
-        grid = (triton.cdiv(dim_0, _BLOCK_M), triton.cdiv(dim_1, _BLOCK_N))
+        grid_m = triton.cdiv(dim_0, _BLOCK_M)
+        grid_n = triton.cdiv(dim_1, _BLOCK_N)
+        grid = (grid_m * grid_n,)
         _as_strided_copy_2d_kernel[grid](
             view,
             out,
@@ -223,6 +229,7 @@ def _launch_as_strided_copy(view: torch.Tensor, out: torch.Tensor):
             out.stride(1),
             dim_0,
             dim_1,
+            grid_n,
             BLOCK_M=_BLOCK_M,
             BLOCK_N=_BLOCK_N,
         )

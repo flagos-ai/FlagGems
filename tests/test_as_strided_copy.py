@@ -226,3 +226,16 @@ def test_accuracy_as_strided_copy_out_float8_byte_path(dtype):
 
     assert res_out.data_ptr() == res_out_buf.data_ptr()
     utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
+
+
+@pytest.mark.as_strided_copy
+def test_accuracy_as_strided_copy_2d_large_dim1():
+    dim_1 = 65535 * 16 + 17
+    inp = torch.arange(dim_1 + 4, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.ops.aten.as_strided_copy(ref_inp, (2, dim_1), (1, 1), 0)
+    res_out = flag_gems.as_strided_copy(inp, (2, dim_1), (1, 1), 0)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
