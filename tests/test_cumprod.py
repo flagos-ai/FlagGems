@@ -248,3 +248,48 @@ def test_cumprod_backward(shape_dim, dtype, with_zero):
     # reference, so allow a slightly wider absolute tolerance.
     atol = 1e-3 if dtype in (torch.float16, torch.bfloat16) else 1e-4
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim], atol=atol)
+
+
+@pytest.mark.cumprod_backward
+@pytest.mark.parametrize("batch_shape", [(), (2, 3), (2, 3, 2)])
+@pytest.mark.parametrize(
+    "values, gradients",
+    [
+        pytest.param([1.0] + [0.5] * 27, [1.0] * 28, id="geometric_decay"),
+        pytest.param([1e8, 2.0, 3.0], [1.0, 0.0, 1e-8], id="large_leading_term"),
+        pytest.param(
+            [1.0, 1.0, 1.0],
+            [-16777216.0, -1.0, 16777216.0],
+            id="signed_cancellation",
+        ),
+    ],
+)
+def test_cumprod_backward_suffix_cancellation(batch_shape, values, gradients, caplog):
+    # Exercise each of the three backward kernels with small, nonzero suffixes.
+    inp = torch.tensor(values, dtype=torch.float32, device=flag_gems.device).repeat(
+        *batch_shape, 1
+    )
+    grad = torch.tensor(gradients, dtype=torch.float32, device=flag_gems.device).repeat(
+        *batch_shape, 1
+    )
+    output = torch.cumprod(inp, dim=-1)
+    ref_out = torch.ops.aten.cumprod_backward(
+        utils.to_reference(grad, True),
+        utils.to_reference(inp, True),
+        -1,
+        utils.to_reference(output, True),
+    )
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.cumprod_backward)
+    ):
+        res_out = flag_gems.cumprod_backward(grad, inp, -1, output)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.cumprod_backward)} CUMPROD_BACKWARD"
+        in caplog.text
+    )
+
+    # An absolute tolerance would hide the incorrect sign of tiny tail gradients.
+    torch.testing.assert_close(
+        utils.to_reference(res_out), ref_out.to(torch.float32), rtol=1e-6, atol=0
+    )
