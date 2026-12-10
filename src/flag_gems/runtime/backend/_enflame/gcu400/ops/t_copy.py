@@ -377,7 +377,7 @@ def t_copy_gather_pow2_kernel(
     mask = offsets < n_elements
     a = offsets >> M_LOG2
     b = offsets - (a << M_LOG2)
-    vals = tl.load(in_ptr + b * in_row_stride + a, mask=mask, other=0)
+    vals = tl.load(in_ptr + b * in_row_stride + a, mask=mask)
     tl.store(out_ptr + offsets, vals, mask=mask)
 
 

@@ -438,6 +438,10 @@ def _pick_config(M, N, K, qGroupSize):
         BLOCK_N = 16
     elif N <= 32:
         BLOCK_N = 32
+        # A single M-block leaves one program for N<=32; halving BLOCK_N splits
+        # the dot across two GCU400 SPs instead of leaving one SP underfilled.
+        if triton.cdiv(M, BLOCK_M) == 1:
+            BLOCK_N = 16
     elif N <= 64:
         BLOCK_N = 64
     elif N <= 128:
@@ -466,7 +470,8 @@ def _pick_config(M, N, K, qGroupSize):
         SPLIT_DOTS = True
         num_warps = 1
         num_stages = 2
-        WIDE_A = True
+        # Wide-A de-interleave only amortizes at large K or large output tiles.
+        WIDE_A = K >= 512 or (M >= 64 and N >= 64)
         GROUP_M = 8 if (BLOCK_K >= 128 and triton.cdiv(M, BLOCK_M) >= 2) else 1
     SINGLE_GROUP = SPLIT_DOTS and qGroupSize >= BLOCK_K
     return (
