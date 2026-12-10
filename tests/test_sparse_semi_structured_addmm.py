@@ -25,8 +25,16 @@ def _is_sm80_to_sm89():
     The C++ kernel of ``aten._sparse_semi_structured_addmm`` only supports GPUs
     with compute capability 8.x. ``major == 8`` is the exact check performed by
     the kernel, so sm_70 / sm_90 / CPU / non-NVIDIA backends all return False.
+    ``vendor_name`` is checked explicitly because some non-NVIDIA backends report
+    ``flag_gems.device == "cuda"`` and a CUDA-like capability, yet do not
+    implement ``torch.sparse.to_sparse_semi_structured`` at all (on kunlunxin
+    the conversion raises ``RuntimeError: [NOT IMPLEMENTED]``).
     """
-    if not torch.cuda.is_available() or flag_gems.device != "cuda":
+    if (
+        flag_gems.vendor_name != "nvidia"
+        or not torch.cuda.is_available()
+        or flag_gems.device != "cuda"
+    ):
         return False
     major, _ = torch.cuda.get_device_capability()
     return major == 8
@@ -50,17 +58,20 @@ def _pytorch_ref(input_tensor, mat1, meta, mat2, alpha=1.0, beta=1.0):
     """Pure-PyTorch 2:4 addmm reference (device-agnostic, primary reference).
 
     Computes ``alpha * (sparse(mat1) @ mat2) + beta * input`` and casts back to
-    the input dtype. The matmul accumulates in high precision (fp64 where the
-    device supports it, else fp32) so the reference is not degraded by TF32,
-    which some GPUs enable for fp32 matmuls. The gems kernel does true-fp32
-    scalar accumulation (TF32 never applies), so it must be validated against a
-    clean reference rather than a TF32-contaminated one.
+    the input dtype.  The operands are first passed through
+    ``utils.to_reference``: under ``--ref cpu`` this moves them to CPU (and
+    upcasts to fp64), so neither the mask nor the matmul of the reference runs
+    on the device under test.  On device it upcasts to fp64 where supported,
+    else fp32, so the matmul is not degraded by TF32. The gems kernel does
+    true-fp32 accumulation (TF32 never applies), so it must be validated
+    against a clean reference rather than a TF32-contaminated one.
     """
-    acc_dtype = torch.float64 if utils.fp64_is_supported else torch.float32
-    mat1_sparse = _apply_2_4_mask(mat1, meta)
-    out = alpha * (
-        mat1_sparse.to(acc_dtype) @ mat2.to(acc_dtype)
-    ) + beta * input_tensor.to(acc_dtype)
+    ref_input = utils.to_reference(input_tensor, True)
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_meta = meta.to(ref_mat1.device)
+    ref_mat2 = utils.to_reference(mat2, True)
+    mat1_sparse = _apply_2_4_mask(ref_mat1, ref_meta)
+    out = alpha * (mat1_sparse @ ref_mat2) + beta * ref_input
     return out.to(mat1.dtype)
 
 
