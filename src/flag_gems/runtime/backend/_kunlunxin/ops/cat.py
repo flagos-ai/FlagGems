@@ -58,6 +58,20 @@ def copy_func(x):
     return x
 
 
+def _copy_single(a: torch.Tensor) -> torch.Tensor:
+    """Return a fresh contiguous-holding copy of ``a`` (torch.cat never aliases).
+
+    Uses the same tuned strided-aware copy as the multi-input paths so that a
+    single (possibly non-contiguous) input is materialized exactly like ATen.
+    """
+    out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    if a.numel():
+        in_view = StridedBuffer(a, a.shape, a.stride())
+        out_view = StridedBuffer(out, a.shape, out.stride())
+        copy_func.instantiate(a.ndim)(in_view, out0=out_view)
+    return out
+
+
 @triton.jit
 def cat_three_contiguous_kernel(
     inp0,
@@ -129,15 +143,15 @@ def cat_out_slab_kernel(
     tl.store(out + r * row_stride + y * S + offs, values, mask=mask)
 
 
-def cat(
+def _cat_forward(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    logger.debug("GEMS_KUNLUNXIN CAT")
+    logger.debug("GEMS_KUNLUNXIN CAT_FORWARD")
 
     if len(A) == 0:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
     if len(A) == 1:
-        return A[0]
+        return _copy_single(A[0])
 
     # remove torch.Size([0]) tensors
     empty_template = A[0]
@@ -146,9 +160,14 @@ def cat(
         if A[i].shape == torch.Size([0]):
             A.pop(i)
     if len(A) == 0:
-        return torch.empty_like(empty_template)
+        # torch.cat returns a fresh tensor, so never alias the empty template.
+        return torch.empty(
+            list(empty_template.shape),
+            dtype=empty_template.dtype,
+            device=empty_template.device,
+        )
     elif len(A) == 1:
-        return A[0]
+        return _copy_single(A[0])
 
     assert dim >= -A[0].ndim and dim < A[0].ndim, f"Invalid dim: {dim}"
     # Convert negative dim to positive
@@ -176,6 +195,10 @@ def cat(
 
     out_shape = list(inp0_shape)
     out_shape[dim] = sum(s[dim] for s in inp_shapes)
+
+    # Nothing to copy (e.g. cat of (0, 4) tensors); skip the launch entirely.
+    if 0 in out_shape:
+        return torch.empty(out_shape, dtype=A[0].dtype, device=A[0].device)
 
     if len(A) == 3 and all(
         a.is_contiguous() and list(a.shape) == inp0_shape for a in A
@@ -470,6 +493,54 @@ def cat_out(
     # Non-contiguous output or non-contiguous sources: build the result first,
     # then write it into `out` with the native strided-copy engine (same choice
     # of engine as the branch above; avoids the gems `copy_` override).
-    result = cat(A, dim)
+    result = _cat_forward(A, dim)
     torch.ops.aten._copy_from(result, out, False)
     return out
+
+
+class CatFunction(torch.autograd.Function):
+    """Autograd wrapper around the tuned kunlunxin copy paths.
+
+    The forward output must carry a grad_fn: callers (e.g. the cat_backward
+    benchmark) run ``torch.autograd.grad`` on it. The backward mirrors ATen's
+    CatBackward: each input gradient is a narrow view of the upstream gradient
+    (no copy for same-dtype inputs), so eager gradients stay zero-cost and
+    higher-order derivatives flow through the views.
+    """
+
+    @staticmethod
+    def forward(ctx, dim, *tensors):
+        output = _cat_forward(tensors, dim)
+        ctx.dim = dim % output.ndim if output.ndim else 0
+        ctx.shapes = [x.shape for x in tensors]
+        ctx.dtypes = [x.dtype for x in tensors]
+        return output
+
+    @staticmethod
+    def backward(ctx, grad):
+        outputs = []
+        start = 0
+        for shape, dtype, needed in zip(
+            ctx.shapes, ctx.dtypes, ctx.needs_input_grad[1:]
+        ):
+            if len(shape) == 1 and shape[0] == 0:
+                result = (
+                    torch.empty(shape, dtype=dtype, device=grad.device)
+                    if needed
+                    else None
+                )
+            else:
+                size = shape[ctx.dim]
+                result = grad.narrow(ctx.dim, start, size) if needed else None
+                start += size
+                if result is not None and result.dtype != dtype:
+                    result = result.to(dtype)
+            outputs.append(result)
+        return (None, *outputs)
+
+
+def cat(A, dim=0):
+    tensors = tuple(A)
+    if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
+        return CatFunction.apply(dim, *tensors)
+    return _cat_forward(tensors, dim)
