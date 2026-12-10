@@ -135,7 +135,7 @@ def run(A, tau):
     k = tau.shape[-1]
 
     out32 = torch.empty(A.shape, dtype=torch.float32, device=A.device)
-    if A.numel() == 0 or n == 0 or m == 0 or k == 0:
+    if A.numel() == 0 or n == 0 or m == 0:
         return out32 if A.dtype == torch.float32 else out32.to(A.dtype)
 
     # GCU kernels have no 64-bit data-type support; the fp64 contract is served
