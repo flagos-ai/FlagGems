@@ -75,9 +75,14 @@ def amin_backward_kernel(
         input_offset = input_base + _logical_offset(
             reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
         )
+        # Gate the tie/NaN counters on the load mask. A masked load still
+        # leaves the tail lane contents unspecified on some backends; an
+        # unspecified value that equals the minimum inflates the count, and a
+        # NaN one zeroes it. Prefer an explicit mask over `other=` (which is
+        # mis-lowered by the Kunlunxin backend).
         value = tl.load(inp + input_offset, mask=mask)
-        count += tl.sum((value == minimum).to(tl.int32), axis=0)
-        nan_count += tl.sum((value != value).to(tl.int32), axis=0)
+        count += tl.sum(((value == minimum) & mask).to(tl.int32), axis=0)
+        nan_count += tl.sum(((value != value) & mask).to(tl.int32), axis=0)
 
     grad = tl.load(grad_output + grad_offset, mask=row_mask).to(tl.float32)
     count = tl.where(nan_count > 0, 0, count)
@@ -92,6 +97,8 @@ def amin_backward_kernel(
             reduced, REDUCE_SHAPES, REDUCE_OUTPUT_STRIDES
         )
         value = tl.load(inp + input_offset, mask=mask)
+        # The store mask discards tail lanes, so the select may stay ungated:
+        # a mask-folded condition in tl.where mis-selects lanes on Kunlunxin.
         result = tl.where(value == minimum, scaled_grad, 0.0)
         # A NaN minimum compares unequal to every input value. PyTorch's
         # scale_grad_by_count consequently returns NaN for the whole group.
@@ -142,7 +149,10 @@ def amin_backward(grad_output, inp, output, dim=None, keepdim=False):
     grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     # A 512-element tile keeps register pressure modest while amortizing the
     # two passes (tie count and gradient write) over each reduction group.
-    block_n = min(512, triton.next_power_of_2(N))
+    # Never emit a single-lane tile: folding the load mask into the tie count
+    # is mis-lowered for BLOCK_N == 1 on Kunlunxin and yields count 0 -> NaN,
+    # while a 2-lane tile with a masked tail lane is handled correctly.
+    block_n = min(512, max(2, triton.next_power_of_2(N)))
     with torch_device_fn.device(inp.device):
         amin_backward_kernel[(M,)](
             grad_output,

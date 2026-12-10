@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.amin import amin_backward as _generic_amin_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -922,8 +923,410 @@ def _amin_flat(inp, out, device):
                 )
 
 
+# ---------------------------------------------------------------------------
+# amin backward fast paths.
+#
+# The shared amin_backward kernel addresses every lane through
+# _logical_offset(), which lowers to per-lane div/mod and turns the row loads
+# into gathers; on this backend that costs an order of magnitude over the
+# native autograd backward.  These kernels keep the same tie-aware, NaN-aware
+# semantics but use affine addressing and 2-D tiles for the two shapes that
+# matter: a trailing reduction (inner == 1, rows of M consecutive values) and
+# a middle reduction with a small contiguous inner extent (inner <= 64).
+# Everything else falls back to the shared kernel.
+_AB_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
+_AB_MAX_INNER = 64
+# Tile candidates mirror the tuned forward row-reduce (amin_rows_kernel): the
+# XPU core tiling is very sensitive to BLOCK_M/BLOCK_N, and the same tile that
+# wins the forward wins the two-pass backward.
+_AB_FAST_BN = (512, 1024, 256, 128, 64, 16, 32)
+# BLOCK_M=32 wins the two-pass backward: it halves the int32 predicate tile
+# (the forward's 64/128-row tiles overflow local memory / occupancy once the
+# extra accumulator is present) and doubles the program count.
+_AB_FAST_BM = (32, 64, 16, 8, 4, 2, 1, 128)
+
+
+@libentry()
+@triton.jit
+def amin_backward_rows_kernel(
+    inp,
+    out,
+    grad_out,
+    grad_in,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Tie-aware grad for contiguous rows [M, N] (unmasked, N % BLOCK_N == 0).
+
+    The tie/NaN predicates accumulate into [BLOCK_M, BLOCK_N] tiles and are
+    reduced once after the loop, mirroring the validated forward row kernel.
+    A group containing NaN gets count 0 and the whole group becomes NaN --
+    PyTorch's scale_grad_by_count behaviour.
+    """
+    pid = ext.program_id(0)
+    # BLOCK_M is chosen as a divisor of M, so no row masking is needed; a
+    # broadcast store mask is pathologically slow on this backend.
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    base = rows * N
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    minimum = tl.load(out + rows).to(tl.float32)
+
+    # Pack the tie count in the low 16 bits and the NaN count in the high 16
+    # bits: two separate int32 accumulators overflow local memory here, while
+    # a tile position accumulates at most ceil(N/BLOCK_N) (<= 65535) per term.
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+    for off in range(0, N, BLOCK_N):
+        value = tl.load(inp + base + off + cols).to(tl.float32)
+        acc += (value == minimum).to(tl.int32) + ((value != value).to(tl.int32) << 16)
+    count = tl.sum(acc & 0xFFFF, axis=1)
+    nan_count = tl.sum(acc >> 16, axis=1)
+    # The vendor forward min may drop NaN (fmin semantics), so the group's
+    # NaN-ness has to be re-checked here rather than read from `out`.
+    count = tl.where(nan_count > 0, 0, count)
+
+    grad = tl.load(grad_out + rows).to(tl.float32)
+    scaled_grad = grad / count[:, None]
+    for off in range(0, N, BLOCK_N):
+        value = tl.load(inp + base + off + cols).to(tl.float32)
+        result = tl.where(value == minimum, scaled_grad, 0.0)
+        result = tl.where(count[:, None] == 0, float("nan"), result)
+        tl.store(grad_in + base + off + cols, result)
+
+
+@libentry()
+@triton.jit
+def amin_backward_row_masked_kernel(
+    inp,
+    out,
+    grad_out,
+    grad_in,
+    N,
+    BLOCK: tl.constexpr,
+):
+    """One row per program, 1-D masked loads (safe for any N/alignment)."""
+    row = ext.program_id(0)
+    base = row * N
+    minimum = tl.load(out + row).to(tl.float32)
+    offs = tl.arange(0, BLOCK)
+
+    eq_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    nan_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for start in range(0, N, BLOCK):
+        cols = start + offs
+        mask = cols < N
+        value = tl.load(inp + base + cols, mask=mask, other=float("inf")).to(tl.float32)
+        eq_acc += ((value == minimum) & mask).to(tl.int32)
+        nan_acc += ((value != value) & mask).to(tl.int32)
+    count = tl.sum(eq_acc, axis=0)
+    count = tl.where(tl.sum(nan_acc, axis=0) > 0, 0, count)
+
+    grad = tl.load(grad_out + row).to(tl.float32)
+    scaled_grad = grad / count
+    for start in range(0, N, BLOCK):
+        cols = start + offs
+        mask = cols < N
+        value = tl.load(inp + base + cols, mask=mask, other=float("inf")).to(tl.float32)
+        result = tl.where(value == minimum, scaled_grad, 0.0)
+        result = tl.where(count == 0, float("nan"), result)
+        tl.store(grad_in + base + cols, result, mask=mask)
+
+
+@libentry()
+@triton.jit
+def amin_backward_count_rows_kernel(
+    src,
+    out,
+    grad_out,
+    scale,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Per-row tie/NaN count on a contiguous [rows, N] source (unmasked).
+
+    Folds the upstream gradient in and stores the final per-row scale
+    (grad / count, NaN when the group contains NaN or has no minimum), so the
+    elementwise write pass needs no division and no counts.
+    """
+    pid = ext.program_id(0)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    base = rows * N
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    minimum = tl.load(out + rows).to(tl.float32)
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+    for off in range(0, N, BLOCK_N):
+        value = tl.load(src + base + off + cols).to(tl.float32)
+        acc += (value == minimum).to(tl.int32) + ((value != value).to(tl.int32) << 16)
+    count = tl.sum(acc & 0xFFFF, axis=1)
+    nan_count = tl.sum(acc >> 16, axis=1)
+    grad = tl.load(grad_out + rows).to(tl.float32)
+    sc = grad / count[:, None]
+    sc = tl.where(nan_count[:, None] > 0, float("nan"), sc)
+    sc = tl.where(count[:, None] == 0, float("nan"), sc)
+    tl.store(scale + rows, sc)
+
+
+@libentry()
+@triton.jit
+def amin_backward_count_row_masked_kernel(
+    src,
+    out,
+    grad_out,
+    scale,
+    N,
+    BLOCK: tl.constexpr,
+):
+    """Per-row tie/NaN count with 1-D masked loads (any N/alignment)."""
+    row = ext.program_id(0)
+    base = row * N
+    minimum = tl.load(out + row).to(tl.float32)
+    offs = tl.arange(0, BLOCK)
+    eq_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    nan_acc = tl.zeros([BLOCK], dtype=tl.int32)
+    for start in range(0, N, BLOCK):
+        cols = start + offs
+        mask = cols < N
+        value = tl.load(src + base + cols, mask=mask, other=float("inf")).to(tl.float32)
+        eq_acc += ((value == minimum) & mask).to(tl.int32)
+        nan_acc += ((value != value) & mask).to(tl.int32)
+    count = tl.sum(eq_acc, axis=0)
+    nan_count = tl.sum(nan_acc, axis=0)
+    grad = tl.load(grad_out + row).to(tl.float32)
+    sc = grad / count
+    sc = tl.where(nan_count > 0, float("nan"), sc)
+    sc = tl.where(count == 0, float("nan"), sc)
+    tl.store(scale + row, sc)
+
+
+@libentry()
+@triton.jit
+def amin_backward_mid_write_kernel(
+    inp,
+    out,
+    scale,
+    grad_in,
+    NUMEL,
+    GROUP: tl.constexpr,
+    INNER: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Flat elementwise write in the native [outer][mid][inner] layout.
+
+    A [BLOCK_MID, INNER] tile walks a strided 2-D region and is ~20x slower on
+    this backend; consecutive flat lanes stay coalesced.  The per-group scale
+    is precomputed, so this pass is load/compare/store only.
+    """
+    pid = ext.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < NUMEL
+    outer = idx // GROUP
+    inner = (idx - outer * GROUP) % INNER
+    slot = outer * INNER + inner
+    value = tl.load(inp + idx, mask=mask, other=float("inf")).to(tl.float32)
+    minimum = tl.load(out + slot, mask=mask, other=float("inf")).to(tl.float32)
+    sc = tl.load(scale + slot, mask=mask, other=0.0)
+    result = tl.where(value == minimum, sc, 0.0)
+    # scale is NaN for a NaN (or empty) group; PyTorch propagates it to the
+    # whole group, not just the minimum positions.
+    result = tl.where(sc != sc, sc, result)
+    tl.store(grad_in + idx, result, mask=mask)
+
+
+def _amin_backward_row_launch(inp, out, grad_out, grad_in, M, N):
+    """Rows [M, N]; returns False when no safe row layout applies."""
+    if M < 1 or N < 1:
+        return False
+    # Unmasked tile: row pitch 16B-aligned and N split by the tuned BLOCK_N.
+    # Anything else uses the per-row 1-D masked kernel (safe for odd N and
+    # unaligned pitches; 2-D masked tiles are known to miscompute on XPU).
+    if (N * inp.element_size()) % 16 == 0:
+        block_n = next((b for b in _AB_FAST_BN if N % b == 0), None)
+        block_m = next((m for m in _AB_FAST_BM if M % m == 0), None)
+        if block_n is not None and block_m is not None:
+            grid = (triton.cdiv(M, block_m),)
+            amin_backward_rows_kernel[grid](
+                inp,
+                out,
+                grad_out,
+                grad_in,
+                M,
+                N=N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=4,
+                buffer_size_limit=2048,
+            )
+            return True
+    # A 512-lane masked tile beats the exact next_power_of_2 (probed for
+    # 129-wide rows: 35us vs 42us fp32, 35us vs 50us fp16).
+    block = min(1024, triton.next_power_of_2(max(N, 512)))
+    amin_backward_row_masked_kernel[(M,)](
+        inp,
+        out,
+        grad_out,
+        grad_in,
+        N,
+        BLOCK=block,
+        num_warps=4,
+        buffer_size_limit=2048,
+    )
+    return True
+
+
+def _amin_backward_mid_launch(inp, out, grad_out, grad_in, outer, mid, inner, axis):
+    """[outer][mid][inner] gradient: counts on a transposed copy, then a
+    coalesced write in the native layout.
+
+    A per-column (axis-0) 2-D reduction is not legal on this backend and a
+    per-mid-index 1-D loop was ~1.2 ms for [64, 512, 64].  Copying to
+    [outer][inner][mid] turns the count into a row reduce over the tuned tile
+    (the copy itself is cheap), and the write stays coalesced on the native
+    layout.
+    """
+    if not (1 < inner <= _AB_MAX_INNER and (inner & (inner - 1)) == 0):
+        return False
+    if mid < 1 or (inner * inp.element_size()) % 16 != 0:
+        return False
+
+    order = tuple(i for i in range(inp.ndim) if i != axis) + (axis,)
+    view = inp.permute(order)
+    src = torch.empty(list(view.shape), dtype=inp.dtype, device=inp.device)
+    if not tle_copy(view, src):
+        torch.ops.aten._copy_from(view, src, False)
+    rows = outer * inner
+    src = src.reshape(rows, mid)
+    scale = torch.empty((rows,), dtype=torch.float32, device=inp.device)
+
+    block_n = next((b for b in _AB_FAST_BN if mid % b == 0), None)
+    block_m = next((m for m in _AB_FAST_BM if rows % m == 0), None)
+    if block_n is not None and block_m is not None:
+        amin_backward_count_rows_kernel[(triton.cdiv(rows, block_m),)](
+            src,
+            out,
+            grad_out,
+            scale,
+            N=mid,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=4,
+            buffer_size_limit=2048,
+        )
+    else:
+        block = min(1024, triton.next_power_of_2(max(mid, 512)))
+        amin_backward_count_row_masked_kernel[(rows,)](
+            src,
+            out,
+            grad_out,
+            scale,
+            mid,
+            BLOCK=block,
+            num_warps=4,
+            buffer_size_limit=2048,
+        )
+
+    numel = outer * mid * inner
+    block = 2048
+    amin_backward_mid_write_kernel[(triton.cdiv(numel, block),)](
+        inp,
+        out,
+        scale,
+        grad_in,
+        numel,
+        GROUP=mid * inner,
+        INNER=inner,
+        BLOCK=block,
+        num_warps=4,
+        buffer_size_limit=2048,
+    )
+    return True
+
+
+def amin_backward(grad_output, inp, output, dim=None, keepdim=False):
+    logger.debug("GEMS_KUNLUNXIN AMIN_BACKWARD")
+    if dim is None or (not isinstance(dim, int) and len(dim) == 0):
+        dims = tuple(range(inp.ndim))
+    elif isinstance(dim, int):
+        dims = (dim % inp.ndim,)
+    else:
+        dims = tuple(axis % inp.ndim for axis in dim)
+
+    if (
+        len(dims) == 1
+        and inp.ndim > 0
+        and inp.dtype in _AB_DTYPES
+        and inp.is_contiguous()
+        and output.is_contiguous()
+        and grad_output.is_contiguous()
+    ):
+        axis = dims[0]
+        shape = inp.shape
+        outer = 1
+        for i in range(axis):
+            outer *= shape[i]
+        mid = shape[axis]
+        inner = 1
+        for i in range(axis + 1, inp.ndim):
+            inner *= shape[i]
+        groups = outer * inner
+        if groups > 0 and output.numel() == groups and grad_output.numel() == groups:
+            grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+            with torch_device_fn.device(inp.device):
+                if inner == 1:
+                    if _amin_backward_row_launch(
+                        inp, output, grad_output, grad_input, outer, mid
+                    ):
+                        return grad_input
+                elif _amin_backward_mid_launch(
+                    inp,
+                    output,
+                    grad_output,
+                    grad_input,
+                    outer,
+                    mid,
+                    inner,
+                    axis,
+                ):
+                    return grad_input
+
+    return _generic_amin_backward(grad_output, inp, output, dim=dim, keepdim=keepdim)
+
+
+class AminFunction(torch.autograd.Function):
+    """Autograd wrapper for the Kunlunxin amin reduction.
+
+    The backend overrides ``aten::amin`` with ``amin`` below; without this
+    wrapper the dispatched call returns a plain tensor and the autograd graph
+    is broken (``torch.autograd.grad`` then fails).  Forward reuses this
+    backend's tuned reduction kernels and backward uses the shared tie-aware
+    amin gradient kernel.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        # grad is disabled inside Function.forward, so this takes the plain
+        # kernel path instead of recursing back into Autograd.
+        output = amin(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(inp, output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        inp, output = ctx.saved_tensors
+        return (
+            amin_backward(grad_output, inp, output, ctx.dim, ctx.keepdim),
+            None,
+            None,
+        )
+
+
 def amin(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN AMIN")
+    if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
+        return AminFunction.apply(inp, dim, keepdim)
     if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
         dtype = inp.dtype
         if not keepdim:
