@@ -25,6 +25,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # ``flag_gems.ops.reshape_as`` resolves to the exported function (ops/__init__
 # rebinds the name), so reach the module itself to unit-test its plan helper.
 reshape_as_module = importlib.import_module("flag_gems.ops.reshape_as")
@@ -282,7 +284,13 @@ def test_reshape_as_complex_copy(shape, layout, target, dtype):
         shape, dtype=dtype, device=flag_gems.device, low=-1, high=1
     )
     inp = _apply_layout(base, layout)
-    ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        # Kunlunxin eager does not honor the lazy neg bit (is_neg is set but the
+        # value reads un-negated), so rebuild the same layout on CPU where the
+        # conj/neg bits are honored.
+        ref_inp = _apply_layout(base.cpu(), layout)
+    else:
+        ref_inp = utils.to_reference(inp)
     other = torch.empty(target, dtype=dtype, device=flag_gems.device)
 
     ref_out = ref_inp.reshape_as(torch.empty(target, dtype=dtype))
@@ -329,7 +337,12 @@ def test_reshape_as_dispatch(tmp_path):
         flag_gems.current_work_registrar = previous_registrar
         flag_gems.teardown_flaggems_logging()
 
-    assert log_path.read_text().count("GEMS RESHAPE_AS") >= 3
+    assert (
+        log_path.read_text().count(
+            "GEMS_KUNLUNXIN RESHAPE_AS" if IS_KUNLUNXIN else "GEMS RESHAPE_AS"
+        )
+        >= 3
+    )
 
     ref_view = utils.to_reference(view_inp)
     ref_copy_inp = utils.to_reference(copy_inp)
