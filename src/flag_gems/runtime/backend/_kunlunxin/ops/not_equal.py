@@ -30,11 +30,16 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def not_equal_func(x, y):
+    if x.dtype.is_int() and y.dtype.is_int():
+        return x != y
     return x.to(tl.float32) != y.to(tl.float32)
 
 
 def not_equal(A, B):
     logger.debug("GEMS_KUNLUNXIN NOT_EQUAL")
+    if not A.dtype.is_floating_point and not B.dtype.is_floating_point:
+        # Integer comparisons must not enter the FP16 compare-fusion path.
+        return not_equal_func(A, B)
     numel = A.numel()
     if (
         A.dtype in (torch.float16, torch.float32, torch.bfloat16)
