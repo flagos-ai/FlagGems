@@ -212,6 +212,11 @@ def _dequant_b_fp8_per_nk_block(B_fp8, B_scale, block_n=128, block_k=128):
 )
 @pytest.mark.parametrize("batch, M, N, K", FP8_W8A8_BLOCK_SCALE_BMM_SHAPES)
 def test_bmm_w8a8_fp8(batch, M, N, K):
+    if flag_gems.vendor_name == "enflame" and cfg.TO_CPU:
+        pytest.skip(
+            "enflame GCU with --ref cpu: the reference leg stays on device "
+            "while gems_assert_close moves only the result to CPU"
+        )
     torch.manual_seed(0)
     A = torch.randn((batch, M, K), dtype=torch.bfloat16, device=flag_gems.device)
     B = torch.randn((batch, K, N), dtype=torch.bfloat16, device=flag_gems.device)
