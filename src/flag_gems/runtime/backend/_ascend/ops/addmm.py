@@ -12,34 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import contextlib
 import logging
-import os
 
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as extension
 
+from flag_gems.ops.mul import mul
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import broadcastable_to, libentry, libtuner
 
+from .bmm import (
+    _launch_narrow_gemv,
+    _launch_narrow_pack,
+    _launch_nt_gemm,
+    _launch_tiled_gemm,
+    _select_rectangular_tile,
+    _use_narrow_gemv,
+    _use_narrow_pack,
+    _use_nt_gemm,
+)
+from .mm import _mm_pack_wide_panels_kernel
+
 logger = logging.getLogger(__name__)
-
-
-# The 910B compiler reads the environment; keep compilation and launch aligned.
-@contextlib.contextmanager
-def _blockified():
-    previous = os.environ.get("TRITON_ALL_BLOCKS_PARALLEL")
-    os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = "1"
-    try:
-        yield
-    finally:
-        if previous is None:
-            os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
-        else:
-            os.environ["TRITON_ALL_BLOCKS_PARALLEL"] = previous
+_MAX_ADDMM_PROGRAMS = 32768
+_WIDE_ADDMM_PACK_BYTES = 64 * 1024 * 1024
 
 
 # Keep addmm's validated fallback independent of the shared mm tuning space.
@@ -117,8 +116,13 @@ def _prune_addmm_configs(configs, named_args, **kwargs):
         "stride_ak",
         "stride_bk",
         "stride_bn",
+        "stride_im",
+        "stride_in",
         "stride_cm",
         "stride_cn",
+        "BIAS_IS_VECTOR",
+        "BIAS_IS_SCALAR",
+        "BETA_IS_ZERO",
         "DOT_PAD_ONLY_K",
     ],
     prune_configs_by={"early_config_prune": _prune_addmm_configs},
@@ -154,106 +158,113 @@ def addmm_kernel(
     DIVISIBLE_N: tl.constexpr,
     BIAS_IS_VECTOR: tl.constexpr,
     BIAS_IS_SCALAR: tl.constexpr,
+    BETA_IS_ZERO: tl.constexpr,
     DOT_PAD_ONLY_K: tl.constexpr = False,
 ):
-    pid = tl.program_id(0)
-    pid_z = tl.program_id(1)
     grid_m = tl.cdiv(M, BLOCK_M)
     grid_n = tl.cdiv(N, BLOCK_N)
-    # Visit neighboring M tiles before advancing N to improve B-tile reuse.
-    width = GROUP_M * grid_n
-    group_id = pid // width
-    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
-    pid_m = group_id * GROUP_M + (pid % group_size)
-    pid_n = (pid % width) // group_size
+    total_tiles = grid_m * grid_n
+    pid_z = tl.program_id(1)
 
-    ram = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    rbn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
-    if DIVISIBLE_M:
-        ram = tl.max_contiguous(tl.multiple_of(ram, BLOCK_M), BLOCK_M)
-    if DIVISIBLE_N:
-        rbn = tl.max_contiguous(tl.multiple_of(rbn, BLOCK_N), BLOCK_N)
-    if EVEN_K:
-        rk = tl.max_contiguous(tl.multiple_of(rk, BLOCK_K), BLOCK_K)
-    A += ram[:, None] * stride_am + rk[None, :] * stride_ak
-    B += rk[:, None] * stride_bk + rbn[None, :] * stride_bn
-    if not DIVISIBLE_M:
-        mask_m = ram < M
-    if not DIVISIBLE_N:
-        mask_n = rbn < N
+    for pid in range(tl.program_id(0), total_tiles, tl.num_programs(0)):
+        # Visit neighboring M tiles before advancing N to improve B-tile reuse.
+        width = GROUP_M * grid_n
+        group_id = pid // width
+        group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+        pid_m = group_id * GROUP_M + (pid % group_size)
+        pid_n = (pid % width) // group_size
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
-    for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
-        if EVEN_K:
-            if DIVISIBLE_M:
-                a = tl.load(A)
-            else:
-                a = tl.load(A, mask=mask_m[:, None], other=0.0)
-            if DIVISIBLE_N:
-                b = tl.load(B)
-            else:
-                b = tl.load(B, mask=mask_n[None, :], other=0.0)
-        else:
-            k_remaining = K - k * (BLOCK_K * SPLIT_K)
-            mask_k = rk < k_remaining
-            a = tl.load(
-                A,
-                mask=(
-                    mask_k[None, :]
-                    if DIVISIBLE_M
-                    else mask_m[:, None] & mask_k[None, :]
-                ),
-                other=0.0,
-            )
-            b = tl.load(
-                B,
-                mask=(
-                    mask_k[:, None]
-                    if DIVISIBLE_N
-                    else mask_k[:, None] & mask_n[None, :]
-                ),
-                other=0.0,
-            )
-        if DOT_PAD_ONLY_K:
-            extension.compile_hint(a, "dot_pad_only_k")
-            extension.compile_hint(b, "dot_pad_only_k")
-        acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-        A += BLOCK_K * SPLIT_K * stride_ak
-        B += BLOCK_K * SPLIT_K * stride_bk
-
-    C += ram[:, None] * stride_cm + rbn[None, :] * stride_cn
-    if DIVISIBLE_M and DIVISIBLE_N:
-        mask = None
-    elif DIVISIBLE_M:
-        mask = mask_n[None, :]
-    elif DIVISIBLE_N:
-        mask = mask_m[:, None]
-    else:
-        mask = mask_m[:, None] & mask_n[None, :]
-    if BIAS_IS_VECTOR:
-        # Load a 1-D bias once per output-column tile.
+        ram = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rbn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
+        if DIVISIBLE_M:
+            ram = tl.max_contiguous(tl.multiple_of(ram, BLOCK_M), BLOCK_M)
         if DIVISIBLE_N:
-            bias_tile = tl.load(bias + stride_in * rbn)[None, :]
-        else:
-            bias_tile = tl.load(
-                bias + stride_in * rbn,
-                mask=mask_n,
-                other=0.0,
-            )[None, :]
-    elif BIAS_IS_SCALAR:
-        bias_tile = tl.load(bias)
-    else:
-        bias += stride_im * ram[:, None] + stride_in * rbn[None, :]
+            rbn = tl.max_contiguous(tl.multiple_of(rbn, BLOCK_N), BLOCK_N)
+        if EVEN_K:
+            rk = tl.max_contiguous(tl.multiple_of(rk, BLOCK_K), BLOCK_K)
+        A_ptr = A + ram[:, None] * stride_am + rk[None, :] * stride_ak
+        B_ptr = B + rk[:, None] * stride_bk + rbn[None, :] * stride_bn
+        if not DIVISIBLE_M:
+            mask_m = ram < M
+        if not DIVISIBLE_N:
+            mask_n = rbn < N
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
+        for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+            if EVEN_K:
+                if DIVISIBLE_M:
+                    a = tl.load(A_ptr)
+                else:
+                    a = tl.load(A_ptr, mask=mask_m[:, None], other=0.0)
+                if DIVISIBLE_N:
+                    b = tl.load(B_ptr)
+                else:
+                    b = tl.load(B_ptr, mask=mask_n[None, :], other=0.0)
+            else:
+                k_remaining = K - k * (BLOCK_K * SPLIT_K)
+                mask_k = rk < k_remaining
+                a = tl.load(
+                    A_ptr,
+                    mask=(
+                        mask_k[None, :]
+                        if DIVISIBLE_M
+                        else mask_m[:, None] & mask_k[None, :]
+                    ),
+                    other=0.0,
+                )
+                b = tl.load(
+                    B_ptr,
+                    mask=(
+                        mask_k[:, None]
+                        if DIVISIBLE_N
+                        else mask_k[:, None] & mask_n[None, :]
+                    ),
+                    other=0.0,
+                )
+            if DOT_PAD_ONLY_K:
+                extension.compile_hint(a, "dot_pad_only_k")
+                extension.compile_hint(b, "dot_pad_only_k")
+            acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
+            A_ptr += BLOCK_K * SPLIT_K * stride_ak
+            B_ptr += BLOCK_K * SPLIT_K * stride_bk
+
+        C_ptr = C + ram[:, None] * stride_cm + rbn[None, :] * stride_cn
         if DIVISIBLE_M and DIVISIBLE_N:
-            bias_tile = tl.load(bias)
+            mask = None
+        elif DIVISIBLE_M:
+            mask = mask_n[None, :]
+        elif DIVISIBLE_N:
+            mask = mask_m[:, None]
         else:
-            bias_tile = tl.load(bias, mask=mask, other=0.0)
-    acc = acc * alpha + bias_tile.to(acc.dtype) * beta
-    if DIVISIBLE_M and DIVISIBLE_N:
-        tl.store(C, acc.to(C.dtype.element_ty))
-    else:
-        tl.store(C, acc.to(C.dtype.element_ty), mask=mask)
+            mask = mask_m[:, None] & mask_n[None, :]
+        acc = acc * alpha
+        # A runtime branch here makes the large tiles exceed Ascend's UB.
+        # Specialize only the zero case so NaN/Inf bias is never loaded then.
+        if not BETA_IS_ZERO:
+            if BIAS_IS_VECTOR:
+                # Load a 1-D bias once per output-column tile.
+                if DIVISIBLE_N:
+                    bias_tile = tl.load(bias + stride_in * rbn)[None, :]
+                else:
+                    bias_tile = tl.load(
+                        bias + stride_in * rbn,
+                        mask=mask_n,
+                        other=0.0,
+                    )[None, :]
+            elif BIAS_IS_SCALAR:
+                bias_tile = tl.load(bias)
+            else:
+                bias_ptr = bias + stride_im * ram[:, None] + stride_in * rbn[None, :]
+                if DIVISIBLE_M and DIVISIBLE_N:
+                    bias_tile = tl.load(bias_ptr)
+                else:
+                    bias_tile = tl.load(bias_ptr, mask=mask, other=0.0)
+            acc += bias_tile.to(acc.dtype) * beta
+        if DIVISIBLE_M and DIVISIBLE_N:
+            tl.store(C_ptr, acc.to(C.dtype.element_ty))
+        else:
+            tl.store(C_ptr, acc.to(C.dtype.element_ty), mask=mask)
 
 
 @libentry()
@@ -285,28 +296,221 @@ def _addmm_small_mm(A, B, P, N: tl.constexpr, BM: tl.constexpr):
 @libentry()
 @triton.jit
 def _addmm_small_add(P, Bias, C, N: tl.constexpr):
-    idx = tl.program_id(0) * 8192 + tl.arange(0, 8192)
-    value = tl.load(P + idx, idx < N * N, other=0)
-    bias = tl.load(Bias + idx, idx < N * N, other=0).to(tl.float32)
-    tl.store(C + idx, value + bias, idx < N * N)
+    total_elements = N * N
+    total_blocks = tl.cdiv(total_elements, 8192)
+    for block_id in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        idx = block_id * 8192 + tl.arange(0, 8192)
+        value = tl.load(P + idx, idx < total_elements, other=0)
+        bias = tl.load(Bias + idx, idx < total_elements, other=0).to(tl.float32)
+        tl.store(C + idx, value + bias, idx < total_elements)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["alpha", "beta"])
-def _addmm_small_finish(P, Bias, C, alpha, beta, N: tl.constexpr, UNIT: tl.constexpr):
-    idx = tl.program_id(0) * 8192 + tl.arange(0, 8192)
-    value = tl.load(P + idx, idx < N * N, other=0)
-    bias = tl.load(Bias + idx, idx < N * N, other=0).to(tl.float32)
-    if UNIT:
-        result = value + bias
-    else:
-        result = value * alpha + bias * beta
-    tl.store(C + idx, result, idx < N * N)
+def _addmm_small_finish(
+    P,
+    Bias,
+    C,
+    alpha,
+    beta,
+    N: tl.constexpr,
+    UNIT: tl.constexpr,
+    BETA_IS_ZERO: tl.constexpr,
+):
+    total_elements = N * N
+    total_blocks = tl.cdiv(total_elements, 8192)
+    for block_id in range(tl.program_id(0), total_blocks, tl.num_programs(0)):
+        idx = block_id * 8192 + tl.arange(0, 8192)
+        value = tl.load(P + idx, idx < total_elements, other=0)
+        result = value * alpha
+        if not BETA_IS_ZERO:
+            bias = tl.load(Bias + idx, idx < total_elements, other=0).to(tl.float32)
+            if UNIT:
+                result = value + bias
+            else:
+                result += bias * beta
+        tl.store(C + idx, result, idx < total_elements)
+
+
+@triton.jit
+def _addmm_scalar_dot(A, B, Bias, Out, K: tl.constexpr, BLOCK_K: tl.constexpr):
+    k = tl.arange(0, BLOCK_K)
+    a = tl.load(A + k, k < K, 0).to(tl.float32)
+    b = tl.load(B + k, k < K, 0).to(tl.float32)
+    result = tl.sum(a * b, axis=0) + tl.load(Bias).to(tl.float32)
+    tl.store(Out, result)
+
+
+@triton.jit
+def _addmm_row_vector(A, B, Bias, Out, N: tl.constexpr, K: tl.constexpr):
+    k = tl.arange(0, K)
+    n = tl.program_id(0) * 64 + tl.arange(0, 64)
+    a = tl.load(A + k).to(tl.float32)
+    b = tl.load(B + k[:, None] * N + n[None, :]).to(tl.float32)
+    value = tl.sum(a[:, None] * b, axis=0) + tl.load(Bias + n).to(tl.float32)
+    tl.store(Out + n, value)
+
+
+@triton.jit
+def _addmm_wide_panel_kernel(
+    A,
+    Packed,
+    Bias,
+    Out,
+    panel_start,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    PANEL_COUNT: tl.constexpr,
+):
+    tile = tl.program_id(0)
+    panel = tile % PANEL_COUNT
+    m = (tile // PANEL_COUNT) * BM + tl.arange(0, BM)
+    n = tl.arange(0, BN)
+    k0 = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    for step in range(K // BK):
+        k = step * BK + k0
+        a = tl.load(A + m[:, None] * K + k[None, :], m[:, None] < M, 0)
+        b = tl.load(Packed + panel * K * BN + k[:, None] * BN + n[None, :])
+        extension.compile_hint(a, "dot_pad_only_k")
+        extension.compile_hint(b, "dot_pad_only_k")
+        acc = tl.dot(a, b, acc, allow_tf32=False)
+    offset = m[:, None] * N + (panel_start + panel) * BN + n[None, :]
+    acc += tl.load(Bias + offset, m[:, None] < M, 0).to(tl.float32)
+    tl.store(Out + offset, acc, m[:, None] < M)
+
+
+def _launch_wide_addmm(a, b, bias, out):
+    m, k = a.shape
+    n = b.shape[1]
+    bm = 16 if m <= 16 else 128
+    bn, pack_bk = 256, 64
+    panels = n // bn
+    panels_per_group = min(
+        panels, _WIDE_ADDMM_PACK_BYTES // (k * bn * b.element_size())
+    )
+    packed = torch.empty((panels_per_group, k, bn), device=b.device, dtype=b.dtype)
+    with torch_device_fn.device(a.device):
+        # Pack and consume each group on the same stream before reusing storage.
+        for panel_start in range(0, panels, panels_per_group):
+            count = min(panels_per_group, panels - panel_start)
+            _mm_pack_wide_panels_kernel[(count * (k // pack_bk),)](
+                b,
+                packed,
+                n,
+                k,
+                bn,
+                pack_bk,
+                panel_start,
+                count,
+                multibuffer=False,
+                enable_auto_blockify=True,
+            )
+            _addmm_wide_panel_kernel[(triton.cdiv(m, bm) * count,)](
+                a,
+                packed,
+                bias,
+                out,
+                panel_start,
+                m,
+                n,
+                k,
+                bm,
+                bn,
+                256,
+                count,
+                multibuffer=True,
+                unit_flag=True,
+                sync_solver=False,
+                enable_auto_blockify=True,
+            )
+    return out
 
 
 def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
     M, K = mat1.shape
     _, N = mat2.shape
+    if M == 0 or N == 0:
+        return out
+    if K == 0:
+        if beta == 0:
+            return out.zero_()
+        expanded = bias.broadcast_to((M, N))
+        return out.copy_(expanded if beta == 1 else mul(expanded, beta))
+    if (
+        alpha == beta == 1
+        and bias.shape == out.shape
+        and bias.dtype == out.dtype == mat1.dtype
+        and bias.is_contiguous()
+        and out.is_contiguous()
+    ):
+        if _use_nt_gemm(mat1, mat2):
+            return _launch_nt_gemm(mat1, mat2, out, bias)
+        if _use_narrow_gemv(mat1, mat2):
+            return _launch_narrow_gemv(mat1, mat2, out, bias)
+        if _use_narrow_pack(mat1, mat2):
+            return _launch_narrow_pack(mat1, mat2, out, bias)
+        if (
+            mat1.dtype == mat2.dtype
+            and mat1.dtype in (torch.float16, torch.bfloat16)
+            and mat1.is_contiguous()
+            and mat2.is_contiguous()
+            and 0 < M <= 128
+            and 131072 <= N <= 262144
+            and N % 256 == 0
+            and 1024 <= K <= 2048
+            and K % 256 == 0
+        ):
+            return _launch_wide_addmm(mat1, mat2, bias, out)
+        tile = _select_rectangular_tile(mat1, mat2)
+        if (
+            tile is None
+            and mat1.dtype == mat2.dtype
+            and mat1.dtype in (torch.float16, torch.bfloat16)
+            and mat1.is_contiguous()
+        ):
+            if (
+                M == 1
+                and K == 128
+                and 1024 <= N <= 8192
+                and N % 512 == 0
+                and mat2.transpose(0, 1).is_contiguous()
+            ):
+                tile = (16, 512, 128, 1, False)
+            elif 0 < M <= 4 and N == 256 and K == 2048 and mat2.is_contiguous():
+                tile = (16, 64, 256, 4, True)
+        if tile is not None:
+            return _launch_tiled_gemm(mat1, mat2, out, tile, bias)
+        if (
+            M == 1
+            and K in (64, 128)
+            and N >= 1024
+            and N % 64 == 0
+            and mat1.dtype == mat2.dtype
+            and mat1.dtype in (torch.float16, torch.bfloat16)
+            and mat1.is_contiguous()
+            and mat2.is_contiguous()
+        ):
+            with torch_device_fn.device(mat1.device):
+                _addmm_row_vector[(N // 64,)](mat1, mat2, bias, out, N, K)
+            return out
+        if (
+            M == N == 1
+            and 0 < K <= 2048
+            and mat1.dtype == mat2.dtype
+            and mat1.dtype in (torch.float16, torch.bfloat16)
+            and mat1.is_contiguous()
+            and mat2.is_contiguous()
+        ):
+            with torch_device_fn.device(mat1.device):
+                _addmm_scalar_dot[(1,)](
+                    mat1, mat2, bias, out, K, triton.next_power_of_2(K)
+                )
+            return out
     # Keep row- or column-contiguous views and materialize only general strides.
     if mat1.stride(0) > 1 and mat1.stride(1) > 1:
         mat1 = mat1.contiguous()
@@ -326,7 +530,8 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
     ):
         partial = torch.empty((M, N), dtype=torch.float32, device=mat1.device)
         bm = 64 if N < 512 else 256
-        with torch_device_fn.device(mat1.device), _blockified():
+        MAX_CORE_DIM = 65535
+        with torch_device_fn.device(mat1.device):
             _addmm_small_mm[(triton.cdiv(M, bm) * triton.cdiv(N, 128),)](
                 mat1,
                 mat2,
@@ -338,11 +543,13 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
                 num_stages=2,
             )
             if alpha == 1 and beta == 1:
-                _addmm_small_add[(triton.cdiv(M * N, 8192),)](
+                grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
+                _addmm_small_add[(grid_size,)](
                     partial, bias, out, N, enable_auto_blockify=True
                 )
             else:
-                _addmm_small_finish[(triton.cdiv(M * N, 8192),)](
+                grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
+                _addmm_small_finish[(grid_size,)](
                     partial,
                     bias,
                     out,
@@ -350,6 +557,7 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
                     beta,
                     N,
                     UNIT=False,
+                    BETA_IS_ZERO=beta == 0,
                     enable_auto_blockify=True,
                 )
         return out
@@ -389,12 +597,18 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
         bias_stride_m = bias.stride(0)
         bias_stride_n = bias.stride(1)
     dot_out_dtype = tl.float32
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-        META.get("SPLIT_K", 1),
-    )
-    with torch_device_fn.device(mat1.device), _blockified():
-        addmm_kernel[grid](
+
+    def _addmm_grid(META):
+        grid_m = triton.cdiv(M, META["BLOCK_M"])
+        grid_n = triton.cdiv(N, META["BLOCK_N"])
+        grid_2d = grid_m * grid_n
+        split_k = META.get("SPLIT_K", 1)
+        # Bound workspace across all tuning candidates, accounting for SPLIT_K.
+        capped_grid = min(grid_2d, _MAX_ADDMM_PROGRAMS // split_k)
+        return (capped_grid, split_k)
+
+    with torch_device_fn.device(mat1.device):
+        addmm_kernel[_addmm_grid](
             mat1,
             mat2,
             bias,
@@ -417,6 +631,7 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
             enable_auto_blockify=True,
             BIAS_IS_VECTOR=bias_is_vector,
             BIAS_IS_SCALAR=bias_is_scalar,
+            BETA_IS_ZERO=beta == 0,
             DOT_PAD_ONLY_K=(
                 mat1.dtype in (torch.float16, torch.bfloat16)
                 and mat1.stride(1) == 1
@@ -445,6 +660,12 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
 
 def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
     logger.debug("GEMS_ASCEND ADDMM_OUT")
+    if out is not None and out.dtype != mat1.dtype:
+        raise RuntimeError("out dtype must match mat1 dtype")
+    return _addmm_out(bias, mat1, mat2, beta=beta, alpha=alpha, out=out)
+
+
+def _addmm_out(bias, mat1, mat2, *, beta, alpha, out):
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
     assert broadcastable_to(
         bias.shape, (mat1.shape[0], mat2.shape[1])
@@ -454,7 +675,8 @@ def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
     if out is None:
         out = torch.empty((M, N), device=mat1.device, dtype=mat1.dtype)
     else:
-        assert out.shape == (M, N), "Incompatible output shape"
+        if out.device != mat1.device:
+            raise RuntimeError("out must be on the same device as mat1")
         # Preserve aliased inputs before writing the output.
         if torch._C._is_alias_of(out, bias):
             bias = bias.clone()
@@ -462,6 +684,8 @@ def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
             mat1 = mat1.clone()
         if torch._C._is_alias_of(out, mat2):
             mat2 = mat2.clone()
+        if out.shape != (M, N):
+            out.resize_(M, N)
     return _launch_addmm(bias, mat1, mat2, out, alpha, beta)
 
 
@@ -498,4 +722,4 @@ def addmm_dtype_out(bias, mat1, mat2, out_dtype, *, beta=1, alpha=1, out):
         raise RuntimeError("self dtype must match either out_dtype or mat1 dtype")
 
     bias_c = bias.to(out_dtype)
-    return addmm_out(bias_c, mat1, mat2, beta=beta, alpha=alpha, out=out)
+    return _addmm_out(bias_c, mat1, mat2, beta=beta, alpha=alpha, out=out)

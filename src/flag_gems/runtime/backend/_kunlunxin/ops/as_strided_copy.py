@@ -16,6 +16,8 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
+from . import as_strided_copy_candidate as _candidate
+
 logger = logging.getLogger(__name__)
 
 # Only take the block-copy fast path when the contiguous inner run is long
@@ -325,3 +327,42 @@ def as_strided_copy_out(input, size, stride, storage_offset=None, *, out):
     raise NotImplementedError(
         "Kunlunxin as_strided_copy.out does not support this stride layout."
     )
+
+
+# ---------------------------------------------------------------------------
+# Screening integration of the frozen generation166 candidate
+# (sha256 9479aae872a4a53bebe4c7b8aece542ca5e77659a1ddb8a8205560a22d8b66d7).
+# The candidate supplies only the functional overload; as_strided_copy_out and
+# every unsupported dtype/layout keep the existing master Kunlunxin path.
+# ---------------------------------------------------------------------------
+_master_as_strided_copy = as_strided_copy
+
+
+def _candidate_applicable(input, size, stride) -> bool:
+    if input.device.type != "cuda":
+        return False
+    if input.layout != torch.strided:
+        return False
+    if input.is_quantized or input.is_complex():
+        return False
+    if str(input.dtype).startswith("torch.float8_"):
+        return False
+    if input.is_conj() or getattr(input, "is_neg", lambda: False)():
+        return False
+    # The candidate kernel unrolls at most 8 merged dimensions.
+    if len(size) > 8:
+        return False
+    n = 1
+    for s in size:
+        n *= int(s)
+    return n > 0
+
+
+def as_strided_copy(input, size, stride, storage_offset=None):
+    logger.debug("GEMS_KUNLUNXIN AS_STRIDED_COPY")
+    if _candidate_applicable(input, size, stride):
+        # Validate the requested view exactly as PyTorch would before the
+        # candidate reads raw storage; then hand the resolved view to it.
+        view = _make_as_strided_view(input, size, stride, storage_offset)
+        return _candidate.run(view, size, stride, storage_offset)
+    return _master_as_strided_copy(input, size, stride, storage_offset)

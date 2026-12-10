@@ -35,9 +35,10 @@ def test_clone(shape, dtype):
 def test_clone_preserve_format_layout(dtype, case):
     torch.manual_seed(0)
     if case == "channels_last":
-        inp = torch.randn((2, 3, 4, 5), dtype=dtype, device=flag_gems.device).to(
-            memory_format=torch.channels_last
+        inp = torch.randn((2, 4, 5, 3), dtype=dtype, device=flag_gems.device).permute(
+            0, 3, 1, 2
         )
+        assert inp.is_contiguous(memory_format=torch.channels_last)
     elif case == "permuted":
         inp = torch.randn((2, 3, 4), dtype=dtype, device=flag_gems.device).permute(
             2, 0, 1
@@ -53,7 +54,11 @@ def test_clone_preserve_format_layout(dtype, case):
         else:
             inp = base.t()
 
-    ref_out = torch.clone(utils.to_reference(inp))
+    if case == "channels_last" and flag_gems.vendor_name == "ascend":
+        ref_inp = inp.cpu().contiguous(memory_format=torch.channels_last)
+    else:
+        ref_inp = utils.to_reference(inp)
+    ref_out = torch.clone(ref_inp)
     res_out = flag_gems.clone(inp)
 
     assert res_out.shape == ref_out.shape
@@ -104,3 +109,34 @@ def test_clone_autograd_non_contiguous():
     (ref_in_grad,) = torch.autograd.grad(ref_out.sum(), [ref_inp])
 
     utils.gems_assert_close(res_in_grad, ref_in_grad.to(torch.float32), torch.float32)
+
+
+@pytest.mark.clone
+@pytest.mark.parametrize("memory_format", [None, "contiguous", "preserve"])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_clone_under_torch_compile(memory_format, transpose):
+    """``clone`` must trace under ``torch.compile`` without reading a data pointer.
+
+    ``aten::clone`` is a composite op whose Meta implementation is a "default
+    backend kernel": shape propagation re-runs the registered backend
+    implementation instead of a dedicated meta function.  Since FlagGems owns
+    the device dispatch key, that fallback used to land in the Triton launcher,
+    which calls ``data_ptr()`` on the FakeTensor and raises.  ``_clone_impl``
+    now resolves the layout for metadata-only inputs instead of launching.
+    """
+    inp = torch.randn((8, 16), dtype=torch.float32, device=flag_gems.device)
+    if transpose:
+        inp = inp.t()
+    fmt = {"contiguous": torch.contiguous_format, "preserve": torch.preserve_format}
+    kwargs = {} if memory_format is None else {"memory_format": fmt[memory_format]}
+
+    expected = torch.ops.aten.clone.default(utils.to_reference(inp), **kwargs)
+    compiled = torch.compile(
+        lambda x: torch.ops.aten.clone.default(x, **kwargs),
+        backend="eager",
+        fullgraph=True,
+    )
+    actual = compiled(inp)
+
+    utils.gems_assert_equal(actual, expected)
+    assert actual.stride() == expected.stride()

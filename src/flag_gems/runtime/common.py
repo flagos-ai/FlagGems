@@ -33,6 +33,7 @@ class vendors(Enum):
     THEAD = 14
     ARM = 15
     BIREN = 16
+    INTELLIFUSION = 17
 
     @classmethod
     def get_all_vendors(cls) -> dict:
@@ -43,11 +44,19 @@ class vendors(Enum):
 
 
 DEFAULT_STRATEGIES = {
+    "addmm_hygon": ["default"] * 3,
+    "bmm_hygon": ["default"] * 15,
+    "baddbmm_hygon": ["default"] * 18,
+    "baddbmm_packed": ["default"] * 18,
     "addmm_gemm": ["default"] * 19,
     "addmm_vector": ["default"] * 20,
     "baddbmm_gemm": ["default"] * 24,
     "baddbmm_vector": ["default"] * 25,
     "router_gemm": ["default"] * 11,
+    "router_gemm_hygon_matrix": ["default"] * 9,
+    "router_gemm_hygon_split": ["default"] * 3,
+    "router_gemm_hygon_aligned_split": ["default"] * 3,
+    "router_gemm_hygon_narrow_matrix": ["default"] * 6,
     "addmm": ["align32", "align32", "align32"],
     "addmm_sqmma": ["align32", "align32", "align32"],
     "baddbmm": ["align32", "align32", "align32"],
@@ -201,6 +210,64 @@ DEFAULT_STRATEGIES = {
 }
 
 OP_KEY_ORDERS = {
+    "addmm_hygon": ["M", "N", "K"],
+    "bmm_hygon": [
+        "BATCH",
+        "M",
+        "N",
+        "K",
+        "AB",
+        "AM",
+        "AK",
+        "BB",
+        "BK",
+        "BN",
+        "OB",
+        "OM",
+        "ON",
+        "PACKED",
+        "DEVICE",
+    ],
+    "baddbmm_hygon": [
+        "BATCH",
+        "M",
+        "N",
+        "K",
+        "AB",
+        "AM",
+        "AK",
+        "BB",
+        "BK",
+        "BN",
+        "CB",
+        "CM",
+        "CN",
+        "OB",
+        "OM",
+        "ON",
+        "ALPHA",
+        "BETA",
+    ],
+    "baddbmm_packed": [
+        "BATCH",
+        "M",
+        "N",
+        "K",
+        "AB",
+        "AM",
+        "AK",
+        "BB",
+        "BK",
+        "BN",
+        "CB",
+        "CM",
+        "CN",
+        "OB",
+        "OM",
+        "ON",
+        "ALPHA",
+        "BETA",
+    ],
     "addmm_gemm": [
         "M",
         "N",
@@ -310,6 +377,20 @@ OP_KEY_ORDERS = {
         "X_ALIGNMENT",
         "W_ALIGNMENT",
     ],
+    "router_gemm_hygon_matrix": [
+        "M",
+        "N",
+        "K",
+        "stride_xm",
+        "stride_xk",
+        "stride_wk",
+        "stride_wn",
+        "stride_om",
+        "stride_on",
+    ],
+    "router_gemm_hygon_split": ["M", "N", "K"],
+    "router_gemm_hygon_aligned_split": ["m", "N", "K"],
+    "router_gemm_hygon_narrow_matrix": ["M", "N", "K", "INPUT_TYPE", "SK", "GROUP"],
     "addmm": ["M", "N", "K"],
     "addmm_sqmma": ["M", "N", "K"],
     "bmm_gemm": [

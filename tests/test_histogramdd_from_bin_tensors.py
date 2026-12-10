@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .accuracy_utils import _SKIP_FP64
 
 # The aten reference for ``_histogramdd_from_bin_tensors`` has no native CUDA
 # implementation in this PyTorch build, so the reference histogram is always
@@ -172,7 +173,10 @@ def test_histogramdd_from_bin_tensors_non_uniform_bins():
 
 @pytest.mark.histogramdd_from_bin_tensors
 @pytest.mark.parametrize("num_edges", [1025, 2001, 5001])
-def test_histogramdd_from_bin_tensors_many_bins(num_edges):
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
+def test_histogramdd_from_bin_tensors_many_bins(num_edges, dtype):
     """A dimension with many bins must compile and count correctly.
 
     The per-dimension comparison is a (points x edges) broadcast, and a Triton
@@ -180,12 +184,8 @@ def test_histogramdd_from_bin_tensors_many_bins(num_edges):
     exceeds that limit and the kernel fails to compile. The edge axis is walked
     in slabs instead; this covers the boundary and a few larger sizes.
     """
-    inp = torch.rand(400, 1, dtype=torch.float64, device=flag_gems.device)
-    bins = (
-        torch.linspace(
-            0.0, 1.0, num_edges, dtype=torch.float64, device=flag_gems.device
-        ),
-    )
+    inp = torch.rand(400, 1, dtype=dtype, device=flag_gems.device)
+    bins = (torch.linspace(0.0, 1.0, num_edges, dtype=dtype, device=flag_gems.device),)
 
     ref_out = _ref_histogramdd(inp, bins)
     res_out = flag_gems._histogramdd_from_bin_tensors(inp, bins)
@@ -211,20 +211,26 @@ def test_histogramdd_from_bin_tensors_many_bins_multidim():
 
 
 @pytest.mark.histogramdd_from_bin_tensors
-def test_histogramdd_from_bin_tensors_many_bins_density_weighted():
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
+def test_histogramdd_from_bin_tensors_many_bins_density_weighted(dtype):
     """The slab loop must not change the weighted/density reductions."""
-    inp = torch.rand(400, 1, dtype=torch.float64, device=flag_gems.device)
-    bins = (
-        torch.linspace(0.0, 1.0, 2001, dtype=torch.float64, device=flag_gems.device),
-    )
-    weight = torch.rand(400, dtype=torch.float64, device=flag_gems.device)
+    inp = torch.rand(400, 1, dtype=dtype, device=flag_gems.device)
+    bins = (torch.linspace(0.0, 1.0, 2001, dtype=dtype, device=flag_gems.device),)
+    weight = torch.rand(400, dtype=dtype, device=flag_gems.device)
 
     ref_out = _ref_histogramdd(inp, bins, weight=weight, density=True)
     res_out = flag_gems._histogramdd_from_bin_tensors(
         inp, bins, weight=weight, density=True
     )
 
-    utils.gems_assert_close(res_out.to("cpu"), ref_out, torch.float64, atol=1e-10)
+    utils.gems_assert_close(
+        res_out.to("cpu"),
+        ref_out,
+        dtype,
+        atol=1e-10 if dtype == torch.float64 else 1e-4,
+    )
 
 
 @pytest.mark.histogramdd_from_bin_tensors
@@ -364,7 +370,9 @@ def test_histogramdd_from_bin_tensors_out_weighted(shape, num_bins, dtype):
 
 
 @pytest.mark.histogramdd_from_bin_tensors
-@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize(
+    "dtype", [pytest.param(torch.float64, marks=_SKIP_FP64), torch.float32]
+)
 def test_histogramdd_from_bin_tensors_bin_edge_precision(dtype):
     """Points exactly on a bin edge, and one ulp either side of it.
 
@@ -392,7 +400,9 @@ def test_histogramdd_from_bin_tensors_bin_edge_precision(dtype):
 
 
 @pytest.mark.histogramdd_from_bin_tensors
-@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize(
+    "dtype", [pytest.param(torch.float64, marks=_SKIP_FP64), torch.float32]
+)
 def test_histogramdd_from_bin_tensors_density_zero_total(dtype):
     """density normalisation is applied even when the total weight is zero.
 
@@ -419,7 +429,9 @@ def test_histogramdd_from_bin_tensors_density_zero_total(dtype):
 
 
 @pytest.mark.histogramdd_from_bin_tensors
-@pytest.mark.parametrize("dtype", [torch.float64, torch.float32])
+@pytest.mark.parametrize(
+    "dtype", [pytest.param(torch.float64, marks=_SKIP_FP64), torch.float32]
+)
 def test_histogramdd_from_bin_tensors_density_signed_weights(dtype):
     """Cancelling and net-negative weights keep ATen's infinities and signs."""
     bins = tuple(
@@ -457,13 +469,15 @@ def test_histogramdd_from_bin_tensors_weight_dtype_mismatch():
     bins = tuple(
         torch.linspace(-2.0, 2.0, 5, dtype=torch.float32, device=dev) for _ in range(2)
     )
-    weight = torch.rand(32, dtype=torch.float64, device=dev)
+    weight = torch.rand(32, dtype=torch.float16, device=dev)
     with pytest.raises(RuntimeError, match="same dtype"):
         flag_gems._histogramdd_from_bin_tensors(inp, bins, weight=weight)
 
 
 @pytest.mark.histogramdd_from_bin_tensors_out
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_histogramdd_from_bin_tensors_out_resize(dtype):
     """A mis-shaped out is resized in place and the caller's object returned."""
     dev = flag_gems.device
@@ -489,13 +503,15 @@ def test_histogramdd_from_bin_tensors_out_dtype_mismatch():
     bins = tuple(
         torch.linspace(-2.0, 2.0, 4, dtype=torch.float32, device=dev) for _ in range(2)
     )
-    out = torch.empty((3, 3), dtype=torch.float64, device=dev)
+    out = torch.empty((3, 3), dtype=torch.float16, device=dev)
     with pytest.raises(RuntimeError, match="dtype"):
         flag_gems._histogramdd_from_bin_tensors_out(inp, bins, out=out)
 
 
 @pytest.mark.histogramdd_from_bin_tensors_out
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_histogramdd_from_bin_tensors_out_non_contiguous(dtype):
     """A non-contiguous out of the right shape is accepted, as in ATen."""
     dev = flag_gems.device
