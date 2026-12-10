@@ -44,7 +44,16 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     if name not in RANDOM_OPS:
         raw = raw * 1.4 - 0.7
     root = raw.detach().requires_grad_(True)
-    ref_root = raw.detach().clone().requires_grad_(True)
+    # --ref cpu is a CPU-reference contract: with it, build the reference leaf
+    # and its whole graph on the CPU from the same values, so torch.atanh and
+    # torch.autograd.grad actually execute on the CPU.  Other platforms keep
+    # their previous device-reference behaviour.
+    cpu_ref = utils.TO_CPU and flag_gems.vendor_name == "kunlunxin"
+    ref_root = (
+        raw.detach().cpu().clone().requires_grad_(True)
+        if cpu_ref
+        else raw.detach().clone().requires_grad_(True)
+    )
     if strided:
         strides = []
         step = 2
@@ -71,8 +80,9 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
         grad = torch.randn((), device=x.device, dtype=dtype).expand(shape)
     else:
         grad = torch.randn((*shape, 3), device=x.device, dtype=dtype)[..., 1]
+    grad_ref = grad.cpu() if cpu_ref else grad
     actual = torch.autograd.grad(actual_out, root, grad)[0]
-    expected = torch.autograd.grad(expected_out, ref_root, grad)[0]
+    expected = torch.autograd.grad(expected_out, ref_root, grad_ref)[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
     if name in ZERO_OPS:
         torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
