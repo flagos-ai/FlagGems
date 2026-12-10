@@ -32,7 +32,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -40,10 +40,38 @@ logger = logging.getLogger(__name__)
 # d/dx erf(x) = 2/sqrt(pi) * exp(-x^2).
 _M_2_SQRTPI = 2.0 / math.sqrt(math.pi)
 
-# One element per lane.  Inputs at or below ``_SMALL_INPUT`` elements are
-# launch-latency bound, so they use a smaller block to occupy more SMs.
+# One element per lane; this is the tile the fused kernel was tuned with.
 _BLOCK_SIZE = 4096
 _NUM_WARPS = 16
+
+# On Kunlunxin XPU ``exp`` is a per-lane extern call and the bf16 RNE chain runs
+# on the integer pipe, so the kernel is work-throughput bound rather than launch
+# bound once the tile is large.  A 4x wider tile measured ~1.6x faster at 2**28
+# elements there; small inputs stay launch bound and keep the narrow tile.
+_IS_KUNLUNXIN = device.vendor_name == "kunlunxin"
+_KUNLUNXIN_BLOCK_SIZE = 16384
+_KUNLUNXIN_SMALL_BLOCK_SIZE = 4096
+_KUNLUNXIN_SMALL_INPUT = 65536
+
+
+@triton.jit
+def _round_to_storage(v, like):
+    """Round an fp32 value to ``like``'s storage dtype, keeping it fp32.
+
+    ATen's chain writes every intermediate back in the storage dtype, so the
+    rounded value must be exactly representable before the next fp32 op.  The
+    Kunlunxin XPU lowering truncates an f32->bf16 register cast instead of
+    rounding to nearest even, so bf16 is rounded explicitly here.  bf16 shares
+    fp32's exponent range, which makes masking the low mantissa bits exact for
+    every magnitude (including the subnormal range); the result is identical to
+    a hardware RNE cast on backends that already round correctly.  fp16 keeps
+    the hardware cast: it rounds to nearest even and handles fp16 subnormals.
+    """
+    if like.dtype == tl.bfloat16:
+        bits = v.to(tl.uint32, bitcast=True)
+        rounded = bits + 0x7FFF + ((bits >> 16) & 1)
+        return (rounded & 0xFFFF0000).to(tl.float32, bitcast=True)
+    return v.to(like.dtype).to(tl.float32)
 
 
 @libentry()
@@ -63,24 +91,22 @@ def _erf_backward_kernel(
     grad = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
     x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
-    dt = x.dtype
-
     # Step 1: squared = x.pow(2)  (fp32 math, rounded to storage dtype)
     x32 = x.to(tl.float32)
-    squared = (x32 * x32).to(dt)
+    squared = _round_to_storage(x32 * x32, x)
 
     # Step 2: exponential = exp(-squared)  (fp32 math, rounded to storage dtype)
     # libdevice.exp is bit-exact with ATen's expf; default tl.exp (ex2.approx
     # lowering) differs by 1 ULP on a small fraction of elements.
-    e32 = libdevice.exp(-(squared.to(tl.float32)))
-    exponential = e32.to(dt)
+    e32 = libdevice.exp(-squared)
+    exponential = _round_to_storage(e32, x)
 
     # Step 3: tmp = M_2_SQRTPI * exponential  (fp32 scalar mul, rounded to dtype)
-    tmp32 = C * exponential.to(tl.float32)
-    tmp = tmp32.to(dt)
+    tmp32 = C * exponential
+    tmp = _round_to_storage(tmp32, x)
 
     # Step 4: grad_input = tmp * grad_output  (binary mul, fp32 math, rounded)
-    out = (tmp.to(tl.float32) * grad.to(tl.float32)).to(dt)
+    out = _round_to_storage(tmp * grad.to(tl.float32), x)
 
     tl.store(grad_input_ptr + offsets, out, mask=mask)
 
@@ -102,7 +128,15 @@ def erf_backward(grad_output: torch.Tensor, x: torch.Tensor):
     grad_contig = grad_output.contiguous()
     grad_input = torch.empty(grad_contig.shape, dtype=x.dtype, device=x.device)
     n_elements = grad_contig.numel()
-    grid = ((n_elements + _BLOCK_SIZE - 1) // _BLOCK_SIZE,)
+    if _IS_KUNLUNXIN:
+        block = (
+            _KUNLUNXIN_BLOCK_SIZE
+            if n_elements > _KUNLUNXIN_SMALL_INPUT
+            else _KUNLUNXIN_SMALL_BLOCK_SIZE
+        )
+    else:
+        block = _BLOCK_SIZE
+    grid = ((n_elements + block - 1) // block,)
     with torch_device_fn.device(grad_output.device):
         _erf_backward_kernel[grid](
             grad_contig,
@@ -110,7 +144,7 @@ def erf_backward(grad_output: torch.Tensor, x: torch.Tensor):
             grad_input,
             n_elements,
             C=_M_2_SQRTPI,
-            BLOCK=_BLOCK_SIZE,
+            BLOCK=block,
             num_warps=_NUM_WARPS,
         )
     return grad_input
