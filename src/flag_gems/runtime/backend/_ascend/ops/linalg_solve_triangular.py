@@ -26,9 +26,10 @@ Design (v0.2, see version log 2026_08_27_linalg_solve_triangular_v0_2_log.md):
     Without the cap a large batched or wide-RHS solve ran the row loop against
     a stale X and returned wrong values in a run-dependent pattern; see
     _num_cores for the measurements.
-  - GEMM updates use the ascend mm (runtime/backend/_ascend/ops/mm.py), which
-    works on NPU (avoids the generic mm's SPLIT_K issue) and is contribution
-    compliant.  The update subtraction is a dedicated Triton kernel (sub2d).
+  - GEMM updates use the ascend mm (runtime/backend/_ascend/ops/mm.py) when the
+    toolchain can compile it.  On toolchains whose bishengir rejects mm's dot
+    hints (CANN 9.2.1), a local hint-free GEMM fused with the subtraction takes
+    over for the rest of the process.
   - Contribution guide (docs/contribution/overview.md): no PyTorch computation
     ops in host functions; only data-init functions and FlagGems/Triton ops.
     Forward and backward avoid torch.matmul / torch.linalg.* / torch.triu /
@@ -42,12 +43,27 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from triton.compiler.errors import MLIRCompilationError
+except Exception:
+    MLIRCompilationError = None
+
 from flag_gems.utils import get_device_properties, libentry
+
+from .mm import mm as _mm
 
 logger = logging.getLogger(__name__)
 
 BLOCK_SIZE: tl.constexpr = 64
 SLIDE_SIZE: tl.constexpr = 64
+
+# Set when the ascend mm cannot be compiled on this toolchain: its dot hints
+# produce IR the bundled bishengir rejects (CANN 9.2.1). The local GEMM stays
+# in use for the rest of the process.
+_MM_BROKEN = False
+_MM_ERRORS = (
+    (MLIRCompilationError,) if MLIRCompilationError is not None else (Exception,)
+)
 
 # Fallback for the vector-core count when the device properties are unavailable.
 _DEFAULT_CORES = 40
@@ -278,17 +294,46 @@ def _gemm(a, b, c, subtract):
     )
 
 
+def _sub_view(X_view, update):
+    """X_view = X_view - update via flag_gems.sub."""
+    # Deferred import: flag_gems.ops is heavy and can be circular at import time.
+    from flag_gems.ops import sub
+
+    return sub(X_view, update)
+
+
 def _update_block(A_view, X1_view, X2_view):
-    """X2 -= A_view @ X1_view for every batch item in one launch."""
+    """X2 -= A_view @ X1_view for every batch item.
+
+    Prefer the tuned ascend mm; when this toolchain cannot compile it, fall back
+    to the local hint-free GEMM (fused with the subtraction) for the process.
+    """
+    global _MM_BROKEN
+    if not _MM_BROKEN:
+        try:
+            for b in range(A_view.shape[0]):
+                update = _mm(A_view[b], X1_view[b])
+                X2_view[b].copy_(_sub_view(X2_view[b], update))
+            return
+        except _MM_ERRORS:
+            _MM_BROKEN = True
     _gemm(A_view, X1_view, X2_view, True)
 
 
 def _mm_batched(a, b):
     """(batch, M, K) x (batch, K, N) -> (batch, M, N) in fp32."""
+    global _MM_BROKEN
     batch = a.shape[0]
     M = a.shape[1]
     N = b.shape[2]
     out = torch.empty((batch, M, N), device=a.device, dtype=torch.float32)
+    if not _MM_BROKEN:
+        try:
+            for i in range(batch):
+                out[i] = _mm(a[i], b[i])
+            return out
+        except _MM_ERRORS:
+            _MM_BROKEN = True
     _gemm(a, b, out, False)
     return out
 
