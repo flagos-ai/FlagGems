@@ -3,6 +3,11 @@
 
 """Run FP8 acceptance pytest after initializing a pinned vendor runtime.
 
+This is an optional standalone validation entry point, not a scheduler hook.
+It initializes vLLM-MUSA before pytest imports FlagGems so that the vendor
+baseline is captured before operator registration. Invoke it explicitly with
+--environment-lock LOCK.json --evidence-dir DIR -- followed by pytest arguments.
+
 The environment lock is an explicit JSON mapping of package versions plus
 the loaded Triton version, compiler file hashes and baseline_sha256.
 Installed distribution metadata and the loaded Triton source can differ for
@@ -128,7 +133,6 @@ def main():
             mm_file,
             Path(__file__).resolve(),
             repository / "benchmark/test_bmm.py",
-            repository / "benchmark/mthreads_fp8_baseline.py",
         )
     }
     report_path.write_text(json.dumps(report, indent=2) + "\n")
