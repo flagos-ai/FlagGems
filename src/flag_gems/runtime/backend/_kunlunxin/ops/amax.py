@@ -23,6 +23,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
+from .amax_backward import amax_backward
+
 logger = logging.getLogger(__name__)
 
 
@@ -60,33 +62,23 @@ def amax_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, amax_val)
 
 
-_BLOCK_N_MAX = 8192
 _FULL_REDUCTION_BLOCK_SIZE = 8192
-# Master-free fast-path tile preferences (XPU sweeps, 2026-08-16):
-#   fp16/bf16: [BLOCK_M=128, BLOCK_N=1024] is the sweet spot on every shape;
-#   fp32:      [BLOCK_M=64, BLOCK_N=512].
-# Small BLOCK_N (<=16) with a long loop is catastrophic (gather addressing), so
-# the fast path only triggers when both M and N divide by the picked tiles
-# (i.e. the whole reduction is mask-free); everything else keeps the old
-# masked path unchanged.
-_FAST_BN_FP16 = (1024, 256, 512, 128, 64, 32, 16)
-_FAST_BN_FP32 = (512, 256, 1024, 128, 64, 32, 16)
-_FAST_BM_FP16 = (128, 64, 32, 256, 16, 8, 4, 2)
-_FAST_BM_FP32 = (64, 128, 32, 256, 16, 8, 4, 2)
 
 
-def _pick_fast_tile(M, N, is_fp32):
-    """Return (BLOCK_M, BLOCK_N) with M % BLOCK_M == 0 and N % BLOCK_N == 0, or
-    None when no mask-free tile covers this shape."""
-    bns = _FAST_BN_FP32 if is_fp32 else _FAST_BN_FP16
-    bms = _FAST_BM_FP32 if is_fp32 else _FAST_BM_FP16
-    bn = next((b for b in bns if N % b == 0), None)
-    if bn is None:
-        return None
-    bm = next((m for m in bms if M % m == 0), None)
-    if bm is None:
-        return None
-    return bm, bn
+# Batched row-reduction tile. BLOCK_M is pinned to 64 rows: P800's
+# TritonXPULegalize aborts with "out of resource: uni_sram" /
+# "'triton_xpu.convert_layout' op requires the same shape" for the
+# [128, 256] and wider tiles (fp16/bf16), while [64, <=512] compiles.
+# BLOCK_N is capped at 512 for the same reason (the fp32 1024-wide tile
+# also fails). Shapes that do not divide fall back to the masked form.
+# A small BLOCK_N (<=16) with a long loop is catastrophic (gather
+# addressing), but the cap keeps BLOCK_N at least 64 unless N itself is
+# tiny, where a single short tile is fine.
+def _pick_tile(M, N):
+    """Return (BLOCK_M, BLOCK_N, NEED_MASK) for the row reduction."""
+    bm = min(64, triton.next_power_of_2(M))
+    bn = min(512, triton.next_power_of_2(N))
+    return bm, bn, (M % bm != 0) or (N % bn != 0)
 
 
 @libentry()
@@ -121,7 +113,7 @@ def amax_kernel_2d(
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         if NEED_MASK:
             col_mask = cols < N
-            mask = row_mask and col_mask
+            mask = row_mask & col_mask
             a = tl.load(inp + cols, mask, other=-float("inf")).to(tl.float32)
             a = tl.where(mask, a, -float("inf"))
             blk = tl.max(a, axis=1)[:, None]
@@ -167,26 +159,33 @@ def _amax_flat(inp, out, device):
     """Full (dim=None) reduction over `inp` (any numel)."""
     block = _FULL_REDUCTION_BLOCK_SIZE
     numel = inp.numel()
+    if not inp.is_contiguous():
+        src = torch.empty(inp.shape, dtype=inp.dtype, device=device)
+        with torch_device_fn.device(device):
+            torch.ops.aten._copy_from(inp, src, False)
+        inp = src
+    # The staging kernels index the buffer linearly and slice the tail, so they
+    # need a genuine flat (1-D) view: slicing a multi-dim tensor with a flat
+    # offset would produce an empty view and read out of bounds.
+    flat = inp.reshape(-1)
     if numel <= block:
         amax_kernel_1[(1, 1)](
-            inp, out, numel, block, numel % block != 0, buffer_size_limit=2048
+            flat, out, numel, block, numel % block != 0, buffer_size_limit=2048
         )
         return
     # Main pass: treat the flat buffer as rows of `block` elements and reduce
-    # each row with the mask-free 2-D tile kernel (few wide programs instead of
-    # the old one-program-per-row staging, which launch-bounds at big numel).
+    # each row with the 2-D tile kernel (few wide programs instead of the old
+    # one-program-per-row staging, which launch-bounds at big numel). Tiles
+    # must divide both extents: a [128, 1024] tile aborts TritonXPULegalize
+    # ("convert_layout requires the same shape"), and non-dividing tiles drop
+    # (or mask) the last rows, so pick divisors and stay mask-free.
     rows = numel // block
     res = numel - rows * block
-    is_fp32 = inp.dtype == torch.float32
-    bm = 128 if not is_fp32 else 64
-    if rows % bm != 0:
-        bm = next((m for m in _FAST_BM_FP32 if rows % m == 0), 64)
-    bn = 1024 if not is_fp32 else 256
-    if block % bn != 0:
-        bn = next((b for b in _FAST_BN_FP32 if block % b == 0), block)
+    bm = next((m for m in (64, 32, 16, 8, 4, 2, 1) if rows % m == 0), 1)
+    bn = next((b for b in (512, 256, 128, 64, 32, 16, 8, 4, 2, 1) if block % b == 0), 1)
     mid = torch.empty((rows + (1 if res else 0),), dtype=inp.dtype, device=device)
     amax_kernel_2d[(rows // bm, 1)](
-        inp,
+        flat,
         mid,
         rows,
         block,
@@ -198,7 +197,7 @@ def _amax_flat(inp, out, device):
     if res:
         # A single masked program handles the (< block) residue.
         amax_kernel_1[(1, 1)](
-            inp[rows * block :],
+            flat[rows * block :],
             mid[rows:],
             res,
             block,
@@ -208,8 +207,45 @@ def _amax_flat(inp, out, device):
     _reduce_to_scalar(mid, out)
 
 
+class AmaxFunction(torch.autograd.Function):
+    """Autograd bridge for the kunlunxin amax override.
+
+    The vendor kernel replaces the generic forward but must keep the
+    differentiable contract: without this wrapper ``flag_gems.amax`` on a
+    requires_grad tensor returns a graph-free tensor, which breaks the
+    tie-aware backward and the registered-dispatch path.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        output = _amax_impl(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(inp, output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        inp, output = ctx.saved_tensors
+        return (
+            amax_backward(grad_output, inp, output, ctx.dim, ctx.keepdim),
+            None,
+            None,
+        )
+
+
 def amax(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN AMAX")
+    if isinstance(dim, int):
+        dim = (dim,)
+    elif dim is not None:
+        dim = tuple(dim)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return AmaxFunction.apply(inp, dim, keepdim)
+    return _amax_impl(inp, dim=dim, keepdim=keepdim)
+
+
+def _amax_impl(inp, dim=None, keepdim=False):
     if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
         dtype = inp.dtype
         if not keepdim:
@@ -265,36 +301,18 @@ def amax(inp, dim=None, keepdim=False):
 
         out = torch.empty(shape, dtype=dtype, device=inp.device)
 
-        is_fp32 = dtype == torch.float32
-        tile = _pick_fast_tile(M, N, is_fp32)
+        block_m, block_n, need_mask = _pick_tile(M, N)
         with torch_device_fn.device(inp.device):
-            if tile is not None:
-                block_m, block_n = tile
-                grid = (triton.cdiv(M, block_m),)
-                amax_kernel_2d[grid](
-                    src,
-                    out,
-                    M,
-                    N,
-                    block_m,
-                    block_n,
-                    False,
-                    buffer_size_limit=2048,
-                )
-            else:
-                block_n = min(triton.next_power_of_2(N), _BLOCK_N_MAX)
-                block_m = triton.next_power_of_2(triton.cdiv(M, 12))
-                grid = (triton.cdiv(M, block_m),)
-                amax_kernel_2d[grid](
-                    src,
-                    out,
-                    M,
-                    N,
-                    block_m,
-                    block_n,
-                    True,
-                    buffer_size_limit=2048,
-                )
+            amax_kernel_2d[(triton.cdiv(M, block_m),)](
+                src,
+                out,
+                M,
+                N,
+                block_m,
+                block_n,
+                need_mask,
+                buffer_size_limit=2048,
+            )
         if not keepdim:
             out = out.squeeze(dim=dim)
         return out
