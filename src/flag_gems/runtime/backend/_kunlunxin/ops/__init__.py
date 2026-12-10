@@ -248,6 +248,9 @@ from ._upsample_nearest_exact3d import _upsample_nearest_exact3d
 from ._upsample_nearest_exact3d_backward import (  # noqa: F401
     _upsample_nearest_exact3d_backward,
 )
+from ._validate_compressed_sparse_indices import (  # noqa: F401
+    _validate_compressed_sparse_indices,
+)
 from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
     _validate_sparse_bsc_tensor_args,
 )
@@ -263,7 +266,7 @@ from ._weight_norm_differentiable_backward import (  # noqa: F401
 from ._wrapped_quantized_linear_prepacked import (  # noqa: F401
     _wrapped_quantized_linear_prepacked,
 )
-from .abs import abs, abs_
+from .abs import abs, abs_, abs_backward
 from .absolute import absolute, absolute_
 from .acos import acos, acos_
 from .acosh import acosh, acosh_  # noqa: F401
@@ -424,6 +427,7 @@ from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
 from .conj_physical_ import conj_physical_  # noqa: F401
+from .conj_physical_backward_ import conj_physical_backward_
 from .contiguous import contiguous
 from .conv1d import conv1d
 from .conv2d import conv2d
@@ -602,6 +606,7 @@ from .ge import (
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
+from .ger import ger  # noqa: F401
 from .glu import glu, glu_backward
 from .gradient import gradient
 from .greater import greater, greater_out, greater_scalar, greater_scalar_out
@@ -905,6 +910,7 @@ from .replication_pad2d_backward import (
 from .replication_pad3d import replication_pad3d  # noqa: F401
 from .replication_pad3d_backward import replication_pad3d_backward  # noqa: F401
 from .resize import resize, resize_
+from .resize_as import resize_as  # noqa: F401
 from .resize_output import _resize_output, _resize_output_  # noqa: F401
 from .resolve_conj import resolve_conj
 from .resolve_neg import resolve_neg
@@ -1128,6 +1134,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
 )
 from .upsample_trilinear3d import upsample_trilinear3d
 from .value_selecting_reduction_backward import value_selecting_reduction_backward
+from .values_copy import values_copy, values_copy_out
 from .vander import vander  # noqa: F401
 from .var import var, var_correction, var_dim
 from .var_mean import var_mean
@@ -1418,6 +1425,7 @@ __all__ = [
     "_upsample_nearest_exact3d",
     "_upsample_nearest_exact3d_backward",
     "_upsample_nearest_exact3d_backward_grad_input",
+    "_validate_compressed_sparse_indices",
     "_validate_sparse_bsc_tensor_args",
     "_validate_sparse_compressed_tensor_args",
     "_validate_sparse_csc_tensor_args",
@@ -1426,6 +1434,7 @@ __all__ = [
     "_wrapped_quantized_linear_prepacked",
     "abs",
     "abs_",
+    "abs_backward",
     "absolute",
     "absolute_",
     "acos",
@@ -1581,6 +1590,7 @@ __all__ = [
     "column_stack_out",
     "concatenate",
     "conj_physical",
+    "conj_physical_backward_",
     "constant_pad_nd",
     "contiguous",
     "conv1d",
@@ -2096,6 +2106,7 @@ __all__ = [
     "replication_pad2d_out",
     "resize",
     "resize_",
+    "resize_as",
     "resolve_conj",
     "resolve_neg",
     "rms_norm",
@@ -2325,6 +2336,8 @@ __all__ = [
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
     "value_selecting_reduction_backward",
+    "values_copy",
+    "values_copy_out",
     "var",
     "var_correction",
     "var_dim",
