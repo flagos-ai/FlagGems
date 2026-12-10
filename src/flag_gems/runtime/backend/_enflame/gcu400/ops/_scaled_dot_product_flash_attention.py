@@ -22,17 +22,17 @@ from .attention import flash_attention_forward, scaled_dot_product_attention_for
 logger = logging.getLogger(__name__)
 
 
-def _upper_left_causal_mask(max_q, max_k, device):
-    """Boolean causal mask aligned on the upper-left corner.
+def _lower_right_causal_mask(max_q, max_k, device):
+    """Boolean causal mask aligned on the lower-right corner.
 
     ``True`` marks a masked-out (future) position, i.e. ``key_index >
-    query_index``, which is the alignment used by the flash-attention reference
-    reachable on this backend.  Only the non-square case needs it: for
+    query_index + (max_k - max_q)``, matching the ATen flash-attention
+    reference for non-square inputs.  Only the non-square case needs it: for
     ``max_q == max_k`` the upper-left and the lower-right alignments coincide.
     """
     q_index = torch.arange(max_q, device=device)[:, None]
     k_index = torch.arange(max_k, device=device)[None, :]
-    return k_index > q_index
+    return k_index > q_index + (max_k - max_q)
 
 
 def _scaled_dot_product_flash_attention(
@@ -51,13 +51,9 @@ def _scaled_dot_product_flash_attention(
     max_k = key.shape[2]
 
     if is_causal and max_q != max_k:
-        # `_scaled_dot_product_flash_attention` decomposes to the CPU-aligned
-        # reference on this backend, and that reference aligns the causal mask
-        # on the upper-left corner instead of the lower-right alignment the
-        # CUDA flash kernels use. Feeding the equivalent explicit mask keeps
-        # non-square causal dispatches comparable with the reference instead of
-        # silently returning lower-right results.
-        attn_mask = _upper_left_causal_mask(max_q, max_k, query.device)
+        # The backend reference uses the lower-right causal alignment like the
+        # CUDA flash kernels; choose it for non-square causal dispatches.
+        attn_mask = _lower_right_causal_mask(max_q, max_k, query.device)
         output, logsumexp = scaled_dot_product_attention_forward(
             query,
             key,

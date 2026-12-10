@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
+    next_pow2,
     tensorview_call,
     tile_fits_ub,
     tile_rows_for_ub,
@@ -98,11 +99,11 @@ if HAS_TENSORVIEW:
         if block_m is None:
             # One gathered tile is live.
             block_m = tile_rows_for_ub(
-                triton.next_power_of_2(dim) * weight.element_size(), 1, TV_BLOCK_M
+                next_pow2(dim) * weight.element_size(), 1, TV_BLOCK_M
             )
         num_tokens = indices.numel()
         out = torch.empty((num_tokens, dim), dtype=weight.dtype, device=weight.device)
-        grid = (triton.cdiv(num_tokens, block_m),)
+        grid = (-(-num_tokens // block_m),)
         with torch_device_fn.device(weight.device):
             embedding_tv_kernel[grid](
                 out,
@@ -112,7 +113,7 @@ if HAS_TENSORVIEW:
                 vocab_size,
                 DIM=dim,
                 BLOCK_M=block_m,
-                BLOCK_DIM=triton.next_power_of_2(dim),
+                BLOCK_DIM=next_pow2(dim),
             )
         return out
 
@@ -126,9 +127,7 @@ if HAS_TENSORVIEW:
             return False
         # An embedding dim wide enough to overflow UB is a compile error, not a
         # slow path. Same row_bytes and live_tiles the launch uses.
-        return tile_fits_ub(
-            triton.next_power_of_2(weight.shape[1]) * weight.element_size(), 1
-        )
+        return tile_fits_ub(next_pow2(weight.shape[1]) * weight.element_size(), 1)
 
 
 @libentry()
