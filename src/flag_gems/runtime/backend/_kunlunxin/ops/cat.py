@@ -511,18 +511,40 @@ class CatFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, dim, *tensors):
         output = _cat_forward(tensors, dim)
-        ctx.dim = dim % output.ndim if output.ndim else 0
+        ndim = output.ndim
+        ctx.dim = dim % ndim if ndim else 0
         ctx.shapes = [x.shape for x in tensors]
         ctx.dtypes = [x.dtype for x in tensors]
+        # Fast-path predicate: every gradient is a plain slice of the upstream
+        # grad (no removed zero-rank input, no dtype conversion), so the whole
+        # backward is one C++ split_with_sizes call returning views.
+        out_shape = output.shape
+        ctx.sizes = tuple(s[ctx.dim] for s in ctx.shapes)
+        ctx.plain_split = (
+            ndim > 0
+            and all(ctx.sizes)
+            and all(len(s) == ndim for s in ctx.shapes)
+            and all(dt == output.dtype for dt in ctx.dtypes)
+            and all(
+                s[j] == out_shape[j]
+                for s in ctx.shapes
+                for j in range(ndim)
+                if j != ctx.dim
+            )
+        )
         return output
 
     @staticmethod
     def backward(ctx, grad):
+        needs = ctx.needs_input_grad
+        if ctx.plain_split and all(needs[1:]):
+            # Common case (also the cat_backward benchmark): one view-producing
+            # op instead of a per-input Python loop.
+            return (None, *torch.split_with_sizes(grad, ctx.sizes, ctx.dim))
+        dim = ctx.dim
         outputs = []
         start = 0
-        for shape, dtype, needed in zip(
-            ctx.shapes, ctx.dtypes, ctx.needs_input_grad[1:]
-        ):
+        for shape, dtype, needed in zip(ctx.shapes, ctx.dtypes, needs[1:]):
             if len(shape) == 1 and shape[0] == 0:
                 result = (
                     torch.empty(shape, dtype=dtype, device=grad.device)
@@ -530,8 +552,8 @@ class CatFunction(torch.autograd.Function):
                     else None
                 )
             else:
-                size = shape[ctx.dim]
-                result = grad.narrow(ctx.dim, start, size) if needed else None
+                size = shape[dim]
+                result = grad.narrow(dim, start, size) if needed else None
                 start += size
                 if result is not None and result.dtype != dtype:
                     result = result.to(dtype)
