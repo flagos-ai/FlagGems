@@ -81,23 +81,26 @@ _MIN_DOT_DIM = 16
 # Output rows folded into the dot N axis per program (see the kernel body).
 _CONV_NUM_WARPS = 1
 _CONV_NUM_STAGES = 2
-_TARGET_DOT_N = 1024
+# Target byte extent of the dot N axis per row block.  Anchored in bytes rather
+# than elements so the fp32 path, whose operand tiles are twice as wide per
+# element, folds half as many rows and stays inside the DSM budget.
+_TARGET_DOT_BYTES = 2048
 
 
 def _select_forward_config(out_width, out_c_per_group, weight_c):
     """Deterministic tile choice for the transposed im2col kernel."""
-    block_wo = min(128, max(_MIN_DOT_DIM, triton.next_power_of_2(out_width)))
+    block_wo = min(256, max(_MIN_DOT_DIM, triton.next_power_of_2(out_width)))
     block_co = min(64, max(_MIN_DOT_DIM, triton.next_power_of_2(out_c_per_group)))
     block_ci = min(64, max(_MIN_DOT_DIM, triton.next_power_of_2(weight_c)))
     return block_wo, block_ci, block_co
 
 
-def _pick_rows(block_wo, block_ci, block_co, out_height):
-    """Rows folded into the dot N axis; bounded by _TARGET_DOT_N for the DSM
+def _pick_rows(block_wo, block_ci, block_co, out_height, target_n):
+    """Rows folded into the dot N axis; bounded by target_n for the DSM
     budget and must divide out_height so a row-block never spans two images."""
-    if block_ci < 32 or block_co < 32:
+    if block_ci < 32:
         return 1
-    max_rows = max(1, _TARGET_DOT_N // block_wo)
+    max_rows = max(1, target_n // block_wo)
     rows = 1
     while rows * 2 <= max_rows and out_height % (rows * 2) == 0:
         rows *= 2
@@ -111,13 +114,11 @@ def _conv2d_forward_kernel(
     weight_pointer,  # repacked (KH*KW, out_c, CI_PAD), contiguous
     output_pointer,
     bias_pointer,
-    in_n,
     input_height,
     input_width,
     out_c,
     out_height,
     out_width,
-    rows_total,
     input_n_stride,
     input_c_stride,
     input_height_stride,
@@ -134,8 +135,6 @@ def _conv2d_forward_kernel(
     weight_width: tl.constexpr,
     stride_height: tl.constexpr,
     stride_width: tl.constexpr,
-    padding_height: tl.constexpr,
-    padding_width: tl.constexpr,
     dilation_height: tl.constexpr,
     dilation_width: tl.constexpr,
     groups: tl.constexpr,
@@ -251,7 +250,7 @@ def _conv2d_forward_kernel(
         + (output_width_stride * m_off)[None, None, :]
     )
     if EVEN_WO and EVEN_CO:
-        tl.store(out_ptr, acc3, mask=wo_ok[None, None, :])
+        tl.store(out_ptr, acc3)
     elif EVEN_WO:
         tl.store(out_ptr, acc3, mask=co_ok[:, None, None])
     elif EVEN_CO:
@@ -328,6 +327,7 @@ def _weight_repack_kernel(
 
 
 _MAX_PAD_BLOCK_W = 8192
+_PAD_PLANE_DIV = 131072
 
 
 @libentry()
@@ -378,7 +378,7 @@ def _pad_window_copy_kernel(
     tl.store(dst, v, mask=m)
 
 
-def _pad_spatial(input, padding_h, padding_w):
+def _pad_spatial(input, padding_h, padding_w, min_width=0):
     """Spatially zero-pad H/W so every conv tap stays in bounds (the kernel
     then needs no width/height masks) and the padded W extent is a multiple
     of 16 elements.  Implemented as a zero allocation (factory) plus the
@@ -388,7 +388,11 @@ def _pad_spatial(input, padding_h, padding_w):
     """
     in_n, in_c, in_h, in_w = input.shape
     w_target = ((in_w + 2 * padding_w + 15) // 16) * 16
-    if padding_h == 0 and padding_w == 0 and w_target == in_w:
+    # Lanes of the dot tile past out_width are masked but still issue address
+    # calculations, so the padded plane must cover min_width to stay allocated.
+    if min_width > w_target:
+        w_target = ((min_width + 15) // 16) * 16
+    if padding_h == 0 and padding_w == 0 and input.is_contiguous() and w_target == in_w:
         return input, in_h, in_w
     block_w = triton.next_power_of_2(in_w)
     if not input.is_contiguous() or block_w > _MAX_PAD_BLOCK_W:
@@ -403,7 +407,7 @@ def _pad_spatial(input, padding_h, padding_w):
     )
     block_h = min(64, max(1, triton.next_power_of_2(in_h)))
     planes_total = in_n * in_c
-    block_p = max(1, min(16, max(8, 32768 // (block_h * block_w))))
+    block_p = max(1, min(16, max(8, _PAD_PLANE_DIV // (block_h * block_w))))
     h_blocks = (in_h + block_h - 1) // block_h
     grid = ((planes_total + block_p - 1) // block_p * h_blocks,)
     _pad_window_copy_kernel[grid](
@@ -450,7 +454,16 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
         pad_c += _MIN_DOT_DIM - (weight_c + pad_c)
     weight_c_padded = weight_c + pad_c
     input = _pad_input_channels(input, groups, weight_c, pad_c)
-    input, in_h_pad, in_w_pad = _pad_spatial(input, padding_height, padding_width)
+    last_wo0 = ((out_width - 1) // block_wo) * block_wo
+    min_read_w = (
+        last_wo0
+        + (block_wo - 1) * stride_width
+        + (weight_width - 1) * dilation_width
+        + 1
+    )
+    input, in_h_pad, in_w_pad = _pad_spatial(
+        input, padding_height, padding_width, min_read_w
+    )
 
     # Repack the weight to (KH*KW, out_c, CI_pad): every per-tap (CO, CI)
     # slab becomes a contiguous tile and the channel pad lanes are zeros.
@@ -491,7 +504,8 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
 
     co_blocks_per_group = triton.cdiv(out_c // groups, block_co)
     rows_total = in_n * out_height
-    rows_per_cta = _pick_rows(block_wo, block_ci, block_co, out_height)
+    target_n = max(1, _TARGET_DOT_BYTES // input.element_size())
+    rows_per_cta = _pick_rows(block_wo, block_ci, block_co, out_height, target_n)
     grid = (
         triton.cdiv(rows_total, rows_per_cta),
         triton.cdiv(out_width, block_wo),
@@ -510,13 +524,11 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
         weight_repacked,
         output,
         bias_arg,
-        in_n,
         in_h_pad,
         in_w_pad,
         out_c,
         out_height,
         out_width,
-        rows_total,
         *input.stride(),
         out_c * weight_c_padded,  # weight_t_stride
         weight_c_padded,  # weight_co_stride
@@ -527,8 +539,6 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
         weight_width,
         stride_height,
         stride_width,
-        0,
-        0,
         dilation_height,
         dilation_width,
         groups,

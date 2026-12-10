@@ -18,7 +18,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.embedding_bag import _embedding_bag_impl
+from flag_gems.ops.embedding_bag import (
+    _embedding_bag_forward_kernel,
+    _embedding_bag_impl,
+)
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -449,6 +452,11 @@ def _check_error(error, count):
     _embedding_bag_check_flags[(1,)](error, count, block, debug=True)
 
 
+_REGULAR_KERNEL = libentry(cache_binding=True)(
+    _embedding_bag_forward_kernel.jit_function
+)
+
+
 class _ReductionKernel:
     def __init__(self, serial, hint=False, narrow_addresses=False):
         self.serial = serial
@@ -517,6 +525,43 @@ def _launch_embedding_bag(
     forward_only=False,
 ):
     bags = offsets.numel() - int(include_last_offset)
+    average = triton.cdiv(indices.numel(), max(bags, 1))
+    if (
+        weight.ndim == 2
+        and (
+            mode in (0, 1)
+            or (mode == 2 and bags <= 32 and weight.shape[1] <= 64 and average <= 8)
+        )
+        and 0 < bags <= 1024
+        and 0 < weight.shape[1] <= 1024
+        and 0 < average <= 64
+        and average == triton.next_power_of_2(average)
+        and indices.numel() == bags * average
+    ):
+        dim = weight.shape[1]
+        block_d = min(triton.next_power_of_2(dim), 512 if average <= 8 else 128)
+        warps = 2 if dim <= 128 and 8 < average <= 16 else 4
+        return _embedding_bag_impl(
+            weight,
+            indices,
+            offsets,
+            scale_grad_by_freq,
+            mode,
+            sparse,
+            per_sample_weights,
+            include_last_offset,
+            padding_idx,
+            forward_only=forward_only,
+            _kernel=_REGULAR_KERNEL,
+            _tiled=True,
+            _tile_config=(average, block_d, warps),
+            _async_assert=True,
+            _launch_kwargs={
+                "regular_tile": True,
+                "skip_pad_scale": not forward_only,
+                "reciprocal_mean": mode == 1,
+            },
+        )
     wide = (
         weight.ndim == 2
         and 512 <= weight.shape[1] <= 1024
@@ -529,7 +574,6 @@ def _launch_embedding_bag(
         and bags >= 128
         and indices.numel() <= 32 * bags
     )
-    average = triton.cdiv(indices.numel(), max(bags, 1))
     mapping_hint = (
         weight.ndim == 2
         and weight.shape[1] <= 128
@@ -550,7 +594,23 @@ def _launch_embedding_bag(
         block_config = (4 if mode == 2 else 8, 256, 128, 4)
     # Smaller metadata tiles let regular bags use the checked ownership hint.
     # Irregular offsets retain the kernel's binary-search mapping path.
-    if weight.dtype == torch.float32:
+    half = weight.dtype in (torch.float16, torch.bfloat16)
+    if (
+        not forward_only
+        and (wide or medium)
+        and (mode == 2 or (half and (wide or mode == 0)))
+    ):
+        # Split MAX and medium-width sums to limit reduction state. Wide
+        # half-precision sums and means amortize each gather over more columns.
+        mapping_hint = True
+        wide_sum = wide and mode != 2
+        block_config = (
+            4 if wide_sum else 8,
+            512 if wide_sum else 128,
+            triton.next_power_of_2(max(average, 1)),
+            4,
+        )
+    elif weight.dtype == torch.float32:
         if wide:
             mapping_hint = True
             block_config = (
@@ -590,7 +650,7 @@ def _launch_embedding_bag(
         # The metadata kernel still checks the actual offsets before mapping.
         kernel = _LONG_BAG_KERNEL
         block_config = (
-            32 if mode == 2 else 16,
+            32 if mode == 2 or (half and not forward_only) else 16,
             triton.next_power_of_2(weight.shape[1]),
             64,
             4 if mode == 2 else 2,
