@@ -15956,7 +15956,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: native_multi_head_attention
   description: 'Triton kernel implementation of the native multi-head attention forward
     pass, including the fused qkv projection, scaled dot-product attention and output
