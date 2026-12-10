@@ -314,6 +314,15 @@ UnaryPointwiseBenchmark:
     # - [1024, 1024, 1024]
   shape_desc: "(B), M, N"
 
+# atan2_backward: same core shapes as the generic master file.  Without this
+# entry the platform file falls through to the Benchmark class shapes, which
+# are a different workload from the official core set.
+atan2_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+
 # the default shapes info
 Benchmark:
   shapes:
