@@ -70,7 +70,7 @@ def test_max_pool3d():
         gems_op=flag_gems.max_pool3d,
         dtypes=consts.FLOAT_DTYPES,
     )
-    bench.run
+    bench.run()
 
 
 @pytest.mark.max_pool3d_with_indices
