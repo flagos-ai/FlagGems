@@ -76,7 +76,8 @@ def _select_addmm_config(M, N, K, dtype):
                 block_k = 256
             else:
                 block_k = 128
-            num_warps = 4
+            # Large GEMMs favor 2 warps; small ones need 4 to keep the grid occupied.
+            num_warps = 2 if M * N * K >= 5 * 10**8 else 4
             num_stages = 2
         else:
             if M % 64 == 0 and N % 128 == 0 and K % 128 == 0:
