@@ -18,8 +18,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.baddbmm import compute_bias_grad as _fused_bias_grad
+from flag_gems.ops.baddbmm import matrix_gradients, matrix_plan
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 from .mul import mul
@@ -179,6 +181,12 @@ def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
     _, _, N = B.shape
     A = A.contiguous()
     B = B.contiguous()
+    # XPU miscomputes the masked bias load when the broadcast keeps a non-unit
+    # last-dim stride (e.g. a stride-2 view of shape (N,)); the epilogue then
+    # reads the wrong bias elements. A compact copy is O(N) and is a no-op for
+    # the usual contiguous bias.
+    if not bias.is_contiguous():
+        bias = bias.contiguous()
     if out is None:
         out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
 
@@ -195,6 +203,14 @@ def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
                 bias_batch_stride=bias_view.stride(0),
                 BLOCK_K=32,
             )
+        return out
+
+    if K == 0:
+        # XPU leaves the accumulator of the zero-trip reduction undefined; the
+        # product term is exactly zero, so the epilogue reduces to beta * bias.
+        if out.numel():
+            bias_view = bias.broadcast_to(out.shape)
+            out.copy_(bias_view if float(beta) == 1.0 else mul(bias_view, beta))
         return out
 
     bias = bias.broadcast_to((batch, M, N))
@@ -227,71 +243,206 @@ def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
     return out
 
 
-def _chunked_bmm(lhs, rhs, scale):
-    batch, M, N = lhs.shape[0], lhs.shape[1], rhs.shape[2]
-    bias = torch.zeros((batch, M, N), dtype=lhs.dtype, device=lhs.device)
-    return _direct_baddbmm(lhs, rhs, bias, scale, 0.0)
+def _zero_or_empty(tensor, zero):
+    # A gradient that reduces over an empty axis is exactly zero; an empty
+    # buffer is only correct when the gradient itself has no elements.
+    if zero and tensor.numel():
+        return torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+    return torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+
+
+# Bias-gradient reduction. The generic sum_dim's 2-D axis-0 tl.sum does not
+# lower on XPU, so this mirrors the vendor sum row kernel: a persisted
+# [BLOCK_M, BLOCK_N] accumulator with one inner-axis reduce after the loop
+# (a 1-D cross-lane tl.sum instead costs ~12us per program). beta is applied
+# per element in fp32 and rounded back to the 16-bit input dtype with explicit
+# round-to-nearest-even: the native order the CPU reference produces is
+# scale-then-sum, and XPU's float32->16-bit store truncates, which biases the
+# reduced sum.
+@triton.jit
+def _bias_row_reduce(
+    IN,
+    OUT,
+    M,
+    N,
+    BETA: tl.constexpr,
+    RSHIFT: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    x = IN + rows * N
+    acc = tl.zeros([BLOCK_M, BLOCK_N], tl.float32)
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        if NEED_MASK:
+            mask = (rows < M) & (cols < N)
+            a = tl.load(x + cols, mask, other=0.0)
+        else:
+            a = tl.load(x + cols)
+        v = a.to(tl.float32)
+        if BETA != 1.0:
+            v = v * BETA
+            if NEED_MASK:
+                # Padding lanes are loaded as 0; 0 * inf is NaN, so re-zero
+                # them after scaling (the shared scalar path does the same).
+                v = tl.where((rows < M) & (cols < N), v, 0.0)
+        if RSHIFT > 0:
+            bits = v.to(tl.int32, bitcast=True)
+            half = 1 << (RSHIFT - 1)
+            bits = (bits + (half - 1) + ((bits >> RSHIFT) & 1)) & ~(2 * half - 1)
+            v = bits.to(tl.float32, bitcast=True)
+        acc += v
+    res = tl.sum(acc, axis=1)[:, None]
+    if RSHIFT > 0:
+        bits = res.to(tl.int32, bitcast=True)
+        half = 1 << (RSHIFT - 1)
+        bits = (bits + (half - 1) + ((bits >> RSHIFT) & 1)) & ~(2 * half - 1)
+        res = bits.to(tl.float32, bitcast=True)
+    if NEED_MASK:
+        tl.store(OUT + rows, res, rows < M)
+    else:
+        tl.store(OUT + rows, res)
+
+
+_BIAS_LAUNCHERS = {}
+
+
+def _reduce_rows(rows, out, m, n, beta, rshift):
+    block_n = min(triton.next_power_of_2(n), 2048)
+    block_m = max(1, min(triton.next_power_of_2(m), 65536 // block_n))
+    need_mask = (m % block_m != 0) or (n % block_n != 0)
+    beta = float(beta)
+    grid = triton.cdiv(m, block_m)
+    key = (out.device, out.dtype, m, n, beta, rshift, block_m, block_n, need_mask)
+    raw = _BIAS_LAUNCHERS.get(key)
+    if raw is None:
+        kernel = _bias_row_reduce[(grid,)](
+            rows,
+            out,
+            m,
+            n,
+            beta,
+            rshift,
+            block_m,
+            block_n,
+            need_mask,
+            buffer_size_limit=2048,
+        )
+        # Cache the compiled runner: a per-call JIT dispatch would add ~15us
+        # of host time to a backward whose device time is a few microseconds.
+        raw = kernel[grid, 1, 1]
+        if len(_BIAS_LAUNCHERS) >= 256:
+            _BIAS_LAUNCHERS.pop(next(iter(_BIAS_LAUNCHERS)))
+        _BIAS_LAUNCHERS[key] = raw
+        return
+    raw(rows, out, m, n, beta, rshift, block_m, block_n, need_mask)
+
+
+def _bias_grad(grad, beta, bias):
+    """Reduce an incoming gradient back to the broadcast bias shape."""
+    if grad.numel() == 0:
+        # Only the empty-reduction zero fill is shared.
+        return _fused_bias_grad(grad, beta, bias)
+
+    target = list(bias.shape)
+    orig_shape = list(grad.shape)
+    ndim = grad.dim()
+    leading = ndim - len(target)
+    reduce_dims = list(range(leading))
+    for i in range(leading, ndim):
+        if target[i - leading] == 1 and orig_shape[i] != 1:
+            reduce_dims.append(i)
+    if not reduce_dims:
+        return (mul(grad, beta) if beta != 1 else grad).reshape(target)
+
+    kept_dims = [d for d in range(ndim) if d not in reduce_dims]
+    r = 1
+    for d in reduce_dims:
+        r *= orig_shape[d]
+    k = grad.numel() // r
+    # Keep the unreduced dims leading and the reduced ones trailing/contiguous,
+    # so every output element is one contiguous run of R values.
+    rows = dim_compress(grad, reduce_dims)
+    out = torch.empty((k,), dtype=grad.dtype, device=grad.device)
+    rshift = {torch.bfloat16: 16, torch.float16: 13}.get(grad.dtype, 0)
+    _reduce_rows(rows, out, k, r, beta, rshift)
+    kept_shape = [orig_shape[d] for d in kept_dims]
+    return out.reshape(kept_shape).reshape(target)
 
 
 class BaddbmmFunction(torch.autograd.Function):
+    """Vendor fused forward with the shared fused backward.
+
+    The forward stays on the vendor-tuned GEMM + epilogue kernel. The backward
+    reuses the generic single-launch gradient kernel: it reads the saved
+    dtype tensors directly and accumulates in fp32, avoiding the fp32 copies,
+    zero-bias allocation and extra GEMMs of the previous
+    transpose + chunked-bmm path on XPU.
+    """
+
     @staticmethod
     def forward(ctx, bias, A, B, beta, alpha):
         logger.debug("GEMS_KUNLUNXIN BADDBMM_FORWARD")
+        BaddbmmFunction._save_context(ctx, bias, A, B, beta, alpha)
+        return _direct_baddbmm(A, B, bias, alpha, beta)
 
+    @staticmethod
+    def _save_context(ctx, bias, A, B, beta, alpha):
         ctx.save_for_backward(A, B, bias)
         ctx.alpha = alpha
         ctx.beta = beta
-
-        return _direct_baddbmm(A, B, bias, alpha, beta)
+        # XPU miscompiles the shared kernel's in-kernel bias reduction (a 2-D
+        # axis-0 tl.sum) for bfloat16, so the matrix kernel only produces the
+        # two GEMM gradients and the bias is reduced separately in _bias_grad.
+        ctx.matrix_plan = matrix_plan(
+            A, B, ctx.needs_input_grad[1:3], alpha, beta, bias, False
+        )
 
     @staticmethod
     def backward(ctx, grad_output):
         logger.debug("GEMS_KUNLUNXIN BADDBMM_BACKWARD")
+        if torch.is_grad_enabled():
+            return BaddbmmFunction._backward_once(ctx, grad_output)
+        return BaddbmmFunction._backward_impl(ctx, grad_output)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def _backward_once(ctx, grad_output):
+        return BaddbmmFunction._backward_impl(ctx, grad_output)
+
+    @staticmethod
+    def _backward_impl(ctx, grad_output):
         A, B, bias = ctx.saved_tensors
-
-        grad_A = None
-        grad_B = None
-        grad_bias = None
-        if ctx.needs_input_grad[0]:
-            grad_bias = compute_bias_grad(grad_output, ctx.beta, bias)
-        if ctx.needs_input_grad[1]:
-            grad_A = compute_A_grad(grad_output, B, ctx.alpha)
-        if ctx.needs_input_grad[2]:
-            grad_B = compute_B_grad(A, grad_output, ctx.alpha)
-
-        return grad_bias, grad_A, grad_B, None, None
-
-
-def compute_bias_grad(d_output, beta, bias):
-    grad_bias = mul(d_output, beta)
-    if grad_bias.shape != bias.shape:
-        # Sum over broadcasted dimensions
-        while grad_bias.dim() > bias.dim():
-            grad_bias = grad_bias.sum(dim=0)
-        for i in range(bias.dim()):
-            if bias.shape[i] == 1 and grad_bias.shape[i] > 1:
-                grad_bias = grad_bias.sum(dim=i, keepdim=True)
-    return grad_bias.view(bias.shape)
-
-
-def compute_A_grad(d_output, B, alpha):
-    output_dtype = B.dtype
-    B_T = B.transpose(1, 2)
-    if output_dtype in (torch.float16, torch.bfloat16):
-        B_T = B_T.to(torch.float32)
-        d_output = d_output.to(torch.float32)
-    grad_A = _chunked_bmm(d_output, B_T, alpha)
-    return grad_A.to(output_dtype)
-
-
-def compute_B_grad(A, d_output, alpha):
-    output_dtype = A.dtype
-    A_T = A.transpose(1, 2)
-    if output_dtype in (torch.float16, torch.bfloat16):
-        A_T = A_T.to(torch.float32)
-        d_output = d_output.to(torch.float32)
-    grad_B = _chunked_bmm(A_T, d_output, alpha)
-    return grad_B.to(output_dtype)
+        # XPU dot-operand loads require unit-stride operands. Autograd may
+        # hand back an incoming gradient that is a strided view, and
+        # saved_tensors_hooks may restore the saved matrices as views with the
+        # layout they had at forward time.
+        if not grad_output.is_contiguous():
+            grad_output = grad_output.contiguous()
+        if not A.is_contiguous():
+            A = A.contiguous()
+        if not B.is_contiguous():
+            B = B.contiguous()
+        batch, m, k = A.shape
+        n = B.shape[2]
+        if 0 in (batch, m, k, n):
+            # The fused kernel does not compile for zero-size shapes on XPU;
+            # the gradients follow the reduction identities instead.
+            grad_A = _zero_or_empty(A, n == 0) if ctx.needs_input_grad[1] else None
+            grad_B = _zero_or_empty(B, m == 0) if ctx.needs_input_grad[2] else None
+            grad_bias = (
+                _bias_grad(grad_output, ctx.beta, bias)
+                if ctx.needs_input_grad[0]
+                else None
+            )
+            return (grad_bias, grad_A, grad_B, None, None)
+        grad_A, grad_B, _ = matrix_gradients(ctx.matrix_plan, A, B, grad_output)
+        grad_bias = (
+            _bias_grad(grad_output, ctx.beta, bias) if ctx.needs_input_grad[0] else None
+        )
+        return (grad_bias, grad_A, grad_B, None, None)
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
