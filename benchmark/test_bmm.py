@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import os
-import sys
-
 import pytest
 import torch
 
@@ -217,41 +214,6 @@ def native_channel_fp8_bmm(
     return outputs[0].unsqueeze(0) if len(outputs) == 1 else torch.stack(outputs)
 
 
-def make_vendor_bmm_baseline():
-    # Initialization must precede FlagGems registration. Do not silently change
-    # the dispatch table after candidate import or fall back to a different op.
-    runtime = sys.modules.get("flaggems_mthreads_fp8_acceptance")
-    if runtime is None:
-        raise RuntimeError(
-            "Use tools/mthreads_fp8_entry.py to initialize vLLM-MUSA before pytest"
-        )
-    vendor_apply = runtime.vendor_apply
-    torch = runtime.torch
-
-    def vendor_channel_fp8_bmm(
-        A, B, A_fp8, B_fp8, A_scale, B_scale, out, block_m, block_n, block_k
-    ):
-        outputs = [
-            vendor_apply(
-                None,
-                A=A_fp8[index],
-                B=B_fp8[index],
-                As=A_scale[index],
-                Bs=B_scale[index].t(),
-                out_dtype=out.dtype,
-                bias=None,
-                output_shape=list(out.shape[1:]),
-            )
-            for index in range(A_fp8.shape[0])
-        ]
-        return outputs[0].unsqueeze(0) if len(outputs) == 1 else torch.stack(outputs)
-
-    return (
-        vendor_channel_fp8_bmm,
-        vendor_apply.__module__ + "." + vendor_apply.__qualname__,
-    )
-
-
 class BmmW8A8Fp8Benchmark(ParallelBenchmarkMixin, base.Benchmark):
     RECORD_PARALLEL_RESULTS = True
     SHAPE_COST_OP_NAME = "bmm"
@@ -325,16 +287,6 @@ def test_bmm_w8a8_fp8():
         else _triton_bmm_bf16_block_scale_baseline
     )
     baseline_name = getattr(native_op, "__name__", str(native_op))
-    requested_baseline = os.environ.get("FLAGGEMS_BMM_FP8_BASELINE", "native")
-    if requested_baseline == "vllm_musa":
-        if not bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8"):
-            raise RuntimeError(
-                "The vLLM-MUSA FP8 baseline requires the MThreads implementation"
-            )
-
-        native_op, baseline_name = make_vendor_bmm_baseline()
-    elif requested_baseline != "native":
-        raise ValueError(f"Unknown FP8 BMM baseline: {requested_baseline}")
     bench = BmmW8A8Fp8Benchmark(
         op_name="bmm_w8a8_fp8",
         torch_op=native_op,

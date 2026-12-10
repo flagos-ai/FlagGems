@@ -861,8 +861,6 @@ def parse_perf_data(op, result_file):
             details.setdefault(shape, {})
             details[shape]["base"] = res.get("latency_base", 0.0)
             details[shape]["gems"] = res.get("latency", 0.0)
-            if res.get("case_metadata") is not None:
-                details[shape]["case_metadata"] = res["case_metadata"]
             # Two ratios may be present: "speedup" is the on-machine
             # gems-vs-torch ratio (always computed), "compared_speedup" is the
             # vs-baseline ratio (only when --base-data matched this
