@@ -144,6 +144,11 @@ def write_back_kernel(
 def masked_select(inp, mask):
     logger.debug("GEMS MASKED_SELECT")
 
+    if mask.dtype != torch.bool:
+        raise RuntimeError(
+            f"masked_select: expected BoolTensor for mask, got {mask.dtype}"
+        )
+
     inp_shape = tuple(inp.shape)
     mask_shape = tuple(mask.shape)
 
@@ -156,6 +161,8 @@ def masked_select(inp, mask):
     mask = mask.contiguous()
 
     N = inp.numel()
+    if N == 0:
+        return torch.empty(0, dtype=inp.dtype, device=inp.device)
     if N <= 4096:
         out = torch.empty(mask.sum(), dtype=inp.dtype, device=inp.device)
         return masked_select_single_pass(inp, mask, out, N)
