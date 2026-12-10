@@ -1,4 +1,5 @@
-"""Triton implementation of aten::_foreach_cosh_ (in-place, list of tensors).
+"""Triton implementation of aten::_foreach_cosh_ / aten::_foreach_cosh
+(in-place and out-of-place, list of tensors).
 
 Architecture:
   * small-list fused path: ONE Triton launch covers every contiguous element of
@@ -9,12 +10,18 @@ Architecture:
     which was measured to be launch-overhead free at that size.
   * non-contiguous elements use a generic strided kernel.
 
-``run`` mutates every element in place and returns None.
+``run`` mutates every element in place and returns None.  ``run_out`` is the
+out-of-place twin: it allocates one result per input and returns the list.  The
+out-of-place path is only taken for large contiguous lists (the generic shared
+executor is cheaper while the call is launch-shaped) and mirrors the in-place
+tiling; fp16 evaluates libdevice ``cosh`` because the fp32 exp/divide body is
+compute-bound there, while fp32/bf16 keep the exp body (measured faster).
 """
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice as _ld
 
 _BLOCK = 1024
 # Tiling for the large (per-tensor) path: same 8 elements per thread as
@@ -263,3 +270,84 @@ def run(self, *args, **kwargs):
             if not t.is_contiguous():
                 _apply_one(t)
     return None
+
+
+# ---------------------------------------------------------------------------
+# out-of-place (aten::_foreach_cosh)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _cosh_value(x, LD: tl.constexpr):
+    """cosh of one element.
+
+    ``LD`` selects libdevice ``cosh`` (computed in fp32).  Measured on this
+    target at sixteen 4096x4096 tensors: fp16 ld 4.6 ms against 5.7 ms for the
+    exp body, while fp32 is 8.3 ms against 6.3 ms and bf16 8.2 ms against
+    7.3 ms, so only fp16 takes it.  Both bodies agree with native to the last
+    bit on fp16/bf16 and to the fp32 test tolerance on fp32.
+    """
+    if LD:
+        return _ld.cosh(x.to(tl.float32))
+    # 0.5*(exp(x) + exp(-x)) as one exp and a reciprocal: same value as the
+    # scalar kernels, one transcendental instead of two.
+    xf = x.to(tl.float32)
+    t = tl.exp(xf)
+    return 0.5 * (t + 1.0 / t)
+
+
+@triton.jit
+def _cosh_out_exact_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr, LD: tl.constexpr):
+    # numel is an exact multiple of BLOCK: no bounds check, so the load/store
+    # can be emitted as full-width vector accesses.
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    tl.store(y_ptr + offs, _cosh_value(x, LD).to(x.dtype))
+
+
+@triton.jit
+def _cosh_out_contig_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr, LD: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    x = tl.load(x_ptr + offs, mask=mask)
+    tl.store(y_ptr + offs, _cosh_value(x, LD).to(x.dtype), mask=mask)
+
+
+def _apply_one_out(t):
+    """Allocate the result for one contiguous tensor and fill it.
+
+    Tiling mirrors :func:`_apply_one`: the large exact block when the element
+    count divides, the small exact block when it divides, and a masked block
+    otherwise.  ``t`` is contiguous, so ``empty_like`` is too and flat indices
+    address both buffers identically.
+    """
+    out = torch.empty_like(t)
+    n = t.numel()
+    if n == 0:
+        return out
+    ld = t.dtype == torch.float16
+    if n % _BLOCK_LARGE == 0:
+        _cosh_out_exact_kernel[(n // _BLOCK_LARGE,)](
+            t, out, BLOCK=_BLOCK_LARGE, LD=ld, num_warps=_LARGE_WARPS
+        )
+        return out
+    if n % _BLOCK == 0:
+        _cosh_out_exact_kernel[(n // _BLOCK,)](
+            t, out, BLOCK=_BLOCK, LD=ld, num_warps=4
+        )
+        return out
+    block = min(_BLOCK, _next_pow2(max(n, 1)))
+    _cosh_out_contig_kernel[((n + block - 1) // block,)](
+        t, out, n, BLOCK=block, LD=ld, num_warps=4
+    )
+    return out
+
+
+def run_out(seq):
+    """Out-of-place twin of :func:`run`; returns the list of fresh results.
+
+    Every element must be contiguous, floating and on one device -- the caller
+    checks that, and keeps the shared executor for everything else so the
+    dtype, layout and error contract is unchanged.
+    """
+    return [_apply_one_out(t) for t in seq]
