@@ -56,6 +56,15 @@ smooth_l1_loss:
     - [64, 512, 512]
   shape_desc: "(B), M, N"
 
+addcmul_backward:
+  # Mirrors benchmark/core_shapes.yaml: launch-bound, mid-sized and
+  # bandwidth-bound backward points.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
+
 outer:
   shapes:
     - [384, 384]

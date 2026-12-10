@@ -287,6 +287,7 @@ from .add_relu import _add_relu, _add_relu_  # noqa: F401
 from .addbmm import addbmm, addbmm_  # noqa: F401
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
 from .addcmul import addcmul, addcmul_, addcmul_out
+from .addcmul_backward import addcmul_backward
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
 from .addmm_ import addmm_
 from .addmm_activation import _addmm_activation
@@ -1455,6 +1456,7 @@ __all__ = [
     "addcdiv_out",
     "addcmul",
     "addcmul_",
+    "addcmul_backward",
     "addcmul_out",
     "addmm",
     "addmm_",
