@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+alias_backward:
+  shapes:
+    - [4096]
+    - [1048576]  # 1024 * 1024
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "N"
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
