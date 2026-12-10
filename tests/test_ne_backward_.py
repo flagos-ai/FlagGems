@@ -441,3 +441,119 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+# Retain the raw CUDA ABI assertions on NVIDIA; the new active-backend test
+# below exercises the same stream behavior without a CUDA-only dependency.
+test_nondefault_stream = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available(),
+    reason="raw CUDA stream assertions require NVIDIA",
+)(test_nondefault_stream)
+
+
+@pytest.mark.ne_
+@pytest.mark.ne_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "scalar,needs",
+    [
+        (False, (True, False)),
+        (False, (False, True)),
+        (False, (True, True)),
+        (True, (True, False)),
+    ],
+)
+def test_dense_self_and_other_gradients(dtype, needs, scalar):
+    x = torch.randn(
+        (3, 17), device=flag_gems.device, dtype=dtype, requires_grad=needs[0]
+    )
+    b = torch.randn((17,), device=x.device, dtype=dtype, requires_grad=needs[1])
+    xr = x.detach().clone().requires_grad_(needs[0])
+    br = b.detach().clone().requires_grad_(needs[1])
+    actual = (
+        flag_gems.ne_scalar_(x.clone(), 0.5) if scalar else flag_gems.ne_(x.clone(), b)
+    )
+    expected = xr.clone().ne_(0.5 if scalar else br)
+    inputs = tuple(t for t in ((x,) if scalar else (x, b)) if t.requires_grad)
+    refs = tuple(t for t in ((xr,) if scalar else (xr, br)) if t.requires_grad)
+    grad = torch.full_like(actual, float("nan"))
+    got = torch.autograd.grad(actual, inputs, grad, retain_graph=True)
+    ref = torch.autograd.grad(expected, refs, grad)
+    for a, e in zip(got, ref):
+        assert a.is_contiguous()
+        assert a.untyped_storage().nbytes() == a.numel() * a.element_size()
+        torch.testing.assert_close(a, e, atol=0, rtol=0)
+        a.add_(1)
+        torch.testing.assert_close(a, torch.ones_like(a), atol=0, rtol=0)
+    for a in torch.autograd.grad(actual, inputs, torch.ones_like(actual)):
+        torch.testing.assert_close(a, torch.zeros_like(a), atol=0, rtol=0)
+
+
+@pytest.mark.ne_
+@pytest.mark.ne_backward_
+@pytest.mark.parametrize(
+    "self_shape,other_shape",
+    [((1, 5), (3, 5)), ((0, 1, 5), (0, 3, 5)), ((0, 5), (1, 3, 5))],
+)
+def test_inplace_broadcast_cannot_expand_destination(self_shape, other_shape):
+    x = torch.empty(self_shape, device=flag_gems.device)
+    b = torch.empty(other_shape, device=x.device)
+    with pytest.raises(RuntimeError):
+        x.clone().ne_(b)
+    with pytest.raises(RuntimeError):
+        flag_gems.ne_(x, b)
+
+
+@pytest.mark.ne_
+@pytest.mark.ne_backward_
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.bool])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_inference_skips_backward_plan_and_updates_version(dtype, scalar, monkeypatch):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.ne_")
+
+    def forbidden(*unused):
+        raise AssertionError("inference prepared an unused zero-gradient plan")
+
+    monkeypatch.setattr(module, "make_zero_plan", forbidden)
+    x = torch.ones((3, 17), device=flag_gems.device, dtype=dtype)
+    other = torch.zeros_like(x)
+    ref = x.clone()
+    before = x._version
+    expected = ref.ne_(0 if scalar else other)
+    actual = flag_gems.ne_scalar_(x, 0) if scalar else flag_gems.ne_(x, other)
+    assert actual is x and x._version == before + 1
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.ne_
+@pytest.mark.ne_backward_
+def test_no_grad_leaf_and_leaf_view_error_are_native_compatible():
+    x = torch.randn((3, 17), device=flag_gems.device, requires_grad=True)
+    ref = x.detach().clone().requires_grad_()
+    with torch.no_grad():
+        expected = ref.ne_(0)
+        actual = flag_gems.ne_scalar_(x, 0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    leaf = torch.randn((3, 17), device=x.device, requires_grad=True)
+    before = leaf.detach().clone()
+    with pytest.raises(RuntimeError):
+        flag_gems.ne_scalar_(leaf[:, 1:], 0)
+    torch.testing.assert_close(leaf, before, atol=0, rtol=0)
+
+
+@pytest.mark.ne_
+@pytest.mark.ne_backward_
+def test_zero_backward_active_backend_stream():
+    from flag_gems.runtime import torch_device_fn
+
+    x = torch.randn((3, 17), device=flag_gems.device, requires_grad=True)
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        y = flag_gems.ne_scalar_(x.clone(), 0.5)
+        grad = torch.autograd.grad(y, x, torch.ones_like(y))[0]
+        grad.add_(1)
+    torch_device_fn.current_stream().wait_stream(stream)
+    torch.testing.assert_close(grad, torch.ones_like(grad), atol=0, rtol=0)

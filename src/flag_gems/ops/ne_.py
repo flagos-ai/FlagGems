@@ -19,6 +19,7 @@ import math
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.graph import increment_version
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import broadcast_shapes
@@ -37,20 +38,16 @@ def _zeros(A, B, N: tl.constexpr, M: tl.constexpr, BLOCK: tl.constexpr):
 def make_zero_plan(*inputs):
     specs = tuple(((tuple(x.shape), x.dtype, x.device) for x in inputs))
     sizes = tuple((math.prod(s[0]) for s in specs))
-    strides = tuple(((0,) * len(shape) for (shape, _, _) in specs))
     assert 1 <= len(specs) <= 2
-    n, m = (int(sizes[0] > 0), int(len(sizes) == 2 and sizes[1] > 0))
-    grid = int(bool(n or m))
+    n, m = sizes[0], sizes[1] if len(sizes) == 2 else 0
+    grid = triton.cdiv(max(n, m), 1024)
     key = (specs, n, m)
     launch = _CODE.get(key)
 
     def backward():
         nonlocal launch
         outputs = tuple(
-            (
-                torch.empty_strided(spec[0], stride, dtype=spec[1], device=spec[2])
-                for (spec, stride) in zip(specs, strides)
-            )
+            (torch.empty(spec[0], dtype=spec[1], device=spec[2]) for spec in specs)
         )
         if grid:
             with torch_device_fn.device(specs[0][2]):
@@ -132,10 +129,16 @@ def _strides_in(shape, strides):
 
 
 def _ne_forward(self, other):
+    try:
+        shape = broadcast_shapes([self.shape, other.shape])
+    except (ValueError, AssertionError) as error:
+        raise RuntimeError("incompatible broadcast shapes") from error
+    if tuple(shape) != tuple(self.shape):
+        raise RuntimeError("output with shape does not match the broadcast shape")
     n = self.numel()
     if n == 0:
         return self
-    other_b = other.expand(broadcast_shapes([self.shape, other.shape]))
+    other_b = other.expand(shape)
     sizes, x_strides = _strides_in(self.shape, self.stride())
     _, y_strides = _strides_in(other_b.shape, other_b.stride())
     sizes_d = sizes.to(self.device)
@@ -174,7 +177,6 @@ class NeBackward(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, self, other):
-        ctx.save_for_backward(self, other)
         ctx.zero = make_zero_plan(self, other)
         result = _ne_forward(self, other)
         ctx.mark_dirty(self)
@@ -182,7 +184,6 @@ class NeBackward(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        _, _ = ctx.saved_tensors
         return ctx.zero()
 
 
@@ -190,7 +191,6 @@ class NeScalarBackward(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, self, other):
-        ctx.save_for_backward(self)
         ctx.zero = make_zero_plan(self)
         result = _ne_scalar_forward(self, other)
         ctx.mark_dirty(self)
@@ -198,24 +198,41 @@ class NeScalarBackward(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        (_,) = ctx.saved_tensors
         return (ctx.zero()[0], None)
 
 
 logger = logging.getLogger(__name__)
 
 
-def ne_(A, B):
-    if torch.is_grad_enabled() and A.requires_grad and A.is_leaf:
+def _check_inplace(A):
+    if torch.is_grad_enabled() and A.requires_grad:
+        if A.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        if A._base is not None and A._base.is_leaf and A._base.requires_grad:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+    if any(size > 1 and stride == 0 for size, stride in zip(A.shape, A.stride())):
         raise RuntimeError(
-            "a leaf Variable that requires grad is being used in an in-place operation."
+            "more than one element of the written-to tensor refers to a single memory location"
         )
-    return NeBackward.apply(A, B)
+
+
+def ne_(A, B):
+    _check_inplace(A)
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        return NeBackward.apply(A, B)
+    result = _ne_forward(A, B)
+    increment_version(A)
+    return result
 
 
 def ne_scalar_(A, B):
-    if torch.is_grad_enabled() and A.requires_grad and A.is_leaf:
-        raise RuntimeError(
-            "a leaf Variable that requires grad is being used in an in-place operation."
-        )
-    return NeScalarBackward.apply(A, B)
+    _check_inplace(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return NeScalarBackward.apply(A, B)
+    result = _ne_scalar_forward(A, B)
+    increment_version(A)
+    return result
