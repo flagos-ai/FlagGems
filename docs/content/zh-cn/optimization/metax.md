@@ -140,36 +140,7 @@ FlagGems 的 MetaX MM 算子（`src/flag_gems/runtime/backend/_metax/`）提供�
 | `"reduceSmemUsage"` | 编译器减少共享内存占用；当大 Tile（BM=BN=256）耗尽单个 AP 共享内存时使用。 |
 | `"unprefetch"` | 对特定形状禁用软件预取；对不需要完整流水级的小批量 GEMM 有帮助。 |
 
-### 4.3 代表性分块配置
-
-下表来自 `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml` 中经过验证的配置，作为 LibTuner 的调优起点：
-
-| 形状类别 | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
-| :------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
-| 大型方阵 | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
-| 中型方阵 | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
-| 高窄矩阵（推理） | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
-| 宽矮矩阵 | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
-| 小批量 | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
-
-> [!TIP]
-> `GROUP_M = 8` 是方阵的良好默认值——将 8 个连续 M-Tile 分组，使它们共享 L2 中缓存的 B 矩阵切片，充分利用 8 MiB 共享 L2。对于高度矩形（N 很大、M 很小）的场景，`GROUP_M = 1` 可避免不完整分组带来的 L2 浪费。
-
-### 4.4 分组调度（Grouped Scheduling）提升 L2 复用
-
-```python
-pid = tl.program_id(0)
-num_pid_m = tl.cdiv(M, BLOCK_M)
-num_pid_n = tl.cdiv(N, BLOCK_N)
-num_pid_in_group = GROUP_M * num_pid_n
-group_id = pid // num_pid_in_group
-first_pid_m = group_id * GROUP_M
-group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
-pid_n = (pid % num_pid_in_group) // group_size_m
-```
-
-### 4.5 MMA 指令形状与 Thread-Value 映射
+### 4.3 MMA 指令形状与 Thread-Value 映射
 
 MetaX C 系列 GPU 通过 `mctlass` 库提供矩阵乘累加指令，命名规范为 `MACA_{M}x{N}x{K}_{D}{A}{B}{C}`，其中 M/N/K 为元素维度，D/A/B/C 分别为累加器类型、左操作数类型、右操作数类型和输出类型。以下 MMA Atom 已在 C 系列硬件上确认支持：
 
@@ -180,6 +151,12 @@ MetaX C 系列 GPU 通过 `mctlass` 库提供矩阵乘累加指令，命名规�
 | `MACA_16x16x32_F32F16F16F32` | 16 | 16 | 32 | FP16 | FP16 | FP32 | — （双 K 变体） |
 | `MACA_16x16x32_F32BF16BF16F32` | 16 | 16 | 32 | BF16 | BF16 | FP32 | — （双 K 变体） |
 | `MACA_16x16x32_I32I8I8I32` | 16 | 16 | 32 | INT8 | INT8 | INT32 | `tl.int8` |
+
+**A/B 操作数的 TV 随 K 深度变化。** C/D 累加器布局（16×16，每线程 4 个值）在全部 5 个 Atom 间完全一致。A 操作数布局在 K=16 与 K=32 Atom 之间存在差异：
+
+![MACA MMA A/B 操作数 TV — K=16 与 K=32 对比](/images/metax-mma-tv-ab-comparison.svg)
+
+每个色带对应一个 16 线程组（T0–15、T16–31、T32–47、T48–63）。K=16 Atom 中，每组持有其 M 行的 4 个连续 K 列（4 个 FP16/BF16 元素 = 2 个寄存器字）。K=32 Atom 中，每组持有 8 个 K 列（8 个元素 = FP16/BF16 为 4 个寄存器字；INT8 每字打包 4 字节，故仅 2 个寄存器字）。B 操作数沿 N 维镜像此布局。
 
 基础 FP16/BF16 Atom 对应的 MACA C++ 低级内建函数为：
 - `__builtin_mxc_mma_16x16x16f16(a, b, c)` — FP16 输入，FP32 累加
@@ -196,6 +173,12 @@ MetaX C 系列 GPU 通过 `mctlass` 库提供矩阵乘累加指令，命名规�
 
 简洁描述：线程 T 持有行 `{(T/16)*4, (T/16)*4+1, (T/16)*4+2, (T/16)*4+3}`，列为 `T%16`。多 Atom Tile 中，N 维通过沿 N 方向叠放 Atom 扩展，线程 T 的列扩展为 `T%16 + atom_n_idx*16`。
 
+**TV 视图（16×16 累加器矩阵的线程归属）：**
+
+![MACA 16×16×16 Atom — Thread-Value 映射](/images/metax-mma-tv-mapping.svg)
+
+即：同一列上的 4 个连续行元素由一个线程持有（列内 4 值向量），列号由 `T%16` 决定，行组由 `T/16` 决定。从共享内存加载 A/B 分片时按此映射计算地址即可避免额外 shuffle。
+
 **Triton 中的用法。** `tl.dot(a, b)` 会自动映射到上述 Atom。有两个标志影响实际走的代码路径：
 
 ```python
@@ -209,6 +192,35 @@ c = tl.dot(a, b, allow_tf32=True)
 
 > [!TIP]
 > BF16 MMA 的 FLOP/s 显著高于 C 系列的 FP32 模拟路径。对计算受限的 Kernel，使用 BF16 输入 + FP32 累加，或对 FP32 输入开启 `allow_tf32=True`。目标 MetaX C 系列 GPU（如 C550）的具体峰值 TFLOP/s 需在硬件上实测。
+
+### 4.4 代表性分块配置
+
+下表来自 `src/flag_gems/runtime/backend/_metax/mm_metax_expand.yaml` 中经过验证的配置，作为 LibTuner 的调优起点：
+
+| 形状类别 | BM | BN | BK | `num_warps` | `num_stages` | `pipeline` | `GROUP_M` |
+| :------- | :- | :- | :- | :---------- | :----------- | :--------- | :-------- |
+| 大型方阵 | 128 | 128 | 128 | 4 | 4 | `cpasync` | 8 |
+| 中型方阵 | 64 | 64 | 64 | 8 | 3 | `basic` | 1 |
+| 高窄矩阵（推理） | 16 | 64 | 32 | 2 | 4 | `basic` | 8 |
+| 宽矮矩阵 | 256 | 256 | 32 | 8 | 2 | `cpasync` | 8 |
+| 小批量 | 32 | 32 | 64 | 2 | 2 | `basic` | 1 |
+
+> [!TIP]
+> `GROUP_M = 8` 是方阵的良好默认值——将 8 个连续 M-Tile 分组，使它们共享 L2 中缓存的 B 矩阵切片，充分利用 8 MiB 共享 L2。对于高度矩形（N 很大、M 很小）的场景，`GROUP_M = 1` 可避免不完整分组带来的 L2 浪费。
+
+### 4.5 分组调度（Grouped Scheduling）提升 L2 复用
+
+```python
+pid = tl.program_id(0)
+num_pid_m = tl.cdiv(M, BLOCK_M)
+num_pid_n = tl.cdiv(N, BLOCK_N)
+num_pid_in_group = GROUP_M * num_pid_n
+group_id = pid // num_pid_in_group
+first_pid_m = group_id * GROUP_M
+group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+pid_n = (pid % num_pid_in_group) // group_size_m
+```
 
 ## 5. Packed FP32 向量运算
 
