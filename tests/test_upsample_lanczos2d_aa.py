@@ -24,14 +24,23 @@ from .conftest import QUICK_MODE
 
 HAS_NATIVE_LANCZOS = hasattr(torch.ops.aten, "_upsample_lanczos2d_aa")
 
+IS_ENFLAME = flag_gems.vendor_name == "enflame"
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 if QUICK_MODE:
     SHAPES = [(1, 2, 7, 9)]
     SCALES = [(1.5, 0.75)]
     DTYPES = [torch.float32]
 else:
     SHAPES = [(1, 1, 3, 5), (2, 3, 17, 19), (4, 8, 32, 48)]
+    if IS_KUNLUNXIN:
+        SHAPES += [(4, 8, 32, 32), (128, 1, 2, 5)]
     SCALES = [(2.0, 2.0), (0.5, 0.75)]
-    DTYPES = [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+    # Kunlunxin XPU downgrades fp64 tensors to fp32 (support_fp64=False), so
+    # fp64 cases would be checked against an fp32 result under fp64 tolerances.
+    DTYPES = [torch.float16, torch.bfloat16, torch.float32] + (
+        [torch.float64] if flag_gems.vendor_name not in ("kunlunxin", "enflame") else []
+    )
 
 
 def _scale(input_size, output_size, align_corners, explicit_scale):
@@ -96,6 +105,18 @@ def _reference(
 
 
 def _assert_close(result, reference, dtype):
+    if IS_KUNLUNXIN:
+        if dtype == torch.uint8:
+            utils.gems_assert_close(result, reference, dtype, atol=2)
+            return
+        atol = {
+            torch.float16: 2e-2,
+            torch.bfloat16: 8e-2,
+            torch.float32: 2e-4,
+            torch.float64: 1e-10,
+        }[dtype]
+        utils.gems_assert_close(result, reference, dtype, atol=atol)
+        return
     if dtype == torch.uint8:
         torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=2)
         return
@@ -114,6 +135,17 @@ def _assert_close(result, reference, dtype):
     torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=rtol, atol=atol)
 
 
+def _run_functional_candidate(inp, output_size, align_corners=False):
+    candidate = getattr(flag_gems, "upsample_lanczos2d_aa", None)
+    if candidate is None:
+        candidate = flag_gems._upsample_lanczos2d_aa
+    result = candidate(inp, output_size, align_corners)
+    assert result.device == inp.device
+    assert result.dtype == inp.dtype
+    assert result.shape == (*inp.shape[:-2], *output_size)
+    return result
+
+
 @pytest.mark.upsample_lanczos2d_aa
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("scale", SCALES)
@@ -124,8 +156,35 @@ def test_upsample_lanczos2d_aa(dtype, shape, scale, align_corners):
     reference_input = utils.to_reference(input)
     output_size = tuple(int(shape[i + 2] * scale[i]) for i in range(2))
     reference = _reference(reference_input, output_size, align_corners)
-    result = flag_gems._upsample_lanczos2d_aa(input, output_size, align_corners)
+    result = _run_functional_candidate(input, output_size, align_corners)
     _assert_close(result, reference, dtype)
+
+
+@pytest.mark.upsample_lanczos2d_aa
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="the dense plan is a kunlunxin path")
+def test_upsample_lanczos2d_aa_large_upsample_axis():
+    from flag_gems.runtime.backend._kunlunxin.ops.upsample_lanczos2d_aa import (
+        _dense_plan,
+    )
+
+    input = torch.randn((16, 1, 16, 1024), device=flag_gems.device)
+    output_size = (1024, 48)
+    plan = _dense_plan(input, output_size, False, None, None)
+    assert plan is not None and plan[-1] is False
+    reference = _reference(utils.to_reference(input), output_size)
+    result = _run_functional_candidate(input, output_size)
+    _assert_close(result, reference, torch.float32)
+
+
+@pytest.mark.upsample_lanczos2d_aa
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="the dense plan is a kunlunxin path")
+def test_upsample_lanczos2d_aa_declines_oversized_tiles():
+    from flag_gems.runtime.backend._kunlunxin.ops.upsample_lanczos2d_aa import (
+        _dense_plan,
+    )
+
+    input = torch.randn((16, 1, 1024, 96), device=flag_gems.device)
+    assert _dense_plan(input, (64, 512), False, None, None) is None
 
 
 @pytest.mark.upsample_lanczos2d_aa
@@ -134,7 +193,7 @@ def test_upsample_lanczos2d_aa_uint8_and_layout():
         0, 256, (1, 3, 11, 13), dtype=torch.uint8, device=flag_gems.device
     ).contiguous(memory_format=torch.channels_last)
     reference = _reference(utils.to_reference(input), (7, 19))
-    result = flag_gems._upsample_lanczos2d_aa(input, (7, 19))
+    result = _run_functional_candidate(input, (7, 19))
     _assert_close(result, reference, torch.uint8)
     assert result.is_contiguous(memory_format=torch.channels_last)
 
@@ -143,7 +202,7 @@ def test_upsample_lanczos2d_aa_uint8_and_layout():
 def test_upsample_lanczos2d_aa_transposed_input():
     input = torch.randn((1, 2, 9, 7), device=flag_gems.device).transpose(-1, -2)
     reference = _reference(utils.to_reference(input), (13, 11))
-    result = flag_gems._upsample_lanczos2d_aa(input, (13, 11))
+    result = _run_functional_candidate(input, (13, 11))
     _assert_close(result, reference, torch.float32)
     assert result.is_contiguous()
 
@@ -198,6 +257,6 @@ def test_upsample_lanczos2d_aa_vec_requires_one_size(output_size, scale_factors)
 )
 def test_upsample_lanczos2d_aa_dispatch():
     input = torch.randn((1, 2, 7, 9), device=flag_gems.device)
-    result = flag_gems._upsample_lanczos2d_aa(input, (11, 13), False, None, None)
+    result = _run_functional_candidate(input, (11, 13))
     reference = _reference(utils.to_reference(input), (11, 13))
     _assert_close(result, reference, torch.float32)

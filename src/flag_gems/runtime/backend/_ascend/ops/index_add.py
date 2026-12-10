@@ -116,20 +116,33 @@ def _index_add_contiguous_suffix_kernel(
             row = pid_row * BLOCK_M + row_offset
             row_mask = active_group & (row < row_count)
 
-            src_dim_idx = row % index_len
-            prefix_idx = row // index_len
+            # A masked load still needs a valid base address: the unused first
+            # row-group has pid_row == -1, so `row` is negative there and both
+            # `index + src_dim_idx` and `src + src_offsets` would be computed
+            # below the allocation. Masking the lanes does not help, because the
+            # Ascend lowering issues the scalar base address regardless and the
+            # core traps with
+            #   errorStr: The scalar instruction accesses an invalid GM address
+            # once that address is not mapped. Whether it is mapped depends on
+            # what the caching allocator placed before `src`, which is why this
+            # only fired after a larger index_add in the same process. Sanitize
+            # the coordinate before decoding, as the flat kernel below does.
+            safe_row = tl.where(row_mask, row, 0)
+
+            src_dim_idx = safe_row % index_len
+            prefix_idx = safe_row // index_len
             dst_dim_idx = tl.load(index + src_dim_idx, mask=row_mask, other=0).to(
                 tl.int64
             )
             valid = row_mask & (dst_dim_idx >= 0) & (dst_dim_idx < out_dim)
 
-            src_offsets = row * suffix_size + cols
-            # Keep the base scalar so complete columns retain vector stores.
-            # Masked atomics may still issue zero updates after Ascend lowering.
-            out_row = tl.where(valid, prefix_idx * out_dim + dst_dim_idx, 0)
             safe_cols = cols
             if not FULL_COLUMNS:
                 safe_cols = tl.minimum(cols, suffix_size - 1)
+            src_offsets = safe_row * suffix_size + safe_cols
+            # Keep the base scalar so complete columns retain vector stores.
+            # Masked atomics may still issue zero updates after Ascend lowering.
+            out_row = tl.where(valid, prefix_idx * out_dim + dst_dim_idx, 0)
             out_offsets = out_row * suffix_size + safe_cols
             values = tl.load(src + src_offsets, mask=row_mask & col_mask, other=0.0)
             if ACCUMULATE_FP32:
@@ -263,19 +276,28 @@ def _assert_index_in_bounds(index, upper_bound):
         ), "0 <= index < self.size(dim)"
         return
     with torch_device_fn.device(index.device):
-        single_program = index.numel() <= 8192
+        count = index.numel()
+        # Spread the scan. Sending the whole index to one program saves a
+        # reduction and one scalar read back, but it also serializes the scan
+        # onto a single core, and that costs far more than it saves: scanning
+        # 4096 indices on grid (1,) measures 258.8 us, which is 7x the add
+        # kernel this is guarding (35.1 us for a 4096-wide fp16 row) and 10x
+        # the same scan spread over 32 programs (11.0 us). Past 8192 indices
+        # the 1024-element block already reaches enough programs and a smaller
+        # one stops helping (262144 indices: 460.7 us at 1024, 479.1 at 128).
+        block = 128 if count <= 8192 else 1024
+        grid = (max(1, min(triton.cdiv(count, block), 65535)),)
+        single_program = grid[0] == 1
         if single_program:
             valid = torch.empty((), dtype=torch.int32, device=index.device)
-            grid = (1,)
         else:
             valid = torch.ones((), dtype=torch.int32, device=index.device)
-            grid = (min(triton.cdiv(index.numel(), 1024), 65535),)
         _index_add_bounds_kernel[grid](
             index,
             valid,
-            index.numel(),
+            count,
             upper_bound,
-            BLOCK=1024,
+            BLOCK=block,
             SINGLE_PROGRAM=single_program,
         )
     assert valid.item() != 0, "0 <= index < self.size(dim)"
@@ -341,10 +363,32 @@ def _run_contiguous_suffix_flat_path(out, dim, index, src, alpha):
     return True
 
 
-def _contiguous_suffix_block_config(row_count, suffix_size):
+# A column block wider than this buys nothing measurable: an 8192-wide fp32
+# index_add runs at 29.3 us with 16 KiB column blocks and 28.1 us with 32 KiB,
+# and UB is 192 KiB in total, so the block stops growing with the row here.
+_SUFFIX_BLOCK_BYTES = 32 * 1024
+
+
+def _contiguous_suffix_block_config(row_count, suffix_size, element_size):
     block_m = 16
-    block_n = min(512, triton.next_power_of_2(suffix_size))
+    # BLOCK_N must divide the row. Where it does not, the kernel clamps its
+    # column vector to the last element of the row, which makes the column
+    # addresses non-affine and loses the contiguous vector access for every
+    # row, not just the ragged one: a 768-wide fp16 index_add measures
+    # 15728.8 us clamped against 72.2 us on a dividing block, and 640-wide
+    # 12968.4 us against 27.7 us for the 512-wide row either side of it.
+    # The largest power of two dividing the row is always such a block, and it
+    # is never slower than the 512-element cap that used to be taken -- for a
+    # row that is itself a power of two it makes the row one single column
+    # block, worth a further 1.7x at 1024 wide fp32 (54.7 -> 32.2 us) and 5.5x
+    # at 4096 wide fp16 (194.6 -> 35.1 us), because every extra column block
+    # re-reads the index and re-derives the same addresses.
+    block_n = min(
+        suffix_size & (-suffix_size), max(1, _SUFFIX_BLOCK_BYTES // element_size)
+    )
     if triton.cdiv(suffix_size, block_n) > 65535:
+        # Only reachable for a row whose power-of-two divisor is tiny, i.e. an
+        # odd row above 65535 elements. Those get the dim_compress path.
         return None
 
     row_blocks = triton.cdiv(row_count, block_m)
@@ -381,7 +425,7 @@ def _run_contiguous_suffix_path(out, dim, index, src, alpha):
         return _run_contiguous_suffix_flat_path(out, dim, index, src, alpha)
 
     row_count = _volume(src.shape[:dim]) * index.numel()
-    config = _contiguous_suffix_block_config(row_count, suffix_size)
+    config = _contiguous_suffix_block_config(row_count, suffix_size, out.element_size())
     if config is None:
         return False
 
@@ -404,6 +448,10 @@ def _run_contiguous_suffix_path(out, dim, index, src, alpha):
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             ROW_BLOCKS_PER_PROGRAM=row_blocks_per_program,
+            # Always true for a block_n from _contiguous_suffix_block_config,
+            # which picks a power-of-two divisor of the row precisely so the
+            # clamped branch is not taken. Left as the real predicate so the
+            # kernel stays correct if it is ever launched with another config.
             FULL_COLUMNS=(suffix_size % block_n == 0),
             ACCUMULATE_FP32=(
                 out.dtype == torch.float32 and src.dtype == torch.bfloat16
@@ -412,7 +460,7 @@ def _run_contiguous_suffix_path(out, dim, index, src, alpha):
     return True
 
 
-def index_add(inp, dim, index, src, alpha=1):
+def _index_add_generic(inp, dim, index, src, alpha=1):
     logger.debug("GEMS_ASCEND INDEX_ADD")
 
     inp = inp.contiguous()
@@ -469,7 +517,7 @@ def index_add(inp, dim, index, src, alpha=1):
         return out
 
 
-def index_add_(inp, dim, index, src, alpha=1):
+def _index_add__generic(inp, dim, index, src, alpha=1):
     logger.debug("GEMS_ASCEND INDEX_ADD_")
 
     index = index.contiguous()
@@ -553,3 +601,39 @@ def index_add_(inp, dim, index, src, alpha=1):
             inp.copy_(out_contig)
 
     return inp
+
+
+# ---------------------------------------------------------------------------
+# No TensorView fast path here, deliberately.
+#
+# Two TensorView forms were measured on 910B4-1 (CANN 9.1.0, flagtree 3.5.1)
+# against the kernel above, each kernel timed on its own with do_bench_npu, no
+# range check and no clone in the measured region:
+#
+#   * gather the addressed rows through a GatherScatterView, add, scatter back
+#     through the same view: 32.9 us / 42.8 us / 56.9 us on 65536x128 fp16,
+#     32768x1024 fp32 and 151936x4096 fp16 with 4096 indices.
+#   * load the source rows through a PartitionView and atomic_add the tile
+#     straight to GM: 25.4 / 30.7 / 36.8 us on the same three.
+#
+# The second form is the faster of the two and needs no unique-index check at
+# all, which the first one does (two tiles holding the same row each read it
+# before either writes back, and torch.index_add explicitly permits repeats).
+# It is still not a reason to use TensorView here: the identical kernel with
+# the source loaded by an ordinary 2-D tl.load instead of a block DMA measures
+# 25.6 / 30.8 / 36.9 us, i.e. the same to within 1%. This operator is bound by
+# the scattered atomic accumulate into GM, and the view only addresses the
+# load side, so there is nothing for it to win. That is unlike index_select,
+# index_copy_ and index_put, where the gather or scatter addressing itself is
+# what the view replaces.
+#
+# What did cost this operator its time was the launch config of the kernel
+# above, and that is fixed in _contiguous_suffix_block_config and
+# _assert_index_in_bounds -- see their comments. On the production entry point
+# that took 151936x4096 fp16 with 4096 indices from 458.9 us to 48.3 us and
+# 32768x768 fp16 from 15991.8 us to 84.2 us. Kernel against kernel on the
+# first of those, the retuned one runs at 35.1 us against the 36.8 us of the
+# better TensorView form, which is the other reason not to add one.
+# ---------------------------------------------------------------------------
+index_add = _index_add_generic
+index_add_ = _index_add__generic

@@ -55,10 +55,73 @@ ALLOWED_TORCH_CALLS = {
     "ones_like",
     "arange",
     "from_numpy",
+    # Sparse tensor construction from indices and values.
+    "sparse_coo_tensor",
+    "sparse_csr_tensor",
+    "sparse_csc_tensor",
     "result_type",
     "promote_types",
     "is_grad_enabled",
     "set_grad_enabled",
+    # view ops: return aliases of the input storage, no kernel launch
+    "adjoint",
+    "broadcast_to",
+    "chunk",
+    "detach",
+    "diagonal",
+    "dsplit",
+    "hsplit",
+    "vsplit",
+    "imag",
+    "real",
+    "moveaxis",
+    "movedim",
+    "narrow",
+    "permute",
+    "select",
+    "split",
+    "split_with_sizes",
+    "squeeze",
+    "swapaxes",
+    "swapdims",
+    "t",
+    "tensor_split",
+    "transpose",
+    "unbind",
+    "unflatten",
+    "unsqueeze",
+    "view_as_complex",
+    "view_as_real",
+    # may return a view or, for non-contiguous input, a copy (launching a copy
+    # kernel). Allowed on purpose: the copy is layout-only, not tensor compute.
+    "reshape",
+    "flatten",
+    "ravel",
+    "conj",
+    # memory management / allocation, no compute
+    "empty_permuted",
+    "empty_quantized",
+    "as_tensor",
+    "asarray",
+    "scalar_tensor",
+    "manual_seed",
+    "get_rng_state",
+    "set_rng_state",
+    "Generator",
+    # metadata / type queries, no kernel
+    "numel",
+    "is_complex",
+    "is_conj",
+    "is_inference",
+    "is_signed",
+    "is_same_size",
+    "is_storage",
+    "can_cast",
+    "broadcast_shapes",
+    "get_default_device",
+    "set_default_dtype",
+    "set_default_device",
+    "typename",
 }
 # torch sub-namespaces that are runtime/infra rather than tensor compute.
 ALLOWED_TORCH_NAMESPACES = {
@@ -80,6 +143,10 @@ ALLOWED_TORCH_NAMESPACES = {
     "mps",
     "gcu",
     "ixuca",
+}
+# torch.ops.aten.* calls that only query tensor metadata (no device compute).
+ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten.is_non_overlapping_and_dense",
 }
 PRAGMA = "allow-torch-compute"
 CORE_DIRS = ("ops", "deprecated", "experimental_ops")
@@ -126,6 +193,11 @@ def classify(name: str, aliases: set[str]) -> bool:
     if name.startswith("torch.nn.functional."):
         return True
     if name.startswith("torch.ops.aten."):
+        # torch.ops.aten.<op>[.<overload>]: allowed if <op> is a metadata/creation
+        # helper from ALLOWED_TORCH_CALLS or an explicit aten-only entry.
+        op = parts[3] if len(parts) > 3 else ""
+        if op in ALLOWED_TORCH_CALLS or f"torch.ops.aten.{op}" in ALLOWED_ATEN_CALLS:
+            return False
         return True
     # Bumps the autograd version counter after a direct device-kernel mutation;
     # it does not perform tensor computation.
