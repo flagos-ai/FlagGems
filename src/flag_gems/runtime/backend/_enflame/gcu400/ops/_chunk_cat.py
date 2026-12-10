@@ -20,15 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-import flag_gems
 from flag_gems.utils import libentry
-
-try:
-    from flag_gems.runtime.backend._enflame import arch_version
-
-    _GCU400 = arch_version in (400, 410)
-except ImportError:
-    _GCU400 = False
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +45,7 @@ def _chunk_cat_kernel_1d(
     chunk_idx = out_idx // chunk_size
     within_chunk = out_idx % chunk_size
     orig_idx = chunk_idx * chunk_size + within_chunk
-    data = tl.load(input_ptr + orig_idx, mask=mask & (orig_idx < input_size))
+    data = tl.load(input_ptr + orig_idx, mask=mask & (orig_idx < input_size), other=0.0)
     tl.store(output_ptr + out_idx, data, mask=mask)
 
 
@@ -87,7 +79,7 @@ def _chunk_cat_kernel_2d_dim0(
     orig_idx = orig_row * remaining + col
     valid = mask & (orig_row < input_size_0)
 
-    data = tl.load(input_ptr + orig_idx, mask=valid)
+    data = tl.load(input_ptr + orig_idx, mask=valid, other=0.0)
     tl.store(output_ptr + out_idx, data, mask=mask)
 
 
@@ -120,7 +112,7 @@ def _chunk_cat_kernel_2d_dim1(
     orig_idx = row * input_size_1 + orig_col
     valid = mask & (orig_col < input_size_1)
 
-    data = tl.load(input_ptr + orig_idx, mask=valid)
+    data = tl.load(input_ptr + orig_idx, mask=valid, other=0.0)
     tl.store(output_ptr + out_idx, data, mask=mask)
 
 
@@ -132,37 +124,41 @@ def _chunk_cat_kernel_nd(
     dim_size,
     num_chunks,
     chunk_size,
-    stride_before,
     stride_after,
     total_output_elements,
+    num_tensors,
+    tensor_idx,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Generic kernel for N-D input tensor along any dim."""
+    """Generic kernel for one input tensor along any dim.
+
+    Writes only the output slots that belong to ``tensor_idx``; the union over
+    all tensor indices covers every output element, and out-of-range (padded)
+    split positions are stored as zeros.
+    """
     pid = tl.program_id(0)
     block_start = pid * BLOCK_SIZE
-    offsets = tl.arange(0, BLOCK_SIZE)
-    out_idx = block_start + offsets
-    mask = out_idx < total_output_elements
+    idx = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = idx < total_output_elements
 
-    # Output layout: [...before..., num_chunks, chunk_size, ...after...]
-    chunk_block = chunk_size * stride_after
-    full_block = num_chunks * chunk_block
-
-    before_idx = out_idx // full_block
-    remainder = out_idx % full_block
-    chunk_idx = remainder // chunk_block
-    remainder2 = remainder % chunk_block
-    within = remainder2 // stride_after
-    after_idx = remainder2 % stride_after
+    after_idx = idx % stride_after
+    remainder = idx // stride_after
+    within = remainder % chunk_size
+    remainder2 = remainder // chunk_size
+    chunk_idx = remainder2 % num_chunks
+    before_idx = remainder2 // num_chunks
 
     orig_dim_idx = chunk_idx * chunk_size + within
-    orig_idx = (
-        before_idx * (dim_size * stride_after) + orig_dim_idx * stride_after + after_idx
-    )
     valid = mask & (orig_dim_idx < dim_size)
 
-    data = tl.load(input_ptr + orig_idx, mask=valid, other=0.0)
-    tl.store(output_ptr + out_idx, data, mask=mask)
+    input_offset = (before_idx * dim_size + orig_dim_idx) * stride_after + after_idx
+    output_offset = (
+        ((before_idx * num_chunks + chunk_idx) * num_tensors + tensor_idx) * chunk_size
+        + within
+    ) * stride_after + after_idx
+
+    data = tl.load(input_ptr + input_offset, mask=valid, other=0.0)
+    tl.store(output_ptr + output_offset, data, mask=mask)
 
 
 def _chunk_cat_triton_1d(
@@ -258,11 +254,10 @@ def _chunk_cat_triton_nd(
     for i in range(dim + 1, tensor.ndim):
         stride_after *= tensor.shape[i]
 
-    output_shape = (
-        list(tensor.shape[:dim])
-        + [num_chunks, chunk_size]
-        + list(tensor.shape[dim + 1 :])
-    )
+    output_shape = list(tensor.shape[:dim]) + [
+        num_chunks,
+        chunk_size * stride_after,
+    ]
     output = torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
 
     BLOCK = 1024
@@ -275,9 +270,10 @@ def _chunk_cat_triton_nd(
         dim_size,
         num_chunks,
         chunk_size,
-        stride_before,
         stride_after,
         total_output,
+        1,
+        0,
         BLOCK_SIZE=BLOCK,
     )
 
@@ -287,33 +283,6 @@ def _chunk_cat_triton_nd(
 def _chunk_cat_triton(tensor: torch.Tensor, dim: int, num_chunks: int) -> torch.Tensor:
     """Main Triton implementation for single tensor."""
     dim = dim % tensor.ndim
-
-    # gcu400 zero-copy fast path: for a single contiguous tensor whose split
-    # dimension divides evenly, every kernel below computes
-    # orig_idx == out_idx, so the op is just a reshape.  Returning a view
-    # removes one device allocation and one Triton launch, which dominate the
-    # tiny shapes in the core benchmark (gems ~3.9us vs aten ~2.5us on L600).
-    # Restricted to enflame gcu400/410 so other backends are untouched; all
-    # other cases (non-contiguous, padded split, multiple tensors) keep the
-    # original kernels and their exact output shapes.
-    dim_size = tensor.shape[dim]
-    if _GCU400 and tensor.is_contiguous() and dim_size % num_chunks == 0:
-        chunk_size = dim_size // num_chunks
-        if tensor.ndim == 1:
-            out_shape = [num_chunks, chunk_size]
-        elif tensor.ndim == 2:
-            out_shape = (
-                [num_chunks, chunk_size * tensor.shape[1]]
-                if dim == 0
-                else [tensor.shape[0], num_chunks, chunk_size]
-            )
-        else:
-            out_shape = (
-                list(tensor.shape[:dim])
-                + [num_chunks, chunk_size]
-                + list(tensor.shape[dim + 1 :])
-            )
-        return tensor.view(out_shape)
 
     if tensor.numel() == 0:
         # Return empty tensor with correct output shape
@@ -355,10 +324,8 @@ def _chunk_cat_impl(
     if len(tensors) == 1:
         return _chunk_cat_triton(tensors[0], dim, num_chunks)
 
-    # Multiple tensors case
-    # NOTE: The multi-tensor path uses PyTorch ops (chunk, cat, stack) rather than a
-    # custom Triton kernel. A fused Triton kernel for multi-tensor _chunk_cat is left
-    # as a future optimization.
+    # Multiple tensors case: each tensor's split slots are written into the
+    # output by a Triton kernel; padded slots are stored as zeros.
     dim = dim % ndim
     dim_size = tensors[0].shape[dim]
     chunk_size = (dim_size + num_chunks - 1) // num_chunks
@@ -366,88 +333,37 @@ def _chunk_cat_impl(
     dtype = tensors[0].dtype
     num_tensors = len(tensors)
 
-    # For multiple tensors, we:
-    # 1. Chunk each tensor into num_chunks pieces (padding as needed)
-    # 2. Concatenate corresponding chunks from each tensor
+    stride_before = 1
+    for i in range(dim):
+        stride_before *= tensors[0].shape[i]
 
-    # First chunk each tensor
-    all_chunked = []
-    for tensor in tensors:
-        chunks = torch.chunk(tensor, num_chunks, dim=dim)
+    stride_after = 1
+    for i in range(dim + 1, ndim):
+        stride_after *= tensors[0].shape[i]
 
-        # Pad each chunk to chunk_size
-        padded_chunks = []
-        for chunk in chunks:
-            pad_shape = list(chunk.shape)
-            pad_shape[dim] = chunk_size - chunk.shape[dim]
-            if pad_shape[dim] > 0:
-                padding_tensor = torch.zeros(pad_shape, dtype=dtype, device=device)
-                chunk = flag_gems.cat([chunk, padding_tensor], dim=dim)
-            padded_chunks.append(chunk)
+    output_shape = list(tensors[0].shape[:dim]) + [
+        num_chunks,
+        chunk_size * num_tensors * stride_after,
+    ]
+    output = torch.empty(output_shape, dtype=dtype, device=device)
 
-        # Stack to get [num_chunks, ...] shape
-        chunked = flag_gems.stack(padded_chunks, dim=dim)
-        all_chunked.append(chunked)
-
-    # Now interleave: for each chunk index, concatenate tensors' chunks
-    # Result shape: [..., num_chunks, chunk_size * num_tensors, ...] (for dim > 0)
-    # For dim=0: [num_chunks, chunk_size * num_tensors * remaining]
-
-    if dim == 0:
-        # For dim=0: output shape is [num_chunks, chunk_size * num_tensors * remaining]
-        if ndim == 1:
-            remaining = 1
-        else:
-            remaining = 1
-            for i in range(1, ndim):
-                remaining *= tensors[0].shape[i]
-        output_shape = [num_chunks, chunk_size * num_tensors * remaining]
-
-        # Build output
-        output = torch.zeros(output_shape, dtype=dtype, device=device)
-
-        for chunk_idx in range(num_chunks):
-            for tensor_idx, chunk_data in enumerate(
-                [all_chunked[t][chunk_idx] for t in range(num_tensors)]
-            ):
-                # chunk_data has shape [chunk_size, ...] (remaining dims)
-                src_flat = chunk_data.flatten()
-                dst_start = chunk_idx * (
-                    chunk_size * num_tensors * remaining
-                ) + tensor_idx * (chunk_size * remaining)
-                dst_flat = output.view(-1)
-                dst_flat[dst_start : dst_start + len(src_flat)] = src_flat
-    else:
-        # For dim > 0: output shape inserts num_chunks at position dim, chunk_size * num_tensors at dim+1
-        output_shape = list(tensors[0].shape)
-        # Replace dimension dim with num_chunks, insert chunk_size * num_tensors at dim+1
-        new_shape = []
-        for i in range(ndim):
-            if i < dim:
-                new_shape.append(tensors[0].shape[i])
-            elif i == dim:
-                new_shape.append(num_chunks)
-            elif i == dim + 1:
-                new_shape.append(chunk_size * num_tensors)
-            else:
-                new_shape.append(tensors[0].shape[i])
-        output_shape = new_shape
-
-        output = torch.zeros(output_shape, dtype=dtype, device=device)
-
-        # Build output by iterating over chunks
-        for chunk_idx in range(num_chunks):
-            for tensor_idx in range(num_tensors):
-                chunk_data = all_chunked[tensor_idx][chunk_idx]
-
-                # Create index for output
-                output_idx = [slice(None)] * ndim
-                output_idx[dim] = chunk_idx
-                output_idx[dim + 1] = slice(
-                    tensor_idx * chunk_size, (tensor_idx + 1) * chunk_size
-                )
-
-                output[tuple(output_idx)] = chunk_data
+    total_output = stride_before * num_chunks * chunk_size * stride_after
+    if total_output > 0:
+        BLOCK = 1024
+        grid = (triton.cdiv(total_output, BLOCK),)
+        for tensor_idx, tensor in enumerate(tensors):
+            _chunk_cat_kernel_nd[grid](
+                tensor,
+                output,
+                dim_size,
+                num_chunks,
+                chunk_size,
+                stride_after,
+                total_output,
+                num_tensors,
+                tensor_idx,
+                BLOCK_SIZE=BLOCK,
+            )
 
     return output
 

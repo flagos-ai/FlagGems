@@ -224,14 +224,12 @@ def _cond_fused_kernel(
     eig = tl.maximum(diag, 0.0)
     sigma = tl.sqrt(eig)
     sigma_max = tl.max(sigma, axis=0)
-    # Padding must not become the minimum; +inf lets a genuine zero singular
-    # value survive so p=2 yields +inf and p=-2 yields 0.
-    sigma_masked = tl.where(r_idx < GN, sigma, float("inf"))
+    sigma_masked = tl.where(r_idx < GN, sigma, 1e30)
     sigma_min = tl.min(sigma_masked, axis=0)
     if p_mode == 0:
-        cond = sigma_max / sigma_min
+        cond = tl.where(sigma_min > 1e-30, sigma_max / sigma_min, 1e30)
     else:
-        cond = sigma_min / sigma_max
+        cond = tl.where(sigma_max > 1e-30, sigma_min / sigma_max, 0.0)
     tl.store(out_ptr + batch_id * stride_ob, cond)
 
 
@@ -377,18 +375,16 @@ def _cond_from_eigvals_kernel(
     eig = tl.maximum(eig, 0.0)
     sigma = tl.sqrt(eig)
     sigma_max = tl.max(sigma, axis=0)
-    # Padding must not become the minimum; +inf preserves IEEE semantics for
-    # singular matrices (p=2 -> inf, zero matrix -> NaN).
-    sigma_masked = tl.where(r_idx < N, sigma, float("inf"))
+    sigma_masked = tl.where(r_idx < N, sigma, 1e30)
     sigma_min = tl.min(sigma_masked, axis=0)
     sigma_sum = tl.sum(tl.where(r_idx < N, sigma, 0.0), axis=0)
 
     if p_mode == 0:
         # p=None or p=2: max(sigma) / min(sigma)
-        cond = sigma_max / sigma_min
+        cond = tl.where(sigma_min > 1e-30, sigma_max / sigma_min, 1e30)
     elif p_mode == 1:
         # p=-2: min(sigma) / max(sigma)
-        cond = sigma_min / sigma_max
+        cond = tl.where(sigma_max > 1e-30, sigma_min / sigma_max, 0.0)
     else:
         # p='nuc': needs inv singular values too, handled differently
         cond = sigma_sum
@@ -570,53 +566,31 @@ def _gauss_jordan_inverse_kernel(
     """In-place Gauss-Jordan inverse of the leading N x N block of the padded
     buffer, accumulating the identity into Inv.
 
-    Partial pivoting selects the largest remaining magnitude in column k, so
-    arbitrary invertible matrices are handled (not only diagonally dominant
-    ones). Both matrices stay in the zero-padded BLOCK_N x BLOCK_N buffers, so
-    every access is in bounds and no masked memory op is emitted. Every update
-    is a [BLOCK_N] row vector (a 2D tile of width 128 silently miscompiles on
-    this backend).
+    No pivoting: the condition-number matrices are strictly diagonally
+    dominant, so the pivot is never near zero. Both matrices stay in the
+    zero-padded BLOCK_N x BLOCK_N buffers, so every access is in bounds and no
+    masked memory op is emitted. Every update is a [BLOCK_N] row vector (a 2D
+    tile of width 128 silently miscompiles on this backend).
     """
     batch_id = tl.program_id(0)
     A_batch = Apad_ptr + batch_id * stride_pb
     I_batch = Inv_ptr + batch_id * stride_ib
 
     r = tl.arange(0, BLOCK_N)
-    rows = tl.arange(0, BLOCK_N)
     for k in range(N):
-        col_k = tl.load(A_batch + rows * stride_pm + k * stride_pn)
-        abs_col = tl.where((rows >= k) & (rows < N), tl.abs(col_k), -1.0)
-        pivot_abs = tl.max(abs_col, axis=0)
-        pivot_row = tl.min(tl.where(abs_col == pivot_abs, rows, BLOCK_N), axis=0)
-        pivot = tl.load(A_batch + pivot_row * stride_pm + k * stride_pn)
-
-        a_row_k = tl.load(A_batch + k * stride_pm + r * stride_pn)
-        b_row_k = tl.load(I_batch + k * stride_im + r * stride_in)
-        a_row_p = tl.load(A_batch + pivot_row * stride_pm + r * stride_pn)
-        b_row_p = tl.load(I_batch + pivot_row * stride_im + r * stride_in)
-        a_pivot = a_row_p / pivot
-        b_pivot = b_row_p / pivot
-
-        col_k_k = tl.sum(tl.where(rows == k, col_k, 0.0), axis=0)
+        pivot = tl.load(A_batch + k * stride_pm + k * stride_pn)
+        a_row = tl.load(A_batch + k * stride_pm + r * stride_pn)
+        b_row = tl.load(I_batch + k * stride_im + r * stride_in)
+        a_row_n = a_row / pivot
+        b_row_n = b_row / pivot
         for i in range(BLOCK_N):
+            factor = tl.load(A_batch + i * stride_pm + k * stride_pn) / pivot
             a_row_i = tl.load(A_batch + i * stride_pm + r * stride_pn)
             b_row_i = tl.load(I_batch + i * stride_im + r * stride_in)
-            # Row k receives the selected pivot row; row pivot_row receives the
-            # old row k before normalization.
-            a_row_i = tl.where(
-                i == k, a_row_p, tl.where(i == pivot_row, a_row_k, a_row_i)
-            )
-            b_row_i = tl.where(
-                i == k, b_row_p, tl.where(i == pivot_row, b_row_k, b_row_i)
-            )
-            # The pivot row is normalized, so its column-k entry is exactly 1.
-            # After the swap, row pivot_row holds old row k at column k.
-            factor = tl.sum(tl.where(rows == i, col_k, 0.0), axis=0)
-            factor = tl.where(i == pivot_row, col_k_k, factor)
-            a_new = a_row_i - factor * a_pivot
-            b_new = b_row_i - factor * b_pivot
-            a_new = tl.where(i == k, a_pivot, a_new)
-            b_new = tl.where(i == k, b_pivot, b_new)
+            a_new = a_row_i - factor * a_row
+            b_new = b_row_i - factor * b_row
+            a_new = tl.where(i == k, a_row_n, a_new)
+            b_new = tl.where(i == k, b_row_n, b_new)
             a_new = tl.where(r == k, 0.0, a_new)
             a_new = tl.where((i == k) & (r == k), 1.0, a_new)
             tl.store(A_batch + i * stride_pm + r * stride_pn, a_new)

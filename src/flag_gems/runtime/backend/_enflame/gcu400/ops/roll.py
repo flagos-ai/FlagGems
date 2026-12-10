@@ -32,13 +32,41 @@ MAX_DIMS = 5
 GRID_X_SPLIT = 32768
 
 
-def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ROLL")
-
+def _roll_impl(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
     validate_inputs(inp, shifts, dims)
     if _can_use_triton(inp):
         return _roll_triton(inp, _as_tuple(shifts), dims)
     return _candidate_fallback(inp, shifts, dims)
+
+
+def roll_backward(grad: torch.Tensor, shifts, dims=None) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME ROLL_BACKWARD")
+    inverse_shifts = tuple(-shift for shift in reversed(_as_tuple(shifts)))
+    inverse_dims = None
+    if dims is not None and not _is_empty_sequence(dims):
+        inverse_dims = tuple(reversed(_as_tuple(dims)))
+    return _roll_impl(grad, inverse_shifts, inverse_dims)
+
+
+class RollAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, shifts, dims):
+        ctx.shifts = tuple(_as_tuple(shifts))
+        ctx.dims = (
+            None if dims is None or _is_empty_sequence(dims) else tuple(_as_tuple(dims))
+        )
+        return _roll_impl(inp, shifts, dims)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return roll_backward(grad_output, ctx.shifts, ctx.dims), None, None
+
+
+def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME ROLL")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return RollAutogradFunction.apply(inp, shifts, dims)
+    return _roll_impl(inp, shifts, dims)
 
 
 def _roll_triton(
