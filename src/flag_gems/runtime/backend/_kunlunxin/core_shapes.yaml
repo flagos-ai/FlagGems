@@ -545,3 +545,21 @@ conv_depthwise2d:
     - [1, 64, 224, 224, 3, 3, 1, 1, 1]
     - [1, 128, 112, 112, 5, 5, 2, 2, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
+
+multilabel_margin_loss_forward:
+  shapes:
+    - [64, 64]
+    - [256, 64]
+    - [64, 512]
+    - [256, 512]
+    - [64, 1024]
+  shape_desc: "N, C"
+
+multilabel_margin_loss_forward_backward:
+  shapes:
+    - [64, 64]
+    - [256, 64]
+    - [64, 512]
+    - [256, 512]
+    - [64, 1024]
+  shape_desc: "N, C"
