@@ -1830,7 +1830,12 @@ _FULL_CONFIG = (
         (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
     ),
     ("index.Tensor", index),
-    ("index_add", index_add),
+    (
+        "index_add",
+        index_add,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("index_add_", index_add_),
     ("index_copy", index_copy),
     ("index_copy_", index_copy_),
