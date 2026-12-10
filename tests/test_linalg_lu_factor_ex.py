@@ -9,6 +9,7 @@ from . import accuracy_utils as utils
 
 DEVICE = flag_gems.device
 VENDOR = flag_gems.vendor_name
+IS_KUNLUNXIN = VENDOR == "kunlunxin"
 
 if VENDOR == "nvidia":
     _TEST_DTYPES = [torch.float32, torch.float64]
@@ -18,7 +19,11 @@ else:
 # pivot=False is only supported on CUDA
 if utils.TO_CPU:
     _PIVOT_VALUES = [True]
-elif DEVICE == "cuda":
+elif DEVICE == "cuda" and not IS_KUNLUNXIN:
+    # Kunlunxin reports device_name="cuda", but its vendor lu_factor_ex
+    # primitive has no no-pivot kernel: pivot=False falls through to the CPU
+    # implementation and raises "LU without pivoting is not implemented on
+    # the CPU".  Same guard as test_linalg_lu_factor.py.
     _PIVOT_VALUES = [True, False]
 else:
     _PIVOT_VALUES = [True]
