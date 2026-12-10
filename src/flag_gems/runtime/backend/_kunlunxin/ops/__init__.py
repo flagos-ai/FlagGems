@@ -491,6 +491,7 @@ from .div import (
     true_divide_tensor,
     true_divide_tensor_,
 )
+from .div_backward import div_backward
 from .dot import dot
 from .dropout import dropout, dropout_backward
 from .dropout_ import dropout_  # noqa: F401
@@ -1630,6 +1631,7 @@ __all__ = [
     "digamma",
     "digamma_",
     "dist",
+    "div_backward",
     "div_mode",
     "div_mode_",
     "divide",
@@ -2545,3 +2547,27 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
+# --- Route DivFunction.backward to the vendor div_backward kernel ---------------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.div_backward``, but
+# ``DivFunction.backward`` (the autograd bridge that tests/benchmark call) looks
+# the name up in ``flag_gems.ops.div_backward``'s module globals.  Without this
+# explicit patch the benchmark would keep timing the generic kernel, whose
+# three ``tl.math.div_rn`` calls per element are ~2.5x slower on XPU.  Same
+# process-global, idempotent pattern as ``_patch_lu_unpack_ops_module``.
+_div_backward_ops_patched = False
+
+
+def _patch_div_backward_ops_module():
+    global _div_backward_ops_patched
+    if _div_backward_ops_patched:
+        return
+    _div_backward_ops_patched = True
+
+    import importlib
+
+    _generic_div_backward = importlib.import_module("flag_gems.ops.div_backward")
+    _generic_div_backward.div_backward = div_backward
+
+
+_patch_div_backward_ops_module()
