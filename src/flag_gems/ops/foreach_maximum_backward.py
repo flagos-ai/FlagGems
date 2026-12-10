@@ -64,12 +64,14 @@ a ``torch.autograd.Function`` bridge (same pattern as ``deg2rad_backward``).
 
 import array
 import logging
+import math
 from typing import List, Sequence
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.foreach import check_tensor_list, tl_dtype
@@ -83,6 +85,154 @@ _GRAD_DTYPES = frozenset((torch.float16, torch.bfloat16, torch.float32, torch.fl
 
 _BLOCK = 1024
 _NUM_WARPS = 4
+
+# Kunlunxin specialization.  Four XPU properties shape it:
+#
+# * A pointer read out of the metadata buffer and converted with
+#   ``int.to(pointer_type)`` carries no alignment information.  The XPU
+#   backend then emits one element-wide access per lane, and the measured
+#   latency is ~10x the same kernel launched with the pointers as ordinary
+#   arguments (16.5 ms vs 1.4 ms on a 4096x4096 fp32 pair).  Direct pointer
+#   arguments plus a wide tile recover the vectorized access.
+# * The blocks of an XPU launch are tiled by the backend, so the Triton tile
+#   width is the scheduling knob; 32768 elements per program was the fastest
+#   measured width for the payloads of the acceptance shapes.
+# * A comparison whose right operand is a *runtime scalar argument* is lowered
+#   scalar-by-scalar: 4096x4096 fp32 took 0.84 ms versus 0.19 ms for the same
+#   two compares against a compile-time constant.  Subtracting the scalar
+#   first (a plain vector op) and comparing the vector against zero recovers
+#   the vectorized path.  ``x - s`` is zero exactly when ``x == s`` and keeps
+#   the sign of ``x - s`` otherwise, so the derivative is unchanged; the
+#   single exception is ``x == s == +/-inf``, where the difference is NaN.
+#   ``FINITE_SCALAR`` therefore selects the subtraction form only for a finite
+#   scalar and keeps the direct comparison for an infinite one.
+# * fp16 vector arithmetic is itself scalarized on this backend: the same
+#   subtraction took 0.80 ms in fp16 but 0.14 ms when both operands are
+#   widened to fp32 first.  fp16/bf16 values and a host-rounded scalar are
+#   exactly representable in fp32, so the direct kernel (fp16/bf16/fp32 only;
+#   fp64 stays on the metadata kernel) computes the difference there.
+_IS_KUNLUNXIN = _runtime_device.vendor_name == "kunlunxin"
+_DIRECT_BLOCK = 32768
+_DIRECT_MAX_ELEMENTS = 1 << 31
+
+
+@libentry()
+@triton.jit
+def foreach_maximum_backward_direct_kernel(
+    self_ptr,
+    grad_ptr,
+    out_ptr,
+    n_elements,
+    scalar_value: tl.float64,
+    DT: tl.constexpr,
+    EVEN: tl.constexpr,
+    FINITE_SCALAR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Single-tensor form with the three pointers passed as arguments.
+
+    Same derivative as :func:`foreach_maximum_backward_kernel`, without the
+    metadata indirection: ``EVEN`` (the count is a multiple of ``BLOCK``)
+    drops the tail mask, which the XPU backend otherwise charges for on every
+    access.
+    """
+    s = scalar_value.to(DT)
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        x = tl.load(self_ptr + idx)
+        grad = tl.load(grad_ptr + idx)
+    else:
+        mask = idx < n_elements
+        x = tl.load(self_ptr + idx, mask=mask, other=0.0)
+        grad = tl.load(grad_ptr + idx, mask=mask, other=0.0)
+    if FINITE_SCALAR:
+        diff = x.to(tl.float32) - s.to(tl.float32)
+        out = tl.where(diff == 0, grad * 0.5, grad)
+        out = tl.where(diff < 0, 0.0, out)
+    else:
+        out = tl.where(x == s, grad * 0.5, grad)
+        out = tl.where(x < s, 0.0, out)
+    if EVEN:
+        tl.store(out_ptr + idx, out)
+    else:
+        tl.store(out_ptr + idx, out, mask=mask)
+
+
+# The scalar arrives as a Python float and the kernel argument is fp64, so on
+# a correct backend ``.to(DT)`` rounds it exactly like ``torch.tensor(s, DT)``.
+# The XPU lowering of a bf16 truncation instead keeps the fp32 value in the
+# comparison: for ``x = bf16(0.3)`` and ``s = 0.3`` the tie compares unequal
+# and receives the full gradient.  Rounding on the host first makes the value
+# exactly representable, so every backend's cast is a no-op.
+_ROUNDED_SCALARS = {}
+
+
+def _round_scalar(value: float, dtype: torch.dtype) -> float:
+    key = (value, dtype)
+    rounded = _ROUNDED_SCALARS.get(key)
+    if rounded is None:
+        rounded = float(torch.tensor(value, dtype=dtype).item())
+        if len(_ROUNDED_SCALARS) >= 256:
+            _ROUNDED_SCALARS.clear()
+        _ROUNDED_SCALARS[key] = rounded
+    return rounded
+
+
+def _direct_block(n_elements: int) -> int:
+    if n_elements >= _DIRECT_BLOCK:
+        return _DIRECT_BLOCK
+    block = 1024
+    while block < n_elements:
+        block <<= 1
+    return block
+
+
+def _launch_direct_tensor(x, grad, out, scalar, dtype, device):
+    """Launch the direct-pointer kernel for one already-materialised triple."""
+    n_elements = x.numel()
+    if n_elements == 0:
+        return
+    scalar = _round_scalar(float(scalar), dtype)
+    block = _direct_block(n_elements)
+    with torch_device_fn.device(device):
+        foreach_maximum_backward_direct_kernel[(triton.cdiv(n_elements, block),)](
+            x,
+            grad,
+            out,
+            n_elements,
+            scalar,
+            tl_dtype(dtype),
+            EVEN=(n_elements % block == 0),
+            FINITE_SCALAR=math.isfinite(scalar),
+            BLOCK=block,
+            num_warps=_NUM_WARPS,
+        )
+
+
+def _launch_group_direct(indices, self_list, grad_list, scalars, device, dtype):
+    """One direct-pointer launch per tensor in a ``(device, dtype)`` group."""
+    grad_out: List[torch.Tensor] = [None] * len(indices)
+    for pos, i in enumerate(indices):
+        x = self_list[i].contiguous()
+        grad = grad_list[i].contiguous()
+        out = torch.empty_like(x)
+        grad_out[pos] = out
+        _launch_direct_tensor(x, grad, out, scalars[i], dtype, device)
+    return grad_out
+
+
+def _single_backward_direct(grad_output, self_, scalar):
+    """Lean backward for the autograd bridge's one-tensor case.
+
+    Skips the list validation the public entry repeats -- the Function's own
+    ``forward`` already produced these operands -- so the host path stays
+    short enough for launch-bound shapes.
+    """
+    x = self_.contiguous()
+    grad = grad_output.contiguous()
+    out = torch.empty_like(x)
+    _launch_direct_tensor(x, grad, out, scalar, x.dtype, x.device)
+    return out
 
 
 @libentry()
@@ -165,6 +315,15 @@ def _launch_group(indices, self_list, grad_list, scalars, device, dtype):
     pointers, then all grad pointers, then all output pointers, then the
     element counts -- four ``nt``-long runs for a group of ``nt`` tensors.
     """
+    if _IS_KUNLUNXIN:
+        # The host-side rounding described at ``_round_scalar``; the direct
+        # pointer kernel below converts the (now exact) value with ``.to(DT)``.
+        scalars = [_round_scalar(v, dtype) for v in scalars]
+        max_numel = max(self_list[i].numel() for i in indices)
+        if max_numel < _DIRECT_MAX_ELEMENTS and dtype is not torch.float64:
+            return _launch_group_direct(
+                indices, self_list, grad_list, scalars, device, dtype
+            )
     nt = len(indices)
     numels = [self_list[i].numel() for i in indices]
     max_numel = max(numels)
@@ -326,7 +485,14 @@ class ForeachMaximumFunction(torch.autograd.Function):
         if not ctx.needs_input_grad[0]:
             return None, None
         self_, scalar = ctx.saved_tensors[0], ctx._foreach_scalar
-        grad_self = foreach_maximum_backward([grad_output], [self_], scalar)[0]
+        if (
+            _IS_KUNLUNXIN
+            and self_.numel() < _DIRECT_MAX_ELEMENTS
+            and self_.dtype is not torch.float64
+        ):
+            grad_self = _single_backward_direct(grad_output, self_, scalar)
+        else:
+            grad_self = foreach_maximum_backward([grad_output], [self_], scalar)[0]
         return (grad_self, None)
 
 

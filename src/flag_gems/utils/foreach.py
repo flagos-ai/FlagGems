@@ -325,6 +325,11 @@ def _pack_ok(
     for dt in dtypes:
         if dt not in _PACK_DTYPES:
             return False
+        # The packed kernels decode bf16 words with ``tt.bitcast``, which the
+        # kunlunxin lowering cannot carry (see ``_PACK_BF16``); selecting them
+        # there fails to compile, so keep the element-indexed kernel instead.
+        if dt is torch.bfloat16 and not _PACK_BF16_HOST:
+            return False
     return not (reduce(or_, values, 0) & 7)
 
 
@@ -335,7 +340,8 @@ def _pack_ok(
 
 # Four-wide 16-bit access decodes bf16 words with ``tt.bitcast``; backends
 # whose lowering cannot carry a 16-bit bitcast keep the element-indexed body.
-_PACK_BF16 = tl.constexpr(_runtime_device.vendor_name != "kunlunxin")
+_PACK_BF16_HOST = _runtime_device.vendor_name != "kunlunxin"
+_PACK_BF16 = tl.constexpr(_PACK_BF16_HOST)
 
 # A by-value scalar is cast inside the kernel with ``.to(S_DT)``, which for a
 # bf16 output is ``arith.truncf ... : f64 to bf16``.  Only the CUDA backend
