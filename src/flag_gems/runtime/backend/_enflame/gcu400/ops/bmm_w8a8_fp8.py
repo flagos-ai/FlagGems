@@ -462,6 +462,7 @@ def _bmm_w8a8_int8_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     EVEN: tl.constexpr,
+    LAST_CONTIG: tl.constexpr,
 ):
     pid = tl.program_id(0)
     grid_m = tl.cdiv(M, BLOCK_M)
@@ -519,20 +520,32 @@ def _bmm_w8a8_int8_kernel(
         SB + pid_b * stride_sbb + offs_n * stride_sbn, mask=offs_n < N, other=0.0
     ).to(tl.float32)
     val = acc.to(tl.float32) * sa[:, None] * sb[None, :]
-    c_ptrs = (
-        C
-        + pid_b * stride_cb
-        + offs_m[:, None] * stride_cm
-        + offs_n[None, :] * stride_cn
-    )
-    if EVEN:
-        tl.store(c_ptrs, val.to(C.dtype.element_ty))
-    else:
-        tl.store(
-            c_ptrs,
-            val.to(C.dtype.element_ty),
-            mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+    if LAST_CONTIG:
+        c_ptrs = (
+            C
+            + pid_b * stride_cb
+            + offs_m[:, None] * stride_cm
+            + offs_n[None, :] * stride_cn
         )
+        if EVEN:
+            tl.store(c_ptrs, val.to(C.dtype.element_ty))
+        else:
+            tl.store(
+                c_ptrs,
+                val.to(C.dtype.element_ty),
+                mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
+            )
+    else:
+        # A 2D tile store with a strided innermost axis is miscompiled on GCU; use a flat 1D store.
+        flat = tl.arange(0, BLOCK_M * BLOCK_N)
+        fm = pid_m * BLOCK_M + flat // BLOCK_N
+        fn = pid_n * BLOCK_N + flat % BLOCK_N
+        f_ptrs = C + pid_b * stride_cb + fm * stride_cm + fn * stride_cn
+        f_val = tl.reshape(val, (BLOCK_M * BLOCK_N,)).to(C.dtype.element_ty)
+        if EVEN:
+            tl.store(f_ptrs, f_val)
+        else:
+            tl.store(f_ptrs, f_val, mask=(fm < M) & (fn < N))
 
 
 def _w8a8_next_pow2(value, limit):
@@ -644,6 +657,7 @@ def bmm_w8a8(
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         EVEN=even,
+        LAST_CONTIG=out.stride(2) == 1,
         num_warps=num_warps,
         num_stages=num_stages,
     )

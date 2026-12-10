@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import ctypes
+import inspect
 import logging
 import threading
 
@@ -28,6 +29,11 @@ from flag_gems.utils import triton_lang_extension as tle
 logger = logging.getLogger(__name__)
 _USE_DEVICE_ASSERT = runtime_device.vendor_name in ("nvidia", "hygon")
 _error_slots = threading.local()
+_HAS_OVERFLOW_OPTION = (
+    runtime_device.vendor_name in ("mthreads", "thead")
+    and hasattr(tl, "mul")
+    and "sanitize_overflow" in inspect.signature(tl.mul).parameters
+)
 
 
 def _acquire_validation_flags(device, blocks):
@@ -63,6 +69,16 @@ def _read_validation_flags(words, device):
                 return max(words)
         code = max(code, status)
     return code
+
+
+def _raise_validation_error(code):
+    if code & 1:
+        raise RuntimeError("embedding_bag: indices must be in [0, weight.size(0))")
+    if code & 2:
+        raise RuntimeError(
+            "embedding_bag: offsets must start at 0, be nondecreasing and in [0, indices.numel()]; "
+            "the terminal offset must equal indices.numel() when include_last_offset=True"
+        )
 
 
 @triton.jit
@@ -130,6 +146,8 @@ def _embedding_bag_forward_kernel(
     host_error: tl.constexpr = False,
     validation_blocks: tl.constexpr = 0,
     validation_block_size: tl.constexpr = 0,
+    regular_tile: tl.constexpr = False,
+    external_validation: tl.constexpr = False,
 ):
     pid = tle.program_id(0)
     if validation_blocks:
@@ -157,6 +175,86 @@ def _embedding_bag_forward_kernel(
     rows = tl.arange(0, block_l)
     cols = tl.arange(0, block_d)
     total_work = num_bags * dim_tiles
+    if tiled and regular_tile:
+        if validation_blocks and pid < 0:
+            return
+        bag = pid // dim_tiles
+        tile = pid % dim_tiles
+        start = bag * index_block
+        stop = start + index_block
+        lo = tl.load(offsets + bag * stride_o)
+        hi = tl.load(
+            offsets + (bag + 1) * stride_o, bag + 1 < num_offsets, other=num_indices
+        )
+        # Both endpoints must match before using a fixed-size gather. A bag
+        # with different endpoints falls through to the general reduction.
+        if lo == start and hi == stop:
+            pos = start + tl.arange(0, index_block)
+            dim = tile * block_d + cols
+            idx = tl.load(indices + pos * stride_i)
+            in_table = (idx >= 0) & (idx < num_weights)
+            valid = in_table & (idx != padding)
+            count = tl.sum(valid.to(tl.int32), 0)
+            if tile == 0:
+                tl.store(offset_to_bag + pos, bag)
+                tl.store(bag_size + bag, count)
+                if num_offsets > num_bags and not bag_size_b:
+                    if bag == 0:
+                        tl.store(bag_size + num_bags, 0)
+                if not validation_blocks and not external_validation:
+                    invalid = tl.min(in_table.to(tl.int32), 0) == 0
+                    if async_assert:
+                        if invalid:
+                            tl.device_assert(
+                                False, "embedding_bag: invalid index or offset"
+                            )
+                    else:
+                        tl.store(
+                            error + bag,
+                            invalid.to(tl.int32),
+                            invalid if host_error else None,
+                        )
+            safe_row = tl.where(in_table, idx, 0).to(tl.int32)
+            values = tl.load(
+                weight + safe_row[:, None] * stride_w0 + dim[None, :] * stride_w1,
+                valid[:, None] & (dim[None, :] < embedding_dim),
+                other=0.0,
+            ).to(acc_dtype)
+            if mode == 2:
+                lane = tl.arange(0, index_block)
+                first = tl.min(tl.where(valid, lane, index_block), 0)
+                numeric = valid[:, None] & (values == values)
+                maximum = tl.max(tl.where(numeric, values, -float("inf")), 0)
+                # A NaN wins only when it is the first unpadded sample.
+                hit = (numeric & (values == maximum[None, :])) | (
+                    (lane[:, None] == first) & (values != values)
+                )
+                win = tl.min(tl.where(hit, lane[:, None], index_block), 0)
+                winner = tl.gather(idx, tl.minimum(win, index_block - 1), 0)
+                winner = tl.where(count > 0, winner, -1)
+                result = tl.load(
+                    weight + winner.to(tl.int32) * stride_w0 + dim * stride_w1,
+                    (count > 0) & (dim < embedding_dim),
+                    other=0.0,
+                )
+                tl.store(
+                    max_indices + bag * embedding_dim + dim, winner, dim < embedding_dim
+                )
+            else:
+                if has_per_sample:
+                    scale = tl.load(per_sample_weights + pos * stride_p)
+                    if skip_pad_scale:
+                        scale = tl.where(valid, scale, 0.0)
+                    values *= scale[:, None].to(acc_dtype)
+                result = tl.sum(values, 0)
+                if mode == 1:
+                    denominator = tl.maximum(count, 1).to(acc_dtype)
+                    if reciprocal_mean:
+                        result *= 1.0 / denominator
+                    else:
+                        result = result / denominator
+            tl.store(output + bag * embedding_dim + dim, result, dim < embedding_dim)
+            return
     if tiled:
         tile_count = (pid >= 0).to(tl.int32) if validation_blocks else 1
     else:
@@ -188,7 +286,7 @@ def _embedding_bag_forward_kernel(
                 ):
                     pos = input_base + index_lane
                     in_bounds = pos < num_indices
-                    if not validation_blocks:
+                    if not validation_blocks and not external_validation:
                         idx = tl.load(indices + pos * stride_i, in_bounds, other=0)
                         invalid = in_bounds & ((idx < 0) | (idx >= num_weights))
                         code |= tl.max(invalid.to(tl.int32), 0)
@@ -214,7 +312,7 @@ def _embedding_bag_forward_kernel(
                             high = tl.where(right, high, mid)
                         owner = tl.maximum(low - 1, 0)
                     tl.store(offset_to_bag + pos, owner, in_bounds)
-            if not validation_blocks:
+            if not validation_blocks and not external_validation:
                 if async_assert:
                     tl.device_assert(
                         code == 0, "embedding_bag: invalid index or offset"
@@ -444,6 +542,7 @@ def _embedding_bag_impl(
     _tile_config=None,
     _mapped_error=False,
     _validation_block=0,
+    _validate_tiled=None,
 ):
     """Embedding-bag forward with target ATen auxiliary tensor conventions.
 
@@ -530,6 +629,7 @@ def _embedding_bag_impl(
         slot = None
         code = 0
         validation_blocks = 0
+        validate_tiled = False
         error_blocks = max(bags, 1)
         host_error = _mapped_error and error_blocks <= 1024
         if o:
@@ -594,7 +694,6 @@ def _embedding_bag_impl(
                     or n * per_sample_weights.stride(0) < 2**31
                 )
             ):
-                kernel = _embedding_bag_forward_kernel
                 index_block = average_length
                 block_l = min(32, average_length)
                 block_d = min(
@@ -607,6 +706,17 @@ def _embedding_bag_impl(
                     serial_max=False,
                     key_max=mode == 2,
                 )
+                if (
+                    async_assert
+                    and launch_kwargs.get("regular_tile")
+                    and _HAS_OVERFLOW_OPTION
+                ):
+                    # These bounds cover all dereferenced 32-bit offsets. Keep
+                    # device assertions for bad indices and ragged offsets.
+                    launch_kwargs["sanitize_overflow"] = False
+                if _validate_tiled is not None:
+                    validate_tiled = True
+                    launch_kwargs["external_validation"] = True
                 if _validation_block:
                     validation_block_size = min(
                         triton.next_power_of_2(max(n, o)), _validation_block
@@ -625,7 +735,7 @@ def _embedding_bag_impl(
                     weight.device, validation_blocks
                 )
                 error, words = slot
-            if not validation_blocks and not async_assert:
+            if not validation_blocks and not async_assert and not validate_tiled:
                 if host_error:
                     error = torch.zeros(
                         (error_blocks,),
@@ -644,6 +754,8 @@ def _embedding_bag_impl(
                 + validation_blocks,
             )
             try:
+                if validate_tiled:
+                    _validate_tiled(indices, offsets, v, include_last_offset)
                 kernel[grid](
                     weight,
                     indices,
@@ -693,20 +805,15 @@ def _embedding_bag_impl(
                 if slot is not None:
                     torch_device_fn.current_stream(weight.device).synchronize()
                 raise
-        if (n or o) and not async_assert and slot is None:
+        if (n or o) and not async_assert and slot is None and not validate_tiled:
             if _check_error is not None:
                 _check_error(error, error_blocks)
             else:
                 if host_error:
                     torch_device_fn.current_stream(weight.device).synchronize()
                 code = max(error.tolist())
-        if code & 1:
-            raise RuntimeError("embedding_bag: indices must be in [0, weight.size(0))")
-        if code & 2:
-            raise RuntimeError(
-                "embedding_bag: offsets must start at 0, be nondecreasing and in [0, indices.numel()]; "
-                "the terminal offset must equal indices.numel() when include_last_offset=True"
-            )
+        if code:
+            _raise_validation_error(code)
     return out, offset2bag, bag_size, max_indices
 
 

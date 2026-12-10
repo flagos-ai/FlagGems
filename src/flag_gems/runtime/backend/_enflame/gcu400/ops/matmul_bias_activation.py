@@ -32,8 +32,11 @@ This version keeps the operator semantics identical and only retunes the tile:
 * ``BLOCK_M``/``BLOCK_N`` shrink with the smaller matrix side so skinny problems
   do not pad most of the tile away (``M=15``/``N=160``: 16x16 is 1.2x faster than
   128x128 here, and the 1x1x32 case would otherwise need 190us).
-* ``num_warps=2`` / ``num_stages=1`` wins at every measured size (GCU400 mm
-  evidence agrees: the 2-warp entries are the DSM-safe winners).
+* ``num_warps=2`` throughout. The large (>=1024x1024) GEMMs take a 128x256
+  tile with two pipeline stages, which lifts ``tl.dot`` throughput above the
+  128x128 single-stage tile; the smaller shapes keep the 128x128 single-stage
+  tile, which stays ahead there (GCU400 mm evidence agrees on the 2-warp
+  choice).
 
 Measured with do_bench (median, warmup 25 / rep 100) against ``torch.mm + add +
 relu`` and against the common 128x128x32 tile, fp16 / fp32:
@@ -214,8 +217,15 @@ def _config(M, N, K, dtype):
 
     Tiers come from the do_bench sweep in the module docstring: a K tile capped
     by the dtype budget and clamped to the reduction length, square M/N tiles
-    that shrink with the smaller matrix side, always 2 warps and a single stage.
+    that shrink with the smaller matrix side, always 2 warps; the large GEMMs
+    additionally pipeline two stages.
     """
+    # Large GEMMs: a 128x256 tile with a two-stage pipeline reaches a higher
+    # tl.dot throughput than the 128x128 single-stage tile used below.
+    if M >= 1024 and N >= 1024:
+        if dtype == torch.float32:
+            return 128, 256, 128, 2, 2
+        return 128, 256, 512, 2, 2
     block_k_cap = _BLOCK_K_CAP.get(dtype, 512)
     block_size_k = min(block_k_cap, max(32, triton.next_power_of_2(max(int(K), 1))))
     small_side = min(M, N)
