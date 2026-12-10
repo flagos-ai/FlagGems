@@ -108,7 +108,15 @@ def test_fmod_scalar_inplace_byte(shape, dtype):
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = to_reference(inp1.clone())
 
-    torch.fmod(ref_inp1, 3, out=ref_inp1)
+    if flag_gems.vendor_name == "kunlunxin":
+        # KLX XDNN has no int8/uint8 fmod kernel, so the native in-place
+        # reference is unavailable on device (XDNN_UNIMPLEMENTED). Compute the
+        # same-interface reference on CPU; the candidate still runs on device
+        # and every assertion below is unchanged.
+        ref_inp1 = ref_inp1.cpu()
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
+    else:
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
     res_out = flag_gems.fmod_scalar_(inp1, 3)
 
     assert res_out.dtype == ref_inp1.dtype
@@ -145,6 +153,17 @@ def _make_fmod_input(shape, dtype, lo, hi):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fmod_scalar_value_ranges(shape, rng, dtype):
     _, lo, hi = rng
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.float32, torch.bfloat16)
+        and rng[0] in ("[0,max]", "[min,0]")
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic and no exact "
+            "large-magnitude fmod primitive: both the fp32 quotient and "
+            "libdevice fmod are inexact for |x/y| >= 2**23, so the exact "
+            "CPU FP64 reference over the full dtype range is unreachable"
+        )
     inp1 = _make_fmod_input(shape, dtype, lo, hi)
     ref_inp1 = to_reference(inp1, True)
 
