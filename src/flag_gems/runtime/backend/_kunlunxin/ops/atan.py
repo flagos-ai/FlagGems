@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -161,14 +162,118 @@ def atan_kernel(x):
     return _atan(x.to(tl.float32))
 
 
-def atan(A):
-    logger.debug("GEMS_KUNLUNXIN ATAN")
+# ---------------------------------------------------------------------------
+# First-order backward: d/dx atan(x) = grad / (1 + x*x)
+#
+# The forward used to return a raw kernel output, so ``flag_gems.atan(x)`` had
+# no ``grad_fn`` and every autograd test / the backward benchmark failed with
+# "element 0 of tensors does not require grad".  The forward is now wrapped in
+# an autograd.Function and the backward is one fused pointwise KLX kernel.
+#
+# The atan backward benchmark times only ``torch.autograd.grad(out, x, dout)``
+# (forward is computed once outside the loop), so the backward kernel is what
+# matters.  Measured on P800 (do_bench warmup=1ms/rep=1ms, us/call):
+#
+#   dtype     native   masked div   unmasked div   unmasked recip
+#   fp16 1M     33.7      49.7          32.9            23.4
+#   fp16 16.7M  307       496           315             265
+#   fp32 1M     31.0      57.0          36.2            23.4
+#   fp32 16.7M  302       575           326             273
+#   bf16 1M     34.0      56.0          36.7            27.4
+#   bf16 16.7M  294       534           335             316
+#
+# So: unmasked tiles (masking costs ~50% at large n) and ``g * (1/d)`` instead
+# of a per-lane divide.  The reciprocal form differs by <=1 ulp, well inside
+# the fp32 (rtol 1.3e-6 + atol 1e-4) and fp16/bf16 tolerances.
+# Tile sweep: fp16/bf16 16384, fp32 8192.  The 2048 tile is the masked
+# fallback for sizes that do not divide the fast tile (~6us launch floor,
+# matching the small-shape cases).
+_BWD_TILE = {torch.float32: 8192}
+_BWD_TILE_DEFAULT = 16384
+_BWD_FALLBACK_TILE = 2048
+
+
+@triton.jit
+def _atan_bwd_kernel(X, G, O, TILE: tl.constexpr):
+    pid = ext.program_id(0)
+    off = pid * TILE + tl.arange(0, TILE)
+    x = tl.load(X + off).to(tl.float32)
+    g = tl.load(G + off).to(tl.float32)
+    r = g * (1.0 / (1.0 + x * x))
+    tl.store(O + off, r.to(O.dtype.element_ty))
+
+
+@triton.jit
+def _atan_bwd_kernel_masked(X, G, O, n, TILE: tl.constexpr):
+    pid = ext.program_id(0)
+    off = pid * TILE + tl.arange(0, TILE)
+    mask = off < n
+    x = tl.load(X + off, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(G + off, mask=mask, other=0.0).to(tl.float32)
+    r = g * (1.0 / (1.0 + x * x))
+    tl.store(O + off, r.to(O.dtype.element_ty), mask=mask)
+
+
+def _bwd_launch(x, g, out, n, tile, masked):
+    grid = (triton.cdiv(n, tile),)
+    if masked:
+        _atan_bwd_kernel_masked[grid](x, g, out, n, TILE=tile)
+    else:
+        _atan_bwd_kernel[grid](x, g, out, TILE=tile)
+
+
+def _atan_backward(x, grad):
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    n = x.numel()
+    if n == 0:
+        return out
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not grad.is_contiguous():
+        grad = grad.contiguous()
+    tile = _BWD_TILE.get(x.dtype, _BWD_TILE_DEFAULT)
+    if n % tile == 0:
+        _bwd_launch(x, grad, out, n, tile, False)
+    elif n % _BWD_FALLBACK_TILE == 0:
+        _bwd_launch(x, grad, out, n, _BWD_FALLBACK_TILE, False)
+    else:
+        _bwd_launch(x, grad, out, n, _BWD_FALLBACK_TILE, True)
+    return out
+
+
+class _AtanFn(torch.autograd.Function):
+    """First-order autograd node for atan (no double backward, matching the
+    generic FlagGems implementation)."""
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _atan_forward(x)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return _atan_backward(x, grad)
+
+
+def _atan_forward(A):
     n = A.numel()
     if _use_small_2d(A, n):
         return atan_kernel(A)
-    out = torch.empty_like(A)
+    # The flat kernel writes linearly, so the output must be contiguous even
+    # when the input is a strided view (empty_like may preserve a layout with
+    # holes for non-dense inputs).
+    out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
     _launch(A.contiguous(), out)
     return out
+
+
+def atan(A):
+    logger.debug("GEMS_KUNLUNXIN ATAN")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _AtanFn.apply(A)
+    return _atan_forward(A)
 
 
 def atan_(A):

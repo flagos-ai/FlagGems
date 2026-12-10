@@ -12,6 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# The generic benchmark/core_shapes.yaml has dedicated atan_backward cases.
+# This platform file replaces that file wholesale, so without an explicit
+# entry the benchmark falls back to the generic ``Benchmark`` class shapes and
+# silently drops [257] and [1024, 1024].  Keep the master shapes here.
+atan_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
