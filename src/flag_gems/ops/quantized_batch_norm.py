@@ -20,7 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
@@ -49,11 +49,24 @@ _SCALAR_TYPE_NAMES = {
 # Channels handled by one program of the fused alpha/beta kernel.
 _ALPHA_BETA_BLOCK = 256
 
-# Fixed spatial tile width: one program per (channel, spatial-block). Each
-# program loops over the batch dimension; alpha/beta are loaded once per channel
-# and reused across the batch, minimizing parameter traffic and launch overhead
-# for the small NCHW shapes typical of quantized BN.
-_BLOCK_SIZE = 512
+# Largest spatial tile handled by one program of the elementwise kernel. One
+# program owns a single (n, c, spatial-block) triple so the grid scales with the
+# tensor instead of serialising the batch dimension inside each program.
+_MAX_BLOCK = 16384
+_MIN_BLOCK = 1024
+
+
+def _block_size(spatial):
+    """Pick the elementwise tile width for ``spatial`` elements per channel.
+
+    Measured on the P800: a 1024-wide tile is best for the small NCHW shapes
+    (the launch dominates), 4096 for mid sizes, and 16384 for the wide spatial
+    axes; tiles wider than the spatial extent only waste lanes on the fused
+    mask, and tiles that are too narrow undersubscribe the device.
+    """
+    if spatial <= _MIN_BLOCK:
+        return _MIN_BLOCK
+    return min(_MAX_BLOCK, triton.next_power_of_2(spatial))
 
 
 @libentry()
@@ -65,6 +78,7 @@ def quantized_batch_norm_alpha_beta_kernel(
     var_ptr,
     alpha_ptr,
     beta_ptr,
+    safe_ptr,
     C,
     INPUT_SCALE,
     OUTPUT_SCALE,
@@ -121,6 +135,17 @@ def quantized_batch_norm_alpha_beta_kernel(
     tl.store(alpha_ptr + offsets, alpha, mask=mask)
     tl.store(beta_ptr + offsets, beta, mask=mask)
 
+    # A channel is "safe" when no element of it can reach the int64 overflow
+    # regime the reference converts to the dtype minimum. ``|x_int -
+    # in_zero_point| <= 255`` for both quantized dtypes, so
+    # ``|alpha| * 255 + |beta|`` bounds every ``alpha * (x - zp) + beta``; the
+    # margin below 2**31 also absorbs the rounding step. NaN/inf parameters
+    # compare false and leave the channel on the exact path. The elementwise
+    # kernel uses this to skip the three overflow-guard selects on ordinary
+    # inputs, where they cost ~2.8x on the P800.
+    bound = tl.abs(alpha) * 255.0 + tl.abs(beta)
+    tl.store(safe_ptr + offsets, (bound < 2147480000.0).to(tl.uint8), mask=mask)
+
 
 @libentry()
 @triton.jit
@@ -128,10 +153,10 @@ def quantized_batch_norm_kernel(
     in_ptr,
     alpha_ptr,
     beta_ptr,
+    safe_ptr,
     out_ptr,
-    in_zero_point,
-    out_zero_point,
-    batch,
+    C,
+    NBLK,
     spatial,
     in_n_stride,
     in_c_stride,
@@ -139,56 +164,93 @@ def quantized_batch_norm_kernel(
     out_n_stride,
     out_c_stride,
     out_s_stride,
+    in_zero_point,
+    out_zero_point,
     IS_QUINT8: tl.constexpr,
     MIN_VAL: tl.constexpr,
     MAX_VAL: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
-    c_pid = tl.program_id(axis=0)
-    s_pid = tl.program_id(axis=1)
+    """Requantize one spatial tile of one (n, c) row.
 
-    # The fused per-channel affine parameters come from
-    # ``quantized_batch_norm_alpha_beta_kernel``, which reproduces the CPU
-    # reference's ``compute_fused_params`` exactly. The reference then computes,
-    # per element,
+    The grid is one-dimensional and ``blk`` varies fastest, so neighbouring
+    programs touch neighbouring spatial blocks of the same row. The fused
+    per-channel affine parameters come from
+    ``quantized_batch_norm_alpha_beta_kernel``; computing them there (rather than
+    in this kernel) keeps the float64 ``sqrt``/division off the per-element
+    path, where the XPU backend would otherwise broadcast it across every lane
+    of the tile.
+    """
+    pid = tl.program_id(axis=0)
+    s_pid = pid % NBLK
+    nc = pid // NBLK
+    n = nc // C
+    c = nc % C
+
+    # The reference computes, per element,
     #     q = out_zero_point + lrintf(alpha * (x_int - in_zero_point) + beta)
     # Reproducing this exact float32 reassociation is required so that values
     # sitting on a .5 rounding boundary quantize identically to the reference
     # (round-half-to-even) rather than diverging by 1 ULP.
-    alpha = tl.load(alpha_ptr + c_pid).to(tl.float32)
-    beta = tl.load(beta_ptr + c_pid).to(tl.float32)
+    alpha = tl.load(alpha_ptr + c).to(tl.float32)
+    beta = tl.load(beta_ptr + c).to(tl.float32)
 
     offsets = s_pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < spatial
+    in_offsets = in_c_stride * c + in_n_stride * n + in_s_stride * offsets
+    out_offsets = out_c_stride * c + out_n_stride * n + out_s_stride * offsets
+    if EVEN:
+        x_int = tl.load(in_ptr + in_offsets).to(tl.float32)
+    else:
+        mask = offsets < spatial
+        x_int = tl.load(in_ptr + in_offsets, mask=mask, other=0).to(tl.float32)
 
-    base_ptr = in_ptr + in_c_stride * c_pid
-    out_base_ptr = out_ptr + out_c_stride * c_pid
-
-    for n in range(batch):
-        curr_in_ptr = base_ptr + in_n_stride * n + in_s_stride * offsets
-        curr_out_ptr = out_base_ptr + out_n_stride * n + out_s_stride * offsets
-
-        x_int = tl.load(curr_in_ptr, mask=mask, other=0).to(tl.float32)
-
-        q_out = tl_extra_shim.nearbyint(alpha * (x_int - in_zero_point) + beta)
-        # The reference converts through ``lrintf`` (long). On x86 a NaN or an
-        # out-of-range value yields the "integer indefinite" value INT64_MIN,
-        # which the clamp then folds to the dtype minimum (0 for quint8,
-        # -128 for qint8) -- exactly what native produces for degenerate
-        # scales such as output_scale == 0, where alpha/beta become inf/NaN.
-        # A plain float clamp would instead saturate +inf to MAX_VAL and cast
-        # NaN unpredictably, so reproduce the integer conversion explicitly.
-        q_int = q_out.to(tl.int64)
-        indefinite = (q_out != q_out) | (q_out >= 9.2233720368547758e18)
-        q_int = tl.where(indefinite, -(2**63), q_int)
-        q_int = q_int + out_zero_point
+    value = alpha * (x_int - in_zero_point) + beta
+    # Round to nearest, ties to even, without a libdevice call. For |v| < 2**23
+    # the classic (v + 1.5*2**23) - 1.5*2**23 twin-add is exactly ``rint`` under
+    # the default round-to-nearest-even mode; larger magnitudes are already
+    # integral floats (spacing >= 1) and any such value is far outside the 8-bit
+    # range, so the dtype clamp below yields the same result either way.
+    q_out = (value + 12582912.0) - 12582912.0
+    safe = tl.load(safe_ptr + c)
+    if safe != 0:
+        # No element of this channel can leave the int32 domain or become
+        # NaN/inf (see the alpha/beta kernel), so the conversion is exact and
+        # the overflow guards are dead code.
+        q_int = q_out.to(tl.int32) + out_zero_point
         q_int = tl.minimum(tl.maximum(q_int, MIN_VAL), MAX_VAL)
-        if IS_QUINT8:
-            q_out = q_int.to(tl.uint8)
-        else:
-            q_out = q_int.to(tl.int8)
+    else:
+        # lrintf on x86 converts an out-of-int64-range value (NaN, +-inf, or a
+        # finite magnitude >= 2**63) to the "integer indefinite" value
+        # INT64_MIN, which the clamp then folds to the dtype minimum. Reproduce
+        # that mapping in float space, ahead of the integer conversion.
+        q_out = tl.where(q_out != q_out, -1e30, q_out)
+        q_out = tl.where(q_out >= 9.2233720368547758e18, -1e30, q_out)
+        q_out = tl.where(q_out <= -9.2233720368547758e18, -1e30, q_out)
+        # Finite values in [2**31, 2**63) are representable in the reference's
+        # ``long`` and clamp to the dtype maximum; finite values in
+        # (-2**63, -2**31] clamp to the dtype minimum. Pin both directions to
+        # the largest exactly-representable float32 magnitudes inside int32 so
+        # no value handed to the conversion is out of range -- that keeps the
+        # result independent of how a backend's float->int cast handles
+        # overflow (saturating or wrapping).
+        q_out = tl.where(q_out >= 2147483648.0, 2147483520.0, q_out)
+        q_out = tl.where(q_out <= -2147483649.0, -2147483520.0, q_out)
+        # The reference works in ``long`` (int64); int32 holds every value that
+        # can survive the clamp (the dtype range is 256 wide), so the conversion
+        # and the +out_zero_point / clamp arithmetic are done in 32 bits, which
+        # is markedly cheaper on the XPU backend.
+        q_int = q_out.to(tl.int32) + out_zero_point
+        q_int = tl.minimum(tl.maximum(q_int, MIN_VAL), MAX_VAL)
+    if IS_QUINT8:
+        q_out = q_int.to(tl.uint8)
+    else:
+        q_out = q_int.to(tl.int8)
 
-        tl.store(curr_out_ptr, q_out, mask=mask)
+    if EVEN:
+        tl.store(out_ptr + out_offsets, q_out)
+    else:
+        tl.store(out_ptr + out_offsets, q_out, mask=mask)
 
 
 def _int_view(qtensor):
@@ -361,6 +423,10 @@ def _quantized_batch_norm_impl(
 
     alpha = torch.empty(channels, dtype=torch.float32, device=device)
     beta = torch.empty(channels, dtype=torch.float32, device=device)
+    # Per-channel flag: 1 when the channel's fused parameters cannot overflow
+    # the int32 requantization domain, letting the elementwise kernel take a
+    # guard-free path. Computed alongside alpha/beta.
+    safe = torch.empty(channels, dtype=torch.uint8, device=device)
 
     # Allocate the quantized result up front so the main kernel can store
     # straight into its storage. ``_int_view`` likewise aliases the input's
@@ -381,6 +447,9 @@ def _quantized_batch_norm_impl(
     else:
         min_val, max_val = -128, 127
 
+    block = _block_size(spatial)
+    nblk = triton.cdiv(spatial, block)
+
     with torch_device_fn.device(device):
         quantized_batch_norm_alpha_beta_kernel[
             (triton.cdiv(channels, _ALPHA_BETA_BLOCK),)
@@ -391,27 +460,32 @@ def _quantized_batch_norm_impl(
             var,
             alpha,
             beta,
+            safe,
             channels,
             EPS=float(eps),
             INPUT_SCALE=in_scale,
             OUTPUT_SCALE=out_scale,
             BLOCK_SIZE=_ALPHA_BETA_BLOCK,
         )
-        quantized_batch_norm_kernel[(channels, triton.cdiv(spatial, _BLOCK_SIZE))](
+        quantized_batch_norm_kernel[(batch * channels * nblk,)](
             in_3d,
             alpha,
             beta,
+            safe,
             out_3d,
-            in_zero_point,
-            out_zero_point,
-            batch,
+            channels,
+            nblk,
             spatial,
             *in_3d.stride(),
             *out_3d.stride(),
+            in_zero_point,
+            out_zero_point,
             IS_QUINT8=in_dtype == torch.quint8,
             MIN_VAL=min_val,
             MAX_VAL=max_val,
-            BLOCK_SIZE=_BLOCK_SIZE,
+            BLOCK_SIZE=block,
+            EVEN=spatial % block == 0,
+            num_warps=4 if block <= 4096 else 8,
         )
 
     return out
@@ -431,6 +505,27 @@ def quantized_batch_norm(
     return _quantized_batch_norm_impl(
         input, weight, bias, mean, var, eps, output_scale, output_zero_point
     )
+
+
+def _adopt_quantized_params(out, src):
+    """Give ``out`` ``src``'s per-tensor quantization parameters in place.
+
+    ``copy_`` between quantized tensors adopts the source's scale/zero_point on
+    QuantizedCPU, but the QuantizedCUDA backend copies only the integer
+    representation and leaves the destination's parameters untouched. Re-label
+    ``out``'s own bytes with ``src``'s quantizer and swap the two
+    implementations: the caller's tensor keeps its object identity, storage,
+    offset, sizes and strides, and only the quantization parameters change.
+    The values were already written into ``out``'s storage by ``copy_``.
+    """
+    src.set_(
+        out.untyped_storage(),
+        out.storage_offset(),
+        tuple(out.shape),
+        out.stride(),
+    )
+    torch.utils.swap_tensors(out, src)
+    return out
 
 
 def quantized_batch_norm_out(
@@ -478,6 +573,12 @@ def quantized_batch_norm_out(
     # ``copy_`` writes through ``out``'s own strides -- so a sliced ``out`` with
     # a non-zero storage offset is written in exactly the right region -- and
     # adopts the source's scale/zero_point, which is what ATen leaves behind on
-    # ``out``.
+    # ``out``. The adoption is a CPU-only detail of ``copy_``; on a backend that
+    # copies just the integer image the parameters are fixed up explicitly.
     out.copy_(result)
+    if (
+        out.q_scale() != result.q_scale()
+        or out.q_zero_point() != result.q_zero_point()
+    ):
+        _adopt_quantized_params(out, result)
     return out

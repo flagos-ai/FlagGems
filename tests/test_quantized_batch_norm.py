@@ -72,6 +72,25 @@ def _make_quantized_input(shape, scale, zero_point, dtype, device):
     return torch.quantize_per_tensor(fp, scale, zero_point, dtype).to(device)
 
 
+_QINT_STORAGE_DTYPES = {torch.quint8: torch.uint8, torch.qint8: torch.int8}
+
+
+def _int_storage_view(qtensor):
+    """Alias a quantized tensor's storage as an integer tensor.
+
+    Preserves the quantized tensor's sizes, strides and storage offset so the
+    integer image can be written without changing the layout.
+    """
+    return torch.empty(
+        0, dtype=_QINT_STORAGE_DTYPES[qtensor.dtype], device=qtensor.device
+    ).set_(
+        qtensor.untyped_storage(),
+        qtensor.storage_offset(),
+        tuple(qtensor.shape),
+        qtensor.stride(),
+    )
+
+
 def _make_channels_last_input(shape, scale, zero_point, dtype, device):
     """Build a channels-last per-tensor quantized tensor from fixed integers.
 
@@ -86,12 +105,32 @@ def _make_channels_last_input(shape, scale, zero_point, dtype, device):
     gen = torch.Generator().manual_seed(42)
     ints = torch.randint(0, 256, (shape[0], C, spatial), generator=gen).to(torch.uint8)
     dequant = (ints.float() - zero_point) * scale
-    return torch.quantize_per_tensor(
-        dequant.reshape(shape).to(memory_format=torch.channels_last).to(device),
-        scale,
-        zero_point,
-        dtype,
+    fp = dequant.reshape(shape).to(memory_format=torch.channels_last)
+    if torch.device(device).type == "cpu":
+        # The CPU quantized backend keeps the channels-last strides.
+        return torch.quantize_per_tensor(fp, scale, zero_point, dtype)
+    qx = torch.quantize_per_tensor(fp.to(device), scale, zero_point, dtype)
+    if qx.is_contiguous(memory_format=torch.channels_last):
+        return qx
+    # ``quantize_per_tensor`` on the kunlunxin backend normalises the strides of
+    # the quantized result to contiguous, so the device input would silently
+    # lose the channels-last layout before the operator runs (the CPU reference
+    # keeps it). Rebuild the identical integer image in a channels-last
+    # quantized tensor allocated by ATen -- which honours ``memory_format`` on
+    # that backend -- and copy the CPU reference's integer representation in.
+    # Values, dtype, shape and layout stay identical to the CPU tensor the
+    # reference path sees.
+    cpu_ref = torch.quantize_per_tensor(fp, scale, zero_point, dtype)
+    out = torch._empty_affine_quantized(
+        tuple(shape),
+        scale=scale,
+        zero_point=zero_point,
+        dtype=dtype,
+        device=device,
+        memory_format=torch.channels_last,
     )
+    _int_storage_view(out).copy_(cpu_ref.int_repr().to(device))
+    return out
 
 
 def _qbn_params(C, device):
