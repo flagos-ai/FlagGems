@@ -38,6 +38,7 @@ from .adaptive_avg_pool2d import adaptive_avg_pool2d
 from .adaptive_avg_pool3d_out import adaptive_avg_pool3d_out
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add_relu_ import add_relu_
+from .addcdiv_ import addcdiv_
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
 from .affine_grid_generator import affine_grid_generator
 from .all import all, all_dim, all_dims
@@ -76,9 +77,12 @@ from .attention import (
 )
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
+from .beam_search_score_ import beam_search_score_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .bitwise_or_scalar_ import bitwise_or_scalar_
 from .bitwise_or_tensor import bitwise_or_tensor
+from .bitwise_or_tensor_ import bitwise_or_tensor_
 from .bitwise_xor import (
     bitwise_xor_scalar,
     bitwise_xor_scalar_,
@@ -98,6 +102,7 @@ from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
 from .clamp_tensor import clamp_tensor
+from .clamp_tensor_ import clamp_tensor_
 from .clip_ import clip_
 from .col2im import col2im
 from .column_stack_out import column_stack_out
@@ -144,6 +149,7 @@ from .euclidean_dist import euclidean_dist
 from .exp_out import exp_out
 from .expand_copy import expand_copy
 from .expm1_ import expm1_
+from .expm1_out import expm1_out
 from .exponential import exponential
 from .exponential_ import exponential_
 from .fake_quantize_per_tensor_affine_cachemask_out import (
@@ -155,6 +161,7 @@ from .fft_ifftshift import fft_ifftshift
 from .fill import fill_scalar, fill_scalar_, fill_tensor, fill_tensor_
 from .fill_diagonal_ import fill_diagonal_
 from .fill_scalar_out import fill_scalar_out
+from .fill_tensor_out import fill_tensor_out
 from .fix import fix
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
 from .flash_attention_backward import flash_attention_backward
@@ -258,6 +265,7 @@ from .greater_ import greater_
 from .greater_equal import greater_equal
 from .greater_equal_ import greater_equal_
 from .greater_out import greater_out
+from .grid_sampler_2d import grid_sampler_2d
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
 from .groupnorm import group_norm, group_norm_backward
@@ -310,6 +318,7 @@ from .lerp_tensor import lerp_tensor
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
+from .less_scalar_ import less_scalar_
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
@@ -327,6 +336,7 @@ from .linalg_matrix_rank import (
     linalg_matrix_rank_tol_out,
 )
 from .linalg_multi_dot import linalg_multi_dot
+from .linalg_multi_dot_out import linalg_multi_dot_out
 from .linalg_norm import linalg_norm
 from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
@@ -441,6 +451,7 @@ from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .round_out import round_out
+from .router_gemm import router_gemm
 from .row_indices_copy_out import row_indices_copy_out
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .rsub_scalar import rsub_scalar
@@ -567,6 +578,7 @@ __all__ = [
     "adaptive_avg_pool3d_out",
     "adaptive_max_pool3d",
     "add_relu_",
+    "addcdiv_",
     "addmm",
     "addmm_dtype",
     "addmm_dtype_out",
@@ -603,9 +615,12 @@ __all__ = [
     "atan2_",
     "baddbmm",
     "batch_norm_backward_elemt",
+    "beam_search_score_",
     "bilinear",
     "binary_cross_entropy_with_logits",
+    "bitwise_or_scalar_",
     "bitwise_or_tensor",
+    "bitwise_or_tensor_",
     "bitwise_xor_scalar",
     "bitwise_xor_scalar_",
     "bitwise_xor_scalar_tensor",
@@ -624,6 +639,7 @@ __all__ = [
     "clamp_max",
     "clamp_max_",
     "clamp_tensor",
+    "clamp_tensor_",
     "clip_",
     "col2im",
     "column_stack_out",
@@ -671,6 +687,7 @@ __all__ = [
     "exp_out",
     "expand_copy",
     "expm1_",
+    "expm1_out",
     "exponential",
     "exponential_",
     "fake_quantize_per_tensor_affine_cachemask",
@@ -683,6 +700,7 @@ __all__ = [
     "fill_scalar_out",
     "fill_tensor",
     "fill_tensor_",
+    "fill_tensor_out",
     "fix",
     "flash_attention_backward",
     "flash_attention_forward",
@@ -788,6 +806,7 @@ __all__ = [
     "greater_equal",
     "greater_equal_",
     "greater_out",
+    "grid_sampler_2d",
     "group_norm",
     "group_norm_backward",
     "grouped_gemm_w8a8",
@@ -848,6 +867,7 @@ __all__ = [
     "less_",
     "less_equal",
     "less_equal_",
+    "less_scalar_",
     "linalg_cholesky",
     "linalg_cross",
     "linalg_cross_out",
@@ -871,6 +891,7 @@ __all__ = [
     "linalg_matrix_rank_tol",
     "linalg_matrix_rank_tol_out",
     "linalg_multi_dot",
+    "linalg_multi_dot_out",
     "linalg_norm",
     "linalg_qr",
     "linalg_qr_out",
@@ -1004,6 +1025,7 @@ __all__ = [
     "rnn_tanh",
     "rnn_tanh_data",
     "round_out",
+    "router_gemm",
     "row_indices_copy_out",
     "rrelu_with_noise",
     "rrelu_with_noise_",

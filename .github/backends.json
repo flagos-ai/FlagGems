@@ -35,6 +35,15 @@
     }
   },
   {
+    "backend": "evas-epoch100",
+    "vendor": "evas",
+    "runner_label": "evas",
+    "command_aliases": ["evas"],
+    "label": "vendor/EVAS",
+    "gpu_check": "tools/gpu_check_evas.sh",
+    "enabled": false
+  },
+  {
     "backend": "hygon-dtk2604",
     "vendor": "hygon",
     "runner_label": "hygon",
@@ -140,6 +149,23 @@
     "enabled": true
   },
   {
+    "backend": "nvidia-a100",
+    "vendor": "nvidia",
+    "runner_label": "nvidia-a100-0",
+    "gpu_check": "tools/gpu_check_nvidia.sh",
+    "enabled": false,
+    "container": {
+      "image": "nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3",
+      "options": "--gpus all --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
+      "volumes": [],
+      "runs_on_default": "nvidia-a100-0",
+      "runs_on_pool": [
+        {"label": "nvidia-a100-0", "runners": 8},
+        {"label": "nvidia-a100-1", "runners": 3}
+      ]
+    }
+  },
+  {
     "backend": "spacemit-xxx",
     "vendor": "spacemit",
     "runner_label": "spacemit",
@@ -168,7 +194,7 @@
     "containerized": true,
     "container": {
       "enabled": true,
-      "image": "harbor.baai.ac.cn/flagos-base/flagos-base-thead-ppu2.1.0:2.3.0",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0",
       "options": "--device=/dev/alixpu --device=/dev/alixpu_ctl --device=/dev/alixpu_ppu0 --device=/dev/alixpu_ppu1 --device=/dev/alixpu_ppu2 --device=/dev/alixpu_ppu3 --device=/dev/alixpu_ppu4 --device=/dev/alixpu_ppu5 --device=/dev/alixpu_ppu6 --device=/dev/alixpu_ppu7 --device=/dev/alixpu_ppu8 --device=/dev/alixpu_ppu9 --device=/dev/alixpu_ppu10 --device=/dev/alixpu_ppu11 --device=/dev/alixpu_ppu12 --device=/dev/alixpu_ppu13 --device=/dev/alixpu_ppu14 --device=/dev/alixpu_ppu15 --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "flagcicd-810e",
