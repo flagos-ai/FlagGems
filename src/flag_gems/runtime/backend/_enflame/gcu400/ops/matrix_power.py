@@ -23,27 +23,24 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 
-def _select_bmm_config(Batch, M, N, K, dtype):
-    # gcu400: matrix_power_bmm has no entry in gcu400 tune_configs.yaml, so libtuner
-    # autotune falls back to nvidia's default small tile (TILE<=128x128x32, num_stages=2,
-    # mask on every iteration), measured 3.5~11.7x slower than native for square GEMM. Switch to deterministic
-    # tile dispatch, calibrated tier by tier with libra L600 do_bench(200ms/100ms median):
-    #   fp16/bf16 large square (128,256,512,w2): best across m=1024/2048/4096;
-    #   fp32 large square (256,128,128,w2): ~10% faster than (128,256,128,w2);
-    #   m<=512 small square (64,64,256,w4): 48 SP occupancy priority (m=384 gives 36 vs 6
-    #   programs, fp32 0.60x native); fp64 operands are 8 bytes, keep small tiles.
+def _select_bmm_config(M, N, K, dtype):
+    # Scale-dependent tile/warp selection: large GEMMs need num_warps=2 to keep
+    # the DMA engine overlapped, while small tiles run best with 1-2 warps.
+    # num_stages stays 3; a bf16 ns=2 config triggers a gcu llvm-link segfault.
+    big = max(M, N, K)
     if dtype == torch.float64:
         block_m, block_n, block_k, num_warps, num_stages = 64, 64, 32, 4, 3
-    elif K < 128:
-        # num_stages must be 3: ns=2 with bf16 triggers a gcu compiler llvm-link
-        # segfault (tops_matrix_store_bf16_fp32_m32 serialization crash, rc=139).
-        block_m, block_n, block_k, num_warps, num_stages = 64, 64, 32, 4, 3
-    elif M <= 512 and N <= 512 and K <= 512:
-        block_m, block_n, block_k, num_warps, num_stages = 64, 64, 256, 4, 3
-    elif dtype == torch.float32:
-        block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 2, 2
+    elif big >= 2048:
+        block_m, block_n, block_k, num_warps, num_stages = 128, 256, 128, 2, 3
+    elif big >= 512:
+        block_m, block_n, block_k, num_warps, num_stages = 256, 128, 128, 2, 3
+    elif big >= 256:
+        if dtype == torch.float32:
+            block_m, block_n, block_k, num_warps, num_stages = 64, 64, 64, 1, 3
+        else:
+            block_m, block_n, block_k, num_warps, num_stages = 64, 128, 64, 2, 3
     else:
-        block_m, block_n, block_k, num_warps, num_stages = 128, 256, 512, 2, 2
+        block_m, block_n, block_k, num_warps, num_stages = 64, 64, 32, 4, 3
 
     # Exact decision: when all three dimensions are divisible by the selected tile, compile an unmasked fast path.
     even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
@@ -90,65 +87,63 @@ def bmm_kernel(
     pid_m = group_id * GROUP_M + (pid_mn % group_size)
     pid_n = (pid_mn % width) // group_size
 
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
+    a_base = A + pid_b * stride_ab
+    b_base = B + pid_b * stride_bb
+    o_base = O + pid_b * stride_ob
 
-    a_ptrs = (
-        A
-        + pid_b * stride_ab
-        + (offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak)
+    a_bp = tl.make_block_ptr(
+        base=a_base,
+        shape=(M, K),
+        strides=(stride_am, stride_ak),
+        offsets=(pid_m * BLOCK_M, 0),
+        block_shape=(BLOCK_M, BLOCK_K),
+        order=(1, 0),
     )
-    b_ptrs = (
-        B
-        + pid_b * stride_bb
-        + (offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn)
+    b_bp = tl.make_block_ptr(
+        base=b_base,
+        shape=(K, N),
+        strides=(stride_bk, stride_bn),
+        offsets=(0, pid_n * BLOCK_N),
+        block_shape=(BLOCK_K, BLOCK_N),
+        order=(1, 0),
     )
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
-    # EVEN is a compile-time constant: a runtime branch degrades dot to scalar compute, so it must be trimmed
-    # statically.
+    # EVEN is a compile-time constant: a runtime branch degrades dot to scalar
+    # compute, so it must be trimmed statically.
     if EVEN:
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
+        for _ in range(0, tl.cdiv(K, BLOCK_K)):
+            a = tl.load(a_bp)
+            b = tl.load(b_bp)
             acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_bp = tl.advance(a_bp, (0, BLOCK_K))
+            b_bp = tl.advance(b_bp, (BLOCK_K, 0))
     else:
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_remaining = K - k * BLOCK_K
-            a = tl.load(
-                a_ptrs,
-                mask=(offs_m[:, None] < M) & (offs_k[None, :] < k_remaining),
-                other=0.0,
-            )
-            b = tl.load(
-                b_ptrs,
-                mask=(offs_k[:, None] < k_remaining) & (offs_n[None, :] < N),
-                other=0.0,
-            )
+        for _ in range(0, tl.cdiv(K, BLOCK_K)):
+            a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
+            b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
             acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+            a_bp = tl.advance(a_bp, (0, BLOCK_K))
+            b_bp = tl.advance(b_bp, (BLOCK_K, 0))
 
-    o_ptrs = (
-        O
-        + pid_b * stride_ob
-        + offs_m[:, None] * stride_om
-        + offs_n[None, :] * stride_on
+    o_bp = tl.make_block_ptr(
+        base=o_base,
+        shape=(M, N),
+        strides=(stride_om, stride_on),
+        offsets=(pid_m * BLOCK_M, pid_n * BLOCK_N),
+        block_shape=(BLOCK_M, BLOCK_N),
+        order=(1, 0),
     )
     o = acc.to(O.dtype.element_ty)
     if EVEN:
-        tl.store(o_ptrs, o)
+        tl.store(o_bp, o)
     else:
-        mask_o = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-        tl.store(o_ptrs, o, mask=mask_o)
+        tl.store(o_bp, o, boundary_check=(0, 1))
 
 
 def _launch_bmm(A, B, out, Batch, M, N, K):
     block_m, block_n, block_k, num_warps, num_stages, even = _select_bmm_config(
-        Batch, M, N, K, A.dtype
+        M, N, K, A.dtype
     )
     grid = (Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
     dot_out_dtype = tl.float64 if A.dtype == torch.float64 else tl.float32
@@ -274,7 +269,7 @@ def _dest_writable(out, A):
 
 
 def matrix_power(A, n):
-    logger.debug("GEMS_ENFLAME_GCU400 MATRIX_POWER")
+    logger.debug("GEMS_ENFLAME MATRIX_POWER")
     _validate_matrix_power_args(A)
 
     M = A.shape[-1]
@@ -286,7 +281,7 @@ def matrix_power(A, n):
 
 
 def matrix_power_out(A, n, *, out):
-    logger.debug("GEMS_ENFLAME_GCU400 MATRIX_POWER_OUT")
+    logger.debug("GEMS_ENFLAME MATRIX_POWER_OUT")
     _validate_matrix_power_args(A)
 
     if _dest_writable(out, A):
