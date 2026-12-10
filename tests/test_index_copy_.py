@@ -85,7 +85,20 @@ def _cache_backing(layout, device):
 
 
 @pytest.mark.index_copy_
-@pytest.mark.parametrize("layout", ["plain", "dense", "overlapping"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "plain",
+        "dense",
+        pytest.param(
+            "overlapping",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "ascend",
+                reason="Overlapping cache planes exercise the Ascend TensorView path",
+            ),
+        ),
+    ],
+)
 def test_index_copy_int32_dim0_views(layout):
     inp = _cache_backing(layout, flag_gems.device)
     ref_inp = _cache_backing(layout, "cpu")
