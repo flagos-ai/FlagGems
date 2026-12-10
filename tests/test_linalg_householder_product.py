@@ -72,3 +72,20 @@ def test_linalg_householder_product_batched(shape, dtype):
     res_out = flag_gems.linalg_householder_product(h, tau)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.linalg_householder_product
+@pytest.mark.parametrize("shape", [(4, 4), (6, 3), (2, 4, 3)])
+@pytest.mark.parametrize("dtype", HOUSEHOLDER_DTYPES)
+def test_linalg_householder_product_zero_reflectors(shape, dtype):
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("float64 is not supported by this device")
+    h = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    tau = torch.empty((*shape[:-2], 0), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.linalg.householder_product(
+        utils.to_reference(h), utils.to_reference(tau)
+    )
+    res_out = flag_gems.linalg_householder_product(h, tau)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
