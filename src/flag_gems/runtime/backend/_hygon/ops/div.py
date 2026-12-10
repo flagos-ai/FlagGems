@@ -146,45 +146,23 @@ def true_divide_(A, B):
         return true_div_func_tensor_scalar(A, B, out0=A)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_func(x, y):
-    x = x.to(tl.float64)
-    y = y.to(tl.float64)
-    return trunc((x / y))
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_func_tensor_scalar(x, y):
-    return trunc((x / y))
-
-
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def trunc_div_func_scalar_tensor(x, y):
-    return trunc((x / y))
-
-
 def trunc_divide(A, B):
     logger.debug("GEMS_HYGON TRUNC_DIVIDE")
-    if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return trunc_div_func(A, B)
-    elif isinstance(A, torch.Tensor):
-        return trunc_div_func_tensor_scalar(A, B)
-    elif isinstance(B, torch.Tensor):
-        return trunc_div_func_scalar_tensor(A, B)
-    else:
-        # Both scalar
-        return torch.tensor(A / B)
+    # The generic implementation keeps the quotient in the operands' dtype
+    # (fp32 div_rn + trunc) and dispatches integer tensors to C-style //.
+    # The previous Hygon override did the division in fp64, which disagrees
+    # with aten exactly at fp32 integer boundaries (measured 1.59513068 /
+    # 5.0131075e-06: fp64 gives 318191.996, aten's fp32 quotient 318192.0).
+    from flag_gems.ops.div import trunc_divide as _generic_trunc_divide
+
+    return _generic_trunc_divide(A, B)
 
 
 def trunc_divide_(A, B):
     logger.debug("GEMS_HYGON TRUNC_DIVIDE_")
-    if isinstance(B, torch.Tensor):
-        return trunc_div_func(A, B, out0=A)
-    else:
-        return trunc_div_func_tensor_scalar(A, B, out0=A)
+    from flag_gems.ops.div import trunc_divide_ as _generic_trunc_divide_
+
+    return _generic_trunc_divide_(A, B)
 
 
 @triton.jit
