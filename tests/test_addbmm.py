@@ -232,8 +232,16 @@ def test_addbmm_backward_noncontiguous(dtype):
 
 
 @pytest.mark.addbmm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend", reason="This test uses the CUDA profiler"
+)
 def test_addbmm_backward_fused_kernel_count():
     """All three gradients are emitted by one target Triton kernel."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler reports GCU kernel events with device_time_total==0, "
+            "so the single-launch assertion cannot observe device activity on enflame"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     B, M, N, K = 2, 64, 48, 32

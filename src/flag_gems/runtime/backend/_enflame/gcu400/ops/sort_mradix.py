@@ -76,10 +76,12 @@ NUM_WARPS = 4
 
 # Four uint32 ping-pong windows (key A/B, index A/B). The backend charges
 # 29 bytes of DSM per element of the window (16 bytes for the four slices plus
-# the compiler's own scratch for the tile ops), so BLOCK_N = 16384 is the
-# largest power of two that fits the SIP's 896KB: 29 * 16384 = 475136, while
-# 29 * 32768 = 950272 overflows.
+# the compiler's own scratch for the tile ops), so a 32-bit-key row caps at
+# BLOCK_N = 16384: 29 * 16384 = 475136 fits the SIP's 896KB (917504 bytes),
+# while 29 * 32768 = 950272 overflows. A 16-bit-key row lowers the tile ops to
+# a narrower scratch, so it fits 32768; the cap is therefore per key width.
 MAX_SORT_COLS = 16384
+_MAX_COLS_BY_KEY_BITS = {16: 32768, 32: MAX_SORT_COLS}
 
 # A 16-bit row's positions (32-bit) may be written by the raw region instead of
 # by the launcher's own Triton loop. Both halves are measured with the core
@@ -346,12 +348,13 @@ def sort_mradix_supported(x):
     """Is ``x`` (last-dim, contiguous, 2-D) inside the level-1 envelope?"""
     if not HAS_TLE_RAW:
         return False
-    if x.dtype not in _KEY_BITS:
+    key_bits = _KEY_BITS.get(x.dtype)
+    if key_bits is None:
         return False
     if x.ndim != 2 or x.numel() == 0:
         return False
     n = x.shape[-1]
-    if n <= 0 or n > MAX_SORT_COLS:
+    if n <= 0 or n > _MAX_COLS_BY_KEY_BITS[key_bits]:
         return False
     if not x.is_contiguous():
         return False

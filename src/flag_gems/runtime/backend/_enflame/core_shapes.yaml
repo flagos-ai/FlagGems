@@ -52,6 +52,71 @@ nll_loss_backward:
     - [2048, 1024]
   shape_desc: "N, C"
 
+# The generic DEFAULT_SHAPES include a 3-D entry that nll_loss_forward cannot accept.
+baddbmm_backward:
+  shapes:
+    - [2, 16, 32, 24]
+    - [4, 64, 64, 64]
+    - [4, 128, 256, 128]
+    - [8, 256, 256, 256]
+  shape_desc: "B, M, K, N"
+
+# test_addbmm.py unpacks shapes as (b, m, n, k), which the generic list lacks.
+addbmm_backward:
+  shapes:
+    - [2, 1, 64, 4096]
+    - [4, 32, 256, 2048]
+    - [8, 65, 127, 1025]
+  shape_desc: "B, M, N, K"
+
+# benchmark/test_bmm_backward.py unpacks each shape as (batch, m, k, n); the 2-D
+# DEFAULT_SHAPES entries raise ValueError before the operator is benchmarked.
+# benchmark/test_as_strided_scatter.py unpacks each shape as
+# (storage_size, rows, cols, row_stride, col_stride, offset); the tensor-shape
+# entries in DEFAULT_SHAPES cannot be unpacked by its input generator.
+as_strided_scatter_backward:
+  shapes:
+    - [32768, 128, 256, 256, 1, 0]
+    - [8322, 64, 64, 130, 2, 5]
+    - [131072, 1, 65536, 131072, 2, 1]
+  shape_desc: "STORAGE_SIZE, ROWS, COLS, ROW_STRIDE, COL_STRIDE, OFFSET"
+
+bmm_backward:
+  shapes:
+    - [2, 16, 32, 24]
+    - [4, 64, 64, 64]
+    - [4, 128, 256, 128]
+    - [8, 256, 256, 256]
+  shape_desc: "B, M, K, N"
+
+# channel_shuffle needs a >2-D input whose C dim is divisible by groups=2; the
+# generic DEFAULT_SHAPES 1-D/2-D entries abort before the backward benchmark runs.
+channel_shuffle_backward:
+  shapes:
+    - [2, 6, 8, 8]
+    - [8, 32, 32, 32]
+    - [16, 64, 64, 64]
+    - [4, 96, 128, 128]
+  shape_desc: "N, C, H, W"
+
+nll_loss_forward_backward:
+  shapes:
+    - [2, 7]
+    - [64, 128]
+    - [512, 1024]
+    - [2048, 1024]
+  shape_desc: "N, C"
+
+# benchmark/test_cat_backward.py builds the second input as (shape[0] + 1, shape[1]),
+# so the 3-D DEFAULT_SHAPES entries raise a rank-mismatch before the op runs.
+cat_backward:
+  shapes:
+    - [64, 64]
+    - [256, 512]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "M, N"
+
 gelu_backward:
   shapes:
     - [1048576] # 1024 * 1024
@@ -126,6 +191,15 @@ bmm_w8a8:
   shape_desc: "B, M, N, K"
 
 grouped_mm:
+  shapes:
+    - [16, 512, 2048]
+    - [16, 2560, 2048]
+    - [64, 2048, 128]
+  shape_desc: "Groups, N, K"
+
+grouped_mm_backward:
+  # Without this key the generic single-element DEFAULT_SHAPES is used and the
+  # 3-tuple unpack in get_input_iter fails.
   shapes:
     - [16, 512, 2048]
     - [16, 2560, 2048]
@@ -827,3 +901,14 @@ IntMMBenchmark:
     - [64, 1024, 1024]
     - [256, 2048, 2048]
   shape_desc: "M, N, K"
+
+# The shared DEFAULT_SHAPES include 1-D tensors of 1024**3 elements; the native
+# autograd reference for this op costs minutes per call at that size, so the
+# benchmark would time out. Use the 2-D/3-D ladder the test file declares.
+foreach_norm_backward:
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+    - [1024, 4096]
+  shape_desc: "self shape"
