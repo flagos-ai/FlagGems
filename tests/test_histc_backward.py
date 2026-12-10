@@ -72,7 +72,7 @@ def test_histc_backward(shape, bins, dtype):
     )
 
     # The histogram contributes zero gradient, so the input gradient is zero exactly.
-    gems_assert_equal(res_inp_grad, torch.zeros_like(inp))
+    gems_assert_equal(res_inp_grad, to_reference(torch.zeros_like(inp)))
 
 
 @pytest.mark.histc_backward
