@@ -32,7 +32,11 @@ from .conftest import QUICK_MODE
 # rejects fp16/bf16 (``sampled_addmm_out_sparse_csr`` / ``addmm_sparse_cuda``
 # are not implemented for Half/BFloat16), so those cases compare against the
 # same mathematical reference in float64 instead of native autograd.
-DTYPES = utils.ALL_FLOAT_DTYPES
+# The enflame backend demotes Double to Float and rejects float64 arithmetic,
+# so only the float64 combinations are dropped there.
+DTYPES = (
+    utils.FLOAT_DTYPES if flag_gems.vendor_name == "enflame" else utils.ALL_FLOAT_DTYPES
+)
 
 # Native ATen builds the sparse gradient for CSR and COO only: CSC raises
 # ``sparse_addmm_sparse_backward: unsupported combination of layouts``.  The
