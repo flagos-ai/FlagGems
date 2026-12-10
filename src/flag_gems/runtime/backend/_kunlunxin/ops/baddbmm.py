@@ -35,47 +35,30 @@ logger = logging.getLogger(__name__)
 # applying alpha/beta/bias, which is numerically wrong for bf16 (double
 # rounding, amplified up to ~0.5 relative error when alpha == 100), and (b)
 # inherited the bmm kernel's 256x256x256-tile uni_sram compile failures for
-# several test shapes. We now use a single fused kernel styled after the
-# addmm/mm XPU closure kernels (always-masked loads other=0.0, GROUP_M L2
-# swizzle, dtype-dependent reduction tile, no @autotune): bounded heuristics
-# avoid the per-shape re-tuning that previously measured ~137ms on 4096^3.
-def heur_tile_m(args):
-    M = args["M"]
-    if M <= 512:
-        return 128
-    return 256
-
-
-def heur_tile_n(args):
-    N = args["N"]
-    if N <= 512:
-        return 128
-    return 256
-
-
-def heur_tile_k(args):
-    # addmm closure probe: on this backend fp16 prefers BK=256 while
-    # bf16/fp32 prefer BK=128 (fp32 BK=256 collapses on 4096^3).
-    if args.get("TILE_K_CHOICE", 128) == 256:
-        return 256
-    return 128
-
-
-def heur_num_warps(args):
-    if args["M"] <= 512 and args["N"] <= 512:
-        return 4
-    return 8
+# several test shapes. We use a single fused kernel styled after the addmm/mm
+# XPU closure kernels (GROUP_M L2 swizzle, dtype-dependent reduction tile, no
+# @autotune): bounded heuristics avoid the per-shape re-tuning that previously
+# measured ~137ms on 4096^3.
+#
+# XPU tile probe 2026-12-10 (P800, five core shapes x fp16/bf16, direct
+# do_bench medians, native torch.ops.aten.baddbmm.out as the ruler): the five
+# core shapes are all tile-aligned, and the always-masked loads of the closure
+# kernel cost ~1.3x on the large GEMMs. The kernel therefore gets an unmasked
+# fast path (`EVEN`) with the backend block-load hints
+# (tl.max_contiguous/tl.multiple_of), mirroring mm's aligned path; ragged
+# shapes keep the original always-masked scheme. Measured limits on this
+# compiler stack (wrong values, caught against the native result): a 512-row
+# M tile with the block-load hints, and any BK=512 tile. TILE_M is therefore
+# capped at 256, TILE_K at 256, and the hint width at 256. Picked per case:
+#   fp16 4096^3 B=16 9.87 -> 9.29 ms (0.79x -> 0.84x native),
+#   bf16 4096^3 B=16 24.41 -> 20.93 ms (0.82x -> 0.96x native),
+#   fp16 384^3 B=16  0.036 -> 0.0275 ms (1.05x -> 1.38x native).
+# bf16 prefers one pipeline stage at BK=256 (two stages collapse to ~0.56x)
+# and never a 512-wide tile, hence the dtype split in _even_config.
+_TILE_HINT_MAX = 256
 
 
 @libentry()
-@triton.heuristics(
-    {
-        "TILE_M": heur_tile_m,
-        "TILE_N": heur_tile_n,
-        "TILE_K": heur_tile_k,
-        "num_warps": heur_num_warps,
-    }
-)
 @triton.jit(do_not_specialize=["alpha", "beta"])
 def baddbmm_kernel(
     A,
@@ -97,7 +80,9 @@ def baddbmm_kernel(
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
     GROUP_M: tl.constexpr,
-    TILE_K_CHOICE,
+    EVEN: tl.constexpr,
+    HINT_M: tl.constexpr,
+    HINT_N: tl.constexpr,
 ):
     # batch offsets
     pid_z = ext.program_id(1)
@@ -119,38 +104,56 @@ def baddbmm_kernel(
     offs_am = pid_m * TILE_M + tl.arange(0, TILE_M)
     offs_bn = pid_n * TILE_N + tl.arange(0, TILE_N)
     offs_k = tl.arange(0, TILE_K)
-    a_ptrs = A + offs_am[:, None] * K + offs_k[None, :]
-    b_ptrs = B + offs_k[:, None] * N + offs_bn[None, :]
+    if EVEN:
+        # Every tile is complete (the launcher proved M/N/K divisible), so the
+        # block-load hints are truthful and no load needs a mask. The hint
+        # width is clamped to 256: the backend's block-load lowering
+        # miscompiles wider hints together with a 512-row tile.
+        a_rows = tl.max_contiguous(tl.multiple_of(offs_am, HINT_M), HINT_M)
+        b_cols = tl.max_contiguous(tl.multiple_of(offs_bn, HINT_N), HINT_N)
+    else:
+        a_rows = offs_am
+        b_cols = offs_bn
+    a_ptrs = A + a_rows[:, None] * K + offs_k[None, :]
+    b_ptrs = B + offs_k[:, None] * N + b_cols[None, :]
 
     accumulator = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, TILE_K)):
-        a = tl.load(
-            a_ptrs,
-            mask=(offs_am[:, None] < M) & (offs_k[None, :] < K - k * TILE_K),
-            other=0.0,
-        )
-        b = tl.load(
-            b_ptrs,
-            mask=(offs_k[:, None] < K - k * TILE_K) & (offs_bn[None, :] < N),
-            other=0.0,
-        )
-        accumulator += tl.dot(a, b, allow_tf32=False)
-        a_ptrs += TILE_K
-        b_ptrs += TILE_K * N
+    if EVEN:
+        for _ in range(0, K // TILE_K):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            accumulator += tl.dot(a, b, allow_tf32=False)
+            a_ptrs += TILE_K
+            b_ptrs += TILE_K * N
+    else:
+        for k in range(0, tl.cdiv(K, TILE_K)):
+            a = tl.load(
+                a_ptrs,
+                mask=(offs_am[:, None] < M) & (offs_k[None, :] < K - k * TILE_K),
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptrs,
+                mask=(offs_k[:, None] < K - k * TILE_K) & (offs_bn[None, :] < N),
+                other=0.0,
+            )
+            accumulator += tl.dot(a, b, allow_tf32=False)
+            a_ptrs += TILE_K
+            b_ptrs += TILE_K * N
 
-    offs_cm = pid_m * TILE_M + tl.arange(0, TILE_M)
-    offs_cn = pid_n * TILE_N + tl.arange(0, TILE_N)
-    c_ptrs = O + offs_cm[:, None] * N + offs_cn[None, :]
-    c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
     bias_ptrs = (
-        bias + offs_cm[:, None] * bias_M_stride + offs_cn[None, :] * bias_N_stride
+        bias + offs_am[:, None] * bias_M_stride + offs_bn[None, :] * bias_N_stride
     )
-    bias_value = tl.load(bias_ptrs, mask=c_mask, other=0.0)
-
-    out = accumulator * alpha + bias_value * beta
+    c_ptrs = O + offs_am[:, None] * N + offs_bn[None, :]
     # tl.store converts to the output pointer dtype; the .out variant may use
     # an fp32 output with fp16/bf16 inputs and an input-dtype bias.
-    tl.store(c_ptrs, out, mask=c_mask)
+    if EVEN:
+        out = accumulator * alpha + tl.load(bias_ptrs) * beta
+        tl.store(c_ptrs, out)
+    else:
+        c_mask = (offs_am[:, None] < M) & (offs_bn[None, :] < N)
+        out = accumulator * alpha + tl.load(bias_ptrs, mask=c_mask, other=0.0) * beta
+        tl.store(c_ptrs, out, mask=c_mask)
 
 
 @libentry()
@@ -172,6 +175,42 @@ def _baddbmm_scalar_kernel(
     dot = tl.sum(a.to(tl.float32) * b.to(tl.float32), axis=0)
     bi = tl.load(bias + pid_b * bias_batch_stride).to(tl.float32)
     tl.store(O + pid_b, alpha * dot + beta * bi)
+
+
+def _even_config(M, N, K, dtype):
+    """Tiles for the unmasked fast path, or None when it does not apply."""
+    if dtype not in (torch.float16, torch.bfloat16):
+        return None
+    if K % 256 == 0:
+        tile_k = 256
+    elif K % 128 == 0:
+        tile_k = 128
+    else:
+        return None
+    if dtype == torch.bfloat16:
+        # bf16 collapses with a 512-wide tile and with num_stages >= 2 at
+        # BK=256 on this backend.
+        tile_m, tile_n, group_m, num_warps, num_stages = 256, 256, 16, 8, 1
+    elif max(M, N) <= 512:
+        tile_m, tile_n, group_m, num_warps, num_stages = 128, 128, 8, 4, 2
+    elif max(M, N) <= 1024:
+        tile_m, tile_n, group_m, num_warps, num_stages = 256, 256, 8, 8, 2
+    elif N % 512 == 0 and tile_k == 256:
+        tile_m, tile_n, group_m, num_warps, num_stages = 256, 512, 8, 8, 2
+    else:
+        tile_m, tile_n, group_m, num_warps, num_stages = 256, 256, 16, 8, 2
+    if M % tile_m or N % tile_n:
+        return None
+    return tile_m, tile_n, tile_k, group_m, num_warps, num_stages, True
+
+
+def _masked_config(M, N, K, dtype):
+    """The original always-masked scheme; handles every ragged shape."""
+    tile_m = 128 if M <= 512 else 256
+    tile_n = 128 if N <= 512 else 256
+    tile_k = 256 if dtype == torch.float16 else 128
+    num_warps = 4 if (M <= 512 and N <= 512) else 8
+    return tile_m, tile_n, tile_k, 8, num_warps, 3, False
 
 
 def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
@@ -198,13 +237,11 @@ def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
         return out
 
     bias = bias.broadcast_to((batch, M, N))
-    tile_k_choice = 256 if A.dtype == torch.float16 else 128
-    grid_fn = lambda meta: (
-        triton.cdiv(M, meta["TILE_M"]) * triton.cdiv(N, meta["TILE_N"]),
-        batch,
-    )
+    config = _even_config(M, N, K, A.dtype) or _masked_config(M, N, K, A.dtype)
+    tile_m, tile_n, tile_k, group_m, num_warps, num_stages, even = config
+    grid = (triton.cdiv(M, tile_m) * triton.cdiv(N, tile_n), batch)
     with torch_device_fn.device(A.device):
-        baddbmm_kernel[grid_fn](
+        baddbmm_kernel[grid](
             A,
             B,
             bias,
@@ -220,9 +257,15 @@ def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
             bias.stride(0),
             bias.stride(1),
             bias.stride(2),
-            GROUP_M=8,
-            TILE_K_CHOICE=tile_k_choice,
-            num_stages=3,
+            TILE_M=tile_m,
+            TILE_N=tile_n,
+            TILE_K=tile_k,
+            GROUP_M=group_m,
+            EVEN=even,
+            HINT_M=min(tile_m, _TILE_HINT_MAX),
+            HINT_N=min(tile_n, _TILE_HINT_MAX),
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
     return out
 
