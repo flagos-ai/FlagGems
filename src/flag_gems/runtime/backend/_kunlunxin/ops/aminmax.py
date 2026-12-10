@@ -23,6 +23,8 @@ from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
 
+from .aminmax_backward import aminmax_backward
+
 logger = logging.getLogger(__name__)
 
 # aminmax mirrors the kunlunxin amax/amin override (2026-08-16 performance
@@ -166,58 +168,55 @@ def aminmax_kernel_2(
 @triton.jit
 def aminmax_kernel_2d(
     inp,
-    min_out,
-    max_out,
+    out,
     M,
     N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NEED_MASK: tl.constexpr,
+    IS_MIN: tl.constexpr,
 ):
     # NOTE: compute the element dtype BEFORE any pointer arithmetic: after
     # `inp = inp + rows * N` the tensor holds pointer<dtype> elements and
     # `.type.element_ty` would return the pointer type itself.
     dtype = inp.type.element_ty
-    acc_type = tl.float32 if dtype == tl.bfloat16 else dtype
-    max_fill = get_dtype_max(dtype)  # identity for the min accumulator
-    min_fill = get_dtype_min(dtype)  # identity for the max accumulator
+    acc_type = tl.float32 if dtype.is_floating() else dtype
+    # Identity for the running accumulator and for masked lanes.
+    fill = get_dtype_max(dtype) if IS_MIN else get_dtype_min(dtype)
 
     # Map the program id to the row of inp it should compute.
     pid = ext.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     inp = inp + rows * N
-    min_out = min_out + rows
-    max_out = max_out + rows
+    out = out + rows
     row_mask = rows < M
 
-    # Reduce each tile before updating the row accumulators. The XPU backend
+    # Reduce each tile before updating the row accumulator. The XPU backend
     # miscompiles the equivalent reduce-after-loop form for bf16 tails.
-    min_identity = tl.full([], value=max_fill, dtype=acc_type)
-    max_identity = tl.full([], value=min_fill, dtype=acc_type)
-    _min = tl.full([BLOCK_M, 1], value=max_fill, dtype=acc_type)
-    _max = tl.full([BLOCK_M, 1], value=min_fill, dtype=acc_type)
+    #
+    # Only ONE accumulator is kept per launch. The former fused min+max tile
+    # kernel (two [BLOCK_M, 1] accumulators in the same loop) is miscompiled on
+    # this XPU: the max bucket silently returns its identity (+inf / FLT_MAX)
+    # for masked and mask-free tiles alike, and one mask-free tile shape fails
+    # the backend pass with an expand_dims type mismatch. Running the proven
+    # single-accumulator form once per side is correct for every tile shape.
+    acc = tl.full([BLOCK_M, 1], value=fill, dtype=acc_type)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         if NEED_MASK:
             col_mask = cols < N
             mask = row_mask & col_mask
-            a = tl.load(inp + cols, mask=mask, other=0.0).to(acc_type)
-            a_min = tl.where(mask, a, min_identity)
-            a_max = tl.where(mask, a, max_identity)
-            tile_min = tl.min(a_min, axis=1)[:, None].to(acc_type)
-            tile_max = tl.max(a_max, axis=1)[:, None].to(acc_type)
+            a = tl.load(inp + cols, mask=mask, other=fill).to(acc_type)
+            tile = tl.min(a, axis=1)[:, None] if IS_MIN else tl.max(a, axis=1)[:, None]
         else:
             a = tl.load(inp + cols).to(acc_type)
-            tile_min = tl.min(a, axis=1)[:, None].to(acc_type)
-            tile_max = tl.max(a, axis=1)[:, None].to(acc_type)
-        _min = tl.minimum(_min, tile_min)
-        _max = tl.maximum(_max, tile_max)
+            tile = tl.min(a, axis=1)[:, None] if IS_MIN else tl.max(a, axis=1)[:, None]
+        tile = tile.to(acc_type)
+        acc = tl.minimum(acc, tile) if IS_MIN else tl.maximum(acc, tile)
     if NEED_MASK:
-        tl.store(min_out, _min, row_mask)
-        tl.store(max_out, _max, row_mask)
+        tl.store(out, acc, row_mask)
     else:
-        tl.store(min_out, _min.to(dtype))
-        tl.store(max_out, _max.to(dtype))
+        tl.store(out, acc.to(dtype))
 
 
 def _reduce_to_scalar(min_src, max_src, min_out, max_out):
@@ -287,11 +286,14 @@ def _aminmax_flat(inp, min_out, max_out, device):
     # Main pass: treat the flat buffer as rows of `block` elements and reduce
     # each row with the mask-free 2-D tile kernel (few wide programs instead of
     # the old one-program-per-row staging, which launch-bounds at big numel).
-    # min and max are computed in the very same pass (dual-bucket reduction).
+    # The min and max sides run as two single-accumulator launches; the fused
+    # dual-accumulator tile kernel is miscompiled on this XPU (see the kernel
+    # comment).
     rows = numel // block
     res = numel - rows * block
-    big_acc = inp.dtype != torch.float16  # fp32/bf16 use fp32 accumulator lanes
-    tile = _pick_fast_tile(rows, block, big_acc)
+    # The accumulator lanes are fp32 for every floating dtype, so use the
+    # tighter tile budget on all of them (see _MAX_TILE_LANES_FP32).
+    tile = _pick_fast_tile(rows, block, True)
     if tile is None:
         # Fall back to a single-row tile (BLOCK_M=1 always divides `rows`);
         # 1x1024 lanes is within the fp32/bf16 uni_sram budget.
@@ -300,17 +302,18 @@ def _aminmax_flat(inp, min_out, max_out, device):
         bm, bn = tile
     min_mid = torch.empty((rows + (1 if res else 0),), dtype=inp.dtype, device=device)
     max_mid = torch.empty((rows + (1 if res else 0),), dtype=inp.dtype, device=device)
-    aminmax_kernel_2d[(rows // bm, 1)](
-        inp,
-        min_mid,
-        max_mid,
-        rows,
-        block,
-        bm,
-        bn,
-        False,
-        buffer_size_limit=2048,
-    )
+    for mid, is_min in ((min_mid, True), (max_mid, False)):
+        aminmax_kernel_2d[(rows // bm, 1)](
+            inp,
+            mid,
+            rows,
+            block,
+            bm,
+            bn,
+            False,
+            is_min,
+            buffer_size_limit=2048,
+        )
     if res:
         # A single masked program handles the (< block) residue.
         aminmax_kernel_1[(1, 1)](
@@ -325,7 +328,7 @@ def _aminmax_flat(inp, min_out, max_out, device):
     _reduce_to_scalar(min_mid, max_mid, min_out, max_out)
 
 
-def aminmax(inp, dim=None, keepdim=False, *, out=None):
+def _aminmax_impl(inp, dim=None, keepdim=False, *, out=None):
     logger.debug("GEMS_KUNLUNXIN AMINMAX")
 
     if dim is None:
@@ -412,48 +415,71 @@ def aminmax(inp, dim=None, keepdim=False, *, out=None):
             with torch_device_fn.device(inp.device):
                 torch.ops.aten._copy_from(view, src, False)
 
-        big_acc = dtype != torch.float16  # fp32/bf16 use fp32 accumulator lanes
-        tile = _pick_fast_tile(M, N, big_acc)
+        # The accumulator lanes are fp32 for every floating dtype, so use the
+        # tighter tile budget on all of them (see _MAX_TILE_LANES_FP32).
+        tile = _pick_fast_tile(M, N, True)
         with torch_device_fn.device(inp.device):
             if tile is not None:
                 block_m, block_n = tile
                 grid = (triton.cdiv(M, block_m),)
-                aminmax_kernel_2d[grid](
-                    src,
-                    min_out,
-                    max_out,
-                    M,
-                    N,
-                    block_m,
-                    block_n,
-                    False,
-                    buffer_size_limit=2048,
-                )
+                need_mask = False
             else:
-                # Masked fallback: keep the HEAD tile bounds (BLOCK_M <= 8,
-                # BLOCK_N <= 512). Wider masked tiles (e.g. BLOCK_M=64 /
-                # BLOCK_N=8192) are both uni_sram-heavy with the dual min/max
-                # bucket state and numerically unreliable on masked tails
-                # (XPU backend family issue; verified miscompilation at
-                # (600, 40999) with BLOCK_M=64, BLOCK_N=8192/1024). The fast
-                # mask-free path covers every shape whose M and N divide by
-                # the picked tiles, so the slow masked path is only a
-                # correctness backstop for odd shapes.
+                # Masked fallback. The fast mask-free path covers every shape
+                # whose M and N divide by the picked tiles, so the slow masked
+                # path is only a correctness backstop for odd shapes.
                 block_n = _aminmax_block_n(N)
                 block_m = _aminmax_block_m(M)
                 grid = (triton.cdiv(M, block_m),)
+                need_mask = True
+            # One launch per side: the fused dual-accumulator tile kernel is
+            # miscompiled on this XPU (see aminmax_kernel_2d).
+            for dst, is_min in ((min_out, True), (max_out, False)):
                 aminmax_kernel_2d[grid](
                     src,
-                    min_out,
-                    max_out,
+                    dst,
                     M,
                     N,
                     block_m,
                     block_n,
-                    True,
+                    need_mask,
+                    is_min,
                     buffer_size_limit=2048,
                 )
         if not keepdim:
             min_out = min_out.squeeze(dim=dim)
             max_out = max_out.squeeze(dim=dim)
         return min_out, max_out
+
+
+class AminmaxFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        min_output, max_output = _aminmax_impl(inp, dim=dim, keepdim=keepdim)
+        ctx.save_for_backward(inp, min_output, max_output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return min_output, max_output
+
+    @staticmethod
+    def backward(ctx, grad_min, grad_max):
+        inp, min_output, max_output = ctx.saved_tensors
+        return (
+            aminmax_backward(
+                grad_min,
+                grad_max,
+                inp,
+                min_output,
+                max_output,
+                ctx.dim,
+                ctx.keepdim,
+            ),
+            None,
+            None,
+        )
+
+
+def aminmax(inp, dim=None, keepdim=False, *, out=None):
+    logger.debug("GEMS_KUNLUNXIN AMINMAX")
+    if out is None and torch.is_grad_enabled() and inp.requires_grad:
+        return AminmaxFunction.apply(inp, dim, keepdim)
+    return _aminmax_impl(inp, dim=dim, keepdim=keepdim, out=out)
