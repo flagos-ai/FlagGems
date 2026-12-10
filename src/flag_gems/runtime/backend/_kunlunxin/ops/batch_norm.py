@@ -1491,16 +1491,20 @@ def batch_norm_backward(
     n_slices = batch_dim * feat_dim
     count = batch_dim * spatial_dim
 
+    # Weight/bias gradients follow the parameter dtype (float32 for half
+    # inputs).  Allocating them with ``input.dtype`` would round the channel
+    # reductions to fp16/bf16 before autograd hands them back.
+    param_dtype = weight.dtype if weight is not None else input.dtype
     if output_mask[0]:
         input_grad = torch.empty_like(input_3d)
     else:
         input_grad = None
     if output_mask[1]:
-        weight_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        weight_grad = torch.empty((feat_dim,), dtype=param_dtype, device=input.device)
     else:
         weight_grad = None
     if output_mask[2]:
-        bias_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        bias_grad = torch.empty((feat_dim,), dtype=param_dtype, device=input.device)
     else:
         bias_grad = None
 
@@ -1527,6 +1531,9 @@ def batch_norm_backward(
         _HAS_BN_RAW
         and output_mask[0]
         and input.dtype in _BN_RAW_KERNELS
+        # The payload writes dw/db with the input element type, so it cannot
+        # back a float32 parameter gradient from a half input.
+        and param_dtype == input.dtype
         and batch_dim <= 32
         and count <= 131072
         and n_slices <= 4096

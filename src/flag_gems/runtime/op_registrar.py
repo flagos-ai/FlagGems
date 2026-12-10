@@ -254,7 +254,20 @@ class GeneralOpRegistrar:
                 # Older torch versions don't support allow_override
                 self.lib.impl(key, device_fn, device_key)
         else:
-            self.lib.impl(key, device_fn, device_key)
+            try:
+                self.lib.impl(key, device_fn, device_key)
+            except RuntimeError as err:
+                # Kunlunxin vendors may ship a persistent Python shim for an
+                # op that their torch lacks (e.g. aten::cudnn_batch_norm).
+                # use_gems()/only_enable() must still be able to take over
+                # while the context is active.
+                if (
+                    self.device.vendor == common.vendors.KUNLUNXIN
+                    and "already a kernel registered from python" in str(err)
+                ):
+                    self.lib.impl(key, device_fn, device_key, allow_override=True)
+                else:
+                    raise
 
         for dispatch_key, dispatch_fn in dispatch_impls:
             self.lib.impl(key, dispatch_fn, dispatch_key)
