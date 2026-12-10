@@ -29,6 +29,8 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
+from .mm import mm as _metax_mm
+
 logger = logging.getLogger(__name__)
 
 
@@ -277,6 +279,18 @@ def linear(input, weight, bias=None):
         weight = weight.as_subclass(torch.Tensor)
     # Ensure weight is contiguous and properly shaped
     weight = weight.contiguous()
+    if (
+        bias is None
+        and input.is_cuda
+        and input_flat.is_contiguous()
+        and input.dtype in (torch.float16, torch.bfloat16)
+        and weight.dtype is input.dtype
+        and not (
+            torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad)
+        )
+    ):
+        output = _metax_mm(input_flat, weight.t()).view(*batch_dims, N)
+        return output.squeeze(0) if single_1d else output
 
     # Allocate output
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
