@@ -446,7 +446,7 @@ def _tle_usable(src, inp_ndim, n_elements):
     return (
         _tle is not None
         and _tle_obj_supported()
-        and 1 <= inp_ndim <= 8
+        and inp_ndim == 2  # payload verified correct only for 2-D inputs (2026-12-09)
         and n_elements < 2**31
         and n_elements * inp_ndim < 2**31
         and src.element_size() in _TLE_VIEW_DTYPE
@@ -459,11 +459,20 @@ def _tle_fast_usable(inp, inp_ndim, n_elements):
 
     Complex inputs are excluded on purpose: their non-zero predicate is
     ``real != 0 | imag != 0``, which needs the ``_nz_mask_source`` rewrite.
+
+    ``inp_ndim == 2`` is a correctness gate, not a perf heuristic: the packed
+    payload (payload/obj/nonzero.o) is empirically exact for 2-D inputs of any
+    size (verified up to 67M elements), but silently mangles the coordinates
+    for 1-D and n-D (n>=3) inputs -- reproduced deterministically on
+    (200,40999,3) fp16/fp32/bf16/int16/int32/bool and 1-D sweeps (the output
+    rows are written with wrong values / left uninitialised).  The generic
+    Triton kernels below (_count_plan/_nz_write_kernel/_nz_delin_dim_kernel)
+    handle every ndim exactly, so non-2-D inputs route there.
     """
     return (
         _tle is not None
         and _tle_obj_supported()
-        and 1 <= inp_ndim <= 8
+        and inp_ndim == 2  # payload verified correct only for 2-D inputs (2026-12-09)
         and n_elements < 2**31
         and n_elements * inp_ndim < 2**31
         and not inp.dtype.is_complex
