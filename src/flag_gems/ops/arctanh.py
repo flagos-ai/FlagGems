@@ -189,6 +189,7 @@ def _collapse_layout(shape, strides):
             continue
         if dims and sts[-1] == stride * size:
             dims[-1] *= size
+            sts[-1] = stride
         else:
             dims.append(size)
             sts.append(stride)
@@ -239,6 +240,11 @@ def _launch_arctanh(x: torch.Tensor, out: torch.Tensor):
         return out
 
     if not (x.is_contiguous() and out.is_contiguous()):
+        if x.stride() != out.stride():
+            tmp = torch.empty_like(x, memory_format=torch.contiguous_format)
+            _launch_arctanh(x.contiguous(), tmp)
+            out.copy_(tmp)
+            return out
         _launch_strided(x, out, n)
         return out
 

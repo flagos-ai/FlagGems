@@ -186,14 +186,14 @@ def digamma(A):
         output_dtype = torch.float32
     A = A.to(output_dtype)
 
+    # Handle non-contiguous tensors
+    if not A.is_contiguous():
+        A = A.contiguous()
+
     output = torch.empty_like(A)
     n_elements = A.numel()
     if n_elements == 0:
         return output
-
-    # Handle non-contiguous tensors
-    if not A.is_contiguous():
-        A = A.contiguous()
 
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(A.device):

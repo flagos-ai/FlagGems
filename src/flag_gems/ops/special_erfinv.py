@@ -106,9 +106,6 @@ def special_erfinv(x: torch.Tensor):
         x_in = x_in.contiguous()
     out = torch.empty_like(x_in)
     _launch_special_erfinv_kernel(x_in, out)
-    # Match original shape/strides of input if needed
-    if out.shape != x.shape or out.stride() != x.stride():
-        out = out.reshape(x.shape).as_strided(x.size(), x.stride())
     return out
 
 
