@@ -170,6 +170,12 @@ def test_acosh(shape, dtype, value_range):
 @pytest.mark.parametrize("value_range", ACOSH_VALUE_RANGES)
 def test_acosh_int_promote(shape, dtype, value_range):
     # Integer inputs are promoted to float32 by acosh, exactly as ATen does.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten torch.acosh on int64 aborts under "
+            "TORCH_GCU_ENABLE_INT64_AND_UINT64=1; the FlagGems kernel result is "
+            "correct (these cases pass with --ref cpu)"
+        )
     _, low, high = value_range
     inp = _make_int_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp)
@@ -381,6 +387,12 @@ def test_acosh_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_acosh_backward_fused_kernel_count(dtype):
     """The backward replaces ATen's four-kernel formula with one fused kernel."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU profiler warms up for several seconds before tracing and "
+            "reports device_time_total=0 for every kernel activity, so this "
+            "single-launch assertion cannot observe the backward kernel"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     # This size is large enough for the profiler to record the Triton launch.
