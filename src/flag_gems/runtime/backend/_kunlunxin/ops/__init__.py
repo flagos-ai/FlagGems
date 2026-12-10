@@ -263,7 +263,7 @@ from ._weight_norm_differentiable_backward import (  # noqa: F401
 from ._wrapped_quantized_linear_prepacked import (  # noqa: F401
     _wrapped_quantized_linear_prepacked,
 )
-from .abs import abs, abs_
+from .abs import abs, abs_, abs_backward
 from .absolute import absolute, absolute_
 from .acos import acos, acos_
 from .acosh import acosh, acosh_  # noqa: F401
@@ -906,6 +906,7 @@ from .replication_pad2d_backward import (
 from .replication_pad3d import replication_pad3d  # noqa: F401
 from .replication_pad3d_backward import replication_pad3d_backward  # noqa: F401
 from .resize import resize, resize_
+from .resize_as import resize_as  # noqa: F401
 from .resize_output import _resize_output, _resize_output_  # noqa: F401
 from .resolve_conj import resolve_conj
 from .resolve_neg import resolve_neg
@@ -1129,6 +1130,7 @@ from .upsample_nearest_exact3d_backward_grad_input import (
 )
 from .upsample_trilinear3d import upsample_trilinear3d
 from .value_selecting_reduction_backward import value_selecting_reduction_backward
+from .values_copy import values_copy, values_copy_out
 from .vander import vander  # noqa: F401
 from .var import var, var_correction, var_dim
 from .var_mean import var_mean
@@ -1427,6 +1429,7 @@ __all__ = [
     "_wrapped_quantized_linear_prepacked",
     "abs",
     "abs_",
+    "abs_backward",
     "absolute",
     "absolute_",
     "acos",
@@ -2097,6 +2100,7 @@ __all__ = [
     "replication_pad2d_out",
     "resize",
     "resize_",
+    "resize_as",
     "resolve_conj",
     "resolve_neg",
     "rms_norm",
@@ -2326,6 +2330,8 @@ __all__ = [
     "upsample_nearest_exact2d_backward",
     "upsample_trilinear3d",
     "value_selecting_reduction_backward",
+    "values_copy",
+    "values_copy_out",
     "var",
     "var_correction",
     "var_dim",
