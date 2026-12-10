@@ -55,6 +55,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 # Largest dense key space this implementation materialises.  2**24 covers the
@@ -76,6 +78,187 @@ _EMIT_WARPS = 4
 # Up to this many tiles the compaction kernel derives its own tile prefix from
 # the counts, removing the dedicated scan launch; above it the scan is used.
 _PREFIX_LANES = 2048
+
+
+# ---------------------------------------------------------------------------
+# Kunlunxin (XPU) specialization.
+#
+# The generic kernels above assume NVIDIA atomics/scan semantics.  On this
+# backend the TritonXPU lowering has several verified defects that make them
+# unusable (each was reproduced on P800 before writing this path):
+#   * a 2D mixed-axis `tl.cumsum` (the `_keylist_prefix_kernel` tile scan)
+#     aborts `TritonXPULegalize` with "reduction rowspercore is not consistent";
+#   * data-dependent store/atomic masks (`mask = valid & (flag == 1)`) are not
+#     honoured -- every lane writes -- so a masked ScatterStore with a computed
+#     index corrupts the compaction;
+#   * an *unmasked* `tl.atomic_add` double-counts, and same-address atomics from
+#     different *programs* drop updates ("atomic-sim").  Atomics issued from a
+#     single program are exact.
+#   * masked loads on a partial last tile leak out-of-range lanes, so addresses
+#     are clamped and the payload is zeroed with `tl.where`.
+#
+# The kernels below therefore (a) accumulate values with a single-program
+# atomic loop (exact), and (b) compact the dense key space with unmasked,
+# `tl.where`-redirected stores and a 1D `tl.cumsum` over a 4096-lane tile (the
+# widest scan this backend lowers exactly).
+_KX_TILE = 4096
+_KX_GRID_CAP = 4096
+_KX_K_CAP = 256
+_KX_SCAT_BLOCK = 1024
+_KX_EMIT_BLOCK = 128
+
+
+@triton.jit
+def _kx_scatter_kernel(
+    idx_ptr,
+    val_ptr,
+    acc_ptr,
+    flag_ptr,
+    n,
+    numel,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    S: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Linearise, atomic-add and mark occupancy from one program.
+
+    All element work runs in a single program: same-address atomics issued by
+    different programs drop updates on this backend, whereas a single program's
+    atomics are exact.  Out-of-range coordinates are redirected to the sentinel
+    slot `numel` (both buffers have one spare element) and their payload is
+    zeroed, so the unmasked-with-tail-mask atomic stays in bounds.
+    """
+    aty = acc_ptr.dtype.element_ty
+    for start in range(0, n, BLOCK):
+        g = start + tl.arange(0, BLOCK)
+        tail = g < n
+        gc = tl.minimum(g, n - 1)
+        k = tl.zeros((BLOCK,), dtype=tl.int64)
+        if S > 0:
+            k = k + tl.load(idx_ptr + gc).to(tl.int64) * s0
+        if S > 1:
+            k = k + tl.load(idx_ptr + n + gc).to(tl.int64) * s1
+        if S > 2:
+            k = k + tl.load(idx_ptr + 2 * n + gc).to(tl.int64) * s2
+        if S > 3:
+            k = k + tl.load(idx_ptr + 3 * n + gc).to(tl.int64) * s3
+        if S > 4:
+            k = k + tl.load(idx_ptr + 4 * n + gc).to(tl.int64) * s4
+        ok = tail & (k >= 0) & (k < numel)
+        kk = tl.where(ok, k, numel).to(tl.int32)
+        for j in tl.static_range(0, DV):
+            v = tl.load(val_ptr + gc * DV + j)
+            tl.atomic_add(
+                acc_ptr + kk * DV + j,
+                tl.where(ok, v, 0).to(aty),
+                mask=tail,
+            )
+        tl.store(flag_ptr + kk, tl.full((BLOCK,), 1, tl.uint8), mask=tail)
+
+
+@triton.jit
+def _kx_count_kernel(flag_ptr, partial_ptr, numel, TILE: tl.constexpr, K: tl.constexpr):
+    pid = tl.program_id(0)
+    base = pid * (TILE * K)
+    acc = tl.zeros([TILE], dtype=tl.int32)
+    for k in range(K):
+        cols = base + k * TILE + tl.arange(0, TILE)
+        m = cols < numel
+        w = tl.load(flag_ptr + tl.minimum(cols, numel - 1))
+        w = tl.where(m, w, 0)
+        acc += (w != 0).to(tl.int32)
+    tl.store(partial_ptr + pid, tl.sum(acc, axis=0))
+
+
+@triton.jit
+def _kx_scan_kernel(partial_ptr, prefix_ptr, total_ptr, nblk, PBLOCK: tl.constexpr):
+    i = tl.arange(0, PBLOCK)
+    m = i < nblk
+    c = tl.load(partial_ptr + tl.minimum(i, nblk - 1))
+    c = tl.where(m, c, 0)
+    tl.store(prefix_ptr + i, tl.cumsum(c, axis=0) - c, mask=m)
+    tl.store(total_ptr, tl.sum(c, axis=0))
+
+
+@triton.jit
+def _kx_write_kernel(
+    flag_ptr, prefix_ptr, key_ptr, numel, size, TILE: tl.constexpr, K: tl.constexpr
+):
+    """Compact the occupied linear keys into a sorted list in ``key_ptr``.
+
+    The store is unmasked: non-selected lanes are redirected to the coalesced
+    scratch tail ``[size, size + TILE * K)`` of ``key_ptr`` (a masked scatter is
+    both wrong and slow on this backend).
+    """
+    pid = tl.program_id(0)
+    base = pid * (TILE * K)
+    p = tl.load(prefix_ptr + pid)
+    run = tl.zeros([1], dtype=tl.int32)
+    for k in range(K):
+        cols = base + k * TILE + tl.arange(0, TILE)
+        m = cols < numel
+        w = tl.load(flag_ptr + tl.minimum(cols, numel - 1))
+        nz = (w != 0) & m
+        loc = tl.cumsum(nz.to(tl.int32), axis=0) - 1
+        rank = p + run + loc
+        dest = tl.where(nz, rank, size + (cols - base)).to(tl.int64)
+        tl.store(key_ptr + dest, cols.to(tl.int32))
+        run = run + tl.sum(nz.to(tl.int32), axis=0, keep_dims=True)
+
+
+@triton.jit
+def _kx_emit_kernel(
+    key_ptr,
+    acc_ptr,
+    oidx_ptr,
+    oval_ptr,
+    m,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    S: tl.constexpr,
+    IS_BOOL: tl.constexpr,
+    DV: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = pos < m
+    posc = tl.minimum(pos, m - 1)
+    k = tl.load(key_ptr + posc).to(tl.int64)
+    k = tl.where(mask, k, 0)
+    oty = oval_ptr.dtype.element_ty
+    for j in tl.static_range(0, DV):
+        v = tl.load(acc_ptr + k * DV + j)
+        if IS_BOOL:
+            r = tl.where(v != 0, 1, 0).to(oty)
+        else:
+            r = v.to(oty)
+        tl.store(oval_ptr + pos.to(tl.int64) * DV + j, r, mask=mask)
+    kd = m.to(tl.int64)
+    if S > 0:
+        tl.store(oidx_ptr + pos, (k // s0) % d0, mask=mask)
+    if S > 1:
+        tl.store(oidx_ptr + kd + pos, (k // s1) % d1, mask=mask)
+    if S > 2:
+        tl.store(oidx_ptr + 2 * kd + pos, (k // s2) % d2, mask=mask)
+    if S > 3:
+        tl.store(oidx_ptr + 3 * kd + pos, (k // s3) % d3, mask=mask)
+    if S > 4:
+        tl.store(oidx_ptr + 4 * kd + pos, (k // s4) % d4, mask=mask)
+
 
 # Accumulator dtype per value dtype.  Integer accumulation is done in a wider
 # (but fixed) width so that the final narrowing cast reproduces the native
@@ -282,6 +465,105 @@ def _empty_out_like(shape, sp, dv, dtype, values, device):
     return torch.sparse_coo_tensor(idx, val, shape, is_coalesced=True)
 
 
+def _coalesce_dense_kx(
+    idx,
+    vals,
+    n,
+    numel,
+    dv,
+    sp,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    is_bool,
+    acc_dtype,
+    dtype,
+    dense_shape,
+    shape,
+    device,
+):
+    """Kunlunxin dense-accumulator coalesce (see the ``_kx_*`` kernel notes)."""
+    acc_buf = torch.zeros((numel + 1) * dv, dtype=acc_dtype, device=device)
+    flag_buf = torch.zeros(numel + 1, dtype=torch.uint8, device=device)
+    _kx_scatter_kernel[(1,)](
+        idx,
+        vals,
+        acc_buf,
+        flag_buf,
+        n,
+        numel,
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+        S=sp,
+        DV=dv,
+        BLOCK=_KX_SCAT_BLOCK,
+        num_warps=8,
+    )
+
+    tile = _KX_TILE
+    k = 1
+    while triton.cdiv(numel, tile * k) > _KX_GRID_CAP and k < _KX_K_CAP:
+        k *= 2
+    grid = triton.cdiv(numel, tile * k)
+    chunk = tile * k
+    partial = torch.empty(grid, dtype=torch.int32, device=device)
+    prefix = torch.empty(grid, dtype=torch.int32, device=device)
+    total = torch.empty(1, dtype=torch.int32, device=device)
+    _kx_count_kernel[(grid,)](flag_buf, partial, numel, TILE=tile, K=k, num_warps=4)
+    _kx_scan_kernel[(1,)](
+        partial,
+        prefix,
+        total,
+        grid,
+        PBLOCK=triton.next_power_of_2(grid),
+        num_warps=8,
+    )
+    m = int(total.item())
+    if m == 0:
+        return _empty_out_like(shape, sp, dv, dtype, vals, device)
+    key_buf = torch.empty(m + chunk, dtype=torch.int32, device=device)
+    _kx_write_kernel[(grid,)](
+        flag_buf, prefix, key_buf, numel, m, TILE=tile, K=k, num_warps=4
+    )
+
+    oidx = torch.empty((sp, m), dtype=torch.int64, device=device)
+    oval = torch.empty((m,) + dense_shape, dtype=dtype, device=device)
+    oval_ptr = _as_u8(oval) if is_bool else oval
+    _kx_emit_kernel[(triton.cdiv(m, _KX_EMIT_BLOCK),)](
+        key_buf,
+        acc_buf,
+        oidx,
+        oval_ptr,
+        m,
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+        d0,
+        d1,
+        d2,
+        d3,
+        d4,
+        S=sp,
+        IS_BOOL=is_bool,
+        DV=dv,
+        BLOCK=_KX_EMIT_BLOCK,
+        num_warps=4,
+    )
+    return torch.sparse_coo_tensor(oidx, oval, shape, is_coalesced=True)
+
+
 def _coalesce_impl(self, out=None):
     """Coalesce a sparse COO tensor ``self`` (optionally into ``out``)."""
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
@@ -381,6 +663,34 @@ def _coalesce_impl(self, out=None):
     d = dims + [1] * (_MAX_SPARSE_DIM - sp)
     s0, s1, s2, s3, s4 = s
     d0, d1, d2, d3, d4 = d
+
+    if runtime.device.vendor_name == "kunlunxin":
+        return _finish(
+            _coalesce_dense_kx(
+                idx,
+                vals,
+                n,
+                numel,
+                dv,
+                sp,
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                is_bool,
+                acc_dtype,
+                dtype,
+                dense_shape,
+                shape,
+                device,
+            )
+        )
 
     acc_buf = torch.zeros(numel * dv, dtype=acc_dtype, device=device)
     flag_buf = torch.zeros(numel, dtype=torch.uint8, device=device)
