@@ -170,7 +170,10 @@ def test_chain_matmul_out():
         case_fn=_case_fn,
         build_inputs_fn=_build_inputs_fn_out,
         torch_op=torch.ops.aten.chain_matmul.out,
-        gems_op=flag_gems.chain_matmul,
+        # Time the out overload itself, as the other *_out benchmarks do
+        # (e.g. linalg_multi_dot_out); a vendor may specialize it separately
+        # from the plain entry.
+        gems_op=flag_gems.chain_matmul_out,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
