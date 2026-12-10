@@ -525,3 +525,25 @@ conv_depthwise2d:
     - [1, 64, 224, 224, 3, 3, 1, 1, 1]
     - [1, 128, 112, 112, 5, 5, 2, 2, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
+
+# Top-K MoE load-balancing loss shapes; order matches
+# benchmark/test_moe_load_balance_loss.py get_input_iter unpack (T, N_e, K).
+moe_load_balance_loss:
+  shapes:
+    - [256, 8, 2]
+    - [1024, 8, 2]
+    - [4096, 16, 2]
+    - [4096, 64, 4]
+    - [16384, 64, 4]
+    - [32768, 128, 8]
+  shape_desc: "T, N_e, K"
+
+moe_load_balance_loss_mask:
+  shapes:
+    - [256, 8, 2]
+    - [1024, 8, 2]
+    - [4096, 16, 2]
+    - [4096, 64, 4]
+    - [16384, 64, 4]
+    - [32768, 128, 8]
+  shape_desc: "T, N_e, K"
