@@ -19,36 +19,11 @@ weight: 10
  limitations under the License.
  -->
 
-<!--
-# Pull Request Checks
-
-All workflows below live under `.github/workflows/`. Unless noted otherwise,
-they target pull requests against the `master` branch.
--->
 # 拉取请求检查
 
 以下工作流均位于 `.github/workflows/` 目录下。除特别说明外，
 均针对目标分支为 `master` 的拉取请求触发。
 
-<!--
-## 1. `triage.yaml` — PR labeling
-
-**Trigger:** `pull_request_target` on `opened`, `synchronize`, `reopened`,
-`ready_for_review`.
-
-`pull_request_target` runs in the context of the base repository, so it has
-write access to labels even for PRs from forks. It:
-
-- Applies path-based labels using `actions/labeler` and `.github/labeler.yml`
-  (e.g. `vendor/NVIDIA`, `tests`, `ops/cpp`, `documentation`, `examples`,
-  `ops/alpha` — the label set that other workflows key off of).
-- Applies a size label (`size/XSmall` … `size/XLarge`) based on diff size.
-- Adds a `competition` or `KernelGen` label when the PR title matches those
-  programs.
-
-`unittest.yaml` waits for `triage.yaml` to finish before reading labels, so
-labels are always in place before label-gated jobs decide whether to run.
--->
 ## 1. `triage-collect.yaml` + `triage.yaml` — PR 打标签
 
 **触发条件：** `triage-collect.yaml` 由 `pull_request` 事件（类型为 `opened`、
@@ -75,65 +50,6 @@ labels are always in place before label-gated jobs decide whether to run.
 `triage.yaml` 由 `triage-collect` 完成事件触发并立即执行，标签会在按标签门控的
 作业判断是否运行之前打好。
 
-<!--
-## 2. `rule-check.yaml` — static rule checks
-
-**Trigger:** `pull_request` on `opened`, `reopened`, `synchronize`; also
-`push` to `master`.
-
-A single job, `rule-check-required`, runs on `ubuntu-latest` (15-minute
-timeout) and executes the steps below in order. It uses a plain
-`actions/checkout` with full history, because the changed-operator step diffs
-the PR base against its head.
-
-First it runs `pre-commit`, the same hooks contributors run locally via
-`pre-commit install`. On a PR only the files the PR changed are linted
-(`--from-ref`/`--to-ref`); on a push to `master` the whole tree is linted. A
-hook failure fails the job immediately.
-
-On pull requests it then runs lightweight Python scripts from
-`tools/ci_checks/`. `derive_changed_operators.py` maps the files changed
-between the PR base and head to operator IDs using `conf/operators.yaml` and
-`conf/deprecated_operators.yaml`, and the operator-scoped steps only run when
-it finds changes:
-
-| Step | Runs when | Enforces |
-|---|---|---|
-| `check-operators-yaml` | operators changed | New/changed operators are registered correctly in `conf/operators.yaml` |
-| `check-init-exports` | every PR | Operators exported in `__init__.py` are registered and vice versa |
-| `check-backend-imports` | every PR | Vendor backend code still imports names that exist in shared code (`utils/`, `runtime/`, `ops/`), so a rename can't break a vendor whose own CI never runs |
-| `check-kernelgen-tests` | operators changed | Test files don't call `use_gems()` (bypasses reference comparison) |
-| `check-operator-markers` | operators changed | Each operator has a test file and a matching `@pytest.mark.<id>` |
-| `check-aten-operators` | operators changed | `for:` entries in `operators.yaml` match valid ATen operator names |
-| `check-no-torch-fallback` | every PR | Lines added by the PR in operator code don't call PyTorch compute APIs (see below) |
-| `check-api-logs` | operators changed | *(warning-only)* operators follow the API logging convention |
-| `check-benchmark-coverage` | operators changed | *(warning-only)* changed operators have a benchmark file |
-
-The blocking checks above (all except the last two) run with
-`continue-on-error`, so one failure doesn't hide the others. A final
-`Verify required checks passed` step then fails the job if any of them failed.
-The two warning-only scripts always exit 0 and emit `::warning` annotations
-instead.
-
-`check-no-torch-fallback` checks only the lines a PR adds under `ops/`,
-`fused/`, `experimental_ops/` and the vendor `ops/`, `fused/`, `fla/`
-directories, so existing violations are not reported. It flags calls to
-`torch.<op>()`, `torch.nn.functional.*` and `torch.ops.aten.*`. Allocation and
-metadata helpers (`torch.empty`, `torch.zeros`, `torch.cuda.*`, ...) are
-allowed. Append `# allow-torch-compute` to a line to exempt it; reviewers
-should question every use. The same check runs locally as a `pre-commit` hook
-that compares the working tree with `HEAD`; in CI that comparison is empty, so
-the dedicated step above is what enforces it.
-
-Steps that don't apply to a PR are skipped, not failed, and the job itself
-always exists. Branch protection can therefore require
-`rule-check / rule-check-required` directly.
-
-`ci-report-feishu.yaml` listens for `rule-check` completion (`workflow_run`)
-and posts a summary to a Feishu Bitable, including for PRs from forks (since
-`workflow_run` also executes in the base repo context with access to
-secrets).
--->
 ## 2. `rule-check.yaml` — 静态规则检查
 
 **触发条件：** `pull_request` 事件，类型为 `opened`、`reopened`、`synchronize`；
@@ -183,20 +99,6 @@ ID；与算子相关的步骤只有在检测到变更时才会运行：
 将结果汇总上报到飞书多维表格（Bitable），即使 PR 来自 fork 仓库也能正常上报
 （因为 `workflow_run` 同样运行在基础仓库上下文中，具备访问 secrets 的权限）。
 
-<!--
-## 3. `unittest.yaml` — operator and backend tests
-
-**Trigger:** `pull_request` on `opened`, `synchronize`, `reopened`,
-`labeled`, `unlabeled`; also `push` to `master` and manual
-`workflow_dispatch`.
-
-This is the main test entrypoint. A `preprocess` job first waits for
-`triage.yaml`, then computes the PR's changed files, PR number, current
-labels, and a per-backend test matrix (from `.github/backends.json`,
-filtered to backends whose `vendor/*` label is present on the PR). All
-other jobs are **label-gated** — a job only runs if the PR carries the
-matching label:
--->
 ## 3. `unittest.yaml` — 算子与后端测试
 
 **触发条件：** `pull_request` 事件，类型为 `opened`、`synchronize`、
@@ -209,71 +111,22 @@ matching label:
 带有对应 `vendor/*` 标签的后端）。其余所有作业均按**标签门控** —— 只有当 PR 带有
 匹配标签时才会运行：
 
-<!--
-| Job | Runs when label is present | What it does |
-|---|---|---|
-| `build-doc` | `documentation` (and PR merged) | Syncs docs via `sync-docs.yaml` |
-| `cpp-op` | `ops/cpp` | Builds and runs the C++ extension test suite (`cpp-op-test.yaml`) |
-| `python-op` | `tests` | Runs `tools/test-op.sh` on the changed operators (NVIDIA runner) |
-| `examples` | `examples` | Runs `tools/test-examples.sh` (end-to-end model tests) |
-| `backend-tests` | any `vendor/*` label | Runs `backend-test.yaml` once per matched backend/runner |
-| `alpha-ops` | `ops/alpha` | Runs the experimental-ops test script on NVIDIA |
--->
 | 作业 | 触发所需标签 | 功能说明 |
 |---|---|---|
 | `build-doc` | `documentation`（且 PR 已合并） | 通过 `sync-docs.yaml` 同步文档 |
 | `cpp-op` | `ops/cpp` | 构建并运行 C++ 扩展测试套件（`cpp-op-test.yaml`） |
-| `python-op` | `tests` | 运行在 NVIDIA A100-40G 服务器上（安装官方 upstream triton 编译器而非 flagtree），对变更算子运行 `tools/test-op.sh` 进行单元测试 |
+| `triton-test` | `tests` | 运行在 NVIDIA A100-40G 服务器上（安装官方 upstream Triton 编译器而非 FlagTree），对变更算子运行 `tools/test-op.sh` 进行单元测试，作业定义在共享的 `triton-test.yaml` 中 |
 | `examples` | `examples` | 运行 `tools/test-examples.sh`（端到端模型测试） |
 | `backend-tests` | 任意 `vendor/*` 标签 | 针对每个匹配的后端/runner 运行一次 `backend-test.yaml` |
 | `alpha-ops` | `ops/alpha` | 在 NVIDIA 上运行实验性算子的测试脚本 |
 
-#### `python-op` 运行环境与编译器选型
+#### `triton-test` 运行环境与编译器选型
 
-`python-op` 是验证公版算子正确性与兼容性的核心门禁作业：
-- **硬件基础设施**：该作业部署并运行在标签为 `jiuding` 的专用自托管 Runner 上，底层硬件为配备 **NVIDIA A100-40G** GPU 的高性能服务器；
-- **编译器选型**：在 `python-op` 测试环境中，**默认安装并使用的是官方上游原生 Triton 编译器，而非 FlagTree 编译器**。这一策略用于严格检验所有公版算子实现（位于 `src/flag_gems/ops`、`src/flag_gems/deprecated` 以及 `src/flag_gems/experimental_ops`）与官方社区 Triton 语义及 NVIDIA Ampere 架构的基线兼容性，防止依赖特定编译器衍生分支的代码合入公版目录。
+`triton-test` 是验证公版算子正确性与兼容性的核心门禁作业：
+- **硬件基础设施**：该作业运行在自托管 Runner `nvidia-a100-0` 上，它是一个 Kubernetes Pod，配有一张 **NVIDIA A100-40G** GPU。作业在 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3` 容器内运行，方式与下文容器化厂商作业相同。Runner 标签、镜像和 `docker run` 选项来自 `.github/backends.json` 中的 `nvidia-a100` 条目。该条目设置了 `"enabled": false`，因此不是 `backend-tests` 的测试目标，只用来保存容器配置；
+- **共享作业**：作业只在可复用工作流 `triton-test.yaml` 中定义一次，`unittest.yaml`（PR CI，带 `--kernel-check`）和 `daily.yaml`（全量、分片）都会调用它。`resolve` 作业先读取 `nvidia-a100` 条目，随后测试作业检出代码、运行 `tools/gpu_check_nvidia.sh`、执行 `pip install -e ".[test]"`，再调用 `tools/test-op.sh`。基础依赖和 `[test]` 额外依赖都没有固定 PyTorch 和 Triton，所以直接使用镜像自带的版本；
+- **编译器选型**：在 `triton-test` 测试环境中，**默认安装并使用的是官方上游原生 Triton 编译器，而非 FlagTree 编译器**。这一策略用于严格检验所有公版算子实现（位于 `src/flag_gems/ops`、`src/flag_gems/deprecated` 以及 `src/flag_gems/experimental_ops`）与官方社区 Triton 语义及 NVIDIA Ampere 架构的基线兼容性，防止依赖特定编译器衍生分支的代码合入公版目录。
 
-<!--
-`backend-test.yaml` (a reusable `workflow_call` workflow) checks out the PR
-with `checkout-retry`, runs the vendor's GPU-availability check, installs
-FlagGems (with `flagos-ai/FlagOps`'s `setup-project` action on native runners,
-or a vendor-specific install step in the containerized jobs), then runs `tools/test-op.sh` (or an
-alternate `test_script` for `alpha-ops`) scoped to the PR's changed files.
-
-Seven vendors (Enflame, Hygon, Iluvatar, Kunlunxin, MetaX, MooreThreads,
-T-Head) only have their driver/runtime available inside a vendor container, so
-each has its own `test-<vendor>` job that runs inside that container. Those
-jobs install FlagGems on top of the image's existing dependencies instead of
-running `setup.sh`, which would rebuild a venv and reinstall torch. The container image, `docker run` options, volume mounts, and
-runner labels all come from the `container` block of each backend's entry in
-`.github/backends.json`: `unittest.yaml` reads them into the test matrix and
-passes them through to `backend-test.yaml` as `workflow_call` inputs. This
-keeps the container configuration in a single source of truth
-(`.github/backends.json`) shared with the on-demand `command.yaml` workflow
-below.
-
-Because these jobs are skipped when the corresponding label is absent, a
-`unittest-required` gate job aggregates `preprocess`, `cpp-op`, `python-op`,
-`examples`, `backend-tests`, and `alpha-ops` with `if: always()`, so branch
-protection can require a single, always-present check instead of the
-individual label-gated jobs.
-
-The `python-op` and `examples` jobs in `unittest.yaml`, plus the jobs in
-`cpp-op-test.yaml` and `backend-test.yaml`, first run an independent
-`actions/checkout` with `continue-on-error`, then call `checkout-retry`.
-The composite action makes at most three attempts (one initial attempt and
-two retries, waiting 30s before each retry), so these PR test jobs can make
-up to four checkout attempts in total. `rule-check.yaml` does not retry; it
-uses a plain `actions/checkout`. `ci-report-feishu.yaml` instead uses
-`robust-checkout` from `flagos-ai/FlagOps` with `rounds: 5` (the action
-defaults to 3). Each round tries SSH when a key is available, then HTTPS, and
-stops after a successful fetch. Each link has a 10s connection probe and a 180s
-hard fetch timeout. HTTP fetch also aborts after 20s below 20 KiB/s; SSH uses
-keepalives every 5s and aborts after two unanswered probes. There is no fixed wait
-between rounds. The round count counts link-rotation cycles, not checkout
-retries; the four-attempt limit above does not apply to that workflow.
--->
 `backend-test.yaml`（一个可复用的 `workflow_call` 工作流）会通过 `checkout-retry`
 检出 PR 代码、运行对应厂商的 GPU 可用性检查、安装 FlagGems（原生 runner 上使用
 `flagos-ai/FlagOps` 的 `setup-project` 动作，容器化作业中使用各厂商专用的安装步骤），
@@ -290,11 +143,11 @@ retries; the four-attempt limit above does not apply to that workflow.
 （`.github/backends.json`）中，并与下文的按需工作流 `command.yaml` 共用。
 
 由于这些作业在对应标签缺失时会被跳过，`unittest-required` 汇总作业会以
-`if: always()` 聚合 `preprocess`、`cpp-op`、`python-op`、`examples`、
+`if: always()` 聚合 `preprocess`、`cpp-op`、`triton-test`、`examples`、
 `backend-tests`、`alpha-ops` 的结果，使分支保护规则可以要求这一个始终存在
 的检查，而不必逐个要求那些按标签门控的作业。
 
-`unittest.yaml` 的 `python-op`、`examples`，以及 `cpp-op-test.yaml`、
+`unittest.yaml` 的 `triton-test`、`examples`，以及 `cpp-op-test.yaml`、
 `backend-test.yaml` 中的作业，会先独立执行一次允许失败的
 `actions/checkout`，再调用 `checkout-retry`。该组合动作内部最多尝试检出
 3 次（首次检出加最多 2 次重试，每次重试前等待 30 秒），因此这类 PR 测试
@@ -309,40 +162,6 @@ SSH 每隔 5 秒发送 keepalive，连续 2 次无响应则中止。
 轮次之间没有固定等待。“5 轮”指链路轮转次数，并非重试检出 5 次；
 上述 4 次检出上限不适用于该工作流。
 
-<!--
-## 4. On-demand and comment-triggered workflows
-
-These respond to `issue_comment` events on a PR, so anyone with write access
-can trigger them by commenting:
-
-- **`command.yaml`** (`/test <operator>:<runner>`) — checks out the PR
-  (including forks, via `github/command` with `allow_forks: true`), runs the
-  named operator's tests on the named runner, and posts the result (and a
-  before/after comparison for existing operators) as a PR comment.
-- **`fix-sort.yaml`** (`/fix-sort`) — runs `tools/ci_checks/sort_exports.py
-  --fix` from the trusted `master` copy against the PR branch, commits and
-  pushes the fix if anything changed, and comments the outcome.
-
-`command.yaml` has one generic job plus one job per containerized vendor
-(Enflame, Hygon, MetaX, MooreThreads, Iluvatar, Kunlunxin, T-Head). Because the workflow is
-triggered by `issue_comment` rather than `pull_request`, the default checkout
-doesn't land on the PR branch, so each job checks it out explicitly via the
-`gh pr checkout` in the `checkout-pr` action. The per-vendor jobs
-resolve their container image, options, and runner labels from the same
-`container` block in `.github/backends.json` (looked up in `preprocess`), so
-the container configuration is not duplicated between `command.yaml` and
-`backend-test.yaml`. Most jobs use the shared actions from
-`flagos-ai/FlagOps` (`checkout-retry`, `checkout-pr`, `setup-project`,
-`run-ondemand-test`). Only the Enflame job uses this repository's own
-composite actions under `.github/actions/`:
-
-| Composite action | Used for |
-|---|---|
-| `checkout-retry` | Check out the repository with up to 3 attempts, sleeping 30s between failures |
-| `checkout-pr` | Install the `gh` CLI if missing (picking the binary matching the runner's CPU arch), then `gh pr checkout` the PR branch |
-| `setup-flaggems` | Run `setup.sh` for the backend and the GPU-availability check |
-| `ondemand-test` | Run the single-operator accuracy/perf comparison, upload the result artifact, and post the PR comment |
--->
 ## 4. 按需触发与评论触发的工作流
 
 以下工作流响应 PR 下的 `issue_comment` 事件，任何具有写权限的用户都可以
@@ -373,21 +192,6 @@ Enflame 作业使用本仓库 `.github/actions/` 下的组合动作：
 | `setup-flaggems` | 针对该后端运行 `setup.sh` 及 GPU 可用性检查 |
 | `ondemand-test` | 运行单算子精度/性能对比、上传结果产物并发布 PR 评论 |
 
-<!--
-## Setting required status checks
-
-When configuring branch protection or a repository ruleset for `master`,
-prefer the aggregate/gate jobs over individual sub-jobs wherever a workflow
-has conditional (`if:`) or label-gated jobs:
-
-- `rule-check / rule-check-required`
-- `unit-test / unittest-required`
-
-Requiring a job that GitHub Actions may legitimately skip for some PRs
-leaves that check in a permanent "Expected" state and blocks auto-merge
-indefinitely, since GitHub's required-check logic does not treat "skipped"
-as equivalent to "passed" for that purpose.
--->
 ## 设置 Required 状态检查
 
 在为 `master` 配置分支保护规则或仓库 Ruleset 时，对于存在条件判断

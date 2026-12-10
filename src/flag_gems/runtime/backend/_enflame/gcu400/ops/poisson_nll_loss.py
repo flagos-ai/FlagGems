@@ -525,7 +525,8 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
     is_fp16 = dtype == torch.float16
     is_bf16 = dtype == torch.bfloat16
     is_fp64 = dtype == torch.float64
-    eps = float(torch.tensor(eps, dtype=dtype).item())
+    # Keep eps in fp32: rounding it to fp16 underflows 1e-8 to 0 and yields inf/nan at input == 0.
+    eps = float(eps)
     # Safe upper bound for the flat offsets of each operand.
     input_last = max(input.numel() - 1, 0)
     target_last = max(target.numel() - 1, 0)

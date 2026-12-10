@@ -269,6 +269,10 @@ def test_add_backward_registered_dispatch(dtype):
 @pytest.mark.add_backward
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_add_backward_complex(dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
+        pytest.skip(
+            "Native torch_gcu complex32 add autograd reference aborts on device"
+        )
     inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
     other = torch.randn_like(inp)
     grad = torch.randn_like(inp)
@@ -363,9 +367,12 @@ def test_add_backward_empty(dtype):
 
 
 @pytest.mark.add_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_fused_kernel_count(dtype):
     """Identity self-grad plus the scaled other-grad use one Triton launch."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()

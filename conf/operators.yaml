@@ -9017,6 +9017,25 @@ ops:
   - PointWise
   stages:
   - alpha: '5.4'
+- id: foreach_norm_backward
+  description: |
+    Backward pass of `_foreach_norm.Scalar`: the input gradient of the
+    per-tensor vector norm of order `ord`, evaluated by the branch ladder of
+    ATen's shared `norm_backward` (sgn for ord 1, self/norm with a zero-norm
+    mask for ord 2, argmax-position selection for +-inf, and the three power
+    forms for finite orders). The norm value in the formulas is the forward
+    result itself; the elementwise pass runs for the whole list in one launch
+    per (device, dtype) group. Exposed through an explicit entry point because
+    this Torch build has no standalone `aten::_foreach_norm_backward` schema.
+  for:
+  - foreach_norm_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
+  stages:
+  - beta: '5.6.0'
 - id: foreach_norm_scalar
   description: per-tensor vector norm for each tensor in a list, against a single
     scalar.
@@ -9718,6 +9737,24 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: fused_dropout_backward
+  description: |
+    Backward pass for the legacy fused dropout `_fused_dropout`: the input
+    gradient is the upstream gradient masked by the uint8 keep mask and scaled
+    by the reciprocal of the keep probability (`grad * mask / p`). The fp32
+    reciprocal multiply reproduces ATen's `_fused_dropout_backward` rounding
+    bit-exactly for every float dtype. Exposed through an explicit entry point
+    and a `torch.autograd.Function` bridge because this Torch build registers
+    no standalone `aten::_fused_dropout_backward` schema.
+  for:
+  - fused_dropout_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6.0'
 - id: fused_moving_avg_obs_fake_quant
   description: 'Fused moving-average observer with fake-quantize for QAT; performs
     min/max reduction, EMA running stats update, scale/zero_point calculation, and
@@ -10402,6 +10439,26 @@ ops:
   - BLAS
   stages:
   - beta: '5.3'
+- id: grouped_mm_backward
+  description: |
+    Backward pass for ``_grouped_mm``: the grouped-GEMM input gradients
+    ``grad_mat1 = grad_output @ mat2^T`` (rows partitioned by the int32
+    cumulative ``offs``) and ``grad_mat2[i] = mat1_seg^T @ grad_output_seg``,
+    accumulated in float32 and cast to the bf16 input dtype, matching the
+    row-major fast paths of ATen's ``_grouped_mm_mat1_backward`` /
+    ``_grouped_mm_mat2_backward``.  Registered as a functional entry point
+    (``flag_gems.grouped_mm_backward``) because this Torch build has no
+    standalone ``aten::_grouped_mm_backward`` schema to register against.
+  for:
+  - grouped_mm_backward
+  labels:
+  - aten
+  - NoCPU
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: gru
   description: Gated recurrent unit (GRU). At each time step, computes a new hidden
     state from the input and the previous hidden state using a reset gate and an update
@@ -11416,6 +11473,26 @@ ops:
   - Tensor
   stages:
   - beta: '5.3'
+- id: index_put_impl_backward_
+  description: |
+    Backward pass of the internal `_index_put_impl_` (the implementation op behind
+    `torch.index_put` / `index_put_`).  Per the ATen derivative, the gradient
+    w.r.t. `self` is `accumulate ? grad : grad.index_put(indices, zeros_like(values), false)`
+    (covered subspaces are zeroed, duplicates idempotent, no atomics) and the
+    gradient w.r.t. `values` is the advanced-indexing gather `grad.index(indices)`.
+    Accepts tensor indices with `None` slots and bool masks, normalizing them
+    exactly like the forward wrapper.  Exposed through an explicit entry point
+    and a `torch.autograd.Function` bridge on the FlagGems forward ops, because
+    this Torch build has no standalone `aten::_index_put_impl_backward_` schema.
+  for:
+  - index_put_impl_backward_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6.0'
 - id: index_reduce
   description: 'Returns a new tensor after accumulating `source` into `input` at the
     indices
@@ -12311,38 +12388,6 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
-- id: lift
-  description: 'Returns self tensor. Used within compiled graphs to lift
-
-    tensors out of the graph or modify autograd metadata.
-
-    '
-  for:
-  - lift
-  - lift.out
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.4'
-- id: lift_fresh
-  description: 'Returns a fresh tensor holding the same values as the input, used
-    to
-
-    lift constants into a compiled graph.
-
-    '
-  for:
-  - lift_fresh
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.4'
 - id: lift_fresh_copy
   description: 'Creates a new, independent copy of a tensor within a compiled graph.
 
@@ -12357,19 +12402,6 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
-- id: lift_out
-  description: 'Out-of-place variant of lift that copies self to the out tensor.
-
-    '
-  for:
-  - lift_out
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - Tensor
-  stages:
-  - alpha: '5.4'
 - id: linalg__powsum
   description: 'Computes the sum of the absolute input values raised to `ord` over
     the requested dimensions, without applying the final norm root.
@@ -23920,17 +23952,6 @@ ops:
   - Tensor
   stages:
   - alpha: 5.5.0
-- id: unfold
-  description: Return a view of the tensor with a sliding window along the given dimension.
-  for:
-  - unfold
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - Math
-  stages:
-  - alpha: '5.4'
 - id: unfold_backward
   description: 'An operator for calculating the gradient of the `unfold` operation
     during backpropagation.
