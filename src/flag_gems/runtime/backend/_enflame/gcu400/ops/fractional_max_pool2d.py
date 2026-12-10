@@ -417,16 +417,9 @@ def fractional_max_pool2d_backward(
     alpha_h = (in_h - kernel_h) / (out_h - 1) if out_h > 1 else 0.0
     alpha_w = (in_w - kernel_w) / (out_w - 1) if out_w > 1 else 0.0
     windows_disjoint = alpha_h >= kernel_h and alpha_w >= kernel_w
-    # When the output grid exactly tiles the input (out * kernel == in) and windows do not overlap, each input element
-    # is guaranteed to be written once, so the fill kernel for zeros initialization can be omitted.
-    fully_covered = (
-        windows_disjoint and in_h == out_h * kernel_h and in_w == out_w * kernel_w
-    )
 
-    if fully_covered:
-        grad_input = torch.empty_like(input, dtype=torch.float32)
-    else:
-        grad_input = torch.zeros_like(input, dtype=torch.float32)
+    # Only each window's argmax receives a gradient, so the buffer must always be zero-initialized.
+    grad_input = torch.zeros_like(input, dtype=torch.float32)
 
     if grad_input.numel() == 0:
         return grad_input.to(grad_output.dtype)

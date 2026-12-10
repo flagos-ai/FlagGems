@@ -55,6 +55,30 @@ def abs_flat_kernel(
         tl.store(out_ptr + off, out, mask=mask)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["N_total"])
+def abs_backward_flat_kernel(
+    grad_ptr,
+    x_ptr,
+    out_ptr,
+    N_total,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    arange = tl.arange(0, BLOCK)
+
+    num_blocks = (N_total + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        off = block_id * BLOCK + arange
+        mask = off < N_total
+        g = tl.load(grad_ptr + off, mask=mask, other=0.0)
+        x = tl.load(x_ptr + off, mask=mask, other=0.0)
+        zero = tl.zeros_like(g)
+        out = tl.where(x > 0.0, g, tl.where(x < 0.0, -g, zero))
+        tl.store(out_ptr + off, out, mask=mask)
+
+
 # GCU400 retune (2026-11-16, interleaved do_bench(median) A/B, 3 rounds):
 # tiny shapes want the exact next_pow2 tile (-2.5~-3.5%); the 16M mid
 # bucket wants num_warps 8->2 (-2.2% 16-bit, -9.6% fp32); the 512M big
@@ -123,12 +147,10 @@ def _flat_path_ok(A):
 def abs(A):
     logger.debug("GEMS_ENFLAME ABS")
     # The tuned flat kernel is inference only: it cannot attach an autograd
-    # node. Differentiable calls must go through the shared AbsFunction so the
+    # node. Differentiable calls must go through the AbsFunction so the
     # result carries grad_fn and abs_backward receives the saved input.
     if torch.is_grad_enabled() and isinstance(A, torch.Tensor) and A.requires_grad:
-        from flag_gems.ops.abs import abs as _shared_abs
-
-        return _shared_abs(A)
+        return AbsFunction.apply(A)
     if not _flat_path_ok(A):
         from flag_gems.ops.abs import abs as _public
 
@@ -146,3 +168,91 @@ def abs_(A):
         return _public(A)
     _launch_abs(A, A)
     return A
+
+
+def _choose_backward_launch(n_total, itemsize):
+    """Return (block, num_warps, grid_cap) for the flat abs-backward kernel."""
+    if n_total <= 8192:
+        return max(triton.next_power_of_2(n_total), 64), 4, NUM_SIPS * 2
+    if n_total <= 65536:
+        return 8192, 8, NUM_SIPS * 2
+    if n_total <= 524288:
+        return 32768, 8, NUM_SIPS * 2
+    if itemsize == 4:
+        return 65536, 8, NUM_SIPS * 2
+    if n_total > (1 << 28):
+        return 131072, 2, NUM_SIPS * 2
+    return 65536, 2, NUM_SIPS
+
+
+def _launch_abs_backward(grad_output, x, out):
+    n_total = x.numel()
+    if n_total == 0:
+        return
+    block, num_warps, grid_cap = _choose_backward_launch(n_total, x.element_size())
+    grid_size = min(triton.cdiv(n_total, block), grid_cap)
+    for attempt in range(3):
+        try:
+            with torch_device_fn.device(x.device):
+                abs_backward_flat_kernel[(grid_size,)](
+                    grad_output,
+                    x,
+                    out,
+                    n_total,
+                    BLOCK=block,
+                    num_warps=num_warps,
+                )
+            return
+        except Exception as exc:
+            if attempt == 2:
+                raise
+            logger.warning(
+                "GEMS_ENFLAME abs_backward flat kernel launch failed (attempt %d): %s",
+                attempt + 1,
+                exc,
+            )
+
+
+def abs_backward(grad_output, input):
+    """Fused gradient of real abs: ``grad_output * sign(input)``."""
+    logger.debug("GEMS_ENFLAME ABS_BACKWARD")
+    if grad_output.device != input.device:
+        raise ValueError("abs_backward: grad_output and input must be on one device")
+    if grad_output.shape != input.shape:
+        raise ValueError("abs_backward: grad_output and input must have the same shape")
+    if grad_output.dtype != input.dtype:
+        raise ValueError("abs_backward: grad_output and input must have the same dtype")
+
+    input = input.contiguous()
+    grad_output = grad_output.contiguous()
+    grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
+    n_elements = input.numel()
+    if n_elements == 0:
+        return grad_input
+
+    if not (input.dtype in _FLAT_DTYPES and n_elements < _INT32_SAFE_LIMIT):
+        from flag_gems.ops.abs import abs_backward as _public_backward
+
+        return _public_backward(grad_output, input)
+
+    _launch_abs_backward(
+        grad_output.reshape(-1),
+        input.reshape(-1),
+        grad_input.reshape(-1),
+    )
+    return grad_input
+
+
+class AbsFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        from flag_gems.ops.abs import abs_func as _shared_abs_func
+
+        input = input.contiguous()
+        ctx.save_for_backward(input)
+        return _shared_abs_func(input)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        return abs_backward(grad_output, input)
