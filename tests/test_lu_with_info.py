@@ -27,6 +27,60 @@ else:
     _PIVOT_VALUES = [True]
 
 
+def _cpu_lu_without_lapack(input, *, pivot=True, check_errors=False):
+    """Gaussian elimination on CPU, including 1-based partial pivots and info."""
+    assert input.device.type == "cpu" and input.ndim >= 2
+    m, n = input.shape[-2:]
+    k = min(m, n)
+    lu = input.clone(memory_format=torch.contiguous_format)
+    pivots = torch.empty((*input.shape[:-2], k), dtype=torch.int32)
+    info = torch.zeros(input.shape[:-2], dtype=torch.int32)
+    if not input.numel() or not k:
+        return lu, pivots, info
+    matrix = lu.reshape(-1, m, n)
+    batch = torch.arange(matrix.shape[0])
+    flat_pivots, flat_info = pivots.reshape(-1, k), info.reshape(-1)
+    for j in range(k):
+        selected = (
+            matrix[:, j:, j].abs().argmax(dim=-1) + j
+            if pivot
+            else torch.full_like(batch, j)
+        )
+        flat_pivots[:, j] = selected.to(torch.int32) + 1
+        old_row = matrix[:, j, :].clone()
+        matrix[:, j, :] = matrix[batch, selected, :]
+        matrix[batch, selected, :] = old_row
+        diagonal = matrix[:, j, j]
+        zero = diagonal == 0
+        flat_info[(flat_info == 0) & zero] = j + 1
+        if j + 1 < m:
+            matrix[:, j + 1 :, j] = torch.where(
+                zero[:, None],
+                matrix[:, j + 1 :, j],
+                matrix[:, j + 1 :, j] / diagonal[:, None],
+            )
+            if j + 1 < n:
+                matrix[:, j + 1 :, j + 1 :] -= (
+                    matrix[:, j + 1 :, j, None] * matrix[:, None, j, j + 1 :]
+                )
+    if check_errors and (info > 0).any():
+        raise RuntimeError("LU factorization has a zero diagonal pivot")
+    return lu, pivots, info
+
+
+def _reference_lu(input, *, pivot=True, check_errors=False):
+    try:
+        return torch._lu_with_info(input, pivot=pivot, check_errors=check_errors)
+    except RuntimeError as error:
+        if not (
+            VENDOR == "mthreads"
+            and input.device.type == "cpu"
+            and "requires compiling PyTorch with LAPACK" in str(error)
+        ):
+            raise
+        return _cpu_lu_without_lapack(input, pivot=pivot, check_errors=check_errors)
+
+
 def _make_singular(shape, device, dtype):
     """Construct a batch of matrices where one element is exactly singular.
 
@@ -60,8 +114,13 @@ def _make_input(shape, pivot, device, dtype):
     L = (torch.randn(*batch, m, k, dtype=dtype, device=device) * scaling).tril()
     L.diagonal(dim1=-2, dim2=-1).fill_(1.0)
     U = torch.randn(*batch, k, n, dtype=dtype, device=device).triu()
-    # Make U's diagonal large for numerical stability
-    U.diagonal(dim1=-2, dim2=-1).abs_().add_(1.0)
+    # Keep A = L @ U well conditioned for the no-pivot comparison. With a
+    # boost of 1 the 1024x1024 float32 matrix reaches cond(A) ~ 1e10, and the
+    # reconstructed candidate/reference factorizations lose 0.1-7 absolute
+    # accuracy on ~13% of random draws (4/30 measured on H20), exceeding the
+    # test tolerance. A boost of 10 bounds cond(A) at ~6e3 and the
+    # reconstruction error at ~1e-5 for every test shape (0/30 failures).
+    U.diagonal(dim1=-2, dim2=-1).abs_().add_(10.0)
     return L @ U
 
 
@@ -84,13 +143,23 @@ def _unpack_lu_no_pivot(lu):
 def test_lu_with_info(shape, dtype, pivot):
     if DEVICE != "cuda" and not pivot:
         pytest.skip("pivot=False only supported on CUDA")
+    if VENDOR == "kunlunxin" and not utils.TO_CPU and not pivot:
+        pytest.skip("Kunlunxin native LU does not support pivot=False")
+    if (
+        VENDOR == "thead"
+        and not utils.TO_CPU
+        and not pivot
+        and shape in ((512, 512), (1024, 1024))
+    ):
+        pytest.skip("PPU native LU without pivoting aborts for these two square shapes")
     inp = _make_input(shape, pivot, DEVICE, dtype)
     ref_inp = utils.to_reference(inp)
-    ref_lu, ref_pivots, ref_info = torch._lu_with_info(ref_inp, pivot=pivot)
+    ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=pivot)
     res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=pivot)
     # LU has the same shape/dtype as the input
     assert res_lu.shape == ref_lu.shape
-    assert res_lu.dtype == ref_lu.dtype
+    assert res_lu.dtype == inp.dtype
+    assert all(value.device == inp.device for value in (res_lu, res_pivots, res_info))
     # pivots are int32, shape (batch, min(m,n))
     assert res_pivots.dtype == torch.int32
     assert res_pivots.shape == ref_pivots.shape
@@ -138,7 +207,7 @@ def test_lu_with_info_singular(shape, dtype):
     """Singular matrices must produce a nonzero ``info`` matching the reference."""
     inp = _make_singular(shape, DEVICE, dtype)
     ref_inp = utils.to_reference(inp)
-    ref_lu, ref_pivots, ref_info = torch._lu_with_info(ref_inp, pivot=True)
+    ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
     res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
     assert res_info.dtype == torch.int32
     # The all-zero-last-row construction is singular, so every batch element
@@ -181,7 +250,7 @@ def test_lu_with_info_singular_positions(shape, pos, dtype):
     """
     inp = _make_rank_deficient_at(shape, pos, DEVICE, dtype)
     ref_inp = utils.to_reference(inp)
-    ref_lu, ref_pivots, ref_info = torch._lu_with_info(ref_inp, pivot=True)
+    ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
     res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
     assert torch.isfinite(res_lu).all(), "LU contains non-finite values"
     # info must track the reference exactly, whether or not the elimination
@@ -208,7 +277,7 @@ def test_lu_with_info_empty(shape, dtype):
     """Empty matrices (m=0 or n=0) return correctly shaped zero-info outputs."""
     inp = torch.randn(shape, dtype=dtype, device=DEVICE)
     ref_inp = utils.to_reference(inp)
-    ref_lu, ref_pivots, ref_info = torch._lu_with_info(ref_inp, pivot=True)
+    ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
     res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
     assert res_lu.shape == ref_lu.shape
     assert res_pivots.shape == ref_pivots.shape
@@ -224,13 +293,16 @@ def test_lu_with_info_info_shape(shape, dtype):
     full_shape = shape
     inp = torch.randn(full_shape, dtype=dtype, device=DEVICE)
     ref_inp = utils.to_reference(inp)
-    ref_lu, ref_pivots, ref_info = torch._lu_with_info(ref_inp, pivot=True)
+    ref_lu, ref_pivots, ref_info = _reference_lu(ref_inp, pivot=True)
     res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, pivot=True)
     assert res_info.shape == ref_info.shape
 
 
 @pytest.mark.lu_with_info
-def test_lu_info_ignores_nonfinite_pivots():
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
+)
+def test_lu_info_ignores_nonfinite_pivots(dtype):
     # `info` must only mark an *exact* zero pivot as singular. NaN/Inf pivots
     # are not singular: `torch.linalg.lu_factor_ex` reports info == 0 for a
     # matrix whose diagonal is inf. This asserts the rule directly on the
@@ -240,7 +312,7 @@ def test_lu_info_ignores_nonfinite_pivots():
     from flag_gems.ops._lu_with_info import _lu_info_kernel
 
     k = 4
-    LU = torch.eye(k, dtype=torch.float64)
+    LU = torch.eye(k, dtype=dtype)
     LU[0, 0] = 0.0  # exact zero -> singular
     LU[1, 1] = float("nan")  # not singular
     LU[2, 2] = float("inf")  # not singular
@@ -255,12 +327,15 @@ def test_lu_info_ignores_nonfinite_pivots():
 
 
 @pytest.mark.lu_with_info
-def test_lu_info_reports_nan_only_as_nonzero_when_zero_absent():
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
+)
+def test_lu_info_reports_nan_only_as_nonzero_when_zero_absent(dtype):
     # Without an exact zero, non-finite pivots must not set info at all.
     from flag_gems.ops._lu_with_info import _lu_info_kernel
 
     k = 3
-    LU = torch.eye(k, dtype=torch.float64)
+    LU = torch.eye(k, dtype=dtype)
     LU[1, 1] = float("nan")
     LU[2, 2] = float("inf")
     LU = LU.to(flag_gems.device)
@@ -279,11 +354,13 @@ def test_lu_info_reports_nan_only_as_nonzero_when_zero_absent():
     ids=["batch0", "rows0", "cols0", "both0"],
 )
 def test_lu_with_info_empty_batch_dimensions(shape):
+    if VENDOR == "kunlunxin":
+        pytest.skip("Kunlunxin cannot preserve the required float64 input storage")
     # A zero-sized batch dimension enters the factorizer with batch == 0, and a
     # zero-sized row/column enters it with an empty matrix; both must return
     # the correctly shaped LU, empty pivots, and zero info, matching native.
     inp = torch.zeros(shape, dtype=torch.float64, device=flag_gems.device)
-    ref_lu, ref_pivots, ref_info = torch._lu_with_info(
+    ref_lu, ref_pivots, ref_info = _reference_lu(
         utils.to_reference(inp), check_errors=False
     )
     res_lu, res_pivots, res_info = flag_gems._lu_with_info(inp, check_errors=False)
@@ -298,18 +375,18 @@ def test_lu_with_info_empty_batch_dimensions(shape):
 
 @pytest.mark.lu_with_info
 @pytest.mark.parametrize("zero_pos", [0, 2, 4], ids=["first", "middle", "last"])
-def test_lu_with_info_exact_zero_pivot_position(zero_pos, request):
-    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
-        pytest.skip("Kunlunxin cannot preserve the required FP64 input storage")
-
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)]
+)
+def test_lu_with_info_exact_zero_pivot_position(zero_pos, dtype, request):
     diag = [1.0, 2.0, 3.0, 4.0, 5.0]
     diag[zero_pos] = 0.0
-    host = torch.diag(torch.tensor(diag, dtype=torch.float64))
+    host = torch.diag(torch.tensor(diag, dtype=dtype))
     inp = host.to(flag_gems.device)
 
     # Iluvatar's native device LU can report the wrong exact zero pivot.
     ref_inp = host if flag_gems.vendor_name == "iluvatar" else utils.to_reference(inp)
-    _, _, ref_info = torch._lu_with_info(ref_inp, pivot=True)
+    _, _, ref_info = _reference_lu(ref_inp, pivot=True)
     _, _, res_info = flag_gems._lu_with_info(inp, pivot=True)
     assert res_info.device == inp.device
     assert res_info.dtype == torch.int32

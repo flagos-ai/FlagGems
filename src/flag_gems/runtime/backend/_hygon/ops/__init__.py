@@ -193,6 +193,7 @@ from .addmm_ import addmm_
 from .addmv_ import addmv_
 from .addr import addr
 from .any import any, any_dim, any_dims
+from .arccosh_ import arccosh_
 from .argsort import argsort
 from .as_strided_scatter import as_strided_scatter
 from .attention import (
@@ -219,6 +220,7 @@ from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_ten
 from .conj_physical import conj_physical
 from .conv2d import conv2d
 from .conv_depthwise2d import conv_depthwise2d
+from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
 from .convolution_overrideable import convolution_overrideable
 from .convolution_overrideable_out import convolution_overrideable_out
@@ -289,7 +291,6 @@ from .ldexp import ldexp
 from .ldexp_ import ldexp_
 from .ldl_factor_ex import ldl_factor_ex
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
-from .lift_fresh import lift_fresh
 from .linalg_ldl_factor import ldl_factor, linalg_ldl_factor
 from .linalg_lstsq import linalg_lstsq
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
@@ -334,7 +335,6 @@ from .nuclear_norm import nuclear_norm
 from .or_tensor import or_tensor
 from .ormqr import ormqr
 from .pad_sequence import pad_sequence
-from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .pow import (
     pow_scalar,
     pow_tensor_scalar,
@@ -360,6 +360,7 @@ from .replication_pad2d_backward import (
 )
 from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
+from .router_gemm import router_gemm
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scalar_tensor import scalar_tensor
 from .scatter import scatter, scatter_
@@ -581,6 +582,7 @@ __all__ = [
     "any",
     "any_dim",
     "any_dims",
+    "arccosh_",
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
@@ -607,6 +609,7 @@ __all__ = [
     "conj_physical",
     "conv2d",
     "conv_depthwise2d",
+    "conv_tbc",
     "conv_tbc_backward",
     "convolution_overrideable",
     "convolution_overrideable_out",
@@ -678,7 +681,6 @@ __all__ = [
     "lerp_scalar_",
     "lerp_tensor",
     "lerp_tensor_",
-    "lift_fresh",
     "linalg_ldl_factor",
     "linalg_lstsq",
     "linalg_matrix_norm",
@@ -729,7 +731,6 @@ __all__ = [
     "or_tensor",
     "ormqr",
     "pad_sequence",
-    "per_token_group_quant_fp8",
     "pool3d_output_size",
     "pow_scalar",
     "pow_tensor_scalar",
@@ -752,6 +753,7 @@ __all__ = [
     "replication_pad2d_backward_grad_input",
     "replication_pad3d_backward",
     "rms_norm_w8a16_fp8",
+    "router_gemm",
     "rrelu_with_noise",
     "rrelu_with_noise_",
     "scalar_tensor",
@@ -795,7 +797,6 @@ __all__ = [
     "special_shifted_chebyshev_polynomial_u",
     "special_shifted_chebyshev_polynomial_v",
     "split_with_sizes_copy",
-    "SUPPORTED_FP8_DTYPE",
     "tile",
     "topk_w8a16_fp8",
     "triangular_solve",
