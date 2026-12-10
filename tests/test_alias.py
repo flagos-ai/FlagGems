@@ -92,10 +92,12 @@ def test_alias_backward_preserves_forward_view_semantics():
 @pytest.mark.alias_backward
 @utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_alias_backward_single_kernel():
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
         pytest.skip(
-            "torch.profiler reports device_time_total=0 for every GCU event, "
-            "so the kernel launch count is not observable on this backend"
+            "torch.profiler reports device_time_total=0 for every device event "
+            f"on {flag_gems.vendor_name}, so the kernel launch count is not "
+            "observable on this backend (ProfilerActivity.CUDA records no "
+            "device events; ProfilerActivity.XPU is unavailable on kunlunxin)"
         )
     from torch.profiler import ProfilerActivity, profile
 
