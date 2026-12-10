@@ -18,7 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
-from .conftest import QUICK_MODE
+from .conftest import QUICK_MODE, TO_CPU
 
 EMBEDDING_RENORM_SHAPES = (
     [(50, 64), (128, 256)]
@@ -30,6 +30,25 @@ EMBEDDING_RENORM_SHAPES = (
 # from the CPU reference, so we validate the reliable, in-use cases.
 EMBEDDING_RENORM_NORM_TYPE_LIST = [2.0] if QUICK_MODE else [1.0, 2.0]
 EMBEDDING_RENORM_MAX_NORM_LIST = [1.0] if QUICK_MODE else [0.5, 1.0, 2.0]
+
+
+def _reference_upcast(dtype):
+    """Run the CPU reference in its opmath type for half/bfloat16 on KLX.
+
+    The CPU aten kernel accumulates the row norm in the input dtype, so for
+    float16/bfloat16 its own result can be a couple of ULPs away from the
+    exactly rounded value while the Triton candidate computes in float32
+    opmath.  That makes the last bits of the rescaled rows disagree at the
+    dtype tolerance depending on the random draw.  --ref cpu on kunlunxin is
+    the only path that uses this CPU implementation (the device has no native
+    embedding_renorm_); comparing the candidate with the high-precision
+    reference keeps the original dtype, tolerance and assertion unchanged.
+    """
+    return (
+        TO_CPU
+        and flag_gems.vendor_name == "kunlunxin"
+        and dtype in (torch.float16, torch.bfloat16)
+    )
 
 
 @pytest.mark.embedding_renorm_
@@ -50,7 +69,7 @@ def test_embedding_renorm_(shape, dtype, norm_type, max_norm):
         0, num_embeddings, (num_indices,), dtype=torch.long, device=flag_gems.device
     )
 
-    ref_inp = utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp, upcast=_reference_upcast(dtype))
     ref_indices = utils.to_reference(indices)
 
     ref_out = torch.ops.aten.embedding_renorm_(
