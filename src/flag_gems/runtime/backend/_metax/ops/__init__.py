@@ -205,6 +205,7 @@ from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .min import min, min_dim
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm, mm_out
+from .mm_silu_mul import mm_silu_mul, silu_and_mul_gate_up
 
 try:
     from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
@@ -525,6 +526,7 @@ __all__ = [
     "mixed_dtypes_linear",
     "mm",
     "mm_out",
+    "mm_silu_mul",
     "mm_w8a8_int8",
     "mm_w8a8_int8_out",
     "mode",
@@ -567,6 +569,7 @@ __all__ = [
     "segment_reduce_out",
     "sigmoid",
     "silu",
+    "silu_and_mul_gate_up",
     "special_bessel_j0",
     "special_bessel_j0_out",
     "special_bessel_y0",

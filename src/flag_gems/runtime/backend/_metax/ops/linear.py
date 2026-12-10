@@ -14,6 +14,7 @@
 import contextlib
 import copy
 import logging
+import os
 from functools import lru_cache
 
 import torch
@@ -29,7 +30,13 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
+from .mm import _launch_row_gemv
+from .mm import mm as _mm
+
 logger = logging.getLogger(__name__)
+_ENABLE_GEMV = os.environ.get("FLAG_GEMS_METAX_GEMV", "1") != "0"
+_ENABLE_MM_ROUTE = os.environ.get("FLAG_GEMS_METAX_LINEAR_MM", "1") != "0"
+_MM_ROUTE_MIN_WORK = int(os.environ.get("FLAG_GEMS_METAX_MM_MIN_WORK", "0"))
 
 
 @contextlib.contextmanager
@@ -109,7 +116,7 @@ def linear_kernel(
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
-    for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+    for k in range(tl.cdiv(K, BLOCK_SIZE_K)):
         # Load input block
         mask_k = offs_k < (K - k * BLOCK_SIZE_K)
         input_mask = mask_m[:, None] & mask_k[None, :]
@@ -262,21 +269,63 @@ def linear(input, weight, bias=None):
     # Flatten input: (*, K) -> (M, K)
     input_flat = input.view(M, K)
 
-    entry = (
-        _small_fp32_entry()
-        if not single_1d and _use_small_fp32_entry(input, weight, bias, M)
-        else (
-            _small_bf16_entry()
-            if not single_1d and _use_small_bf16_entry(input, weight, bias, M)
-            else linear_kernel
-        )
-    )
+    use_small_fp32 = not single_1d and _use_small_fp32_entry(input, weight, bias, M)
+    use_small_bf16 = not single_1d and _use_small_bf16_entry(input, weight, bias, M)
     # Accept ordinary Parameter subclasses through the same public ATen API.
     # Keep the original Parameter and its loader metadata on the owning layer.
     if isinstance(weight, torch.nn.Parameter):
         weight = weight.as_subclass(torch.Tensor)
     # Ensure weight is contiguous and properly shaped
     weight = weight.contiguous()
+
+    if (
+        input.dim() == 2
+        and M > 0
+        and N > 0
+        and K > 0
+        and weight.dim() == 2
+        and input.device.type == "cuda"
+        and input.device == weight.device
+        and input.dtype == weight.dtype
+        and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and input_flat.stride(1) == 1
+        and (
+            bias is None
+            or (
+                bias.shape == (N,)
+                and bias.dtype == input.dtype
+                and bias.device == input.device
+            )
+        )
+        and not (
+            torch.is_grad_enabled()
+            and (
+                input.requires_grad
+                or weight.requires_grad
+                or (bias is not None and bias.requires_grad)
+            )
+        )
+    ):
+        if M == 1 and _ENABLE_GEMV:
+            output = torch.empty((1, N), device=input.device, dtype=input.dtype)
+            with torch_device_fn.device(input.device):
+                _launch_row_gemv(input_flat, weight, bias, output, N, K)
+            return output.squeeze(0) if single_1d else output
+        if (
+            _ENABLE_MM_ROUTE
+            and min(M, N, K) >= 16
+            and bias is None
+            and not (use_small_fp32 or use_small_bf16)
+            and M * N * K >= _MM_ROUTE_MIN_WORK
+        ):
+            return _mm(input_flat, weight.t())
+
+    if use_small_fp32:
+        entry = _small_fp32_entry()
+    elif use_small_bf16:
+        entry = _small_bf16_entry()
+    else:
+        entry = linear_kernel
 
     # Allocate output
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
