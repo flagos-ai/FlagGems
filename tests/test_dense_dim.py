@@ -137,8 +137,12 @@ def test_dense_dim_disjoint_from_native_neighbors():
     # metadata read on both layouts must keep working with unrelated ops
     # (e.g. `_nnz`) dispatched around it.
     t = torch.randn(3, 4, device=flag_gems.device)
-    sparse = _make_coo(2, 5, (2, 3), seed=7).to(flag_gems.device)
-    csr = sparse.to_sparse_csr()
+    sparse_cpu = _make_coo(2, 5, (2, 3), seed=7)
+    sparse = sparse_cpu.to(flag_gems.device)
+    if flag_gems.vendor_name == "ascend":
+        csr = sparse_cpu.to_sparse_csr().to(flag_gems.device)
+    else:
+        csr = sparse.to_sparse_csr()
 
     # Exercise the dispatcher path repeatedly: a recursion bug shows up here.
     for _ in range(3):

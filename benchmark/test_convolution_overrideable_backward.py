@@ -123,6 +123,15 @@ class ConvolutionOverrideableBackwardBenchmark(base.GenericBenchmarkExcluse1D):
 
 
 @pytest.mark.convolution_overrideable_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu aborts the process in the native autograd engine when it "
+        "walks the aten::convolution backward graph (Fatal Python error: "
+        "Aborted inside _engine_run_backward), so the native baseline cannot "
+        "be timed"
+    ),
+)
 def test_convolution_overrideable_backward():
     bench = ConvolutionOverrideableBackwardBenchmark(
         case_fn=convolution_overrideable_backward_case_fn,
