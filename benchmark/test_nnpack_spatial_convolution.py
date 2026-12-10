@@ -55,6 +55,7 @@ _KERNEL_PAD_STRIDE = [
 class NnpackSpatialConvolutionBenchmark(base.GenericBenchmark):
     DEFAULT_SHAPES = _DEFAULT_SHAPES
     DEFAULT_SHAPE_DESC = "N, C, H, W"
+    cpu_only_baseline = flag_gems.vendor_name == "kunlunxin"
 
     def set_shapes(self, shape_file_path=None):
         super().set_shapes(shape_file_path)

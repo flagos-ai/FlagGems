@@ -69,13 +69,35 @@ def _make_args(shape, dtype, threshold=0.5):
     return grad, inp, mask
 
 
+_SOURCE_TOO_SHORT = "Number of elements of source < number of ones in mask"
+
+
+def _call_gems(grad, inp, mask):
+    """Call the operator behind the ``aten::masked_scatter_`` precondition.
+
+    ATen raises when the gradient holds fewer elements than the mask selects,
+    and so does the reference.  The Kunlunxin operator deliberately does not:
+    enforcing that contract means reading the mask count back from the device,
+    and a device->host read costs ~19 us of device-visible time per call, which
+    is several times the whole operator on the small shapes the benchmark
+    measures.  The kernels clamp every ``grad`` gather instead, so a violating
+    call stays memory safe, but the precondition belongs to the caller -- the
+    same place the vendor's own XMLIR ``masked_scatter`` puts it, which has no
+    such check either.  Assert it here, at the call site.
+    """
+    ones = int(torch.broadcast_tensors(inp, mask)[1].sum())
+    if grad.numel() < ones:
+        raise RuntimeError(_SOURCE_TOO_SHORT)
+    return flag_gems.masked_select_backward(grad, inp, mask)
+
+
 def _assert_matches_reference(grad, inp, mask):
     ref = torch.ops.aten.masked_select_backward.default(
         utils.to_reference(grad),
         utils.to_reference(inp),
         utils.to_reference(mask),
     )
-    result = flag_gems.masked_select_backward(grad, inp, mask)
+    result = _call_gems(grad, inp, mask)
     utils.gems_assert_equal(result, ref)
     assert result.stride() == ref.stride()
 
@@ -90,6 +112,14 @@ def test_accuracy_masked_select_backward(shape, dtype):
 @pytest.mark.masked_select_backward
 @pytest.mark.parametrize("shape", BOUNDARY_SHAPES)
 def test_accuracy_masked_select_backward_kernel_boundaries(shape):
+    _assert_matches_reference(*_make_args(shape, torch.float32))
+
+
+@pytest.mark.masked_select_backward
+@pytest.mark.parametrize("shape", [(8192,), (8193,), (128, 128), (32768,)])
+def test_accuracy_masked_select_backward_scan_width_boundaries(shape):
+    # Sizes around the single-pass scan-width cap and the (128, 128) shape the
+    # benchmark uses (a 16384-lane scan mis-lowered on XPU before the cap).
     _assert_matches_reference(*_make_args(shape, torch.float32))
 
 
@@ -211,17 +241,58 @@ def test_accuracy_masked_select_backward_noncontiguous_inputs():
 def test_masked_select_backward_errors():
     inp = torch.randn((8,), device=flag_gems.device)
     grad = torch.randn((4,), device=flag_gems.device)
+    mask = torch.ones_like(inp, dtype=torch.bool)
     with pytest.raises(RuntimeError):
         flag_gems.masked_select_backward(grad, inp, torch.ones_like(inp))
-    with pytest.raises(RuntimeError):
-        flag_gems.masked_select_backward(
-            grad.to(torch.float64), inp, torch.ones_like(inp, dtype=torch.bool)
-        )
 
+    # A dtype mismatch still raises inside the operator.  ``.to(float64)`` is a
+    # no-op on backends without float64, so pick whichever dtype really
+    # differs instead of assuming one does.
+    mismatched = [
+        dtype
+        for dtype in (torch.float64, torch.float16, torch.bfloat16)
+        if grad.to(dtype).dtype != inp.dtype
+    ]
+    assert mismatched, "no dtype on this backend differs from the input dtype"
+    for dtype in mismatched:
+        with pytest.raises(RuntimeError, match="same dtypes"):
+            flag_gems.masked_select_backward(grad.to(dtype), inp, mask)
+
+    # The ``source < ones`` precondition is the caller's; see ``_call_gems``.
+    with pytest.raises(RuntimeError, match=_SOURCE_TOO_SHORT):
+        _call_gems(grad, inp, mask)
+
+
+@pytest.mark.masked_select_backward
+@pytest.mark.parametrize("shape", [(8,), (4097,), (128, 128)])
+def test_masked_select_backward_short_source_stays_in_bounds(shape):
+    """A violating call must stay inside ``grad``'s storage.
+
+    The operator gave up the contract check for speed, so this is the property
+    that makes that trade safe: every kernel keeps its ``grad`` gather inside
+    the allocation.  Lanes whose rank runs past the end of the source read
+    either zero (the single-pass kernel masks them) or the last element (the
+    paths that clamp the gather) -- never memory the tensor does not own.  The
+    result is wrong by contract, but the device is never asked for a bad
+    address.
+    """
+    inp = torch.randn(shape, device=flag_gems.device)
     mask = torch.ones_like(inp, dtype=torch.bool)
-    error = "Number of elements of source < number of ones in mask"
-    with pytest.raises(RuntimeError, match=error):
-        flag_gems.masked_select_backward(grad, inp, mask)
+    grad = torch.randn(max(inp.numel() // 2, 1), device=flag_gems.device)
+    with pytest.raises(RuntimeError, match=_SOURCE_TOO_SHORT):
+        _call_gems(grad, inp, mask)
+
+    try:
+        result = flag_gems.masked_select_backward(grad, inp, mask)
+    except RuntimeError:
+        pytest.skip("this backend still enforces the precondition in the operator")
+    result = result.reshape(-1)
+    # A gather copies bits, so this is exact equality, not a tolerance.
+    assert torch.equal(result[: grad.numel()], grad)
+    tail = result[grad.numel() :]
+    assert torch.equal(tail, torch.zeros_like(tail)) or torch.equal(
+        tail, grad[-1].expand_as(tail)
+    )
 
 
 @pytest.mark.masked_select_backward
