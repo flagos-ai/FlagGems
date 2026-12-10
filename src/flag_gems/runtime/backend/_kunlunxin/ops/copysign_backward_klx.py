@@ -17,8 +17,26 @@
 
 There is no ``aten::copysign_backward`` operator, so this kernel is not
 registered with the dispatcher. It is reached through the autograd of the
-forward ``flag_gems.copysign`` (see ``CopysignFunction`` in
-``flag_gems.ops.copysign``).
+forward ``flag_gems.copysign`` and is also the callable timed by
+``benchmark/test_copysign_backward.py`` (exported from ``_kunlunxin.ops``).
+
+Kunlunxin differences from the generic kernel:
+
+* The common same-shape contiguous case runs a *bitwise* word kernel. Float
+  compare/select sequences (the generic formulation) are not vectorized by
+  this backend and cap throughput around 80-170 GB/s; the sign flip, the
+  ``self == 0`` zeroing and the NaN pass-through are all integer operations
+  on 32-bit words (two 16-bit lanes per word for fp16/bf16), which reaches
+  the bandwidth-bound regime.
+* 16-bit values are never bitcast through 16-bit integers: the u16 bitcast
+  trips ``TritonXPUDtypeConvert`` here. The word kernel keeps them packed in
+  int32, and the scalar/mixed fallback widens to fp32 before testing the
+  sign bit (same workaround as the forward copysign kernel).
+* Contiguous kernels use a static tuple grid. A callable grid costs ~150 ms
+  per launch on this backend, which dominated every benchmark case.
+* The sign bit of ``self`` and ``other`` are read with their own bit widths,
+  so a mixed-dtype backward (forward promotion happened in
+  ``_prepare_copysign_args``) still compiles.
 """
 
 import logging
@@ -28,10 +46,24 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
+
+# int32 constants written as signed values so Triton keeps them 32-bit.
+_SIGN32 = tl.constexpr(-2147483648)  # 0x80000000
+_ABS32 = tl.constexpr(0x7FFFFFFF)
+_SIGN_PAIR = tl.constexpr(-2147450880)  # 0x80008000
+_ABS_PAIR = tl.constexpr(0x7FFF7FFF)
+_LANE16 = tl.constexpr(0xFFFF)
+
+# NaN thresholds: a 16-bit lane (or fp32 word) whose magnitude exceeds the
+# infinity encoding is a NaN.
+_NAN_THRESHOLD = {
+    torch.float16: 0x7C00,
+    torch.bfloat16: 0x7F80,
+    torch.float32: 0x7F800000,
+}
 
 
 @triton.jit
@@ -60,10 +92,83 @@ def _bwd_expr(g, s, flip):
     return r
 
 
-@triton.autotune(
-    configs=runtime.get_tuned_config("_copysign_backward"),
-    key=["n_elem", "SCALAR_OTHER", "OTHER_NEG", "BITWIDTH", "IDX64"],
-)
+@triton.jit
+def _copysign_bwd_words(
+    g_ptr,
+    s_ptr,
+    o_ptr,
+    out_ptr,
+    m,
+    SCALAR_OTHER: tl.constexpr,
+    OTHER_NEG: tl.constexpr,
+    PAIR: tl.constexpr,
+    THRESH: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    """Same-shape contiguous, same dtype: pure bitwise backward.
+
+    ``g_ptr``/``s_ptr``/``o_ptr``/``out_ptr`` are int32 views. ``PAIR`` packs
+    two fp16/bf16 lanes per word; fp32 uses one lane per word.
+    """
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        g_w = tl.load(g_ptr + offs)
+        s_w = tl.load(s_ptr + offs)
+        if SCALAR_OTHER:
+            o_w = s_w
+        else:
+            o_w = tl.load(o_ptr + offs)
+    else:
+        mask = offs < m
+        g_w = tl.load(g_ptr + offs, mask=mask)
+        s_w = tl.load(s_ptr + offs, mask=mask)
+        if SCALAR_OTHER:
+            o_w = s_w
+        else:
+            o_w = tl.load(o_ptr + offs, mask=mask)
+
+    if SCALAR_OTHER:
+        if PAIR:
+            flip = s_w & _SIGN_PAIR
+            if OTHER_NEG:
+                flip = flip ^ _SIGN_PAIR
+        else:
+            flip = s_w & _SIGN32
+            if OTHER_NEG:
+                flip = flip ^ _SIGN32
+    else:
+        if PAIR:
+            flip = (s_w ^ o_w) & _SIGN_PAIR
+        else:
+            flip = (s_w ^ o_w) & _SIGN32
+    out_w = g_w ^ flip
+
+    if PAIR:
+        # SWAR over two 16-bit lanes: ``z`` has both sign bits cleared and every
+        # lane is < 0x8000, so the additions below cannot carry across lanes.
+        # A lane is non-zero iff ``lane + 0x7FFF`` sets bit 15, and a lane is
+        # NaN iff ``lane + (0x7FFF - inf_encoding)`` sets bit 15.
+        z = s_w & _ABS_PAIR
+        nz_bit = (z + _ABS_PAIR) & _SIGN_PAIR
+        keep = ((nz_bit >> 15) & 0x00010001) * _LANE16
+        nadd = (0x7FFF - THRESH) * 0x00010001
+        nm_bit = (z + nadd) & _SIGN_PAIR
+        nm = ((nm_bit >> 15) & 0x00010001) * _LANE16
+    else:
+        z = s_w & _ABS32
+        # (z + 0x7FFFFFFF) and (inf_encoding - z) keep their sign bit exactly
+        # for non-zero and NaN lanes respectively.
+        keep = (z + _ABS32) >> 31
+        nm = (THRESH - z) >> 31
+    out_w = ((out_w & keep) & ~nm) | (s_w & nm)
+
+    if EVEN:
+        tl.store(out_ptr + offs, out_w)
+    else:
+        tl.store(out_ptr + offs, out_w, mask=mask)
+
+
 @triton.jit
 def _copysign_bwd_flat(
     g_ptr,
@@ -73,34 +178,32 @@ def _copysign_bwd_flat(
     n_elem,
     SCALAR_OTHER: tl.constexpr,
     OTHER_NEG: tl.constexpr,
-    BITWIDTH: tl.constexpr,
-    IDX64: tl.constexpr,
+    SBITWIDTH: tl.constexpr,
+    OBITWIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    if IDX64:
-        offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    """Mixed-dtype / odd-length fallback for the contiguous case."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if EVEN:
+        g = tl.load(g_ptr + offs)
+        s = tl.load(s_ptr + offs)
+        if SCALAR_OTHER:
+            flip = _neg_sign(s, SBITWIDTH) != OTHER_NEG
+        else:
+            b = tl.load(o_ptr + offs)
+            flip = _neg_sign(s, SBITWIDTH) != _neg_sign(b, OBITWIDTH)
+        tl.store(out_ptr + offs, _bwd_expr(g, s, flip))
     else:
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elem
-
-    # All base pointers come from torch allocations and every program starts at a
-    # BLOCK multiple, so the offsets are contiguous and BLOCK-aligned. Stating it
-    # explicitly lets the compiler emit the widest vectorized accesses instead of
-    # conservatively proving alignment under the mask.
-    offs = tl.max_contiguous(tl.multiple_of(offs, BLOCK), BLOCK)
-
-    g = tl.load(g_ptr + offs, mask=mask)
-    s = tl.load(s_ptr + offs, mask=mask)
-    s_neg = _neg_sign(s, BITWIDTH)
-
-    if SCALAR_OTHER:
-        flip = s_neg != OTHER_NEG
-    else:
-        b = tl.load(o_ptr + offs, mask=mask)
-        flip = s_neg != _neg_sign(b, BITWIDTH)
-
-    tl.store(out_ptr + offs, _bwd_expr(g, s, flip), mask=mask)
+        mask = offs < n_elem
+        g = tl.load(g_ptr + offs, mask=mask)
+        s = tl.load(s_ptr + offs, mask=mask)
+        if SCALAR_OTHER:
+            flip = _neg_sign(s, SBITWIDTH) != OTHER_NEG
+        else:
+            b = tl.load(o_ptr + offs, mask=mask)
+            flip = _neg_sign(s, SBITWIDTH) != _neg_sign(b, OBITWIDTH)
+        tl.store(out_ptr + offs, _bwd_expr(g, s, flip), mask=mask)
 
 
 @triton.jit
@@ -144,7 +247,8 @@ def _copysign_bwd_generic(
     os7,
     SCALAR_OTHER: tl.constexpr,
     OTHER_NEG: tl.constexpr,
-    BITWIDTH: tl.constexpr,
+    SBITWIDTH: tl.constexpr,
+    OBITWIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Broadcast / non-contiguous path.
@@ -206,25 +310,40 @@ def _copysign_bwd_generic(
 
     g = tl.load(g_ptr + g_off, mask=mask)
     s = tl.load(s_ptr + s_off, mask=mask)
-    s_neg = _neg_sign(s, BITWIDTH)
+    s_neg = _neg_sign(s, SBITWIDTH)
 
     if SCALAR_OTHER:
         flip = s_neg != OTHER_NEG
     else:
         b = tl.load(o_ptr + o_off, mask=mask)
-        flip = s_neg != _neg_sign(b, BITWIDTH)
+        flip = s_neg != _neg_sign(b, OBITWIDTH)
 
     tl.store(out_ptr + idx, _bwd_expr(g, s, flip), mask=mask)
 
 
-# Tile size for the generic (non-contiguous) fallback path. It has no autotune
-# because irregular strides make BLOCK sweep benefits negligible; 1024 keeps
+# Tile size for the generic (non-contiguous) fallback path. It has no tuned
+# sweep because irregular strides make BLOCK benefits negligible; 1024 keeps
 # four 128-bit vector loads in flight per warp.
 _BLOCK = 1024
 # Highest tensor rank the generic (non-contiguous) path handles. Matches the
 # 8-dim ceiling used by the other Gems elementwise fallbacks.
 _MAXDIM = 8
 _INT32_LIMIT = 2**31
+
+# Regime-dependent tiles (measured on P800). Small inputs are launch-bound;
+# large inputs are bandwidth-bound and need a wide tile: ~16K words for packed
+# 16-bit lanes, ~32K words for fp32.
+_SMALL_LIMIT = 1 << 16
+_SMALL_BLOCK = 1024
+_SMALL_WARPS = 4
+_LARGE_BLOCK = {
+    torch.float16: 16384,
+    torch.bfloat16: 16384,
+    torch.float32: 32768,
+}
+_LARGE_BLOCK_DEFAULT = 4096
+_LARGE_WARPS = 4
+_FALLBACK_BLOCK = 1024
 
 
 def _broadcast_shapes(*shapes):
@@ -269,6 +388,85 @@ def _aligned_strides(t, ndim):
     return res
 
 
+def _word_eligible(t, ratio):
+    """Whether the int32 view is legal: 4-byte-aligned pointer and offset."""
+    return t.data_ptr() % 4 == 0 and t.storage_offset() % ratio == 0
+
+
+def _run_flat(grad_output, self, other_t, other_neg):
+    """Same-shape contiguous path.
+
+    Same-dtype tensors go through the bitwise word kernel; anything else
+    (mixed dtypes, odd 16-bit length, fp64) uses the elementwise kernel.
+    """
+    n = self.numel()
+    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    if n == 0:
+        return out
+
+    same_dtype = (
+        grad_output.dtype == self.dtype
+        and (other_t is None or other_t.dtype == self.dtype)
+    )
+    thresh = _NAN_THRESHOLD.get(self.dtype)
+    pair = thresh in (0x7C00, 0x7F80)
+    ratio = 2 if pair else 1
+    use_words = (
+        same_dtype
+        and thresh is not None
+        and n % ratio == 0
+        and _word_eligible(grad_output, ratio)
+        and _word_eligible(self, ratio)
+        and (other_t is None or _word_eligible(other_t, ratio))
+    )
+    if use_words:
+        m = n // ratio
+        out_w = out.view(-1).view(torch.int32)
+        g_w = grad_output.view(-1).view(torch.int32)
+        s_w = self.view(-1).view(torch.int32)
+        o_w = g_w if other_t is None else other_t.view(-1).view(torch.int32)
+        if m <= _SMALL_LIMIT:
+            block, warps = _SMALL_BLOCK, _SMALL_WARPS
+        else:
+            block = _LARGE_BLOCK.get(self.dtype, _LARGE_BLOCK_DEFAULT)
+            warps = _LARGE_WARPS
+        _copysign_bwd_words[(triton.cdiv(m, block),)](
+            g_w,
+            s_w,
+            o_w,
+            out_w,
+            m,
+            SCALAR_OTHER=other_t is None,
+            OTHER_NEG=other_neg,
+            PAIR=pair,
+            THRESH=thresh,
+            BLOCK=block,
+            EVEN=(m % block) == 0,
+            num_warps=warps,
+        )
+        return out
+
+    if n <= _SMALL_LIMIT:
+        block = _SMALL_BLOCK
+    else:
+        block = _FALLBACK_BLOCK
+    _copysign_bwd_flat[(triton.cdiv(n, block),)](
+        grad_output,
+        self,
+        grad_output if other_t is None else other_t,
+        out,
+        n,
+        SCALAR_OTHER=other_t is None,
+        OTHER_NEG=other_neg,
+        SBITWIDTH=_bitwidth(self.dtype),
+        OBITWIDTH=0 if other_t is None else _bitwidth(other_t.dtype),
+        BLOCK=block,
+        EVEN=(n % block) == 0,
+        num_warps=_SMALL_WARPS,
+    )
+    return out
+
+
 def copysign_backward(grad_output, self, other):
     """Gradient of ``copysign`` w.r.t. ``self``.
 
@@ -280,39 +478,31 @@ def copysign_backward(grad_output, self, other):
     if isinstance(other, torch.Tensor):
         other_t = other
         other_neg = False
+        if (
+            self.shape == grad_output.shape
+            and self.shape == other.shape
+            and self.numel() < _INT32_LIMIT
+            and self.is_contiguous()
+            and grad_output.is_contiguous()
+            and other.is_contiguous()
+        ):
+            return _run_flat(grad_output, self, other_t, other_neg)
         out_shape = _broadcast_shapes(grad_output.shape, self.shape, other.shape)
     else:
         other_t = None
         other_neg = math.copysign(1.0, float(other)) < 0.0
+        if (
+            self.shape == grad_output.shape
+            and self.numel() < _INT32_LIMIT
+            and self.is_contiguous()
+            and grad_output.is_contiguous()
+        ):
+            return _run_flat(grad_output, self, other_t, other_neg)
         out_shape = _broadcast_shapes(grad_output.shape, self.shape)
 
     out = torch.empty(out_shape, dtype=self.dtype, device=self.device)
     n = out.numel()
     if n == 0:
-        return out
-
-    bw = _bitwidth(self.dtype)
-    use_scalar = other_t is None
-
-    if (
-        grad_output.shape == out_shape
-        and self.shape == out_shape
-        and grad_output.is_contiguous()
-        and self.is_contiguous()
-        and (use_scalar or (other_t.shape == out_shape and other_t.is_contiguous()))
-    ):
-        with torch_device_fn.device(self.device):
-            _copysign_bwd_flat[lambda meta: (triton.cdiv(n, meta["BLOCK"]),)](
-                grad_output,
-                self,
-                grad_output if use_scalar else other_t,
-                out,
-                n,
-                SCALAR_OTHER=use_scalar,
-                OTHER_NEG=other_neg,
-                BITWIDTH=bw,
-                IDX64=n >= _INT32_LIMIT,
-            )
         return out
 
     ndim = len(out_shape)
@@ -323,7 +513,7 @@ def copysign_backward(grad_output, self, other):
     dims = list(out_shape)[::-1] + [1] * (_MAXDIM - ndim)
     g_st = _aligned_strides(grad_output, ndim)[::-1] + [0] * (_MAXDIM - ndim)
     s_st = _aligned_strides(self, ndim)[::-1] + [0] * (_MAXDIM - ndim)
-    if use_scalar:
+    if other_t is None:
         o_st = [0] * _MAXDIM
         o_arg = grad_output
     else:
@@ -341,9 +531,10 @@ def copysign_backward(grad_output, self, other):
             *g_st,
             *s_st,
             *o_st,
-            SCALAR_OTHER=use_scalar,
+            SCALAR_OTHER=other_t is None,
             OTHER_NEG=other_neg,
-            BITWIDTH=bw,
+            SBITWIDTH=_bitwidth(self.dtype),
+            OBITWIDTH=0 if other_t is None else _bitwidth(other_t.dtype),
             BLOCK=_BLOCK,
             num_warps=4,
         )
