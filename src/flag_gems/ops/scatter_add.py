@@ -140,6 +140,12 @@ def prepare_index(inputs, p, tensors):
         index = p["index"]
         ishape, count, dim = (tuple(index.shape), index.numel(), p["dim"] % x.ndim)
         original = weakref.ref(index)
+        index_spec = (
+            tuple(index.shape),
+            tuple(index.stride()),
+            index.dtype,
+            index.device,
+        )
         constants = (
             count,
             ishape,
@@ -156,6 +162,16 @@ def prepare_index(inputs, p, tensors):
             current_index = saved[0]
             if (
                 current_index is not original()
+                or (
+                    tuple(current_index.shape),
+                    tuple(current_index.stride()),
+                    current_index.dtype,
+                    current_index.device,
+                )
+                != index_spec
+                or tuple(grad.shape) != shape
+                or grad.dtype != dtype
+                or grad.device != device
                 or not grad.is_contiguous()
                 or grad.data_ptr() & 15
             ):
@@ -202,10 +218,6 @@ class IndexBackwardFunction(torch.autograd.Function):
         tensors = ctx.saved_tensors
         if ctx.index_only:
             return (None, *ctx.prepared(tensors, grad))
-        if ctx.prepared is not None:
-            result = ctx.prepared(tensors, grad)
-            if result is not None:
-                return (None, *result)
         inputs = tensors[: ctx.ninputs]
         p = _unpack(ctx.packed, tensors)
         x = inputs[0]

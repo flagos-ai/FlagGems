@@ -549,3 +549,22 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_prepared_plan_rechecks_index_stride(dtype):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.scatter_add")
+    x = torch.randn((3, 3), device=flag_gems.device, dtype=dtype)
+    src = torch.randn_like(x)
+    index = torch.tensor([[0, 1, 2], [2, 0, 1], [1, 2, 0]], device=x.device)
+    plan = module.prepare_index((x, src), {"dim": 1, "index": index}, [index])
+    grad = torch.randn_like(x)
+    first = plan([index], grad)
+    torch.testing.assert_close(first[1], torch.gather(grad, 1, index), atol=0, rtol=0)
+    index.transpose_(0, 1)
+    second = plan([index], grad)
+    torch.testing.assert_close(second[1], torch.gather(grad, 1, index), atol=0, rtol=0)
