@@ -1033,18 +1033,22 @@ def _igammac_backward_kernel(
         grad_c = grad.to(tl.float64)
         a_c = a.to(tl.float64)
         x_c = x.to(tl.float64)
-        tiny = 1e-300
     else:
         grad_c = grad.to(tl.float32)
         a_c = a.to(tl.float32)
         x_c = x.to(tl.float32)
-        tiny = 1e-20
 
-    # d/dx Q(a, x) = -x^(a-1) e^(-x) / Gamma(a)
-    x_safe = tl.maximum(x_c, tiny)
+    # d/dx Q(a, x) = -x^(a-1) e^(-x) / Gamma(a). At x == 0 the power is +inf
+    # for a < 1, 1 for a == 1 and 0 for a > 1, so handle that boundary
+    # explicitly instead of clamping x (which would change the derivative).
     log_gamma_a = _log_gamma_lanczos(a_c)
-    log_pdf = (a_c - 1.0) * tl.log(x_safe) - x_safe - log_gamma_a
+    log_x = tl.log(tl.where(x_c > 0.0, x_c, 1.0))
+    log_pdf = (a_c - 1.0) * log_x - x_c - log_gamma_a
     dx = -grad_c * tl.exp(log_pdf)
+    at_zero = -grad_c * tl.where(
+        a_c < 1.0, float("inf"), tl.where(a_c == 1.0, 1.0, 0.0)
+    )
+    dx = tl.where(x_c == 0.0, at_zero, dx)
 
     tl.store(out_ptr + offsets, dx, mask=mask)
 

@@ -529,6 +529,8 @@ def renorm_backward_kernel(
             norm_parts += abs_x
         elif p_val == 2.0:
             norm_parts += x * x
+        elif p_val == float("inf"):
+            norm_parts = tl.maximum(norm_parts, abs_x)
         else:
             norm_parts += tl_extra_shim.pow(abs_x, p_val)
         # ATen multiplies in the input dtype, then sums in the accumulation
@@ -540,10 +542,32 @@ def renorm_backward_kernel(
         norm = norm_sum
     elif p_val == 2.0:
         norm = tl_extra_shim.sqrt(norm_sum)
+    elif p_val == float("inf"):
+        # norm_parts already holds per-lane maxima, so reduce with max.
+        norm = tl.max(norm_parts, axis=0)
     else:
         norm = tl_extra_shim.pow(norm_sum, 1.0 / p_val)
     dot = tl.sum(dot_parts)
     invnorm = 1.0 / (norm + 1.0e-7)
+
+    # The max-abs norm splits its gradient evenly over the tying elements, like
+    # amax's backward does. Count them once so every element can be scaled.
+    max_count = 1.0
+    if p_val == float("inf"):
+        hits = tl.zeros([BLOCK_SIZE], tl.float32)
+        for start in range(0, N, BLOCK_SIZE):
+            linear = start + tl.arange(0, BLOCK_SIZE)
+            mask = linear < N
+            remainder = linear
+            self_offset = tl.full([BLOCK_SIZE], self_base, tl.int64)
+            for axis in tl.static_range(len(SHAPE.value) - 1, -1, -1):
+                if axis != DIM.value:
+                    coordinate = remainder % SHAPE.value[axis]
+                    remainder //= SHAPE.value[axis]
+                    self_offset += coordinate * SELF_STRIDES.value[axis]
+            x = tl.load(self + self_offset, mask=mask, other=0.0).to(tl.float32)
+            hits += tl.where(mask & (tl.abs(x) == norm), 1.0, 0.0)
+        max_count = tl.sum(hits)
 
     for start in range(0, N, BLOCK_SIZE):
         linear = start + tl.arange(0, BLOCK_SIZE)
@@ -565,6 +589,9 @@ def renorm_backward_kernel(
             norm_grad = tl.where(x > 0, 1.0, tl.where(x < 0, -1.0, 0.0))
         elif p_val == 2.0:
             norm_grad = x / norm
+        elif p_val == float("inf"):
+            sign = tl.where(x > 0, 1.0, tl.where(x < 0, -1.0, 0.0))
+            norm_grad = tl.where(tl.abs(x) == norm, sign / max_count, 0.0)
         else:
             if p_val > 2.0:
                 power = tl_extra_shim.pow(tl.abs(x), p_val - 2.0)

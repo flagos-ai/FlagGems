@@ -695,7 +695,7 @@ def batch_norm_backward(
             None if input_grad is None else input_grad.view_as(input),
             (
                 torch.zeros((feat_dim,), dtype=input.dtype, device=input.device)
-                if output_mask[1] and weight is not None
+                if output_mask[1]
                 else None
             ),
             (
@@ -948,8 +948,10 @@ def _batch_norm_backward_eval(
     device = input.device
     has_w = weight is not None
     need_gi = bool(output_mask[0])
-    need_gw = has_w and bool(output_mask[1])
-    need_gb = has_w and bool(output_mask[2])
+    # ATen derives both parameter gradients from grad_output and the normalized
+    # input, so they exist even when weight is None (the kernel then uses 1).
+    need_gw = bool(output_mask[1])
+    need_gb = bool(output_mask[2])
 
     grad_input = (
         torch.empty(input_3d.shape, dtype=dt, device=device) if need_gi else None

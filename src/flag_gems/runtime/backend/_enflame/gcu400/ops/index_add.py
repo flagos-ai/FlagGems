@@ -596,13 +596,16 @@ class _IndexAddOpFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, index, src, alpha):
         ctx.dim = dim
-        ctx.index = index
         ctx.alpha = alpha
+        # save_for_backward so autograd tracks index and rejects an index that
+        # was modified in place after the forward pass.
+        ctx.save_for_backward(index)
         return _index_add_forward(inp, dim, index, src, alpha)
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_src = index_add_backward(grad_output, ctx.dim, ctx.index, ctx.alpha)
+        (index,) = ctx.saved_tensors
+        grad_src = index_add_backward(grad_output, ctx.dim, index, ctx.alpha)
         return grad_output, None, None, grad_src, None
 
 

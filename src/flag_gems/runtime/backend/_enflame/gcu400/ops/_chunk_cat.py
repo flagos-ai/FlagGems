@@ -125,40 +125,40 @@ def _chunk_cat_kernel_nd(
     num_chunks,
     chunk_size,
     stride_after,
+    out_base,
+    total_width,
     total_output_elements,
-    num_tensors,
-    tensor_idx,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Generic kernel for one input tensor along any dim.
 
-    Writes only the output slots that belong to ``tensor_idx``; the union over
-    all tensor indices covers every output element, and out-of-range (padded)
-    split positions are stored as zeros.
+    ``chunk_size``, ``stride_after`` and ``out_base`` describe this input
+    alone: ATen lets the inputs differ in length along ``dim`` (and in the
+    trailing dimensions), so each input owns a ``chunk_size * stride_after``
+    wide slab of the merged output width ``total_width``. Only the slots of
+    that slab are written; the union over all inputs covers every output
+    element, and out-of-range (padded) split positions are stored as zeros.
     """
     pid = tl.program_id(0)
     block_start = pid * BLOCK_SIZE
     idx = block_start + tl.arange(0, BLOCK_SIZE)
     mask = idx < total_output_elements
 
-    after_idx = idx % stride_after
-    remainder = idx // stride_after
-    within = remainder % chunk_size
-    remainder2 = remainder // chunk_size
-    chunk_idx = remainder2 % num_chunks
-    before_idx = remainder2 // num_chunks
+    before_idx = idx // (total_width * num_chunks)
+    chunk_idx = (idx // total_width) % num_chunks
+    local = idx % total_width - out_base
+    in_slab = (local >= 0) & (local < chunk_size * stride_after)
+
+    after_idx = local % stride_after
+    within = (local // stride_after) % chunk_size
 
     orig_dim_idx = chunk_idx * chunk_size + within
-    valid = mask & (orig_dim_idx < dim_size)
+    valid = mask & in_slab & (orig_dim_idx < dim_size)
 
     input_offset = (before_idx * dim_size + orig_dim_idx) * stride_after + after_idx
-    output_offset = (
-        ((before_idx * num_chunks + chunk_idx) * num_tensors + tensor_idx) * chunk_size
-        + within
-    ) * stride_after + after_idx
 
     data = tl.load(input_ptr + input_offset, mask=valid, other=0.0)
-    tl.store(output_ptr + output_offset, data, mask=mask)
+    tl.store(output_ptr + idx, data, mask=mask & in_slab)
 
 
 def _chunk_cat_triton_1d(
@@ -271,9 +271,9 @@ def _chunk_cat_triton_nd(
         num_chunks,
         chunk_size,
         stride_after,
-        total_output,
-        1,
         0,
+        chunk_size * stride_after,
+        total_output,
         BLOCK_SIZE=BLOCK,
     )
 
@@ -294,6 +294,10 @@ def _chunk_cat_triton(tensor: torch.Tensor, dim: int, num_chunks: int) -> torch.
             + list(tensor.shape[dim + 1 :])
         )
         return torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
+
+    # The kernels below index the source with contiguous strides.
+    if not tensor.is_contiguous():
+        tensor = tensor.contiguous()
 
     if tensor.ndim == 1:
         return _chunk_cat_triton_1d(tensor, dim, num_chunks)
@@ -325,43 +329,65 @@ def _chunk_cat_impl(
         return _chunk_cat_triton(tensors[0], dim, num_chunks)
 
     # Multiple tensors case: each tensor's split slots are written into the
-    # output by a Triton kernel; padded slots are stored as zeros.
+    # output by a Triton kernel; padded slots are stored as zeros. ATen allows
+    # the inputs to differ along ``dim`` and in the trailing dimensions, so each
+    # input keeps its own padded chunk width and owns its own slab of the
+    # merged output width.
     dim = dim % ndim
-    dim_size = tensors[0].shape[dim]
-    chunk_size = (dim_size + num_chunks - 1) // num_chunks
     device = tensors[0].device
     dtype = tensors[0].dtype
-    num_tensors = len(tensors)
+
+    lead_shape = tensors[0].shape[:dim]
+    for tensor in tensors[1:]:
+        if tensor.shape[:dim] != lead_shape:
+            raise ValueError(
+                "_chunk_cat(): expected same sizes of "
+                f"0,...,{dim - 1} dimensions for all tensors"
+            )
 
     stride_before = 1
     for i in range(dim):
-        stride_before *= tensors[0].shape[i]
+        stride_before *= lead_shape[i]
 
-    stride_after = 1
-    for i in range(dim + 1, ndim):
-        stride_after *= tensors[0].shape[i]
+    dim_sizes = []
+    chunk_sizes = []
+    stride_afters = []
+    out_bases = []
+    total_width = 0
+    for tensor in tensors:
+        dim_size = tensor.shape[dim]
+        chunk_size = (dim_size + num_chunks - 1) // num_chunks if dim_size else 0
+        stride_after = 1
+        for i in range(dim + 1, ndim):
+            stride_after *= tensor.shape[i]
+        dim_sizes.append(dim_size)
+        chunk_sizes.append(chunk_size)
+        stride_afters.append(stride_after)
+        out_bases.append(total_width)
+        total_width += chunk_size * stride_after
 
-    output_shape = list(tensors[0].shape[:dim]) + [
-        num_chunks,
-        chunk_size * num_tensors * stride_after,
-    ]
+    output_shape = list(lead_shape) + [num_chunks, total_width]
     output = torch.empty(output_shape, dtype=dtype, device=device)
 
-    total_output = stride_before * num_chunks * chunk_size * stride_after
+    total_output = stride_before * num_chunks * total_width
     if total_output > 0:
         BLOCK = 1024
         grid = (triton.cdiv(total_output, BLOCK),)
-        for tensor_idx, tensor in enumerate(tensors):
+        for tensor, dim_size, chunk_size, stride_after, out_base in zip(
+            tensors, dim_sizes, chunk_sizes, stride_afters, out_bases
+        ):
+            # The generic kernel indexes the source with contiguous strides.
+            source = tensor if tensor.is_contiguous() else tensor.contiguous()
             _chunk_cat_kernel_nd[grid](
-                tensor,
+                source,
                 output,
                 dim_size,
                 num_chunks,
                 chunk_size,
                 stride_after,
+                out_base,
+                total_width,
                 total_output,
-                num_tensors,
-                tensor_idx,
                 BLOCK_SIZE=BLOCK,
             )
 
