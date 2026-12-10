@@ -21,6 +21,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 from .clamp_max_backward import clamp_max_backward
+from .clamp_min_backward import clamp_min_backward
 
 logger = logging.getLogger(__name__)
 
@@ -206,10 +207,49 @@ def clamp_max_(A, max_value):
     return clamp_max_func(A, max_value, out0=A)
 
 
+class ClampMinFunction(torch.autograd.Function):
+    """Autograd wrapper for the Kunlunxin ``clamp_min`` override.
+
+    ``_FULL_CONFIG`` registers ``clamp_min`` with an Autograd-key fallthrough,
+    so this device-key override replaces ATen's own autograd formula. Without
+    a wrapper the forward launches the Triton kernel but builds no graph:
+    ``flag_gems.clamp_min`` / ``torch.clamp_min`` on a differentiable input
+    returns ``requires_grad=False`` and the backward tests fail with
+    "element 0 of tensors does not require grad and does not have a grad_fn".
+    The ``backward`` below runs the XPU-tuned ``clamp_min_backward`` kernel
+    (ATen has no ``aten::clamp_min_backward`` operator to override).
+    """
+
+    @staticmethod
+    def forward(ctx, A, min_value):
+        ctx.save_for_backward(A)
+        ctx.min_value = min_value
+        # Round the bound to the element dtype once here (the forward is not
+        # on the hot backward path) and reuse it in the VJP predicate.
+        ctx.bound = (
+            torch.tensor(min_value, dtype=A.dtype).item()
+            if A.is_floating_point() and type(min_value) in (int, float)
+            else None
+        )
+        if A.is_floating_point() and type(min_value) in (int, float):
+            return clamp_func_min(A, min_value, out0=torch.empty_like(A))
+        return clamp_func_min(A, min_value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        return clamp_min_backward(grad_output, A, ctx.min_value, bound=ctx.bound), None
+
+
 def clamp_min(A, mini):
     logger.debug("GEMS_KUNLUNXIN CLAMP_MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
+    # Only a differentiable input with a scalar bound needs the wrapper; the
+    # forward-only path (inference, integer tensors, tensor bounds) keeps the
+    # plain kernel launch and does not pay for autograd bookkeeping.
+    if torch.is_grad_enabled() and A.requires_grad and not torch.is_tensor(mini):
+        return ClampMinFunction.apply(A, mini)
     return clamp_func_min(A, mini)
 
 
