@@ -4,7 +4,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
+from flag_gems.utils.indexing_fast import masked_fill_inplace_dense
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,23 @@ def masked_fill_(inp, mask, value):
         # inp is a single-value
         if mask.item():
             inp[()] = value
+        return inp
+
+    if (
+        inp.is_contiguous()
+        and mask.is_contiguous()
+        and tuple(mask.shape) == tuple(inp.shape)
+    ):
+        if inp.numel():
+            with torch_device_fn.device(inp.device):
+                masked_fill_inplace_dense[
+                    lambda meta: (triton.cdiv(inp.numel(), meta["BLOCK"]),)
+                ](
+                    inp,
+                    mask,
+                    value,
+                    inp.numel(),
+                )
         return inp
 
     expand_mask = mask.expand(inp.shape)

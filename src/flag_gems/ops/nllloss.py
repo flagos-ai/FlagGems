@@ -11,6 +11,41 @@ logger = logging.getLogger(__name__)
 
 
 @libentry()
+@triton.jit
+def nll_loss_single_kernel(
+    inp,
+    target,
+    weight,
+    output,
+    total_weight,
+    N: tl.constexpr,
+    C: tl.constexpr,
+    IGNORE: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    REDUCTION: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rows = tl.arange(0, BLOCK).to(tl.int64)
+    classes = tl.load(target + rows, rows < N, other=IGNORE)
+    valid = (rows < N) & (classes != IGNORE)
+    values = tl.load(inp + rows * C + classes, valid, other=0).to(tl.float32)
+    if HAS_WEIGHT:
+        weights = tl.load(weight + classes, valid, other=0).to(tl.float32)
+    else:
+        weights = valid.to(tl.float32)
+    losses = -values * weights
+    total = tl.sum(weights, axis=0)
+    tl.store(total_weight, 0.0 if REDUCTION == 0 else total)
+    if REDUCTION == 0:
+        tl.store(output + rows, losses, rows < N)
+    else:
+        loss = tl.sum(losses, axis=0)
+        if REDUCTION == 1:
+            loss = loss / total
+        tl.store(output, loss)
+
+
+@libentry()
 @triton.jit(do_not_specialize=["ignore_index"])
 def nll_loss_forward_kernel(
     inp_ptr,
@@ -247,6 +282,32 @@ def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     N = 1 if self.ndim == 1 else self.shape[0]
     C = self.shape[-1]
     assert target.numel() == N, "Invalid target size"
+    if (
+        N <= 8192
+        and self.is_contiguous()
+        and target.is_contiguous()
+        and (weight is None or weight.is_contiguous())
+    ):
+        output = torch.empty(
+            shape if reduction == 0 else (), dtype=self.dtype, device=self.device
+        )
+        total_weight = torch.empty((), dtype=self.dtype, device=self.device)
+        with torch_device_fn.device(self.device):
+            nll_loss_single_kernel[(1,)](
+                self,
+                target,
+                weight if weight is not None else self,
+                output,
+                total_weight,
+                N,
+                C,
+                ignore_index,
+                weight is not None,
+                reduction,
+                triton.next_power_of_2(max(1, N)),
+                num_warps=4 if N <= 2048 else 8,
+            )
+        return output, total_weight
 
     self = self.contiguous()
     target = target.contiguous()

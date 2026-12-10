@@ -9,6 +9,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.reduction_fast import fast_reduce_dim
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,10 @@ def prod_kernel(
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
+    if isinstance(dim, int) and (dtype is None or dtype == inp.dtype):
+        result = fast_reduce_dim(inp, dim, keepdim, "prod")
+        if result is not None:
+            return result
     logger.debug("GEMS PROD DIM")
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

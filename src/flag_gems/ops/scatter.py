@@ -4,9 +4,12 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.indexing_fast import copy_dense, scatter_dense_kernel
 from flag_gems.utils.shape_utils import (
     MemOverlap,
     has_internal_overlapping,
@@ -329,6 +332,37 @@ _scatter_func = ScatterFunction()
 
 def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS SCATTER")
+    if (
+        inp.ndim == index.ndim == src.ndim == 2
+        and dim % inp.ndim == 1
+        and inp.is_contiguous()
+        and index.is_contiguous()
+        and index.shape[0] <= inp.shape[0]
+        and all(src.shape[i] >= index.shape[i] for i in range(2))
+        and inp.dtype in (torch.float16, torch.float32, torch.bfloat16)
+        and reduce in (None, "add")
+        and not (reduce is not None and inp.dtype == torch.bfloat16)
+        and inp.numel() < 2**31
+        and not (torch.is_grad_enabled() and inp.requires_grad)
+    ):
+        out = copy_dense(inp)
+        if index.numel():
+            with torch_device_fn.device(inp.device):
+                scatter_dense_kernel[(triton.cdiv(index.numel(), 512),)](
+                    src,
+                    index,
+                    out,
+                    index.numel(),
+                    index.shape[1],
+                    inp.shape[1],
+                    src.stride(0),
+                    src.stride(1),
+                    reduce == "add",
+                    512,
+                    num_warps=4,
+                )
+        return out
+
     out = inp.clone()
 
     if reduce is not None:

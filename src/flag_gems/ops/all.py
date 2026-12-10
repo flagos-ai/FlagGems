@@ -9,6 +9,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.reduction_fast import fast_reduce_dim
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,10 @@ def all(inp):
 
 
 def all_dim(inp, dim=None, keepdim=False):
+    if isinstance(dim, int):
+        result = fast_reduce_dim(inp, dim, keepdim, "all")
+        if result is not None:
+            return result
     logger.debug("GEMS ALL DIM")
     shape = list(inp.shape)
     if dim is None:
@@ -132,6 +137,8 @@ def all_dims(inp, dim=None, keepdim=False):
 
     if dim is None or isinstance(dim, int):
         return all_dim(inp, dim=dim, keepdim=keepdim)
+    if len(dim) == 1:
+        return all_dim(inp, dim=dim[0], keepdim=keepdim)
     assert ((i >= -inp.ndim and i < inp.ndim) for i in dim), "Invalid dim"
 
     shape = list(inp.shape)

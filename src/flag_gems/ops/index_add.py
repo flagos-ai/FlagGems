@@ -1,12 +1,21 @@
 import importlib
 import logging
+import math
 import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer
+from flag_gems.utils.indexing_fast import (
+    assert_index_in_bounds,
+    copy_dense,
+    index_add_dense_kernel,
+    index_add_gather,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -219,9 +228,6 @@ _index_add_func = IndexAddFunction()
 
 def index_add(inp, dim, index, src, alpha=1):
     logger.debug("GEMS INDEX ADD")
-    assert ((0 <= index) * (index < inp.size(dim))).equal(
-        torch.ones(tuple(index.shape), dtype=torch.bool, device=inp.device)
-    ), "0 <= index < self.size(dim)"
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.numel() == src.size(
         dim
@@ -233,6 +239,41 @@ def index_add(inp, dim, index, src, alpha=1):
         ((inp.size(i) == src.size(i)) or i == dim) for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
 
+    if (
+        inp.is_contiguous()
+        and src.is_contiguous()
+        and index.ndim == 1
+        and inp.dtype in (torch.float16, torch.float32)
+        and inp.numel() < 2**31
+        and not (torch.is_grad_enabled() and inp.requires_grad)
+    ):
+        dimension = dim % inp.ndim
+        mapping_bytes = 4 * (inp.size(dimension) + src.size(dimension))
+        if (
+            src.size(dimension) <= inp.size(dimension)
+            and mapping_bytes <= inp.numel() * inp.element_size()
+        ):
+            return index_add_gather(inp, index, src, dimension, alpha)
+        assert_index_in_bounds(index, inp.size(dim))
+        out = copy_dense(inp)
+        if src.numel():
+            with torch_device_fn.device(inp.device):
+                index_add_dense_kernel[(triton.cdiv(src.numel(), 512),)](
+                    src,
+                    index,
+                    out,
+                    src.numel(),
+                    src.shape[dimension],
+                    inp.shape[dimension],
+                    math.prod(inp.shape[dimension + 1 :]),
+                    index.stride(0),
+                    alpha,
+                    512,
+                    num_warps=4,
+                )
+        return out
+
+    assert_index_in_bounds(index, inp.size(dim))
     out = inp.clone()
 
     dim %= inp.ndim
@@ -260,9 +301,7 @@ def index_add(inp, dim, index, src, alpha=1):
 
 def index_add_(inp, dim, index, src, alpha=1):
     logger.debug("GEMS INDEX ADD_")
-    assert ((0 <= index) * (index < inp.size(dim))).equal(
-        torch.ones(tuple(index.shape), dtype=torch.bool, device=inp.device)
-    ), "0 <= index < self.size(dim)"
+    assert_index_in_bounds(index, inp.size(dim))
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.numel() == src.size(
         dim
@@ -273,6 +312,33 @@ def index_add_(inp, dim, index, src, alpha=1):
     assert (
         ((inp.size(i) == src.size(i)) or i == dim) for i in range(0, inp.ndim)
     ), "src.size(d) == self.size(d) for all dimensions d != dim"
+
+    if (
+        inp.is_contiguous()
+        and src.is_contiguous()
+        and index.ndim == 1
+        and inp.dtype in (torch.float16, torch.float32)
+        and inp.numel() < 2**31
+        and not (torch.is_grad_enabled() and inp.requires_grad)
+    ):
+        dimension = dim % inp.ndim
+        out = inp
+        if src.numel():
+            with torch_device_fn.device(inp.device):
+                index_add_dense_kernel[(triton.cdiv(src.numel(), 512),)](
+                    src,
+                    index,
+                    out,
+                    src.numel(),
+                    src.shape[dimension],
+                    inp.shape[dimension],
+                    math.prod(inp.shape[dimension + 1 :]),
+                    index.stride(0),
+                    alpha,
+                    512,
+                    num_warps=4,
+                )
+        return out
 
     dim %= inp.ndim
     inp_stride_dim = inp.stride(dim)

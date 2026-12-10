@@ -1,4 +1,5 @@
 import logging
+import math
 
 import torch
 import triton
@@ -9,6 +10,30 @@ from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
+
+
+@libentry()
+@triton.jit
+def index_select_dense_kernel(
+    inp,
+    out,
+    index,
+    TOTAL: tl.constexpr,
+    N: tl.constexpr,
+    INNER: tl.constexpr,
+    INDEX_LEN: tl.constexpr,
+    INDEX_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < TOTAL
+    outer = offsets // (INDEX_LEN * INNER)
+    selected = (offsets // INNER) % INDEX_LEN
+    suffix = offsets % INNER
+    indices = tl.load(index + selected * INDEX_STRIDE, mask, other=0)
+    valid = mask & (indices >= 0) & (indices < N)
+    values = tl.load(inp + (outer * N + indices) * INNER + suffix, valid, other=0)
+    tl.store(out + offsets, values, mask)
 
 
 @libentry()
@@ -48,6 +73,26 @@ def index_select(inp, dim, index):
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()
+    if inp.is_contiguous() and inp.numel() < 2**31:
+        out_shape = list(inp_shape)
+        out_shape[dim] = index_len
+        out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+        if out.numel():
+            inner = math.prod(inp_shape[dim + 1 :])
+            with runtime.torch_device_fn.device(inp.device):
+                index_select_dense_kernel[(triton.cdiv(out.numel(), 1024),)](
+                    inp,
+                    out,
+                    index,
+                    out.numel(),
+                    inp_shape[dim],
+                    inner,
+                    index_len,
+                    index.stride(0),
+                    1024,
+                    num_warps=4,
+                )
+        return out
 
     # with dim_compress
     inp = dim_compress(inp, dim)
