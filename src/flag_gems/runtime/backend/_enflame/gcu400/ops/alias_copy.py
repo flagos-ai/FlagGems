@@ -81,10 +81,10 @@ def _pick_launch(n_elements, element_size):
         return element_size, SMALL_TILE_BYTES, 4
     if n_elements >= LARGE_INPUT_ELEMENTS:
         return element_size, LARGE_TILE_BYTES, 4
-    if element_size == 4:
-        # Medium fp32 band: 8-byte lanes keep the DMA queue full.
+    if element_size in (2, 4):
+        # Medium band: 8-byte lanes keep the DMA queue full.
         return 8, MEDIUM_WIDE_TILE_BYTES, 4
-    return element_size, MEDIUM_TILE_BYTES, 2
+    return element_size, MEDIUM_TILE_BYTES, 4
 
 
 def _widen(t, view_bytes):
@@ -95,9 +95,14 @@ def _widen(t, view_bytes):
     though the total element count is even.
     """
     if view_bytes == 8:
-        return t.view(-1).view(torch.int64) if t.element_size() == 4 else None
+        lanes = 8 // t.element_size()
+        if t.element_size() in (2, 4) and t.numel() % lanes == 0:
+            return t.view(-1).view(torch.int64)
+        return None
     if view_bytes == 4:
-        return t.view(-1).view(torch.int32) if t.element_size() == 2 else None
+        if t.element_size() == 2 and t.numel() % 2 == 0:
+            return t.view(-1).view(torch.int32)
+        return None
     return None
 
 
