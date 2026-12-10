@@ -116,6 +116,15 @@ def _make_input(shape, dtype, value_range):
 @pytest.mark.parametrize("dtype", FULL_MATRIX_DTYPES)
 @pytest.mark.parametrize("shape, dims", DIM_CASES)
 def test_amin(shape, dims, dtype, value_range):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and (dtype == torch.uint8 or (len(shape) >= 2 and None in dims))
+    ):
+        pytest.skip(
+            "aten::amin device reference aborts on uint8 input and on "
+            "dim=None keepdim=True for ndim>=2"
+        )
     inp = _make_input(shape, dtype, value_range)
     ref_inp = utils.to_reference(inp)
 
@@ -134,6 +143,15 @@ def test_amin(shape, dims, dtype, value_range):
 @pytest.mark.parametrize("dtype", FULL_MATRIX_DTYPES)
 @pytest.mark.parametrize("shape, dims", DIM_CASES)
 def test_amin_(shape, dims, dtype, value_range):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and (dtype == torch.uint8 or (len(shape) >= 2 and None in dims))
+    ):
+        pytest.skip(
+            "aten::amin device reference aborts on uint8 input and on "
+            "dim=None keepdim=True for ndim>=2"
+        )
     for dim in dims:
         for keepdim in KEEPDIM_VALUES:
             inp = _make_input(shape, dtype, value_range)
@@ -153,6 +171,10 @@ def test_amin_(shape, dims, dtype, value_range):
 @pytest.mark.parametrize("shape, _dims", DIM_CASES)
 def test_amin_fp8_full_reduction(shape, _dims, dtype, value_range):
     """fp8 inputs exercise only the dim=None (full reduction) kernel."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU and len(shape) >= 2:
+        pytest.skip(
+            "aten::amin device reference aborts on dim=None keepdim=True for ndim>=2"
+        )
     inp = _make_input(shape, dtype, value_range)
     ref_inp = utils.to_reference(inp, upcast=True)
 
@@ -168,6 +190,10 @@ def test_amin_fp8_full_reduction(shape, _dims, dtype, value_range):
 @pytest.mark.parametrize("dtype", FP8_DTYPES)
 @pytest.mark.parametrize("shape, _dims", DIM_CASES)
 def test_amin__fp8_full_reduction(shape, _dims, dtype, value_range):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU and len(shape) >= 2:
+        pytest.skip(
+            "aten::amin device reference aborts on dim=None keepdim=True for ndim>=2"
+        )
     inp = _make_input(shape, dtype, value_range)
     ref_inp = utils.to_reference(inp.clone(), upcast=True)
 

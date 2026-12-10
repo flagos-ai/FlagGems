@@ -27,6 +27,15 @@ logger = logging.getLogger(__name__)
 _BLOCK = 1024
 _NUM_WARPS = 4
 
+
+def _pick_block(n: int) -> int:
+    if n <= 256:
+        return 256
+    if n <= 1024:
+        return 1024
+    return 4096
+
+
 _L_CSC = torch.sparse_csc
 _L_BSC = torch.sparse_bsc
 
@@ -137,7 +146,7 @@ def _cached_meta(src: torch.Tensor, shape, strides) -> torch.Tensor:
     return meta
 
 
-def _build_launch(kernel, grid_x, args, block, device):
+def _build_launch(kernel, grid_x, args, block, num_warps, device):
     """Compile ``kernel`` once and cache the pieces the launcher needs.
 
     ``needs_device_guard`` records whether the input lived on a device that was
@@ -148,7 +157,7 @@ def _build_launch(kernel, grid_x, args, block, device):
     """
     ambient_device = torch.cuda.current_device()
     with torch_device_fn.device(device):
-        compiled = kernel[(grid_x,)](*args, BLOCK=block, num_warps=_NUM_WARPS)
+        compiled = kernel[(grid_x,)](*args, BLOCK=block, num_warps=num_warps)
     needs_device_guard = ambient_device != device.index
     return (
         compiled.run,
@@ -158,7 +167,9 @@ def _build_launch(kernel, grid_x, args, block, device):
     )
 
 
-def _launch(kernel, grid_x: int, src, dst, scalars: tuple, block: int, device) -> None:
+def _launch(
+    kernel, grid_x: int, src, dst, scalars: tuple, block: int, num_warps: int, device
+) -> None:
     """Launch ``kernel`` through its cached ``CompiledKernel`` handle.
 
     The cache key carries every fact Triton specialises a kernel on — the
@@ -179,6 +190,7 @@ def _launch(kernel, grid_x: int, src, dst, scalars: tuple, block: int, device) -
         kernel,
         grid_x,
         block,
+        num_warps,
         device_index,
         src.dtype,
         src_ptr & 15,
@@ -188,7 +200,9 @@ def _launch(kernel, grid_x: int, src, dst, scalars: tuple, block: int, device) -
     )
     entry = _LAUNCH_CACHE.get(key)
     if entry is None:
-        entry = _build_launch(kernel, grid_x, (src, dst) + scalars, block, device)
+        entry = _build_launch(
+            kernel, grid_x, (src, dst) + scalars, block, num_warps, device
+        )
         if len(_LAUNCH_CACHE) >= _LAUNCH_CACHE_MAX:
             _LAUNCH_CACHE.clear()
         _LAUNCH_CACHE[key] = entry
@@ -291,10 +305,12 @@ def _launch_ccol_copy(src: torch.Tensor, dst: torch.Tensor) -> None:
     n = src.numel()
     if n == 0:
         return
-    grid_x = (n + _BLOCK - 1) // _BLOCK
+    block = _pick_block(n)
+    num_warps = 2
+    grid_x = (n + block - 1) // block
     device = src.device
     if src.is_contiguous():
-        _launch(_ccol_copy_kernel, grid_x, src, dst, (n,), _BLOCK, device)
+        _launch(_ccol_copy_kernel, grid_x, src, dst, (n,), block, num_warps, device)
     elif src.dim() == 1:
         _launch(
             _ccol_copy_strided_kernel,
@@ -302,7 +318,8 @@ def _launch_ccol_copy(src: torch.Tensor, dst: torch.Tensor) -> None:
             src,
             dst,
             (n, src.stride(0)),
-            _BLOCK,
+            block,
+            num_warps,
             device,
         )
     else:
@@ -320,8 +337,8 @@ def _launch_ccol_copy(src: torch.Tensor, dst: torch.Tensor) -> None:
                 n,
                 meta,
                 ndim=len(shape),
-                BLOCK=_BLOCK,
-                num_warps=_NUM_WARPS,
+                BLOCK=block,
+                num_warps=num_warps,
             )
 
 
