@@ -14,6 +14,7 @@
 
 import importlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -112,20 +113,27 @@ def models(monkeypatch):
     "module, distribution",
     [("xgboost", "xgboost"), ("sklearn", "scikit-learn")],
 )
-def test_missing_predictor_dependency_is_shared_across_models(
-    models, monkeypatch, module, distribution
+@pytest.mark.parametrize("error_type", [ModuleNotFoundError, OSError, ValueError])
+def test_predictor_dependency_failure_is_shared_across_models(
+    models, monkeypatch, module, distribution, error_type
 ):
+    dependencies = pytest.importorskip("triton.flagtune._dependencies")
     errors = importlib.import_module("triton.flagtune.runtime.errors")
     monkeypatch.setattr(cm, "available", _REAL_AVAILABILITY)
     monkeypatch.setattr(cm, "_FLAGTUNE_AVAILABILITY", None)
     imports = []
+    import_error = (
+        ModuleNotFoundError(module, name=module)
+        if error_type is ModuleNotFoundError
+        else error_type(f"{distribution} failed to initialize")
+    )
 
     def import_dependency(name):
         imports.append(name)
         if name == module:
-            raise ModuleNotFoundError(name, name=name)
+            raise import_error
 
-    monkeypatch.setattr(cm, "import_module", import_dependency)
+    monkeypatch.setattr(dependencies, "import_module", import_dependency)
     mm = models.tuner()
     mul = models.tuner()
     mul._flagtune_op_name = "mul"
@@ -143,11 +151,59 @@ def test_missing_predictor_dependency_is_shared_across_models(
     assert not cm._COST_MODEL_DISABLED_OPS
 
     monkeypatch.setenv("USE_FLAGTUNE_COST_MODEL", "1")
-    with pytest.raises(errors.ModelValidationError, match=f"requires {distribution}"):
+    with pytest.raises(errors.ModelValidationError, match=distribution) as error:
         models.run(mm)
+    assert isinstance(error.value.__cause__, dependencies.FlagTuneDependencyError)
+    assert error.value.__cause__.__cause__ is import_error
     assert imports.count(module) == 1
     assert models.attempts == []
     assert models.fallbacks == ["mm", "mul"]
+
+
+def test_predictor_preflight_initializes_once_under_concurrency(monkeypatch, caplog):
+    dependencies = pytest.importorskip("triton.flagtune._dependencies")
+    checked = threading.Event()
+    waiting = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    entries = []
+    checks = []
+
+    class ObservedLock:
+        def __enter__(self):
+            entries.append(True)
+            if len(entries) == 2:
+                waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *_args):
+            lock.release()
+
+    def check_dependencies(_feature):
+        checks.append(True)
+        checked.set()
+        assert release.wait(timeout=10)
+        raise dependencies.FlagTuneDependencyError("missing XGBoost")
+
+    monkeypatch.setattr(cm, "_FLAGTUNE_AVAILABILITY", None)
+    monkeypatch.setattr(cm, "_FLAGTUNE_AVAILABILITY_LOCK", ObservedLock())
+    monkeypatch.setattr(dependencies, "require_xgboost", check_dependencies)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cm.available)
+        try:
+            assert checked.wait(timeout=10)
+            second = pool.submit(cm.available)
+            assert waiting.wait(timeout=10)
+        finally:
+            release.set()
+        first_result = first.result(timeout=10)
+        assert second.result(timeout=10) is first_result
+
+    assert first_result[0] is False
+    assert cm.available() is first_result
+    assert len(entries) == 2
+    assert len(checks) == 1
+    assert [record.message for record in caplog.records].count("missing XGBoost") == 1
 
 
 def test_unbound_failure_lookup_does_not_resolve_tensor_dtypes(models, monkeypatch):
