@@ -11,8 +11,11 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_max
+from flag_gems.utils.reduction_fast import fast_reduce_dim
 
 logger = logging.getLogger(__name__)
+
+DenseReductionResult = namedtuple("min", ["values", "indices"])
 
 
 @libentry()
@@ -114,6 +117,10 @@ def min(inp):
 
 
 def min_dim(inp, dim=None, keepdim=False):
+    if isinstance(dim, int):
+        result = fast_reduce_dim(inp, dim, keepdim, "min")
+        if result is not None:
+            return DenseReductionResult(*result)
     logger.debug("GEMS MIN DIM")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = list(inp.shape)

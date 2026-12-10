@@ -10,6 +10,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.limits import get_dtype_min
+from flag_gems.utils.reduction_fast import fast_reduce_dim
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,11 @@ def amax_kernel(
 
 
 def amax(inp, dim=None, keepdim=False):
+    dims = [dim] if isinstance(dim, int) else dim
+    if dims is not None and len(dims) == 1:
+        result = fast_reduce_dim(inp, dims[0], keepdim, "amax")
+        if result is not None:
+            return result
     logger.debug("GEMS AMAX")
     if dim is None or len(dim) == 0:
         M = inp.numel()

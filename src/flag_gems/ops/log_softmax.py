@@ -14,6 +14,18 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.jit
+def log_softmax_row_kernel(inp, out, N: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    x = tl.load(inp + row * N + cols, cols < N, other=-float("inf")).to(tl.float32)
+    maximum = tl.max(x, axis=0)
+    normalized = x - maximum
+    log_sum = tl.log(tl.sum(tl.exp(normalized), axis=0))
+    tl.store(out + row * N + cols, normalized - log_sum, cols < N)
+
+
+@libentry()
+@triton.jit
 def log_softmax_kernel(
     output_ptr,
     input_ptr,
@@ -111,6 +123,16 @@ def log_softmax(self, dim, half_to_float=False):
         dtype = self.dtype
     out = torch.empty_like(inp, dtype=dtype)
     K = inp.numel() // M // N
+    if K == 1 and N <= 8192:
+        with torch_device_fn.device(inp.device):
+            log_softmax_row_kernel[(M,)](
+                inp,
+                out,
+                N,
+                triton.next_power_of_2(N),
+                num_warps=4 if N <= 2048 else 8,
+            )
+        return out
 
     grid = lambda meta: (
         triton.cdiv(M, meta["BLOCK_M"]),
@@ -123,6 +145,8 @@ def log_softmax(self, dim, half_to_float=False):
             M,
             N,
             K,
+            BLOCK_M=1 if K == 1 else 8,
+            BLOCK_N=2048 if K == 1 else 256,
             num_warps=8,
         )
     return out
