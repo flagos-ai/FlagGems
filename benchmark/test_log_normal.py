@@ -8,6 +8,8 @@ import flag_gems
 
 from . import base, consts
 
+vendor_name = flag_gems.vendor_name
+
 
 class _RngInclusiveBenchmark(base.GenericBenchmark):
     """KERNEL timing that also counts non-kernel device tasks (Ascend DSA RNG)."""
@@ -47,9 +49,10 @@ def npu_log_normal(x, mean=1.0, std=2.0):
 )
 @pytest.mark.log_normal
 def test_log_normal():
-    torch_op = (
-        npu_log_normal if flag_gems.device == "npu" else torch.ops.aten.log_normal
-    )
+    if vendor_name == "ascend":
+        torch_op = None
+    else:
+        torch_op = torch.ops.aten.log_normal
     bench = _RngInclusiveBenchmark(
         op_name="log_normal",
         torch_op=torch_op,
