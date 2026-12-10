@@ -248,6 +248,11 @@ class GeneralOpRegistrar:
                 )
             except Exception:
                 pass
+
+        if self.device.vendor in (
+            common.vendors.ASCEND,
+            common.vendors.CAMBRICON,
+        ):
             try:
                 self.lib.impl(key, device_fn, device_key, allow_override=True)
             except TypeError:

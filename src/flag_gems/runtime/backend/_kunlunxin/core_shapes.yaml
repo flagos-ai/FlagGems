@@ -83,6 +83,58 @@ cdist_backward:
 vdot:
   <<: *single_dim_shapes
 
+# ctc_loss family consumes 4-element shapes (T, N, C, S). Without these
+# op-level keys the MRO fallback in benchmark/base.py resolves `Benchmark`
+# (2-/3-element shapes) and the 4-name destructuring in the input_fn fails
+# with "not enough values to unpack". Mirrors benchmark/core_shapes.yaml.
+ctc_loss:
+  shapes:
+    - [64, 4, 32, 16]
+    - [256, 16, 64, 48]
+    - [512, 32, 64, 48]
+    - [1024, 32, 128, 96]
+  shape_desc: "T, N, C, S"
+
+_ctc_loss:
+  shapes:
+    - [64, 4, 32, 16]
+    - [256, 16, 64, 48]
+    - [512, 32, 64, 48]
+    - [1024, 32, 128, 96]
+  shape_desc: "T, N, C, S"
+
+_ctc_loss_out:
+  shapes:
+    - [64, 4, 32, 16]
+    - [256, 16, 64, 48]
+    - [512, 32, 64, 48]
+    - [1024, 32, 128, 96]
+  shape_desc: "T, N, C, S"
+
+ctc_loss_backward:
+  shapes:
+    - [64, 4, 32, 16]
+    - [256, 16, 64, 48]
+    - [512, 32, 64, 48]
+    - [1024, 32, 128, 96]
+  shape_desc: "T, N, C, S"
+
+_ctc_loss_backward:
+  shapes:
+    - [64, 4, 32, 16]
+    - [256, 16, 64, 48]
+    - [512, 32, 64, 48]
+    - [1024, 32, 128, 96]
+  shape_desc: "T, N, C, S"
+
+_ctc_loss_backward_out:
+  shapes:
+    - [64, 4, 32, 16]
+    - [256, 16, 64, 48]
+    - [512, 32, 64, 48]
+    - [1024, 32, 128, 96]
+  shape_desc: "T, N, C, S"
+
 randperm:
   <<: *single_dim_shapes
 
@@ -262,6 +314,17 @@ UnaryPointwiseBenchmark:
     # - [1024, 1024, 1024]
   shape_desc: "(B), M, N"
 
+# Dedicated NLL cases from the generic core_shapes.yaml.  Without this entry
+# the KLX replacement config falls back to the generic `Benchmark` shapes,
+# whose 3-D cases are invalid for aten nll_loss_forward (1-D/2-D only).
+nll_loss_forward_backward:
+  shapes:
+    - [2, 7]
+    - [64, 128]
+    - [512, 1024]
+    - [2048, 1024]
+  shape_desc: "Frozen backward30 nll input shape"
+
 # the default shapes info
 Benchmark:
   shapes:
@@ -344,6 +407,15 @@ IndexPutAccTrueBenchmark:
     - [[1024, 1024], [[64], [64]], [64], False]
     - [[512, 512, 512], [[128], [128], [128]], [128], False]
     - [[512, 512, 512], [[2, 128], [2, 128], [2, 128]], [2, 128], False]
+
+index_select_backward:
+  shapes:
+    - [16, 64]
+    - [32, 128]
+    - [64, 256]
+    - [16, 16, 64]
+    - [32, 32, 128]
+  shape_desc: "N, M"
 
 index:
   shapes:
@@ -463,3 +535,13 @@ conv_transpose1d:
     - [16, 24, 512, 96, 7, 1, 3, 1]
     - [8, 16, 1024, 32, 3, 2, 1, 2]
     - [4, 8, 2048, 16, 5, 1, 2, 1]
+
+# conv_depthwise2d benchmark shapes; order matches
+# benchmark/test_conv_depthwise2d.py _input_fn unpack.
+conv_depthwise2d:
+  shapes:
+    - [32, 4, 8, 8, 2, 2, 1, 0, 1]
+    - [32, 64, 56, 56, 3, 3, 1, 1, 1]
+    - [1, 64, 224, 224, 3, 3, 1, 1, 1]
+    - [1, 128, 112, 112, 5, 5, 2, 2, 1]
+  shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"

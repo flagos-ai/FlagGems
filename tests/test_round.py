@@ -38,8 +38,7 @@ def test_round(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.round(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.round(inp)
+    res_out = flag_gems.round(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -52,8 +51,7 @@ def test_round_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.round_(ref_inp)
-    with flag_gems.use_gems():
-        res_out = inp.round_()
+    res_out = flag_gems.round_(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -68,8 +66,7 @@ def test_round_out(shape, dtype):
     ref_out = torch.empty_like(ref_inp)
 
     torch.round(ref_inp, out=ref_out)
-    with flag_gems.use_gems():
-        torch.round(inp, out=out)
+    flag_gems.round_out(inp, out=out)
 
     utils.gems_assert_equal(out, ref_out)
 
@@ -81,16 +78,36 @@ def test_round_out(shape, dtype):
 def test_round_decimals(shape, dtype, decimals):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device) * 100
 
-    # When demical≠0 and input is float16/bfloat16,
-    # compute result is difference between CUDA and CPU in Pytorch itself because of precision error
-    # so compare the result between FlagGems version and Pytorch CUDA version
+    # Compare against the device's native round. Allow one decimal step or
+    # one result ULP for differences in intermediate precision across backends.
     ref_out = torch.round(inp, decimals=decimals)
     ref_out = ref_out.to("cpu")
 
-    with flag_gems.use_gems():
-        res_out = torch.round(inp, decimals=decimals)
-        res_out = res_out.to("cpu")
+    if decimals != 0:
+        ulp = float(torch.finfo(dtype).eps * inp.abs().max().float().clamp(min=1.0))
+        atol = max(10.0 ** (-decimals), ulp)
+    else:
+        atol = 0
 
+    res_out = flag_gems.round(inp, decimals=decimals).to("cpu")
+
+    if atol:
+        utils.gems_assert_close(
+            res_out.float(), ref_out.float(), torch.float32, atol=atol
+        )
+    else:
+        utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.round
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="ATen CUDA semantics")
+def test_round_decimals_half_scaled_tie():
+    # In FP16, scaling 94.0625 by 10 rounds 940.625 to the even-rounding tie 940.5.
+    inp = torch.tensor(
+        [94.0625, -94.0625], dtype=torch.float16, device=flag_gems.device
+    )
+    ref_out = utils.to_reference(torch.round(inp, decimals=1))
+    res_out = flag_gems.round(inp, decimals=1)
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -107,7 +124,83 @@ def test_round_half_to_even(shape, dtype):
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.round(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.round(inp)
+    res_out = flag_gems.round(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.round_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("decimals", [0, 2])
+def test_round_backward(shape, dtype, decimals):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    ref_out = torch.round(ref_inp, decimals=decimals)
+    res_out = flag_gems.round(res_inp, decimals=decimals)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
+    direct_grad = flag_gems.round_backward(grad)
+
+    utils.gems_assert_equal(res_grad, ref_grad)
+    utils.gems_assert_equal(direct_grad, ref_grad)
+
+
+@pytest.mark.round_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_round_backward_registered_dispatch(dtype):
+    inp = torch.randn((7, 11), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    grad = torch.randn((7, 11), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.round(ref_inp), ref_inp, utils.to_reference(grad)
+    )
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["round"])
+        out = torch.round(inp)
+        assert "RoundAutogradFunction" in type(out.grad_fn).__name__
+        (res_grad,) = torch.autograd.grad(out, inp, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.round_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_round_backward_noncontiguous(dtype):
+    grad = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
+    result = flag_gems.round_backward(grad)
+    expected = torch.zeros_like(utils.to_reference(grad))
+    utils.gems_assert_equal(result, expected)
+
+
+@pytest.mark.round_backward
+def test_round_backward_single_kernel():
+    from torch.profiler import ProfilerActivity, profile
+
+    inp = torch.randn(
+        (64, 96), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    )
+    grad = torch.randn((64, 96), dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.round(inp)
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        torch.autograd.grad(out, inp, grad)
+        flag_gems.runtime.torch_device_fn.synchronize()
+
+    launches = [
+        (event.key, event.count)
+        for event in prof.key_averages()
+        if event.device_time_total > 0
+    ]
+    kernels = [item for item in launches if "round_backward" in item[0].lower()]
+    assert len(kernels) == 1 and kernels[0][1] == 1, launches
+    assert sum(count for _, count in launches) == 1, launches
