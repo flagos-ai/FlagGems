@@ -84,6 +84,17 @@ EIG_UPLO_U_COMPLEX_SHAPES = [(3, 3), (5, 5)]
 # uses a looser atol than the reconstruction check.
 EIG_EVAL_ATOL = {torch.float32: 5e-4, torch.complex64: 5e-4}
 
+# kunlunxin has no fp64 datapath: ``torch.randn(..., dtype=torch.float64)`` on
+# the device silently returns float32 and ``support_fp64`` is False.  The
+# backward parametrizations below therefore cannot satisfy their output-dtype
+# and 1e-10/1e-12 assertions there.  The skip is restricted to this backend so
+# every other platform keeps the master behaviour; the float32 cases still
+# exercise the same arithmetic.
+_SKIP_FP64_KLX = pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="kunlunxin has no fp64 datapath (float64 device tensors are float32)",
+)
+
 
 @contextmanager
 def ieee_float32_matmul():
@@ -801,6 +812,17 @@ def _loss_data(shape, dtype, device, seed):
 
 def _make_eigh_input(shape, dtype, seed=0, asymmetric=False):
     torch.manual_seed(seed)
+    if dtype.is_complex and flag_gems.vendor_name == "kunlunxin":
+        # This backend has complex tensors but no complex64 arithmetic in its
+        # eager wrapper: the symmetrising add/divide below aborts with
+        # "scalar type of (self, ret): (kcomplex64, kfloat32) combined is
+        # unsupported". Build the same values on the host and move the finished
+        # (still complex64) tensor across, preserving value, dtype and shape.
+        a = torch.randn(shape, dtype=dtype)
+        a = (a + a.transpose(-2, -1)) / 2
+        if asymmetric:
+            a = a + torch.triu(0.1 * torch.randn_like(a), diagonal=1)
+        return a.to(flag_gems.device)
     a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     a = (a + a.transpose(-2, -1)) / 2
     if asymmetric:
@@ -832,7 +854,9 @@ END_TO_END_RTOL = {torch.float32: 5e-3, torch.float64: 2e-2}
 @pytest.mark.parametrize(
     "shape", [(2, 2), (3, 3), (8, 8), (17, 17), (32, 32), (48, 48)]
 )
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_gradients(shape, dtype):
     """Invariant-loss gradients match native autograd in float32 and float64."""
     _skip_if_cpu_reference(
@@ -870,7 +894,9 @@ def test_linalg_eigh_backward_gradients(shape, dtype):
 
 @pytest.mark.linalg_eigh_backward
 @pytest.mark.parametrize("shape", [(8, 8), (32, 32), (48, 48)])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
     """The kernel reproduces the ATen closed form at working-dtype precision.
 
@@ -901,7 +927,9 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_tiled_path_matches_fused(dtype):
     """The large-n padded path agrees with the fused single-program path."""
 
@@ -939,7 +967,9 @@ def test_linalg_eigh_backward_tiled_path_matches_fused(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_closed_form(dtype):
     """The Triton backward reproduces the ATen closed form of the same eigenpairs.
 
@@ -969,7 +999,9 @@ def test_linalg_eigh_backward_closed_form(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_eigenvalue_only(dtype):
     """A pure eigenvalue loss reproduces native autograd exactly."""
     _skip_if_cpu_reference(
@@ -999,7 +1031,9 @@ def test_linalg_eigh_backward_eigenvalue_only(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_batched(dtype):
     """Batched inputs get an independent per-matrix gradient."""
     _skip_if_cpu_reference(
@@ -1026,7 +1060,9 @@ def test_linalg_eigh_backward_batched(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 @pytest.mark.parametrize("uplo", ["L", "U"])
 def test_linalg_eigh_backward_uplo(dtype, uplo):
     """UPLO chooses the forward triangle and leaves the backward Hermitian."""
@@ -1070,7 +1106,9 @@ def test_linalg_eigh_backward_uplo(dtype, uplo):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_uses_autograd_function(dtype):
     """The Gems forward must build the custom node and route to the kernel."""
     inp = _make_eigh_input((8, 8), dtype).requires_grad_()
@@ -1100,7 +1138,9 @@ def test_linalg_eigh_backward_uses_autograd_function(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_requires_grad_mode(dtype):
     """No autograd node without grad mode or without requires_grad."""
     inp = _make_eigh_input((6, 6), dtype)
@@ -1149,7 +1189,9 @@ def test_linalg_eigh_backward_compute_v_false():
 
 @pytest.mark.linalg_eigh_backward
 @pytest.mark.parametrize("shape", [(0, 0), (1, 1)])
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_trivial(shape, dtype):
     """Empty and single-element inputs follow the forward's own contract."""
     inp = _make_eigh_input(shape, dtype).requires_grad_()
@@ -1166,7 +1208,9 @@ def test_linalg_eigh_backward_trivial(shape, dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_non_contiguous_grad(dtype):
     """A transposed (non-contiguous) upstream gradient is accepted."""
     n = 7
@@ -1186,7 +1230,9 @@ def test_linalg_eigh_backward_non_contiguous_grad(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_expanded_grad(dtype):
     """An expanded upstream eigenvalue gradient contributes once per element."""
     if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
@@ -1210,7 +1256,9 @@ def test_linalg_eigh_backward_expanded_grad(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64_KLX)]
+)
 def test_linalg_eigh_backward_repeated_eigenvalues_non_finite(dtype):
     """Repeated eigenvalues make 1/(w[j]-w[i]) unbounded, as in native ATen."""
     eye = torch.eye(4, dtype=dtype, device=flag_gems.device).requires_grad_()
