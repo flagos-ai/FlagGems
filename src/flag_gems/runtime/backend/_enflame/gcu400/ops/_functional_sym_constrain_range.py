@@ -41,7 +41,7 @@ _INT32_SAFE_LIMIT = (1 << 31) - (1 << 20)
 _TINY_N = 8192
 _SMALL_N = 1 << 20
 _LARGE_N = 1 << 26
-_LARGE_TILE_BYTES = 512 * 1024
+_LARGE_TILE_BYTES = 256 * 1024
 _MEDIUM_TILE_BYTES = 256 * 1024
 _SMALL_TILE_BYTES = 32 * 1024
 _MEDIUM_WIDE_TILE_BYTES = 64 * 1024
@@ -78,11 +78,11 @@ def _choose_launch(n_total, itemsize):
     if n_total <= _SMALL_N:
         return itemsize, _SMALL_TILE_BYTES, 4
     if n_total >= _LARGE_N:
-        return itemsize, _LARGE_TILE_BYTES, 4
+        return (4 if itemsize == 2 else itemsize), _LARGE_TILE_BYTES, 4
     if itemsize == 4:
         # Medium fp32 band: 8-byte lanes keep the DMA queue full.
         return 8, _MEDIUM_WIDE_TILE_BYTES, 4
-    return itemsize, _MEDIUM_TILE_BYTES, 2
+    return itemsize, _MEDIUM_TILE_BYTES, 4
 
 
 def _widen(t, view_bytes):
