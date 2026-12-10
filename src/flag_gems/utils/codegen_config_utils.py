@@ -20,6 +20,7 @@ import triton
 from flag_gems.runtime import device
 from flag_gems.runtime.backend import _state
 from flag_gems.runtime.common import vendors
+from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
 
 def default_heuristics_for_num_warps(tile_size):
@@ -93,6 +94,11 @@ class CodeGenConfig:
 
     def __post_init__(self):
         if self.prefer_1d_tile:
+            self.prefer_block_pointer = False
+        # Triton >= 3.9 removed block pointers in favor of the tensor descriptor API:
+        # tl.make_block_ptr only raises NotImplementedError, so fall back to the
+        # masked-pointer codegen.
+        if self.prefer_block_pointer and _triton_version_at_least(3, 9):
             self.prefer_block_pointer = False
 
 
