@@ -35,6 +35,12 @@ _BLOCK_SIZE = 4096
 # GCU400 hardware limit for a single launch dimension.
 _GRID_X_LIMIT = 65535
 
+# The trailing-dim step-2 gather wins only for tiny copies (launch bound) or
+# wide rows (DMA bound); the middle stays on the native memcpy.
+_FAST_GRID = 48
+_FAST_TINY_NUMEL = 2048
+_FAST_BIG_DIM = 32768
+
 # C++ ``TypeMeta`` spellings, as printed by ATen's out= dtype check
 # ("Expected out tensor to have dtype double, but got c10::Half instead").
 _CPP_DTYPE_NAMES = {
@@ -167,6 +173,30 @@ def slice_copy_kernel_step1(
 
     val = tl.load(inp_ptr + input_offset, mask=mask)
     tl.store(out_ptr + offsets, val, mask=mask)
+
+
+# Grid-stride row-local gather for the trailing-dim step-2 slice; a fixed launch
+# avoids the per-program scheduling tax of a flat launch on GCU.
+@libentry()
+@triton.jit
+def slice_copy_kernel_last2(
+    inp_ptr,
+    out_ptr,
+    start,
+    dim_size,
+    slice_len,
+    n_chunks,
+    chunks_per_row,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    for chunk in range(pid, n_chunks, nprog):
+        row = chunk // chunks_per_row
+        k0 = (chunk - row * chunks_per_row) * BLOCK
+        s = k0 + tl.arange(0, BLOCK)
+        val = tl.load(inp_ptr + row * dim_size + start + 2 * s)
+        tl.store(out_ptr + row * slice_len + s, val)
 
 
 def _dtype_name(dtype: torch.dtype) -> str:
@@ -341,6 +371,53 @@ def _launch_slice_copy(inp, out, dim, start, slice_len, step):
             )
 
 
+def _try_last2_fast(inp, dim, start, slice_len, step, out, needs_staging):
+    """Try the trailing-dim ``step == 2`` Triton gather; return ``None`` to fall back."""
+    if step != 2 or dim != inp.ndim - 1:
+        return None
+    if inp.device.type == "cpu":
+        return None
+    if inp.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    # Lazy conj/neg views need the native resolving copy_, not the raw bytes.
+    if inp.is_conj() or inp.is_neg():
+        return None
+    numel = out.numel()
+    if numel == 0 or max(numel, inp.numel()) > _INT32_MAX:
+        return None
+    if not (numel <= _FAST_TINY_NUMEL or inp.size(dim) >= _FAST_BIG_DIM):
+        return None
+    # BLOCK divides slice_len so a chunk never crosses a row (no tail mask).
+    block = slice_len & (-slice_len)
+    block = min(block, _BLOCK_SIZE)
+    if block < 1 or (block < 64 and numel > _FAST_TINY_NUMEL):
+        return None
+    src = inp.contiguous()
+    dim_size = src.size(dim)
+    rows = src.numel() // dim_size
+    chunks_per_row = slice_len // block
+    n_chunks = rows * chunks_per_row
+    dst = (
+        torch.empty(out.shape, dtype=out.dtype, device=out.device)
+        if needs_staging
+        else out
+    )
+    grid = (min(_FAST_GRID, n_chunks),)
+    slice_copy_kernel_last2[grid](
+        src,
+        dst,
+        start,
+        dim_size,
+        slice_len,
+        n_chunks,
+        chunks_per_row,
+        BLOCK=block,
+    )
+    if needs_staging:
+        _place_into_view(out, dst)
+    return out
+
+
 def _slice_copy_impl(inp, dim, start, end, step, out):
     ndim = inp.ndim
     # Validation order matches ATen: the shape/step diagnostics fire before the
@@ -405,6 +482,10 @@ def _slice_copy_impl(inp, dim, start, end, step, out):
     # gather measured 20-30x slower on the large-strided benchmark shapes
     # (2026-11-18: (10000, 2**16) dim=0 -> native 7.8ms, Triton >900s timeout),
     # so the kernels only take over where the int32 offsets would corrupt.
+    fast = _try_last2_fast(inp, dim, start, slice_len, step, out, needs_staging)
+    if fast is not None:
+        return fast
+
     if inp.device.type != "cuda" and max(out.numel(), inp.numel()) <= _INT32_MAX:
         view = _slice_view(inp, dim, start, slice_len, step)
         if needs_staging:
