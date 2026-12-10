@@ -443,11 +443,13 @@ def test_sparse_coo_tensor_with_dims_and_tensors_backward_matches_aten(dtype):
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
+    flag_gems.vendor_name in ("enflame", "kunlunxin"),
     reason=(
-        "torch.profiler reports GCU kernel launches as topsModuleLaunchKernelEx "
-        "without the Triton kernel name, so the fused-gather attribution "
-        "assertion cannot be satisfied on enflame"
+        "torch.profiler does not expose the Triton kernel name on this "
+        "backend: enflame reports GCU kernel launches as "
+        "topsModuleLaunchKernelEx, and kunlunxin records no device-side "
+        "events at all, so the fused-gather attribution assertion cannot be "
+        "satisfied"
     ),
 )
 def test_sparse_coo_tensor_with_dims_and_tensors_backward_kernel_attribution():

@@ -278,7 +278,7 @@ def _gather_dense(  # noqa: PLR0913 - one scalar per padded axis slot
     grad_ptr,
     indices_ptr,
     out_ptr,
-    n_rows,
+    total,
     block,
     si0,
     s0,
@@ -290,14 +290,23 @@ def _gather_dense(  # noqa: PLR0913 - one scalar per padded axis slot
     s6,
     s7,
     P: tl.constexpr,
-    BLOCK_NNZ: tl.constexpr,
-    BLOCK_D: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    """General tile for payloads that still carry dense trailing dimensions."""
-    offs = tl.program_id(0) * BLOCK_NNZ + tl.arange(0, BLOCK_NNZ)
-    mask = offs < n_rows
+    """Flat gather for payloads that still carry dense trailing dimensions.
 
-    base = tl.zeros([BLOCK_NNZ], dtype=tl.int64)
+    The payload is walked as one contiguous run of ``rows * block`` elements:
+    ``entry = idx // block`` selects the stored coordinate row and
+    ``d = idx % block`` is the offset inside that row's dense block.  A 2-D
+    ``(rows, block)`` tile used to be emitted here, but XPU's TritonXPULegalize
+    pass rejects the index multiply it generates, so the flat form is used
+    instead; it also keeps both the load and the store contiguous.
+    """
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < total
+    entry = idx // block
+    d = idx % block
+
+    base = tl.zeros([BLOCK], dtype=tl.int64)
     for k in tl.static_range(P):
         if k == 0:
             stride = s0
@@ -315,24 +324,18 @@ def _gather_dense(  # noqa: PLR0913 - one scalar per padded axis slot
             stride = s6
         else:
             stride = s7
-        coord = tl.load(indices_ptr + k * si0 + offs, mask=mask, other=0).to(tl.int64)
+        coord = tl.load(indices_ptr + k * si0 + entry, mask=mask, other=0).to(
+            tl.int64
+        )
         base += coord * stride
 
-    row = offs * block
-    for offset in range(0, block, BLOCK_D):
-        offs_d = offset + tl.arange(0, BLOCK_D)
-        # Flat-block shortcut: valid because grad's trailing dense dims are
-        # contiguous, guarded by the host-side is_contiguous() check.
-        mask2 = mask[:, None] & (offs_d < block)[None, :]
-        tl.store(
-            out_ptr + row[:, None] + offs_d[None, :],
-            tl.load(
-                grad_ptr + base[:, None] + offs_d[None, :],
-                mask=mask2,
-                other=0,
-            ),
-            mask=mask2,
-        )
+    # ``base`` already points at the first element of the dense block, whose
+    # trailing dims are contiguous (guarded by the host-side check).
+    tl.store(
+        out_ptr + idx,
+        tl.load(grad_ptr + base + d, mask=mask, other=0),
+        mask=mask,
+    )
 
 
 def _dense_grad(grad_output):
@@ -343,7 +346,26 @@ def _dense_grad(grad_output):
     ATen's ``sparse_mask`` composition does.
     """
     if grad_output.layout == torch.sparse_coo:
-        return grad_output.to_dense()
+        if runtime.device.vendor_name != "kunlunxin":
+            return grad_output.to_dense()
+        # Kunlunxin has no native sparse-to-dense kernel: ``to_dense`` (and
+        # ``coalesce().to_dense()``) raise "invalid device function".  Scatter
+        # the payload into a zero buffer instead; ``coalesce`` sums duplicate
+        # coordinates exactly like ``to_dense``, leaving one unique scatter.
+        coalesced = grad_output.coalesce()
+        dense = torch.zeros(
+            tuple(grad_output.shape),
+            dtype=grad_output.dtype,
+            device=grad_output.device,
+        )
+        nnz = coalesced._nnz()
+        if nnz:
+            payload_indices = coalesced.indices()
+            dense.index_put_(
+                tuple(payload_indices[k] for k in range(payload_indices.shape[0])),
+                coalesced.values(),
+            )
+        return dense
     return grad_output
 
 
@@ -441,17 +463,17 @@ def sparse_coo_tensor_with_dims_and_tensors_backward(
             num_warps=_WARPS,
         )
     else:
-        _gather_dense[(triton.cdiv(nnz, _BLOCK),)](
+        total = nnz * block
+        _gather_dense[(triton.cdiv(total, _BLOCK),)](
             grad,
             indices,
             grad_input,
-            nnz,
+            total,
             block,
             si0,
             *strides,
             P=p,
-            BLOCK_NNZ=_BLOCK,
-            BLOCK_D=128,
+            BLOCK=_BLOCK,
             num_warps=_WARPS,
         )
     return grad_input
