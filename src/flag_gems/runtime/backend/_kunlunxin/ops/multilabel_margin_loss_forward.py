@@ -16,11 +16,11 @@
 import logging
 import sys as _sys
 
-import flag_gems
 import torch
 import triton
 import triton.language as tl
 
+import flag_gems
 from flag_gems.ops.multilabel_margin_loss_forward import (
     _FUSED_CLASS_LIMIT,
     _VALIDATION_BLOCK,
