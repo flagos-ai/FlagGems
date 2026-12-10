@@ -34,3 +34,46 @@ def test_negative_(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
     utils.gems_assert_equal(inp, ref_inp)
     assert res_out is inp
+
+
+@pytest.mark.negative_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_negative__low_precision(shape, dtype):
+    # uint8 negation wraps around modulo 256 (two's complement), matching
+    # the native uint8 semantics.
+    if dtype == torch.uint8:
+        inp = torch.randint(0, 200, shape, dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp.clone())
+    ref_out = ref_inp.negative_()
+
+    res_out = flag_gems.negative_(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp, ref_inp)
+    assert res_out is inp
+
+
+@pytest.mark.negative_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_negative__fp8(shape, dtype):
+    # Native CUDA negative_ is not implemented for fp8; FlagGems keeps the
+    # in-place fp8 path working (negation in float32, stored back to fp8),
+    # so the reference runs through float32 and quantizes to the self dtype.
+    inp = (
+        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        .clamp(-3, 3)
+        .to(dtype)
+    )
+    ref_inp = utils.to_reference(inp.float()).clone()
+    ref_out = torch.negative_(ref_inp).to(dtype)
+
+    res_out = flag_gems.negative_(inp)
+
+    assert res_out.dtype == dtype
+    assert res_out is inp
+    utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)

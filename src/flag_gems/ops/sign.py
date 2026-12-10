@@ -37,16 +37,21 @@ def sign_kernel(
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0)
+    # other=0.0 (not 0): an integer sentinel promotes an fp8 load to int32.
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
     if IS_BOOL:
         result = x
     else:
         # For real dtypes: sign(x) = 1 if x>0, -1 if x<0, 0 if x==0
-        # NaN: x>0 and x<0 both False -> 0-0=0 (matches torch.sign behavior)
-        pos = x > 0
-        neg = x < 0
-        result = pos.to(x.dtype) - neg.to(x.dtype)
+        # NaN: x>0 and x<0 both False -> 0.0 (matches torch.sign behavior)
+        # Compute in float32: Triton's store path rejects int1 -> fp8 casts,
+        # while float32 -> fp8 stores fine. 0.0/1.0/-1.0 round-trip exactly
+        # through every destination dtype.
+        xf = x.to(tl.float32)
+        pos = xf > 0
+        neg = xf < 0
+        result = pos.to(tl.float32) - neg.to(tl.float32)
 
     tl.store(out_ptr + offsets, result, mask=mask)
 

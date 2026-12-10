@@ -38,6 +38,7 @@ def _skip_if_device_ref_int(dtype):
 
 REAL_DTYPES = (
     utils.ALL_FLOAT_DTYPES
+    + utils.FP8_DTYPES
     + [torch.int8, torch.uint8]
     + utils.ALL_INT_DTYPES
     + utils.BOOL_TYPES
@@ -52,6 +53,14 @@ def _make_input(shape, dtype):
         return torch.randint(
             0, 2, shape, dtype=torch.int32, device=flag_gems.device
         ).bool()
+    if dtype in utils.FP8_DTYPES:
+        # Values are drawn in float32 and clamped to the fp8-representable
+        # range so every element keeps its sign through the cast.
+        return (
+            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+            .clamp(-3, 3)
+            .to(dtype)
+        )
     if dtype == torch.uint8:
         return torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
     if dtype in utils.ALL_INT_DTYPES or dtype == torch.int8:
@@ -164,6 +173,20 @@ def _call_sign_checked(operator, inp, *, out=None):
 def _assert_matches_torch(inp, out=None):
     _skip_if_device_ref_int(inp.dtype)
     ref_inp = _to_reference(inp)
+    if inp.dtype in utils.FP8_DTYPES:
+        # Native CUDA sign is not implemented for fp8 (sign_cuda rejects it);
+        # FlagGems computes the sign in float32 and stores back to fp8, so the
+        # reference runs through float32 and quantizes to the fp8 dtype.
+        fp8_inp = inp
+        if out is None:
+            ref_out = torch.sign(ref_inp.float()).to(fp8_inp.dtype)
+            result = _call_sign_checked("sign", fp8_inp)
+        else:
+            ref_out = torch.sign(ref_inp.float()).to(fp8_inp.dtype)
+            result = _call_sign_checked("sign_out", fp8_inp, out=out)
+            assert result is out
+        utils.gems_assert_equal(result.float(), ref_out.float())
+        return
     if out is None:
         ref_out = torch.sign(ref_inp)
         result = _call_sign_checked("sign", inp)
@@ -180,6 +203,15 @@ def _assert_matches_torch(inp, out=None):
 def _assert_inplace_matches_torch(inp):
     _skip_if_device_ref_int(inp.dtype)
     ref_inp = _to_reference(inp.clone())
+    if inp.dtype in utils.FP8_DTYPES:
+        # Native CUDA sign_ is not implemented for fp8; the reference runs
+        # through float32 and quantizes to the self dtype.
+        ref_out = ref_inp.float().sign_().to(inp.dtype)
+        result = _call_sign_checked("sign_", inp)
+        assert result is inp
+        utils.gems_assert_equal(result.float(), ref_out.float())
+        utils.gems_assert_equal(inp.float(), ref_out.float())
+        return
     ref_out = ref_inp.sign_()
     # Call the FlagGems implementation directly rather than through the
     # global dispatch override (forbidden for KernelGen tests).
