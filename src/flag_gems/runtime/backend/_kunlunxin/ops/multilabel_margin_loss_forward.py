@@ -16,6 +16,7 @@
 import logging
 import sys as _sys
 
+import flag_gems
 import torch
 import triton
 import triton.language as tl
@@ -241,10 +242,7 @@ def _mlml_reduce_rows_kernel(
     tl.store(output_ptr, total / divisor)
 
 
-def multilabel_margin_loss_forward(
-    input: torch.Tensor, target: torch.Tensor, reduction=1
-):
-    logger.debug("GEMS_KUNLUNXIN MULTILABEL_MARGIN_LOSS_FORWARD")
+def _mlml_forward_impl(input: torch.Tensor, target: torch.Tensor, reduction=1):
     reduction = _normalize_reduction(reduction)
     n_rows, n_classes = _check_inputs(input, target)
 
@@ -343,6 +341,41 @@ def multilabel_margin_loss_forward(
             )
 
     return loss, is_target
+
+
+# The entry is called directly (``flag_gems.multilabel_margin_loss_forward``),
+# i.e. outside the dispatcher, so the autograd node has to be built here: the
+# kernel call alone returned a loss with no history and
+# ``torch.autograd.grad`` on it raised "does not require grad".  The backward
+# goes through the registered derivative entry, so a vendor override of it is
+# picked up automatically.
+class MultilabelMarginLossForwardFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, target, reduction):
+        normalized_reduction = _normalize_reduction(reduction)
+        loss, is_target = _mlml_forward_impl(input, target, normalized_reduction)
+        ctx.reduction = normalized_reduction
+        ctx.save_for_backward(input, target, is_target)
+        ctx.mark_non_differentiable(is_target)
+        ctx.set_materialize_grads(False)
+        return loss, is_target
+
+    @staticmethod
+    def backward(ctx, grad_loss, grad_is_target):
+        input, target, is_target = ctx.saved_tensors
+        grad_input = flag_gems.multilabel_margin_loss_forward_backward(
+            grad_loss, input, target, ctx.reduction, is_target
+        )
+        return grad_input, None, None
+
+
+def multilabel_margin_loss_forward(
+    input: torch.Tensor, target: torch.Tensor, reduction=1
+):
+    logger.debug("GEMS_KUNLUNXIN MULTILABEL_MARGIN_LOSS_FORWARD")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return MultilabelMarginLossForwardFunction.apply(input, target, reduction)
+    return _mlml_forward_impl(input, target, reduction)
 
 
 _generic_ops_module = _sys.modules.get("flag_gems.ops")

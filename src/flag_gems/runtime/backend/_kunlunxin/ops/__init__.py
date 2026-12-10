@@ -785,6 +785,9 @@ from .mse_loss import mse_loss
 from .mse_loss_backward import mse_loss_backward
 from .mul import mul, mul_
 from .multilabel_margin_loss_forward import multilabel_margin_loss_forward
+from .multilabel_margin_loss_forward_backward import (  # noqa: F401
+    multilabel_margin_loss_forward_backward,
+)
 from .multinomial import multinomial
 from .multiply import multiply
 from .multiply_ import multiply_
@@ -1963,6 +1966,7 @@ __all__ = [
     "mul",
     "mul_",
     "multilabel_margin_loss_forward",
+    "multilabel_margin_loss_forward_backward",
     "multinomial",
     "multiply",
     "multiply_",
