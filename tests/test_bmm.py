@@ -272,20 +272,20 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
     reason="MUSA channel-wise FP8 Graph regression",
 )
 @pytest.mark.parametrize(
-    "batch, M, K",
+    "batch, M, N, K",
     [
-        (1, 16, 4096),
-        (3, 64, 4096),
-        (1, 128, 4096),
-        (1, 200, 4096),
-        (1, 64, 8192),
-        (1, 384, 4096),
-        (2, 496, 2048),
+        (2, 16, 32, 64),
+        (1, 16, 1024, 4096),
+        (3, 64, 1024, 4096),
+        (1, 128, 1024, 4096),
+        (1, 200, 1024, 4096),
+        (1, 64, 1024, 8192),
+        (1, 384, 1024, 4096),
+        (2, 496, 1024, 2048),
     ],
 )
-def test_bmm_w8a8_fp8_long_k_graph(batch, M, K):
+def test_bmm_w8a8_fp8_channel_graph(batch, M, N, K):
     torch.manual_seed(0)
-    N = 1024
 
     def inputs():
         a = torch.randn((batch, M, K), dtype=torch.bfloat16, device=flag_gems.device)

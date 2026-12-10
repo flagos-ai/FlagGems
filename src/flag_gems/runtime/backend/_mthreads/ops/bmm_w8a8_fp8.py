@@ -97,7 +97,7 @@ def _supports_channel_kernel(a, b, out):
     return (
         batch > 0
         and m >= 16
-        and n >= 64
+        and n >= 32
         and k >= 32
         and a.dtype == b.dtype == torch.float8_e4m3fn
         and out.dtype == torch.bfloat16
