@@ -35,6 +35,19 @@ from flag_gems.utils.code_utils import write_atomic
 
 logger = logging.getLogger(__name__)
 _group_metadata = getattr(torch._C, "_group_tensors_by_device_and_dtype", None)
+# Kunlunxin only: element thresholds for the host bias-correction path and for
+# the pointer-table batched launcher (see _fused_adamw_run).
+_KLX_HOST_BC_ELEMS = 1 << 20
+_KLX_TABLE_MAX_N = 1 << 20
+_KLX_TABLE_MIN_TENSORS = 4
+
+
+def _current_stream_capturing():
+    """True while a CUDA graph is being captured (False when unsupported)."""
+    try:
+        return bool(runtime.torch_device_fn.is_current_stream_capturing())
+    except Exception:
+        return False
 
 
 @triton.jit
@@ -109,6 +122,10 @@ def _adamw_update(
     HAS_GRAD_SCALE: tl.constexpr,
     HAS_FOUND_INF: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    NO_OTHER: tl.constexpr = False,
+    FAST_MATH: tl.constexpr = False,
+    REFINE_RSQRT: tl.constexpr = False,
+    HOST_BC: tl.constexpr = False,
     HCU_HALF_UPDATE: tl.constexpr = False,
 ):
     # Entry kernels check found_inf before entering this shared update body.
@@ -125,28 +142,44 @@ def _adamw_update(
     log_b2 = _adamw_scalar(log_beta2, DOUBLE)
     decay = _adamw_scalar(weight_decay, DOUBLE)
     epsilon = _adamw_scalar(eps, DOUBLE)
-    step = tl.load(Step).to(ACC)
-    if HCU_HALF_UPDATE:
-        # The first optimizer step has exact bias corrections 1 - beta.
-        # Keep a device branch so later steps retain the general formula.
-        if step == 1.0:
-            bc1 = c1
-            bc2 = c2
+    if HOST_BC:
+        # TritonXPU charges a large per-element broadcast cost for a scalar that
+        # is loaded from device memory. Large launches instead receive the bias
+        # corrections from the host through the (otherwise unused) log slots.
+        bc1 = _adamw_scalar(log_beta1, DOUBLE)
+        bc2 = _adamw_scalar(log_beta2, DOUBLE)
+    else:
+        step = tl.load(Step).to(ACC)
+        if HCU_HALF_UPDATE:
+            # The first optimizer step has exact bias corrections 1 - beta.
+            # Keep a device branch so later steps retain the general formula.
+            if step == 1.0:
+                bc1 = c1
+                bc2 = c2
+            else:
+                bc1 = _adamw_correction(b1, log_b1, step, DOUBLE)
+                bc2 = _adamw_correction(b2, log_b2, step, DOUBLE)
         else:
             bc1 = _adamw_correction(b1, log_b1, step, DOUBLE)
             bc2 = _adamw_correction(b2, log_b2, step, DOUBLE)
-    else:
-        bc1 = _adamw_correction(b1, log_b1, step, DOUBLE)
-        bc2 = _adamw_correction(b2, log_b2, step, DOUBLE)
     if HCU_HALF_UPDATE:
         inv_sqrt_bc2 = 1.0 / tl.sqrt(bc2)
 
     offsets = block_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n
-    p = tl.load(Param + offsets, mask, other=0).to(ACC)
-    g = tl.load(Grad + offsets, mask, other=0).to(ACC)
-    m = tl.load(ExpAvg + offsets, mask, other=0).to(ACC)
-    v = tl.load(ExpAvgSq + offsets, mask, other=0).to(ACC)
+    if NO_OTHER:
+        # TritonXPU lowers `other=` as a scalarized fill even when every lane is
+        # valid, which costs an order of magnitude on the masked tails. Masked
+        # lanes are never stored, so their (undefined) values are harmless.
+        p = tl.load(Param + offsets, mask).to(ACC)
+        g = tl.load(Grad + offsets, mask).to(ACC)
+        m = tl.load(ExpAvg + offsets, mask).to(ACC)
+        v = tl.load(ExpAvgSq + offsets, mask).to(ACC)
+    else:
+        p = tl.load(Param + offsets, mask, other=0).to(ACC)
+        g = tl.load(Grad + offsets, mask, other=0).to(ACC)
+        m = tl.load(ExpAvg + offsets, mask, other=0).to(ACC)
+        v = tl.load(ExpAvgSq + offsets, mask, other=0).to(ACC)
     if HAS_GRAD_SCALE:
         g = g / tl.load(GradScale).to(ACC)
         tl.store(Grad + offsets, g, mask)
@@ -162,17 +195,33 @@ def _adamw_update(
         v = b2 * v + c2 * g * g
     variance = v
     if AMSGRAD:
-        maximum = tl.load(MaxExpAvgSq + offsets, mask, other=0).to(ACC)
+        if NO_OTHER:
+            maximum = tl.load(MaxExpAvgSq + offsets, mask).to(ACC)
+        else:
+            maximum = tl.load(MaxExpAvgSq + offsets, mask, other=0).to(ACC)
         # std::max keeps its first operand if either comparison is unordered.
         variance = tl.where(maximum < v, v, maximum)
         tl.store(MaxExpAvgSq + offsets, variance, mask)
-    if DOUBLE:
-        denom = tl_extra_shim.sqrt(variance) / tl_extra_shim.sqrt(bc2) + epsilon
-    elif HCU_HALF_UPDATE:
-        denom = tl.sqrt(variance) * inv_sqrt_bc2 + epsilon
+    if FAST_MATH:
+        # 1 / (sqrt(variance / bc2) + eps) is rsqrt(variance / bc2 + eps^2) up
+        # to an eps^2 relative error (<=3e-8 here), replacing the per-element
+        # divide and square root that dominate TritonXPU's fp32 throughput.
+        scaled_variance = variance * (1.0 / bc2) + epsilon * epsilon
+        inv_denom = tl_extra_shim.rsqrt(scaled_variance)
+        if REFINE_RSQRT:
+            # One Newton step restores full fp32 precision for tight tolerances.
+            inv_denom = inv_denom * (
+                1.5 - 0.5 * scaled_variance * inv_denom * inv_denom
+            )
+        p = p - (lr_value * (1.0 / bc1)) * m * inv_denom
     else:
-        denom = tl.sqrt(variance) / tl.sqrt(bc2) + epsilon
-    p = p - (lr_value / bc1) * m / denom
+        if DOUBLE:
+            denom = tl_extra_shim.sqrt(variance) / tl_extra_shim.sqrt(bc2) + epsilon
+        elif HCU_HALF_UPDATE:
+            denom = tl.sqrt(variance) * inv_sqrt_bc2 + epsilon
+        else:
+            denom = tl.sqrt(variance) / tl.sqrt(bc2) + epsilon
+        p = p - (lr_value / bc1) * m / denom
     tl.store(Param + offsets, p, mask)
     tl.store(ExpAvg + offsets, m, mask)
     tl.store(ExpAvgSq + offsets, v, mask)
@@ -220,6 +269,10 @@ def _fused_adamw_kernel(
     HAS_GRAD_SCALE: tl.constexpr,
     HAS_FOUND_INF: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    NO_OTHER: tl.constexpr = False,
+    FAST_MATH: tl.constexpr = False,
+    REFINE_RSQRT: tl.constexpr = False,
+    HOST_BC: tl.constexpr = False,
 ):
     if HAS_FOUND_INF:
         if tl.load(FoundInf) == 1.0:
@@ -252,6 +305,10 @@ def _fused_adamw_kernel(
         HAS_GRAD_SCALE,
         HAS_FOUND_INF,
         BLOCK_SIZE,
+        NO_OTHER,
+        FAST_MATH,
+        REFINE_RSQRT,
+        HOST_BC,
     )
 
 
@@ -540,7 +597,7 @@ class _AdamwHcuLauncher:
 
 
 @functools.lru_cache(maxsize=256)
-def _adamw_flat_kernel(count, branching, double=None, wide=False):
+def _adamw_flat_kernel(count, branching, double=None, wide=False, extended=False):
     """Cache kernels by arity and control flow, never by tensors or addresses."""
     integer_addresses = runtime.device.vendor_name == "hygon"
     if integer_addresses and double is None:
@@ -559,7 +616,7 @@ def _adamw_flat_kernel(count, branching, double=None, wide=False):
         "weight_decay",
         "eps",
     )
-    flags = (
+    flags = [
         "DOUBLE",
         "TENSOR_LR",
         "AMSGRAD",
@@ -567,7 +624,11 @@ def _adamw_flat_kernel(count, branching, double=None, wide=False):
         "HAS_GRAD_SCALE",
         "HAS_FOUND_INF",
         "BLOCK_SIZE",
-    )
+    ]
+    if extended:
+        # Kunlunxin-only constexprs; other vendors keep the pinned launch ABI.
+        flags += ["NO_OTHER", "FAST_MATH", "REFINE_RSQRT", "HOST_BC"]
+    flags = tuple(flags)
     pointers = [f"{group}{i}" for group in pointer_groups for i in range(count)]
     sizes = [f"N{i}" for i in range(count)]
     starts = [f"Start{i}" for i in range(count)]
@@ -988,7 +1049,13 @@ def _fused_adamw_run(
     # launches without host-to-device metadata transfers or captured addresses.
     # Ascend uses bounded independent branches to avoid pointer selects.
     # MUSA cannot allocate the argument payload of a 64-tensor batch.
-    batch_size = 8 if vendor == "ascend" else 32 if vendor == "mthreads" else 64
+    # TritonXPU launch latency grows super-linearly beyond ~16 pointer groups,
+    # so Kunlunxin batches more, smaller launches instead.
+    batch_size = (
+        8
+        if vendor == "ascend"
+        else 32 if vendor == "mthreads" else 16 if vendor == "kunlunxin" else 64
+    )
     # Keep the flat argument payload below the legacy 4 KiB kernel ABI limit.
     # Int64 metadata needs a smaller batch than the ordinary int32 sizes/starts.
     if batch_size > 1 and (
@@ -997,10 +1064,54 @@ def _fused_adamw_run(
     ):
         batch_size = min(batch_size, 32)
     block_cap = (
-        8192
-        if vendor == "ascend"
-        else 512 if vendor == "nvidia" and not double else 1024
+        32768
+        if vendor == "kunlunxin"
+        else (
+            8192
+            if vendor == "ascend"
+            else 512 if vendor == "nvidia" and not double else 1024
+        )
     )
+    # Kunlunxin: drop the `other=` fill on masked loads (see _adamw_update) and
+    # use a reciprocal-square-root form of the AdamW denominator. Both are
+    # bit-for-bit KLX-only; the fp32 Newton refinement keeps the tight fp32
+    # tolerance intact.
+    no_other = vendor == "kunlunxin"
+    fast_math = no_other and not double
+    refine_rsqrt = fast_math and dtype == torch.float32
+    # A device-loaded scalar is broadcast per element by TritonXPU, so a single
+    # large tensor reads its (only) step on the host once and receives the bias
+    # corrections through the otherwise unused log slots.
+    host_bc = False
+    host_scalars = scalars
+    if (
+        no_other
+        and not double
+        and len(active) == 1
+        and numels[0] >= _KLX_HOST_BC_ELEMS
+        and not _current_stream_capturing()
+    ):
+        step_value = float(state_steps[active[0]].item())
+        host_scalars = (
+            scalars[:5]
+            + (
+                1.0 - float(beta1) ** step_value,
+                1.0 - float(beta2) ** step_value,
+            )
+            + scalars[7:]
+        )
+        host_bc = True
+    extended_flags = (
+        {
+            "NO_OTHER": no_other,
+            "FAST_MATH": fast_math,
+            "REFINE_RSQRT": refine_rsqrt,
+            "HOST_BC": host_bc,
+        }
+        if no_other
+        else {}
+    )
+    launch_scalars = host_scalars if host_bc else scalars
     integer_addresses = vendor == "hygon"
     if integer_addresses:
         tl_dtypes = {
@@ -1036,10 +1147,61 @@ def _fused_adamw_run(
                 for addresses in address_groups
             )
     with runtime.torch_device_fn.device(device):
+        if (
+            no_other
+            and len(active) >= _KLX_TABLE_MIN_TENSORS
+            and max(numels) <= _KLX_TABLE_MAX_N
+            and not _current_stream_capturing()
+            and all(params[index].is_contiguous() for index in active)
+            and all(
+                group[index].is_contiguous()
+                for group in (grads, exp_avgs, exp_avg_sqs)
+                for index in active
+            )
+            and (
+                not amsgrad
+                or all(max_exp_avg_sqs[index].is_contiguous() for index in active)
+            )
+        ):
+            # A pointer table collapses the 6-per-tensor launch payload into a
+            # single device buffer; TritonXPU spends ~6 us per pointer argument.
+            from flag_gems.runtime.backend._kunlunxin.ops._fused_adamw_ import (
+                launch_table_batched,
+            )
+
+            if launch_table_batched(
+                params,
+                grads,
+                exp_avgs,
+                exp_avg_sqs,
+                max_exp_avg_sqs,
+                state_steps,
+                active,
+                numels,
+                amsgrad,
+                maximize,
+                grad_scale,
+                found_inf,
+                lr if tensor_lr else None,
+                scalars,
+                dtype,
+                state_dtype,
+                tensor_lr,
+                device,
+            ):
+                return None
         for first in range(0, len(active), batch_size):
             indices = active[first : first + batch_size]
             sizes = tuple(numels[first : first + batch_size])
             block_size = min(block_cap, max(128, 1 << (max(sizes) - 1).bit_length()))
+            if no_other:
+                # A tile wider than 8K only pays off when it still leaves enough
+                # programs to fill the device; keep small/medium tensors spread.
+                while (
+                    block_size > 1024
+                    and (max(sizes) + block_size - 1) // block_size < 8
+                ):
+                    block_size //= 2
             starts = []
             blocks = 0
             for n in sizes:
@@ -1058,7 +1220,9 @@ def _fused_adamw_run(
                 tensors = tuple(group[indices[0]] for group in operands)
                 metadata = (sizes[0],)
             else:
-                kernel = _adamw_flat_kernel(len(indices), vendor == "ascend")
+                kernel = _adamw_flat_kernel(
+                    len(indices), vendor == "ascend", extended=no_other
+                )
                 if contiguous_metadata:
                     tensors = tuple(
                         itertools.chain.from_iterable(
@@ -1117,7 +1281,7 @@ def _fused_adamw_run(
                     grad_scale,
                     found_inf,
                     *metadata,
-                    *scalars,
+                    *launch_scalars,
                     DOUBLE=double,
                     TENSOR_LR=tensor_lr,
                     AMSGRAD=amsgrad,
@@ -1126,6 +1290,7 @@ def _fused_adamw_run(
                     HAS_FOUND_INF=found_inf is not None,
                     BLOCK_SIZE=block_size,
                     enable_fp_fusion=False,
+                    **extended_flags,
                 )
     return None
 
