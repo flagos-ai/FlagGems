@@ -25,6 +25,19 @@ from flag_gems.runtime import torch_device_fn
 from . import accuracy_utils as utils
 
 
+def _klx_cpu_reference():
+    # KLX's native celu backward ignores alpha when alpha != 1 (probe
+    # 2026-12-10: device grad exp(x) instead of exp(x / alpha), max abs error
+    # 0.23; alpha == 1 agrees).  Under --ref cpu build the reference graph on
+    # the CPU from the same values/dtype so the reference does not depend on
+    # the device kernel.  Candidate outputs still run on KLX.
+    return flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU
+
+
+def _reference_input(x):
+    return x.detach().to("cpu") if _klx_cpu_reference() else x
+
+
 def unary_reference(name, x):
     return torch.nn.functional.celu(x, inplace=name.endswith("_"))
 
@@ -35,7 +48,7 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     raw = torch.rand(length, device=flag_gems.device, dtype=dtype)
     raw = raw * 1.4 - 0.7
     root = raw.detach().requires_grad_(True)
-    ref_root = raw.detach().clone().requires_grad_(True)
+    ref_root = _reference_input(raw).clone().requires_grad_(True)
     if strided:
         strides = []
         step = 2
@@ -62,7 +75,7 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     else:
         grad = torch.randn((*shape, 3), device=x.device, dtype=dtype)[..., 1]
     actual = torch.autograd.grad(actual_out, root, grad)[0]
-    expected = torch.autograd.grad(expected_out, ref_root, grad)[0]
+    expected = torch.autograd.grad(expected_out, ref_root, _reference_input(grad))[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
     torch.testing.assert_close(root.detach(), before, atol=0, rtol=0)
 
@@ -83,7 +96,7 @@ def compare_gradients(
         (*actual_out.shape, 2), device=actual_out.device, dtype=actual_out.dtype
     )[..., 1]
     actual = torch.autograd.grad(actual_out, inputs, grad)
-    expected = torch.autograd.grad(expected_out, refs, grad)
+    expected = torch.autograd.grad(expected_out, refs, _reference_input(grad))
     for got, want, source in zip(actual, expected, inputs):
         assert got.shape == source.shape
         assert got.dtype == source.dtype
@@ -110,7 +123,7 @@ def test_celu_backward_saturation(dtype, alpha):
     x = torch.tensor(
         [-20.0, -8.0, -3.0, -0.01, 0.0, 0.1, 4.0], device=flag_gems.device, dtype=dtype
     ).requires_grad_()
-    ref = x.detach().clone().requires_grad_()
+    ref = _reference_input(x).clone().requires_grad_()
     output = flag_gems.celu(x.clone(), alpha)
     expected = torch.nn.functional.celu(ref.clone(), alpha, inplace=False)
     compare_gradients(output, expected, (x,), (ref,), dtype)
@@ -144,7 +157,7 @@ def test_celu__backward_saturation(dtype, alpha):
     x = torch.tensor(
         [-20.0, -8.0, -3.0, -0.01, 0.0, 0.1, 4.0], device=flag_gems.device, dtype=dtype
     ).requires_grad_()
-    ref = x.detach().clone().requires_grad_()
+    ref = _reference_input(x).clone().requires_grad_()
     output = flag_gems.celu_(x.clone(), alpha)
     expected = torch.nn.functional.celu(ref.clone(), alpha, inplace=True)
     compare_gradients(output, expected, (x,), (ref,), dtype)
@@ -256,7 +269,7 @@ def build(name, dtype, shape=(2, 17, 31, 23)):
         return torch.randn(s, device=flag_gems.device, dtype=dtype, requires_grad=True)
 
     inputs = [rand((3, 17))]
-    refs = [inputs[0].detach().clone().requires_grad_()]
+    refs = [_reference_input(inputs[0]).clone().requires_grad_()]
     out = getattr(flag_gems, name)(inputs[0].clone(), alpha=0.5)
     ref = torch.nn.functional.celu(
         refs[0].clone(), alpha=0.5, inplace=name.endswith("_")
@@ -279,7 +292,9 @@ def test_cached_numeric_backward_uses_new_gradients(name, dtype):
         )
         grad = grad[..., 1] if strided else grad
         actual = torch.autograd.grad(out, inputs, grad, retain_graph=True)
-        expected = torch.autograd.grad(ref, refs, grad, retain_graph=True)
+        expected = torch.autograd.grad(
+            ref, refs, _reference_input(grad), retain_graph=True
+        )
         compare(actual, expected, dtype, reduction)
 
 
@@ -312,7 +327,7 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
     assert torch_device_fn.current_stream() == caller
     stream.synchronize()
     assert launches and all(raw == forward_stream for _, raw in launches)
-    expected = torch.autograd.grad(ref, refs, incoming)
+    expected = torch.autograd.grad(ref, refs, _reference_input(incoming))
     compare(actual, expected, dtype, reduction)
 
 
@@ -343,7 +358,7 @@ def test_celu_inplace_saved_result_layout(dtype, alpha, packed):
     leaf = torch.linspace(
         -3.0, 3.0, 35, device=flag_gems.device, dtype=dtype
     ).requires_grad_()
-    ref = leaf.detach().clone().requires_grad_()
+    ref = _reference_input(leaf).clone().requires_grad_()
 
     def pack(tensor):
         storage = torch.empty(
@@ -367,5 +382,5 @@ def test_celu_inplace_saved_result_layout(dtype, alpha, packed):
         35, 3
     )[:, 1]
     actual = torch.autograd.grad(output, leaf, grad)[0]
-    expected = torch.autograd.grad(expected_output, ref, grad)[0]
+    expected = torch.autograd.grad(expected_output, ref, _reference_input(grad))[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype)

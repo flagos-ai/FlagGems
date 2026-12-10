@@ -56,6 +56,17 @@ smooth_l1_loss:
     - [64, 512, 512]
   shape_desc: "(B), M, N"
 
+# Copied verbatim from benchmark/core_shapes.yaml (master): the KLX platform
+# file replaces the whole shape config, so an omitted op silently falls back to
+# Benchmark.DEFAULT_SHAPES instead of inheriting the master entry.
+celu_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: backward input shape
+
 outer:
   shapes:
     - [384, 384]
