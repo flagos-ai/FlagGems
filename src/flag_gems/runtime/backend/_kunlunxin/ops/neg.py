@@ -14,7 +14,9 @@
 
 import logging
 
+import torch
 import triton
+import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -40,11 +42,49 @@ def neg_func(x):
     return -x
 
 
+@triton.jit
+def _neg_bf16_kernel(src, dst, n, BLOCK: tl.constexpr):
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    bits = tl.load(src + idx, mask=idx < n, other=0)
+    tl.store(dst + idx, (bits ^ -32768).to(tl.int16), mask=idx < n)
+
+
+def _neg_forward(inp, inplace=False):
+    if inp.dtype == torch.bfloat16:
+        # Work on stored bits so signed zero and NaN payloads match native neg.
+        src = inp.contiguous()
+        out = src if inplace else torch.empty_like(src)
+        n = src.numel()
+        if n:
+            with torch.cuda.device(inp.device):
+                _neg_bf16_kernel[(triton.cdiv(n, 512),)](
+                    src.view(torch.int16), out.view(torch.int16), n, BLOCK=512
+                )
+        if inplace and out is not inp:
+            inp.copy_(out)
+        return inp if inplace else out
+    if inplace:
+        return neg_func(inp, out0=inp)
+    return neg_func(inp)
+
+
+class _Neg(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp):
+        return _neg_forward(inp)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return neg(grad)
+
+
 def neg(A):
     logger.debug("GEMS_KUNLUNXIN NEG")
-    return neg_func(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Neg.apply(A)
+    return _neg_forward(A)
 
 
 def neg_(A):
     logger.debug("GEMS_KUNLUNXIN NEG_")
-    return neg_func(A, out0=A)
+    return _neg_forward(A, inplace=True)
