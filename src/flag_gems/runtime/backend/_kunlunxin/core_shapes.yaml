@@ -56,6 +56,20 @@ smooth_l1_loss:
     - [64, 512, 512]
   shape_desc: "(B), M, N"
 
+# Same 2-D COO cases as the shared core_shapes.yaml.  The platform file
+# replaces the whole configuration, so without this entry the benchmark falls
+# back to the GenericBenchmark2DOnly defaults instead of the master cases.
+# Density is set by the benchmark input fn.
+sparse_sum:
+  shapes:
+    - [128, 128]
+    - [512, 512]
+    - [2048, 2048]
+    - [4096, 4096]
+    - [1024, 4096]
+    - [4096, 256]
+  shape_desc: "M, N"
+
 outer:
   shapes:
     - [384, 384]
