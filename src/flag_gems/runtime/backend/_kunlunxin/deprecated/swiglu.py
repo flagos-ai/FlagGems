@@ -134,30 +134,22 @@ __all__ = ["swiglu", "dswiglu"]
 
 
 @triton.jit
-def _rne_f16(x):
-    """RNE-round an f32 value to fp16 precision, returned as f32.
-
-    The value is exactly representable in fp16 (13 dropped mantissa bits), so
-    any subsequent f32->f16 conversion is exact regardless of rounding mode.
-    """
-    bits = x.to(tl.uint32, bitcast=True)
-    r = bits + 0x0FFF + ((bits >> 13) & 1)
-    return (r & 0xFFFFE000).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _rne_bf16(x):
-    """RNE-round an f32 value to bf16 precision, returned as f32."""
-    bits = x.to(tl.uint32, bitcast=True)
-    r = bits + 0x7FFF + ((bits >> 16) & 1)
-    return (r & 0xFFFF0000).to(tl.float32, bitcast=True)
-
-
-@triton.jit
 def _rne(x, IS_BF16: tl.constexpr):
+    """Round an f32 value to the input element precision (RNE), kept as f32.
+
+    Veltkamp split: ``c = x * (2**s + 1); hi = c - (c - x)`` yields x rounded
+    to ``24 - s`` significand bits under round-to-nearest-even, with s = 13 for
+    fp16 (11 bits) and s = 16 for bf16 (8 bits).  This is bit-exact with the
+    integer bias-add RNE (verified on 5.2M values including exact ties) but
+    much faster on XPU: the uint32 shift/mask sequence scalarizes, while the
+    three f32 ops stay vectorized (~4x on the swish chain).  The values here
+    are bounded by the sigmoid/swish chain, well inside the split's range.
+    """
     if IS_BF16:
-        return _rne_bf16(x)
-    return _rne_f16(x)
+        c = x * 65537.0
+    else:
+        c = x * 8193.0
+    return c - (c - x)
 
 
 @triton.jit
@@ -177,11 +169,11 @@ def _dswiglu_core(
     ``x1*(1-s) ~= -1`` cancellation points the reference chain collapses to
     exactly 0 (its bf16 ulp at 1.0 is 0.0078), so any accurate result
     (|res| ~ 1e-4..1e-3) disagrees with the reference beyond the test
-    allowance and the op would fail vs --ref cpu.  Triton/XPU alone (a) rounds
-    bf16 muls with RZ and (b) fuses ``1 + x1*(1-s)`` into fma, both of which
-    prevent the same collapse.  The final products are kept in f32: they only
-    differ from the reference's last rounding by <= 2^-9 relative, far inside
-    the test rtol.
+    allowance and the op would fail vs the native reference.  Triton/XPU
+    alone (a) rounds bf16 muls with RZ and (b) fuses ``1 + x1*(1-s)`` into
+    fma, both of which prevent the same collapse.  The final products are
+    kept in f32: they only differ from the reference's last rounding by
+    <= 2^-9 relative, far inside the test rtol.
     """
     if LOW_PREC:
         sig = _rne(tl.sigmoid(block_a), IS_BF16)
@@ -201,130 +193,141 @@ def _dswiglu_core(
 
 @libentry()
 @triton.jit
-def dswiglu_kernel(
+def dswiglu_row_kernel(
     grad_output_ptr,
     input_ptr,
     grad_input_ptr,
-    M,
     N,
-    stride_grad_out_m,
-    stride_grad_out_n,
-    stride_in_m,
-    stride_in_n,
-    stride_grad_in_m,
-    stride_grad_in_n,
-    BLOCK_M: tl.constexpr,
+    DN,
     BLOCK_N: tl.constexpr,
-    NEED_MASK: tl.constexpr,
     LOW_PREC: tl.constexpr,
     IS_BF16: tl.constexpr,
 ):
-    pid_m = tl.program_id(axis=0)
-    pid_n = tl.program_id(axis=1)
-    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    grad_output_ptr += (
-        offs_m[:, None] * stride_grad_out_m + offs_n[None, :] * stride_grad_out_n
-    )
-    input_ptr_a = (
-        input_ptr + offs_m[:, None] * stride_in_m + offs_n[None, :] * stride_in_n
-    )
-    input_ptr_b = (
-        input_ptr + offs_m[:, None] * stride_in_m + (offs_n[None, :] + N) * stride_in_n
-    )
-    grad_input_ptr_a = (
-        grad_input_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + offs_n[None, :] * stride_grad_in_n
-    )
-    grad_input_ptr_b = (
-        grad_input_ptr
-        + offs_m[:, None] * stride_grad_in_m
-        + (offs_n[None, :] + N) * stride_grad_in_n
-    )
-    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-    if NEED_MASK:
-        grad_out = tl.load(grad_output_ptr, mask=mask, other=0.0).to(tl.float32)
-        block_a = tl.load(input_ptr_a, mask=mask, other=0.0).to(tl.float32)
-        block_b = tl.load(input_ptr_b, mask=mask, other=0.0).to(tl.float32)
-        grad_a, grad_b = _dswiglu_core(grad_out, block_a, block_b, LOW_PREC, IS_BF16)
-        tl.store(grad_input_ptr_a, grad_a, mask=mask)
-        tl.store(grad_input_ptr_b, grad_b, mask=mask)
-    else:
-        grad_out = tl.load(grad_output_ptr).to(tl.float32)
-        block_a = tl.load(input_ptr_a).to(tl.float32)
-        block_b = tl.load(input_ptr_b).to(tl.float32)
-        grad_a, grad_b = _dswiglu_core(grad_out, block_a, block_b, LOW_PREC, IS_BF16)
-        tl.store(grad_input_ptr_a, grad_a)
-        tl.store(grad_input_ptr_b, grad_b)
+    """One wide row per program.
 
-
-def _pick_dswiglu_config(dtype, M, N):
-    """Fixed tiling for dswiglu, re-tuned for the RNE-precise fp16/bf16 kernel.
-
-    The previous table (dreglu-derived, XPU1 2026-08-19) was probed against
-    the fp32-compute kernel.  The RNE rounding chain in ``_dswiglu_core``
-    (fp16/bf16 only) adds ~30 ALU ops per element, which shifts the optimum:
-    very wide single-row tiles (1x8192/1x16384) still pay off on the largest
-    N, but narrower multi-row tiles win on the midsize cells.  Probe matrix
-    (2026-09-10, XPU4, official dswiglu cells, RNE kernel, per-cell A/B best):
-
-        f16 [1024,65536]:   1x 16384w16    bf16 [1024,65536]:   1x 8192w4
-        f16 [1024,4096]:    1x  4096w8     bf16 [1024,4096]:    1x 4096w8
-        f16 [4096,4096]:    1x  4096w8     bf16 [4096,4096]:    1x 4096w8
-        f16 [4096,2048]:    1x  2048w8     bf16 [4096,2048]:    8x 2048w4
-        f16 [64,512,256]:  32x   512w4     bf16 [64,512,256]:  32x 512w4
-        f16 [1024,256]:     1x  1024w4     bf16 [1024,256]:     1x1024w4
-        f16 [4096,256]:    16x  1024w4     bf16 [4096,256]:     1x1024w4
-        f16 [1024,16]:     16x   256w4     bf16 [1024,16]:      4x 256w4
-        f16 [4096,16]:     16x   256w4     bf16 [4096,16]:      8x 256w4
-        f16 [1024,1]:      16x    64w4     bf16 [1024,1]:      16x  64w4
-        f16 [4096,1]:      16x    64w8     bf16 [4096,1]:      16x  64w4
-        f16 [64,64,32]:     1x  1024w4     bf16 [64,64,32]:     8x 512w4
+    The per-element cost on XPU is dominated by the memory-op tile width, so
+    wide rows are read as a single contiguous 1-D tile of BLOCK_N == N
+    elements (a 2-D tile lowers to a gather and is ~50x slower).  Only used
+    with a power-of-two N >= 512; narrower/odd rows use the flat kernels,
+    where the row tile would be too small to reach memory bandwidth.
     """
-    f16 = dtype == torch.float16
-    f32 = dtype == torch.float32
-    if N >= 2048:
-        if f16:
-            if N >= 65536:
-                return 1, 16384, 16
-            if N == 4096:
-                return 1, 4096, 8
-            return 1, 2048, 8
-        if f32:
-            if N >= 65536:
-                return 4, 8192, 8
-            if N == 4096:
-                return 1, 4096, 8
-            return 4, 2048, 8
-        if N >= 65536:
-            return 1, 8192, 4
-        if N == 4096:
-            return 1, 4096, 8
-        return 8, 2048, 4
-    if N <= 64:
-        if N == 1:
-            if M <= 1024:
-                return (8, 64, 4) if f32 else (16, 64, 4)
-            return (6, 32, 4) if f32 else (16, 64, 8 if f16 else 4)
-        if N == 16:
-            if M <= 1024:
-                return (1, 1024, 4) if f32 else (16, 256, 4)
-            return (8, 1024, 4) if f32 else (16, 256, 4 if f16 else 8)
-        if N == 32:
-            return (1, 1024, 4) if f32 else ((1, 1024, 4) if f16 else (8, 512, 4))
-        return (8, 256, 4)
-    if f16:
-        if M >= 32768:
-            return 32, 512, 4
-        if M >= 4096:
-            return 16, 1024, 4
-        return 1, 1024, 4
-    if M >= 32768:
-        return (8, 1024, 4) if f32 else (32, 512, 4)
-    if f32:
-        return (8, 1024, 4) if M > 1024 else (1, 1024, 4)
-    return 1, 1024, 4
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_N)
+    xoff = row * DN + cols
+    goff = row * N + cols
+    a = tl.load(input_ptr + xoff).to(tl.float32)
+    b = tl.load(input_ptr + xoff + N).to(tl.float32)
+    g = tl.load(grad_output_ptr + goff).to(tl.float32)
+    grad_a, grad_b = _dswiglu_core(g, a, b, LOW_PREC, IS_BF16)
+    tl.store(grad_input_ptr + xoff, grad_a)
+    tl.store(grad_input_ptr + xoff + N, grad_b)
+
+
+@libentry()
+@triton.jit
+def dswiglu_pair_kernel(
+    grad_output_ptr,
+    input_ptr,
+    grad_input_ptr,
+    TOTAL,
+    N,
+    BLOCK: tl.constexpr,
+    LOW_PREC: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Flat pass over the *input* space (2*M*N elements), power-of-two N.
+
+    Lane ``t`` is one element of one half of a row; ``t ^ N`` is the partner
+    (the linear value for a gate lane, the gate value for a linear lane).
+    The input tile is therefore one fully contiguous load plus one
+    XOR-indexed load, and the result for lane ``t`` is written back
+    contiguously at ``t`` (gate grads in the first half of a row, linear
+    grads in the second).  The only duplicated-index read left is
+    ``grad_output`` at ``o = ((t >> 1) & ~(N-1)) | (t & (N-1))``.  This keeps
+    the tile large (>= 2K), which is what the XPU memory path needs for
+    narrow rows: it measures 3.6-3.8ms on (32768,256) outputs vs 5.3ms for
+    the two-index-load form and 8.2ms for the old fixed 2-D tile.
+    """
+    pid = tl.program_id(0)
+    t = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = t < TOTAL
+    is_b = (t & N) != 0
+    nm1 = N - 1
+    o_idx = ((t >> 1) & (~nm1)) | (t & nm1)
+    own = tl.load(input_ptr + t, mask=mask, other=0.0).to(tl.float32)
+    partner = tl.load(input_ptr + (t ^ N), mask=mask, other=0.0).to(tl.float32)
+    a = tl.where(is_b, partner, own)
+    b = tl.where(is_b, own, partner)
+    g = tl.load(grad_output_ptr + o_idx, mask=mask, other=0.0).to(tl.float32)
+    grad_a, grad_b = _dswiglu_core(g, a, b, LOW_PREC, IS_BF16)
+    out = tl.where(is_b, grad_b, grad_a)
+    tl.store(grad_input_ptr + t, out, mask=mask)
+
+
+@libentry()
+@triton.jit
+def dswiglu_generic_kernel(
+    grad_output_ptr,
+    input_ptr,
+    grad_input_ptr,
+    TOTAL,
+    N,
+    BLOCK: tl.constexpr,
+    LOW_PREC: tl.constexpr,
+    IS_BF16: tl.constexpr,
+):
+    """Flat pass over the output space for non-power-of-two N (small shapes)."""
+    pid = tl.program_id(0)
+    off = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = off < TOTAL
+    j = off % N
+    a_idx = 2 * off - j
+    a = tl.load(input_ptr + a_idx, mask=mask, other=0.0).to(tl.float32)
+    b = tl.load(input_ptr + a_idx + N, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(grad_output_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    grad_a, grad_b = _dswiglu_core(g, a, b, LOW_PREC, IS_BF16)
+    tl.store(grad_input_ptr + a_idx, grad_a, mask=mask)
+    tl.store(grad_input_ptr + a_idx + N, grad_b, mask=mask)
+
+
+def _pick_dswiglu_plan(dtype, M, N):
+    """Return ``(kind, block, warps)`` for the XPU dswiglu kernels.
+
+    Probe findings (2026-12-10, P800, official core cells, official
+    ``triton.testing.do_bench``, per-cell A/B best):
+
+    * XPU throughput is a function of the per-program memory-op tile width:
+      a 256-element copy tile reaches ~4.5 GB/s while 16K reaches ~530 GB/s.
+      The old fixed 2-D tile (342x2048) both wasted lanes for N < 2048 and
+      lowered to a gather, giving 0.05-0.34x vs the native TE kernel.
+    * Wide rows (N == 2048): one contiguous 1-D tile per row (fp16 0.66ms,
+      fp32 0.40ms, bf16 0.50ms at (4096,2048) outputs vs native 0.47/0.68/
+      0.44ms).
+    * Narrow rows: the flat pair kernel with a >= 2K tile (fp16 N=256 3.7ms;
+      the 2-D and row-tiled variants are 6.2ms and 43ms respectively).
+    * Tiny tensors: the flat pair kernel is launch-bound; ~4 CTAs of 1K lanes
+      measure ~10us vs 18-20us for one giant masked tile (and bf16 has a 55us
+      codegen cliff at a 16K-lane single CTA).
+    * Integer-RNE rounding scalarizes (~1ms for 8.4M elements); the f32
+      Veltkamp split used by ``_rne`` is exact and keeps the chain off the
+      critical path.
+    """
+    if N <= 0:
+        return ("generic", 8192, 8)
+    pow2 = (N & (N - 1)) == 0
+    total = M * N
+    if not pow2:
+        return ("generic", 8192, 8)
+    if total <= (1 << 16):
+        # Launch-bound: split the flat pass into ~4 CTAs.  One giant masked
+        # tile is slower (a 16K-lane single CTA costs 18-20us, and bf16 hits a
+        # 55us codegen cliff at 16K) while a 1K tile with 4 CTAs is ~10us.
+        elems = 2 * total
+        block = min(4096, max(512, triton.next_power_of_2(triton.cdiv(elems, 4))))
+        return ("pair", block, 4)
+    if 512 <= N <= 2048 and M <= 65535:
+        return ("row", triton.next_power_of_2(N), 4)
+    return ("pair", 2048, 4)
 
 
 def dswiglu(
@@ -351,26 +354,45 @@ def dswiglu(
     grad_output_2d = grad_output.contiguous().view(M, N)
     input_2d = input_tensor.contiguous().view(M, 2 * N)
     grad_input = torch.empty_like(input_2d)
-    block_m, block_n, num_warps = _pick_dswiglu_config(input_tensor.dtype, M, N)
-    need_mask = (M % block_m != 0) or (N % block_n != 0)
-    grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
-    dswiglu_kernel[grid](
-        grad_output_2d,
-        input_2d,
-        grad_input,
-        M,
-        N,
-        grad_output_2d.stride(0),
-        grad_output_2d.stride(1),
-        input_2d.stride(0),
-        input_2d.stride(1),
-        grad_input.stride(0),
-        grad_input.stride(1),
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        NEED_MASK=need_mask,
-        LOW_PREC=input_tensor.dtype in (torch.float16, torch.bfloat16),
-        IS_BF16=input_tensor.dtype == torch.bfloat16,
-        num_warps=num_warps,
-    )
+    low_prec = input_tensor.dtype in (torch.float16, torch.bfloat16)
+    is_bf16 = input_tensor.dtype == torch.bfloat16
+    kind, block, num_warps = _pick_dswiglu_plan(input_tensor.dtype, M, N)
+    if kind == "row":
+        dswiglu_row_kernel[(M,)](
+            grad_output_2d,
+            input_2d,
+            grad_input,
+            N,
+            2 * N,
+            BLOCK_N=block,
+            LOW_PREC=low_prec,
+            IS_BF16=is_bf16,
+            num_warps=num_warps,
+        )
+    elif kind == "pair":
+        total = 2 * M * N
+        dswiglu_pair_kernel[(triton.cdiv(total, block),)](
+            grad_output_2d,
+            input_2d,
+            grad_input,
+            total,
+            N,
+            BLOCK=block,
+            LOW_PREC=low_prec,
+            IS_BF16=is_bf16,
+            num_warps=num_warps,
+        )
+    else:
+        total = M * N
+        dswiglu_generic_kernel[(triton.cdiv(total, block),)](
+            grad_output_2d,
+            input_2d,
+            grad_input,
+            total,
+            N,
+            BLOCK=block,
+            LOW_PREC=low_prec,
+            IS_BF16=is_bf16,
+            num_warps=num_warps,
+        )
     return grad_input.view(shape)
