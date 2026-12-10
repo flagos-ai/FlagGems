@@ -315,14 +315,6 @@ MATRIX_H_WRITE_ROWS = [
 @pytest.mark.parametrize("shape,layout", MATRIX_H_WRITE_ROWS)
 @pytest.mark.parametrize("dtype", MATRIX_H_LAYOUT_DTYPES)
 def test_matrix_H_write_through(shape, layout, dtype):
-    if dtype == torch.complex32 and flag_gems.vendor_name == "kunlunxin":
-        # The write-through probe below uses native ``Tensor.fill_``; Kunlunxin's
-        # eager fill has no complex32 kernel (fill.cpp NOT IMPLEMENTED), so the
-        # write mechanism is unavailable even though matrix_H itself handles the
-        # dtype. Skip only this native write probe for the affected dtype.
-        pytest.skip(
-            "kunlunxin native fill_ has no complex32 kernel (fill.cpp NOT IMPLEMENTED)"
-        )
     inp, ref_inp, base, ref_base = _layout_pair(shape, layout, dtype)
 
     res_out = flag_gems.matrix_H(inp)
@@ -330,8 +322,15 @@ def test_matrix_H_write_through(shape, layout, dtype):
 
     # matrix_H shares storage, so a write through the returned view must reach
     # the input and its backing tensor exactly like the native view does.
-    res_out.fill_(2.5)
-    ref_out.fill_(2.5)
+    if flag_gems.vendor_name == "kunlunxin" and dtype.is_complex:
+        # Native XPU fill_ lacks complex kernels. Writing the real-valued
+        # component views preserves the same write-through/aliasing checks.
+        for out in (res_out, ref_out):
+            out.real.fill_(2.5)
+            out.imag.fill_(0.0)
+    else:
+        res_out.fill_(2.5)
+        ref_out.fill_(2.5)
 
     _assert_equal(res_out, ref_out)
     _assert_equal(inp, ref_inp)
