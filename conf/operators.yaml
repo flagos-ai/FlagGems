@@ -11033,7 +11033,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: histogram
   description: 'Compute histogram of a tensor into bins. histogram.bin_ct uses uniform
     bins (integer count), histogram.bins_tensor uses non-uniform bins (Tensor edges).
