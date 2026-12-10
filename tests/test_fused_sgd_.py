@@ -502,7 +502,12 @@ def test_fused_sgd__rejects_grad_dtype_mismatch():
     """
     device = flag_gems.device
     p = torch.randn(64, 64, dtype=torch.float32, device=device)
-    g = torch.randn(64, 64, dtype=torch.float64, device=device)
+    # A backend without fp64 silently downcasts ``torch.randn(dtype=float64)``
+    # to float32 (observed on kunlunxin P800), which would erase the mismatch
+    # before the op is called. fp16 is a supported dtype everywhere and is
+    # still a genuine mismatch against the fp32 param.
+    mismatch_dtype = torch.float64 if utils.fp64_is_supported else torch.float16
+    g = torch.randn(64, 64, dtype=mismatch_dtype, device=device)
     mb = torch.randn(64, 64, dtype=torch.float32, device=device)
     before = [p.clone(), g.clone(), mb.clone()]
 
@@ -522,8 +527,13 @@ def _count_launches(n_params, shape=(256, 256)):
 
     The kernel wrapper is patched at module level for the duration of the call,
     so the count is exactly what ``flag_gems._fused_sgd_`` issues for one step.
+    The module is resolved from the dispatched function rather than hard-coded
+    to the generic implementation: a vendor backend may replace
+    ``flag_gems._fused_sgd_`` with its own kernel module, and the single-launch
+    property is a property of whichever implementation actually runs.
     """
-    kernel = importlib.import_module("flag_gems.ops._fused_sgd_")._fused_sgd_kernel
+    op_module = importlib.import_module(flag_gems._fused_sgd_.__module__)
+    kernel = op_module._fused_sgd_kernel
     original_run = kernel.run
     counter = {"n": 0}
 
