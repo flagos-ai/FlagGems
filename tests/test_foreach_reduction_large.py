@@ -39,3 +39,23 @@ def test_large_foreach_reduction_on_device(name):
         expected = torch._foreach_norm(reference, 2)
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got.cpu(), want, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.foreach_norm_scalar
+def test_large_foreach_norm_multichunk_on_device():
+    """A tensor large enough to need several reduction chunks per entry.
+
+    The single-chunk size above only exercises a kernel that reduces a whole
+    tensor in one program; four 2**20-element entries also cover the
+    partial-plus-combine path (and, on the Kunlunxin override, its unmasked
+    direct-pointer stage one).
+    """
+    values = [
+        torch.linspace(-2, 2, 1 << 20, dtype=torch.float32, device=flag_gems.device)
+        for _ in range(4)
+    ]
+    reference = [v.cpu() for v in values]
+    actual = flag_gems._foreach_norm(values, 2)
+    expected = torch._foreach_norm(reference, 2)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got.cpu(), want, rtol=1e-4, atol=1e-5)
