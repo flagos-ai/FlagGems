@@ -255,9 +255,18 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
         for inp_shape in self.shapes:
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
-                if pivot and VENDOR != "ascend":
-                    # out variant for pivot=True already covered by main benchmark
-                    continue
+                if VENDOR == "kunlunxin":
+                    # The vendor lu_factor_ex primitive has no no-pivot kernel,
+                    # and the released .out baseline records are the default
+                    # pivot=True calls, so measure exactly that call form.
+                    if not pivot:
+                        continue
+                    kwargs = {"pivot": pivot}
+                else:
+                    if pivot and VENDOR != "ascend":
+                        # out variant for pivot=True already covered by main benchmark
+                        continue
+                    kwargs = {}
                 k = min(inp_shape[-2], inp_shape[-1])
                 batch_shape = inp_shape[:-2]
                 inp = torch.randn(inp_shape, dtype=dtype, device=self.device)
@@ -266,7 +275,8 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
                     (*batch_shape, k), dtype=torch.int32, device=inp.device
                 )
                 info = torch.empty(batch_shape, dtype=torch.int32, device=inp.device)
-                yield inp, {"out": (LU, pivots, info)}
+                kwargs["out"] = (LU, pivots, info)
+                yield inp, kwargs
 
         if VENDOR == "enflame":
             # Off CUDA the loop above skips every pivot value, so this benchmark
@@ -301,6 +311,14 @@ def test_linalg_lu_factor_ex_out():
         torch_op=_torch_lu_factor_ex,
         dtypes=_TEST_DTYPES,
     )
+    if VENDOR == "kunlunxin":
+        # The generic torch-op candidate path runs the native op inside
+        # flag_gems.use_gems(); the vendor .out primitive materializes its
+        # result from a lazy CPU view, and that copy is then intercepted by the
+        # FlagGems copy_ override, which refuses cross-device copies. Time the
+        # Gems out function directly instead -- the same call form the accuracy
+        # test validates.
+        bench.gems_op = flag_gems.linalg_lu_factor_ex_out
     if VENDOR == "ascend":
         bench.gems_op = flag_gems.linalg_lu_factor_ex_out
     if VENDOR == "enflame":
