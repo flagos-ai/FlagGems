@@ -20173,7 +20173,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: slow_conv_dilated2d_out
   description: 'A variant of slow_conv_dilated2d() that writes the result into the
     out tensor.
@@ -20219,7 +20219,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: slow_conv_dilated3d_out
   description: 'Out variant of ``slow_conv_dilated3d``: writes the 3D dilated convolution
 
@@ -20270,7 +20270,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: slow_conv_transpose3d
   description: 'Applies a 3D transposed convolution operator over an input image composed
     of
@@ -20302,7 +20302,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: smm
   description: 'Performs a matrix multiplication of the sparse (COO) matrix `self`
     with the
