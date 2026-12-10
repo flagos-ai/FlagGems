@@ -444,6 +444,20 @@ nanmedian_dim_values:
     - [16, 131072]
   shape_desc: "M, N"
 
+# Copied verbatim from benchmark/core_shapes.yaml: the KLX platform file
+# replaces the whole configuration, so a missing op entry would fall back to
+# the generic Benchmark class shapes instead of the master backward shapes.
+nansum_backward:
+  shapes:
+  - - 257
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 reduction input shape
+
 per_token_group_quant_fp8:
   shapes:
     - [7, 512, 64]

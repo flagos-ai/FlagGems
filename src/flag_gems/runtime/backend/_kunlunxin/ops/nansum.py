@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import weakref
 
 import torch
 import triton
@@ -207,6 +208,11 @@ def _permute_last(inp, dims):
 
 def _nansum_global(inp, out_dtype):
     """Full-tensor (flat) reduction; returns a scalar tensor of out_dtype."""
+    if not inp.is_contiguous():
+        # The flat kernels below read the base pointer linearly; a strided
+        # input must be materialized first (torch.nansum ignores NaN, so a
+        # plain copy preserves the reduced values).
+        inp = inp.contiguous()
     M = inp.numel()
     out = torch.empty((), dtype=out_dtype, device=inp.device)
     if M == 0:
@@ -291,7 +297,7 @@ def _nansum_dim_impl(inp, dim, out_dtype):
     return out
 
 
-def nansum(inp, dim=None, keepdim=False, *, dtype=None):
+def nansum_impl(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN NANSUM")
     if dtype is None:
         if inp.dtype == torch.bool:
@@ -377,9 +383,184 @@ def nansum(inp, dim=None, keepdim=False, *, dtype=None):
     return data
 
 
+@triton.jit
+def _nansum_grad_offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += index % shape[axis] * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
+def nansum_backward_kernel(
+    inp,
+    grad_out,
+    out,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    GS: tl.constexpr,
+    XC: tl.constexpr,
+    SCALAR_G: tl.constexpr,
+    MASKED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # grad_input = grad_output broadcast to the input shape, zeroed at the
+    # positions where the input is NaN (torch.nansum backward semantics).
+    # NaN detection uses the integer bit pattern: `x != x` lowers to an
+    # unordered float compare (setuo) that the XPU LLVM backend cannot select.
+    if tl.constexpr(
+        (inp.dtype.element_ty == tl.float64) or (inp.dtype.element_ty == tl.int64)
+    ):
+        cdtype = tl.float64
+    else:
+        cdtype = tl.float32
+
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # Loads are unmasked on purpose: `_nansum_grad_offset` always returns an
+    # in-range offset (it folds the index modulo the shape), and the contiguous
+    # path clamps to the last element. A large masked load tile whose active
+    # lanes are a tiny prefix is miscompiled on XPU (verified: BLOCK=1024,
+    # N=8 returned 0.0 for the upper lanes). The masked store is also ~2-3x
+    # slower than an unmasked one, so callers only enable it for tail tiles
+    # (MASKED=False whenever N is a multiple of BLOCK).
+    if XC:
+        x_off = tl.minimum(i, N - 1) if MASKED else i
+    else:
+        x_off = _nansum_grad_offset(i, SHAPE, XS)
+    x = tl.load(inp + x_off).to(cdtype)
+    if tl.constexpr(
+        (inp.dtype.element_ty == tl.float64) or (inp.dtype.element_ty == tl.int64)
+    ):
+        b = x.to(tl.int64, bitcast=True)
+        is_nan = (b & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
+    else:
+        b = x.to(tl.int32, bitcast=True)
+        is_nan = (b & 0x7FFFFFFF) > 0x7F800000
+    if SCALAR_G:
+        g = tl.load(grad_out)
+    else:
+        g = tl.load(grad_out + _nansum_grad_offset(i, SHAPE, GS))
+    g = g.to(cdtype)
+    # torch.nansum backward is `grad * (self == self)`, so a non-finite grad
+    # at a NaN input yields NaN (inf * 0), not 0. Keep the multiply form; a
+    # `where(is_nan, 0, g)` select would silently turn that NaN into 0.
+    val = g * tl.where(is_nan, 0.0, 1.0).to(cdtype)
+    if MASKED:
+        tl.store(out + i, val, mask=i < N)
+    else:
+        tl.store(out + i, val)
+
+
+_NANSUM_BWD_CODE = {}
+
+
+def _make_nansum_backward(inp, dim, keepdim):
+    shape, dtype, device = (tuple(inp.shape), inp.dtype, inp.device)
+    rank, n = (len(shape), inp.numel())
+    if dim is None or (isinstance(dim, (tuple, list)) and (not dim)):
+        reduced = tuple(range(rank))
+    else:
+        dims = dim if isinstance(dim, (tuple, list)) else (dim,)
+        reduced = tuple(sorted({d % rank for d in dims})) if rank else ()
+    # Big unmasked tiles are much faster on XPU; back off to 8192 when the
+    # final tile is a partial one so the masked store stays in the verified
+    # range.
+    block = min(max(triton.next_power_of_2(n), 256), 16384)
+    if n % block:
+        block = min(block, 8192)
+    masked = bool(n % block)
+    base = (device, dtype, shape, reduced, keepdim)
+    grid = (n + block - 1) // block
+    original = weakref.ref(inp)
+    original_contiguous = inp.is_contiguous()
+    common_key = (base, "scalar", inp.data_ptr() & 15)
+    scalar_launch = _NANSUM_BWD_CODE.get(common_key)
+    scalar_args = (n, shape, (), (), True, True, masked, block)
+
+    def backward(saved, grad):
+        nonlocal scalar_launch
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if not n:
+            return out
+        if (
+            original_contiguous
+            and saved is original()
+            and (grad.numel() == 1)
+            and (grad.dtype == dtype)
+        ):
+            with torch_device_fn.device(device):
+                if scalar_launch is None:
+                    compiled = nansum_backward_kernel[grid,](
+                        saved, grad, out, *scalar_args, num_warps=4
+                    )
+                    scalar_launch = compiled[grid, 1, 1]
+                    _NANSUM_BWD_CODE[common_key] = scalar_launch
+                else:
+                    scalar_launch(saved, grad, out, *scalar_args)
+            return out
+        xc, scalar = (saved.is_contiguous(), grad.numel() == 1)
+        xs = () if xc else tuple(saved.stride())
+        if scalar:
+            gs = ()
+        elif keepdim:
+            gs = tuple(
+                0 if axis in reduced else stride
+                for (axis, stride) in enumerate(grad.stride())
+            )
+        else:
+            strides = iter(grad.stride())
+            gs = tuple(
+                0 if axis in reduced else next(strides) for axis in range(rank)
+            )
+        key = (
+            base,
+            xs,
+            gs,
+            grad.dtype,
+            saved.data_ptr() & 15,
+            grad.data_ptr() & 15,
+            block,
+            masked,
+        )
+        args = (saved, grad, out, n, shape, xs, gs, xc, scalar, masked, block)
+        with torch_device_fn.device(device):
+            launch = _NANSUM_BWD_CODE.get(key)
+            if launch is None:
+                compiled = nansum_backward_kernel[grid,](*args, num_warps=4)
+                launch = compiled[grid, 1, 1]
+                _NANSUM_BWD_CODE[key] = launch
+            else:
+                launch(*args)
+        return out
+
+    return backward
+
+
+class NansumKunlunxinFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.backward_plan = _make_nansum_backward(inp, dim, keepdim)
+        ctx.save_for_backward(inp)
+        return nansum_impl(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (inp,) = ctx.saved_tensors
+        return ctx.backward_plan(inp, grad_output), None, None, None
+
+
+def nansum(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS_KUNLUNXIN NANSUM")
+    if inp.is_floating_point() and inp.requires_grad:
+        return NansumKunlunxinFunction.apply(inp, dim, keepdim, dtype)
+    return nansum_impl(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+
+
 def nansum_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     logger.info("GEMS_KUNLUNXIN NANSUM_OUT")
-    result = nansum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+    result = nansum_impl(inp, dim=dim, keepdim=keepdim, dtype=dtype)
     if out.shape != result.shape:
         out.resize_(result.shape)
     torch.ops.aten._copy_from(result, out.reshape(result.shape), False)
