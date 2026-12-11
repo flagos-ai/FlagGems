@@ -241,7 +241,6 @@ def close(a, b, dtype):
 
 @pytest.mark.unsafe_view
 @pytest.mark.unsafe_view_backward
-@pytest.mark.sort_backward
 @pytest.mark.parametrize("dtype", _test_unsafe_view_edges_DTYPES)
 def test_rank9_and_scalar_view(dtype):
     shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
@@ -290,3 +289,26 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.unsafe_view
+@pytest.mark.unsafe_view_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("offset", [0, 3])
+def test_unsafe_view_inplace_alias_and_gradient(dtype, offset):
+    base = torch.randn(15, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    ref = base.detach().clone().requires_grad_()
+    source = base[offset : offset + 12].view(3, 4)
+    ref_source = ref[offset : offset + 12].view(3, 4)
+    actual = flag_gems.unsafe_view(source, (2, 6))
+    expected = torch.ops.aten._unsafe_view(ref_source, (2, 6))
+    before_version = source._version
+    actual.add_(2)
+    expected.add_(2)
+    assert actual.data_ptr() == source.data_ptr()
+    assert source._version == before_version
+    utils.gems_assert_equal(base, utils.to_reference(ref))
+    incoming = torch.randn_like(actual)
+    got = torch.autograd.grad(actual, base, incoming)[0]
+    want = torch.autograd.grad(expected, ref, incoming)[0]
+    utils.gems_assert_equal(got, utils.to_reference(want))

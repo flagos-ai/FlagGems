@@ -51,7 +51,10 @@ def _view_forward(x, size):
     strides = computeStride(x.shape, x.stride(), size)
     if strides is None:
         raise RuntimeError("unsafe view requires compatible strides")
-    return torch.as_strided(x, tuple(size), strides)
+    # set_ binds storage without creating a differentiable view of x. Native
+    # _unsafe_view has an independent version counter and permits output writes.
+    out = torch.empty(0, dtype=x.dtype, device=x.device)
+    return out.set_(x.untyped_storage(), x.storage_offset(), tuple(size), strides)
 
 
 class IndexBackwardFunction(torch.autograd.Function):
