@@ -40,6 +40,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .index_select import index_select
+
 logger = logging.getLogger(__name__)
 
 _INT32_OFFSET_LIMIT = 1 << 31
@@ -573,12 +575,43 @@ def _index_add_impl(out, index, src, dim, alpha):
         out.copy_(out_work)
 
 
-def index_add(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_ENFLAME INDEX_ADD")
+def _index_add_forward(inp, dim, index, src, alpha):
     _check_args(inp, dim, index, src)
     out = inp.clone()
     _index_add_impl(out, index, src, dim, alpha)
     return out
+
+
+def index_add_backward(grad_output, dim, index, alpha=1):
+    """Source gradient: gather the output gradient at the scattered indices, scaled by alpha."""
+    logger.debug("GEMS_ENFLAME INDEX_ADD_BACKWARD")
+    grad_src = index_select(grad_output, dim, index)
+    if alpha == 1:
+        return grad_src
+    return grad_src * alpha
+
+
+class _IndexAddOpFunction(torch.autograd.Function):
+    # index_add must stay differentiable so autograd routes the src gradient via index_add_backward.
+    @staticmethod
+    def forward(ctx, inp, dim, index, src, alpha):
+        ctx.dim = dim
+        ctx.alpha = alpha
+        # save_for_backward so autograd tracks index and rejects an index that
+        # was modified in place after the forward pass.
+        ctx.save_for_backward(index)
+        return _index_add_forward(inp, dim, index, src, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        grad_src = index_add_backward(grad_output, ctx.dim, index, ctx.alpha)
+        return grad_output, None, None, grad_src, None
+
+
+def index_add(inp, dim, index, src, alpha=1):
+    logger.debug("GEMS_ENFLAME INDEX_ADD")
+    return _IndexAddOpFunction.apply(inp, dim, index, src, alpha)
 
 
 def index_add_(inp, dim, index, src, alpha=1):

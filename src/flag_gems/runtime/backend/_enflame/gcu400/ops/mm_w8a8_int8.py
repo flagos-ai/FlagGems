@@ -350,14 +350,9 @@ def _tile_config(m, n, k):
     # 256x256x256 = 0.727ms / 189 TF, 256x128x256 = 1.171ms, 512x128x256 = 0.771ms;
     # On 1024x4096x4096, 0.200ms vs 0.316ms (256x128x256).
     block_n = 256 if (m > 128 and n >= 256) else 128
-    # BLOCK_K tiers: a wider K tile cuts the number of K-direction iterations and
-    # raises the MMA reuse of each program. Local A/B on the mm_w8a8 core cases
-    # (15 cases, see the report):
-    #   for k>=512 BLOCK_K=512 beats 256 across the board (4096^3: 1.192 -> 0.646ms
-    #   /115 -> 212 TF, 2048^3: 0.162 -> 0.0966ms/106 -> 178 TF, 1024^3: 0.0327 ->
-    #   0.0208ms), while small-K shapes regress, so the 128/64/32 tiers stay.
+    # BLOCK_K=512 gives wrong, run-to-run varying results on GCU400 for large K, so cap it at 256.
     if k >= 512:
-        block_k = 512
+        block_k = 256
     elif k >= 128:
         block_k = 128
     elif k < 64:
@@ -379,11 +374,9 @@ def _tile_config(m, n, k):
         # single stage saves one layer of synchronisation: measured on 384^3,
         # num_stages=1 -> 0.0094ms/12.0 TF, num_stages=2 -> 0.0134ms.
         num_stages = 1
-        # Small K also benefits from a wide K tile: on 384^3, BK=512 (last block
-        # half full) is 1.4x faster than BK=128 (0.0094 vs 0.0134ms) because the
-        # K-direction loop count drops from 3 to 1.
+        # Same K-tile cap as the main tier above: 512 is not a usable BLOCK_K here.
         if k >= 256:
-            block_k = max(block_k, 512)
+            block_k = max(block_k, 256)
 
     # Extremely narrow N (n < 128, mask active throughout the tile) paired with a 256-wide K tile falls into GCU's
     # silently-wrong-value zone: measurements show 256x1x2048 has 45/256 wrong elements (max absolute difference 8.75).
