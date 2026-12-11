@@ -164,9 +164,9 @@ class _ForwardShapeBenchmark:
                 # `math.prod()` over every core-shape entry. `median_dim` also
                 # ships argument tuples such as `[[32, 384, 128], 1, false]`,
                 # where `math.prod()` raises TypeError before any kernel runs,
-                # on every vendor — not just enflame. Load without that filter,
-                # then apply it to the shape part of each entry so the memory
-                # budget is still honoured.
+                # on every vendor. Load without that filter, then apply it to
+                # the shape part of each entry so the memory budget is still
+                # honoured.
                 self.is_backward = False
                 try:
                     super().set_shapes(shape_file_path)
