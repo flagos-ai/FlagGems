@@ -22808,6 +22808,18 @@ ops:
   - Math
   stages:
   - stable: '4.0'
+- id: sqrt_backward
+  description: Backward of real sqrt using the saved result; grad / (2 * result).
+  for:
+  - sqrt
+  labels:
+  - KernelGen
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: square
   description: Returns a new tensor with the square of the elements of input.
   for:
