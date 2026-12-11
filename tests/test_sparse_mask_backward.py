@@ -39,7 +39,7 @@ def test_sparse_mask_backward(dtype):
     res_out = flag_gems.sparse_mask(inp, mask)
     utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense().to(dtype))
 
-    out_grad = torch.randn_like(ref_out.to_dense())
+    out_grad = torch.randn_like(res_out.to_dense())
     ref_grad = utils.to_reference(out_grad, True)
 
     ref_in_grad = torch.autograd.grad(ref_out.to_dense(), ref_inp, ref_grad)[0]
@@ -57,11 +57,12 @@ def test_sparse_mask_backward_non_contiguous(dtype=torch.float64):
     mask = torch.eye(4, dtype=dtype, device=flag_gems.device).to_sparse()
 
     ref_inp = utils.to_reference(inp_nc.contiguous(), True)
-    ref_out = torch.ops.aten.sparse_mask(ref_inp, mask)
+    ref_mask = utils.to_reference(mask, True)
+    ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     res_out = flag_gems.sparse_mask(inp_nc, mask)
     utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense())
 
-    out_grad = torch.randn_like(ref_out.to_dense())
+    out_grad = torch.randn_like(res_out.to_dense())
     ref_grad = utils.to_reference(out_grad, True)
 
     ref_in_grad = torch.autograd.grad(ref_out.to_dense(), ref_inp, ref_grad)[0]
