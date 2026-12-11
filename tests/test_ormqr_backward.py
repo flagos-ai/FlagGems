@@ -487,3 +487,24 @@ def test_ormqr_rejects_unsupported_dtype(dtype, needs_grad):
     other = torch.ones((3, 2), device=a.device, dtype=dtype)
     with pytest.raises(RuntimeError):
         flag_gems.ormqr(a, tau, other)
+
+
+@pytest.mark.ormqr
+@pytest.mark.ormqr_backward
+@pytest.mark.parametrize(
+    "left,transpose", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_backward_private_buffer_does_not_mutate_caller(left, transpose):
+    case = make_case("ormqr", torch.float32, (8, 4, 3), variant=0 if left else 1)
+    a, tau, other = [x.detach().requires_grad_() for x in case.args]
+    reference = [x.detach().clone().requires_grad_() for x in (a, tau, other)]
+    incoming = torch.randn_like(other)
+    before = incoming.clone()
+    expected = torch.ormqr(*reference, left=left, transpose=transpose)
+    actual = flag_gems.ormqr(a, tau, other, left=left, transpose=transpose)
+    want = torch.autograd.grad(expected, reference, incoming)
+    got = torch.autograd.grad(actual, (a, tau, other), incoming)
+    utils.gems_assert_equal(incoming, utils.to_reference(before))
+    assert got[2].data_ptr() != incoming.data_ptr()
+    for value, ref in zip(got, want):
+        utils.gems_assert_close(value, utils.to_reference(ref), value.dtype, atol=1e-4)

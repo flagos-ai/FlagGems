@@ -108,6 +108,11 @@ def _reflect(
 
 
 def ormqr_backward(a, tau, other, grad, left, transpose):
+    """First-order reflector VJP; higher derivatives of a/tau are unsupported.
+
+    Forward states retain O(k * other.numel()) elements. A single private
+    gradient buffer suffices because each CTA reads its full batch before writing.
+    """
     shape = tuple(other.shape)
     batch_shape = shape[:-2]
     batch = math.prod(batch_shape)
@@ -159,12 +164,8 @@ def ormqr_backward(a, tau, other, grad, left, transpose):
             states.append(y)
         # Parameter gradients need the saved forward states. Only the running
         # gradient can reuse buffers; never overwrite other or the caller's grad.
-        buffers = [
-            torch.empty(shape, dtype=other.dtype, device=other.device)
-            for _ in range(min(count, 2))
-        ]
+        dx = torch.empty(shape, dtype=other.dtype, device=other.device)
         for index in range(count - 1, -1, -1):
-            dx = buffers[(count - 1 - index) % len(buffers)]
             _reflect[batch,](
                 a,
                 tau,

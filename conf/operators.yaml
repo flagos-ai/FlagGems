@@ -17109,7 +17109,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: outer
   description: 'Computes outer product of self and the input vector.
 
