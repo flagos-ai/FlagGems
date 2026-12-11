@@ -89,6 +89,18 @@ LINALG_MATMUL_ZERO_SIZED_SHAPES = [
     ((2, 5), (0, 5, 6)),  # (M, K) @ (0, K, N) -> (0, M, N)
 ]
 
+# The reference product below runs native ``torch.linalg.matmul`` on the
+# target device. On kunlunxin that native path raises for a zero-sized batched
+# operand (XMLIR bmm error code 7; cublasLt
+# ``A ptr(0)!=nullptr`` at lt_matmul.cpp:940), so no expected result can be
+# produced and the candidate is never reached. Skip only these exact pairs on
+# that vendor; every non-batched zero-sized case still exercises the operator.
+KLX_ZERO_BATCH_REFERENCE_BROKEN = {
+    ((0, 2, 5), (0, 5, 6)),
+    ((1, 0, 2, 5), (0, 5, 6)),
+    ((2, 5), (0, 5, 6)),
+}
+
 
 @pytest.mark.linalg_matmul
 @pytest.mark.parametrize("shape1, shape2", LINALG_MATMUL_BROADCAST_SHAPES)
@@ -114,6 +126,16 @@ def test_linalg_matmul_broadcast(shape1, shape2, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_linalg_matmul_zero_sized(shape1, shape2, dtype):
     """Test zero-sized inputs: output shape must match native matmul"""
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and (shape1, shape2) in KLX_ZERO_BATCH_REFERENCE_BROKEN
+    ):
+        pytest.skip(
+            "kunlunxin native reference linalg_matmul raises on zero-sized "
+            "batched operands (XMLIR bmm error code 7; A ptr(0)!=nullptr at "
+            "lt_matmul.cpp:940)"
+        )
+
     mat1 = torch.randn(shape1, dtype=dtype, device=flag_gems.device)
     mat2 = torch.randn(shape2, dtype=dtype, device=flag_gems.device)
     ref_mat1 = utils.to_reference(mat1, True)
@@ -254,6 +276,11 @@ def _test_linalg_matmul_double_grad(dtype):
     if dtype in (torch.float16, torch.bfloat16):
         res_sum = res_dd.float().sum()
         ref_sum = ref_dd.float().sum()
+        if flag_gems.vendor_name == "kunlunxin":
+            # --ref=cpu leaves the reference scalar on CPU. Compare both
+            # reduced scalars there; XPU le cannot mix device and CPU tensors.
+            res_sum = res_sum.cpu()
+            ref_sum = ref_sum.cpu()
         assert abs(res_sum - ref_sum) <= 0.05 * ref_sum.abs()
     else:
         utils.gems_assert_close(res_dd, ref_dd, dtype)
