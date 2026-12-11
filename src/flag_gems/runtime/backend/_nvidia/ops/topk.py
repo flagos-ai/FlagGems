@@ -14,12 +14,12 @@
 
 import torch
 
-from flag_gems.runtime.backend.row_topk import select
+from flag_gems.ops.row_topk import select
 
 _devices = frozenset(
     i
-    for i in range(torch.musa.device_count())
-    if torch.musa.get_device_capability(i) == (3, 1)
+    for i in range(torch.cuda.device_count())
+    if torch.cuda.get_device_capability(i) == (9, 0)
 )
 
 

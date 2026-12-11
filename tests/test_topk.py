@@ -133,7 +133,7 @@ def test_topk_non_contiguous_input(topk, largest, dtype):
 
 @pytest.mark.topk
 def test_topk_radix_tle_config_uses_large_fp32_shape_heuristic():
-    topk_op = import_module(flag_gems.topk.__module__)
+    topk_op = import_module("flag_gems.ops.topk")
 
     assert topk_op._get_topk_radix_tle_config(torch.float32, 32768, 256, 256) == (
         1024,
@@ -246,5 +246,132 @@ def test_thead_topk_runtime_width(width, k):
     expected = torch.topk(scores, k, dim=-1, sorted=True).values
     values, indices = flag_gems.topk(scores, k, dim=-1, sorted=False)
     assert bool(((indices >= 0) & (indices < width)).all())
-    assert torch.equal(values, scores.gather(-1, indices))
-    assert torch.equal(values.sort(dim=-1, descending=True).values, expected)
+    utils.gems_assert_equal(values, scores.gather(-1, indices))
+    utils.gems_assert_equal(values.sort(dim=-1, descending=True).values, expected)
+
+
+_PLATFORM_TOPK_CAPABILITY = {"nvidia": (9, 0), "mthreads": (3, 1)}
+_platform_topk_device_api = flag_gems.runtime.torch_device_fn
+_platform_topk_skip = pytest.mark.skipif(
+    flag_gems.vendor_name not in _PLATFORM_TOPK_CAPABILITY
+    or not _platform_topk_device_api.is_available()
+    or _platform_topk_device_api.get_device_capability()
+    != _PLATFORM_TOPK_CAPABILITY[flag_gems.vendor_name],
+    reason="requires an SM90 or MP31 device",
+)
+
+
+def _platform_topk_inputs(rows, width, dtype, state):
+    gen = torch.Generator().manual_seed(421 + state)
+    x = torch.randint(-4, 5, (rows, width), generator=gen).to(dtype)
+    if state == 1:
+        x.zero_()
+    x[:, 1::13] = -0.0
+    x[:, 2::13] = torch.inf
+    x[:, 3::13] = -torch.inf
+    bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
+    x.view(bits)[:, 4::13] = 0x7FC3 if dtype == torch.bfloat16 else 0x7FC00013
+    return x
+
+
+def _check_platform_topk(actual, host, k, largest, ordered):
+    values, indices = actual
+    bits = torch.int16 if host.dtype == torch.bfloat16 else torch.int32
+    idx = indices.cpu()
+    assert idx.dtype == torch.int64
+    assert ((idx >= 0) & (idx < host.size(-1))).all()
+    assert (idx.sort(dim=-1).values.diff(dim=-1) != 0).all()
+    utils.gems_assert_equal(host.view(bits).gather(-1, idx), values.view(bits).cpu())
+    expected = host.float().sort(dim=-1, descending=largest).values[:, :k]
+    got = values.cpu().float()
+    if not ordered:
+        got = got.sort(dim=-1, descending=largest).values
+    utils.gems_assert_close(got, expected, torch.float32, equal_nan=True)
+    # Retain the original zero-tolerance contract.
+    utils.gems_assert_equal(got, expected, equal_nan=True)
+
+
+@pytest.mark.topk
+@_platform_topk_skip
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "rows,width,k",
+    [(3, 31, 1), (8, 2047, 8), (64, 4097, 128), (4, 10013, 63), (2, 65537, 2048)],
+)
+@pytest.mark.parametrize(
+    "largest,ordered", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_platform_topk(dtype, rows, width, k, largest, ordered):
+    host = _platform_topk_inputs(rows, width, dtype, 0)
+    # The public reduction has a noncontiguous input and a non-last axis.
+    x = host.to(flag_gems.device).T
+    v, i = flag_gems.topk(x, k, dim=0, largest=largest, sorted=ordered)
+    _check_platform_topk((v.T, i.T), host, k, largest, ordered)
+
+
+@pytest.mark.topk
+@_platform_topk_skip
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_platform_topk_compiled_graph(dtype):
+    dev = flag_gems.device
+    api = getattr(torch, dev)
+    graph_type = api.CUDAGraph if dev == "cuda" else api.MUSAGraph
+    sample = _platform_topk_inputs(4, 65537, dtype, 0)
+    x = sample.to(dev)
+
+    def select(t):
+        return flag_gems.topk(t, 128, sorted=True)
+
+    compiled = torch.compile(select, backend="inductor", fullgraph=True)
+    compiled(x)
+    api.synchronize()
+    graph = graph_type()
+    with api.graph(graph):
+        output = compiled(x)
+    for state in (0, 1, 2, 0):
+        host = _platform_topk_inputs(4, 65537, dtype, state)
+        x.copy_(host)
+        for _ in range(2):
+            output[0].fill_(71)
+            output[1].fill_(-1)
+            graph.replay()
+            api.synchronize()
+            _check_platform_topk(output, host, 128, True, True)
+
+    x = sample.to(dev).requires_grad_()
+    values, indices = compiled(x)
+    weights = torch.arange(1, values.shape[-1] + 1, dtype=dtype, device=dev).expand_as(
+        values
+    )
+    (values * weights).sum().backward()
+    expected = torch.zeros_like(sample)
+    expected.scatter_(1, indices.cpu(), weights.cpu())
+    utils.gems_assert_equal(x.grad.cpu(), expected)
+
+
+@pytest.mark.topk
+@_platform_topk_skip
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="requires MUSA dispatch")
+def test_mthreads_topk_aten_registration(monkeypatch):
+    """The public ATen entry must reach the selected MUSA TopK implementation."""
+    vendor = import_module(flag_gems.topk.__module__)
+    assert vendor.__name__.endswith("_mthreads.ops.topk")
+    select = vendor.select
+    hits = []
+
+    def tracked_select(*args, **kwargs):
+        hits.append(True)
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(vendor, "select", tracked_select)
+    host = torch.arange(32, dtype=torch.float32).reshape(2, 16)
+    expected_values, expected_indices = torch.topk(host, 3, dim=-1)
+    device_input = host.to(flag_gems.device)
+    with flag_gems.use_gems(include=["topk"]):
+        assert "topk" in flag_gems.current_work_registrar.get_all_keys()
+        values, indices = torch.ops.aten.topk.default(
+            device_input, 3, -1, True, True
+        )
+    assert hits == [True]
+    utils.gems_assert_equal(values, expected_values)
+    utils.gems_assert_equal(indices, expected_indices)

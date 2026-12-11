@@ -271,7 +271,6 @@ from .ones_like import ones_like
 from .ormqr import ormqr
 from .pad import constant_pad_nd, pad
 from .permute_copy import permute_copy
-from .platform_topk import topk
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
@@ -319,6 +318,7 @@ from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
 from .tile import tile
+from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide
