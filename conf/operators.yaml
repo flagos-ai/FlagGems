@@ -1201,7 +1201,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: addmm_dtype
   description: 'A variant of `addmm` that allows the dtype of the output tensor to
     be specified.

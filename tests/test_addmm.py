@@ -1065,6 +1065,10 @@ def test_addmm_backward_noncontiguous(dtype):
 @pytest.mark.addmm_backward
 def test_addmm_backward_fused_kernel_count():
     """Bias and both matrix gradients are emitted by one Triton launch."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler does not populate GCU device_time_total on enflame backend"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     M = N = K = 64
