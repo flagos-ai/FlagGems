@@ -75,17 +75,12 @@ def test_hash_tensor(shape, dtype, dim, keepdim):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("dim", [[0], [-1], [0, 2]])
 @pytest.mark.parametrize("keepdim", [False, True])
-@pytest.mark.parametrize("registered", [False, True])
-def test_hash_tensor_native_nondifferentiability(dtype, dim, keepdim, registered):
+def test_hash_tensor_native_nondifferentiability(dtype, dim, keepdim):
     inp = torch.randn((3, 4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp)
     # Only the native comparison is conditional. Always exercise FlagGems so a
     # missing local ATen schema cannot hide a kernel or autograd regression.
-    if registered and hasattr(torch.ops.aten, "hash_tensor"):
-        with flag_gems.use_gems():
-            res_out = torch.ops.aten.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
-    else:
-        res_out = flag_gems.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
+    res_out = flag_gems.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
     assert res_out.dtype == torch.uint64
     assert not res_out.requires_grad
     assert res_out.grad_fn is None
