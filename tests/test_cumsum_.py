@@ -68,7 +68,7 @@ def test_operator_contract_cumsum_inplace_dtype_and_strided_alias(dtype):
     view = backing[:, ::2]
     actual = flag_gems.cumsum_(view, 0)
     assert actual is view
-    torch.testing.assert_close(backing.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(backing.cpu(), expected)
 
 
 @pytest.mark.cumsum_
@@ -78,7 +78,12 @@ def test_operator_contract_cumsum_boolean_shortcuts(shape):
     source = torch.ones(shape, dtype=torch.bool)
     expected = source.clone().cumsum_(0)
     actual = flag_gems.cumsum_(source.to(flag_gems.device), 0)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
     with pytest.raises(RuntimeError):
         flag_gems.cumsum(
             torch.ones(3, dtype=torch.bool, device=flag_gems.device),

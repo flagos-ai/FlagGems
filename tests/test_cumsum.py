@@ -129,7 +129,7 @@ def test_operator_contract_cumsum_column_grid(width):
     x = torch.full((2, width), 2**30, dtype=torch.int32, device=flag_gems.device)
     expected = torch.cumsum(x.cpu(), 0)
     actual = flag_gems.cumsum(x, 0)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.cumsum_out
@@ -147,7 +147,7 @@ def test_operator_contract_cumsum_out(layout, dtype):
     expected = torch.cumsum(x.cpu(), 0, dtype=dtype)
     actual = flag_gems.cumsum_out(x, 0, out=out)
     assert actual is out
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
     if layout == "strided":
         assert torch.all(backing[:, ::2].cpu() == -7)
 
@@ -159,4 +159,9 @@ def test_operator_contract_cumsum_out(layout, dtype):
 def test_operator_contract_cumsum_empty_scalar_and_chunks(shape, dim):
     x = torch.ones(shape, dtype=torch.float16, device=flag_gems.device)
     expected = torch.cumsum(x.cpu(), dim)
-    torch.testing.assert_close(flag_gems.cumsum(x, dim).cpu(), expected)
+    utils.gems_assert_close(
+        flag_gems.cumsum(x, dim).cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )

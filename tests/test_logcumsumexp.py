@@ -348,8 +348,12 @@ def test_operator_contract_logcumsumexp_stable_prefix(values, dim):
     if dim == 1:
         x = x.T
     expected = torch.logcumsumexp(x.cpu(), dim)
-    torch.testing.assert_close(
-        flag_gems.logcumsumexp(x, dim).cpu(), expected, equal_nan=True
+    utils.gems_assert_close(
+        flag_gems.logcumsumexp(x, dim).cpu(),
+        expected,
+        expected.dtype,
+        equal_nan=True,
+        torch_tolerances=(None, None),
     )
 
 
@@ -361,7 +365,12 @@ def test_operator_contract_logcumsumexp_long_strided_out():
     expected = torch.logcumsumexp(x.cpu(), 0)
     actual = flag_gems.logcumsumexp_out(x, 0, out=out)
     assert actual is out
-    torch.testing.assert_close(actual.cpu(), expected, atol=2e-4, rtol=2e-5)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(2e-5, 2e-4),
+    )
     assert torch.all(backing[:, 0].cpu() == -7)
 
 
@@ -389,7 +398,7 @@ def test_review_logcumsumexp_out_dtype_guard(shape, monkeypatch):
         with pytest.raises(RuntimeError):
             torch.ops.aten.logcumsumexp.out(x, 0, out=out)
     assert calls == [True]
-    torch.testing.assert_close(out.cpu(), before, rtol=0, atol=0)
+    utils.gems_assert_equal(out.cpu(), before)
 
 
 @pytest.mark.logcumsumexp_out
@@ -402,7 +411,12 @@ def test_review_logcumsumexp_public_out_stride():
     with _registered_dispatch("logcumsumexp_out"):
         result = torch.ops.aten.logcumsumexp.out(x, 0, out=out)
     assert result is out
-    torch.testing.assert_close(result.cpu(), expected)
+    utils.gems_assert_close(
+        result.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
     assert torch.all(backing[:, ::2].cpu() == -17)
 
 
@@ -417,4 +431,9 @@ def test_review_logcumsumexp_public_out_scalar_empty(shape, dim):
         assert "logcumsumexp.out" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.logcumsumexp.out(x, dim, out=out)
     assert actual is out
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
