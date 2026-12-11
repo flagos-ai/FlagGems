@@ -322,8 +322,15 @@ def test_matrix_H_write_through(shape, layout, dtype):
 
     # matrix_H shares storage, so a write through the returned view must reach
     # the input and its backing tensor exactly like the native view does.
-    res_out.fill_(2.5)
-    ref_out.fill_(2.5)
+    if flag_gems.vendor_name == "kunlunxin" and dtype.is_complex:
+        # Native XPU fill_ lacks complex kernels. Writing the real-valued
+        # component views preserves the same write-through/aliasing checks.
+        for out in (res_out, ref_out):
+            out.real.fill_(2.5)
+            out.imag.fill_(0.0)
+    else:
+        res_out.fill_(2.5)
+        ref_out.fill_(2.5)
 
     _assert_equal(res_out, ref_out)
     _assert_equal(inp, ref_inp)
