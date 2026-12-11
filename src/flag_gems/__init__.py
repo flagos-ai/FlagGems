@@ -2295,7 +2295,12 @@ _FULL_CONFIG = (
     ("prelu", prelu),
     ("prod", prod, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("prod.dim_int", prod_dim, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("put", put),
+    (
+        "put",
+        put,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("put.out", put_out),
     ("put_", put_),
     ("quantile", quantile),
