@@ -186,6 +186,46 @@ def test_max_dim(shape, dim, keepdim, dtype):
 
 
 @pytest.mark.max_dim
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", [1, -1, 0])
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_max_dim_propagates_nan(dtype, dim, keepdim):
+    # Regression for issue #8767: max.dim must propagate NaN and return the
+    # first NaN index, including when NaN sits in the second reduction tile.
+    shape = (5, 4) if dim == 0 else (4, 5)
+    inp = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
+    if dim == 0:
+        inp[1, 0] = float("nan")
+        inp[4, 0] = float("nan")
+        inp[2, 2] = float("nan")
+    else:
+        inp[0, 1] = float("nan")
+        inp[0, 4] = float("nan")
+        inp[2, 0] = float("nan")
+        inp[2, 3] = float("nan")
+    ref_inp = utils.to_reference(inp)
+    ref_value, ref_index = torch.max(ref_inp, dim=dim, keepdim=keepdim)
+    res_value, res_index = flag_gems.max_dim(inp, dim=dim, keepdim=keepdim)
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value, equal_nan=True)
+
+
+@pytest.mark.max_dim
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_dim_nan_across_tiles(dtype):
+    # The first iteration tile contains only finite values; the NaN is in a
+    # later tile, so the cross-block update must select it.
+    inp = torch.zeros((2, 4096), dtype=dtype, device=flag_gems.device)
+    inp[0, 3000] = float("nan")
+    inp[1, 4095] = float("nan")
+    ref_inp = utils.to_reference(inp)
+    ref_value, ref_index = torch.max(ref_inp, dim=1)
+    res_value, res_index = flag_gems.max_dim(inp, dim=1)
+    utils.gems_assert_equal(res_index, ref_index)
+    utils.gems_assert_equal(res_value, ref_value, equal_nan=True)
+
+
+@pytest.mark.max_dim
 @pytest.mark.skipif(
     flag_gems.vendor_name == "aipu", reason="Issue #3009: Big shape run slowly."
 )
