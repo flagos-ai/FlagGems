@@ -35,6 +35,15 @@
     }
   },
   {
+    "backend": "evas-epoch100",
+    "vendor": "evas",
+    "runner_label": "evas",
+    "command_aliases": ["evas"],
+    "label": "vendor/EVAS",
+    "gpu_check": "tools/gpu_check_evas.sh",
+    "enabled": false
+  },
+  {
     "backend": "hygon-dtk2604",
     "vendor": "hygon",
     "runner_label": "hygon",
@@ -149,7 +158,11 @@
       "image": "nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3",
       "options": "--gpus all --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
-      "runs_on_default": "nvidia-a100-0"
+      "runs_on_default": "nvidia-a100-0",
+      "runs_on_pool": [
+        {"label": "nvidia-a100-0", "runners": 8},
+        {"label": "nvidia-a100-2", "runners": 3}
+      ]
     }
   },
   {

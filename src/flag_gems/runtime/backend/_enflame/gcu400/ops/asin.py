@@ -24,6 +24,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic, tl_extra_shim
 
+from .asin_backward import asin_backward
+
 _asin = tl_extra_shim.asin
 logger = logging.getLogger(__name__)
 
@@ -195,14 +197,32 @@ def _flat_launch(A, out):
         )
 
 
-def asin(A):
-    logger.debug("GEMS_ENFLAME ASIN")
+def _asin_dispatch(A):
     src = A.contiguous()
     if _flat_ready(src):
         out = torch.empty_like(src)
         _flat_launch(src, out)
         return out
     return asin_kernel(src)
+
+
+class AsinFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _asin_dispatch(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (x,) = ctx.saved_tensors
+        return asin_backward(grad_output, x)
+
+
+def asin(A):
+    logger.debug("GEMS_ENFLAME ASIN")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return AsinFunction.apply(A)
+    return _asin_dispatch(A)
 
 
 def asin_(x):
