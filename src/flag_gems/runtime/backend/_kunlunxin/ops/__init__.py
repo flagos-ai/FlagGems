@@ -763,6 +763,7 @@ from .masked_select_backward import masked_select_backward
 from .matmul_bf16 import matmul_bf16
 from .matmul_int8 import matmul_int8
 from .matmuladd import matmuladd
+from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
 from .max import max, max_dim
 from .max_pool1d_with_indices import max_pool1d_with_indices  # noqa: F401
@@ -1942,6 +1943,7 @@ __all__ = [
     "matmul_bf16",
     "matmul_int8",
     "matmuladd",
+    "matrix_exp_backward",
     "matrix_power",
     "matrix_power_out",
     "max",
