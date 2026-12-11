@@ -1803,6 +1803,7 @@ from flag_gems.ops.unflatten_dense_tensors import unflatten_dense_tensors
 from flag_gems.ops.unfold_backward import unfold_backward
 from flag_gems.ops.unfold_copy import unfold_copy
 from flag_gems.ops.uniform import uniform, uniform_
+from flag_gems.ops.uniform_backward_ import uniform_backward_
 from flag_gems.ops.unique import _unique2
 from flag_gems.ops.unique_consecutive import unique_consecutive
 from flag_gems.ops.unique_dim import unique_dim
@@ -3657,6 +3658,7 @@ __all__ = [
     "unfold_copy",
     "uniform",
     "uniform_",
+    "uniform_backward_",
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
