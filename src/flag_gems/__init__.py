@@ -974,6 +974,7 @@ _FULL_CONFIG = (
         None,
         (f"Autograd{backend_info.dispatch_key}",),
     ),
+    ("_unsafe_view", unsafe_view, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("_upsample_bicubic2d_aa", _upsample_bicubic2d_aa),
     ("_upsample_bicubic2d_aa_backward", _upsample_bicubic2d_aa_backward),
     ("_upsample_bilinear2d_aa", _upsample_bilinear2d_aa),
