@@ -494,8 +494,17 @@ def _matrix_rank_rank2_kernel(
         lower_columns = tl.minimum(rows, 1)
         y = tl.load(a_base + lower_rows * N + lower_columns, mask=row_mask, other=0.0)
     elif TALL:
-        x = tl.load(a_base + rows * N, mask=row_mask, other=0.0)
-        y = tl.load(a_base + rows * N + 1, mask=row_mask, other=0.0)
+        # One 2-D tile instead of two strided masked loads: the pair of
+        # strided masked loads trips the CANN 9.2.1 bishengir
+        # hfusion-simplify-ops pass. This branch only runs for k == 2, so N
+        # is exactly the two columns the tile reads.
+        columns = tl.arange(0, 2)
+        tile = tl.load(
+            a_base + rows[:, None] * N + columns[None, :],
+            mask=row_mask[:, None],
+            other=0.0,
+        )
+        x, y = tl.split(tile)
     else:
         x = tl.load(a_base + rows, mask=row_mask, other=0.0)
         y = tl.load(a_base + N + rows, mask=row_mask, other=0.0)
