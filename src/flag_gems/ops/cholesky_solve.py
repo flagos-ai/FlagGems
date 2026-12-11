@@ -2659,6 +2659,50 @@ def _cholesky_solve_complex(B, L, upper, batch_shape, N, nrhs, X=None):
     return X
 
 
+class CholeskySolveFunction(torch.autograd.Function):
+    """Autograd node for ``cholesky_solve``.
+
+    ``aten::cholesky_solve`` has no standalone backward operator, so the
+    gradients run the kernels in ``cholesky_solve_backward``. Both partials
+    match ATen's ``CholeskySolveBackward``: the right-hand side uses the fused
+    two-sweep Triton solve, the factor uses the batched-matmul formula. The
+    kernels are real-only, and ``cholesky_solve`` rejects the differentiable
+    complex case before reaching this Function.
+    """
+
+    @staticmethod
+    def forward(ctx, B, L, upper):
+        ctx.upper = upper
+        out = cholesky_solve_impl(B, L, upper)
+        if ctx.needs_input_grad[1]:
+            # The factor partial is built from the forward solution.
+            ctx.save_for_backward(L, out)
+        else:
+            ctx.save_for_backward(L)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if ctx.needs_input_grad[1]:
+            L, out = ctx.saved_tensors
+        else:
+            (L,) = ctx.saved_tensors
+            out = None
+        from flag_gems.ops.cholesky_solve_backward import (
+            cholesky_solve_backward,
+            cholesky_solve_backward_factor,
+        )
+
+        # ATen computes the right-hand-side partial unconditionally: it is the
+        # input of the factor partial. Only materialise it for a requested grad
+        # when the factor is constant.
+        grad_B = cholesky_solve_backward(grad_output, L, ctx.upper)
+        grad_L = None
+        if ctx.needs_input_grad[1]:
+            grad_L = cholesky_solve_backward_factor(grad_B, L, out, ctx.upper)
+        return (grad_B if ctx.needs_input_grad[0] else None), grad_L, None
+
+
 def cholesky_solve(B, L, upper=False, *, _out=None):
     """Solves a system of linear equations with a positive-definite
     matrix using the Cholesky factorization.
@@ -2675,6 +2719,33 @@ def cholesky_solve(B, L, upper=False, *, _out=None):
     Returns:
         X: solution tensor of shape (*, N, nrhs)
     """
+    # ``cholesky_solve`` registers an Autograd-key fallthrough, so this entry
+    # owns the autograd node whenever a gradient is requested. Without the
+    # Function the dispatcher path keeps ATen's ``CholeskySolveBackward0``
+    # node, which calls ``grad.cholesky_solve`` and re-enters this operator --
+    # the Function, and the factor gradient it provides, is then never used.
+    if (
+        _out is None
+        and torch.is_grad_enabled()
+        and (B.requires_grad or L.requires_grad)
+    ):
+        if B.is_complex():
+            # The backward kernels are real-only, and under ``use_gems()`` no
+            # FlagGems matmul accepts complex pointers, so the factor partial
+            # has no implementation to call. ATen cannot cover it either: its
+            # node runs ``_cholesky_solve_helper``, whose FlagGems override
+            # only handles float32/float64. Fail loudly instead of returning a
+            # silently wrong (or missing) factor gradient.
+            raise NotImplementedError(
+                "cholesky_solve: the backward does not support complex inputs; "
+                "cast the inputs to float32/float64 to differentiate through "
+                "the solve"
+            )
+        return CholeskySolveFunction.apply(B, L, upper)
+    return cholesky_solve_impl(B, L, upper, _out=_out)
+
+
+def cholesky_solve_impl(B, L, upper=False, *, _out=None):
     logger.debug("GEMS CHOLESKY_SOLVE")
     assert L.dtype in (
         torch.float32,
