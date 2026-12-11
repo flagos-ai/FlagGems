@@ -337,7 +337,6 @@ def check_stream(op):
         assert all((actual == expected for (actual, expected) in launches)), launches
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(
@@ -347,7 +346,6 @@ def test_backward(dtype, shape, strided, variant):
     check_case("polygamma_backward", dtype, shape, strided, variant)
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dispatch,record", [(True, False), (False, True)])
 def test_dispatch_and_compute(dispatch, record):
@@ -358,20 +356,17 @@ def test_dispatch_and_compute(dispatch, record):
     )
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("hooks", [False, True])
 def test_saved_hooks_and_fresh_data(hooks):
     check_saved_hooks_and_fresh_data("polygamma_backward", hooks)
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 def test_nondefault_stream():
     check_stream("polygamma_backward")
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("order", range(7))
@@ -403,7 +398,6 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("order", [-1, -2, -5])
@@ -421,7 +415,6 @@ def test_negative_order_autograd_error_and_no_mutation(dtype, order):
     torch.testing.assert_close(value, before, rtol=0, atol=0)
 
 
-@pytest.mark.polygamma
 @pytest.mark.polygamma_backward
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("order", [8, 16, 32])
