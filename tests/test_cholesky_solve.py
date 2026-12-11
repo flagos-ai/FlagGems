@@ -859,6 +859,81 @@ def test_cholesky_solve_backward_alternating_broadcast(dtype):
 
 @pytest.mark.cholesky_solve_backward
 @pytest.mark.parametrize("dtype", _REAL_DTYPES)
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_solve_dispatcher_autograd(dtype, upper):
+    """The dispatcher path must reach ``CholeskySolveFunction``.
+
+    Direct calls to ``flag_gems.cholesky_solve`` cover the Function, but they
+    say nothing about the registered operator. Until ``cholesky_solve`` gained
+    an Autograd-key fallthrough, a ``torch.cholesky_solve`` under ``use_gems``
+    kept ATen's ``CholeskySolveBackward0`` node, whose backward re-enters this
+    operator -- the values happened to match, so nothing caught it. Assert the
+    node type, which is what distinguishes the two paths.
+    """
+    if utils.TO_CPU:
+        pytest.skip("only_enable registers CUDA kernels; nothing to dispatch on CPU")
+
+    _, L, rhs = _make_cholesky_solve_inputs((4, 4, 3), dtype)
+    factor = L.mH.contiguous() if upper else L
+
+    ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(True)
+    ref_factor = utils.to_reference(factor.detach()).requires_grad_(True)
+    ref_out = _reference_cholesky_solve(ref_rhs, ref_factor, upper=upper)
+    out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+    ref_rhs_grad, ref_factor_grad = torch.autograd.grad(
+        ref_out, (ref_rhs, ref_factor), out_grad.to(ref_out.device)
+    )
+
+    res_rhs = rhs.detach().requires_grad_(True)
+    res_factor = factor.detach().requires_grad_(True)
+    # ``only_enable`` drives the same registrar ``use_gems()`` uses, which is
+    # the sanctioned way to exercise dispatch from a test.
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["cholesky_solve"])
+        res_out = torch.cholesky_solve(res_rhs, res_factor, upper=upper)
+        assert type(res_out.grad_fn).__name__.startswith("CholeskySolveFunction")
+        res_rhs_grad, res_factor_grad = torch.autograd.grad(
+            res_out, (res_rhs, res_factor), out_grad
+        )
+    finally:
+        lib._destroy()
+
+    utils.gems_assert_close(res_rhs_grad, ref_rhs_grad, dtype)
+    utils.gems_assert_close(res_factor_grad, ref_factor_grad, dtype)
+
+
+@pytest.mark.cholesky_solve_backward
+@pytest.mark.skipif(not _COMPLEX_DTYPES, reason="no complex support on this backend")
+@pytest.mark.parametrize("dtype", _COMPLEX_DTYPES)
+def test_cholesky_solve_complex_backward_rejected(dtype):
+    """Complex inputs are rejected rather than given a wrong factor gradient.
+
+    The backward kernels are real-only and no FlagGems matmul accepts complex
+    pointers, so the factor partial has no implementation to call. ATen cannot
+    cover it either: its node runs ``_cholesky_solve_helper``, whose FlagGems
+    override only handles float32/float64. A differentiable complex call must
+    therefore fail loudly; the forward-only path keeps working.
+    """
+    _, L, rhs = _make_cholesky_solve_inputs((4, 3), dtype)
+    rhs = rhs.detach().requires_grad_(True)
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["cholesky_solve"])
+        with pytest.raises(NotImplementedError, match="complex"):
+            torch.cholesky_solve(rhs, L, upper=False)
+    finally:
+        lib._destroy()
+
+    # Without a gradient the complex forward still runs on the Triton kernel.
+    res = flag_gems.cholesky_solve(rhs.detach(), L, upper=False)
+    ref = _reference_cholesky_solve(rhs.detach(), L, upper=False)
+    _assert_cholesky_solve_close(res, ref, dtype)
+
+
+@pytest.mark.cholesky_solve_backward
+@pytest.mark.parametrize("dtype", _REAL_DTYPES)
 def test_cholesky_solve_backward_invalid_grad_shape(dtype):
     # A grad whose row count disagrees with the factor would index past the end
     # of the factor in the kernel, so it must be rejected up front.

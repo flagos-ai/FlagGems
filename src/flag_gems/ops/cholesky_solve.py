@@ -2665,7 +2665,9 @@ class CholeskySolveFunction(torch.autograd.Function):
     ``aten::cholesky_solve`` has no standalone backward operator, so the
     gradients run the kernels in ``cholesky_solve_backward``. Both partials
     match ATen's ``CholeskySolveBackward``: the right-hand side uses the fused
-    two-sweep Triton solve, the factor uses the batched-matmul formula.
+    two-sweep Triton solve, the factor uses the batched-matmul formula. The
+    kernels are real-only, and ``cholesky_solve`` rejects the differentiable
+    complex case before reaching this Function.
     """
 
     @staticmethod
@@ -2717,16 +2719,28 @@ def cholesky_solve(B, L, upper=False, *, _out=None):
     Returns:
         X: solution tensor of shape (*, N, nrhs)
     """
-    # The backward kernels handle real dtypes only (the complex forward is a
-    # separate interleaved-real kernel). A complex input therefore stays on the
-    # dispatcher path, where ATen's own ``CholeskySolveBackward`` node produces
-    # both gradients.
+    # ``cholesky_solve`` registers an Autograd-key fallthrough, so this entry
+    # owns the autograd node whenever a gradient is requested. Without the
+    # Function the dispatcher path keeps ATen's ``CholeskySolveBackward0``
+    # node, which calls ``grad.cholesky_solve`` and re-enters this operator --
+    # the Function, and the factor gradient it provides, is then never used.
     if (
         _out is None
         and torch.is_grad_enabled()
         and (B.requires_grad or L.requires_grad)
-        and not B.is_complex()
     ):
+        if B.is_complex():
+            # The backward kernels are real-only, and under ``use_gems()`` no
+            # FlagGems matmul accepts complex pointers, so the factor partial
+            # has no implementation to call. ATen cannot cover it either: its
+            # node runs ``_cholesky_solve_helper``, whose FlagGems override
+            # only handles float32/float64. Fail loudly instead of returning a
+            # silently wrong (or missing) factor gradient.
+            raise NotImplementedError(
+                "cholesky_solve: the backward does not support complex inputs; "
+                "cast the inputs to float32/float64 to differentiate through "
+                "the solve"
+            )
         return CholeskySolveFunction.apply(B, L, upper)
     return cholesky_solve_impl(B, L, upper, _out=_out)
 

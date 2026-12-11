@@ -1241,7 +1241,20 @@ _FULL_CONFIG = (
     ("channel_shuffle", channel_shuffle),
     ("cholesky", cholesky),
     ("cholesky_inverse", cholesky_inverse),
-    ("cholesky_solve", cholesky_solve, None, (CONJUGATE_DISPATCH_KEY,)),
+    # Autograd fallthrough: CholeskySolveFunction owns the differentiable path.
+    # Without it the device-key override keeps ATen's ``CholeskySolveBackward0``
+    # node, which calls ``grad.cholesky_solve`` and so re-enters this operator;
+    # the cached kernels still run, but the Function -- and the factor gradient
+    # it provides -- is bypassed. Same pattern as ``clamp`` below.
+    (
+        "cholesky_solve",
+        cholesky_solve,
+        None,
+        (
+            (CONJUGATE_DISPATCH_KEY, cholesky_solve),
+            (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ),
+    ),
     ("cholesky_solve.out", cholesky_solve_out, None, (CONJUGATE_DISPATCH_KEY,)),
     ("choose_qparams_optimized", choose_qparams_optimized),
     # Autograd fallthrough: the ClampFunction wrapper owns
