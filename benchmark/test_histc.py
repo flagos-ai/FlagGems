@@ -37,3 +37,37 @@ def test_histc():
         dtypes=[torch.float32],
     )
     bench.run()
+
+
+class _HistcReference(torch.autograd.Function):
+    """Native histogram with the zero-gradient convention used by FlagGems."""
+
+    @staticmethod
+    def forward(ctx, inp, bins, min, max):
+        ctx.save_for_backward(inp)
+        return torch.histc(inp, bins=bins, min=min, max=max)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (inp,) = ctx.saved_tensors
+        return torch.zeros_like(inp), None, None, None
+
+
+def _histc_reference(inp, bins=100, min=0, max=0):
+    return _HistcReference.apply(inp, bins, min, max)
+
+
+@pytest.mark.histc_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_histc_backward():
+    bench = base.GenericBenchmark2DOnly(
+        input_fn=_input_fn,
+        op_name="histc_backward",
+        torch_op=_histc_reference,
+        gems_op=flag_gems.histc,
+        dtypes=[torch.float32],
+        is_backward=True,
+    )
+    bench.run()
