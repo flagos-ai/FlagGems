@@ -124,7 +124,7 @@ def test_lshift_noncontiguous(dtype):
     utils.gems_assert_equal(actual, expected)
 
 
-@pytest.mark.lshift_inplace
+@pytest.mark.ilshift
 @pytest.mark.parametrize("dtype", LSHIFT_DTYPES)
 @pytest.mark.parametrize("shape", LSHIFT_SHAPES)
 @pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
@@ -142,7 +142,7 @@ def test_ilshift_tensor_ranges(shape, dtype, value_range):
     utils.gems_assert_equal(actual, expected)
 
 
-@pytest.mark.lshift_inplace
+@pytest.mark.ilshift
 @pytest.mark.parametrize("dtype", LSHIFT_DTYPES)
 @pytest.mark.parametrize("shape", LSHIFT_SHAPES)
 @pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
