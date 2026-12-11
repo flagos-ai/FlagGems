@@ -52,6 +52,39 @@ def test_unbind_copy(shape, dim, dtype):
         utils.gems_assert_equal(res, ref)
 
 
+def _make_low_precision_input(shape, dtype):
+    """fp8/integer inputs have no direct GPU random init; sample in fp32 and cast."""
+    if dtype in utils.BYTE_DTYPES:
+        return utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    # FP8_DTYPES is arch-gated in accuracy_utils.py; the copy kernels accept
+    # fp8 like native alias_copy/unbind_copy do.
+    return torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
+
+
+LOW_PRECISION_DTYPES = utils.BYTE_DTYPES + utils.FP8_DTYPES
+
+
+@pytest.mark.unbind_copy
+@pytest.mark.parametrize("shape", UNBIND_COPY_SHAPES)
+@pytest.mark.parametrize("dim", [0, 1, 2, 3])
+@pytest.mark.parametrize("dtype", LOW_PRECISION_DTYPES)
+def test_unbind_copy_low_precision(shape, dim, dtype):
+    # Native unbind_copy accepts int8/uint8/fp8 (copy semantics); reuse the
+    # float case with low-precision inputs.
+    if dim >= len(shape):
+        pytest.skip(f"dim {dim} >= len(shape) {len(shape)}")
+
+    inp = _make_low_precision_input(shape, dtype)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.unbind_copy(ref_inp, dim)
+    res_out = flag_gems.unbind_copy(inp, dim)
+
+    assert len(res_out) == len(ref_out)
+    for res, ref in zip(res_out, ref_out):
+        utils.gems_assert_equal(res, ref)
+
+
 @pytest.mark.unbind_copy
 @pytest.mark.parametrize("shape", UNBIND_COPY_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
