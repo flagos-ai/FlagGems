@@ -73,8 +73,39 @@ def sum_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, sum_val)
 
 
+class _Sum(torch.autograd.Function):
+    """sum backward: the input gradient is the upstream gradient expanded to the
+    input shape, matching ATen."""
+
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = inp.shape
+        ctx.input_dtype = inp.dtype
+        ctx.input_device = inp.device
+        return _sum_impl(inp, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_inp = None
+        if ctx.needs_input_grad[0]:
+            grad_inp = (
+                grad_output.reshape([1] * len(ctx.input_shape))
+                .expand(ctx.input_shape)
+                .contiguous()
+                .to(ctx.input_dtype)
+            )
+            grad_inp = grad_inp.to(ctx.input_device)
+        return grad_inp, None
+
+
 def sum(inp, *, dtype=None):
     logger.debug("GEMS SUM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Sum.apply(inp, dtype)
+    return _sum_impl(inp, dtype=dtype)
+
+
+def _sum_impl(inp, *, dtype=None):
     inp = inp.contiguous()
     M = inp.numel()
 
