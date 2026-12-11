@@ -1854,18 +1854,80 @@ def _std_mean_impl(
     return out_std, out_mean
 
 
+class _StdMean(torch.autograd.Function):
+    """std_mean backward: the std gradient is grad * (x - mean) / ((N - correction)
+    * std) and the mean gradient is grad / N (each reduced over the reduced dims),
+    matching ATen."""
+
+    @staticmethod
+    def forward(ctx, inp, dim, correction, keepdim):
+        ctx.dim = dim
+        ctx.correction = correction
+        ctx.keepdim = keepdim
+        ctx.input_shape = inp.shape
+        ctx.save_for_backward(inp)
+        return _std_mean_impl(inp, dim, correction, keepdim)
+
+    @staticmethod
+    def backward(ctx, grad_std, grad_mean):
+        (inp,) = ctx.saved_tensors
+        grad_inp = None
+        if ctx.needs_input_grad[0]:
+            correction = 1.0 if ctx.correction is None else float(ctx.correction)
+            dims = ctx.dim
+            if dims is None:
+                n = inp.numel()
+                mean = inp.mean()
+                std_out = _std_mean_impl(inp, None, correction, False)[0]
+                grad_inp = grad_std * (inp - mean) / ((n - correction) * std_out)
+                if grad_mean is not None:
+                    grad_inp = grad_inp + grad_mean / n
+            else:
+                dims = dims if isinstance(dims, (list, tuple)) else [dims]
+                dims = [d % inp.ndim for d in dims]
+                mean = inp.mean(dim=dims, keepdim=True)
+                std_out = _std_mean_impl(inp, dims, correction, True)[0]
+                factor = 1
+                for d in dims:
+                    factor *= inp.shape[d]
+                factor = factor - correction
+                if not ctx.keepdim:
+                    keep_shape = [
+                        1 if i in dims else s for i, s in enumerate(inp.shape)
+                    ]
+                    grad_std = (
+                        grad_std.reshape(keep_shape) if grad_std is not None else None
+                    )
+                    grad_mean = (
+                        grad_mean.reshape(keep_shape) if grad_mean is not None else None
+                    )
+                part = 0.0
+                if grad_std is not None:
+                    part = part + grad_std * (inp - mean) / (factor * std_out)
+                if grad_mean is not None:
+                    part = part + grad_mean / factor
+                grad_inp = part
+        return grad_inp, None, None, None
+
+
 def std_mean(inp, unbiased=True):
     logger.debug("GEMS STD_MEAN")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, None, 1.0 if unbiased else 0.0, False)
     return _std_mean_impl(inp, None, 1.0 if unbiased else 0.0, False)
 
 
 def std_mean_dim(inp, dim, unbiased=True, keepdim=False):
     logger.debug("GEMS STD_MEAN.DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, dim, 1.0 if unbiased else 0.0, keepdim)
     return _std_mean_impl(inp, dim, 1.0 if unbiased else 0.0, keepdim)
 
 
 def std_mean_correction(inp, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS STD_MEAN.CORRECTION")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _StdMean.apply(inp, dim, correction, keepdim)
     return _std_mean_impl(inp, dim, correction, keepdim)
 
 
