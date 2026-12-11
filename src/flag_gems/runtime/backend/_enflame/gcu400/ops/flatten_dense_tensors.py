@@ -80,6 +80,12 @@ _NUM_WARPS_WORDS = 8
 # 2D fast path (no per-call metadata transfer): 1024 words = 8KB per program is
 # the measured sweet spot for 16-bit lists (64KB blocks lose on small totals).
 _BLOCK_WORDS_2D = 1024
+# Equal-size uniform contiguous path: 64KB word chunks reach HBM parity on large
+# lists; fewer than 24 programs and non-4-warp blocks leave the copy engine
+# underfed on gcu400, so the block/warp/grid triple is fixed across sizes.
+_BLOCK_WORDS_1D = 8192
+_GRID_1D = 24
+_NUM_WARPS_1D = 4
 _LOG2N = 12  # fixed constexpr: binary search converges for N <= 4096
 _MAX_DIM = 8
 
@@ -458,6 +464,65 @@ def _flatten_n4_strided(
 
 
 # ---------------------------------------------------------------------------
+# Equal-size uniform contiguous lists: one 1-D grid-stride kernel moving packed
+# 64-bit words.  A 1-D grid of GCU_NUM_GRID programs with a strided chunk loop
+# saturates HBM (the 2-D (tensor, chunk) grid above launches thousands of tiny
+# CTAs and measures ~3x slower on large lists); the tensor index is recovered
+# from the chunk id with scalar division, so no device metadata is needed.
+# ---------------------------------------------------------------------------
+@triton.jit
+def _flatten_uniform_words(
+    out_ptr,
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    cpt,
+    tch,
+    nwords,
+    BLOCK: tl.constexpr,
+    MASK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    for cid in tl.range(pid, tch, num_pids):
+        t = cid // cpt
+        k = cid - t * cpt
+        ptr = tl.where(
+            t == 0,
+            p0,
+            tl.where(
+                t == 1,
+                p1,
+                tl.where(
+                    t == 2,
+                    p2,
+                    tl.where(
+                        t == 3,
+                        p3,
+                        tl.where(
+                            t == 4, p4, tl.where(t == 5, p5, tl.where(t == 6, p6, p7))
+                        ),
+                    ),
+                ),
+            ),
+        )
+        local = k * BLOCK + tl.arange(0, BLOCK)
+        offs = t * nwords + local
+        if MASK:
+            mask = local < nwords
+            x = tl.load(ptr.to(tl.pointer_type(tl.int64)) + local, mask=mask)
+            tl.store(out_ptr + offs, x, mask=mask)
+        else:
+            x = tl.load(ptr.to(tl.pointer_type(tl.int64)) + local)
+            tl.store(out_ptr + offs, x)
+
+
+# ---------------------------------------------------------------------------
 # Metadata-based kernels (fallback: N > 4, mixed dtype groups, non-contiguous,
 # or offsets that do not fit in 32 bits).
 # meta layout (int64): [offsets (N+1), chunk-prefix (N+1), ptrs (N)]
@@ -758,6 +823,43 @@ def flatten_dense_tensors(tensors):
 
     out = torch.empty(total, dtype=out_dtype, device=dev)
     if total == 0:
+        return out
+
+    # Equal-size uniform contiguous list: single 1-D grid-stride word copy.
+    esize = ts[0].element_size()
+    if (
+        uniform
+        and contig
+        and 2 <= n <= 8
+        and total < (1 << 32)
+        and all(m == numels[0] for m in numels)
+        and _word_copy_eligible(out, ts, numels)
+    ):
+        nwords = numels[0] // (8 // esize)
+        block = _BLOCK_WORDS_1D
+        cpt = (nwords + block - 1) // block
+        tch = n * cpt
+        num_warps = _NUM_WARPS_1D
+        ps = [t.data_ptr() for t in ts] + [ts[0].data_ptr()] * (8 - n)
+        out_arg = out.view(torch.int64)
+        grid = (min(_GRID_1D, tch),)
+        _flatten_uniform_words[grid](
+            out_arg,
+            ps[0],
+            ps[1],
+            ps[2],
+            ps[3],
+            ps[4],
+            ps[5],
+            ps[6],
+            ps[7],
+            cpt,
+            tch,
+            nwords,
+            BLOCK=block,
+            MASK=(nwords % block) != 0,
+            num_warps=num_warps,
+        )
         return out
 
     # Fast path 2: small-N uniform-dtype list -> 2D-grid kernel with scalar

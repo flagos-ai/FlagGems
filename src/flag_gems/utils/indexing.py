@@ -118,7 +118,7 @@ def index_kernel(
         moff = tl.full((B,), 0, tl.int64)
         for d in tl.static_range(len(QUERY)):
             moff += coords[d] * MSTRIDES[d]
-        active = live & tl.load(MASK + moff, live, other=0)
+        active = live & (tl.load(MASK + moff, live, other=0) != 0)
     address = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(XSHAPE)):
         if SLOTS[d] >= 0:
