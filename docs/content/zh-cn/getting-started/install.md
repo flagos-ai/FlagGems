@@ -19,10 +19,6 @@ weight: 20
  limitations under the License.
  -->
 
-
-<!--
-# Installing FlagGems
--->
 # 安装 FlagGems
 
 ## 1. 前置环境要求
@@ -41,25 +37,6 @@ weight: 20
 pip install flag_gems
 ```
 
-<!--
-> [!NOTE]
-> This installs the pure-Python operators from *FlagGems*.
->
-> To use the C++ wrapped operators (which reduce dispatch overhead for
-> performance-critical paths), you can install a prebuilt native extension
-> wheel via an extra:
->
-> ```shell
-> pip install "flag-gems[cpp-cuda]"
-> ```
->
-> This pulls in the matching `flag-gems-cpp-cuda` package from the flagOS
-> PyPI index. Replace `cpp-cuda` with the extension for your vendor:
-> `cpp-musa`, `cpp-npu`, `cpp-gcu`, or `cpp-ix`.
->
-> If a prebuilt wheel is not available for your platform, see
-> [Build and install from source](#install-from-source).
->-->
 > [!NOTE]
 > 上述命令仅安装 *FlagGems* 中纯 Python 实现的算子。
 >
@@ -77,19 +54,6 @@ pip install flag_gems
 > 如果您的平台上没有可用的预构建 wheel，请参阅
 > [从源码构建安装](#install-from-source)。
 
-<!--
-### 2.1. Set up backend dependencies with `flaggems-setup` {#flaggems-setup}
-
-`pip install flag_gems` installs the pure-Python operator library, but it does
-**not** pull in PyTorch or the vendor-specific runtime packages for your
-accelerator. The `flaggems-setup` console script — installed alongside FlagGems
-— completes the environment by installing the PyTorch stack and vendor packages
-for a chosen backend from the flagOS PyPI index.
-
-This is the recommended follow-up when you installed FlagGems from PyPI (as
-opposed to installing from source with `setup.sh`, which already performs these
-steps for you).
--->
 ### 2.1. 使用 `flaggems-setup` 安装后端依赖 {#flaggems-setup}
 
 `pip install flag_gems` 只安装纯 Python 实现的算子库，**不会**为您的加速器
@@ -100,19 +64,12 @@ steps for you).
 如果您是从 PyPI 安装 FlagGems（而非用 `setup.sh` 从源码安装，后者已经替您
 完成了这些步骤），推荐在安装完成后执行这一步。
 
-<!--
-List the available backends:
--->
 列出可用的后端：
 
 ```shell
 flaggems-setup --list
 ```
 
-<!--
-Install the dependencies for your backend (the backend keys are the same ones
-`setup.sh` accepts):
--->
 为您的后端安装依赖（后端名称与 `setup.sh` 接受的完全一致）：
 
 ```shell
@@ -126,19 +83,12 @@ flaggems-setup ascend-cann900
 flaggems-setup metax-maca3810
 ```
 
-<!--
-Preview the exact commands without running them:
--->
 在不实际执行的情况下预览将要运行的命令：
 
 ```shell
 flaggems-setup nvidia-cuda128 --dry-run
 ```
 
-<!--
-By default the script uses `uv pip` when `uv` is on your `PATH`, and falls back
-to `pip` otherwise. Override the installer explicitly with `--pip`:
--->
 默认情况下，当 `uv` 位于 `PATH` 中时脚本会使用 `uv pip`，否则回退到 `pip`。
 您也可以用 `--pip` 显式指定安装器：
 
@@ -146,20 +96,6 @@ to `pip` otherwise. Override the installer explicitly with `--pip`:
 flaggems-setup nvidia-cuda128 --pip "pip"
 ```
 
-<!--
-`flaggems-setup` also installs a Triton-family compiler for you. By default it
-selects **FlagTree** when the backend provides one, and falls back to **Triton**
-otherwise — the same policy as `setup.sh`. Override the choice with the
-`--compiler` flag or the `COMPILER` environment variable:
-
-```shell
-# Force vanilla Triton instead of the auto-selected FlagTree
-flaggems-setup nvidia-cuda128 --compiler triton
-COMPILER=triton flaggems-setup nvidia-cuda128
-```
-
-See [Environment variables](#env-vars) for the full `COMPILER` behavior.
--->
 `flaggems-setup` 还会为您安装 Triton 系编译器。默认情况下，当后端提供
 FlagTree 时优先选择 **FlagTree**，否则回退到 **Triton**——策略与 `setup.sh`
 一致。您可以用 `--compiler` 标志或 `COMPILER` 环境变量覆盖该选择：
@@ -172,11 +108,6 @@ COMPILER=triton flaggems-setup nvidia-cuda128
 
 `COMPILER` 的完整行为参见[环境变量速查](#env-vars)与[构建与配置选项参考](build-options.md#env-vars)。
 
-<!--
-## 3. Build and install from source {#install-from-source}
-
-### 3.1. Clone the source
--->
 ## 3. 从源码构建、安装 {#install-from-source}
 
 ### 3.1 克隆源代码
@@ -186,21 +117,6 @@ git clone https://github.com/flagos-ai/FlagGems
 cd FlagGems/
 ```
 
-<!--
-### 3.2. Run setup.sh
-
-The `setup.sh` script is the recommended way to install FlagGems from source.
-It reads all configuration from `src/flag_gems/backends.yaml` and automatically:
-
-- Installs uv (if not present)
-- Installs the correct Python version for your backend
-- Creates a virtual environment (`.venv/`)
-- Installs build tools, PyTorch, and vendor-specific dependencies
-- Installs FlagGems with the appropriate extras
-- Installs a compiler (FlagTree or Triton)
-- Installs test dependencies
-- Writes backend environment variables into `.venv/bin/activate`
--->
 ### 3.2 运行 setup.sh
 
 `setup.sh` 脚本是从源码安装 FlagGems 的推荐方式。
@@ -219,9 +135,6 @@ It reads all configuration from `src/flag_gems/backends.yaml` and automatically:
 ./setup.sh <backend>
 ```
 
-<!--
-For example:
--->
 例如：
 
 ```shell
@@ -235,18 +148,12 @@ For example:
 ./setup.sh metax-maca3810
 ```
 
-<!--
-To see available backends:
--->
 查看可用的后端列表：
 
 ```shell
 ./setup.sh invalid  # 打印可用后端列表
 ```
 
-<!--
-After setup completes, activate the environment and start working:
--->
 安装完成后，激活环境即可开始使用：
 
 ```shell
@@ -254,15 +161,6 @@ source .venv/bin/activate
 pytest tests/test_abs.py -vs
 ```
 
-<!--
-> [!TIP]
-> **Tips**
->
-> - The environment variables for your backend are automatically included
->   in `.venv/bin/activate`. No separate environment setup step is needed.
-> - By default, FlagTree is installed as the compiler when available.
->   To use vanilla Triton instead, set `COMPILER=triton` before running setup.sh:
--->
 > [!TIP]
 > **提示**
 >
@@ -274,13 +172,6 @@ pytest tests/test_abs.py -vs
 >   COMPILER=triton ./setup.sh nvidia-cuda128
 >   ```
 
-<!--
-### 3.3. Editable install (for development)
-
-If you are working on the *FlagGems* project (e.g. developing new operators),
-you can perform an editable install so that changes to the Python source take
-effect immediately without reinstalling:
--->
 ### 3.3 可编辑安装（用于开发）
 
 如果您在参与 *FlagGems* 的开发（例如开发新的算子），
@@ -291,29 +182,11 @@ source .venv/bin/activate
 uv pip install --no-build-isolation -e .
 ```
 
-<!--
-> [!NOTE]
-> `setup.sh` already installs FlagGems in non-editable mode. Run the command
-> above **after** `setup.sh` completes if you want to switch to editable mode.
-> The `--no-build-isolation` flag reuses the build tools already in the venv.
--->
 > [!NOTE]
 > `setup.sh` 默认以非可编辑模式安装 FlagGems。如需切换为可编辑模式，
 > 请在 `setup.sh` 完成**之后**执行上述命令。
 > `--no-build-isolation` 参数会复用 venv 中已安装的构建工具。
 
-<!--
-### 3.4. C++ extensions (optional)
-
-FlagGems supports C++ wrapped operators for reduced dispatch overhead on
-performance-critical operations. The C++ extension is a **separate per-vendor
-package** (e.g., `flag-gems-cpp-cuda`) that installs compiled `.so` files into
-the `flag_gems/` namespace alongside the pure-Python operator implementations.
-
-There are two ways to get the C++ extensions:
-
-#### Option A: Build from source with `setup.sh`
--->
 ### 3.4 C++ 扩展（可选）
 
 *FlagGems* 通过 C++ 封装算子在性能关键路径上减少 dispatch 开销。
@@ -347,9 +220,6 @@ CMAKE_ARGS="-DFLAGGEMS_BUILD_C_EXTENSIONS=ON -DFLAGGEMS_BACKEND=CUDA" \
   uv pip install --no-build-isolation ./cpp
 ```
 
-<!--
-For manual control over CMake options, see the CMake options reference.
--->
 如需手动控制 CMake 选项，请参阅 [CMake 选项参考](build-options.md#cmake-options)。
 
 #### 运行时：通过 `USE_C_EXTENSION` 启用

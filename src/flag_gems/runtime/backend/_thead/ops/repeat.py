@@ -188,16 +188,17 @@ def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
       * All other cases (multi-axis repeats, non-contiguous inputs) fall back to
         a general multi-index gather kernel that is correct for any rank.
     """
-    if inp.ndim == 0 and len(sizes) == 0:
-        from flag_gems.ops.repeat import repeat as common_repeat
-
-        return common_repeat(inp, sizes)
     logger.debug("GEMS_THEAD REPEAT")
 
     if isinstance(sizes, int):
         sizes = (sizes,)
     else:
         sizes = tuple(sizes)
+
+    if inp.ndim == 0 and not sizes:
+        from flag_gems.ops.repeat import repeat as common_repeat
+
+        return common_repeat(inp, sizes)
 
     x, d, sh, r = _align_ranks(inp, sizes)
     out_shape = [sh[i] * d[i] for i in range(r)]
