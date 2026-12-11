@@ -351,7 +351,9 @@ def test_platform_topk_compiled_graph(dtype):
 
 @pytest.mark.topk
 @_platform_topk_skip
-@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="requires MUSA dispatch")
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="requires MUSA dispatch"
+)
 def test_mthreads_topk_aten_registration(monkeypatch):
     """The public ATen entry must reach the selected MUSA TopK implementation."""
     vendor = import_module(flag_gems.topk.__module__)
@@ -369,9 +371,7 @@ def test_mthreads_topk_aten_registration(monkeypatch):
     device_input = host.to(flag_gems.device)
     with flag_gems.use_gems(include=["topk"]):
         assert "topk" in flag_gems.current_work_registrar.get_all_keys()
-        values, indices = torch.ops.aten.topk.default(
-            device_input, 3, -1, True, True
-        )
+        values, indices = torch.ops.aten.topk.default(device_input, 3, -1, True, True)
     assert hits == [True]
     utils.gems_assert_equal(values, expected_values)
     utils.gems_assert_equal(indices, expected_indices)
