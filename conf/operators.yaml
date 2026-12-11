@@ -20222,7 +20222,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: sinc
   description: 'Computes the normalized sinc function `sin(π·x) / (π·x)` for each
     element of the input.
