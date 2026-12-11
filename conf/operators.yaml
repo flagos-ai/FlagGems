@@ -13182,6 +13182,20 @@ ops:
   - LinearAlg
   stages:
   - beta: '5.4'
+- id: linalg_qr_backward
+  description: |
+    First-order autograd rule for linalg_qr, implemented with Triton kernels. The VJP of the Q/R
+    factorisation is computed in fused single-CTA kernels for small matrices and a composed Triton
+    matmul/triangular-solve path otherwise.
+  for:
+    - linalg_qr
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - beta: '5.6'
 - id: linalg_qr_out
   description: The `out=` variant of `linalg_qr`; writes the Q and R factors into
     the caller-provided output tensors.
