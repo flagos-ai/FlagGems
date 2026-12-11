@@ -30,7 +30,7 @@ class _SparseCompressedTensor(torch.autograd.Function):
         # NOTE: no warnings suppression here - manipulating the warning state
         # inside Function.forward makes torch raise SystemError during apply.
         with torch.no_grad():
-            return torch.ops.aten.sparse_compressed_tensor(
+            return torch.ops.aten.sparse_compressed_tensor(  # allow-torch-compute: sparse construction (assembly only), no kernel
                 compressed_indices,
                 plain_indices,
                 values,
@@ -62,6 +62,6 @@ def sparse_compressed_tensor(
         return _SparseCompressedTensor.apply(
             compressed_indices, plain_indices, values, size, layout, dtype
         )
-    return torch.ops.aten.sparse_compressed_tensor(
+    return torch.ops.aten.sparse_compressed_tensor(  # allow-torch-compute: sparse construction (assembly only), no kernel
         compressed_indices, plain_indices, values, size, **kwargs
     )
