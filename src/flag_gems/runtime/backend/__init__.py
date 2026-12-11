@@ -365,6 +365,7 @@ def set_torch_backend_device_fn(vendor_name=None):
         "ptpu",
         "gcu",
         "ifwa",
+        "lpu",
     ):
         _state.torch_device_fn_device = None
     else:

@@ -64,6 +64,12 @@ def test_divide_low_precision(shape, dtype):
     # Native divide promotes int8/uint8 operands to float32; fp8 division is
     # not implemented natively on CUDA ("div_true_cuda"), so the reference
     # runs through float32 there.
+    if flag_gems.vendor_name == "enflame" and dtype in utils.FP8_DTYPES:
+        pytest.skip(
+            "enflame GCU cannot prepare float8 inputs: aten::eq/aten::where "
+            "abort at input prep; fp8 divide kernel also fails to link "
+            "(tops_floordivf_v1_fp8)"
+        )
     if dtype in utils.BYTE_DTYPES:
         if dtype == torch.uint8:
             inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
