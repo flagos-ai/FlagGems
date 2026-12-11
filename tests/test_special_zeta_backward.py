@@ -35,9 +35,10 @@ def test_special_zeta_backward(shape, dtype):
     # as d/dq zeta(s, q) = -s * zeta(s + 1, q).
     x = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0
     q = (torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0).requires_grad_()
+    ref_x = utils.to_reference(x, True)
     ref_q = utils.to_reference(q, True)
 
-    ref_out = torch.special.zeta(2.0, ref_q)
+    ref_out = torch.special.zeta(ref_x, ref_q)
     res_out = flag_gems.special_zeta(x, q)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
@@ -59,10 +60,12 @@ def test_special_zeta_backward_non_contiguous(dtype=torch.float64):
         torch.rand((4, 5), dtype=dtype, device=flag_gems.device) + 1.0
     ).requires_grad_()
     q = q.transpose(0, -1)
+    x = x.transpose(0, -1)
+    ref_x = utils.to_reference(x, True)
     ref_q = utils.to_reference(q, True)
 
-    ref_out = torch.special.zeta(2.0, ref_q)
-    res_out = flag_gems.special_zeta(x.t(), q)
+    ref_out = torch.special.zeta(ref_x, ref_q)
+    res_out = flag_gems.special_zeta(x, q)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
     out_grad = torch.randn_like(res_out)
