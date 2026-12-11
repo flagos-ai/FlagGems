@@ -21,11 +21,11 @@ on:
   workflow_dispatch:
 
   push:
-    branches: [ "master" ]
+    branches: [ "master", "release/**" ]
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
   pull_request:
-    branches: [ "master" ]
+    branches: [ "master", "release/**" ]
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 jobs:
