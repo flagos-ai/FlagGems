@@ -132,6 +132,14 @@ def test_repeat_backward_noncontiguous(dtype):
 
 
 @pytest.mark.repeat_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame GCU torch profiler reports no device-side kernel events "
+        "(device_time_total is 0 for every event), so the kernel launch "
+        "count cannot be measured on this backend"
+    ),
+)
 def test_repeat_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
