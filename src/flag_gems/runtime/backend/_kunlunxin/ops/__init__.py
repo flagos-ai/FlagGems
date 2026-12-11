@@ -495,12 +495,14 @@ from .div import (
     true_divide_tensor,
     true_divide_tensor_,
 )
+from .div_backward import div_backward
 from .dot import dot
 from .dropout import dropout, dropout_backward
 from .dropout_ import dropout_  # noqa: F401
 from .dstack import dstack  # noqa: F401
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
+from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
 from .empty import empty  # noqa: F401
 from .empty_permuted import empty_permuted  # noqa: F401
 from .eq import eq, eq_, eq_scalar, eq_scalar_
@@ -762,6 +764,7 @@ from .masked_select_backward import masked_select_backward
 from .matmul_bf16 import matmul_bf16
 from .matmul_int8 import matmul_int8
 from .matmuladd import matmuladd
+from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
 from .max import max, max_dim
 from .max_pool1d_with_indices import max_pool1d_with_indices  # noqa: F401
@@ -789,6 +792,12 @@ from .moe_sum import moe_sum
 from .mse_loss import mse_loss
 from .mse_loss_backward import mse_loss_backward
 from .mul import mul, mul_
+from .multi_margin_loss import (
+    multi_margin_loss,
+    multi_margin_loss_backward,
+    multi_margin_loss_backward_out,
+    multi_margin_loss_out,
+)
 from .multilabel_margin_loss_forward import multilabel_margin_loss_forward
 from .multinomial import multinomial
 from .multiply import multiply
@@ -965,6 +974,7 @@ from .sinc import sinc, sinc_, special_sinc
 from .sinh import sinh, sinh_  # noqa: F401
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
+from .slow_conv_dilated3d import slow_conv_dilated3d, slow_conv_dilated3d_out
 from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_loss_out
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out
 from .soft_margin_loss_backward import soft_margin_loss_backward
@@ -1256,7 +1266,9 @@ __all__ = [
     "_ctc_loss_backward_out",
     "_ctc_loss_out",
     "_dyn_quant_pack_4bit_weight",
+    "_embedding_bag",
     "_embedding_bag_dense_backward",
+    "_embedding_bag_forward_only",
     "_euclidean_dist",
     "_fake_quantize_learnable_per_channel_affine",
     "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
@@ -1640,6 +1652,7 @@ __all__ = [
     "digamma",
     "digamma_",
     "dist",
+    "div_backward",
     "div_mode",
     "div_mode_",
     "divide",
@@ -1653,6 +1666,7 @@ __all__ = [
     "elu_backward",
     "embedding",
     "embedding_backward",
+    "embedding_bag",
     "embedding_dense_backward",
     "eq",
     "eq_",
@@ -1937,6 +1951,7 @@ __all__ = [
     "matmul_bf16",
     "matmul_int8",
     "matmuladd",
+    "matrix_exp_backward",
     "matrix_power",
     "matrix_power_out",
     "max",
@@ -1972,6 +1987,10 @@ __all__ = [
     "mse_loss_backward",
     "mul",
     "mul_",
+    "multi_margin_loss",
+    "multi_margin_loss_backward",
+    "multi_margin_loss_backward_out",
+    "multi_margin_loss_out",
     "multilabel_margin_loss_forward",
     "multinomial",
     "multiply",
@@ -2179,6 +2198,8 @@ __all__ = [
     "sinc_",
     "slice_backward",
     "slice_scatter",
+    "slow_conv_dilated3d",
+    "slow_conv_dilated3d_out",
     "smooth_l1_loss",
     "smooth_l1_loss_backward",
     "smooth_l1_loss_out",
@@ -2558,3 +2579,27 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
+# --- Route DivFunction.backward to the vendor div_backward kernel ---------------
+# ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.div_backward``, but
+# ``DivFunction.backward`` (the autograd bridge that tests/benchmark call) looks
+# the name up in ``flag_gems.ops.div_backward``'s module globals.  Without this
+# explicit patch the benchmark would keep timing the generic kernel, whose
+# three ``tl.math.div_rn`` calls per element are ~2.5x slower on XPU.  Same
+# process-global, idempotent pattern as ``_patch_lu_unpack_ops_module``.
+_div_backward_ops_patched = False
+
+
+def _patch_div_backward_ops_module():
+    global _div_backward_ops_patched
+    if _div_backward_ops_patched:
+        return
+    _div_backward_ops_patched = True
+
+    import importlib
+
+    _generic_div_backward = importlib.import_module("flag_gems.ops.div_backward")
+    _generic_div_backward.div_backward = div_backward
+
+
+_patch_div_backward_ops_module()

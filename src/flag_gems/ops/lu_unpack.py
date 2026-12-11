@@ -222,7 +222,15 @@ def lu_unpack_u_kernel(
         )
 
 
-def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
+def _lu_unpack_impl(
+    LU_data,
+    LU_pivots,
+    unpack_data=True,
+    unpack_pivots=True,
+    P=None,
+    L=None,
+    U=None,
+):
     """
     Unpacks the LU decomposition into P, L, U matrices.
 
@@ -243,8 +251,6 @@ def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
     records a graph whose backward is the fused
     :func:`lu_unpack_backward` kernel; only ``L`` and ``U`` are differentiable.
     """
-    if torch.is_grad_enabled() and LU_data.requires_grad:
-        return LuUnpackFunction.apply(LU_data, LU_pivots, unpack_data, unpack_pivots)
     # Get shapes
     lu_shape = LU_data.shape
     pivots_shape = LU_pivots.shape
@@ -280,8 +286,12 @@ def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
         batch_size = 1
 
     if unpack_pivots:
-        # P has shape (..., m, m), pre-initialized to zeros
-        P = torch.zeros(*batch_dims, m, m, device=device, dtype=dtype)
+        # P has shape (..., m, m), pre-initialized to zeros.  The .out path
+        # supplies its own buffer and only needs it cleared.
+        if P is None:
+            P = torch.zeros(*batch_dims, m, m, device=device, dtype=dtype)
+        else:
+            P.zero_()
 
         # Hybrid strategy based on matrix size:
         # - Small m (<=512): vectorized kernel processing entire perm in one program
@@ -325,9 +335,11 @@ def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
 
     if unpack_data:
         # L has shape (..., m, k)
-        L = torch.empty(*batch_dims, m, k, device=device, dtype=dtype)
+        if L is None:
+            L = torch.empty(*batch_dims, m, k, device=device, dtype=dtype)
         # U has shape (..., k, n)
-        U = torch.empty(*batch_dims, k, n, device=device, dtype=dtype)
+        if U is None:
+            U = torch.empty(*batch_dims, k, n, device=device, dtype=dtype)
 
         # Compute block sizes as next power of 2, capped at 1024
         BLOCK_K = triton.next_power_of_2(k)
@@ -376,6 +388,13 @@ def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
         U = torch.empty(0, device=device, dtype=dtype)
 
     return (P, L, U)
+
+
+def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
+    """Forward-only aten::lu_unpack entry."""
+    if torch.is_grad_enabled() and LU_data.requires_grad:
+        return LuUnpackFunction.apply(LU_data, LU_pivots, unpack_data, unpack_pivots)
+    return _lu_unpack_impl(LU_data, LU_pivots, unpack_data, unpack_pivots)
 
 
 class LuUnpackFunction(torch.autograd.Function):
@@ -437,26 +456,9 @@ def lu_unpack_out(
     Returns:
         Tuple of (P, L, U)
     """
-    P_result, L_result, U_result = lu_unpack(
-        LU_data, LU_pivots, unpack_data, unpack_pivots
+    return _lu_unpack_impl(
+        LU_data, LU_pivots, unpack_data, unpack_pivots, P=P, L=L, U=U
     )
-
-    if P is not None and P_result.numel() > 0:
-        P.copy_(P_result)
-    else:
-        P = P_result
-
-    if L is not None and L_result.numel() > 0:
-        L.copy_(L_result)
-    else:
-        L = L_result
-
-    if U is not None and U_result.numel() > 0:
-        U.copy_(U_result)
-    else:
-        U = U_result
-
-    return (P, L, U)
 
 
 @libentry()
