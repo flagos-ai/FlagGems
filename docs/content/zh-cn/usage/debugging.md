@@ -19,10 +19,6 @@ weight: 45
  limitations under the License.
  -->
 
-
-<!--
-# Enable Debug Logging
--->
 # 调试与调用日志追踪
 
 为了方便算子开发、执行路径排查以及性能 Profiling 分析，*FlagGems* 在 `enable()` 和 `only_enable()` 接口中提供了算子调用追踪参数：

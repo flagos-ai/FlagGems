@@ -76,7 +76,6 @@ cube_cores = props["num_aicore"]
 import triton
 import triton.language as tl
 
-
 @triton.jit
 def kernel(x, y, N, BLOCK_SIZE: tl.constexpr):
     for block in range(
@@ -85,7 +84,6 @@ def kernel(x, y, N, BLOCK_SIZE: tl.constexpr):
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         values = tl.load(x + offsets, mask=offsets < N, other=0)
         tl.store(y + offsets, values, mask=offsets < N)
-
 
 grid = (min(triton.cdiv(N, BLOCK_SIZE), vector_cores),)
 kernel[grid](x, y, N, BLOCK_SIZE)

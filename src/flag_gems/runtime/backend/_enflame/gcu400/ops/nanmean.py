@@ -168,7 +168,9 @@ def _nanmean_global(inp, *, dtype=None, out_flat=None):
     # Old sqrt-split (grid = cdiv(M, 4096) one-tile programs + 32K-wide merge)
     # measured 0.254ms on (4096,4096) fp16 vs 0.065ms here (-74%).
     element_size = inp.element_size()
-    block_size = 65536 if element_size == 2 else 32768
+    block_size = (
+        NANMEAN_GLOBAL_BLOCK_2B if element_size == 2 else NANMEAN_GLOBAL_BLOCK_4B
+    )
     block_size = min(triton.next_power_of_2(M), block_size)
     mid_size = triton.cdiv(M, block_size)
     mid_sum = torch.empty(mid_size, dtype=torch.float32, device=inp.device)
@@ -176,7 +178,7 @@ def _nanmean_global(inp, *, dtype=None, out_flat=None):
 
     with torch_device_fn.device(inp.device):
         nanmean_kernel_1[(min(mid_size, NANMEAN_MAX_GRID), 1, 1)](
-            inp, mid_sum, mid_cnt, out, M, block_size, num_warps=4
+            inp, mid_sum, mid_cnt, out, M, block_size, num_warps=NANMEAN_GLOBAL_NWARPS
         )
         block_mid = triton.next_power_of_2(mid_size)
         nanmean_kernel_2[(1,)](
@@ -189,6 +191,9 @@ def _nanmean_global(inp, *, dtype=None, out_flat=None):
 # Tile/grid parameters of the same origin as gcu400 sum/mean.py row reduction (calibrated by probes on 2026-11-17).
 # grid cap 48 (GCU400 has 48 SPs): persistent strided loop, always <= 48.
 NANMEAN_MAX_GRID = 48
+NANMEAN_GLOBAL_BLOCK_2B = 65536
+NANMEAN_GLOBAL_BLOCK_4B = 32768
+NANMEAN_GLOBAL_NWARPS = 4
 # Row-reduction tile byte budget: fp16 64KB / fp32 128KB (probes measured 64x512 fp16 nw4
 # (1024,1024,512) optimal at 0.96ms; a 128KB tile is worse at 1.20ms). Per tile, the nan mechanism
 # additionally keeps two 2B copies x0/vh plus where intermediates, with peak DSM ~5.2x the tile bytes,

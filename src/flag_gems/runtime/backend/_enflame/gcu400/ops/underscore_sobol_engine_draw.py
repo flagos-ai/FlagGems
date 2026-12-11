@@ -57,7 +57,8 @@ def sobol_draw_kernel(
     total_chunks = (n + BLOCK_SAMPLES - 1) // BLOCK_SAMPLES
 
     quasi0 = tl.load(quasi_ptr + dim_index).to(tl.int32)
-    base_index = num_generated.to(tl.int64)
+    # MAXBIT=30 caps every valid sample index below 2^30, so the Gray-code arithmetic stays in int32.
+    base_index = num_generated.to(tl.int32)
     gray_base = base_index ^ (base_index >> 1)
     max_index = base_index + n
 
@@ -127,84 +128,84 @@ def sobol_draw_kernel(
     gray_final = final_index ^ (final_index >> 1)
     delta_final = (gray_final ^ gray_base).to(tl.int32)
     qf = quasi0
-    qf = qf ^ (v00 & (-((delta_final >> 0) & 1)))
-    qf = qf ^ (v01 & (-((delta_final >> 1) & 1)))
-    qf = qf ^ (v02 & (-((delta_final >> 2) & 1)))
-    qf = qf ^ (v03 & (-((delta_final >> 3) & 1)))
-    qf = qf ^ (v04 & (-((delta_final >> 4) & 1)))
-    qf = qf ^ (v05 & (-((delta_final >> 5) & 1)))
-    qf = qf ^ (v06 & (-((delta_final >> 6) & 1)))
-    qf = qf ^ (v07 & (-((delta_final >> 7) & 1)))
-    qf = qf ^ (v08 & (-((delta_final >> 8) & 1)))
-    qf = qf ^ (v09 & (-((delta_final >> 9) & 1)))
-    qf = qf ^ (v10 & (-((delta_final >> 10) & 1)))
-    qf = qf ^ (v11 & (-((delta_final >> 11) & 1)))
-    qf = qf ^ (v12 & (-((delta_final >> 12) & 1)))
-    qf = qf ^ (v13 & (-((delta_final >> 13) & 1)))
-    qf = qf ^ (v14 & (-((delta_final >> 14) & 1)))
-    qf = qf ^ (v15 & (-((delta_final >> 15) & 1)))
-    qf = qf ^ (v16 & (-((delta_final >> 16) & 1)))
-    qf = qf ^ (v17 & (-((delta_final >> 17) & 1)))
-    qf = qf ^ (v18 & (-((delta_final >> 18) & 1)))
-    qf = qf ^ (v19 & (-((delta_final >> 19) & 1)))
-    qf = qf ^ (v20 & (-((delta_final >> 20) & 1)))
-    qf = qf ^ (v21 & (-((delta_final >> 21) & 1)))
-    qf = qf ^ (v22 & (-((delta_final >> 22) & 1)))
-    qf = qf ^ (v23 & (-((delta_final >> 23) & 1)))
-    qf = qf ^ (v24 & (-((delta_final >> 24) & 1)))
-    qf = qf ^ (v25 & (-((delta_final >> 25) & 1)))
-    qf = qf ^ (v26 & (-((delta_final >> 26) & 1)))
-    qf = qf ^ (v27 & (-((delta_final >> 27) & 1)))
-    qf = qf ^ (v28 & (-((delta_final >> 28) & 1)))
-    qf = qf ^ (v29 & (-((delta_final >> 29) & 1)))
+    qf = qf ^ (tl.where(((delta_final >> 0) & 1) != 0, v00, 0))
+    qf = qf ^ (tl.where(((delta_final >> 1) & 1) != 0, v01, 0))
+    qf = qf ^ (tl.where(((delta_final >> 2) & 1) != 0, v02, 0))
+    qf = qf ^ (tl.where(((delta_final >> 3) & 1) != 0, v03, 0))
+    qf = qf ^ (tl.where(((delta_final >> 4) & 1) != 0, v04, 0))
+    qf = qf ^ (tl.where(((delta_final >> 5) & 1) != 0, v05, 0))
+    qf = qf ^ (tl.where(((delta_final >> 6) & 1) != 0, v06, 0))
+    qf = qf ^ (tl.where(((delta_final >> 7) & 1) != 0, v07, 0))
+    qf = qf ^ (tl.where(((delta_final >> 8) & 1) != 0, v08, 0))
+    qf = qf ^ (tl.where(((delta_final >> 9) & 1) != 0, v09, 0))
+    qf = qf ^ (tl.where(((delta_final >> 10) & 1) != 0, v10, 0))
+    qf = qf ^ (tl.where(((delta_final >> 11) & 1) != 0, v11, 0))
+    qf = qf ^ (tl.where(((delta_final >> 12) & 1) != 0, v12, 0))
+    qf = qf ^ (tl.where(((delta_final >> 13) & 1) != 0, v13, 0))
+    qf = qf ^ (tl.where(((delta_final >> 14) & 1) != 0, v14, 0))
+    qf = qf ^ (tl.where(((delta_final >> 15) & 1) != 0, v15, 0))
+    qf = qf ^ (tl.where(((delta_final >> 16) & 1) != 0, v16, 0))
+    qf = qf ^ (tl.where(((delta_final >> 17) & 1) != 0, v17, 0))
+    qf = qf ^ (tl.where(((delta_final >> 18) & 1) != 0, v18, 0))
+    qf = qf ^ (tl.where(((delta_final >> 19) & 1) != 0, v19, 0))
+    qf = qf ^ (tl.where(((delta_final >> 20) & 1) != 0, v20, 0))
+    qf = qf ^ (tl.where(((delta_final >> 21) & 1) != 0, v21, 0))
+    qf = qf ^ (tl.where(((delta_final >> 22) & 1) != 0, v22, 0))
+    qf = qf ^ (tl.where(((delta_final >> 23) & 1) != 0, v23, 0))
+    qf = qf ^ (tl.where(((delta_final >> 24) & 1) != 0, v24, 0))
+    qf = qf ^ (tl.where(((delta_final >> 25) & 1) != 0, v25, 0))
+    qf = qf ^ (tl.where(((delta_final >> 26) & 1) != 0, v26, 0))
+    qf = qf ^ (tl.where(((delta_final >> 27) & 1) != 0, v27, 0))
+    qf = qf ^ (tl.where(((delta_final >> 28) & 1) != 0, v28, 0))
+    qf = qf ^ (tl.where(((delta_final >> 29) & 1) != 0, v29, 0))
 
     # grid-stride sample-block loop: direction vectors stay in registers and are reused across blocks
     for chunk in tl.range(pid_samples, total_chunks, n_progs):
         samples = chunk * BLOCK_SAMPLES + tl.arange(0, BLOCK_SAMPLES)
         sample_mask = samples < n
-        next_index = base_index + samples.to(tl.int64) + 1
+        next_index = base_index + samples + 1
         gray_next = next_index ^ (next_index >> 1)
-        delta_bits = (gray_next ^ gray_base).to(tl.int32)
+        delta_bits = gray_next ^ gray_base
 
         quasi = tl.full((BLOCK_SAMPLES,), 0, tl.int32) + quasi0
-        quasi = quasi ^ (v00 & (-((delta_bits >> 0) & 1)))
-        quasi = quasi ^ (v01 & (-((delta_bits >> 1) & 1)))
-        quasi = quasi ^ (v02 & (-((delta_bits >> 2) & 1)))
-        quasi = quasi ^ (v03 & (-((delta_bits >> 3) & 1)))
-        quasi = quasi ^ (v04 & (-((delta_bits >> 4) & 1)))
-        quasi = quasi ^ (v05 & (-((delta_bits >> 5) & 1)))
-        quasi = quasi ^ (v06 & (-((delta_bits >> 6) & 1)))
-        quasi = quasi ^ (v07 & (-((delta_bits >> 7) & 1)))
+        quasi = quasi ^ (tl.where(((delta_bits >> 0) & 1) != 0, v00, 0))
+        quasi = quasi ^ (tl.where(((delta_bits >> 1) & 1) != 0, v01, 0))
+        quasi = quasi ^ (tl.where(((delta_bits >> 2) & 1) != 0, v02, 0))
+        quasi = quasi ^ (tl.where(((delta_bits >> 3) & 1) != 0, v03, 0))
+        quasi = quasi ^ (tl.where(((delta_bits >> 4) & 1) != 0, v04, 0))
+        quasi = quasi ^ (tl.where(((delta_bits >> 5) & 1) != 0, v05, 0))
+        quasi = quasi ^ (tl.where(((delta_bits >> 6) & 1) != 0, v06, 0))
+        quasi = quasi ^ (tl.where(((delta_bits >> 7) & 1) != 0, v07, 0))
         if max_index >= 256:
-            quasi = quasi ^ (v08 & (-((delta_bits >> 8) & 1)))
-            quasi = quasi ^ (v09 & (-((delta_bits >> 9) & 1)))
-            quasi = quasi ^ (v10 & (-((delta_bits >> 10) & 1)))
-            quasi = quasi ^ (v11 & (-((delta_bits >> 11) & 1)))
-            quasi = quasi ^ (v12 & (-((delta_bits >> 12) & 1)))
-            quasi = quasi ^ (v13 & (-((delta_bits >> 13) & 1)))
-            quasi = quasi ^ (v14 & (-((delta_bits >> 14) & 1)))
-            quasi = quasi ^ (v15 & (-((delta_bits >> 15) & 1)))
+            quasi = quasi ^ (tl.where(((delta_bits >> 8) & 1) != 0, v08, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 9) & 1) != 0, v09, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 10) & 1) != 0, v10, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 11) & 1) != 0, v11, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 12) & 1) != 0, v12, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 13) & 1) != 0, v13, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 14) & 1) != 0, v14, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 15) & 1) != 0, v15, 0))
         if max_index >= 65536:
-            quasi = quasi ^ (v16 & (-((delta_bits >> 16) & 1)))
-            quasi = quasi ^ (v17 & (-((delta_bits >> 17) & 1)))
-            quasi = quasi ^ (v18 & (-((delta_bits >> 18) & 1)))
-            quasi = quasi ^ (v19 & (-((delta_bits >> 19) & 1)))
+            quasi = quasi ^ (tl.where(((delta_bits >> 16) & 1) != 0, v16, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 17) & 1) != 0, v17, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 18) & 1) != 0, v18, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 19) & 1) != 0, v19, 0))
         if max_index >= 1048576:
-            quasi = quasi ^ (v20 & (-((delta_bits >> 20) & 1)))
-            quasi = quasi ^ (v21 & (-((delta_bits >> 21) & 1)))
-            quasi = quasi ^ (v22 & (-((delta_bits >> 22) & 1)))
-            quasi = quasi ^ (v23 & (-((delta_bits >> 23) & 1)))
+            quasi = quasi ^ (tl.where(((delta_bits >> 20) & 1) != 0, v20, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 21) & 1) != 0, v21, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 22) & 1) != 0, v22, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 23) & 1) != 0, v23, 0))
         if max_index >= 16777216:
-            quasi = quasi ^ (v24 & (-((delta_bits >> 24) & 1)))
-            quasi = quasi ^ (v25 & (-((delta_bits >> 25) & 1)))
-            quasi = quasi ^ (v26 & (-((delta_bits >> 26) & 1)))
-            quasi = quasi ^ (v27 & (-((delta_bits >> 27) & 1)))
-            quasi = quasi ^ (v28 & (-((delta_bits >> 28) & 1)))
-            quasi = quasi ^ (v29 & (-((delta_bits >> 29) & 1)))
+            quasi = quasi ^ (tl.where(((delta_bits >> 24) & 1) != 0, v24, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 25) & 1) != 0, v25, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 26) & 1) != 0, v26, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 27) & 1) != 0, v27, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 28) & 1) != 0, v28, 0))
+            quasi = quasi ^ (tl.where(((delta_bits >> 29) & 1) != 0, v29, 0))
 
         result_vals = quasi.to(tl.float32) * recipd
         tl.store(
-            result_ptr + samples * dimension + dim_index,
+            result_ptr + dim_index * n + samples,
             result_vals,
             mask=sample_mask,
         )
@@ -240,11 +241,14 @@ def underscore_sobol_engine_draw(
     # GCU400 does not support fp64 stores; fp64 requests are computed in fp32 first and then undergo one dtype
     # conversion.
     compute_dtype = torch.float32 if dtype == torch.float64 else dtype
-    result = torch.empty((n, dimension), dtype=compute_dtype, device=quasi.device)
+    # Transposed [dimension, n] buffer keeps each program's sample writes contiguous;
+    # the (n, dimension) result is a view.
+    result_buf = torch.empty((dimension, n), dtype=compute_dtype, device=quasi.device)
     quasi_out = torch.empty_like(quasi)
 
     if n == 0:
         quasi_out.copy_(quasi)
+        result = result_buf.t()
         return result.to(dtype) if compute_dtype != dtype else result, quasi_out
 
     block_samples, num_warps = _select_sobol_config(n, dimension)
@@ -256,7 +260,7 @@ def underscore_sobol_engine_draw(
     grid = (min(total_chunks, programs_per_dim), dimension)
     with torch_device_fn.device(quasi.device):
         sobol_draw_kernel[grid](
-            result,
+            result_buf,
             quasi_out,
             quasi,
             sobolstate,
@@ -268,6 +272,7 @@ def underscore_sobol_engine_draw(
             block_samples,
             num_warps=num_warps,
         )
+    result = result_buf.t()
     if compute_dtype != dtype:
         result = result.to(dtype)
     return result, quasi_out
