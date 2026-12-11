@@ -52,6 +52,27 @@ nll_loss_backward:
     - [2048, 1024]
   shape_desc: "N, C"
 
+# benchmark/test_nll_loss2d_backward.py unpacks each shape as (N, C, H, W); the
+# generic DEFAULT_SHAPES 1-D/2-D entries cannot satisfy that 4-D contract.
+nll_loss2d_backward:
+  shapes:
+    - [2, 7, 3, 5]
+    - [4, 16, 16, 16]
+    - [8, 64, 32, 32]
+    - [8, 128, 64, 64]
+  shape_desc: "N, C, H, W"
+
+# test_native_batch_norm_backward.py reads shape[1] as channels; the generic
+# 1-D DEFAULT_SHAPES entry raises IndexError, so pin the 4-D ladder the shared
+# benchmark/core_shapes.yaml declares.
+native_batch_norm_backward:
+  shapes:
+    - [2, 8, 4, 4]
+    - [8, 32, 16, 16]
+    - [16, 64, 32, 32]
+    - [32, 128, 32, 32]
+  shape_desc: "Frozen backward30 native_norm input shape"
+
 # The generic DEFAULT_SHAPES include a 3-D entry that nll_loss_forward cannot accept.
 baddbmm_backward:
   shapes:
