@@ -415,6 +415,13 @@ def mul_scalar_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="broadcast_2d",
     policy="flagtune",
+    # mul_ runs this kernel in-place (out_ptr aliases a_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and the input overflows
+    # to inf (or underflows to 0) before the real launch. Restoring out_ptr
+    # between trials keeps the input pristine; it is harmless for out-of-place
+    # callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.heuristics(
     {
