@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import numbers
 
 import torch
 import triton
@@ -137,21 +138,38 @@ def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
     logger.debug("GEMS_KUNLUNXIN QUANTILE")
-    assert torch.is_floating_point(inp)
-    assert dim is None or isinstance(dim, int)
-    assert isinstance(q, (float, torch.Tensor))
-    assert interpolation in INTERPOLATION_METHOD
-    assert inp.numel() > 0
+    if inp.dtype not in (torch.float32, torch.float64):
+        raise RuntimeError(
+            "quantile() input tensor must be either float or double dtype"
+        )
+    if inp.numel() == 0:
+        raise RuntimeError("quantile() input tensor must be non-empty")
+    if interpolation not in INTERPOLATION_METHOD:
+        raise RuntimeError(
+            f"quantile() interpolation must be one of {INTERPOLATION_METHOD}"
+        )
+    if dim is not None:
+        if not isinstance(dim, int):
+            raise TypeError("quantile() dim must be an integer")
+        rank = max(inp.ndim, 1)
+        if dim < -rank or dim >= rank:
+            raise IndexError("Dimension out of range")
     if out is not None:
         if out.dtype != inp.dtype:
             raise RuntimeError("quantile() out tensor must be same dtype as input")
         if out.device != inp.device:
             raise RuntimeError("quantile() out tensor must be on the input device")
 
-    if isinstance(q, float):
+    if isinstance(q, numbers.Real):
         if not 0.0 <= q <= 1.0:
             raise RuntimeError("quantile() q values must be in the range [0, 1]")
-        q = torch.tensor(q, device=inp.device)
+        q = torch.tensor(float(q), dtype=inp.dtype, device=inp.device)
+    elif not isinstance(q, torch.Tensor):
+        raise TypeError("quantile() q must be a scalar or tensor")
+    if q.ndim > 1:
+        raise RuntimeError("quantile() q must be a scalar or 1D tensor")
+    if q.dtype != inp.dtype or q.device != inp.device:
+        raise RuntimeError("quantile() q must have the same dtype and device as input")
     scalar_q = q.ndim == 0
     Q = 1 if q.numel() == 1 else len(q)
 
