@@ -2551,17 +2551,6 @@ _FULL_CONFIG = (
     ("softshrink", softshrink, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("softshrink.out", softshrink_out),
     ("softshrink_backward", softshrink_backward),
-    ("sort", sort),
-    ("sort.stable", sort_stable),
-    (
-        "sparse_sampled_addmm",
-        sparse_sampled_addmm,
-        None,
-        (
-            SPARSE_CSR_DISPATCH_KEY,
-            (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
-        ),
-    ),
     ("softshrink_backward.grad_input", softshrink_backward_out),
     ("sort", sort, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("sort.stable", sort_stable, None, (f"Autograd{backend_info.dispatch_key}",)),
