@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from flag_gems.ops.quantile import _quantile_interpolate
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -96,23 +97,28 @@ def quantile_kernel(
         inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0
     )
 
-    if interpolation == "linear":
-        q_frac = q_block - q_lower
-        tl.store(out_ptrs, inp_lower + (inp_upper - inp_lower) * q_frac, mask_out)
-
+    if interpolation == "linear" or interpolation == "midpoint":
+        result = _quantile_interpolate(
+            inp_lower,
+            inp_upper,
+            q_block[None, :],
+            q_lower[None, :],
+            interpolation,
+        )
     elif interpolation == "lower":
-        tl.store(out_ptrs, inp_lower, mask_out)
-
+        result = inp_lower
     elif interpolation == "higher":
-        tl.store(out_ptrs, inp_upper, mask_out)
-
-    elif interpolation == "nearest":
+        result = inp_upper
+    else:  # nearest
         q_round = tl.extra.xpu.libdevice.rint(q_block)
-        out_block = tl.where(q_round == q_upper, inp_upper, inp_lower)
-        tl.store(out_ptrs, out_block, mask_out)
+        result = tl.where(q_round == q_upper, inp_upper, inp_lower)
 
-    elif interpolation == "midpoint":
-        tl.store(out_ptrs, (inp_lower + inp_upper) / 2, mask_out)
+    # The row is already sorted. NaNs at either edge propagate for every q.
+    row_ptrs = inp + offsets_N.to(tl.int64) * M
+    first = tl.load(row_ptrs, mask_N, 0.0)
+    last = tl.load(row_ptrs + (M - 1), mask_N, 0.0)
+    has_nan = (first != first) | (last != last)
+    tl.store(out_ptrs, tl.where(has_nan[:, None], float("nan"), result), mask_out)
 
 
 def _quantile_result(output, out):
