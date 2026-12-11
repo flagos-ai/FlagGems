@@ -505,7 +505,7 @@ def argsort_mradix(x, descending, out_i64=True):
         # fills the tile (no per-lane predicate, so the 8-byte store is a plain
         # vector store) and the region is not already emitting the positions.
         OUT_I64=out_i64,
-        num_warps=NUM_WARPS,
+        num_warps=1 if block_n <= 256 else NUM_WARPS,
         num_stages=1,
     )
     return out
@@ -553,7 +553,7 @@ def argsort_mradix_i64(x, descending, out_i64=True):
         ASC=int(not descending),
         NDIGIT=7,
         OUT_I64=out_i64,
-        num_warps=NUM_WARPS,
+        num_warps=1 if block_n <= 256 else NUM_WARPS,
         num_stages=1,
     )
     return out
