@@ -556,8 +556,9 @@ class KernelGenerator:
                 f"out{i}_bptr = tl.make_block_ptr("
                 f"out{i}_ptr, ({shape}), ({strides}), ({offsets}), ({tile_sizes}), order=({order}))"
             )
+            # Triton 3.8 block pointers have an aggregate type without element_ty.
             code.writeline(
-                f"tl.store(out{i}_bptr, out{i}.to(out{i}_bptr.type.element_ty), boundary_check=({order}))"
+                f"tl.store(out{i}_bptr, out{i}.to(out{i}_bptr.dtype.element_ty), boundary_check=({order}))"
             )
 
     def gen_body_gsl_with_bptr(self, code):
@@ -862,6 +863,18 @@ class WrapperGenerator:
         check: str = " == ".join(params)
         code.writeline(f"assert {check}, 'operand shapes mismatch'")
 
+    def _fill_scalar_fixed_tiles(self):
+        # Hopper+ fill_scalar tuning. Other vendors report unrelated "major"
+        # numbers from get_device_capability (e.g. ROCm gfx1201 -> 12).
+        import flag_gems
+
+        major, _ = get_device_capability()
+        return (
+            self.name.find("fill_scalar") != -1
+            and flag_gems.vendor_name == "nvidia"
+            and major >= 9
+        )
+
     def gen_task_partition(self, code: IndentedBuffer):
         code.writeline("# task partitioning")
         ndim = self.ndim
@@ -877,9 +890,10 @@ class WrapperGenerator:
             max_tile_size = self.config.max_tile_size
             if _tensor_inputs_all_complex(self.fx):
                 max_tile_size = max_tile_size // 2
-            major, _ = get_device_capability()
-            if self.name.find("fill_scalar") != -1 and major >= 9:
-                code.writeline("tile_sizes = tuple([64])")
+            fill_fixed = self._fill_scalar_fixed_tiles()
+            if fill_fixed:
+                # One tile entry per dim: a 64-wide innermost tile, 1 elsewhere.
+                code.writeline(f"tile_sizes = tuple([1] * {ndim - 1} + [64])")
             else:
                 code.writeline(
                     f"tile_sizes = heuristics_for_tile_size({max_tile_size}, *shape)"
@@ -895,7 +909,7 @@ class WrapperGenerator:
                     f"num_ctas, tiles_per_cta = _balanced_grid_partition(num_tiles, {max_grid_size0})"
                 )
             else:
-                if self.name.find("fill_scalar") != -1 and major >= 9:
+                if fill_fixed:
                     code.writeline("num_ctas = num_tiles")
                 else:
                     code.writeline(f"num_ctas = min({max_grid_size0}, num_tiles)")
@@ -920,8 +934,8 @@ class WrapperGenerator:
             max_tile_size = self.config.max_tile_size
             if _tensor_inputs_all_complex(self.fx):
                 max_tile_size = max_tile_size // 2
-            major, _ = get_device_capability()
-            if self.name.find("fill_scalar") != -1 and major >= 9:
+            fill_fixed = self._fill_scalar_fixed_tiles()
+            if fill_fixed:
                 code.writeline("tile_sizes = tuple([1024])")
             else:
                 code.writeline(
@@ -937,7 +951,7 @@ class WrapperGenerator:
                     f"num_ctas, tiles_per_cta = _balanced_grid_partition(num_tiles, {max_grid_size0})"
                 )
             else:
-                if self.name.find("fill_scalar") != -1 and major >= 9:
+                if fill_fixed:
                     code.writeline("num_ctas = num_tiles")
                 else:
                     code.writeline(f"num_ctas = min({max_grid_size0}, num_tiles)")
@@ -1162,10 +1176,15 @@ class ModuleGenerator:
         extra_imports = {}
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
-                if node.module in ALREADY_IMPORTED:
+                module_path = node.module
+                if node.level:
+                    module_path = importlib.util.resolve_name(
+                        "." * node.level + module_path, mod.__package__
+                    )
+                if module_path in ALREADY_IMPORTED:
                     continue
                 names = {alias.name for alias in node.names}
-                extra_imports.setdefault(node.module, set()).update(names)
+                extra_imports.setdefault(module_path, set()).update(names)
 
         # Collect local @triton.jit functions (without @pointwise_dynamic)
         def _has_decorator(func_node, name):
@@ -1656,7 +1675,8 @@ class PointwiseDynamicFunction:
         INT32_MAX = torch.iinfo(torch.int32).max
         if tensors[0].numel() > INT32_MAX:
             self.config.prefer_block_pointer = False
-        if self.use_fast_path(tensors):  # dimension collapse & use physical ordering
+        allocated_outputs = None
+        if self.use_fast_path(tensors):
             allocated_outputs = [
                 self._alloc_output(
                     tensors[0].shape,
@@ -1666,6 +1686,9 @@ class PointwiseDynamicFunction:
                 )
                 for dtype in outputs_dtypes_for_allocation
             ]
+        if allocated_outputs is not None and self.use_fast_path(
+            tensors + allocated_outputs
+        ):
             task_shape = (tensors[0].numel(),)
             strides = (1,)
             ndim = 1
@@ -1706,28 +1729,25 @@ class PointwiseDynamicFunction:
                         )
 
             ndim = len(task_shape)
-            for item in tensors:
-                if item.shape == task_shape:
+            if allocated_outputs is None:
+                like_tensor = next(
+                    (item for item in tensors if item.shape == task_shape), None
+                )
+                if like_tensor is not None:
                     allocated_outputs = [
                         self._alloc_output(
-                            item.shape,
+                            task_shape,
                             dtype,
-                            item.device,
-                            like_tensor=item,
+                            like_tensor.device,
+                            like_tensor=like_tensor,
                         )
                         for dtype in outputs_dtypes_for_allocation
                     ]
-                    break
-            else:  # nobreak
-                device = tensors[0].device
-                allocated_outputs = [
-                    self._alloc_output(
-                        task_shape,
-                        dtype,
-                        device,
-                    )
-                    for dtype in outputs_dtypes_for_allocation
-                ]
+                else:
+                    allocated_outputs = [
+                        self._alloc_output(task_shape, dtype, tensors[0].device)
+                        for dtype in outputs_dtypes_for_allocation
+                    ]
             args = tuple(
                 (
                     StridedBuffer(

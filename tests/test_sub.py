@@ -227,3 +227,161 @@ def test_sub_complex_int_scalar(shape, complex_dtype):
     res_out = flag_gems.sub(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, complex_dtype)
+
+
+@pytest.mark.sub
+@pytest.mark.sub_
+@pytest.mark.parametrize("alpha", [1.0, 1.5, True, 1 + 0j])
+def test_sub_contract_rejects_integer_alpha_before_writes(alpha):
+    a = torch.tensor([16777217, -3], dtype=torch.int64, device=flag_gems.device)
+    b = torch.ones_like(a)
+    original = a.cpu().clone()
+    with pytest.raises(RuntimeError):
+        flag_gems.sub(a, b, alpha=alpha)
+    with pytest.raises(RuntimeError):
+        flag_gems.sub_(a, b, alpha=alpha)
+    utils.gems_assert_equal(a.cpu(), original)
+
+
+@pytest.mark.sub
+def test_sub_contract_uses_result_dtype_for_alpha():
+    a = torch.tensor([3, 5], dtype=torch.int64)
+    b = torch.tensor([1, 2], dtype=torch.float32)
+    actual = flag_gems.sub(a.to(flag_gems.device), b.to(flag_gems.device), alpha=0.5)
+    expected = torch.sub(a, b, alpha=0.5)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    with pytest.raises(RuntimeError):
+        flag_gems.sub_(a.to(flag_gems.device), b.to(flag_gems.device))
+
+
+@pytest.mark.sub
+def test_sub_contract_allows_only_cpu_scalars_across_devices():
+    a = torch.ones(2, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.sub(a, torch.ones(2))
+    value = torch.tensor(2.0)
+    actual = flag_gems.sub(value, a)
+    utils.gems_assert_equal(actual.cpu(), torch.sub(value, torch.ones(2)))
+
+
+@pytest.mark.sub
+@pytest.mark.sub_
+@pytest.mark.parametrize(
+    "left_dtype,right_dtype",
+    [(torch.bool, torch.bool), (torch.bool, torch.int32), (torch.int32, torch.bool)],
+)
+def test_sub_contract_rejects_bool_subtraction(left_dtype, right_dtype):
+    left = torch.ones(2, dtype=left_dtype)
+    right = torch.ones(2, dtype=right_dtype)
+    a = left.to(flag_gems.device)
+    b = right.to(flag_gems.device)
+    orig = a.cpu().clone()
+    for native, actual in (
+        (torch.Tensor.sub, flag_gems.sub),
+        (torch.Tensor.sub_, flag_gems.sub_),
+    ):
+        # ATen can surface this contract as RuntimeError on newer builds.
+        # Keep the FlagGems exception type and require the same diagnostic.
+        with pytest.raises(RuntimeError) as reference:
+            native(left, right)
+        with pytest.raises(NotImplementedError) as result:
+            actual(a, b)
+        assert str(result.value) == str(reference.value)
+        utils.gems_assert_equal(a.cpu(), orig)
+
+
+@pytest.mark.sub
+@pytest.mark.sub_
+@pytest.mark.parametrize("shape", [(), (0,), (2,)])
+@pytest.mark.parametrize(
+    "dtype,alpha",
+    [
+        (torch.uint8, -256),
+        (torch.uint8, 256),
+        (torch.uint8, 300),
+        (torch.int8, -129),
+        (torch.int8, -128),
+        (torch.int16, -32769),
+        (torch.int16, -32768),
+        (torch.int32, -(2**31)),
+        (torch.int64, 2**64),
+    ],
+)
+def test_sub_integral_alpha_range_before_writes(shape, dtype, alpha):
+    source = torch.ones(shape, dtype=dtype)
+    with pytest.raises((RuntimeError, OverflowError)):
+        torch.sub(source, source, alpha=alpha)
+    a = source.to(flag_gems.device)
+    b = source.to(flag_gems.device)
+    with pytest.raises((RuntimeError, OverflowError), match="overflow"):
+        flag_gems.sub(a, b, alpha=alpha)
+    with pytest.raises((RuntimeError, OverflowError), match="overflow"):
+        flag_gems.sub_(a, b, alpha=alpha)
+    utils.gems_assert_equal(a.cpu(), source)
+
+
+@pytest.mark.sub
+@pytest.mark.sub_
+@pytest.mark.parametrize(
+    "dtype,alpha",
+    [
+        (torch.uint8, -255),
+        (torch.uint8, 255),
+        (torch.int8, 128),
+        (torch.int8, 127),
+        (torch.int16, 32768),
+        (torch.int32, 2**31),
+        (torch.int64, 2**53 + 1),
+    ],
+)
+def test_sub_integral_alpha_range_boundary(dtype, alpha):
+    source = torch.ones((2, 6), dtype=dtype)
+    expected = torch.sub(source[:, ::2], source[:, ::2], alpha=alpha)
+    backing = source.to(flag_gems.device)
+    view = backing[:, ::2]
+    result = flag_gems.sub(view, view, alpha=alpha)
+    utils.gems_assert_equal(result.cpu(), expected)
+    actual = flag_gems.sub_(view, view, alpha=alpha)
+    assert actual is view
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(backing[:, 1::2].cpu(), source[:, 1::2])
+
+
+@pytest.mark.sub
+@pytest.mark.sub_
+def test_sub_integral_alpha_uses_promoted_dtype_for_inplace():
+    a = torch.ones(2, dtype=torch.int8)
+    b = torch.ones(2, dtype=torch.int16)
+    expected = getattr(a.clone(), "sub_")(b, alpha=300)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    actual = flag_gems.sub_(x, y, alpha=300)
+    assert actual is x
+    assert actual.dtype == torch.int8
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.sub
+@pytest.mark.sub_
+@pytest.mark.parametrize("shape", [(), (0,), (2,)])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.float32, torch.complex64])
+@pytest.mark.parametrize("alpha", [-(2**63) - 1, 2**64])
+def test_sub_integral_alpha_scalar_abi_before_dispatch(shape, dtype, alpha):
+    # Scalar parsing rejects these values before even bool subtraction checks.
+    source = torch.ones(shape, dtype=dtype)
+    with pytest.raises(OverflowError):
+        torch.sub(source, source, alpha=alpha)
+    with pytest.raises(OverflowError, match="ATen Scalar integer range"):
+        flag_gems.sub(source, source, alpha=alpha)
+    with pytest.raises(OverflowError, match="ATen Scalar integer range"):
+        flag_gems.sub_(source, source, alpha=alpha)
+    utils.gems_assert_equal(source, torch.ones_like(source))
+
+
+@pytest.mark.sub_
+def test_sub_inplace_cpu_scalar_destination_stays_on_cpu():
+    destination = torch.tensor(3.0)
+    other = torch.ones((), device=flag_gems.device)
+    # This is the repaired host device guard, before any kernel or write.
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.sub_(destination, other)
+    utils.gems_assert_equal(destination, torch.tensor(3.0))

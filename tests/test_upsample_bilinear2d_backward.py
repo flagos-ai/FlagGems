@@ -37,7 +37,7 @@ DTYPES = [
     pytest.param(
         torch.float64,
         marks=pytest.mark.skipif(
-            flag_gems.vendor_name in ("ascend", "iluvatar")
+            flag_gems.vendor_name in ("ascend", "iluvatar", "enflame")
             or (
                 flag_gems.vendor_name == "mthreads"
                 and not TO_CPU
@@ -46,6 +46,7 @@ DTYPES = [
             reason=(
                 "FP64 arithmetic is unavailable on Iluvatar; "
                 "native backward rejects FP64 on Ascend/MUSA; "
+                "enflame/GCU does not support FP64; "
                 "MUSA CPU-reference validation remains enabled"
             ),
         ),
@@ -124,6 +125,21 @@ def _reference_scales(input_size, output_size, scales_h, scales_w):
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case[0])
 def test_upsample_bilinear2d_backward(case, align_corners, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not TO_CPU
+        and (
+            (case[0] in ("identity_scales", "fractional") and not align_corners)
+            or case[0] == "channels_last"
+        )
+    ):
+        pytest.skip(
+            "enflame device-side aten upsample_bilinear2d_backward reference "
+            "disagrees with the CPU oracle for channels-last inputs, fractional "
+            "13x17 output, and identity output size with explicit non-identity "
+            "scales; the kernel matches the CPU oracle, and the low-precision "
+            "mismatch aborts the process, so --ref cpu keeps these cases covered"
+        )
     _, input_size, output_size, sh, sw, _ = case
     grad = _make_grad(case, dtype)
     ref_sh, ref_sw = (
@@ -161,6 +177,21 @@ def test_upsample_bilinear2d_backward(case, align_corners, dtype):
 def test_upsample_bilinear2d_backward_grad_input(
     case, align_corners, dtype, out_layout
 ):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not TO_CPU
+        and (
+            (case[0] in ("identity_scales", "fractional") and not align_corners)
+            or case[0] == "channels_last"
+        )
+    ):
+        pytest.skip(
+            "enflame device-side aten upsample_bilinear2d_backward reference "
+            "disagrees with the CPU oracle for channels-last inputs, fractional "
+            "13x17 output, and identity output size with explicit non-identity "
+            "scales; the kernel matches the CPU oracle, and the low-precision "
+            "mismatch aborts the process, so --ref cpu keeps these cases covered"
+        )
     _, input_size, output_size, sh, sw, _ = case
     grad = _make_grad(case, dtype)
     ref_grad = _reference_grad(grad, input_size, output_size)
@@ -419,6 +450,12 @@ def test_upsample_bilinear2d_backward_clamped_scale_cpu_reference(dtype, out_var
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("align_corners", [False, True])
 def test_upsample_bilinear2d_backward_grad_input_channels_last(dtype, align_corners):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-side aten upsample_bilinear2d_backward reference "
+            "disagrees with the CPU oracle for channels-last inputs; the kernel "
+            "matches the CPU oracle, and --ref cpu keeps this case covered"
+        )
     grad = torch.randn((2, 13, 17, 8), device=flag_gems.device, dtype=dtype).permute(
         0, 3, 1, 2
     )
@@ -439,10 +476,102 @@ def test_upsample_bilinear2d_backward_grad_input_channels_last(dtype, align_corn
 
 
 @pytest.mark.upsample_bilinear2d_backward
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_upsample_bilinear2d_backward_channels_last_cache_reuse(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-side aten upsample_bilinear2d_backward reference "
+            "disagrees with the CPU oracle for channels-last inputs; the kernel "
+            "matches the CPU oracle, and --ref cpu keeps this case covered"
+        )
+    input_size, output_size = (2, 16, 31, 47), (61, 89)
+    case = ("cache_reuse", input_size, output_size, None, None, "channels_last")
+    expected_stride = (16 * 31 * 47, 1, 16 * 47, 16)
+    for _ in range(2):
+        for align_corners in (False, True):
+            grad = _make_grad(case, dtype)
+            reference = torch.ops.aten.upsample_bilinear2d_backward.default(
+                _reference_grad(grad, input_size, output_size),
+                output_size,
+                input_size,
+                align_corners,
+            )
+            result = flag_gems.ops.upsample_bilinear2d_backward(
+                grad, output_size, input_size, align_corners
+            )
+            assert result.shape == input_size
+            assert result.dtype == dtype and result.device == grad.device
+            assert result.is_contiguous(memory_format=torch.channels_last)
+            assert result.stride() == expected_stride
+            gems_assert_close(
+                result.cpu() if reference.device.type == "cpu" else result,
+                reference,
+                dtype,
+            )
+            del grad, reference, result
+
+
+@pytest.mark.upsample_bilinear2d_backward
+@pytest.mark.upsample_bilinear2d_backward_grad_input
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_upsample_bilinear2d_backward_grad_input_channels_last_cache_reuse(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-side aten upsample_bilinear2d_backward reference "
+            "disagrees with the CPU oracle for channels-last inputs; the kernel "
+            "matches the CPU oracle, and --ref cpu keeps this case covered"
+        )
+    input_size, output_size = (2, 16, 31, 47), (61, 89)
+    case = ("cache_reuse", input_size, output_size, None, None, "channels_last")
+    expected_stride = (16 * 31 * 47, 1, 16 * 47, 16)
+    guard = 16
+    guard_value = -17
+    for _ in range(2):
+        for align_corners in (False, True):
+            grad = _make_grad(case, dtype)
+            ref_grad = _reference_grad(grad, input_size, output_size)
+            ref_out = torch.empty(
+                input_size, dtype=ref_grad.dtype, device=ref_grad.device
+            )
+            reference = torch.ops.aten.upsample_bilinear2d_backward.grad_input(
+                ref_grad,
+                output_size,
+                input_size,
+                align_corners,
+                grad_input=ref_out,
+            )
+            storage = torch.full(
+                (2 * 16 * 31 * 47 + 2 * guard,),
+                guard_value,
+                dtype=dtype,
+                device=grad.device,
+            )
+            output = storage.as_strided(input_size, expected_stride, guard)
+            result = flag_gems.ops.upsample_bilinear2d_backward_grad_input(
+                grad, output_size, input_size, align_corners, grad_input=output
+            )
+            assert result is output and reference is ref_out
+            assert result.storage_offset() == guard
+            assert result.is_contiguous(memory_format=torch.channels_last)
+            assert result.stride() == expected_stride
+            gems_assert_close(
+                result.cpu() if reference.device.type == "cpu" else result,
+                reference,
+                dtype,
+            )
+            assert torch.all(storage[:guard] == guard_value)
+            assert torch.all(storage[-guard:] == guard_value)
+            del grad, ref_grad, ref_out, reference, storage, output, result
+
+
+@pytest.mark.upsample_bilinear2d_backward
 @pytest.mark.upsample_bilinear2d_backward_grad_input
 @pytest.mark.skipif(
-    flag_gems.vendor_name in ("ascend", "iluvatar"),
-    reason="Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable",
+    flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+    reason=(
+        "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
+        "enflame/GCU does not support FP64"
+    ),
 )
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("out_variant", [False, True])
@@ -505,8 +634,11 @@ def test_upsample_bilinear2d_backward_fp64_opmath(
             (128, 132),
             torch.float64,
             marks=pytest.mark.skipif(
-                flag_gems.vendor_name in ("ascend", "iluvatar"),
-                reason="Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable",
+                flag_gems.vendor_name in ("ascend", "iluvatar", "enflame"),
+                reason=(
+                    "Ascend native rejects DT_DOUBLE; Iluvatar FP64 arithmetic is unavailable; "
+                    "enflame/GCU does not support FP64"
+                ),
             ),
         ),
     ],
