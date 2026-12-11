@@ -13,12 +13,14 @@
 # limitations under the License.
 
 name: triage
+run-name: Triage ${{ github.event.workflow_run.head_sha }}
 on:
   workflow_run:
     workflows: ['triage-collect']
     types: [completed]
 
 permissions:
+  actions: read
   contents: read
   pull-requests: write
   issues: write
