@@ -1,0 +1,79 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: "Resolve nvidia-a100 runner"
+description: >-
+  Read the "nvidia-a100" entry in .github/backends.json and pick one runner
+  label from its runs_on_pool. The caller must have checked out
+  .github/backends.json and this action first.
+
+inputs:
+  shard_index:
+    description: "Shard index; sharded runs spread deterministically. Leave empty to spread by run id."
+    default: ""
+  run_id:
+    description: "Run id used to spread unsharded runs"
+    default: ${{ github.run_id }}
+
+outputs:
+  runs_on:
+    description: "Runner label to use"
+    value: ${{ steps.resolve.outputs.runs_on }}
+  container_image:
+    description: "Container image"
+    value: ${{ steps.resolve.outputs.container_image }}
+  container_options:
+    description: "Container docker options"
+    value: ${{ steps.resolve.outputs.container_options }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+      env:
+        SHARD_INDEX: ${{ inputs.shard_index }}
+        RUN_ID: ${{ inputs.run_id }}
+      with:
+        script: |
+          const fs = require('fs');
+          const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
+          const b = backends.find(x => x.backend === 'nvidia-a100');
+          if (!b?.container) core.setFailed('nvidia-a100 container entry missing in .github/backends.json');
+          // GitHub cannot express "label A or label B" in runs-on, so pick one
+          // label here, in proportion to each label's runner count.
+          // Sharded runs (daily) spread their shards deterministically;
+          // unsharded runs (PR CI) are spread by run id.
+          const pool = b.container.runs_on_pool?.length
+            ? b.container.runs_on_pool
+            : [{ label: b.container.runs_on_default, runners: 1 }];
+          const shard = parseInt(process.env.SHARD_INDEX, 10);
+          let pick = 0;
+          if (Number.isNaN(shard)) {
+            const total = pool.reduce((n, p) => n + p.runners, 0);
+            let slot = Number(BigInt(process.env.RUN_ID) % BigInt(total));
+            while (slot >= pool[pick].runners) slot -= pool[pick++].runners;
+          } else {
+            const assigned = pool.map(() => 0);
+            for (let k = 0; k <= shard; k++) {
+              pick = 0;
+              pool.forEach((p, j) => {
+                if ((assigned[j] + 1) / p.runners < (assigned[pick] + 1) / pool[pick].runners) pick = j;
+              });
+              assigned[pick]++;
+            }
+          }
+          core.setOutput('runs_on', pool[pick].label);
+          core.setOutput('container_image', b.container.image);
+          core.setOutput('container_options', b.container.options);

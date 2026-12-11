@@ -15,6 +15,7 @@ from flag_gems.ops.mul import (
     _mul,
     _mul_contiguous_tile,
     _mul_launch_for_output,
+    _widen_fp8,
     mul_backward,
     mul_broadcast_get_configs,
     mul_get_configs,
@@ -133,6 +134,8 @@ def mul_contiguous_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, x_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
         tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -391,13 +394,15 @@ def mul_scalar_kernel(
         x = tl.load(x_ptr + offsets)
         if dtype == "float32" or dtype == "bfloat16":
             x = x.to(tl.float32)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
-        x = tl.load(x_ptr + offsets, mask, other=0)
+        x = tl.load(x_ptr + offsets, mask, other=0.0)
         if dtype == "float32" or dtype == "bfloat16":
             x = x.to(tl.float32)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value, mask)
 
@@ -458,8 +463,8 @@ def mul_broadcast_2d_kernel(
                 0, BLOCK_SIZE
             )
             mask = offsets < n_elements
-            a = tl.load(a_ptr + offsets // n_cols, mask, other=0).to(tl.float32)
-            b = tl.load(b_ptr + offsets % n_cols, mask, other=0).to(tl.float32)
+            a = tl.load(a_ptr + offsets // n_cols, mask, other=0.0).to(tl.float32)
+            b = tl.load(b_ptr + offsets % n_cols, mask, other=0.0).to(tl.float32)
             tl.store(out_ptr + offsets, a * b, mask)
         else:
             block_n: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(n_cols))
@@ -469,11 +474,11 @@ def mul_broadcast_2d_kernel(
             rows = (pid // col_tiles) * block_m + tl.arange(0, block_m)
             cols = (pid % col_tiles) * block_n + tl.arange(0, block_n)
             mask = (rows[:, None] < n_elements // n_cols) & (cols[None, :] < n_cols)
-            a = tl.load(a_ptr + rows, rows < n_elements // n_cols, other=0).to(
+            a = tl.load(a_ptr + rows, rows < n_elements // n_cols, other=0.0).to(
                 tl.float32
             )
             if b_s0 == 0:
-                b = tl.load(b_ptr + cols, cols < n_cols, other=0).to(tl.float32)
+                b = tl.load(b_ptr + cols, cols < n_cols, other=0.0).to(tl.float32)
                 value = a[:, None] * b[None, :]
             else:
                 b = tl.load(
