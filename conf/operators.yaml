@@ -13258,6 +13258,20 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: linalg_solve_triangular_backward
+  description: |
+    Computes the gradients of linalg_solve_triangular with respect to the triangular matrix A and
+    the right-hand sides B using Triton kernels.
+  for:
+    - linalg_solve_triangular
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+    - BLAS
+  stages:
+    - alpha: '5.6'
 - id: linalg_solve_triangular_out
   description: 'Out-of-place variant of linalg_solve_triangular: solves a triangular
     system

@@ -1193,6 +1193,7 @@ from flag_gems.ops.linalg_solve import linalg_solve
 from flag_gems.ops.linalg_solve_ex import linalg_solve_ex
 from flag_gems.ops.linalg_solve_triangular import (
     linalg_solve_triangular,
+    linalg_solve_triangular_backward,
     linalg_solve_triangular_out,
 )
 from flag_gems.ops.linalg_svd import linalg_svd
@@ -3000,6 +3001,7 @@ __all__ = [
     "linalg_solve",
     "linalg_solve_ex",
     "linalg_solve_triangular",
+    "linalg_solve_triangular_backward",
     "linalg_solve_triangular_out",
     "linalg_svd",
     "linalg_svd_backward",

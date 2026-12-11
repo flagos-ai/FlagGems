@@ -2007,7 +2007,12 @@ _FULL_CONFIG = (
     ("linalg_slogdet", linalg_slogdet),
     ("linalg_solve", linalg_solve),
     ("linalg_solve_ex", linalg_solve_ex),
-    ("linalg_solve_triangular", linalg_solve_triangular),
+    (
+        "linalg_solve_triangular",
+        linalg_solve_triangular,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_solve_triangular.out", linalg_solve_triangular_out),
     ("linalg_svd", linalg_svd),
     ("linalg_svdvals", linalg_svdvals),
