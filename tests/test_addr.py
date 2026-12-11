@@ -121,6 +121,11 @@ def test_addr_backward_registered_dispatch():
 @pytest.mark.addr_backward
 @pytest.mark.parametrize("input_shape", [(), (1, 31), (17, 1)])
 def test_addr_backward_broadcast_input(input_shape):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: reference torch.addr backward SIGABRTs for broadcast input; "
+            "reference leg unrunnable on GCU"
+        )
     # Dtype coverage is provided by the primitive test above.
     dtype = utils.FLOAT_DTYPES[0]
     M, N = 17, 31
@@ -237,6 +242,11 @@ def test_addr_backward_empty_dimensions(M, N, dtype):
 @pytest.mark.addr_backward
 def test_addr_backward_fused_kernel_count():
     """Input and both vector gradients are emitted by one Triton launch."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame: torch.profiler does not report GCU kernel device_time_total; "
+            "single-launch contract unmeasurable on this backend"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     M = N = 64
