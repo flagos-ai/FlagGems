@@ -115,6 +115,84 @@ def _sqrth_eigh_kernel(
 
 
 @triton.jit
+def _sqrth_eigh_large_kernel(
+    A,
+    W,
+    V,
+    WORK,
+    N: tl.constexpr,
+    ORDER: tl.constexpr,
+    COMPLEX: tl.constexpr,
+    F64: tl.constexpr,
+    SWEEPS: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # One CTA owns each matrix. Streaming row/column tiles through global
+    # workspace avoids exchanging the full matrix through shared memory.
+    batch = tl.program_id(0)
+    r = tl.arange(0, ORDER)
+    tile = tl.arange(0, TILE)
+    a = A + batch * N * N * (2 if COMPLEX else 1)
+    work = WORK + batch * ORDER * ORDER
+    vectors = V + batch * ORDER * ORDER
+    dtype: tl.constexpr = tl.float64 if F64 else tl.float32
+    for start in range(0, ORDER, TILE):
+        rows = start + tile
+        offsets = rows[:, None] * ORDER + r[None, :]
+        values = _embedding(a, rows[:, None], r[None, :], N, ORDER, COMPLEX, True)
+        tl.store(work + offsets, values.to(dtype))
+        tl.store(vectors + offsets, (rows[:, None] == r[None, :]).to(dtype))
+    tl.debug_barrier()
+
+    eps: tl.constexpr = 2e-15 if F64 else 2e-7
+    for sweep in range(SWEEPS):
+        for turn in range(ORDER - 1):
+            partner = (2 * turn - r + ORDER - 1) % (ORDER - 1)
+            partner = tl.where(r == turn, ORDER - 1, partner)
+            partner = tl.where(r == ORDER - 1, turn, partner)
+            p = tl.minimum(r, partner)
+            q = tl.maximum(r, partner)
+            dp = tl.load(work + p * ORDER + p, cache_modifier=".cg")
+            dq = tl.load(work + q * ORDER + q, cache_modifier=".cg")
+            off = tl.load(work + p * ORDER + q, cache_modifier=".cg")
+            active = tl.abs(off) > eps * tl.sqrt(tl.abs(dp * dq))
+            safe = tl.where(active, off, 1.0)
+            tau = (dq - dp) / (2.0 * safe)
+            tangent = tl.where(tau >= 0.0, 1.0, -1.0) / (
+                tl.abs(tau) + tl.sqrt(1.0 + tau * tau)
+            )
+            cosine = 1.0 / tl.sqrt(1.0 + tangent * tangent)
+            sine = tangent * cosine
+            cosine = tl.where(active, cosine, 1.0)
+            sine = tl.where(active, sine, 0.0)
+            signed = tl.where(r == p, -sine, sine)
+            for start in range(0, ORDER, TILE):
+                rows = start + tile
+                offsets = rows[:, None] * ORDER + r[None, :]
+                paired = rows[:, None] * ORDER + partner[None, :]
+                g = tl.load(work + offsets, cache_modifier=".cg")
+                gi = tl.load(work + paired, cache_modifier=".cg")
+                v = tl.load(vectors + offsets, cache_modifier=".cg")
+                vi = tl.load(vectors + paired, cache_modifier=".cg")
+                # Read both members of every pair before either is replaced.
+                tl.debug_barrier()
+                tl.store(work + offsets, g * cosine[None, :] + gi * signed[None, :])
+                tl.store(vectors + offsets, v * cosine[None, :] + vi * signed[None, :])
+                tl.debug_barrier()
+            for start in range(0, ORDER, TILE):
+                cols = start + tile
+                offsets = r[:, None] * ORDER + cols[None, :]
+                paired = partner[:, None] * ORDER + cols[None, :]
+                g = tl.load(work + offsets, cache_modifier=".cg")
+                gi = tl.load(work + paired, cache_modifier=".cg")
+                tl.debug_barrier()
+                tl.store(work + offsets, g * cosine[:, None] + gi * signed[:, None])
+                tl.debug_barrier()
+    diagonal = tl.load(work + r * ORDER + r, cache_modifier=".cg")
+    tl.store(W + batch * ORDER + r, tl.sqrt(tl.maximum(diagonal, 0.0)))
+
+
+@triton.jit
 def _sqrth_mm_kernel(
     A,
     B,
@@ -313,6 +391,24 @@ def _factor(inp):
     v = torch.empty((batch, order, order), dtype=real_dtype, device=inp.device)
     w = torch.empty((batch, order), dtype=real_dtype, device=inp.device)
     raw = torch.view_as_real(inp.contiguous()) if complex_input else inp.contiguous()
+    if order > 128:
+        # Above 128, a full-matrix gather can exceed Ampere shared memory,
+        # especially after doubling a complex matrix into its real embedding.
+        work = torch.empty_like(v)
+        _sqrth_eigh_large_kernel[(batch,)](
+            raw,
+            w,
+            v,
+            work,
+            n,
+            order,
+            complex_input,
+            real_dtype == torch.float64,
+            16 if real_dtype == torch.float64 else 12,
+            16,  # Stream 16 rows/columns at a time to bound register usage.
+            num_warps=8,
+        )
+        return w, v
     # Parallel Jacobi converges quadratically in cyclic sweeps for HPD inputs;
     # the fp64 sweep count keeps the Sylvester VJP accurate near clustered roots.
     _sqrth_eigh_kernel[(batch,)](

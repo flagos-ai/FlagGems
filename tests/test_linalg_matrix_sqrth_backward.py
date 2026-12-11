@@ -179,6 +179,21 @@ def test_linalg_matrix_sqrth_backward_large_batch(dtype):
 
 
 @pytest.mark.linalg_matrix_sqrth_backward
+@pytest.mark.parametrize("dtype", [dtype for dtype in DTYPES if dtype.is_complex])
+def test_linalg_matrix_sqrth_backward_large_complex(dtype):
+    # A 128-order complex matrix has a 256-order real embedding, exceeding
+    # the full-tile gather's shared-memory budget in both precisions.
+    shape = (128, 128)
+    inp = _make_hpd(shape, dtype, flag_gems.device)
+    out_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    _compare_gradients(inp, out_grad, shape[-1])
+    with torch.no_grad():
+        result = flag_gems.linalg_matrix_sqrth(inp)
+        reference = _reference_forward(utils.to_reference(inp.detach(), True))
+    utils.gems_assert_close(result, reference, dtype, reduce_dim=shape[-1])
+
+
+@pytest.mark.linalg_matrix_sqrth_backward
 def test_linalg_matrix_sqrth_forward_keeps_inference_path():
     # Gradients disabled or not required must keep the plain forward path and
     # not build an autograd graph.
