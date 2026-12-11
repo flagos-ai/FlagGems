@@ -13159,6 +13159,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_polar_backward
+  description: |
+    First-order autograd rule for the right polar decomposition linalg_polar, implemented with Triton kernels.
+  for:
+    - linalg_polar
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_polar_out
   description: Writes the right polar decomposition into U and H output tensors.
   for:
