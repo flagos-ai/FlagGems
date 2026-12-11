@@ -435,6 +435,7 @@ from .rad2deg_ import rad2deg_
 from .randint_like import randint_like
 from .randperm import randperm
 from .reflection_pad1d_out import reflection_pad1d_out
+from .reflection_pad2d_backward import reflection_pad2d_backward
 from .relu6_ import relu6_
 from .renorm import renorm
 from .renorm_ import renorm_
@@ -1011,6 +1012,7 @@ __all__ = [
     "randint_like",
     "randperm",
     "reflection_pad1d_out",
+    "reflection_pad2d_backward",
     "relu6_",
     "renorm",
     "renorm_",
