@@ -77,7 +77,9 @@ def test_linalg_cholesky_ex_backward(shape, dtype, upper):
     assert grad.dtype == dtype
     # The gradient of a symmetric input is symmetrized.
     atol = 1e-5 if dtype == torch.float32 else 1e-12
-    torch.testing.assert_close(grad, grad.transpose(-2, -1), atol=atol, rtol=0)
+    utils.gems_assert_close(
+        grad, utils.to_reference(grad.transpose(-2, -1)), dtype, atol=atol
+    )
 
 
 @pytest.mark.linalg_cholesky_ex_backward
