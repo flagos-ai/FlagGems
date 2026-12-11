@@ -247,8 +247,15 @@ def _fill_bias_or_zero(out, bias):
 
 
 def _slow_conv_dilated3d_impl(
-    self, weight, kernel_size, bias, stride, padding, dilation, out
+    self, weight, kernel_size, bias, stride, padding, dilation, out, launch=None
 ):
+    """Shared host logic for the forward and ``out`` variants.
+
+    ``launch`` lets a vendor backend swap the device kernel while keeping the
+    validation, ``out``/unbatched contracts and the empty-contraction path
+    unchanged; it defaults to the generic Triton launcher.
+    """
+    device_launch = _launch if launch is None else launch
     kernel_size = _as_triple(kernel_size, "kernel sizes")
     stride = _as_triple(stride, "strides")
     padding = _as_triple(padding, "pads")
@@ -347,7 +354,7 @@ def _slow_conv_dilated3d_impl(
         # Empty contraction: the output is exactly the pre-filled buffer.
         _fill_bias_or_zero(target, bias_c)
     else:
-        _launch(
+        device_launch(
             inp,
             weight_c,
             bias_c,
