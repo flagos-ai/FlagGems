@@ -15,13 +15,11 @@
 
 import logging
 import math
-from typing import List, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
 import triton
 import triton.language as tl
-from torch._refs import cat as refs_cat
-from torch._subclasses.fake_tensor import is_fake
 
 from flag_gems.ops.copy import copy_
 from flag_gems.runtime import torch_device_fn
@@ -278,7 +276,7 @@ def _cat_run_kernel(
         i += num_tensors_in_batch
 
 
-def _cat_build_working_list(A, dim):
+def _cat_metadata(A, dim):
     if not A:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
     if any(t.ndim == 0 for t in A):
@@ -291,7 +289,7 @@ def _cat_build_working_list(A, dim):
     # Empty operands participate in promotion before they are omitted from IO.
     A = [t for t in A if t.shape != torch.Size([0])]
     if not A:
-        return "empty", torch.empty((0,), device=device, dtype=dtype)
+        return A, dim, [0], dtype, device
     if not -A[0].ndim <= dim < A[0].ndim:
         raise IndexError("cat dimension out of range")
     dim %= A[0].ndim
@@ -304,7 +302,14 @@ def _cat_build_working_list(A, dim):
                 "cat input sizes must match except in the concatenation dimension"
             )
     shape[dim] = sum(t.shape[dim] for t in A)
-    return "multi", (A, dim, shape, dtype, device)
+    return A, dim, shape, dtype, device
+
+
+def _cat_build_working_list(A, dim):
+    tensors, dim, shape, dtype, device = _cat_metadata(A, dim)
+    if not tensors:
+        return "empty", torch.empty(shape, dtype=dtype, device=device)
+    return "multi", (tensors, dim, shape, dtype, device)
 
 
 def _validate_cat_out(out, dtype, device):
@@ -324,7 +329,7 @@ def _resize_cat_out(out, shape, inputs):
         out.resize_(shape)
 
 
-def cat_out(
+def _cat_out_impl(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]],
     dim: int = 0,
     *,
@@ -332,8 +337,6 @@ def cat_out(
 ) -> torch.Tensor:
     logger.debug("GEMS CAT_OUT")
     A = list(A)
-    if is_fake(out) or any(is_fake(t) for t in A):
-        return refs_cat(A, dim, out=out)
     # Check the original inputs before filtering empties, creating dtype views,
     # or resizing out: any of those can hide aliasing or change source metadata.
     if any(t.shape != torch.Size([0]) for t in A):
@@ -489,10 +492,171 @@ class CatFunction(torch.autograd.Function):
         return (None, *outputs)
 
 
+try:
+    from torch._subclasses.functional_tensor import FunctionalTensor
+except ImportError:
+    FunctionalTensor = ()
+
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+except ImportError:
+    _is_fake_tensor = None
+
+
+def _is_graph_tensor(inp: torch.Tensor) -> bool:
+    if (
+        inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or isinstance(inp, FunctionalTensor)
+        or torch._C._functorch.is_functionaltensor(inp)
+    ):
+        return True
+    if _is_fake_tensor is not None:
+        return bool(_is_fake_tensor(inp))
+    return False
+
+
+def _needs_graph_op(
+    tensors: Sequence[torch.Tensor], out: Optional[torch.Tensor] = None
+) -> bool:
+    if torch.compiler.is_compiling():
+        return True
+    if out is not None and _is_graph_tensor(out):
+        return True
+    return any(_is_graph_tensor(t) for t in tensors)
+
+
+def _cat_infer_meta(
+    tensors: Sequence[torch.Tensor], dim: int
+) -> Tuple[List[int], torch.dtype, torch.device]:
+    _, _, out_shape, dtype, device = _cat_metadata(tensors, dim)
+    return out_shape, dtype, device
+
+
+@torch.library.custom_op("flag_gems::_cat_graph_v1", mutates_args=())
+def _cat_graph(tensors: Sequence[torch.Tensor], dim: int = 0) -> torch.Tensor:
+    # Opaque to tracing: only real tensors reach the original Triton wrapper.
+    return _cat_forward(tensors, dim)
+
+
+@_cat_graph.register_fake
+def _cat_graph_fake(tensors, dim=0):
+    out_shape, dtype, device = _cat_infer_meta(tensors, dim)
+    return torch.empty(out_shape, dtype=dtype, device=device)
+
+
+def _cat_graph_setup_context(ctx, inputs, output):
+    tensors, dim = inputs
+    ctx.dim = dim % output.ndim
+    ctx.shapes = [t.shape for t in tensors]
+    ctx.dtypes = [t.dtype for t in tensors]
+    ctx.input_requires_grad = [t.requires_grad for t in tensors]
+
+
+def _cat_graph_backward(ctx, grad):
+    grads = []
+    start = 0
+    for shape, dtype, req_grad in zip(ctx.shapes, ctx.dtypes, ctx.input_requires_grad):
+        if len(shape) == 1 and shape[0] == 0:
+            result = (
+                torch.empty(shape, dtype=dtype, device=grad.device)
+                if req_grad
+                else None
+            )
+        else:
+            size = shape[ctx.dim]
+            if req_grad:
+                result = grad.narrow(ctx.dim, start, size)
+                if result.dtype != dtype:
+                    result = result.to(dtype)
+            else:
+                result = None
+            start += size
+        grads.append(result)
+    return grads, None
+
+
+_cat_graph.register_autograd(
+    _cat_graph_backward, setup_context=_cat_graph_setup_context
+)
+
+
+def _cat_out_graph_impl(tensors, dim, out):
+    return _cat_out_impl(tensors, dim, out=out)
+
+
+def _cat_out_graph_fake(tensors, dim, out):
+    non_empty, _, out_shape, dtype, device = _cat_metadata(tensors, dim)
+    _validate_cat_out(out, dtype, device)
+    if len(non_empty) > 1 and _should_use_uint8_view_path(tensors) and out.dtype != dtype:
+        raise RuntimeError(f"cat.out: expected out dtype {dtype}, got {out.dtype}")
+    if list(out.shape) != out_shape:
+        out.resize_(out_shape)
+    return out
+
+
+def _cat_out_graph_autograd(tensors, dim, out):
+    with torch._C._AutoDispatchBelowAutograd():
+        return torch.ops.flag_gems._cat_out_graph_v1.default(tensors, dim, out)
+
+
+def _cat_out_functionalize(tensors, dim, out):
+    from torch._subclasses.functional_tensor import CppFunctionalizeAPI
+
+    api = CppFunctionalizeAPI()
+    for t in tensors:
+        api.sync(t)
+    api.sync(out)
+    unwrapped_tensors = [api.unwrap_tensors(t) for t in tensors]
+    unwrapped_out = api.unwrap_tensors(out)
+    with api.redispatch_to_next():
+        non_empty, _, _, dtype, device = _cat_metadata(unwrapped_tensors, dim)
+        _validate_cat_out(unwrapped_out, dtype, device)
+        if (
+            len(non_empty) > 1
+            and _should_use_uint8_view_path(unwrapped_tensors)
+            and unwrapped_out.dtype != dtype
+        ):
+            raise RuntimeError(
+                f"cat.out: expected out dtype {dtype}, got {unwrapped_out.dtype}"
+            )
+        result = _cat_graph(unwrapped_tensors, dim)
+        if unwrapped_out.dtype != result.dtype:
+            result = result.to(unwrapped_out.dtype)
+    api.replace(out, result)
+    api.commit_update(out)
+    return out
+
+
+_CAT_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
+_CAT_GRAPH_LIBRARY.define(
+    "_cat_out_graph_v1(Tensor[] tensors, int dim, Tensor(a!) out) -> Tensor(a!)",
+    tags=(torch.Tag.pt2_compliant_tag,),
+)
+_CAT_GRAPH_LIBRARY.impl(
+    "_cat_out_graph_v1", _cat_out_graph_impl, "CompositeExplicitAutograd"
+)
+_CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_graph_fake, "Meta")
+_CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_graph_autograd, "Autograd")
+_CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_functionalize, "Functionalize")
+
+
+def cat_out(
+    A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]],
+    dim: int = 0,
+    *,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    A = list(A)
+    if _needs_graph_op(A, out):
+        return torch.ops.flag_gems._cat_out_graph_v1.default(A, dim, out)
+    return _cat_out_impl(A, dim, out=out)
+
+
 def cat(A, dim=0):
     tensors = tuple(A)
-    if any(is_fake(t) for t in tensors):
-        return refs_cat(tensors, dim)
+    if _needs_graph_op(tensors):
+        return _cat_graph(list(tensors), dim)
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
         return CatFunction.apply(dim, *tensors)
     return _cat_forward(tensors, dim)
