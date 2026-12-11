@@ -619,6 +619,13 @@ def test_aminmax_backward_noncontiguous_and_nan():
 def test_aminmax_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
+    if flag_gems.vendor_name == "kunlunxin":
+        # The XPU torch.profiler integration in this image records no device
+        # events for any kernel (verified with a plain pointwise add and with
+        # the vendor forward, both of which launch real kernels but show
+        # device_time_total == 0). The single-launch contract is exercised by
+        # test_aminmax_backward*; this profiler-based check cannot observe it.
+        pytest.skip("torch.profiler reports no device_time_total for XPU kernel events")
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((64, 512), dtype=torch.float16, device=flag_gems.device)
