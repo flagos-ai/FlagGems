@@ -396,3 +396,42 @@ def test_native_low_precision_cosh_rounding(dtype):
     expected = torch.autograd.grad(torch.sinh(x), x, grad)[0]
     actual = flag_gems.sinh_backward(grad, x)
     utils.gems_assert_equal(actual, utils.to_reference(expected), equal_nan=True)
+
+
+@pytest.mark.sinh
+@pytest.mark.sinh_backward
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("inplace", [False])
+def test_recursive_higher_derivatives_match_native(dtype, strided, inplace):
+    values = torch.linspace(
+        -0.75, 0.75, 15, device=flag_gems.device, dtype=dtype
+    ).reshape(3, 5)
+    if strided:
+        storage = torch.empty((3, 5, 2), device=values.device, dtype=dtype)
+        storage[..., 1] = values
+        values = storage[..., 1]
+    x = values.detach().requires_grad_()
+    ref = values.detach().clone().requires_grad_()
+    grad = torch.full_like(x, 0.7, requires_grad=True)
+    ref_grad = grad.detach().clone().requires_grad_()
+    output = flag_gems.sinh(x.clone()) if inplace else flag_gems.sinh(x)
+    native = torch.sinh(ref.clone()) if inplace else torch.sinh(ref)
+    got = torch.autograd.grad(output, x, grad, create_graph=True)[0]
+    want = torch.autograd.grad(native, ref, ref_grad, create_graph=True)[0]
+    mixed = torch.autograd.grad(got, grad, torch.ones_like(got), retain_graph=True)[0]
+    expected_mixed = torch.autograd.grad(
+        want, ref_grad, torch.ones_like(want), retain_graph=True
+    )[0]
+    utils.gems_assert_close(mixed, utils.to_reference(expected_mixed), dtype)
+    for order in range(1, 4):
+        utils.gems_assert_close(got, utils.to_reference(want), dtype)
+        if dtype == torch.float64:
+            torch.testing.assert_close(got, want, atol=1e-11, rtol=1e-10)
+        if order < 3:
+            got = torch.autograd.grad(got, x, torch.ones_like(got), create_graph=True)[
+                0
+            ]
+            want = torch.autograd.grad(
+                want, ref, torch.ones_like(want), create_graph=True
+            )[0]

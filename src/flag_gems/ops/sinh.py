@@ -15,6 +15,7 @@
 
 import logging
 import weakref
+from functools import lru_cache
 
 import torch
 import triton
@@ -23,19 +24,21 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
+from flag_gems.utils.kernel_utils import strided_offset
+
+
+@lru_cache(maxsize=128)
+def _cached_pointwise_launch(kernel, device, dtype, n):
+    return Launch(
+        kernel, triton.cdiv(n, 1024), (n, 1024), (("enable_fp_fusion", False),)
+    )
 
 
 def prepare_pointwise(x, kernel):
     if not x.is_contiguous() or x.data_ptr() & 15:
         return None
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    constants = (n, 1024)
-    launch = Launch(
-        kernel,
-        triton.cdiv(n, 1024),
-        constants,
-        (("enable_fp_fusion", False),),
-    )
+    launch = _cached_pointwise_launch(kernel, device, dtype, n)
     original = weakref.ref(x)
 
     def backward(saved, grad):
@@ -128,6 +131,78 @@ def sinh_backward(grad_output, self):
     return _run(_sinh_backward_kernel, grad_output, self)
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _higher_product_kernel(a, b):
+    return a * b
+
+
+class _HigherProduct(torch.autograd.Function):
+    """A Triton product whose VJP remains differentiable at higher orders."""
+
+    @staticmethod
+    def forward(ctx, a, b):
+        ctx.save_for_backward(a, b)
+        return _higher_product_kernel(a, b)
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, b = ctx.saved_tensors
+        return (
+            _HigherProduct.apply(grad, b) if ctx.needs_input_grad[0] else None,
+            _HigherProduct.apply(grad, a) if ctx.needs_input_grad[1] else None,
+        )
+
+
+@triton.jit
+def _higher_derivative_value(x, ORDER: tl.constexpr):
+    value = x if x.dtype == tl.float64 else x.to(tl.float32)
+    if ORDER % 2:
+        return tl_extra_shim.cosh(value)
+    return tl_extra_shim.sinh(value)
+
+
+@triton.jit
+def _higher_flat(
+    X,
+    O,
+    N: tl.constexpr,
+    SH: tl.constexpr,
+    ST: tl.constexpr,
+    ORDER: tl.constexpr,
+    B: tl.constexpr,
+):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    x = tl.load(X + strided_offset(i, SH, ST), i < N, other=0)
+    tl.store(O + i, _higher_derivative_value(x, ORDER), i < N)
+
+
+def _evaluate_higher_derivative(x, order):
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if x.numel():
+        with torch_device_fn.device(x.device):
+            _higher_flat[(triton.cdiv(x.numel(), 256),)](
+                x, out, x.numel(), tuple(x.shape), tuple(x.stride()), order, 256
+            )
+    return out
+
+
+class _HigherDerivative(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, order):
+        ctx.save_for_backward(x)
+        ctx.order = order
+        return _evaluate_higher_derivative(x, order)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        return (
+            _HigherProduct.apply(grad, _HigherDerivative.apply(x, ctx.order + 1)),
+            None,
+        )
+
+
 class PointwiseBackwardFunction(torch.autograd.Function):
 
     @staticmethod
@@ -139,7 +214,8 @@ class PointwiseBackwardFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         if torch.is_grad_enabled():
-            return _once_backward(ctx, grad)
+            (x,) = ctx.saved_tensors
+            return _HigherProduct.apply(grad, _HigherDerivative.apply(x, 1)), None
         (x,) = ctx.saved_tensors
         if ctx.prepared is not None:
             result = ctx.prepared(x, grad)
@@ -170,20 +246,21 @@ def _pointwise_flat(
     tl.store(O + i, value, live)
 
 
-@torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad):
-    return PointwiseBackwardFunction.backward(ctx, grad)
-
-
 logger = logging.getLogger(__name__)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sinh_kernel(x):
+    if x.dtype == tl.float64:
+        return (tl_extra_shim.sinh(x)).to(
+            tl.float64 if x.dtype == tl.float64 else tl.float32
+        )
     # sinh(x) = (exp(x) - exp(-x)) / 2
     x_f32 = x.to(tl.float32)
-    return (tl.exp(x_f32) - tl.exp(-x_f32)) * 0.5
+    return ((tl.exp(x_f32) - tl.exp(-x_f32)) * 0.5).to(
+        tl.float64 if x.dtype == tl.float64 else tl.float32
+    )
 
 
 def sinh(A):
