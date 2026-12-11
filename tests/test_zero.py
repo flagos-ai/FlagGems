@@ -106,8 +106,8 @@ def test_zero_is_functional(strided):
     before = base.clone()
     result = flag_gems.zero(inp)
     assert result.data_ptr() != inp.data_ptr()
-    torch.testing.assert_close(base, before)
-    torch.testing.assert_close(result.cpu(), torch.ops.aten.zero(inp.cpu()))
+    utils.gems_assert_close(base, before, torch.int64, atol=0)
+    utils.gems_assert_close(result, torch.ops.aten.zero(inp.cpu()), torch.int64, atol=0)
 
 
 @pytest.mark.zero_out
@@ -119,6 +119,6 @@ def test_zero_out_resizes_and_preserves_strided_storage():
     storage = torch.full((8,), 17.0, device=flag_gems.device)
     out = storage[::2]
     assert flag_gems.zero_out(inp, out=out) is out
-    torch.testing.assert_close(
-        storage.cpu(), torch.tensor([0.0, 17.0, 0.0, 17.0, 0.0, 17.0, 0.0, 17.0])
+    utils.gems_assert_equal(
+        storage, torch.tensor([0.0, 17.0, 0.0, 17.0, 0.0, 17.0, 0.0, 17.0])
     )
