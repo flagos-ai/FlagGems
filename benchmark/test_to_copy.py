@@ -43,6 +43,12 @@ def _to_copy_ref(inp, *, dtype):
     return torch.ops.aten._to_copy(inp, dtype=dtype)
 
 
+def _to_copy_backward_ref(grad_output, *, input_dtype):
+    # This is the operation used by ATen's _to_copy derivative. In particular,
+    # copy=False preserves the zero-copy fast path when both dtypes match.
+    return grad_output.to(dtype=input_dtype, copy=False)
+
+
 _TO_COPY_TORCH_OP = _to_copy_ref if _IS_KUNLUNXIN else torch.ops.aten._to_copy
 # Candidate calls the gems kernel directly (no per-iteration use_gems context,
 # which would otherwise dominate the measured latency).
@@ -111,16 +117,23 @@ class ToCopyBenchmark(base.Benchmark):
         return torch.tensor(shape).prod().item()
 
 
+class ToCopyBackwardBenchmark(ToCopyBenchmark):
+    def get_input_iter(self, input_dtype) -> Generator:
+        for shape in self.shapes:
+            grad_output = torch.randn(shape, dtype=self.src_dtype, device=self.device)
+            yield grad_output, {"input_dtype": input_dtype}
+
+
 @pytest.mark.to_copy_backward
 @_NVIDIA_ONLY
 def test_to_copy_backward():
     for src_dtype in consts.FLOAT_DTYPES:
-        bench = ToCopyBenchmark(
-            op_name="to_copy",
-            torch_op=torch.ops.aten._to_copy,
+        bench = ToCopyBackwardBenchmark(
+            op_name="to_copy_backward",
+            torch_op=_to_copy_backward_ref,
+            gems_op=flag_gems.to_copy_backward,
             dtypes=consts.FLOAT_DTYPES,
             src_dtype=src_dtype,
-            is_backward=True,
         )
         bench.run()
 
