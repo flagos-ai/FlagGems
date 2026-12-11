@@ -1676,6 +1676,9 @@ def _index_fill_impl(
         has_negative,
         host_index,
     )
+    # `work` does not share storage with `out`. Writing it back is required for
+    # index_fill_ to mutate the caller's original view/base storage and return
+    # that same view object.
     out.copy_(work)
     return out
 
@@ -1776,6 +1779,9 @@ def _index_fill_forward(inp, dim, index, value):
     )
 
 
+# Registering the Ascend specialization replaces the generic Python entry, so
+# the generic IndexFillOpFunction is bypassed. Keep an autograd wrapper around
+# the Ascend forward to preserve the public index_fill backward contract.
 class _IndexFillOpFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, dim, index, value):
