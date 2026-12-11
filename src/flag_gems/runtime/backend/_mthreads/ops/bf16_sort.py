@@ -15,7 +15,7 @@
 
 import torch
 
-from flag_gems.runtime.backend.bf16_sort import stable_rows
+from flag_gems.ops.stable_radix_sort import stable_rows
 
 from .sort import sort_stable as baseline
 

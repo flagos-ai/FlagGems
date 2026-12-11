@@ -351,3 +351,40 @@ def bf16_rows(input, dim, descending):
     return values.reshape(shape).movedim(-1, dim), indices.reshape(shape).movedim(
         -1, dim
     )
+
+
+@torch.library.custom_op("flag_gems_tle::stable_rows", mutates_args=())
+def stable_rows(
+    input: torch.Tensor, dim: int, descending: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return bf16_rows(input, dim, descending)
+
+
+@stable_rows.register_fake
+def _meta(input, dim, descending):
+    shape = input.movedim(dim, -1).shape
+    values = input.new_empty(shape)
+    indices = input.new_empty(shape, dtype=torch.int64)
+    return values.movedim(-1, dim), indices.movedim(-1, dim)
+
+
+def _setup(ctx, inputs, output):
+    _, dim, _ = inputs
+    _, indices = output
+    ctx.dim = dim
+    ctx.save_for_backward(indices)
+    ctx.mark_non_differentiable(indices)
+
+
+def _backward(ctx, grad_values, _):
+    (indices,) = ctx.saved_tensors
+    return (
+        grad_values.new_zeros(grad_values.shape).scatter_(
+            ctx.dim, indices, grad_values
+        ),
+        None,
+        None,
+    )
+
+
+stable_rows.register_autograd(_backward, setup_context=_setup)
