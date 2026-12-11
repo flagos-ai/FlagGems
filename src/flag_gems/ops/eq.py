@@ -48,6 +48,8 @@ def eq(A, B):
         else:
             A = A.to(B.device)
     logger.debug("GEMS EQ")
+    if A.device.type == "npu" and A.ndim == B.ndim == 0:
+        return eq_func(A.unsqueeze(0), B.unsqueeze(0)).squeeze(0)
     return eq_func(A, B)
 
 
