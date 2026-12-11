@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.cat import _is_graph_tensor
 from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
@@ -145,7 +146,8 @@ def _copy_cat_single_input(tensor, dim):
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    if any(
+    # Fake, Meta, and tracing tensors must not enter the tuned storage path.
+    if any(_is_graph_tensor(t) for t in A) or any(
         t.ndim == 0
         or t.numel() == 0
         or not t.is_contiguous()
@@ -376,15 +378,20 @@ def cat_out(
     # the exact same tuned StridedBuffer + pointwise_dynamic `copy_func` path
     # that the kunlunxin `cat` override already uses (bounded tiles + autoGrid +
     # libentry cache), just writing into the caller-provided `out`.
-    if not out.is_contiguous() or any(
-        t.ndim == 0
-        or t.numel() == 0
-        or not t.is_contiguous()
-        or t.numel() > 2**31 - 1
-        or t.device != out.device
-        or t.dtype != out.dtype
-        or t.dtype != A[0].dtype
-        for t in A
+    if (
+        _is_graph_tensor(out)
+        or any(_is_graph_tensor(t) for t in A)
+        or not out.is_contiguous()
+        or any(
+            t.ndim == 0
+            or t.numel() == 0
+            or not t.is_contiguous()
+            or t.numel() > 2**31 - 1
+            or t.device != out.device
+            or t.dtype != out.dtype
+            or t.dtype != A[0].dtype
+            for t in A
+        )
     ):
         from flag_gems.ops.cat import cat_out as common_cat_out
 
