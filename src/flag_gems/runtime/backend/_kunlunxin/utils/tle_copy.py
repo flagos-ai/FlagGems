@@ -614,6 +614,20 @@ def tle_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
     # stays with the caller.
     if cols > 1 and s_col == 0:
         return False
+    # Batched transpose: the source-contiguous axis can sit among the outer
+    # dims (its destination stride is the largest of the three), not at the
+    # "rows" slot the on-chip transpose branch expects. Promote it there so a
+    # layout like a 3-D ``transpose(0, 2)`` flattened to 1-D is served by the
+    # transpose kernel instead of the per-element row fallback. Each dim tuple
+    # keeps its own (size, src stride, dst stride), and the outer dims only
+    # need a bijective program-id -> index mapping, so the reorder is exact.
+    if cols > 1 and s_col != 1:
+        for k in range(2, rank):
+            if src_strides[k] == 1:
+                dims[1], dims[k] = dims[k], dims[1]
+                src_strides[1], src_strides[k] = src_strides[k], src_strides[1]
+                dst_strides[1], dst_strides[k] = dst_strides[k], dst_strides[1]
+                break
     rows, s_row, t_row = (
         (dims[1], src_strides[1], dst_strides[1]) if rank > 1 else (1, 0, 0)
     )
