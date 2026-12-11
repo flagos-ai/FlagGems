@@ -494,15 +494,23 @@ def test_ormqr_rejects_unsupported_dtype(dtype, needs_grad):
 @pytest.mark.parametrize(
     "left,transpose", [(False, False), (False, True), (True, False), (True, True)]
 )
-def test_backward_private_buffer_does_not_mutate_caller(left, transpose):
+@pytest.mark.parametrize("tf32", [False, True])
+def test_backward_private_buffer_does_not_mutate_caller(
+    left, transpose, tf32, monkeypatch
+):
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", tf32)
     case = make_case("ormqr", torch.float32, (8, 4, 3), variant=0 if left else 1)
     a, tau, other = [x.detach().requires_grad_() for x in case.args]
-    reference = [x.detach().clone().requires_grad_() for x in (a, tau, other)]
+    # Match the existing Householder tests: native FP32 backward may use
+    # TF32 on the CI build; the independent FP64 oracle avoids that rounding.
+    reference = [
+        utils.to_reference(x, True).detach().requires_grad_() for x in (a, tau, other)
+    ]
     incoming = torch.randn_like(other)
     before = incoming.clone()
-    expected = torch.ormqr(*reference, left=left, transpose=transpose)
+    expected = ormqr_fp64_reference(*reference, left=left, transpose=transpose)
     actual = flag_gems.ormqr(a, tau, other, left=left, transpose=transpose)
-    want = torch.autograd.grad(expected, reference, incoming)
+    want = torch.autograd.grad(expected, reference, utils.to_reference(incoming, True))
     got = torch.autograd.grad(actual, (a, tau, other), incoming)
     utils.gems_assert_equal(incoming, utils.to_reference(before))
     assert got[2].data_ptr() != incoming.data_ptr()
