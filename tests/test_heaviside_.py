@@ -19,26 +19,42 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# fp8 is not implemented by either ATen or the gems kernel (the kernel gate
+# raises RuntimeError), so it never enters the positive parametrization; byte
+# dtypes are supported by both and follow the float path with integer inputs.
+HEAVISIDE__DTYPES = utils.FLOAT_DTYPES + utils.BYTE_DTYPES
+
 
 @pytest.mark.heaviside_
 @pytest.mark.parametrize("shape", [(2, 3), (128, 256), (512, 512)])
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", HEAVISIDE__DTYPES)
 @pytest.mark.parametrize("values_kind", ["same", "scalar", "row", "col"])
 @pytest.mark.parametrize("zero_fraction", [0.0, 0.2])
 def test_heaviside_(shape, dtype, values_kind, zero_fraction):
-    self_input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if dtype in utils.BYTE_DTYPES:
+        # torch.randint rejects negative bounds for uint8.
+        low = 0 if dtype is torch.uint8 else -2
+        self_input = torch.randint(low, 3, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+        rand = lambda *s: torch.randint(1, 9, s, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+    else:
+        self_input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        rand = lambda *s: torch.randn(s, dtype=dtype, device=flag_gems.device)
     if zero_fraction > 0.0:
         zmask = torch.rand(shape, device=flag_gems.device) < zero_fraction
-        self_input = self_input.masked_fill(zmask, 0.0)
+        self_input = self_input.masked_fill(zmask, 0)
 
     if values_kind == "same":
-        values = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        values = rand(*shape)
     elif values_kind == "scalar":
-        values = torch.randn((), dtype=dtype, device=flag_gems.device)
+        values = rand()
     elif values_kind == "row":
-        values = torch.randn((1, shape[1]), dtype=dtype, device=flag_gems.device)
+        values = rand(1, shape[1])
     else:  # col
-        values = torch.randn((shape[0], 1), dtype=dtype, device=flag_gems.device)
+        values = rand(shape[0], 1)
 
     ref_self = utils.to_reference(self_input, True)
     ref_values = utils.to_reference(values, True)
@@ -50,3 +66,14 @@ def test_heaviside_(shape, dtype, values_kind, zero_fraction):
     # In-place: result and mutated self both match the reference.
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(act_self, ref_out, dtype)
+
+
+@pytest.mark.heaviside_
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_heaviside__unsupported_dtype(dtype):
+    # The gems entrypoint rejects fp8 with RuntimeError, mirroring ATen's
+    # NotImplementedError, instead of crashing inside Triton compilation.
+    inp = torch.zeros(8, dtype=dtype, device=flag_gems.device)
+    values = torch.ones(8, dtype=dtype, device=flag_gems.device)
+    with pytest.raises((RuntimeError, TypeError)):
+        flag_gems.heaviside_(inp, values)
