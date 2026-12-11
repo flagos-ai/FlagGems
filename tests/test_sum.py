@@ -124,8 +124,10 @@ def test_sum_dim_scalar(dim, keepdim, dtype, output_dtype, caplog):
     assert f"{utils.gems_log_prefix(flag_gems.sum_dim)} SUM_DIM" in caplog.text
     assert result.shape == expected.shape == ()
     assert result.dtype == expected.dtype and result.device == inp.device
+    assert result.layout == expected.layout
     assert result.data_ptr() != inp.data_ptr()
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    matches = result.cpu() == expected
+    utils.gems_assert_close(matches, torch.ones_like(matches), torch.bool, atol=0)
 
 
 @pytest.mark.sum_dim_out
@@ -148,7 +150,9 @@ def test_sum_dim_out_scalar(dim, keepdim, dtype, explicit_dtype, out_shape, capl
     assert result is out
     assert result.shape == expected.shape == ()
     assert result.dtype == expected.dtype and result.device == inp.device
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    assert result.layout == expected.layout
+    matches = result.cpu() == expected
+    utils.gems_assert_close(matches, torch.ones_like(matches), torch.bool, atol=0)
 
 
 @pytest.mark.sum_dim
