@@ -488,3 +488,12 @@ def test_ldexp_backward_float_exponent(dtype):
     res_d, res_o = flag_gems.ldexp_backward(out_grad, self.detach(), other.detach())
     utils.gems_assert_close(res_d, ref_dself, dtype)
     utils.gems_assert_close(res_o, ref_dother, dtype)
+
+
+@pytest.mark.parametrize("op_name", ["ldexp.Tensor", "lgamma"])
+def test_autograd_fallthrough_dispatch_config(op_name):
+    entry = next(item for item in flag_gems._FULL_CONFIG if item[0] == op_name)
+
+    assert entry[3] == (
+        (flag_gems.AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    )
