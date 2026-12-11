@@ -15924,14 +15924,13 @@ ops:
   stages:
   - alpha: '5.4'
 - id: native_group_norm_backward
-  description: Alias entry named after the aten symbol `native_group_norm_backward`;
-    the backward case for `group_norm()` (same semantics as the `group_norm_backward`
-    entry).
+  description: Alias entry named after the aten symbol `native_group_norm_backward`; the backward case for `group_norm()` (same semantics as the `group_norm_backward` entry).
   for:
   - native_group_norm_backward
   labels:
   - aten
   - Reduction
+  - KernelGen
   kind:
   - NeuralNetwork
   stages:
@@ -17444,6 +17443,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: polygamma_backward
+  description: Triton backward implementation and autograd contract for polygamma.
+  for:
+  - polygamma
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: polygamma_out
   description: A variant of `polygamma` that allows the output to be assigned to the
     `out` tensor.
@@ -17604,6 +17614,18 @@ ops:
   - LinearAlg
   stages:
   - stable: '2.0'
+- id: prod_backward
+  description: Triton backward implementation and autograd contract for prod.
+  for:
+  - prod
+  - prod.dim_int
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: prod_dim_int
   description: Returns the product of each row of the `input` tensor in the given
     dimension `dim`.
@@ -20064,6 +20086,17 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: sign_backward
+  description: First-order backward of sign, using saved forward state.
+  for:
+  - sign
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: sign_out
   description: 'Out-variant of sign. Writes the element-wise sign to the `out` tensor.
 
@@ -20135,10 +20168,23 @@ ops:
   labels:
   - aten
   - pointwise
+  - KernelGen
   kind:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: silu_backward_out
+  description: Destination-buffer variant of silu backward.
+  for:
+  - silu_backward.grad_input
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
 - id: sin
   description: 'Returns a new tensor with the sine of the elements in the `input`
     tensor,
@@ -20281,6 +20327,17 @@ ops:
   - Tensor
   stages:
   - stable: '2.2'
+- id: slice_scatter_backward
+  description: First-order backward of slice_scatter, using saved forward state.
+  for:
+  - slice_scatter
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: slogdet
   description: 'Computes the sign and natural logarithm of the absolute value of the
 
@@ -20649,10 +20706,23 @@ ops:
   - aten
   - Activation
   - pointwise
+  - KernelGen
   kind:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: softplus_backward_out
+  description: Destination-buffer variant of softplus backward.
+  for:
+  - softplus_backward.grad_input
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: 5.5.0
 - id: softshrink
   description: 'Applies the soft shrinkage function element-wise to an input tensor.
 
@@ -24245,6 +24315,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: unsafe_masked_index_put_accumulate_backward
+  description: First-order backward of unsafe_masked_index_put_accumulate, using saved forward state.
+  for:
+  - _unsafe_masked_index_put_accumulate
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.5.0
 - id: upsample_bicubic2d
   description: A variant of `upsample()` that has `mode` set to `bicubic`.
   for:
@@ -24622,6 +24703,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: upsample_nearest_exact2d_out
+  description: The out variant of _upsample_nearest_exact2d.
+  for:
+  - _upsample_nearest_exact2d.out
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - stable: '5.3'
 - id: upsample_nearest_exact3d
   description: 'Increases the depth, height, and width of a 3D tensor using nearest-neighbor
     interpolation,

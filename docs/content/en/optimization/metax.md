@@ -152,6 +152,12 @@ MetaX C-series GPUs expose matrix multiply-accumulate instructions through the `
 | `MACA_16x16x32_F32BF16BF16F32` | 16 | 16 | 32 | BF16 | BF16 | FP32 | — (double-K variant) |
 | `MACA_16x16x32_I32I8I8I32` | 16 | 16 | 32 | INT8 | INT8 | INT32 | `tl.int8` |
 
+**A/B operand TV varies by K depth.** The C/D accumulator layout (16×16, 4 values/thread) is identical across all 5 atoms. The A operand layout differs between K=16 and K=32 atoms:
+
+![MACA MMA A/B Operand TV — K=16 vs K=32 comparison](/images/metax-mma-tv-ab-comparison.svg)
+
+Each color band corresponds to one 16-thread group (T0–15, T16–31, T32–47, T48–63). In the K=16 atoms each group owns 4 consecutive K-columns of its M-row (4 FP16/BF16 elements = 2 register words). In the K=32 atoms each group owns 8 K-columns (8 elements = 4 register words for FP16/BF16, or 2 register words for INT8 since 4 bytes pack per word). The B operand mirrors this layout along the N dimension.
+
 The MACA C++ low-level builtins for the base FP16/BF16 atoms are:
 - `__builtin_mxc_mma_16x16x16f16(a, b, c)` — FP16 input, FP32 accumulate
 - `__builtin_mxc_mma_16x16x16bf16(a, b, c)` — BF16 input, FP32 accumulate
@@ -166,6 +172,12 @@ The MACA C++ low-level builtins for the base FP16/BF16 atoms are:
 | 48–63 | 12, 13, 14, 15 | T % 16 |
 
 Concisely: thread T holds rows `{(T/16)*4, (T/16)*4+1, (T/16)*4+2, (T/16)*4+3}` at column `T%16`. For multi-atom tiles the N-dimension is extended by tiling atoms along N; thread T's column extends to `T%16 + atom_n_idx*16`.
+
+**TV diagram — which thread owns each element of the 16×16 C accumulator:**
+
+![MACA_16x16x16 Thread-Value Mapping](/images/metax-mma-tv-mapping.svg)
+
+Each thread holds 4 consecutive rows in a single column: the column is `T%16`, the row group is `T/16`. The 4 values per thread form a contiguous vector in the M-dimension, so writing back to shared memory requires no extra shuffles when the store stride matches this layout.
 
 **Triton usage.** `tl.dot(a, b)` maps to these atoms automatically. Two flags affect which path is taken:
 
