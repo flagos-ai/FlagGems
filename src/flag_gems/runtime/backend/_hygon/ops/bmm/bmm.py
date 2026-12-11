@@ -104,23 +104,38 @@ def supports_native_layout(a, b, out):
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "M",
+        "N",
+        "K",
+        "stride_ab",
+        "stride_am",
+        "stride_ak",
+        "stride_bb",
+        "stride_bk",
+        "stride_bn",
+        "stride_ob",
+        "stride_om",
+        "stride_on",
+    ]
+)
 def _bmm_regular_kernel(
     A,
     B,
     O,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    stride_ab: tl.constexpr,
-    stride_am: tl.constexpr,
-    stride_ak: tl.constexpr,
-    stride_bb: tl.constexpr,
-    stride_bk: tl.constexpr,
-    stride_bn: tl.constexpr,
-    stride_ob: tl.constexpr,
-    stride_om: tl.constexpr,
-    stride_on: tl.constexpr,
+    M,
+    N,
+    K,
+    stride_ab,
+    stride_am,
+    stride_ak,
+    stride_bb,
+    stride_bk,
+    stride_bn,
+    stride_ob,
+    stride_om,
+    stride_on,
     TILE_M: tl.constexpr,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -327,15 +342,15 @@ def _launch_generic(A, B, out, batch, M, N, K):
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(do_not_specialize=["K", "N", "BB", "BK", "BN"])
 def _pack_b(
     B,
     P,
-    K: tl.constexpr,
-    N: tl.constexpr,
-    BB: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
+    K,
+    N,
+    BB,
+    BK,
+    BN,
     BLOCK: tl.constexpr,
 ):
     nk = tl.cdiv(K, BLOCK)
@@ -780,14 +795,14 @@ def _launch_autotuned(a, b, out):
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(do_not_specialize=("M", "N", "K"))
 def _small_contiguous_bmm(
     A,
     B,
     Out,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
+    M,
+    N,
+    K,
     TN: tl.constexpr,
 ):
     regular._native_dot(A, B, Out, M, N, K, 1, 32, TN, 64, 2)
@@ -898,20 +913,22 @@ def bmm(A, B):
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(
+    do_not_specialize=["M", "N", "COUNT", "S0", "S1", "S2", "D0", "D1", "D2", "scale"]
+)
 def _copy_scale(
     Src,
     Dst,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    COUNT: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    D0: tl.constexpr,
-    D1: tl.constexpr,
-    D2: tl.constexpr,
-    scale: tl.constexpr,
+    M,
+    N,
+    COUNT,
+    S0,
+    S1,
+    S2,
+    D0,
+    D1,
+    D2,
+    scale,
     BLOCK: tl.constexpr,
     ZERO: tl.constexpr,
 ):
@@ -925,7 +942,7 @@ def _copy_scale(
         )
         value = tl.load(Src + b * S0 + m * S1 + n * S2, x < COUNT, 0).to(
             acc_type
-        ) * tl.full((), scale, acc_type)
+        ) * scale.to(acc_type)
     tl.store(Dst + b * D0 + m * D1 + n * D2, value, x < COUNT)
 
 
@@ -945,7 +962,7 @@ def copy_tensor(src, dst, scale=1.0, *, zero=False):
             src.numel(),
             *ss,
             *ds,
-            scale,
+            float(scale),
             1024,
             zero,
         )
