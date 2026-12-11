@@ -98,7 +98,6 @@ def test_backward_real_dispatch(name):
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=[name])
-        target = getattr(torch.ops.aten, name)
         target = lambda *xs: torch.ops.aten.block_diag(list(xs))
         out = call(target, inputs)
         assert out.grad_fn is not None
@@ -107,7 +106,7 @@ def test_backward_real_dispatch(name):
     finally:
         lib._destroy()
     for got, want in zip(actual, expected):
-        torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
+        utils.gems_assert_equal(got, utils.to_reference(want))
 
 
 class RecordCompute(TorchDispatchMode):
@@ -170,12 +169,12 @@ def test_block_diag_backward_views_higher_order(dtype, shapes, strided):
     got = torch.autograd.grad(actual, xs, grad, create_graph=True)
     want = torch.autograd.grad(expected, refs, reference_grad, create_graph=True)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, atol=0, rtol=0)
+        utils.gems_assert_equal(a, utils.to_reference(b))
         assert a.untyped_storage().data_ptr() == grad.untyped_storage().data_ptr()
     weights = [torch.randn_like(x) for x in xs]
     actual_second = torch.autograd.grad(got, grad, weights)[0]
     expected_second = torch.autograd.grad(want, reference_grad, weights)[0]
-    torch.testing.assert_close(actual_second, expected_second, atol=0, rtol=0)
+    utils.gems_assert_equal(actual_second, utils.to_reference(expected_second))
 
 
 @pytest.mark.block_diag_backward
@@ -189,7 +188,7 @@ def test_block_diag_backward_views_one_input(dtype, needed):
     grad = torch.randn((6, 8, 3), device=flag_gems.device, dtype=dtype)[..., 1]
     got = torch.autograd.grad(flag_gems.block_diag(*xs), xs[needed], grad)[0]
     want = torch.autograd.grad(torch.block_diag(*refs), refs[needed], grad)[0]
-    torch.testing.assert_close(got, want, atol=0, rtol=0)
+    utils.gems_assert_equal(got, utils.to_reference(want))
 
 
 _MISSING_REGISTRAR = object()
@@ -214,7 +213,12 @@ def test_general_backward_first_order_only_contract(mixed_dtype, strided_grad):
     # Native block_diag supports these higher derivatives. The general Gems
     # cast/copy path currently promises first order; pin that boundary explicitly.
     shapes = [(2, 3), (1, 2)] if mixed_dtype else [(3,), (2, 2)]
-    dtypes = [torch.float32, torch.float64] if mixed_dtype else [torch.float32] * 2
+    mixed = (
+        [torch.float32, torch.float64]
+        if utils.fp64_is_supported
+        else [torch.float16, torch.float32]
+    )
+    dtypes = mixed if mixed_dtype else [torch.float32] * 2
     xs = [
         torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
         for shape, dtype in zip(shapes, dtypes)

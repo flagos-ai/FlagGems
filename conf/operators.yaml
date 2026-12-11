@@ -3155,7 +3155,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: bmm
   description: Performs a batch matrix-matrix product of matrices stored in `input`
     and `mat2`.
