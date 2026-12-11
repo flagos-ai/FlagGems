@@ -679,6 +679,7 @@ from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .inverse import inverse
+from .int_repr import int_repr  # noqa: F401
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
 from .is_same_size import is_same_size  # noqa: F401
