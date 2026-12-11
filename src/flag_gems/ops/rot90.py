@@ -19,11 +19,21 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import _triton_version_at_least
 
 logger = logging.getLogger(__name__)
+_LEGACY_CONSTEXPR_TUPLES = not _triton_version_at_least(3, 3)
 
 
+def _normalize_dims(dims):
+    if isinstance(dims, int):
+        raise TypeError("rot90(): argument 'dims' must be tuple of ints, not int")
+    return tuple(dims)
+
+
+@triton.autotune(configs=runtime.get_tuned_config("rot90"), key=["n_elements"])
 @triton.jit
 def rot90_kernel(
     in_ptr,
@@ -35,6 +45,7 @@ def rot90_kernel(
     LARGE: tl.constexpr,
     TILED: tl.constexpr,
     TILE: tl.constexpr,
+    LEGACY_CONSTEXPR_TUPLES: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -44,13 +55,21 @@ def rot90_kernel(
     if TILED:
         # Odd rotations swap axes. Load coalesced input rows and transpose
         # the block before storing coalesced output rows.
-        rows: tl.constexpr = OUT_SHAPE[0]
-        columns: tl.constexpr = OUT_SHAPE[1]
+        if LEGACY_CONSTEXPR_TUPLES:
+            rows: tl.constexpr = OUT_SHAPE.value[0]
+            columns: tl.constexpr = OUT_SHAPE.value[1]
+            row_stride: tl.constexpr = IN_STRIDES.value[0]
+            column_stride: tl.constexpr = IN_STRIDES.value[1]
+        else:
+            rows: tl.constexpr = OUT_SHAPE[0]
+            columns: tl.constexpr = OUT_SHAPE[1]
+            row_stride: tl.constexpr = IN_STRIDES[0]
+            column_stride: tl.constexpr = IN_STRIDES[1]
         column_tiles: tl.constexpr = (columns + TILE - 1) // TILE
         row = (pid // column_tiles) * TILE + tl.arange(0, TILE)
         col = (pid % column_tiles) * TILE + tl.arange(0, TILE)
         input_offsets = (
-            BASE_OFFSET + col[:, None] * IN_STRIDES[1] + row[None, :] * IN_STRIDES[0]
+            BASE_OFFSET + col[:, None] * column_stride + row[None, :] * row_stride
         )
         valid = (col[:, None] < columns) & (row[None, :] < rows)
         values = tl.load(in_ptr + input_offsets, mask=valid)
@@ -61,8 +80,14 @@ def rot90_kernel(
         remaining = offsets
         input_offsets = BASE_OFFSET + tl.full((BLOCK_SIZE,), 0, offsets.dtype)
         for axis in tl.static_range(len(OUT_SHAPE) - 1, -1, -1):
-            input_offsets += (remaining % OUT_SHAPE[axis]) * IN_STRIDES[axis]
-            remaining //= OUT_SHAPE[axis]
+            if LEGACY_CONSTEXPR_TUPLES:
+                extent = OUT_SHAPE.value[axis]
+                stride = IN_STRIDES.value[axis]
+            else:
+                extent = OUT_SHAPE[axis]
+                stride = IN_STRIDES[axis]
+            input_offsets += (remaining % extent) * stride
+            remaining //= extent
         valid = offsets < n_elements
         values = tl.load(in_ptr + input_offsets, mask=valid)
         tl.store(out_ptr + offsets, values, mask=valid)
@@ -70,6 +95,7 @@ def rot90_kernel(
 
 def _rot90_impl(input, k, dims):
     """Rotate the selected plane without materializing a contiguous input."""
+    dims = _normalize_dims(dims)
     ndim = input.ndim
     if ndim < 2 or len(dims) != 2:
         raise RuntimeError(
@@ -114,17 +140,17 @@ def _rot90_impl(input, k, dims):
             (size - 1) * stride for size, stride in zip(input.shape, input.stride())
         )
         large = large or max_input_offset >= 2**31
-    # A 32x32 transpose tile improves coalescing on large contiguous matrices.
-    # Smaller or strided inputs use 512-element tiles to distribute the work.
-    tile = 32
-    block_size = 512
+    # H20 measurements favored a 16x16 transpose tile on large contiguous matrices.
+    # Smaller or strided inputs use the per-vendor autotuned block size.
+    tile = 16
     tiled = ndim == 2 and k_norm % 2 == 1 and n_elements >= 65536 and contiguous
     if tiled:
         blocks = triton.cdiv(out_shape[0], tile) * triton.cdiv(out_shape[1], tile)
+        grid = lambda meta: (blocks,)
     else:
-        blocks = triton.cdiv(n_elements, block_size)
+        grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(input.device):
-        rot90_kernel[(blocks,)](
+        rot90_kernel[grid](
             input,
             out,
             n_elements,
@@ -134,8 +160,7 @@ def _rot90_impl(input, k, dims):
             large,
             tiled,
             tile,
-            block_size,
-            num_warps=4,
+            _LEGACY_CONSTEXPR_TUPLES,
         )
     return out
 
@@ -150,7 +175,7 @@ class Rot90AutogradFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, k, dims):
         ctx.k = k
-        ctx.dims = tuple(dims)
+        ctx.dims = dims
         return _rot90_impl(input, k, dims)
 
     @staticmethod
@@ -160,6 +185,7 @@ class Rot90AutogradFunction(torch.autograd.Function):
 
 def rot90(input, k=1, dims=[0, 1]):
     logger.debug("GEMS ROT90")
+    dims = _normalize_dims(dims)
     if torch.is_grad_enabled() and input.requires_grad:
         return Rot90AutogradFunction.apply(input, k, dims)
     return _rot90_impl(input, k, dims)

@@ -53,13 +53,16 @@ def test_rot90():
     bench.run()
 
 
+def _torch_rot90_backward(grad, k, dims):
+    return torch.rot90(grad, -k, dims)
+
+
 @pytest.mark.rot90_backward
 def test_rot90_backward():
     bench = Rot90Benchmark(
         op_name="rot90_backward",
-        torch_op=torch.rot90,
-        gems_op=flag_gems.rot90,
+        torch_op=_torch_rot90_backward,
+        gems_op=flag_gems.rot90_backward,
         dtypes=consts.FLOAT_DTYPES,
-        is_backward=True,
     )
     bench.run()

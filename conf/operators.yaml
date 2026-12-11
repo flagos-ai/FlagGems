@@ -18925,7 +18925,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: round
   description: Rounds elements of input to the nearest integer.
   for:
