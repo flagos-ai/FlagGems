@@ -106,7 +106,7 @@ def test_zero_is_functional(strided):
     before = base.clone()
     result = flag_gems.zero(inp)
     assert result.data_ptr() != inp.data_ptr()
-    utils.gems_assert_close(base, before, torch.int64, atol=0)
+    utils.gems_assert_close(base, before.cpu(), torch.int64, atol=0)
     utils.gems_assert_close(result, torch.ops.aten.zero(inp.cpu()), torch.int64, atol=0)
 
 
