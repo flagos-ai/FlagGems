@@ -19227,6 +19227,19 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: rsub_backward
+  description: Computes gradients for the Tensor and Scalar overloads of rsub through autograd.
+  for:
+  - rsub.Scalar
+  - rsub.Tensor
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: rsub_scalar
   description: Substracts `other`, scaled by `alpha`, from `input`. This is the scalar
     version.
