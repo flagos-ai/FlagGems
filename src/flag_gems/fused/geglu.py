@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils import triton_lang_extension as tle
 
 erf = tl_extra_shim.erf
 exp = tl_extra_shim.exp
@@ -42,8 +43,8 @@ def geglu_kernel(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_h = tl.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_h = tle.program_id(1)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)
@@ -85,8 +86,8 @@ def dgeglu_kernel(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_h = tl.program_id(1)
+    pid_m = tle.program_id(0)
+    pid_h = tle.program_id(1)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_h = pid_h * BLOCK_SIZE_H + tl.arange(0, BLOCK_SIZE_H)

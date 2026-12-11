@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils import triton_lang_extension as tle
+
 logger = logging.getLogger("flag_gems.ops.native_group_norm")
 
 _MAX_BLOCK = 8192
@@ -59,7 +61,7 @@ def _native_group_norm_kernel(
     BLOCK_S: tl.constexpr,
     BLOCK_HW: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     base = pid * M
 
     # ---- pass 1: statistics over the flat contiguous (cpg, HW) group slice ----
