@@ -61,7 +61,10 @@ GB_WARPS = 8
 # The non-atomic one-hot compare-reduce is quadratic in out_width; cap both the width and
 # the total MAC count so it is only used where it beats the global-atomic scatter.
 GB_ONEHOT_MAX_OUT_WIDTH = 1024
-GB_ONEHOT_MAX_MACS = 1 << 28
+GB_ONEHOT_MAX_MACS = 1 << 32
+GB_OH_BLOCK_N_CAP = 64
+GB_OH_BLOCK_J_CAP = 1024
+GB_OH_WARPS = 4
 
 
 @libentry()
@@ -447,9 +450,9 @@ def gather_backward(grad, self, dim, index, sparse_grad):
             index,
             grad,
             out,
-            block_n=min(triton.next_power_of_2(out_width), 128),
-            block_j=min(triton.next_power_of_2(width), 256),
-            num_warps=2,
+            block_n=min(triton.next_power_of_2(out_width), GB_OH_BLOCK_N_CAP),
+            block_j=min(triton.next_power_of_2(width), GB_OH_BLOCK_J_CAP),
+            num_warps=GB_OH_WARPS,
             has_base=False,
         )
         return out
