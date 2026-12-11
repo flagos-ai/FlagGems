@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -28,15 +29,21 @@ def ge_func(x, y):
     return x.to(tl.float32) >= y
 
 
-def ge(A, B):
-    logger.debug("GEMS GE")
-    return ge_func(A, B)
-
-
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ge_func_scalar(x, y):
     return x.to(tl.float32) >= y
+
+
+def _ge_forward(A, B):
+    if isinstance(B, torch.Tensor):
+        return ge_func(A, B)
+    return ge_func_scalar(A, B)
+
+
+def ge(A, B):
+    logger.debug("GEMS GE")
+    return _ge_forward(A, B)
 
 
 def ge_scalar(A, B):
