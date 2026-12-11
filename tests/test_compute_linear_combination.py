@@ -93,3 +93,59 @@ def test_compute_linear_combination_out(m, n, k, dtype):
 
     assert res_out is out
     utils.gems_assert_close(out, ref_out, dtype, reduce_dim=n)
+
+
+@pytest.mark.compute_linear_combination
+@pytest.mark.parametrize("m, n, k", MNK_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_compute_linear_combination_byte(m, n, k, dtype):
+    # Native _compute_linear_combination accepts int8/uint8 and keeps the
+    # integer output dtype (sums wrap mod 2**bits on both sides).
+    if dtype == torch.uint8:
+        inp = torch.randint(0, 8, (n, k), dtype=dtype, device=flag_gems.device)
+        coeffs = torch.randint(0, 8, (m, n), dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-8, 8, (n, k), dtype=dtype, device=flag_gems.device)
+        coeffs = torch.randint(-8, 8, (m, n), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_coeffs = utils.to_reference(coeffs)
+
+    ref_out = torch._compute_linear_combination(ref_inp, ref_coeffs)
+    res_out = flag_gems._compute_linear_combination(inp, coeffs)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=n)
+
+
+@pytest.mark.compute_linear_combination
+@pytest.mark.parametrize("m, n, k", [(2, 8, 64), (4, 16, 32)])
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_compute_linear_combination_fp8(m, n, k, dtype):
+    # Native CUDA _compute_linear_combination is not implemented for fp8;
+    # FlagGems supports it, so the reference runs through float32.
+    inp = (
+        torch.randn((n, k), dtype=torch.float32, device=flag_gems.device)
+        .clamp(-2, 2)
+        .to(dtype)
+    )
+    coeffs = (
+        torch.randn((m, n), dtype=torch.float32, device=flag_gems.device)
+        .clamp(-2, 2)
+        .to(dtype)
+    )
+
+    ref_inp = utils.to_reference(inp.float())
+    ref_coeffs = utils.to_reference(coeffs.float())
+    ref_out = torch._compute_linear_combination(ref_inp, ref_coeffs)
+    res_out = flag_gems._compute_linear_combination(inp, coeffs)
+
+    assert res_out.dtype == dtype
+    # Accumulating in fp8 (the gems kernel keeps fp8 storage between adds) loses
+    # more precision than the fp32 reference, so compare with a loose absolute
+    # tolerance scaled by the fp8 quantum.
+    utils.gems_assert_close(
+        res_out.float(),
+        ref_out.to(torch.float32),
+        torch.float32,
+        reduce_dim=n,
+        atol=0.5,
+    )

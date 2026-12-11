@@ -19,7 +19,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 
@@ -33,58 +32,11 @@ _NULL_CONTEXT = nullcontext()
 # Tile-dispatch cache: _select_addmm_config is a pure function, saving ~2us per call on the host side
 _CONFIG_CACHE = {}
 
-# ---------------------------------------------------------------------------
-# Native-kernel delegation (capture + call_boxed), same pattern as the local
-# mm / bmm / router_gemm / linalg_multi_dot ops. The kernels are captured at
-# import time - before any use_gems() registration replaces the PrivateUse1
-# entry - so call_boxed runs the original device kernel bit-identically with
-# zero dispatch overhead (bmm precedent: verified 1.000-1.006x vs plain
-# torch.bmm). Dispatch line mirrors mm (single-sourced threshold):
-#   M*N*K >= 2^29 (saturated segment) or K >= 2^15 (long-K skinny segment).
-# Measured anchors (mm campaign, kernel mode do_bench median, this board):
-#   384^3  Triton 1.59/1.75x (fp16/fp32) stays on the Triton path
-#   768^3  Triton 1.13/1.14x stays on the Triton path
-#   1024^3 native wins (Triton 0.94/0.93/0.70x) - delegated
-#   2048^3 native wins (0.69x), 4096^3 native wins (0.68-0.76x) - delegated
-# Baseline addmm campaign (2026-11-16, core bench): 1024^3/2048^3/4096^3 sat
-# at 0.66-0.96x across dtypes - exactly the native-wins segment.
-# ---------------------------------------------------------------------------
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-_NATIVE_ADDMM = None
-_NATIVE_ADDMM_OUT = None
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    try:
-        _NATIVE_ADDMM = torch.library.get_kernel(
-            torch.ops.aten.addmm.default, runtime.device.dispatch_key
-        )
-        _NATIVE_ADDMM_OUT = torch.library.get_kernel(
-            torch.ops.aten.addmm.out, runtime.device.dispatch_key
-        )
-    except Exception:  # noqa: B902
-        _NATIVE_ADDMM = None
-        _NATIVE_ADDMM_OUT = None
-
-_DEVICE_KEYSET = torch._C.DispatchKeySet(
-    getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-)
-_NATIVE_ADDMM_WORK_THRESHOLD = 1 << 29
-_ADDMM_LONG_K_THRESHOLD = 1 << 15
-
-
-def _should_delegate_to_native(bias, mat1, mat2):
-    if _NATIVE_ADDMM is None:
-        return False
-    if mat1.device.type != runtime.device.name:
-        return False
-    M, K = mat1.shape
-    N = mat2.shape[1]
-    return M * N * K >= _NATIVE_ADDMM_WORK_THRESHOLD or K >= _ADDMM_LONG_K_THRESHOLD
-
 
 def _select_addmm_config(M, N, K, dtype):
     """Deterministically picks the GEMM tile from shape and dtype; avoids autotune cross-dtype misjudgement.
 
-    Large-matrix arm (2026-11-16 addmm perf round, the Triton tier outside the delegated segment):
+    Large-matrix arm (2026-11-16 addmm perf round, the large-matrix Triton tier):
       - 16-bit: BK=512 single-segment tile covers the whole band with K<=512 (384^3 class),
         per the concurrent mm/router_gemm measurements, winner (128,128,512,w2,s2) 384^3 7.4us
         (this round's same-shape baseline 13.8us); K>512 keeps K%256==0 -> 256 half-depth blocks;
@@ -124,7 +76,8 @@ def _select_addmm_config(M, N, K, dtype):
                 block_k = 256
             else:
                 block_k = 128
-            num_warps = 2
+            # Large GEMMs favor 2 warps; small ones need 4 to keep the grid occupied.
+            num_warps = 2 if M * N * K >= 5 * 10**8 else 4
             num_stages = 2
         else:
             if M % 64 == 0 and N % 128 == 0 and K % 128 == 0:
@@ -175,9 +128,8 @@ def _select_addmm_out_config(M, N, K, dtype):
     """Tile dispatch for addmm_out; out is supplied by the caller.
 
     2026-11-16 perf round consolidated this onto _select_addmm_config (linalg_matmul criterion:
-    a sibling variant building its own tile table is a structural drift source): the saturated
-    segment is delegated to native and the Triton segment only keeps the small/medium shapes
-    addmm also serves, where the base config measured better than the old override tiers --
+    a sibling variant building its own tile table is a structural drift source), where the base
+    config measured better than the old override tiers --
     384^3 16-bit old (128,256,512,w2,s2) 10.2-11.1us vs base (128,128,512,w2,s2) 7.9-8.9us
     (BN=256 costs +29%); fp32 384^3 15.1us vs 13.5us. Kept only because addmm_dtype/addmm_ import its symbol.
     """
@@ -497,15 +449,6 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
         assert broadcastable_to(
             bias.shape, (mat1.shape[0], mat2.shape[1])
         ), "Incompatible input shape"
-    # Saturated / long-K segment: delegate to the captured native kernel.
-    # Bit-identical to the torch.addmm production path (the native kernel
-    # broadcasts the bias, honors beta==0 NaN/Inf semantics and takes
-    # arbitrary strides directly - no .contiguous() copies), with ~zero
-    # dispatch overhead (mm/bmm precedent).
-    if _should_delegate_to_native(bias, mat1, mat2):
-        return _NATIVE_ADDMM.call_boxed(
-            _DEVICE_KEYSET, bias, mat1, mat2, beta=beta, alpha=alpha
-        )
     # new_empty reuses an existing tensor's device/dtype, saving one
     # device/dtype resolution versus torch.empty(device=...) (this round's A/B: 85us -> 81us)
     out = mat1.new_empty((mat1.shape[0], mat2.shape[1]))
@@ -524,19 +467,4 @@ def addmm_out(bias, mat1, mat2, *, beta=1, alpha=1, out=None):
         out = mat1.new_empty((mat1.shape[0], mat2.shape[1]))
     else:
         assert out.shape == (mat1.shape[0], mat2.shape[1]), "Incompatible output shape"
-    # Native out= delegation keeps a strict fast-case guard (mm_out
-    # precedent): uniform dtypes and a contiguous out. Non-contiguous out
-    # (the .t()-view segment handled by the temp-buffer path below) and
-    # mixed-dtype calls keep the pre-campaign Triton behavior.
-    if (
-        _should_delegate_to_native(bias, mat1, mat2)
-        and _NATIVE_ADDMM_OUT is not None
-        and out.is_contiguous()
-        and out.dtype == mat1.dtype
-        and bias.dtype == mat1.dtype
-        and mat2.dtype == mat1.dtype
-    ):
-        return _NATIVE_ADDMM_OUT.call_boxed(
-            _DEVICE_KEYSET, bias, mat1, mat2, beta=beta, alpha=alpha, out=out
-        )
     return _launch_addmm(bias, mat1, mat2, out, beta, alpha, _select_addmm_out_config)
