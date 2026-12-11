@@ -235,12 +235,12 @@ def test_sub_complex_int_scalar(shape, complex_dtype):
 def test_sub_contract_rejects_integer_alpha_before_writes(alpha):
     a = torch.tensor([16777217, -3], dtype=torch.int64, device=flag_gems.device)
     b = torch.ones_like(a)
-    original = a.clone()
+    original = a.cpu().clone()
     with pytest.raises(RuntimeError):
         flag_gems.sub(a, b, alpha=alpha)
     with pytest.raises(RuntimeError):
         flag_gems.sub_(a, b, alpha=alpha)
-    utils.gems_assert_equal(a, original)
+    utils.gems_assert_equal(a.cpu(), original)
 
 
 @pytest.mark.sub
@@ -275,17 +275,19 @@ def test_sub_contract_rejects_bool_subtraction(left_dtype, right_dtype):
     right = torch.ones(2, dtype=right_dtype)
     a = left.to(flag_gems.device)
     b = right.to(flag_gems.device)
-    orig = a.clone()
+    orig = a.cpu().clone()
     for native, actual in (
         (torch.Tensor.sub, flag_gems.sub),
         (torch.Tensor.sub_, flag_gems.sub_),
     ):
-        with pytest.raises(NotImplementedError) as reference:
+        # ATen can surface this contract as RuntimeError on newer builds.
+        # Keep the FlagGems exception type and require the same diagnostic.
+        with pytest.raises(RuntimeError) as reference:
             native(left, right)
         with pytest.raises(NotImplementedError) as result:
             actual(a, b)
         assert str(result.value) == str(reference.value)
-        utils.gems_assert_equal(a, orig)
+        utils.gems_assert_equal(a.cpu(), orig)
 
 
 @pytest.mark.sub
