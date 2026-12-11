@@ -640,3 +640,150 @@ def test_sum_dim_narrow_int_accumulates_in_int64(dim):
     assert full.dtype == torch.int64
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
     torch.testing.assert_close(full.cpu(), torch.sum(inp_cpu), rtol=0, atol=0)
+
+
+@pytest.mark.sum
+@pytest.mark.mean
+@pytest.mark.parametrize(
+    "name,values", [("sum", [40000, 40000, -40000, -40000]), ("mean", [40000] * 4)]
+)
+def test_reduction_half_partial_accumulation(name, values):
+    x = torch.tensor(values, dtype=torch.float16, device=flag_gems.device)
+    expected = getattr(torch, name)(x.cpu())
+    utils.gems_assert_close(
+        getattr(flag_gems, name)(x), expected, torch.float16, atol=1e-5
+    )
+
+
+@pytest.mark.sum_out
+@pytest.mark.sum_dim_out
+@pytest.mark.parametrize("dim", [None, [1]])
+@pytest.mark.parametrize("empty", [False, True])
+def test_reduction_sum_out_resize_and_stride(dim, empty):
+    x = torch.arange(12, dtype=torch.float32, device=flag_gems.device).reshape(3, 4).T
+    if empty:
+        x = x[:, :0]
+    expected = torch.sum(x.cpu(), dim=dim)
+    if dim is None:
+        out = torch.empty(0, device=flag_gems.device)
+        actual = flag_gems.sum_out(x, out=out)
+    else:
+        backing = torch.full((4, 2), -17.0, device=flag_gems.device)
+        out = backing[:, 1]
+        actual = flag_gems.sum_dim_out(x, dim=dim, out=out)
+        assert torch.all(backing[:, 0].cpu() == -17)
+    assert actual is out
+    utils.gems_assert_close(out, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.sum_dim
+@pytest.mark.mean_dim
+@pytest.mark.prod_dim
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize("shape,dim", [((2, 0, 3), 1), ((0, 2, 3), 1)])
+def test_reduction_empty_reduction_identity(name, shape, dim):
+    x = torch.empty(shape, device=flag_gems.device)
+    expected = getattr(torch, name)(x.cpu(), dim=dim)
+    actual = getattr(flag_gems, name + "_dim")(x, dim=dim)
+    utils.gems_assert_close(actual, expected, torch.float32, equal_nan=True, atol=1e-5)
+
+
+@pytest.mark.sum
+@pytest.mark.sum_dim
+@pytest.mark.mean
+@pytest.mark.mean_dim
+@pytest.mark.prod
+@pytest.mark.prod_dim
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize("dim", [None, 1])
+@pytest.mark.parametrize("shape", [(2, 3), (2, 0)])
+@pytest.mark.parametrize("source_complex", [False, True])
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="backend does not advertise complex tensor storage support",
+)
+def test_review_reduction_complex_public_contract(
+    name, dim, shape, source_complex, monkeypatch
+):
+    # Cover the public dispatch entry, including real input with an explicitly
+    # requested complex result dtype. The shared guard remains for other ops.
+    source = torch.ones(
+        shape, dtype=torch.complex64 if source_complex else torch.float32
+    )
+    if source_complex:
+        source = source * (1 + 0.25j)
+    kwargs = {"dtype": torch.complex64}
+    if dim is not None:
+        kwargs["dim"] = dim
+    expected = getattr(torch, name)(source, **kwargs)
+    x = source.to(flag_gems.device)
+    entry_name = name if dim is None else name + "_dim"
+    original = getattr(flag_gems, entry_name)
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, entry_name, observed)
+    with utils.scoped_reduction_registration(entry_name):
+        actual = getattr(torch, name)(x, **kwargs)
+    assert calls == [True]
+    utils.gems_assert_close(
+        actual, expected, torch.complex64, equal_nan=True, atol=1e-5
+    )
+
+
+@pytest.mark.sum_out
+@pytest.mark.sum_dim_out
+@pytest.mark.parametrize("dim", [None, [1]])
+@pytest.mark.skipif(
+    not utils.complex_is_supported,
+    reason="backend does not advertise complex tensor storage support",
+)
+def test_review_sum_complex_out_public(dim):
+    source = torch.tensor([[1 + 2j, 3 - 4j], [2 + 1j, -1 + 0j]], dtype=torch.complex64)
+    x = source.to(flag_gems.device)
+    expected = torch.sum(source, dim=dim, dtype=torch.complex64)
+    if dim is None:
+        out = torch.empty((), dtype=torch.complex64, device=flag_gems.device)
+        entry_name, overload = "sum_out", torch.ops.aten.sum.out
+    else:
+        backing = torch.full(
+            (2, 2), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
+        )
+        out = backing[:, 1]
+        entry_name, overload = "sum_dim_out", torch.ops.aten.sum.IntList_out
+    with utils.scoped_reduction_registration(entry_name):
+        actual = (
+            overload(x, out=out) if dim is None else overload(x, dim, False, out=out)
+        )
+    assert actual is out
+    torch.testing.assert_close(actual.cpu(), expected)
+    if dim is not None:
+        utils.gems_assert_equal(
+            backing[:, 0], torch.full((2,), -17 + 3j, dtype=torch.complex64)
+        )
+
+
+@pytest.mark.sum_dim_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend sum reduction")
+@pytest.mark.parametrize(
+    "shape, dim", [((3, 4), (1,)), ((3, 0), (1,)), ((3, 2, 4), (1, 2))]
+)
+def test_sum_dim_out_preserves_strided_buffer(shape, dim):
+    inp_cpu = torch.arange(math.prod(shape), dtype=torch.int16).reshape(shape)
+    expected = inp_cpu.sum(dim=dim)
+    inp = inp_cpu.to(flag_gems.device)
+    backing = torch.full((6,), -77, dtype=expected.dtype, device=inp.device)
+    out = backing[::2]
+    pointer = out.data_ptr()
+
+    result = flag_gems.sum_dim_out(inp, dim=dim, out=out)
+
+    assert result is out
+    assert out.data_ptr() == pointer
+    utils.gems_assert_close(out, expected, expected.dtype, atol=0)
+    expected_gaps = torch.full_like(expected, -77)
+    utils.gems_assert_close(backing[1::2], expected_gaps, expected.dtype, atol=0)
