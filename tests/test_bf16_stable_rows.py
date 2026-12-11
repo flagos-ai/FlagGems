@@ -60,13 +60,19 @@ def test_torch_sort_stable_dispatches_bf16_rows():
     reference = torch.sort(host, dim=-1, stable=True, descending=True)
     device_input = host.to(flag_gems.device).T
 
-    with flag_gems.use_gems():
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["sort_stable"])
         with torch.profiler.profile(
             activities=[torch.profiler.ProfilerActivity.CPU]
         ) as trace:
             values, indices = torch.sort(
                 device_input, dim=0, stable=True, descending=True
             )
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
     assert any(
         event.key == "flag_gems_tle::stable_rows" for event in trace.key_averages()
