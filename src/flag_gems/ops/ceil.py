@@ -22,6 +22,14 @@ from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import pointwise_dynamic
 
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+except ImportError:
+
+    def _is_fake_tensor(tensor):
+        return hasattr(tensor, "fake_mode")
+
+
 _ZERO_FILL_LAUNCHERS = {}
 
 
@@ -88,11 +96,11 @@ def ceil_func(x):
 def _ceil_tensor(A, out=None):
     if (
         A.is_meta
-        or hasattr(A, "fake_mode")
-        or (out is not None and (out.is_meta or hasattr(out, "fake_mode")))
+        or _is_fake_tensor(A)
+        or (out is not None and (out.is_meta or _is_fake_tensor(out)))
     ):
-        # Inductor traces patterns with FakeTensor inputs that have no storage.
-        # The Torch reference records the ceil operation without a device launch.
+        # In Inductor, a FunctionalTensor can wrap a storage-free FakeTensor.
+        # The Torch reference records ceil without launching a device kernel.
         from torch._refs import ceil as reference_ceil
 
         return reference_ceil(A, out=out)

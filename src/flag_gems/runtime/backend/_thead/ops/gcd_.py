@@ -23,64 +23,75 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _abs_u32(x):
+def _abs_i32(x):
+    """ATen-compatible absolute value for int32.
+
+    Abs is computed in the storage dtype, so -INT32_MIN overflows back to
+    INT32_MIN. Building the bit pattern through unsigned avoids Triton's
+    int32 negation, which maps -INT32_MIN to 0 on PPU.
+    """
     ux = x.to(tl.uint32)
-    return tl.where(x < 0, 0 - ux, ux)
+    return tl.where(x < 0, 0 - ux, ux).to(tl.int32)
 
 
 @triton.jit
-def _abs_u64(x):
+def _abs_i64(x):
     ux = x.to(tl.uint64)
-    return tl.where(x < 0, 0 - ux, ux)
+    return tl.where(x < 0, 0 - ux, ux).to(tl.int64)
+
+
+@triton.jit
+def _abs_i16(x):
+    """x is an int32 holding an int16 value; wrap the abs at int16 width."""
+    return tl.where(x < 0, -x, x).to(tl.int16).to(tl.int32)
+
+
+@triton.jit
+def _abs_i8(x):
+    return tl.where(x < 0, -x, x).to(tl.int8).to(tl.int32)
+
+
+@triton.jit
+def _gcd_signed(a, b):
+    """Signed Euclid returning the last non-zero remainder.
+
+    ATen's gcd is not the mathematically normalised non-negative gcd: for
+    INT_MIN operands the signed abs overflows and the algorithm returns the
+    signed last remainder (e.g. gcd(81, INT16_MIN) == -1). Reproduce that
+    arithmetic for exact test parity.
+    """
+    active = b != 0
+    while tl.sum(active.to(tl.int32), axis=0) > 0:
+        safe_b = tl.where(active, b, 1)
+        r = a % safe_b
+        a = tl.where(active, b, a)
+        b = tl.where(active, r, b)
+        active = active & (b != 0)
+    return a
 
 
 @triton.jit
 def _gcd_euclid_i32(x, y):
-    """Per-lane Euclid-by-remainder GCD for int32.
+    """Per-lane signed Euclid matching ATen's int32 gcd."""
+    return _gcd_signed(_abs_i32(x), _abs_i32(y))
 
-    Operates in unsigned to safely handle INT32_MIN (whose absolute value
-    overflows int32).  Lanes converge independently; the ballot
-    (tl.sum over active) stops the warp as soon as every lane is done.
-    On thead PPU this beats the generic binary-GCD kernel because each
-    iteration is a single cheap integer div/rem instead of multiple
-    ffs (ctz) + where chains.
-    """
-    ax = _abs_u32(x)
-    ay = _abs_u32(y)
-    a = ax
-    b = ay
-    active = b != 0
-    while tl.sum(active.to(tl.int32), axis=0) > 0:
-        safe_b = tl.where(active, b, 1)
-        r = a % safe_b
-        a = tl.where(active, b, a)
-        b = tl.where(active, r, b)
-        active = active & (b != 0)
-    return a.to(tl.int32)
+
+@triton.jit
+def _gcd_euclid_i16(x, y):
+    """Per-lane signed Euclid matching ATen's int16 gcd."""
+    return _gcd_signed(_abs_i16(x), _abs_i16(y))
+
+
+@triton.jit
+def _gcd_euclid_i8(x, y):
+    """Per-lane signed Euclid matching ATen's int8 gcd."""
+    return _gcd_signed(_abs_i8(x), _abs_i8(y))
 
 
 @triton.jit
 def _gcd_euclid_i64(x, y):
-    """Per-lane Euclid-by-remainder GCD for int64.
-
-    Same algorithm as the i32 variant but operating in uint64.
-    NOTE: 64-bit div/rem is relatively expensive on thead PPU; for i64
-    the generic binary-GCD may be faster.  This is still correct and is
-    included for completeness — benchmark and test suites only exercise
-    i16/i32.
-    """
-    ax = _abs_u64(x)
-    ay = _abs_u64(y)
-    a = ax
-    b = ay
-    active = b != 0
-    while tl.sum(active.to(tl.int32), axis=0) > 0:
-        safe_b = tl.where(active, b, 1)
-        r = a % safe_b
-        a = tl.where(active, b, a)
-        b = tl.where(active, r, b)
-        active = active & (b != 0)
-    return a.to(tl.int64)
+    """Per-lane signed Euclid matching ATen's int64 gcd."""
+    return _gcd_signed(_abs_i64(x), _abs_i64(y))
 
 
 # ---------------------------------------------------------------------------
@@ -102,15 +113,28 @@ def gcd_kernel_i32(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
 
 @triton.jit
 def gcd_kernel_i16(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
-    # int16 path: widen to int32 so |INT16_MIN| is representable, compute
-    # in int32, then narrow (mod 2**16) back to the storage dtype.
+    # int16 path: compute in int32, but wrap the absolute value at int16
+    # width so ATen's INT16_MIN abs overflow (and its signed result) is
+    # reproduced.
     pid = tl.program_id(0)
     offsets = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0)
     y = tl.load(y_ptr + offsets, mask=mask, other=0)
-    res = _gcd_euclid_i32(x.to(tl.int32), y.to(tl.int32))
+    res = _gcd_euclid_i16(x.to(tl.int32), y.to(tl.int32))
+    tl.store(out_ptr + offsets, res.to(out_ptr.type.element_ty), mask=mask)
+
+
+@triton.jit
+def gcd_kernel_i8(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+
+    x = tl.load(x_ptr + offsets, mask=mask, other=0)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0)
+    res = _gcd_euclid_i8(x.to(tl.int32), y.to(tl.int32))
     tl.store(out_ptr + offsets, res.to(out_ptr.type.element_ty), mask=mask)
 
 
@@ -151,7 +175,19 @@ def gcd_inplace_kernel_i16(x_ptr, y_ptr, n_elements, BLOCK: tl.constexpr):
 
     x = tl.load(x_ptr + offsets, mask=mask, other=0)
     y = tl.load(y_ptr + offsets, mask=mask, other=0)
-    res = _gcd_euclid_i32(x.to(tl.int32), y.to(tl.int32))
+    res = _gcd_euclid_i16(x.to(tl.int32), y.to(tl.int32))
+    tl.store(x_ptr + offsets, res.to(x_ptr.type.element_ty), mask=mask)
+
+
+@triton.jit
+def gcd_inplace_kernel_i8(x_ptr, y_ptr, n_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+
+    x = tl.load(x_ptr + offsets, mask=mask, other=0)
+    y = tl.load(y_ptr + offsets, mask=mask, other=0)
+    res = _gcd_euclid_i8(x.to(tl.int32), y.to(tl.int32))
     tl.store(x_ptr + offsets, res.to(x_ptr.type.element_ty), mask=mask)
 
 
@@ -177,7 +213,9 @@ def _kernel_meta(dtype):
     # Euclid remainder kernels are divergence-tolerant (lanes retire as
     # their remainder hits zero), so a single warp (num_warps=1) keeps
     # the integer div/rem unit fully fed.  More warps oversubscribe it.
-    if dtype in (torch.int8, torch.int16):
+    if dtype == torch.int8:
+        return gcd_kernel_i8, gcd_inplace_kernel_i8, 128, 1
+    if dtype == torch.int16:
         return gcd_kernel_i16, gcd_inplace_kernel_i16, 128, 1
     if dtype == torch.int32:
         return gcd_kernel_i32, gcd_inplace_kernel_i32, 128, 1

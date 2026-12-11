@@ -89,3 +89,34 @@ def test_ceil_metadata_only(monkeypatch):
         assert result.device == expected.device
         assert flag_gems.ceil_out(fake_inp, out=fake_out) is fake_out
         assert flag_gems.ceil_(fake_inp) is fake_inp
+
+
+@pytest.mark.ceil
+@pytest.mark.ceil_
+@pytest.mark.ceil_out
+def test_ceil_functional_fake_metadata_only(monkeypatch):
+    from importlib import import_module
+
+    from torch._subclasses.fake_tensor import FakeTensorMode, is_fake
+    from torch._subclasses.functional_tensor import (
+        FunctionalTensor,
+        FunctionalTensorMode,
+    )
+
+    def forbid_device_launch(*args, **kwargs):
+        raise AssertionError("a functionalized fake tensor must not launch Triton")
+
+    monkeypatch.setattr(
+        import_module("flag_gems.ops.ceil"), "ceil_func", forbid_device_launch
+    )
+    inp = torch.randn((5, 3), dtype=torch.float32).t()
+    out = torch.empty_like(inp)
+    with FakeTensorMode() as fake, FunctionalTensorMode():
+        fake_inp = FunctionalTensor.to_functional(fake.from_tensor(inp))
+        fake_out = FunctionalTensor.to_functional(fake.from_tensor(out))
+        result = flag_gems.ceil(fake_inp)
+        assert is_fake(result)
+        assert result.shape == inp.shape
+        assert result.dtype == inp.dtype
+        assert flag_gems.ceil_out(fake_inp, out=fake_out) is fake_out
+        assert flag_gems.ceil_(fake_inp) is fake_inp

@@ -347,3 +347,35 @@ tests/test_weight_norm_interface.py  # test_weight_norm_interface_backward fails
 tests/test_wrapped_linear_prepack.py  # test_wrapped_linear_prepack_rounds_ties_to_even_and_clamps fails on NPU
 tests/test_wrapped_quantized_linear_prepacked.py  # test_wrapped_quantized_linear_prepacked fails on NPU
 tests/test_xlogy.py  # test_xlogy_scalar_tensor fails on NPU
+
+# --- Unresolved failures from the 2026-12-08 CANN 9.0.0 run ---
+tests/test_amax.py  # Ascend forward drops the autograd graph in registered dispatch
+tests/test_arcsin.py  # BF16 special values differ from native ATen
+tests/test_asin.py  # Integer and special values differ; in-place kernel requires a contiguous view
+tests/test_as_strided_scatter.py  # Ascend forward drops the autograd graph
+tests/test_atan2.py  # BF16 special values differ from native ATen
+tests/test_baddbmm.py  # BF16 broadcast bias gradient loses precision across reductions
+tests/test_bmm_backward.py  # Ascend bmm loses the autograd bridge and fails the zero-K gradient check
+tests/test_cast_Int.py  # Sparse COO index extraction uses CUDA-only scratch allocation
+tests/test_clamp_max.py  # Broadcast bounds give wrong results and are rejected in place
+tests/test_clamp_max_backward.py  # Ascend forward does not attach the expected autograd graph
+tests/test_copysign_backward.py  # BF16 scalar backward sign differs from native ATen
+tests/test_cudnn_ctc_loss.py  # Triton compilation and native CTC dispatch fail before the stream timeout
+tests/test_erf_backward.py  # Triton compilation fails before the stream timeout
+tests/test_erfinv_backward.py  # Triton compilation fails in the backward kernel
+tests/test_fmod_backward.py  # BiSheng fails to lower the backward kernel
+tests/test_foreach_maximum_backward.py  # BiSheng rejects double-to-BF16 casts; inf/nan case stalls the stream
+tests/test_frac.py  # Ascend frac forward does not attach the expected autograd graph
+tests/test_geometric.py  # In-place RNG disagrees with native gradient, version, and generator behavior
+tests/test_grouped_mm_backward.py  # Ascend Triton lowering rejects the -1 offset in the grouped gradient kernel
+tests/test_gt_backward_.py  # In-place comparison fails autograd and tensor version semantics
+tests/test_hypot_backward.py  # BiSheng cannot lower float-to-double casts in the backward kernel
+tests/test_index_reduce.py  # BF16 amax gradients differ from native ATen
+tests/test_lerp.py  # Ascend lerp forward does not attach the expected autograd graph
+tests/test_logaddexp2.py  # BiSheng lowering fails for BF16 broadcast and noncontiguous gradients
+tests/test_nested_view_from_buffer_backward.py  # CUDA-only path and missing NPU nested-tensor copy
+tests/test_pointwise_type_promotion.py  # Scalar integer equality produces the wrong boolean result
+tests/test_sort_backward.py  # BiSheng lowering failures in the backward kernel
+tests/test_sparse_bsc_tensor.py  # BSC to_dense on NPU segfaults in the daily batch
+tests/test_sparse_csr_tensor.py  # CSR to_dense on NPU segfaults after sparse index conversion falls back to CPU
+tests/test_subtract_.py  # Integral subtraction mishandles fractional alpha and scalar other

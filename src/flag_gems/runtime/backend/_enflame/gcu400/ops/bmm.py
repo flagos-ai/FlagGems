@@ -56,6 +56,9 @@ _DSM_LIMIT_BYTES = 512 * 1024
 # tiles). Only the 16-bit wide-tile tier below uses the real budget.
 _DSM_HARD_LIMIT_BYTES = 917504
 
+# Hardware grid.x ceiling; launches above it must stride inside the kernel.
+_MAX_GRID_X = 65535
+
 
 def _pow2_ceil(value):
     return 1 << max(0, int(value) - 1).bit_length()
@@ -117,8 +120,10 @@ def _fit_num_stages_with_acc(
 # K block keeps the reduction loop at 2-8 masked iterations and still fits two
 # pipeline stages in the DSM pool (384KiB per stage for 128x256x512 + the 128KiB
 # fp32 accumulator = 896KiB of the 917504B budget).
+# Only square 16-bit tiles measure exact on this backend at deep K; asymmetric
+# 16-bit tiles (BLOCK_M != BLOCK_N) miscompute depending on dtype and shape.
 _16BIT_TILE_LADDER = (
-    (256, 128, 512, 2),
+    (128, 128, 128, 2),
     (128, 256, 256, 2),
     (128, 128, 128, 2),
     (64, 64, 32, 4),
@@ -143,6 +148,20 @@ def _select_16bit_tiles(Batch, M, N, K):
         if programs >= _MIN_PROGRAMS_PER_TILE:
             break
     return selected
+
+
+def _masked_safe_tiles(
+    block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+):
+    # GCU400 drops the last valid output column of a masked epilogue whose store
+    # tile exceeds 128 on M/N (BLOCK_K>128 also corrupts it) when the output base
+    # address falls in a fixed 768-byte band; cap the masked path at 128x128x128.
+    block_m = min(block_m, 128)
+    block_n = min(block_n, 128)
+    block_k = min(block_k, 128)
+    num_stages = _fit_num_stages(block_m, block_n, block_k, elem_bytes, num_stages)
+    even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    return block_m, block_n, block_k, num_warps, num_stages, even
 
 
 def _select_gemm_config(Batch, M, N, K, dtype):
@@ -210,6 +229,10 @@ def _select_gemm_config(Batch, M, N, K, dtype):
             block_m, block_n, block_k, elem_bytes, num_stages
         )
         even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+        if not even:
+            return _masked_safe_tiles(
+                block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+            )
         return block_m, block_n, block_k, num_warps, num_stages, even
 
     block_m = _clamp_tile(M, block_m)
@@ -225,6 +248,10 @@ def _select_gemm_config(Batch, M, N, K, dtype):
     # free of out-of-bounds access, in which case an unmasked fast path is compiled; otherwise use the masked generic
     # path.
     even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    if not even:
+        return _masked_safe_tiles(
+            block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+        )
     return block_m, block_n, block_k, num_warps, num_stages, even
 
 
@@ -264,75 +291,77 @@ def bmm_kernel(
     EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    grid_m = tl.cdiv(M, BLOCK_M)
-    grid_n = tl.cdiv(N, BLOCK_N)
-    tiles_per_batch = grid_m * grid_n
+    total_tiles = Batch * tl.cdiv(M, BLOCK_M) * tl.cdiv(N, BLOCK_N)
+    for tile_id in tl.range(pid, total_tiles, tl.num_programs(0)):
+        grid_m = tl.cdiv(M, BLOCK_M)
+        grid_n = tl.cdiv(N, BLOCK_N)
+        tiles_per_batch = grid_m * grid_n
 
-    pid_b = pid // tiles_per_batch
-    pid_mn = pid % tiles_per_batch
+        pid_b = tile_id // tiles_per_batch
+        pid_mn = tile_id % tiles_per_batch
 
-    width = GROUP_M * grid_n
-    group_id = pid_mn // width
-    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
-    pid_m = group_id * GROUP_M + (pid_mn % group_size)
-    pid_n = (pid_mn % width) // group_size
+        width = GROUP_M * grid_n
+        group_id = pid_mn // width
+        group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+        pid_m = group_id * GROUP_M + (pid_mn % group_size)
+        pid_n = (pid_mn % width) // group_size
 
-    offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    offs_k = tl.arange(0, BLOCK_K)
+        offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
 
-    a_ptrs = (
-        A
-        + pid_b * stride_ab
-        + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
-    )
-    b_ptrs = (
-        B
-        + pid_b * stride_bb
-        + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
-    )
+        a_ptrs = (
+            A
+            + pid_b * stride_ab
+            + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+        )
+        b_ptrs = (
+            B
+            + pid_b * stride_bb
+            + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+        )
 
-    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
-    # EVEN is a compile-time constant, so the compiler statically trims it to a single loop,
-    # avoiding a runtime branch interrupting the tl.dot pipeline (a runtime branch degrades dot to scalar compute).
-    if EVEN:
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
-            acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
-    else:
-        for k in range(0, tl.cdiv(K, BLOCK_K)):
-            k_remaining = K - k * BLOCK_K
-            a = tl.load(
-                a_ptrs,
-                mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
-                other=0.0,
-            )
-            b = tl.load(
-                b_ptrs,
-                mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
-                other=0.0,
-            )
-            acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-            a_ptrs += BLOCK_K * stride_ak
-            b_ptrs += BLOCK_K * stride_bk
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
+        # EVEN is a compile-time constant, so the compiler statically trims it to a single loop,
+        # avoiding a runtime branch interrupting the tl.dot pipeline (a runtime branch degrades dot to scalar compute).
+        if EVEN:
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                a = tl.load(a_ptrs)
+                b = tl.load(b_ptrs)
+                acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+        else:
+            for k in range(0, tl.cdiv(K, BLOCK_K)):
+                k_remaining = K - k * BLOCK_K
+                a = tl.load(
+                    a_ptrs,
+                    mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
+                    other=0.0,
+                )
+                b = tl.load(
+                    b_ptrs,
+                    mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
+                    other=0.0,
+                )
+                acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
 
-    offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    c_ptrs = (
-        C
-        + pid_b * stride_cb
-        + offs_cm[:, None] * stride_cm
-        + offs_cn[None, :] * stride_cn
-    )
-    c = acc.to(C.dtype.element_ty)
-    if EVEN:
-        tl.store(c_ptrs, c)
-    else:
-        c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-        tl.store(c_ptrs, c, mask=c_mask)
+        offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        c_ptrs = (
+            C
+            + pid_b * stride_cb
+            + offs_cm[:, None] * stride_cm
+            + offs_cn[None, :] * stride_cn
+        )
+        c = acc.to(C.dtype.element_ty)
+        if EVEN:
+            tl.store(c_ptrs, c)
+        else:
+            c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
+            tl.store(c_ptrs, c, mask=c_mask)
 
 
 def _launch_bmm(A, B, out, Batch, M, N, K):
@@ -382,7 +411,8 @@ def _launch_bmm(A, B, out, Batch, M, N, K):
 def _run_bmm_kernel(
     A, B, out, Batch, M, N, K, block_m, block_n, block_k, num_warps, num_stages, even
 ):
-    grid = (Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    total_tiles = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    grid = (min(total_tiles, _MAX_GRID_X),)
     launch = dict(
         dot_out_dtype=tl.float32,
         BLOCK_M=block_m,
@@ -421,7 +451,8 @@ def _run_bmm_kernel(
         block_n = _clamp_tile(N, block_n)
         block_k = _clamp_tile(K, block_k, floor=16)
         even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
-        grid = (Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+        total_tiles = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+        grid = (min(total_tiles, _MAX_GRID_X),)
         bmm_kernel[grid](
             *args,
             dot_out_dtype=tl.float32,
@@ -451,8 +482,8 @@ def _as_gemm_friendly(A, B):
 
 def _bmm_forward(A, B):
     logger.debug("GEMS_ENFLAME BMM")
-    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
-    assert A.shape[2] == B.shape[1], "K dim mismatch"
+    if A.shape[0] != B.shape[0] or A.shape[2] != B.shape[1]:
+        raise RuntimeError("incompatible matrix dimensions")
     Batch, M, K = A.shape
     _, _, N = B.shape
     A, B = _as_gemm_friendly(A, B)
@@ -463,10 +494,16 @@ def _bmm_forward(A, B):
 
 def bmm_out(A, B, out):
     logger.debug("GEMS_ENFLAME BMM_OUT")
-    assert A.shape[0] == B.shape[0] == out.shape[0], "Batch dim mismatch"
-    assert A.shape[2] == B.shape[1], "K dim mismatch"
+    if A.shape[0] != B.shape[0] or A.shape[2] != B.shape[1]:
+        raise RuntimeError("incompatible matrix dimensions")
     Batch, M, K = A.shape
     _, _, N = B.shape
+    if out.dtype != A.dtype or out.device != A.device:
+        raise RuntimeError(
+            "expected out tensor to have the same dtype and device as the inputs"
+        )
+    if tuple(out.shape) != (Batch, M, N):
+        out.resize_((Batch, M, N))
     A, B = _as_gemm_friendly(A, B)
     _launch_bmm(A, B, out, Batch, M, N, K)
     return out
