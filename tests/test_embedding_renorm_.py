@@ -143,3 +143,80 @@ def test_embedding_renorm_kunlunxin_index_bounds():
                 2.0,
             )
         assert torch.equal(weight, untouched)
+
+
+def _to_embedding_renorm_reference(tensor, dtype=None):
+    if flag_gems.vendor_name == "kunlunxin":
+        ref = tensor.detach().to("cpu", copy=True)
+        if dtype in (torch.float16, torch.bfloat16):
+            ref = ref.float()
+        return ref
+    return utils.to_reference(tensor.clone())
+
+
+@pytest.mark.embedding_renorm_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("transpose", [False, True], ids=["slice", "transpose"])
+def test_embedding_renorm_strided(dtype, transpose):
+    backing = torch.full((4, 16), 999.0, dtype=dtype, device=flag_gems.device)
+    backing[:, :8] = 8.0
+    weight = backing[:, :8]
+    expected = _to_embedding_renorm_reference(backing)
+    expected_view = expected[:, :8]
+    if transpose:
+        weight = weight.T
+        expected_view = expected_view.T
+    indices = torch.tensor([3, 1, 3, 1], device=weight.device)
+
+    # Reference from a contiguous copy: some ATen CUDA versions themselves
+    # use stride(0) rather than size(1) as the loop bound for a strided view.
+    ref = _to_embedding_renorm_reference(weight.contiguous(), dtype)
+    ref_indices = (
+        indices.cpu()
+        if flag_gems.vendor_name == "kunlunxin"
+        else utils.to_reference(indices)
+    )
+    torch.ops.aten.embedding_renorm_(ref, ref_indices, 1.0, 2.0)
+    expected_view.copy_(ref.to(dtype))
+
+    assert flag_gems.embedding_renorm_(weight, indices, 1.0, 2.0) is weight
+    utils.gems_assert_close(backing, expected, dtype)
+    utils.gems_assert_equal(backing[:, 8:], expected[:, 8:])
+
+
+@pytest.mark.embedding_renorm_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("norm_type", [1.0, 2.0])
+def test_embedding_renorm_wide(dtype, norm_type):
+    weight = torch.ones((2, 70000), dtype=dtype, device=flag_gems.device)
+    weight[0, 65536:] = 4.0
+    indices = torch.tensor([0, 0, 0], device=weight.device)
+    ref = _to_embedding_renorm_reference(weight, dtype)
+    ref_indices = (
+        indices.cpu()
+        if flag_gems.vendor_name == "kunlunxin"
+        else utils.to_reference(indices)
+    )
+    torch.ops.aten.embedding_renorm_(ref, ref_indices, 1.0, norm_type)
+
+    flag_gems.embedding_renorm_(weight, indices, 1.0, norm_type)
+    utils.gems_assert_close(weight, ref, dtype)
+    assert torch.equal(weight[1], torch.ones_like(weight[1]))
+
+
+@pytest.mark.embedding_renorm_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("norm_type", [0.0, 1.0, 2.0, 3.0, -1.0, torch.inf, -torch.inf])
+def test_embedding_renorm_norm_orders(dtype, norm_type):
+    weight = torch.tensor(
+        [[0.0, 0.0, 0.0], [1.0, -2.0, 4.0], [2.0, -4.0, 8.0]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    indices = torch.tensor([2, 0, 1, 0, 2], device=weight.device)
+    # CPU ATen uses abs(x) for general p and implements the 0 and +/-inf norms.
+    ref = weight.cpu().double()
+    torch.ops.aten.embedding_renorm_(ref, indices.cpu(), 0.5, norm_type)
+
+    flag_gems.embedding_renorm_(weight, indices, 0.5, norm_type)
+    utils.gems_assert_close(weight.cpu(), ref.to(dtype), dtype)
