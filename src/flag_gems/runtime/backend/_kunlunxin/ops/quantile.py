@@ -66,6 +66,7 @@ def quantile_kernel(
     N,
     M,
     Q,
+    Q_STRIDE,
     BLOCK_Q: tl.constexpr,
     BLOCK_N: tl.constexpr,
     interpolation: tl.constexpr,
@@ -76,7 +77,7 @@ def quantile_kernel(
 
     offsets_Q = pid_Q * BLOCK_Q + tl.arange(0, BLOCK_Q)
     mask_Q = offsets_Q < Q
-    q_ptrs = q + offsets_Q
+    q_ptrs = q + offsets_Q.to(tl.int64) * Q_STRIDE
 
     offsets_N = pid_N * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_N = offsets_N < N
@@ -114,6 +115,18 @@ def quantile_kernel(
         tl.store(out_ptrs, (inp_lower + inp_upper) / 2, mask_out)
 
 
+def _quantile_result(output, out):
+    if out is None:
+        return output
+    if out.shape != output.shape:
+        out.resize_(output.shape)
+    if output.numel():
+        from .copy import copy_
+
+        copy_(out, output)
+    return out
+
+
 def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
@@ -122,27 +135,36 @@ def quantile(
     assert dim is None or isinstance(dim, int)
     assert isinstance(q, (float, torch.Tensor))
     assert interpolation in INTERPOLATION_METHOD
+    assert inp.numel() > 0
+    if out is not None:
+        if out.dtype != inp.dtype:
+            raise RuntimeError("quantile() out tensor must be same dtype as input")
+        if out.device != inp.device:
+            raise RuntimeError("quantile() out tensor must be on the input device")
 
-    M = inp.numel()
     if isinstance(q, float):
         q = torch.tensor(q, device=inp.device)
-        Q = 1
+    scalar_q = q.ndim == 0
+    Q = 1 if q.numel() == 1 else len(q)
+
+    shape = tuple(inp.shape)
+    if dim is None or not shape:
+        axis = 0
+        reduced_shape = (1,) * len(shape) if keepdim else ()
     else:
-        Q = 1 if q.numel() == 1 else len(q)
+        axis = dim % len(shape)
+        reduced_shape = shape[:axis] + ((1,) if keepdim else ()) + shape[axis + 1 :]
+    output_shape = reduced_shape if scalar_q else (Q,) + reduced_shape
+    if Q == 0:
+        return _quantile_result(
+            torch.empty(output_shape, dtype=inp.dtype, device=inp.device), out
+        )
 
-    assert M > 0
-    assert Q > 0
     assert torch.all(q >= 0.0) and torch.all(q <= 1.0)
-
-    if dim is None:
+    if dim is None or not shape:
         inp = inp.ravel()
-        dim = 0
-
-    shape = list(inp.shape)
-
-    dim %= inp.ndim
-    inp = dim_compress(inp, dim)
-    M = shape[dim]
+    inp = dim_compress(inp, axis)
+    M = inp.shape[-1]
     N = inp.numel() // M
 
     inp, _ = inp.sort()  # Sort the input with torch.sort()
@@ -159,19 +181,18 @@ def quantile(
             N,
             M,
             Q,
+            Q_STRIDE=q.stride(0) if q.ndim else 1,
             BLOCK_Q=BLOCK_Q,
             BLOCK_N=BLOCK_N,
             interpolation=interpolation,
         )
 
-    output = output.permute(
-        (-1,) + tuple(range(0, inp.ndim - 1))
-    )  # Same as torch.quantile()
-    if keepdim:
-        output = output.unsqueeze(dim + 1)
-    if Q == 1:
+    output = output.movedim(-1, 0)
+    if keepdim and shape:
+        if dim is None:
+            output = output.reshape((Q,) + reduced_shape)
+        else:
+            output = output.unsqueeze(axis + 1)
+    if scalar_q:
         output = output.squeeze(0)
-
-    if out is not None:
-        out.copy_(output)
-    return output
+    return _quantile_result(output, out)

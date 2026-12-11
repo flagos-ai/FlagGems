@@ -16,23 +16,323 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.ops.softshrink import _check_overlap
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.shape_utils import broadcast_shapes
 
 logger = logging.getLogger(__name__)
 
+_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
-@pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
+_TL_DTYPES = {
+    torch.float16: tl.float16,
+    torch.bfloat16: tl.bfloat16,
+    torch.float32: tl.float32,
+    torch.float64: tl.float64,
+}
+
+_MAX_RANK = 8
+_SMALL_MAX = 4096
+_FLAT_BLOCK_2B = 16384
+_FLAT_BLOCK_4B_SMALL = 8192
+_FLAT_BLOCK_4B_LARGE = 32768
+_FP32_LARGE_N = 2 * 1024 * 1024
+_GENERIC_BLOCK = 1024
+_NUM_SIPS = 48
+_FLAT_WARPS = 4
+_GENERIC_WARPS = 1
+
+
+# Flat 2-read/1-write stream capped at 48 programs to match the GCU400 SIP topology.
 @triton.jit
-def softshrink_backward_kernel(grad_output, self, lambd):
-    # PyTorch semantics: grad flows where |self| > lambd; `not (|self| <= lambd)`
-    # matches aten's comparison predicate including NaN propagation.
-    return tl.where(~(tl.abs(self) <= lambd), grad_output, 0)
+def softshrink_backward_kernel(
+    grad_ptr,
+    self_ptr,
+    out_ptr,
+    n_elements,
+    lambd,
+    gs0,
+    gs1,
+    gs2,
+    gs3,
+    gs4,
+    gs5,
+    gs6,
+    gs7,
+    ss0,
+    ss1,
+    ss2,
+    ss3,
+    ss4,
+    ss5,
+    ss6,
+    ss7,
+    d1,
+    d2,
+    d3,
+    d4,
+    d5,
+    d6,
+    d7,
+    RES_DTYPE: tl.constexpr,
+    NDIM: tl.constexpr,
+    CONTIG: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    num_blocks = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+    for block_id in tl.range(pid, num_blocks, num_progs):
+        offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        if CONTIG:
+            goff = offsets
+            soff = offsets
+        else:
+            rem = offsets
+            goff = offsets * 0
+            soff = offsets * 0
+            if NDIM >= 8:
+                i = rem % d7
+                rem = rem // d7
+                goff += i * gs7
+                soff += i * ss7
+            if NDIM >= 7:
+                i = rem % d6
+                rem = rem // d6
+                goff += i * gs6
+                soff += i * ss6
+            if NDIM >= 6:
+                i = rem % d5
+                rem = rem // d5
+                goff += i * gs5
+                soff += i * ss5
+            if NDIM >= 5:
+                i = rem % d4
+                rem = rem // d4
+                goff += i * gs4
+                soff += i * ss4
+            if NDIM >= 4:
+                i = rem % d3
+                rem = rem // d3
+                goff += i * gs3
+                soff += i * ss3
+            if NDIM >= 3:
+                i = rem % d2
+                rem = rem // d2
+                goff += i * gs2
+                soff += i * ss2
+            if NDIM >= 2:
+                i = rem % d1
+                rem = rem // d1
+                goff += i * gs1
+                soff += i * ss1
+            goff += rem * gs0
+            soff += rem * ss0
+        if EVEN:
+            x = tl.load(self_ptr + soff).to(RES_DTYPE)
+            g = tl.load(grad_ptr + goff).to(RES_DTYPE)
+            lam = lambd.to(RES_DTYPE)
+            drop = tl.abs(x) <= lam
+            not_nan = x == x
+            tl.store(
+                out_ptr + offsets,
+                tl.where(not_nan, tl.where(drop, 0.0, g), g),
+            )
+        else:
+            mask = offsets < n_elements
+            x = tl.load(self_ptr + soff, mask=mask, other=0).to(RES_DTYPE)
+            g = tl.load(grad_ptr + goff, mask=mask, other=0).to(RES_DTYPE)
+            lam = lambd.to(RES_DTYPE)
+            drop = tl.abs(x) <= lam
+            not_nan = x == x
+            tl.store(
+                out_ptr + offsets,
+                tl.where(not_nan, tl.where(drop, 0.0, g), g),
+                mask=mask,
+            )
 
 
-def softshrink_backward(grad_output, self, lambd):
+def _lambd_for_saved_dtype(lambd, self):
+    # aten rounds the scalar threshold to the saved tensor's dtype before comparing.
+    if self.dtype in (torch.float16, torch.bfloat16):
+        return float(torch.tensor(lambd, dtype=self.dtype).item())
+    return lambd
+
+
+def _broadcast_strides(t, shape):
+    rank = len(shape)
+    lead = rank - t.dim()
+    out = [0] * rank
+    st = t.stride()
+    for i in range(t.dim()):
+        out[lead + i] = 0 if (t.shape[i] == 1 and shape[lead + i] != 1) else st[i]
+    return out
+
+
+def _launch(grad_output, self, out, shape, lambd, result_dtype):
+    n_elements = out.numel()
+    if n_elements == 0:
+        return
+    rank = len(shape)
+    if rank > _MAX_RANK:
+        raise NotImplementedError(
+            f"softshrink_backward: broadcast rank {rank} exceeds {_MAX_RANK}"
+        )
+    if rank == 0:
+        g_strides = [0]
+        s_strides = [0]
+        dims = [1]
+        ndim = 1
+    else:
+        g_strides = (
+            list(grad_output.stride())
+            if grad_output.shape == shape
+            else _broadcast_strides(grad_output, shape)
+        )
+        s_strides = (
+            list(self.stride())
+            if self.shape == shape
+            else _broadcast_strides(self, shape)
+        )
+        dims = list(shape)
+        ndim = rank
+    pad = _MAX_RANK - ndim
+    g_pad = g_strides + [0] * pad
+    s_pad = s_strides + [0] * pad
+    d_pad = dims + [1] * pad
+    contig = (
+        ndim == 1
+        and grad_output.shape == shape
+        and self.shape == shape
+        and grad_output.is_contiguous()
+        and self.is_contiguous()
+    )
+    if contig:
+        if n_elements <= _SMALL_MAX:
+            block = max(512, triton.next_power_of_2(n_elements))
+            num_warps = 2
+        elif result_dtype == torch.float32:
+            block = (
+                _FLAT_BLOCK_4B_LARGE
+                if n_elements > _FP32_LARGE_N
+                else _FLAT_BLOCK_4B_SMALL
+            )
+            num_warps = _FLAT_WARPS
+        else:
+            block = _FLAT_BLOCK_2B
+            num_warps = _FLAT_WARPS
+    else:
+        block = _GENERIC_BLOCK
+        num_warps = _GENERIC_WARPS
+    grid = min(triton.cdiv(n_elements, block), _NUM_SIPS)
+    with torch_device_fn.device(self.device):
+        softshrink_backward_kernel[(grid,)](
+            grad_output,
+            self,
+            out,
+            n_elements,
+            float(lambd),
+            g_pad[0],
+            g_pad[1],
+            g_pad[2],
+            g_pad[3],
+            g_pad[4],
+            g_pad[5],
+            g_pad[6],
+            g_pad[7],
+            s_pad[0],
+            s_pad[1],
+            s_pad[2],
+            s_pad[3],
+            s_pad[4],
+            s_pad[5],
+            s_pad[6],
+            s_pad[7],
+            d_pad[1],
+            d_pad[2],
+            d_pad[3],
+            d_pad[4],
+            d_pad[5],
+            d_pad[6],
+            d_pad[7],
+            RES_DTYPE=_TL_DTYPES[result_dtype],
+            NDIM=ndim,
+            CONTIG=contig,
+            BLOCK_SIZE=block,
+            EVEN=(n_elements % block == 0),
+            num_warps=num_warps,
+        )
+
+
+def _softshrink_backward_impl(grad_output, self, lambd):
+    if grad_output.is_complex() or self.is_complex():
+        raise RuntimeError("backward requires real-valued inputs")
+    result_dtype = torch.promote_types(grad_output.dtype, self.dtype)
+    if result_dtype not in _FLOAT_DTYPES:
+        raise RuntimeError("backward requires a real floating result dtype")
+    if grad_output.device != self.device:
+        raise RuntimeError("gradient and saved tensor must be on the same device")
+    if torch_device_fn.current_device() != self.device.index:
+        with torch_device_fn.device(self.device):
+            return _softshrink_backward_impl(grad_output, self, lambd)
+    shape = (
+        tuple(grad_output.shape)
+        if grad_output.shape == self.shape
+        else tuple(broadcast_shapes([grad_output.shape, self.shape]))
+    )
+    out = torch.empty(shape, dtype=result_dtype, device=grad_output.device)
+    _launch(
+        grad_output,
+        self,
+        out,
+        shape,
+        _lambd_for_saved_dtype(lambd, self),
+        result_dtype,
+    )
+    return out
+
+
+def softshrink_backward(grad_output, self, lambd=0.5):
     logger.debug("GEMS_ENFLAME SOFTSHRINK_BACKWARD")
-    grad_input = softshrink_backward_kernel(grad_output, self, lambd)
+    return _softshrink_backward_impl(grad_output, self, lambd)
+
+
+def softshrink_backward_out(grad_output, self, lambd=0.5, *, grad_input):
+    logger.debug("GEMS_ENFLAME SOFTSHRINK_BACKWARD_OUT")
+    if not isinstance(grad_input, torch.Tensor):
+        raise TypeError("grad_input must be a tensor")
+    if grad_input.dtype not in _FLOAT_DTYPES:
+        raise RuntimeError("invalid destination dtype")
+    if grad_input.device != grad_output.device:
+        raise RuntimeError("destination on different device")
+    _check_overlap(grad_input, grad_output)
+    _check_overlap(grad_input, self)
+    shape = (
+        tuple(grad_output.shape)
+        if grad_output.shape == self.shape
+        else tuple(broadcast_shapes([grad_output.shape, self.shape]))
+    )
+    if tuple(grad_input.shape) != shape:
+        grad_input.resize_(shape)
+    result_dtype = torch.promote_types(grad_output.dtype, self.dtype)
+    if grad_input.dtype == result_dtype and grad_input.is_contiguous():
+        _launch(
+            grad_output,
+            self,
+            grad_input,
+            shape,
+            _lambd_for_saved_dtype(lambd, self),
+            result_dtype,
+        )
+        return grad_input
+    # The pointwise destination path evaluates the comparison at the wider
+    # destination dtype, which breaks the abs(x) <= lambd boundary; write the
+    # promoted result back instead of computing straight into the destination.
+    result = _softshrink_backward_impl(grad_output, self, lambd)
+    grad_input.copy_(result)
     return grad_input
