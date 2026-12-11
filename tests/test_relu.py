@@ -44,3 +44,36 @@ def test_relu_(shape, dtype):
     res_out = flag_gems.relu_(res_inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.parametrize(
+    "op_name,log_name",
+    [
+        pytest.param("relu", "RELU_FORWARD", marks=pytest.mark.relu),
+        pytest.param("relu_", "RELU__FORWARD", marks=pytest.mark.relu_),
+    ],
+)
+@pytest.mark.parametrize("noncontiguous", [False, True])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_generic_relu_nonfinite(op_name, log_name, noncontiguous, dtype, caplog):
+    gems_op = getattr(flag_gems, op_name)
+    logger = utils.gems_log_logger(gems_op)
+    if logger != "flag_gems.ops.relu":
+        pytest.skip("This regression covers the generic ReLU implementation")
+
+    inp = torch.tensor(
+        [[float("nan"), float("-inf"), -2.0, -0.0], [0.0, 1.0, 2.0, float("inf")]],
+        device=flag_gems.device,
+        dtype=dtype,
+    )
+    if noncontiguous:
+        inp = inp.t()
+
+    ref = getattr(torch, op_name)(utils.to_reference(inp.clone()))
+    with caplog.at_level("DEBUG", logger=logger):
+        result = gems_op(inp)
+
+    if op_name == "relu_":
+        assert result is inp
+    assert f"{utils.gems_log_prefix(gems_op)} {log_name}" in caplog.text
+    utils.gems_assert_equal(result, ref, equal_nan=True)
