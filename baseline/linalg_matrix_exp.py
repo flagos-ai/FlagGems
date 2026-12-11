@@ -12,128 +12,72 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NV baseline for ``linalg_matrix_exp``.
+"""NVIDIA baseline for linalg_matrix_exp (torch native).
 
-Native: ``aten::linalg_matrix_exp``
-
-Grid: 14 collection point(s) over 2 dtype(s), taken from the shapes and inputs
-this operator's benchmark uses (M, N).
+Self-contained module; depends only on torch. ``native()`` returns
+``torch.linalg.matrix_exp``; the ``_small_ops_matrix_exp`` scaling-and-squaring
+composition that the benchmark substitutes on NPU (no native kernel) is not
+needed here, since baselines are collected on NVIDIA. ``MatrixExpBenchmark``
+overrides ``set_shapes``, so ``core_shapes.yaml`` is not consulted: the 14
+``MATRIX_EXP_SHAPES`` entries are used, mixing square systems (16 to 256) with
+batched small systems. Dtypes (``MATRIX_EXP_DTYPES``: fp32 plus fp64 when the
+device supports it, i.e. both on NVIDIA) and the plain ``torch.randn`` input
+construction are copied from ``benchmark/test_linalg_matrix_exp.py``; the
+result has the same shape as the input.
 """
 
-import _common
 import torch
 
 OP_NAME = "linalg_matrix_exp"
 DTYPES = [torch.float32, torch.float64]
 IS_INPLACE = False
-ATEN_NAME = "linalg_matrix_exp"
 
-NATIVE_UNAVAILABLE_REASON = None
 
-# One entry per collection point: the arguments of a single benchmark case.
-# "T" is a tensor of the case dtype, "T:<dtype>" one pinned to another dtype,
-# and "T!<kind>" one whose values are constrained (see _common.make_tensor).
-# Taken from this operator's own FlagGems benchmark, so a collected record
-# matches the case `--base-data` compares it against.
-GRID = [
-    {
-        "args": [["T", [16, 16]]],
-        "kwargs": {},
-        "key": [16, 16],
-    },
-    {
-        "args": [["T", [32, 32]]],
-        "kwargs": {},
-        "key": [32, 32],
-    },
-    {
-        "args": [["T", [64, 64]]],
-        "kwargs": {},
-        "key": [64, 64],
-    },
-    {
-        "args": [["T", [128, 128]]],
-        "kwargs": {},
-        "key": [128, 128],
-    },
-    {
-        "args": [["T", [256, 256]]],
-        "kwargs": {},
-        "key": [256, 256],
-    },
-    {
-        "args": [["T", [4096, 4, 4]]],
-        "kwargs": {},
-        "key": [4096, 4, 4],
-    },
-    {
-        "args": [["T", [1024, 8, 8]]],
-        "kwargs": {},
-        "key": [1024, 8, 8],
-    },
-    {
-        "args": [["T", [1024, 16, 16]]],
-        "kwargs": {},
-        "key": [1024, 16, 16],
-    },
-    {
-        "args": [["T", [128, 16, 16]]],
-        "kwargs": {},
-        "key": [128, 16, 16],
-    },
-    {
-        "args": [["T", [4, 32, 32]]],
-        "kwargs": {},
-        "key": [4, 32, 32],
-    },
-    {
-        "args": [["T", [512, 32, 32]]],
-        "kwargs": {},
-        "key": [512, 32, 32],
-    },
-    {
-        "args": [["T", [256, 64, 64]]],
-        "kwargs": {},
-        "key": [256, 64, 64],
-    },
-    {
-        "args": [["T", [32, 128, 128]]],
-        "kwargs": {},
-        "key": [32, 128, 128],
-    },
-    {
-        "args": [["T", [8, 256, 256]]],
-        "kwargs": {},
-        "key": [8, 256, 256],
-    },
+# benchmark/test_linalg_matrix_exp.py::MATRIX_EXP_SHAPES
+_CASES = [
+    (16, 16),
+    (32, 32),
+    (64, 64),
+    (128, 128),
+    (256, 256),
+    (4096, 4, 4),
+    (1024, 8, 8),
+    (1024, 16, 16),
+    (128, 16, 16),
+    (4, 32, 32),
+    (512, 32, 32),
+    (256, 64, 64),
+    (32, 128, 128),
+    (8, 256, 256),
 ]
 
 
 def native():
-    """Resolve the NV native callable, or None when this build lacks it."""
-    global NATIVE_UNAVAILABLE_REASON
-    op, reason = _common.resolve(ATEN_NAME)
-    NATIVE_UNAVAILABLE_REASON = reason
-    return op
+    return torch.ops.aten.linalg_matrix_exp
 
 
 def grid():
-    return list(GRID)
+    return [{"shape": case} for case in _CASES]
 
 
 def build_inputs(binding, dtype, device):
-    args = tuple(_common.build_value(v, dtype, device) for v in binding["args"])
-    kwargs = {
-        key: _common.build_value(value, dtype, device)
-        for key, value in binding["kwargs"].items()
-    }
-    return args, kwargs
+    x = torch.randn(binding["shape"], dtype=dtype, device=device)
+    return (x,), {}
 
 
 def key_shape(binding):
-    return binding["key"]
+    return "x".join(str(dim) for dim in binding["shape"])
 
 
 def config(binding, dtype):
-    args, kwargs = build_inputs(binding, dtype, "meta")
-    return _common.config_from_call(args, kwargs)
+    # matrix_exp only accepts square matrices; the result is (*batch, n, n).
+    shape = list(binding["shape"])
+    return {
+        "inputs": {
+            "x": {"shape": shape, "dtype": str(dtype)},
+        },
+        "outputs": {
+            "out": {"shape": shape, "dtype": str(dtype)},
+        },
+        "dims": {},
+    }

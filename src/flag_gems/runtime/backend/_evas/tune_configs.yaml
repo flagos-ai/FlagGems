@@ -1,0 +1,517 @@
+# EVAS EPOCH100 single-config tuning table.
+#
+# FlagTree EVAS compiles without CUDA warp/pipeline specialization, so varying
+# num_warps or num_stages produces identical ELFs under distinct cache keys.
+# Every entry specifies num_warps: 1 and num_stages: 1 and covers all keys
+# referenced by EVAS and inherited generic FlagGems operators so nothing falls
+# back to NVIDIA multi-config autotune tables.
+
+# --- Reductions & Norms ---
+naive_reduction:
+  - META:
+      BLOCK_M: 8
+      BLOCK_N: 64
+    num_warps: 1
+    num_stages: 1
+
+argmin_split_k:
+  - META:
+      BLOCK_M: 4
+      BLOCK_N: 64
+      BLOCK_K: 64
+    num_warps: 1
+    num_stages: 1
+
+count_nonzero:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+vector_norm:
+  - META:
+      BLOCK_M: 4
+      BLOCK_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+var_mean:
+  - META:
+      BLOCK_M: 4
+      BLOCK_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+batch_norm:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+
+instancenorm:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+
+instance_norm_loop:
+  - META:
+      TILE_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+instance_norm_backward:
+  - META:
+      BLOCK_ROW_SIZE: 1
+      BLOCK_COL_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+instance_norm_weight_bias_backward:
+  - META:
+      BLOCK_BATCH_SIZE: 32
+      BLOCK_COL_SIZE: 32
+    num_warps: 1
+    num_stages: 1
+
+layer_norm_persistent:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+
+layer_norm_loop:
+  - META:
+      TILE_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+layer_norm_backward:
+  - META:
+      BLOCK_ROW_SIZE: 1
+      BLOCK_COL_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+weight_bias_backward:
+  - META:
+      BLOCK_ROW_SIZE: 32
+      BLOCK_COL_SIZE: 32
+    num_warps: 1
+    num_stages: 1
+
+rms_norm_loop:
+  - META:
+      TILE_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+add_rms_norm_loop:
+  - META:
+      TILE_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+weight_norm_kernel:
+  - META:
+      BLOCK_ROW_SIZE: 4
+      BLOCK_COL_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+weight_norm_kernel_first:
+  - META:
+      BLOCK_ROW_SIZE: 4
+      BLOCK_COL_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+weight_norm_kernel_last:
+  - META:
+      BLOCK_ROW_SIZE: 1024
+      BLOCK_COL_SIZE: 4
+    num_warps: 1
+    num_stages: 1
+
+# --- Softmax & Loss ---
+softmax_inner:
+  - META:
+      TILE_N: 256
+    num_warps: 1
+    num_stages: 1
+
+softmax_non_inner:
+  - META:
+      TILE_K: 64
+    num_warps: 1
+    num_stages: 1
+
+log_softmax:
+  - META:
+      BLOCK_M: 8
+      BLOCK_N: 512
+    num_warps: 1
+    num_stages: 1
+
+cross_entropy_loss:
+  - META:
+      BLOCK_C: 512
+      BLOCK_D: 1
+    num_warps: 1
+    num_stages: 1
+
+cross_entropy_loss_sum_and_scale:
+  - META:
+      BLOCK_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+# --- GEMM / BMM / Linear ---
+mm:
+  - META:
+      BLOCK_M: 64
+      BLOCK_N: 64
+      BLOCK_K: 64
+    num_warps: 1
+    num_stages: 1
+
+mm_self_transpose:
+  - META:
+      BLOCK_M: 64
+      BLOCK_K: 64
+    num_warps: 1
+    num_stages: 1
+
+addmm:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 64
+    num_warps: 1
+    num_stages: 1
+
+linear:
+  - META:
+      BLOCK_SIZE_M: 64
+      BLOCK_SIZE_N: 64
+      BLOCK_SIZE_K: 64
+    num_warps: 1
+    num_stages: 1
+
+scaled_mm:
+  - META:
+      BLOCK_M: 64
+      BLOCK_N: 64
+      BLOCK_K: 64
+    num_warps: 1
+    num_stages: 1
+
+bmm:
+  - META:
+      TILE_M: 64
+      TILE_N: 64
+      TILE_K: 64
+      GROUP_M: 1
+    num_warps: 1
+    num_stages: 1
+
+baddbmm:
+  - META:
+      TILE_M: 64
+      TILE_N: 64
+      TILE_K: 64
+      GROUP_M: 1
+    num_warps: 1
+    num_stages: 1
+
+w8a8_block_fp8_bmm_general:
+  - META:
+      BLOCK_M: 64
+      BLOCK_N: 64
+      BLOCK_K: 128
+      GROUP_M: 8
+    num_warps: 1
+    num_stages: 1
+
+mv:
+  - META:
+      BLOCK_M: 64
+      BLOCK_N: 4
+    num_warps: 1
+    num_stages: 1
+
+# --- Attention & Indexer Logits ---
+attention:
+  - META:
+      BLOCK_M: 64
+      BLOCK_N: 64
+      PRE_LOAD_V: false
+    num_warps: 1
+    num_stages: 1
+
+attention_evas:
+  - META:
+      BLOCK_M: 64
+      BLOCK_N: 64
+      PRE_LOAD_V: false
+    num_warps: 1
+    num_stages: 1
+
+attention_bwd:
+  - META:
+      BLOCK_M1: 32
+      BLOCK_N1: 128
+      BLOCK_M2: 128
+      BLOCK_N2: 32
+    num_warps: 1
+    num_stages: 1
+
+fp8_paged_mqa_logits:
+  - META:
+      BLOCK_KV: 64
+      BLOCK_D: 128
+      NUM_D_TILES: 1
+      BLOCK_H: 64
+    num_warps: 1
+    num_stages: 1
+
+fp8_fp4_mqa_logits:
+  - META:
+      BLOCK_M: 4
+      BLOCK_N: 64
+      HEAD_BLOCK: 64
+    num_warps: 1
+    num_stages: 1
+
+fp8_mqa_logits:
+  - META:
+      BLOCK_M: 32
+      BLOCK_N: 64
+      BLOCK_D: 128
+    num_warps: 1
+    num_stages: 1
+
+# --- Convolution, Upsampling & Grid Sample ---
+conv2d_forward:
+  - META:
+      BLOCK_NI_HO_WO: 32
+      BLOCK_CO: 32
+      BLOCK_CI: 32
+    num_warps: 1
+    num_stages: 1
+
+conv2d_backward_weight:
+  - META:
+      BLOCK_NO: 32
+      BLOCK_CI_HK_WK: 32
+      BLOCK_CO: 32
+    num_warps: 1
+    num_stages: 1
+
+conv3d_forward:
+  - META:
+      BLOCK_NI_DO_HO_WO: 32
+      BLOCK_CO: 32
+      BLOCK_CI: 32
+    num_warps: 1
+    num_stages: 1
+
+conv_transpose1d:
+  - META:
+      BLOCK_N_OW: 32
+      BLOCK_OC: 32
+      BLOCK_IC: 32
+    num_warps: 1
+    num_stages: 1
+
+upsample_bicubic2d_aa:
+  - META:
+      BLOCK_X: 256
+      BLOCK_Y: 1
+    num_warps: 1
+    num_stages: 1
+
+upsample_nearest1d:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+upsample_nearest2d:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+upsample_nearest3d:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_2d_nearest:
+  - META:
+      BLOCK_SIZE: 256
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_2d_bilinear:
+  - META:
+      BLOCK_SIZE: 256
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_2d_bicubic:
+  - META:
+      BLOCK_SIZE: 256
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_2d_nearest_tiled:
+  - META:
+      BLOCK_H: 16
+      BLOCK_W: 16
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_2d_bilinear_tiled:
+  - META:
+      BLOCK_H: 8
+      BLOCK_W: 8
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_3d_nearest:
+  - META:
+      BLOCK_SIZE: 256
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_3d_trilinear:
+  - META:
+      BLOCK_SIZE: 256
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_3d_nearest_tiled:
+  - META:
+      BLOCK_D: 4
+      BLOCK_H: 4
+      BLOCK_W: 4
+    num_warps: 1
+    num_stages: 1
+
+grid_sample_3d_trilinear_tiled:
+  - META:
+      BLOCK_D: 4
+      BLOCK_H: 4
+      BLOCK_W: 4
+    num_warps: 1
+    num_stages: 1
+
+# --- Indexing, Padding, Shape & Elementwise ---
+gated_activation:
+  - META:
+      BLOCK_M: 4
+      BLOCK_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+conj_physical:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+diff:
+  - META:
+      BLOCK_M: 4
+      BLOCK_DIFF: 256
+    num_warps: 1
+    num_stages: 1
+
+diff_1d:
+  - META:
+      BLOCK_DIFF: 1024
+    num_warps: 1
+    num_stages: 1
+
+index:
+  - META:
+      BLOCK_SIZE0: 2
+      BLOCK_SIZE1: 1024
+    num_warps: 1
+    num_stages: 1
+
+index_put:
+  - META:
+      BLOCK_SIZE0: 2
+      BLOCK_SIZE1: 1024
+    num_warps: 1
+    num_stages: 1
+
+kron:
+  - META:
+      BLOCK_M: 4
+      BLOCK_N: 1024
+    num_warps: 1
+    num_stages: 1
+
+masked_fill:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+masked_select:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+nonzero:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+pad:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+randperm:
+  - META: {}
+    num_warps: 1
+    num_stages: 1
+
+replication_pad3d:
+  - META:
+      BLOCK_H: 16
+      BLOCK_W: 64
+    num_warps: 1
+    num_stages: 1
+
+rot90:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1
+
+triu:
+  - META:
+      M_BLOCK_SIZE: 1
+      N_BLOCK_SIZE: 2048
+    num_warps: 1
+    num_stages: 1
+
+triu_batch:
+  - META:
+      BATCH_BLOCK_SIZE: 1
+      MN_BLOCK_SIZE: 512
+    num_warps: 1
+    num_stages: 1
+
+vstack:
+  - META:
+      BLOCK_SIZE: 1024
+    num_warps: 1
+    num_stages: 1

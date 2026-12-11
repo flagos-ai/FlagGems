@@ -169,3 +169,28 @@ def test_saved_tensor_packing_keeps_tensor_identity():
     unpacked = unpack_tensors(packed, tensors)
     assert unpacked["mask"] is x and unpacked["indices"][1] is index
     assert unpacked["indices"][0] is None and unpacked["dim"] == -1
+
+
+@pytest.mark.parametrize("mask_dtype", [torch.bool, torch.int32, torch.int64])
+@pytest.mark.parametrize("mode", [0, 1, 2, 3])
+def test_shared_index_accepts_boolean_and_integer_masks(mask_dtype, mode):
+    source = torch.arange(8, device=flag_gems.device, dtype=torch.float32)
+    indices = [torch.tensor([-1, 1, 3, 5], device=source.device)]
+    mask = torch.tensor([1, 0, -1, 2], device=source.device).to(mask_dtype)
+    active = mask != 0
+    selected = indices[0][active]
+    expected = source.clone()
+    values = torch.tensor([10.0, 20.0, 30.0, 40.0], device=source.device)
+    if mode == 0:
+        expected = torch.where(active, source[indices[0]], -7)
+        actual = indexed(source, source, indices, mode, mask, clamp=1, fill=-7)
+    elif mode == 1:
+        expected.index_put_((selected,), values[active], accumulate=True)
+        actual = indexed(values, source, indices, mode, mask, clamp=1, initial=source)
+    elif mode == 2:
+        expected[selected] = 0
+        actual = indexed(source, source, indices, mode, mask, clamp=1)
+    else:
+        expected[selected] = values[active]
+        actual = indexed(values, source, indices, mode, mask, clamp=1, initial=source)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
