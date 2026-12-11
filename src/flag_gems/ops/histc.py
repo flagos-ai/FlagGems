@@ -118,7 +118,10 @@ def histc_kernel_simple(
 
     valid_mask = mask & in_range
 
-    # Atomically add to histogram
+    # Atomic add to histogram in float32 counters: tl.atomic_add has no
+    # int8/uint8 lowering, so integer-dtype histograms accumulate in an fp32
+    # scratch tensor and are cast back to the input dtype by the host wrapper
+    # (matching ATen's CUDA behavior of returning out in the input dtype).
     tl.atomic_add(out_ptr + bin_idx, 1.0, mask=valid_mask, sem="relaxed")
 
 
@@ -157,9 +160,11 @@ def histc(inp, bins=100, min=0, max=0):
         count = ((inp == min_val) & ~torch.isnan(inp)).sum().item()
         out[0] = count
         return out
-
-    # Create output histogram tensor
-    out = torch.zeros(bins, dtype=inp.dtype, device=inp.device)
+    # Create output histogram tensor. The kernel accumulates in float32
+    # (tl.atomic_add does not support int8/uint8), so the histogram scratch is
+    # always fp32 and is cast to the input dtype afterwards — the same output
+    # dtype ATen's CUDA histc returns for integer inputs.
+    out = torch.zeros(bins, dtype=torch.float32, device=inp.device)
 
     n_elements = inp.numel()
 
@@ -183,4 +188,4 @@ def histc(inp, bins=100, min=0, max=0):
             BLOCK_SIZE=BLOCK_SIZE,
         )
 
-    return out
+    return out.to(inp.dtype)
