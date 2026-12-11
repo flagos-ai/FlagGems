@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.dot_precision import dot_input_precision
+
 logger = logging.getLogger(__name__)
 
 
@@ -316,7 +318,9 @@ def thnn_conv2d(self, weight, kernel_size, bias=None, stride=1, padding=0):
     if x.device.type == "npu":
         precision = "ieee"
     else:
-        precision = "tf32" if MODE == 1 and K_total >= 256 else "tf32x3"
+        precision = dot_input_precision(
+            "tf32" if MODE == 1 and K_total >= 256 else "tf32x3"
+        )
 
     _thnn_conv2d_igemm[grid](
         x,
