@@ -448,3 +448,15 @@ def test_successful_inplace_version_and_nonleaf_view(dtype, order, view):
     actual = torch.autograd.grad(output, leaf, grad)[0]
     expected = torch.autograd.grad(reference, reference_leaf, grad)[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
+
+
+@pytest.mark.polygamma_
+@pytest.mark.polygamma_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_chained_view_of_leaf_rejected_before_write(dtype):
+    leaf = torch.rand((3, 4), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    view = leaf.transpose(0, 1).narrow(0, 1, 2).transpose(0, 1)
+    before = leaf.detach().clone()
+    with pytest.raises(RuntimeError):
+        flag_gems.polygamma_(view, 1)
+    utils.gems_assert_equal(leaf, utils.to_reference(before))
