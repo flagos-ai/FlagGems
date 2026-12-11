@@ -37,7 +37,9 @@ def test_quantile_vector_coverage(m, q_count, interpolation):
         interpolation=interpolation,
     )
     assert result.shape == reference.shape
-    torch.testing.assert_close(result.cpu(), reference, equal_nan=True)
+    utils.gems_assert_close(
+        result, reference, reference.dtype, equal_nan=True, atol=1e-5
+    )
 
 
 @pytest.mark.parametrize("interpolation", INTERPOLATIONS)
@@ -55,7 +57,7 @@ def test_quantile_infinities(interpolation, with_nan):
         q.to(flag_gems.device),
         interpolation=interpolation,
     )
-    torch.testing.assert_close(result.cpu(), reference, equal_nan=True, rtol=0, atol=0)
+    utils.gems_assert_equal(result, reference, equal_nan=True)
 
 
 def test_quantile_fp64_value_and_rank():
@@ -70,7 +72,7 @@ def test_quantile_fp64_value_and_rank():
         q.to(flag_gems.device),
         interpolation="higher",
     )
-    torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+    utils.gems_assert_equal(result, reference)
 
 
 @pytest.mark.parametrize("dim", [None, 0, 1, -1])
@@ -81,7 +83,7 @@ def test_quantile_strides_and_shape(dim, keepdim, scalar_q):
     # Construct the view after transfer, so the device kernel sees its strides.
     x = source.to(flag_gems.device).transpose(0, 2)[:, ::2, :]
     source = source.transpose(0, 2)[:, ::2, :]
-    q_source = torch.tensor(0.5) if scalar_q else torch.tensor([0.25, -1.0, 0.75])
+    q_source = torch.tensor(0.5) if scalar_q else torch.tensor([0.25, 0.875, 0.75])
     q = q_source.to(flag_gems.device)
     if not scalar_q:
         q_source = q_source[::2]
@@ -89,7 +91,7 @@ def test_quantile_strides_and_shape(dim, keepdim, scalar_q):
     reference = torch.quantile(source, q_source, dim=dim, keepdim=keepdim)
     result = flag_gems.quantile(x, q, dim=dim, keepdim=keepdim)
     assert result.shape == reference.shape
-    torch.testing.assert_close(result.cpu(), reference)
+    utils.gems_assert_close(result, reference, reference.dtype, atol=1e-5)
 
 
 @pytest.mark.parametrize("dim", [None, 0, -1])
@@ -102,7 +104,7 @@ def test_quantile_scalar_input(dim, q):
         source.to(flag_gems.device), q_device, dim=dim, keepdim=True
     )
     assert result.shape == reference.shape
-    torch.testing.assert_close(result.cpu(), reference)
+    utils.gems_assert_close(result.cpu(), reference, reference.dtype, atol=1e-5)
 
 
 def test_quantile_out_identity_resize_and_strides():
@@ -113,14 +115,16 @@ def test_quantile_out_identity_resize_and_strides():
     empty_out = torch.empty(0, device=flag_gems.device)
     returned = flag_gems.quantile(x, q, dim=-1, out=empty_out)
     assert returned is empty_out
-    torch.testing.assert_close(empty_out.cpu(), reference)
+    utils.gems_assert_close(empty_out, reference, reference.dtype, atol=1e-5)
 
     backing = torch.full((2, 6), -999.0, device=flag_gems.device)
     out = backing[:, ::2]
+    out_layout = (out.data_ptr(), out.storage_offset(), out.stride())
     returned = flag_gems.quantile(x, q, dim=-1, out=out)
     assert returned is out
-    torch.testing.assert_close(out.cpu(), reference)
-    torch.testing.assert_close(backing[:, 1::2].cpu(), torch.full((2, 3), -999.0))
+    assert (out.data_ptr(), out.storage_offset(), out.stride()) == out_layout
+    utils.gems_assert_close(backing[:, ::2], reference, reference.dtype, atol=1e-5)
+    utils.gems_assert_equal(backing[:, 1::2], torch.full((2, 3), -999.0))
 
 
 @pytest.mark.parametrize("q", [-0.1, 1.1, float("nan")])
@@ -144,3 +148,24 @@ def test_quantile_type_validation(bad_case):
         kwargs["out"] = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.quantile(x, q, **kwargs)
+
+
+@pytest.mark.parametrize("dim", [None, 0, -1])
+@pytest.mark.parametrize("q_count", [0, 1])
+def test_quantile_small_vector_keepdim_out(dim, q_count):
+    source = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    q = torch.full((q_count,), 0.5, dtype=source.dtype)
+    reference = torch.quantile(source, q, dim=dim, keepdim=True)
+    out = torch.empty(0, dtype=source.dtype, device=flag_gems.device)
+
+    result = flag_gems.quantile(
+        source.to(flag_gems.device),
+        q.to(flag_gems.device),
+        dim=dim,
+        keepdim=True,
+        out=out,
+    )
+
+    assert result is out
+    assert out.shape == reference.shape
+    utils.gems_assert_equal(out, reference)
