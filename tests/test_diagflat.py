@@ -51,6 +51,35 @@ def _make_input(shape, dtype):
     )
 
 
+def _assert_diagflat_equal(res_out, ref_inp, offset):
+    # kunlunxin native diagflat leaves the output of an empty input
+    # uninitialized: there is nothing to scatter and the device kernel does not
+    # zero-fill, so the on-device reference is dirty memory.  The zero-fill
+    # contract is only defined by the CPU reference, so compare against it.
+    if flag_gems.vendor_name == "kunlunxin" and ref_inp.numel() == 0:
+        utils.gems_assert_equal(res_out.cpu(), torch.diagflat(ref_inp.cpu(), offset))
+        return
+    utils.gems_assert_equal(res_out, torch.diagflat(ref_inp, offset))
+
+
+def _reference_operand(t):
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU aten diagflat (aten::diag) has no autograd kernel, so the whole
+        # reference graph, gradients included, has to run on CPU.
+        return t.cpu()
+    return utils.to_reference(t, False)
+
+
+def _reference_leaf(t, clone=False):
+    src = t.detach().clone() if clone else t.detach()
+    return _reference_operand(src).requires_grad_()
+
+
+def _assert_grad_equal(inp, ref_inp):
+    grad = inp.grad.cpu() if flag_gems.vendor_name == "kunlunxin" else inp.grad
+    utils.gems_assert_equal(grad, ref_inp.grad)
+
+
 @pytest.mark.diagflat
 @pytest.mark.parametrize("shape", DIAGFLAT_SHAPES)
 @pytest.mark.parametrize("offset", DIAGFLAT_OFFSETS)
@@ -59,12 +88,11 @@ def test_diagflat(shape, offset, dtype):
     inp = _make_input(shape, dtype)
 
     ref_inp = utils.to_reference(inp)
-    ref_out = torch.diagflat(ref_inp, offset)
     res_out = flag_gems.diagflat(inp, offset)
 
     # diagflat only moves elements and writes exact zeros, so the result must
     # match bit for bit rather than within a tolerance.
-    utils.gems_assert_equal(res_out, ref_out)
+    _assert_diagflat_equal(res_out, ref_inp, offset)
 
 
 @pytest.mark.diagflat
@@ -75,10 +103,9 @@ def test_diagflat_int_bool(shape, offset, dtype):
     inp = _make_input(shape, dtype)
 
     ref_inp = utils.to_reference(inp)
-    ref_out = torch.diagflat(ref_inp, offset)
     res_out = flag_gems.diagflat(inp, offset)
 
-    utils.gems_assert_equal(res_out, ref_out)
+    _assert_diagflat_equal(res_out, ref_inp, offset)
 
 
 @pytest.mark.diagflat
@@ -161,18 +188,18 @@ def test_diagflat_default_offset():
 @pytest.mark.parametrize("offset", [0, 3, -3])
 def test_diagflat_backward(offset):
     inp = torch.randn((64,), device=flag_gems.device, requires_grad=True)
-    ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
+    ref_inp = _reference_leaf(inp)
 
     m = 64 + abs(offset)
     weight = torch.arange(m * m, device=flag_gems.device, dtype=torch.float32).reshape(
         m, m
     )
-    ref_weight = utils.to_reference(weight, False)
+    ref_weight = _reference_operand(weight)
 
     (torch.diagflat(ref_inp, offset) * ref_weight).sum().backward()
     (flag_gems.diagflat(inp, offset) * weight).sum().backward()
 
-    utils.gems_assert_equal(inp.grad, ref_inp.grad)
+    _assert_grad_equal(inp, ref_inp)
 
 
 @pytest.mark.diagflat
@@ -181,12 +208,12 @@ def test_diagflat_backward_sum(offset):
     # torch.sum's backward hands the custom Function a stride-0 expanded grad,
     # which the gather kernel must materialise instead of flat-addressing.
     inp = torch.randn((32,), device=flag_gems.device, requires_grad=True)
-    ref_inp = utils.to_reference(inp.detach().clone(), False).requires_grad_()
+    ref_inp = _reference_leaf(inp, clone=True)
 
     torch.diagflat(ref_inp, offset).sum().backward()
     flag_gems.diagflat(inp, offset).sum().backward()
 
-    utils.gems_assert_equal(inp.grad, ref_inp.grad)
+    _assert_grad_equal(inp, ref_inp)
 
 
 @pytest.mark.diagflat
@@ -195,17 +222,17 @@ def test_diagflat_backward_non_contiguous_grad(offset):
     # Multiplying by a transposed weight makes the incoming grad_out a
     # non-contiguous view, which the flat-addressed gather must materialise.
     inp = torch.randn((16,), device=flag_gems.device, requires_grad=True)
-    ref_inp = utils.to_reference(inp.detach().clone(), False).requires_grad_()
+    ref_inp = _reference_leaf(inp, clone=True)
 
     m = 16 + abs(offset)
     weight = torch.randn((m, m), device=flag_gems.device)
-    ref_weight = utils.to_reference(weight, False)
+    ref_weight = _reference_operand(weight)
     assert not weight.T.is_contiguous()
 
     (torch.diagflat(ref_inp, offset) * ref_weight.T).sum().backward()
     (flag_gems.diagflat(inp, offset) * weight.T).sum().backward()
 
-    utils.gems_assert_equal(inp.grad, ref_inp.grad)
+    _assert_grad_equal(inp, ref_inp)
 
 
 @pytest.mark.diagflat
@@ -213,6 +240,10 @@ def test_diagflat_backward_non_contiguous_grad(offset):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="GCU aten sum aborts on complex64 (op_aten_sum: data type combination not support)",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="XPU aten sum does not implement complex64 (xdnn_pytorch: kcomplex64 is unsupported)",
 )
 @pytest.mark.parametrize("offset", [0, 2])
 def test_diagflat_backward_complex_sum(offset):
