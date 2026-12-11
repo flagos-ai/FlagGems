@@ -919,8 +919,8 @@ def test_sparse_sum_backward_dispatch():
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
     dims = [1]
     grad = torch.ops.aten._sparse_sum(inp, dims)
-    ref = torch.ops.aten._sparse_sum_backward(grad, inp, dims)
-    o = torch.empty_like(ref)
+    ref = torch.ops.aten._sparse_sum_backward(_ref(grad), _ref(inp), dims)
+    o = torch.empty_like(ref, device=flag_gems.device)
     res = flag_gems._sparse_sum_backward(grad, inp, dims)
     res_out = flag_gems._sparse_sum_backward_out(grad, inp, dims, out=o)
     assert res.shape == ref.shape
