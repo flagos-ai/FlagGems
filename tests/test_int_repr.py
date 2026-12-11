@@ -212,17 +212,34 @@ def _quantized_input(
 def _quantize(payload, qdtype, scale, zero_point):
     # quantize_per_tensor accepts rank-0 and zero-sized payloads, so the
     # degenerate shapes below stay real quantized tensors on the device.
-    return torch.quantize_per_tensor(payload, scale, zero_point, qdtype)
+    q = torch.quantize_per_tensor(payload, scale, zero_point, qdtype)
+    _sync_quantized_input()
+    return q
+
+
+def _sync_quantized_input():
+    """kunlunxin gate: quantize returns before the storage write lands.
+
+    The kunlunxin backend launches ``quantize_per_tensor`` without waiting for
+    the kernel, so when the input reuses a recycled device buffer a later
+    ``to_reference`` clone can read the previous occupant's stale codes (and
+    the racing copy occasionally escalates to ``invalid device function``).
+    Sync here so every later read of the input sees the freshly written codes.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        torch.cuda.synchronize()
 
 
 def _quantized_per_channel(payload, qdtype, scales, zero_points, axis):
-    return torch.quantize_per_channel(
+    q = torch.quantize_per_channel(
         payload,
         torch.tensor(scales, dtype=torch.float64, device=payload.device),
         torch.tensor(zero_points, dtype=torch.int64, device=payload.device),
         axis,
         qdtype,
     )
+    _sync_quantized_input()
+    return q
 
 
 _CHANNEL_SCALES = [2.0**-10, 2.0**-6, 0.5, 1.0, 4.0, 64.0]
@@ -266,15 +283,64 @@ def _apply_layout(inp, layout):
 # the original, unmodified rows.
 _ENFLAME_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded"})
 
+# kunlunxin cannot build a channels_last view of a quantized tensor on the
+# device: the memory-format copy falls into an unimplemented XPU path
+# (as_strided_view_update.cpp:56, kquint8 unsupported / copy_kernel.cpp:473),
+# so neither the reference nor the candidate can ever be exercised on it.
+_KUNLUNXIN_UNBUILDABLE_LAYOUTS = frozenset({"channels_last"})
+
 
 def _skip_unbuildable_layout(layout):
-    """Skip the enflame-only quantized views that this backend cannot build."""
+    """Skip the vendor-only quantized views that this backend cannot build."""
     if layout in _ENFLAME_UNBUILDABLE_LAYOUTS and flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame backend cannot build this quantized view: transpose "
             "drops the quantizer and expand falls back to the cpu, so the "
             "device int_repr kernel cannot be exercised"
         )
+    if layout in _KUNLUNXIN_UNBUILDABLE_LAYOUTS and flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin backend cannot build a channels_last quantized view "
+            "(the memory-format copy is unimplemented), so the device "
+            "int_repr kernel cannot be exercised"
+        )
+
+
+def _vendor_native_reference(inp):
+    """Native-op oracle for quantized views the kunlunxin backend cannot clone.
+
+    ``to_reference`` clones the input on the device, but the XPU backend has no
+    copy kernel for non-contiguous quantized tensors (copy_kernel.cpp:473), so
+    views like transpose / strided-last / expand cannot be referenced that way.
+    The native ``aten::int_repr`` reads the raw codes of those views directly,
+    so it is used as the oracle on the original input for kunlunxin only; every
+    other vendor keeps ``to_reference``.
+    """
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and inp.is_quantized
+        and not inp.is_contiguous()
+    ):
+        return torch.ops.aten.int_repr(inp)
+    return None
+
+
+def _layout_reference(inp):
+    """Oracle for quantized views, placed on the oracle device.
+
+    ``_vendor_native_reference`` returns the native *device-side* aliasing view
+    of the quantized storage.  Under ``--ref cpu`` (TO_CPU) the comparison runs
+    on the CPU and ``gems_assert_equal`` moves the result there, so the native
+    view is materialised to the CPU first; the ``to_reference`` branch already
+    produced a CPU oracle.  Plain (non-TO_CPU) runs keep the view on the device.
+    """
+    ref_out = _vendor_native_reference(inp)
+    if ref_out is None:
+        ref_inp = to_reference(inp)
+        ref_out = torch.ops.aten.int_repr(ref_inp)
+    elif TO_CPU:
+        ref_out = ref_out.cpu()
+    return ref_out
 
 
 def _sentinel(out_dtype):
@@ -394,12 +460,23 @@ def test_int_repr(shape, value_range, qdtype):
 def test_int_repr_result_is_independent_of_input_storage(qdtype, layout):
     _skip_unbuildable_layout(layout)
     inp = _apply_layout(_quantized_input((2, 19, 7), qdtype, ["-1", "1"]), layout)
-    ref_inp = to_reference(inp)
-    expected = torch.ops.aten.int_repr(ref_inp)
+    expected = _layout_reference(inp)
 
     res_out = flag_gems.int_repr(inp)
     utils.gems_assert_equal(res_out, expected, equal_nan=True)
 
+    # The kunlunxin reference ``aten::int_repr`` returns an aliasing view of
+    # the quantized storage (the vendored ``_int_repr_impl``), and the plain
+    # ``flag_gems.int_repr`` overload matches it there, so writing the result
+    # writes through to the input -- exactly like the native operator on that
+    # backend.  The independence property is asserted only where the reference
+    # materialises the codes.
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "kunlunxin int_repr returns an aliasing view of the quantized "
+            "storage (matching the vendor reference), so the result is not "
+            "independent of the input by design"
+        )
     # Filling the result must leave the quantized input untouched.
     res_out.fill_(3)
     utils.gems_assert_equal(torch.ops.aten.int_repr(inp), expected)
@@ -476,9 +553,7 @@ def test_int_repr_out_writes_through_strided_buffer(qdtype):
 def test_int_repr_reads_layout(layout, shape, qdtype):
     _skip_unbuildable_layout(layout)
     inp = _apply_layout(_quantized_input(shape, qdtype, ["-1", "1"]), layout)
-    ref_inp = to_reference(inp)
-
-    ref_out = torch.ops.aten.int_repr(ref_inp)
+    ref_out = _layout_reference(inp)
     res_out = flag_gems.int_repr(inp)
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)

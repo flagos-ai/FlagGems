@@ -700,6 +700,7 @@ from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy_out  # noqa: F401
 from .int_mm import int_mm, int_mm_out  # noqa: F401
 from .inverse import inverse
+from .int_repr import int_repr  # noqa: F401
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
 from .is_same_size import is_same_size  # noqa: F401
