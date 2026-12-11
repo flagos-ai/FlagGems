@@ -17,9 +17,26 @@ import logging
 
 import torch
 
-from .sum import sum_dim
-
 logger = logging.getLogger(__name__)
+
+
+def _lookup_sum_dim():
+    """The sum_dim entry off the flag_gems namespace, resolved at call time.
+
+    Why: this module is imported while ``flag_gems.ops`` is being star-imported,
+    so a module-level ``from .sum import sum_dim`` binds the general kernel
+    before the backend's SpecOpRegistrar installs its override. On kunlunxin the
+    general ``sum_dim_kernel_non_inner`` reduces a 2-D tile along axis 0, which
+    the XPU Triton backend rejects with "axis must not be 0 for 2D+ shapes",
+    and the launch then leaves the output untouched. Same reasoning as
+    ``_lookup_matmul_entries`` below.
+
+    Returns:
+        The sum_dim callable for the active backend.
+    """
+    from flag_gems import sum_dim
+
+    return sum_dim
 
 
 def _lookup_matmul_entries():
@@ -64,6 +81,7 @@ def _matmul_2d_or_batched(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 def _sum_to(grad: torch.Tensor, shape) -> torch.Tensor:
     """Reduce ``grad`` (a broadcasted gradient) back to ``shape`` via summation."""
+    sum_dim = _lookup_sum_dim()
     shape = tuple(shape)
     while grad.dim() > len(shape):
         grad = sum_dim(grad, dim=[0], keepdim=False)
