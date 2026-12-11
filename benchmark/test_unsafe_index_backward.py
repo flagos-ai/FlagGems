@@ -36,7 +36,6 @@ def gems_forward(inputs, p):
 class Backward20Benchmark(base.GenericBenchmark):
 
     def set_shapes(self, shape_file_path=None):
-        _ = self.op_name.removesuffix("_backward")
         self.shapes = [(4, 16), (16, 32), (64, 64), (128, 128)]
         self.shape_desc = "shape"
 
@@ -44,12 +43,12 @@ class Backward20Benchmark(base.GenericBenchmark):
         return None
 
 
-def _inputs(op, shape, dtype, device, reduce):
+def _inputs(op, shape, dtype, device):
     x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
     _, d = shape
     p = {"op": "unsafe_index"}
     inputs = [x]
-    p.update(indices=[None, torch.arange(0, d, 2, device=device)], accumulate=False)
+    p.update(indices=[None, torch.arange(0, d, 2, device=device)])
     return (inputs, p)
 
 
@@ -59,7 +58,7 @@ def input_fn(op):
         torch.manual_seed(20261123)
         for reduce in ["sum"]:
             with torch.enable_grad():
-                inputs, p = _inputs("unsafe_index", shape, dtype, device, reduce)
+                inputs, p = _inputs("unsafe_index", shape, dtype, device)
                 native = forward(inputs, p)
                 gems = gems_forward(inputs, p)
                 grad = torch.randn_like(native)
