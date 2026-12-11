@@ -43,7 +43,10 @@ def test_sparse_sampled_addmm_backward(beta, alpha, dtype):
     mat1 = torch.randn(size, dtype=dtype, device=flag_gems.device).requires_grad_()
     mat2 = torch.randn(size, dtype=dtype, device=flag_gems.device).requires_grad_()
 
-    ref_s = _make_csr(size, dtype, torch.device("cpu"), True)
+    ref_s = _make_csr(
+        size, utils.to_reference(torch.zeros((), dtype=dtype), True).dtype,
+        flag_gems.device, True,
+    )
     ref_mat1 = utils.to_reference(mat1, True)
     ref_mat2 = utils.to_reference(mat2, True)
 
@@ -88,7 +91,7 @@ def test_sparse_sampled_addmm_backward_non_contiguous(dtype=torch.float64):
     mat2 = mat2.t()
     ref_mat1 = utils.to_reference(mat1.contiguous(), True)
     ref_mat2 = utils.to_reference(mat2.contiguous(), True)
-    ref_s = _make_csr(size, dtype, torch.device("cpu"), False)
+    ref_s = _make_csr(size, dtype, flag_gems.device, False)
 
     ref_out = torch.sparse.sampled_addmm(ref_s, ref_mat1, ref_mat2)
     res_out = flag_gems.sparse_sampled_addmm(s, mat1, mat2)
