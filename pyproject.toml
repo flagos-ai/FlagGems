@@ -147,6 +147,13 @@ enflame-tops1910 = [
     "flagtree==0.6.0+enflame3.6",
 ]
 
+evas-epoch100 = [
+    "numpy==1.26.4",
+    "torch==2.11.0+cpu",
+    "torch_lpu==2.11.0+tag.cxx11.abi",
+    "flagtree==0.7.0+evas3.6",
+]
+
 hygon-dtk2604 = [
     "torch==2.9.0+das.opt1.dtk2604",
     "flash_attn==2.8.3+das.opt1.dtk2604.torch290",
