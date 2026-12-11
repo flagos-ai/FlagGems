@@ -81,6 +81,7 @@ from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .beam_search_score_ import beam_search_score_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .bitwise_and_tensor_ import bitwise_and_tensor_
 from .bitwise_or_scalar_ import bitwise_or_scalar_
 from .bitwise_or_tensor import bitwise_or_tensor
 from .bitwise_or_tensor_ import bitwise_or_tensor_
@@ -622,6 +623,7 @@ __all__ = [
     "beam_search_score_",
     "bilinear",
     "binary_cross_entropy_with_logits",
+    "bitwise_and_tensor_",
     "bitwise_or_scalar_",
     "bitwise_or_tensor",
     "bitwise_or_tensor_",
