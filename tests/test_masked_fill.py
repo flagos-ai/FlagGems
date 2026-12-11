@@ -217,7 +217,7 @@ def test_masked_fill_inplace_view_preserves_outside_storage():
         view, torch.tensor([[True, False, True]], device=view.device), 2**53 + 1
     )
     assert actual is view
-    torch.testing.assert_close(device_backing.cpu(), expected)
+    utils.gems_assert_close(device_backing, expected, torch.int64, atol=0)
     with pytest.raises(RuntimeError):
         flag_gems.masked_fill_(
             view[:1], torch.ones((4, 1), device=view.device, dtype=torch.bool), 0
