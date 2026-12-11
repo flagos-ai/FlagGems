@@ -5,6 +5,34 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+@pytest.fixture
+def mudnn_ieee_reference():
+    """Pin the MUSA reference's conv/matmul precision to true fp32.
+
+    MUSA's native conv runs TF32 by default (torch.backends.mudnn.allow_tf32),
+    which leaves the device reference at ~1e-3 relative error while the
+    candidate kernels compute ieee fp32. torch.backends.cudnn.allow_tf32 is
+    inert on this backend. Restore the previous setting afterwards.
+    """
+    backed = getattr(torch.backends, "mudnn", None)
+    saved = None
+    if backed is not None:
+        try:
+            saved = backed.allow_tf32
+            backed.allow_tf32 = False
+        except Exception:
+            saved = None
+    yield
+    if saved is not None:
+        try:
+            torch.backends.mudnn.allow_tf32 = saved
+        except Exception:
+            pass
+
+
+pytestmark = pytest.mark.usefixtures("mudnn_ieee_reference")
+
 CONV_CASES = [
     # non-transposed
     ((1, 2, 5, 5), (1, 2, 3, 3), 1, 1, 1, 1, False, (0, 0)),
