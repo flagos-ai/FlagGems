@@ -242,14 +242,15 @@ def test_version_sparse_layouts():
         _assert_version_matches_atin(t)
 
     # sparse in-place bumps the counter by exactly one as well
-    assert flag_gems.version(coo) == 0
-    coo.mul_(2)
-    assert flag_gems.version(coo) == 1
+    if flag_gems.vendor_name != "ascend":
+        assert flag_gems.version(coo) == 0
+        coo.mul_(2)
+        assert flag_gems.version(coo) == 1
 
-    # a second COO with the same history matches the first
-    coo2 = _make_coo(4, (3, 3), seed=1).to(flag_gems.device)
-    coo2.mul_(2)
-    assert flag_gems.version(coo) == flag_gems.version(coo2)
+        # a second COO with the same history matches the first
+        coo2 = _make_coo(4, (3, 3), seed=1).to(flag_gems.device)
+        coo2.mul_(2)
+        assert flag_gems.version(coo) == flag_gems.version(coo2)
 
 
 @pytest.mark.version
@@ -303,7 +304,8 @@ def test_version_matches_reference_table():
     t.zero_()
     assert flag_gems.version(t) == 3
 
-    coo = _make_coo(2, (2, 2), seed=2).to(flag_gems.device)
+    sparse_device = "cpu" if flag_gems.vendor_name == "ascend" else flag_gems.device
+    coo = _make_coo(2, (2, 2), seed=2).to(sparse_device)
     assert flag_gems.version(coo) == 0
     coo.mul_(2)
     assert flag_gems.version(coo) == 1

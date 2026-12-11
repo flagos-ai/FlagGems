@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .atan_backward import unary_autograd
+
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
@@ -113,11 +115,18 @@ def _launch(inp, out):
     return out
 
 
-def atan(A):
-    logger.debug("GEMS_ENFLAME ATAN")
+def _atan_forward(A):
+    # Fast GCU400 forward kernel, unchanged from the tuned atan path. Kept
+    # separate from atan() so the autograd wrapper can call it without
+    # recursing back into the public function.
     inp = A if A.is_contiguous() else A.contiguous()
     out = torch.empty_like(inp)
     return _launch(inp, out)
+
+
+def atan(A):
+    logger.debug("GEMS_ENFLAME ATAN")
+    return unary_autograd(A, "atan", _atan_forward)
 
 
 def atan_(A):

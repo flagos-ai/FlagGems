@@ -22,6 +22,8 @@ from torch import Tensor
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
+from .batch_norm import batch_norm_parallel_forward, use_parallel_bn
+
 logger = logging.getLogger(__name__)
 rsqrt = tl_extra_shim.rsqrt
 
@@ -244,12 +246,16 @@ def batch_norm_impl_index(
     mean = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
     inv_std = torch.empty(feat_dim, device=input.device, dtype=input.dtype)
 
-    running_mean = input if running_mean is None else running_mean
-    running_var = input if running_var is None else running_var
+    if running_mean is None:
+        if training:
+            running_mean = torch.empty(feat_dim, dtype=input.dtype, device=input.device)
+            running_var = torch.empty(feat_dim, dtype=input.dtype, device=input.device)
+        else:
+            running_mean = torch.zeros(feat_dim, dtype=input.dtype, device=input.device)
+            running_var = torch.ones(feat_dim, dtype=input.dtype, device=input.device)
 
-    # Launches 1D grid where each program operates over one feature.
-    with torch_device_fn.device(input.device):
-        batch_norm_forward_kernel[(feat_dim,)](
+    if use_parallel_bn(batch_dim, feat_dim, spatial_dim, training):
+        batch_norm_parallel_forward(
             input_3d,
             weight,
             bias,
@@ -259,13 +265,31 @@ def batch_norm_impl_index(
             running_mean,
             running_var,
             batch_dim,
+            feat_dim,
             spatial_dim,
-            *input_3d.stride(),
-            *output.stride(),
             momentum,
             eps,
-            is_train=training,
         )
+    else:
+        # Launches 1D grid where each program operates over one feature.
+        with torch_device_fn.device(input.device):
+            batch_norm_forward_kernel[(feat_dim,)](
+                input_3d,
+                weight,
+                bias,
+                mean,
+                inv_std,
+                output,
+                running_mean,
+                running_var,
+                batch_dim,
+                spatial_dim,
+                *input_3d.stride(),
+                *output.stride(),
+                momentum,
+                eps,
+                is_train=training,
+            )
 
     # PyTorch's save_var is in fact inv_std = 1/sqrt(var + eps), not the variance.
     save_var = inv_std
