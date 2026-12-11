@@ -42,6 +42,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,7 +67,7 @@ _SCRATCH_NUMEL = 1024
 def _warm_scratch():
     """Compile and run the touch kernel on a private scratch buffer."""
     scratch = torch.zeros(
-        _SCRATCH_NUMEL, dtype=torch.int64, device=torch.cuda.current_device()
+        _SCRATCH_NUMEL, dtype=torch.int64, device=torch_device_fn.current_device()
     )
     grid = (triton.cdiv(_SCRATCH_NUMEL, _TOUCH_BLOCK),)
     _indices_touch_kernel[grid](scratch, _SCRATCH_NUMEL, BLOCK=_TOUCH_BLOCK)
