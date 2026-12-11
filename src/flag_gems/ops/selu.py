@@ -39,9 +39,9 @@ def selu_kernel(x_ptr, y_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     scale = 1.0507009873554804934193349852946
 
     zero = 0.0
-    x_neg = tl.minimum(x_f32, zero)  # clamp to non-positive to avoid exp overflow
+    x_neg = tl.where(x_f32 <= zero, x_f32, zero)  # clamp positive/NaN to avoid exp overflow
     neg_part = alpha * (tl.exp(x_neg) - 1.0)
-    out_f32 = tl.where(x_f32 > 0.0, x_f32, neg_part)
+    out_f32 = tl.where(x_f32 <= 0.0, neg_part, x_f32)
     out_f32 = scale * out_f32
 
     y = out_f32.to(x.dtype)
