@@ -201,17 +201,16 @@ def _gems_bmm_w8a8_fp8(
 def native_channel_fp8_bmm(
     A, B, A_fp8, B_fp8, A_scale, B_scale, out, block_m, block_n, block_k
 ):
-    outputs = [
+    for index in range(A_fp8.shape[0]):
         torch._scaled_mm(
             A_fp8[index],
             B_fp8[index],
             scale_a=A_scale[index],
             scale_b=B_scale[index],
             out_dtype=out.dtype,
+            out=out[index],
         )
-        for index in range(A_fp8.shape[0])
-    ]
-    return outputs[0].unsqueeze(0) if len(outputs) == 1 else torch.stack(outputs)
+    return out
 
 
 class BmmW8A8Fp8Benchmark(ParallelBenchmarkMixin, base.Benchmark):
@@ -250,6 +249,7 @@ class BmmW8A8Fp8Benchmark(ParallelBenchmarkMixin, base.Benchmark):
             ],
             "output_dtype": str(out.dtype),
             "baseline": getattr(self, "baseline_name", "native"),
+            "output_policy": "preallocated_out",
         }
         metric.case_metadata = {**(metric.case_metadata or {}), **metadata}
         return metric

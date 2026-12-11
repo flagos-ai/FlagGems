@@ -275,6 +275,8 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
     "batch, M, N, K",
     [
         (2, 16, 32, 64),
+        (2, 4, 1024, 4096),
+        (1, 8, 1024, 4096),
         (1, 16, 1024, 4096),
         (3, 64, 1024, 4096),
         (1, 128, 1024, 4096),
@@ -282,6 +284,8 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
         (1, 64, 1024, 8192),
         (1, 384, 1024, 4096),
         (2, 496, 1024, 2048),
+        (2, 8193, 4096, 512),
+        (2, 448, 4097, 256),
     ],
 )
 def test_bmm_w8a8_fp8_channel_graph(batch, M, N, K):
@@ -350,6 +354,149 @@ def test_bmm_w8a8_fp8_channel_layouts(batch, k, padded_inputs, strided_out):
     actual = flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, k), out=out)
     assert actual is out
     utils.gems_assert_close(actual.cpu(), expected, out.dtype, reduce_dim=k)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 layouts")
+@pytest.mark.parametrize(
+    "operand,m,out_dtype",
+    [
+        (name, 17, dtype)
+        for name in ("a", "b", "sa", "sb", "out")
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn)
+    ]
+    + [("sb", 1, torch.bfloat16), ("out", 1, torch.bfloat16)],
+)
+def test_bmm_w8a8_fp8_large_stride(operand, m, out_dtype):
+    # Small logical tensors reach element offset 2**31 without a huge GEMM.
+    n, k = 33, 32
+    device = flag_gems.device
+    shapes = {
+        "a": (1, m, k),
+        "b": (1, k, n),
+        "sa": (1, m, 1),
+        "sb": (1, 1, n),
+        "out": (1, m, n),
+    }
+    strides = {
+        "a": (0, 1 << 27, 1),
+        "b": (0, 1, 1 << 26),
+        "sa": (0, 1 << 27, 1),
+        "sb": (0, 1, 1 << 26),
+        "out": (0, 1, 1 << 26),
+    }
+    tensors = {}
+    for name, shape in shapes.items():
+        dtype = (
+            FP8_DTYPE
+            if name in ("a", "b")
+            else (out_dtype if name == "out" else torch.float32)
+        )
+        if name == operand:
+            tensors[name] = torch.empty_strided(
+                shape, strides[name], dtype=dtype, device=device
+            )
+        else:
+            tensors[name] = torch.empty(shape, dtype=dtype, device=device)
+        if name != "out":
+            value = 0.5 if name == "sa" else 1.0
+            tensors[name].copy_(torch.full(shape, value, device=device).to(dtype))
+    actual = flag_gems.bmm_w8a8_fp8(
+        tensors["a"],
+        tensors["b"],
+        tensors["sa"],
+        tensors["sb"],
+        block_size=(1, 1, k),
+        out_dtype=out_dtype,
+        out=tensors["out"],
+    )
+    assert actual is tensors["out"]
+    torch.testing.assert_close(
+        actual.cpu().float(), torch.full((1, m, n), 16.0), rtol=0, atol=0
+    )
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 Graph paths")
+@pytest.mark.parametrize("portable", [False, True])
+@pytest.mark.parametrize(
+    "input_dtype,out_dtype,m,n,k",
+    [
+        (i, o, 17, 33, 128)
+        for i in (torch.float8_e4m3fn, torch.float8_e5m2)
+        for o in (torch.bfloat16, torch.float16, torch.float32)
+    ]
+    + [
+        (FP8_DTYPE, torch.float8_e4m3fn, 17, 33, 128),
+        (FP8_DTYPE, torch.float8_e5m2, 17, 33, 128),
+        (FP8_DTYPE, torch.bfloat16, 1, 32, 32),
+        (FP8_DTYPE, torch.bfloat16, 2, 32, 32),
+        (FP8_DTYPE, torch.bfloat16, 2048, 256, 1024),
+        (FP8_DTYPE, torch.bfloat16, 256, 4096, 256),
+        (FP8_DTYPE, torch.bfloat16, 384, 1024, 4096),
+        (FP8_DTYPE, torch.bfloat16, 15, 32, 32),
+        (FP8_DTYPE, torch.bfloat16, 16, 31, 32),
+        (FP8_DTYPE, torch.bfloat16, 16, 32, 31),
+    ],
+)
+def test_bmm_w8a8_fp8_dispatch_graph(
+    input_dtype, out_dtype, m, n, k, portable, monkeypatch
+):
+    import importlib
+
+    module = importlib.import_module(
+        "flag_gems.runtime.backend._mthreads.ops.bmm_w8a8_fp8"
+    )
+    if portable:
+        monkeypatch.setattr(module, "_VALIDATED_TME_COMPILER", False)
+    torch.manual_seed(31)
+    a = torch.randn((2, m, k), device=flag_gems.device).to(input_dtype)
+    b = torch.randn((2, n, k), device=a.device).to(input_dtype).transpose(1, 2)
+    sa = torch.full((2, m, 1), 0.5, device=a.device)
+    sb = torch.full((2, 1, n), 0.75, device=a.device)
+    out = torch.empty((2, m, n), dtype=out_dtype, device=a.device)
+
+    def call():
+        return flag_gems.bmm_w8a8_fp8(
+            a, b, sa, sb, block_size=(1, 1, k), out_dtype=out_dtype, out=out
+        )
+
+    stream = torch.musa.Stream()
+    stream.wait_stream(torch.musa.current_stream())
+    with torch.musa.stream(stream):
+        call()
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            result = call()
+    torch.musa.current_stream().wait_stream(stream)
+    assert result is out
+    for _ in range(2):
+        a.copy_(torch.randn(a.shape, device=a.device).to(input_dtype))
+        sa.mul_(0.5)
+        out.fill_(float("nan"))
+        for _ in range(5):
+            graph.replay()
+        torch.musa.synchronize()
+        expected = (
+            torch.bmm(a.cpu().float(), b.cpu().float()) * sa.cpu() * sb.cpu()
+        ).to(out_dtype)
+        utils.gems_assert_close(out.cpu(), expected, out_dtype, reduce_dim=k)
+
+
+@pytest.mark.bmm_w8a8_fp8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA FP8 empty inputs")
+@pytest.mark.parametrize(
+    "batch,m,n,k", [(0, 17, 33, 32), (2, 0, 33, 32), (2, 17, 0, 32), (2, 17, 33, 0)]
+)
+def test_bmm_w8a8_fp8_empty_channel(batch, m, n, k):
+    a = torch.empty((batch, m, k), dtype=FP8_DTYPE, device=flag_gems.device)
+    b = torch.empty((batch, k, n), dtype=FP8_DTYPE, device=a.device)
+    sa = torch.ones((batch, m, 1), device=a.device)
+    sb = torch.ones((batch, 1, n), device=a.device)
+    out = flag_gems.bmm_w8a8_fp8(a, b, sa, sb, block_size=(1, 1, k))
+    torch.testing.assert_close(
+        out.cpu(), torch.zeros((batch, m, n), dtype=torch.bfloat16), rtol=0, atol=0
+    )
 
 
 EMPTY_BMM_SHAPES = [

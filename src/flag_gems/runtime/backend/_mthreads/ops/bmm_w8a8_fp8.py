@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
 
 import torch
 import triton
@@ -12,9 +14,173 @@ from flag_gems.ops.bmm_w8a8_fp8 import bmm_w8a8_fp8 as block_scaled_bmm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-from .mm_w8a8_fp8 import mm_w8a8_fp8_out
+from .mm_w8a8_fp8 import _HAS_WS, mm_w8a8_fp8_out
 
 logger = logging.getLogger(__name__)
+
+
+def _has_validated_tme_compiler(*, ws=False):
+    # These builds passed repeated Graph replay with the runtime K-partition
+    # loop below. Unknown builds use masked loads until independently validated.
+    pins = {
+        "flagtree": "0.7.0+mthreads3.6",
+        "flagtree-mthreads-musa5.3.0": "0.7.1.dev20261207",
+    }
+    for name, wanted in pins.items():
+        if ws and name == "flagtree":
+            continue
+        try:
+            dist = distribution(name)
+            if (
+                dist.version == wanted
+                and triton.__version__ == "3.6.0"
+                and Path(dist.locate_file("triton/__init__.py")).resolve()
+                == Path(triton.__file__).resolve()
+            ):
+                return True
+        except PackageNotFoundError:
+            pass
+    return False
+
+
+_VALIDATED_TME_COMPILER = _has_validated_tme_compiler()
+_HAS_CHANNEL_WS = _HAS_WS and _has_validated_tme_compiler(ws=True)
+
+if _HAS_CHANNEL_WS:
+    import triton.experimental.tle.language as tle
+
+    @triton.jit
+    def _index(
+        pid,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        GM: tl.constexpr,
+    ):
+        gm, gn = tl.cdiv(M, BM), tl.cdiv(N, BN)
+        group = pid // (GM * gn)
+        first = group * GM
+        size = tl.minimum(gm - first, GM)
+        local = pid % (GM * gn)
+        return first + local % size, local // size
+
+    @triton.jit
+    def _produce(
+        writer,
+        A,
+        B,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        GM: tl.constexpr,
+    ):
+        pm, pn = _index(tl.program_id(0), M, N, BM, BN, GM)
+        batch = tl.program_id(1)
+        for block in tl.range(0, tl.cdiv(K, BK), num_stages=1):
+            slot = writer.acquire(block)
+            tle.gpu.copy(A, slot.a, (BM, BK), (batch * M + pm * BM, block * BK))
+            tle.gpu.copy(B, slot.b, (BN, BK), (batch * N + pn * BN, block * BK))
+            writer.commit(block)
+
+    @triton.jit
+    def _consume(
+        reader,
+        C,
+        SA,
+        SB,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        SAB: tl.constexpr,
+        SAR: tl.constexpr,
+        SBB: tl.constexpr,
+        SBC: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        GM: tl.constexpr,
+    ):
+        pm, pn = _index(tl.program_id(0), M, N, BM, BN, GM)
+        batch = tl.program_id(1).to(tl.int64)
+        acc = tl.zeros((BM, BN), tl.float32)
+        for block in tl.range(0, tl.cdiv(K, BK), num_stages=1):
+            ready = reader.wait(block)
+            acc = tle.gpu.wgmma(ready.slot.a, ready.slot.b, acc, trans_b=True)
+            acc = tle.gpu.wgmma_wait(0, acc)
+            reader.release(block)
+        rm = pm * BM + tl.arange(0, BM)
+        rn = pn * BN + tl.arange(0, BN)
+        sa = tl.load(SA + batch * SAB + rm.to(tl.int64) * SAR, rm < M, 0)
+        sb = tl.load(SB + batch * SBB + rn.to(tl.int64) * SBC, rn < N, 0)
+        acc = acc * sa[:, None] * sb[None, :]
+        tl.store(
+            C + batch * M * N + rm[:, None].to(tl.int64) * N + rn[None, :],
+            acc,
+            (rm[:, None] < M) & (rn[None, :] < N),
+        )
+
+    @libentry()
+    @triton.jit
+    def _channel_ws_kernel(
+        A,
+        B,
+        C,
+        SA,
+        SB,
+        M: tl.constexpr,
+        N: tl.constexpr,
+        K: tl.constexpr,
+        SAB: tl.constexpr,
+        SAR: tl.constexpr,
+        SBB: tl.constexpr,
+        SBC: tl.constexpr,
+        BM: tl.constexpr,
+        BN: tl.constexpr,
+        BK: tl.constexpr,
+        STAGES: tl.constexpr,
+        GM: tl.constexpr,
+        PW: tl.constexpr,
+    ):
+        aa = tle.gpu.alloc(
+            (STAGES, BM, BK), A.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+        )
+        bb = tle.gpu.alloc(
+            (STAGES, BN, BK), B.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
+        )
+        pipe = tle.pipe(
+            capacity=STAGES, scope="cta", name="ab", readers=("r0",), a=aa, b=bb
+        )
+        tle.gpu.warp_specialize(
+            [
+                (
+                    _consume,
+                    (
+                        pipe.reader("r0", fields=("a", "b")),
+                        C,
+                        SA,
+                        SB,
+                        M,
+                        N,
+                        K,
+                        SAB,
+                        SAR,
+                        SBB,
+                        SBC,
+                        BM,
+                        BN,
+                        BK,
+                        GM,
+                    ),
+                ),
+                (_produce, (pipe.writer(), A, B, M, N, K, BM, BN, BK, GM)),
+            ],
+            worker_num_warps=[PW],
+            worker_num_regs=[24],
+        )
 
 
 @libentry()
@@ -45,6 +211,7 @@ def _channel_bmm_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     DESCRIPTOR: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ):
     batch = tl.program_id(2)
     pid = tl.program_id(0)
@@ -55,20 +222,21 @@ def _channel_bmm_kernel(
     local_pid = pid % (4 * grid_n)
     pm = first_m + local_pid % group_m
     pn = local_pid // group_m
-    rm = pm * BM + tl.arange(0, BM)
-    rn = pn * BN + tl.arange(0, BN)
+    index_type: tl.constexpr = tl.int64 if WIDE_OFFSETS else tl.int32
+    rm = pm.to(index_type) * BM + tl.arange(0, BM).to(index_type)
+    rn = pn.to(index_type) * BN + tl.arange(0, BN).to(index_type)
     rk = tl.arange(0, BK)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     # A single runtime K partition preserves MUSA's pipelined TME lowering.
     # The launch fixes this axis to one; no split-K workspace is needed.
     blocks = tl.cdiv(K, BK)
-    start = tl.program_id(1) * blocks
+    start = tl.program_id(1) * blocks if DESCRIPTOR else 0
     for block in tl.range(start, tl.minimum(start + blocks, blocks)):
         if DESCRIPTOR:
             a = tl.load_tensor_descriptor(A, [batch * M + pm * BM, block * BK])
             bt = tl.load_tensor_descriptor(B, [batch * N + pn * BN, block * BK])
         else:
-            kk = block * BK + rk
+            kk = block.to(index_type) * BK + rk.to(index_type)
             a = tl.load(
                 A + batch.to(tl.int64) * A_BATCH + rm[:, None] * AM + kk[None, :] * AK,
                 (rm[:, None] < M) & (kk[None, :] < K),
@@ -83,24 +251,42 @@ def _channel_bmm_kernel(
                 0.0,
             )
         acc = tl.dot(a, tl.trans(bt), acc)
-    sa = tl.load(SA + batch * SA_BATCH + rm * SA_ROW, rm < M, 0.0)
-    sb = tl.load(SB + batch * SB_BATCH + rn * SB_COL, rn < N, 0.0)
+    sa = tl.load(SA + batch.to(index_type) * SA_BATCH + rm * SA_ROW, rm < M, 0.0)
+    sb = tl.load(SB + batch.to(index_type) * SB_BATCH + rn * SB_COL, rn < N, 0.0)
     acc = acc * sa[:, None] * sb[None, :]
     offset = batch.to(tl.int64) * C_BATCH
     ptr = C + offset + rm[:, None].to(tl.int64) * CM + rn[None, :] * CN
     tl.store(ptr, acc, (rm[:, None] < M) & (rn[None, :] < N))
 
 
-def _supports_channel_kernel(a, b, out):
+def _requires_wide_offsets(*tensors):
+    return any(
+        sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) >= 2**31
+        for t in tensors
+    )
+
+
+def _supports_channel_kernel(a, b, sa, sb, out):
     batch, m, k = a.shape
     n = b.shape[2]
     return (
         batch > 0
-        and m >= 16
-        and n >= 32
-        and k >= 32
-        and a.dtype == b.dtype == torch.float8_e4m3fn
-        and out.dtype == torch.bfloat16
+        and m > 0
+        and n > 0
+        and a.dtype == b.dtype
+        and a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        and out.dtype
+        in (
+            torch.bfloat16,
+            torch.float16,
+            torch.float32,
+            torch.float8_e4m3fn,
+            torch.float8_e5m2,
+        )
+        and (
+            (m >= 4 and n >= 32 and k >= 32)
+            or _requires_wide_offsets(a, b, sa, sb, out)
+        )
     )
 
 
@@ -116,31 +302,82 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         bm, bn, bk, stages, warps = 64, 128, 256, 3, 4
     elif k >= 2048 and m <= 512:
         bm, bn, bk, stages, warps = 128, 128, 256, 3, 8
+    elif k == 256 and n >= 4096 and 128 <= m <= 512:
+        # One K tile avoids a second loop iteration on short, wide matrices.
+        bm, bn, bk, stages, warps = 64, 128, 256, 1, 4
     elif m >= 1024 and n >= 256 and k >= 256:
         bm = 128 if m < 2048 else 256
         bn, bk, stages, warps = 256, 128, 3, (8 if m < 2048 else 16)
     else:
-        bm = min(64, triton.next_power_of_2(m))
+        bm = max(16, min(64, triton.next_power_of_2(m)))
         bn = 128 if n >= 128 else 64
         bk, stages = 128, (2 if k >= 256 else 1)
         warps = 4
     # Limit TME to validated packed inputs. Padded pitches and strided outputs
     # retain a native masked FP8 dot with their explicit tensor strides.
     descriptor = (
-        k % 16 == 0
+        _VALIDATED_TME_COMPILER
+        and a.dtype == torch.float8_e4m3fn
+        and batch * m < 2**31
+        and batch * n < 2**31
+        and k < 2**31
+        and k >= 16
+        and k % 16 == 0
         and a.is_contiguous()
         and b.stride() == (n * k, 1, k)
         and out.is_contiguous()
         and a.data_ptr() % 16 == b.data_ptr() % 16 == 0
     )
+    if (
+        descriptor
+        and _HAS_CHANNEL_WS
+        and out.dtype == torch.bfloat16
+        and m >= 8192
+        and n >= 4096
+        and 512 <= k <= 2048
+    ):
+        # Wide, short-K matrices benefit from an independent producer/consumer
+        # pipeline. Keep the ordinary loop for long-K and smaller geometries.
+        bm, bn, bk = 256, 256, 64
+        aa = TensorDescriptor(a, [batch * m, k], [k, 1], [bm, bk])
+        bb = TensorDescriptor(b, [batch * n, k], [k, 1], [bn, bk])
+        _channel_ws_kernel[(triton.cdiv(m, bm) * triton.cdiv(n, bn), batch)](
+            aa,
+            bb,
+            out,
+            sa,
+            sb,
+            m,
+            n,
+            k,
+            sa.stride(0),
+            sa.stride(1),
+            sb.stride(0),
+            sb.stride(2),
+            bm,
+            bn,
+            bk,
+            3,
+            4,
+            4,
+            num_warps=16,
+            num_stages=1,
+            enable_backend_opt=True,
+        )
+        return out
     if not descriptor:
-        # Bound masked-load pipelines for unaligned K pitches in MUSA builds.
-        bk, stages = min(bk, 256), min(stages, 2)
+        # Keep register/shared-memory use bounded on unvalidated compilers and
+        # for dtypes/layouts whose descriptor path is deliberately disabled.
+        bm, bn, bk = min(bm, 64), min(bn, 128), min(bk, 256)
+        stages, warps = min(stages, 2), 4
     if descriptor:
         aa = TensorDescriptor(a, [batch * m, k], [k, 1], [bm, bk])
         bb = TensorDescriptor(b, [batch * n, k], [k, 1], [bn, bk])
     else:
         aa, bb = a, b
+    # Check the complete reachable span before deciding index width. Cast before
+    # multiplication in the kernel; casting an already-overflowed offset is late.
+    wide_offsets = _requires_wide_offsets(a, b, sa, sb, out)
     _channel_bmm_kernel[(triton.cdiv(m, bm) * triton.cdiv(n, bn), 1, batch)](
         aa,
         bb,
@@ -161,6 +398,7 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         bn,
         bk,
         descriptor,
+        wide_offsets,
         num_warps=warps,
         num_stages=stages,
         **({"enable_backend_opt": True} if descriptor else {}),
@@ -188,6 +426,11 @@ def bmm_w8a8_fp8(
         return block_scaled_bmm(A, B, A_scale, B_scale, block_size, out_dtype, out)
 
     columns = B.shape[2]
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+    if A.dtype not in fp8_dtypes or B.dtype not in fp8_dtypes:
+        raise TypeError("FP8 BMM requires FP8 inputs")
+    if out_dtype not in (*fp8_dtypes, torch.bfloat16, torch.float16, torch.float32):
+        raise TypeError("unsupported output dtype")
     if A_scale.shape != (batch, rows, 1) or B_scale.shape != (batch, 1, columns):
         raise ValueError("Channel scales must have shapes (B, M, 1) and (B, 1, N)")
     if out is None:
@@ -201,7 +444,7 @@ def bmm_w8a8_fp8(
             raise ValueError("Channel scales must be FP32 tensors on the input device")
     if out.dtype != out_dtype:
         raise ValueError("out_dtype must match out.dtype")
-    if _supports_channel_kernel(A, B, out):
+    if _supports_channel_kernel(A, B, A_scale, B_scale, out):
         # BMM owns its dispatch and batching; standalone MM retains its policy.
         with torch_device_fn.device(A.device):
             return _launch_channel_bmm(A, B, A_scale, B_scale, out)
