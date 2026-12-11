@@ -3068,9 +3068,7 @@
   },
   "value_selecting_reduction_backward": {},
   "values": {},
-  "values_copy": {
-    "env_config": "ENFLAME_PT_OP_DEBUG_CONFIG='fallback_cpu=all_ops'"
-  },
+  "values_copy": {},
   "values_copy_out": {
     "env_config": "ENFLAME_PT_OP_DEBUG_CONFIG='fallback_cpu=all_ops'"
   },
