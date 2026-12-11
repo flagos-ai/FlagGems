@@ -23,11 +23,28 @@
     "runner_label": "enflame",
     "command_aliases": ["enflame"],
     "label": "vendor/Enflame",
-    "gpu_check": "",
-    "enabled": true
+    "gpu_check": "tools/gpu_check_enflame.sh",
+    "enabled": true,
+    "containerized": true,
+    "container": {
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.10.6:2.3.0",
+      "options": "--privileged -v /dev:/dev --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
+      "volumes": [],
+      "runs_on_default": "enflame-s60-tmp1",
+      "runs_on_vllm": "enflame-s60-1"
+    }
   },
   {
-    "backend": "hygon",
+    "backend": "evas-epoch100",
+    "vendor": "evas",
+    "runner_label": "evas",
+    "command_aliases": ["evas"],
+    "label": "vendor/EVAS",
+    "gpu_check": "tools/gpu_check_evas.sh",
+    "enabled": false
+  },
+  {
+    "backend": "hygon-dtk2604",
     "vendor": "hygon",
     "runner_label": "hygon",
     "command_aliases": ["hygon"],
@@ -44,7 +61,7 @@
     }
   },
   {
-    "backend": "iluvatar",
+    "backend": "iluvatar-corex450",
     "vendor": "iluvatar",
     "runner_label": "iluvatar",
     "command_aliases": ["iluvatar"],
@@ -53,7 +70,7 @@
     "enabled": true,
     "containerized": true,
     "container": {
-      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.2.0",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-iluvatar-corex4.5.0:2.3.0",
       "options": "--device /dev/iluvatar0 --device /dev/itrctl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "iluvatar-bi-v150-0",
@@ -61,7 +78,7 @@
     }
   },
   {
-    "backend": "kunlunxin",
+    "backend": "kunlunxin-xre5371",
     "vendor": "kunlunxin",
     "runner_label": "kunlunxin",
     "command_aliases": ["kunlunxin"],
@@ -70,7 +87,8 @@
     "enabled": true,
     "containerized": true,
     "container": {
-      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1:2.2.0",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-kunlunxin-xre5.37.1@sha256:185c1f3d548585f6c643ee125ec2f9e414d070def9e568df829cf52612be884d",
+      "image_note": "2.3.0 tag has multiple differing versions; pinned to sha256 digest to ensure the correct image is pulled",
       "options": "--device /dev/xpu0 --device /dev/xpuctrl --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "klx-p800",
@@ -87,7 +105,7 @@
     "enabled": true,
     "containerized": true,
     "container": {
-      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.2.0",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-metax-maca3.8.1.3:2.3.0",
       "options": "--device /dev/mxcd --device /dev/dri --group-add video",
       "volumes": [],
       "runs_on_default": "metax-mxc550-0",
@@ -104,7 +122,7 @@
     "enabled": true,
     "containerized": true,
     "container": {
-      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.2.0",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-mthreads-musa5.2.0:2.3.0",
       "options": "--device /dev/mtgpu.0 --device /dev/mtgpu.1 --device /dev/mtgpu.2 --device /dev/mtgpu.3 --device /dev/mtgpu.4 --device /dev/mtgpu.5 --device /dev/mtgpu.6 --device /dev/mtgpu.7 --device /dev/dri --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": ["/usr/bin/mthreads-gmi:/usr/bin/mthreads-gmi:ro"],
       "runs_on_default": "mthreads-s5000-0",
@@ -131,7 +149,24 @@
     "enabled": true
   },
   {
-    "backend": "spacemit",
+    "backend": "nvidia-a100",
+    "vendor": "nvidia",
+    "runner_label": "nvidia-a100-0",
+    "gpu_check": "tools/gpu_check_nvidia.sh",
+    "enabled": false,
+    "container": {
+      "image": "nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3",
+      "options": "--gpus all --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
+      "volumes": [],
+      "runs_on_default": "nvidia-a100-0",
+      "runs_on_pool": [
+        {"label": "nvidia-a100-0", "runners": 8},
+        {"label": "nvidia-a100-2", "runners": 3}
+      ]
+    }
+  },
+  {
+    "backend": "spacemit-xxx",
     "vendor": "spacemit",
     "runner_label": "spacemit",
     "command_aliases": ["spacemit"],
@@ -140,7 +175,7 @@
     "enabled": true
   },
   {
-    "backend": "sunrise",
+    "backend": "sunrise-tangrt120",
     "vendor": "sunrise",
     "runner_label": "sunrise",
     "command_aliases": ["sunrise"],
@@ -149,7 +184,7 @@
     "enabled": true
   },
   {
-    "backend": "thead",
+    "backend": "thead-ppu210",
     "vendor": "thead",
     "runner_label": "flagcicd-810e",
     "command_aliases": ["thead"],
@@ -159,7 +194,7 @@
     "containerized": true,
     "container": {
       "enabled": true,
-      "image": "pkg.flytiger-eco.com/docker_release/pytorch:v2.1.1-2.10.0-ubuntu24.04-cuda13.0-py312",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-thead-ppu2.1.0:2.3.0",
       "options": "--device=/dev/alixpu --device=/dev/alixpu_ctl --device=/dev/alixpu_ppu0 --device=/dev/alixpu_ppu1 --device=/dev/alixpu_ppu2 --device=/dev/alixpu_ppu3 --device=/dev/alixpu_ppu4 --device=/dev/alixpu_ppu5 --device=/dev/alixpu_ppu6 --device=/dev/alixpu_ppu7 --device=/dev/alixpu_ppu8 --device=/dev/alixpu_ppu9 --device=/dev/alixpu_ppu10 --device=/dev/alixpu_ppu11 --device=/dev/alixpu_ppu12 --device=/dev/alixpu_ppu13 --device=/dev/alixpu_ppu14 --device=/dev/alixpu_ppu15 --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "flagcicd-810e",
@@ -167,7 +202,7 @@
     }
   },
   {
-    "backend": "tsingmicro",
+    "backend": "tsingmicro-tsm260610",
     "vendor": "tsingmicro",
     "runner_label": "tsingmicro",
     "command_aliases": ["tsingmicro"],
