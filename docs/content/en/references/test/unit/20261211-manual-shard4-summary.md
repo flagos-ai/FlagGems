@@ -34,6 +34,7 @@
 | tests/core/test_dynamic_override.py                      | TestRegistrarLiveOverrideResolution.test_unknown_unused_operator_fails_and_is_removed         |      1 |      0 |       0 |        1 |
 | tests/core/test_dynamic_override.py                      | TestRegistrarLiveOverrideResolution.test_existing_registration_uses_candidate                 |      1 |      0 |       0 |        1 |
 | tests/core/test_dynamic_override.py                      | TestRegistrarLiveOverrideResolution.test_ascend_registration_allows_privateuse1_override      |      1 |      0 |       0 |        1 |
+| tests/core/test_dynamic_override.py                      | TestRegistrarLiveOverrideResolution.test_exclude_matches_dispatch_name_after_backend_rename   |      1 |      0 |       0 |        1 |
 | tests/core/test_dynamic_override.py                      | TestRegistrarLiveOverrideResolution.test_unused_candidate_makes_pytest_fail                   |      1 |      0 |       0 |        1 |
 | tests/core/test_dynamic_override.py                      | TestRegistrarLiveOverrideResolution.test_direct_call_and_restore_work                         |      1 |      0 |       0 |        1 |
 | tests/core/test_dynamic_override.py                      | TestUnimplementedOperatorOverride.test_repeated_override_restores_original_state              |      1 |      0 |       0 |        1 |
@@ -192,6 +193,7 @@
 | tests/test_conv_depthwise3d.py                           | test_conv_depthwise3d                                                                         |      1 |      0 |       0 |        1 |
 | tests/test_convert_weight_to_int4pack.py                 | test_convert_weight_to_int4pack                                                               |      1 |      0 |       0 |        1 |
 | tests/test_copy.py                                       | test_copy_inplace_same_dtype                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_copy.py                                       | test_copy_singleton_nonunit_stride                                                            |      1 |      0 |       0 |        1 |
 | tests/test_copy.py                                       | test_copy_inplace_broadcast                                                                   |      1 |      0 |       0 |        1 |
 | tests/test_copy.py                                       | test_copy_inplace_dtype_fallback                                                              |      1 |      0 |       0 |        1 |
 | tests/test_copy.py                                       | test_copy_inplace_float8_e8m0fnu                                                              |      1 |      0 |       0 |        1 |
@@ -404,205 +406,260 @@
 | tests/test_hardtanh_.py                                  | test_hardtanh__special_values                                                                 |      1 |      0 |       0 |        1 |
 | tests/test_histc.py                                      | test_accuracy_histc                                                                           |      1 |      0 |       0 |        1 |
 | tests/test_histc.py                                      | test_accuracy_histc_with_range                                                                |      1 |      0 |       0 |        1 |
-| tests/test_hypot.py                                      | test_hypot                                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_hypot.py                                      | test_hypot_out                                                                                |      1 |      0 |       0 |        1 |
-| tests/test_igammac_.py                                   | test_special_gammaincc                                                                        |      1 |      0 |       0 |        1 |
-| tests/test_igammac_.py                                   | test_igammac_                                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_scalar                                                                        |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_scalar_                                                                       |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_tensor_value                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_duplicate_index                                                               |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_large_row_fill                                                                |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_grid_stride                                                                   |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_noncontiguous                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_index_fill.py                                 | test_index_fill_backward                                                                      |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test_indices_copy                                                                             |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test_indices_copy_empty                                                                       |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test_indices_copy_out                                                                         |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test__indices_copy                                                                            |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test__indices_copy_empty                                                                      |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test__indices_copy_out                                                                        |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test__indices_copy_out_noncontiguous_out                                                      |      1 |      0 |       0 |        1 |
-| tests/test_indices_copy.py                               | test__indices_copy_noncoo_layout_raises_not_implemented                                       |      1 |      0 |       0 |        1 |
-| tests/test_ior_scalar.py                                 | test_ior_scalar                                                                               |      1 |      0 |       0 |        1 |
-| tests/test_isfinite.py                                   | test_isfinite                                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_ixor.py                                       | test_ixor                                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_ixor.py                                       | test_ixor_scalar                                                                              |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_native_layer_norm                                                                        |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm                                                                               |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_fp32_affine                                                                   |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_native_layer_norm_statistics                                                             |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_statistics_dtype_matches_aten                                                 |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_backward                                                                      |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_backward_large_m                                                              |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_backward_output_mask                                                          |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_backward_from_forward                                                         |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_native_layer_norm_fp32_statistics                                                        |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_nvidia_paths                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_fp32_affine_noncontiguous                                                     |      1 |      0 |       0 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_empty_rows                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_lerp.py                                       | test_lerp                                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_lerp.py                                       | test_lerp_                                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_lerp.py                                       | test_lerp_scalar                                                                              |      1 |      0 |       0 |        1 |
-| tests/test_lerp.py                                       | test_lerp_scalar_                                                                             |      1 |      0 |       0 |        1 |
-| tests/test_lerp.py                                       | test_lerp_tensor_backward                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_lerp.py                                       | test_lerp_scalar_backward                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_generic_and_cached_binding_agree                                                         |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_current_tensors_and_unspecialized_values_are_not_frozen                                  |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_defaults_and_explicit_keyword_values_share_correct_plan                                  |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_unspecialized_integer_width_matches_generic                                              |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_alignment_and_dtype_changes_do_not_reuse_wrong_entry                                     |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_cached_binding_preserves_backend_tensor_specialization                                   |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_custom_constexpr_uses_generic_fallback                                                   |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_hooks_receive_current_arguments                                                          |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_replaced_kernel_cache_entry_refreshes_launch_constants                                   |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_launch_plan_does_not_retain_input_tensors                                                |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_offline_benchmark_clear_also_releases_launch_plans                                       |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_cached_binding_requires_explicit_opt_in                                                  |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_unsupported_triton_uses_generic_binding                                                  |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_disabled_binding_does_not_enter_fast_path                                                |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_cold_launch_uses_generic_path                                                            |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_cached_binding_preserves_custom_specialization_key                                       |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_binding_plans_are_scoped_to_device                                                       |      1 |      0 |       0 |        1 |
-| tests/test_libentry_cached_binding.py                    | test_mode_change_clears_cached_binding_plans                                                  |      1 |      0 |       0 |        1 |
-| tests/test_linalg_eig.py                                 | test_linalg_eig                                                                               |      1 |      0 |       0 |        1 |
-| tests/test_linalg_eig.py                                 | test_linalg_eig_batched                                                                       |      1 |      0 |       0 |        1 |
-| tests/test_linalg_ldl_factor_ex.py                       | test_linalg_ldl_factor_ex                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_random                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_random_batch                                                           |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_large_norm                                                             |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_tiny_norm                                                              |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_multitile_a6                                                           |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_nan                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_batch_consistency                                                      |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_diagonal                                                               |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_zero                                                                   |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_one_by_one                                                             |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_empty                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_non_contiguous                                                         |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_errors                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_out                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_linalg_matrix_exp.py                          | test_linalg_matrix_exp_out_errors                                                             |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar                                                                             |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_public_api                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_noncontiguous                                                               |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_empty                                                                       |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_rank_deficient                                                              |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_invalid_input                                                               |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_out                                                                         |      1 |      0 |       0 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_out_noncontiguous_buffers                                                   |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_ind2                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_ind1                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_non_spd                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_zero_diagonal_pivot                                                     |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_blocked_path                                                            |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_ind3                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_ind1_higher_dim                                                         |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_singular                                                                |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_out                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_non_positive_ind                                                        |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_invalid_input                                                           |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_non_contiguous                                                          |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_non_spd_blocked_path                                                    |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_blocked_path_singular                                                   |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_input_not_mutated                                                       |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_out_overwrites_and_non_contiguous                                       |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_permutation_4x4                                                         |      1 |      0 |       0 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_degenerate_leading_block                                                |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10                                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_                                                                                   |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_out                                                                                |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_special_values                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_empty                                                                              |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_noncontiguous                                                                      |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_int_promotes_to_float                                                              |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_backward                                                                           |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_backward_expanded_grad                                                             |      1 |      0 |       0 |        1 |
-| tests/test_log10.py                                      | test_log10_backward_special_values                                                            |      1 |      0 |       0 |        1 |
-| tests/test_log_sigmoid_forward.py                        | test_log_sigmoid_forward                                                                      |      1 |      0 |       0 |        1 |
-| tests/test_log_sigmoid_forward.py                        | test_log_sigmoid_forward_known_values                                                         |      1 |      0 |       0 |        1 |
-| tests/test_logical_or.py                                 | test_logical_or                                                                               |      1 |      0 |       0 |        1 |
-| tests/test_logical_or.py                                 | test_logical_or_                                                                              |      1 |      0 |       0 |        1 |
-| tests/test_lstm.py                                       | test_lstm                                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_mT.py                                         | test_mT                                                                                       |      1 |      0 |       0 |        1 |
-| tests/test_mT.py                                         | test_mT_noncontiguous                                                                         |      1 |      0 |       0 |        1 |
-| tests/test_mT.py                                         | test_mT_shares_storage                                                                        |      1 |      0 |       0 |        1 |
-| tests/test_mT.py                                         | test_mT_autograd                                                                              |      1 |      0 |       0 |        1 |
-| tests/test_mT.py                                         | test_mT_rank1_raises                                                                          |      1 |      0 |       0 |        1 |
-| tests/test_masked_scatter_backward.py                    | test_accuracy_masked_scatter_backward                                                         |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H                                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_strided_input                                                                   |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_conjugate_state                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_write_through                                                                   |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_0d_scalar                                                                       |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_backward                                                                        |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_registered_dispatch_preserves_lazy_conj_and_backward                            |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_special_values                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_matrix_H.py                                   | test_matrix_H_rejects_non_matrix                                                              |      1 |      0 |       0 |        1 |
-| tests/test_max_pool3d.py                                 | test_max_pool3d                                                                               |      1 |      0 |       0 |        1 |
-| tests/test_max_pool3d.py                                 | test_max_pool3d_autograd                                                                      |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim                                                                               |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_keepdim_shapes                                                                |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_ties                                                                          |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_strided_nonlast_reduction                                                     |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_even_count_picks_lower_middle                                                 |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_propagates_nan                                                                |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_scalar_input                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_empty_reduction_dim_raises                                                    |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_empty_but_nonzero_reduction                                                   |      1 |      0 |       0 |        1 |
-| tests/test_median_dim.py                                 | test_median_dim_named_dim_preserves_names                                                     |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum                                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward                                                                         |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_single_side                                                             |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_ties                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_nan                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_signed_zero                                                             |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_broadcast                                                               |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_non_contiguous                                                          |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_direct_entry                                                            |      1 |      0 |       0 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_zero_numel                                                              |      1 |      0 |       0 |        1 |
-| tests/test_msort.py                                      | test_msort_preserves_nan_payloads                                                             |      1 |      0 |       0 |        1 |
-| tests/test_msort.py                                      | test_msort_out_alias_across_sort_paths                                                        |      1 |      0 |       0 |        1 |
-| tests/test_msort.py                                      | test_msort                                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_msort.py                                      | test_msort_noncontiguous_empty_scalar_and_special_values                                      |      1 |      0 |       0 |        1 |
-| tests/test_msort.py                                      | test_msort_rejects_complex                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_msort.py                                      | test_msort_out                                                                                |      1 |      0 |       0 |        1 |
-| tests/test_msort.py                                      | test_msort_out_resize_noncontiguous_alias_and_dtype_error                                     |      1 |      0 |       0 |        1 |
-| tests/test_multiply_.py                                  | test_multiply_                                                                                |      1 |      0 |       0 |        1 |
-| tests/test_multiply_.py                                  | test_multiply_tensor_scalar_                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_nanmedian_backward.py                         | test_backward                                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_nanmedian_backward.py                         | test_dispatch_and_compute                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_nanmedian_backward.py                         | test_saved_hooks_and_fresh_data                                                               |      1 |      0 |       0 |        1 |
-| tests/test_nanmedian_backward.py                         | test_nondefault_stream                                                                        |      1 |      0 |       0 |        1 |
-| tests/test_nanmedian_backward.py                         | test_overload_tie_gradient                                                                    |      1 |      0 |       0 |        1 |
-| tests/test_nanmedian_backward.py                         | test_global_nanmedian_special_values                                                          |      1 |      0 |       0 |        1 |
-| tests/test_native_batch_norm_legit_functional.py         | test_native_batch_norm_legit_functional                                                       |      1 |      0 |       0 |        1 |
-| tests/test_neg.py                                        | test_neg                                                                                      |      1 |      0 |       0 |        1 |
-| tests/test_neg.py                                        | test_neg_                                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_3d                                                             |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_2d                                                             |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_sum_s                                                          |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_cache_invalidation                                             |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_ragged_idx                                                     |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_backward_3d                                                    |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_backward_zero_length                                           |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_backward_ragged_idx                                            |      1 |      0 |       0 |        1 |
-| tests/test_nested_from_padded_tensor.py                  | test_nested_from_padded_tensor_backward_needs_input_grad                                      |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_accuracy_nested_tensor_strides                                                           |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_stored_noncontiguous                                               |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_stored_transposed                                                  |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_empty_nested                                                       |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_scalar_nesting                                                     |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_cpu_nested                                                         |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_non_nested_error                                                   |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_dispatch_stability                                                 |      1 |      0 |       0 |        1 |
-| tests/test_nested_tensor_strides.py                      | test_nested_tensor_strides_registered_on_autograd_key                                         |      1 |      0 |       0 |        1 |
-| tests/test_new_ones.py                                   | test_new_ones                                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_new_ones.py                                   | test_new_ones_different_size                                                                  |      1 |      0 |       0 |        1 |
-| tests/test_nll_loss_backward.py                          | test_backward                                                                                 |      1 |      0 |       0 |        1 |
-| tests/test_nll_loss_backward.py                          | test_dispatch_and_compute                                                                     |      1 |      0 |       0 |        1 |
-| tests/test_nll_loss_backward.py                          | test_saved_hooks_and_fresh_data                                                               |      1 |      0 |       0 |        1 |
-| tests/test_nll_loss_backward.py                          | test_nondefault_stream                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac                                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_out                                                                              |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_boundary_x_zero                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_boundary_a_one                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_boundary_large_x                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_extreme_asym                                                                     |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_extreme_asym_large                                                               |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_inf_nan                                                                          |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_extreme_ratios                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_large_a_small_x                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_series_cf_boundary                                                               |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_asym_threshold                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_large_a_moderate_x                                                               |      1 |      0 |       0 |        1 |
+| tests/test_igammac.py                                    | test_igammac_log_uniform                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_index_copy_.py                                | test_index_copy                                                                               |      1 |      0 |       0 |        1 |
+| tests/test_index_copy_.py                                | test_index_copy_                                                                              |      1 |      0 |       0 |        1 |
+| tests/test_index_copy_.py                                | test_index_copy_int32_dim0_views                                                              |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices                                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices_hybrid                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices_empty                                                                            |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices_alias_and_mutation                                                               |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices_uncoalesced_rejected                                                             |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices_unsupported_layout_raises                                                        |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices_dense_rejected                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test__indices                                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test__indices_uncoalesced_keeps_coordinates                                                   |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test__indices_empty                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test__indices_hybrid                                                                          |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test__indices_alias_and_mutation                                                              |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test__indices_unsupported_layout_raises                                                       |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test__indices_dense_rejected                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_indices.py                                    | test_indices_backward_non_differentiable                                                      |      1 |      0 |       0 |        1 |
+| tests/test_inverse.py                                    | test_inverse                                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_inverse.py                                    | test_inverse_batch                                                                            |      1 |      0 |       0 |        1 |
+| tests/test_inverse.py                                    | test_inverse_requires_pivoting                                                                |      1 |      0 |       0 |        1 |
+| tests/test_inverse.py                                    | test_inverse_identity_product                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_inverse.py                                    | test_inverse_noncontiguous                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_inverse.py                                    | test_inverse_empty                                                                            |      1 |      0 |       0 |        1 |
+| tests/test_inverse.py                                    | test_inverse_unsupported_dtype                                                                |      1 |      0 |       0 |        1 |
+| tests/test_isclose.py                                    | test_isclose                                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_istft.py                                      | test_istft_roundtrip                                                                          |      1 |      0 |       0 |        1 |
+| tests/test_istft.py                                      | test_istft_1d_signal                                                                          |      1 |      0 |       0 |        1 |
+| tests/test_istft.py                                      | test_istft_variants                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_istft.py                                      | test_istft_center_false                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_istft.py                                      | test_istft_errors                                                                             |      1 |      0 |       0 |        1 |
+| tests/test_l1_loss.py                                    | test_l1_loss                                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_l1_loss.py                                    | test_l1_loss_int_reduction                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_l1_loss.py                                    | test_l1_loss_broadcast                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_l1_loss.py                                    | test_l1_loss_empty                                                                            |      1 |      0 |       0 |        1 |
+| tests/test_l1_loss.py                                    | test_l1_loss_functional                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_l1_loss.py                                    | test_l1_loss_invalid_reduction                                                                |      1 |      0 |       0 |        1 |
+| tests/test_leaky_relu.py                                 | test_leaky_relu                                                                               |      1 |      0 |       0 |        1 |
+| tests/test_leaky_relu.py                                 | test_leaky_relu_                                                                              |      1 |      0 |       0 |        1 |
+| tests/test_leaky_relu.py                                 | test_leaky_relu_out                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_leaky_relu.py                                 | test_leaky_relu_backward                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_uses_platform_appropriate_lock                                                  |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_flagtune_environment_controls_operator_selection                                         |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_tuning_mode_environment_matrix                                                           |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_tuning_mode_defers_missing_package_handling_to_policy                                    |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_flagtune_public_operator_selection                                                       |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_flagtune_registered_include_group                                                        |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_legacy_fallback_honors_operator_include                                                  |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_expanded_request_does_not_probe_platform_package                                         |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_adapted_operator_rejects_invalid_cost_model_setting                                      |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_disabled_flagtune_does_not_probe_platform_package                                        |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_adapted_tuning_mode_prefers_cost_model_when_both_enabled                                 |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_tuning_mode_rejects_non_binary_environment_values                                        |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_adapted_libtuner_switches_default_expanded_and_cost_model                                |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libtuner_apply_defers_model_availability_to_policy                                       |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_official_triton_libtuner_uses_unadapted_routes                                           |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_decorator_cascade                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_pass_kernel_arg_via_kw                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_kernel_arg_apply_default                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_threadsafety                                                                             |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_descriptor_cache_key_uses_resolved_type                                                  |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_descriptor_cache_key_without_descriptor_module                                           |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_model_bundle_missing_error_supports_older_flagtree                                       |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_key_without_vendor_hook                                                         |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_key_with_hygon_backend                                                          |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_key_normalizes_descriptor_arguments                                             |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_run_normalizes_keyword_descriptors                                              |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_key_orders_specialization_then_dns_then_constexpr                               |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_key_buckets_integers_by_triton_width                                            |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_launch_options_key_selects_compile_options                                      |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libentry_run_separates_compile_options                                                   |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_hash_generation                                                                          |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_hash_changes_when_dependency_modified                                                    |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_flagtree_policy_is_bypassed_when_expanded_flagtune_is_enabled                            |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_official_triton_treats_model_annotation_as_unadapted                                     |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_operator_fuse_invalidates_existing_dispatch_caches                                       |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_legacy_fallback_prunes_and_restores_tuner_state                                          |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_flagtree_policy_is_bypassed_when_cost_model_is_disabled                                  |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_strict_prune_rejects_illegal_launches                                                    |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_strict_prune_cost_model_policy                                                           |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_cost_model_retries_pruned_expanded_space                                                 |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_benchmark_success_count_tracks_finite_uncached_benchmarks                                |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_benchmark_key_preserves_raw_shape_and_scopes_timing_protocol                             |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_ordinary_libtuner_keeps_legacy_benchmark_arguments                                       |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_cost_model_protocol_stays_explicit                                                       |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_replay_fallback_reuses_event_config_cache_namespace                                      |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_config_cache_namespace_separates_replay_protocols                                        |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_adapted_config_cache_namespace_separates_tuning_modes                                    |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_benchmark_config_reuses_kernel_context_and_bypasses_caches                               |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_run_holds_tensor_arguments_weakly                                                        |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_benchmark_config_rejects_released_tensor_context                                         |      1 |      0 |       0 |        1 |
+| tests/test_libentry.py                                   | test_libcache_vllm_signal_scenario                                                            |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_random                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_random_batch                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_positive_definite                                                             |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_negative_determinant                                                          |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_diagonal                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_singular                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_empty                                                                         |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_non_contiguous                                                                |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_errors                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_out                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_linalg_det.py                                 | test_linalg_det_out_errors                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_linalg_inv_ex_backward.py                     | test_linalg_inv_ex_backward                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_linalg_inv_ex_backward.py                     | test_linalg_inv_ex_backward_single_element                                                    |      1 |      0 |       0 |        1 |
+| tests/test_linalg_inv_ex_backward.py                     | test_linalg_inv_ex_backward_noncontiguous                                                     |      1 |      0 |       0 |        1 |
+| tests/test_linalg_inv_ex_backward.py                     | test_linalg_inv_ex_backward_uses_autograd_function                                            |      1 |      0 |       0 |        1 |
+| tests/test_linalg_inv_ex_backward.py                     | test_linalg_inv_ex_backward_requires_grad_mode                                                |      1 |      0 |       0 |        1 |
+| tests/test_linalg_inv_ex_backward.py                     | test_linalg_inv_ex_backward_empty                                                             |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward_random_input                                                |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward                                                             |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward_rectangular_batched                                         |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward_pivot_modes                                                 |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward_matches_rule                                                |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward_noncontiguous                                               |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward_forward_unchanged                                           |      1 |      0 |       0 |        1 |
+| tests/test_linalg_lu_factor_ex_backward.py               | test_linalg_lu_factor_ex_backward_check_errors                                                |      1 |      0 |       0 |        1 |
+| tests/test_linalg_matrix_sqrth.py                        | test_linalg_matrix_sqrth                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_linalg_matrix_sqrth.py                        | test_linalg_matrix_sqrth_noncontiguous_and_lower_triangle                                     |      1 |      0 |       0 |        1 |
+| tests/test_linalg_matrix_sqrth.py                        | test_linalg_matrix_sqrth_invalid_input                                                        |      1 |      0 |       0 |        1 |
+| tests/test_linalg_matrix_sqrth.py                        | test_linalg_matrix_sqrth_out                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_linalg_matrix_sqrth.py                        | test_linalg_matrix_sqrth_out_resize                                                           |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test_linalg_solve_ex                                                                          |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test_linalg_solve_ex_batched                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex                                                                         |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_batched                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_left_false                                                              |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_vector_rhs                                                              |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_broadcast_batches                                                       |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_row_pivoting                                                            |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_singular                                                                |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_complex                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_non_contiguous                                                          |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_dtype_mismatch                                                          |      1 |      0 |       0 |        1 |
+| tests/test_linalg_solve_ex.py                            | test__linalg_solve_ex_aux_outputs_usable                                                      |      1 |      0 |       0 |        1 |
+| tests/test_linear.py                                     | test_linear_2d_with_bias                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_linear.py                                     | test_linear_2d_without_bias                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_linear.py                                     | test_linear_3d_with_bias                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_linear.py                                     | test_linear_1d_with_bias                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_linear.py                                     | test_linear_bias_cancellation                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_log_normal.py                                 | test_log_normal                                                                               |      1 |      0 |       0 |        1 |
+| tests/test_log_normal.py                                 | test_log_normal_params                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_log_normal.py                                 | test_log_normal_moments                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_log_normal.py                                 | test_log_normal_moments_large_std                                                             |      1 |      0 |       0 |        1 |
+| tests/test_log_normal.py                                 | test_log_normal_large_shapes                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp                                                                             |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_out                                                                         |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward_autograd_chain                                                     |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward_non_contiguous                                                     |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward_negative_and_middle_dim                                            |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward_wide_range                                                         |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward_zero_length                                                        |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward_scalar_input                                                       |      1 |      0 |       0 |        1 |
+| tests/test_logcumsumexp.py                               | test_logcumsumexp_backward_use_gems_entry                                                     |      1 |      0 |       0 |        1 |
+| tests/test_logit_backward.py                             | test_logit_backward                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_logit_backward.py                             | test_logit_backward_eps                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve                                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve_batch                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve_broadcast                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve_out                                                                             |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve_non_contiguous                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve_out_non_contiguous                                                              |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve_dtype_mismatch                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_lu_solve.py                                   | test_lu_solve_pivots_dtype                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_margin_ranking_loss.py                        | test_margin_ranking_loss                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_margin_ranking_loss.py                        | test_margin_ranking_loss_backward                                                             |      1 |      0 |       0 |        1 |
+| tests/test_masked_softmax_backward.py                    | test_masked_softmax_backward                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max                                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_propagates_nan                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_uncontiguous                                                                         |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_dim                                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_dim_big_shape                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_backward_full_reduction                                                              |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_backward_full_reduction_ties                                                         |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_backward_dim                                                                         |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_backward_dim_ties                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_backward_dim_nan                                                                     |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_backward_full_reduction_nan                                                          |      1 |      0 |       0 |        1 |
+| tests/test_max.py                                        | test_max_backward_autograd_dispatch                                                           |      1 |      0 |       0 |        1 |
+| tests/test_max_unpool3d.py                               | test_max_unpool3d                                                                             |      1 |      0 |       0 |        1 |
+| tests/test_max_unpool3d.py                               | test_max_unpool3d_backward                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_mixed_dtypes_linear.py                        | test_mixed_dtypes_linear                                                                      |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis                                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_int_dtype                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_intlist_overload                                                                |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_identity                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_result_aliases_input                                                            |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_non_contiguous_input                                                            |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_empty_tensor                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_autograd                                                                        |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_out_of_range                                                                    |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_destination_out_of_range                                                        |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_length_mismatch                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_repeated_axis                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_moveaxis.py                                   | test_moveaxis_0d_out_of_range                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_formula_matches_aten_cpu                                 |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_strided_grad_output                                      |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_odd_class_count                                          |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_hinge_uses_input_dtype                                   |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward                                                          |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_target_patterns                                          |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_noncontiguous                                            |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_class_count                                              |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_extra_reduction_values                                   |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_special_values                                           |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_empty_batch                                              |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_scalar_grad_output                                       |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_half_dtypes                                              |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_invalid_target_dtype                                     |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_invalid_is_target_dtype                                  |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_invalid_target_shape                                     |      1 |      0 |       0 |        1 |
+| tests/test_multilabel_margin_loss_backward.py            | test_multilabel_margin_loss_backward_invalid_reduction                                        |      1 |      0 |       0 |        1 |
+| tests/test_nan_to_num.py                                 | test_nan_to_num                                                                               |      1 |      0 |       0 |        1 |
+| tests/test_narrow_copy.py                                | test_narrow_copy                                                                              |      1 |      0 |       0 |        1 |
+| tests/test_narrow_copy.py                                | test_narrow_copy_negative_start                                                               |      1 |      0 |       0 |        1 |
+| tests/test_narrow_copy.py                                | test_narrow_copy_full_slice                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_narrow_copy.py                                | test_narrow_copy_1d                                                                           |      1 |      0 |       0 |        1 |
+| tests/test_native_multi_head_attention.py                | test_native_multi_head_attention                                                              |      1 |      0 |       0 |        1 |
+| tests/test_native_multi_head_attention.py                | test_native_multi_head_attention_self_attention                                               |      1 |      0 |       0 |        1 |
+| tests/test_native_multi_head_attention.py                | test_native_multi_head_attention_no_weights                                                   |      1 |      0 |       0 |        1 |
+| tests/test_native_multi_head_attention.py                | test_native_multi_head_attention_no_average                                                   |      1 |      0 |       0 |        1 |
+| tests/test_native_multi_head_attention.py                | test_native_multi_head_attention_src_mask                                                     |      1 |      0 |       0 |        1 |
+| tests/test_native_multi_head_attention.py                | test_native_multi_head_attention_key_padding_mask                                             |      1 |      0 |       0 |        1 |
+| tests/test_native_multi_head_attention.py                | test_native_multi_head_attention_generic_mask                                                 |      1 |      0 |       0 |        1 |
+| tests/test_negative_.py                                  | test_negative_                                                                                |      1 |      0 |       0 |        1 |
+| tests/test_nested_tensor_from_mask_left_aligned.py       | test_nested_tensor_from_mask_left_aligned                                                     |      1 |      0 |       0 |        1 |
+| tests/test_nested_tensor_from_mask_left_aligned.py       | test_nested_tensor_from_mask_left_aligned_edge                                                |      1 |      0 |       0 |        1 |
+| tests/test_nested_view_from_buffer_copy.py               | test_nested_view_from_buffer_copy                                                             |      1 |      0 |       0 |        1 |
+| tests/test_nested_view_from_buffer_copy.py               | test_nested_view_from_buffer_copy_oversized_tail                                              |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_                                                                               |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_zero_boundary                                                                  |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_nan                                                                            |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_inf                                                                            |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_finfo_extremes                                                                 |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_scalar_y                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_scalar_x                                                                       |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_scalar_nan_y                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_scalar_inf_y                                                                   |      1 |      0 |       0 |        1 |
+| tests/test_nextafter_.py                                 | test_nextafter_rejects_expanding_self_                                                        |      1 |      0 |       0 |        1 |
 | tests/flagtune/test_pretune.py                           | test_report_conversion_requires_platform_identity                                             |      0 |      0 |       1 |        1 |
 | tests/flagtune/test_pretune.py                           | test_environment_snapshot_records_model_resolution_controls                                   |      0 |      0 |       1 |        1 |
 | tests/flagtune/test_pretune.py                           | test_operator_yaml_compiles_shape_dispatch_and_benchmark_contract                             |      0 |      0 |       1 |        1 |
@@ -674,412 +731,352 @@
 | tests/test_fused_adamw_.py                               | test_fused_adamw_alignment_classes                                                            |      0 |      0 |       1 |        1 |
 | tests/test_fused_sgd_.py                                 | test_fused_sgd__rejects_mixed_device_list                                                     |      0 |      0 |       1 |        1 |
 | tests/test_fused_sgd_.py                                 | test_fused_sgd__launches_on_param_device                                                      |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_native_layer_norm_mthreads_outlier_mean                                                  |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_backward_mthreads_vendor_dispatch                                             |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_contract                                                                       |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_strides                                                                        |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_special_values                                                                 |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_real_shape                                                                     |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_errors                                                                         |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_exact_segments                                                                 |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_core_shapes                                                                    |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layernorm_large_normalized_extents                                                       |      0 |      0 |       1 |        1 |
-| tests/test_layer_norm.py                                 | test_layer_norm_saved_statistics_backward                                                     |      0 |      0 |       1 |        1 |
-| tests/test_linalg_polar.py                               | test_linalg_polar_dispatcher                                                                  |      0 |      0 |       1 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_small_boundaries                                                        |      0 |      0 |       1 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_integer_dtype_raises                                                    |      0 |      0 |       1 |        1 |
-| tests/test_linalg_tensorinv.py                           | test_linalg_tensorinv_complex_dtype_raises                                                    |      0 |      0 |       1 |        1 |
-| tests/test_masked_scatter_backward.py                    | test_accuracy_masked_scatter_backward_persistent                                              |      0 |      0 |       1 |        1 |
-| tests/test_minimum.py                                    | test_minimum_backward_device_guard                                                            |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8                                                                              |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_prequantized                                                        |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_large_k_scales                                                      |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_skinny_epilogue                                                     |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_dense_reuse                                                         |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_graph_updates                                                                |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_empty                                                                        |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_output_dtype                                                                 |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_independent_and_invalid_out                                                  |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_broadcast                                                           |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_invalid_inputs_and_scales                                                    |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_scalar_shapes                                                                |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_scaled_mm_interface                                                 |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_default_dtype                                                       |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_invalid_epilogue                                                    |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_mthreads_strided_epilogue                                                    |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_hopper_external_scales                                                       |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_hopper_torch_interface                                                       |      0 |      0 |       1 |        1 |
-| tests/test_mm_w8a8_fp8.py                                | test_mm_w8a8_fp8_hopper_torch_rowwise                                                         |      0 |      0 |       1 |        1 |
+| tests/test_hardtanh_.py                                  | test_hardtanh__unsupported_dtype                                                              |      0 |      0 |       1 |        1 |
+| tests/test_hygon_remainder_signed_divisors.py            | test_hygon_remainder_signed_divisors                                                          |      0 |      0 |       1 |        1 |
+| tests/test_igammac.py                                    | test_igammac_composed_baseline_matches_torch                                                  |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_flagtree_policy_uses_cost_model_by_default_for_adapted_operator                          |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_enabled_flagtree_policy_propagates_contract_failures                                     |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_cost_model_failures_fuse_only_auto                                                       |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_auto_source_failure_warns_once_retries_and_recovers                                      |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_cost_model_singleton_does_not_load_or_swallow_legacy_failure                             |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_flagtree_proposer_cache_tracks_resolved_model_version                                    |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_strict_prune_auto_missing_model_retries_legacy_space                                     |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_hopper_mm_config_compiles_without_runtime_registration                                   |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_mul_config_compiles_and_binds_runtime_kernels                                            |      0 |      0 |       1 |        1 |
+| tests/test_libentry.py                                   | test_libcache_concurrent_write_on_signal                                                      |      0 |      0 |       1 |        1 |
+| tests/test_linear.py                                     | test_linear_nonvector_bias                                                                    |      0 |      0 |       1 |        1 |
+| tests/test_linear.py                                     | test_linear_nonvector_bias_graph                                                              |      0 |      0 |       1 |        1 |
+| tests/test_linear.py                                     | test_linear_nonvector_bias_cancellation                                                       |      0 |      0 |       1 |        1 |
+| tests/test_max.py                                        | test_max_all_neg_inf                                                                          |      0 |      0 |       1 |        1 |
+| tests/test_max.py                                        | test_max_int                                                                                  |      0 |      0 |       1 |        1 |
+| tests/test_metax_index_put_large_stride.py               | test_index_put_large_paged_stride_and_graph                                                   |      0 |      0 |       1 |        1 |
+| tests/test_metax_index_put_large_stride.py               | test_index_put_transposed_and_accumulate                                                      |      0 |      0 |       1 |        1 |
+| tests/test_nan_to_num.py                                 | test_nan_to_num_hygon_special_values                                                          |      0 |      0 |       1 |        1 |
+| tests/test_nan_to_num.py                                 | test_nan_to_num_hygon_storage_offset                                                          |      0 |      0 |       1 |        1 |
+| tests/test_nan_to_num.py                                 | test_nan_to_num_hygon_fallback                                                                |      0 |      0 |       1 |        1 |
+| tests/test_nan_to_num.py                                 | test_nan_to_num_hygon_scalar_delegates                                                        |      0 |      0 |       1 |        1 |
+| tests/test_nan_to_num.py                                 | test_nan_to_num_hygon_metadata_delegates                                                      |      0 |      0 |       1 |        1 |
 | tests/test_batch_norm_with_update.py                     | test_batch_norm_with_update_backward                                                          |      0 |      1 |       0 |        1 |
-| TOTAL                                                    |                                                                                               |    603 |      1 |     107 |      711 |
-|                       filepath                       |                                  function                                   | passed | skipped | SUBTOTAL |
-| ---------------------------------------------------- | --------------------------------------------------------------------------- | -----: | ------: | -------: |
-| tests/test_nonzero_static.py                         | test_nonzero_static_dtypes                                                  |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_cases                                                   |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_non_contiguous                                          |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_argument_errors                                         |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_rejects_bool_arguments                                  |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_out                                                     |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_cuda_complex                                            |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_cuda_paths                                              |      1 |       0 |        1 |
-| tests/test_not_equal_.py                             | test_accuracy_not_equal_                                                    |      1 |       0 |        1 |
-| tests/test_not_equal_.py                             | test_accuracy_not_equal_scalar_                                             |      1 |       0 |        1 |
-| tests/test_or_tensor.py                              | test_or_tensor                                                              |      1 |       0 |        1 |
-| tests/test_pad_enum.py                               | test__pad_enum_constant                                                     |      1 |       0 |        1 |
-| tests/test_pad_enum.py                               | test__pad_enum_reflect                                                      |      1 |       0 |        1 |
-| tests/test_pad_enum.py                               | test__pad_enum_replicate                                                    |      1 |       0 |        1 |
-| tests/test_pad_enum.py                               | test__pad_enum_circular                                                     |      1 |       0 |        1 |
-| tests/test_pdist_backward.py                         | test_pdist_backward                                                         |      1 |       0 |        1 |
-| tests/test_pdist_backward.py                         | test_pdist_backward_p1                                                      |      1 |       0 |        1 |
-| tests/test_pdist_backward.py                         | test_pdist_backward_pinf                                                    |      1 |       0 |        1 |
-| tests/test_pdist_backward.py                         | test_pdist_backward_general                                                 |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_with_non_tensor_input                                  |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_mismatch_input_num1                                    |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_mismatch_input_num2                                    |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_mismatch_input_num3                                    |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_missing_output_dtype_promotion_rules                   |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_mismatch_output_num                                    |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_missing_input_info                                     |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_no_tensor_inputs1                                      |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_no_tensor_inputs2                                      |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_no_outputs1                                            |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_no_outputs2                                            |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_illegal_dtypes                                         |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_function_schema_multiple_outputs                                       |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_without_non_tensor_args                               |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_non_tensor_args                                  |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_multiple_outputs                                 |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_broadcasting                                     |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_broadcasting2                                    |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_predefined_out                                   |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_some_predefined_out1                             |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_some_predefined_out2                             |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_bool_input_and_output                            |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_manual_instantiation                                  |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_nd_buffer                                        |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_nd_buffer_out_permute                            |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_nd_buffer_broadcast                              |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_nd_buffer_expand                                 |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_different_stride_order                           |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_manual_instantiation_mixing_strided_buffer_and_tensor |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_manual_instantiation_does_not_support_broadcasting1   |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_manual_instantiation_does_not_support_broadcasting2   |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_manual_instantiation_does_not_allocate_output         |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_gsl                                                   |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_0d_task                                               |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_zero_sized_task_unary                                 |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_zero_sized_task_binary                                |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_multithread                                      |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_with_multiprocess                                     |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_elementwise_tensor_tensor                                      |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_elementwise_tensor_scalar                                      |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_elementwise_broadcast                                          |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_elementwise_mixed_real_complex                                 |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_cross_tensor_tensor                                            |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_cross_tensor_scalar                                            |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_cross_broadcast                                                |      1 |       0 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_complex_real_inputs_bypass                                             |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_forward                                       |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_no_grad_with_grad_inputs                      |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_optional_affine                               |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_large_normalized_shape                        |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_noncontiguous_fallback                        |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_rejects_mismatched_metadata                   |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_rejects_mismatched_device                     |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_validates_normalized_shape                    |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_backward                                      |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_backward_optional_affine                      |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_backward_large_normalized_shape               |      1 |       0 |        1 |
-| tests/test_post_layer_norm_residual.py               | test_post_layer_norm_residual_backward_residual_only                        |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put_                                                                   |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__negative_index                                                    |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__non_contiguous                                                    |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__non_contiguous_narrow_accumulate                                  |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__index_source_diff_shapes                                          |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__integer                                                           |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__accumulate_duplicates                                             |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__dtypes                                                            |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__narrow_int_accumulate_wraparound                                  |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__bool_accumulate_is_logical_or                                     |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__high_rank                                                         |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__empty_self_raises                                                 |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__empty_index_is_noop                                               |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__index_out_of_range                                                |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__index_boundary_valid                                              |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__device_mismatch_raises                                            |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__index_dtype_and_numel_raise                                       |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__expanded_self_raises                                              |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__aliased_index_or_source_raises                                    |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__interleaved_views_allowed                                         |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__disjoint_views_same_storage                                       |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__strided_source                                                    |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__strided_index                                                     |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__transposed_index_and_source                                       |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__view_of_larger_storage                                            |      1 |       0 |        1 |
-| tests/test_put_.py                                   | test_put__complex32_rejected                                                |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d                                                   |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_channels_last                                     |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_4d_output_is_channels_last                        |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_matches_native_cuda                               |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_3d_output_stays_contiguous                        |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_zero_batch                                        |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_extreme_values                                    |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_padding_sentinel                                  |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_default_stride                                    |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_runs_triton_kernel                                |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out                                               |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out_resizes                                       |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out_preserves_offset_and_strides                  |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out_channels_last_out                             |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out_aliasing_input                                |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out_mismatched_qparams                            |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out_rejects_per_channel_out                       |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_out_rejects_mismatched_out                        |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_invalid_params                                    |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_invalid_shapes                                    |      1 |       0 |        1 |
-| tests/test_quantized_max_pool2d.py                   | test_quantized_max_pool2d_rejects_per_channel_input                         |      1 |       0 |        1 |
-| tests/test_randn_like.py                             | test_randn_like                                                             |      1 |       0 |        1 |
-| tests/test_reflection_pad1d_backward.py              | test_reflection_pad1d_backward                                              |      1 |       0 |        1 |
-| tests/test_relu6_.py                                 | test_relu6_                                                                 |      1 |       0 |        1 |
-| tests/test_replication_pad2d.py                      | test_replication_pad2d                                                      |      1 |       0 |        1 |
-| tests/test_replication_pad2d.py                      | test_replication_pad2d_out                                                  |      1 |       0 |        1 |
-| tests/test_replication_pad2d.py                      | test_replication_pad2d_3d_input                                             |      1 |       0 |        1 |
-| tests/test_resize.py                                 | test_resize                                                                 |      1 |       0 |        1 |
-| tests/test_resize.py                                 | test_resize_                                                                |      1 |       0 |        1 |
-| tests/test_router_gemm.py                            | test_router_gemm_accuracy                                                   |      1 |       0 |        1 |
-| tests/test_router_gemm.py                            | test_router_gemm_output_dtype                                               |      1 |       0 |        1 |
-| tests/test_rrelu_with_noise_functional.py            | test_rrelu_with_noise_functional                                            |      1 |       0 |        1 |
-| tests/test_scalar_tensor.py                          | test_scalar_tensor                                                          |      1 |       0 |        1 |
-| tests/test_scaled_grouped_mm.py                      | test_scaled_grouped_mm                                                      |      1 |       0 |        1 |
-| tests/test_scaled_grouped_mm.py                      | test_scaled_grouped_mm_fp8_core                                             |      1 |       0 |        1 |
-| tests/test_scaled_grouped_mm.py                      | test_scaled_grouped_mm_fp8_encodings                                        |      1 |       0 |        1 |
-| tests/test_scaled_grouped_mm.py                      | test_scaled_grouped_mm_scale_before_output_cast                             |      1 |       0 |        1 |
-| tests/test_scaled_grouped_mm.py                      | test_scaled_grouped_mm_reduction_addressing                                 |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_lengths                                                 |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_offsets                                                 |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_backward_lengths                                        |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_lengths_out                                             |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_offsets_out                                             |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_backward_lengths_out                                    |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_backward_offsets_out                                    |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_backward_offsets                                        |      1 |       0 |        1 |
-| tests/test_segment_reduce.py                         | test_segment_reduce_indices_unsupported                                     |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_c_contiguous_stride_normal                                             |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_c_contiguous_stride_with_zero_size                                     |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_f_contiguous_stride_normal                                             |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_f_contiguous_stride_with_zero_size                                     |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_ordered_stride_normal                                                  |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_ordered_stride_with_zero_size                                          |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_stride_order                                                           |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_the_same_shape_empty                                               |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_the_same_shape1                                                    |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_the_same_shape2                                                    |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_the_same_stride_empty                                              |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_the_same_stride1                                                   |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_the_same_stride2                                                   |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_c_contiguous_empty                                                 |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_all_c_contiguous1                                                      |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_heuristics_for_tile_size                                               |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_heuristics_for_num_warps                                               |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_compute_stride_contiguous                                              |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_compute_stride_transposed_is_not_viewable                              |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_compute_stride_keeps_transposed_layout                                 |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_compute_stride_unit_dims_any_stride                                    |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_compute_stride_scalar_and_empty                                        |      1 |       0 |        1 |
-| tests/test_shape_utils.py                            | test_compute_stride_matches_torch_view                                      |      1 |       0 |        1 |
-| tests/test_sinc.py                                   | test_sinc                                                                   |      1 |       0 |        1 |
-| tests/test_sinc.py                                   | test_sinc_                                                                  |      1 |       0 |        1 |
-| tests/test_slow_conv2d_backward.py                   | test_slow_conv2d_backward                                                   |      1 |       0 |        1 |
-| tests/test_slow_conv2d_backward.py                   | test_slow_conv2d_backward_dispatches_to_gems                                |      1 |       0 |        1 |
-| tests/test_slow_conv2d_backward.py                   | test_slow_conv2d_backward_output_mask_combinations                          |      1 |       0 |        1 |
-| tests/test_slow_conv2d_backward.py                   | test_slow_conv2d_backward_float64_exact                                     |      1 |       0 |        1 |
-| tests/test_sobol_engine_ff_.py                       | test_sobol_engine_ff_                                                       |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_vjp                                                                    |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_softshrink_boundaries                                                  |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_backward_mixed_dtype_contract                                          |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_backward_integral_promotion                                            |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_backward_scalar_precision                                              |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_registered_forward_backward                                            |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_registered_backward_schema                                             |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_out_partial_overlap                                                    |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_pointwise_autograd                                                     |      1 |       0 |        1 |
-| tests/test_softshrink_backward.py                    | test_native_out                                                             |      1 |       0 |        1 |
-| tests/test_sparse_bsc_tensor_unsafe.py               | test_sparse_bsc_tensor_unsafe                                               |      1 |       0 |        1 |
-| tests/test_sparse_bsc_tensor_unsafe.py               | test_sparse_bsc_tensor_unsafe_dtype                                         |      1 |       0 |        1 |
-| tests/test_sparse_bsc_tensor_unsafe.py               | test_sparse_bsc_tensor_unsafe_skips_index_validation                        |      1 |       0 |        1 |
-| tests/test_sparse_csc_tensor.py                      | test_sparse_csc_tensor_explicit_size                                        |      1 |       0 |        1 |
-| tests/test_sparse_csc_tensor.py                      | test_sparse_csc_tensor_infer_size                                           |      1 |       0 |        1 |
-| tests/test_sparse_csc_tensor.py                      | test_sparse_csc_tensor_infer_size_trailing_empty_rows                       |      1 |       0 |        1 |
-| tests/test_sparse_csc_tensor.py                      | test_sparse_csc_tensor_aliases_values                                       |      1 |       0 |        1 |
-| tests/test_sparse_csc_tensor.py                      | test_sparse_csc_tensor_rejects_dtype_mismatch                               |      1 |       0 |        1 |
-| tests/test_sparse_csc_tensor.py                      | test_sparse_csc_tensor_roundtrip_to_csr                                     |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_sparse_mm                                                              |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_sparse_mm_reduce                                                       |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_sparse_mm_dense_noncontiguous                                          |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_sparse_mm_rejects_dense_sparse                                         |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_sparse_mm_rejects_shape_mismatch                                       |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_sparse_mm_reduce_rejects_non_csr                                       |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_sparse_mm_reduce_rejects_unknown_reduce                                |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_dispatch_reaches_gems_impl                                             |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_cpu_inputs_fall_back_without_recursing                                 |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_requires_grad_rejected                                                 |      1 |       0 |        1 |
-| tests/test_sparse_mm.py                              | test_reduce_against_aten_cpu                                                |      1 |       0 |        1 |
-| tests/test_sparse_semi_structured_mm.py              | test_sparse_semi_structured_mm                                              |      1 |       0 |        1 |
-| tests/test_special_bessel_y0.py                      | test_special_bessel_y0                                                      |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_special_erfc                                                           |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_special_erfc_small_int                                                 |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_erfc                                                                   |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_erfc_                                                                  |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_erfc_byte                                                              |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_erfc_int_rejects_inplace                                               |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_erfc_value_ranges                                                      |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_erfc_params                                                            |      1 |       0 |        1 |
-| tests/test_special_erfc.py                           | test_erfc_broadcast                                                         |      1 |       0 |        1 |
-| tests/test_special_hermite_polynomial_he.py          | test_special_hermite_polynomial_he                                          |      1 |       0 |        1 |
-| tests/test_special_hermite_polynomial_he.py          | test_special_hermite_polynomial_he_scalar_x                                 |      1 |       0 |        1 |
-| tests/test_special_hermite_polynomial_he.py          | test_special_hermite_polynomial_he_scalar_scalar                            |      1 |       0 |        1 |
-| tests/test_special_log_ndtr.py                       | test_special_log_ndtr                                                       |      1 |       0 |        1 |
-| tests/test_special_ndtr.py                           | test_special_ndtr                                                           |      1 |       0 |        1 |
-| tests/test_special_shifted_chebyshev_polynomial_v.py | test_special_shifted_chebyshev_polynomial_v                                 |      1 |       0 |        1 |
-| tests/test_special_shifted_chebyshev_polynomial_v.py | test_special_shifted_chebyshev_polynomial_v_scalar_n                        |      1 |       0 |        1 |
-| tests/test_special_shifted_chebyshev_polynomial_v.py | test_special_shifted_chebyshev_polynomial_v_out_of_range_tensor             |      1 |       0 |        1 |
-| tests/test_special_shifted_chebyshev_polynomial_v.py | test_special_shifted_chebyshev_polynomial_v_out_of_range_scalar             |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy                                                    |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_noncontiguous_input                                |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_strided_input                                      |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_high_rank_noncontiguous                            |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_broadcast_input                                    |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_storage_offset                                     |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_independent_storage                                |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_tail_chunk                                         |      1 |       0 |        1 |
-| tests/test_split_copy.py                             | test_accuracy_split_copy_error_paths                                        |      1 |       0 |        1 |
-| tests/test_squeeze_copy.py                           | test_squeeze_copy                                                           |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_unsupported_shell_input_dtype                                     |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_finite_extremes                                                   |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_window_promotes_low_precision_input                               |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft                                                                   |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_center                                                            |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_torch_dispatch                                                    |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_real_output_and_complex_window_promotion                          |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_gradients                                                         |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_padding_and_promotion_gradients                                   |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_empty_signal_gradients                                            |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_lazy_views                                                        |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_chunked_forward_and_backward                                      |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_nonfinite                                                         |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_nonfinite_window_support                                          |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_empty_batch_or_signal_follows_native                              |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_invalid_inputs                                                    |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_center_rejects_explicit_align                                     |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_default_align_odd_window_native_boundary                          |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_fused_complex_window_gradients                                    |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_center_fused_complex_window_gradients                             |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_empty_batch_gradients                                             |      1 |       0 |        1 |
-| tests/test_stft.py                                   | test_stft_center_empty_batch_gradients                                      |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims                                                               |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims_negative_dims                                                 |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims_non_contiguous                                                |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims_scalar_and_empty                                              |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims_storage_offset_preserved                                      |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims_shares_storage                                                |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims_autograd                                                      |      1 |       0 |        1 |
-| tests/test_swapdims.py                               | test_swapdims_invalid_dims                                                  |      1 |       0 |        1 |
-| tests/test_tanh.py                                   | test_tanh                                                                   |      1 |       0 |        1 |
-| tests/test_tanh.py                                   | test_tanh_                                                                  |      1 |       0 |        1 |
-| tests/test_tanh.py                                   | test_tanh_backward                                                          |      1 |       0 |        1 |
-| tests/test_thnn_fused_gru_cell_backward.py           | test_thnn_fused_gru_cell_backward                                           |      1 |       0 |        1 |
-| tests/test_thnn_fused_gru_cell_backward.py           | test_thnn_fused_gru_cell_backward_noncontiguous                             |      1 |       0 |        1 |
-| tests/test_thnn_fused_gru_cell_backward.py           | test_thnn_fused_gru_cell_backward_empty                                     |      1 |       0 |        1 |
-| tests/test_thnn_fused_gru_cell_backward.py           | test_thnn_fused_gru_cell_backward_invalid_workspace                         |      1 |       0 |        1 |
-| tests/test_thnn_fused_gru_cell_backward.py           | test_thnn_fused_gru_cell_backward_out                                       |      1 |       0 |        1 |
-| tests/test_thnn_fused_gru_cell_backward.py           | test_thnn_fused_gru_cell_backward_out_resize                                |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_dense_layout                                         |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_cross_dtype_cast                                     |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_ignores_input_metadata                               |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_grad_view                                            |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_cast_boundaries                                      |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_special_values                                       |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_backward                                             |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_sparse_input                                         |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_sparse_uncoalesced                                   |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_sparse_empty_domain                                  |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_sparse_compressed                                    |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_masked_grad_integer                                  |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_masked_grad_dense_input                              |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_rejects_non_tensor_grad                              |      1 |       0 |        1 |
-| tests/test_to_dense_backward.py                      | test_to_dense_backward_rejects_invalid_masked_grad                          |      1 |       0 |        1 |
-| tests/test_transpose_copy.py                         | test_accuracy_transpose_copy_complex                                        |      1 |       0 |        1 |
-| tests/test_transpose_copy.py                         | test_accuracy_transpose_copy                                                |      1 |       0 |        1 |
-| tests/test_transpose_copy.py                         | test_accuracy_transpose_copy_scalar                                         |      1 |       0 |        1 |
-| tests/test_transpose_copy.py                         | test_accuracy_transpose_copy_non_contiguous                                 |      1 |       0 |        1 |
-| tests/test_transpose_copy.py                         | test_accuracy_transpose_copy_same_dim_does_not_alias                        |      1 |       0 |        1 |
-| tests/test_transpose_copy.py                         | test_transpose_copy_invalid_dims                                            |      1 |       0 |        1 |
-| tests/test_transpose_copy.py                         | test_accuracy_transpose_copy_float8                                         |      1 |       0 |        1 |
-| tests/test_triton_lang_helper.py                     | test_patch_missing_nearbyint_uses_rint                                      |      1 |       0 |        1 |
-| tests/test_unfold_backward.py                        | test_unfold_backward                                                        |      1 |       0 |        1 |
-| tests/test_unique_dim_consecutive.py                 | test_unique_dim_consecutive_int                                             |      1 |       0 |        1 |
-| tests/test_unique_dim_consecutive.py                 | test_unique_dim_consecutive_float                                           |      1 |       0 |        1 |
-| tests/test_unique_dim_consecutive.py                 | test_unique_dim_consecutive_edge                                            |      1 |       0 |        1 |
-| tests/test_unique_dim_consecutive.py                 | test_unique_dim_consecutive_wide_rows                                       |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward                                            |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_grad_input                                 |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_layout                                     |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_impulse                                    |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_resize                                     |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_invalid                                    |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_out_error                                  |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_deterministic                              |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_nonfinite_cpu_reference                    |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_fp64_opmath                                |      1 |       0 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_extreme_positive_scale                     |      1 |       0 |        1 |
-| tests/test_upsample_nearest1d.py                     | test_upsample_nearest1d                                                     |      1 |       0 |        1 |
-| tests/test_upsample_nearest_exact2d.py               | test_upsample_nearest_exact2d                                               |      1 |       0 |        1 |
-| tests/test_upsample_nearest_exact2d.py               | test_upsample_nearest_exact2d_out                                           |      1 |       0 |        1 |
-| tests/test_validate_sparse_bsr_tensor_args.py        | test_validate_sparse_bsr_tensor_args                                        |      1 |       0 |        1 |
-| tests/test_validate_sparse_bsr_tensor_args.py        | test_validate_sparse_bsr_tensor_args_invalid_metadata                       |      1 |       0 |        1 |
-| tests/test_validate_sparse_bsr_tensor_args.py        | test_validate_sparse_bsr_tensor_args_invalid_indices                        |      1 |       0 |        1 |
-| tests/test_validate_sparse_bsr_tensor_args.py        | test_validate_sparse_bsr_tensor_args_blocks_and_long_rows                   |      1 |       0 |        1 |
-| tests/test_validate_sparse_bsr_tensor_args.py        | test_validate_sparse_bsr_tensor_args_metadata_parity                        |      1 |       0 |        1 |
-| tests/test_validate_sparse_bsr_tensor_args.py        | test_validate_sparse_bsr_tensor_args_dispatch                               |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander                                                                 |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_non_contiguous                                                  |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_int                                                             |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_int64_large                                                     |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_negative_values                                                 |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_fp64                                                            |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_complex                                                         |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_zero_n                                                          |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_negative_n                                                      |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_invalid_rank                                                    |      1 |       0 |        1 |
-| tests/test_vander.py                                 | test_vander_output_dtype                                                    |      1 |       0 |        1 |
-| tests/test_view_copy.py                              | test_view_copy                                                              |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_self                                                             |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_self_scalar                                                      |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_self_scalar_other                                                |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_self_out                                                         |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_self_out_cross_device                                            |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_uniform_condition_strided_storage                                |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_uniform_condition_boundaries                                     |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_uniform_condition_scalar                                         |      1 |       0 |        1 |
-| tests/test_where_self_out.py                         | test_where_invalid_broadcast_raises_runtime_error                           |      1 |       0 |        1 |
-| tests/test_zeros_like.py                             | test_zeros_like                                                             |      1 |       0 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_ascend_paths                                            |      0 |       1 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_ascend_sparse_group_fallback                            |      0 |       1 |        1 |
-| tests/test_nonzero_static.py                         | test_nonzero_static_ascend_bfloat16_special_values                          |      0 |       1 |        1 |
-| tests/test_pointwise_dynamic.py                      | test_dynamic_function_int64_index                                           |      0 |       1 |        1 |
-| tests/test_rms_norm_w8a16_int8.py                    | test_rms_norm_w8a16_int8                                                    |      0 |       1 |        1 |
-| tests/test_rms_norm_w8a16_int8.py                    | test_rms_norm_w8a16_int8_ragged_shapes                                      |      0 |       1 |        1 |
-| tests/test_router_gemm.py                            | test_router_gemm_unaligned_base                                             |      0 |       1 |        1 |
-| tests/test_router_gemm.py                            | test_router_gemm_negative_views                                             |      0 |       1 |        1 |
-| tests/test_router_gemm.py                            | test_router_gemm_ascend_negative_views                                      |      0 |       1 |        1 |
-| tests/test_softshrink_backward.py                    | test_backward_input_device_guard                                            |      0 |       1 |        1 |
-| tests/test_special_erfc.py                           | test_special_erfc_float8                                                    |      0 |       1 |        1 |
-| tests/test_stft.py                                   | test_stft_ascend_complex_half_promotion                                     |      0 |       1 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_iluvatar_fp64_rejected                     |      0 |       1 |        1 |
-| tests/test_upsample_bicubic2d_backward.py            | test_upsample_bicubic2d_backward_bfloat16_scalar_rounding                   |      0 |       1 |        1 |
-| tests/test_where_self_out.py                         | test_where_uniform_condition_overlapping_output_rejected                    |      0 |       1 |        1 |
-| tests/test_where_self_out.py                         | test_where_uniform_condition_graph_reloads_inputs                           |      0 |       1 |        1 |
-| tests/test_zeros_like.py                             | test_zeros_like_launch_core_dim_limit                                       |      0 |       1 |        1 |
-| tests/test_zeros_like.py                             | test_zeros_like_factory_capped_grid_exact                                   |      0 |       1 |        1 |
-| tests/test_zeros_like.py                             | test_zeros_like_ascend_review_options                                       |      0 |       1 |        1 |
-| TOTAL                                                |                                                                             |    349 |      19 |      368 |
+| TOTAL                                                    |                                                                                               |    660 |      1 |      96 |      757 |
+|                        filepath                         |                              function                               | passed | skipped | SUBTOTAL |
+| ------------------------------------------------------- | ------------------------------------------------------------------- | -----: | ------: | -------: |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution                                     |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_kernel_size                         |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_padding_stride                      |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_default_stride                      |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_bias                                |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_out                                 |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_noncontiguous                       |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_backward                            |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_special_values                      |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_unsupported_dtype                   |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_invalid_input_shape                 |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_invalid_weight_shape                |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_negative_padding                    |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_negative_stride                     |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_non_tensor_weight                   |      1 |       0 |        1 |
+| tests/test_nnpack_spatial_convolution.py                | test_nnpack_spatial_convolution_nonsquare_kernel                    |      1 |       0 |        1 |
+| tests/test_normal.py                                    | test_normal_                                                        |      1 |       0 |        1 |
+| tests/test_normal.py                                    | test_normal_float_float_                                            |      1 |       0 |        1 |
+| tests/test_normal.py                                    | test_normal_float_tensor                                            |      1 |       0 |        1 |
+| tests/test_normal.py                                    | test_normal_tensor_float                                            |      1 |       0 |        1 |
+| tests/test_normal.py                                    | test_normal_honors_generator                                        |      1 |       0 |        1 |
+| tests/test_normal.py                                    | test_normal_tensor_tensor                                           |      1 |       0 |        1 |
+| tests/test_one_hot.py                                   | test_one_hot                                                        |      1 |       0 |        1 |
+| tests/test_one_hot.py                                   | test_one_hot_inference_mode                                         |      1 |       0 |        1 |
+| tests/test_outplace_fused_experts.py                    | test_outplace_fused_experts_accuracy                                |      1 |       0 |        1 |
+| tests/test_outplace_fused_experts.py                    | test_outplace_fused_experts_does_not_modify_input                   |      1 |       0 |        1 |
+| tests/test_pairwise_distance.py                         | test_pairwise_distance_accuracy                                     |      1 |       0 |        1 |
+| tests/test_pairwise_distance.py                         | test_pairwise_distance_broadcast                                    |      1 |       0 |        1 |
+| tests/test_pairwise_distance.py                         | test_pairwise_distance_ndim3plus                                    |      1 |       0 |        1 |
+| tests/test_pairwise_distance.py                         | test_pairwise_distance_broadcast_ndim3plus                          |      1 |       0 |        1 |
+| tests/test_pairwise_distance.py                         | test_pairwise_distance_fp64                                         |      1 |       0 |        1 |
+| tests/test_pin_memory.py                                | test_pin_memory                                                     |      1 |       0 |        1 |
+| tests/test_pin_memory.py                                | test_pin_memory_registered_on_composite_key                         |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_accuracy_poisson_nll_loss                                      |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_accuracy_poisson_nll_loss_broadcast_noncontiguous              |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_accuracy_poisson_nll_loss_empty                                |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_accuracy_poisson_nll_loss_boundary                             |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_mixed_dtype_promotion                         |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_mixed_dtype_exceptions                        |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_bool_input_nonlog_rejected                    |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_complex                                       |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_complex_target_full_rejected                  |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_invalid_broadcast                             |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_special_eps                                   |      1 |       0 |        1 |
+| tests/test_poisson_nll_loss.py                          | test_poisson_nll_loss_reduction_boundary                            |      1 |       0 |        1 |
+| tests/test_prelu_kernel_backward.py                     | test_prelu_kernel_backward                                          |      1 |       0 |        1 |
+| tests/test_prelu_kernel_backward.py                     | test_prelu_kernel_backward_per_channel                              |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm                                           |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_channels_last                             |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_empty                                     |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_zero_output_scale                         |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_bad_size                                  |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_bad_dtype                                 |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_out                                       |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_out_mismatched_qparams                    |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_out_resizes                               |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_out_storage_offset                        |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_out_empty                                 |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_out_wrong_dtype                           |      1 |       0 |        1 |
+| tests/test_quantized_batch_norm.py                      | test_quantized_batch_norm_out_wrong_device                          |      1 |       0 |        1 |
+| tests/test_rand_like.py                                 | test_rand_like                                                      |      1 |       0 |        1 |
+| tests/test_reflection_pad3d_backward.py                 | test_reflection_pad3d_backward                                      |      1 |       0 |        1 |
+| tests/test_renorm_.py                                   | test_renorm_                                                        |      1 |       0 |        1 |
+| tests/test_replication_pad3d_backward.py                | test_replication_pad3d_backward                                     |      1 |       0 |        1 |
+| tests/test_replication_pad3d_backward.py                | test_replication_pad3d_backward_rejects_mismatched_leading_shape    |      1 |       0 |        1 |
+| tests/test_resize_output.py                             | test_resize_output                                                  |      1 |       0 |        1 |
+| tests/test_rnn_tanh.py                                  | test_rnn_tanh_forward_modes                                         |      1 |       0 |        1 |
+| tests/test_rnn_tanh.py                                  | test_rnn_tanh_comprehensive_forward_shapes                          |      1 |       0 |        1 |
+| tests/test_rnn_tanh.py                                  | test_rnn_tanh_large_hidden                                          |      1 |       0 |        1 |
+| tests/test_rnn_tanh.py                                  | test_rnn_tanh_dropout_one                                           |      1 |       0 |        1 |
+| tests/test_rnn_tanh.py                                  | test_rnn_tanh_data                                                  |      1 |       0 |        1 |
+| tests/test_rnn_tanh.py                                  | test_rnn_tanh_data_dispatch                                         |      1 |       0 |        1 |
+| tests/test_rowwise_prune.py                             | test_rowwise_prune                                                  |      1 |       0 |        1 |
+| tests/test_rowwise_prune.py                             | test_rowwise_prune_all_kept                                         |      1 |       0 |        1 |
+| tests/test_rowwise_prune.py                             | test_rowwise_prune_none_kept                                        |      1 |       0 |        1 |
+| tests/test_rsub.py                                      | test_rsub_tensor                                                    |      1 |       0 |        1 |
+| tests/test_rsub.py                                      | test_rsub_scalar                                                    |      1 |       0 |        1 |
+| tests/test_scaled_dot_product_attention_math_for_mps.py | test_scaled_dot_product_attention_math_for_mps                      |      1 |       0 |        1 |
+| tests/test_scaled_dot_product_attention_math_for_mps.py | test_scaled_dot_product_attention_math_for_mps_all_negative_logits  |      1 |       0 |        1 |
+| tests/test_scaled_dot_product_attention_math_for_mps.py | test_scaled_dot_product_attention_math_for_mps_weights_match_output |      1 |       0 |        1 |
+| tests/test_scaled_softmax.py                            | test_scaled_softmax_forward                                         |      1 |       0 |        1 |
+| tests/test_scaled_softmax.py                            | test_scaled_softmax_backward                                        |      1 |       0 |        1 |
+| tests/test_select_scatter.py                            | test_select_scatter                                                 |      1 |       0 |        1 |
+| tests/test_select_scatter.py                            | test_select_scatter_with_self_overlapping_input                     |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_vjp                                                            |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_sign_always_zero                                               |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_registered_forward_backward                                    |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_pointwise_autograd                                             |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_prepared_fresh_gradients                                       |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_prepared_current_stream_and_hooks                              |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_prepared_saved_tensor_hook_layout                              |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_sign_gradient_is_independent_and_writable                      |      1 |       0 |        1 |
+| tests/test_sign_backward.py                             | test_sign_backward_does_not_retain_input_values                     |      1 |       0 |        1 |
+| tests/test_slice_backward.py                            | test_slice_backward                                                 |      1 |       0 |        1 |
+| tests/test_slice_backward.py                            | test_slice_backward_oob_end                                         |      1 |       0 |        1 |
+| tests/test_slice_backward.py                            | test_slice_backward_oob_start                                       |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d                                            |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_geometry                                   |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_int_vs_triple_args                         |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_unbatched_input                            |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_non_contiguous                             |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_out                                        |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_out_unbatched                              |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_empty_output                               |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_empty_batch                                |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_zero_in_channels                           |      1 |       0 |        1 |
+| tests/test_slow_conv_dilated3d.py                       | test_slow_conv_dilated3d_invalid_arguments                          |      1 |       0 |        1 |
+| tests/test_soft_margin_loss_backward.py                 | test_soft_margin_loss_backward                                      |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm                                                   |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_broadcast                                         |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_out                                               |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_noncontiguous                                     |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_rejects_shape_mismatch                            |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_dense_mat1_fallback                               |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_dense_mat1_uses_gems_addmm                        |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_out_resize                                        |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_dispatch_reaches_gems_impl                                     |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_sparse_addmm_out_dense_mat1                                    |      1 |       0 |        1 |
+| tests/test_sparse_addmm.py                              | test_out_overload_dispatch_reaches_gems_impl                        |      1 |       0 |        1 |
+| tests/test_sparse_compressed_tensor.py                  | test_sparse_compressed_tensor_explicit_size                         |      1 |       0 |        1 |
+| tests/test_sparse_compressed_tensor.py                  | test_sparse_compressed_tensor_infer_size                            |      1 |       0 |        1 |
+| tests/test_sparse_compressed_tensor.py                  | test_sparse_compressed_tensor_rejects_bad_layout                    |      1 |       0 |        1 |
+| tests/test_sparse_compressed_tensor.py                  | test_sparse_compressed_tensor_infer_size_scans_past_the_grid_cap    |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum                                                 |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum_keeps_layout_not_values                         |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum_explicit_zeros                                  |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum_empty_input                                     |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum_dtype                                           |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum_unsorted_columns                                |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum_out                                             |      1 |       0 |        1 |
+| tests/test_sparse_csr_sum.py                            | test_sparse_csr_sum_rejects_bad_request                             |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__identity                                        |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__sparse_dims_grow                                |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__hybrid_sparse_dims_grow                         |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__dense_dims_grow                                 |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__dense_dims_grow_complex                         |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__empty_reinterpret                               |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__non_empty_rejects                               |      1 |       0 |        1 |
+| tests/test_sparse_resize_.py                            | test_sparse_resize__rejects_non_coo                                 |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_default                                             |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_default_empty                                       |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_default_uncoalesced                                 |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dtype                                               |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dim                                                 |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dim_all                                             |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dim_dtype                                           |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dim_out                                             |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dim_negative                                        |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dim_keeps_structural_zeros                          |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_hybrid_dense_dims                                   |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_uncoalesced_input                                   |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_zero_size_dims                                      |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_integer_promotion                                   |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_duplicate_dim_raises                                |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_out_of_range_dim_raises                             |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dense_input_raises                                  |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_csr_input_raises                                    |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dim_out_dtype_mismatch_raises                       |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_dtype_accumulator_precision                         |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_complex                                             |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_dispatch_reaches_gems_impl                                     |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_dispatch_covers_every_overload                                 |      1 |       0 |        1 |
+| tests/test_sparse_sum.py                                | test_sparse_sum_uncoalesced_matches_aten                            |      1 |       0 |        1 |
+| tests/test_special_chebyshev_polynomial_u.py            | test_special_chebyshev_polynomial_u                                 |      1 |       0 |        1 |
+| tests/test_special_chebyshev_polynomial_u.py            | test_special_chebyshev_polynomial_u_tensor_n                        |      1 |       0 |        1 |
+| tests/test_special_chebyshev_polynomial_u.py            | test_special_chebyshev_polynomial_u_guard_scalar                    |      1 |       0 |        1 |
+| tests/test_special_chebyshev_polynomial_u.py            | test_special_chebyshev_polynomial_u_guard_tensor                    |      1 |       0 |        1 |
+| tests/test_special_expit.py                             | test_special_expit                                                  |      1 |       0 |        1 |
+| tests/test_special_i1.py                                | test_special_i1                                                     |      1 |       0 |        1 |
+| tests/test_special_i1.py                                | test_special_i1_out                                                 |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp                                              |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp_multi_dim                                    |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp_single_element                               |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp_large_values                                 |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp_negative_large_values                        |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp_all_negative_inf                             |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp_zeros                                        |      1 |       0 |        1 |
+| tests/test_special_logsumexp.py                         | test_special_logsumexp_extreme_mixed                                |      1 |       0 |        1 |
+| tests/test_special_round.py                             | test_special_round                                                  |      1 |       0 |        1 |
+| tests/test_special_round.py                             | test_special_round_out                                              |      1 |       0 |        1 |
+| tests/test_special_round.py                             | test_special_round_midpoints                                        |      1 |       0 |        1 |
+| tests/test_special_round.py                             | test_special_round_decimals                                         |      1 |       0 |        1 |
+| tests/test_special_round.py                             | test_special_round_out_decimals                                     |      1 |       0 |        1 |
+| tests/test_special_softmax.py                           | test_special_softmax                                                |      1 |       0 |        1 |
+| tests/test_special_softmax.py                           | test_special_softmax_with_dtype                                     |      1 |       0 |        1 |
+| tests/test_sql_persistent_model.py                      | test_config_round_trip                                              |      1 |       0 |        1 |
+| tests/test_sql_persistent_model.py                      | test_benchmark_round_trip                                           |      1 |       0 |        1 |
+| tests/test_sql_persistent_model.py                      | test_reload_existing_db_via_automap                                 |      1 |       0 |        1 |
+| tests/test_sql_persistent_model.py                      | test_blob_mode_round_trip                                           |      1 |       0 |        1 |
+| tests/test_sum.py                                       | test_sum                                                            |      1 |       0 |        1 |
+| tests/test_sum.py                                       | test_sum_dim                                                        |      1 |       0 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_out                                                    |      1 |       0 |        1 |
+| tests/test_sum.py                                       | test_sum_out                                                        |      1 |       0 |        1 |
+| tests/test_sym_size.py                                  | test_sym_size                                                       |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot                                                      |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot_out                                                  |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot_invalid_dims                                         |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot_dtype_device_validation                              |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot_non_contiguous                                       |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot_out_contract                                         |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot_unsupported_dtypes                                   |      1 |       0 |        1 |
+| tests/test_tensordot.py                                 | test_tensordot_backward                                             |      1 |       0 |        1 |
+| tests/test_thnn_fused_lstm_cell_backward_impl.py        | test_thnn_fused_lstm_cell_backward_impl                             |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices                                                   |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices                                                   |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_default_options                                   |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_default_options                                   |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_sparse_int64_extremes                             |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_sparse_int64_extremes                             |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_far_offset_fast_paths                             |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_far_offset_fast_paths                             |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_int32_emitted_value_boundary                      |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_int32_emitted_value_boundary                      |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_rejects_unrepresentable_int32_value               |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_rejects_unrepresentable_int32_value               |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_invalid_arguments                                 |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_invalid_arguments                                 |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_rejects_size_overflow                             |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_rejects_size_overflow                             |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_tril_indices_rejects_allocation_size_overflow                  |      1 |       0 |        1 |
+| tests/test_triangular_indices.py                        | test_triu_indices_rejects_allocation_size_overflow                  |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc                                                          |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc_                                                         |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc_special_values                                           |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc_always_rounds_towards_zero                               |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc_integer_input                                            |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc_small_int_input                                          |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc_non_contiguous                                           |      1 |       0 |        1 |
+| tests/test_trunc.py                                     | test_trunc_empty                                                    |      1 |       0 |        1 |
+| tests/test_uniform_.py                                  | test_uniform_                                                       |      1 |       0 |        1 |
+| tests/test_unsafe_masked_index.py                       | test_unsafe_masked_index                                            |      1 |       0 |        1 |
+| tests/test_upsample_bilinear2d_aa_backward.py           | test_upsample_bilinear2d_aa_backward                                |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward                                    |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_grad_input                         |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_grad_input_contiguous              |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_channels_last_tiles                |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_strided_tiles                      |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_cpu_legacy_reference               |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_native_device_scales               |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_scale_contract                     |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_grad_input_scale_contract          |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_grad_input_resize                  |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_grad_input_mismatch                |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_invalid                            |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_requires_positive_scales           |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_deterministic                      |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_accumulates_fp32                   |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_preserves_fp64                     |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_uint8                              |      1 |       0 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_int64_address                      |      1 |       0 |        1 |
+| tests/test_upsample_nearest_exact3d_backward.py         | test_upsample_nearest_exact3d_backward                              |      1 |       0 |        1 |
+| tests/test_upsample_nearest_exact3d_backward.py         | test_upsample_nearest_exact3d_backward_uint8                        |      1 |       0 |        1 |
+| tests/test_upsample_nearest_exact3d_backward.py         | test_upsample_nearest_exact3d_backward_noncontiguous                |      1 |       0 |        1 |
+| tests/test_upsample_nearest_exact3d_backward.py         | test_upsample_nearest_exact3d_backward_grad_input                   |      1 |       0 |        1 |
+| tests/test_validate_sparse_csc_tensor_args.py           | test_validate_sparse_csc_tensor_args                                |      1 |       0 |        1 |
+| tests/test_validate_sparse_csc_tensor_args.py           | test_validate_sparse_csc_tensor_args_invalid_indices                |      1 |       0 |        1 |
+| tests/test_validate_sparse_csc_tensor_args.py           | test_validate_sparse_csc_tensor_args_invalid_metadata               |      1 |       0 |        1 |
+| tests/test_vdot.py                                      | test_vdot                                                           |      1 |       0 |        1 |
+| tests/test_weight_int4pack_mm_with_scales_and_zeros.py  | test_weight_int4pack_mm_with_scales_and_zeros                       |      1 |       0 |        1 |
+| tests/test_xlogy.py                                     | test_xlogy                                                          |      1 |       0 |        1 |
+| tests/test_xlogy.py                                     | test_xlogy_out                                                      |      1 |       0 |        1 |
+| tests/test_xlogy.py                                     | test_xlogy_special_values                                           |      1 |       0 |        1 |
+| tests/test_xlogy.py                                     | test_xlogy_tensor_scalar                                            |      1 |       0 |        1 |
+| tests/test_xlogy.py                                     | test_xlogy_tensor_scalar_out                                        |      1 |       0 |        1 |
+| tests/test_xlogy.py                                     | test_xlogy_scalar_tensor                                            |      1 |       0 |        1 |
+| tests/test_xlogy.py                                     | test_xlogy_scalar_tensor_out                                        |      1 |       0 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_gate_engages                                     |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_gate_defers                                      |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_gate_limits_follow_element_width                 |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax                                                  |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_out                                              |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_half_to_float                                    |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_neg_inf                                          |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_at_row_cap                                       |      0 |       1 |        1 |
+| tests/test_rdna4_softmax.py                             | test_rdna4_softmax_non_contiguous                                   |      0 |       1 |        1 |
+| tests/test_scaled_dot_product_attention_math_for_mps.py | test_scaled_dot_product_attention_math_for_mps_negative_nonsquare   |      0 |       1 |        1 |
+| tests/test_scaled_dot_product_attention_math_for_mps.py | test_kunlunxin_flash_negative_tail                                  |      0 |       1 |        1 |
+| tests/test_sign_backward.py                             | test_backward_input_device_guard                                    |      0 |       1 |        1 |
+| tests/test_stage_deepseek_v4_mega_moe_inputs.py         | test_stage_deepseek_v4_mega_moe_inputs_accuracy                     |      0 |       1 |        1 |
+| tests/test_stage_deepseek_v4_mega_moe_inputs.py         | test_stage_deepseek_v4_mega_moe_inputs_rejects_bad_hidden_size      |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_full_reduction_fp16_partial_overflow                   |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_large_ascend_reduction_tile                                |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_ascend_grid_stride                                         |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_launch_grid_limit                                          |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_empty_output_does_not_launch                           |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_real_core_dim_limit                                    |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_forced_grid_stride                                     |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_grid_stride_noncontiguous_dtype                        |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_broadcast_gradient_core_dim                            |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_full_reduction_forced_grid_stride                          |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_empty_review                                           |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_empty_review                                               |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_out_noncontiguous_review                                   |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_partial_precision_review                                   |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_bool_counts_true                                       |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_narrow_int_accumulates_in_int64                        |      0 |       1 |        1 |
+| tests/test_sum.py                                       | test_sum_dim_out_preserves_strided_buffer                           |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_w8a16_fp8                                                 |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_w8a16_fp8_grouped_scale_nvidia                            |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_w8a16_fp8_row_scale                                       |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_edges                                                 |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_all_encodings                                         |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_empty                                                 |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_strides_graph_and_ties                                |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_validation                                            |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_partition_tails                                       |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_single_group_scales                                   |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_ascend                                                |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_edges_ascend                                          |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_maximum_row_ascend                                    |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_all_finite_encodings_ascend                           |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_graph_replay_changed_inputs_ascend                    |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_large_cutoff_ties_and_zero_scale_ascend               |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_unaligned_storage_and_current_stream_ascend           |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_large_k_ascend                                        |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_over_sort_capacity_ascend                             |      0 |       1 |        1 |
+| tests/test_topk_w8a16_fp8.py                            | test_topk_fp8_output_dtype_and_strides_ascend                       |      0 |       1 |        1 |
+| tests/test_trunc.py                                     | test_trunc_float8_byte_path                                         |      0 |       1 |        1 |
+| tests/test_upsample_nearest2d_backward.py               | test_upsample_nearest2d_backward_iluvatar_rejects_fp64              |      0 |       1 |        1 |
+| TOTAL                                                   |                                                                     |    266 |      53 |      319 |

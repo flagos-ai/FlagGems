@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">334 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">125<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">209<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">122<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">212<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_sparse_broadcast_to_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-11 03:43 +0000
+            created at 2026-12-11 18:24 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -697,15 +697,15 @@
     <p class="run"><span class="n"><a id="t615" href="#t615">615</a></span><span class="t">    <span class="key">if</span> <span class="nam">dim</span> <span class="op">&lt;</span> <span class="num">0</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t616" href="#t616">616</a></span><span class="t">        <span class="nam">dim</span> <span class="op">=</span> <span class="nam">dim</span> <span class="op">+</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">ndim</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t617" href="#t617">617</a></span><span class="t">    <span class="key">if</span> <span class="nam">dim</span> <span class="op">!=</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">ndim</span> <span class="op">-</span> <span class="num">1</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t618" href="#t618">618</a></span><span class="t">        <span class="nam">inp</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">movedim</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="op">-</span><span class="num">1</span><span class="op">)</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t618" href="#t618">618</a></span><span class="t">        <span class="nam">inp</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">movedim</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="op">-</span><span class="num">1</span><span class="op">)</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t619" href="#t619">619</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t620" href="#t620">620</a></span><span class="t">        <span class="nam">inp</span> <span class="op">=</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t621" href="#t621">621</a></span><span class="t">    <span class="nam">dtype</span> <span class="op">=</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">dtype</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t622" href="#t622">622</a></span><span class="t">    <span class="nam">num_bits_per_pass</span> <span class="op">=</span> <span class="num">1</span> <span class="key">if</span> <span class="nam">dtype</span> <span class="op">==</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">bool</span> <span class="key">else</span> <span class="num">4</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t623" href="#t623">623</a></span><span class="t">    <span class="nam">out</span><span class="op">,</span> <span class="nam">out_index</span> <span class="op">=</span> <span class="nam">radix_sort</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">num_bits_per_pass</span><span class="op">,</span> <span class="nam">descending</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t624" href="#t624">624</a></span><span class="t">    <span class="key">if</span> <span class="nam">dim</span> <span class="op">!=</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">ndim</span> <span class="op">-</span> <span class="num">1</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t625" href="#t625">625</a></span><span class="t">        <span class="nam">out</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">movedim</span><span class="op">(</span><span class="nam">out</span><span class="op">,</span> <span class="op">-</span><span class="num">1</span><span class="op">,</span> <span class="nam">dim</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t626" href="#t626">626</a></span><span class="t">        <span class="nam">out_index</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">movedim</span><span class="op">(</span><span class="nam">out_index</span><span class="op">,</span> <span class="op">-</span><span class="num">1</span><span class="op">,</span> <span class="nam">dim</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t625" href="#t625">625</a></span><span class="t">        <span class="nam">out</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">movedim</span><span class="op">(</span><span class="nam">out</span><span class="op">,</span> <span class="op">-</span><span class="num">1</span><span class="op">,</span> <span class="nam">dim</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t626" href="#t626">626</a></span><span class="t">        <span class="nam">out_index</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">movedim</span><span class="op">(</span><span class="nam">out_index</span><span class="op">,</span> <span class="op">-</span><span class="num">1</span><span class="op">,</span> <span class="nam">dim</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t627" href="#t627">627</a></span><span class="t">    <span class="key">return</span> <span class="op">(</span><span class="nam">out</span><span class="op">,</span> <span class="nam">out_index</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t628" href="#t628">628</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t629" href="#t629">629</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -719,7 +719,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_sparse_broadcast_to_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-11 03:43 +0000
+            created at 2026-12-11 18:24 +0000
         </p>
     </div>
 </footer>

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/linalg_lu_factor.py: 14%</title>
+    <title>Coverage for src/flag_gems/ops/linalg_lu_factor.py: 16%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>linalg_lu_factor.py</b>:
-            <span class="pc_cov">14%</span>
+            <span class="pc_cov">16%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">592 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">80<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">512<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">92<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">500<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_linalg_lu_factor_ex_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-11 03:52 +0000
+            created at 2026-12-11 18:25 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -1475,12 +1475,12 @@
     <p class="run"><span class="n"><a id="t1393" href="#t1393">1393</a></span><span class="t">    <span class="key">if</span> <span class="nam">LU</span> <span class="key">is</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1394" href="#t1394">1394</a></span><span class="t">        <span class="nam">lu</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty_like</span><span class="op">(</span><span class="nam">input_contiguous</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1395" href="#t1395">1395</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1396" href="#t1396">1396</a></span><span class="t">        <span class="nam">LU</span><span class="op">.</span><span class="nam">resize_</span><span class="op">(</span><span class="nam">input_contiguous</span><span class="op">.</span><span class="nam">shape</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1397" href="#t1397">1397</a></span><span class="t">        <span class="nam">lu</span> <span class="op">=</span> <span class="nam">LU</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1396" href="#t1396">1396</a></span><span class="t">        <span class="nam">LU</span><span class="op">.</span><span class="nam">resize_</span><span class="op">(</span><span class="nam">input_contiguous</span><span class="op">.</span><span class="nam">shape</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1397" href="#t1397">1397</a></span><span class="t">        <span class="nam">lu</span> <span class="op">=</span> <span class="nam">LU</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1398" href="#t1398">1398</a></span><span class="t">    <span class="key">if</span> <span class="nam">pivots</span> <span class="key">is</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1399" href="#t1399">1399</a></span><span class="t">        <span class="nam">pivots</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty</span><span class="op">(</span><span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">k</span><span class="op">)</span><span class="op">,</span> <span class="nam">device</span><span class="op">=</span><span class="nam">input</span><span class="op">.</span><span class="nam">device</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">=</span><span class="nam">torch</span><span class="op">.</span><span class="nam">int32</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1400" href="#t1400">1400</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1401" href="#t1401">1401</a></span><span class="t">        <span class="nam">pivots</span><span class="op">.</span><span class="nam">resize_</span><span class="op">(</span><span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">k</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1401" href="#t1401">1401</a></span><span class="t">        <span class="nam">pivots</span><span class="op">.</span><span class="nam">resize_</span><span class="op">(</span><span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">k</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1402" href="#t1402">1402</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1403" href="#t1403">1403</a></span><span class="t">    <span class="key">with</span> <span class="nam">torch_device_fn</span><span class="op">.</span><span class="nam">device</span><span class="op">(</span><span class="nam">input</span><span class="op">.</span><span class="nam">device</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1404" href="#t1404">1404</a></span><span class="t">        <span class="nam">_linalg_lu_factor_kernel</span><span class="op">[</span><span class="op">(</span><span class="nam">batch</span><span class="op">,</span><span class="op">)</span><span class="op">]</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
@@ -1499,8 +1499,8 @@
     <p class="pln"><span class="n"><a id="t1417" href="#t1417">1417</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1418" href="#t1418">1418</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1419" href="#t1419">1419</a></span><span class="t"><span class="key">def</span> <span class="nam">linalg_lu_factor</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="op">*</span><span class="op">,</span> <span class="nam">pivot</span><span class="op">=</span><span class="key">True</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1420" href="#t1420">1420</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS LINALG_LU_FACTOR"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1421" href="#t1421">1421</a></span><span class="t">    <span class="key">return</span> <span class="nam">_linalg_lu_factor_impl</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="nam">pivot</span><span class="op">=</span><span class="nam">pivot</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1420" href="#t1420">1420</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS LINALG_LU_FACTOR"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1421" href="#t1421">1421</a></span><span class="t">    <span class="key">return</span> <span class="nam">_linalg_lu_factor_impl</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="nam">pivot</span><span class="op">=</span><span class="nam">pivot</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1422" href="#t1422">1422</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1423" href="#t1423">1423</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1424" href="#t1424">1424</a></span><span class="t"><span class="key">def</span> <span class="nam">_resolve_linalg_lu_factor_out_args</span><span class="op">(</span><span class="nam">LU</span><span class="op">,</span> <span class="nam">pivots</span><span class="op">,</span> <span class="nam">out</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -1511,15 +1511,15 @@
     <p class="pln"><span class="n"><a id="t1429" href="#t1429">1429</a></span><span class="t">    <span class="com">#     is invisible to the ``linalg_lu_factor.out`` registration;</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1430" href="#t1430">1430</a></span><span class="t">    <span class="com">#   * explicit ``LU=``/``pivots=``, which is what that registration uses.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1431" href="#t1431">1431</a></span><span class="t">    <span class="com"># Mirrors ``_resolve_linalg_lu_factor_ex_out_args`` and the ascend backend.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1432" href="#t1432">1432</a></span><span class="t">    <span class="key">if</span> <span class="nam">out</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1433" href="#t1433">1433</a></span><span class="t">        <span class="key">if</span> <span class="nam">LU</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">or</span> <span class="nam">pivots</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1432" href="#t1432">1432</a></span><span class="t">    <span class="key">if</span> <span class="nam">out</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1433" href="#t1433">1433</a></span><span class="t">        <span class="key">if</span> <span class="nam">LU</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">or</span> <span class="nam">pivots</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t1434" href="#t1434">1434</a></span><span class="t">            <span class="key">raise</span> <span class="nam">TypeError</span><span class="op">(</span><span class="str">"linalg_lu_factor(): out and LU/pivots cannot both be set"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1435" href="#t1435">1435</a></span><span class="t">        <span class="key">if</span> <span class="nam">len</span><span class="op">(</span><span class="nam">out</span><span class="op">)</span> <span class="op">!=</span> <span class="num">2</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1435" href="#t1435">1435</a></span><span class="t">        <span class="key">if</span> <span class="nam">len</span><span class="op">(</span><span class="nam">out</span><span class="op">)</span> <span class="op">!=</span> <span class="num">2</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t1436" href="#t1436">1436</a></span><span class="t">            <span class="key">raise</span> <span class="nam">TypeError</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t1437" href="#t1437">1437</a></span><span class="t">                <span class="str">"linalg_lu_factor(): out must be a tuple of 2 tensors, "</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t1438" href="#t1438">1438</a></span><span class="t">                <span class="fst">f"</span><span class="fst">got </span><span class="op">{</span><span class="nam">len</span><span class="op">(</span><span class="nam">out</span><span class="op">)</span><span class="op">}</span><span class="fst">"</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t1439" href="#t1439">1439</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1440" href="#t1440">1440</a></span><span class="t">        <span class="key">return</span> <span class="nam">out</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1440" href="#t1440">1440</a></span><span class="t">        <span class="key">return</span> <span class="nam">out</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t1441" href="#t1441">1441</a></span><span class="t">    <span class="key">if</span> <span class="nam">LU</span> <span class="key">is</span> <span class="key">None</span> <span class="key">or</span> <span class="nam">pivots</span> <span class="key">is</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t1442" href="#t1442">1442</a></span><span class="t">        <span class="key">raise</span> <span class="nam">TypeError</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t1443" href="#t1443">1443</a></span><span class="t">            <span class="str">"linalg_lu_factor(): LU and pivots must both be provided "</span> <span class="str">"for out variant"</span>&nbsp;</span><span class="r"></span></p>
@@ -1528,9 +1528,9 @@
     <p class="pln"><span class="n"><a id="t1446" href="#t1446">1446</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1447" href="#t1447">1447</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1448" href="#t1448">1448</a></span><span class="t"><span class="key">def</span> <span class="nam">linalg_lu_factor_out</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="op">*</span><span class="op">,</span> <span class="nam">pivot</span><span class="op">=</span><span class="key">True</span><span class="op">,</span> <span class="nam">LU</span><span class="op">=</span><span class="key">None</span><span class="op">,</span> <span class="nam">pivots</span><span class="op">=</span><span class="key">None</span><span class="op">,</span> <span class="nam">out</span><span class="op">=</span><span class="key">None</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1449" href="#t1449">1449</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS LINALG_LU_FACTOR_OUT"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1450" href="#t1450">1450</a></span><span class="t">    <span class="nam">lu_out</span><span class="op">,</span> <span class="nam">pivots_out</span> <span class="op">=</span> <span class="nam">_resolve_linalg_lu_factor_out_args</span><span class="op">(</span><span class="nam">LU</span><span class="op">,</span> <span class="nam">pivots</span><span class="op">,</span> <span class="nam">out</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1451" href="#t1451">1451</a></span><span class="t">    <span class="key">return</span> <span class="nam">_linalg_lu_factor_impl</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="nam">pivot</span><span class="op">=</span><span class="nam">pivot</span><span class="op">,</span> <span class="nam">LU</span><span class="op">=</span><span class="nam">lu_out</span><span class="op">,</span> <span class="nam">pivots</span><span class="op">=</span><span class="nam">pivots_out</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1449" href="#t1449">1449</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS LINALG_LU_FACTOR_OUT"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1450" href="#t1450">1450</a></span><span class="t">    <span class="nam">lu_out</span><span class="op">,</span> <span class="nam">pivots_out</span> <span class="op">=</span> <span class="nam">_resolve_linalg_lu_factor_out_args</span><span class="op">(</span><span class="nam">LU</span><span class="op">,</span> <span class="nam">pivots</span><span class="op">,</span> <span class="nam">out</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1451" href="#t1451">1451</a></span><span class="t">    <span class="key">return</span> <span class="nam">_linalg_lu_factor_impl</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="nam">pivot</span><span class="op">=</span><span class="nam">pivot</span><span class="op">,</span> <span class="nam">LU</span><span class="op">=</span><span class="nam">lu_out</span><span class="op">,</span> <span class="nam">pivots</span><span class="op">=</span><span class="nam">pivots_out</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
 </main>
 <footer>
     <div class="content">
@@ -1540,7 +1540,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_linalg_lu_factor_ex_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-11 03:52 +0000
+            created at 2026-12-11 18:25 +0000
         </p>
     </div>
 </footer>

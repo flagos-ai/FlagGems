@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/flagtune/inference/cost_model.py: 23%</title>
+    <title>Coverage for src/flag_gems/flagtune/inference/cost_model.py: 22%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>flagtune<span class="sep">/</span>inference<span class="sep">/</span>cost_model.py</b>:
-            <span class="pc_cov">23%</span>
+            <span class="pc_cov">22%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">296 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">69<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">227<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">64<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">232<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_b27127878e695367_status_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-11 03:44 +0000
+            created at 2026-12-11 18:24 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -577,15 +577,15 @@
     <p class="run run2"><span class="n"><a id="t495" href="#t495">495</a></span><span class="t">    <span class="nam">legacy_fallback</span><span class="op">:</span> <span class="nam">Callable</span><span class="op">,</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t496" href="#t496">496</a></span><span class="t"><span class="op">)</span> <span class="op">-></span> <span class="nam">Tuple</span><span class="op">[</span><span class="nam">triton</span><span class="op">.</span><span class="nam">Config</span><span class="op">,</span> <span class="nam">Dict</span><span class="op">[</span><span class="nam">str</span><span class="op">,</span> <span class="nam">float</span><span class="op">]</span><span class="op">]</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t497" href="#t497">497</a></span><span class="t">    <span class="str">"""Run Cost Model, with a bounded AUTO cooldown and strict REQUIRED mode."""</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t498" href="#t498">498</a></span><span class="t">    <span class="nam">op_name</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t499" href="#t499">499</a></span><span class="t">        <span class="nam">getattr</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="str">"_flagtune_op_name"</span><span class="op">,</span> <span class="key">None</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t500" href="#t500">500</a></span><span class="t">        <span class="key">or</span> <span class="nam">getattr</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="str">"_flagtune_expand_op_name"</span><span class="op">,</span> <span class="key">None</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t501" href="#t501">501</a></span><span class="t">        <span class="key">or</span> <span class="nam">getattr</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="str">"__name__"</span><span class="op">,</span> <span class="str">"unknown"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t502" href="#t502">502</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t503" href="#t503">503</a></span><span class="t">    <span class="nam">intent</span> <span class="op">=</span> <span class="nam">runtime</span><span class="op">.</span><span class="nam">resolve_cost_model_intent</span><span class="op">(</span><span class="nam">supports_cost_model</span><span class="op">=</span><span class="nam">supports_cost_model</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t504" href="#t504">504</a></span><span class="t">    <span class="nam">mode</span> <span class="op">=</span> <span class="nam">runtime</span><span class="op">.</span><span class="nam">resolve_tuning_mode</span><span class="op">(</span><span class="nam">op_name</span><span class="op">,</span> <span class="nam">supports_cost_model</span><span class="op">=</span><span class="nam">supports_cost_model</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t505" href="#t505">505</a></span><span class="t">    <span class="key">if</span> <span class="nam">mode</span> <span class="key">is</span> <span class="key">not</span> <span class="nam">runtime</span><span class="op">.</span><span class="nam">TuningMode</span><span class="op">.</span><span class="nam">COST_MODEL</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t506" href="#t506">506</a></span><span class="t">        <span class="key">return</span> <span class="nam">default_policy</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">bench_fn</span><span class="op">,</span> <span class="nam">configs</span><span class="op">,</span> <span class="nam">args</span><span class="op">,</span> <span class="nam">kwargs</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t498" href="#t498">498</a></span><span class="t">    <span class="nam">op_name</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t499" href="#t499">499</a></span><span class="t">        <span class="nam">getattr</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="str">"_flagtune_op_name"</span><span class="op">,</span> <span class="key">None</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t500" href="#t500">500</a></span><span class="t">        <span class="key">or</span> <span class="nam">getattr</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="str">"_flagtune_expand_op_name"</span><span class="op">,</span> <span class="key">None</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t501" href="#t501">501</a></span><span class="t">        <span class="key">or</span> <span class="nam">getattr</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="str">"__name__"</span><span class="op">,</span> <span class="str">"unknown"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t502" href="#t502">502</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t503" href="#t503">503</a></span><span class="t">    <span class="nam">intent</span> <span class="op">=</span> <span class="nam">runtime</span><span class="op">.</span><span class="nam">resolve_cost_model_intent</span><span class="op">(</span><span class="nam">supports_cost_model</span><span class="op">=</span><span class="nam">supports_cost_model</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t504" href="#t504">504</a></span><span class="t">    <span class="nam">mode</span> <span class="op">=</span> <span class="nam">runtime</span><span class="op">.</span><span class="nam">resolve_tuning_mode</span><span class="op">(</span><span class="nam">op_name</span><span class="op">,</span> <span class="nam">supports_cost_model</span><span class="op">=</span><span class="nam">supports_cost_model</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t505" href="#t505">505</a></span><span class="t">    <span class="key">if</span> <span class="nam">mode</span> <span class="key">is</span> <span class="key">not</span> <span class="nam">runtime</span><span class="op">.</span><span class="nam">TuningMode</span><span class="op">.</span><span class="nam">COST_MODEL</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t506" href="#t506">506</a></span><span class="t">        <span class="key">return</span> <span class="nam">default_policy</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">bench_fn</span><span class="op">,</span> <span class="nam">configs</span><span class="op">,</span> <span class="nam">args</span><span class="op">,</span> <span class="nam">kwargs</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t507" href="#t507">507</a></span><span class="t">    <span class="nam">arguments</span> <span class="op">=</span> <span class="op">{</span><span class="op">**</span><span class="op">(</span><span class="nam">self</span><span class="op">.</span><span class="nam">nargs</span> <span class="key">or</span> <span class="op">{</span><span class="op">}</span><span class="op">)</span><span class="op">,</span> <span class="op">**</span><span class="nam">dict</span><span class="op">(</span><span class="nam">zip</span><span class="op">(</span><span class="nam">self</span><span class="op">.</span><span class="nam">arg_names</span><span class="op">,</span> <span class="nam">args</span><span class="op">)</span><span class="op">)</span><span class="op">,</span> <span class="op">**</span><span class="nam">kwargs</span><span class="op">}</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t508" href="#t508">508</a></span><span class="t">    <span class="nam">disabled_key</span> <span class="op">=</span> <span class="nam">failure_key</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">arguments</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t509" href="#t509">509</a></span><span class="t">    <span class="key">if</span> <span class="nam">intent</span> <span class="key">is</span> <span class="nam">runtime</span><span class="op">.</span><span class="nam">CostModelIntent</span><span class="op">.</span><span class="nam">AUTO</span> <span class="key">and</span> <span class="nam">is_auto_disabled</span><span class="op">(</span><span class="op">*</span><span class="nam">disabled_key</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -678,7 +678,7 @@
             <a class="nav" href="z_b27127878e695367_status_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-11 03:44 +0000
+            created at 2026-12-11 18:24 +0000
         </p>
     </div>
 </footer>
