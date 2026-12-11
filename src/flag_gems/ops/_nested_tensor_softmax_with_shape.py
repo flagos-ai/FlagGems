@@ -29,8 +29,10 @@ def _nested_tensor_softmax_with_shape_kernel(
     output_ptr,
     seq_lens_ptr,
     n_cols,
+    n_positions,
     n_heads,
     BLOCK_SIZE: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr,
 ):
     """Kernel for the nested-tensor softmax-with-shape operation.
 
@@ -41,33 +43,61 @@ def _nested_tensor_softmax_with_shape_kernel(
     columns.  Rows with ``s >= T_b`` and columns with ``t >= T_b`` are set to 0.
     """
 
-    # Flattened row layout over the padded tensor: row = (b * T_max + s) * H + h.
+    # Flattened row layout over the padded tensor: row = (b * n_positions + s) * H + h.
     row = tl.program_id(0)
-    b = row // (n_cols * n_heads)
-    rem = row % (n_cols * n_heads)
-    s = rem // n_heads
-
+    position = row // n_heads
+    b = position // n_positions
+    s = position % n_positions
     seq_len = tl.load(seq_lens_ptr + b)
-
+    valid_cols = tl.minimum(seq_len, n_cols)
+    base = row.to(tl.int64) * n_cols
     cols = tl.arange(0, BLOCK_SIZE)
-    mask = cols < n_cols
-    base = row * n_cols
 
-    x = tl.load(input_ptr + base + cols, mask=mask, other=-float("inf")).to(tl.float32)
+    if SINGLE_BLOCK:
+        if s < seq_len:
+            valid = cols < valid_cols
+            x = tl.load(input_ptr + base + cols, mask=valid, other=-float("inf")).to(
+                tl.float32
+            )
+            exp_x = tl.exp(x - tl.max(x, axis=0))
+            probs = tl.where(valid, exp_x / tl.sum(exp_x, axis=0), 0.0)
+        else:
+            probs = tl.full((BLOCK_SIZE,), 0.0, tl.float32)
+        tl.store(output_ptr + base + cols, probs, mask=cols < n_cols)
+        return
 
-    col_valid = cols < seq_len
-    x_masked = tl.where(col_valid, x, -float("inf"))
+    if s >= seq_len:
+        zeros = tl.full((BLOCK_SIZE,), 0.0, tl.float32)
+        for start in range(0, n_cols, BLOCK_SIZE):
+            offset = start + cols
+            tl.store(output_ptr + base + offset, zeros, mask=offset < n_cols)
+        return
 
-    x_max = tl.max(x_masked, axis=0)
-    exp_x = tl.exp(x_masked - x_max)
-    sum_exp = tl.sum(exp_x, axis=0)
-    softmax = exp_x / sum_exp
+    # Maintain the row max and the sum of exp(x - max) over the valid columns.
+    running_max = -float("inf")
+    sum_exp = 0.0
+    for start in range(0, valid_cols, BLOCK_SIZE):
+        offset = start + cols
+        x = tl.load(
+            input_ptr + base + offset, mask=offset < valid_cols, other=-float("inf")
+        ).to(tl.float32)
+        next_max = tl.maximum(running_max, tl.max(x, axis=0))
+        # A leading all -inf tile contributes zero without poisoning later tiles.
+        safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+        sum_exp = sum_exp * tl.exp(running_max - safe_max) + tl.sum(
+            tl.exp(x - safe_max), axis=0
+        )
+        running_max = next_max
 
-    row_valid = s < seq_len
-    softmax = tl.where(col_valid, softmax, 0.0)
-    softmax = tl.where(row_valid, softmax, 0.0)
-
-    tl.store(output_ptr + base + cols, softmax, mask=mask)
+    for start in range(0, n_cols, BLOCK_SIZE):
+        offset = start + cols
+        valid = offset < valid_cols
+        x = tl.load(input_ptr + base + offset, mask=valid, other=-float("inf")).to(
+            tl.float32
+        )
+        # Keep PyTorch's NaNs for valid rows whose logits are all -inf.
+        probs = tl.where(valid, tl.exp(x - running_max) / sum_exp, 0.0)
+        tl.store(output_ptr + base + offset, probs, mask=offset < n_cols)
 
 
 def _next_pow2(v: int) -> int:
@@ -91,16 +121,25 @@ def _nested_tensor_softmax_with_shape(
 
     # attn: [B, T_max, H, T_max]
     attn = self.to_padded_tensor(0.0).contiguous()
-    B, T_max, H, _ = attn.shape
+    B, n_positions, H, n_cols = attn.shape
+    out = torch.empty_like(attn)
+    if out.numel() == 0:
+        return out
 
     offsets = query.offsets()
     seq_lens = (offsets[1:] - offsets[:-1]).to(torch.int32).contiguous()
 
-    out = torch.empty_like(attn)
-    n_rows = B * T_max * H
-    BLOCK_SIZE = min(4096, _next_pow2(T_max))
+    n_rows = B * n_positions * H
+    BLOCK_SIZE = min(4096, _next_pow2(n_cols))
     grid = (n_rows,)
     _nested_tensor_softmax_with_shape_kernel[grid](
-        attn, out, seq_lens, T_max, H, BLOCK_SIZE=BLOCK_SIZE
+        attn,
+        out,
+        seq_lens,
+        n_cols,
+        n_positions,
+        H,
+        BLOCK_SIZE=BLOCK_SIZE,
+        SINGLE_BLOCK=n_cols <= BLOCK_SIZE,
     )
     return out
