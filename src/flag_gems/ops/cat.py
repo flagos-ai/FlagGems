@@ -588,7 +588,11 @@ def _cat_out_graph_impl(tensors, dim, out):
 def _cat_out_graph_fake(tensors, dim, out):
     non_empty, _, out_shape, dtype, device = _cat_metadata(tensors, dim)
     _validate_cat_out(out, dtype, device)
-    if len(non_empty) > 1 and _should_use_uint8_view_path(tensors) and out.dtype != dtype:
+    if (
+        len(non_empty) > 1
+        and _should_use_uint8_view_path(tensors)
+        and out.dtype != dtype
+    ):
         raise RuntimeError(f"cat.out: expected out dtype {dtype}, got {out.dtype}")
     if list(out.shape) != out_shape:
         out.resize_(out_shape)

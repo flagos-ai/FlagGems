@@ -483,7 +483,6 @@ def test_cat_meta_tensor(requires_grad):
     assert empty.is_meta and empty.shape == (0,)
 
 
-
 @pytest.mark.cat
 def test_cat_fake_promotes_empty_inputs_and_validates_out():
     from torch._subclasses.fake_tensor import FakeTensorMode
