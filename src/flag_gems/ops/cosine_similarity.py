@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +47,7 @@ def cosine_similarity_kernel(
     # Accumulate in float32 (or float64 for double inputs) so half/bfloat16
     # dot products and norms do not lose precision during the reduction.
     acc_dtype = tl.float64 if x1_ptr.type.element_ty == tl.float64 else tl.float32
-    pid = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = tle.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     row_mask = pid < N
     dot = tl.zeros([BLOCK_M], dtype=acc_dtype)
     norm1 = tl.zeros([BLOCK_M], dtype=acc_dtype)
