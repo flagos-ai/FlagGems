@@ -407,12 +407,12 @@ def test_add_backward_fused_kernel_count(dtype):
 def test_add_contract_rejects_integer_alpha_before_writes(alpha):
     a = torch.tensor([16777217, -3], dtype=torch.int64, device=flag_gems.device)
     b = torch.ones_like(a)
-    original = a.clone()
+    original = a.cpu().clone()
     with pytest.raises(RuntimeError):
         flag_gems.add(a, b, alpha=alpha)
     with pytest.raises(RuntimeError):
         flag_gems.add_(a, b, alpha=alpha)
-    utils.gems_assert_equal(a, original)
+    utils.gems_assert_equal(a.cpu(), original)
 
 
 @pytest.mark.add
