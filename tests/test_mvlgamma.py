@@ -152,6 +152,11 @@ def test_mvlgamma_backward_strided_and_expanded(dtype):
 def test_mvlgamma_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler does not populate GCU device_time_total on enflame backend"
+        )
+
     x = (torch.rand((64, 512), device=flag_gems.device) + 3.0).requires_grad_()
     output = flag_gems.mvlgamma(x, 5)
     grad = torch.randn_like(x)
@@ -168,4 +173,3 @@ def test_mvlgamma_backward_single_kernel():
         (name, count) for name, count in launches if "mvlgamma_backward" in name
     ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches

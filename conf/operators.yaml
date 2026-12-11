@@ -15581,7 +15581,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: nan_to_num
   description: 'Replaces `NaN`, positive infinity, and negative infinity values in
     `input`
