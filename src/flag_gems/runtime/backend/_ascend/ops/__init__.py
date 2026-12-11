@@ -109,6 +109,7 @@ from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
+from .conv2d import conv2d
 from .conv_tbc import conv_tbc, conv_tbc_out
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
@@ -648,6 +649,7 @@ __all__ = [
     "column_stack_out",
     "concat",
     "concatenate",
+    "conv2d",
     "conv_tbc",
     "conv_tbc_out",
     "convolution_backward",
