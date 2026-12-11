@@ -213,6 +213,10 @@ def test_amp_foreach_non_finite_check_and_unscale__mutation_contract(initial_fou
     ref_tensors = [utils.to_reference(tensor.clone(), False) for tensor in tensors]
     ref_found = utils.to_reference(found_inf.clone(), False)
     ref_scale = utils.to_reference(inv_scale.clone(), False)
+    if flag_gems.vendor_name == "ascend":
+        ref_tensors = [tensor.cpu() for tensor in ref_tensors]
+        ref_found = ref_found.cpu()
+        ref_scale = ref_scale.cpu()
     torch._amp_foreach_non_finite_check_and_unscale_(ref_tensors, ref_found, ref_scale)
 
     result = _unscale_and_check(tensors, found_inf, inv_scale)
