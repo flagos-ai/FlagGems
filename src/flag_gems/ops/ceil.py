@@ -22,6 +22,14 @@ from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import pointwise_dynamic
 
+try:
+    from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+except ImportError:
+
+    def _is_fake_tensor(tensor):
+        return hasattr(tensor, "fake_mode")
+
+
 _ZERO_FILL_LAUNCHERS = {}
 
 
@@ -85,23 +93,36 @@ def ceil_func(x):
     return tl.ceil(x.to(tl.float32)).to(x.dtype)
 
 
-def _ceil_forward(A):
-    logger.debug("GEMS CEIL")
-    return ceil_func(A)
+def _ceil_tensor(A, out=None):
+    if (
+        A.is_meta
+        or _is_fake_tensor(A)
+        or (out is not None and (out.is_meta or _is_fake_tensor(out)))
+    ):
+        # Inductor can wrap a storage-free FakeTensor in a FunctionalTensor.
+        # The Torch reference records ceil without launching a device kernel.
+        from torch._refs import ceil as reference_ceil
 
-
-def ceil_out(A, *, out=None):
-    logger.debug("GEMS CEIL_OUT")
+        return reference_ceil(A, out=out)
     if out is None:
         return ceil_func(A)
     ceil_func(A, out0=out)
     return out
 
 
+def _ceil_forward(A):
+    logger.debug("GEMS CEIL")
+    return _ceil_tensor(A)
+
+
+def ceil_out(A, *, out=None):
+    logger.debug("GEMS CEIL_OUT")
+    return _ceil_tensor(A, out)
+
+
 def ceil_(A):
     logger.debug("GEMS CEIL_")
-    ceil_func(A, out0=A)
-    return A
+    return _ceil_tensor(A, A)
 
 
 def ceil(A):
