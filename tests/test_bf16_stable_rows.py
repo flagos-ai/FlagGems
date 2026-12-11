@@ -52,3 +52,26 @@ def test_bf16_stable_rows(rows, width, descending):
     )
     assert torch.equal(indices.T.cpu(), ref.indices)
     assert torch.equal(values.T.cpu().view(torch.int16), ref.values.view(torch.int16))
+
+
+def test_torch_sort_stable_dispatches_bf16_rows():
+    # Ties and an odd tail exercise both stable ordering and the partial tile.
+    host = (torch.arange(4 * 513).reshape(4, 513) % 23).to(torch.bfloat16)
+    reference = torch.sort(host, dim=-1, stable=True, descending=True)
+    device_input = host.to(flag_gems.device).T
+
+    with flag_gems.use_gems():
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CPU]
+        ) as trace:
+            values, indices = torch.sort(
+                device_input, dim=0, stable=True, descending=True
+            )
+
+    assert any(
+        event.key == "flag_gems_tle::stable_rows" for event in trace.key_averages()
+    )
+    assert torch.equal(indices.T.cpu(), reference.indices)
+    assert torch.equal(
+        values.T.cpu().view(torch.int16), reference.values.view(torch.int16)
+    )
