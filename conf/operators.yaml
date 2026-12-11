@@ -3774,7 +3774,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: chunk_cat
   description: Triton kernel implementation for _chunk_cat.
   for:
@@ -3848,7 +3848,7 @@ ops:
   kind:
   - Math
   stages:
-  - beta: 5.5.0
+  - beta: '5.5.0'
 - id: clamp_min
   description: A variant of `clamp()` with `min` set to `min`.
   for:
