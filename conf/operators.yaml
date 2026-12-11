@@ -13076,6 +13076,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: linalg_matrix_sqrth_backward
+  description: |
+    First-order autograd rule for linalg_matrix_sqrth implemented with Triton kernels.
+  for:
+    - linalg_matrix_sqrth
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_matrix_sqrth_out
   description: Writes the principal square root of a symmetric or Hermitian positive-definite
     matrix to an output tensor.
