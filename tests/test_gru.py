@@ -17,8 +17,44 @@ else:
     if flag_gems.runtime.device.support_fp64:
         DTYPES.append(torch.float64)
 
-torch.backends.cudnn.allow_tf32 = False
-torch.backends.cuda.matmul.allow_tf32 = False
+IS_ENFLAME = flag_gems.vendor_name == "enflame"
+
+if IS_ENFLAME:
+
+    @pytest.fixture(autouse=True)
+    def _disable_tf32():
+        """Run this module with TF32 off, without leaking the switch globally.
+
+        Setting these at import time also affected every other test module of
+        the session; combined with the fp32_precision /
+        set_float32_matmul_precision pins used by sibling modules, torch then
+        reports that the legacy and new matmul-precision APIs were mixed and
+        refuses the precision query that aten references need. Scoped to this
+        module and restored afterwards. Only used on enflame; other vendors
+        keep the original import-time switch.
+        """
+        saved_cudnn = torch.backends.cudnn.allow_tf32
+        saved_matmul = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            yield
+        finally:
+            torch.backends.cudnn.allow_tf32 = saved_cudnn
+            torch.backends.cuda.matmul.allow_tf32 = saved_matmul
+
+else:
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
+
+
+def _reference(tensor):
+    return (
+        tensor.cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(tensor)
+    )
+
 
 _GRU_INPUT_SHAPES = [
     (6, 7, 10, 6, 2),
@@ -79,9 +115,9 @@ def test_gru(
     h0 = torch.randn(state_shape, device=flag_gems.device, dtype=dtype)
     params = tuple(gru._flat_weights)
 
-    ref_input = utils.to_reference(input)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_input = _reference(input)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.gru(
         ref_input,
         ref_h0,
@@ -180,10 +216,10 @@ def test_gru_data(
     data = packed.data
     batch_sizes = packed.batch_sizes
 
-    ref_data = utils.to_reference(data)
-    ref_batch_sizes = utils.to_reference(batch_sizes)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_data = _reference(data)
+    ref_batch_sizes = _reference(batch_sizes)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.ops.aten.gru.data(
         ref_data,
         ref_batch_sizes,
