@@ -4834,6 +4834,19 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: cos_backward
+  description: The backward computation of `cos()`, exercised through the autograd
+    of the forward operator.
+  for:
+  - cos
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5.0'
 - id: cosh
   description: Returns a new tensor with the hyperbolic cosine of the elements of
     `input`.
