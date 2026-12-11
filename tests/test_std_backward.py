@@ -55,9 +55,8 @@ def test_std_backward(shape, unbiased, dtype):
 @pytest.mark.parametrize("correction", [0, 1])
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize("keepdim", [False, True])
-def test_std_backward_dim(
-    shape=(4, 5), dtype=torch.float32, correction=1, dim=0, keepdim=False
-):
+@pytest.mark.parametrize("shape", [(8,), (4, 5)])
+def test_std_backward_dim(shape, dtype, correction, dim, keepdim):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
 
