@@ -421,6 +421,15 @@ def test__logcumsumexp_out_noncontiguous(dtype):
 def test__logcumsumexp_out_rejects_mismatched_dtype():
     inp = torch.randn(3, 4, device=flag_gems.device)
     out = torch.empty(3, 4, dtype=torch.float64, device=flag_gems.device)
+    if out.dtype != torch.float64:
+        # Some backends do not have float64 storage and silently coerce the
+        # requested buffer to float32 (measured on kunlunxin: support_fp64 is
+        # False). The mismatch contract cannot be exercised when the float64
+        # ``out`` tensor itself is not representable on the device.
+        pytest.skip(
+            f"{flag_gems.vendor_name} coerces a float64 out buffer to "
+            f"{out.dtype}; dtype-mismatch prerequisite unavailable"
+        )
 
     # The reference must stay on the input's device: ATen's CUDA kernel rejects
     # a mismatched dtype, while the CPU kernel silently accepts it (measured),
