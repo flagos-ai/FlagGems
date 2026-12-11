@@ -554,16 +554,19 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
     self_data = grad_self if write_self else grad
     source_data = grad_source if need_source else grad
     elems_per_slot = 1
+    grad_strides = tuple(grad.stride())
+    grad_contiguous = grad.is_contiguous()
     if grad.is_complex():
         real_dtype = {
             torch.complex32: torch.float16,
             torch.complex64: torch.float32,
             torch.complex128: torch.float64,
         }[grad.dtype]
-        data = grad.view(real_dtype)
+        data = grad.contiguous().view(real_dtype)
         self_data = grad_self.view(real_dtype) if write_self else data
         source_data = grad_source.view(real_dtype) if need_source else data
         elems_per_slot = 2
+        grad_contiguous = True
 
     # Wide tiles reduce the number of membership scans for sparse, large inputs.
     # Keep the regular overwrite tile small to bound the comparison matrix.
@@ -583,8 +586,8 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
         need_source,
         elems_per_slot,
         tuple(grad.shape),
-        tuple(grad.stride()),
-        grad.is_contiguous(),
+        grad_strides,
+        grad_contiguous,
         block_size,
         index_block_size,
         num_warps=4,
@@ -645,7 +648,9 @@ class PutFunction(torch.autograd.Function):
 
 def put(self, index, source, accumulate=False):
     logger.debug("GEMS PUT")
-    return PutFunction.apply(self, index, source, accumulate)
+    if torch.is_grad_enabled() and (self.requires_grad or source.requires_grad):
+        return PutFunction.apply(self, index, source, accumulate)
+    return _put_forward(self, index, source, accumulate)
 
 
 def put_out(self, index, source, accumulate=False, *, out=None):

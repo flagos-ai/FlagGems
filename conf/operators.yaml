@@ -17713,7 +17713,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: put_out
   description: 'A variant of `put()` that writes the result into the `out` tensor.
 
