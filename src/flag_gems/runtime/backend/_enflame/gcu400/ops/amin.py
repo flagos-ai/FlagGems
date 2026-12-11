@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.amin import amin_backward
+from flag_gems.ops.amin import amin_backward as _common_amin_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -657,13 +657,431 @@ def _amin_forward(inp, dim=None, keepdim=False):
     return out
 
 
+# Few large programs beat a tile-per-program launch on the flat passes: raising
+# this to one program per tile (64/128 CTAs) regressed 1D by ~25-30%.
+AMIN_BACKWARD_FULL_GRID = 48
+
+# Row backward: whole-row single pass needs the full reduced row in one tile.
+# Cap the tile at 256KB and only take this path when the row is short enough
+# (long rows would need an oversized tile and fall back to the loop kernel).
+AMIN_BWD_ONEPASS_BYTES = 64 * 1024
+AMIN_BWD_ONEPASS_MAX_N = 8192
+
+
+@libentry()
+@triton.jit
+def amin_backward_row_kernel(
+    grad_output,
+    inp,
+    output,
+    grad_input,
+    M,
+    N,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    # Trailing-dim reduce: each program owns BLOCK_M rows, counts ties/NaNs in
+    # pass 1 and writes the scaled mask in pass 2.
+    pid = tle.program_id(0)
+    nprog = tl.num_programs(0)
+    num_groups = tl.cdiv(M, BLOCK_M)
+    for g in range(pid, num_groups, nprog):
+        rows = g * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = rows < M
+        minimum = tl.load(output + rows, mask=row_mask, other=0.0)
+        grad = tl.load(grad_output + rows, mask=row_mask, other=0.0).to(tl.float32)
+        count_acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.int32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            ptrs = inp + rows[:, None] * N + cols[None, :]
+            if EVEN_M and EVEN_N:
+                value = tl.load(ptrs)
+                hit = value == minimum[:, None]
+            else:
+                mask = row_mask[:, None] & (cols < N)[None, :]
+                value = tl.load(ptrs, mask=mask, other=0.0)
+                hit = (value == minimum[:, None]) & mask
+            count_acc += hit.to(tl.int32)
+        count = tl.sum(count_acc, axis=1)
+        # A NaN anywhere makes amin NaN, so `value == minimum` is then False for
+        # every lane and count==0 already marks the row invalid.
+        valid = count > 0
+        scaled = grad / tl.where(valid, count, 1).to(tl.float32)
+        scaled = tl.where(valid, scaled, float("nan"))
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            ptrs = inp + rows[:, None] * N + cols[None, :]
+            if EVEN_M and EVEN_N:
+                value = tl.load(ptrs)
+                res = tl.where(value == minimum[:, None], scaled[:, None], 0.0)
+                res = tl.where(valid[:, None], res, float("nan"))
+                tl.store(grad_input + rows[:, None] * N + cols[None, :], res)
+            else:
+                mask = row_mask[:, None] & (cols < N)[None, :]
+                value = tl.load(ptrs, mask=mask, other=0.0)
+                res = tl.where(value == minimum[:, None], scaled[:, None], 0.0)
+                res = tl.where(valid[:, None], res, float("nan"))
+                tl.store(grad_input + rows[:, None] * N + cols[None, :], res, mask=mask)
+
+
+@libentry()
+@triton.jit
+def amin_backward_row1_kernel(
+    grad_output,
+    inp,
+    output,
+    grad_input,
+    M,
+    N,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+):
+    # Whole-row single pass: the reduced span N fits in one BLOCK_N tile, so the
+    # tie/NaN count and the masked write share the same load (one read + one
+    # write instead of the loop kernel's two reads).  Used when N is small
+    # enough that BLOCK_M rows stay within the DSM tile budget.
+    pid = tle.program_id(0)
+    nprog = tl.num_programs(0)
+    num_groups = tl.cdiv(M, BLOCK_M)
+    cols = tl.arange(0, BLOCK_N)
+    for g in range(pid, num_groups, nprog):
+        rows = g * BLOCK_M + tl.arange(0, BLOCK_M)
+        row_mask = rows < M
+        minimum = tl.load(output + rows, mask=row_mask, other=0.0)
+        grad = tl.load(grad_output + rows, mask=row_mask, other=0.0).to(tl.float32)
+        ptrs = inp + rows[:, None] * N + cols[None, :]
+        if EVEN_M and EVEN_N:
+            value = tl.load(ptrs)
+            hit = value == minimum[:, None]
+        else:
+            mask = row_mask[:, None] & (cols < N)[None, :]
+            value = tl.load(ptrs, mask=mask, other=0.0)
+            hit = (value == minimum[:, None]) & mask
+        count = tl.sum(hit.to(tl.int32), axis=1)
+        valid = count > 0
+        scaled = grad / tl.where(valid, count, 1).to(tl.float32)
+        scaled = tl.where(valid, scaled, float("nan"))
+        res = tl.where(hit, scaled[:, None], 0.0)
+        res = tl.where(valid[:, None], res, float("nan"))
+        if EVEN_M and EVEN_N:
+            tl.store(grad_input + rows[:, None] * N + cols[None, :], res)
+        else:
+            tl.store(grad_input + rows[:, None] * N + cols[None, :], res, mask=mask)
+
+
+@libentry()
+@triton.jit
+def amin_backward_strided_kernel(
+    grad_output,
+    inp,
+    output,
+    grad_input,
+    K,
+    J,
+    total,
+    num_jt,
+    BLOCK_K: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    EVEN_J: tl.constexpr,
+):
+    # Middle-dim reduce on a contiguous (I, K, J) view; whole-J tiles keep
+    # each load a contiguous DMA block.
+    pid = tle.program_id(0)
+    nprog = tl.num_programs(0)
+    for w in range(pid, total, nprog):
+        pi = w // num_jt
+        pj = w % num_jt
+        cols = pj * BLOCK_J + tl.arange(0, BLOCK_J)
+        col_mask = cols < J
+        out_off = pi * J + cols
+        minimum = tl.load(output + out_off, mask=col_mask, other=0.0)
+        grad = tl.load(grad_output + out_off, mask=col_mask, other=0.0).to(tl.float32)
+        base = pi * (K * J)
+        count_acc = tl.zeros([BLOCK_K, BLOCK_J], dtype=tl.int32)
+        for off in range(0, K, BLOCK_K):
+            rows = off + tl.arange(0, BLOCK_K)
+            ptrs = inp + base + rows[:, None] * J + cols[None, :]
+            if EVEN_K and EVEN_J:
+                value = tl.load(ptrs)
+                hit = value == minimum[None, :]
+            else:
+                mask = (rows < K)[:, None] & col_mask[None, :]
+                value = tl.load(ptrs, mask=mask, other=0.0)
+                hit = (value == minimum[None, :]) & mask
+            count_acc += hit.to(tl.int32)
+        count = tl.sum(count_acc, axis=0)
+        valid = count > 0
+        scaled = grad / tl.where(valid, count, 1).to(tl.float32)
+        scaled = tl.where(valid, scaled, float("nan"))
+        for off in range(0, K, BLOCK_K):
+            rows = off + tl.arange(0, BLOCK_K)
+            ptrs = inp + base + rows[:, None] * J + cols[None, :]
+            if EVEN_K and EVEN_J:
+                value = tl.load(ptrs)
+                res = tl.where(value == minimum[None, :], scaled[None, :], 0.0)
+                res = tl.where(valid[None, :], res, float("nan"))
+                tl.store(grad_input + base + rows[:, None] * J + cols[None, :], res)
+            else:
+                mask = (rows < K)[:, None] & col_mask[None, :]
+                value = tl.load(ptrs, mask=mask, other=0.0)
+                res = tl.where(value == minimum[None, :], scaled[None, :], 0.0)
+                res = tl.where(valid[None, :], res, float("nan"))
+                tl.store(
+                    grad_input + base + rows[:, None] * J + cols[None, :],
+                    res,
+                    mask=mask,
+                )
+
+
+@libentry()
+@triton.jit
+def amin_backward_full_count_kernel(
+    inp,
+    output,
+    count_part,
+    N,
+    BLOCK: tl.constexpr,
+):
+    # Full reduction pass 1: split the flat buffer across programs so the
+    # tie count no longer serializes on a single program.
+    pid = tle.program_id(0)
+    nprog = tl.num_programs(0)
+    minimum = tl.load(output)
+    count = tl.zeros([BLOCK], dtype=tl.int32)
+    for off in range(pid * BLOCK, N, nprog * BLOCK):
+        idx = off + tl.arange(0, BLOCK)
+        mask = idx < N
+        value = tl.load(inp + idx, mask=mask, other=0.0)
+        count += tl.where((value == minimum) & mask, 1, 0)
+    tl.store(count_part + pid, tl.sum(count))
+
+
+@libentry()
+@triton.jit
+def amin_backward_full_write_kernel(
+    grad_output,
+    inp,
+    output,
+    grad_input,
+    count_part,
+    N,
+    G,
+    BLOCK: tl.constexpr,
+    BLOCK_G: tl.constexpr,
+):
+    # Full reduction pass 2: each program folds the small partial array and
+    # writes its own flat slice of the gradient.
+    pid = tle.program_id(0)
+    nprog = tl.num_programs(0)
+    offs = tl.arange(0, BLOCK_G)
+    gmask = offs < G
+    count = tl.sum(tl.load(count_part + offs, mask=gmask, other=0), axis=0)
+    minimum = tl.load(output)
+    grad = tl.load(grad_output).to(tl.float32)
+    valid = count > 0
+    scaled = grad / tl.where(valid, count, 1).to(tl.float32)
+    scaled = tl.where(valid, scaled, float("nan"))
+    for off in range(pid * BLOCK, N, nprog * BLOCK):
+        idx = off + tl.arange(0, BLOCK)
+        mask = idx < N
+        value = tl.load(inp + idx, mask=mask, other=0.0)
+        res = tl.where((value == minimum) & mask, scaled, 0.0)
+        res = tl.where(valid, res, float("nan"))
+        tl.store(grad_input + idx, res, mask=mask)
+
+
+def _amin_backward_layout(inp, dim):
+    # Classify the reduce layout: ("full",) / ("rows", M, N) /
+    # ("strided", I, K, J); None falls back to the generic kernel.
+    nd = inp.ndim
+    if dim is None or (not isinstance(dim, int) and len(dim) == 0):
+        reduce_dims = tuple(range(nd))
+    elif isinstance(dim, int):
+        reduce_dims = (dim % nd,)
+    else:
+        reduce_dims = tuple(d % nd for d in dim)
+    if len(reduce_dims) == nd:
+        return ("full",) if inp.is_contiguous() else None
+    if not inp.is_contiguous():
+        return None
+    reduced = sorted(set(reduce_dims))
+    if len(reduced) != len(reduce_dims):
+        return None
+    shape = inp.shape
+    if reduced == list(range(nd - len(reduced), nd)):
+        N = 1
+        for d in reduced:
+            N *= shape[d]
+        return ("rows", inp.numel() // N, N)
+    lo, hi = reduced[0], reduced[-1]
+    if reduced != list(range(lo, hi + 1)):
+        return None
+    I = 1  # noqa: E741
+    for d in range(lo):
+        I *= shape[d]  # noqa: E741
+    K = 1
+    for d in range(lo, hi + 1):
+        K *= shape[d]
+    J = 1
+    for d in range(hi + 1, nd):
+        J *= shape[d]
+    return ("strided", I, K, J)
+
+
+def _amin_backward_full(grad_output, inp, output):
+    N = inp.numel()
+    block = max(1024, 32768 // inp.element_size())
+    grid = min(AMIN_BACKWARD_FULL_GRID, max(1, triton.cdiv(N, block)))
+    block_g = triton.next_power_of_2(grid)
+    count_part = torch.empty((grid,), dtype=torch.int32, device=inp.device)
+    grad_input = torch.empty_like(inp)
+    with torch_device_fn.device(inp.device):
+        amin_backward_full_count_kernel[(grid,)](
+            inp, output, count_part, N, BLOCK=block, num_warps=2
+        )
+        amin_backward_full_write_kernel[(grid,)](
+            grad_output,
+            inp,
+            output,
+            grad_input,
+            count_part,
+            N,
+            grid,
+            BLOCK=block,
+            BLOCK_G=block_g,
+            num_warps=2,
+        )
+    return grad_input
+
+
+def _amin_backward_rows_config(inp, M, N):
+    # Backward tiles are smaller than the forward ones because the count pass
+    # keeps two int32 accumulators live next to the loaded tile.
+    esize = inp.element_size()
+    block_n = min(triton.next_power_of_2(N), 128 if esize == 4 else 256)
+    block_m = min(triton.next_power_of_2(M), 64)
+    while triton.cdiv(M, block_m) < 24 and block_m > 8:
+        block_m //= 2
+    return (
+        block_m,
+        block_n,
+        M % block_m == 0,
+        N % block_n == 0,
+        2,
+    )
+
+
+def _amin_backward_rows_onepass_config(inp, M, N):
+    # Whole-row single-pass tile: BLOCK_N spans the full reduced row, BLOCK_M is
+    # capped so the loaded tile stays within the DSM budget.
+    esize = inp.element_size()
+    block_n = triton.next_power_of_2(N)
+    max_bm = max(1, AMIN_BWD_ONEPASS_BYTES // (block_n * esize))
+    block_m = min(triton.next_power_of_2(M), max_bm, 16)
+    while triton.cdiv(M, block_m) < 24 and block_m > 1:
+        block_m //= 2
+    return block_m, block_n, M % block_m == 0, N == block_n
+
+
+def _amin_backward_rows(grad_output, inp, output, M, N):
+    grad_input = torch.empty_like(inp)
+    if N <= AMIN_BWD_ONEPASS_MAX_N:
+        block_m, block_n, even_m, even_n = _amin_backward_rows_onepass_config(inp, M, N)
+        grid = (min(triton.cdiv(M, block_m), 65535),)
+        with torch_device_fn.device(inp.device):
+            amin_backward_row1_kernel[grid](
+                grad_output,
+                inp,
+                output,
+                grad_input,
+                M,
+                N,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                EVEN_M=even_m,
+                EVEN_N=even_n,
+                num_warps=4,
+            )
+        return grad_input
+    block_m, block_n, even_m, even_n, num_warps = _amin_backward_rows_config(inp, M, N)
+    grid = (min(triton.cdiv(M, block_m), 65535),)
+    with torch_device_fn.device(inp.device):
+        amin_backward_row_kernel[grid](
+            grad_output,
+            inp,
+            output,
+            grad_input,
+            M,
+            N,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            EVEN_M=even_m,
+            EVEN_N=even_n,
+            num_warps=num_warps,
+        )
+    return grad_input
+
+
+def _amin_backward_strided(grad_output, inp, output, I, K, J):  # noqa: E741
+    block_j, block_k, even_k, even_j, num_jt = _amin_strided_config(inp, J, K)
+    total = I * num_jt
+    grid = (min(total, AMIN_STRIDED_GRID),)
+    grad_input = torch.empty_like(inp)
+    with torch_device_fn.device(inp.device):
+        amin_backward_strided_kernel[grid](
+            grad_output,
+            inp,
+            output,
+            grad_input,
+            K,
+            J,
+            total,
+            num_jt,
+            BLOCK_K=block_k,
+            BLOCK_J=block_j,
+            EVEN_K=even_k,
+            EVEN_J=even_j,
+            num_warps=2,
+        )
+    return grad_input
+
+
+def amin_backward(grad_output, inp, output, dim=None, keepdim=False):
+    logger.debug("GEMS_ENFLAME AMIN_BACKWARD")
+    fast = (
+        inp.is_floating_point()
+        and grad_output.is_contiguous()
+        and output.is_contiguous()
+        and grad_output.numel() == output.numel()
+    )
+    layout = _amin_backward_layout(inp, dim) if fast else None
+    if layout is None:
+        return _common_amin_backward(grad_output, inp, output, dim, keepdim)
+    if layout[0] == "full":
+        return _amin_backward_full(grad_output, inp, output)
+    if layout[0] == "rows":
+        _, M, N = layout
+        if output.numel() != M:
+            return _common_amin_backward(grad_output, inp, output, dim, keepdim)
+        return _amin_backward_rows(grad_output, inp, output, M, N)
+    _, I, K, J = layout  # noqa: E741
+    if output.numel() != I * J:  # noqa: E741
+        return _common_amin_backward(grad_output, inp, output, dim, keepdim)
+    return _amin_backward_strided(grad_output, inp, output, I, K, J)  # noqa: E741
+
+
 class AminFunction(torch.autograd.Function):
     """Autograd wrapper for ``torch.amin`` on GCU400.
 
     The backend reduction in :func:`_amin_forward` has no autograd formula of
     its own, so an input that requires grad is routed through this Function:
     ``forward`` runs the specialized reduction, ``backward`` the tie-aware
-    ``amin_backward`` kernel shared with the generic implementation.
+    ``amin_backward`` kernel.
     """
 
     @staticmethod
