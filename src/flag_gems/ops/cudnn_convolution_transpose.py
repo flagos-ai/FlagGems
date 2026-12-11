@@ -23,6 +23,9 @@ import torch.nn.grad  # noqa: F401
 import triton
 import triton.language as tl
 
+from flag_gems.ops.cudnn_convolution_transpose_backward import (
+    cudnn_convolution_transpose_backward,
+)
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -317,6 +320,7 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         ctx.output_padding = (output_padding_height, output_padding_width)
         ctx.dilation = (dilation_height, dilation_width)
         ctx.groups = groups
+        ctx.allow_tf32 = allow_tf32
         ctx.weight_info = (out_c, weight_c, weight_height, weight_width)
         ctx.input_info = (in_n, in_c, input_height, input_width)
 
@@ -332,6 +336,7 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         output_padding = ctx.output_padding
         dilation = ctx.dilation
         groups = ctx.groups
+        allow_tf32 = ctx.allow_tf32
 
         # Transpose convolution is the adjoint of a plain convolution that uses
         # the same weight W (layout (in_c, out_c/groups, kH, kW)):
@@ -356,13 +361,19 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         if crop_w:
             grad_output = grad_output[..., : grad_output.shape[-1] - crop_w]
 
-        grad_input = torch.nn.functional.conv2d(
+        # This Torch build has no ``aten::cudnn_convolution_transpose_backward``
+        # dispatcher op, so autograd cannot be routed there; the Triton kernel
+        # is called directly to produce the input gradient instead.
+        grad_input = cudnn_convolution_transpose_backward(
             grad_output,
+            input,
             weight,
-            stride=stride,
             padding=padding,
+            output_padding=(0, 0),
+            stride=stride,
             dilation=dilation,
             groups=groups,
+            allow_tf32=allow_tf32,
         )
 
         grad_weight = torch.nn.grad.conv2d_weight(
