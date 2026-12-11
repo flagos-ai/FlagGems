@@ -148,6 +148,15 @@ def test_sparse_csc_tensor_rejects_dtype_mismatch(dtype):
         "the assertion vehicle cannot run"
     ),
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "torch aten not support due to: kunlunxin native aten::_to_sparse_csr "
+        "has no device kernel (AcceleratorError: invalid device function) and "
+        "the vendor shim only swaps the CSC layout, so the CSC->CSR roundtrip "
+        "used as the assertion vehicle cannot validate the result"
+    ),
+)
 def test_sparse_csc_tensor_roundtrip_to_csr(dtype):
     """The constructed CSC tensor converts to CSR with identical contents."""
     sp = _make_csc((256, 256), dtype)
