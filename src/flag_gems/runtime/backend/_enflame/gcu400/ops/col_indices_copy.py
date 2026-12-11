@@ -19,9 +19,10 @@ preserving the stored plain-index dtype, shape ``(batch_dims + (nnz,))``, and
 non-aliasing with ``self``'s storage.  The ``.out`` overload writes into the
 caller buffer and returns that object.
 
-The body is a single fully coalesced flat copy; BLOCK=1024 with four warps
-keeps 128-bit accesses while covering the SMs on the low-nnz cases where a
-wider block leaves most of the device idle.
+The copy is a single flat Triton kernel over the contiguous index buffer.  A
+fixed small grid with a grid-stride loop keeps the program count near the GCU
+SIP topology instead of spawning one CTA per tile, which otherwise dominates
+the launch cost of this launch-bound metadata copy.
 """
 
 import logging
@@ -30,12 +31,19 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
-# One CTA covers a fixed byte footprint; BLOCK=1024 keeps 128-bit lanes
-# while spreading work across SMs for this launch-bound metadata copy.
-_BLOCK = 1024
-_MASK = _BLOCK - 1
+# Fixed grid near the GCU400 SIP topology; a grid-stride loop covers the buffer.
+_GRID = 24
+# Block size tracks the buffer size: small buffers favour more programs, the
+# mid-size band favours a wider block, and large buffers the middle width.
+_SMALL_LIMIT = 131072
+_MID_LIMIT = 262144
+_SMALL_BLOCK = 4096
+_MID_BLOCK = 16384
+_LARGE_BLOCK = 8192
 _NUM_WARPS = 4
 
 _LAYOUT_NAMES = {
@@ -49,37 +57,75 @@ _LAYOUT_NAMES = {
 
 
 @triton.jit
-def _col_indices_copy_masked(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+def _col_copy_full(src_ptr, dst_ptr, nblk, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n
-    tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
+    step = tl.num_programs(0)
+    for b in tl.range(pid, nblk, step):
+        off = b * BLOCK + tl.arange(0, BLOCK)
+        tl.store(
+            dst_ptr + off,
+            tl.load(src_ptr + off, cache_modifier=".cg"),
+            cache_modifier=".cs",
+        )
 
 
 @triton.jit
-def _col_indices_copy_exact(src_ptr, dst_ptr, BLOCK: tl.constexpr):
+def _col_copy_masked(src_ptr, dst_ptr, n, nblk, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    tl.store(dst_ptr + offs, tl.load(src_ptr + offs))
+    step = tl.num_programs(0)
+    for b in tl.range(pid, nblk, step):
+        off = b * BLOCK + tl.arange(0, BLOCK)
+        mask = off < n
+        tl.store(
+            dst_ptr + off,
+            tl.load(src_ptr + off, mask=mask, cache_modifier=".cg"),
+            mask=mask,
+        )
+
+
+def _copy_strided(src, dst):
+    """Copy a non-contiguous source/out through the shared strided Triton kernel.
+
+    The values-copy module owns the byte-granular stride kernels for arbitrary
+    layouts; reusing them keeps every element moved by a Triton kernel.
+    """
+    from .values_copy import _copy_source
+
+    _copy_source(src, dst)
+
+
+def _copy(src, dst):
+    n = src.numel()
+    if n == 0:
+        return
+    if not (src.is_contiguous() and dst.is_contiguous()):
+        _copy_strided(src, dst)
+        return
+    if n <= _SMALL_LIMIT:
+        block = _SMALL_BLOCK
+    elif n <= _MID_LIMIT:
+        block = _MID_BLOCK
+    else:
+        block = _LARGE_BLOCK
+    nblk = (n + block - 1) // block
+    grid = (min(_GRID, nblk),)
+    with torch_device_fn.device(src.device):
+        if n % block == 0:
+            _col_copy_full[grid](src, dst, nblk, BLOCK=block, num_warps=_NUM_WARPS)
+        else:
+            _col_copy_masked[grid](src, dst, n, nblk, BLOCK=block, num_warps=_NUM_WARPS)
 
 
 def _col_indices_copy_impl(self, out=None):
-    """Copy ``self.col_indices()`` into a fresh buffer or the given ``out``."""
+    """Copy ``self.col_indices()`` into a fresh contiguous buffer or ``out``."""
     src = self.col_indices()
-    n = src.numel()
 
     if out is None:
         out = torch.empty_like(src)
+        _copy(src, out)
+        return out
 
-    if n:
-        if n & _MASK:
-            _col_indices_copy_masked[((n + _MASK) // _BLOCK,)](
-                src, out, n, BLOCK=_BLOCK, num_warps=_NUM_WARPS
-            )
-        else:
-            _col_indices_copy_exact[(n >> 10,)](
-                src, out, BLOCK=_BLOCK, num_warps=_NUM_WARPS
-            )
+    _copy(src, out)
     return out
 
 
@@ -105,9 +151,9 @@ def col_indices_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.T
             + _LAYOUT_NAMES.get(layout, str(layout))
         )
     if out is None:
-        logger.debug("GEMS_ENFLAME_GCU400 COL_INDICES_COPY")
+        logger.debug("GEMS_ENFLAME COL_INDICES_COPY")
         return _col_indices_copy_impl(self)
-    logger.debug("GEMS_ENFLAME_GCU400 COL_INDICES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME COL_INDICES_COPY_OUT")
     src = self.col_indices()
     if out.dtype != src.dtype:
         raise RuntimeError(
@@ -121,7 +167,7 @@ def col_indices_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.T
 
 def col_indices_copy_out(self: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     """``aten::col_indices_copy.out``: write the column indices copy into ``out``."""
-    logger.debug("GEMS_ENFLAME_GCU400 COL_INDICES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME COL_INDICES_COPY_OUT")
     layout = self.layout
     if layout is not torch.sparse_csr and layout is not torch.sparse_bsr:
         if layout is torch.sparse_coo:
