@@ -12,6 +12,7 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 _ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
+_HYGON = tl.constexpr(runtime_device.vendor_name == "hygon")
 _LEGACY_ASCEND = (
     runtime_device.vendor_name == "ascend" and triton.__version__.startswith("3.2.")
 )
@@ -871,9 +872,15 @@ def _input_gradient_vector(
         ):
             go_offset = tl.where(valid, go_offset, 0)
             weight_offset = tl.where(valid, weight_offset, 0)
-        go = tl.load(GO + go_offset, valid, 0).to(ACC)
-        w = tl.load(W + weight_offset, valid, 0).to(ACC)
-        acc += go * w
+        if _HYGON and TRANSPOSED and ACC == tl.float64:
+            # Keep FP64 gathers in bounds and discard padded products explicitly.
+            go = tl.load(GO + tl.where(valid, go_offset, 0))
+            w = tl.load(W + tl.where(valid, weight_offset, 0))
+            acc += tl.where(valid, go * w, 0)
+        else:
+            go = tl.load(GO + go_offset, valid, 0).to(ACC)
+            w = tl.load(W + weight_offset, valid, 0).to(ACC)
+            acc += go * w
     tl.store(DX + dest, acc, m < N * CI * IS)
 
 
@@ -2428,6 +2435,16 @@ def _convolution_backward_uncached(
             )
         )
         use_dot_input = use_dot and not spatial_vector
+        if runtime_device.vendor_name == "iluvatar" and use_dot_input:
+            # BI-V150 returns incorrect dX from the dot gather for full 1D
+            # channel tiles and small transposed volumes with long kernels.
+            if (dimensions == 1 and channels // groups % 32 == 0) or (
+                dimensions == 3
+                and transposed
+                and math.prod(i) < 32
+                and math.prod(k) > 32
+            ):
+                use_dot_input = False
         pack_input_elements = (
             (input.numel() * channels // input.shape[1] * math.prod(k) + weight.numel())
             if runtime_device.vendor_name == "ascend"
@@ -2641,6 +2658,16 @@ def _convolution_backward_uncached(
                 runtime_device.vendor_name != "ascend"
                 or pack_elements * x.element_size() <= 32 * 1024 * 1024
             )
+            # On BI-V150, full output-channel tiles can produce corrupt
+            # FP32 partials before the split reduction is merged.
+            if (
+                runtime_device.vendor_name == "iluvatar"
+                and dimensions in (1, 2)
+                and not transposed
+                and channels // groups % 32 == 0
+                and x.shape[0] * math.prod(o) > 256
+            ):
+                use_dot_weight = False
             if use_dot_weight:
                 splits = min(
                     16, max(1, triton.cdiv(x.shape[0] * math.prod(y.shape[2:]), 256))

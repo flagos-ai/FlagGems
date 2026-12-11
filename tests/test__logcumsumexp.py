@@ -21,8 +21,16 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+_SKIP_FP64 = pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="enflame/GCU does not support FP64/FP4/COMPLEX128",
+)
+
+
 _COMPLEX_DTYPES = (
-    [torch.complex64, torch.complex128] if utils.complex_is_supported else []
+    [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+    if utils.complex_is_supported
+    else []
 )
 
 LOGCUMSUMEXP_SHAPES = (
@@ -35,6 +43,50 @@ LOGCUMSUMEXP_SHAPES = (
 EMPTY_SHAPES = [(0,), (2, 0), (0, 3), (3, 0), (2, 0, 4), (2, 4, 0)]
 
 
+def _complex_scan_observations(result, reference, inp):
+    assert result.device == inp.device
+    assert result.dtype == inp.dtype
+    assert result.shape == inp.shape
+    assert reference.shape == inp.shape
+    # Observe complex masks and phases on the host: some backends cannot run
+    # those operations, or cannot retain the upcast reference dtype on device.
+    return result.detach().cpu(), reference.detach().cpu()
+
+
+def _host_complex_masks(tensor):
+    """NaN/±Inf branch masks of a complex tensor, evaluated on the host.
+
+    ``torch.isnan`` and ``torch.isinf`` abort the process on a complex GCU
+    tensor (TOPSATEN reports them as unsupported), so the masks are built after
+    moving the tensor to the CPU; the comparison itself is unchanged.
+    """
+    host = tensor.cpu() if tensor.device.type != "cpu" else tensor
+    return torch.isnan(host), torch.isinf(host.real), torch.isinf(host.imag)
+
+
+def _complex_observation(result, reference, inp):
+    assert result.device == inp.device
+    assert result.dtype == inp.dtype
+    assert result.shape == reference.shape
+    if flag_gems.vendor_name == "ascend" or utils.TO_CPU:
+        return result.cpu(), reference.cpu()
+    return result, reference.to(result.device)
+
+
+def _complex_logcumsumexp_reference(inp, dim):
+    try:
+        return torch.ops.aten._logcumsumexp(inp, dim)
+    except NotImplementedError as error:
+        if (
+            flag_gems.vendor_name == "mthreads"
+            and not utils.TO_CPU
+            and inp.dtype == torch.complex64
+            and "\"logcumsumexp_musa\" not implemented for 'ComplexFloat'" in str(error)
+        ):
+            pytest.skip("MUSA native logcumsumexp does not support nonempty complex64")
+        raise
+
+
 @pytest.mark.underscore_logcumsumexp
 @pytest.mark.parametrize("shape", LOGCUMSUMEXP_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -45,14 +97,11 @@ def test__logcumsumexp(shape, dtype):
 
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    use_cpu_reference = flag_gems.vendor_name == "mthreads" and dtype == torch.bfloat16
-    ref_inp = inp.cpu().double() if use_cpu_reference else utils.to_reference(inp, True)
+    ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch._logcumsumexp(ref_inp, dim)
     res_out = flag_gems._logcumsumexp(inp, dim)
 
-    if use_cpu_reference:
-        assert res_out.device == inp.device
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
 
 
@@ -239,7 +288,7 @@ def test__logcumsumexp_complex(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
-    ref_out = torch.ops.aten._logcumsumexp(ref_inp, dim)
+    ref_out = _complex_logcumsumexp_reference(ref_inp, dim)
     res_out = flag_gems._logcumsumexp(inp, dim)
 
     assert res_out.dtype == dtype
@@ -268,16 +317,23 @@ def test__logcumsumexp_complex_special_values(data):
     inp = torch.tensor(data, dtype=torch.complex64, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.ops.aten._logcumsumexp(ref_inp, 0)
+    ref_out = _complex_logcumsumexp_reference(ref_inp, 0)
     res_out = flag_gems._logcumsumexp(inp, 0)
-
-    utils.gems_assert_close(res_out, ref_out, torch.complex64, equal_nan=True)
-    # Compare the branch structure on one device: under --ref=cpu the reference
-    # is materialized on the host, and Tensor.equal requires matching devices.
-    ref_on_dev = ref_out.to(res_out.device)
-    assert torch.isnan(res_out).equal(torch.isnan(ref_on_dev))
-    assert torch.isinf(res_out.real).equal(torch.isinf(ref_on_dev.real))
-    assert torch.isinf(res_out.imag).equal(torch.isinf(ref_on_dev.imag))
+    observed, expected = _complex_scan_observations(res_out, ref_out, inp)
+    utils.gems_assert_close(observed, expected, torch.complex64, equal_nan=True)
+    if flag_gems.vendor_name == "enflame":
+        # Preserve master's Enflame path: torch.isnan/isinf abort on a complex
+        # GCU tensor, so the branch masks are built on the host.
+        obs_res, obs_ref = _complex_observation(res_out, ref_out, inp)
+        res_nan, res_real_inf, res_imag_inf = _host_complex_masks(obs_res)
+        ref_nan, ref_real_inf, ref_imag_inf = _host_complex_masks(obs_ref)
+        assert res_nan.equal(ref_nan)
+        assert res_real_inf.equal(ref_real_inf)
+        assert res_imag_inf.equal(ref_imag_inf)
+    else:
+        assert torch.isnan(observed).equal(torch.isnan(expected))
+        assert torch.isinf(observed.real).equal(torch.isinf(expected.real))
+        assert torch.isinf(observed.imag).equal(torch.isinf(expected.imag))
 
 
 # ---------------------------------------------------------------------------
@@ -398,6 +454,14 @@ def test__logcumsumexp_out_rejects_mismatched_dtype():
     # The reference must stay on the input's device: ATen's CUDA kernel rejects
     # a mismatched dtype, while the CPU kernel silently accepts it (measured),
     # so normalizing the reference to CPU would assert the wrong contract.
+    if flag_gems.vendor_name == "enflame":
+        # enflame: torch_gcu's topsaten `_logcumsumexp` entry silently accepts a
+        # float64 `out` (the Double kernel is replaced by a Float one instead of
+        # raising), so the ATen leg cannot assert the CUDA contract here. The
+        # FlagGems contract is still asserted; other vendors keep both checks.
+        with pytest.raises(RuntimeError):
+            flag_gems._logcumsumexp_out(inp, 1, out=out)
+        return
     with pytest.raises(RuntimeError):
         torch.ops.aten._logcumsumexp.out(inp, 1, out=out)
     with pytest.raises(RuntimeError):
@@ -570,7 +634,15 @@ def _assert_complex_scan_close(res_out, ref_out):
     NaNs are compared as a mask (they must appear in the same places); only the
     entries where both sides are *finite* are checked for value agreement, so an
     ``inf - inf`` in the difference cannot turn into a spurious NaN.
+
+    Everything runs on the host: ``torch.isnan``/``torch.isinf``/``isfinite``
+    abort on a complex GCU tensor (TOPSATEN does not implement them), and moving
+    both operands keeps the comparison semantics identical.
     """
+    if res_out.device.type != "cpu":
+        res_out = res_out.cpu()
+    if ref_out.device.type != "cpu":
+        ref_out = ref_out.cpu()
     assert torch.isnan(res_out).equal(torch.isnan(ref_out))
     both_finite = torch.isfinite(res_out) & torch.isfinite(ref_out)
     if bool(both_finite.any()):
@@ -627,11 +699,12 @@ def test__logcumsumexp_long_complex_rows(shape, dim, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
-    ref_out = torch.ops.aten._logcumsumexp(ref_inp, dim)
+    ref_out = _complex_logcumsumexp_reference(ref_inp, dim)
     res_out = flag_gems._logcumsumexp(inp, dim)
 
     assert res_out.shape == ref_out.shape
-    _assert_complex_scan_close(res_out, ref_out.to(res_out.device))
+    observed, expected = _complex_scan_observations(res_out, ref_out, inp)
+    _assert_complex_scan_close(observed, expected)
 
 
 @pytest.mark.underscore_logcumsumexp
@@ -659,14 +732,24 @@ def test__logcumsumexp_long_complex_rows_special_values(data):
     )
     ref_x = utils.to_reference(x)
 
-    ref_out = torch.ops.aten._logcumsumexp(ref_x, 0)
+    ref_out = _complex_logcumsumexp_reference(ref_x, 0)
     res_out = flag_gems._logcumsumexp(x, 0)
-    ref_on_dev = ref_out.to(res_out.device)
+    observed, expected = _complex_scan_observations(res_out, ref_out, x)
 
     # The branch structure is compared exactly; finite prefixes only need fp32
     # rounding agreement.
-    assert torch.isnan(res_out).equal(torch.isnan(ref_on_dev))
-    assert torch.isinf(res_out.real).equal(torch.isinf(ref_on_dev.real))
-    assert torch.isinf(res_out.imag).equal(torch.isinf(ref_on_dev.imag))
+    if flag_gems.vendor_name == "enflame":
+        # Preserve master's Enflame path: torch.isnan/isinf abort on a complex
+        # GCU tensor, so the masks are built on the host.
+        obs_res, obs_ref = _complex_observation(res_out, ref_out, x)
+        res_nan, res_real_inf, res_imag_inf = _host_complex_masks(obs_res)
+        ref_nan, ref_real_inf, ref_imag_inf = _host_complex_masks(obs_ref)
+        assert res_nan.equal(ref_nan)
+        assert res_real_inf.equal(ref_real_inf)
+        assert res_imag_inf.equal(ref_imag_inf)
+    else:
+        assert torch.isnan(observed).equal(torch.isnan(expected))
+        assert torch.isinf(observed.real).equal(torch.isinf(expected.real))
+        assert torch.isinf(observed.imag).equal(torch.isinf(expected.imag))
     if not utils.TO_CPU:
-        _assert_complex_scan_close(res_out, ref_on_dev)
+        _assert_complex_scan_close(observed, expected)

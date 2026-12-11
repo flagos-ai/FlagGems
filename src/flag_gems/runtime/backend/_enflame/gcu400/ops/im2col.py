@@ -23,6 +23,8 @@ from flag_gems import runtime
 from flag_gems.runtime import device
 from flag_gems.utils import libentry
 
+from .col2im import col2im
+
 logger = logging.getLogger(__name__)
 
 
@@ -69,13 +71,14 @@ def im2col_kernel(
     outW,
     rows_total,  # C * kH * kW
     L,  # outH * outW
-    num_row_tiles,  # ceil_div(rows_total, BLOCK_M)
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
     pid1 = tl.program_id(1)
 
+    # Tile decomposition must use the autotuned BLOCK_M, not a host-fixed value.
+    num_row_tiles = tl.cdiv(rows_total, BLOCK_M)
     n = pid0 // num_row_tiles
     row_tile = pid0 % num_row_tiles
 
@@ -146,9 +149,10 @@ def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
     if rows_total == 0 or L == 0 or N == 0:
         return  # Nothing to do
 
-    num_row_tiles = triton.cdiv(rows_total, 64)  # BLOCK_M default
-    num_col_tiles = triton.cdiv(L, 128)  # BLOCK_N default
-    grid = (N * num_row_tiles, num_col_tiles)
+    grid = lambda meta: (  # noqa: E731
+        N * triton.cdiv(rows_total, meta["BLOCK_M"]),
+        triton.cdiv(L, meta["BLOCK_N"]),
+    )
 
     im2col_kernel[grid](
         x,
@@ -169,12 +173,80 @@ def _launch_im2col_kernel(x, out, kH, kW, dH, dW, pH, pW, sH, sW):
         outW,
         rows_total,
         L,
-        num_row_tiles,
     )
 
 
+def im2col_backward(
+    grad_output, input_size, kernel_size, dilation=1, padding=0, stride=1
+):
+    """Backward of ``im2col`` with respect to its input.
+
+    ``im2col`` (unfold) is linear in the input, so its adjoint is ``col2im``
+    (fold) with the same kernel/dilation/padding/stride parameters.
+    """
+    logger.debug("GEMS_ENFLAME IM2COL_BACKWARD")
+    kH, kW = _parse_2tuple(kernel_size, "kernel_size")
+    dH, dW = _parse_2tuple(dilation, "dilation")
+    pH, pW = _parse_2tuple(padding, "padding")
+    sH, sW = _parse_2tuple(stride, "stride")
+
+    grad = grad_output
+    squeeze = False
+    if grad.dim() == 2:
+        # 3D input (C, H, W) -> im2col squeezed the batch dim.
+        grad = grad.unsqueeze(0)
+        squeeze = True
+    elif grad.dim() != 3:
+        raise ValueError("im2col_backward expects a 2D or 3D grad_output")
+
+    H, W = input_size
+    out = col2im(
+        grad,
+        [int(H), int(W)],
+        [kH, kW],
+        [dH, dW],
+        [pH, pW],
+        [sH, sW],
+    )
+    return out.squeeze(0) if squeeze else out
+
+
+class Im2colFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, kernel_size, dilation, padding, stride):
+        if input.ndim not in (3, 4):
+            raise ValueError("im2col expects input of shape (N, C, H, W) or (C, H, W)")
+        ctx.input_size = (input.shape[-2], input.shape[-1])
+        ctx.kernel_size = _parse_2tuple(kernel_size, "kernel_size")
+        ctx.dilation = _parse_2tuple(dilation, "dilation")
+        ctx.padding = _parse_2tuple(padding, "padding")
+        ctx.stride = _parse_2tuple(stride, "stride")
+        return _im2col_forward(input, kernel_size, dilation, padding, stride)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (
+            im2col_backward(
+                grad_output,
+                ctx.input_size,
+                ctx.kernel_size,
+                ctx.dilation,
+                ctx.padding,
+                ctx.stride,
+            ),
+            None,
+            None,
+            None,
+            None,
+        )
+
+
 def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
-    logger.debug("GEMS_ENFLAME_GCU400 IM2COL")
+    logger.debug("GEMS_ENFLAME IM2COL")
+    return Im2colFunction.apply(input, kernel_size, dilation, padding, stride)
+
+
+def _im2col_forward(input, kernel_size, dilation=1, padding=0, stride=1):
     x = input
     if x.ndim == 3:
         x = x.unsqueeze(0)
