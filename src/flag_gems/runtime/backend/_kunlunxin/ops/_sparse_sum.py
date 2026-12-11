@@ -56,10 +56,17 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops._sparse_sum import (_check_coo, _int_table, _mask_bits,
-                                       _normalize_dims, _numel,
-                                       _ssum_dense_sum, _ssum_stage1,
-                                       _ssum_stage2, _sum_result_dtype)
+from flag_gems.ops._sparse_sum import (
+    _check_coo,
+    _int_table,
+    _mask_bits,
+    _normalize_dims,
+    _numel,
+    _ssum_dense_sum,
+    _ssum_stage1,
+    _ssum_stage2,
+    _sum_result_dtype,
+)
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
 from flag_gems.runtime import torch_device_fn
 

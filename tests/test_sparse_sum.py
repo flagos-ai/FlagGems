@@ -186,33 +186,47 @@ def _low_prec_atol(dtype, ref):
     """Absolute tolerance for a low-precision comparison.
 
     ``ref`` is the high-precision reference, so a correctly rounded result can
-    differ from it by up to half an ulp.  The enflame/kunlunxin kernels round
-    once from their float32 accumulator, so allow one ulp of the result dtype
-    at the largest reference magnitude instead of a fixed value; other
-    backends keep the fixed tolerance (their device reference rounds
-    identically, so no ulp budget is needed).
+    differ from it by up to half an ulp.  The enflame kernels round once from
+    their float32 accumulator, so allow one ulp of the result dtype at the
+    largest reference magnitude instead of a fixed value; other backends keep
+    the fixed tolerance.
     """
     atol = 6e-3
-    if flag_gems.vendor_name not in ("enflame", "kunlunxin") or not ref.numel():
+    if flag_gems.vendor_name != "enflame" or not ref.numel():
         return atol
     scale = float(ref.abs().max())
     return max(atol, float(torch.finfo(dtype).eps) * scale)
 
 
-def _float_atol(dtype, ref64):
-    """Absolute tolerance for a float comparison against the high-precision ref.
+def _float_pair(result, ref, dtype=None):
+    """Comparison operands for a float result against the CPU reference.
 
-    ``_low_prec_atol`` covers the low-precision rounding budget.  kunlunxin
-    additionally accumulates in float32 with a different summation order than
-    the float64 CPU reference, so allow a small number of float32 ulps at the
-    largest reference magnitude (the kernel result itself is still float32
-    exact to a few ulps).
+    On a backend without float64 storage (``fp64_enabled=False``) a device
+    ``.to(torch.float64)`` is a no-op, and ``utils.to_reference`` would
+    downcast the CPU reference to float32 to match the device.  Widen both
+    operands on the CPU instead, so the declared reference precision survives
+    and the candidate is compared at the same precision.  Backends with
+    float64 keep the harness ``to_reference`` path unchanged.
+
+    ``dtype`` is the result dtype of the case.  The master comparison runs
+    against a reference of that dtype; the CPU reference is computed in the
+    widest precision, so it is rounded to the result dtype here (elementwise,
+    before the tolerance check) instead of widening the tolerance.  This is
+    only needed when the CPU reference is wider than the result.
     """
-    atol = _low_prec_atol(dtype, ref64) if dtype in _LOW_PREC_DTYPES else 1e-5
-    if flag_gems.vendor_name == "kunlunxin" and ref64.numel():
-        scale = float(ref64.abs().max())
-        atol = max(atol, float(torch.finfo(torch.float32).eps) * scale * 64)
-    return atol
+    if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+        got = result.to("cpu").to(torch.float64)
+        ref64 = ref.to("cpu").to(torch.float64)
+        if dtype is not None and dtype != torch.float64:
+            # Round the high-precision CPU reference to the result dtype, as a
+            # same-precision aten reference would be.  Elementwise; the test's
+            # atol/rtol are unchanged.
+            ref64 = ref64.to(dtype).to(torch.float64)
+        return got, ref64
+    return (
+        utils.to_reference(result, upcast=True).to(torch.float64),
+        utils.to_reference(ref, upcast=True).to(torch.float64),
+    )
 
 
 def _compare_dense(result, ref, dtype):
@@ -227,10 +241,9 @@ def _compare_dense(result, ref, dtype):
     # Float results go through ``utils.gems_assert_close`` (the harness
     # helper carries the ``to_cpu`` device contract); ``gems_assert_equal`` is
     # not applicable here because the fp32 projection rounds differently from
-    # aten's fp32 accumulation (observed ~2e-6 abs diff).
-    got = utils.to_reference(result, upcast=True).to(torch.float64)
-    ref64 = utils.to_reference(ref, upcast=True).to(torch.float64)
-    atol = _float_atol(dtype, ref64)
+    # aten's fp32 accumulation.
+    got, ref64 = _float_pair(result, ref, dtype)
+    atol = _low_prec_atol(dtype, ref64) if dtype in _LOW_PREC_DTYPES else 1e-5
     utils.gems_assert_close(got, ref64, torch.float64, atol=atol)
 
 
@@ -255,9 +268,8 @@ def _compare_sparse(result, ref, dtype):
         return
     # Float values go through ``utils.gems_assert_close`` for the same reason
     # as ``_compare_dense``.
-    got = utils.to_reference(result._values(), upcast=True).to(torch.float64)
-    ref64 = utils.to_reference(ref._values(), upcast=True).to(torch.float64)
-    atol = _float_atol(dtype, ref64)
+    got, ref64 = _float_pair(result._values(), ref._values(), dtype)
+    atol = _low_prec_atol(dtype, ref64) if dtype in _LOW_PREC_DTYPES else 1e-5
     utils.gems_assert_close(got, ref64, torch.float64, atol=atol)
 
 
