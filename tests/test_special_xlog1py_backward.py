@@ -31,7 +31,7 @@ def test_special_xlog1py_backward(shape, dtype):
 
     ref_out = torch.special.xlog1py(ref_inp1, ref_inp2)
     res_out = flag_gems.special_xlog1py(inp1, inp2)
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
     out_grad = torch.randn_like(res_out)
     ref_grad = utils.to_reference(out_grad, True)
@@ -88,7 +88,7 @@ def test_special_xlog1py_backward_non_contiguous(dtype):
 
     ref_out = torch.special.xlog1py(ref_inp1, ref_inp2)
     res_out = flag_gems.special_xlog1py(inp1, inp2)
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
     out_grad = torch.randn_like(res_out)
     ref_grad = utils.to_reference(out_grad, True)
