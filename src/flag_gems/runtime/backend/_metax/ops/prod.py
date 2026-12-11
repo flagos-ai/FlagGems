@@ -20,6 +20,8 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.prod import prod as typed_prod
+from flag_gems.ops.prod import prod_dim as typed_prod_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -61,12 +63,24 @@ def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, prod_val)
 
 
+def _uses_typed_prod(input_dtype, output_dtype):
+    # Keep the existing floating path; integer operands and integer output
+    # require dtype conversion before multiplication, including for bool.
+    if input_dtype.is_complex or (output_dtype is not None and output_dtype.is_complex):
+        return False
+    return not input_dtype.is_floating_point or (
+        output_dtype is not None and not output_dtype.is_floating_point
+    )
+
+
 def prod(inp, *, dtype=None):
     logger.debug("GEMS_METAX PROD")
+    M = inp.numel()
+    if M == 0 or _uses_typed_prod(inp.dtype, dtype):
+        return typed_prod(inp, dtype=dtype)
     if dtype is None:
         dtype = inp.dtype
 
-    M = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
@@ -132,13 +146,16 @@ def prod_kernel(
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_METAX PROD_DIM")
+    numel = inp.numel()
+    if numel == 0 or _uses_typed_prod(inp.dtype, dtype):
+        return typed_prod_dim(inp, dim, keepdim, dtype=dtype)
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = inp.shape
     dim = dim % inp.ndim
     N = shape[dim]
     M = math.prod(shape[:dim])
-    K = inp.numel() // M // N
+    K = numel // M // N
 
     inp = inp.contiguous()
 

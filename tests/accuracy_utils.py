@@ -457,8 +457,19 @@ def to_cpu(res, ref):
     return res
 
 
-def gems_assert_close(res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4):
+def gems_assert_close(
+    res, ref, dtype, equal_nan=False, reduce_dim=1, atol=1e-4, *, torch_tolerances=None
+):
     res = to_cpu(res, ref)
+    # Some regression contracts pin PyTorch's original comparison thresholds.
+    # Keep the project defaults for existing callers.
+    if torch_tolerances is not None:
+        assert res.dtype == dtype
+        torch_rtol, torch_atol = torch_tolerances
+        torch.testing.assert_close(
+            res, ref, rtol=torch_rtol, atol=torch_atol, equal_nan=equal_nan
+        )
+        return
     flag_gems.testing.assert_close(
         res, ref, dtype, equal_nan=equal_nan, reduce_dim=reduce_dim, atol=atol
     )
