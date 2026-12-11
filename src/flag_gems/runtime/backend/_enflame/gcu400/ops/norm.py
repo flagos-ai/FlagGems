@@ -20,387 +20,204 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
+from flag_gems.ops.norm import linear_offset, reduction_plan
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry, tl_extra_shim
-from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils import tl_extra_shim
 
-pow = tl_extra_shim.pow
+from .vector_norm import vector_norm as _vector_norm
+
 logger = logging.getLogger(__name__)
 
-# GCU launch limits (grid.x <= 65535, grid.y <= 255, grid.z <= 255): the
-# dim-path kernels launch one program per BLOCK_M-row block, and
-# cdiv(M, BLOCK_M) exceeds grid.x for large row counts (known cluster,
-# e.g. the core benchmark shape (1024, 1024, 1024) with dim=-1 gives
-# M = 1048576).  Row blocks are therefore spread over a 3-D grid.
-_GRID_X_MAX = 65535
-_GRID_Y_MAX = 255
+_SUPPORTED_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 
 
-def _row_block_grid(nprog):
-    """Spread ``nprog`` logical row blocks over a 3-D grid within the GCU
-    launch limits.  The kernels recompose the flat block id from the runtime
-    grid shape via ``_flat_program_id()`` (``tle.num_programs``), so any
-    decomposition with grid_x * grid_y * grid_z >= nprog is correct; blocks
-    whose rows land beyond ``M`` are masked out by the in-kernel ``pid < M``
-    guard.  For nprog <= 65535 the grid stays the original 1-D launch.
-    """
-    if nprog <= _GRID_X_MAX:
-        return (nprog, 1, 1)
-    grid_y = triton.cdiv(nprog, _GRID_X_MAX)
-    if grid_y <= _GRID_Y_MAX:
-        return (triton.cdiv(nprog, grid_y), grid_y, 1)
-    grid_z = triton.cdiv(nprog, _GRID_X_MAX * _GRID_Y_MAX)
-    grid_y = triton.cdiv(nprog, _GRID_X_MAX * grid_z)
-    return (triton.cdiv(nprog, grid_y * grid_z), grid_y, grid_z)
-
-
-def _row_grid(M):
-    def grid(META):
-        return _row_block_grid(triton.cdiv(M, META["BLOCK_M"]))
-
-    return grid
-
-
-@triton.jit
-def _flat_program_id():
-    return (
-        tle.program_id(0)
-        + tle.program_id(1) * tle.num_programs(0)
-        + tle.program_id(2) * tle.num_programs(0) * tle.num_programs(1)
-    )
-
-
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
-@triton.jit
-def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = _flat_program_id() * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
-
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
-
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += a * a
-    sum = tl.sum(_sum, axis=1)
-
-    out = tl.sqrt(sum)[:, None]
-    tl.store(Out, out, row_mask)
-
-
-@libentry()
-@triton.jit
-def l2_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
-    pid = tle.program_id(0).to(tl.int64)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    X = X + offset
-    Mid = Mid + pid
-    mask = offset < M
-
-    x = tl.load(X, mask=mask, other=0.0).to(tl.float32)
-    mid = tl.sum(x * x)
-    tl.store(Mid, mid)
-
-
-@libentry()
-@triton.jit
-def l2_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
-    offset = tl.arange(0, BLOCK_MID)
-    Mid = Mid + offset
-    mask = offset < MID_SIZE
-    mid = tl.load(Mid, mask=mask, other=0.0).to(tl.float32)
-    out = tl.sqrt(tl.sum(mid))
-    tl.store(Out, out)
-
-
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
-@triton.jit
-def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = _flat_program_id() * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
-
-    _max = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
-
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _max = tl.maximum(tl.abs(a), _max)
-
-    max = tl.max(_max, axis=1)
-    out = max[:, None]
-    tl.store(Out, out, row_mask)
-
-
-@libentry()
-@triton.jit
-def max_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
-    pid = tle.program_id(0).to(tl.int64)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    X = X + offset
-    Mid = Mid + pid
-    mask = offset < M
-
-    x = tl.load(X, mask=mask, other=0.0).to(tl.float32)
-    mid = tl.max(tl.abs(x))
-    tl.store(Mid, mid)
-
-
-@libentry()
-@triton.jit
-def max_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
-    offset = tl.arange(0, BLOCK_MID)
-    Mid = Mid + offset
-    mask = offset < MID_SIZE
-    mid = tl.load(Mid, mask=mask, other=0.0).to(tl.float32)
-    out = tl.max(mid)
-    tl.store(Out, out)
-
-
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
-@triton.jit
-def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = _flat_program_id() * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
-
-    _min = tl.full([BLOCK_M, BLOCK_N], value=float("inf"), dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
-
-        a = tl.load(X + cols, mask, other=float("inf")).to(tl.float32)
-        _min = tl.minimum(tl.abs(a), _min)
-
-    min = tl.min(_min, axis=1)
-    out = min[:, None]
-    tl.store(Out, out, row_mask)
-
-
-@libentry()
-@triton.jit
-def min_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
-    pid = tle.program_id(0).to(tl.int64)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    X = X + offset
-    Mid = Mid + pid
-    mask = offset < M
-
-    x = tl.load(X, mask=mask, other=float("inf")).to(tl.float32)
-    mid = tl.min(tl.abs(x))
-    tl.store(Mid, mid)
-
-
-@libentry()
-@triton.jit
-def min_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
-    offset = tl.arange(0, BLOCK_MID)
-    Mid = Mid + offset
-    mask = offset < MID_SIZE
-    mid = tl.load(Mid, mask=mask, other=float("inf")).to(tl.float32)
-    out = tl.min(mid)
-    tl.store(Out, out)
-
-
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
-@triton.jit
-def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = _flat_program_id() * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
-
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
-
-        a = tl.load(X + cols, mask, other=0).to(tl.float32)
-        _sum += tl.where(a != 0, 1, 0)
-    sum = tl.sum(_sum, axis=1)
-    out = sum[:, None]
-    tl.store(Out, out, row_mask)
-
-
-@libentry()
-@triton.jit
-def l0_norm_kernel_1(X, Mid, M, BLOCK_SIZE: tl.constexpr):
-    pid = tle.program_id(0).to(tl.int64)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    X = X + offset
-    Mid = Mid + pid
-    mask = offset < M
-
-    x = tl.load(X, mask=mask, other=0.0).to(tl.float32)
-    cnt = (x != 0).to(tl.float32)
-    mid = tl.sum(cnt)
-    tl.store(Mid, mid)
-
-
-@libentry()
-@triton.jit
-def l0_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
-    offset = tl.arange(0, BLOCK_MID)
-    Mid = Mid + offset
-    mask = offset < MID_SIZE
-    mid = tl.load(Mid, mask=mask, other=0.0).to(tl.float32)
-    out = tl.sum(mid)
-    tl.store(Out, out)
-
-
-@libentry()
-@triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
-@triton.jit(do_not_specialize=["ord"])
-def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = _flat_program_id() * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Out = Out + pid
-    row_mask = pid < M
-
-    _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
-
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += pow(tl.abs(a), ord)
-    sum = tl.sum(_sum, axis=1)
-    # Apply abs for numerical stability: guard against floating-point edge cases
-    out = pow(tl.abs(sum), 1 / ord)[:, None]
-    tl.store(Out, out, row_mask)
-
-
-@libentry()
-@triton.jit(do_not_specialize=["ord"])
-def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
-    pid = tle.program_id(0).to(tl.int64)
-    offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    X = X + offset
-    Mid = Mid + pid
-    mask = offset < M
-
-    x = tl.load(X, mask=mask, other=0.0).to(tl.float32)
-    mid = tl.sum(pow(tl.abs(x), ord))
-    tl.store(Mid, mid)
-
-
-@libentry()
-@triton.jit(do_not_specialize=["ord"])
-def l1_norm_kernel_2(Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr):
-    offset = tl.arange(0, BLOCK_MID)
-    Mid = Mid + offset
-    mask = offset < MID_SIZE
-    mid = tl.load(Mid, mask=mask, other=0.0).to(tl.float32)
-    # Apply abs for numerical stability with fractional ord values
-    out = pow(tl.abs(tl.sum(mid)), 1 / ord)
-    tl.store(Out, out)
-
-
-# Host-function policy (user ruling, 2026-11-12): the host may only allocate
-# and launch this backend's own Triton kernels, never delegate the computation
-# to aten.  The previous override routed everything through
-# torch.ops.aten.norm.* to match the on-device reference bit-for-bit; that path
-# is removed and the generic Triton kernels below are the implementation.
-#
-# Known non-quick caveat (kept from that override's analysis): with TO_CPU
-# disabled the reference is aten::norm on a GCU fp32 tensor, which torch_gcu
-# forwards to its CPU kernel; on the full suite's 24.6M-element reduction its
-# fp32 accumulation order differs from this tree reduction by more than the
-# 1.3e-6 rtol (4952.775391 vs the fp64 truth 4959.681350, where the tree
-# reduction is the closer one).  That is a reference-order artifact, not a
-# kernel defect, and the quick gate is unaffected.
-
-
-def norm(x, p=2, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME_GCU400 NORM")
-    dtype = x.dtype
-    if dtype not in [torch.float16, torch.float32, torch.bfloat16]:
-        raise NotImplementedError(f"norm not implemented for {dtype}")
-
-    # Validate p value
+def _validate(x, p):
+    """Validates dtype and p, keeping the same error contract as the previous implementation."""
+    if x.dtype not in _SUPPORTED_DTYPES:
+        raise NotImplementedError(f"norm not implemented for {x.dtype}")
     if p is not None and not isinstance(p, (int, float)):
         raise ValueError(f"norm: p must be a number, got {type(p)}")
     if isinstance(p, float) and math.isnan(p):
         raise ValueError("norm: p must not be NaN")
 
-    with torch_device_fn.device(x.device):
-        if dim is None:
-            # Compute norm over all elements
-            shape = [1] * x.ndim
-            x = dim_compress(x, list(range(x.ndim)))
-            M = x.numel()
-            BLOCK_SIZE = triton.next_power_of_2(math.ceil(math.sqrt(M)))
-            MID_SIZE = triton.cdiv(M, BLOCK_SIZE)
-            BLOCK_MID = triton.next_power_of_2(MID_SIZE)
 
-            mid = torch.empty([MID_SIZE], dtype=dtype, device=x.device)
-            out = torch.empty(shape, dtype=dtype, device=x.device)
-            if p == 2:
-                l2_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
-                l2_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
-            elif p == float("inf"):
-                max_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
-                max_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
-            elif p == -float("inf"):
-                min_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
-                min_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
-            elif p == 0:
-                l0_norm_kernel_1[(MID_SIZE,)](x, mid, M, BLOCK_SIZE)
-                l0_norm_kernel_2[(1,)](mid, out, MID_SIZE, BLOCK_MID)
-            else:
-                l1_norm_kernel_1[(MID_SIZE,)](x, mid, p, M, BLOCK_SIZE)
-                l1_norm_kernel_2[(1,)](mid, out, p, MID_SIZE, BLOCK_MID)
+def _norm_dims(x, dim):
+    if dim is None:
+        return None
+    if isinstance(dim, (list, tuple)):
+        return [d % x.ndim for d in dim]
+    return [dim % x.ndim]
+
+
+# grid.x is capped at 65535 on GCU, so the flat launch folds back into a
+# grid-stride loop to stay legal for large tensors.
+_MAX_GRID_X = 65535
+_GRAD_BLOCK = 256
+
+
+@triton.jit
+def _norm_gradient(
+    X,
+    G,
+    Y,
+    O,
+    COUNT: tl.constexpr,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    GS: tl.constexpr,
+    OUTER: tl.constexpr,
+    P: tl.constexpr,
+    TIES,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    for tile in tl.range(pid, tl.cdiv(COUNT, B), num_progs):
+        i = tile * B + tl.arange(0, B)
+        remaining = i
+        xo = tl.full((B,), 0, tl.int64)
+        go = tl.full((B,), 0, tl.int64)
+        row = tl.full((B,), 0, tl.int64)
+        scale = 1
+        for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+            coordinate = remaining % SHAPE[d]
+            remaining //= SHAPE[d]
+            xo += coordinate * XS[d]
+            go += coordinate * GS[d]
+            if OUTER[d]:
+                row += coordinate * scale
+                scale *= SHAPE[d]
+        dtype: tl.constexpr = X.dtype.element_ty
+        x = tl.load(X + xo, i < COUNT, other=0).to(tl.float32)
+        g = tl.load(G + go, i < COUNT, other=0).to(tl.float32)
+        y = tl.load(Y + row, i < COUNT, other=0).to(tl.float32)
+        sign = tl.where(x > 0, 1.0, tl.where(x < 0, -1.0, 0.0))
+        if P == 0:
+            result = tl.full((B,), 0, tl.float32)
+        elif P == 1:
+            result = g * sign
+        elif P == float("inf") or P == -float("inf"):
+            ties = tl.load(TIES + row, i < COUNT, other=1)
+            result = tl.where(tl.abs(x) == y, sign * g / ties, 0)
+        elif P == 2:
+            ratio = (x / y).to(dtype).to(tl.float32)
+            result = g * tl.where(y == 0, 0, ratio)
+        elif P < 1:
+            power = tl_extra_shim.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
+            power = tl.where(x == 0, 0, power)
+            first = (sign * power).to(dtype).to(tl.float32)
+            second = (first * g).to(dtype).to(tl.float32)
+            norm_power = tl_extra_shim.pow(y, 1.0 - P).to(dtype).to(tl.float32)
+            result = second * norm_power
         else:
-            shape = list(x.shape)
-            # Handle negative dim
-            if isinstance(dim, (list, tuple)):
-                dim = [d % x.ndim for d in dim]
+            if P < 2:
+                power = tl_extra_shim.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
+                numerator = (sign * power).to(dtype).to(tl.float32)
             else:
-                dim = [dim % x.ndim]
-            x = dim_compress(x, dim)
-            N = 1
-            for i in dim:
-                N *= shape[i]
-                shape[i] = 1
-            M = x.numel() // N
-            out = torch.empty(shape, dtype=dtype, device=x.device)
-            grid = _row_grid(M)
-            if p == 2:
-                l2_norm_kernel[grid](x, out, M, N)
-            elif p == float("inf"):
-                max_norm_kernel[grid](x, out, M, N)
-            elif p == -float("inf"):
-                min_norm_kernel[grid](x, out, M, N)
-            elif p == 0:
-                l0_norm_kernel[grid](x, out, M, N)
-            else:
-                v_norm_kernel[grid](x, out, M, N, p)
+                power = tl_extra_shim.pow(tl.abs(x), P - 2.0).to(dtype).to(tl.float32)
+                numerator = (x * power).to(dtype).to(tl.float32)
+            denom = tl_extra_shim.pow(y, P - 1.0).to(dtype).to(tl.float32)
+            factor = (g / denom).to(dtype).to(tl.float32)
+            result = numerator * tl.where(y == 0, 0, factor)
+        tl.store(O + i, result, i < COUNT)
+
+
+@triton.jit
+def _count_ties(
+    X,
+    Y,
+    T,
+    N: tl.constexpr,
+    OSH: tl.constexpr,
+    OSTR: tl.constexpr,
+    RSH: tl.constexpr,
+    RSTR: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0)
+    value = tl.load(Y + row).to(tl.float32)
+    count = tl.full((), 0, tl.int32)
+    for start in range(tl.cdiv(N, B)):
+        col = start * B + tl.arange(0, B)
+        off = linear_offset(row, OSH, OSTR) + linear_offset(col, RSH, RSTR)
+        x = tl.load(X + off, col < N, other=0).to(tl.float32)
+        count += tl.sum(((col < N) & (tl.abs(x) == value)).to(tl.int32), 0)
+    tl.store(T + row, count)
+
+
+def _reduction_gradient(x, g, y, dim, keepdim, *, p=2):
+    dims, outer, osh, rsh, ostr, rstr = reduction_plan(x, dim)
     if not keepdim:
-        out = out.squeeze() if dim is None else out.squeeze(dim=dim)
+        for d in sorted(dims):
+            g = g.unsqueeze(d)
+    g = g.expand(x.shape)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if x.numel():
+        with torch_device_fn.device(x.device):
+            ties = y
+            if math.isinf(p):
+                ties = torch.empty(
+                    (math.prod(osh),), dtype=torch.int32, device=x.device
+                )
+                _count_ties[(math.prod(osh),)](
+                    x, y, ties, math.prod(rsh), osh, ostr, rsh, rstr, 1024
+                )
+            grid = (min(triton.cdiv(x.numel(), _GRAD_BLOCK), _MAX_GRID_X),)
+            _norm_gradient[grid](
+                x,
+                g,
+                y,
+                out,
+                x.numel(),
+                tuple(x.shape),
+                tuple(x.stride()),
+                tuple(g.stride()),
+                tuple(i in outer for i in range(x.ndim)),
+                p,
+                ties,
+                _GRAD_BLOCK,
+                enable_fp_fusion=False,
+            )
     return out
 
 
+class _NormFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, p=2, dim=None, keepdim=False):
+        y = _vector_norm(x, ord=p, dim=_norm_dims(x, dim), keepdim=keepdim)
+        ctx.save_for_backward(x, y)
+        ctx.p, ctx.dim, ctx.keepdim = p, dim, keepdim
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, y = ctx.saved_tensors
+        if ctx.p == 0:
+            return (None, None, None, None)
+        return (
+            _reduction_gradient(x, grad_out, y, ctx.dim, ctx.keepdim, p=float(ctx.p)),
+            None,
+            None,
+            None,
+        )
+
+
+def norm(x, p=2, dim=None, keepdim=False):
+    logger.debug("GEMS_ENFLAME NORM_SCALAR_OPT_DIM")
+    _validate(x, p)
+    # p defaults to 2 in torch.norm; dim=None means a global reduction (corresponding to the dim=None global path of
+    # linalg_vector_norm).
+    ord_value = 2 if p is None else p
+    if x.requires_grad:
+        return _NormFunction.apply(x, ord_value, dim, keepdim)
+    return _vector_norm(x, ord=ord_value, dim=_norm_dims(x, dim), keepdim=keepdim)
+
+
 def norm_scalaropt_dim(x, p, dim, keepdim=False):
-    logger.debug("GEMS_ENFLAME_GCU400 NORM_SCALAR_OPT_DIM")
     return norm(x, p=p, dim=dim, keepdim=keepdim)
 
 
 def norm_scalar(x, p=2):
-    logger.debug("GEMS_ENFLAME_GCU400 NORM_SCALAR")
+    logger.debug("GEMS_ENFLAME NORM_SCALAR")
     return norm(x, p=p, dim=None, keepdim=False)

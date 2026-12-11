@@ -64,6 +64,22 @@ _FALLBACK_KEYSET = torch._C.DispatchKeySet(
 )
 
 
+def _next_power_of_2(n):
+    """Round a positive size up without relying on a mutable Triton global."""
+    n = n - 1
+    n = n | (n >> 1)
+    n = n | (n >> 2)
+    n = n | (n >> 4)
+    n = n | (n >> 8)
+    n = n | (n >> 16)
+    n = n | (n >> 32)
+    return n + 1
+
+
+if hasattr(triton, "constexpr_function"):
+    _next_power_of_2 = triton.constexpr_function(_next_power_of_2)
+
+
 def mul_get_configs():
     return [
         triton.Config({"BLOCK_SIZE": 1024}, num_warps=4, num_stages=3),
@@ -76,6 +92,22 @@ def mul_broadcast_get_configs():
         triton.Config({"BLOCK_SIZE": 512}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_SIZE": 1024}, num_warps=4, num_stages=3),
     ]
+
+
+# Triton rejects fp8 register arithmetic directly ('llvm.fmul' on an i8/fp8
+# operand), while both the fp8 -> fp32 load cast and the fp32 -> fp8 store
+# cast are legal. Computing in float32 matches the native CPU fp8 multiply
+# bit-for-bit, including e4m3fn overflow-to-NaN and e5m2 overflow-to-inf
+# saturation. Non-fp8 dtypes keep their native register arithmetic so exact
+# integer (int64 above 2**24) and wrap-around (int8/uint8) semantics are
+# preserved.
+@triton.jit
+def _widen_fp8(x, dtype):
+    if (dtype == tl.float8e4nv) | (dtype == tl.float8e5):
+        res = x.to(tl.float32)
+    else:
+        res = x.to(x.dtype)
+    return res
 
 
 def _contiguous_configs():
@@ -167,6 +199,8 @@ def mul_kernel(
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
+    x = _widen_fp8(x, x_ptr.dtype.element_ty)
+    y = _widen_fp8(y, x_ptr.dtype.element_ty)
     out = x & y if IS_BOOL else x * y
     tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -183,6 +217,13 @@ def mul_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="scalar",
     policy="flagtune",
+    # mul_ runs this kernel in-place (output_ptr aliases x_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and a small factor such
+    # as 0.001 underflows to 0. Restoring output_ptr between trials keeps the
+    # input pristine; it is harmless for out-of-place callers that pass a fresh
+    # buffer.
+    restore_value=["output_ptr"],
 )
 @triton.jit(do_not_specialize=["scalar"])
 def mul_scalar_kernel(
@@ -197,10 +238,12 @@ def mul_scalar_kernel(
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
+    x = _widen_fp8(x, x_ptr.dtype.element_ty)
     # Compute in the element's own dtype. An intermediate fp32 promotion would
     # silently truncate int64 (and int32) inputs -- any value above 2**24 loses
     # its low bits -- and does not help fp16/bf16, whose native multiply already
-    # matches the aten reference bit-for-bit.
+    # matches the aten reference bit-for-bit. fp8 is the exception: Triton has
+    # no fp8 register arithmetic, so _widen_fp8 computes it in float32.
     out = x & scalar if IS_BOOL else x * scalar
     tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -241,6 +284,8 @@ def mul_broadcast_2d_kernel(
     col = offsets - row * n_cols
     a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask)
     b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask)
+    a = _widen_fp8(a, a_ptr.dtype.element_ty)
+    b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
     tl.store(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
 
@@ -286,6 +331,8 @@ def mul_generic_nd_kernel(
 
     a = tl.load(a_ptr + a_offsets, mask=mask)
     b = tl.load(b_ptr + b_offsets, mask=mask)
+    a = _widen_fp8(a, a_ptr.dtype.element_ty)
+    b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
     tl.store(out_ptr + out_offsets, out, mask=mask)
 
@@ -332,6 +379,8 @@ def mul_generic_nd_runtime_meta_kernel(
 
     a = tl.load(a_ptr + a_offsets, mask=mask)
     b = tl.load(b_ptr + b_offsets, mask=mask)
+    a = _widen_fp8(a, a_ptr.dtype.element_ty)
+    b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
     tl.store(out_ptr + out_offsets, out, mask=mask)
 
@@ -1315,7 +1364,6 @@ def _mul(
         result = _try_contiguous(A, B, out, launchers[0], real_output)
         if result is not None:
             return result
-    logger.debug("GEMS MUL")
     if isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor):
         if (
             (isinstance(A, torch.Tensor) and A.is_complex())
@@ -1331,6 +1379,7 @@ def _mul(
 
 
 def mul(A, B, *, out=None):
+    logger.debug("GEMS MUL")
     if (
         out is None
         and torch.is_grad_enabled()
@@ -1350,7 +1399,6 @@ def _mul_(
     real_output=_real_output,
     complex_mul=mul_complex_broadcast_func,
 ):
-    logger.debug("GEMS MUL_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
     dtype = _result_dtype(A, B)
@@ -1368,4 +1416,5 @@ def _mul_(
 
 
 def mul_(A, B):
+    logger.debug("GEMS MUL_")
     return _mul_(A, B)
