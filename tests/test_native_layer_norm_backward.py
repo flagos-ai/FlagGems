@@ -474,15 +474,42 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
     x = torch.empty(shape, dtype=dtype, device=flag_gems.device)
     w = torch.empty(normalized, dtype=dtype, device=x.device) if affine else None
     b = torch.empty_like(w) if affine else None
-    grad, mean, rstd = torch.ops.aten.native_layer_norm(x, normalized, w, b, 1e-5)
-    args = (grad, x, normalized, mean, rstd, w, b, mask)
+    # MUDNN rejects empty normalized dimensions before backward is reached.
+    # Keep the full case matrix and compare against native CPU semantics there.
+    reference_x = x.cpu() if flag_gems.vendor_name == "mthreads" else x
+    reference_w = w.to(reference_x.device) if w is not None else None
+    reference_b = b.to(reference_x.device) if b is not None else None
+    grad, mean, rstd = torch.ops.aten.native_layer_norm(
+        reference_x, normalized, reference_w, reference_b, 1e-5
+    )
+    reference_args = (
+        grad,
+        reference_x,
+        normalized,
+        mean,
+        rstd,
+        reference_w,
+        reference_b,
+        mask,
+    )
+    args = (
+        grad.to(x.device),
+        x,
+        normalized,
+        mean.to(x.device),
+        rstd.to(x.device),
+        w,
+        b,
+        mask,
+    )
     if not affine and (mask[1] or mask[2]):
         with pytest.raises(RuntimeError):
-            torch.ops.aten.native_layer_norm_backward(*args)
+            torch.ops.aten.native_layer_norm_backward(*reference_args)
         with pytest.raises(RuntimeError):
             flag_gems.layer_norm_backward(*args)
     else:
-        expected = torch.ops.aten.native_layer_norm_backward(*args)
+        expected = torch.ops.aten.native_layer_norm_backward(*reference_args)
+        expected = tuple(t.to(x.device) if t is not None else None for t in expected)
         actual = flag_gems.layer_norm_backward(*args)
         for got, ref in zip(actual, expected):
             if ref is None:
