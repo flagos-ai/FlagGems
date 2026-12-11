@@ -75,12 +75,12 @@ def _uses_typed_prod(input_dtype, output_dtype):
 
 def prod(inp, *, dtype=None):
     logger.debug("GEMS_METAX PROD")
-    if _uses_typed_prod(inp.dtype, dtype):
+    M = inp.numel()
+    if M == 0 or _uses_typed_prod(inp.dtype, dtype):
         return typed_prod(inp, dtype=dtype)
     if dtype is None:
         dtype = inp.dtype
 
-    M = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
@@ -146,7 +146,8 @@ def prod_kernel(
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_METAX PROD_DIM")
-    if _uses_typed_prod(inp.dtype, dtype):
+    numel = inp.numel()
+    if numel == 0 or _uses_typed_prod(inp.dtype, dtype):
         return typed_prod_dim(inp, dim, keepdim, dtype=dtype)
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
@@ -154,7 +155,7 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     dim = dim % inp.ndim
     N = shape[dim]
     M = math.prod(shape[:dim])
-    K = inp.numel() // M // N
+    K = numel // M // N
 
     inp = inp.contiguous()
 
