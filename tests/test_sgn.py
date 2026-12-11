@@ -316,6 +316,13 @@ def test_sgn_backward_zero_complex():
 def test_sgn_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU profiler reports topsModuleLaunchKernelEx with zero "
+            "device_time_total and no per-kernel rows, so the launch count "
+            "cannot be observed"
+        )
+
     inp = _make_input((64, 96), torch.complex64).requires_grad_()
     grad = _make_input((64, 96), torch.complex64)
     out = flag_gems.sgn(inp)
