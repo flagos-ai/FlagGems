@@ -110,3 +110,20 @@ def test__stack():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+def stack_backward_input_fn(shape, dtype, device):
+    yield [torch.randn(shape, dtype=dtype, device=device) for _ in range(3)], 0
+
+
+@pytest.mark.stack_backward
+def test_stack_backward():
+    bench = base.GenericBenchmark(
+        input_fn=stack_backward_input_fn,
+        op_name="stack_backward",
+        torch_op=torch.stack,
+        gems_op=flag_gems.stack,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

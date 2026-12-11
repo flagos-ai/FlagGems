@@ -22981,6 +22981,18 @@ ops:
   - Tensor
   stages:
   - stable: '2.2'
+- id: stack_backward
+  description: Backward of stack through autograd; the gradient of each input
+    tensor is the upstream gradient narrowed along the stacked dim.
+  for:
+  - stack_backward
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: stage_deepseek_v4_mega_moe_inputs
   description: 'Stages DeepSeekV4 Mega-MoE inputs by quantizing hidden states to FP8
 
