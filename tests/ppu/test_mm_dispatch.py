@@ -69,6 +69,45 @@ def test_fp16_router_gemm_uses_ppu(monkeypatch, nt):
     torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=1e-3)
 
 
+@pytest.mark.router_gemm
+@pytest.mark.parametrize(
+    "shape, split_available",
+    [
+        pytest.param((16, 256, 4099), True, id="deep-tail"),
+        pytest.param((2, 129, 2049), True, id="partial-output-tile"),
+        pytest.param((16, 256, 4099), False, id="no-legal-split"),
+    ],
+)
+def test_fp16_nt_router_gemm_without_aiu(monkeypatch, shape, split_available):
+    router = importlib.import_module(flag_gems.router_gemm.__module__)
+    split_k = mm._run_split_k_mm
+    generic = router._generic_router_gemm
+    calls = []
+
+    def record_split(a, b, out):
+        calls.append("split")
+        assert mm._aiu_load_mask(a, b) == 0
+        if not split_available:
+            raise mm.NoLegalConfigError("no legal split")
+        return split_k(a, b, out)
+
+    def record_generic(x, weight):
+        calls.append("generic")
+        return generic(x, weight)
+
+    monkeypatch.setattr(mm, "_run_split_k_mm", record_split)
+    monkeypatch.setattr(router, "_generic_router_gemm", record_generic)
+    m, n, k = shape
+    x = torch.randn(m, k, dtype=torch.float16, device=flag_gems.device)
+    weight = torch.randn(n, k, dtype=x.dtype, device=x.device)
+    out = flag_gems.router_gemm(x, weight)
+
+    assert calls == (["split"] if split_available else ["split", "generic"])
+    assert out.dtype == torch.float32
+    expected = x.cpu().float() @ weight.cpu().float().t()
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=2e-3)
+
+
 @pytest.mark.mm
 @pytest.mark.parametrize("case", ["column", "wide-row", "narrow-row"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

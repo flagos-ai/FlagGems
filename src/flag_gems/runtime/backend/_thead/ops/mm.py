@@ -2768,12 +2768,30 @@ def _dispatch_ppu_gemm(
     if N == 1 and not a.is_contiguous():
         return _run_ppu_gemv_mm(a, b, out, bias=bias, alpha=alpha, beta=beta)
     b_transposed = _b_transposed_layout(b)
+    aiu_load_mask = _aiu_load_mask(a, b) if b_transposed else 0
+    if (
+        output_dtype == torch.float32
+        and a.dtype == torch.float16
+        and bias is None
+        and b_transposed
+        and aiu_load_mask == 0
+        and 1 < M <= _SMALL_M_TILE
+        and 128 <= N <= 512
+        and K >= 2 * _GEMV_REDUCTION_TILE
+    ):
+        # Without AIU loads, a few small-M output tiles serialize a long
+        # reduction. Interleaved regular loads distribute its K tiles across
+        # more programs and can mask an uneven final tile.
+        try:
+            return _run_split_k_mm(a, b, out)
+        except NoLegalConfigError:
+            return None
     route = _select_ppu_gemm_route(
         M,
         N,
         K,
         b_transposed=b_transposed,
-        b_aiu=b_transposed and bool(_aiu_load_mask(a, b) & _AIU_LOAD_B),
+        b_aiu=bool(aiu_load_mask & _AIU_LOAD_B),
         fuse_bias=bias is not None,
         fp32_output=out.dtype == torch.float32,
     )
