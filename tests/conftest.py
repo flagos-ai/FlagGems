@@ -30,6 +30,32 @@ import flag_gems
 from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 from flag_gems.testing.reference import validate_ref_as_candidate_options
 
+
+@pytest.fixture
+def mudnn_ieee_reference():
+    """Pin the MUSA reference's conv/matmul precision to true fp32.
+
+    MUSA's native conv runs TF32 by default (torch.backends.mudnn.allow_tf32),
+    which leaves the device reference at ~1e-3 relative error while the
+    candidate kernels compute ieee fp32. torch.backends.cudnn.allow_tf32 is
+    inert on this backend. Restore the previous setting afterwards.
+    """
+    backed = getattr(torch.backends, "mudnn", None)
+    saved = None
+    if backed is not None:
+        try:
+            saved = backed.allow_tf32
+            backed.allow_tf32 = False
+        except Exception:
+            saved = None
+    yield
+    if saved is not None:
+        try:
+            torch.backends.mudnn.allow_tf32 = saved
+        except Exception:
+            pass
+
+
 BUILTIN_MARKS = {
     "filterwarnings",
     "op_timeout",

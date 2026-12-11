@@ -5,6 +5,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.usefixtures("mudnn_ieee_reference")
+
 # (input_shape, weight_shape, groups) — channels chosen >= 16 to satisfy the
 # tl.dot K >= 16 constraint of the underlying im2col kernel.
 CONV_SHAPES = [
