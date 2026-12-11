@@ -46,3 +46,15 @@ def test_sub_inplace():
         is_inplace=True,
     )
     bench.run()
+
+
+@pytest.mark.sub_backward
+def test_sub_backward():
+    bench = base.BinaryPointwiseBenchmark(
+        op_name="sub_backward",
+        torch_op=torch.sub,
+        gems_op=flag_gems.sub,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

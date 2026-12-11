@@ -2747,7 +2747,14 @@ _FULL_CONFIG = (
         None,
         ("Autograd" + backend_info.dispatch_key,),
     ),
-    ("sub.Tensor", sub),
+    # Route grad-requiring sub calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "sub.Tensor",
+        sub,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("sub_.Tensor", sub_),
     ("subtract.Tensor", subtract),
     ("subtract_.Tensor", subtract_),
