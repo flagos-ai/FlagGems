@@ -49,10 +49,19 @@ def nan_to_num(A, nan=None, posinf=None, neginf=None):
         raise RuntimeError(
             "nan_to_num does not support automatic differentiation for outputs with complex dtype."
         )
-    if posinf is None:
-        posinf = torch.finfo(A.dtype).max
-    if neginf is None:
-        neginf = torch.finfo(A.dtype).min
+    if A.dtype.is_floating_point:
+        if posinf is None:
+            posinf = torch.finfo(A.dtype).max
+        if neginf is None:
+            neginf = torch.finfo(A.dtype).min
+    else:
+        # Integer tensors have no NaN/inf representation, so the where never
+        # selects these; they only need to be valid scalars for the kernel.
+        info = torch.iinfo(A.dtype)
+        if posinf is None:
+            posinf = float(info.max)
+        if neginf is None:
+            neginf = float(info.min)
     if nan is None:
         nan = 0.0
     if torch.is_grad_enabled() and A.requires_grad:
