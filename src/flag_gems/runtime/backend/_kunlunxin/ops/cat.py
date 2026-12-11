@@ -130,6 +130,18 @@ def cat_out_slab_kernel(
     tl.store(out + r * row_stride + y * S + offs, values, mask=mask)
 
 
+def _copy_cat_single_input(tensor, dim):
+    if not -tensor.ndim <= dim < tensor.ndim:
+        raise IndexError("cat dimension out of range")
+    out = torch.empty_strided(
+        tensor.shape, tensor.stride(), dtype=tensor.dtype, device=tensor.device
+    )
+    src = StridedBuffer(tensor, tensor.shape, tensor.stride())
+    dst = StridedBuffer(out, out.shape, out.stride())
+    copy_func.instantiate(tensor.ndim)(src, out0=dst)
+    return out
+
+
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
@@ -149,7 +161,7 @@ def cat(
     if len(A) == 0:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
     if len(A) == 1:
-        return A[0]
+        return _copy_cat_single_input(A[0], dim)
 
     # remove torch.Size([0]) tensors
     empty_template = A[0]
@@ -160,7 +172,7 @@ def cat(
     if len(A) == 0:
         return torch.empty_like(empty_template)
     elif len(A) == 1:
-        return A[0]
+        return _copy_cat_single_input(A[0], dim)
 
     assert dim >= -A[0].ndim and dim < A[0].ndim, f"Invalid dim: {dim}"
     # Convert negative dim to positive
