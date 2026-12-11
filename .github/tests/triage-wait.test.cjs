@@ -71,20 +71,26 @@ test("does not accept a skipped triage job from a failed collector", async () =>
 
 const {spawnSync} = require("node:child_process");
 const gate = yaml.split("  unittest-required:\n")[1];
-const gateScript = gate.split("        run: |\n")[1].split("\n").map(line => line.slice(10)).join("\n");
 
-// Check if jq is available
-const hasJq = spawnSync("which", ["jq"], {encoding: "utf8"}).status === 0;
+// Extract the verify script (second run block)
+const runBlocks = gate.split("        run: |");
+const verifyScript = runBlocks.length > 2 ? runBlocks[2].split("\n").map(line => line.slice(10)).join("\n") : "";
 
 function aggregate(needs) {
-  const source = gateScript.replaceAll("${{ toJSON(needs) }}", JSON.stringify(needs));
+  const source = verifyScript.replaceAll("${{ toJSON(needs) }}", JSON.stringify(needs));
   return spawnSync("bash", ["-e", "-c", source], {encoding: "utf8"});
 }
 
 test("metadata gate uses cpu-runner and always checks dependency failures", () => {
   assert.match(gate, /runs-on: cpu-runner/);
   assert.match(gate, /if: always\(\)/);
+  // Verify that jq installation step exists
+  assert.match(gate, /if ! command -v jq/);
+  assert.match(gate, /apt-get install -y jq/);
 });
+
+// Only run aggregate tests if jq is available (CI environment has it, local dev might not)
+const hasJq = spawnSync("which", ["jq"], {encoding: "utf8"}).status === 0;
 
 test("metadata gate accepts success and skipped dependencies", {skip: !hasJq}, () => {
   assert.equal(aggregate({a: {result: "success"}, b: {result: "skipped"}}).status, 0);
