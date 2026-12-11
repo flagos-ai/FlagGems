@@ -1181,6 +1181,7 @@ from flag_gems.ops.linalg_matrix_rank import (
 )
 from flag_gems.ops.linalg_matrix_sqrth import (
     linalg_matrix_sqrth,
+    linalg_matrix_sqrth_backward,
     linalg_matrix_sqrth_out,
 )
 from flag_gems.ops.linalg_multi_dot import linalg_multi_dot, linalg_multi_dot_out
@@ -2986,6 +2987,7 @@ __all__ = [
     "linalg_matrix_rank_tol",
     "linalg_matrix_rank_tol_out",
     "linalg_matrix_sqrth",
+    "linalg_matrix_sqrth_backward",
     "linalg_matrix_sqrth_out",
     "linalg_multi_dot",
     "linalg_multi_dot_out",

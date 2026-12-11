@@ -1985,6 +1985,7 @@ _FULL_CONFIG = (
         "linalg_matrix_sqrth",
         linalg_matrix_sqrth,
         lambda: torch_ge("2.15.0.dev20260627"),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "linalg_matrix_sqrth.out",
