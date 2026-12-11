@@ -20418,6 +20418,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: 5.5.0
+- id: slow_conv_dilated2d_backward
+  description: Backward of slow_conv_dilated2d. Computes the input and weight gradients of the 2-D
+    dilated convolution.
+  for:
+  - slow_conv_dilated2d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: slow_conv_dilated2d_out
   description: 'A variant of slow_conv_dilated2d() that writes the result into the
     out tensor.
@@ -20452,6 +20464,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: slow_conv_dilated3d_backward
+  description: Backward of slow_conv_dilated3d. Computes the input and weight gradients of the 3-D
+    dilated convolution.
+  for:
+  - slow_conv_dilated3d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: slow_conv_dilated3d_out
   description: 'Out variant of ``slow_conv_dilated3d``: writes the 3D dilated convolution
 
@@ -20491,6 +20515,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: 5.5.0
+- id: slow_conv_transpose2d_backward
+  description: Backward of slow_conv_transpose2d. Computes the input and weight gradients of the 2-D
+    transposed convolution.
+  for:
+  - slow_conv_transpose2d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: slow_conv_transpose3d
   description: 'Applies a 3D transposed convolution operator over an input image composed
     of
@@ -20511,6 +20547,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: 5.5.0
+- id: slow_conv_transpose3d_backward
+  description: Backward of slow_conv_transpose3d. Computes the input and weight gradients of the 3-D
+    transposed convolution.
+  for:
+  - slow_conv_transpose3d
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: smm
   description: 'Performs a matrix multiplication of the sparse (COO) matrix `self`
     with the

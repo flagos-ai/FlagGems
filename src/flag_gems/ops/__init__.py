@@ -1562,12 +1562,16 @@ from flag_gems.ops.slow_conv_dilated2d import (
     slow_conv_dilated2d,
     slow_conv_dilated2d_out,
 )
+from flag_gems.ops.slow_conv_dilated2d_backward import slow_conv_dilated2d_backward
 from flag_gems.ops.slow_conv_dilated3d import (
     slow_conv_dilated3d,
     slow_conv_dilated3d_out,
 )
+from flag_gems.ops.slow_conv_dilated3d_backward import slow_conv_dilated3d_backward
 from flag_gems.ops.slow_conv_transpose2d import slow_conv_transpose2d
+from flag_gems.ops.slow_conv_transpose2d_backward import slow_conv_transpose2d_backward
 from flag_gems.ops.slow_conv_transpose3d import slow_conv_transpose3d
+from flag_gems.ops.slow_conv_transpose3d_backward import slow_conv_transpose3d_backward
 from flag_gems.ops.smm import smm
 from flag_gems.ops.smooth_l1_loss import (
     smooth_l1_loss,
@@ -3417,11 +3421,15 @@ __all__ = [
     "slogdet",
     "slow_conv2d_forward_backward",
     "slow_conv_dilated2d",
+    "slow_conv_dilated2d_backward",
     "slow_conv_dilated2d_out",
     "slow_conv_dilated3d",
+    "slow_conv_dilated3d_backward",
     "slow_conv_dilated3d_out",
     "slow_conv_transpose2d",
+    "slow_conv_transpose2d_backward",
     "slow_conv_transpose3d",
+    "slow_conv_transpose3d_backward",
     "smm",
     "smooth_l1_loss",
     "smooth_l1_loss_backward",
