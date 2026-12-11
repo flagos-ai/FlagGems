@@ -253,8 +253,7 @@ def _fast_out_ready(out, input):
     )
 
 
-def copysign(input, other, *, out=None):
-    logger.debug("GEMS_ENFLAME COPYSIGN")
+def _copysign_forward(input, other, *, out=None):
     if out is None:
         # Integral inputs must reach the kernels as float; see _INTEGRAL_DTYPES.
         input, other = _widen_integral_inputs(input, other)
@@ -300,6 +299,36 @@ def copysign(input, other, *, out=None):
         return _copysign_generic_func_scalar(input, other)
     _copysign_generic_func_scalar(input, other, out0=out)
     return out
+
+
+class CopysignFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, other):
+        input, other = _widen_integral_inputs(input, other)
+        ctx.save_for_backward(input)
+        ctx.other = other
+        return _copysign_forward(input, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        # Keep local: pointwise codegen re-emits module-level imports into kernels.
+        from .copysign_backward import copysign_backward
+
+        grad_input = copysign_backward(grad_output, input, ctx.other)
+        grad_other = None
+        if isinstance(ctx.other, torch.Tensor) and ctx.other.requires_grad:
+            grad_other = torch.zeros_like(
+                ctx.other, memory_format=torch.contiguous_format
+            )
+        return grad_input, grad_other
+
+
+def copysign(input, other, *, out=None):
+    logger.debug("GEMS_ENFLAME COPYSIGN")
+    if out is None and torch.is_grad_enabled() and input.requires_grad:
+        return CopysignFunction.apply(input, other)
+    return _copysign_forward(input, other, out=out)
 
 
 def copysign_out(input, other, *, out=None):
