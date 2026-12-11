@@ -17,6 +17,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
 
 # (n, nrhs) pairs: n is the order of the LU-factored matrix and nrhs the number
@@ -38,6 +40,21 @@ class LuSolveBenchmark(base.Benchmark):
     def get_input_iter(self, cur_dtype):
         for n, nrhs in self.shapes:
             # A = M @ M^T + n * I keeps the factorization well conditioned.
+            if base.vendor_name == "kunlunxin":
+                # The XPU build hangs on a native matmul whose transposed
+                # operand aliases its source, on the device lu_factor at
+                # n = 512, and on host->device copies of the column-major
+                # (non-contiguous) LU that CPU lu_factor returns.  Build on
+                # the host and move contiguous tensors; this is outside the
+                # timed region.
+                M = torch.randn(n, n, dtype=cur_dtype)
+                A = M @ M.transpose(-2, -1) + torch.eye(n, dtype=cur_dtype) * n
+                LU, pivots = torch.linalg.lu_factor(A)
+                LU = LU.contiguous().to(self.device)
+                pivots = pivots.contiguous().to(self.device)
+                B = torch.randn(n, nrhs, dtype=cur_dtype, device=self.device)
+                yield (B, LU, pivots)
+                continue
             M = torch.randn(n, n, dtype=cur_dtype, device=self.device)
             A = M @ M.transpose(-2, -1) + torch.eye(
                 n, dtype=cur_dtype, device=self.device
@@ -66,10 +83,17 @@ def test_lu_solve():
 
 @pytest.mark.lu_solve_out
 def test_lu_solve_out():
+    # On kunlunxin the entry re-dispatches to the vendor lu_solve kernel, which
+    # stages its result in a host tensor through aten::_copy_from_and_resize;
+    # inside use_gems() that private op is intercepted by FlagGems' Triton
+    # copy_ and the host->device transfer is rejected.  Time the candidate
+    # outside the use_gems() context instead (as the accuracy tests call it).
+    gems_op = flag_gems.lu_solve_out if base.vendor_name == "kunlunxin" else None
     bench = LuSolveOutBenchmark(
         op_name="lu_solve_out",
         torch_op=torch.ops.aten.lu_solve.out,
         # LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.
         dtypes=[torch.float32, torch.float64],
+        gems_op=gems_op,
     )
     bench.run()
