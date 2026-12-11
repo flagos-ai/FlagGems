@@ -172,6 +172,12 @@ def arcsin(x, *, out=None):
         out = torch.empty_like(xc)
         _launch(xc, out)
         return out
+    # ATen rejects an integer or bool out buffer (the float result cannot be
+    # cast into it); mirror that instead of silently truncating in the store.
+    if not out.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{out.dtype}"
+        )
     oc = out.contiguous()
     _launch(xc, oc)
     if oc.data_ptr() != out.data_ptr():

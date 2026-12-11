@@ -230,3 +230,59 @@ def test_index_copy_out_of_range_leaves_input_unchanged(bad_index, strided):
     with pytest.raises(IndexError, match="index out of range"):
         flag_gems.index_copy_(dst, 0, index, src)
     gems_assert_equal(dst.cpu(), original.cpu())
+
+
+def _cache_planes(raw, layout):
+    if layout == "dense":
+        return [
+            raw[:48].view(4, 12),
+            raw[48:176].view(4, 32),
+            raw[176:].view(4, 32),
+        ]
+    if layout == "overlapping":
+        return [raw[:, :3], raw[:, 2:]]
+    return [raw]
+
+
+def _cache_backing(layout, device):
+    if layout == "dense":
+        return (
+            torch.arange(304, dtype=torch.int32, device=device)
+            .remainder(251)
+            .to(torch.uint8)
+        )
+    return torch.arange(20, dtype=torch.int32, device=device).view(4, 5)
+
+
+@pytest.mark.index_copy_
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "plain",
+        "dense",
+        pytest.param(
+            "overlapping",
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "ascend",
+                reason="Overlapping cache planes exercise the Ascend TensorView path",
+            ),
+        ),
+    ],
+)
+def test_index_copy_int32_dim0_views(layout):
+    inp = _cache_backing(layout, flag_gems.device)
+    ref_inp = _cache_backing(layout, "cpu")
+    planes = [plane.view(torch.int32) for plane in _cache_planes(inp, layout)]
+    ref_planes = [plane.view(torch.int32) for plane in _cache_planes(ref_inp, layout)]
+    index = torch.tensor([1, 2], dtype=torch.long, device=flag_gems.device)
+    ref_index = index.cpu()
+    snapshots = [plane[[0, 1]].clone() for plane in planes]
+    ref_snapshots = [plane[[0, 1]].clone() for plane in ref_planes]
+
+    for plane, snapshot in zip(ref_planes, ref_snapshots):
+        plane.index_copy_(0, ref_index, snapshot)
+    for plane, snapshot in zip(planes, snapshots):
+        result = flag_gems.index_copy_(plane, 0, index, snapshot)
+        assert result is plane
+
+    torch.testing.assert_close(inp.cpu(), ref_inp, rtol=0, atol=0)

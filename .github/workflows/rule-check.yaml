@@ -114,7 +114,8 @@ jobs:
         continue-on-error: true
         run: |
           python3 tools/ci_checks/check_operators_yaml.py \
-            --operators '${{ steps.derive.outputs.changed_operators }}'
+            --operators '${{ steps.derive.outputs.changed_operators }}' \
+            --base "${{ github.event.pull_request.base.sha }}"
 
       - name: Check __init__.py exports and registry
         id: check-init-exports

@@ -1,0 +1,119 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""NVIDIA native baseline for `glu_jvp`.
+
+Mirrors benchmark/test_glu_jvp.py:
+    op_name  = "glu_jvp"
+    torch_op = torch.ops.aten.glu_jvp
+    dtypes   = one per parametrize case, float16 and bfloat16
+    shapes   = yaml:Benchmark
+    inputs   = (glu, x, dx, -1), glu = torch.nn.functional.glu(x, dim=-1)
+
+glu halves the last axis, so glu's shape differs from x's; both are described
+in config because the operator reads all three tensors.
+"""
+
+import torch
+
+OP_NAME = "glu_jvp"
+DTYPES = [torch.float16, torch.bfloat16]
+IS_INPLACE = False
+NATIVE_UNAVAILABLE_REASON = "torch.ops.aten.glu_jvp is unavailable on this torch build"
+
+# Shapes mirror the matching benchmark entry; see module docstring.
+_SHAPES = [
+    (1073741824,),
+    (64, 64),
+    (4096, 4096),
+    (64, 512, 512),
+    (1024, 1024, 1024),
+]
+
+_FLOAT_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
+_INT_DTYPES = (torch.int16, torch.int32)
+_BOOL_DTYPES = (torch.bool,)
+_COMPLEX_DTYPES = (torch.complex64,)
+
+
+def _generate_tensor_input(shape, dtype, device):
+    """benchmark/utils.py::generate_tensor_input, verbatim semantics."""
+    if dtype in _FLOAT_DTYPES or dtype in _COMPLEX_DTYPES:
+        return torch.randn(shape, dtype=dtype, device=device)
+    if dtype in _INT_DTYPES:
+        return torch.randint(
+            torch.iinfo(dtype).min,
+            torch.iinfo(dtype).max,
+            shape,
+            dtype=dtype,
+            device="cpu",
+        ).to(device)
+    if dtype in _BOOL_DTYPES:
+        return torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(device)
+    raise TypeError(f"unsupported dtype: {dtype}")
+
+
+def _resolve(path):
+    """Walk a dotted attribute path from the torch root; None when absent.
+
+    torch.ops.aten.<name> raises instead of returning None for an operator the
+    build does not carry, so the lookup is guarded.
+    """
+    obj = torch
+    try:
+        for part in path.split(".")[1:]:
+            obj = getattr(obj, part)
+    except (AttributeError, RuntimeError):
+        return None
+    return obj
+
+
+def native():
+    op = _resolve("torch.ops.aten.glu_jvp")
+    return op if callable(op) else None
+
+
+def grid():
+    return [{"shape": list(s)} for s in _SHAPES]
+
+
+def build_inputs(binding, dtype, device):
+    shape = tuple(binding["shape"])
+    x = torch.randn(shape, dtype=dtype, device=device)
+    dx = torch.randn(shape, dtype=dtype, device=device)
+    glu = torch.nn.functional.glu(x, dim=-1)
+    return (glu, x, dx, -1), {}
+
+
+def key_shape(binding):
+    return list(binding["shape"])
+
+
+def config(binding, dtype):
+    shape = list(binding["shape"])
+    dt = str(dtype)
+    halved = shape[:-1] + [shape[-1] // 2]
+    return {
+        "inputs": {
+            "args": [
+                {"shape": halved, "dtype": dt},
+                {"shape": shape, "dtype": dt},
+                {"shape": shape, "dtype": dt},
+                -1,
+            ],
+            "kwargs": {},
+        },
+        "outputs": {"out": {"shape": halved, "dtype": dt}},
+        "dims": {"shape": shape},
+    }
