@@ -108,8 +108,10 @@ def _flat_copy_plan(dst: torch.Tensor, src: torch.Tensor):
     if not src.is_contiguous() or not dst.is_contiguous():
         return None
 
-    as_int32 = _int32_viewable(src) and _int32_viewable(dst)
     n_elements = src.numel()
+    # A contiguous singleton can retain a non-unit stride after flattening,
+    # which makes a size-changing dtype view invalid. Copy it in its own dtype.
+    as_int32 = n_elements > 1 and _int32_viewable(src) and _int32_viewable(dst)
     if as_int32:
         n_elements = n_elements * src.element_size() // 4
     if n_elements > _FLAT_COPY_MAX_ELEMS:
