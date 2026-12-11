@@ -26,7 +26,20 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def eq_func(x, y):
-    return x.to(tl.float32) == y.to(tl.float32)
+    # Compare in a dtype that does not discard information (fp32 rounds
+    # integers above 2**24 and truncates fp64, so integer and fp64 operands
+    # must stay in an exact type). The boolean result is then widened to
+    # float32: Triton's store path rejects int1/int8 -> fp8 casts, while
+    # float32 -> fp8 stores fine, so this keeps the in-place eq_ working
+    # when the self tensor is a float8 tensor. 0.0/1.0 round-trip exactly
+    # through every destination dtype.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) == y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        result = x.to(tl.float32) == y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) == y.to(tl.int64)
+    return result.to(tl.float32)
 
 
 def eq_(A, B):
@@ -38,7 +51,15 @@ def eq_(A, B):
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def eq_func_scalar(x, y):
-    return x.to(tl.float32) == y.to(tl.float32)
+    # See eq_func: exact comparison per operand class, widened to float32 so
+    # the result stores cleanly into a float8 self tensor.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) == y.to(tl.float64)
+    elif x.dtype.is_floating():
+        result = x.to(tl.float32) == y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) == y.to(tl.int64)
+    return result.to(tl.float32)
 
 
 def eq_scalar_(A, B):

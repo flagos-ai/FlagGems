@@ -45,23 +45,16 @@ from flag_gems.ops.values import _values as gems_values
 
 logger = logging.getLogger(__name__)
 
-_BLOCK = 4096
+_BLOCK = 16384
+_BLOCK_MID = 4096
+_BLOCK_TINY = 1024
 _NUM_WARPS = 4
-# One tile size for every input size. Each program walks the element space with
-# a stride loop over a small, fixed launch grid (GCU400 exposes 4 DIEs x 6 SIPs),
-# so the SPs stay busy without spawning one tiny block per tile. 4096-element
-# tiles at num_warps=4 measured the highest bandwidth on the 2^24 shapes
-# (~1.96 TB/s vs ~0.08 TB/s for one-block-per-tile) and stay at the launch floor
-# for the 2^16 / 2^20 shapes.
+# The launch grid is capped to a small fixed number of programs that stride over
+# the tile space; the tile size is tiered so the cap keeps most SIPs busy.
 _GRID = 96
 _RANK_MAX = 5
-# Loads bypass L1 (zero reuse) and stores stream (`.cs`), so neither operand
-# allocates cache lines. When the element count is an exact multiple of the tile
-# the tail mask is dropped entirely: every benchmark shape (and every regular
-# shape in the correctness suite) is tile-aligned, and the masked fallback keeps
-# ragged inputs correct.
-_LOAD_MOD = ".cg"
-_STORE_MOD = ".cs"
+_LOAD_MOD = ""
+_STORE_MOD = ""
 
 _FP8_DTYPES = frozenset(
     d
@@ -83,29 +76,67 @@ def _cast_flat(
     BLOCK: tl.constexpr,
     VIA_F32: tl.constexpr,
     EXACT: tl.constexpr,
+    LOAD_MOD: tl.constexpr,
+    STORE_MOD: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    step = tl.num_programs(0) * BLOCK
+    nblk = tl.cdiv(numel, BLOCK)
+    npr = tl.num_programs(0)
     if EXACT:
-        for start in range(pid * BLOCK, numel, step):
-            offs = start + tl.arange(0, BLOCK)
-            x = tl.load(src_ptr + offs, cache_modifier=".cg")
+        for i in range(pid, nblk, npr):
+            off = i * BLOCK
+            s = tl.make_block_ptr(
+                src_ptr,
+                shape=(numel,),
+                strides=(1,),
+                offsets=(off,),
+                block_shape=(BLOCK,),
+                order=(0,),
+            )
+            d = tl.make_block_ptr(
+                dst_ptr,
+                shape=(numel,),
+                strides=(1,),
+                offsets=(off,),
+                block_shape=(BLOCK,),
+                order=(0,),
+            )
+            x = tl.load(s, cache_modifier=LOAD_MOD)
             if VIA_F32:
                 y = x.to(tl.float32).to(tl.int32)
             else:
                 y = x.to(tl.int32)
-            tl.store(dst_ptr + offs, y, cache_modifier=".cs")
+            tl.store(d, y, cache_modifier=STORE_MOD)
     else:
-        for start in range(pid * BLOCK, numel, step):
-            offs = start + tl.arange(0, BLOCK)
-            mask = offs < numel
+        for i in range(pid, nblk, npr):
+            off = i * BLOCK
+            s = tl.make_block_ptr(
+                src_ptr,
+                shape=(numel,),
+                strides=(1,),
+                offsets=(off,),
+                block_shape=(BLOCK,),
+                order=(0,),
+            )
+            d = tl.make_block_ptr(
+                dst_ptr,
+                shape=(numel,),
+                strides=(1,),
+                offsets=(off,),
+                block_shape=(BLOCK,),
+                order=(0,),
+            )
+            x = tl.load(
+                s,
+                boundary_check=(0,),
+                padding_option="zero",
+                cache_modifier=LOAD_MOD,
+            )
             if VIA_F32:
-                x = tl.load(src_ptr + offs, mask=mask, other=0.0, cache_modifier=".cg")
                 y = x.to(tl.float32).to(tl.int32)
             else:
-                x = tl.load(src_ptr + offs, mask=mask, other=0, cache_modifier=".cg")
                 y = x.to(tl.int32)
-            tl.store(dst_ptr + offs, y, mask=mask, cache_modifier=".cs")
+            tl.store(d, y, boundary_check=(0,), cache_modifier=STORE_MOD)
 
 
 @triton.jit
@@ -140,6 +171,9 @@ def _cast_strided(
     BLOCK: tl.constexpr,
     VIA_F32: tl.constexpr,
     EXACT: tl.constexpr,
+    I32: tl.constexpr,
+    LOAD_MOD: tl.constexpr,
+    STORE_MOD: tl.constexpr,
 ):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
@@ -147,31 +181,38 @@ def _cast_strided(
         offs = start + tl.arange(0, BLOCK)
         if not EXACT:
             mask = offs < numel
-        rem = offs.to(tl.int64)
-        in_off = tl.zeros([BLOCK], dtype=tl.int64)
-        out_off = tl.zeros([BLOCK], dtype=tl.int64)
+        if I32:
+            rem = offs.to(tl.int32)
+            in_off = tl.zeros([BLOCK], dtype=tl.int32)
+            out_off = tl.zeros([BLOCK], dtype=tl.int32)
+        else:
+            rem = offs.to(tl.int64)
+            in_off = tl.zeros([BLOCK], dtype=tl.int64)
+            out_off = tl.zeros([BLOCK], dtype=tl.int64)
         rem, in_off, out_off = _decode(rem, in_off, out_off, n0, s0, d0)
         rem, in_off, out_off = _decode(rem, in_off, out_off, n1, s1, d1)
         rem, in_off, out_off = _decode(rem, in_off, out_off, n2, s2, d2)
         rem, in_off, out_off = _decode(rem, in_off, out_off, n3, s3, d3)
         rem, in_off, out_off = _decode(rem, in_off, out_off, n4, s4, d4)
         if EXACT:
-            x = tl.load(src_ptr + in_off, cache_modifier=".cg")
+            x = tl.load(src_ptr + in_off, cache_modifier=LOAD_MOD)
             if VIA_F32:
                 y = x.to(tl.float32).to(tl.int32)
             else:
                 y = x.to(tl.int32)
-            tl.store(dst_ptr + out_off, y, cache_modifier=".cs")
+            tl.store(dst_ptr + out_off, y, cache_modifier=STORE_MOD)
         else:
             if VIA_F32:
                 x = tl.load(
-                    src_ptr + in_off, mask=mask, other=0.0, cache_modifier=".cg"
+                    src_ptr + in_off, mask=mask, other=0.0, cache_modifier=LOAD_MOD
                 )
                 y = x.to(tl.float32).to(tl.int32)
             else:
-                x = tl.load(src_ptr + in_off, mask=mask, other=0, cache_modifier=".cg")
+                x = tl.load(
+                    src_ptr + in_off, mask=mask, other=0, cache_modifier=LOAD_MOD
+                )
                 y = x.to(tl.int32)
-            tl.store(dst_ptr + out_off, y, mask=mask, cache_modifier=".cs")
+            tl.store(dst_ptr + out_off, y, mask=mask, cache_modifier=STORE_MOD)
 
 
 def _collapse(shape, in_strides, out_strides):
@@ -211,20 +252,46 @@ def _f32_alias(src):
     )
 
 
+def _flat_dense(x):
+    """True when the tensor covers its whole storage with exactly numel elements."""
+    return (
+        x.storage_offset() == 0
+        and x.numel() * x.element_size() == x.untyped_storage().nbytes()
+    )
+
+
+def _flat_block(numel):
+    if numel >= (1 << 20):
+        return _BLOCK
+    if numel >= (1 << 12):
+        return _BLOCK_MID
+    return _BLOCK_TINY
+
+
 def _launch(src, out):
+    src_dense = _flat_dense(src)
     if src.dtype is torch.float64:
         src = _f32_alias(src)
     numel = src.numel()
     via_f32 = src.dtype in _FP8_DTYPES
-    if src.is_contiguous() and out.is_contiguous():
-        grid = (min(_GRID, triton.cdiv(numel, _BLOCK)),)
+    same_layout = (
+        src.shape == out.shape
+        and src.stride() == out.stride()
+        and (src_dense or _flat_dense(src))
+        and _flat_dense(out)
+    )
+    if (src.is_contiguous() and out.is_contiguous()) or same_layout:
+        blk = _flat_block(numel)
+        grid = (min(_GRID, triton.cdiv(numel, blk)),)
         _cast_flat[grid](
             src,
             out,
             numel,
-            BLOCK=_BLOCK,
+            BLOCK=blk,
             VIA_F32=via_f32,
-            EXACT=(numel % _BLOCK == 0),
+            EXACT=(numel % blk == 0),
+            LOAD_MOD=_LOAD_MOD,
+            STORE_MOD=_STORE_MOD,
             num_warps=_NUM_WARPS,
         )
         return
@@ -234,11 +301,16 @@ def _launch(src, out):
     rank = len(dims)
     if rank > _RANK_MAX:
         raise RuntimeError("_cast_Int: unsupported rank for strided path")
+    span = 0
+    for sz, si, so in zip(dims, in_strides, out_strides):
+        if sz > 1:
+            span = max(span, (sz - 1) * abs(si), (sz - 1) * abs(so))
+    i32 = span < 2**31
     pad = _RANK_MAX - rank
     dims = [1] * pad + dims
     in_strides = [0] * pad + in_strides
     out_strides = [0] * pad + out_strides
-    grid = (min(_GRID, triton.cdiv(numel, _BLOCK)),)
+    grid = (min(_GRID, triton.cdiv(numel, _BLOCK_MID)),)
     _cast_strided[grid](
         src,
         out,
@@ -258,9 +330,12 @@ def _launch(src, out):
         out_strides[2],
         out_strides[3],
         out_strides[4],
-        BLOCK=_BLOCK,
+        BLOCK=_BLOCK_MID,
         VIA_F32=via_f32,
-        EXACT=(numel % _BLOCK == 0),
+        EXACT=(numel % _BLOCK_MID == 0),
+        I32=i32,
+        LOAD_MOD=_LOAD_MOD,
+        STORE_MOD=_STORE_MOD,
         num_warps=_NUM_WARPS,
     )
 
