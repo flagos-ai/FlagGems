@@ -15,12 +15,14 @@
 import logging
 import math
 
+import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
+    next_pow2,
     tensorview_call,
     tile_fits_ub,
     tile_rows_for_ub,
@@ -168,6 +170,8 @@ def _select_flat_block_size(numel, inner_size):
 
 
 def _launch_index_copy(out, dim, index, src):
+    index = index.contiguous()
+    src = src.contiguous()
     index_len = index.numel()
     inner_size = math.prod(out.shape[dim + 1 :])
     outer_size = math.prod(out.shape[:dim])
@@ -215,14 +219,24 @@ def _index_copy_generic(inp, dim, index, src):
     logger.debug("GEMS_ASCEND INDEX_COPY")
     dim %= inp.ndim
     out = inp.clone()
-    _launch_index_copy(out, dim, index, src)
+    if out.is_contiguous():
+        _launch_index_copy(out, dim, index, src)
+    else:
+        work = inp.contiguous()
+        _launch_index_copy(work, dim, index, src)
+        out.copy_(work)
     return out
 
 
 def _index_copy__generic(inp, dim, index, src):
     logger.debug("GEMS_ASCEND INDEX_COPY_")
     dim %= inp.ndim
-    _launch_index_copy(inp, dim, index, src)
+    if inp.is_contiguous():
+        _launch_index_copy(inp, dim, index, src)
+    else:
+        work = inp.contiguous()
+        _launch_index_copy(work, dim, index, src)
+        inp.copy_(work)
     return inp
 
 
@@ -291,10 +305,10 @@ if HAS_TENSORVIEW:
         if block_t is None:
             # One tile of values is live between the load and the store.
             block_t = tile_rows_for_ub(
-                triton.next_power_of_2(width) * out.element_size(), 1, TV_BLOCK_T
+                next_pow2(width) * out.element_size(), 1, TV_BLOCK_T
             )
         num_indices = index.numel()
-        grid = (triton.cdiv(num_indices, block_t),)
+        grid = (-(-num_indices // block_t),)
         with torch_device_fn.device(out.device):
             index_copy_tv_kernel[grid](
                 out,
@@ -304,7 +318,7 @@ if HAS_TENSORVIEW:
                 num_rows,
                 WIDTH=width,
                 BLOCK_T=block_t,
-                BLOCK_WIDTH=triton.next_power_of_2(width),
+                BLOCK_WIDTH=next_pow2(width),
             )
         return out
 
@@ -329,13 +343,18 @@ if HAS_TENSORVIEW:
             return False
         if src.dtype != inp.dtype:
             return False
+        # TensorView gather/scatter currently drops or misaligns int32 row
+        # stores on Ascend 910C. Keep int32 on the Triton path until the
+        # backend implementation provides reliable masked row stores.
+        if inp.dtype == torch.int32:
+            return False
         if index.numel() != src.shape[0]:
             return False
         # The trailing dimensions collapse into one row, so a wide tail makes a
         # row too wide to stage and UB overflow is a compile error. Same
         # row_bytes and live_tiles the launch uses.
         width = math.prod(inp.shape[1:]) if inp.dim() > 1 else 1
-        return tile_fits_ub(triton.next_power_of_2(width) * inp.element_size(), 1)
+        return tile_fits_ub(next_pow2(width) * inp.element_size(), 1)
 
     def index_copy(inp, dim, index, src):
         if not _tv_eligible(inp, dim, index, src):
