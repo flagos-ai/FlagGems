@@ -192,12 +192,16 @@ def test_asinh_backward_float64():
 
 @pytest.mark.asinh_backward
 @pytest.mark.asinh
-def test_asinh_backward_double_backward_is_explicitly_unsupported():
+def test_asinh_backward_double_backward_matches_native():
+    # Regression for the former unsupported contract: now compare with ATen.
     inp = torch.randn((5,), device=flag_gems.device, requires_grad=True)
+    ref = inp.detach().clone().requires_grad_()
     grad = torch.ones_like(inp, requires_grad=True)
     first = torch.autograd.grad(flag_gems.asinh(inp), inp, grad, create_graph=True)[0]
-    with pytest.raises(RuntimeError, match="once_differentiable"):
-        first.sum().backward()
+    expected = torch.autograd.grad(torch.asinh(ref), ref, grad, create_graph=True)[0]
+    got = torch.autograd.grad(first, inp, torch.ones_like(first))[0]
+    want = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
+    utils.gems_assert_close(got, utils.to_reference(want), inp.dtype)
 
 
 @pytest.mark.asinh_backward
@@ -516,3 +520,41 @@ def test_native_cuda_low_precision_rounding_regression():
     expected = torch.autograd.grad(torch.asinh(x), x, g)[0]
     actual = torch.autograd.grad(flag_gems.asinh(x), x, g)[0]
     utils.gems_assert_equal(actual, utils.to_reference(expected))
+
+
+@pytest.mark.asinh
+@pytest.mark.asinh_backward
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+def test_recursive_higher_derivatives_match_native(dtype, strided):
+    values = torch.linspace(
+        -0.75, 0.75, 15, device=flag_gems.device, dtype=dtype
+    ).reshape(3, 5)
+    if strided:
+        storage = torch.empty((3, 5, 2), device=values.device, dtype=dtype)
+        storage[..., 1] = values
+        values = storage[..., 1]
+    x = values.detach().requires_grad_()
+    ref = values.detach().clone().requires_grad_()
+    grad = torch.full_like(x, 0.7, requires_grad=True)
+    ref_grad = grad.detach().clone().requires_grad_()
+    output = flag_gems.asinh(x)
+    native = torch.asinh(ref)
+    got = torch.autograd.grad(output, x, grad, create_graph=True)[0]
+    want = torch.autograd.grad(native, ref, ref_grad, create_graph=True)[0]
+    mixed = torch.autograd.grad(got, grad, torch.ones_like(got), retain_graph=True)[0]
+    expected_mixed = torch.autograd.grad(
+        want, ref_grad, torch.ones_like(want), retain_graph=True
+    )[0]
+    utils.gems_assert_close(mixed, utils.to_reference(expected_mixed), dtype)
+    for order in range(1, 4):
+        utils.gems_assert_close(got, utils.to_reference(want), dtype)
+        if dtype == torch.float64:
+            torch.testing.assert_close(got, want, atol=1e-11, rtol=1e-10)
+        if order < 3:
+            got = torch.autograd.grad(got, x, torch.ones_like(got), create_graph=True)[
+                0
+            ]
+            want = torch.autograd.grad(
+                want, ref, torch.ones_like(want), create_graph=True
+            )[0]
