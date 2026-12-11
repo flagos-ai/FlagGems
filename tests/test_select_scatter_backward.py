@@ -65,7 +65,7 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -232,9 +232,7 @@ def test_index_autograd(op, dtype, strided):
 
 
 _test_select_scatter_prepared_OPS = ["select_scatter"]
-_test_select_scatter_prepared_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_select_scatter_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def _graph(op, dtype, variant):
@@ -334,7 +332,10 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
 @pytest.mark.parametrize("dtype", _test_select_scatter_prepared_DTYPES)
 def test_prepared_saved_tensor_hook_layout(op, dtype):
 
+    packed = []
+
     def pack(tensor):
+        packed.append(tensor)
         storage = torch.empty(
             (*tensor.shape, 2), device=tensor.device, dtype=tensor.dtype
         )
@@ -343,7 +344,14 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
         return value
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        # Confirm hooks are active, then verify this value-independent VJP
+        # intentionally retains no input tensors.
+        probe = torch.randn(3, device=flag_gems.device, requires_grad=True)
+        torch.sin(probe)
+        assert packed
+        packed.clear()
         xs, refs, y, expected = _graph("select_scatter", dtype, 0)
+        assert not packed
         grad = torch.randn_like(y)
         want = torch.autograd.grad(expected, refs, grad)
         with NoNativeCompute():
@@ -499,3 +507,35 @@ def test_output_inplace_mutation_then_backward(dtype, layout):
         utils.gems_assert_equal(a, utils.to_reference(b))
     for a, b in zip(xs, before):
         utils.gems_assert_equal(a, utils.to_reference(b))
+
+
+@pytest.mark.select_scatter
+@pytest.mark.select_scatter_backward
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_dense_fused_forward_with_strided_source(dtype, dim):
+    x = torch.randn(13, 17, device=flag_gems.device, dtype=dtype)
+    shape = list(x.shape)
+    shape.pop(dim % x.ndim)
+    src = torch.randn((*shape, 2), device=x.device, dtype=dtype)[..., 1]
+    before = x.clone()
+    actual = flag_gems.select_scatter(x, src, dim, 0)
+    expected = torch.select_scatter(x, src, dim, 0)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
+    utils.gems_assert_equal(x, utils.to_reference(before))
+
+
+@pytest.mark.select_scatter
+@pytest.mark.select_scatter_backward
+def test_select_plan_cache_is_bounded(monkeypatch):
+    import importlib
+    from collections import OrderedDict
+
+    module = importlib.import_module("flag_gems.ops.select_scatter")
+    cache = OrderedDict((("unused", i), None) for i in range(128))
+    monkeypatch.setattr(module, "_CODE", cache)
+    x = torch.randn((3, 4), device=flag_gems.device, requires_grad=True)
+    src = torch.randn(3, device=x.device, requires_grad=True)
+    y = flag_gems.select_scatter(x, src, 1, 0)
+    torch.autograd.grad(y, (x, src), torch.ones_like(y))
+    assert len(cache) == module._MAX_CACHED_SELECT_PLANS
