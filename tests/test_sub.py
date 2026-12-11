@@ -280,7 +280,9 @@ def test_sub_contract_rejects_bool_subtraction(left_dtype, right_dtype):
         (torch.Tensor.sub, flag_gems.sub),
         (torch.Tensor.sub_, flag_gems.sub_),
     ):
-        with pytest.raises(NotImplementedError) as reference:
+        # ATen can surface this contract as RuntimeError on newer builds.
+        # Keep the FlagGems exception type and require the same diagnostic.
+        with pytest.raises(RuntimeError) as reference:
             native(left, right)
         with pytest.raises(NotImplementedError) as result:
             actual(a, b)
