@@ -34,7 +34,7 @@ def test_stack_backward(num_tensors, dim, shape, dtype):
 
     # Exercise non-contiguous inputs: narrow a contiguous batch along the
     # stacked dim to get strided views.
-    tensors = [t.unsqueeze(0).expand(2, -1, -1)[0] for t in tensors]
+    tensors = [t.unsqueeze(0).expand(2, *t.shape)[0] for t in tensors]
     ref_tensors = [utils.to_reference(t, True) for t in tensors]
 
     ref_out = torch.stack(ref_tensors, dim=dim)
