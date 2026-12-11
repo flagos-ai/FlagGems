@@ -188,7 +188,12 @@ from .linalg_svdvals import linalg_svdvals
 from .linear import linear
 from .log_normal_ import log_normal_
 from .log_sigmoid_forward import log_sigmoid_forward
-from .log_softmax import log_softmax, log_softmax_backward
+from .log_softmax import (
+    log_softmax,
+    log_softmax_backward,
+    log_softmax_backward_out,
+    log_softmax_out,
+)
 from .logcumsumexp import logcumsumexp
 from .logcumsumexp_out import logcumsumexp_out
 from .logical_not_ import logical_not_
@@ -502,6 +507,8 @@ __all__ = [
     "log_sigmoid_forward",
     "log_softmax",
     "log_softmax_backward",
+    "log_softmax_backward_out",
+    "log_softmax_out",
     "logcumsumexp",
     "logcumsumexp_out",
     "logical_not_",
