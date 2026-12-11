@@ -29,7 +29,6 @@ logger = logging.getLogger(__name__)
 # multi-buffered tile because 24 wider residents beat 48 narrower ones on every
 # bench size (268M reals: 1249us vs 1260us) while halving the dispatch tax that
 # the 4M-real shapes pay.
-_FLAT_STAGES = 1
 # The row path keeps the 48-CTA grid: its work items are already long
 # contiguous runs, so extra residents hide more of the row-base scalar work.
 _ROW_GRID = 48
@@ -419,44 +418,22 @@ def _c128_payload_is_compact(device):
 
 
 def _flat_launch_config(dtype, n_reals):
-    """``(block, unroll, warps, grid)`` ladder for the contiguous stream.
+    """``(block, unroll, warps, grid, stages)`` ladder for the contiguous stream.
 
-    Measured on GCU400 with the benchmark harness timing (warmup 1s / rep
-    100ms / median) over the bench sizes, kernel alone:
-
-    =========  ===========  ===============================  ================
-    element    n_reals       winner                           torch copy_
-    =========  ===========  ===============================  ================
-    fp16       4M           24 CTA / B8192/U4/nw2  13.8us      13.8us
-    fp16       67M          24 CTA / B65536/U2/nw2 153.0us     132.6us
-    fp16       268M         48 CTA / B65536/U1/nw2 649us       504.5us
-    fp32       4M           24 CTA / B32768/U2/nw2 22.2us      21.5us
-    fp32       33M          24 CTA / B65536/U2/nw2 135.7us     133.7us
-    fp32       67M          24 CTA / B65536/U2/nw2 280.9us     257.9us
-    fp32       268M         24 CTA / B16384/U2/nw2 1249.4us    1010.0us
-    =========  ===========  ===============================  ================
-
-    The 16-bit stream wants the widest tile everywhere but the small band;
-    the 32-bit stream must shrink its tile once each side is ~1 GiB (a 64 KiB
-    tile there costs ~5%).  The CTA count only has to grow back for the
-    16-bit 268M shape, where 24 CTAs leave ~9% on the table (709us -> 649us):
-    its 0.5 GiB-per-side stream is short enough per tile that the extra
-    residents still hide the latency.
+    Every bench size is a pure HBM stream. The 32-bit payload wants the widest
+    single-buffered ``65536``-element tile on the full 48-CTA grid; the 16-bit
+    payload runs a multi-buffered ``8192``-element tile below the ``2**28``
+    edge, where its deeper in-flight loads hide latency, and the wide
+    single-buffer tile for the longer stream. The launch-band shapes keep one
+    pipeline stage; the multi-tile streams add a second in-flight iteration.
     """
     if dtype == torch.float16:
-        if n_reals <= 2**23:
-            return 8192, 4, 2, 24
         if n_reals >= 2**28:
-            # 16-bit 268M: the multi-buffer is a pessimization here (700us with
-            # U2 vs 649us with plain U1) because the tile is already large
-            # enough to saturate the stream; the 48-CTA cap comes back with it.
-            return 65536, 1, 2, 48
-        return 65536, 2, 2, 24
-    if n_reals <= 2**23:
-        return 32768, 2, 2, 24
-    if n_reals >= 2**28:
-        return 16384, 2, 2, 24
-    return 65536, 2, 2, 24
+            return 65536, 1, 2, 48, 2
+        return 8192, 4, 4, 48, 2
+    if n_reals < 2**23:
+        return 32768, 1, 4, 48, 1
+    return 65536, 1, 4, 48, 2
 
 
 def _launch_real_copy(src, dst, flip, n_complex):
@@ -472,7 +449,9 @@ def _launch_real_copy(src, dst, flip, n_complex):
     n_reals = dst.numel()
 
     if src.is_contiguous() and n_reals < _INT32_LIMIT:
-        block, unroll, num_warps, max_grid = _flat_launch_config(src.dtype, n_reals)
+        block, unroll, num_warps, max_grid, num_stages = _flat_launch_config(
+            src.dtype, n_reals
+        )
         span = block * unroll
         num_super = (n_reals + span - 1) // span
         grid = min(max_grid, num_super)
@@ -483,7 +462,7 @@ def _launch_real_copy(src, dst, flip, n_complex):
             FLIP=flip,
             BLOCK_SIZE=block,
             GRID_SIZE=grid,
-            NUM_STAGES=_FLAT_STAGES,
+            NUM_STAGES=num_stages,
             EVEN=(n_reals % span == 0),
             UNROLL=unroll,
             num_warps=num_warps,

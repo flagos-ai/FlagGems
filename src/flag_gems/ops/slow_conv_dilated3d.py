@@ -52,6 +52,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 
@@ -247,8 +248,15 @@ def _fill_bias_or_zero(out, bias):
 
 
 def _slow_conv_dilated3d_impl(
-    self, weight, kernel_size, bias, stride, padding, dilation, out
+    self, weight, kernel_size, bias, stride, padding, dilation, out, launch=None
 ):
+    """Shared host logic for the forward and ``out`` variants.
+
+    ``launch`` lets a vendor backend swap the device kernel while keeping the
+    validation, ``out``/unbatched contracts and the empty-contraction path
+    unchanged; it defaults to the generic Triton launcher.
+    """
+    device_launch = _launch if launch is None else launch
     kernel_size = _as_triple(kernel_size, "kernel sizes")
     stride = _as_triple(stride, "strides")
     padding = _as_triple(padding, "pads")
@@ -347,7 +355,7 @@ def _slow_conv_dilated3d_impl(
         # Empty contraction: the output is exactly the pre-filled buffer.
         _fill_bias_or_zero(target, bias_c)
     else:
-        _launch(
+        device_launch(
             inp,
             weight_c,
             bias_c,
@@ -409,7 +417,13 @@ def _launch(
 
     BLOCK_CO, BLOCK_P, BK = _pick_blocks(N, COUT, CIN, P_TOTAL, KD * KH * KW, dtype)
     if dtype == torch.float32:
-        prec = 1 if CIN * KD * KH * KW >= 1024 else 0
+        # Backends that do not implement tf32x3 (Hygon, Enflame) report only
+        # ieee; PREC=0 keeps the same IEEE dot the small-K branch already uses.
+        prec = (
+            1
+            if CIN * KD * KH * KW >= 1024 and dot_input_precision("tf32x3") == "tf32x3"
+            else 0
+        )
     elif fp64:
         prec = 0
     else:
