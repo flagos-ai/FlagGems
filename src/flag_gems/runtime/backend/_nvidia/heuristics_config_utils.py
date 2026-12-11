@@ -60,7 +60,8 @@ def argmax_heur_tile_n_non_inner(args):
     tile_k = args["TILE_K"]
 
     if n <= 128:
-        return n
+        # tl.arange needs a power of two. The kernel masks padded lanes.
+        return triton.next_power_of_2(n)
 
     target_tile = min(8192, n)
     tile_n = triton.next_power_of_2(target_tile)
@@ -554,7 +555,7 @@ HEURISTICS_CONFIGS = {
         "BLOCK_M": lambda args: 16,
         "BLOCK_N": lambda args: 64,
         "num_warps": lambda args: 4,
-        "num_stages": lambda args: 3,
+        "num_stages": lambda args: 2,
     },
     "elementwise_generic": {
         "BLOCK_SIZE": simple_elementwise_blocksize_heur,
