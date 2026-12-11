@@ -35,8 +35,8 @@ _SUPPORTS_BF16 = runtime.device.support_bf16
 _MAX_GRID_SIZE = 65535
 _MAX_BLOCK_C = 256
 _HYGON_FUSED_REDUCED_MAX_ELEMENTS = 2048
-_HYGON_PARTIAL_MAX_BLOCK_C = 1024
-_HYGON_PARTIAL_TILE_ELEMENTS = 2048
+_FULL_CLASS_TILE_MAX_C = 1024
+_FULL_CLASS_TILE_ELEMENTS = 2048
 _HYGON_ROWS_BLOCK_N = 4
 _MTHREADS_BACKWARD_BLOCK_SIZE = 256
 _MTHREADS_BLOCK_N = 4
@@ -52,6 +52,7 @@ _SYNCHRONOUS_TARGET_CHECK_VENDORS = {"ascend", "iluvatar", "metax", "mthreads"}
 _REQUIRES_SYNCHRONOUS_TARGET_CHECK = _VENDOR_NAME in _SYNCHRONOUS_TARGET_CHECK_VENDORS
 _USE_DEVICE_ASSERT = not _REQUIRES_SYNCHRONOUS_TARGET_CHECK
 _IS_HYGON_BACKEND = _VENDOR_NAME == "hygon"
+_IS_ILUVATAR_BACKEND = _VENDOR_NAME == "iluvatar"
 _IS_MTHREADS_BACKEND = _VENDOR_NAME == "mthreads"
 _TARGET_VALIDATION_CACHE = {}
 
@@ -219,7 +220,7 @@ def _multi_margin_loss_mthreads_rows_kernel(
     debug=True,
     do_not_specialize=["N", "C", "margin"],
 )
-def _multi_margin_loss_hygon_rows_kernel(
+def _multi_margin_loss_tiled_rows_kernel(
     input_ptr,
     target_ptr,
     weight_ptr,
@@ -349,7 +350,7 @@ def _multi_margin_loss_hygon_fused_reduced_kernel(
     debug=True,
     do_not_specialize=["N", "C", "margin"],
 )
-def _multi_margin_loss_hygon_partial_2d_kernel(
+def _multi_margin_loss_tile_sum_kernel(
     input_ptr,
     target_ptr,
     weight_ptr,
@@ -889,11 +890,11 @@ def _block_c(C: int) -> int:
     return min(_MAX_BLOCK_C, triton.next_power_of_2(C))
 
 
-def _hygon_partial_config(N: int, C: int):
-    if C > _HYGON_PARTIAL_MAX_BLOCK_C:
+def _full_class_tile_config(N: int, C: int):
+    if C > _FULL_CLASS_TILE_MAX_C:
         return None
     block_c = triton.next_power_of_2(C)
-    block_n = _HYGON_PARTIAL_TILE_ELEMENTS // block_c
+    block_n = _FULL_CLASS_TILE_ELEMENTS // block_c
     partial_count = triton.cdiv(N, block_n)
     if partial_count > _MAX_GRID_SIZE:
         return None
@@ -915,8 +916,8 @@ def _target_validation_key(target, N, C):
 
 def _validate_target_range(target, contiguous_target, N, C):
     key = None
-    # MetaX also validates inference tensors, which have no version counter.
-    if _VENDOR_NAME != "metax" or not target.is_inference():
+    # Inference tensors on MetaX and Iluvatar have no version counter.
+    if _VENDOR_NAME not in ("metax", "iluvatar") or not target.is_inference():
         key = _target_validation_key(target, N, C)
         cached_target = _TARGET_VALIDATION_CACHE.get(key)
         if cached_target is not None and cached_target() is target:
@@ -978,27 +979,18 @@ def _compute_forward(
     has_weight = weight is not None
     grid_size = min(N, _MAX_GRID_SIZE)
     block_c = _block_c(C)
-    hygon_rows_config = None
-    if (
-        _IS_HYGON_BACKEND
-        and is_batched
-        and N > 1
-        and reduction == 0
-        and C <= _HYGON_PARTIAL_MAX_BLOCK_C
-    ):
-        rows_block_c = triton.next_power_of_2(C)
-        rows_block_n = _HYGON_PARTIAL_TILE_ELEMENTS // rows_block_c
-        rows_grid_size = triton.cdiv(N, rows_block_n)
-        if rows_grid_size <= _MAX_GRID_SIZE:
-            hygon_rows_config = rows_block_n, rows_block_c, rows_grid_size
-    hygon_partial_config = None
-    if _IS_HYGON_BACKEND and is_batched and N > 1 and reduction != 0:
-        hygon_partial_config = _hygon_partial_config(N, C)
+    # On Iluvatar, tile many rows to amortize launches. For a small reduced
+    # loss, use a single tile when it can replace the reduction launch.
+    use_ix_tiles = _IS_ILUVATAR_BACKEND and (
+        N >= 512 or (reduction != 0 and N > 1 and N * C <= _FULL_CLASS_TILE_ELEMENTS)
+    )
+    use_full_class_tiles = use_ix_tiles or (_IS_HYGON_BACKEND and is_batched and N > 1)
+    tile_config = _full_class_tile_config(N, C) if use_full_class_tiles else None
 
     with torch_device_fn.device(input.device):
-        if hygon_rows_config is not None:
-            rows_block_n, rows_block_c, rows_grid_size = hygon_rows_config
-            _multi_margin_loss_hygon_rows_kernel[(rows_grid_size,)](
+        if tile_config is not None and (reduction == 0 or N == 1):
+            rows_block_n, rows_block_c, rows_grid_size = tile_config
+            _multi_margin_loss_tiled_rows_kernel[(rows_grid_size,)](
                 input,
                 target,
                 weight_ptr,
@@ -1033,17 +1025,21 @@ def _compute_forward(
                 USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
                 BLOCK_NC=triton.next_power_of_2(N * C),
             )
-        elif hygon_partial_config is not None:
-            partial_block_n, partial_block_c, partial_count = hygon_partial_config
+        elif tile_config is not None:
+            partial_block_n, partial_block_c, partial_count = tile_config
             accumulator_dtype = (
                 torch.float64 if input.dtype == torch.float64 else torch.float32
             )
-            partial = torch.empty(
-                (partial_count,),
-                dtype=accumulator_dtype,
-                device=input.device,
+            partial = (
+                output
+                if partial_count == 1
+                else torch.empty(
+                    (partial_count,),
+                    dtype=accumulator_dtype,
+                    device=input.device,
+                )
             )
-            _multi_margin_loss_hygon_partial_2d_kernel[(partial_count,)](
+            _multi_margin_loss_tile_sum_kernel[(partial_count,)](
                 input,
                 target,
                 weight_ptr,
@@ -1058,13 +1054,14 @@ def _compute_forward(
                 BLOCK_N=partial_block_n,
                 BLOCK_C=partial_block_c,
             )
-            _multi_margin_loss_reduce_kernel[(1,)](
-                partial,
-                output,
-                partial_count,
-                REDUCTION=2,
-                BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
-            )
+            if partial_count > 1:
+                _multi_margin_loss_reduce_kernel[(1,)](
+                    partial,
+                    output,
+                    partial_count,
+                    REDUCTION=2,
+                    BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
+                )
         elif _IS_MTHREADS_BACKEND and is_batched and N > 1:
             grid_size = min(
                 triton.cdiv(N, _MTHREADS_BLOCK_N),
