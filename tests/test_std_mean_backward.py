@@ -30,7 +30,8 @@ _SKIP_FP64 = pytest.mark.skipif(
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 @pytest.mark.parametrize("unbiased", [True, False])
-def test_std_mean_backward(shape=(8,), dtype=torch.float32, unbiased=True):
+@pytest.mark.parametrize("shape", [(8,), (4, 5)])
+def test_std_mean_backward(shape, dtype, unbiased):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
 
@@ -59,13 +60,14 @@ def test_std_mean_backward(shape=(8,), dtype=torch.float32, unbiased=True):
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
 @pytest.mark.parametrize("dim", [0, 1])
-def test_std_mean_backward_dim(dim, dtype=torch.float32):
+def test_std_mean_backward_dim(dim, dtype):
     shape = (4, 5)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
 
     ref_std, ref_mean = torch.std_mean(ref_inp, dim=dim)
-    res_std, res_mean = flag_gems.std_mean(inp, dim=dim)
+    with flag_gems.use_gems(include=["std_mean"]):
+        res_std, res_mean = torch.std_mean(inp, dim=dim)
     utils.gems_assert_close(res_std, ref_std, dtype)
     utils.gems_assert_close(res_mean, ref_mean, dtype)
 
