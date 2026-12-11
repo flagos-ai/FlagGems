@@ -45,6 +45,7 @@ def _to_ref(inp):
 # schema/shape rejections (dense input, invalid dim, 0-dim input) are generic.
 # The capability flags only keep out constructs this device cannot represent.
 _IS_NVIDIA = _DEVICE.vendor_name == "nvidia"
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 _DEFAULT_FORM_DTYPES = [torch.float32] + (
     [torch.float64] if _DEVICE.support_fp64 else []
@@ -616,6 +617,68 @@ def test__sparse_softmax_rejects_dense_input():
 
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
         flag_gems._sparse_softmax(inp, 1, half_to_float=False)
+
+
+@pytest.mark.sparse_softmax
+@pytest.mark.skipif(
+    not _IS_KUNLUNXIN,
+    reason="the generic rejection tests parametrize on NVIDIA only, so the "
+    "kunlunxin validation block (a vendored copy) needs its own pin here "
+    "for a drift to be caught",
+)
+def test_kunlunxin_sparse_softmax_vendor_rejections():
+    """The vendored validation block is exercised explicitly on XPU.
+
+    The generic rejection tests above parametrize ``_REJECTED_DTYPES`` /
+    ``_HALF_TO_FLOAT_REJECTED_DTYPES`` on NVIDIA only, so the vendored copy of
+    the block never runs on this backend without these two assertions.
+    """
+    # Non-fp32/fp64 payload in the default form: NotImplementedError.
+    inp = _rejection_input((8, 9), 1, 20, torch.int64)
+    with pytest.raises(NotImplementedError):
+        flag_gems._sparse_softmax(inp, 1, half_to_float=False)
+
+    # half_to_float=True: RuntimeError, matching the native contract.
+    inp32 = _make_sparse(
+        (256,), 0, ("coords", 64), torch.float32, value_range=["-1", "1"]
+    )
+    with pytest.raises(RuntimeError):
+        flag_gems._sparse_softmax(inp32, 0, half_to_float=True)
+
+
+@pytest.mark.sparse_softmax
+@pytest.mark.skipif(
+    not _IS_KUNLUNXIN,
+    reason="the process-global aten::coalesce override is registered at import "
+    "time only by the kunlunxin backend (the vendor sparse bridge has no "
+    "int64/bool coalesce kernel); other backends keep the native op",
+)
+@pytest.mark.parametrize("dtype", [torch.int64, torch.bool])
+def test_kunlunxin_coalesce_override(dtype):
+    """``aten::coalesce`` is replaced for SparseCUDA at import time, so every
+    sparse COO coalesce caller on this backend changes, not just
+    ``_sparse_softmax``.  Pin a non-softmax consumer: duplicate coordinates must
+    sum and the sorted result must match the CPU reference.
+
+    Device ``to_dense`` is itself broken on this stack (the vendor kernel raises
+    ``cudaErrorInvalidDeviceFunction``, the same failure class the vendored
+    operator works around), so the dense check is observed on CPU -- the
+    harness's usual pattern for FP8/complex on this backend.
+    """
+    indices = torch.tensor([[0, 0, 0, 0, 1], [0, 0, 1, 1, 0]], device=flag_gems.device)
+    values = torch.tensor([1, 2, 3, 4, 5], dtype=dtype, device=flag_gems.device)
+    shape = (2, 3)
+    inp = torch.sparse_coo_tensor(indices, values, shape, device=flag_gems.device)
+    assert not inp.is_coalesced()
+
+    res = inp.coalesce()
+
+    ref = torch.sparse_coo_tensor(indices.cpu(), values.cpu(), shape).coalesce()
+    assert res.is_coalesced()
+    assert res._nnz() == ref._nnz()
+    assert torch.equal(res._indices().cpu(), ref._indices())
+    assert torch.equal(res._values().cpu(), ref._values())
+    assert torch.equal(res.cpu().to_dense(), ref.to_dense())
 
 
 @pytest.mark.skipif(

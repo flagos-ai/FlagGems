@@ -203,7 +203,7 @@ def _assemble(crow, col, values, size, dtype):
 
 def sparse_csr_prod(self, dim, keepdim=False, *, dtype=None):
     """Multiply a sparse CSR tensor along ``dim``, returning sparse CSR."""
-    logger.debug("GEMS SPARSE_CSR_PROD")
+    logger.debug("GEMS_KUNLUNXIN SPARSE_CSR_PROD")
     if self.layout != torch.sparse_csr:
         raise RuntimeError("_sparse_csr_prod expects a sparse CSR input")
     if not keepdim:
@@ -317,7 +317,7 @@ def sparse_csr_prod(self, dim, keepdim=False, *, dtype=None):
 
 def sparse_csr_prod_out(self, dim, keepdim=False, *, dtype=None, out):
     """Out form: rewrite ``out`` with the reduced descriptor and return it."""
-    logger.debug("GEMS SPARSE_CSR_PROD OUT")
+    logger.debug("GEMS_KUNLUNXIN SPARSE_CSR_PROD OUT")
     built = sparse_csr_prod(self, dim, keepdim, dtype=dtype)
     # Sparse CSR tensors have no strided storage for the generic copy_ helper.
     # Copy their three dense components through FlagGems instead. The out tensor
