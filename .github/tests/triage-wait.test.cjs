@@ -72,18 +72,25 @@ test("does not accept a skipped triage job from a failed collector", async () =>
 const {spawnSync} = require("node:child_process");
 const gate = yaml.split("  unittest-required:\n")[1];
 const gateScript = gate.split("        run: |\n")[1].split("\n").map(line => line.slice(10)).join("\n");
+
+// Check if jq is available
+const hasJq = spawnSync("which", ["jq"], {encoding: "utf8"}).status === 0;
+
 function aggregate(needs) {
   const source = gateScript.replaceAll("${{ toJSON(needs) }}", JSON.stringify(needs));
   return spawnSync("bash", ["-e", "-c", source], {encoding: "utf8"});
 }
-test("metadata gate uses a hosted runner and always checks dependency failures", () => {
-  assert.match(gate, /runs-on: ubuntu-latest/);
+
+test("metadata gate uses cpu-runner and always checks dependency failures", () => {
+  assert.match(gate, /runs-on: cpu-runner/);
   assert.match(gate, /if: always\(\)/);
 });
-test("metadata gate accepts success and skipped dependencies", () => {
+
+test("metadata gate accepts success and skipped dependencies", {skip: !hasJq}, () => {
   assert.equal(aggregate({a: {result: "success"}, b: {result: "skipped"}}).status, 0);
 });
-test("metadata gate rejects failure and cancellation", () => {
+
+test("metadata gate rejects failure and cancellation", {skip: !hasJq}, () => {
   for (const result of ["failure", "cancelled"]) {
     assert.notEqual(aggregate({a: {result: "success"}, b: {result}}).status, 0);
   }
