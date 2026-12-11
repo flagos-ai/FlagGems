@@ -25432,3 +25432,83 @@ ops:
   - Tensor
   stages:
   - stable: '2.1'
+- id: get_scheduler_metadata
+  description: Gets scheduler metadata for the runtime scheduler.
+  for:
+  - get_scheduler_metadata
+  labels:
+  - aten
+  kind:
+  - Other
+  stages:
+  - alpha: '5.5'
+- id: apply_repetition_penalties
+  description: Applies repetition penalties to token scores.
+  for:
+  - apply_repetition_penalties
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: cutlass_scaled_mm
+  description: Performs a CUTLASS scaled matrix multiplication.
+  for:
+  - cutlass_scaled_mm
+  labels:
+  - aten
+  kind:
+  - LinearAlgebra
+  stages:
+  - alpha: '5.5'
+- id: grouped_topk
+  description: Selects top-k experts using grouped routing scores.
+  for:
+  - grouped_topk
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: per_token_group_quant_fp8
+  description: Quantizes token groups to FP8.
+  for:
+  - per_token_group_quant_fp8
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: silu_and_mul
+  description: Applies SiLU activation and multiplies by a second input.
+  for:
+  - silu_and_mul
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: skip_layer_norm
+  description: Applies residual addition followed by layer normalization.
+  for:
+  - skip_layer_norm
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: topk_softmax
+  description: Computes top-k routing probabilities with softmax.
+  for:
+  - topk_softmax
+  labels:
+  - aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
