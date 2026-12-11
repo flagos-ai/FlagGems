@@ -210,7 +210,6 @@ def close(a, b, dtype):
 
 @pytest.mark.unsafe_masked_index
 @pytest.mark.unsafe_masked_index_backward
-@pytest.mark.unsafe_masked_index_put_accumulate_backward
 @pytest.mark.parametrize("dtype", _test_unsafe_masked_index_edges_DTYPES)
 def test_masked_broadcast(dtype):
     x = torch.randn(3, 4, device=flag_gems.device, dtype=dtype, requires_grad=True)
@@ -289,3 +288,28 @@ def test_negative_indices_forward_parity(fill_tensor, needs_grad):
         expected_grad = torch.autograd.grad(expected, x, g)[0]
         actual_grad = torch.autograd.grad(actual, x, g)[0]
         utils.gems_assert_equal(actual_grad, utils.to_reference(expected_grad))
+
+
+@pytest.mark.unsafe_masked_index
+@pytest.mark.unsafe_masked_index_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_masked_index_does_not_save_input_values(dtype):
+    x = torch.randn((3, 4), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    index = torch.tensor([0, 2], device=x.device)
+    mask = torch.tensor([True, False], device=x.device)
+    saved = []
+
+    def pack(tensor):
+        saved.append(tensor)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        y = flag_gems._unsafe_masked_index(x, mask, [None, index], 0)
+    assert all(t is not x for t in saved)
+    expected = torch.zeros_like(x)
+    expected[:, 0] = 1
+    with torch.no_grad():
+        x.add_(1)
+    got = torch.autograd.grad(y, x, torch.ones_like(y))[0]
+    assert got.is_contiguous()
+    utils.gems_assert_equal(got, utils.to_reference(expected))

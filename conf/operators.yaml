@@ -24307,7 +24307,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: unsafe_masked_index_put_accumulate
   description: 'Reads values and indices tensors, performs masked scatter accumulation
     on

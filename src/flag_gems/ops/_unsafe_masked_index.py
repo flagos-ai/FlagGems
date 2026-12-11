@@ -27,16 +27,19 @@ class IndexBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, mask, indices, fill):
         ctx.indexed_axes = tuple(index is not None for index in indices)
-        ctx.save_for_backward(
-            x, mask, *(index for index in indices if index is not None)
-        )
+        ctx.input_spec = (tuple(x.shape), x.dtype, x.device)
+        ctx.save_for_backward(mask, *(index for index in indices if index is not None))
         return _masked_index_forward(x, mask, indices, fill)
 
     @staticmethod
     def backward(ctx, grad, *unused):
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad, *unused)
-        x, mask, *saved = ctx.saved_tensors
+        mask, *saved = ctx.saved_tensors
+        shape, dtype, device = ctx.input_spec
+        # Only shape/dtype/device are needed. This internal one-element metadata
+        # template is never read; indexed() allocates a separate dense gradient.
+        x = torch.empty_strided(shape, (0,) * len(shape), dtype=dtype, device=device)
         saved = iter(saved)
         indices = [
             next(saved) if indexed_axis else None for indexed_axis in ctx.indexed_axes
