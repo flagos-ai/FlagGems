@@ -406,7 +406,7 @@ ops:
   kind:
   - Distribution
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: _pin_memory
   description: 'Pins a strided CPU tensor into page-locked host memory (the internal
     aten entry dispatched on the CPU key).
@@ -449,7 +449,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: _reshape_copy
   description: 'Returns a contiguous copy of the input tensor reshaped to the requested
     size. The row-major logical order of the input is materialized into fresh contiguous
@@ -467,7 +467,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: _saturate_weight_to_fp16
   description: Triton kernel implementation for _saturate_weight_to_fp16.
   for:
@@ -499,7 +499,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: _stack
   description: 'Concatenates a sequence of tensors along a new dimension. This is
     the
@@ -2239,7 +2239,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: atan2_out
   description: 'A variant of `atan2` that allows the output to be saved into `out`.
 
@@ -2275,7 +2275,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: atanh
   description: Triton kernel implementation for atanh.
   for:
@@ -2309,7 +2309,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: atanh_backward_
   description: Extended first-order gradient for atanh_; validated against the out-of-place
     PyTorch operation.
@@ -2321,7 +2321,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: atleast_1d
   description: Returns a view of the input tensor with at least one dimension (view
     operation).
@@ -2473,7 +2473,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: baddbmm_out
   description: This is a variant of `baddbmm()`.
   for:
@@ -2836,7 +2836,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: bincount
   description: Count the frequency of each value in an array of non-negative integers.
   for:
@@ -3177,7 +3177,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: bmm_out
   description: 'Performs a batch matrix-matrix product of matrices stored in `input`
     and `mat2`.
@@ -3376,7 +3376,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cat_out
   description: A variant of `cat` that assigns the result to the provided `out` parameter.
   for:
@@ -3531,7 +3531,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: ceil_out
   description: A variant of `ceil()` with `out` specified.
   for:
@@ -3583,7 +3583,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: celu_backward_
   description: First-order autograd rule for celu_ implemented with Triton kernels
     or zero-copy gradient views.
@@ -3595,7 +3595,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: chain_matmul
   description: Computes the product of a chain of 2-D matrices using an optimal (minimum-flop)
     parenthesization.
@@ -3662,7 +3662,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cholesky
   description: Computes the Cholesky decomposition of a symmetric positive-definite
     matrix or for batches of symmetric positive-definite matrices.
@@ -3883,7 +3883,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: clamp_tensor
   description: The tensor version of `clamp()`.
   for:
@@ -3942,7 +3942,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: coalesce
   description: 'De-duplicates a sparse COO tensor: groups the stored coordinates by
     their linear index, sorts unique coordinates ascending and sums duplicated values.
@@ -4226,7 +4226,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: constant_pad_nd
   description: 'Pads the input tensor boundaries with a constant value.
 
@@ -4666,7 +4666,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: convolution_overrideable_out
   description: 'A variant of convolution_overrideable() that writes the result into
     the out tensor.
@@ -4729,7 +4729,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: copy_from_and_resize_out
   description: 'A variant of `_copy_from_and_resize()` that also mirrors the resized
     result into the `out` tensor and returns `out`.
@@ -4744,7 +4744,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: copy_sparse_to_sparse_
   description: 'Copy COO indices, values, and coalesced metadata into a sparse destination
     in place.
@@ -4758,7 +4758,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: copysign
   description: 'Create a new floating-point tensor with the magnitude of input and
     the sign of other, elementwise.
@@ -4796,7 +4796,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: copysign_out
   description: 'A variant of `copysign` that allows the output to be saved into `out`.
 
@@ -5104,7 +5104,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_affine_grid_generator_backward
   description: Triton kernel implementation for cudnn_affine_grid_generator_backward.
   for:
@@ -5115,7 +5115,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_affine_grid_generator_backward_out
   description: A variant of cudnn_affine_grid_generator_backward() that writes the
     result into the out tensor.
@@ -5127,7 +5127,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_affine_grid_generator_out
   description: A variant of cudnn_affine_grid_generator() that writes the result into
     the out tensor.
@@ -5139,7 +5139,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_attention_backward
   description: 'Backward kernel for cuDNN attention, computing gradients of query,
 
@@ -5259,7 +5259,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_convolution_relu
   description: 'Fused cuDNN-style convolution followed by a ReLU, computing relu(conv(input,
     weight) + bias).
@@ -5323,7 +5323,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_grid_sampler
   description: Triton kernel implementation for cudnn_grid_sampler.
   for:
@@ -5334,7 +5334,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_grid_sampler_backward
   description: Triton kernel implementation for cudnn_grid_sampler_backward.
   for:
@@ -5345,7 +5345,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_grid_sampler_backward_out
   description: A variant of cudnn_grid_sampler_backward() that writes the result into
     the out0 and out1 tensors.
@@ -5357,7 +5357,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_rnn
   description: 'Vendor-agnostic RNN forward pass using Triton kernels that replaces
     the cuDNN-backed _cudnn_rnn operator.  Supports RNN_RELU, RNN_TANH, LSTM and GRU
@@ -5404,7 +5404,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cudnn_rnn_flatten_weight_out
   description: A variant of _cudnn_rnn_flatten_weight() that writes the result into
     the out tensor.
@@ -5416,7 +5416,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cummax
   description: 'Returns a named tuple `(values, indices)` where `values` is the cumulative
     maximum of elements
@@ -5563,7 +5563,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: cumsum
   description: Returns the cumulative sum of elements of `input` in the dimension
     `dim`.
@@ -5992,7 +5992,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: dimV
   description: 'Returns the number of dense dimensions of a sparse COO tensor. '
   for:
@@ -6331,7 +6331,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: einsum
   description: 'Sums the product of the elements of the input `operands` along dimensions
     specified using a notation
@@ -10331,7 +10331,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: glu_jvp
   description: This function computes the Jacobian-vector product of :func:`~torch.nn.functional.glu`.
   for:
@@ -10342,7 +10342,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: gradient
   description: Computes the numerical gradient of a tensor along the given dimensions
     with second-order accurate central differences in the interior and first- or second-order
@@ -10362,7 +10362,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: greater
   description: Test if input is greater than `other` elementwise.
   for:
@@ -10821,7 +10821,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: hardshrink_out
   description: 'Out-variant of hardshrink. Writes the element-wise result into the
     `out` tensor.
@@ -11187,7 +11187,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: histogramdd
   description: 'Computes D-dimensional histogram over (N, D) input tensor. Returns
     histogram tensor and list of bin edge tensors per dimension.
@@ -11275,7 +11275,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: hstack
   description: 'Stack tensors in sequence horizontally (column wise). This is equivalent
     to concatenation
@@ -11851,7 +11851,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: inner
   description: Computes the inner product of two tensors by contracting their last
     dimension, keeping the leading dimensions of each operand per-side without broadcasting.
@@ -11863,7 +11863,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: instance_norm
   description: 'Apply Instance Normalization independently for each channel in every
     data sample within a batch.
@@ -12007,7 +12007,7 @@ ops:
   kind:
   - Reduction
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: is_nonzero
   description: Returns True if the single-element input tensor is not equal to zero.
   for:
@@ -12197,7 +12197,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: ixor
   description: 'Computes the bitwise XOR of input tensors or a tensor and a scalar
     (inplace).
@@ -12238,7 +12238,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: kaiser_window_beta
   description: A variant of kaiser_window() that takes an explicit periodic flag and
     beta shape parameter.
@@ -12250,7 +12250,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: kaiser_window_periodic
   description: A variant of kaiser_window() that takes an explicit periodic flag.
   for:
@@ -12261,7 +12261,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: kl_div
   description: 'Compute the Kullback-Leibler divergence loss between the input
 
@@ -12278,7 +12278,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: kron
   description: Computes the Kronecker product of `input` and `other`.
   for:
@@ -12317,7 +12317,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: layer_norm
   description: An internal IR for applying Layer Normalization for last certain number
     of dimensions.
@@ -14737,7 +14737,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: matrix_power
   description: Triton kernel implementation for matrix_power.
   for:
@@ -15092,7 +15092,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: min
   description: Returns the minimum value of all elements in the `input` tensor.
   for:
@@ -15395,7 +15395,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: movedim
   description: 'Returns a view of the original tensor with the axes in `source` moved
     to the positions in `destination`.
@@ -15413,7 +15413,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: mse_loss
   description: Compute the element-wise mean squared error, with optional weighting.
   for:
@@ -15471,7 +15471,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: mul
   description: Multiplies `input` by `other`.
   for:
@@ -15774,7 +15774,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nanmedian_dim
   description: 'Returns a namedtuple `(values, indices)` where `values` contains the
     median
@@ -15890,7 +15890,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nansum_out
   description: 'A variant of `nansum()` with the `out` argument.
 
@@ -15926,7 +15926,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: native_batch_norm
   description: Apply native batch normalization using the existing implementation.
   for:
@@ -16139,7 +16139,7 @@ ops:
   kind:
   - Reduction
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: ne
   description: Computes that `input` is not equal to `other` element-wise.
   for:
@@ -16209,7 +16209,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: neg_view_copy
   description: 'Returns a fresh contiguous tensor holding the element-wise negation
     of `self`, the materialized (copied) counterpart of the `_neg_view` view.
@@ -16393,7 +16393,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nested_tensor_from_mask_left_aligned
   description: 'Checks whether a 3D tensor `t` (N * L * D) combined with a 2D boolean
     padding
@@ -16423,7 +16423,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nested_tensor_size
   description: 'Returns the per-constituent sizes metadata of a nested tensor as a
     CPU int64 tensor of shape (num_tensors, max_rank).
@@ -16455,7 +16455,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nested_tensor_storage_offsets
   description: 'Returns a zero-copy view of the per-tensor storage-offset metadata
     of a nested tensor.
@@ -16495,7 +16495,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nested_view_from_buffer
   description: 'Creates a strided nested tensor viewing a flat buffer, using component
     sizes, strides and offsets.
@@ -16668,7 +16668,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nextafter
   description: Return the next floating-point value after input towards other, elementwise.
   for:
@@ -16785,7 +16785,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nll_loss_nd_backward
   description: 'Measures the performance of a classification model by penalizing low
     probabilities for correct classe.s
@@ -16858,7 +16858,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: nonzero
   description: 'Returns a 2-D tensor where each row is the index for a nonzero value.
 
@@ -16945,7 +16945,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: norm_except_dim
   description: 'Computes the p-norm of a tensor over all dimensions except the given
     one, keeping that dimension so the result broadcasts against the input.
@@ -17048,7 +17048,7 @@ ops:
   kind:
   - Distribution
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: normal_tensor_float
   description: 'Returns a tensor of random numbers drawn from separate normal distributions
 
@@ -17309,7 +17309,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: pad
   description: This pads a tenor using the specified mode.
   for:
@@ -17358,7 +17358,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: pad_packed_sequence
   description: 'Pads a packed batch of variable length sequences back into a dense
 
@@ -17373,7 +17373,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: pad_sequence
   description: Pads a list of variable length tensors with a given padding value and
     stacks them into a single padded batch tensor.
@@ -17497,7 +17497,7 @@ ops:
   kind:
   - Distribution
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: pin_memory
   description: 'Public entry that pins a strided CPU tensor into page-locked host
     memory; delegates to _pin_memory.
@@ -17642,7 +17642,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: polygamma_out
   description: A variant of `polygamma` that allows the output to be assigned to the
     `out` tensor.
@@ -17814,7 +17814,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: prod_dim_int
   description: Returns the product of each row of the `input` tensor in the given
     dimension `dim`.
@@ -18464,7 +18464,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: relu_
   description: This is the in-place version of `relu()`.
   for:
@@ -18802,7 +18802,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: reshape_from_tensor
   description: 'Reshape using a tensor of dimensions, preserving views when possible
     and copying otherwise.
@@ -18874,7 +18874,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: resize_output
   description: 'Resizes tensor output storage and copies overlapping elements.
 
@@ -19161,7 +19161,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: row_stack_out
   description: 'A variant of row_stack() that writes the result into the out tensor.
 
@@ -19174,7 +19174,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: rowwise_prune
   description: 'Computes the compressed row indices for a rowwise prune of a dense
     weight
@@ -19212,7 +19212,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: rrelu_
   description: 'In-place Randomized Leaky ReLU (RReLU). Applies RReLU in place: positive
 
@@ -19234,7 +19234,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: rrelu_with_noise
   description: 'Triton kernel implementation for rrelu_with_noise '
   for:
@@ -19536,7 +19536,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: scaled_dot_product_cudnn_attention
   description: 'Computes scaled dot product attention using the cuDNN attention API
 
@@ -19661,7 +19661,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: scaled_grouped_mm
   description: 'Performs grouped matrix multiplication with row-wise and column-wise
     scaling,
@@ -19697,7 +19697,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: scaled_mm
   description: Scaled FP8 matrix multiplication with FP32 scales and optional bias.
   for:
@@ -20285,7 +20285,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sign_out
   description: 'Out-variant of sign. Writes the element-wise sign to the `out` tensor.
 
@@ -20383,7 +20383,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sin
   description: 'Returns a new tensor with the sine of the elements in the `input`
     tensor,
@@ -20546,7 +20546,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: slogdet
   description: 'Computes the sign and natural logarithm of the absolute value of the
 
@@ -20581,7 +20581,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: slow_conv2d_forward
   description: 'An internal slow reference implementation of the 2-D convolution forward
 
@@ -20598,7 +20598,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: slow_conv2d_forward_backward
   description: 'The backward computation of the slow reference 2-D convolution forward,
     exercised through the autograd of the forward operator.
@@ -20626,7 +20626,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: slow_conv_dilated2d_out
   description: 'A variant of slow_conv_dilated2d() that writes the result into the
     out tensor.
@@ -20640,7 +20640,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: slow_conv_dilated3d
   description: 'Applies a 3D dilated convolution operator over an input image composed
     of
@@ -20699,7 +20699,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: slow_conv_transpose3d
   description: 'Applies a 3D transposed convolution operator over an input image composed
     of
@@ -20719,7 +20719,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: smm
   description: 'Performs a matrix multiplication of the sparse (COO) matrix `self`
     with the
@@ -20812,7 +20812,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: soft_margin_loss
   description: Compute the soft margin loss.
   for:
@@ -20931,7 +20931,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: softshrink
   description: 'Applies the soft shrinkage function element-wise to an input tensor.
 
@@ -20971,7 +20971,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: softshrink_backward_out
   description: Destination-buffer variant of softshrink backward.
   for:
@@ -20983,7 +20983,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: softshrink_out
   description: 'This is a variant of `softshrink` that supports an output tensor.
 
@@ -21022,7 +21022,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sort_stable
   description: 'Sorts the elements of the `input` tensor along a given dimension in
     ascending order by value.
@@ -21057,7 +21057,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sparse_addmm_backward
   description: The backward computation of _sparse_addmm, exercised through the autograd
     of the forward operator. grad_self is beta * grad_output reduced over the bias
@@ -21088,7 +21088,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sparse_broadcast_to
   description: 'Broadcasts a sparse COO tensor to the target shape, replicating stored
     entries across newly prepended sparse dimensions and broadcast (size-1) dimensions.
@@ -21510,7 +21510,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sparse_mm_reduce_impl
   description: 'Backend of aten::_sparse_mm.reduce: computes the sparse-times-dense
 
@@ -21556,7 +21556,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sparse_resize_
   description: 'Resizes a sparse COO tensor in place to the requested sizes and
 
@@ -21756,7 +21756,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sparse_sum
   description: 'Sparse COO sum (``aten::_sparse_sum``): sums a sparse COO tensor.
     The default
@@ -21782,7 +21782,7 @@ ops:
   kind:
   - Reduction
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: sparse_sum_backward
   description: 'Backward of sparse COO sum: scatters the gradient of the reduced tensor
     back onto the sorted-unique coordinate support of the input sparse tensor, keeping
@@ -22538,7 +22538,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: special_modified_bessel_i1_out
   description: 'A variant of `special_modified_bessel_i1()` with output saved to
 
@@ -22554,7 +22554,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: special_modified_bessel_k0
   description: Triton kernel implementation for special_modified_bessel_k0.
   for:
@@ -22858,7 +22858,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: special_xlog1py
   description: 'Computes `x * log1p(y)` for each element pair in the input tensors
     `x` and `y`.
@@ -23463,7 +23463,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: swapaxes_
   description: 'In-place version of torch.swapaxes(): swaps the two specified dimensions
 
@@ -23478,7 +23478,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: swapdims
   description: 'Returns a view of the input tensor with the two specified dimensions
 
@@ -23493,7 +23493,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: swapdims_
   description: 'In-place version of torch.swapdims(): swaps the two specified dimensions
 
@@ -23508,7 +23508,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: swiglu
   description: Swish-Gated Linear Unit, a variant of GLU with the Swish activation
     function.
@@ -24339,7 +24339,7 @@ ops:
   kind:
   - LinearAlg
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: underscore_sobol_engine_draw
   description: 'Generates quasi-random Sobol sequence points. XOR-based algorithm
     using Gray code for low-discrepancy sampling.
@@ -24353,7 +24353,7 @@ ops:
   kind:
   - Distribution
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: underscore_sobol_engine_scramble_
   description: 'Scrambles Sobol quasi-random number generator state using Owen scrambling.
     Performs in-place matrix multiplication in GF(2) (binary field) for each dimension. '
@@ -24365,7 +24365,7 @@ ops:
   kind:
   - RandomSampling
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: unflatten_dense_tensors
   description: 'Given a flat buffer and a list of template tensors, returns one view
     per template carved out of the buffer at a running offset, preserving the buffer''s
@@ -24382,7 +24382,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: unfold_backward
   description: 'An operator for calculating the gradient of the `unfold` operation
     during backpropagation.
@@ -24564,7 +24564,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: upsample_bicubic2d
   description: A variant of `upsample()` that has `mode` set to `bicubic`.
   for:
@@ -25033,7 +25033,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: validate_sparse_bsc_tensor_args
   description: 'Validate sparse tensor arguments and index invariants without modifying
     inputs.
@@ -25047,7 +25047,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: validate_sparse_bsr_tensor_args
   description: 'Validate BSR tensor metadata and compressed index invariants.
 
@@ -25060,7 +25060,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: validate_sparse_compressed_tensor_args
   description: 'Validate sparse tensor arguments and index invariants without modifying
     inputs.
@@ -25074,7 +25074,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: validate_sparse_coo_tensor_args
   description: 'Validate sparse tensor arguments and index invariants without modifying
     inputs.
@@ -25088,7 +25088,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: validate_sparse_csc_tensor_args
   description: 'Validate sparse tensor arguments and index invariants without modifying
     inputs.
@@ -25102,7 +25102,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: validate_sparse_csr_tensor_args
   description: 'Validate sparse tensor arguments and index invariants without modifying
     inputs.
@@ -25116,7 +25116,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: value_selecting_reduction_backward
   description: 'Computes the gradient of a value-selecting reduction (such as `max.dim`
 
@@ -25292,7 +25292,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.5.0'
 - id: view_as_real_copy
   description: 'Copies a complex tensor into a freshly allocated real tensor whose
     last
