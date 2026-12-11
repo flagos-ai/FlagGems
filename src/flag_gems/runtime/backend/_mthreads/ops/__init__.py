@@ -225,7 +225,7 @@ from .isin import isin
 from .kaiser_window import kaiser_window, kaiser_window_beta, kaiser_window_periodic
 from .kl_div import kl_div
 from .kthvalue import kthvalue
-from .layernorm import layer_norm_backward
+from .layernorm import layer_norm, layer_norm_backward, native_layer_norm
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
@@ -270,7 +270,6 @@ from .ones_like import ones_like
 from .ormqr import ormqr
 from .pad import constant_pad_nd, pad
 from .permute_copy import permute_copy
-from .platform_topk import topk
 from .polar import polar
 from .prod import prod, prod_dim
 from .quantile import quantile
@@ -296,6 +295,7 @@ from .replication_pad3d_backward import replication_pad3d_backward
 from .resolve_conj import resolve_conj
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .round_ import round_
+from .router_gemm import router_gemm
 from .scaled_grouped_mm import scaled_grouped_mm
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .silu_backward import silu_backward
@@ -319,6 +319,7 @@ from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
 from .tile import tile
+from .topk import topk
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide
@@ -571,6 +572,7 @@ __all__ = [
     "kaiser_window_periodic",
     "kl_div",
     "kthvalue",
+    "layer_norm",
     "layer_norm_backward",
     "lcm",
     "lcm_",
@@ -614,6 +616,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "native_layer_norm",
     "new_zeros",
     "nll_loss2d",
     "nonzero_numpy",
@@ -651,6 +654,7 @@ __all__ = [
     "resolve_conj",
     "rms_norm_w8a16_fp8",
     "round_",
+    "router_gemm",
     "scaled_grouped_mm",
     "scatter_reduce",
     "scatter_reduce_",
