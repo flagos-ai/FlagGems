@@ -136,45 +136,8 @@ def _tile_shape(M, N, row_contig, elem_size):
     return block_m, block_n
 
 
-class _HashTensor(torch.autograd.Function):
-    """hash_tensor produces a uint64 tensor, which is non-differentiable in ATen.
-
-    The backward therefore contributes a zero gradient to the input, matching
-    the native autograd behavior where integer outputs have no derivative.
-    """
-
-    @staticmethod
-    def forward(ctx, x, dim, keepdim, mode):
-        ctx.input_shape = x.shape
-        ctx.input_dtype = x.dtype
-        ctx.input_device = x.device
-        return _hash_tensor_impl(x, dim, keepdim=keepdim, mode=mode)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        grad_x = None
-        if ctx.needs_input_grad[0]:
-            grad_x = torch.zeros(
-                ctx.input_shape, dtype=ctx.input_dtype, device=ctx.input_device
-            )
-        return grad_x, None, None, None
-
-
 def hash_tensor(x, dim, keepdim=False, mode=0):
-    """Compute hash_tensor: XOR reduction of 64-bit bit patterns along specified dimensions.
-
-    Args:
-        x: Input tensor
-        dim: Dimensions to reduce over (int, list of ints, or empty list for full reduction)
-        keepdim: Whether to keep reduced dimensions with size 1
-        mode: Hash mode (must be 0)
-
-    Returns:
-        Tensor with dtype uint64 containing XOR hash values
-    """
     logger.debug("GEMS HASH_TENSOR")
-    if torch.is_grad_enabled() and x.requires_grad:
-        return _HashTensor.apply(x, dim, keepdim, mode)
     return _hash_tensor_impl(x, dim, keepdim=keepdim, mode=mode)
 
 

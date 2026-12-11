@@ -9105,19 +9105,6 @@ ops:
   - Reduction
   stages:
   - alpha: '5.4'
-- id: hash_tensor_backward
-  description: Backward of hash_tensor through autograd. The output is a uint64
-    tensor, which is non-differentiable in ATen, so the backward contributes a
-    zero gradient to the input.
-  for:
-  - hash_tensor_backward
-  labels:
-  - aten
-  - KernelGen
-  kind:
-  - Reduction
-  stages:
-  - alpha: '5.4'
 - id: hc_head_fused_kernel
   description: 'The head fusion kernel for MHC (Manifold-Constrained Hyper-Connections).
 
