@@ -22,10 +22,7 @@ import flag_gems
 from . import accuracy_utils as utils
 
 REAL_DTYPES = (
-    utils.ALL_FLOAT_DTYPES
-    + [torch.int8, torch.uint8]
-    + utils.ALL_INT_DTYPES
-    + utils.BOOL_TYPES
+    utils.ALL_FLOAT_DTYPES + utils.BYTE_DTYPES + utils.ALL_INT_DTYPES + utils.BOOL_TYPES
 )
 COMPLEX_SHAPES = [(17,), (7, 11), (3, 5, 7)]
 SGN_CASES = [
@@ -38,9 +35,11 @@ def _make_input(shape, dtype):
         return torch.randint(
             0, 2, shape, dtype=torch.int32, device=flag_gems.device
         ).bool()
-    if dtype == torch.uint8:
-        return torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
-    if dtype in utils.ALL_INT_DTYPES or dtype == torch.int8:
+    if dtype in utils.BYTE_DTYPES:
+        if dtype == torch.uint8:
+            return torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
+        return torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+    if dtype in utils.ALL_INT_DTYPES:
         return torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
     if dtype == torch.complex32:
         with warnings.catch_warnings():
@@ -118,6 +117,46 @@ def test_sgn_(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.sgn_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_sgn__low_precision(shape, dtype):
+    # Native sgn_ is implemented for int8/uint8; sgn of an integer is the
+    # same as its sign. uint8 inputs stay non-negative.
+    if dtype == torch.uint8:
+        inp = torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone())
+
+    ref_out = ref_inp.sgn_()
+    res_out = flag_gems.sgn_(inp)
+    utils.gems_assert_equal(res_out, ref_out)
+    assert res_out is inp
+
+
+@pytest.mark.sgn_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_sgn__fp8(shape, dtype):
+    # Native CUDA sgn_ is not implemented for fp8 (sign_cuda rejects it);
+    # FlagGems keeps the in-place fp8 path working, so the reference runs
+    # through float32 and quantizes to the self dtype.
+    inp = (
+        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        .clamp(-3, 3)
+        .to(dtype)
+    )
+    ref_inp = utils.to_reference(inp.float()).clone()
+    ref_out = ref_inp.sgn_().to(dtype)
+
+    res_out = flag_gems.sgn_(inp)
+
+    assert res_out.dtype == dtype
+    assert res_out is inp
+    utils.gems_assert_equal(res_out.float(), ref_out.float())
+
+
 @pytest.mark.sgn
 def test_sgn_special_values():
     inp = torch.tensor(
@@ -126,6 +165,42 @@ def test_sgn_special_values():
         device=flag_gems.device,
     )
     _assert_matches_torch(inp)
+
+
+@pytest.mark.sgn
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_sgn_fp8(shape, dtype):
+    # Native CUDA sgn is not implemented for fp8 (sign_cuda rejects it);
+    # FlagGems computes the sign in float32 and stores back to fp8, so the
+    # reference runs through float32 and quantizes to the fp8 dtype.
+    inp = (
+        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        .clamp(-3, 3)
+        .to(dtype)
+    )
+    ref_out = torch.sgn(utils.to_reference(inp.float())).to(dtype)
+    res_out = flag_gems.sgn(inp)
+
+    assert res_out.dtype == dtype
+    utils.gems_assert_equal(res_out.float(), ref_out.float())
+
+
+@pytest.mark.sgn_out
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_sgn_out_fp8(shape, dtype):
+    inp = (
+        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+        .clamp(-3, 3)
+        .to(dtype)
+    )
+    out = torch.empty_like(inp)
+    ref_out = torch.sgn(utils.to_reference(inp.float())).to(dtype)
+    flag_gems.sgn_out(inp, out=out)
+
+    assert out.dtype == dtype
+    utils.gems_assert_equal(out.float(), ref_out.float())
 
 
 @pytest.mark.sgn

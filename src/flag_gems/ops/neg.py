@@ -67,6 +67,11 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint32, 32)
     elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
+    elif x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:
+        # fp8 has no subtract in Triton's LLVM lowering; negate in float32
+        # (the reference semantics, bit-flip for finite values) and let the
+        # fp32 -> fp8 store cast land the value.
+        return -(x.to(tl.float32))
     else:
         return -x
 
