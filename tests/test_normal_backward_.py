@@ -321,6 +321,8 @@ def check_saved_hooks_and_fresh_data(op, hooks):
 
 
 def check_stream(op):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("raw CUDA launcher ABI requires NVIDIA")
     shape, _, _ = next(accuracy_specs(op))
     launcher = triton.runtime.driver.active.launcher_cls
     original = launcher.__call__
@@ -430,3 +432,48 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.normal_
+@pytest.mark.normal_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_normal_inplace_generator_dense_grad_and_version(dtype):
+    leaf = torch.randn(17, device=flag_gems.device, dtype=dtype, requires_grad=True)
+    generator = torch.Generator(device=leaf.device).manual_seed(71)
+    initial = generator.get_state()
+    first = flag_gems.normal_(leaf.clone(), 0.3, 0.9, generator=generator)
+    after_forward = generator.get_state()
+    grad = torch.autograd.grad(first, leaf, torch.ones_like(first), retain_graph=True)[
+        0
+    ]
+    assert grad.is_contiguous()
+    assert grad.untyped_storage().nbytes() >= grad.numel() * grad.element_size()
+    utils.gems_assert_equal(grad, utils.to_reference(torch.zeros_like(grad)))
+    grad.add_(1)
+    utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(grad)))
+    fresh = torch.autograd.grad(first, leaf, torch.ones_like(first))[0]
+    assert fresh.data_ptr() != grad.data_ptr()
+    utils.gems_assert_equal(fresh, utils.to_reference(torch.zeros_like(fresh)))
+    assert torch.equal(after_forward, generator.get_state())
+    generator.set_state(initial)
+    second = flag_gems.normal_(leaf.clone(), 0.3, 0.9, generator=generator)
+    utils.gems_assert_equal(first, utils.to_reference(second))
+    with torch.no_grad():
+        before = leaf._version
+        flag_gems.normal_(leaf, generator=generator)
+        assert leaf._version == before + 1
+
+
+@pytest.mark.normal_
+@pytest.mark.normal_backward_
+def test_normal_inplace_zero_backward_active_stream():
+    from flag_gems.runtime import torch_device_fn
+
+    leaf = torch.randn(17, device=flag_gems.device, requires_grad=True)
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
+    with torch_device_fn.stream(stream):
+        output = flag_gems.normal_(leaf.clone())
+        grad = torch.autograd.grad(output, leaf, torch.ones_like(output))[0]
+    torch_device_fn.current_stream().wait_stream(stream)
+    utils.gems_assert_equal(grad, utils.to_reference(torch.zeros_like(grad)))
