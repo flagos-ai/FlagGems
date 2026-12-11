@@ -1698,7 +1698,7 @@ def _launch_geqrt_mcta(
     )
 
 
-def _launch_larft(V, tau, Tout, m, kk, ib, B):
+def _launch_larft(V, tau, Tout, m, kk, ib, B, num_warps=None, rm=None):
     M = m - kk
     sVb, sVm, sVn = V.stride()
     sTauB, sTauN = tau.stride()
@@ -1717,10 +1717,10 @@ def _launch_larft(V, tau, Tout, m, kk, ib, B):
         sTb,
         sTm,
         sTn,
-        RM=_PANEL_RM,
+        RM=_PANEL_RM if rm is None else rm,
         IBN=max(16, triton.next_power_of_2(ib)),
         INVERT=_LARFT_INVERT_ON_GCU400 and V.element_size() == 4,
-        num_warps=_LARFT_WARPS,
+        num_warps=_LARFT_WARPS if num_warps is None else num_warps,
     )
 
 

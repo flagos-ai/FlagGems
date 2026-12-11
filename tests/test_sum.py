@@ -640,3 +640,25 @@ def test_sum_dim_narrow_int_accumulates_in_int64(dim):
     assert full.dtype == torch.int64
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
     torch.testing.assert_close(full.cpu(), torch.sum(inp_cpu), rtol=0, atol=0)
+
+
+@pytest.mark.sum_dim_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend sum reduction")
+@pytest.mark.parametrize(
+    "shape, dim", [((3, 4), (1,)), ((3, 0), (1,)), ((3, 2, 4), (1, 2))]
+)
+def test_sum_dim_out_preserves_strided_buffer(shape, dim):
+    inp_cpu = torch.arange(math.prod(shape), dtype=torch.int16).reshape(shape)
+    expected = inp_cpu.sum(dim=dim)
+    inp = inp_cpu.to(flag_gems.device)
+    backing = torch.full((6,), -77, dtype=expected.dtype, device=inp.device)
+    out = backing[::2]
+    pointer = out.data_ptr()
+
+    result = flag_gems.sum_dim_out(inp, dim=dim, out=out)
+
+    assert result is out
+    assert out.data_ptr() == pointer
+    utils.gems_assert_close(out, expected, expected.dtype, atol=0)
+    expected_gaps = torch.full_like(expected, -77)
+    utils.gems_assert_close(backing[1::2], expected_gaps, expected.dtype, atol=0)

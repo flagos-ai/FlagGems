@@ -17,6 +17,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.log2 import _Log2Function
+from flag_gems.utils import pointwise_dynamic
+
 _LOG2E = 1.4426950408889634
 
 
@@ -42,7 +45,15 @@ def _log2_kernel(A_ptr, out_ptr, numel, BLOCK: tl.constexpr, METHOD: tl.constexp
         tl.store(out_ptr + offs, y, mask=mask)
 
 
-def log2(A):
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
+@triton.jit
+def _log2_strided(value):
+    return tl.log2(value.to(tl.float32))
+
+
+def _log2_forward(A):
+    if not A.is_contiguous() or not A.dtype.is_floating_point:
+        return _log2_strided(A)
     out = torch.empty_like(A)
     A_flat = A.reshape(-1)
     out_flat = out.reshape(-1)
@@ -72,3 +83,16 @@ def log2(A):
         grid = (full_grid,)
     _log2_kernel[grid](A_flat, out_flat, numel, BLOCK=BLOCK, METHOD=method)
     return out
+
+
+class _Ascend_Log2Function(_Log2Function):
+    @staticmethod
+    def forward(ctx, inp):
+        ctx.save_for_backward(inp)
+        return _log2_forward(inp)
+
+
+def log2(A):
+    if torch.is_grad_enabled() and A.requires_grad and not A.is_complex():
+        return _Ascend_Log2Function.apply(A)
+    return _log2_forward(A)
