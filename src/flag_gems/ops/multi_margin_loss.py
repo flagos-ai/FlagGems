@@ -28,32 +28,20 @@ logger = logging.getLogger(__name__)
 # FlagGems selects one backend before importing operators. Cache descriptor
 # fields that stay fixed for the process instead of resolving them per call.
 _DEVICE_NAME = runtime.device.name
-_VENDOR_NAME = runtime.device.vendor_name
 _SUPPORTS_FP64 = runtime.device.support_fp64
 _SUPPORTS_BF16 = runtime.device.support_bf16
 
 _MAX_GRID_SIZE = 65535
 _MAX_BLOCK_C = 256
-_HYGON_FUSED_REDUCED_MAX_ELEMENTS = 2048
 _FULL_CLASS_TILE_MAX_C = 1024
 _FULL_CLASS_TILE_ELEMENTS = 2048
-_HYGON_ROWS_BLOCK_N = 4
-_MTHREADS_BACKWARD_BLOCK_SIZE = 256
-_MTHREADS_BLOCK_N = 4
 _REDUCE_BLOCK_SIZE = 256
 _TARGET_CHECK_BLOCK_SIZE = 256
 _TARGET_VALIDATION_CACHE_LIMIT = 128
 _REDUCTION_CODES = {"none": 0, "mean": 1, "sum": 2}
 
-# Some backends cannot reliably raise an error through tl.device_assert.
-# On MetaX C550 the assertion can surface as an illegal address and poison
-# the MACA context. Report invalid targets before launching the loss kernel.
-_SYNCHRONOUS_TARGET_CHECK_VENDORS = {"ascend", "iluvatar", "metax", "mthreads"}
-_REQUIRES_SYNCHRONOUS_TARGET_CHECK = _VENDOR_NAME in _SYNCHRONOUS_TARGET_CHECK_VENDORS
-_USE_DEVICE_ASSERT = not _REQUIRES_SYNCHRONOUS_TARGET_CHECK
-_IS_HYGON_BACKEND = _VENDOR_NAME == "hygon"
-_IS_ILUVATAR_BACKEND = _VENDOR_NAME == "iluvatar"
-_IS_MTHREADS_BACKEND = _VENDOR_NAME == "mthreads"
+_USE_DEVICE_ASSERT = True
+_NO_OUTPUT = object()
 _TARGET_VALIDATION_CACHE = {}
 
 
@@ -148,74 +136,6 @@ def _multi_margin_loss_kernel(
 
 
 @libentry()
-@triton.jit(do_not_specialize=["N", "C", "margin"])
-def _multi_margin_loss_mthreads_rows_kernel(
-    input_ptr,
-    target_ptr,
-    weight_ptr,
-    output_ptr,
-    N,
-    C,
-    margin,
-    P: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    """Compute several rows per program to avoid MUSA scalar-grid stalls."""
-    acc_dtype = tl.float64 if input_ptr.type.element_ty == tl.float64 else tl.float32
-    margin = margin.to(acc_dtype)
-    pid = tl.program_id(0)
-    row_stride = tl.num_programs(0) * BLOCK_N
-
-    for row_start in range(pid * BLOCK_N, N, row_stride):
-        rows = row_start + tl.arange(0, BLOCK_N)[:, None]
-        row_mask = rows < N
-        targets = tl.load(target_ptr + rows, mask=row_mask, other=0)
-        valid_target = (targets >= 0) & (targets < C)
-        safe_targets = tl.where(valid_target, targets, 0)
-        target_values = tl.load(
-            input_ptr + rows * C + safe_targets,
-            mask=row_mask & valid_target,
-            other=0.0,
-        ).to(acc_dtype)
-
-        loss_sums = tl.zeros((BLOCK_N,), dtype=acc_dtype)
-        for class_start in range(0, C, BLOCK_C):
-            classes = class_start + tl.arange(0, BLOCK_C)[None, :]
-            class_mask = classes < C
-            values = tl.load(
-                input_ptr + rows * C + classes,
-                mask=row_mask & class_mask,
-                other=0.0,
-            ).to(acc_dtype)
-            z = margin - target_values + values
-            active = (
-                row_mask
-                & class_mask
-                & valid_target
-                & (classes != safe_targets)
-                & (z > 0)
-            )
-            term = tl.where(active, z, 0.0)
-            if P == 2:
-                term = term * term
-            loss_sums += tl.sum(term, axis=1)
-
-        if HAS_WEIGHT:
-            target_weights = tl.load(
-                weight_ptr + safe_targets,
-                mask=row_mask & valid_target,
-                other=0.0,
-            ).to(acc_dtype)
-        else:
-            target_weights = tl.full((BLOCK_N, 1), 1.0, acc_dtype)
-
-        losses = target_weights * loss_sums[:, None] / C.to(acc_dtype)
-        tl.store(output_ptr + rows, losses, mask=row_mask)
-
-
-@libentry()
 @triton.jit(
     debug=True,
     do_not_specialize=["N", "C", "margin"],
@@ -280,69 +200,6 @@ def _multi_margin_loss_tiled_rows_kernel(
 
     losses = target_weights * loss_sums[:, None] / C.to(acc_dtype)
     tl.store(output_ptr + rows, losses, mask=row_mask)
-
-
-@libentry()
-@triton.jit(
-    debug=True,
-    do_not_specialize=["N", "C", "margin"],
-)
-def _multi_margin_loss_hygon_fused_reduced_kernel(
-    input_ptr,
-    target_ptr,
-    weight_ptr,
-    output_ptr,
-    N,
-    C,
-    margin,
-    P: tl.constexpr,
-    REDUCTION: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
-    USE_DEVICE_ASSERT: tl.constexpr,
-    BLOCK_NC: tl.constexpr,
-):
-    acc_dtype = tl.float64 if input_ptr.type.element_ty == tl.float64 else tl.float32
-    margin = margin.to(acc_dtype)
-    offsets = tl.arange(0, BLOCK_NC)
-    element_count = N * C
-    mask = offsets < element_count
-    rows = offsets // C
-    classes = offsets - rows * C
-
-    targets = tl.load(target_ptr + rows, mask=mask, other=0)
-    valid_target = (targets >= 0) & (targets < C)
-    if USE_DEVICE_ASSERT:
-        invalid_count = tl.sum((mask & ~valid_target).to(tl.int32), axis=0)
-        tl.device_assert(
-            invalid_count == 0,
-            "multi_margin_loss: target index is out of bounds",
-        )
-
-    safe_targets = tl.where(valid_target, targets, 0)
-    target_values = tl.load(
-        input_ptr + rows * C + safe_targets,
-        mask=mask & valid_target,
-        other=0.0,
-    ).to(acc_dtype)
-    values = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(acc_dtype)
-    z = margin - target_values + values
-    active = mask & valid_target & (classes != safe_targets) & (z > 0)
-    terms = tl.where(active, z, 0.0)
-    if P == 2:
-        terms = terms * terms
-
-    if HAS_WEIGHT:
-        target_weights = tl.load(
-            weight_ptr + safe_targets,
-            mask=mask & valid_target,
-            other=0.0,
-        ).to(acc_dtype)
-        terms = terms * target_weights
-
-    total = tl.sum(terms, axis=0) / C.to(acc_dtype)
-    if REDUCTION == 1:
-        total /= N.to(acc_dtype)
-    tl.store(output_ptr, total)
 
 
 @libentry()
@@ -437,149 +294,6 @@ def _multi_margin_loss_reduce_kernel(
     if REDUCTION == 1:
         total /= N.to(acc_dtype)
     tl.store(output_ptr, total)
-
-
-@libentry()
-@triton.jit
-def _multi_margin_loss_mthreads_flat_backward_kernel(
-    grad_output_ptr,
-    input_ptr,
-    target_ptr,
-    weight_ptr,
-    grad_input_ptr,
-    N,
-    C,
-    margin,
-    P: tl.constexpr,
-    REDUCTION: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    element_count = N * C
-    element_stride = tl.num_programs(0) * BLOCK_SIZE
-    margin = margin.to(tl.float32)
-
-    for start in range(pid * BLOCK_SIZE, element_count, element_stride):
-        offsets = start + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < element_count
-        rows = offsets // C
-        classes = offsets % C
-        targets = tl.load(target_ptr + rows, mask=mask, other=0)
-        safe_targets = tl.where((targets >= 0) & (targets < C), targets, 0)
-        target_values = tl.load(
-            input_ptr + rows * C + safe_targets,
-            mask=mask,
-            other=0.0,
-        ).to(tl.float32)
-        values = tl.load(input_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-
-        if HAS_WEIGHT:
-            target_weights = tl.load(
-                weight_ptr + safe_targets,
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-        else:
-            target_weights = tl.full((BLOCK_SIZE,), 1.0, tl.float32)
-
-        if REDUCTION == 0:
-            grad_output = tl.load(
-                grad_output_ptr + rows,
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
-        else:
-            grad_output = tl.load(grad_output_ptr).to(tl.float32)
-
-        scale = grad_output * target_weights / C.to(tl.float32)
-        if REDUCTION == 1:
-            scale /= N.to(tl.float32)
-        z = margin - target_values + values
-        active = mask & (classes != safe_targets) & (z > 0)
-        if P == 1:
-            grads = tl.where(active, scale, 0.0)
-        else:
-            grads = tl.where(active, 2.0 * z * scale, 0.0)
-        tl.store(grad_input_ptr + offsets, grads, mask=mask)
-
-
-@libentry()
-@triton.jit
-def _multi_margin_loss_mthreads_target_backward_kernel(
-    grad_output_ptr,
-    input_ptr,
-    target_ptr,
-    weight_ptr,
-    grad_input_ptr,
-    N,
-    C,
-    margin,
-    P: tl.constexpr,
-    REDUCTION: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
-    BLOCK_N: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    row_stride = tl.num_programs(0) * BLOCK_N
-    margin = margin.to(tl.float32)
-
-    for row_start in range(pid * BLOCK_N, N, row_stride):
-        rows = row_start + tl.arange(0, BLOCK_N)[:, None]
-        row_mask = rows < N
-        targets = tl.load(target_ptr + rows, mask=row_mask, other=0)
-        safe_targets = tl.where((targets >= 0) & (targets < C), targets, 0)
-        target_values = tl.load(
-            input_ptr + rows * C + safe_targets,
-            mask=row_mask,
-            other=0.0,
-        ).to(tl.float32)
-
-        if HAS_WEIGHT:
-            target_weights = tl.load(
-                weight_ptr + safe_targets,
-                mask=row_mask,
-                other=0.0,
-            ).to(tl.float32)
-        else:
-            target_weights = tl.full((BLOCK_N, 1), 1.0, tl.float32)
-
-        if REDUCTION == 0:
-            grad_output = tl.load(
-                grad_output_ptr + rows,
-                mask=row_mask,
-                other=0.0,
-            ).to(tl.float32)
-        else:
-            grad_output = tl.load(grad_output_ptr).to(tl.float32)
-
-        scale = grad_output * target_weights / C.to(tl.float32)
-        if REDUCTION == 1:
-            scale /= N.to(tl.float32)
-
-        target_grads = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for class_start in range(0, C, BLOCK_C):
-            classes = class_start + tl.arange(0, BLOCK_C)[None, :]
-            class_mask = classes < C
-            values = tl.load(
-                input_ptr + rows * C + classes,
-                mask=row_mask & class_mask,
-                other=0.0,
-            ).to(tl.float32)
-            z = margin - target_values + values
-            active = row_mask & class_mask & (classes != safe_targets) & (z > 0)
-            if P == 1:
-                grads = tl.where(active, scale, 0.0)
-            else:
-                grads = tl.where(active, 2.0 * z * scale, 0.0)
-            target_grads -= tl.sum(grads, axis=1)
-
-        tl.store(
-            grad_input_ptr + rows * C + safe_targets,
-            target_grads[:, None],
-            mask=row_mask,
-        )
 
 
 @libentry()
@@ -817,7 +531,7 @@ def _shape_info(input: torch.Tensor) -> tuple[int, int, bool]:
     return N, C, True
 
 
-def _check_inputs(input, target, weight):
+def _check_inputs(input, target, weight, *, validate_target=False):
     if not isinstance(input, torch.Tensor) or not isinstance(target, torch.Tensor):
         raise TypeError("multi_margin_loss: input and target must be tensors")
     if input.device.type != _DEVICE_NAME:
@@ -872,12 +586,11 @@ def _check_inputs(input, target, weight):
             )
 
     input = input.contiguous()
-    original_target = target
-    target = target.contiguous()
+    indices = target.contiguous()
     weight = None if weight is None else weight.contiguous()
-    if N > 0 and _REQUIRES_SYNCHRONOUS_TARGET_CHECK:
-        _validate_target_range(original_target, target, N, C)
-    return input, target, weight, N, C, is_batched
+    if N and validate_target:
+        _validate_target_range(target, indices, N, C)
+    return input, indices, weight, N, C, is_batched
 
 
 def _output_shape(N: int, is_batched: bool, reduction: int) -> tuple[int, ...]:
@@ -903,7 +616,6 @@ def _full_class_tile_config(N: int, C: int):
 
 def _target_validation_key(target, N, C):
     return (
-        _VENDOR_NAME,
         target.device.type,
         target.device.index,
         target.data_ptr(),
@@ -916,8 +628,8 @@ def _target_validation_key(target, N, C):
 
 def _validate_target_range(target, contiguous_target, N, C):
     key = None
-    # Inference tensors on MetaX and Iluvatar have no version counter.
-    if _VENDOR_NAME not in ("metax", "iluvatar") or not target.is_inference():
+    # Inference tensors have no version counter and must be revalidated.
+    if not target.is_inference():
         key = _target_validation_key(target, N, C)
         cached_target = _TARGET_VALIDATION_CACHE.get(key)
         if cached_target is not None and cached_target() is target:
@@ -954,263 +666,6 @@ def _empty_forward(input, N, is_batched, reduction):
     return torch.zeros((), dtype=input.dtype, device=input.device)
 
 
-def _compute_forward(
-    input,
-    target,
-    weight,
-    N,
-    C,
-    is_batched,
-    p,
-    margin,
-    reduction,
-    output=None,
-):
-    if N == 0:
-        return _empty_forward(input, N, is_batched, reduction)
-
-    output_shape = _output_shape(N, is_batched, reduction)
-    if output is None:
-        output = torch.empty(output_shape, dtype=input.dtype, device=input.device)
-
-    # A real pointer is passed for the no-weight specialization so every
-    # supported Triton fork sees a valid pointer argument.
-    weight_ptr = input if weight is None else weight
-    has_weight = weight is not None
-    grid_size = min(N, _MAX_GRID_SIZE)
-    block_c = _block_c(C)
-    # On Iluvatar, tile many rows to amortize launches. For a small reduced
-    # loss, use a single tile when it can replace the reduction launch.
-    use_ix_tiles = _IS_ILUVATAR_BACKEND and (
-        N >= 512 or (reduction != 0 and N > 1 and N * C <= _FULL_CLASS_TILE_ELEMENTS)
-    )
-    use_full_class_tiles = use_ix_tiles or (_IS_HYGON_BACKEND and is_batched and N > 1)
-    tile_config = _full_class_tile_config(N, C) if use_full_class_tiles else None
-
-    with torch_device_fn.device(input.device):
-        if tile_config is not None and (reduction == 0 or N == 1):
-            rows_block_n, rows_block_c, rows_grid_size = tile_config
-            _multi_margin_loss_tiled_rows_kernel[(rows_grid_size,)](
-                input,
-                target,
-                weight_ptr,
-                output,
-                N,
-                C,
-                margin,
-                P=p,
-                HAS_WEIGHT=has_weight,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_N=rows_block_n,
-                BLOCK_C=rows_block_c,
-            )
-        elif (
-            _IS_HYGON_BACKEND
-            and is_batched
-            and N > 1
-            and reduction != 0
-            and N * C <= _HYGON_FUSED_REDUCED_MAX_ELEMENTS
-        ):
-            _multi_margin_loss_hygon_fused_reduced_kernel[(1,)](
-                input,
-                target,
-                weight_ptr,
-                output,
-                N,
-                C,
-                margin,
-                P=p,
-                REDUCTION=reduction,
-                HAS_WEIGHT=has_weight,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_NC=triton.next_power_of_2(N * C),
-            )
-        elif tile_config is not None:
-            partial_block_n, partial_block_c, partial_count = tile_config
-            accumulator_dtype = (
-                torch.float64 if input.dtype == torch.float64 else torch.float32
-            )
-            partial = (
-                output
-                if partial_count == 1
-                else torch.empty(
-                    (partial_count,),
-                    dtype=accumulator_dtype,
-                    device=input.device,
-                )
-            )
-            _multi_margin_loss_tile_sum_kernel[(partial_count,)](
-                input,
-                target,
-                weight_ptr,
-                partial,
-                N,
-                C,
-                margin,
-                P=p,
-                REDUCTION=reduction,
-                HAS_WEIGHT=has_weight,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_N=partial_block_n,
-                BLOCK_C=partial_block_c,
-            )
-            if partial_count > 1:
-                _multi_margin_loss_reduce_kernel[(1,)](
-                    partial,
-                    output,
-                    partial_count,
-                    REDUCTION=2,
-                    BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
-                )
-        elif _IS_MTHREADS_BACKEND and is_batched and N > 1:
-            grid_size = min(
-                triton.cdiv(N, _MTHREADS_BLOCK_N),
-                _MAX_GRID_SIZE,
-            )
-            if reduction == 0:
-                row_losses = output
-            else:
-                row_losses = torch.empty(
-                    (N,),
-                    dtype=torch.float32,
-                    device=input.device,
-                )
-            _multi_margin_loss_mthreads_rows_kernel[(grid_size,)](
-                input,
-                target,
-                weight_ptr,
-                row_losses,
-                N,
-                C,
-                margin,
-                P=p,
-                HAS_WEIGHT=has_weight,
-                BLOCK_N=_MTHREADS_BLOCK_N,
-                BLOCK_C=block_c,
-            )
-            if reduction != 0:
-                _multi_margin_loss_reduce_kernel[(1,)](
-                    row_losses,
-                    output,
-                    N,
-                    REDUCTION=reduction,
-                    BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
-                )
-        elif not is_batched or N == 1 or reduction == 0:
-            _multi_margin_loss_kernel[(grid_size,)](
-                input,
-                target,
-                weight_ptr,
-                output,
-                N,
-                C,
-                margin,
-                P=p,
-                HAS_WEIGHT=has_weight,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_C=block_c,
-            )
-        else:
-            accumulator_dtype = (
-                torch.float64 if input.dtype == torch.float64 else torch.float32
-            )
-            partial = torch.empty((N,), dtype=accumulator_dtype, device=input.device)
-            _multi_margin_loss_kernel[(grid_size,)](
-                input,
-                target,
-                weight_ptr,
-                partial,
-                N,
-                C,
-                margin,
-                P=p,
-                HAS_WEIGHT=has_weight,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_C=block_c,
-            )
-            _multi_margin_loss_reduce_kernel[(1,)](
-                partial,
-                output,
-                N,
-                REDUCTION=reduction,
-                BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
-            )
-    return output
-
-
-def multi_margin_loss(
-    input: torch.Tensor,
-    target: torch.Tensor,
-    p=1,
-    margin=1,
-    weight=None,
-    reduction=1,
-) -> torch.Tensor:
-    logger.debug("GEMS MULTI_MARGIN_LOSS")
-    p = _normalize_p(p)
-    reduction = _normalize_reduction(reduction)
-    try:
-        margin = float(margin)
-    except (TypeError, ValueError) as error:
-        raise RuntimeError("multi_margin_loss: margin must be a real scalar") from error
-    input, target, weight, N, C, is_batched = _check_inputs(input, target, weight)
-    return _compute_forward(
-        input,
-        target,
-        weight,
-        N,
-        C,
-        is_batched,
-        p,
-        margin,
-        reduction,
-    )
-
-
-def multi_margin_loss_out(
-    input: torch.Tensor,
-    target: torch.Tensor,
-    p=1,
-    margin=1,
-    weight=None,
-    reduction=1,
-    *,
-    out: torch.Tensor,
-) -> torch.Tensor:
-    logger.debug("GEMS MULTI_MARGIN_LOSS_OUT")
-    p = _normalize_p(p)
-    reduction = _normalize_reduction(reduction)
-    try:
-        margin = float(margin)
-    except (TypeError, ValueError) as error:
-        raise RuntimeError("multi_margin_loss: margin must be a real scalar") from error
-    input, target, weight, N, C, is_batched = _check_inputs(input, target, weight)
-    if out.device != input.device:
-        raise RuntimeError("multi_margin_loss.out: out must be on the input device")
-    if out.dtype != input.dtype:
-        raise RuntimeError("multi_margin_loss.out: out must have the input dtype")
-
-    shape = _output_shape(N, is_batched, reduction)
-    if tuple(out.shape) != shape:
-        out.resize_(shape)
-    destination = out if out.is_contiguous() else None
-    result = _compute_forward(
-        input,
-        target,
-        weight,
-        N,
-        C,
-        is_batched,
-        p,
-        margin,
-        reduction,
-        output=destination,
-    )
-    if result is not out:
-        out.copy_(result)
-    return out
-
-
 def _check_grad_output(grad_output, input, N, is_batched, reduction):
     if not isinstance(grad_output, torch.Tensor):
         raise TypeError("multi_margin_loss_backward: grad_output must be a tensor")
@@ -1230,7 +685,102 @@ def _check_grad_output(grad_output, input, N, is_batched, reduction):
     return grad_output.contiguous()
 
 
-def _compute_backward(
+def _launch_forward(
+    input, target, weight, N, C, p, margin, reduction, output, use_device_assert
+):
+    reduce_rows = N > 1 and reduction != 0
+    if reduce_rows:
+        dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+        rows = torch.empty((N,), dtype=dtype, device=input.device)
+    else:
+        rows = output
+    _multi_margin_loss_kernel[(min(N, _MAX_GRID_SIZE),)](
+        input,
+        target,
+        input if weight is None else weight,
+        rows,
+        N,
+        C,
+        margin,
+        P=p,
+        HAS_WEIGHT=weight is not None,
+        USE_DEVICE_ASSERT=use_device_assert,
+        BLOCK_C=_block_c(C),
+    )
+    if reduce_rows:
+        _multi_margin_loss_reduce_kernel[(1,)](
+            rows,
+            output,
+            N,
+            REDUCTION=reduction,
+            BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
+        )
+
+
+def _launch_tiled_forward(
+    input,
+    target,
+    weight,
+    N,
+    C,
+    p,
+    margin,
+    reduction,
+    output,
+    use_device_assert,
+    tile_config,
+):
+    weight_ptr = input if weight is None else weight
+    has_weight = weight is not None
+    block_n, block_c, tile_count = tile_config
+    if reduction == 0:
+        _multi_margin_loss_tiled_rows_kernel[(tile_count,)](
+            input,
+            target,
+            weight_ptr,
+            output,
+            N,
+            C,
+            margin,
+            P=p,
+            HAS_WEIGHT=has_weight,
+            USE_DEVICE_ASSERT=use_device_assert,
+            BLOCK_N=block_n,
+            BLOCK_C=block_c,
+        )
+        return
+    # A single tile can store its normalized sum directly in the final output.
+    if tile_count == 1:
+        partial = output
+    else:
+        dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
+        partial = torch.empty((tile_count,), dtype=dtype, device=input.device)
+    _multi_margin_loss_tile_sum_kernel[(tile_count,)](
+        input,
+        target,
+        weight_ptr,
+        partial,
+        N,
+        C,
+        margin,
+        P=p,
+        REDUCTION=reduction,
+        HAS_WEIGHT=has_weight,
+        USE_DEVICE_ASSERT=use_device_assert,
+        BLOCK_N=block_n,
+        BLOCK_C=block_c,
+    )
+    if tile_count > 1:
+        _multi_margin_loss_reduce_kernel[(1,)](
+            partial,
+            output,
+            tile_count,
+            REDUCTION=2,
+            BLOCK_SIZE=_REDUCE_BLOCK_SIZE,
+        )
+
+
+def _launch_backward(
     grad_output,
     input,
     target,
@@ -1240,92 +790,166 @@ def _compute_backward(
     p,
     margin,
     reduction,
-    grad_input=None,
+    grad_input,
+    use_device_assert,
 ):
-    if grad_input is None:
-        grad_input = torch.empty_like(input)
-    if N == 0:
-        return grad_input
+    _multi_margin_loss_backward_kernel[(min(N, _MAX_GRID_SIZE),)](
+        grad_output,
+        input,
+        target,
+        input if weight is None else weight,
+        grad_input,
+        N,
+        C,
+        margin,
+        P=p,
+        REDUCTION=reduction,
+        HAS_WEIGHT=weight is not None,
+        USE_DEVICE_ASSERT=use_device_assert,
+        BLOCK_C=_block_c(C),
+    )
 
-    weight_ptr = input if weight is None else weight
-    grid_size = min(N, _MAX_GRID_SIZE)
-    with torch_device_fn.device(input.device):
-        if _IS_MTHREADS_BACKEND and N > 1:
-            flat_grid = min(
-                triton.cdiv(N * C, _MTHREADS_BACKWARD_BLOCK_SIZE),
-                _MAX_GRID_SIZE,
-            )
-            row_grid = min(
-                triton.cdiv(N, _MTHREADS_BLOCK_N),
-                _MAX_GRID_SIZE,
-            )
-            _multi_margin_loss_mthreads_flat_backward_kernel[(flat_grid,)](
-                grad_output,
+
+def _normalize_args(p, margin, reduction):
+    p = _normalize_p(p)
+    reduction = _normalize_reduction(reduction)
+    try:
+        margin = float(margin)
+    except (TypeError, ValueError) as error:
+        raise RuntimeError("multi_margin_loss: margin must be a real scalar") from error
+    return p, margin, reduction
+
+
+def _forward(
+    input,
+    target,
+    p,
+    margin,
+    weight,
+    reduction,
+    *,
+    out=_NO_OUTPUT,
+    launch=_launch_forward,
+    use_device_assert=_USE_DEVICE_ASSERT,
+):
+    p, margin, reduction = _normalize_args(p, margin, reduction)
+    input, indices, weight, N, C, is_batched = _check_inputs(
+        input, target, weight, validate_target=not use_device_assert
+    )
+    shape = _output_shape(N, is_batched, reduction)
+    if out is not _NO_OUTPUT:
+        if out.device != input.device:
+            raise RuntimeError("multi_margin_loss.out: out must be on the input device")
+        if out.dtype != input.dtype:
+            raise RuntimeError("multi_margin_loss.out: out must have the input dtype")
+        if tuple(out.shape) != shape:
+            out.resize_(shape)
+    if N == 0:
+        result = _empty_forward(input, N, is_batched, reduction)
+    else:
+        result = (
+            out
+            if out is not _NO_OUTPUT and out.is_contiguous()
+            else torch.empty(shape, dtype=input.dtype, device=input.device)
+        )
+        with torch_device_fn.device(input.device):
+            launch(
                 input,
-                target,
-                weight_ptr,
-                grad_input,
+                indices,
+                weight,
                 N,
                 C,
+                p,
                 margin,
-                P=p,
-                REDUCTION=reduction,
-                HAS_WEIGHT=weight is not None,
-                BLOCK_SIZE=_MTHREADS_BACKWARD_BLOCK_SIZE,
+                reduction,
+                result,
+                use_device_assert,
             )
-            _multi_margin_loss_mthreads_target_backward_kernel[(row_grid,)](
+    if out is not _NO_OUTPUT and result is not out:
+        out.copy_(result)
+        return out
+    return result
+
+
+def _backward(
+    grad_output,
+    input,
+    target,
+    p,
+    margin,
+    weight,
+    reduction,
+    *,
+    grad_input=_NO_OUTPUT,
+    launch=_launch_backward,
+    use_device_assert=_USE_DEVICE_ASSERT,
+):
+    p, margin, reduction = _normalize_args(p, margin, reduction)
+    input, indices, weight, N, C, is_batched = _check_inputs(
+        input, target, weight, validate_target=not use_device_assert
+    )
+    grad_output = _check_grad_output(grad_output, input, N, is_batched, reduction)
+    if grad_input is not _NO_OUTPUT:
+        if grad_input.device != input.device:
+            raise RuntimeError(
+                "multi_margin_loss_backward.grad_input: output must be on the input device"
+            )
+        if grad_input.dtype != input.dtype:
+            raise RuntimeError(
+                "multi_margin_loss_backward.grad_input: output must have the input dtype"
+            )
+        if tuple(grad_input.shape) != tuple(input.shape):
+            grad_input.resize_(input.shape)
+    result = (
+        grad_input
+        if grad_input is not _NO_OUTPUT and grad_input.is_contiguous()
+        else torch.empty_like(input)
+    )
+    if N:
+        with torch_device_fn.device(input.device):
+            launch(
                 grad_output,
                 input,
-                target,
-                weight_ptr,
-                grad_input,
+                indices,
+                weight,
                 N,
                 C,
+                p,
                 margin,
-                P=p,
-                REDUCTION=reduction,
-                HAS_WEIGHT=weight is not None,
-                BLOCK_N=_MTHREADS_BLOCK_N,
-                BLOCK_C=_block_c(C),
+                reduction,
+                result,
+                use_device_assert,
             )
-        elif _IS_HYGON_BACKEND and N > 1:
-            grid_size = min(
-                triton.cdiv(N, _HYGON_ROWS_BLOCK_N),
-                _MAX_GRID_SIZE,
-            )
-            _multi_margin_loss_rows_backward_kernel[(grid_size,)](
-                grad_output,
-                input,
-                target,
-                weight_ptr,
-                grad_input,
-                N,
-                C,
-                margin,
-                P=p,
-                REDUCTION=reduction,
-                HAS_WEIGHT=weight is not None,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_N=_HYGON_ROWS_BLOCK_N,
-                BLOCK_C=_block_c(C),
-            )
-        else:
-            _multi_margin_loss_backward_kernel[(grid_size,)](
-                grad_output,
-                input,
-                target,
-                weight_ptr,
-                grad_input,
-                N,
-                C,
-                margin,
-                P=p,
-                REDUCTION=reduction,
-                HAS_WEIGHT=weight is not None,
-                USE_DEVICE_ASSERT=_USE_DEVICE_ASSERT,
-                BLOCK_C=_block_c(C),
-            )
-    return grad_input
+    if grad_input is not _NO_OUTPUT and result is not grad_input:
+        grad_input.copy_(result)
+        return grad_input
+    return result
+
+
+def multi_margin_loss(
+    input: torch.Tensor,
+    target: torch.Tensor,
+    p=1,
+    margin=1,
+    weight=None,
+    reduction=1,
+) -> torch.Tensor:
+    logger.debug("GEMS MULTI_MARGIN_LOSS")
+    return _forward(input, target, p, margin, weight, reduction)
+
+
+def multi_margin_loss_out(
+    input: torch.Tensor,
+    target: torch.Tensor,
+    p=1,
+    margin=1,
+    weight=None,
+    reduction=1,
+    *,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    logger.debug("GEMS MULTI_MARGIN_LOSS_OUT")
+    return _forward(input, target, p, margin, weight, reduction, out=out)
 
 
 def multi_margin_loss_backward(
@@ -1338,25 +962,7 @@ def multi_margin_loss_backward(
     reduction=1,
 ) -> torch.Tensor:
     logger.debug("GEMS MULTI_MARGIN_LOSS_BACKWARD")
-    p = _normalize_p(p)
-    reduction = _normalize_reduction(reduction)
-    try:
-        margin = float(margin)
-    except (TypeError, ValueError) as error:
-        raise RuntimeError("multi_margin_loss: margin must be a real scalar") from error
-    input, target, weight, N, C, is_batched = _check_inputs(input, target, weight)
-    grad_output = _check_grad_output(grad_output, input, N, is_batched, reduction)
-    return _compute_backward(
-        grad_output,
-        input,
-        target,
-        weight,
-        N,
-        C,
-        p,
-        margin,
-        reduction,
-    )
+    return _backward(grad_output, input, target, p, margin, weight, reduction)
 
 
 def multi_margin_loss_backward_out(
@@ -1371,38 +977,6 @@ def multi_margin_loss_backward_out(
     grad_input: torch.Tensor,
 ) -> torch.Tensor:
     logger.debug("GEMS MULTI_MARGIN_LOSS_BACKWARD_OUT")
-    p = _normalize_p(p)
-    reduction = _normalize_reduction(reduction)
-    try:
-        margin = float(margin)
-    except (TypeError, ValueError) as error:
-        raise RuntimeError("multi_margin_loss: margin must be a real scalar") from error
-    input, target, weight, N, C, is_batched = _check_inputs(input, target, weight)
-    grad_output = _check_grad_output(grad_output, input, N, is_batched, reduction)
-    if grad_input.device != input.device:
-        raise RuntimeError(
-            "multi_margin_loss_backward.grad_input: output must be on the input device"
-        )
-    if grad_input.dtype != input.dtype:
-        raise RuntimeError(
-            "multi_margin_loss_backward.grad_input: output must have the input dtype"
-        )
-    if tuple(grad_input.shape) != tuple(input.shape):
-        grad_input.resize_(input.shape)
-
-    destination = grad_input if grad_input.is_contiguous() else None
-    result = _compute_backward(
-        grad_output,
-        input,
-        target,
-        weight,
-        N,
-        C,
-        p,
-        margin,
-        reduction,
-        grad_input=destination,
+    return _backward(
+        grad_output, input, target, p, margin, weight, reduction, grad_input=grad_input
     )
-    if result is not grad_input:
-        grad_input.copy_(result)
-    return grad_input
