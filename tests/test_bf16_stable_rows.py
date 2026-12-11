@@ -33,7 +33,17 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
-    "rows,width", [(4, 513), (65, 2049), (8, 4096), (8, 65537), (32, 32769)]
+    "rows,width",
+    [
+        (4, 2),
+        (4, 511),
+        (4, 512),
+        (4, 513),
+        (65, 2049),
+        (8, 4096),
+        (8, 65537),
+        (32, 32769),
+    ],
 )
 @pytest.mark.parametrize("descending", [False, True])
 def test_bf16_stable_rows(rows, width, descending):
@@ -54,9 +64,10 @@ def test_bf16_stable_rows(rows, width, descending):
     assert torch.equal(values.T.cpu().view(torch.int16), ref.values.view(torch.int16))
 
 
-def test_torch_sort_stable_dispatches_bf16_rows():
-    # Ties and an odd tail exercise both stable ordering and the partial tile.
-    host = (torch.arange(4 * 513).reshape(4, 513) % 23).to(torch.bfloat16)
+@pytest.mark.parametrize("width", [511, 513])
+def test_torch_sort_stable_dispatches_bf16_rows(width):
+    # The two widths exercise both row kernels through the same ATen overload.
+    host = (torch.arange(4 * width).reshape(4, width) % 23).to(torch.bfloat16)
     reference = torch.sort(host, dim=-1, stable=True, descending=True)
     device_input = host.to(flag_gems.device).T
 
