@@ -16,12 +16,14 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
+from ..utils.pointwise_dynamic import pointwise_dynamic
 from ..utils.tle_copy import tle_copy
 
 logger = logging.getLogger(__name__)
@@ -700,9 +702,9 @@ def _pow2_tail_pieces(n, cap=FWD_TAIL_PIECE):
 
 
 def _fwd_chunk_split(out, inp, M, N):
-    # the wide-chunk path keeps the int-key max for fp16/fp32 (measured 1.42x)
-    # but not for bf16, where it is numerically wrong (FWD_KEY_MAX_N above).
-    use_key = inp.dtype != torch.bfloat16
+    # int-key max for all dtypes: the bf16 -> fp32 bitcast is exact, so the
+    # monotonic uint32 order still holds (probed numerically correct on XPU).
+    use_key = True
     c_full = N // FWD_CHUNK_BN
     taillen = N - c_full * FWD_CHUNK_BN
     pieces, rrem = _pow2_tail_pieces(taillen) if taillen else ([], 0)
@@ -836,6 +838,142 @@ BWD_MT_TILE_N = 8192
 # per-row two-pass tile width; measurable 17-20% faster than 8192 when the row
 # length is an exact multiple of it (so there is no masked tail block).
 BWD_MT_TILE_N_WIDE = 16384
+
+BWD_SPLIT_MIN_ELEMS = 1 << 22
+BWD_SPLIT_TILE = 4096  # must divide N; matches buffer_size_limit below
+
+_BWD_APPLY_CONFIG = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=BWD_SPLIT_TILE,
+    isCloseVectorization=False,
+    unroll_num=8,
+)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True],
+    promotion_methods=[(0, 1, "DEFAULT")],
+    config=_BWD_APPLY_CONFIG,
+)
+@triton.jit
+def _log_softmax_backward_apply_kernel(out_grad, output, scale):
+    # in_grad = out_grad - exp(output) * rowsum(out_grad); `scale` arrives as a
+    # (M, 1) fp32 view, broadcast over the reduction axis.
+    og = out_grad.to(tl.float32)
+    o = output.to(tl.float32)
+    return (og - tl.exp(o) * scale).to(out_grad.dtype)
+
+
+def _backward_split_ok(grad_output, output, in_grad, M, N):
+    dtype = grad_output.dtype
+    return (
+        N > 1
+        and dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and output.dtype == dtype
+        and in_grad.dtype == dtype
+        and grad_output.is_contiguous()
+        and output.is_contiguous()
+        and in_grad.is_contiguous()
+        # The vendor tle row reduce faults the device unless both extents are
+        # pow2: N % 4096 == 0 but non-pow2 N (e.g. (1000,12288)) and pow2 N
+        # with non-pow2 M (e.g. (300,65536), (3000,65536)) both abort inside
+        # sum_dim_out (probed 2026-12-10, isolated subprocess). Shapes outside
+        # the pow2 x pow2 domain take the per-row kernel instead.
+        and (M & (M - 1)) == 0
+        and (N & (N - 1)) == 0
+        and N % BWD_SPLIT_TILE == 0
+        and M * N >= BWD_SPLIT_MIN_ELEMS
+    )
+
+
+# Flat row-broadcast apply: in_grad = out_grad - exp(output) * rowsum(out_grad).
+# A single contiguous BLOCK-wide DMA tile (BLOCK a multiple of N, so every
+# program covers whole rows) with the per-row scale picked by the lane's row
+# index; N is constexpr, so `offs // N` is a shift for the pow2 N this path
+# admits. Measured on XPU 6 (2026-12-10, median of 1ms/1ms do_bench):
+#   (4096,4096) fp32   0.225 ms  vs 0.317 pointwise wrapper, 0.431 1-row tile
+#   (1024,65536) fp32  0.917 ms  vs 2.069 pointwise wrapper
+#   (1024,65536) fp16  0.890 ms  vs 1.252 pointwise wrapper
+# A 2D [TILE_M, N] tile and a scalar-row (BLOCK == N) tile are both slower;
+# fp16/bf16 exp via tl.math.exp2 miscompiles on this backend (maxdiff ~2.5)
+# and native-dtype exp does not compile.
+@libentry()
+@triton.jit
+def log_softmax_backward_kernel_apply(
+    out_ptr,
+    out_grad_ptr,
+    scale_ptr,
+    in_grad_ptr,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    scale = tl.load(scale_ptr + offs // N)
+    out_grad = tl.load(out_grad_ptr + offs).to(tl.float32)
+    out = tl.load(out_ptr + offs).to(tl.float32)
+    in_grad = out_grad - tl.exp(out) * scale
+    tl.store(in_grad_ptr + offs, in_grad)
+
+
+BWD_APPLY_BLOCK = 32768  # flat apply tile (whole rows per program)
+BWD_APPLY_BLOCK_MAX = 65536  # for N == 65536 the tile is one full row
+BWD_APPLY_WARPS = 16
+
+
+def _bwd_apply_block(N):
+    """Largest tuned apply tile that is a whole number of rows, else 0."""
+    if N & (N - 1):  # non-pow2 N: `offs // N` would be a per-lane division
+        return 0
+    if N <= BWD_APPLY_BLOCK:
+        return BWD_APPLY_BLOCK
+    if N <= BWD_APPLY_BLOCK_MAX:
+        return BWD_APPLY_BLOCK_MAX
+    return 0
+
+
+def _backward_split(output, grad_output, in_grad, M, N):
+    # Row sums through the vendor tle reduce (fp32 accumulate, same as the
+    # in-kernel `.to(tl.float32)` accumulation), then one flat pointwise pass.
+    # Returns False (caller keeps the single-kernel dispatch) only when the
+    # sibling reduce override cannot be imported; runtime errors stay loud.
+    try:
+        from .sum import sum_dim_out as _sum_dim_out
+    except ImportError:  # pragma: no cover - vendor sum override missing
+        return False
+
+    scale = torch.empty((M,), dtype=torch.float32, device=grad_output.device)
+    _sum_dim_out(
+        grad_output.view(M, N),
+        (-1,),
+        False,
+        dtype=torch.float32,
+        out=scale,
+    )
+    block = _bwd_apply_block(N)
+    if block:
+        log_softmax_backward_kernel_apply[(M * N // block, 1, 1)](
+            output,
+            grad_output,
+            scale,
+            in_grad,
+            N,
+            BLOCK=block,
+            buffer_size_limit=2048,
+            num_warps=BWD_APPLY_WARPS,
+        )
+    else:
+        _log_softmax_backward_apply_kernel(
+            grad_output.view(M, N),
+            output.view(M, N),
+            scale.view(M, 1),
+            out0=in_grad.view(M, N),
+        )
+    return True
 
 
 # single-pass per-row: N fits one TILE_N tile, out_grad cached in registers.
@@ -1016,6 +1154,10 @@ def _forward_launch(out, inp, M, N, K=1):
 
 
 def _backward_launch(output, grad_output, in_grad, M, N):
+    if _backward_split_ok(grad_output, output, in_grad, M, N) and _backward_split(
+        output, grad_output, in_grad, M, N
+    ):
+        return
     if N == 1:
         # in_grad[i] = og[i] - exp(o[i]) * og[i]: pure flat pointwise.
         grid = (triton.cdiv(M, 256), 1, 1)
@@ -1032,14 +1174,23 @@ def _backward_launch(output, grad_output, in_grad, M, N):
         # contiguous block-DMA tile. Requires pow2 N (tl.arange bounds).
         # non-pow2 N falls through to the per-row masked single-pass kernel.
         # TILE_M buckets ~8K elems/program fixed (min(16, 8192//N)):
-        # N=256 -> 16, N=1024 -> 8, N=2048 -> 4, N=4096 -> 2. Tiles over 8K
-        # elems (e.g. [4,4096]) hit XPU register-pressure OOB / illegal memory
-        # access on some shapes, so the bound is kept.
+        # N=256 -> 16, N=1024 -> 8, N=2048 -> 4, N=4096 -> 2. Large MASKED
+        # tiles are the unstable ones (XPU register-pressure OOB / illegal
+        # memory access), so the default bound is kept; the two exceptions
+        # below only ever launch unmasked full tiles.
         if N == 4096:
             # exception: a 4-row tile for N==4096 measures ~24% faster than
             # the 2-row default and is verified exact (fp16/fp32/bf16, M =
             # 100/4096/4098/8192/20000; no OOB, no masked-tail corruption).
             tile_m = 4
+        elif N in (256, 1024) and M % 32 == 0 and M >= 256:
+            # exception (probed XPU 6, 2026-12-10): a 32-row tile is 7%
+            # (N=256) / 13% (N=1024 fp32) / 23% (fp16) faster than the 8K
+            # bucket, but only when no masked tail is needed: the 32-row
+            # masked tail is ~6x slower than the full launch (1000x1024:
+            # 0.183 ms vs 0.031 ms). M % 32 == 0 keeps the tail empty, and
+            # M >= 256 keeps at least 8 programs in flight.
+            tile_m = 32
         else:
             tile_m = min(16, _prev_pow2(max(1, 8192 // N)))
         nfull, tail = divmod(M, tile_m)
@@ -1123,7 +1274,11 @@ def log_softmax(self, dim, half_to_float=False):
     K = inp.numel() // M // N
 
     with torch_device_fn.device(inp.device):
-        if K > 1:
+        if N == 1:
+            # Degenerate reduction axis: one flat pointwise pass (x - x).
+            # Layout-independent, so it also covers K > 1 without a transpose.
+            _fwd_n1_flat(out, inp)
+        elif K > 1:
             # reduction over an interior dim: transpose to make N contiguous,
             # merge (M, K) -> M' so the fast per-row inner kernel applies.
             inp_view = inp.view(M, N, K).transpose(1, 2).contiguous()
@@ -1273,6 +1428,11 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
         raise RuntimeError(
             f"_log_softmax_backward_data.out: expected out dtype {input_dtype}, got {out.dtype}"
         )
+
+    if output.numel() == 0:
+        # ATen returns the (resized) empty `out` untouched; the M/N divisions
+        # below would raise ZeroDivisionError for e.g. (0, 4096) or (4096, 0).
+        return out
 
     K = output.numel() // M // N
     if K == 1 and out.is_contiguous():

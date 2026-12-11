@@ -14,6 +14,7 @@
 
 name: unit-test
 permissions:
+  actions: read
   contents: read
 
 on:
@@ -48,9 +49,49 @@ jobs:
       - id: changed-files
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
       - id: wait-for-triage
-        uses: ArcticLampyrid/action-wait-for-workflow@ff297b23789206858260877c4b83026d90c6db8c  # v1.3.0
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
         with:
-          workflow: .github/workflows/triage.yaml
+          script: |
+            const changed = (process.env.CHANGED_FILES || "").split(/\s+/).filter(Boolean);
+            if (changed.length && changed.every(path => path.startsWith(".github/"))) {
+              core.info("Workflow-only change: no operator labels are needed.");
+              return;
+            }
+            const sha = context.payload.pull_request.head.sha;
+            const title = `Triage ${sha}`;
+            for (let attempt = 0; attempt < 60; attempt++) {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                workflow_id: "triage.yaml",
+                event: "workflow_run",
+                created: `>=${new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString()}`,
+                per_page: 100,
+              });
+              // workflow_run uses the default-branch head_sha. The trusted workflow's
+              // run-name carries the originating PR commit instead.
+              const run = runs.find(item => item.display_title === title);
+              if (run && run.status === "completed") {
+                const {data} = await github.rest.actions.listJobsForWorkflowRun({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  run_id: run.id,
+                  per_page: 100,
+                });
+                const triage = data.jobs.find(job => job.name === "triage");
+                if (run.conclusion !== "success" || !triage || triage.conclusion !== "success") {
+                  core.setFailed(`Triage for ${sha} did not succeed: workflow=${run.conclusion}, job=${triage?.conclusion}`);
+                } else {
+                  core.info(`Triage completed: ${run.html_url}`);
+                }
+                return;
+              }
+              if (attempt < 59) await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+            core.setFailed(`Timed out waiting for triage of PR commit ${sha}`);
       - id: get-pr-id
         shell: bash
         run: |
@@ -86,7 +127,9 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          sparse-checkout: .github/backends.json
+          sparse-checkout: |
+            .github/backends.json
+            src/flag_gems/backends.yaml
           sparse-checkout-cone-mode: false
 
       - id: build-backend-matrix
@@ -95,19 +138,39 @@ jobs:
           script: |
             const fs = require('fs');
             const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
+            const backendsYaml = fs.readFileSync('src/flag_gems/backends.yaml', 'utf8');
             const labels = JSON.parse(${{ steps.get-labels.outputs.result }} || '[]');
             const filtered = backends.filter(b => b.enabled && labels.includes(b.label));
+
+            // Look up flagtree version from src/flag_gems/backends.yaml for
+            // containerized backends so the version is not duplicated in backends.json.
+            function flagtreeVersion(backendKey) {
+              const re = new RegExp(
+                '(?:^|\\n)  ' + backendKey.replace(/[-+]/g, '\\$&') +
+                ':.*?(?=\\n  [a-z]|$)', 's'
+              );
+              const block = backendsYaml.match(re)?.[0] || '';
+              return block.match(/flagtree:\s*flagtree==(\S+)/)?.[1] || '';
+            }
+
             const matrix = {
               backend: filtered.map(b => b.backend),
-              include: filtered.map(b => ({
-                backend: b.backend,
-                runner_label: b.runner_label,
-                gpu_check: b.gpu_check,
-                container_image: b.container?.image || '',
-                container_options: b.container?.options || '',
-                runs_on_default: b.container?.runs_on_default || '',
-                runs_on_vllm: b.container?.runs_on_vllm || ''
-              }))
+              include: filtered.map(b => {
+                let containerOptions = b.container?.options || '';
+                if (b.containerized) {
+                  const ft = flagtreeVersion(b.backend);
+                  if (ft) containerOptions += ` -e FLAGTREE_VERSION=${ft}`;
+                }
+                return {
+                  backend: b.backend,
+                  runner_label: b.runner_label,
+                  gpu_check: b.gpu_check,
+                  container_image: b.container?.image || '',
+                  container_options: containerOptions,
+                  runs_on_default: b.container?.runs_on_default || '',
+                  runs_on_vllm: b.container?.runs_on_vllm || ''
+                };
+              })
             };
             core.setOutput('matrix', JSON.stringify(matrix));
 
@@ -122,26 +185,15 @@ jobs:
     if: contains(needs.preprocess.outputs.labels, 'ops/cpp')
     uses: ./.github/workflows/cpp-op-test.yaml
 
-  python-op:
+  triton-test:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'tests')
-    concurrency:
-      group: python-op-${{ needs.preprocess.outputs.pr_id }}
-      cancel-in-progress: true
-    runs-on: jiuding
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: ./.github/actions/checkout-retry
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
-      - shell: bash
-        env:
-          CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
-        run: |
-          bash tools/test-op.sh ${{ needs.preprocess.outputs.pr_id }}
+    uses: ./.github/workflows/triton-test.yaml
+    with:
+      run_tag: ${{ needs.preprocess.outputs.pr_id }}
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      concurrency_group: triton-test-${{ needs.preprocess.outputs.pr_id }}
+      kernel_check: true
 
   examples:
     needs: preprocess
@@ -153,7 +205,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         continue-on-error: true
-      - uses: ./.github/actions/checkout-retry
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
 
       - shell: bash
         run: tools/gpu_check_nvidia.sh
@@ -205,16 +257,22 @@ jobs:
   # rules, otherwise skipped jobs block merges forever.
   unittest-required:
     # cpu-runner is an already-running container; no container: image needed.
+    # Uses self-hosted runner to reduce consumption of organization's public GitHub Actions quota.
     runs-on: cpu-runner
     needs:
       - preprocess
       - cpp-op
-      - python-op
+      - triton-test
       - examples
       - backend-tests
       - alpha-ops
     if: always()
     steps:
+      - name: Install jq
+        run: |
+          if ! command -v jq &> /dev/null; then
+            apt-get update && apt-get install -y jq
+          fi
       - name: Verify required jobs passed
         run: |
           echo '${{ toJSON(needs) }}' | jq .
