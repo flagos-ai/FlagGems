@@ -917,8 +917,13 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
             fill_scalar_(rstd, float("nan"))
         return y, mean, rstd
 
+    # Use the explicit row-axis reduction for small, multi-row FP32 inputs.
+    # Bound the row count so the existing padded fallback tile stays small.
+    narrow_fp32_multirow = (
+        input.dtype == torch.float32 and 2 <= M <= 32 and 4 <= N <= 32
+    )
     with torch_device_fn.device(input.device):
-        if N <= ONESHOT_N_MAX and (N & (N - 1)) == 0:
+        if N <= ONESHOT_N_MAX and (N & (N - 1)) == 0 and not narrow_fp32_multirow:
             grid = (M, 1, 1)
             layer_norm_oneshot_kernel[grid](
                 input,

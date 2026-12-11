@@ -1023,3 +1023,31 @@ def test_operator_contract_layer_norm_fp32_forward_backward():
     )
     for got, ref in zip(actual, expected):
         utils.gems_assert_close(got, ref, x.dtype)
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize("width", [4, 8, 16, 32])
+@pytest.mark.parametrize("affine", [False, True])
+def test_operator_contract_layer_norm_narrow_fp32_rows(width, affine):
+    col = torch.arange(width, dtype=torch.float32)
+    centered = (col - (width - 1) / 2) / 8
+    # Different means and variances detect accidentally broadcasting either
+    # statistic from one row across the other.
+    x = torch.stack((centered - 0.375, centered * 2 + 0.625))
+    w = 0.5 + col / width if affine else None
+    b = (col.remainder(5) - 2) / 16 if affine else None
+    expected = torch.native_layer_norm(x, (width,), w, b, 1e-5)
+
+    xd = x.to(flag_gems.device)
+    wd = None if w is None else w.to(flag_gems.device)
+    bd = None if b is None else b.to(flag_gems.device)
+    y, mean, rstd = flag_gems.native_layer_norm(xd, (width,), wd, bd, 1e-5)
+    observed = (y.cpu(), mean.cpu(), rstd.cpu())
+
+    for got, ref in zip(observed, expected):
+        assert got.dtype == ref.dtype == torch.float32
+        utils.gems_assert_close(got, ref, torch.float32)
+    reconstructed = (x - observed[1]) * observed[2]
+    if affine:
+        reconstructed = reconstructed * w + b
+    utils.gems_assert_close(observed[0], reconstructed, torch.float32)
