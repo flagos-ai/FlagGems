@@ -21,13 +21,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils import libentry
+from flag_gems.utils.kernel_utils import copy_tensor as _copy_tensor
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
-@triton.jit
 def copy_tensor(x):
-    return x
+    return x if x.is_contiguous() else _copy_tensor(x)
 
 
 @triton.jit
@@ -113,6 +112,52 @@ def _gradient(
         total = 1.0
     value = tl.where(selected, -g * weight / total, 0.0)
     tl.store(O + i, value, i < N * C * D)
+
+
+@triton.jit
+def _target_bounds_kernel(
+    T,
+    VALID,
+    COUNT: tl.constexpr,
+    C: tl.constexpr,
+    SH: tl.constexpr,
+    ST: tl.constexpr,
+    IGNORE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    lane = tl.arange(0, BLOCK)
+    invalid = tl.full((BLOCK,), False, tl.int1)
+    for start in range(tl.cdiv(COUNT, BLOCK)):
+        index = start * BLOCK + lane
+        value = tl.load(T + linear_offset(index, SH, ST), index < COUNT, other=IGNORE)
+        invalid |= (index < COUNT) & (value != IGNORE) & ((value < 0) | (value >= C))
+    tl.store(VALID, tl.sum(invalid.to(tl.int32), 0) == 0)
+
+
+def _validate_nll2d_targets(inp, target, weight, ignore_index):
+    if target.dtype != torch.int64:
+        raise RuntimeError("nll_loss2d expects an int64 target")
+    if inp.device != target.device or (
+        weight is not None and weight.device != inp.device
+    ):
+        raise RuntimeError("input, target and weight must be on the same device")
+    if target.numel():
+        valid = torch.empty((), dtype=torch.int32, device=target.device)
+        with torch_device_fn.device(target.device):
+            _target_bounds_kernel[(1,)](
+                target,
+                valid,
+                target.numel(),
+                inp.shape[1],
+                tuple(target.shape),
+                tuple(target.stride()),
+                ignore_index,
+                1024,
+            )
+        # The GPU performs the reduction; only the scalar validity flag is read.
+        # No loss or weight load is launched before invalid targets are rejected.
+        if not valid.item():
+            raise IndexError("Target is out of bounds")
 
 
 def make_nll_plan(inp, spatial=False):
@@ -421,6 +466,7 @@ def nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index=
     N, C, D1, D2 = self.shape
     assert shape == [N, D1, D2], "Invalid target size"
     D = D1 * D2
+    _validate_nll2d_targets(self, target, weight, ignore_index)
     self = copy_tensor(self)
     target = copy_tensor(target)
     weight = None if weight is None else copy_tensor(weight)
@@ -519,6 +565,8 @@ class NllLossForwardFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, grad_total_weight):
+        if grad_output is None:
+            return (None, None, None, None, None)
         _, target, total_weight, weight = ctx.saved_tensors
         grad_input = ctx.nll_plan(
             grad_output, target, weight, ctx.reduction, ctx.ignore_index, total_weight
@@ -543,6 +591,8 @@ class NllLoss2dForwardFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, grad_total_weight):
+        if grad_output is None:
+            return (None, None, None, None, None)
         _, target, total_weight, weight = ctx.saved_tensors
         grad_input = ctx.nll_plan(
             grad_output, target, weight, ctx.reduction, ctx.ignore_index, total_weight

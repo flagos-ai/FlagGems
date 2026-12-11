@@ -491,3 +491,67 @@ def test_nll_loss2d_forward_all_ignored_index_contract(dtype, ignore_index):
     want = torch.autograd.grad(expected, ref)[0]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
     torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.nll_loss2d_forward
+@pytest.mark.nll_loss2d_forward_backward
+@pytest.mark.parametrize("bad_target", [-1, 3, 100000])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_out_of_range_target_rejected_in_isolated_process(bad_target, weighted):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import triton
+
+    # Keep malformed-index regressions in a subprocess so a future unsafe
+    # kernel regression cannot poison the parent CUDA context.
+    code = """
+import torch, flag_gems, triton
+print('CHILD_TRITON_VERSION=' + triton.__version__)
+x = torch.randn((1, 3, 1, 1), device=flag_gems.device)
+t = torch.full((1, 1, 1), BAD, dtype=torch.int64, device=x.device)
+w = torch.ones(3, device=x.device) if WEIGHTED else None
+try:
+    flag_gems.nll_loss2d_forward(x, t, w)
+except IndexError:
+    pass
+else:
+    raise AssertionError('invalid target was accepted')
+t.zero_()
+flag_gems.nll_loss2d_forward(x, t, w)
+print('VALIDATION_REJECTED_AND_CONTEXT_HEALTHY')
+""".replace("BAD", str(bad_target)).replace("WEIGHTED", str(weighted))
+    env = dict(os.environ)
+    # Preserve isolated Triton builds and dependency overlays in child tests.
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(
+            None,
+            [str(Path(flag_gems.__file__).resolve().parents[1]), env.get("PYTHONPATH")],
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CHILD_TRITON_VERSION=" + triton.__version__ in result.stdout
+    assert "VALIDATION_REJECTED_AND_CONTEXT_HEALTHY" in result.stdout
+
+
+@pytest.mark.nll_loss2d_forward
+@pytest.mark.nll_loss2d_forward_backward
+def test_undefined_loss_gradient_and_contiguous_copy_fastpath():
+    import importlib
+    from types import SimpleNamespace
+
+    module = importlib.import_module("flag_gems.ops.nllloss")
+    for cls in [module.NllLossForwardFunction, module.NllLoss2dForwardFunction]:
+        assert cls.backward(SimpleNamespace(), None, None) == (None,) * 5
+    value = torch.randn(3, 4, device=flag_gems.device)
+    assert module.copy_tensor(value) is value
+    assert module.copy_tensor(value.t()).is_contiguous()
