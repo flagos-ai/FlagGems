@@ -65,6 +65,7 @@ import triton.language as tl
 from flag_gems.ops._sparse_log_softmax import _sparse_meta, _strides, _triton_cast
 
 from .copy import copy_
+from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from .nonzero import nonzero
 from .sort import sort
 
@@ -434,7 +435,12 @@ def _seg_sum_kernel(
 
 @triton.jit
 def _runlen_kernel(gid_ptr, cnt_ptr, nnz, B_E: tl.constexpr):
-    """Diagnostic count of key changes per tile (all-singleton detection)."""
+    """Count, per ``B_E``-entry tile, how many times the reduce key changes.
+
+    The host reads these counts to prove every normalization group holds a
+    single stored entry (the all-singleton shortcut); the counts never
+    contribute to the operator output.
+    """
     pid = tl.program_id(0)
     e = pid * B_E + tl.arange(0, B_E)
     msk = e < nnz
@@ -467,23 +473,25 @@ def _pow2(n):
 
 
 def _run_profile(gid):
-    """(max_run_lower_bound, all_singletons) from one coarse key-histogram pass."""
+    """``all_singletons`` from one coarse key-change pass.
+
+    Coalesced COO keys are non-decreasing, so a tile spanning ``span`` entries
+    where the key changes ``span - 1`` times proves every group holds exactly
+    one stored entry (the all-singleton shortcut).
+    """
     n = int(gid.numel())
     if n < 2:
-        return n, n == 1
+        return n == 1
     B_E = 16384
     ntile = triton.cdiv(n, B_E)
     counts = torch.empty(ntile, dtype=torch.int32, device=gid.device)
     _runlen_kernel[(ntile,)](gid, counts, n, B_E=B_E)
-    best = 1
-    all_single = True
     for i, c in enumerate(counts.tolist()):
         c = int(c)
         span = min(B_E, n - i * B_E)
         if c < span - 1:
-            all_single = False
-            best = max(best, span // (c + 1))
-    return best, all_single
+            return False
+    return True
 
 
 def _bounds_from_sorted(sorted_keys):
@@ -843,7 +851,7 @@ def _plan(shape, k, d, dense_shape, nnz, nc_indices, out_dtype, group_bw):
         cfg["B_D"] = min(_pow2(m), _BLOCK_D)
         cfg["all_single"] = False
         if (d == k - 1) and m == 1:
-            _, cfg["all_single"] = _run_profile(gid)
+            cfg["all_single"] = _run_profile(gid)
     else:
         a = d - k
         D = list(dense_shape)
@@ -869,7 +877,7 @@ def _sparse_softmax_out(self, dim, half_to_float, out=None):
 
 def _sparse_softmax(self, dim, half_to_float=False, dtype=None, out=None):
 
-    logger.debug("GEMS SPARSE_SOFTMAX")
+    logger.debug("GEMS_KUNLUNXIN SPARSE_SOFTMAX")
     if not self.is_sparse or self.layout != torch.sparse_coo:
         raise NotImplementedError(
             "aten::_sparse_softmax: only sparse COO inputs are supported"
@@ -929,9 +937,13 @@ def _sparse_softmax(self, dim, half_to_float=False, dtype=None, out=None):
         # result would be needed, which only the evaluator knows; this
         # continuation is exact when the input is coalesced (the pytest .out
         # rows), i.e. when the operator is a pure function of the input.
-        out.copy_(res)
-        if not out.is_coalesced():
-            out._coalesced_(True)
+        # ``out.copy_(res)`` is an ATen compute op, which AGENTS.md host
+        # isolation does not allow.  The vendored sparse copy (same pattern as
+        # ``sparse_csr_prod_out``) copies the descriptor components through
+        # FlagGems and mirrors the result's coalesced marker; it also installs
+        # a freshly rebuilt descriptor when ``out`` starts empty (the pytest
+        # .out rows pass an nnz-0 buffer), exactly like the native copy.
+        copy_sparse_to_sparse_(out, res)
         return out
     return res
 

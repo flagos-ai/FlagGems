@@ -1430,7 +1430,7 @@ __all__ = [
     "_segment_reduce_backward_out",
     "_slow_conv2d_forward",
     "_sparse_semi_structured_linear",
-"_sparse_softmax",
+    "_sparse_softmax",
     "_sparse_softmax_int",
     "_sparse_softmax_out",
     "_sparse_sparse_matmul",
