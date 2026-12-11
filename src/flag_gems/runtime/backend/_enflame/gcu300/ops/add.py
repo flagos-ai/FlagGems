@@ -17,11 +17,6 @@ import logging
 import torch
 import triton
 
-from flag_gems.utils.arithmetic_contracts import (
-    normalize_binary_devices,
-    validate_alpha,
-)
-
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -64,8 +59,6 @@ def add_func_scalar_tensor(x, y, alpha):
 
 def add(A, B, *, alpha=1):
     logger.debug("GEMS_ENFLAME ADD")
-    validate_alpha(A, B, alpha)
-    A, B = normalize_binary_devices(A, B)
     if _is_float64_scalar(A, B):
         device = A.device if isinstance(A, torch.Tensor) else B.device
         A_cpu = A.cpu() if isinstance(A, torch.Tensor) else A
@@ -93,8 +86,6 @@ def add(A, B, *, alpha=1):
 
 def add_(A, B, *, alpha=1):
     logger.debug("GEMS_ENFLAME ADD_")
-    validate_alpha(A, B, alpha, inplace=True)
-    A, B = normalize_binary_devices(A, B, inplace=True)
     if _is_float64_scalar(A, B):
         A_cpu = A.cpu()
         B_cpu = B.cpu() if isinstance(B, torch.Tensor) else B

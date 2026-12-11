@@ -366,23 +366,14 @@ def test_add_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_fused_kernel_count(dtype):
     """Identity self-grad plus the scaled other-grad use one Triton launch."""
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
-    from torch.profiler import ProfilerActivity, profile, supported_activities
-
-    activities = supported_activities()
-    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
-    if activity not in activities:
-        activity = getattr(ProfilerActivity, "PrivateUse1", None)
-    if activity not in activities:
-        pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
+    from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()
     other = torch.randn_like(inp, requires_grad=True)
     out = flag_gems.add(inp, other, alpha=0.5)
     grad = torch.randn_like(out)
 
-    with profile(activities=[activity]) as prof:
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, (inp, other), grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 

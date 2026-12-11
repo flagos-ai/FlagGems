@@ -17,11 +17,6 @@ import logging
 import torch
 import triton
 
-from flag_gems.utils.arithmetic_contracts import (
-    normalize_binary_devices,
-    validate_alpha,
-)
-
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -53,8 +48,6 @@ def add_func_scalar_tensor(x, y, alpha, inplace):
 
 def add(A, B, *, alpha=1):
     logger.debug("GEMS_TSINGMICRO ADD")
-    validate_alpha(A, B, alpha)
-    A, B = normalize_binary_devices(A, B)
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
         A, complex
     )
@@ -94,6 +87,8 @@ def add(A, B, *, alpha=1):
             out_real = add_func(Ar, Br, alpha, False)
             return torch.view_as_complex(out_real).to(torch.result_type(A, B))
     elif isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if B.device != A.device:
+            B = B.to(A.device)
         return add_func(A, B, alpha, False)
     elif isinstance(A, torch.Tensor):
         return add_func_tensor_scalar(A, B, alpha, False)
@@ -105,9 +100,9 @@ def add(A, B, *, alpha=1):
 
 def add_(A, B, *, alpha=1):
     logger.debug("GEMS_TSINGMICRO ADD_")
-    validate_alpha(A, B, alpha, inplace=True)
-    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+        if B.device != A.device:
+            B = B.to(A.device)
         return add_func(A, B, alpha, True, out0=A)
     elif isinstance(A, torch.Tensor):
         return add_func_tensor_scalar(A, B, alpha, True, out0=A)

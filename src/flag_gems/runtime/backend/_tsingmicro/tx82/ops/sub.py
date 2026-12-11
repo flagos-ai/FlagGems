@@ -17,11 +17,6 @@ import logging
 import torch
 import triton
 
-from flag_gems.utils.arithmetic_contracts import (
-    normalize_binary_devices,
-    validate_alpha,
-)
-
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -53,8 +48,6 @@ def sub_func_scalar_tensor(x, y, alpha, inplace):
 
 def sub(A, B, *, alpha=1):
     logger.debug("GEMS_TSINGMICRO SUB")
-    validate_alpha(A, B, alpha, subtract=True)
-    A, B = normalize_binary_devices(A, B)
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
         A, complex
     )
@@ -106,8 +99,6 @@ def sub(A, B, *, alpha=1):
 
 def sub_(A, B, *, alpha=1):
     logger.debug("GEMS_TSINGMICRO SUB_")
-    validate_alpha(A, B, alpha, inplace=True, subtract=True)
-    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(B, torch.Tensor):
         return sub_func(A, B, alpha, True, out0=A)
     else:
