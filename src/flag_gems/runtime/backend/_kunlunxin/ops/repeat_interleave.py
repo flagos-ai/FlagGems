@@ -164,29 +164,12 @@ def repeat_interleave_tensor_kernel(
 
 
 def repeat_interleave_tensor(repeats, *, output_size=None):
-    logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_TENSOR")
-
-    assert repeats.ndim == 1, "repeat_interleave only accept 1D vector as repeat"
-
-    cumsum = repeats.cumsum(axis=0)
-    result_size = cumsum[-1].item()
-
-    assert result_size >= 0, "repeats can not be negative"
-
-    out = torch.empty((result_size,), dtype=repeats.dtype, device=repeats.device)
-    size = repeats.size(0)
-
-    grid = (size,)
-    BLOCK_SIZE = 32
-    repeat_interleave_tensor_kernel[grid](
-        repeats,
-        cumsum,
-        out,
-        size,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=1,
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_tensor as common_repeat,
     )
-    return out
+
+    return common_repeat(repeats, output_size=output_size)
 
 
 @triton.jit
@@ -237,78 +220,9 @@ def repeat_interleave_self_tensor_kernel(
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_SELF_TENSOR")
-
-    if dim is None:
-        inp = inp.flatten()
-        dim = 0
-    else:
-        if (dim < -inp.ndim) or (dim >= inp.ndim):
-            raise IndexError(
-                "Dimension out of range (expected to be in range of [{}, {}], but got {})".format(
-                    -inp.ndim, inp.ndim - 1, dim
-                )
-            )
-
-    if repeats.ndim == 0 or (repeats.ndim == 1 and repeats.size(0) == 1):
-        return repeat_interleave_self_int(
-            inp, repeats.item(), dim=dim, output_size=output_size
-        )
-    elif repeats.ndim > 1:
-        raise RuntimeError("repeats must be 0-dim or 1-dim tensor")
-
-    inp_shape = list(inp.shape)
-    if dim < 0:
-        dim = dim + len(inp_shape)
-
-    if repeats.size(0) != inp_shape[dim]:
-        raise RuntimeError(
-            "repeats must have the same size as input along dim, but got \
-                repeats.size(0) = {} and input.size({}) = {}".format(
-                repeats.size(0), dim, inp_shape[dim]
-            )
-        )
-
-    repeats = repeats.contiguous()
-    inp = inp.contiguous()
-    D = inp_shape[dim]
-    outer = 1
-    inner = 1
-    for s in inp_shape[:dim]:
-        outer *= s
-    for s in inp_shape[dim + 1 :]:
-        inner *= s
-
-    if inner == 1:
-        # Indexed dim is the innermost: genuine per-element gather. Fall back
-        # to the index-select path (materialized index + vendor index_select).
-        indices = repeat_interleave_tensor(repeats)
-        return torch.index_select(inp, dim, indices)
-
-    cumsum = repeats.cumsum(axis=0)
-    rsum = int(cumsum[-1].item())
-    out_shape = inp_shape[:dim] + [rsum] + inp_shape[dim + 1 :]
-    out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
-
-    # BLOCK_I: cap at 32768; floor at 64 (narrow vector stores below 64
-    # elements per instruction are unreliable in TritonXPU; the masked path
-    # covers inner < 64). The inner dim is split into `chunks` programs so a
-    # large `inner` does not collapse the grid to one program per row.
-    block_i = min(max(triton.next_power_of_2(inner), 64), 32768)
-    need_mask = inner % block_i != 0
-    chunks = triton.cdiv(inner, block_i)
-    grid = (D, outer, chunks)
-    repeat_interleave_self_tensor_kernel[grid](
-        inp,
-        out,
-        cumsum,
-        repeats,
-        D,
-        rsum,
-        inner,
-        BLOCK_I=block_i,
-        NEED_MASK=need_mask,
-        num_warps=8,
-        buffer_size_limit=8192,
+    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    from flag_gems.ops.repeat_interleave import (
+        repeat_interleave_self_tensor as common_repeat,
     )
-    return out
+
+    return common_repeat(inp, repeats, dim, output_size=output_size)
