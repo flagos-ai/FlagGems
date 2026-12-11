@@ -26,21 +26,34 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.libentry import LibTunerRunMode
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "M",
+        "N",
+        "K",
+        "AB",
+        "AM",
+        "AK",
+        "BB",
+        "BK",
+        "BN",
+        "BATCH",
+    ]
+)
 def _partials(
     A,
     B,
     P,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AB: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BB: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
-    BATCH: tl.constexpr,
+    M,
+    N,
+    K,
+    AB,
+    AM,
+    AK,
+    BB,
+    BK,
+    BN,
+    BATCH,
     SPLITS: tl.constexpr,
     TM: tl.constexpr,
     TN: tl.constexpr,
@@ -53,7 +66,7 @@ def _partials(
     rm = tile // gn * TM + tl.arange(0, TM)
     rn = tile % gn * TN + tl.arange(0, TN)
     rk = tl.arange(0, TK)
-    segment: tl.constexpr = triton.cdiv(K, SPLITS * TK) * TK
+    segment = tl.cdiv(K, SPLITS * TK) * TK
     start = split * segment
     acc = tl.zeros((TM, TN), tl.float32)
     for offset in tl.range(0, segment, TK, num_stages=2):
@@ -91,21 +104,34 @@ def _partials(
     warmup=5,
     rep=20,
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "M",
+        "N",
+        "K",
+        "AB",
+        "AM",
+        "AK",
+        "BB",
+        "BK",
+        "BN",
+        "BATCH",
+    ]
+)
 def _small_partials(
     A,
     B,
     P,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    AB: tl.constexpr,
-    AM: tl.constexpr,
-    AK: tl.constexpr,
-    BB: tl.constexpr,
-    BK: tl.constexpr,
-    BN: tl.constexpr,
-    BATCH: tl.constexpr,
+    M,
+    N,
+    K,
+    AB,
+    AM,
+    AK,
+    BB,
+    BK,
+    BN,
+    BATCH,
     SPLITS: tl.constexpr,
     TM: tl.constexpr,
     TN: tl.constexpr,
@@ -114,28 +140,42 @@ def _small_partials(
     _partials(A, B, P, M, N, K, AB, AM, AK, BB, BK, BN, BATCH, SPLITS, TM, TN, TK)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "M",
+        "N",
+        "BATCH",
+        "OB",
+        "OM",
+        "ON",
+        "CB",
+        "CM",
+        "CN",
+        "ALPHA",
+        "BETA",
+    ]
+)
 def _finish_splitk(
     P,
     O,
     Bias,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    BATCH: tl.constexpr,
-    OB: tl.constexpr,
-    OM: tl.constexpr,
-    ON: tl.constexpr,
+    M,
+    N,
+    BATCH,
+    OB,
+    OM,
+    ON,
     SPLITS: tl.constexpr,
     BLOCK: tl.constexpr,
-    CB: tl.constexpr,
-    CM: tl.constexpr,
-    CN: tl.constexpr,
-    ALPHA: tl.constexpr,
-    BETA: tl.constexpr,
+    CB,
+    CM,
+    CN,
+    ALPHA,
+    BETA,
     HAS_BIAS: tl.constexpr,
 ):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    size: tl.constexpr = BATCH * M * N
+    size = BATCH.to(tl.int64) * M * N
     split = tl.arange(0, SPLITS)
     values = tl.load(
         P + split[:, None].to(tl.int64) * size + idx[None, :],
@@ -147,7 +187,7 @@ def _finish_splitk(
     row = idx // N % M
     col = idx % N
     result *= ALPHA
-    if HAS_BIAS and BETA != 0:
+    if HAS_BIAS:
         result += BETA * tl.load(
             Bias
             + batch.to(tl.int64) * CB
@@ -179,9 +219,9 @@ def _reduction_constants(out, batch, m, n, splits, bias, alpha, beta, bias_strid
         splits,
         256,
         *bias_strides,
-        alpha,
-        beta,
-        bias is not None,
+        float(alpha),
+        float(beta),
+        bias is not None and beta != 0,
     )
 
 
@@ -276,27 +316,44 @@ def _splitk_launch_key(tensors, partial_args, finish_args, alpha, beta):
 
 
 @libentry(cache_binding=True)
-@triton.jit
+@triton.jit(
+    do_not_specialize=(
+        "N",
+        "K",
+        "AB",
+        "AM",
+        "BB",
+        "BN",
+        "OB",
+        "OM",
+        "ON",
+        "CB",
+        "CM",
+        "CN",
+        "ALPHA",
+        "BETA",
+    )
+)
 def _dot_long_k(
     A,
     B,
     Bias,
     Out,
-    N: tl.constexpr,
-    K: tl.constexpr,
+    N,
+    K,
     BK: tl.constexpr,
-    AB: tl.constexpr,
-    AM: tl.constexpr,
-    BB: tl.constexpr,
-    BN: tl.constexpr,
-    OB: tl.constexpr,
-    OM: tl.constexpr,
-    ON: tl.constexpr,
-    CB: tl.constexpr,
-    CM: tl.constexpr,
-    CN: tl.constexpr,
-    ALPHA: tl.constexpr,
-    BETA: tl.constexpr,
+    AB,
+    AM,
+    BB,
+    BN,
+    OB,
+    OM,
+    ON,
+    CB,
+    CM,
+    CN,
+    ALPHA,
+    BETA,
     HAS_BIAS: tl.constexpr,
 ):
     batch = tl.program_id(1).to(tl.int64)
@@ -306,7 +363,7 @@ def _dot_long_k(
     a = tl.load(A + batch * AB + row * AM + k, k < K, 0).to(tl.float32)
     b = tl.load(B + batch * BB + col * BN + k, k < K, 0).to(tl.float32)
     acc = ALPHA * tl.sum(a * b, axis=0)
-    if HAS_BIAS and BETA != 0:
+    if HAS_BIAS:
         acc += BETA * tl.load(Bias + batch * CB + row * CM + col * CN).to(tl.float32)
     tl.store(Out + batch * OB + row * OM + col * ON, acc)
 
@@ -349,9 +406,9 @@ def launch_small_splitk(
             bn,
             *_batch_strides(out),
             *bias_strides,
-            alpha,
-            beta,
-            bias is not None,
+            float(alpha),
+            float(beta),
+            bias is not None and beta != 0,
             num_warps=4,
         )
         return True
