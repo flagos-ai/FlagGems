@@ -76,7 +76,7 @@ def _assert_real_view(result, input, expected):
 @pytest.mark.real
 @pytest.mark.parametrize("is_conj", [False, True])
 def test_real_uses_flag_gems_view_path(monkeypatch, is_conj):
-    real_module = importlib.import_module("flag_gems.ops.real")
+    real_module = importlib.import_module(flag_gems.real.__module__)
     view_as_real = real_module._VIEW_AS_REAL
     seen_sources = []
 
@@ -234,5 +234,11 @@ def test_real_conjugate_nonleaf_inplace_view_replay():
     result.add_(3)
     result.sum().backward()
 
-    expected_grad = utils.to_reference(torch.full_like(leaf, 2))
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin eager does not implement complex64 fill
+        # (XDNN_UNIMPLEMENTED), so build the expected gradient on CPU;
+        # gems_assert_equal moves the device result to CPU for comparison.
+        expected_grad = torch.full_like(leaf.detach().cpu(), 2)
+    else:
+        expected_grad = utils.to_reference(torch.full_like(leaf, 2))
     utils.gems_assert_equal(leaf.grad, expected_grad)

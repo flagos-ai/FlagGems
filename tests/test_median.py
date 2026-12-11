@@ -25,6 +25,7 @@ from flag_gems import median_out as gems_median_out
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+from .accuracy_utils import _SKIP_FP64
 
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
@@ -34,7 +35,7 @@ if cfg.QUICK_MODE:
     KEEPDIM = [True]
 else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
-    DTYPES = FLOAT_DTYPES + utils.ALL_INT_DTYPES
+    DTYPES = FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
     NO_DIM_SHAPES = [(1,), (3,), (10,), (3, 4), (2, 5, 9), (131,), (256,)]
     DIM_CASES = [
         ((9,), 0),
@@ -57,6 +58,10 @@ def _make_input(shape, dtype):
             numel *= size
         if numel == 0:
             return torch.empty(shape, dtype=dtype, device=flag_gems.device)
+        if dtype == torch.uint8:
+            # uint8 cannot represent the negative side of the default range.
+            vals = torch.arange(numel, device=flag_gems.device, dtype=torch.int64)
+            return (vals % numel).reshape(shape).to(dtype)
         vals = torch.arange(numel, device=flag_gems.device, dtype=torch.int64)
         vals = (vals * 37) % numel - numel // 2
         return vals.reshape(shape).to(dtype)
@@ -145,6 +150,13 @@ def test_median_no_dim(shape, dtype):
 @pytest.mark.parametrize("shape, dim", DIM_CASES)
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_dim(shape, dim, keepdim, dtype):
     inp = _make_input(shape, dtype)
     ref_inp = utils.to_reference(inp)
@@ -157,6 +169,13 @@ def test_median_dim(shape, dim, keepdim, dtype):
 
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_nan(dtype):
     inp = torch.tensor(
         [
@@ -230,6 +249,13 @@ def test_median_no_dim_direct_flat_nan(dtype, width):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_tie_lower_median(dtype, keepdim):
     inp = torch.tensor(
         [[5, 1, 5, 9, 2], [4, 4, 4, 1, 8], [7, 0, 7, 0, 7]],
@@ -256,6 +282,13 @@ def test_median_tie_lower_median(dtype, keepdim):
 @pytest.mark.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int16, torch.int32]
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_direct_duplicate_indices_select_value(dtype):
     base = torch.tensor(
         [15, *range(15), 15, *range(16, 31)],
@@ -278,6 +311,13 @@ def test_median_direct_duplicate_indices_select_value(dtype):
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int16, torch.int32]
 )
 @pytest.mark.parametrize("reduction_size", [32, 64, 65, 128, 144, 256, 257])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_reduction_boundary_dim0(dtype, reduction_size):
     inp = _make_input((reduction_size, 33), dtype)
     ref_inp = utils.to_reference(inp)
@@ -307,6 +347,13 @@ def test_median_reduction_boundary_dim0(dtype, reduction_size):
         torch.int64,
     ],
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_direct_public_shapes_dim0(dtype, shape, keepdim):
     inp = _make_input(shape, dtype)
     ref_inp = utils.to_reference(inp)
@@ -321,6 +368,13 @@ def test_median_direct_public_shapes_dim0(dtype, shape, keepdim):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("reduction_size", [32, 144, 256])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_direct_nan_first_index_dim0(dtype, reduction_size, keepdim):
     inp = torch.randn((reduction_size, 4), dtype=dtype, device=flag_gems.device)
     expected_indices = torch.tensor(
@@ -355,6 +409,13 @@ def test_median_direct_nan_first_index_dim0(dtype, reduction_size, keepdim):
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int32]
 )
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_direct_non_contiguous_dim0(dtype, keepdim):
     base = _make_input((5, 33, 144), dtype)
     inp = base.permute(2, 0, 1)
@@ -368,16 +429,18 @@ def test_median_direct_non_contiguous_dim0(dtype, keepdim):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon"
-    and (
-        not all(
-            hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")
-        )
-    ),
+    not all(hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")),
     reason="Not supported",
 )
 @pytest.mark.median
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_direct_named_dim0_preserves_names(keepdim):
     inp = torch.randn((32, 7), dtype=torch.float32, device=flag_gems.device)
     with warnings.catch_warnings():
@@ -418,10 +481,14 @@ def test_median_empty_no_dim(dtype):
 
 
 @pytest.mark.median
-@pytest.mark.parametrize("dtype", [torch.float64, torch.int8, torch.uint8])
+@pytest.mark.parametrize(
+    "dtype", [pytest.param(torch.float64, marks=_SKIP_FP64), torch.int8, torch.uint8]
+)
 def test_median_extra_no_dim_dtypes(dtype):
     if flag_gems.vendor_name == "cambricon" and dtype == torch.float64:
         pytest.skip("Issue #5253: Not supported")
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
+        pytest.skip("Not supported float64")
     inp = _make_input((9,), dtype)
     ref_inp = utils.to_reference(inp)
 
@@ -539,6 +606,13 @@ def test_median_bool_dim_count_selects_first_index(dim, keepdim):
 
 
 @pytest.mark.median
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_full_registration_nan_semantics():
     inp = torch.tensor(
         [[3.0, 1.0, 2.0], [float("nan"), 4.0, 5.0]],
@@ -623,6 +697,13 @@ def test_median_empty_output_unsupported_dtype(shape, dim, dtype):
 
 @pytest.mark.median
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_scalar_dim(keepdim):
     inp = torch.tensor(5.0, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
@@ -636,6 +717,13 @@ def test_median_scalar_dim(keepdim):
 
 
 @pytest.mark.median
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_non_contiguous():
     base = torch.randn((5, 4, 6), dtype=torch.float32, device=flag_gems.device)
     inp = base.transpose(0, 2)
@@ -660,6 +748,13 @@ def test_median_non_contiguous():
         ((2, 3, 4, 5, 6), -2, True),
     ],
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_high_dim_semantics(dtype, shape, dim, keepdim):
     inp = _make_input(shape, dtype)
     ref_inp = utils.to_reference(inp)
@@ -672,6 +767,13 @@ def test_median_high_dim_semantics(dtype, shape, dim, keepdim):
 
 @pytest.mark.median
 @pytest.mark.parametrize("width", [257, 5001])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_large_width(width):
     inp = torch.randn((2, width), dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
@@ -685,6 +787,7 @@ def test_median_large_width(width):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
 )
+@pytest.mark.skipif(flag_gems.vendor_name == "enflame", reason="Not supported float64")
 @pytest.mark.median
 @pytest.mark.parametrize("width", [257, 1024, 4096])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
@@ -713,8 +816,10 @@ def test_median_float64_key_select(width, keepdim):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5253: Not supported"
 )
+@pytest.mark.skipif(flag_gems.vendor_name == "enflame", reason="Not supported float64")
 @pytest.mark.median
 @pytest.mark.parametrize("width", [640, 4096])
+@_SKIP_FP64
 def test_median_float64_key_select_nan_first_index(width):
     inp = torch.randn((3, width), dtype=torch.float64, device=flag_gems.device)
     expected_indices = torch.tensor([0, width // 2, width - 1], device=flag_gems.device)
@@ -744,6 +849,13 @@ def test_median_float64_key_select_nan_first_index(width):
 @pytest.mark.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int32]
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_extended_lastdim_width(dtype):
     width = 8193
     vals = torch.arange(2 * width, dtype=torch.int64, device=flag_gems.device)
@@ -768,6 +880,13 @@ def test_median_extended_lastdim_width(dtype):
         (torch.bfloat16, 65),
         (torch.bfloat16, 129),
     ],
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
 )
 def test_median_lastdim_sort_unique_exact_index(dtype, width):
     rank = (width - 1) // 2
@@ -795,6 +914,13 @@ def test_median_lastdim_sort_unique_exact_index(dtype, width):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_lastdim_sort_1536_unique_exact_index(dtype, keepdim):
     width = 1536
     rank = (width - 1) // 2
@@ -823,6 +949,13 @@ def test_median_lastdim_sort_1536_unique_exact_index(dtype, keepdim):
 
 @pytest.mark.median
 @pytest.mark.parametrize("width", [257, 258, 640, 1023, 1024, 1025, 1536, 2048, 2049])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_fp32_key_select_boundaries(width):
     vals = torch.arange(4 * width, dtype=torch.int64, device=flag_gems.device)
     vals = ((vals * 7919) % (3 * width)) - width
@@ -842,6 +975,13 @@ def test_median_fp32_key_select_boundaries(width):
 @pytest.mark.median
 @pytest.mark.parametrize("width", [257, 258, 640, 1023, 1024, 1536, 2048])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_fp32_key_select_unique_exact_index(width, keepdim):
     rank = (width - 1) // 2
     first = torch.arange(width, dtype=torch.float32, device=flag_gems.device)
@@ -869,6 +1009,13 @@ def test_median_fp32_key_select_unique_exact_index(width, keepdim):
 
 @pytest.mark.median
 @pytest.mark.parametrize("width", [640, 1536])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_fp32_key_select_nan_first_index(width):
     inp = torch.randn((4, width), dtype=torch.float32, device=flag_gems.device)
     expected_indices = torch.tensor(
@@ -898,6 +1045,13 @@ def test_median_fp32_key_select_nan_first_index(width):
 
 
 @pytest.mark.median
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_fp32_key_select_duplicates_infinities_and_zeros():
     width = 640
     rows = []
@@ -932,6 +1086,13 @@ def test_median_fp32_key_select_duplicates_infinities_and_zeros():
 
 @pytest.mark.median
 @pytest.mark.parametrize("width", [640, 1536])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_fp32_key_select_signed_zero_bits(width):
     neg_balanced = torch.full(
         (width,), -0.0, dtype=torch.float32, device=flag_gems.device
@@ -953,6 +1114,13 @@ def test_median_fp32_key_select_signed_zero_bits(width):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("width", [512, 513, 640, 1024, 1025, 1536, 2048, 2049])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_f16_key_select_boundaries(dtype, width):
     vals = torch.arange(4 * width, dtype=torch.int64, device=flag_gems.device)
     vals = ((vals * 6151) % (3 * width)) - width
@@ -972,6 +1140,13 @@ def test_median_f16_key_select_boundaries(dtype, width):
 @pytest.mark.median
 @pytest.mark.parametrize("width", [640, 1025, 1536, 2048])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_fp16_key_select_unique_exact_index(width, keepdim):
     rank = (width - 1) // 2
     first = torch.arange(width, dtype=torch.float16, device=flag_gems.device)
@@ -1000,6 +1175,13 @@ def test_median_fp16_key_select_unique_exact_index(width, keepdim):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("width", [640, 1025, 1536, 2048])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_f16_key_select_nan_first_index(dtype, width):
     inp = torch.randn((5, width), dtype=dtype, device=flag_gems.device)
     expected_indices = torch.tensor(
@@ -1032,6 +1214,13 @@ def test_median_f16_key_select_nan_first_index(dtype, width):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_f16_key_select_width640_keepdim(dtype, keepdim):
     width = 640
     vals = torch.arange(5 * width, dtype=torch.int64, device=flag_gems.device)
@@ -1055,6 +1244,13 @@ def test_median_f16_key_select_width640_keepdim(dtype, keepdim):
 
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_f16_key_select_duplicates_infinities_and_zeros(dtype):
     width = 1536
     rows = []
@@ -1090,6 +1286,13 @@ def test_median_f16_key_select_duplicates_infinities_and_zeros(dtype):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("width", [640, 1536])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_f16_key_select_signed_zero_index_bits(dtype, width):
     neg_balanced = torch.full((width,), -0.0, dtype=dtype, device=flag_gems.device)
     neg_balanced[width // 2 :] = 0.0
@@ -1123,6 +1326,13 @@ def test_median_f16_key_select_signed_zero_index_bits(dtype, width):
 
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_f16_key_select_width640_nonlast_and_no_dim(dtype):
     width = 640
     inp_dim0 = torch.randn((width, 3), dtype=dtype, device=flag_gems.device)
@@ -1141,6 +1351,13 @@ def test_median_f16_key_select_width640_nonlast_and_no_dim(dtype):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("width", [65, 257, 1536, 5001])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_large_width_nan_first_index(dtype, width):
     inp = torch.randn((3, width), dtype=dtype, device=flag_gems.device)
     expected_indices = torch.tensor([0, width // 2, width - 1], device=flag_gems.device)
@@ -1188,6 +1405,13 @@ def test_median_no_dim_fallback_nan(dtype, width):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_non_lastdim_fallback_nan_first_index(dtype, keepdim):
     width = 257
     inp = torch.randn((width, 3), dtype=dtype, device=flag_gems.device)
@@ -1221,6 +1445,13 @@ def test_median_non_lastdim_fallback_nan_first_index(dtype, keepdim):
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int16, torch.int32]
 )
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_strided_nonlast_large_reduction_semantics(dtype, keepdim):
     width = 384
     rank = (width - 1) // 2
@@ -1271,6 +1502,13 @@ def test_median_strided_nonlast_large_reduction_semantics(dtype, keepdim):
 
 @pytest.mark.median
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_strided_nonlast_large_reduction_out(keepdim):
     inp = torch.randn((384, 7), dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
@@ -1295,16 +1533,18 @@ def test_median_strided_nonlast_large_reduction_out(keepdim):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "cambricon"
-    and (
-        not all(
-            hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")
-        )
-    ),
+    not all(hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")),
     reason="Not supported",
 )
 @pytest.mark.median
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_strided_nonlast_named_dim_preserves_names(keepdim):
     inp = torch.randn((2, 384, 5), dtype=torch.float32, device=flag_gems.device)
     inp = inp.refine_names("batch", "reduce", "feature")
@@ -1330,12 +1570,26 @@ def test_median_strided_nonlast_named_dim_preserves_names(keepdim):
 @pytest.mark.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.int16, torch.int32]
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_large_width_duplicate_indices_select_value(dtype):
     width = 257
     midpoint = width // 2
     row = torch.arange(width, dtype=torch.int64, device=flag_gems.device)
     row[midpoint + 1] = midpoint
-    inp = torch.stack((row, row.flip(0))).to(dtype)
+    if flag_gems.vendor_name == "enflame":
+        # flip runs on the host: the device-side aten::flip rejects int64 on
+        # this backend (topsop op_aten_flip.cc: "data type not support!"),
+        # which aborts the process before the operator under test is called.
+        flipped_row = row.cpu().flip(0).to(row.device)
+    else:
+        flipped_row = row.flip(0)
+    inp = torch.stack((row, flipped_row)).to(dtype)
     ref_inp = utils.to_reference(inp)
 
     ref_out = torch.median(ref_inp, dim=1)
@@ -1349,6 +1603,13 @@ def test_median_large_width_duplicate_indices_select_value(dtype):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
 @pytest.mark.parametrize("width", [65, 640, 1536, 2048, 2049])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_int_lastdim_select_boundaries(dtype, width):
     vals = torch.arange(4 * width, dtype=torch.int64, device=flag_gems.device)
     vals = ((vals * 9973) % (3 * width)) - width
@@ -1369,6 +1630,13 @@ def test_median_int_lastdim_select_boundaries(dtype, width):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
 @pytest.mark.parametrize("width", [65, 1536])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_int_lastdim_select_unique_exact_index(dtype, width):
     rank = (width - 1) // 2
     first = torch.arange(width, dtype=dtype, device=flag_gems.device)
@@ -1395,6 +1663,13 @@ def test_median_int_lastdim_select_unique_exact_index(dtype, width):
 @pytest.mark.median
 @pytest.mark.parametrize("dtype", [torch.int16, torch.int32])
 @pytest.mark.parametrize("width", [65, 2048])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_int_lastdim_select_all_equal(dtype, width):
     inp = torch.full((3, width), 17, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
@@ -1436,6 +1711,13 @@ def test_median_out_error_paths():
 
 @pytest.mark.median
 @pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_dim_values_out(keepdim):
     inp = torch.randn((7, 5), dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
@@ -1458,6 +1740,13 @@ def test_median_dim_values_out(keepdim):
 
 
 @pytest.mark.median
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
 def test_median_dim_values_out_python_api():
     inp = torch.randn((7, 5), dtype=torch.float32, device=flag_gems.device)
     ref_inp = utils.to_reference(inp)
@@ -1493,3 +1782,349 @@ def test_median_error_paths():
     inp = torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device)
     with pytest.raises(IndexError):
         gems_median_dim(inp, dim=3)
+
+
+# ---------------------------------------------------------------------------
+# backward (`median_backward`)
+# ---------------------------------------------------------------------------
+
+BACKWARD_NO_DIM_SHAPES = NO_DIM_SHAPES + [(257,), (1024,), (4096,), (4, 8, 16, 8)]
+
+
+def _backward_input(shape, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp.requires_grad_(True)
+    ref_inp = utils.to_reference(inp.detach().clone(), True).requires_grad_(True)
+    return inp, ref_inp
+
+
+def _assert_backward_close(res_grad, ref_grad, dtype, *, equal_nan=False):
+    assert res_grad.dtype == dtype
+    assert tuple(res_grad.shape) == tuple(ref_grad.shape)
+    utils.gems_assert_close(res_grad, ref_grad, dtype, equal_nan=equal_nan)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("shape", BACKWARD_NO_DIM_SHAPES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_median_backward_no_dim(shape, dtype):
+    inp, ref_inp = _backward_input(shape, dtype)
+    out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    res_out = gems_median(inp)
+    ref_out = torch.median(ref_inp)
+
+    (res_in_grad,) = torch.autograd.grad(res_out, (inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(ref_out, (ref_inp,), ref_out_grad)
+
+    _assert_backward_close(res_in_grad, ref_in_grad, dtype)
+    # the global median distributes the scalar gradient over the median
+    # element(s) only, so the total mass is preserved
+    utils.gems_assert_close(res_in_grad.sum(), ref_in_grad.sum(), dtype, atol=1e-4)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "values",
+    [
+        # even length: the lower median, not the average of the two middle ones
+        [9.0, 1.0, 5.0, 3.0, 7.0, 0.0, 2.0, 4.0],
+        # the median value appears six times out of twelve elements
+        [2.0, 2.0, 2.0, 5.0, 7.0, 9.0, 2.0, 2.0, 2.0, 5.0, 7.0, 9.0],
+        # every element is the median
+        [3.5] * 16,
+        # single element
+        [-1.25],
+        # +-inf must not disturb the finite median
+        [float("inf"), -float("inf"), 1.0, 2.0, 3.0, -3.0, -1.0],
+    ],
+)
+def test_median_backward_ties_and_special_values(dtype, values):
+    res_inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+    res_inp.requires_grad_(True)
+    ref_inp = utils.to_reference(res_inp.detach().clone(), True).requires_grad_(True)
+
+    out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    (res_in_grad,) = torch.autograd.grad(gems_median(res_inp), (res_inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(
+        torch.median(ref_inp), (ref_inp,), ref_out_grad
+    )
+
+    _assert_backward_close(res_in_grad, ref_in_grad, dtype)
+    median_value = torch.median(res_inp.detach())
+    matches = res_inp.detach() == median_value
+    expected = torch.zeros_like(res_in_grad)
+    expected[matches] = out_grad / matches.sum()
+    torch.testing.assert_close(res_in_grad, expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_median_backward_nan(dtype):
+    values = [
+        float("nan"),
+        -2.0,
+        5.0,
+        1.0,
+        8.0,
+        4.0,
+        float("nan"),
+        2.0,
+        float("nan"),
+        1.0,
+        0.0,
+        3.0,
+        -1.0,
+        6.0,
+        7.0,
+    ]
+    res_inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+    res_inp.requires_grad_(True)
+    ref_inp = utils.to_reference(res_inp.detach().clone(), True).requires_grad_(True)
+
+    out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    res_out = gems_median(res_inp)
+    assert torch.isnan(res_out).item()
+    (res_in_grad,) = torch.autograd.grad(res_out, (res_inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(
+        torch.median(ref_inp), (ref_inp,), ref_out_grad
+    )
+
+    _assert_backward_close(res_in_grad, ref_in_grad, dtype)
+    # every NaN element matches a NaN median, everything else gets nothing
+    nan_mask = torch.isnan(res_inp.detach())
+    expected = torch.zeros_like(res_in_grad)
+    expected[nan_mask] = out_grad / nan_mask.sum()
+    torch.testing.assert_close(res_in_grad, expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_median_backward_no_dim_non_contiguous(dtype):
+    base = torch.randn((33, 5), dtype=dtype, device=flag_gems.device)
+    res_inp = base.detach().t()
+    assert not res_inp.is_contiguous()
+    res_inp.requires_grad_(True)
+    ref_inp = utils.to_reference(res_inp.detach().clone(), True).requires_grad_(True)
+
+    out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    (res_in_grad,) = torch.autograd.grad(gems_median(res_inp), (res_inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(
+        torch.median(ref_inp), (ref_inp,), ref_out_grad
+    )
+
+    assert res_in_grad.shape == res_inp.shape
+    _assert_backward_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("shape", NO_DIM_SHAPES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_median_backward_is_a_graph_node(shape, dtype):
+    """`gems_median` must build a real autograd node and use the saved median."""
+    res_inp, _ = _backward_input(shape, dtype)
+    res_out = gems_median(res_inp)
+    assert res_out.requires_grad
+    assert res_out.grad_fn is not None
+
+    zeros_grad = torch.zeros((), dtype=dtype, device=flag_gems.device)
+    (grad_from_zero,) = torch.autograd.grad(
+        res_out, (res_inp,), zeros_grad, retain_graph=True
+    )
+    assert torch.count_nonzero(grad_from_zero).item() == 0
+
+    # a different upstream gradient always scales the same mask: the backward
+    # must not cache or ignore the incoming gradient
+    ones_grad = torch.ones((), dtype=dtype, device=flag_gems.device)
+    (grad_from_ones,) = torch.autograd.grad(res_out, (res_inp,), ones_grad)
+    matches = res_inp.detach() == torch.median(res_inp.detach())
+    assert torch.count_nonzero(grad_from_ones).item() == matches.sum().item()
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("shape, dim", DIM_CASES)
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not cfg.TO_CPU,
+    reason=(
+        "aten::median.dim has no usable GCU kernel; the native device "
+        "reference aborts the process (SIGABRT); --ref cpu covers the case"
+    ),
+)
+def test_median_backward_dim(shape, dim, keepdim, dtype):
+    if any(size == 0 for size in shape):
+        pytest.skip("empty reduction has no median index to scatter to")
+    res_inp, ref_inp = _backward_input(shape, dtype)
+
+    res_values, res_indices = gems_median_dim(res_inp, dim=dim, keepdim=keepdim)
+    ref_values, ref_indices = torch.median(ref_inp, dim=dim, keepdim=keepdim)
+    assert res_indices.dtype == torch.int64
+    assert not res_indices.requires_grad
+
+    out_grad = torch.randn_like(res_values)
+    ref_out_grad = utils.to_reference(out_grad.detach().clone(), True)
+    (res_in_grad,) = torch.autograd.grad(res_values, (res_inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(ref_values, (ref_inp,), ref_out_grad)
+
+    # The backward contract is "scatter the values gradient at the index this
+    # forward selected", so validate it against the indices returned by the
+    # same forward call. Comparing elementwise against the native reference is
+    # only meaningful when both forwards selected the same element: for tied
+    # medians the chosen index is not part of the contract.
+    gather_indices = res_indices if keepdim else res_indices.unsqueeze(dim)
+    grad_shape = out_grad if keepdim else out_grad.unsqueeze(dim)
+    expected = torch.zeros_like(res_in_grad).scatter(dim, gather_indices, grad_shape)
+    torch.testing.assert_close(res_in_grad, expected)
+    # gradient mass is conserved and at most the selected index of each slice
+    # receives it
+    assert torch.all(res_in_grad.count_nonzero(dim=dim) <= 1).item()
+    if torch.equal(res_indices.cpu(), ref_indices.cpu()):
+        _assert_backward_close(res_in_grad, ref_in_grad, dtype)
+    else:
+        picked = torch.gather(res_inp.detach(), dim, gather_indices)
+        torch.testing.assert_close(
+            picked, res_values if keepdim else res_values.unsqueeze(dim)
+        )
+        assert torch.allclose(
+            res_in_grad.float().sum(dim=dim).cpu(),
+            ref_in_grad.float().sum(dim=dim).cpu(),
+            atol=1e-3,
+            rtol=1e-3,
+        )
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+def test_median_backward_dim_ties_follow_saved_index(dtype, keepdim):
+    values = [[5, 1, 5, 9, 2], [4, 4, 4, 1, 8], [7, 0, 7, 0, 7]]
+    res_inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+    res_inp.requires_grad_(True)
+
+    res_values, res_indices = gems_median_dim(res_inp, dim=1, keepdim=keepdim)
+    out_grad = torch.randn_like(res_values)
+    (res_in_grad,) = torch.autograd.grad(res_values, (res_inp,), out_grad)
+
+    gather_indices = res_indices if keepdim else res_indices.unsqueeze(1)
+    grad_shape = out_grad if keepdim else out_grad.unsqueeze(1)
+    expected = torch.zeros_like(res_in_grad).scatter(1, gather_indices, grad_shape)
+    torch.testing.assert_close(res_in_grad, expected)
+
+    # the index comes from the same forward call, so it really selects the
+    # returned median value even when the row has repeated medians
+    picked = torch.gather(res_inp.detach(), 1, gather_indices)
+    expected_values = res_values if keepdim else res_values.unsqueeze(1)
+    torch.testing.assert_close(picked, expected_values)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+def test_median_backward_dim_nan_follows_saved_index(dtype, keepdim):
+    values = [
+        [float("nan"), -2.0, 5.0, 1.0, 8.0],
+        [4.0, 3.0, 2.0, float("nan"), 1.0],
+    ]
+    res_inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+    res_inp.requires_grad_(True)
+
+    res_values, res_indices = gems_median_dim(res_inp, dim=1, keepdim=keepdim)
+    out_grad = torch.randn_like(res_values)
+    (res_in_grad,) = torch.autograd.grad(res_values, (res_inp,), out_grad)
+
+    gather_indices = res_indices if keepdim else res_indices.unsqueeze(1)
+    grad_shape = out_grad if keepdim else out_grad.unsqueeze(1)
+    expected = torch.zeros_like(res_in_grad).scatter(1, gather_indices, grad_shape)
+    torch.testing.assert_close(res_in_grad, expected)
+    assert torch.all(res_in_grad.count_nonzero(dim=1) <= 1).item()
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("shape", [(2, 3), (17, 5, 9)])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_median_backward_requires_grad_inputs(shape, dtype):
+    """Only the differentiable input may receive a gradient."""
+    res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    res_inp.requires_grad_(True)
+    res_values, res_indices = gems_median_dim(res_inp, dim=1)
+    out_grad = torch.randn_like(res_values)
+    grads = torch.autograd.grad(res_values, (res_inp,), out_grad, allow_unused=True)
+    assert len(grads) == 1 and grads[0] is not None
+    assert grads[0].shape == res_inp.shape
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("shape", [(8192,), (128, 128)])
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_median_backward_no_dim_large(shape, dtype):
+    """Exercise the multi-program counting path (> one Triton block).
+
+    The FlagGems median forward supports at most 16384 elements, so 8192 and
+    16384 are the largest reachable reductions through the real entry.
+    """
+    inp, ref_inp = _backward_input(shape, dtype)
+    out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    (res_in_grad,) = torch.autograd.grad(gems_median(inp), (inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(
+        torch.median(ref_inp), (ref_inp,), ref_out_grad
+    )
+
+    _assert_backward_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_median_backward_no_dim_large_duplicate_median(dtype):
+    """Cross-program counting must see every duplicate of the median."""
+    numel = 8192
+    res_inp = torch.randn(numel, dtype=dtype, device=flag_gems.device)
+    median_value = torch.median(res_inp)
+    res_inp[:1000] = median_value
+    res_inp.requires_grad_(True)
+    ref_inp = utils.to_reference(res_inp.detach().clone(), True).requires_grad_(True)
+
+    out_grad = torch.randn((), dtype=dtype, device=flag_gems.device)
+    ref_out_grad = utils.to_reference(out_grad.clone(), True)
+
+    (res_in_grad,) = torch.autograd.grad(gems_median(res_inp), (res_inp,), out_grad)
+    (ref_in_grad,) = torch.autograd.grad(
+        torch.median(ref_inp), (ref_inp,), ref_out_grad
+    )
+
+    _assert_backward_close(res_in_grad, ref_in_grad, dtype)
+    matches = res_inp.detach() == median_value
+    assert matches.sum().item() >= 1000
+    expected = torch.zeros_like(res_in_grad)
+    expected[matches] = out_grad / matches.sum()
+    torch.testing.assert_close(res_in_grad, expected, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.median_backward
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_median_backward_dim_non_contiguous(dtype, keepdim):
+    base = torch.randn((5, 33, 144), dtype=dtype, device=flag_gems.device)
+    res_inp = base.detach().permute(2, 0, 1)
+    assert not res_inp.is_contiguous()
+    res_inp.requires_grad_(True)
+
+    res_values, res_indices = gems_median_dim(res_inp, dim=0, keepdim=keepdim)
+    out_grad = torch.randn_like(res_values)
+    (res_in_grad,) = torch.autograd.grad(res_values, (res_inp,), out_grad)
+
+    gather_indices = res_indices if keepdim else res_indices.unsqueeze(0)
+    grad_shape = out_grad if keepdim else out_grad.unsqueeze(0)
+    expected = torch.zeros_like(res_in_grad).scatter(0, gather_indices, grad_shape)
+    torch.testing.assert_close(res_in_grad, expected)
+    assert res_in_grad.shape == res_inp.shape
