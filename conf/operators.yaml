@@ -22524,16 +22524,17 @@ ops:
   stages:
   - stable: '4.0'
 - id: sqrt_backward
-  description: Backward of sqrt through autograd; d/dx sqrt(x) = grad / (2*sqrt(x)).
+  description: Backward of real sqrt using the saved result; grad / (2 * result).
   for:
-  - sqrt_backward
+  - sqrt
   labels:
+  - KernelGen
   - aten
   - pointwise
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: square
   description: Returns a new tensor with the square of the elements of input.
   for:

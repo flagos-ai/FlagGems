@@ -70,9 +70,26 @@ aten_lib = torch.library.Library("aten", "IMPL")
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
+# Backend sqrt specializations may only implement the forward kernel. Keep
+# their fast path while giving every backend the same first-order autograd.
+from flag_gems.ops.sqrt import _sqrt as _sqrt_autograd  # noqa: E402
+from flag_gems.ops.sqrt import sqrt as _generic_sqrt  # noqa: E402
+
+if sqrt is not _generic_sqrt:
+    _specialized_sqrt = sqrt
+
+    def sqrt(A):
+        return _sqrt_autograd(A, _specialized_sqrt)
+
+
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
+# The global Autograd alias also suppresses native CPU autograd while use_gems
+# is active. Limit sqrt fallthrough to this device, validating the runtime key.
+_SQRT_AUTOGRAD_DISPATCH_KEY = getattr(
+    torch._C.DispatchKey, f"Autograd{backend_info.dispatch_key}"
+).name
 CONJUGATE_DISPATCH_KEY = torch._C.DispatchKey.Conjugate.name
 QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
@@ -2606,7 +2623,12 @@ _FULL_CONFIG = (
     ("split_with_sizes_copy", split_with_sizes_copy),
     # Route grad-requiring sqrt calls through the FlagGems wrappers:
     # ATen's native Autograd kernel would otherwise bypass their custom Function.
-    ("sqrt", sqrt, None, ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)),
+    (
+        "sqrt",
+        sqrt,
+        None,
+        ((_SQRT_AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("sqrt_", sqrt_),
     ("square", square),
     ("square.out", square_out),

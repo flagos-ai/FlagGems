@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.sqrt import _sqrt, sqrt_func
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -50,28 +51,19 @@ def sqrt_kernel(
     tl.store(output_ptr + offsets, output, mask=mask)
 
 
-class _Sqrt(torch.autograd.Function):
-    """sqrt backward: d/dx sqrt(x) = grad / (2 * sqrt(x)), matching ATen exactly
-    (including the inf gradient at x = 0)."""
-
-    @staticmethod
-    def forward(ctx, A):
-        ctx.save_for_backward(A)
-        return _sqrt_forward(A)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        (A,) = ctx.saved_tensors
-        grad_A = None
-        if ctx.needs_input_grad[0]:
-            grad_A = 0.5 * grad_output / _sqrt_forward(A)
-        return (grad_A,)
-
-
 def _sqrt_forward(A):
     logger.debug("GEMS_NVIDIA SQRT")
+    # The tuned kernel assumes contiguous real floating-point storage.
+    if not A.is_contiguous() or A.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        return sqrt_func(A)
     output = torch.empty_like(A)
     n_elements = output.numel()
+    if n_elements == 0:
+        return output
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     sqrt_kernel[grid](A, output, n_elements)
     return output
@@ -79,9 +71,7 @@ def _sqrt_forward(A):
 
 def sqrt(A):
     logger.debug("GEMS_NVIDIA SQRT")
-    if torch.is_grad_enabled() and A.requires_grad:
-        return _Sqrt.apply(A)
-    return _sqrt_forward(A)
+    return _sqrt(A, _sqrt_forward)
 
 
 def sqrt_(A):

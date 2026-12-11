@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import pointwise_dynamic
 
@@ -26,32 +27,42 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sqrt_func(x):
-    return tl.sqrt(x.to(tl.float32))
+    if x.dtype != tl.float64:
+        x = x.to(tl.float32)
+    return tl.sqrt(x)
 
 
 class _Sqrt(torch.autograd.Function):
-    """sqrt backward: d/dx sqrt(x) = grad / (2 * sqrt(x)), matching ATen exactly
-    (including the inf gradient at x = 0)."""
+    """Real sqrt with native saved-output semantics; first-order gradients only."""
 
     @staticmethod
-    def forward(ctx, A):
-        ctx.save_for_backward(A)
-        return sqrt_func(A)
+    def forward(ctx, A, forward):
+        result = forward(A)
+        # ATen saves the output, not the input. Besides avoiding recomputation,
+        # this preserves rounding and detects in-place edits to the result.
+        ctx.save_for_backward(result)
+        return result
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_output):
-        (A,) = ctx.saved_tensors
-        grad_A = None
-        if ctx.needs_input_grad[0]:
-            grad_A = 0.5 * grad_output / sqrt_func(A)
-        return (grad_A,)
+        from flag_gems.ops.sqrt_backward import sqrt_backward
+
+        (result,) = ctx.saved_tensors
+        return sqrt_backward(grad_output, result), None
+
+
+def _sqrt(A, forward):
+    if A.is_complex():
+        raise NotImplementedError("FlagGems sqrt supports real tensors only")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Sqrt.apply(A, forward)
+    return forward(A)
 
 
 def sqrt(A):
     logger.debug("GEMS SQRT")
-    if torch.is_grad_enabled() and A.requires_grad:
-        return _Sqrt.apply(A)
-    return sqrt_func(A)
+    return _sqrt(A, sqrt_func)
 
 
 def sqrt_(A):
