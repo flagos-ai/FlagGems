@@ -147,7 +147,7 @@ def _file_contains(path, needle):
     return False
 
 
-def _vendor_binding_available():
+def _probe_binding():
     """True when the batch triton ships the conv_transpose2d launch-table
     handler (the CI flagtree toolchain does not)."""
     try:
@@ -164,7 +164,18 @@ def _vendor_binding_available():
     return False
 
 
-_VENDOR_BINDING_AVAILABLE = _vendor_binding_available()
+_BINDING_AVAILABLE = None
+
+
+def _vendor_binding_available():
+    """Lazy capability probe: the batch toolchain ships the conv_transpose2d
+    launch-table handler, the CI flagtree toolchain does not.  Computed on the
+    first call and cached (the batch liblaunch_shared.so is multi-GB, so the
+    byte scan is not done at import time)."""
+    global _BINDING_AVAILABLE
+    if _BINDING_AVAILABLE is None:
+        _BINDING_AVAILABLE = _probe_binding()
+    return _BINDING_AVAILABLE
 
 
 def _triton_kernel_run(x, w, sh, sw, ph, pw, hout, wout):
@@ -212,15 +223,14 @@ def _triton_kernel_run(x, w, sh, sw, ph, pw, hout, wout):
         BLOCK=32,
         num_warps=4,
     )
-    torch.cuda.synchronize()
     return out
 
 
 def _triton_conv_transpose2d(input, weight, stride, padding, output_padding):
-    """Self-contained conv_transpose2d (groups=1, dilation=1) for the CI
-    toolchain: fp16 rides an fp32 computation with a single rounding, and
-    output_padding is handled by the borrow identity (p >= op) or zero-fill
-    (p < op, where the op rows carry no taps)."""
+    """Self-contained conv_transpose2d (groups=1, dilation=1) for toolchains
+    without the vendor handler.  The kernel gathers the true output size, so
+    the output_padding rows carry whatever taps reach them (zero only when
+    padding == 0); fp16 rides an fp32 computation with a single rounding."""
     n, c, hin, win = input.shape
     _, cout, kh, kw = weight.shape
     sh, sw = stride
@@ -230,28 +240,24 @@ def _triton_conv_transpose2d(input, weight, stride, padding, output_padding):
     work = torch.float32 if orig == torch.float16 else orig
     xf = input.to(work)
     wf = weight.to(work)
-    if ph >= hop and pw >= wop:
-        p2 = (ph - hop, pw - wop)
-        hout = (hin - 1) * sh - 2 * p2[0] + (kh - 1) + 1
-        wout = (win - 1) * sw - 2 * p2[1] + (kw - 1) + 1
-        y = _triton_kernel_run(xf, wf, sh, sw, p2[0], p2[1], hout, wout)
-        y = y[..., hop : hop + hout, wop : wop + wout]
-    else:
-        hout = (hin - 1) * sh - 2 * ph + (kh - 1) + 1
-        wout = (win - 1) * sw - 2 * pw + (kw - 1) + 1
-        y = _triton_kernel_run(xf, wf, sh, sw, ph, pw, hout, wout)
-        full = torch.zeros(
-            n, cout, hout + hop, wout + wop, dtype=work, device=input.device
-        )
-        full[..., :hout, :wout] = y
-        y = full
+    hout = (hin - 1) * sh - 2 * ph + (kh - 1) + hop + 1
+    wout = (win - 1) * sw - 2 * pw + (kw - 1) + wop + 1
+    y = _triton_kernel_run(xf, wf, sh, sw, ph, pw, hout, wout)
     return y.to(orig).contiguous()
 
 
 def _compute_output(input, weight, padding, output_padding, stride, dilation, groups):
     """Dispatch between the vendor composition (batch toolchain) and the
-    self-contained Triton kernel (CI toolchain without the launch handler)."""
-    if _VENDOR_BINDING_AVAILABLE:
+    self-contained Triton kernel (toolchains without the launch handler).
+    The Triton kernel and the upsampled-input reconstruction cover
+    groups=1 / dilation=1; other combinations are rejected rather than
+    silently miscomputed."""
+    if _vendor_binding_available():
+        if (stride[0] > 1 or stride[1] > 1) and dilation != (1, 1):
+            raise NotImplementedError(
+                "cudnn_convolution_transpose: the stride>1 reconstruction "
+                "supports dilation=1 only"
+            )
         if stride[0] > 1 or stride[1] > 1:
             return _conv_transpose2d_strided(
                 input,
@@ -271,6 +277,11 @@ def _compute_output(input, weight, padding, output_padding, stride, dilation, gr
             output_padding=output_padding,
             groups=groups,
             dilation=dilation,
+        )
+    if groups != 1 or dilation != (1, 1):
+        raise NotImplementedError(
+            "cudnn_convolution_transpose: the self-contained Triton kernel "
+            "supports groups=1 / dilation=1 only"
         )
     return _triton_conv_transpose2d(input, weight, stride, padding, output_padding)
 
@@ -358,7 +369,8 @@ def _conv_transpose2d_strided(
             dilation=dilation,
         )
         y = y[..., hop : hop + hout, wop : wop + wout]
-    else:
+    elif ph == 0 and pw == 0:
+        # padding == 0: the output_padding strip carries no taps and is zero.
         y = _conv_transpose2d_kunlunxin(
             xw,
             ww,
@@ -372,6 +384,12 @@ def _conv_transpose2d_strided(
         out = torch.zeros(n, cout, hout, wout, dtype=work, device=input.device)
         out[..., : hout - hop, : wout - wop] = y
         y = out
+    else:
+        # padding > 0 with padding < output_padding: the strip carries real
+        # taps, which the upsampled-input reconstruction cannot produce (the
+        # borrow identity needs p >= op); fall back to the self-contained
+        # Triton kernel, correct on this toolchain too.
+        return _triton_conv_transpose2d(input, weight, stride, padding, output_padding)
     return y.to(orig_dtype).contiguous()
 
 
@@ -408,7 +426,6 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
         assert (
             in_c % groups == 0
         ), f"Input channels {in_c} not divisible by groups {groups}"
-        out_c = out_c_per_group * groups
 
         # Composed reuse of this backend's conv_transpose2d on the batch
         # toolchain, or the self-contained Triton kernel on the CI toolchain.
@@ -422,16 +439,12 @@ class CudnnConvolutionTranspose(torch.autograd.Function):
             groups,
         )
 
-        weight_c = weight.contiguous()
-
         ctx.save_for_backward(input, weight)
         ctx.stride = (stride_h, stride_w)
         ctx.padding = (padding_h, padding_w)
         ctx.output_padding = (output_padding_h, output_padding_w)
         ctx.dilation = (dilation_h, dilation_w)
         ctx.groups = groups
-        ctx.weight_info = (out_c, weight_c, weight_height, weight_width)
-        ctx.input_info = (in_n, in_c, input_height, input_width)
 
         return output
 

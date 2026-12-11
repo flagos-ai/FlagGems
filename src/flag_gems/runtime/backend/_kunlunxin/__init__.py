@@ -18,13 +18,6 @@ vendor_info = VendorDescriptor(
     vendor_name="kunlunxin",
     device_name="cuda",
     device_query_cmd="xpu-smi",
-    # XPU exposes itself as a CUDA device; without the explicit dispatch key the
-    # descriptor keeps the dataclass default (None) and GeneralOpRegistrar's
-    # ``lib.impl(op, fn, None)`` raises, silently skipping EVERY aten-dispatch
-    # registration (add/softmax/sparse ops all fell through to native torch --
-    # cusparseCreate errors on the sparse baselines).  Explicitly pin the key
-    # so use_gems() actually installs the kernels for aten calls.
-    dispatch_key="CUDA",
     triton_extra_name="xpu",
     fp64_enabled=False,
     fp8_enabled=False,
