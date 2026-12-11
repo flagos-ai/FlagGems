@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -102,8 +103,7 @@ def _mean_large_ragged_pointer(inp, out, acc_dtype, scale):
 def mean(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN MEAN")
     M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
+    dtype = _mean_dtype(inp, dtype)
     if M == 0:
         # torch returns NaN for the mean of an empty tensor (verified against
         # CPU torch); `get_block_size_1d(0)` is not a defined launch config on
@@ -230,8 +230,7 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN MEAN_DIM")
 
-    if dtype is None:
-        dtype = x.dtype
+    dtype = _mean_dtype(x, dtype)
     if dim is None or dim == () or dim == []:
         # `dim == ()` / `dim == []` behave like `dim is None` in torch: a full
         # reduction. keepdim then returns the (1,)*ndim shape, and without it
