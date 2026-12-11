@@ -18,26 +18,25 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.logcumsumexp import (
+    LogcumsumexpFunction as SharedLogcumsumexpFunction,
+)
+from flag_gems.ops.logcumsumexp import _logaddexp_scan
+
 logger = logging.getLogger(__name__)
 
 
-def _laddexp(a, b):
-    m = tl.maximum(a, b)
-    return (
-        m
-        + tl.log2(1.0 + tl.exp2(-tl.abs(a - b) * 1.4426950408889634))
-        * 0.6931471805599453
-    )
-
-
 @triton.jit
-def _local_scan_nomax(x):
-    # max-free stable intra-tile logcumsumexp along axis 0 of a (BLOCK_N, 1) tile.
-    # loc = log2(cumsum(exp2(x*LOG2E))) * LN2.
-    # Overflow-safe for |x| < ~80 in fp32 (randn-range data has |x| <= ~6).
-    # Masked rows loaded as -inf yield exp2(-inf)=0, so no guard is needed.
-    c = tl.cumsum(tl.exp2(x * 1.4426950408889634), axis=0)
-    return tl.log2(c) * 0.6931471805599453
+def _local_scan(x):
+    # Normal tiles keep the linear-space scan. Masked -inf lanes contribute
+    # zero. Use the stable scan for wide finite ranges, +inf and NaNs.
+    wide = ((x < -32.0) & (x != -float("inf"))) | ~(x <= 32.0)
+    if tl.max(wide.to(tl.int32), axis=None) != 0:
+        result = tl.associative_scan(x, axis=0, combine_fn=_logaddexp_scan)
+    else:
+        c = tl.cumsum(tl.exp2(x * 1.4426950408889634), axis=0)
+        result = tl.log2(c) * 0.6931471805599453
+    return result
 
 
 @triton.jit
@@ -53,12 +52,6 @@ def _lcse_loop_kernel(
     COMPUTE_F64: tl.constexpr,
     LOAD_CAST: tl.constexpr,
 ):
-    # Linear-space scan: z = exp2(x*LOG2E), c = cumsum(z); output = ln(c + S)
-    # where S is the linear running sum of all previous chunks (S = exp of the
-    # log-space carry). S is overflow-safe for randn-range data (|x|<=6,
-    # S <= e^(6+ln N) < 2.7e7 for N=65536; fp32 max is 3.4e38).
-    # This replaces the per-element laddexp(loc, carry) combine (2 SFU/element)
-    # with one add and one log2 (1 SFU/element).
     pid = tl.program_id(0)
     o = pid // inner
     i0 = pid % inner
@@ -66,10 +59,8 @@ def _lcse_loop_kernel(
     n_off = tl.arange(0, BLOCK_N)[:, None]
     j_off = tl.zeros((1, 1), dtype=tl.int32)
     if CARRY:
-        if COMPUTE_F64:
-            S = tl.full((1,), 0.0, tl.float64)
-        else:
-            S = tl.full((1,), 0.0, tl.float32)
+        cdtype: tl.constexpr = tl.float64 if COMPUTE_F64 else tl.float32
+        carry = tl.full((1,), -float("inf"), cdtype)
     for s in range(0, N, BLOCK_N):
         k = s + n_off
         addr = base + k * inner + j_off
@@ -82,13 +73,10 @@ def _lcse_loop_kernel(
             x = x.to(tl.float32)
         if COMPUTE_F64:
             x = x.to(tl.float64)
-        z = tl.exp2(x * 1.4426950408889634)
-        c = tl.cumsum(z, axis=0)
+        oo = _local_scan(x)
         if CARRY:
-            oo = tl.log2(c + S[None, :]) * 0.6931471805599453
-            S += tl.sum(z, axis=0)
-        else:
-            oo = tl.log2(c) * 0.6931471805599453
+            oo = _logaddexp_scan(carry[None, :], oo)
+            carry = tl.sum(tl.where(n_off == BLOCK_N - 1, oo, 0), axis=0)
         if FULL:
             tl.store(out_ptr + addr, oo)
         else:
@@ -127,8 +115,8 @@ def _lcse_sums_kernel(
         x = x.to(tl.float32)
     if COMPUTE_F64:
         x = x.to(tl.float64)
-    loc = _local_scan_nomax(x)
-    ls = tl.max(loc, axis=0)
+    loc = _local_scan(x)
+    ls = tl.sum(tl.where(n_off == BLOCK_N - 1, loc, 0), axis=0)
     tl.store(sums_ptr + b * M + s + tl.zeros((1,), dtype=tl.int32), ls)
 
 
@@ -147,7 +135,7 @@ def _lcse_prefix_kernel(
     for b in range(NB):
         v = tl.load(sums_ptr + b * M + s)
         tl.store(sums_ptr + b * M + s, carry)
-        carry = _laddexp(carry, v)
+        carry = _logaddexp_scan(carry, v)
 
 
 @triton.jit
@@ -186,29 +174,18 @@ def _lcse_apply_kernel(
         x = x.to(tl.float32)
     if COMPUTE_F64:
         x = x.to(tl.float64)
-    loc = _local_scan_nomax(x)
-    out = _laddexp(loc, carry[None, :])
+    loc = _local_scan(x)
+    out = _logaddexp_scan(loc, carry[None, :])
     if FULL:
         tl.store(out_ptr + addr, out)
     else:
         tl.store(out_ptr + addr, out, mask=mask)
 
 
-def logcumsumexp(inp, dim=1, *, dtype=None):
-    if dtype is not None and not isinstance(dtype, torch.dtype):
-        dtype = getattr(torch, dtype) if isinstance(dtype, str) else torch.dtype(dtype)
-    if not inp.is_contiguous():
-        inp = inp.contiguous()
-    nd = inp.dim()
-    if nd == 0:
-        raise IndexError(
-            f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
-        )
-    d = dim if dim >= 0 else dim + nd
-    if d < 0 or d >= nd:
-        raise IndexError(
-            f"Dimension out of range (expected to be in range of [-{nd}, {nd - 1}], but got {dim})"
-        )
+def logcumsumexp_wrapper(inp, dim, dtype):
+    if inp.ndim == 0:
+        return inp.clone() if inp.dtype == dtype else inp.to(dtype=dtype)
+    d = dim
     shape = inp.shape
     N = shape[d]
     inner = 1
@@ -219,12 +196,11 @@ def logcumsumexp(inp, dim=1, *, dtype=None):
         outer *= s
     M = outer * inner
 
-    out_dtype = dtype if dtype is not None else inp.dtype
-    out = torch.empty_like(inp, dtype=out_dtype)
+    out = torch.empty_like(inp, dtype=dtype)
     if M == 0 or N == 0:
         return out
 
-    comp_f64 = inp.dtype == torch.float64
+    comp_f64 = inp.dtype == torch.float64 or dtype == torch.float64
     load_cast = inp.dtype in (torch.float16, torch.bfloat16)
 
     BLOCK_N = min(triton.next_power_of_2(N), 4096)
@@ -255,3 +231,33 @@ def logcumsumexp(inp, dim=1, *, dtype=None):
         _lcse_prefix_kernel[(M,)](sums, NB, M, COMPUTE_F64=comp_f64, num_warps=4)
         _lcse_apply_kernel[(NB * M,)](inp, out, sums, M=M, **common)
     return out
+
+
+class LogcumsumexpFunction(SharedLogcumsumexpFunction):
+    @staticmethod
+    def forward(ctx, inp, dim, dtype):
+        out = logcumsumexp_wrapper(inp, dim, dtype)
+        ctx.save_for_backward(inp, out)
+        ctx.dim = dim
+        return out
+
+
+def logcumsumexp(inp, dim=1, *, dtype=None):
+    if isinstance(dtype, str):
+        dtype = getattr(torch, dtype)
+    dtype = inp.dtype if dtype is None else dtype
+    if not dtype.is_floating_point or inp.is_complex():
+        raise RuntimeError("logcumsumexp requires a real floating point dtype")
+    if not isinstance(dim, int):
+        raise TypeError("scan dim must be an integer")
+    rank = max(inp.ndim, 1)
+    if not -rank <= dim < rank:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [-{rank}, {rank - 1}], but got {dim})"
+        )
+    dim %= rank
+    if not inp.is_contiguous():
+        inp = inp.contiguous()
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return LogcumsumexpFunction.apply(inp, dim, dtype)
+    return logcumsumexp_wrapper(inp, dim, dtype)

@@ -2008,7 +2008,12 @@ _FULL_CONFIG = (
     ("logaddexp.out", logaddexp_out),
     ("logaddexp2", logaddexp2),
     ("logaddexp2.out", logaddexp2_out),
-    ("logcumsumexp", logcumsumexp),
+    (
+        "logcumsumexp",
+        logcumsumexp,
+        None,
+        ("AutogradCUDA",) if vendor_name == "metax" else (),
+    ),
     ("logcumsumexp.out", logcumsumexp_out),
     ("logdet", logdet),
     ("logical_and", logical_and),
