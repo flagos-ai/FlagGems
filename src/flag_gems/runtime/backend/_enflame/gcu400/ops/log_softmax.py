@@ -397,15 +397,16 @@ def select_fused_launch(N):
 
 def select_twopass_launch(N, dtype):
     """Picks the two-pass kernel row/column tile and warp count from reduction width and dtype."""
+    block_n = triton.next_power_of_2(N)
     if dtype == torch.float32:
-        return 8, min(triton.next_power_of_2(N), 8192), 4
-    # A 16-row column tile of fp16/bf16 reaches 131072 elements at N > 8192 and the
-    # compiler spills straight into 320KB of local memory (localTotalSize=327680),
-    # measuring 0.684x at N=65536. Capping the column tile at 4096 and raising
-    # num_warps to 8 gives 0.751x; N <= 8192 keeps the original setting so the
-    # already validated small widths are unaffected.
-    cap = 4096 if N > 8192 else 8192
-    return 16, min(triton.next_power_of_2(N), cap), 8
+        return 8, min(block_n, 4096), 8
+    # 16-bit rows up to 4096 wide: a tall row tile keeps the program count near the
+    # 48-SIP topology with no register spill.
+    if N <= 4096:
+        return 128, min(block_n, 512), 8
+    # A 16-row tile wider than 8192 elements spills to local memory; an 8-row tile
+    # with an 8192-wide column and num_warps=2 stays resident.
+    return 8, min(block_n, 8192), 2
 
 
 def select_forward_fused_launch(N, dtype):
@@ -480,11 +481,10 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
             )
         return _copy_back_if_needed(out, kernel_out)
 
-    # Single-pass fused path for rows that fit one tile (N <= 4096).
-    # Saves one full grad_output read: 4 global accesses -> 3.
-    # Tile size is chosen per N: small rows want more rows per program and
-    # fewer warps, wide rows want fewer rows to keep the tile in registers.
-    if K == 1 and N <= 4096:
+    # Single-pass fused path for rows that fit one tile: saves one full grad_output
+    # read (4 global accesses -> 3). For 16-bit rows wider than 1024 the register tile
+    # spills, so those go to the two-pass kernel instead; fp32 keeps the fused tile.
+    if K == 1 and N <= 4096 and (N <= 1024 or output.dtype == torch.float32):
         block_m, num_warps, block_n = select_fused_launch(N)
         grid = (triton.cdiv(M, block_m), K)
         with torch_device_fn.device(out.device):
