@@ -15,7 +15,6 @@
 
 import importlib
 import logging
-import math
 import os
 import weakref
 from typing import Any, Callable, Mapping, Tuple
@@ -24,6 +23,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops._unsafe_masked_index_put_accumulate import reduce_values
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -31,54 +31,6 @@ from flag_gems.utils.indexing import indexed
 from flag_gems.utils.indexing import pack_tensors as _pack
 from flag_gems.utils.indexing import unpack_tensors as _unpack
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
-from flag_gems.utils.kernel_utils import strided_offset as offset
-
-
-@triton.jit
-def _broadcast_sum(
-    V,
-    O,
-    TARGET: tl.constexpr,
-    VSTRIDES: tl.constexpr,
-    RSHAPE: tl.constexpr,
-    RSTRIDES: tl.constexpr,
-    RN: tl.constexpr,
-    B: tl.constexpr,
-):
-    out_index = tl.program_id(0)
-    base = offset(out_index, TARGET, VSTRIDES)
-    XTYPE: tl.constexpr = tl.float64 if V.dtype.element_ty == tl.float64 else tl.float32
-    total = tl.full((), 0, XTYPE)
-    r = tl.arange(0, B)
-    for tile in range((RN + B - 1) // B):
-        j = tile * B + r
-        value = tl.load(V + base + offset(j, RSHAPE, RSTRIDES), j < RN, other=0).to(
-            XTYPE
-        )
-        total += tl.sum(value, 0)
-    tl.store(O + out_index, total)
-
-
-def reduce_values(value, shape):
-    shape = tuple(shape)
-    if tuple(value.shape) == shape:
-        return value
-    padded = (1,) * (value.ndim - len(shape)) + shape
-    if len(padded) != value.ndim or any(
-        (t != v and t != 1 for (t, v) in zip(padded, value.shape))
-    ):
-        raise RuntimeError("gradient cannot reduce to values shape")
-    axes = [
-        d for (d, (t, v)) in enumerate(zip(padded, value.shape)) if t == 1 and v != 1
-    ]
-    rshape = tuple((value.shape[d] for d in axes))
-    rstrides = tuple((value.stride(d) for d in axes))
-    out = torch.empty(shape, dtype=value.dtype, device=value.device)
-    if out.numel():
-        _broadcast_sum[out.numel(),](
-            value, out, padded, value.stride(), rshape, rstrides, math.prod(rshape), 256
-        )
-    return out
 
 
 def unsafe_index_put_backward(grad_output, self, indices, values, accumulate=False):
@@ -197,19 +149,10 @@ def prepare_index(inputs, p, tensors):
 
 
 def _invoke(inputs, p):
-    x = inputs[0]
-    if not any((index is not None for index in p["indices"])):
-        raise ValueError("At least one non-None index tensor is required")
-    if any(
-        (
-            index is not None and index.dtype in (torch.bool, torch.int8)
-            for index in p["indices"]
-        )
-    ):
-        return _unsafe_index_put_forward_impl(
-            x, p["indices"], inputs[1], p["accumulate"]
-        )
-    return indexed(inputs[1], x, p["indices"], 1 if p["accumulate"] else 3, initial=x)
+    # Keep the established forward implementation; this PR adds its VJP.
+    return _unsafe_index_put_forward_impl(
+        inputs[0], p["indices"], inputs[1], p["accumulate"]
+    )
 
 
 class IndexBackwardFunction(torch.autograd.Function):
