@@ -3,15 +3,20 @@
 
 """Hopper contiguous, scalar and dense broadcast multiplication for FP32 and BF16."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.ops.mul import (
+    MulFunction,
     _contiguous_configs,
     _dtype_name,
     _mul,
     _mul_contiguous_tile,
+    _widen_fp8,
+    mul_backward,
     mul_broadcast_get_configs,
     mul_get_configs,
     mul_kernel,
@@ -19,6 +24,8 @@ from flag_gems.ops.mul import (
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils.device_info import get_sm_count
+
+logger = logging.getLogger(__name__)
 
 
 # next_power_of_2 that is valid on both plain ints (host) and ``tl.constexpr``
@@ -125,6 +132,8 @@ def mul_contiguous_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, x_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
         tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -133,7 +142,10 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
+    def grid(meta):
+        return (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
     with torch_device_fn.device(output.device):
         if (
             n_elements < 2**31
@@ -173,7 +185,10 @@ def _launch_scalar(tensor, scalar, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
+    def grid(meta):
+        return (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+
     with torch_device_fn.device(output.device):
         kernel = mul_scalar_kernel
         launch = {}
@@ -373,13 +388,15 @@ def mul_scalar_kernel(
         x = tl.load(x_ptr + offsets)
         if dtype == "float32" or dtype == "bfloat16":
             x = x.to(tl.float32)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
-        x = tl.load(x_ptr + offsets, mask, other=0)
+        x = tl.load(x_ptr + offsets, mask, other=0.0)
         if dtype == "float32" or dtype == "bfloat16":
             x = x.to(tl.float32)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value, mask)
 
@@ -439,8 +456,8 @@ def mul_broadcast_2d_kernel(
         if b_s0 == 0 and n_cols & (n_cols - 1) and SMALL_OUTER:
             offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offsets < n_elements
-            a = tl.load(a_ptr + offsets // n_cols, mask, other=0).to(tl.float32)
-            b = tl.load(b_ptr + offsets % n_cols, mask, other=0).to(tl.float32)
+            a = tl.load(a_ptr + offsets // n_cols, mask, other=0.0).to(tl.float32)
+            b = tl.load(b_ptr + offsets % n_cols, mask, other=0.0).to(tl.float32)
             tl.store(out_ptr + offsets, a * b, mask)
         else:
             block_n: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(n_cols))
@@ -450,11 +467,11 @@ def mul_broadcast_2d_kernel(
             rows = (pid // col_tiles) * block_m + tl.arange(0, block_m)
             cols = (pid % col_tiles) * block_n + tl.arange(0, block_n)
             mask = (rows[:, None] < n_elements // n_cols) & (cols[None, :] < n_cols)
-            a = tl.load(a_ptr + rows, rows < n_elements // n_cols, other=0).to(
+            a = tl.load(a_ptr + rows, rows < n_elements // n_cols, other=0.0).to(
                 tl.float32
             )
             if b_s0 == 0:
-                b = tl.load(b_ptr + cols, cols < n_cols, other=0).to(tl.float32)
+                b = tl.load(b_ptr + cols, cols < n_cols, other=0.0).to(tl.float32)
                 value = a[:, None] * b[None, :]
             else:
                 b = tl.load(
@@ -469,6 +486,8 @@ def mul_broadcast_2d_kernel(
         col = offsets % n_cols
         a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask, other=0)
         b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask, other=0)
+        a = _widen_fp8(a, a_ptr.dtype.element_ty)
+        b = _widen_fp8(b, a_ptr.dtype.element_ty)
         value = a & b if IS_BOOL else a * b
         tl.store(out_ptr + row * out_s0 + col * out_s1, value, mask)
 
@@ -481,5 +500,33 @@ _REAL_LAUNCHERS = (
 )
 
 
+class _HopperMulFunction(MulFunction):
+    """Hopper-specific MulFunction that uses the Hopper launchers in forward."""
+
+    @staticmethod
+    def forward(ctx, input, other):
+        ctx.save_for_backward(input, other)
+        return _mul(input, other, launchers=_REAL_LAUNCHERS)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, other = ctx.saved_tensors
+        return mul_backward(
+            grad_output,
+            input,
+            other,
+            ctx.needs_input_grad,
+        )
+
+
 def mul(A, B, *, out=None):
+    logger.debug("GEMS_NVIDIA_HOPPER MUL")
+    if (
+        out is None
+        and torch.is_grad_enabled()
+        and isinstance(A, torch.Tensor)
+        and isinstance(B, torch.Tensor)
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return _HopperMulFunction.apply(A, B)
     return _mul(A, B, out=out, launchers=_REAL_LAUNCHERS)

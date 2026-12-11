@@ -45,6 +45,15 @@ def _xlog1py_kernel(
 
 
 def special_xlog1py(A, B):
+    # ATen (and the generic pointwise implementation, which registers
+    # ``INT_TO_FLOAT`` for both operands) promotes integral inputs to the
+    # default float dtype: special_xlog1py(int8, int8) returns float32.
+    # Computing in the integer dtype and storing through ``empty_like`` would
+    # both truncate the result and break the output dtype contract, so
+    # upcast integral operands (and the result) to float32 here.
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        A = A.to(torch.float32)
+        B = B.to(torch.float32)
     with torch_device_fn.device(A.device):
         out = torch.empty_like(A)
         n_elements = A.numel()

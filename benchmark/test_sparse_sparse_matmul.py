@@ -62,6 +62,24 @@ class SparseSparseMatmulBenchmark(base.BlasBenchmark):
             yield from self.input_fn(m, n, k, dtype, self.device, seed=i)
 
 
+# The native baseline leg cannot be timed for the Half/BFloat16 entries:
+# ``aten::_sparse_sparse_matmul`` only dispatches floating point types and
+# raises ``NotImplementedError: "sparse_matmul" not implemented for
+# 'Half'/'BFloat16'``. The harness times one dtype list per case, so the native
+# leg aborts before the float32 row is reached. Gate the native baseline off on
+# the enflame backend only; other vendors keep their baseline untouched.
+# The kunlunxin (XPU) backend has no aten kernel for this operator for any
+# dtype: the CUDA implementation needs cuSPARSE, and ``cusparseCreate`` fails
+# with an initialization error that hangs the workload, so only the FlagGems
+# candidate can be benchmarked there.
+@pytest.mark.skip_native(
+    vendors=["enflame", "kunlunxin"],
+    reason="aten::_sparse_sparse_matmul has no Half/BFloat16 kernel "
+    '(NotImplementedError: "sparse_matmul" not implemented for '
+    "'Half'/'BFloat16'), and the kunlunxin XPU backend has no aten kernel at "
+    "all (cuSPARSE unavailable: cusparseCreate fails and the call hangs), so "
+    "the native baseline cannot be timed",
+)
 @pytest.mark.sparse_sparse_matmul
 def test_sparse_sparse_matmul(monkeypatch):
     bench = SparseSparseMatmulBenchmark(

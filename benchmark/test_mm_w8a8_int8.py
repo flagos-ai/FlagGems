@@ -20,6 +20,7 @@ import torch
 import flag_gems
 
 from . import consts
+from .base import Benchmark
 from .conftest import Config
 from .consts import FLOAT_DTYPES, BenchmarkMetrics
 from .test_blas_perf_parallel import (
@@ -241,6 +242,9 @@ class ParallelMmW8A8Int8THeadBenchmark(ParallelMmW8A8Fp8Benchmark):
                 return flag_gems.mm_w8a8_int8_out(a_q, b_q, scale_a, scale_b, out=out)
 
             args, kwargs = (), {}
+        # The FP8 parent always captures a graph; honor the INT8 timer selection.
+        if Config.mode != consts.BenchMode.CUDAGRAPH:
+            return Benchmark.get_latency(self, op, *args, **kwargs)
         return super().get_latency(op, *args, **kwargs)
 
     def get_tflops(self, op, *args, **kwargs):
