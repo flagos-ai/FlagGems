@@ -323,8 +323,11 @@ def test_operator_contract_rms_norm_forward(width):
         * torch.rsqrt(torch.mean(x.cpu() ** 2, dim=-1, keepdim=True) + 1e-5)
         * w.cpu()
     )
-    torch.testing.assert_close(
-        flag_gems.rms_norm(x, (width,), w, 1e-5).cpu(), ref, atol=2e-5, rtol=2e-5
+    utils.gems_assert_close(
+        flag_gems.rms_norm(x, (width,), w, 1e-5).cpu(),
+        ref,
+        ref.dtype,
+        torch_tolerances=(2e-5, 2e-5),
     )
 
 
@@ -342,7 +345,12 @@ def test_operator_contract_rms_norm_crosses_int32_element_offset():
     # Independent scalar reference; do not allocate a second full-size FP32 tensor.
     expected = torch.full((3, width), (1 + 1e-5) ** -0.5, dtype=x.dtype)
     sample = actual[[0, rows // 2, rows - 1]].cpu()
-    torch.testing.assert_close(sample, expected)
+    utils.gems_assert_close(
+        sample,
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
 
 
 @pytest.mark.rms_norm
@@ -373,7 +381,12 @@ def test_review_rms_norm_default_eps_public(dtype, width, with_weight, monkeypat
         assert "rms_norm" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
     assert calls == [True]
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
 
 
 @pytest.mark.rms_norm
@@ -403,4 +416,9 @@ def test_review_rms_norm_empty_public_default(shape, with_weight):
     weight = None if cpu_weight is None else cpu_weight.to(flag_gems.device)
     with _registered_dispatch("rms_norm"):
         actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )

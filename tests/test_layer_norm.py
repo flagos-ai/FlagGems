@@ -943,7 +943,12 @@ def test_operator_contract_layer_norm_fp64(width):
     )
     for got, ref in zip(actual, expected):
         assert got.dtype == torch.float64
-        torch.testing.assert_close(got.cpu(), ref, atol=1e-5, rtol=1e-5)
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            ref.dtype,
+            torch_tolerances=(1e-5, 1e-5),
+        )
 
 
 @pytest.mark.native_layer_norm
@@ -955,7 +960,13 @@ def test_operator_contract_layer_norm_empty_statistics(shape, norm):
     expected = torch.native_layer_norm(x, norm, None, None, 1e-5)
     actual = flag_gems.native_layer_norm(x.to(flag_gems.device), norm, None, None, 1e-5)
     for got, ref in zip(actual, expected):
-        torch.testing.assert_close(got.cpu(), ref, equal_nan=True)
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            ref.dtype,
+            equal_nan=True,
+            torch_tolerances=(None, None),
+        )
 
 
 @pytest.mark.layer_norm_backward
@@ -975,4 +986,9 @@ def test_operator_contract_layer_norm_fp64_backward():
         g, x, (17,), mean, rstd, w, b, (True, True, True)
     )
     for got, ref in zip(actual, expected):
-        torch.testing.assert_close(got.cpu(), ref, atol=1e-8, rtol=1e-8)
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            ref.dtype,
+            torch_tolerances=(1e-8, 1e-8),
+        )
