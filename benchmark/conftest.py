@@ -12,18 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import json
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
 import torch
+import triton
 import yaml
 
 import flag_gems
 from flag_gems.cli_override import add_override_arguments, apply_overrides_from_args
 from flag_gems.runtime import torch_device_fn
+from flag_gems.testing.reference import validate_ref_as_candidate_options
 
 from . import consts
 from .profile_hook import ProfileHooks
@@ -31,6 +35,7 @@ from .reference import reference_report, validate_reference_options
 
 device = flag_gems.device
 vendor_name = flag_gems.vendor_name
+
 recordLogger = logging.getLogger("flag_gems_benchmark")
 recordLogger.propagate = False
 Config = None
@@ -46,7 +51,7 @@ BUILTIN_MARKS = (
     "tryfirst",
     "trylast",
 )
-BENCHMARK_CONTROL_MARKS = ("skip_native",)
+BENCHMARK_CONTROL_MARKS = ("op_timeout", "skip_native")
 NON_OPERATOR_MARKS = BUILTIN_MARKS + BENCHMARK_CONTROL_MARKS
 REGISTERED_MARKS = []
 TEST_RESULTS = {}
@@ -54,13 +59,22 @@ CASE_LISTS = []
 REPORT_FILE = "benchmark_result.json"
 
 
-def update_result(op, data):
+def update_result(op, data, *, aggregate_by_dtype=False):
     if not Config.record_json:
         return
 
-    TEST_RESULTS.setdefault(op, {})
-    TEST_RESULTS[op].setdefault("details", [])
-    TEST_RESULTS[op]["details"].append(data)
+    details = TEST_RESULTS.setdefault(op, {}).setdefault("details", [])
+    if aggregate_by_dtype:
+        for row in data["result"]:
+            row["test_case"] = Config.current_nodeid
+        # Optest reads one result block per dtype. Keep latency-only rows with
+        # their native skip reason so they never enter native speedup averages.
+        fields = ("dtype", "mode", "level", "native_baseline_skip_reason")
+        for group in details:
+            if all(group.get(key) == data.get(key) for key in fields):
+                group["result"].extend(data["result"])
+                return
+    details.append(data)
 
 
 def update_case_list(data):
@@ -116,13 +130,99 @@ class BenchConfig:
         self.preflight_only = False
         self.preflight_records = []
         self.reference_only = False
+        self.ref_as_candidate = False
         self.reference_records = []
         self.profile_warmup = 10
         self.profile_iterations = 1
         self.profile_hook = None
         self.override_registry = None
+        # Override names declared via --override that no timed case invoked.
+        # Non-empty means the candidate was never measured, so the report must
+        # not be written (see pytest_terminal_summary).
+        self.override_unused = []
         self.skip_native = False
         self.native_baseline_skip_reason = None
+        self.base_data = None
+        self.base_data_path = None
+        # Model profiling YAML loaded from --model-profile; None means disabled.
+        # When set, each op's profiling.prefill/decode metadata is attached to
+        # BenchmarkMetrics.time_share so it appears as an extra column.
+        self.model_profile = None
+
+
+@lru_cache(maxsize=None)
+def read_baseline(path):
+    with open(path, encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a baseline JSON object in {path}")
+    return data
+
+
+@lru_cache(maxsize=None)
+def _load_base_data(path):
+    """Load the NVIDIA baseline JSON for the optional 'vs Base' column.
+
+    Returns the parsed dict, or None when no path is given or the file cannot
+    be read/parsed. Never raises: a missing or malformed baseline must not
+    break the benchmark run (silent degradation to N/A).
+    """
+    if not path:
+        print("[base-data] --base-data not specified; 'vs Base' column disabled.")
+        return None
+    try:
+        data = read_baseline(path)
+        n_ops = sum(1 for k in data if not k.startswith("_"))
+        has_sf = "_scaling_factors" in data
+        print(
+            f"[base-data] Loaded baseline {path}: "
+            f"{n_ops} operators, _scaling_factors={'yes' if has_sf else 'no'}."
+        )
+        return data
+    except (OSError, ValueError) as e:
+        print(f"[base-data] Failed to load {path}: {e}; 'vs Base' column disabled.")
+        return None
+
+
+def _configure_baseline(config, item_path):
+    Config.base_data_path = config.getoption("--base-data")
+    Config.base_data = _load_base_data(Config.base_data_path)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    _configure_baseline(item.config, item.path)
+
+
+def _load_model_profile(path):
+    """Load a model-profiling shapes YAML for the optional 'Time Share' column.
+
+    Returns a dict  {op_name: {"prefill": {...}, "decode": {...}}}  extracted
+    from each op's ``profiling:`` sub-block, or None on error.  Never raises.
+    """
+    if not path:
+        return None
+    try:
+        with open(path, "r") as f:
+            data = yaml.safe_load(f)
+        if not isinstance(data, dict):
+            print(
+                f"[model-profile] {path} is not a valid mapping; 'Time Share' column disabled."
+            )
+            return None
+        result = {}
+        for op_name, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            profiling = entry.get("profiling")
+            if isinstance(profiling, dict):
+                result[op_name] = profiling
+        return result or None
+    except Exception as e:
+        print(
+            f"[model-profile] Failed to load {path}: {e}; 'Time Share' column disabled."
+        )
+        return None
 
 
 def _get_native_baseline_skip_reason(marker, current_vendor):
@@ -185,6 +285,16 @@ def _deactivate_inactive_native_marker(item, current_vendor):
 
 
 def pytest_addoption(parser):
+    parser.addoption(
+        "--base-data",
+        action="store",
+        default=None,
+        required=False,
+        help=(
+            "Path to an NVIDIA baseline JSON (e.g. op_perf_baseline.json). "
+            "Used for the optional 'vs Base' column."
+        ),
+    )
     parser.addoption(
         "--reference-only",
         action="store_true",
@@ -277,7 +387,7 @@ def pytest_addoption(parser):
             for ele in consts.FLOAT_DTYPES
             + consts.INT_DTYPES
             + consts.BOOL_DTYPES
-            + [torch.cfloat]
+            + [torch.int8, torch.cfloat, torch.float8_e4m3fn]
         ],
         help=(
             "Specify the data types for benchmarks. "
@@ -336,6 +446,22 @@ def pytest_addoption(parser):
         ),
     )
 
+    parser.addoption(
+        "--model-profile",
+        action="store",
+        default=None,
+        required=False,
+        help=(
+            "Path to a model-profiling shapes YAML "
+            "(e.g. benchmark/models_shapes/285B.yaml). "
+            "When provided: (1) --shape_file is overridden with this path, "
+            "so only shapes defined in the YAML are benchmarked; "
+            "(2) each op's profiling.prefill/decode metadata (pct, calls) "
+            "is loaded and shown as a 'Time Share' column. "
+            "Ops not present in the YAML are silently skipped."
+        ),
+    )
+
     try:
         parser.addoption(
             "--collect-marks",
@@ -344,6 +470,17 @@ def pytest_addoption(parser):
         )
     except ValueError:
         pass
+
+    parser.addoption(
+        "--kernel-check",
+        action="store_true",
+        default=False,
+        help=(
+            "Profile the torch baseline for each operator case and verify "
+            "that at least one device kernel is launched. Operators that do "
+            "not invoke any device kernel are reported at session end."
+        ),
+    )
 
     # Add dynamic operator override options
     add_override_arguments(parser)
@@ -364,6 +501,7 @@ def pytest_configure(config):
     )
 
     Config = BenchConfig()
+    Config.ref_as_candidate = validate_ref_as_candidate_options(config)
     Config.reference_only = validate_reference_options(config)
     CASE_LISTS.clear()
     TEST_RESULTS.clear()
@@ -413,6 +551,20 @@ def pytest_configure(config):
 
     Config.profile_hook = config.hook.pytest_flaggems_profile_scope
 
+    Config.kernel_check = config.getoption("--kernel-check")
+    Config.kernel_check_records = []
+    if Config.kernel_check and (
+        Config.preflight_only
+        or Config.profile_only
+        or Config.reference_only
+        or Config.list_cases
+        or Config.query
+    ):
+        raise pytest.UsageError(
+            "--kernel-check cannot be combined with --preflight-only, "
+            "--profile-only, --reference-only, --list-cases or --query."
+        )
+
     level_value = config.getoption("--level")
     if level_value is None:
         level_value = "core" if Config.reference_only else "comprehensive"
@@ -433,6 +585,19 @@ def pytest_configure(config):
 
     shape_file_str = config.getoption("--shape_file")
     Config.shape_file = shape_file_str
+
+    # --model-profile: load profiling YAML and force --shape_file to it so
+    # only the ops/shapes defined there are benchmarked.
+    model_profile_path = config.getoption("--model-profile")
+    if model_profile_path:
+        loaded = _load_model_profile(model_profile_path)
+        if loaded is not None:
+            Config.model_profile = loaded
+            Config.shape_file = model_profile_path
+            print(
+                f"[model-profile] Loaded {model_profile_path}: "
+                f"{len(loaded)} operators; --shape_file overridden with this file."
+            )
 
     Config.record_log = config.getoption("--record") == "log"
     Config.record_json = config.getoption("--record") == "json"
@@ -485,6 +650,22 @@ def pytest_unconfigure(config):
 def setup_once(request):
     if request.config.getoption("--query"):
         print("\nThis is query mode; all benchmark functions will be skipped.")
+    elif (
+        vendor_name == "mthreads"
+        and Config.mode == consts.BenchMode.CUDAGRAPH
+        and not (
+            Config.list_cases
+            or Config.preflight_only
+            or Config.reference_only
+            or Config.profile_only
+        )
+    ):
+        # Graph benchmarks need CUDA-to-MUSA aliases, but collection does not.
+        next_power_of_2 = triton.next_power_of_2
+        try:
+            importlib.import_module("torchada")
+        finally:
+            triton.next_power_of_2 = next_power_of_2
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -556,6 +737,21 @@ def extract_and_log_op_attributes(request):
         emit_record_logger(json.dumps(op_attributes, indent=2))
 
 
+# When several tests share one operator mark, a failure stays visible and a
+# skipped test never hides a passed one.
+_RESULT_PRIORITY = {"skipped": 0, "passed": 1, "failed": 2}
+
+
+def _record_outcome(op, outcome, test_case, reason):
+    entry = TEST_RESULTS[op]
+    previous = entry.get("result")
+    if _RESULT_PRIORITY.get(previous, -1) > _RESULT_PRIORITY.get(outcome, -1):
+        return
+    entry["result"] = outcome
+    entry["test_case"] = test_case
+    entry["reason"] = reason
+
+
 def get_reason(report):
     """Get reason for skipped or failed test."""
 
@@ -598,29 +794,29 @@ def pytest_runtest_logreport(report):
     if not Config.record_json:
         return
 
+    if report.when != "call" and report.outcome == "passed":
+        return
+
     op = report.opid
-    TEST_RESULTS.setdefault(op, {})
-
-    if report.when == "setup":
-        if report.outcome == "skipped":
-            reason = get_reason(report)
-            TEST_RESULTS[op]["result"] = "skipped"
-            TEST_RESULTS[op]["reason"] = reason
-            TEST_RESULTS[op]["test_case"] = report.nodeid
-
-    elif report.when == "call":
-        TEST_RESULTS[op]["result"] = report.outcome
-        TEST_RESULTS[op]["test_case"] = report.nodeid
-
-        if report.outcome in ["skipped", "failed"]:
-            reason = get_reason(report)
-            TEST_RESULTS[op]["reason"] = reason
-        else:
-            TEST_RESULTS[op]["reason"] = None
+    result = TEST_RESULTS.setdefault(op, {})
+    reason = None if report.outcome == "passed" else get_reason(report)
+    if report.outcome == "skipped":
+        result.setdefault("skipped_cases", []).append(
+            {"test_case": report.nodeid, "phase": report.when, "reason": reason}
+        )
+    _record_outcome(op, report.outcome, report.nodeid, reason)
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus, config):
     """Combine and dump the result into JSON."""
+    if Config.override_unused:
+        terminalreporter.write_line(
+            "ERROR: --override named {} but no timed benchmark in this session "
+            "invoked it. Those numbers would describe the built-in "
+            "implementation rather than the requested candidate, so no report "
+            "was written.".format(", ".join(repr(n) for n in Config.override_unused))
+        )
+        return
     if Config.reference_only:
         with open(REPORT_FILE, "w") as output:
             json.dump(
@@ -666,7 +862,33 @@ def pytest_terminal_summary(terminalreporter, exitstatus, config):
         json.dump(data, f, indent=2, default=str)
 
 
+def _unused_override_names():
+    """Override names from --override that no timed case actually invoked.
+
+    An override whose name does not match the operator being benchmarked is
+    registered but never called, so the numbers describe the built-in
+    implementation while still looking like a successful candidate run. Modes
+    that never time a candidate are excluded: for them an unused override is
+    expected rather than a mistake.
+    """
+    if Config is None or Config.override_registry is None:
+        return []
+    if (
+        Config.query
+        or Config.list_cases
+        or Config.preflight_only
+        or Config.reference_only
+        or Config.ref_as_candidate
+    ):
+        return []
+    return Config.override_registry.unused_overrides()
+
+
 def pytest_sessionfinish(session, exitstatus):
+    if Config is not None:
+        Config.override_unused = _unused_override_names()
+        if Config.override_unused and session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
     if Config is not None and Config.reference_only:
         if reference_report(Config.reference_records)["status"] in {
             "UNSUPPORTED",
@@ -680,6 +902,34 @@ def pytest_sessionfinish(session, exitstatus):
             record["status"] != "passed" for record in Config.preflight_records
         )
         if incomplete and session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    if Config is not None and getattr(Config, "kernel_check", False):
+        # Per-operator check: every operator must have at least one record
+        # where invoked_kernel is True.  This prevents a kernel-launching
+        # operator in the same file from masking a no-kernel operator.
+        from collections import defaultdict
+
+        by_operator = defaultdict(list)
+        for record in Config.kernel_check_records:
+            by_operator[record.get("operator", "<unknown>")].append(record)
+
+        no_kernel_ops = sorted(
+            op
+            for op, records in by_operator.items()
+            if not any(r.get("invoked_kernel") for r in records)
+            and not any(r.get("status") == "exempt" for r in records)
+        )
+        if no_kernel_ops and session.exitstatus == pytest.ExitCode.OK:
+            import sys
+
+            print(
+                f"\n⚠️  kernel-check FAILED — operators with no device kernel: "
+                f"{', '.join(no_kernel_ops)}",
+                file=sys.stderr,
+            )
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        # Also fail when there are no records at all (nothing was checked).
+        if not Config.kernel_check_records and session.exitstatus == pytest.ExitCode.OK:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
     if Config is None or Config.case_ids is None:
         return
