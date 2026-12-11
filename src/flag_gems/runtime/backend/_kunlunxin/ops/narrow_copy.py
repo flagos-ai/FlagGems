@@ -9,7 +9,7 @@ from flag_gems.ops.narrow_copy import _offset
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-logger = logging.getLogger("flag_gems.ops.narrow_copy")
+logger = logging.getLogger(__name__)
 
 # narrow_copy (kunlunxin / XPU override).
 #
