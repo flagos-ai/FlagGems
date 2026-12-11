@@ -189,12 +189,24 @@ def test_cat_multi_tensor(shape, dim, dtype):
 
 
 @pytest.mark.cat
-def test_cat_empty_participates_in_promotion():
-    a = torch.empty(0, dtype=torch.float64)
-    b = torch.tensor([1, 2], dtype=torch.float32)
-    expected = torch.cat([a, b])
-    actual = flag_gems.cat([a.to(flag_gems.device), b.to(flag_gems.device)])
-    torch.testing.assert_close(actual.cpu(), expected)
+@pytest.mark.parametrize(
+    "empty_dtype, data_dtype",
+    [(torch.float32, torch.float16)]
+    + ([(torch.float64, torch.float32)] if utils.fp64_is_supported else []),
+)
+def test_cat_empty_participates_in_promotion(empty_dtype, data_dtype):
+    values = [1.25, -2.5, 0.5]
+    a_cpu = torch.empty((0,), dtype=empty_dtype)
+    b_cpu = torch.tensor(values, dtype=data_dtype)
+    a = torch.empty((0,), dtype=empty_dtype, device=flag_gems.device)
+    b = torch.tensor(values, dtype=data_dtype, device=flag_gems.device)
+    assert a.dtype == empty_dtype and b.dtype == data_dtype
+    expected = torch.cat([a_cpu, b_cpu])
+    with _registered_dispatch("cat"):
+        assert "cat" in flag_gems.current_work_registrar.get_all_keys()
+        actual = torch.ops.aten.cat.default([a, b], 0)
+    assert actual.dtype == empty_dtype
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.cat_out
