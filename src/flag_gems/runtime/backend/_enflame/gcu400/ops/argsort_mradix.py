@@ -322,6 +322,108 @@ if HAS_TLE_RAW:
             # region.
             tl.debug_barrier()
 
+    # 64-bit rank = two stable 32-bit region passes (low word, then high word);
+    # the second pass carries pass 1's positions so no permutation gather is needed.
+    @triton.jit(do_not_specialize=["M", "N"])
+    def argsort_mradix_i64_launch(
+        input_ptr,  # int32 view of the int64 input: element j of a row at row*2*N + 2*j + word
+        output_idx_ptr,
+        M,
+        N,
+        BLOCK_N: tl.constexpr,
+        NVEC: tl.constexpr,
+        ASC: tl.constexpr,
+        NDIGIT: tl.constexpr,
+        OUT_I64: tl.constexpr,
+    ):
+        row_base = tl.program_id(0)
+        row_stride = tl.num_programs(0)
+        nrows = tl.cdiv(M - row_base, row_stride)
+        buf = tle.gpu.alloc(
+            [4 * BLOCK_N],
+            dtype=tl.uint32,
+            layout=None,
+            scope=tle.gpu.smem,
+            nv_mma_shared_layout=False,
+        )
+        offs = tl.arange(0, BLOCK_N)
+        mask = offs < N
+        k_pad = tl.zeros((1,), dtype=tl.uint32)
+        i_pad = tl.full((1,), 0xFFFFFFFF, dtype=tl.uint32)
+        offs_u = offs.to(tl.uint32)
+        all_ones = tl.full((1,), 0xFFFFFFFF, dtype=tl.uint32)
+        sign_fold = tl.full((1,), 0x80000000, dtype=tl.uint32)
+        for r in range(0, nrows):
+            row = row_base + r * row_stride
+            word_offs = row * (2 * N) + offs * 2
+            lo = tl.load(input_ptr + word_offs, mask=mask, other=0).to(
+                tl.uint32, bitcast=True
+            )
+            hi = tl.load(input_ptr + word_offs + 1, mask=mask, other=0).to(
+                tl.uint32, bitcast=True
+            )
+            # Sign bit is in the high word; the region emits descending order.
+            hi = hi ^ sign_fold
+            if ASC:
+                lo = lo ^ all_ones
+                hi = hi ^ all_ones
+            lo = tl.where(mask, lo, k_pad)
+            hi = tl.where(mask, hi, k_pad)
+            iv = tl.where(mask, offs_u, i_pad)
+
+            tl.store(tle.gpu.local_ptr(buf, (BLOCK_N + offs,)), lo)
+            tl.store(tle.gpu.local_ptr(buf, (3 * BLOCK_N + offs,)), iv)
+            tle_raw.call(
+                _edsl_argsort_mradix_l1,
+                [
+                    tle.gpu.local_ptr(buf, (0,)),
+                    tle.gpu.local_ptr(buf, (BLOCK_N,)),
+                    tle.gpu.local_ptr(buf, (2 * BLOCK_N,)),
+                    tle.gpu.local_ptr(buf, (3 * BLOCK_N,)),
+                    input_ptr,
+                    NVEC,
+                    NDIGIT,
+                    0,
+                ],
+                output_indices=[0, 1, 2, 3],
+            )
+            tl.debug_barrier()
+            p1 = tl.load(tle.gpu.local_ptr(buf, (2 * BLOCK_N + offs,)))
+            p1_safe = tl.where(mask, p1, tl.zeros((1,), dtype=tl.uint32))
+
+            hi2 = tl.load(
+                input_ptr + row * (2 * N) + p1_safe * 2 + 1, mask=mask, other=0
+            ).to(tl.uint32, bitcast=True)
+            hi2 = hi2 ^ sign_fold
+            if ASC:
+                hi2 = hi2 ^ all_ones
+            hi2 = tl.where(mask, hi2, k_pad)
+            ivp = tl.where(mask, p1, i_pad)
+            tl.store(tle.gpu.local_ptr(buf, (BLOCK_N + offs,)), hi2)
+            tl.store(tle.gpu.local_ptr(buf, (3 * BLOCK_N + offs,)), ivp)
+            tle_raw.call(
+                _edsl_argsort_mradix_l1,
+                [
+                    tle.gpu.local_ptr(buf, (0,)),
+                    tle.gpu.local_ptr(buf, (BLOCK_N,)),
+                    tle.gpu.local_ptr(buf, (2 * BLOCK_N,)),
+                    tle.gpu.local_ptr(buf, (3 * BLOCK_N,)),
+                    input_ptr,
+                    NVEC,
+                    NDIGIT,
+                    0,
+                ],
+                output_indices=[0, 1, 2, 3],
+            )
+            tl.debug_barrier()
+
+            res = tl.load(tle.gpu.local_ptr(buf, (2 * BLOCK_N + offs,)), mask=mask)
+            if OUT_I64:
+                tl.store(output_idx_ptr + row * N + offs, res.to(tl.int64))
+            else:
+                tl.store(output_idx_ptr + row * N + offs, res.to(tl.int32), mask=mask)
+            tl.debug_barrier()
+
 
 _MAX_GRID = None
 
@@ -403,7 +505,55 @@ def argsort_mradix(x, descending, out_i64=True):
         # fills the tile (no per-lane predicate, so the 8-byte store is a plain
         # vector store) and the region is not already emitting the positions.
         OUT_I64=out_i64,
-        num_warps=NUM_WARPS,
+        num_warps=1 if block_n <= 256 else NUM_WARPS,
+        num_stages=1,
+    )
+    return out
+
+
+def argsort_mradix_i64_supported(x):
+    """Is ``x`` (last-dim, contiguous, 2-D int64) inside the int64 envelope?"""
+    if not HAS_TLE_RAW or x.dtype != torch.int64:
+        return False
+    if x.ndim != 2 or x.numel() == 0:
+        return False
+    n = x.shape[-1]
+    if n <= 0 or n > MAX_SORT_COLS:
+        return False
+    return x.is_contiguous()
+
+
+def argsort_mradix_i64(x, descending, out_i64=True):
+    """Rank the last dim of a contiguous 2-D int64 view of ``x`` (stable).
+
+    Two region passes per row (low word, then high word) give a 64-bit stable
+    LSD order on the 32-bit hardware unit. Returns int64 when the row fills the
+    tile and int32 otherwise (a masked 64-bit store drops lanes on GCU, so the
+    caller widens the int32 case).
+    """
+    logger.debug("GEMS_ENFLAME ARGSORT_MRADIX_I64")
+
+    n_rows, n_cols = x.shape
+    block_n = max(VEC_LEN, triton.next_power_of_2(n_cols))
+    grid = min(_max_grid(x.device.index), n_rows)
+    out_i64 = out_i64 and block_n == n_cols
+    out = torch.empty(
+        x.shape,
+        device=x.device,
+        dtype=torch.int64 if out_i64 else torch.int32,
+    )
+    x32 = x.view(torch.int32)
+    argsort_mradix_i64_launch[(grid,)](
+        x32,
+        out,
+        n_rows,
+        n_cols,
+        BLOCK_N=block_n,
+        NVEC=block_n // VEC_LEN,
+        ASC=int(not descending),
+        NDIGIT=7,
+        OUT_I64=out_i64,
+        num_warps=1 if block_n <= 256 else NUM_WARPS,
         num_stages=1,
     )
     return out

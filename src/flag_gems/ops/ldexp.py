@@ -56,7 +56,18 @@ def ldexp_func(x, y):
     if y.dtype.is_int() and x.dtype.is_floating():
         exponent = tl.maximum(tl.minimum(y, 2147483647), -2147483648).to(tl.int32)
         return _ldexp(x.to(tl.float32), exponent)
-    return x.to(tl.float32) * tl.exp2(y.to(tl.float32))
+    xf = x.to(tl.float32)
+    p = tl.exp2(y.to(tl.float32))
+    prod = xf * p
+    # IEEE: a zero product (underflow or a zero operand) carries the XOR of the
+    # operand signs. Some backends fold `x * 0.0` to +0.0 under fast-math
+    # noSignedZeros and exp2(-inf) is +0, which dropped the sign of -0.0 and of
+    # negative underflows on Hygon. Rebuild the signed zero from the operand
+    # sign bits; NaNs and infinities never satisfy `prod == 0`.
+    zero = prod == 0.0
+    sign_xor = (xf.to(tl.int32, bitcast=True) ^ p.to(tl.int32, bitcast=True)) < 0
+    neg_zero = tl.full((), -2147483648, tl.int32).to(tl.float32, bitcast=True)
+    return tl.where(zero, tl.where(sign_xor, neg_zero, 0.0), prod)
 
 
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
