@@ -351,8 +351,51 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
     return out
 
 
+class _SparseSampledAddmm(torch.autograd.Function):
+    """sparse_sampled_addmm backward matching ATen: the sparse input's values
+    receive beta * grad_output.values(); the dense mat1/mat2 receive
+    alpha * (grad sampled to the sparsity pattern) @ other.T products."""
+
+    @staticmethod
+    def forward(ctx, input, mat1, mat2, beta, alpha):
+        ctx.save_for_backward(input, mat1, mat2)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _sparse_sampled_addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input, mat1, mat2 = ctx.saved_tensors
+        grad_input = grad_mat1 = grad_mat2 = None
+        grad_out_dense = grad_output.to_dense()
+        if ctx.needs_input_grad[0]:
+            # ATen returns the input gradient as beta * grad_output.
+            grad_input = ctx.beta * grad_output
+        if ctx.needs_input_grad[1]:
+            # sampled semantics: the upstream gradient is first masked to the
+            # input's sparsity pattern, then the full product is taken.
+            sample = input.to_dense()
+            grad_out_masked = grad_out_dense * sample
+            grad_mat1 = ctx.alpha * (grad_out_masked @ mat2.t())
+        if ctx.needs_input_grad[2]:
+            sample = input.to_dense()
+            grad_out_masked = grad_out_dense * sample
+            grad_mat2 = ctx.alpha * (mat1.t() @ grad_out_masked)
+        return grad_input, grad_mat1, grad_mat2, None, None
+
+
 def sparse_sampled_addmm(input, mat1, mat2, *, beta=1.0, alpha=1.0):
     logger.debug("GEMS SPARSE_SAMPLED_ADDMM")
+    if torch.is_grad_enabled() and (
+        (
+            torch.is_tensor(input)
+            and input.requires_grad
+            and input.layout == torch.sparse_csr
+        )
+        or (torch.is_tensor(mat1) and mat1.requires_grad)
+        or (torch.is_tensor(mat2) and mat2.requires_grad)
+    ):
+        return _SparseSampledAddmm.apply(input, mat1, mat2, beta, alpha)
     return _sparse_sampled_addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
 
 
