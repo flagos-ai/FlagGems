@@ -617,7 +617,7 @@ def min_dim(inp, dim=None, keepdim=False):
                     BLOCK_K=BLOCK_K,
                     BLOCK_N=BLOCK_N,
                     num_stages=num_stages,
-                    num_warps=1,
+                    num_warps=2 if inp.dtype == torch.float32 else 1,
                 )
 
     out_index = out_index.to(torch.int64)

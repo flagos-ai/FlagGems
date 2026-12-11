@@ -22,6 +22,7 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.ops.index_select import index_select
 from flag_gems.ops.neg import neg
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
@@ -295,7 +296,13 @@ def _resolve_kernel_tensor(tensor):
     # Pointer kernels access physical storage, not the lazy-negative value.
     if tensor.is_neg():
         # Apply the sign once without re-entering the registered resolve_neg.
-        tensor = neg(torch._neg_view(tensor))
+        # Integer payloads take the arithmetic path: the neg kernel's
+        # sign-bit flip is float-only, and Triton type-checks the dormant
+        # bitcast branches even when their guard is false.
+        if not tensor.is_floating_point():
+            tensor = -torch._neg_view(tensor)
+        else:
+            tensor = neg(torch._neg_view(tensor))
     return tensor.contiguous()
 
 
@@ -392,7 +399,7 @@ def _launch_index_add(out, dim, index, src, alpha):
     return out
 
 
-def index_add(inp, dim, index, src, alpha=1):
+def _index_add_impl(inp, dim, index, src, alpha=1):
     logger.debug("GEMS INDEX_ADD")
     dim = _validate_index_add_args(inp, dim, index, src)
     alpha = _normalize_index_add_alpha(inp, alpha)
@@ -409,6 +416,38 @@ def index_add(inp, dim, index, src, alpha=1):
         work_src = work_src.float()
     _launch_index_add(out, dim, index, work_src, alpha)
     return out.to(inp.dtype) if needs_cast else out
+
+
+def index_add_backward(grad_output, dim, index, alpha=1):
+    """Backward of ``index_add`` with respect to ``src``.
+
+    ``grad_input`` is ``grad_output`` unchanged; the source gradient gathers the
+    output gradient at the scattered indices and scales it by ``alpha``.
+    """
+    logger.debug("GEMS INDEX_ADD_BACKWARD")
+    grad_src = index_select(grad_output, dim, index)
+    if alpha == 1:
+        return grad_src
+    return grad_src * alpha
+
+
+class IndexAddOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, src, alpha):
+        ctx.dim = dim
+        ctx.index = index
+        ctx.alpha = alpha
+        return _index_add_impl(inp, dim, index, src, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_src = index_add_backward(grad_output, ctx.dim, ctx.index, ctx.alpha)
+        return grad_output, None, None, grad_src, None
+
+
+def index_add(inp, dim, index, src, alpha=1):
+    logger.debug("GEMS INDEX_ADD")
+    return IndexAddOpFunction.apply(inp, dim, index, src, alpha)
 
 
 def index_add_(inp, dim, index, src, alpha=1):

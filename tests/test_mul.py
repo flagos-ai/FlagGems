@@ -43,6 +43,32 @@ def test_mul_tensor_tensor(shape, dtype):
 
 @pytest.mark.mul
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_mul_fp8(shape, dtype):
+    # Native CUDA has no fp8 mul kernel; the FlagGems kernel computes in
+    # float32 and casts back, matching the native CPU fp8 multiply
+    # bit-for-bit (e4m3fn overflow -> NaN, e5m2 overflow -> inf).
+    if shape == () or shape == (1,):
+        # Native CPU fp8 multiply has no kernel for 0-dim or 1-element
+        # tensors either; skip the shapes the native reference rejects.
+        pytest.skip("native CPU fp8 mul has no kernel for this shape")
+    inp1 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+    inp2 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+
+    ref_out = (inp1.cpu().float() * inp2.cpu().float()).to(inp1.dtype)
+    res_out = flag_gems.mul(inp1, inp2)
+
+    # gems_assert_equal compares bitwise (atol=0, rtol=0), so this also
+    # proves the fp32 intermediate reproduces the native fp8 result exactly.
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.mul
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_tensor_scalar(shape, scalar, dtype):
@@ -168,6 +194,31 @@ def test_mul_tensor_tensor_(shape, dtype):
     res_out = flag_gems.mul_(inp1, inp2)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.mul_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_mul_fp8_(shape, dtype):
+    # In-place fp8 multiply: the kernel computes in float32 and stores back
+    # into the fp8 self tensor, matching the native CPU reference bitwise.
+    if shape == () or shape == (1,):
+        # Native CPU fp8 multiply has no kernel for 0-dim or 1-element
+        # tensors either; skip the shapes the native reference rejects.
+        pytest.skip("native CPU fp8 mul has no kernel for this shape")
+    inp1 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+    inp2 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+
+    ref_out = (inp1.cpu().float() * inp2.cpu().float()).to(inp1.dtype)
+    res_out = flag_gems.mul_(inp1, inp2)
+
+    assert res_out.dtype == ref_out.dtype == dtype
+    # gems_assert_equal compares bitwise (atol=0, rtol=0).
+    utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.mul_

@@ -446,6 +446,24 @@ def nll_loss2d_backward(
     ignore_index_val = _as_int(ignore_index)
     has_weight = weight is not None
 
+    # Non-contiguous layouts would require host copies that lower to forbidden
+    # aten::clone/zero_; use the shared stride-aware Triton implementation.
+    if (
+        not self.is_contiguous()
+        or not grad_output.is_contiguous()
+        or not target.is_contiguous()
+        or (has_weight and not weight.is_contiguous())
+    ):
+        return _common.nll_loss2d_backward(
+            grad_output,
+            self,
+            target,
+            weight,
+            reduction_val,
+            ignore_index_val,
+            total_weight,
+        )
+
     grad_output = _contiguous_if_needed(grad_output)
     target = _contiguous_if_needed(target)
     if has_weight:

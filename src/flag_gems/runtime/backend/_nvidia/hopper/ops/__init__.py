@@ -18,6 +18,7 @@ from .cauchy import cauchy_  # noqa: F401
 from .flash_attention_backward import flash_attention_backward  # noqa: F401
 
 if triton.__version__ >= "3.4":
+    from .bmm_w8a8 import bmm_w8a8  # noqa: F401
     from .fill import (  # noqa: F401
         fill_scalar,
         fill_scalar_,
