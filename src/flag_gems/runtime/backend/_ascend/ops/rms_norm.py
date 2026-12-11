@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
+    next_pow2,
     tensorview_call,
     tile_rows_for_ub,
 )
@@ -268,14 +269,14 @@ if HAS_TENSORVIEW:
 
     def _tv_block_m(width):
         """Rows per tile: the tile and the normalized result are live as fp32."""
-        return tile_rows_for_ub(triton.next_power_of_2(width) * 4, 2, TV_BLOCK_M)
+        return tile_rows_for_ub(next_pow2(width) * 4, 2, TV_BLOCK_M)
 
     def _rms_norm_forward_tensorview(x, weight, M, N, eps, block_m=None):
         block_m = _tv_block_m(N) if block_m is None else block_m
         logger.debug("GEMS_ASCEND RMS_NORM_FORWARD(TENSORVIEW)")
         y = torch.empty_like(x)
         inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
-        grid = (min(triton.cdiv(M, block_m), MAX_CORE_DIM),)
+        grid = (min(-(-M // block_m), MAX_CORE_DIM),)
         with torch_device_fn.device(x.device):
             rms_norm_tv_kernel[grid](
                 y,
@@ -286,7 +287,7 @@ if HAS_TENSORVIEW:
                 eps,
                 WIDTH=N,
                 BLOCK_M=block_m,
-                BLOCK_WIDTH=triton.next_power_of_2(N),
+                BLOCK_WIDTH=next_pow2(N),
             )
         return y, inv_rms
 
@@ -300,7 +301,7 @@ if HAS_TENSORVIEW:
             and x.numel() > 0
             and x.shape[-1] == N
             and weight.numel() == N
-            and triton.next_power_of_2(N) == N
+            and next_pow2(N) == N
             # The win comes from batching rows into one tile. Once the row is
             # wide enough that only a single row fits in UB the fast path is
             # doing the same work as the per-row generic kernel -- measured at

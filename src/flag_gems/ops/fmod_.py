@@ -42,21 +42,29 @@ def _fmod(x, y):
 @triton.jit
 def fmod_tt(x, y):
     """fmod for tensor-tensor"""
-    return _fmod(x, y)
+    # Compute in fp32: native fmod semantics (truncate toward zero) and
+    # signedness-safe arithmetic for low-precision ints and fp8 inputs.
+    dtype = x.dtype
+    result = _fmod(x.to(tl.float32), y.to(tl.float32))
+    return result.to(dtype)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def fmod_ts(x, y):
     """fmod for tensor-scalar"""
-    return _fmod(x, y)
+    dtype = x.dtype
+    result = _fmod(x.to(tl.float32), y.to(tl.float32))
+    return result.to(dtype)
 
 
 @pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def fmod_st(x, y):
     """fmod for scalar-tensor"""
-    return _fmod(x, y)
+    dtype = x.dtype
+    result = _fmod(x.to(tl.float32), y.to(tl.float32))
+    return result.to(dtype)
 
 
 def fmod(A, B):
@@ -74,7 +82,6 @@ def fmod(A, B):
 
 def fmod_(A, B):
     logger.debug("GEMS FMOD_")
-    assert A.dtype.is_floating_point, "fmod_ only supports floating point dtypes"
     if isinstance(B, torch.Tensor):
         return fmod_tt(A, B, out0=A)
     else:
