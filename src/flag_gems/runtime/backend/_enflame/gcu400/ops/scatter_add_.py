@@ -472,6 +472,7 @@ def scatter_add_onehot_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_J: tl.constexpr,
+    HAS_BASE: tl.constexpr,
 ):
     """one-hot compare-reduce for trailing-dim scatter_add (no atomics).
 
@@ -507,10 +508,17 @@ def scatter_add_onehot_kernel(
                         ).to(tl.float32)
                         match = idx[None, :] == cols[:, None]
                         acc += tl.sum(tl.where(match, s[None, :], 0.0), axis=1)
-                    base = tl.load(
-                        inp_ptr + m * inp_row_stride + cols, mask=nmask, other=0.0
-                    ).to(tl.float32)
-                    res = base + acc
+                    if HAS_BASE:
+                        res = (
+                            tl.load(
+                                inp_ptr + m * inp_row_stride + cols,
+                                mask=nmask,
+                                other=0.0,
+                            ).to(tl.float32)
+                            + acc
+                        )
+                    else:
+                        res = acc
                     tl.store(
                         out_ptr + m * out_row_stride + cols,
                         res.to(out_ptr.dtype.element_ty),
@@ -518,7 +526,17 @@ def scatter_add_onehot_kernel(
                     )
 
 
-def scatter_add_onehot(inp, index, src, out):
+def scatter_add_onehot(
+    inp,
+    index,
+    src,
+    out,
+    block_m=None,
+    block_n=None,
+    block_j=None,
+    num_warps=None,
+    has_base=True,
+):
     """Host-side dispatch for the one-hot path. The trailing-dim rows of inp/out must satisfy is_last_dim_flat."""
     rank = index.dim()
     width = index.shape[-1]
@@ -526,11 +544,16 @@ def scatter_add_onehot(inp, index, src, out):
     out_width = inp.shape[-1]
     # 2026-11-16 GCU400 parameter sweep: bm2/nw2 for rows<=128, bm1/nw1 for larger;
     # bn pinned to 64 (relaxed to 128 for small shapes), bj pinned to min(np2(width), 512).
-    block_m = 2 if rows <= 128 else 1
-    block_n = min(triton.next_power_of_2(out_width), 128 if rows <= 128 else 64)
-    block_j = min(triton.next_power_of_2(width), 512)
+    if block_m is None:
+        block_m = 2 if rows <= 128 else 1
+    if block_n is None:
+        block_n = min(triton.next_power_of_2(out_width), 128 if rows <= 128 else 64)
+    if block_j is None:
+        block_j = min(triton.next_power_of_2(width), 512)
     block_n = max(2, min(block_n, 32768 // block_j))
     block_j = max(2, block_j)
+    if num_warps is None:
+        num_warps = 2 if rows <= 64 else 1
     grid = (min(triton.cdiv(rows, block_m), 4096),)
     scatter_add_onehot_kernel[grid](
         src,
@@ -547,7 +570,8 @@ def scatter_add_onehot(inp, index, src, out):
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_J=block_j,
-        num_warps=2 if rows <= 64 else 1,
+        HAS_BASE=has_base,
+        num_warps=num_warps,
     )
     return out
 

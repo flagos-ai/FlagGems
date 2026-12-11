@@ -466,6 +466,16 @@ def _packed_merge(
         tl.store(next_keys + base + col, key, col < N)
 
 
+def _argsort_merge_buffers(out, rows, n, dtype, passes):
+    # The output is not observable before the final launch. Borrow its storage
+    # for one ping-pong buffer; choose parity so the final pass reads only the
+    # separate allocation before overwriting the output with int64 indices.
+    # The kernels flatten both buffers and address just rows * n elements.
+    output_scratch = out if out.dtype == dtype else out.view(dtype)
+    scratch = torch.empty((rows, n), dtype=dtype, device=out.device)
+    return (scratch, output_scratch) if passes % 2 else (output_scratch, scratch)
+
+
 def _argsort_merge_entry(inp, dim=-1, descending=False):
     """Stable indices using bounded tiles and launch-separated merge passes."""
     logger.debug("GEMS ARGSORT")
@@ -513,6 +523,7 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
     merge_warps = 4
     packed_warps = 1 if device.vendor_name == "nvidia" else 4
     pair_merge_kernel = _argsort_merge
+    merge_passes = (triton.cdiv(n, block) - 1).bit_length()
     if inp.dtype == torch.int64 and device.vendor_name == "nvidia":
         tile_warps = 1
         merge_warps = INT64_MERGE_WARPS
@@ -542,8 +553,9 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
         elif use_packed:
             bits = inp.element_size() * 8 + index_bits
             key_dtype = torch.int32 if bits <= 32 else torch.int64
-            keys = torch.empty((rows, n), dtype=key_dtype, device=inp.device)
-            next_keys = torch.empty_like(keys)
+            keys, next_keys = _argsort_merge_buffers(
+                out, rows, n, key_dtype, merge_passes
+            )
             _argsort_tiles[rows * triton.cdiv(n, block),](
                 inp,
                 keys,
@@ -589,9 +601,10 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
                 keys, next_keys = (next_keys, keys)
                 run *= 2
         else:
-            values = torch.empty((rows, n), dtype=inp.dtype, device=inp.device)
+            values, values_tmp = _argsort_merge_buffers(
+                out, rows, n, inp.dtype, merge_passes
+            )
             indices = torch.empty((rows, n), dtype=torch.int32, device=inp.device)
-            values_tmp = torch.empty_like(values)
             indices_tmp = torch.empty_like(indices)
             _argsort_tiles[rows * triton.cdiv(n, block),](
                 inp,

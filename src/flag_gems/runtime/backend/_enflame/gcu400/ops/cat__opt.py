@@ -307,11 +307,23 @@ def _is_fast_dtype(t):
     return t.element_size() in (1, 2, 4)
 
 
-def _int32_viewable(t):
+def _word_viewable(t, word_size):
     esize = t.element_size()
-    if (t.numel() * esize) % 4 != 0:
+    if (t.numel() * esize) % word_size != 0:
         return False
-    return (t.storage_offset() * esize) % 4 == 0
+    return (t.storage_offset() * esize) % word_size == 0
+
+
+def _pick_word_size(tensors, out, extra_aligned) -> int:
+    for word_size in (8, 4):
+        if not all(_word_viewable(t, word_size) for t in tensors):
+            continue
+        if out is not None and not _word_viewable(out, word_size):
+            continue
+        if extra_aligned and not extra_aligned(word_size):
+            continue
+        return word_size
+    return 1
 
 
 def _common_gate(A, dim):
@@ -362,11 +374,20 @@ def _make_plan(A, dim, out=None):
             return None
 
     if d == 0:
-        word_size = 4
-        if not all(_int32_viewable(t) for t in A):
-            word_size = 1
-        if out is not None and word_size == 4 and not _int32_viewable(out):
-            word_size = 1
+        # The 8-byte word only pays off once the copy is bandwidth bound (full
+        # _BLOCK_EVEN tiles); launch-bound small copies keep the 4-byte layout.
+        word_size = 1
+        for candidate in (8, 4):
+            if not all(_word_viewable(t, candidate) for t in A):
+                continue
+            if out is not None and not _word_viewable(out, candidate):
+                continue
+            if candidate == 8:
+                ns8 = [t.numel() * esize // 8 for t in A]
+                if not (len(set(ns8)) == 1 and max(ns8) % _BLOCK_EVEN == 0):
+                    continue
+            word_size = candidate
+            break
         ns = [t.numel() * esize // word_size for t in A]
         if max(ns) == 0:
             return {
@@ -399,13 +420,9 @@ def _make_plan(A, dim, out=None):
         for s in first.shape[:d]:
             rows *= s
         span_bytes = [t.shape[d] * post_elems * esize for t in A]
-        word_size = 4
-        if not all(_int32_viewable(t) for t in A) or any(
-            sb % 4 != 0 for sb in span_bytes
-        ):
-            word_size = 1
-        if out is not None and word_size == 4 and not _int32_viewable(out):
-            word_size = 1
+        word_size = _pick_word_size(
+            A, out, lambda ws: all(sb % ws == 0 for sb in span_bytes)
+        )
         spans = [sb // word_size for sb in span_bytes]
         if rows == 0 or max(spans) == 0:
             return {
@@ -463,6 +480,8 @@ def _make_plan(A, dim, out=None):
 
 
 def _view_words(t, word_size):
+    if word_size == 8:
+        return t.reshape(-1).view(torch.int64)
     if word_size == 4:
         return t.reshape(-1).view(torch.int32)
     return t.reshape(-1).view(torch.uint8)
@@ -478,7 +497,10 @@ def _launch(plan, out_view, in_views):
     """
     n = plan["n"]
     ptrs = [in_views[j] if j < n else in_views[0] for j in range(4)]
-    grid = (min(_GRID_CAP, plan["num_tiles"]), n)
+    # The grid.y row per input means the live program count is grid.x * n; keep
+    # that total at one GCU400 wave (48 SPs) instead of 48 per input.
+    grid_x = min(max(1, _GRID_CAP // n), plan["num_tiles"])
+    grid = (grid_x, n)
     tensors = {
         "Out": out_view,
         "In0": ptrs[0],
@@ -503,7 +525,7 @@ def _launch(plan, out_view, in_views):
             grid,
             tensors,
             scalars,
-            {"BLOCK": plan["BLOCK"], "EVEN": plan["even"], "GRID": _GRID_CAP},
+            {"BLOCK": plan["BLOCK"], "EVEN": plan["even"], "GRID": grid_x},
             num_warps=4,
             device=out_view.device,
         )
@@ -534,7 +556,7 @@ def _launch(plan, out_view, in_views):
             {
                 "BR": plan["BR"],
                 "BC": plan["BC"],
-                "GRID": min(_GRID_CAP, plan["num_tiles"]),
+                "GRID": grid_x,
             },
             num_warps=4,
             device=out_view.device,
@@ -560,7 +582,7 @@ def _launch(plan, out_view, in_views):
         grid,
         tensors,
         scalars,
-        {"BR": plan["BR"], "BC": plan["BC"], "EVEN": plan["even"], "GRID": _GRID_CAP},
+        {"BR": plan["BR"], "BC": plan["BC"], "EVEN": plan["even"], "GRID": grid_x},
         num_warps=4,
         device=out_view.device,
     )
