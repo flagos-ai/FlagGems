@@ -50,7 +50,54 @@ def test_tanh_(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_tanh_backward(shape, dtype):
-    res_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
+    # The reference runs at native precision: tanh's backward is bounded, but
+    # an fp64-upcast reference rounds 1 - out^2 differently than the fp16/bf16
+    # chain, drifting up to several percent from ATen's own fp16 CUDA result.
+    ref_inp = inp.detach().cpu().requires_grad_()
+
+    ref_out = torch.tanh(ref_inp)
+    res_out = flag_gems.tanh(inp)
+    torch.testing.assert_close(res_out.cpu(), ref_out)
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = out_grad.cpu()
+
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
+    res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
+
+    torch.testing.assert_close(res_in_grad.cpu(), ref_in_grad)
+
+
+@pytest.mark.tanh_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_tanh_backward_non_contiguous(shape, dtype):
+    # Non-contiguous (transposed) inputs must produce the same gradients as
+    # their contiguous counterparts.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
+    inp = inp.transpose(0, -1)
+    ref_inp = inp.detach().cpu().requires_grad_()
+
+    ref_out = torch.tanh(ref_inp)
+    res_out = flag_gems.tanh(inp)
+    torch.testing.assert_close(res_out.cpu(), ref_out)
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = out_grad.cpu()
+
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
+    res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
+
+    torch.testing.assert_close(res_in_grad.cpu(), ref_in_grad)
+
+
+@pytest.mark.tanh_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_tanh_backward_standalone_op(dtype):
+    # The standalone tanh_backward(grad_output, output) kernel: compare directly
+    # against the ATen op.
+    res_out = torch.randn((5, 7), dtype=dtype, device=flag_gems.device)
     res_grad = torch.randn_like(res_out)
 
     ref_out = utils.to_reference(res_out, True)
