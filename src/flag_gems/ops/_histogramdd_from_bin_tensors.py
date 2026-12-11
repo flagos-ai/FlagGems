@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -231,9 +232,9 @@ def _run_histogram(self, bins, weight, density, out):
     else:
         acc = torch.zeros(out_shape, dtype=acc_dtype, device=self.device)
 
-    # One program per point-tile; 1024 points amortizes launch overhead while
+    # One program per point-tile; 256 points amortizes launch overhead while
     # keeping occupancy high for typical point-cloud sizes.
-    BLOCK_SIZE = 1024
+    BLOCK_SIZE = 256
     # The per-dimension edge comparison is a (points x edges) broadcast, and a
     # tensor may hold at most 2**20 elements, so the edge axis has to be
     # walked in slabs for any dimension with more than a few hundred bins. A
@@ -241,6 +242,8 @@ def _run_histogram(self, bins, weight, density, out):
     # the limit for the smaller blocks that do not need chunking at all, so the
     # slab is capped at the largest power of two that always fits.
     EDGE_CHUNK = min(1024, 2**20 // BLOCK_SIZE)
+    if device.vendor_name == "ascend":
+        BLOCK_SIZE, EDGE_CHUNK = 32, 64
     grid = (triton.cdiv(M, BLOCK_SIZE),)
 
     if M > 0:

@@ -174,6 +174,13 @@ class CudnnRnnBenchmark(base.GenericBenchmark):
         return None
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::_cudnn_rnn has no kernel behind torch_gcu's PrivateUse1 "
+        "fallback, so there is no native baseline on this backend"
+    ),
+)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.cudnn_rnn
 def test_cudnn_rnn_benchmark():

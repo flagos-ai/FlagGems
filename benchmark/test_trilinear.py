@@ -3,7 +3,16 @@ from typing import Generator
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
+
+# ``conf/operators.yaml`` exposes the ``.out`` case under the operator id
+# ``trilinear_out``. The enflame acceptance run selects a benchmark with
+# ``pytest -m <operator id>``, so on enflame this case must also carry that
+# mark and record under that id. Every other vendor keeps the original mark and
+# record key untouched.
+_IS_ENFLAME = flag_gems.vendor_name == "enflame"
 
 # Shapes cover 1D, 2D, and 3D tensor products for trilinear operations
 DEFAULT_SHAPES = [
@@ -76,7 +85,7 @@ def _input_fn_out(shape, cur_dtype, device):
 @pytest.mark.underscore_trilinear_out
 def test_trilinear_out():
     bench = TrilinearBenchmark(
-        op_name="_trilinear_out",
+        op_name="trilinear_out" if _IS_ENFLAME else "_trilinear_out",
         input_fn=_input_fn_out,
         torch_op=lambda i1, i2, i3, e1, e2, e3, sd, ud, out: torch.ops.aten._trilinear.out(
             i1, i2, i3, e1, e2, e3, sd, ud, out=out
@@ -84,3 +93,7 @@ def test_trilinear_out():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+if _IS_ENFLAME:
+    test_trilinear_out = pytest.mark.trilinear_out(test_trilinear_out)

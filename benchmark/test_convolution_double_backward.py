@@ -163,6 +163,11 @@ class ConvDoubleBackwardBenchmark(base.Benchmark):
             )
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="torch_gcu has no PrivateUse1 kernel for aten::convolution_double_backward; "
+    "its CPU fallback cannot run on device tensors",
+)
 @pytest.mark.convolution_double_backward
 def test_convolution_double_backward():
     torch.backends.cudnn.allow_tf32 = False
@@ -172,5 +177,5 @@ def test_convolution_double_backward():
         # Restricted dtype list per the worktree generator (numerical-stability / precision scope).
         dtypes=[torch.float32, torch.float16],
     )
-    bench.set_gems(flag_gems._convolution_double_backward)
+    bench.set_gems(lambda *args: flag_gems._convolution_double_backward(*args))
     bench.run()
