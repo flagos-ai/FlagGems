@@ -256,8 +256,9 @@ jobs:
   # individual jobs) as the required status check in branch protection
   # rules, otherwise skipped jobs block merges forever.
   unittest-required:
-    # This gate only reads dependency metadata; do not queue behind device runners.
-    runs-on: ubuntu-latest
+    # cpu-runner is an already-running container; no container: image needed.
+    # Uses self-hosted runner to reduce consumption of organization's public GitHub Actions quota.
+    runs-on: cpu-runner
     needs:
       - preprocess
       - cpp-op
@@ -267,6 +268,11 @@ jobs:
       - alpha-ops
     if: always()
     steps:
+      - name: Install jq
+        run: |
+          if ! command -v jq &> /dev/null; then
+            apt-get update && apt-get install -y jq
+          fi
       - name: Verify required jobs passed
         run: |
           echo '${{ toJSON(needs) }}' | jq .
