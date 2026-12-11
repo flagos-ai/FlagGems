@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable, libentry
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
@@ -31,7 +32,7 @@ logger = logging.getLogger(__name__)
 def masked_select_single_pass_kernel(
     inp_ptr, mask_ptr, out_ptr, N, BLOCK_SIZE: tl.constexpr
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp = tl.load(inp_ptr + offsets, mask=offsets < N)
     mask = tl.load(mask_ptr + offsets, mask=offsets < N).to(tl.int1)
@@ -69,7 +70,7 @@ def mask_part_sum_kernel(
     NP_BLOCK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    row_id = tle.program_id(0)
     start_block = row_id * num_blocks_per_row
     offset = start_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     acc = tl.zeros((BLOCK_SIZE,), dtype=part_sums_ptr.dtype.element_ty)
@@ -115,7 +116,7 @@ def write_back_kernel(
     NP_BLOCK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_id = tl.program_id(0)
+    row_id = tle.program_id(0)
 
     start_block = row_id * num_blocks_per_row
     offset = start_block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)

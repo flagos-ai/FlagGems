@@ -32,6 +32,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils import triton_lang_extension as tle
+
 logger = logging.getLogger(__name__)
 
 
@@ -65,7 +67,7 @@ def _wn_fwd_first_kernel(
     SINGLE: tl.constexpr,
     STORE_NORM: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_S + tl.arange(0, BLOCK_S)
     rmask = rows < S
     q = tl.arange(0, BLOCK_Q)
@@ -121,10 +123,10 @@ def _wn_fwd_last_kernel(
     SINGLE: tl.constexpr,
     STORE_NORM: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     cols = pid * BLOCK_K + tl.arange(0, BLOCK_K)
     cmask = cols < K
-    mv = tl.arange(0, BLOCK_M)
+    mv = tl.arange(0, BLOCK_M).to(tl.int64)
     if SINGLE:
         mask = (mv[:, None] < M) & cmask[None, :]
         off = mv[:, None] * sP + cols[None, :] * sN
@@ -174,11 +176,11 @@ def _wn_fwd_last_part_kernel(
     BLOCK_K: tl.constexpr,
 ):
     """Partial |v|^2 over a contiguous row chunk of one column block."""
-    pc = tl.program_id(0)
-    pk = tl.program_id(1)
+    pc = tle.program_id(0)
+    pk = tle.program_id(1)
     cols = pk * BLOCK_K + tl.arange(0, BLOCK_K)
     cmask = cols < K
-    mv = tl.arange(0, BLOCK_M)
+    mv = tl.arange(0, BLOCK_M).to(tl.int64)
     base0 = pc * CHUNK
     acc = tl.zeros([BLOCK_K], dtype=tl.float32)
     for base in range(0, CHUNK, BLOCK_M):
@@ -204,7 +206,7 @@ def _wn_fwd_last_finish_kernel(
     BLOCK_K: tl.constexpr,
     STORE_NORM: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     cols = pid * BLOCK_K + tl.arange(0, BLOCK_K)
     cmask = cols < K
     ci = tl.arange(0, BLOCK_C)
@@ -229,8 +231,8 @@ def _wn_fwd_last_scale_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    pm = tl.program_id(0)
-    pk = tl.program_id(1)
+    pm = tle.program_id(0)
+    pk = tle.program_id(1)
     cols = pk * BLOCK_K + tl.arange(0, BLOCK_K)
     cmask = cols < K
     mo = pm * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -258,8 +260,8 @@ def _wn_fwd_mid_kernel(
     BLOCK_T: tl.constexpr,
     STORE_NORM: tl.constexpr,
 ):
-    n = tl.program_id(0)
-    t = tl.arange(0, BLOCK_T)
+    n = tle.program_id(0)
+    t = tl.arange(0, BLOCK_T).to(tl.int64)
     total = P * Q
     acc = 0.0
     for base in range(0, total, BLOCK_T):
@@ -310,7 +312,7 @@ def _wn_bwd_first_kernel(
     BLOCK_Q: tl.constexpr,
     SINGLE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     rows = pid * BLOCK_S + tl.arange(0, BLOCK_S)
     rmask = rows < S
     q = tl.arange(0, BLOCK_Q)
@@ -374,10 +376,10 @@ def _wn_bwd_last_kernel(
     BLOCK_K: tl.constexpr,
     SINGLE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     cols = pid * BLOCK_K + tl.arange(0, BLOCK_K)
     cmask = cols < K
-    mv = tl.arange(0, BLOCK_M)
+    mv = tl.arange(0, BLOCK_M).to(tl.int64)
     n = tl.load(n_ptr + cols, mask=cmask, other=1.0).to(tl.float32)
     inv = 1.0 / n
     inv3 = inv * inv * inv
@@ -441,8 +443,8 @@ def _wn_bwd_mid_kernel(
     ggs,
     BLOCK_T: tl.constexpr,
 ):
-    n = tl.program_id(0)
-    t = tl.arange(0, BLOCK_T)
+    n = tle.program_id(0)
+    t = tl.arange(0, BLOCK_T).to(tl.int64)
     total = P * Q
     norm = tl.load(n_ptr + n).to(tl.float32)
     inv = 1.0 / norm

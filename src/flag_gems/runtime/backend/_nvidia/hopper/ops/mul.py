@@ -23,6 +23,7 @@ from flag_gems.ops.mul import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.device_info import get_sm_count
 
 logger = logging.getLogger(__name__)
@@ -383,7 +384,7 @@ def mul_scalar_kernel(
     IS_BOOL: tl.constexpr,
     EVEN_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tle.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
         if dtype == "float32" or dtype == "bfloat16":
@@ -454,7 +455,7 @@ def mul_broadcast_2d_kernel(
     ):
         # Small non-power-of-two outer products avoid padding each row to a tile.
         if b_s0 == 0 and n_cols & (n_cols - 1) and SMALL_OUTER:
-            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            offsets = tle.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
             mask = offsets < n_elements
             a = tl.load(a_ptr + offsets // n_cols, mask, other=0.0).to(tl.float32)
             b = tl.load(b_ptr + offsets % n_cols, mask, other=0.0).to(tl.float32)
@@ -463,7 +464,7 @@ def mul_broadcast_2d_kernel(
             block_n: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(n_cols))
             block_m: tl.constexpr = max(1, BLOCK_SIZE // block_n)
             col_tiles: tl.constexpr = tl.cdiv(n_cols, block_n)
-            pid = tl.program_id(0)
+            pid = tle.program_id(0)
             rows = (pid // col_tiles) * block_m + tl.arange(0, block_m)
             cols = (pid % col_tiles) * block_n + tl.arange(0, block_n)
             mask = (rows[:, None] < n_elements // n_cols) & (cols[None, :] < n_cols)
@@ -480,7 +481,7 @@ def mul_broadcast_2d_kernel(
                 value = a[:, None] * b
             tl.store(out_ptr + rows[:, None] * n_cols + cols[None, :], value, mask)
     else:
-        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        offsets = tle.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         row = offsets // n_cols
         col = offsets % n_cols
