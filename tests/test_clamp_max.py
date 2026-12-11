@@ -110,9 +110,11 @@ def test_clamp_max_int8_overflow_scalar():
     # Values outside the dtype range are rejected before dispatch, matching
     # native "value cannot be converted to type int8_t without overflow".
     inp = torch.tensor([1, 2, 3], dtype=torch.int8, device=flag_gems.device)
-    if flag_gems.vendor_name == "enflame":
-        # torch_gcu's native clamp_max does not validate an integral scalar;
-        # only the FlagGems entry point raises the ATen error here.
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
+        # torch_gcu / torch-xpu native clamp_max does not validate an integral
+        # scalar; only the FlagGems entry point raises the ATen error here.
+        # (Reproduced on P800 outside FlagGems dispatch: the native call
+        # returns instead of raising, so only the Gems contract is asserted.)
         with pytest.raises(RuntimeError):
             flag_gems.clamp_max(inp, 200)
         return
@@ -126,7 +128,7 @@ def test_clamp_max_int8_overflow_scalar():
 def test_clamp_max_uint8_overflow_scalar():
     # Negative scalars outside [-255, 255] are rejected for uint8 as well.
     inp = torch.tensor([1, 2, 3], dtype=torch.uint8, device=flag_gems.device)
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "kunlunxin"):
         # Same native validation gap as the int8 case above.
         with pytest.raises(RuntimeError):
             flag_gems.clamp_max(inp, -256)
