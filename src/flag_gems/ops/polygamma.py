@@ -447,6 +447,14 @@ def polygamma(n, A):
 
 
 def polygamma_(A, n):
+    if torch.is_grad_enabled() and A.requires_grad:
+        if A.is_leaf or (
+            A._base is not None and A._base.is_leaf and A._base.requires_grad
+        ):
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return _PolygammaFunction.apply(n, A, True)
     return _polygamma_inplace_raw(A, n)
 
 
