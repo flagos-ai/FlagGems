@@ -217,7 +217,12 @@ def test_masked_scatter_inplace_empty_rejects_shape_change(input_shape, mask_sha
     with pytest.raises(RuntimeError, match="expand|broadcast"):
         op(inp, mask, src)
 
-    torch.testing.assert_close(inp, original)
+    assert inp.shape == original.shape
+    assert inp.dtype == original.dtype
+    assert inp.layout == original.layout
+    assert inp.device == original.device
+    unchanged = inp.cpu() == original.cpu()
+    utils.gems_assert_close(unchanged, torch.ones_like(unchanged), torch.bool, atol=0)
 
 
 @pytest.mark.masked_scatter
