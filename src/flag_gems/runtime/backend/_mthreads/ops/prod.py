@@ -273,6 +273,10 @@ def prod_kernel_dim(
 
 
 def prod(inp, *, dtype=None):
+    if inp.requires_grad and inp.is_floating_point():
+        from flag_gems.ops.prod import _ProdFunction
+
+        return _ProdFunction.apply(inp, None, False, dtype)
     logger.debug("GEMS_MTHREADS PROD")
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
@@ -297,6 +301,10 @@ def prod(inp, *, dtype=None):
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
+    if inp.requires_grad and inp.is_floating_point():
+        from flag_gems.ops.prod import _ProdFunction
+
+        return _ProdFunction.apply(inp, dim, keepdim, dtype)
     logger.debug("GEMS_MTHREADS PROD_DIM")
     dims = normalize_dims(inp, dim)
     if inp.ndim == 0 or dim is None:

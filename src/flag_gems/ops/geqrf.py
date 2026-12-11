@@ -93,44 +93,49 @@ def _geqrf_transpose_kernel(
 
 @libentry()
 @triton.jit
-def _geqrf_panel_factor_kernel(
+def _geqrf_column_kernel(
     w_ptr,
     tau_ptr,
     m,
     k,
     j0,
-    jend,
+    c,
     sWb,
     BLOCK_M: tl.constexpr,
 ):
-    # Factor panel columns j0..jend-1 of the column-major buffer W in one
-    # program per batch element: column c first absorbs reflectors j0..c-1,
-    # then is factorized (dlarfg) and packed in place.
+    # Factor one column c of the column-major buffer W in one program per batch
+    # element: the column first absorbs the panel reflectors j0..c-1, then is
+    # factorized (dlarfg) and packed in place.
+    #
+    # One column per launch: the previous version looped over a whole panel in
+    # a single program, so column c loaded reflectors that the same program had
+    # just stored. On Hygon that store->load pattern inside one kernel produced
+    # fp32-scale errors in the fp64 path (reconstruction error up to 1.4 for a
+    # (300,100) matrix; the same source as a plain @triton.jit copy compiled
+    # correctly). Kernel launches order the writes instead, and the
+    # reconstruction is back to ~4e-13.
     b = tl.program_id(0)
     base = b * sWb
     rows = tl.arange(0, BLOCK_M)
     rmask = rows < m
-    for c in range(j0, jend):
-        col = tl.load(w_ptr + base + c * m + rows, mask=rmask, other=0.0)
-        for r in range(j0, c):
-            ref = tl.load(
-                w_ptr + base + r * m + rows, mask=(rows > r) & rmask, other=0.0
-            )
-            v = tl.where(rows == r, 1.0, ref)
-            tau_r = tl.load(tau_ptr + b * k + r)
-            dot = tl.sum(v * col)
-            col = col - tau_r * dot * v
-        alpha = tl.sum(tl.where(rows == c, col, 0.0))
-        x2 = tl.sum(tl.where(rows > c, col * col, 0.0))
-        normx = tl.sqrt(alpha * alpha + x2)
-        safe = x2 > 0.0
-        sgn = tl.where(alpha >= 0.0, 1.0, -1.0)
-        beta = tl.where(safe, -sgn * normx, alpha)
-        vb0 = tl.where(safe, alpha - beta, 1.0)
-        tau_c = tl.where(safe, (beta - alpha) / beta, 0.0)
-        out = tl.where(rows == c, beta, tl.where(rows > c, col / vb0, col))
-        tl.store(w_ptr + base + c * m + rows, out, mask=rmask)
-        tl.store(tau_ptr + b * k + c, tau_c)
+    col = tl.load(w_ptr + base + c * m + rows, mask=rmask, other=0.0)
+    for r in range(j0, c):
+        ref = tl.load(w_ptr + base + r * m + rows, mask=(rows > r) & rmask, other=0.0)
+        v = tl.where(rows == r, 1.0, ref)
+        tau_r = tl.load(tau_ptr + b * k + r)
+        dot = tl.sum(v * col)
+        col = col - tau_r * dot * v
+    alpha = tl.sum(tl.where(rows == c, col, 0.0))
+    x2 = tl.sum(tl.where(rows > c, col * col, 0.0))
+    normx = tl.sqrt(alpha * alpha + x2)
+    safe = x2 > 0.0
+    sgn = tl.where(alpha >= 0.0, 1.0, -1.0)
+    beta = tl.where(safe, -sgn * normx, alpha)
+    vb0 = tl.where(safe, alpha - beta, 1.0)
+    tau_c = tl.where(safe, (beta - alpha) / beta, 0.0)
+    out = tl.where(rows == c, beta, tl.where(rows > c, col / vb0, col))
+    tl.store(w_ptr + base + c * m + rows, out, mask=rmask)
+    tl.store(tau_ptr + b * k + c, tau_c)
 
 
 @libentry()
@@ -270,7 +275,10 @@ def geqrf(A):
     j = 0
     while j < k:
         jend = j + _PANEL_NB if j + _PANEL_NB < k else k
-        _geqrf_panel_factor_kernel[(B,)](w, tau, m, k, j, jend, sWb, BM, num_warps=nw)
+        for c in range(j, jend):
+            _geqrf_column_kernel[(B,)](
+                w, tau, m, k, j, c, sWb, BLOCK_M=BM, num_warps=nw
+            )
         if jend < n:
             ntrail = n - jend
             _geqrf_panel_apply_kernel[(B * ntrail,)](

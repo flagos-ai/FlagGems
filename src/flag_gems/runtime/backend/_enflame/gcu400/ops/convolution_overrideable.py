@@ -378,7 +378,7 @@ def _pad_window_copy_kernel(
     tl.store(dst, v, mask=m)
 
 
-def _pad_spatial(input, padding_h, padding_w):
+def _pad_spatial(input, padding_h, padding_w, min_width=0):
     """Spatially zero-pad H/W so every conv tap stays in bounds (the kernel
     then needs no width/height masks) and the padded W extent is a multiple
     of 16 elements.  Implemented as a zero allocation (factory) plus the
@@ -388,8 +388,11 @@ def _pad_spatial(input, padding_h, padding_w):
     """
     in_n, in_c, in_h, in_w = input.shape
     w_target = ((in_w + 2 * padding_w + 15) // 16) * 16
-    # Valid conv reads [0, in_w) on the W axis regardless of the 16-wide pad, so a contiguous input needs no copy.
-    if padding_h == 0 and padding_w == 0 and input.is_contiguous():
+    # Lanes of the dot tile past out_width are masked but still issue address
+    # calculations, so the padded plane must cover min_width to stay allocated.
+    if min_width > w_target:
+        w_target = ((min_width + 15) // 16) * 16
+    if padding_h == 0 and padding_w == 0 and input.is_contiguous() and w_target == in_w:
         return input, in_h, in_w
     block_w = triton.next_power_of_2(in_w)
     if not input.is_contiguous() or block_w > _MAX_PAD_BLOCK_W:
@@ -451,7 +454,16 @@ def _conv2d_forward(input, weight, bias, stride, padding, dilation, groups, out=
         pad_c += _MIN_DOT_DIM - (weight_c + pad_c)
     weight_c_padded = weight_c + pad_c
     input = _pad_input_channels(input, groups, weight_c, pad_c)
-    input, in_h_pad, in_w_pad = _pad_spatial(input, padding_height, padding_width)
+    last_wo0 = ((out_width - 1) // block_wo) * block_wo
+    min_read_w = (
+        last_wo0
+        + (block_wo - 1) * stride_width
+        + (weight_width - 1) * dilation_width
+        + 1
+    )
+    input, in_h_pad, in_w_pad = _pad_spatial(
+        input, padding_height, padding_width, min_read_w
+    )
 
     # Repack the weight to (KH*KW, out_c, CI_pad): every per-tap (CO, CI)
     # slab becomes a contiguous tile and the channel pad lanes are zeros.

@@ -36,6 +36,8 @@ import logging
 
 import torch
 
+from .chunk_backward import prepare_backward, run_backward
+
 logger = logging.getLogger(__name__)
 
 
@@ -94,23 +96,24 @@ class ChunkFunction(torch.autograd.Function):
         ctx.dim = dim
         ctx.chunks = chunks
         ctx.inp_shape = tuple(inp.shape)
+        nd = inp.dim()
+        d = dim if dim >= 0 else dim + nd
+        ctx.sizes = [length for _, length in _chunk_offsets(ctx.inp_shape[d], chunks)]
+        ctx.cfg = prepare_backward(ctx.inp_shape, dim, ctx.sizes, inp.dtype)
         return tuple(chunk_view(inp.detach(), chunks, dim))
 
     @staticmethod
     def backward(ctx, *grads):
-        from .chunk_backward import chunk_backward
-
-        nd = len(ctx.inp_shape)
-        dim = ctx.dim if ctx.dim >= 0 else ctx.dim + nd
         if all(g is not None for g in grads):
-            return chunk_backward(list(grads), dim), None, None
+            return run_backward(ctx.cfg, grads), None, None
         # An unused chunk arrives as ``None``. Its slice of the gradient is
         # genuinely zero, so materialise that instead of dropping the entry --
         # the offsets of the remaining chunks depend on the full size list.
+        nd = len(ctx.inp_shape)
+        dim = ctx.dim if ctx.dim >= 0 else ctx.dim + nd
         reference = next((g for g in grads if g is not None), None)
-        sizes = [length for _, length in _chunk_offsets(ctx.inp_shape[dim], ctx.chunks)]
         filled = []
-        for grad, length in zip(grads, sizes):
+        for grad, length in zip(grads, ctx.sizes):
             if grad is None:
                 shape = list(ctx.inp_shape)
                 shape[dim] = length
@@ -118,7 +121,7 @@ class ChunkFunction(torch.autograd.Function):
                     shape, dtype=reference.dtype, device=reference.device
                 )
             filled.append(grad)
-        return chunk_backward(filled, dim), None, None
+        return run_backward(ctx.cfg, filled), None, None
 
 
 def chunk(inp, chunks, dim=0):

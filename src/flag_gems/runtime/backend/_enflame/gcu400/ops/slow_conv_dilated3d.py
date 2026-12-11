@@ -198,52 +198,32 @@ def _conv3d_mixed(
 def _pick_blocks(N, COUT, CIN, P_TOTAL, KVOL3, dtype):
     """Workload-class (BLOCK_CO, BLOCK_P, BK) heuristic.
 
-    The classes separate tiny spatial outputs, 1x1x1 (pure channel GEMM),
-    few-output-channel and deep-contraction shapes.  Every branch keeps
-    ``BK >= 16`` so ``tl.dot`` is legal and gives the small tiles enough
-    programs to fill the device.
+    The classes separate the 1x1x1 channel GEMM, shallow contractions with
+    many output positions, medium contractions, and deep contractions.  The
+    ``BLOCK_P * BK`` product is capped so the ``BK``-row operand tile stays
+    inside the per-program DSM budget on this backend.
     """
-    per_n_p = P_TOTAL // max(1, N)
     K = CIN * KVOL3
     p2 = triton.next_power_of_2
+    per_n_p = P_TOTAL // max(1, N)
 
-    def pick_bp(bc):
-        # Largest output-position tile that still launches at least 48
-        # programs, matching the GCU400 scheduling-unit count.
-        for bp in (128, 64, 32):
-            progs = triton.cdiv(P_TOTAL, bp) * triton.cdiv(COUT, bc) * N
-            if progs >= 48:
-                return bp
-        return 32
-
-    if per_n_p < 1024:  # tiny spatial output
-        bc, bp = 16, 16
-        bk = min(64, p2(CIN) * 2)
-    elif KVOL3 == 1:  # 1x1x1 channel GEMM
-        bc, bp = 16, 128
-        bk = p2(CIN)
-    elif COUT <= 16:  # few channels, big spatial
-        bc, bp = 16, 128
-        bk = min(32, p2(CIN) * 2)
-    elif COUT <= 32:
-        if K >= 800:  # deep contraction (Cin=32 x 3x3x3)
-            bc, bp = 16, 64
-            bk = min(128, p2(CIN) * 2)
-        else:
-            bc = 32
-            bp = pick_bp(bc)
-            bk = min(128, p2(CIN) * 4)
-    else:  # COUT >= 64
-        if K >= 1024:  # heaviest contraction (Cin=64 x 3x3x3)
-            bc = 32
-            bp = pick_bp(bc)
-            bk = p2(CIN)
-        else:
-            bc = 32
-            bp = pick_bp(bc)
-            bk = min(128, p2(CIN) * 4)
-    bk = max(16, bk)
-    return bc, bp, bk
+    if KVOL3 == 1:  # 1x1x1 channel GEMM
+        bc = 16 if COUT <= 16 else (32 if COUT <= 32 else 64)
+        bp = 128
+        bk = min(max(16, p2(CIN)), 8192 // bp)
+    elif K <= 64:  # shallow contraction over many output positions
+        bc = 16
+        bp = 256 if per_n_p >= 4096 else 128
+        bk = min(max(16, p2(K)), 8192 // bp)
+    elif K <= 256:
+        bc = 16
+        bp = 64
+        bk = min(32, max(16, p2(CIN) * 4))
+    else:
+        bc = 32 if COUT <= 32 else 64
+        bp = 128
+        bk = min(64, 8192 // bp)
+    return bc, bp, max(16, bk)
 
 
 def _fill_bias_or_zero(out, bias):
@@ -426,7 +406,7 @@ def _launch(
         prec = 0
     else:
         prec = 2
-    num_warps = 8 if BLOCK_CO * BLOCK_P > 2048 else 4
+    num_warps = 4
 
     grid = (triton.cdiv(P_TOTAL, BLOCK_P), triton.cdiv(COUT, BLOCK_CO), N)
     with torch_device_fn.device(inp.device):

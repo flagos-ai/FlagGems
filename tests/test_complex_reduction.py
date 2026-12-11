@@ -289,14 +289,32 @@ def test_complex_reduction_multiple_partial_stages(name, size):
     ],
 )
 def test_complex_reduction_nonfinite_device_contract(name, values):
-    # Capture the current device's native contract before enabling this op.
-    # CPU complex mean's div_ path differs from CUDA's real factor for inf/nan.
+    # Prefer same-device ATen parity, without FlagGems registration.
     x = torch.tensor(values, dtype=torch.complex64, device=flag_gems.device)
-    expected = getattr(torch, name)(x).cpu()
+    try:
+        native = getattr(torch, name)(x)
+    except RuntimeError as exc:
+        if (
+            flag_gems.device != "musa"
+            or "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" not in str(exc)
+        ):
+            raise
+        # MUSA's reference rejects complex64 here. These fixtures contain
+        # one +inf and otherwise positive real units, with zero imaginary
+        # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
+        # has an imaginary NaN from inf * 0, in either input order.
+        imag = float("nan") if name == "prod" else 0.0
+        expected = torch.tensor(complex(float("inf"), imag), dtype=torch.complex64)
+    else:
+        expected = native.cpu()
     with utils.scoped_reduction_registration(name):
         actual = getattr(torch, name)(x).cpu()
-    torch.testing.assert_close(actual.real, expected.real, equal_nan=True)
-    torch.testing.assert_close(actual.imag, expected.imag, equal_nan=True)
+    utils.gems_assert_close(
+        actual.real, expected.real, torch.float32, equal_nan=True, atol=1e-5
+    )
+    utils.gems_assert_close(
+        actual.imag, expected.imag, torch.float32, equal_nan=True, atol=1e-5
+    )
 
 
 def test_complex_reduction_legal_graph_replay():
