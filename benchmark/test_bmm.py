@@ -17,7 +17,6 @@ import torch
 
 import flag_gems
 from flag_gems import bmm_w8a8_fp8
-from flag_gems.ops.bmm import bmm_out as triton_bmm_out  # noqa: flag_gems_dispatch
 
 from . import base, consts
 
@@ -179,7 +178,7 @@ def _quantize_b_fp8_per_nk_block(B, block_n=128, block_k=128):
 def _triton_bmm_bf16_block_scale_baseline(
     A, B, A_fp8, B_fp8, A_scale, B_scale, out, block_m, block_n, block_k
 ):
-    return triton_bmm_out(A, B, out)
+    return flag_gems.bmm_out(A, B, out)
 
 
 def _gems_bmm_w8a8_fp8(

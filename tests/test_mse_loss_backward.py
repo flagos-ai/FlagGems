@@ -16,9 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.mse_loss_backward import (
-    mse_loss_backward as generic_backward,
-)  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 
@@ -54,8 +51,7 @@ def test_mse_loss_backward(shape, dtype, reduction):
 @pytest.mark.parametrize("reduction", [0, 1, 2])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape", [(4,), (2, 3), (1025,)])
-@pytest.mark.parametrize("implementation", ["generic", "public"])
-def test_mse_loss_backward_scalar_grad(shape, dtype, reduction, implementation):
+def test_mse_loss_backward_scalar_grad(shape, dtype, reduction):
     if flag_gems.vendor_name == "enflame" and reduction == 0:
         pytest.skip(
             "aten::mse_loss_backward aborts (SIGABRT) on the GCU device "
@@ -74,8 +70,5 @@ def test_mse_loss_backward_scalar_grad(shape, dtype, reduction, implementation):
         utils.to_reference(target),
         reduction,
     )
-    if implementation == "generic":
-        res_out = generic_backward(grad_output, inp, target, reduction)
-    else:
-        res_out = flag_gems.mse_loss_backward(grad_output, inp, target, reduction)
+    res_out = flag_gems.mse_loss_backward(grad_output, inp, target, reduction)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
