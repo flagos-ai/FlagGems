@@ -37,7 +37,7 @@ def test_sparse_mask_backward(dtype):
 
     ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     res_out = flag_gems.sparse_mask(inp, mask)
-    utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense())
+    utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense().to(dtype))
 
     out_grad = torch.randn_like(ref_out.to_dense())
     ref_grad = utils.to_reference(out_grad, True)
