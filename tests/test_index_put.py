@@ -591,7 +591,7 @@ def test_index_put_duplicate_accumulate():
         x, (idx.to(flag_gems.device),), values.to(flag_gems.device), accumulate=True
     )
     assert actual is x
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
 
 
 @pytest.mark.index_put
