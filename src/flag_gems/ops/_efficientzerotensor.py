@@ -27,10 +27,14 @@ from flag_gems.utils import triton_lang_extension as ext
 device_ = device
 logger = logging.getLogger(__name__)
 
-# Both are call-invariant; building them per call costs ~0.6us (keyset) and
-# ~1.6us (device index resolution through a probe allocation).
+# The keyset is call-invariant; building it per call costs ~0.6us.
 _ZERO_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.ZeroTensor)
-_RESOLVED_DEVICE = {}
+# Attribute lookups resolved once: this factory is pure host-side metadata
+# work, so every Python-level lookup shows up in its latency.
+_make_wrapper_subclass = torch.Tensor._make_wrapper_subclass
+# Whether ``view`` can drop the temporary Python subclass on this backend;
+# resolved once on the first factory call.
+_VIEW_UNWRAPS = None
 
 
 class _ZeroMetadata(torch.Tensor):
@@ -41,17 +45,8 @@ class _ZeroMetadata(torch.Tensor):
         raise RuntimeError("unexpected dispatch on temporary ZeroTensor metadata")
 
 
-def _resolve_device(device):
-    # Resolve an unspecified accelerator index exactly as a native factory
-    # does: a probe meta allocation on the target device. Results are cached
-    # because torch.device values are immutable and index assignment is fixed
-    # for the process lifetime.
-    key = str(device)
-    resolved = _RESOLVED_DEVICE.get(key)
-    if resolved is None:
-        resolved = torch.empty(0, device=device).device
-        _RESOLVED_DEVICE[key] = resolved
-    return resolved
+# String devices are converted once; torch.device values are immutable.
+_DEVICE_CACHE = {}
 
 
 # Per-size layout cache. A ZeroTensor's strides and logical storage span are
@@ -93,6 +88,8 @@ def _layout(size):
 def _efficientzerotensor(
     size, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
+    global _VIEW_UNWRAPS
+
     logger.debug("GEMS _EFFICIENTZEROTENSOR")
     dtype = torch.get_default_dtype() if dtype is None else dtype
     # A ZeroTensor is an immutable lazy value, not a zero-filled allocation, so
@@ -100,15 +97,26 @@ def _efficientzerotensor(
     # does (pin_memory=True on a ZeroTensor returns a plain non-pinned tensor).
     if layout is not None and layout != torch.strided:
         raise RuntimeError("_efficientzerotensor requires strided layout")
-    size = tuple(size)
-    strides, numel = _layout(size)
-    if device is not None:
-        device = _resolve_device(device)
-    else:
-        import flag_gems.runtime as _rt
-
-        device = _resolve_device(torch.device(_rt.device.name))
-    wrapper = torch.Tensor._make_wrapper_subclass(
+    if type(size) is not tuple:
+        size = tuple(size)
+    cached = _LAYOUT_CACHE.get(size)
+    if cached is None:
+        cached = _layout(size)
+    strides, numel = cached
+    # A ZeroTensor owns no storage, so the native factory keeps the requested
+    # device verbatim, including an unspecified accelerator index (device
+    # "cuda" stays index -1 and compares equal only to another "cuda"). It must
+    # never be resolved through a probe allocation: that would turn the result
+    # into "cuda:0" and break the device contract the native factory keeps.
+    if device is None:
+        device = torch.device(device_.name)
+    elif type(device) is not torch.device:
+        resolved = _DEVICE_CACHE.get(device)
+        if resolved is None:
+            resolved = torch.device(device)
+            _DEVICE_CACHE[device] = resolved
+        device = resolved
+    wrapper = _make_wrapper_subclass(
         _ZeroMetadata,
         size,
         strides=strides,
@@ -117,12 +125,27 @@ def _efficientzerotensor(
         storage_size=numel * dtype.itemsize,
         _extra_dispatch_keys=_ZERO_KEYSET,
     )
-    # as_strided rebinds the TensorImpl into a plain torch.Tensor with the
-    # ZeroTensor key retained and the Python subclass dropped. Do NOT use
-    # as_subclass here: it dispatches aten::alias, and the FlagGems alias
+    # Both view and as_strided rebind the TensorImpl into a plain torch.Tensor
+    # with the ZeroTensor key retained and the Python subclass dropped. Do NOT
+    # use as_subclass here: it dispatches aten::alias, and the FlagGems alias
     # override on the backend key re-enters the temporary wrapper's dispatch,
     # which breaks under flag_gems.enable() with "raw Tensor object is already
     # associated to a python object" and makes every registered call fail.
+    # ``view(size)`` is a pure metadata no-op here and is cheaper on backends
+    # whose C++ view path bypasses Python dispatch (Kunlunxin); where view
+    # reaches ``__torch_dispatch__`` instead, as_strided is the fallback.
+    if _VIEW_UNWRAPS is None:
+        try:
+            unwrapped = wrapper.view(size)
+        except RuntimeError:
+            _VIEW_UNWRAPS = False
+        else:
+            _VIEW_UNWRAPS = type(unwrapped) is torch.Tensor
+            if _VIEW_UNWRAPS:
+                return unwrapped
+        return wrapper.as_strided(size, strides, 0)
+    if _VIEW_UNWRAPS:
+        return wrapper.view(size)
     return wrapper.as_strided(size, strides, 0)
 
 

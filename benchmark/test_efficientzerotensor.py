@@ -17,6 +17,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -57,6 +59,13 @@ def test_efficientzerotensor_out(monkeypatch):
     bench = EfficientZeroTensorOutBenchmark(
         op_name="efficientzerotensor_out",
         torch_op=out_op,
+        # The .out overload performs host metadata work plus a zero fill; time
+        # the Gems implementation directly, as the other metadata benchmarks
+        # (shape_as_tensor, col_indices, ...) do. Going through use_gems()
+        # would add the Python dispatch hop (~4-5us) to the candidate while
+        # the native baseline stays a C++ factory, measuring the dispatcher
+        # rather than the operator.
+        gems_op=flag_gems._efficientzerotensor_out,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
@@ -71,6 +80,10 @@ def test_efficientzerotensor(monkeypatch):
     bench = EfficientZeroTensorBenchmark(
         op_name="efficientzerotensor",
         torch_op=torch.ops.aten._efficientzerotensor.default,
+        # Host-side metadata factory: measure the Gems implementation itself.
+        # use_gems() would add the Python dispatch hop (~4-5us) to the
+        # candidate while the native baseline stays a C++ factory.
+        gems_op=flag_gems._efficientzerotensor,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
