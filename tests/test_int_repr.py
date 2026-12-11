@@ -266,14 +266,31 @@ def _apply_layout(inp, layout):
 # the original, unmodified rows.
 _ENFLAME_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded"})
 
+# kunlunxin: the device cannot materialize these quantized views at all (the
+# transposed/strided/expanded clone raises ``CUDA error: invalid device
+# function`` and channels_last raises ``as_strided_view_update`` NOT
+# IMPLEMENTED), so the reference oracle can never be built for them.
+_KUNLUNXIN_UNBUILDABLE_LAYOUTS = frozenset(
+    {"transposed", "strided_last", "expanded", "channels_last"}
+)
+
 
 def _skip_unbuildable_layout(layout):
-    """Skip the enflame-only quantized views that this backend cannot build."""
+    """Skip the quantized views this backend cannot build."""
     if layout in _ENFLAME_UNBUILDABLE_LAYOUTS and flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame backend cannot build this quantized view: transpose "
             "drops the quantizer and expand falls back to the cpu, so the "
             "device int_repr kernel cannot be exercised"
+        )
+    if (
+        layout in _KUNLUNXIN_UNBUILDABLE_LAYOUTS
+        and flag_gems.vendor_name == "kunlunxin"
+    ):
+        pytest.skip(
+            "kunlunxin backend cannot build this quantized view (device "
+            "clone / as_strided raise invalid device function / NOT "
+            "IMPLEMENTED), so the device int_repr kernel cannot be exercised"
         )
 
 
