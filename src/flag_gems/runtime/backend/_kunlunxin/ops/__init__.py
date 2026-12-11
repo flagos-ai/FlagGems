@@ -875,6 +875,7 @@ from .pdist_forward import pdist_forward
 from .permute_copy import permute_copy
 from .pinverse import pinverse  # noqa: F401
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
+from .poisson_nll_loss import poisson_nll_loss  # noqa: F401
 from .polar import polar
 from .polygamma import polygamma, polygamma_, polygamma_out
 from .pow import (
@@ -2077,6 +2078,7 @@ __all__ = [
     "pinverse",
     "pixel_unshuffle",
     "pixel_unshuffle_out",
+    "poisson_nll_loss",
     "polar",
     "polygamma",
     "polygamma_",
