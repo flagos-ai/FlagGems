@@ -19,6 +19,8 @@ weight: 30
  limitations under the License.
  -->
 
+{{< katex />}}
+
 # MetaX GPU 后端深度优化指南
 
 Triton Kernel 通过 MACA（MetaX Accelerated Computing Architecture，沐曦加速计算架构）编译器流水线在 MetaX GPU 上执行。MACA 在 API 层面与 CUDA 高度兼容，但在物理执行模型上存在若干关键差异：每个 Warp 宽度为 64 Lane、每个加速处理器（AP，Accelerated Processor）拥有独立的片上存储布局，以及 L1 仅作为流式缓存（不缓存重用数据）。这些差异要求我们在分块设计、占用率规划和内存访问模式上采取针对性的优化策略。

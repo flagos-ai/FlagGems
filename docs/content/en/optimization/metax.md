@@ -19,6 +19,8 @@ weight: 30
  limitations under the License.
  -->
 
+{{< katex />}}
+
 # MetaX GPU Backend Optimization Guide
 
 Triton kernels execute on MetaX GPUs through the MACA (MetaX Accelerated Computing Architecture) compiler pipeline. While MACA is CUDA-compatible at the API level, its physical execution model differs substantially from NVIDIA: a 64-lane warp, a distinct on-chip memory layout per Accelerated Processor (AP), and a streaming-only L1 cache. These differences require deliberate optimization strategies in tiling, occupancy planning, and memory access patterns.
