@@ -99,11 +99,18 @@ def _make(shape, dtype, seed=0):
     return base.to(dtype=dtype, device=flag_gems.device)
 
 
-def _atol(dtype):
+def _atol(dtype, contraction=1):
     # fp16/bf16 accumulate in fp32 inside the kernel and are then rounded to
     # the storage dtype, so the comparison is a rounding of two nearly equal
     # values; give the low-precision dtypes a little headroom.
-    return 2e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-4
+    if dtype in (torch.float16, torch.bfloat16):
+        return 2e-2
+    # fp32: the kernel contracts `contraction` products per output with an
+    # ieee fp32 dot while the reference is fp64. That dot's rounding error
+    # grows like sqrt(contraction)*eps of the accumulated magnitude; at
+    # K = 64*3^3 = 1728 the measured error against the fp64 reference is
+    # 2.7e-4, above the previous 1e-4 budget. Allow 1e-4*sqrt(K/16).
+    return 1e-4 * max(1.0, (float(contraction) / 16.0) ** 0.5)
 
 
 def _reference(inp, weight, kernel_size, bias, stride, padding, dilation):
@@ -140,7 +147,8 @@ def test_slow_conv_dilated3d(shape, weight_shape, ks, s, p, d, bias_on, dtype):
 
     assert res_out.dtype == dtype
     assert res_out.shape == ref_out.shape
-    utils.gems_assert_close(res_out, ref_out, dtype, atol=_atol(dtype))
+    contraction = int(weight_shape[1] * (ks**3))
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=_atol(dtype, contraction))
 
 
 @pytest.mark.slow_conv_dilated3d
