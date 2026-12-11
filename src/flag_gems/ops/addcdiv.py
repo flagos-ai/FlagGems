@@ -25,6 +25,19 @@ from flag_gems.utils import pointwise_dynamic
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _div_rn_fallback(numerator, denominator):
+    return numerator / denominator
+
+
+if hasattr(tl.math, "div_rn"):
+    _div_rn = tl.math.div_rn
+elif hasattr(tl, "div_rn"):
+    _div_rn = tl.div_rn
+else:
+    _div_rn = _div_rn_fallback
+
+
 @pointwise_dynamic(
     is_tensor=[True, True, True, False], promotion_methods=[(0, 1, 2, "DEFAULT")]
 )
@@ -50,11 +63,11 @@ def addcdiv_backward_kernel(grad_output, tensor1, tensor2, value):
     denominator = tensor2.to(tl.float32)
     # ATen materializes value / tensor2 in tensor2's dtype before multiplying
     # by the upstream gradient. Keep the rounding before broadcast reduction.
-    tensor1_scale = tl.math.div_rn(value, denominator).to(tensor2.dtype)
+    tensor1_scale = _div_rn(value, denominator).to(tensor2.dtype)
     grad_tensor1 = grad * tensor1_scale.to(tl.float32)
     scaled_numerator = (value * numerator).to(tensor1.dtype)
     squared_denominator = (denominator * denominator).to(tensor2.dtype)
-    quotient = tl.math.div_rn(
+    quotient = _div_rn(
         scaled_numerator.to(tl.float32), squared_denominator.to(tl.float32)
     ).to(tensor1.dtype)
     grad_tensor2 = -grad_output * quotient
