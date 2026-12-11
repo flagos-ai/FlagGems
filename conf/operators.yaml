@@ -18337,7 +18337,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.5.0'
+  - alpha: '5.6'
 - id: remainder
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign
