@@ -104,7 +104,6 @@ HAS_TLE_WARP_SPECIALIZATION = (
 
 
 if HAS_TLE_DEVICE_MESH and tle_exp is not None:
-
     BLOCK_CLUSTER_MESH = tle_exp.device_mesh({"block_cluster": [("cluster_x", 2)]})
     TLE_CLUSTER_SIZE = 2
     TLE_REMOTE_BM = 64

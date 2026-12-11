@@ -89,6 +89,22 @@ def blackman_window(
 
     if device is None:
         device = torch.device(runtime.device.name)
+    else:
+        device = torch.device(device)
+
+    # CPU fallback: the Triton kernel below cannot take CPU pointers, and the
+    # window constructors accept a device argument, so callers may legitimately
+    # ask for one (the test harness does under --ref cpu). Match the sibling
+    # hamming_window operator and delegate to the native implementation.
+    if device.type == "cpu":
+        return torch.blackman_window(  # allow-torch-compute: CPU fallback only
+            window_length,
+            periodic=periodic,
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            pin_memory=pin_memory,
+        )
 
     out = torch.empty(
         (window_length,),
