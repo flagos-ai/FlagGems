@@ -149,6 +149,8 @@ def quantile(
             raise RuntimeError("quantile() out tensor must be on the input device")
 
     if isinstance(q, float):
+        if not 0.0 <= q <= 1.0:
+            raise RuntimeError("quantile() q values must be in the range [0, 1]")
         q = torch.tensor(q, device=inp.device)
     scalar_q = q.ndim == 0
     Q = 1 if q.numel() == 1 else len(q)
