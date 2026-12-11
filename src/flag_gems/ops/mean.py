@@ -155,12 +155,13 @@ def mean_dim_kernel_non_inner_vec(
     acc = tl.zeros((BLOCK_SIZE_K, VEC_SIZE), dtype=ACC_DTYPE)
 
     base = pid_m * N * K
+    offsets = base + k_offsets
 
-    for n in range(N):
-        offsets = base + n * K + k_offsets
+    for _ in range(N):
         # This will trigger vectorized load if VEC_SIZE >= 4 and aligned
         val = tl.load(input_ptr + offsets, mask=k_mask, other=0.0)
         acc += val.to(ACC_DTYPE)
+        offsets += K
 
     mean_val = acc / N
 
@@ -196,7 +197,7 @@ def mean_dim_kernel_non_inner(
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
     if ONE_TILE_PER_CTA:
-        n_offsets = tl.arange(0, TILE_N)[:, None]
+        n_offsets = tl.arange(0, TILE_N).to(tl.int64)[:, None]
         inp_offset = pid_m * N * K + n_offsets * K + k_offsets
         mask = (n_offsets < N) & (k_offsets < K)
         input_ptrs = input_ptr + inp_offset
@@ -211,7 +212,7 @@ def mean_dim_kernel_non_inner(
     else:
         sum_tile = tl.zeros([TILE_N, TILE_K], dtype=cdtype)
         for start_n in range(0, N, TILE_N):
-            n_offsets = start_n + tl.arange(0, TILE_N)[:, None]
+            n_offsets = (start_n + tl.arange(0, TILE_N)).to(tl.int64)[:, None]
             inp_offsets = pid_m * N * K + n_offsets * K + k_offsets
             mask = (n_offsets < N) & (k_offsets < K)
             inp = tl.load(input_ptr + inp_offsets, mask=mask, other=0).to(cdtype)

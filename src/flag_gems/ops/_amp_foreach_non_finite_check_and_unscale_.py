@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ def _amp_foreach_non_finite_check_and_unscale_kernel(
     num_elements,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tle.program_id(0)
     block_start = pid * BLOCK_SIZE
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = block_start + offsets < num_elements
