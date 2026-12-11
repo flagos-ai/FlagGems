@@ -2189,11 +2189,7 @@ _FULL_CONFIG = (
         "mv",
         mv,
         None,
-        (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
-            if vendor_name == "nvidia"
-            else ()
-        ),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("mvlgamma", mvlgamma),
     ("mvlgamma_", mvlgamma_),

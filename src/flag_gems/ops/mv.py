@@ -203,6 +203,8 @@ def mv_backward(grad_output, inp, vec, output_mask=(True, True)):
 
     M, N = inp.shape
     if M == 0 or N == 0:
+        if need_vec:
+            grad_vec.zero_()
         return grad_inp, grad_vec
     grad_inp_ptr = grad_inp if need_inp else inp
     grad_vec_ptr = grad_vec if need_vec else vec

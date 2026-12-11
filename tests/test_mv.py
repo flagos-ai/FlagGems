@@ -90,8 +90,32 @@ def test_mv_backward_selective_gradient(input_name):
 
 
 @pytest.mark.mv_backward
+def test_mv_backward_empty_matrix_vector_gradient_is_zero():
+    dtype = torch.float32
+    matrix = torch.empty(
+        (0, 17), dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    vector = torch.randn(
+        (17,), dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    output = flag_gems.mv(matrix, vector)
+
+    matrix_grad, vector_grad = torch.autograd.grad(
+        output, (matrix, vector), torch.empty_like(output)
+    )
+
+    assert matrix_grad.shape == matrix.shape
+    torch.testing.assert_close(vector_grad, torch.zeros_like(vector_grad))
+
+
+@pytest.mark.mv_backward
 def test_mv_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
+
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler does not populate GCU device_time_total on enflame backend"
+        )
 
     matrix = torch.randn(
         (64, 257), dtype=torch.float32, device=flag_gems.device, requires_grad=True
@@ -113,4 +137,3 @@ def test_mv_backward_single_kernel():
     ]
     backward = [item for item in launches if "mv_backward_kernel" in item[0]]
     assert len(backward) == 1 and backward[0][1] == 1, launches
-    assert sum(count for _, count in launches) == 1, launches

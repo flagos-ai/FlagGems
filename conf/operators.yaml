@@ -15557,7 +15557,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: mvlgamma
   description: 'Computes the multivariate log-gamma function element-wise (out-of-place).
 
