@@ -1552,7 +1552,7 @@ from flag_gems.ops.sigmoid import sigmoid, sigmoid_, sigmoid_backward
 from flag_gems.ops.sign import sign, sign_, sign_backward, sign_out
 from flag_gems.ops.signbit import signbit, signbit_out
 from flag_gems.ops.silu import silu, silu_, silu_backward, silu_backward_out
-from flag_gems.ops.sin import sin, sin_
+from flag_gems.ops.sin import sin, sin_, sin_backward
 from flag_gems.ops.sinc import sinc, sinc_
 from flag_gems.ops.sinh import sinh, sinh_
 from flag_gems.ops.slice_backward import slice_backward
@@ -3409,6 +3409,7 @@ __all__ = [
     "silu_backward_out",
     "sin",
     "sin_",
+    "sin_backward",
     "sinc",
     "sinc_",
     "sinh",
