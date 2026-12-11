@@ -2102,6 +2102,22 @@ atanh_backward_:
     - 4096
   shape_desc: backward input shape
 
+ormqr_backward:
+  shapes:
+  - - 8
+    - 4
+    - 3
+  - - 32
+    - 16
+    - 16
+  - - 64
+    - 32
+    - 32
+  - - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 ormqr input shape
+
 norm_backward:
   shapes:
   - - 257
