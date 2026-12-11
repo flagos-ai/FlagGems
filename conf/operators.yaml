@@ -8350,19 +8350,6 @@ ops:
   - Math
   stages:
   - stable: '2.0'
-- id: ge_backward
-  description: Backward of the element-wise greater-or-equal comparison through
-    autograd. The comparison result is a bool tensor, which is non-differentiable
-    in ATen, so the backward contributes zero gradients to both operands.
-  for:
-  - ge_backward
-  labels:
-  - aten
-  - pointwise
-  kind:
-  - Math
-  stages:
-  - alpha: '5.4'
 - id: ge_scalar
   description: The scalar version of `ge()`.
   for:
