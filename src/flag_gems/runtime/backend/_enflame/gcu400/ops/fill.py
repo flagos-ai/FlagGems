@@ -19,7 +19,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.runtime.backend._enflame.gcu400.ops.sum import sum as _backend_sum
 from flag_gems.utils import libentry
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -532,6 +531,9 @@ def fill_scalar_(self, value=0):
 # is what the native formula produces.  Both halves are produced by this
 # backend: the zero gradient by the tuned flat write kernel below, and the
 # value gradient by the backend ``sum`` kernel instead of the shared one.
+from flag_gems.runtime.backend._enflame.gcu400.ops.sum import (  # noqa: E402
+    sum as _backend_sum,
+)
 
 
 def _zero_grad(input):
