@@ -19,11 +19,11 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import device
+from flag_gems.runtime import device as _runtime_device
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
-device = device.name
+device = _runtime_device.name
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
@@ -139,16 +139,22 @@ def _ne_flat_kernel(
             _ne_tile(a_ptr, b_ptr, o_ptr, start, lim, BLOCK, CAST)
 
 
-# Fixed launch shape, re-swept on gcu:2 with triton.testing.do_bench (the
-# harness timer for this op): one warp owns a BLOCK-wide tile, so BLOCK is the
-# per-lane DMA size and sets bandwidth.  Worst case is the fp16/bf16 5-byte
-# traffic (2 read + 2 read + 1 bool write): 16384 -> 403 GB/s (old),
-# 65536 -> 416 GB/s, 131072 -> 412 GB/s; fp32 9-byte traffic: 65536 -> 437 GB/s,
-# 131072 -> 432 GB/s; 1G elements: 65536 -> 467/468 GB/s vs torch 450/458.
-# Small tensors use an exact-size tile in one program (4096 elem: BLOCK=256
-# grid=16 was 23.3 us, BLOCK=4096 grid=1 is 13.9 us, torch 16.8 us).
+# Fixed launch shape: one warp owns a BLOCK-wide tile, so BLOCK is the
+# per-lane DMA size and sets bandwidth.
 _BIG_BLOCK = 65536
 _BIG_CAP = 96
+
+
+def _num_warps_for(block):
+    """Warp count for a launch of this BLOCK size.
+
+    4 warps per 65536-element tile (16 KB per lane, fp16). A single warp
+    gives each thread a 2048-element slice of the unrolled loop and
+    register allocation becomes the bottleneck.
+    """
+    if block >= 32768 and _runtime_device.vendor_name == "nvidia":
+        return 4
+    return 1
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -349,7 +355,7 @@ def _run_scalar(t, s):
         BLOCK=block,
         CAST=cast,
         USE_I64=n > _INT32_MAX,
-        num_warps=1,
+        num_warps=_num_warps_for(block),
     )
     return out
 
@@ -380,7 +386,14 @@ def _ne_run(self, other):
                 block //= 2
             grid = (min(triton.cdiv(n, block), _BIG_CAP),)
             _ne_flat_big[grid](
-                a, b, out, n, CAST=cast, BLOCK=block, CAP=_BIG_CAP, num_warps=1
+                a,
+                b,
+                out,
+                n,
+                CAST=cast,
+                BLOCK=block,
+                CAP=_BIG_CAP,
+                num_warps=_num_warps_for(block),
             )
         else:
             block = _block_for(n)
@@ -392,7 +405,7 @@ def _ne_run(self, other):
                 BLOCK=block,
                 CAST=cast,
                 USE_I64=n > _INT32_MAX,
-                num_warps=1,
+                num_warps=_num_warps_for(block),
             )
         return out
 
@@ -449,7 +462,7 @@ def _ne_run(self, other):
         shp[7],
         BLOCK=block,
         CAST=cast,
-        num_warps=1,
+        num_warps=_num_warps_for(block),
     )
     return out
 
