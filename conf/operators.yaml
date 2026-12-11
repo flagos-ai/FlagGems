@@ -8710,19 +8710,6 @@ ops:
   - Math
   stages:
   - stable: '2.0'
-- id: gt_backward
-  description: Backward of the element-wise greater-than comparison through autograd.
-    The comparison result is a bool tensor, which is non-differentiable in ATen,
-    so the backward contributes zero gradients to both operands.
-  for:
-  - gt_backward
-  labels:
-  - aten
-  - pointwise
-  kind:
-  - Math
-  stages:
-  - alpha: '5.4'
 - id: gt_scalar
   description: The scalar version of `gt()`.
   for:
