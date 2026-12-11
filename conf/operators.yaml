@@ -3462,9 +3462,9 @@ ops:
   stages:
   - alpha: '5.4'
 - id: cholesky_solve_backward
-  description: The backward computation of `cholesky_solve()`, computing the gradient
-    of the solution with respect to the right-hand side. Exercised through the autograd
-    of the forward operator.
+  description: The backward computation of `cholesky_solve()`, computing the gradients
+    of the solution with respect to the right-hand side and to the Cholesky factor.
+    Exercised through the autograd of the forward operator.
   for:
   - cholesky_solve
   labels:
@@ -3473,7 +3473,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: '5.5.0'
+  - alpha: '5.6'
 - id: cholesky_solve_helper
   description: 'Solves a positive-definite linear system using its lower- or upper-triangular
 
