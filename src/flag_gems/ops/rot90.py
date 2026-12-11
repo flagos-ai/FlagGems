@@ -21,196 +21,171 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import _triton_version_at_least
 
 logger = logging.getLogger(__name__)
+_LEGACY_CONSTEXPR_TUPLES = not _triton_version_at_least(3, 3)
+
+
+def _normalize_dims(dims):
+    if isinstance(dims, int):
+        raise TypeError("rot90(): argument 'dims' must be tuple of ints, not int")
+    return tuple(dims)
 
 
 @triton.autotune(configs=runtime.get_tuned_config("rot90"), key=["n_elements"])
 @triton.jit
-def rot90_kernel_2d(
+def rot90_kernel(
     in_ptr,
     out_ptr,
     n_elements,
-    M,
-    N,
-    k_norm,
+    OUT_SHAPE: tl.constexpr,
+    IN_STRIDES: tl.constexpr,
+    BASE_OFFSET: tl.constexpr,
+    LARGE: tl.constexpr,
+    TILED: tl.constexpr,
+    TILE: tl.constexpr,
+    LEGACY_CONSTEXPR_TUPLES: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """
-    rot90 kernel for rotating a tensor by 90 degrees in the plane [0, 1].
+    pid = tl.program_id(0)
+    if LARGE:
+        pid = pid.to(tl.int64)
 
-    Input shape: [M, N, D2, D3, ...]
-    Output shape for k=1,3: [N, M, D2, D3, ...]
-    Output shape for k=0,2: [M, N, D2, D3, ...]
-
-    Formulas (verified):
-    - k=0 (identity): out[i,j] = in[i,j] -> in_dim0=out_dim0, in_dim1=out_dim1
-    - k=1 (90° clockwise): out[i,j] = in[j, N-1-i]
-      -> in_dim0=out_dim1, in_dim1=N-1-out_dim0
-    - k=2 (180°): out[i,j] = in[M-1-i, N-1-j]
-      -> in_dim0=M-1-out_dim0, in_dim1=N-1-out_dim1
-    - k=3 (270° clockwise / 90° CCW): out[i,j] = in[M-1-j, i]
-      -> in_dim0=M-1-out_dim1, in_dim1=out_dim0
-    """
-    pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    m_minus_1 = M - 1
-    n_minus_1 = N - 1
-
-    # Product of the dims after the rotation plane [D2 * D3 * ...] (1 for 2D input)
-    trailing = n_elements // (M * N)
-
-    if k_norm == 0:
-        # Identity case - output same shape as input [M, N, ...]
-        stride_0 = n_elements // M
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder // trailing
-        trailing_offset = remainder % trailing
-
-        in_dim0 = out_dim0
-        in_dim1 = out_dim1
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
-
-    elif k_norm == 1:
-        # 90° clockwise - output shape [N, M, ...]
-        stride_0 = n_elements // N
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder // trailing
-        trailing_offset = remainder % trailing
-
-        # out[i,j] = in[j, N-1-i] where i=out_dim0, j=out_dim1
-        in_dim0 = out_dim1
-        in_dim1 = n_minus_1 - out_dim0
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
-
-    elif k_norm == 2:
-        # 180° - output same shape as input [M, N, ...]
-        stride_0 = n_elements // M
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder // trailing
-        trailing_offset = remainder % trailing
-
-        # out[i,j] = in[M-1-i, N-1-j]
-        in_dim0 = m_minus_1 - out_dim0
-        in_dim1 = n_minus_1 - out_dim1
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
-
-    else:  # k_norm == 3
-        # 270° clockwise - output shape [N, M, ...]
-        stride_0 = n_elements // N
-        out_dim0 = offsets // stride_0
-        remainder = offsets % stride_0
-        out_dim1 = remainder // trailing
-        trailing_offset = remainder % trailing
-
-        # out[i,j] = in[M-1-j, i]
-        in_dim0 = m_minus_1 - out_dim1
-        in_dim1 = out_dim0
-
-        stride_0_in = n_elements // M
-        in_offset = in_dim0 * stride_0_in + in_dim1 * trailing + trailing_offset
-
-    x = tl.load(in_ptr + in_offset, mask=mask)
-    tl.store(out_ptr + offsets, x, mask=mask)
+    if TILED:
+        # Odd rotations swap axes. Load coalesced input rows and transpose
+        # the block before storing coalesced output rows.
+        if LEGACY_CONSTEXPR_TUPLES:
+            rows: tl.constexpr = OUT_SHAPE.value[0]
+            columns: tl.constexpr = OUT_SHAPE.value[1]
+            row_stride: tl.constexpr = IN_STRIDES.value[0]
+            column_stride: tl.constexpr = IN_STRIDES.value[1]
+        else:
+            rows: tl.constexpr = OUT_SHAPE[0]
+            columns: tl.constexpr = OUT_SHAPE[1]
+            row_stride: tl.constexpr = IN_STRIDES[0]
+            column_stride: tl.constexpr = IN_STRIDES[1]
+        column_tiles: tl.constexpr = (columns + TILE - 1) // TILE
+        row = (pid // column_tiles) * TILE + tl.arange(0, TILE)
+        col = (pid % column_tiles) * TILE + tl.arange(0, TILE)
+        input_offsets = (
+            BASE_OFFSET + col[:, None] * column_stride + row[None, :] * row_stride
+        )
+        valid = (col[:, None] < columns) & (row[None, :] < rows)
+        values = tl.load(in_ptr + input_offsets, mask=valid)
+        output_offsets = row[:, None] * columns + col[None, :]
+        tl.store(out_ptr + output_offsets, tl.trans(values), mask=tl.trans(valid))
+    else:
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        remaining = offsets
+        input_offsets = BASE_OFFSET + tl.full((BLOCK_SIZE,), 0, offsets.dtype)
+        for axis in tl.static_range(len(OUT_SHAPE) - 1, -1, -1):
+            if LEGACY_CONSTEXPR_TUPLES:
+                extent = OUT_SHAPE.value[axis]
+                stride = IN_STRIDES.value[axis]
+            else:
+                extent = OUT_SHAPE[axis]
+                stride = IN_STRIDES[axis]
+            input_offsets += (remaining % extent) * stride
+            remaining //= extent
+        valid = offsets < n_elements
+        values = tl.load(in_ptr + input_offsets, mask=valid)
+        tl.store(out_ptr + offsets, values, mask=valid)
 
 
-def rot90_2d(inp, k, dims, out):
-    """Handle the case when dims = [0, 1] using optimized Triton kernel."""
-    M = inp.shape[dims[0]]
-    N = inp.shape[dims[1]]
+def _rot90_impl(input, k, dims):
+    """Rotate the selected plane without materializing a contiguous input."""
+    dims = _normalize_dims(dims)
+    ndim = input.ndim
+    if ndim < 2 or len(dims) != 2:
+        raise RuntimeError(
+            "rot90 requires at least two dimensions and two rotation axes"
+        )
+    dim0, dim1 = dims
+    if not -ndim <= dim0 < ndim or not -ndim <= dim1 < ndim:
+        raise RuntimeError("rot90 rotation axes are out of range")
+    dim0 %= ndim
+    dim1 %= ndim
+    if dim0 == dim1:
+        raise RuntimeError("rot90 rotation axes must be different")
+
+    k_norm = k % 4
+    out_shape = list(input.shape)
+    input_strides = list(input.stride())
+    if k_norm % 2:
+        out_shape[dim0], out_shape[dim1] = out_shape[dim1], out_shape[dim0]
+        input_strides[dim0], input_strides[dim1] = (
+            input_strides[dim1],
+            input_strides[dim0],
+        )
+
+    # A reversed axis starts at its last element and advances with a negative stride.
+    base_offset = 0
+    if k_norm in (1, 2):
+        base_offset += (out_shape[dim0] - 1) * input_strides[dim0]
+        input_strides[dim0] *= -1
+    if k_norm in (2, 3):
+        base_offset += (out_shape[dim1] - 1) * input_strides[dim1]
+        input_strides[dim1] *= -1
+
+    out = torch.empty(out_shape, device=input.device, dtype=input.dtype)
     n_elements = out.numel()
     if n_elements == 0:
-        return
+        return out
 
-    # Normalize k to 0, 1, 2, 3
-    k_norm = ((k % 4) + 4) % 4
-
-    grid = lambda META: (triton.cdiv(n_elements, META["BLOCK_SIZE"]),)
-    with torch_device_fn.device(inp.device):
-        rot90_kernel_2d[grid](
-            inp,
+    contiguous = input.is_contiguous()
+    large = n_elements >= 2**31
+    if not contiguous:
+        max_input_offset = sum(
+            (size - 1) * stride for size, stride in zip(input.shape, input.stride())
+        )
+        large = large or max_input_offset >= 2**31
+    # H20 measurements favored a 16x16 transpose tile on large contiguous matrices.
+    # Smaller or strided inputs use the per-vendor autotuned block size.
+    tile = 16
+    tiled = ndim == 2 and k_norm % 2 == 1 and n_elements >= 65536 and contiguous
+    if tiled:
+        blocks = triton.cdiv(out_shape[0], tile) * triton.cdiv(out_shape[1], tile)
+        grid = lambda meta: (blocks,)
+    else:
+        grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    with torch_device_fn.device(input.device):
+        rot90_kernel[grid](
+            input,
             out,
             n_elements,
-            M,
-            N,
-            k_norm,
+            tuple(out_shape),
+            tuple(input_strides),
+            base_offset,
+            large,
+            tiled,
+            tile,
+            _LEGACY_CONSTEXPR_TUPLES,
         )
+    return out
+
+
+def rot90_backward(grad, k=1, dims=[0, 1]):
+    """Rotate the output gradient in the opposite direction in one launch."""
+    logger.debug("GEMS ROT90_BACKWARD")
+    return _rot90_impl(grad, -k, dims)
+
+
+class Rot90AutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, k, dims):
+        ctx.k = k
+        ctx.dims = dims
+        return _rot90_impl(input, k, dims)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return rot90_backward(grad_output, ctx.k, ctx.dims), None, None
 
 
 def rot90(input, k=1, dims=[0, 1]):
-    """
-    Rotate an n-D tensor by 90 degrees in the plane specified by dims.
-
-    Args:
-        input: the input tensor
-        k: number of times to rotate (default: 1)
-        dims: axis to rotate (default: [0, 1])
-
-    Returns:
-        Rotated tensor
-    """
     logger.debug("GEMS ROT90")
-    x = input
-    if not x.is_contiguous():
-        x = x.contiguous()
-
-    dim0, dim1 = dims[0], dims[1]
-    M = x.shape[dim0]
-    N = x.shape[dim1]
-
-    # Normalize k to 0, 1, 2, 3
-    k_norm = ((k % 4) + 4) % 4
-
-    # For k=0 or k=2, output shape is same as input
-    # For k=1 or k=3, output dims are swapped
-    if k_norm == 0 or k_norm == 2:
-        out_shape = list(x.shape)
-    else:
-        out_shape = list(x.shape)
-        out_shape[dim0] = N
-        out_shape[dim1] = M
-
-    out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-
-    if dim0 == 0 and dim1 == 1:
-        # Direct path for dims = [0, 1]
-        rot90_2d(x, k, dims, out)
-    else:
-        # General case: transpose to bring dims to [0, 1], rotate, transpose back
-        ndim = x.ndim
-
-        # Build permutation to move dims[0] and dims[1] to front
-        perm = [dim0, dim1]
-        for i in range(ndim):
-            if i != dim0 and i != dim1:
-                perm.append(i)
-
-        # Inverse permutation to restore original order
-        inverse_perm = [0] * ndim
-        inverse_perm[dim0] = 0
-        inverse_perm[dim1] = 1
-        idx = 2
-        for i in range(ndim):
-            if i != dim0 and i != dim1:
-                inverse_perm[i] = idx
-                idx += 1
-
-        # Transpose, rotate 2D plane, transpose back
-        x_transposed = x.permute(perm)
-        out_transposed = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        rot90_2d(x_transposed, k, [0, 1], out_transposed)
-        out.copy_(out_transposed.permute(inverse_perm))
-
-    return out
+    dims = _normalize_dims(dims)
+    if torch.is_grad_enabled() and input.requires_grad:
+        return Rot90AutogradFunction.apply(input, k, dims)
+    return _rot90_impl(input, k, dims)
