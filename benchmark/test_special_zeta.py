@@ -19,7 +19,7 @@ import torch
 
 import flag_gems
 
-from . import base
+from . import base, consts
 
 _ZETA_DTYPES = [torch.float32]
 if flag_gems.runtime.device.support_fp64:
@@ -179,5 +179,24 @@ def test_special_zeta_scalar_tensor_out():
         torch_op=torch.ops.aten.special_zeta.self_scalar_out,
         input_fn=_scalar_tensor_out_input,
         dtypes=_ZETA_DTYPES,
+    )
+    bench.run()
+
+
+def zeta_backward_input_fn(shape, dtype, device):
+    x = torch.rand(shape, dtype=dtype, device=device) + 1.0
+    q = torch.rand(shape, dtype=dtype, device=device) + 1.0
+    yield x, q
+
+
+@pytest.mark.special_zeta_backward
+def test_special_zeta_backward():
+    bench = base.GenericBenchmark(
+        input_fn=zeta_backward_input_fn,
+        op_name="special_zeta_backward",
+        torch_op=torch.special.zeta,
+        gems_op=flag_gems.special_zeta,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()
