@@ -72,6 +72,53 @@ def test_hash_tensor(shape, dtype, dim, keepdim):
 
 
 @pytest.mark.hash_tensor
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", [[0], [-1], [0, 2]])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_hash_tensor_native_nondifferentiability(dtype, dim, keepdim):
+    inp = torch.randn((3, 4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
+    ref_inp = utils.to_reference(inp)
+    # Only the native comparison is conditional. Always exercise FlagGems so a
+    # missing local ATen schema cannot hide a kernel or autograd regression.
+    res_out = flag_gems.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
+    assert res_out.dtype == torch.uint64
+    assert not res_out.requires_grad
+    assert res_out.grad_fn is None
+    weights = torch.randn(res_out.shape, device=flag_gems.device, requires_grad=True)
+    inp_grad, weight_grad = torch.autograd.grad(
+        (res_out.to(torch.float32) * weights).sum(), (inp, weights), allow_unused=True
+    )
+    assert inp_grad is None
+    utils.gems_assert_equal(weight_grad, res_out.to(torch.float32))
+    if not hasattr(torch.ops.aten, "hash_tensor"):
+        pytest.skip(
+            "Native aten::hash_tensor schema unavailable; FlagGems checks passed"
+        )
+    ref_out = torch.ops.aten.hash_tensor(ref_inp, dim, keepdim=keepdim, mode=0)
+    utils.gems_assert_equal(res_out, ref_out)
+    assert ref_out.dtype == torch.uint64
+    assert not ref_out.requires_grad
+    assert ref_out.grad_fn is None
+    native_out = torch.ops.aten.hash_tensor(inp, dim, keepdim=keepdim, mode=0)
+    native_weights = torch.randn(
+        native_out.shape, device=flag_gems.device, requires_grad=True
+    )
+    native_grad, _ = torch.autograd.grad(
+        (native_out.to(torch.float32) * native_weights).sum(),
+        (inp, native_weights),
+        allow_unused=True,
+    )
+    assert native_grad is None
+
+
+@pytest.mark.hash_tensor
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_hash_tensor_requires_grad_rejects_integer(dtype):
+    with pytest.raises(RuntimeError, match="only Tensors of floating point"):
+        torch.ones((4, 8), dtype=dtype, device=flag_gems.device).requires_grad_()
+
+
+@pytest.mark.hash_tensor
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + [torch.bool])
 @pytest.mark.parametrize("dim", [None, -1])

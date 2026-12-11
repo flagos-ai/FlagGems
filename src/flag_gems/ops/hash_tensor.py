@@ -137,6 +137,11 @@ def _tile_shape(M, N, row_contig, elem_size):
 
 
 def hash_tensor(x, dim, keepdim=False, mode=0):
+    logger.debug("GEMS HASH_TENSOR")
+    return _hash_tensor_impl(x, dim, keepdim=keepdim, mode=mode)
+
+
+def _hash_tensor_impl(x, dim, keepdim=False, mode=0):
     """Compute hash_tensor: XOR reduction of 64-bit bit patterns along specified dimensions.
 
     Args:
@@ -148,8 +153,6 @@ def hash_tensor(x, dim, keepdim=False, mode=0):
     Returns:
         Tensor with dtype uint64 containing XOR hash values
     """
-    logger.debug("GEMS HASH_TENSOR")
-
     dtype = x.dtype
     device = x.device
 
