@@ -1962,7 +1962,12 @@ _FULL_CONFIG = (
     ("linalg_ldl_factor_ex", ldl_factor_ex),
     ("linalg_ldl_solve", linalg_ldl_solve),
     ("linalg_lstsq", linalg_lstsq),
-    ("linalg_lu", linalg_lu),
+    (
+        "linalg_lu",
+        linalg_lu,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_lu.out", linalg_lu_out),
     ("linalg_lu_factor", linalg_lu_factor),
     ("linalg_lu_factor.out", linalg_lu_factor_out),
