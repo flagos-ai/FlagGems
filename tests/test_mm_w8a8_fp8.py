@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -224,6 +226,10 @@ def test_mm_w8a8_fp8_mthreads_dense_reuse(N):
 @pytest.mark.skipif(not scaled_mm_backend_available(), reason="FP8 scaled MM backend")
 @pytest.mark.parametrize("M,N,K", [(32, 64, 128), (256, 256, 8192)])
 def test_mm_w8a8_fp8_graph_updates(M, N, K):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame exposes no torch.musa/CUDA-graph stream backend for this test"
+        )
     a = torch.randn((M, K), device=flag_gems.device).to(torch.float8_e4m3fn)
     b = torch.randn((N, K), device=flag_gems.device).to(a.dtype).T
     sa, sb = _external_scales(a, b, rowwise=True)
@@ -598,3 +604,93 @@ def test_mm_w8a8_fp8_hopper_torch_rowwise(M, N, K):
         torch.linalg.vector_norm(expected.float()).clamp_min(1e-12)
     )
     assert relative_error < 0.005
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("M,N,K", [(32, 64, 128), (16, 4096, 1280)])
+@pytest.mark.parametrize("scale_layout", ["contiguous", "strided", "broadcast"])
+def test_mm_w8a8_fp8_hygon_scale_stride(M, N, K, scale_layout):
+    torch.manual_seed(42)
+    a = torch.randn((M, K), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((N, K), device=a.device).to(a.dtype).T
+    sa, sb = _external_scales(a, b, rowwise=True)
+    if scale_layout == "contiguous":
+        sa, sb = sa.contiguous(), sb.contiguous()
+    elif scale_layout == "broadcast":
+        sa, sb = sa[:1].expand(M), sb[:1].expand(N)
+    ref = _scaled_fp8_reference(a, b, sa, sb)
+    for dtype in (torch.bfloat16, torch.float32):
+        out = torch.empty((M, N), device=a.device, dtype=dtype)
+        result = flag_gems.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+        assert result is out
+        torch.testing.assert_close(result, ref.to(dtype), rtol=0.01, atol=0.01)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_family_pruning():
+    import triton
+
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    meta = dict(BLOCK_M=16, BLOCK_N=32, BLOCK_K=256, GROUP_M=8, SPLIT_K=8)
+    stream = triton.Config({**meta, "FAMILY": 0}, num_warps=4, num_stages=2)
+    tiled = triton.Config({**meta, "FAMILY": 1}, num_warps=1, num_stages=2)
+    invalid_tiled = triton.Config({**meta, "FAMILY": 1}, num_warps=4, num_stages=2)
+    invalid_family = triton.Config({**meta, "FAMILY": 2}, num_warps=1, num_stages=2)
+    configs = [stream, tiled, invalid_tiled, invalid_family]
+    assert op._prune(configs, dict(M=8, N=512, K=4096)) == [stream, tiled]
+    assert tiled not in op._prune(configs, dict(M=16, N=1792, K=5120))
+    # A short K cannot support eight nonempty partitions.
+    assert not op._prune(configs, dict(M=8, N=512, K=128))
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("family", [0, 1])
+@pytest.mark.parametrize("split_k", [1, 8])
+@pytest.mark.parametrize("K", [4096, 4128])
+def test_mm_w8a8_fp8_hygon_families_graph(family, split_k, K):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    M, N = 8, 512
+    torch.manual_seed(42)
+    a = torch.randn((M, K), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((N, K), device=a.device).to(a.dtype).T
+    sa, sb = _external_scales(a, b, rowwise=True)
+    out = torch.full((M, N), float("nan"), device=a.device, dtype=torch.bfloat16)
+
+    def run():
+        op._pipeline(
+            a,
+            b,
+            sa,
+            sb,
+            out,
+            M,
+            N,
+            K,
+            False,
+            False,
+            str(a.device),
+            BLOCK_M=16,
+            BLOCK_N=32,
+            BLOCK_K=256,
+            GROUP_M=8,
+            SPLIT_K=split_k,
+            num_warps=4 if family == 0 else 1,
+            num_stages=2,
+            FAMILY=family,
+        )
+
+    run()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for scale in (0.75, 1.25):
+        sa.fill_(scale)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        ref = _scaled_fp8_reference(a, b, sa, sb)
+        torch.testing.assert_close(out, ref.to(out.dtype), rtol=0.01, atol=0.01)

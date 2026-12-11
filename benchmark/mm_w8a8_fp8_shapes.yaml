@@ -1,0 +1,72 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# FP8 w8a8 GEMM shapes for the Hygon BW1101 (gfx938) mm_w8a8_fp8 path.
+#
+# The seven (N, K) columns come from DeepSeek-V4.1-Flash decode/prefill
+# projections; M spans 8..1024 to cover both decode (M<=32) and prefill.
+# Shape format follows the BlasBenchmark convention: [b, M, N, K] with b=1.
+# 49 representative shapes (7 x (N,K) x 7 M).
+mm:
+  shapes:
+  - [1, 8, 4096, 1280]
+  - [1, 16, 4096, 1280]
+  - [1, 32, 4096, 1280]
+  - [1, 128, 4096, 1280]
+  - [1, 256, 4096, 1280]
+  - [1, 512, 4096, 1280]
+  - [1, 1024, 4096, 1280]
+  - [1, 8, 32768, 1280]
+  - [1, 16, 32768, 1280]
+  - [1, 32, 32768, 1280]
+  - [1, 128, 32768, 1280]
+  - [1, 256, 32768, 1280]
+  - [1, 512, 32768, 1280]
+  - [1, 1024, 32768, 1280]
+  - [1, 8, 5120, 2304]
+  - [1, 16, 5120, 2304]
+  - [1, 32, 5120, 2304]
+  - [1, 128, 5120, 2304]
+  - [1, 256, 5120, 2304]
+  - [1, 512, 5120, 2304]
+  - [1, 1024, 5120, 2304]
+  - [1, 8, 1792, 5120]
+  - [1, 16, 1792, 5120]
+  - [1, 32, 1792, 5120]
+  - [1, 128, 1792, 5120]
+  - [1, 256, 1792, 5120]
+  - [1, 512, 1792, 5120]
+  - [1, 1024, 1792, 5120]
+  - [1, 8, 4608, 5120]
+  - [1, 16, 4608, 5120]
+  - [1, 32, 4608, 5120]
+  - [1, 128, 4608, 5120]
+  - [1, 256, 4608, 5120]
+  - [1, 512, 4608, 5120]
+  - [1, 1024, 4608, 5120]
+  - [1, 8, 25600, 6144]
+  - [1, 16, 25600, 6144]
+  - [1, 32, 25600, 6144]
+  - [1, 128, 25600, 6144]
+  - [1, 256, 25600, 6144]
+  - [1, 512, 25600, 6144]
+  - [1, 1024, 25600, 6144]
+  - [1, 8, 5120, 8192]
+  - [1, 16, 5120, 8192]
+  - [1, 32, 5120, 8192]
+  - [1, 128, 5120, 8192]
+  - [1, 256, 5120, 8192]
+  - [1, 512, 5120, 8192]
+  - [1, 1024, 5120, 8192]
+  shape_desc: "b, M, N, K"

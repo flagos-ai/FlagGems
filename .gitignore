@@ -50,3 +50,10 @@ rpm-packages/
 
 # flag_gems test-run artifacts
 log/
+
+# Hygon FP8 development scratch space (local only, never upstream)
+/dev/
+# Benchmark run artifacts written by the harness
+/benchmark/results/
+# Standalone TLE probe kept out of the upstream tree
+/benchmark/hygon_tle_mmac_address_reorder.py

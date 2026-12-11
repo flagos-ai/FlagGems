@@ -1,0 +1,205 @@
+# gfx938 candidates for tiled GEMM and the full split-K pipeline.
+mm_w8a8_fp8:
+- gen: true
+  param_map: &fp8_pipeline_params
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: block_n
+      BLOCK_K: block_k
+      GROUP_M: group_m
+      SPLIT_K: split_k
+      FAMILY: family
+    num_warps: warps
+    num_stages: stages
+  family: [0]
+  block_m: [16]
+  block_n: [16]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256, 512]
+  group_m: [8]
+  split_k: [1]
+  warps: [1, 2]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [64]
+  block_k: [64, 256, 512]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16, 32]
+  block_n: [256]
+  block_k: [64, 128]
+  group_m: [1]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [32]
+  block_n: [32]
+  block_k: [256, 512]
+  group_m: [8]
+  split_k: [1]
+  warps: [2, 4]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [32]
+  block_n: [64]
+  block_k: [256, 512]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [64]
+  block_n: [64, 128]
+  block_k: [128, 256]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [64]
+  block_n: [64]
+  block_k: [512]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128, 256]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [256]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [256]
+  block_n: [256]
+  block_k: [64]
+  group_m: [1, 4, 8, 16]
+  split_k: [1]
+  warps: [8]
+  stages: [2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16, 32]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [4, 8, 16]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16, 32, 128]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [4]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [256]
+  block_k: [128]
+  group_m: [8]
+  split_k: [4, 8, 16]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [2, 4, 8]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [256]
+  group_m: [8]
+  split_k: [4]
+  warps: [8]
+  stages: [1]
+# The small-M swapped stream kernel also supports four waves for this tile.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [2, 4, 8]
+  warps: [4]
+  stages: [2]
+
+# Adjacent split count validated for small M / narrow N.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [8]
+  warps: [4]
+  stages: [1]
+# Compete with the swapped stream kernel using the complete tiled pipeline.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [1]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [8]
+  warps: [1]
+  stages: [2]

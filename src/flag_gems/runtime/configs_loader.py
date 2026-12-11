@@ -30,6 +30,10 @@ _HYGON_BLAS_META_FIELDS = {
         "BLOCK_SIZE_K": "BLOCK_K",
         "GROUP_SIZE_M": "GROUP_M",
     },
+    "mm_w8a8_fp8_hygon": {
+        name: name
+        for name in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "GROUP_M", "SPLIT_K", "FAMILY")
+    },
     "bmm_hygon": {
         "FAMILY": "FAMILY",
         "TM": "M",
@@ -1071,6 +1075,11 @@ class TunedConfigLoader(object):
                 "addmm_hygon",
                 expand_yaml_path=self._get_expand_config_path("addmm"),
                 yaml_op_name="addmm",
+            ),
+            "mm_w8a8_fp8_hygon": self._build_single_expand_spec(
+                "mm_w8a8_fp8_hygon",
+                expand_yaml_path=self._get_expand_config_path("mm_w8a8_fp8"),
+                yaml_op_name="mm_w8a8_fp8",
             ),
             "bmm_hygon": self._build_single_expand_spec(
                 "bmm_hygon",
