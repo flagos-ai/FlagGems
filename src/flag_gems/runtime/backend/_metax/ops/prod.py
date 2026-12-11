@@ -20,6 +20,8 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.prod import prod as typed_prod
+from flag_gems.ops.prod import prod_dim as typed_prod_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -61,8 +63,20 @@ def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, prod_val)
 
 
+def _uses_typed_prod(input_dtype, output_dtype):
+    # Keep the existing floating path; integer operands and integer output
+    # require dtype conversion before multiplication, including for bool.
+    if input_dtype.is_complex or (output_dtype is not None and output_dtype.is_complex):
+        return False
+    return not input_dtype.is_floating_point or (
+        output_dtype is not None and not output_dtype.is_floating_point
+    )
+
+
 def prod(inp, *, dtype=None):
     logger.debug("GEMS_METAX PROD")
+    if _uses_typed_prod(inp.dtype, dtype):
+        return typed_prod(inp, dtype=dtype)
     if dtype is None:
         dtype = inp.dtype
 
@@ -132,6 +146,8 @@ def prod_kernel(
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_METAX PROD_DIM")
+    if _uses_typed_prod(inp.dtype, dtype):
+        return typed_prod_dim(inp, dim, keepdim, dtype=dtype)
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = inp.shape
