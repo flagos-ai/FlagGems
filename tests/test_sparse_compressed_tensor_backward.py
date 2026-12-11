@@ -46,7 +46,9 @@ def test_sparse_compressed_tensor_backward(dtype):
     res_out = flag_gems.sparse_compressed_tensor(
         crow, col, values, size, layout=torch.sparse_csr
     )
-    utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense())
+    utils.gems_assert_equal(
+        res_out.to_dense(), ref_out.to_dense().to(values.dtype)
+    )
 
     out_grad = torch.randn(size, dtype=dtype, device=flag_gems.device)
     ref_grad = utils.to_reference(out_grad, True)
@@ -76,7 +78,9 @@ def test_sparse_compressed_tensor_backward_csc(dtype=torch.float64):
     res_out = flag_gems.sparse_compressed_tensor(
         ccol, row, values, size, layout=torch.sparse_csc
     )
-    utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense())
+    utils.gems_assert_equal(
+        res_out.to_dense(), ref_out.to_dense().to(values.dtype)
+    )
 
     out_grad = torch.randn(size, dtype=dtype, device=flag_gems.device)
     ref_grad = utils.to_reference(out_grad, True)
@@ -105,7 +109,9 @@ def test_sparse_compressed_tensor_backward_non_contiguous_values(dtype=torch.flo
     res_out = flag_gems.sparse_compressed_tensor(
         crow, col, values, size, layout=torch.sparse_csr
     )
-    utils.gems_assert_equal(res_out.to_dense(), ref_out.to_dense())
+    utils.gems_assert_equal(
+        res_out.to_dense(), ref_out.to_dense().to(values.dtype)
+    )
 
     out_grad = torch.randn(size, dtype=dtype, device=flag_gems.device)
     ref_grad = utils.to_reference(out_grad, True)
