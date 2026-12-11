@@ -26,24 +26,18 @@ logger = logging.getLogger(__name__)
 # never trips the hardware grid.x limit (65535): each program walks a
 # grid-strided range of tiles instead of owning exactly one tile.
 _GRID_SIZE = 48
-_BLOCK_SIZE = 8192
-# The linear arm (source and destination coincide element for element) is a pure
-# 1R1W stream, so it follows the 1R1W recipe: a wide 64K-element tile at 48 CTAs.
-# Measured 2026-11-21 with an identical grid-stride body, native baseline in
-# brackets: (2048x8192) fp16 split 512 48.4us(B8192) -> 26.7us [33.8us];
-# (8192x8192) fp16 split 2048 112.5us -> 90.8us [99.6us];
-# (8x8192x8192) fp16 split 2048 888us -> 694us [701us]; same shape fp32
-# 1445us -> 1386us [1401us].
+_BLOCK_SIZE = 65536
+# A wide 64K-element tile keeps the linear 1R1W stream at 48 CTAs.
 _LINEAR_BLOCK_SIZE = 65536
 _MIN_BLOCK_SIZE = 256
+_MAX_ROWS_PER_TILE = 16
 _NUM_WARPS = 4
 _MAX_RANK = 8
-# The transposing copy keeps its tile inside a fixed byte budget: a wide tile
-# amortises the transpose, but an over-wide one (a 512x128 tile over 4-byte
-# elements) exceeds the register budget of the device.
-_TRANSPOSE_TILE_BYTES = 128 * 1024
-_TRANSPOSE_BLOCK_M = 256
+# The transposing copy is bound by per-row-segment launch cost, not tile area,
+# so it uses the largest 128 KiB tile that fits the DSM budget and only as many
+# programs as there are DIEs.
 _TRANSPOSE_NUM_WARPS = 8
+_TRANSPOSE_GRID = 24
 _INT32_LIMIT = 2**31
 
 # Tile walk modes of ``_split_copy_rows_kernel``. ``tl.constexpr`` keeps them
@@ -188,6 +182,54 @@ def _split_copy_rows_kernel(
 
 
 @triton.jit
+def _split_copy_rows2d_kernel(
+    src_ptr,
+    dst_ptr,
+    n_rows,
+    outer,
+    src_outer_stride,
+    src_base,
+    row_len,
+    ROWS: tl.constexpr,
+    COLS: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+):
+    """Strided 2-D block copy of whole rows via ``make_block_ptr``.
+
+    ``src`` rows live at ``src_outer_stride`` apart inside one chunk while the
+    destination rows are contiguous, so the tile is a 1R1W 2-D stream whose last
+    axis is unit-step in both tensors. Block pointers expose that pattern to the
+    DTE; a raw address tensor lowers to per-element access instead. Each tile of
+    ``ROWS`` rows stays inside a single chunk (the caller guarantees
+    ``outer % ROWS == 0``).
+    """
+    pid = tl.program_id(axis=0)
+    n_tiles = tl.cdiv(n_rows, ROWS)
+    for tile in tl.range(pid, n_tiles, GRID_SIZE):
+        row0 = tile * ROWS
+        chunk_index = row0 // outer
+        outer_start = row0 - chunk_index * outer
+        src_p = tl.make_block_ptr(
+            base=src_ptr + src_base + chunk_index * row_len,
+            shape=(outer, row_len),
+            strides=(src_outer_stride, 1),
+            offsets=(outer_start, 0),
+            block_shape=(ROWS, COLS),
+            order=(1, 0),
+        )
+        dst_p = tl.make_block_ptr(
+            base=dst_ptr,
+            shape=(n_rows, row_len),
+            strides=(row_len, 1),
+            offsets=(row0, 0),
+            block_shape=(ROWS, COLS),
+            order=(1, 0),
+        )
+        values = tl.load(src_p, boundary_check=(0, 1), padding_option="zero")
+        tl.store(dst_p, values, boundary_check=(0, 1))
+
+
+@triton.jit
 def _split_copy_transpose_kernel(
     src_ptr,
     dst_ptr,
@@ -317,6 +359,7 @@ def _launch_rows_copy(dst, src, n_chunks, outer, row_len, src_outer_stride, src_
     wide_index = (
         n_chunks * outer * row_len + src_base + src_outer_stride >= _INT32_LIMIT
     )
+    use_rows2d = False
     if src_outer_stride == row_len:
         mode, rows_per_tile, block_size = _MODE_LINEAR, 1, _LINEAR_BLOCK_SIZE
         single_column, even = (
@@ -329,7 +372,10 @@ def _launch_rows_copy(dst, src, n_chunks, outer, row_len, src_outer_stride, src_
         columns_per_tile = min(
             _BLOCK_SIZE, max(_MIN_BLOCK_SIZE, triton.next_power_of_2(row_len))
         )
-        rows_per_tile = max(1, _BLOCK_SIZE // columns_per_tile)
+        # 16-bit rows fit a 32-row tile under the 4x-tile DSM budget; 32-bit
+        # rows stay at 16 so the tile does not exceed it.
+        max_rows_per_tile = 32 if dst.element_size() <= 2 else _MAX_ROWS_PER_TILE
+        rows_per_tile = min(max_rows_per_tile, max(1, _BLOCK_SIZE // columns_per_tile))
         block_size = columns_per_tile * rows_per_tile
         if rows_per_tile == 1:
             mode = _MODE_ROW
@@ -342,6 +388,22 @@ def _launch_rows_copy(dst, src, n_chunks, outer, row_len, src_outer_stride, src_
                 row_len % columns_per_tile == 0
                 and n_chunks * outer % rows_per_tile == 0
             )
+            use_rows2d = single_column and outer % rows_per_tile == 0 and not wide_index
+    if use_rows2d:
+        _split_copy_rows2d_kernel[(_GRID_SIZE,)](
+            src,
+            dst,
+            n_chunks * outer,
+            outer,
+            src_outer_stride,
+            src_base,
+            row_len,
+            ROWS=rows_per_tile,
+            COLS=columns_per_tile,
+            GRID_SIZE=_GRID_SIZE,
+            num_warps=_NUM_WARPS,
+        )
+        return
     _split_copy_rows_kernel[(_GRID_SIZE,)](
         src,
         dst,
@@ -488,27 +550,25 @@ def split_copy(self: torch.Tensor, split_size: int, dim: int = 0):
                     n_uniform * chunk_len * src_strides[dim],
                 )
         elif is_2d_transposed:
-            transpose_block_n = max(
-                32,
-                min(
-                    _TRANSPOSE_BLOCK_M,
-                    _TRANSPOSE_TILE_BYTES // self.element_size() // _TRANSPOSE_BLOCK_M,
-                ),
-            )
+            esz = self.element_size()
+            if esz >= 4:
+                transpose_block_m, transpose_block_n = 256, 128
+            else:
+                transpose_block_m, transpose_block_n = 256, 256
             chunk_start = 0
             for chunk_len, out in zip(chunk_lens, result):
-                _split_copy_transpose_kernel[(_GRID_SIZE,)](
+                _split_copy_transpose_kernel[(_TRANSPOSE_GRID,)](
                     self,
                     out,
                     chunk_len,
                     inner,
                     src_strides[1],
                     chunk_start * src_strides[0],
-                    BLOCK_M=_TRANSPOSE_BLOCK_M,
+                    BLOCK_M=transpose_block_m,
                     BLOCK_N=transpose_block_n,
-                    EVEN=chunk_len % _TRANSPOSE_BLOCK_M == 0
+                    EVEN=chunk_len % transpose_block_m == 0
                     and inner % transpose_block_n == 0,
-                    GRID_SIZE=_GRID_SIZE,
+                    GRID_SIZE=_TRANSPOSE_GRID,
                     num_warps=_TRANSPOSE_NUM_WARPS,
                 )
                 chunk_start += chunk_len
