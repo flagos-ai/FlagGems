@@ -8,6 +8,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -896,7 +897,11 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_KUNLUNXIN LAYER_NORM")
 
     N = math.prod(normalized_shape)
-    M = input.numel() // N
+    M = (
+        input.numel() // N
+        if N
+        else math.prod(input.shape[: -len(normalized_shape)])
+    )
 
     input = input.contiguous()
     weight = None if weight is None else weight.contiguous()
@@ -910,6 +915,11 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     )
     mean = torch.empty_strided((M,), (1,), dtype=stats_dtype, device=input.device)
     rstd = torch.empty_strided((M,), (1,), dtype=stats_dtype, device=input.device)
+    if M == 0 or N == 0:
+        if M:
+            fill_scalar_(mean, 0)
+            fill_scalar_(rstd, float("nan"))
+        return y, mean, rstd
 
     with torch_device_fn.device(input.device):
         if N <= ONESHOT_N_MAX and (N & (N - 1)) == 0:
