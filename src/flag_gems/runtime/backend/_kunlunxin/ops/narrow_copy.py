@@ -5,9 +5,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.narrow_copy import _offset
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.ops.narrow_copy import _offset
+
 logger = logging.getLogger("flag_gems.ops.narrow_copy")
 
 # narrow_copy (kunlunxin / XPU override).
