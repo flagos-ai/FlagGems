@@ -18,7 +18,7 @@
     "enabled": true
   },
   {
-    "backend": "enflame-tops1106",
+    "backend": "enflame-tops1929",
     "vendor": "enflame",
     "runner_label": "enflame",
     "command_aliases": ["enflame"],
@@ -27,7 +27,7 @@
     "enabled": true,
     "containerized": true,
     "container": {
-      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.10.6:2.3.0",
+      "image": "harbor.baai.ac.cn/flagos-base/flagos-base-enflame-tops1.9.29:2.3.0",
       "options": "--privileged -v /dev:/dev --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "enflame-s60-tmp1",
