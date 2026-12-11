@@ -89,11 +89,15 @@ def _index_reduce_scatter_kernel(
     REDUCE: tl.constexpr,
     USE_COUNT: tl.constexpr,
     USE_TOUCHED: tl.constexpr,
+    ATOMIC: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    # Scatter each source element to its destination slot with an atomic. This
-    # is only used for unique indices, so the destinations within a program are
-    # distinct and the (software-simulated) atomics are correct.
+    # Scatter each source element to its destination slot. The caller only
+    # uses this kernel for unique indices, so the destinations within a
+    # program (and across programs) are distinct: with ATOMIC=False a plain
+    # read-modify-write is contention-free and much cheaper than the
+    # software-simulated atomics on this backend. ATOMIC=True keeps the
+    # atomic path for any future non-unique caller.
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     total = outer * S * inner
@@ -106,18 +110,36 @@ def _index_reduce_scatter_kernel(
     dst = (outer_o * dim_size + idx) * inner + inner_o
     v = tl.load(src + offs, mask=mask, other=0.0)
 
-    if REDUCE == 1:
-        tl.atomic_add(out + dst, v, mask=mask, sem="relaxed")
-        ones = tl.full((BLOCK,), 1, dtype=tl.int32)
-        tl.atomic_add(count + dst, ones, mask=mask, sem="relaxed")
-    elif REDUCE == 2:
-        tl.atomic_max(out + dst, v, mask=mask, sem="relaxed")
-    elif REDUCE == 3:
-        tl.atomic_min(out + dst, v, mask=mask, sem="relaxed")
+    if ATOMIC:
+        if REDUCE == 1:
+            tl.atomic_add(out + dst, v, mask=mask, sem="relaxed")
+            ones = tl.full((BLOCK,), 1, dtype=tl.int32)
+            tl.atomic_add(count + dst, ones, mask=mask, sem="relaxed")
+        elif REDUCE == 2:
+            tl.atomic_max(out + dst, v, mask=mask, sem="relaxed")
+        elif REDUCE == 3:
+            tl.atomic_min(out + dst, v, mask=mask, sem="relaxed")
+    else:
+        cur = tl.load(out + dst, mask=mask, other=0.0)
+        if REDUCE == 0:
+            nv = cur * v
+        elif REDUCE == 1:
+            nv = cur + v
+        elif REDUCE == 2:
+            nv = tl.maximum(cur, v)
+        else:
+            nv = tl.minimum(cur, v)
+        tl.store(out + dst, nv, mask=mask)
+        if REDUCE == 1:
+            ones = tl.full((BLOCK,), 1, dtype=tl.int32)
+            tl.store(count + dst, ones, mask=mask)
 
     if USE_TOUCHED:
         ones = tl.full((BLOCK,), 1, dtype=tl.int32)
-        tl.atomic_add(touched + dst, ones, mask=mask, sem="relaxed")
+        if ATOMIC:
+            tl.atomic_add(touched + dst, ones, mask=mask, sem="relaxed")
+        else:
+            tl.store(touched + dst, ones, mask=mask)
 
 
 @libentry()
@@ -236,7 +258,9 @@ def _compute_atomic(inp_c, dim, index_c, source_c, reduce, include_self):
     S = index_c.numel()
 
     # amax/amin have no native fp16/bf16 atomic on this backend: upcast to fp32.
-    use_fp32_ws = reduce in ("amax", "amin") and inp_c.dtype in (
+    # prod accumulates a product, so it is upcast too to avoid fp16/bf16
+    # accumulation error in the read-modify-write path.
+    use_fp32_ws = reduce in ("amax", "amin", "prod") and inp_c.dtype in (
         torch.float16,
         torch.bfloat16,
     )
@@ -265,8 +289,10 @@ def _compute_atomic(inp_c, dim, index_c, source_c, reduce, include_self):
             out_w = torch.zeros_like(inp_w)
         elif reduce == "amax":
             out_w = torch.full_like(inp_w, float("-inf"))
-        else:
+        elif reduce == "amin":
             out_w = torch.full_like(inp_w, float("inf"))
+        else:  # prod
+            out_w = torch.ones_like(inp_w)
 
     total = outer * S * inner
     grid = (triton.cdiv(total, _BLOCK),)
@@ -284,6 +310,7 @@ def _compute_atomic(inp_c, dim, index_c, source_c, reduce, include_self):
             REDUCE=_REDUCTIONS[reduce],
             USE_COUNT=(reduce == "mean"),
             USE_TOUCHED=(reduce != "mean" and not include_self),
+            ATOMIC=False,
             BLOCK=_BLOCK,
         )
 
@@ -320,7 +347,7 @@ def _compute_atomic(inp_c, dim, index_c, source_c, reduce, include_self):
 
 def _compute(inp_c, dim, index_c, source_c, reduce, include_self):
     dim_size = inp_c.shape[dim]
-    if reduce != "prod" and _index_is_unique(index_c, dim_size):
+    if _index_is_unique(index_c, dim_size):
         return _compute_atomic(inp_c, dim, index_c, source_c, reduce, include_self)
     return _compute_scan(inp_c, dim, index_c, source_c, reduce, include_self)
 
