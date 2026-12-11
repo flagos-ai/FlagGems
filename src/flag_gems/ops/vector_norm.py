@@ -44,7 +44,7 @@ def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         acc_dtype = tl.float32
     _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
     for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        cols = off + tl.arange(0, BLOCK_N).to(tl.int64)[None, :]
         col_mask = cols < N
         mask = row_mask & col_mask
 
@@ -107,7 +107,7 @@ def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         acc_dtype = tl.float32
     _max = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
     for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        cols = off + tl.arange(0, BLOCK_N).to(tl.int64)[None, :]
         col_mask = cols < N
         mask = row_mask & col_mask
 
@@ -170,7 +170,7 @@ def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         acc_dtype = tl.float32
     _min = tl.full([BLOCK_M, BLOCK_N], value=float("inf"), dtype=acc_dtype)
     for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        cols = off + tl.arange(0, BLOCK_N).to(tl.int64)[None, :]
         col_mask = cols < N
         mask = row_mask & col_mask
 
@@ -221,7 +221,7 @@ def min_norm_kernel_2(Mid, Out, MID_SIZE, BLOCK_MID: tl.constexpr):
 @triton.autotune(configs=runtime.get_tuned_config("vector_norm"), key=["M", "N"])
 @triton.jit
 def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     X = X + pid * N
     Out = Out + pid
     row_mask = pid < M
@@ -233,7 +233,7 @@ def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
         acc_dtype = tl.float32
     _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
     for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        cols = off + tl.arange(0, BLOCK_N).to(tl.int64)[None, :]
         col_mask = cols < N
         mask = row_mask & col_mask
 
@@ -297,7 +297,7 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         acc_dtype = tl.float32
     _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
     for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        cols = off + tl.arange(0, BLOCK_N).to(tl.int64)[None, :]
         col_mask = cols < N
         mask = row_mask & col_mask
 
