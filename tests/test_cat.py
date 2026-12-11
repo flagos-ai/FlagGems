@@ -210,17 +210,37 @@ def test_cat_empty_participates_in_promotion(empty_dtype, data_dtype):
 
 
 @pytest.mark.cat_out
-def test_cat_out_independent_stride_and_cast():
-    a, b = torch.tensor([1, 2]), torch.tensor([3, 4])
-    expected = torch.full((8,), -1.0, dtype=torch.float64)
+@pytest.mark.parametrize(
+    ("input_dtype", "out_dtype"),
+    [pytest.param(torch.float16, torch.float32, id="fp16-to-fp32")]
+    + (
+        [pytest.param(torch.int64, torch.float64, id="int64-to-fp64")]
+        if utils.fp64_is_supported
+        else []
+    ),
+)
+def test_cat_out_independent_stride_and_cast(input_dtype, out_dtype):
+    a = torch.tensor([1, 2], dtype=input_dtype)
+    b = torch.tensor([3, 4], dtype=input_dtype)
+    expected = torch.full((8,), -1.0, dtype=out_dtype)
     torch.cat([a, b], out=expected[::2])
-    base = torch.full((8,), -1.0, dtype=torch.float64, device=flag_gems.device)
+
+    inputs = [a.to(flag_gems.device), b.to(flag_gems.device)]
+    assert all(t.dtype == input_dtype for t in inputs)
+    base = torch.full((8,), -1.0, dtype=out_dtype, device=flag_gems.device)
+    assert base.dtype == out_dtype
     view = base[::2]
-    result = flag_gems.cat_out(
-        [a.to(flag_gems.device), b.to(flag_gems.device)], out=view
-    )
+    pointer = view.data_ptr()
+    storage_pointer = base.untyped_storage().data_ptr()
+    assert all(t.untyped_storage().data_ptr() != storage_pointer for t in inputs)
+
+    result = flag_gems.cat_out(inputs, out=view)
     assert result is view
-    torch.testing.assert_close(base.cpu(), expected)
+    assert result.data_ptr() == pointer
+    assert result.untyped_storage().data_ptr() == storage_pointer
+    assert result.shape == (4,) and result.stride() == (2,)
+    assert result.dtype == out_dtype
+    torch.testing.assert_close(base.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.cat_out
