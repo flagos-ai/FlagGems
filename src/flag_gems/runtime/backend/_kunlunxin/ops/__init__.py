@@ -2582,34 +2582,6 @@ def _patch_fused_rms_norm_backward_ops_module():
 _patch_fused_rms_norm_backward_ops_module()
 
 
-# cudnn_convolution_transpose tests / benchmarks call ``flag_gems.ops.cudnn_convolution_transpose``
-# directly, while SpecOpRegistrar only rebinds flag_gems top-level globals; the ops module attribute
-# still points to the common gather-dot kernel, which triggers an illegal memory access on XPU.
-# Sync the kunlunxin specialization (composition of the vendor-bound conv_transpose2d) to
-# flag_gems.ops at backend load time so direct calls and aten dispatch use the same implementation;
-# no common operator source or test file is modified.
-_cudnn_conv_transpose_ops_patched = False
-
-
-def _patch_cudnn_conv_transpose_ops_module():
-    global _cudnn_conv_transpose_ops_patched
-    if _cudnn_conv_transpose_ops_patched:
-        return
-    _cudnn_conv_transpose_ops_patched = True
-
-    import flag_gems
-
-    # Guard against an unusual import order where flag_gems.ops is not yet
-    # bound; in that case the SpecOpRegistrar top-level swap still applies.
-    if getattr(flag_gems, "ops", None) is not None:
-        setattr(
-            flag_gems.ops,
-            "cudnn_convolution_transpose",
-            cudnn_convolution_transpose,
-        )
-
-
-_patch_cudnn_conv_transpose_ops_module()
 # --- Route DivFunction.backward to the vendor div_backward kernel ---------------
 # ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.div_backward``, but
 # ``DivFunction.backward`` (the autograd bridge that tests/benchmark call) looks

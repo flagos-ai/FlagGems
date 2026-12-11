@@ -25,7 +25,7 @@ import flag_gems
 from . import accuracy_utils as utils
 
 # FlagGems provides its own Triton transpose-convolution kernel, so this test
-# exercises that kernel directly (flag_gems.ops.cudnn_convolution_transpose) and
+# exercises that kernel directly (flag_gems.cudnn_convolution_transpose) and
 # compares it against the generic torch conv_transpose2d reference. It must not
 # call the cuDNN-only aten entry point torch.cudnn_convolution_transpose, which
 # is unavailable on backends built without cuDNN (e.g. ROCm, which uses MIOpen).
@@ -79,7 +79,7 @@ def test_cudnn_convolution_transpose(
         dilation=(dilation, dilation),
     ).to(dtype)
 
-    res_out = flag_gems.ops.cudnn_convolution_transpose(
+    res_out = flag_gems.cudnn_convolution_transpose(
         inp,
         weight,
         padding=(padding, padding),
@@ -126,7 +126,7 @@ def test_cudnn_convolution_transpose_padding_lt_output_padding(
         groups=1,
         dilation=(1, 1),
     ).to(dtype)
-    res_out = flag_gems.ops.cudnn_convolution_transpose(
+    res_out = flag_gems.cudnn_convolution_transpose(
         inp,
         weight,
         padding=(padding, padding),
