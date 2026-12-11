@@ -369,9 +369,15 @@ def test_mthreads_topk_aten_registration(monkeypatch):
     host = torch.arange(32, dtype=torch.float32).reshape(2, 16)
     expected_values, expected_indices = torch.topk(host, 3, dim=-1)
     device_input = host.to(flag_gems.device)
-    with flag_gems.use_gems(include=["topk"]):
-        assert "topk" in flag_gems.current_work_registrar.get_all_keys()
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["topk"])
+        assert "topk" in flag_gems.all_registered_keys()
         values, indices = torch.ops.aten.topk.default(device_input, 3, -1, True, True)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
     assert hits == [True]
     utils.gems_assert_equal(values, expected_values)
     utils.gems_assert_equal(indices, expected_indices)
