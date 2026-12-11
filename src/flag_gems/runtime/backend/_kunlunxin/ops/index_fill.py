@@ -288,17 +288,8 @@ def _prepare_tensor_value(inp, value):
     return True, value
 
 
-def index_fill(inp, dim, index, value):
-    logger.debug("GEMS_KUNLUNXIN INDEX_FILL")
-    dim, index = _prepare_index(inp, dim, index)
-    if isinstance(value, torch.Tensor):
-        value_is_tensor, value = _prepare_tensor_value(inp, value)
-    else:
-        value_is_tensor = False
-
-    if inp.numel() == 0 or index.numel() == 0:
-        return _native_clone(inp)
-
+def _fill_index_fill_master(inp, dim, index, value, value_is_tensor):
+    """Established master path: used for non-contiguous and rank > 8 inputs."""
     if inp.is_contiguous():
         out = torch.empty_like(inp)
         with torch_device_fn.device(inp.device):
@@ -310,6 +301,62 @@ def index_fill(inp, dim, index, value):
     with torch_device_fn.device(inp.device):
         _fill_contiguous(out, dim, index, value, value_is_tensor)
     return out
+
+
+def _index_fill_impl(inp, dim, index, value):
+    dim, index = _prepare_index(inp, dim, index)
+    if isinstance(value, torch.Tensor):
+        value_is_tensor, value = _prepare_tensor_value(inp, value)
+    else:
+        value_is_tensor = False
+
+    if inp.numel() == 0 or index.numel() == 0:
+        return _native_clone(inp)
+
+    # The fused kernels are validated for contiguous tensors up to rank 8 with
+    # int32 flat offsets. Non-contiguous, higher-rank and >2**31-element tensors
+    # keep the established master path, which also preserves its output-layout
+    # behavior and uses int64 offsets.
+    if not inp.is_contiguous() or inp.dim() > _CAND_MAX_RANK or inp.numel() >= 2**31:
+        return _fill_index_fill_master(inp, dim, index, value, value_is_tensor)
+
+    with torch_device_fn.device(inp.device):
+        return _cand_run(inp, dim, index, value)
+
+
+class _IndexFillFunction(torch.autograd.Function):
+    """Make the Kunlunxin functional forward differentiable.
+
+    The fused forward writes into a fresh output with Triton kernels, which
+    autograd cannot see. The generic ``index_fill`` wraps its forward in the
+    same way (``IndexFillOpFunction``); the vendor override preserves that
+    contract by reusing the generic backward, which only calls
+    ``index_fill``/``index_select`` and therefore keeps the empty-index case
+    (grad_input is a clone of grad_output, grad_value is zero) correct.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, index, value):
+        ctx.dim = dim
+        ctx.value_is_tensor = isinstance(value, torch.Tensor)
+        ctx.save_for_backward(index)
+        return _index_fill_impl(inp, dim, index, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # Lazy import avoids a cycle during flag_gems backend initialization.
+        from flag_gems.ops.index_fill import index_fill_backward
+
+        (index,) = ctx.saved_tensors
+        grad_input, grad_value = index_fill_backward(
+            grad_output, ctx.dim, index, ctx.value_is_tensor
+        )
+        return grad_input, None, None, grad_value
+
+
+def index_fill(inp, dim, index, value):
+    logger.debug("GEMS_KUNLUNXIN INDEX_FILL")
+    return _IndexFillFunction.apply(inp, dim, index, value)
 
 
 def index_fill_(inp, dim, index, value):
@@ -334,3 +381,378 @@ def index_fill_(inp, dim, index, value):
         _fill_contiguous(contig, dim, index, value, value_is_tensor)
     torch.ops.aten.copy_.default.redispatch(_FALLBACK_KEYSET, inp, contig, False)
     return inp
+
+
+# ---------------------------------------------------------------------------
+# Repaired functional index_fill candidate (Kunlunxin).
+#
+# Original frozen candidate SHA256
+#   c1ee511e80652d02d2200de4c2167718ff8f516eef50cb50cbe7ae510b8df13b
+# This block keeps the candidate's kernel structure and measurements; the
+# acceptance repair is limited to four independently evidenced defects:
+#   1. EMULATE removed: negative index entries normalize (raw + S) and select
+#      the row in every outer slice, matching documented torch / CPU semantics
+#      and the master tests. The device-native aten reference's negative-index
+#      last-slice bug is NOT reproduced.
+#   2. I==1 fast-path grid and tile agree: the launch is ceil(N / BLOCK) with
+#      BLOCK == _CAND_ROW_BLOCK, so the whole output is written (the original
+#      launched ceil(N / 8192) programs writing 2048 elements each).
+#   3. Scatter positions are bounded by total_pos (O*K) before the // and %
+#      arithmetic, so ceil(total_pos/pb)*pb surplus lanes cannot write OOB.
+#   4. The scatter launch is skipped when total_pos == 0 (empty index), which
+#      also removes the K == 0 division.
+# The mask is a single merged region (non-negative and negative entries are
+# normalized to the same [0, S) row), which drops the split-region threshold.
+#
+# With the logical 3-D view [O, S, I] of self around `dim`
+#   S = self.shape[dim], O = prod(shape[:dim]), I = prod(shape[dim+1:]),
+#   out[o, s, i] = value if s (normalized) is in the index set else self[o, s, i].
+# This path is used only for contiguous tensors of rank <= _CAND_MAX_RANK;
+# other layouts keep the established master kernels below.
+# ---------------------------------------------------------------------------
+
+_CAND_ROW_BLOCK = 2048
+# The mask-free copy has no mask read, so it tolerates a longer tile than the
+# fused row kernel (which pays a byte of mask traffic per element).
+_CAND_COPY_BLOCK = 16384
+_CAND_MASK_BLOCK = 2048
+_CAND_MASK_KBLOCK = 1024
+_CAND_GENERIC_BLOCK = 256
+_CAND_MAX_RANK = 8
+# Tiles below this are degenerate here (too few elements per thread mis-lower).
+_CAND_MIN_TILE = 128
+
+
+@triton.jit
+def _cand_fill_value(val_ptr, value, dtype: tl.constexpr, HAS_VAL_PTR: tl.constexpr):
+    """Fill scalar as a [1] tile held in the element dtype (no wide promotion)."""
+    if HAS_VAL_PTR:
+        fv = tl.load(val_ptr)
+    else:
+        fv = value
+    return (tl.zeros((1,), dtype=dtype) + fv).to(dtype)
+
+
+@triton.jit
+def _cand_mask_zero_kernel(m_ptr, S2, BS: tl.constexpr):
+    """Zero the PATLEN selection-mask buffer, one program per slice."""
+    pid = tl.program_id(0)
+    s = pid * BS + tl.arange(0, BS)
+    tl.store(m_ptr + s, tl.zeros((BS,), dtype=tl.int8), mask=s < S2)
+
+
+@triton.jit
+def _cand_mask_set_kernel(
+    m_ptr, idx_ptr, S, PATLEN, K, idx_stride, PATREP: tl.constexpr, BK: tl.constexpr
+):
+    """Mark the selected rows of the PATLEN mask buffer.
+
+    Negative entries are normalized to raw + S, so both signs mark the same
+    single region and the fill kernel can read a whole tile-length slice as one
+    contiguous vector.  The buffer holds the PATLEN/S-fold repetition of the row
+    mask.  Duplicate entries store the same byte, so no atomics and no ordering
+    are needed; the buffer was zeroed by the preceding launch."""
+    pid = tl.program_id(0)
+    kj = pid * BK + tl.arange(0, BK)
+    km = kj < K
+    raw = tl.load(idx_ptr + kj * idx_stride, mask=km, other=0)
+    kv = tl.where(raw < 0, raw + S, raw)
+    keep = km & (kv >= 0) & (kv < S)
+    kv = tl.minimum(tl.maximum(kv, 0), S - 1)
+    one = tl.zeros((BK,), dtype=tl.int8) + 1
+    for r in tl.static_range(PATREP):
+        tl.store(m_ptr + kv + r * S, one, mask=keep)
+
+
+@triton.jit
+def _cand_flat_row_kernel(
+    out_ptr,
+    in_ptr,
+    m_ptr,
+    val_ptr,
+    value,
+    N,
+    SMASK,
+    HAS_VAL_PTR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """I == 1 fast path: a tile is BLOCK consecutive rows, and its mask slice is a
+    contiguous BLOCK-byte read of the pre-expanded mask."""
+    pid = tl.program_id(0)
+    base = pid * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    off = base + lanes
+    m = off < N
+    cols = (base & SMASK) + lanes
+    sel = tl.load(m_ptr + cols, mask=m, other=0) != 0
+    x = tl.load(in_ptr + off, mask=m, other=0)
+    y = tl.where(sel, _cand_fill_value(val_ptr, value, x.dtype, HAS_VAL_PTR), x)
+    tl.store(out_ptr + off, y, mask=m)
+
+
+@triton.jit
+def _cand_copy_flat_kernel(out_ptr, in_ptr, N, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    off = pid * BLOCK + tl.arange(0, BLOCK)
+    m = off < N
+    tl.store(out_ptr + off, tl.load(in_ptr + off, mask=m, other=0), mask=m)
+
+
+@triton.jit
+def _cand_scatter_kernel(
+    out_ptr,
+    idx_ptr,
+    val_ptr,
+    value,
+    S,
+    K,
+    total_pos,
+    idx_stride,
+    HAS_VAL_PTR: tl.constexpr,
+    PB: tl.constexpr,
+    BI: tl.constexpr,
+):
+    """PB (outer, index) positions per program; each writes one contiguous inner
+    run.  Per-program cost dominates, so positions are batched.  Positions at or
+    beyond total_pos are clamped for address arithmetic and skipped by `keep`."""
+    pid = tl.program_id(0)
+    cols = tl.arange(0, BI)
+    fv = _cand_fill_value(val_ptr, value, out_ptr.dtype.element_ty, HAS_VAL_PTR)
+    for r in tl.static_range(PB):
+        pos = pid * PB + r
+        valid = pos < total_pos
+        pc = tl.minimum(pos, total_pos - 1)
+        o = pc // K
+        j = pc % K
+        raw = tl.load(idx_ptr + j * idx_stride)
+        kv = tl.where(raw < 0, raw + S, raw)
+        keep = valid & (kv >= 0) & (kv < S)
+        kv = tl.minimum(tl.maximum(kv, 0), S - 1)
+        base = o * (S * BI) + kv * BI
+        # Fold the scalar validity into the vector index so the store mask stays a
+        # pure vector compare (a vector-AND-scalar mask is mis-lowered here).
+        eff = tl.where(keep, cols, BI + 1)
+        tl.store(out_ptr + base + cols, fv, mask=eff < BI)
+
+
+@triton.jit
+def _cand_generic_fill_kernel(
+    out_ptr,
+    in_ptr,
+    m_ptr,
+    val_ptr,
+    value,
+    N,
+    sh0,
+    sh1,
+    sh2,
+    sh3,
+    sh4,
+    sh5,
+    sh6,
+    sh7,
+    st0,
+    st1,
+    st2,
+    st3,
+    st4,
+    st5,
+    st6,
+    st7,
+    DIM: tl.constexpr,
+    RANK: tl.constexpr,
+    HAS_VAL_PTR: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Layout-agnostic contiguous path: decode the logical coordinate along DIM
+    per element.  Shape/stride slots arrive in reverse axis order (last, fastest
+    axis first)."""
+    pid = tl.program_id(0)
+    lin = pid * BLOCK + tl.arange(0, BLOCK)
+    m = lin < N
+    off = tl.zeros((BLOCK,), dtype=tl.int32)
+    coord = tl.zeros((BLOCK,), dtype=tl.int32)
+    cur = lin
+    shapes = (sh0, sh1, sh2, sh3, sh4, sh5, sh6, sh7)
+    strides = (st0, st1, st2, st3, st4, st5, st6, st7)
+    for t in tl.static_range(RANK):
+        size = shapes[t]
+        c = cur % size
+        cur = cur // size
+        off += c * strides[t]
+        if t == DIM:
+            coord = c
+
+    sel = tl.load(m_ptr + coord, mask=m, other=0) != 0
+    x = tl.load(in_ptr + off, mask=m, other=0)
+    y = tl.where(sel, _cand_fill_value(val_ptr, value, x.dtype, HAS_VAL_PTR), x)
+    tl.store(out_ptr + off, y, mask=m)
+
+
+def _cand_is_pow2(x):
+    return x > 0 and (x & (x - 1)) == 0
+
+
+def _cand_pow2(x):
+    if x <= 1:
+        return 1
+    return triton.next_power_of_2(x)
+
+
+def _cand_split_value(value, is_bool):
+    """Return (has_ptr, device_ptr_or_scalar) for the fill value."""
+    if isinstance(value, torch.Tensor):
+        if value.device.type == "cpu":
+            value = value.item()
+        else:
+            if is_bool:
+                return True, value.view(torch.int8)
+            return True, value
+    if is_bool:
+        return False, 1 if bool(value) else 0
+    return False, value
+
+
+def _cand_build_mask(S, patlen, patrep, K, index, idx_stride, device):
+    """Single merged selection mask of `patlen` bytes (pattern repeats every S)."""
+    mask = torch.empty(patlen, dtype=torch.int8, device=device)
+    bs = min(_CAND_MASK_BLOCK, _cand_pow2(patlen))
+    _cand_mask_zero_kernel[(max(1, -(-patlen // bs)),)](
+        mask, patlen, BS=bs, num_warps=4
+    )
+    if K > 0:
+        bk = min(_CAND_MASK_KBLOCK, _cand_pow2(K))
+        _cand_mask_set_kernel[(max(1, -(-K // bk)),)](
+            mask,
+            index,
+            S,
+            patlen,
+            K,
+            idx_stride,
+            PATREP=patrep,
+            BK=bk,
+            num_warps=4,
+        )
+    return mask
+
+
+def _cand_run(self, dim, index, value):
+    """Repaired functional index_fill for a contiguous tensor (rank <= 8)."""
+    nd = self.dim()
+    d = dim % nd
+
+    shape = self.shape
+    S = shape[d]
+    outer = 1
+    for t in range(d):
+        outer *= shape[t]
+    inner = 1
+    for t in range(d + 1, nd):
+        inner *= shape[t]
+
+    if index.dim() != 1:
+        index = index.reshape(-1)
+    K = index.shape[0]
+    idx_stride = index.stride(0) if index.dim() == 1 else 1
+
+    is_bool = self.dtype == torch.bool
+    has_ptr, fill = _cand_split_value(value, is_bool)
+
+    out = torch.empty_like(self)
+    if is_bool:
+        in_t = self.view(torch.int8)
+        out_t = out.view(torch.int8)
+    else:
+        in_t = self
+        out_t = out
+
+    N = self.numel()
+    val_ptr = fill if has_ptr else out_t
+    scalar = 0.0 if has_ptr else fill
+    contig = _cand_is_pow2(S)
+
+    # ---- I == 1: single fused pass, pre-expanded mask, contiguous reads ----
+    if contig and inner == 1 and S >= _CAND_MIN_TILE and N > 0:
+        blk = _CAND_ROW_BLOCK
+        patrep = max(1, blk // S)
+        patlen = patrep * S
+        mask = _cand_build_mask(S, patlen, patrep, K, index, idx_stride, self.device)
+        _cand_flat_row_kernel[(max(1, -(-N // blk)),)](
+            out_t,
+            in_t,
+            mask,
+            val_ptr,
+            scalar,
+            N,
+            S - 1,
+            HAS_VAL_PTR=has_ptr,
+            BLOCK=blk,
+            num_warps=8,
+        )
+        return out
+
+    # ---- I > 1: mask-free copy followed by a scatter fill ----
+    if contig and inner > 1 and _cand_is_pow2(inner) and inner <= 4096 and N > 0:
+        _cand_copy_flat_kernel[(max(1, -(-N // _CAND_COPY_BLOCK)),)](
+            out_t, in_t, N, BLOCK=_CAND_COPY_BLOCK, num_warps=8
+        )
+        total_pos = outer * K
+        if total_pos > 0:
+            pb = max(1, min(16, -(-total_pos // 128)))
+            _cand_scatter_kernel[(max(1, -(-total_pos // pb)),)](
+                out_t,
+                index,
+                val_ptr,
+                scalar,
+                S,
+                K,
+                total_pos,
+                idx_stride,
+                HAS_VAL_PTR=has_ptr,
+                PB=pb,
+                BI=inner,
+                num_warps=max(1, min(8, inner // 128)),
+            )
+        return out
+
+    # ---- Layout-agnostic fallback (odd extents, tiny S, large I) ----
+    if N == 0 or S <= 0:
+        return out
+    mask = _cand_build_mask(S, S, 1, K, index, idx_stride, self.device)
+    sh = list(shape)[::-1]
+    st = list(self.stride())[::-1]
+    rank = len(sh)
+    for t in range(rank, _CAND_MAX_RANK):
+        sh.append(1)
+        st.append(0)
+    blk = _CAND_GENERIC_BLOCK
+    _cand_generic_fill_kernel[(max(1, -(-N // blk)),)](
+        out_t,
+        in_t,
+        mask,
+        val_ptr,
+        scalar,
+        N,
+        sh[0],
+        sh[1],
+        sh[2],
+        sh[3],
+        sh[4],
+        sh[5],
+        sh[6],
+        sh[7],
+        st[0],
+        st[1],
+        st[2],
+        st[3],
+        st[4],
+        st[5],
+        st[6],
+        st[7],
+        DIM=rank - 1 - d,
+        RANK=rank,
+        HAS_VAL_PTR=has_ptr,
+        BLOCK=blk,
+        num_warps=4,
+    )
+    return out

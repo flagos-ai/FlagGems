@@ -161,7 +161,7 @@
       "runs_on_default": "nvidia-a100-0",
       "runs_on_pool": [
         {"label": "nvidia-a100-0", "runners": 8},
-        {"label": "nvidia-a100-1", "runners": 3}
+        {"label": "nvidia-a100-2", "runners": 3}
       ]
     }
   },
