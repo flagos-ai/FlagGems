@@ -30,14 +30,24 @@ logger = logging.getLogger(__name__)
 DEFAULT_BLOCK_SIZE = 1024
 CUDA_SMALL_SCAN_LIMIT = 1024 * 4
 ASCEND_SCAN_LIMIT = 1024
+# One program scans a whole row.  A TILE narrower than this leaves the block
+# layout with more lanes than elements and is lowered into a pathologically
+# slow scan on this backend (measured ~6x slower for a 64/256-wide tile), so
+# small rows are masked up to at least this width.
+KLX_MIN_ROW_TILE = 1024
 
 
 @tl.constexpr
 def get_prod_accum_type(out_dtype: tl.dtype) -> tl.dtype:
     if out_dtype.is_bf16() or out_dtype.is_fp16():
         return tl.float32
-    if out_dtype.is_int():
+    if out_dtype.is_int64() or out_dtype.is_uint64():
         return tl.int64
+    if out_dtype.is_int():
+        # 8/16/32-bit in-place outputs only need the product modulo the output
+        # width, so a 32-bit accumulator is exact after the final cast and is
+        # markedly cheaper than int64 in the scan on this backend.
+        return tl.int32
     return out_dtype
 
 
@@ -207,8 +217,14 @@ def _get_output_dtype(inp, dtype):
 def _get_compute_dtype(dtype):
     if dtype in (torch.float16, torch.bfloat16):
         return torch.float32
-    if is_integer_dtype(dtype) or is_boolean_dtype(dtype):
+    if dtype is torch.int64:
         return torch.int64
+    if is_integer_dtype(dtype) or is_boolean_dtype(dtype):
+        # Wrap-around multiplication is ring-homomorphic, so 32-bit products
+        # cast to an 8/16/32-bit output match a 64-bit accumulation. Out-of-
+        # place integer cumprod still lands in int64 (the promoted output
+        # dtype), which keeps the int64 path for that case.
+        return torch.int32
     return dtype
 
 
@@ -309,15 +325,34 @@ def cumprod_row_scan_chunk_kernel(
             )
 
 
+def _chunk_block_size(acc_tl):
+    """Chunk width for the per-row online scan (N > persistent limit).
+
+    Wider chunks mean fewer sequential iterations per row, but the accumulator
+    lives in registers, so the optimum differs per accumulator width and was
+    measured on P800: fp32 and int64 ~16K, int32 8K elements per chunk.
+    """
+    if acc_tl == tl.int32:
+        return 8192
+    return 16384
+
+
 def reduce_then_scan_row(x, out, M, N, compute_dtype):
     persistent_limit = (
         ASCEND_SCAN_LIMIT if runtime_device.vendor_name == "ascend" else 16384
     )
     if N <= persistent_limit:
-        TILE_SIZE = triton.next_power_of_2(N)
+        TILE_SIZE = max(KLX_MIN_ROW_TILE, triton.next_power_of_2(N))
+        if TILE_SIZE == KLX_MIN_ROW_TILE and out.dtype in (torch.int8, torch.uint8):
+            # 8-bit pointwise traffic accesses one byte per lane; a 2K-wide
+            # masked tile keeps the scan layout efficient at this width.
+            TILE_SIZE = 2 * KLX_MIN_ROW_TILE
         num_warps = 8 if TILE_SIZE > 2048 else 4
+        # A full-width tile needs no bounds predicate; dropping it avoids
+        # scalarizing the loads on this backend (measured ~13% at 4096x4096).
+        need_mask = 0 if N == TILE_SIZE else 1
         reduce_then_scan_root_scan_kernel_row[(M, 1, 1)](
-            x, out, N, TILE_SIZE, num_warps=num_warps
+            x, out, N, TILE_SIZE, NEED_MASK=need_mask, num_warps=num_warps
         )
         return out
 
@@ -326,7 +361,7 @@ def reduce_then_scan_row(x, out, M, N, compute_dtype):
     # store value type then matches the pointer type, so no torch-level
     # convert + `_copy_from` pass is needed).
     acc_tl = _TL_SCAN_DTYPES.get(compute_dtype, tl.float32)
-    BN = 32768 if compute_dtype == torch.float32 else 16384
+    BN = _chunk_block_size(acc_tl)
     need_tail = 1 if N % BN else 0
     grid = (M,)
     with torch_device_fn.device(x.device):
@@ -465,7 +500,7 @@ def _strided_scan(x, out, dim, compute_dtype):
             )
     else:
         acc_tl = _TL_SCAN_DTYPES.get(compute_dtype, tl.float32)
-        BN = 32768 if compute_dtype == torch.float32 else 16384
+        BN = _chunk_block_size(acc_tl)
         need_tail = 1 if N % BN else 0
         with torch_device_fn.device(x.device):
             cumprod_strided_row_scan_chunk_kernel[(R,)](
@@ -485,14 +520,22 @@ def _strided_scan(x, out, dim, compute_dtype):
 
 
 @triton.jit
-def reduce_then_scan_root_scan_kernel_row(in_ptr, out_ptr, N, TILE_SIZE: tl.constexpr):
+def reduce_then_scan_root_scan_kernel_row(
+    in_ptr, out_ptr, N, TILE_SIZE: tl.constexpr, NEED_MASK: tl.constexpr
+):
     pid = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, TILE_SIZE)
     mask = offsets < N
     acc_dtype: tl.constexpr = get_prod_accum_type(out_ptr.type.element_ty)
-    x = tl.load(in_ptr + pid * N + offsets, mask=mask, other=1).to(acc_dtype)
+    if NEED_MASK:
+        x = tl.load(in_ptr + pid * N + offsets, mask=mask, other=1).to(acc_dtype)
+    else:
+        x = tl.load(in_ptr + pid * N + offsets).to(acc_dtype)
     out = tl.cumprod(x, 0)
-    tl.store(out_ptr + pid * N + offsets, out, mask=mask)
+    if NEED_MASK:
+        tl.store(out_ptr + pid * N + offsets, out, mask=mask)
+    else:
+        tl.store(out_ptr + pid * N + offsets, out)
 
 
 def cumprod(inp, dim, *, dtype=None):
