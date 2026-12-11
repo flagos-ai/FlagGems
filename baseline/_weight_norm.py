@@ -20,8 +20,9 @@ BENCHMARK_SOURCES = ["benchmark/test__weight_norm.py"]
 GRID = [
     {"shape": [64, 64], "key": [64, 64]},
     {"shape": [512, 512], "key": [512, 512]},
-    {"shape": [1024, 1024], "key": [1024, 1024]}
+    {"shape": [1024, 1024], "key": [1024, 1024]},
 ]
+
 
 def native():
     """Resolve the native callable."""
@@ -30,8 +31,10 @@ def native():
     NATIVE_UNAVAILABLE_REASON = reason
     return op
 
+
 def grid():
     return list(GRID)
+
 
 def build_inputs(binding, dtype, device):
     shape = binding["shape"]
@@ -40,8 +43,10 @@ def build_inputs(binding, dtype, device):
     kwargs = {}
     return args, kwargs
 
+
 def key_shape(binding):
     return binding["key"]
+
 
 def config(binding, dtype):
     args, kwargs = build_inputs(binding, dtype, "meta")

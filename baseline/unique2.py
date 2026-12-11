@@ -22,8 +22,9 @@ GRID = [
     {"shape": [4096], "key": [4096]},
     {"shape": [16384], "key": [16384]},
     {"shape": [65536], "key": [65536]},
-    {"shape": [262144], "key": [262144]}
+    {"shape": [262144], "key": [262144]},
 ]
+
 
 def native():
     """Resolve the native callable."""
@@ -32,8 +33,10 @@ def native():
     NATIVE_UNAVAILABLE_REASON = reason
     return op
 
+
 def grid():
     return list(GRID)
+
 
 def build_inputs(binding, dtype, device):
     shape = binding["shape"]
@@ -42,8 +45,10 @@ def build_inputs(binding, dtype, device):
     kwargs = {}
     return args, kwargs
 
+
 def key_shape(binding):
     return binding["key"]
+
 
 def config(binding, dtype):
     args, kwargs = build_inputs(binding, dtype, "meta")

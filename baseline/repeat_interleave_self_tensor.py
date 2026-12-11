@@ -20,8 +20,9 @@ BENCHMARK_SOURCES = ["benchmark/test_repeat_interleave.py"]
 GRID = [
     {"shape": [16, 256, 256], "key": [16, 256, 256]},
     {"shape": [128, 256, 256], "key": [128, 256, 256]},
-    {"shape": [64, 64, 64, 64], "key": [64, 64, 64, 64]}
+    {"shape": [64, 64, 64, 64], "key": [64, 64, 64, 64]},
 ]
+
 
 def native():
     """Resolve the native callable."""
@@ -30,8 +31,10 @@ def native():
     NATIVE_UNAVAILABLE_REASON = reason
     return op
 
+
 def grid():
     return list(GRID)
+
 
 def build_inputs(binding, dtype, device):
     shape = binding["shape"]
@@ -40,8 +43,10 @@ def build_inputs(binding, dtype, device):
     kwargs = {}
     return args, kwargs
 
+
 def key_shape(binding):
     return binding["key"]
+
 
 def config(binding, dtype):
     args, kwargs = build_inputs(binding, dtype, "meta")
