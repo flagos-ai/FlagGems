@@ -53,7 +53,7 @@ if [[ "$CHANGED_FILES" == "__ALL__" ]]; then
   FULL_RUN=true
   # Replace "__ALL__" with all tests; skip deprecated/ (those ops have
   # migrated to FlagGems-vllm and are retained only for backward compatibility).
-  CHANGED_FILES=$(find tests -name "test*.py" -not -path "tests/deprecated/*")
+  CHANGED_FILES=$(find tests -name "test*.py" -not -path "tests/deprecated/*" | LC_ALL=C sort)
   # add options to generate summary report
   EXTRA_OPTS="--md-report"
   EXTRA_OPTS+=" --md-report-verbose=1"
@@ -102,12 +102,12 @@ TEST_CASES_CPU=()
 # but bring no test file of their own. We still want to exercise them, selected
 # by pytest marker below.
 OPS_IMPL_FILES=()
-declare -A DAILY_PYTHON_OP_BLACKLIST=()
-if $FULL_RUN && [[ "${DAILY_PYTHON_OP:-}" == "1" ]]; then
+declare -A DAILY_TRITON_TEST_BLACKLIST=()
+if $FULL_RUN && [[ "${DAILY_TRITON_TEST:-}" == "1" ]]; then
   while read -r test_file _reason; do
     [[ -z "$test_file" || "$test_file" == \#* ]] && continue
-    DAILY_PYTHON_OP_BLACKLIST["$test_file"]=1
-  done < "$(dirname "${BASH_SOURCE[0]}")/daily-python-op-blacklist.txt"
+    DAILY_TRITON_TEST_BLACKLIST["$test_file"]=1
+  done < "$(dirname "${BASH_SOURCE[0]}")/daily-triton-test-blacklist.txt"
 fi
 declare -A ASCEND_DAILY_OP_BLACKLIST=()
 if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
@@ -117,8 +117,8 @@ if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
   done < "$(dirname "${BASH_SOURCE[0]}")/ascend-daily-op-blacklist.txt"
 fi
 for item in $CHANGED_FILES; do
-  if [[ -n "${DAILY_PYTHON_OP_BLACKLIST[$item]:-}" ]]; then
-    echo "Skipping daily python-op blacklist: $item"
+  if [[ -n "${DAILY_TRITON_TEST_BLACKLIST[$item]:-}" ]]; then
+    echo "Skipping daily triton-test blacklist: $item"
     continue
   fi
   if [[ -n "${ASCEND_DAILY_OP_BLACKLIST[$item]:-}" ]]; then
@@ -377,7 +377,7 @@ done
 # This ensures that a PR adding/modifying an operator implementation or its
 # unit tests still gets a kernel-check even when the PR does not touch the
 # benchmark file itself.
-# kernel-check is opt-in: set RUN_KERNEL_CHECK=1 to enable (e.g. python-op /
+# kernel-check is opt-in: set RUN_KERNEL_CHECK=1 to enable (e.g. triton-test /
 # NVIDIA CI). Backend jobs leave it unset and skip this block entirely.
 if [[ "$RUN_KERNEL_CHECK" == "1" ]]; then
 KERNEL_CHECK_EXTRAS=()
