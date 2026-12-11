@@ -64,7 +64,45 @@ def mm_w8a8_fp8_input_fn(b, m, n, k, cur_dtype, device, b_column_major):
     yield a.to(cur_dtype), weight.to(cur_dtype), scale_a, scale_b
 
 
+def native_fp8_geometry(a, b):
+    m, k = a.shape
+    n = b.shape[1]
+    return (m, n, k), (m, n + (-n % 16), k + (-k % 16))
+
+
+def record_cuda_scaled_mm_geometry(metric, inputs):
+    logical, native = native_fp8_geometry(*inputs[:2])
+    if native != logical:
+        metric.case_metadata = dict(
+            metric.case_metadata or {}, native_padded_mnk=native
+        )
+    return metric
+
+
+def prepare_cuda_scaled_mm_inputs(a, b, scale_a, scale_b):
+    """Zero-pad the native FP8 GEMM outside timing. The candidate uses the logical shape."""
+    (_, n, k), (_, native_n, native_k) = native_fp8_geometry(a, b)
+    pad_k, pad_n = native_k - k, native_n - n
+    if not (pad_k or pad_n):
+        return a, b, scale_a, scale_b
+    if pad_k:
+        a = torch.nn.functional.pad(a, (0, pad_k))
+    b = torch.nn.functional.pad(b.T.contiguous(), (0, pad_k, 0, pad_n)).T
+    return a, b, scale_a, scale_b
+
+
 class MmW8A8Fp8Benchmark(base.BlasBenchmark):
+    def get_latency(self, op, *args, **kwargs):
+        if flag_gems.vendor_name == "nvidia" and op is self.torch_op:
+            args = prepare_cuda_scaled_mm_inputs(*args)
+        return super().get_latency(op, *args, **kwargs)
+
+    def _measure_input(self, input, case_id=None, dtype=None):
+        metric = super()._measure_input(input, case_id, dtype)
+        if flag_gems.vendor_name == "nvidia":
+            record_cuda_scaled_mm_geometry(metric, input)
+        return metric
+
     def get_input_iter(self, dtype):
         # Keep row-major A and column-major B for both benchmark paths.
         for b, m, n, k in self.shapes:
@@ -88,13 +126,23 @@ class MmW8A8Fp8Benchmark(base.BlasBenchmark):
         return args[0].shape[0] * args[0].shape[1] * args[1].shape[1] * 2
 
 
-@pytest.mark.mm_w8a8_fp8
+@pytest.mark.mm_w8a8
 def test_mm_w8a8_fp8(monkeypatch):
-    if not hasattr(flag_gems, "mm_w8a8_fp8_out"):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame backend: benchmark/consts.get_fp8_dtype() returns None when "
+            "flag_gems.device != 'cuda', so the shared harness feeds non-FP8 "
+            "tensors to both the FP8-only mm_w8a8_fp8 kernel and the native "
+            "torch._scaled_mm baseline"
+        )
+    if not {"mm_w8a8_fp8", "mm_w8a8_fp8_out"} <= vars(flag_gems).keys():
         pytest.skip("mm_w8a8_fp8 benchmark requires a supported FP8 backend")
 
     # Scope expanded tuning to this benchmark; preserve explicit user settings.
-    if flag_gems.vendor_name == "nvidia" and "USE_FLAGTUNE" not in os.environ:
+    if (
+        flag_gems.vendor_name in ("nvidia", "mthreads")
+        and "USE_FLAGTUNE" not in os.environ
+    ):
         monkeypatch.setenv("USE_FLAGTUNE", "1")
 
     def torch_fp8_mm(a, b, scale_a, scale_b):
@@ -109,7 +157,7 @@ def test_mm_w8a8_fp8(monkeypatch):
 
     bench = MmW8A8Fp8Benchmark(
         input_fn=mm_w8a8_fp8_input_fn,
-        op_name="mm_w8a8_fp8",
+        op_name="mm_w8a8",
         torch_op=torch_fp8_mm,
         dtypes=(
             [torch.float8_e4m3fn]
