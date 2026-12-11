@@ -710,6 +710,25 @@ def test_mul_hopper_broadcast_survives_monkeypatched_next_power_of_2(
     assert hasattr(hopper_mul, "_next_power_of_2")
 
 
+@pytest.mark.mul
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in {"hygon", "mthreads"},
+    reason="Covers the Hygon and Mthreads outer-broadcast kernels",
+)
+@pytest.mark.parametrize("n_cols", [17, 32])
+def test_mul_outer_broadcast_survives_int_only_next_power_of_2(monkeypatch, n_cols):
+    def int_only_next_power_of_2(n):
+        return 1 << (n - 1).bit_length() if n > 0 else 1
+
+    inp1 = torch.randn((1024, 1), dtype=torch.bfloat16, device=flag_gems.device)
+    inp2 = torch.randn((1, n_cols), dtype=torch.bfloat16, device=flag_gems.device)
+    expected = inp1.cpu() * inp2.cpu()
+
+    monkeypatch.setattr(triton, "next_power_of_2", int_only_next_power_of_2)
+    actual = flag_gems.mul(inp1, inp2)
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
 # The fused backward is implemented for the NVIDIA general-operator path and is
 # also specialized on the enflame backend.
 _MUL_BACKWARD_UNSUPPORTED = pytest.mark.skipif(
@@ -870,6 +889,11 @@ def test_mul_backward_registered_dispatch(dtype):
 def test_mul_backward_fused_kernel_count(dtype):
     if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "GCU profiler reports device_time_total==0 for every event, so this "
+            "case cannot count mul_backward launches on enflame"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     input = torch.randn(

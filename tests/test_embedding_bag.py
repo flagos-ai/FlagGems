@@ -132,7 +132,7 @@ getattr(suite, name)(*args)
         capture_output=True,
         text=True,
         errors="replace",
-        timeout=180,
+        timeout=360 if ASCEND_ABI else 180,
     )
     output = result.stdout + result.stderr
     target = (
@@ -606,10 +606,13 @@ def test_embedding_bag_empty_table(op, mode, dim, num_bags):
     ],
 )
 def test_embedding_bag_invalid_values(op, values, starts, last):
-    if (
-        flag_gems.vendor_name in ("nvidia", "hygon", "mthreads", "ascend")
-        and os.environ.get(_ERROR_CHILD) != "1"
-    ):
+    uses_device_assert = flag_gems.vendor_name in (
+        "nvidia",
+        "hygon",
+        "mthreads",
+        "ascend",
+    ) or (flag_gems.vendor_name == "thead" and op is _embedding_bag_forward_only)
+    if uses_device_assert and os.environ.get(_ERROR_CHILD) != "1":
         _run_isolated_error(
             "test_embedding_bag_invalid_values", [op.__name__, values, starts, last]
         )

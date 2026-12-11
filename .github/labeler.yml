@@ -98,6 +98,11 @@ vendor/Enflame:
       - any-glob-to-any-file:
           - 'src/flag_gems/runtime/backend/_enflame/**'
 
+vendor/EVAS:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'src/flag_gems/runtime/backend/_evas/**'
+
 vendor/Hygon:
   - changed-files:
       - any-glob-to-any-file:
