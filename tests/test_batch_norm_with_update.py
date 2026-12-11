@@ -230,12 +230,15 @@ def test_batch_norm_with_update_backward(dtype, affine):
     else:
         output_mask = [True, False, False]
 
-    ref_inp = utils.to_reference(inp, True)
-    ref_weight = utils.to_reference(weight, True)
-    ref_bias = utils.to_reference(bias, True)
-    ref_grad_out = utils.to_reference(grad_out, True)
-    ref_running_mean = utils.to_reference(running_mean.clone(), True)
-    ref_running_var = utils.to_reference(running_var.clone(), True)
+    # The backward kernel rounds its partial reductions to the input dtype to
+    # follow ATen's half-precision behavior, so compare against ATen in the
+    # same dtype instead of an upcast reference.
+    ref_inp = utils.to_reference(inp)
+    ref_weight = utils.to_reference(weight)
+    ref_bias = utils.to_reference(bias)
+    ref_grad_out = utils.to_reference(grad_out)
+    ref_running_mean = utils.to_reference(running_mean.clone())
+    ref_running_var = utils.to_reference(running_var.clone())
 
     (
         _,
@@ -303,10 +306,17 @@ def test_batch_norm_with_update_backward(dtype, affine):
         output_mask,
     )
 
-    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+    # Gradients reduce over batch and spatial dims, so scale the atol like
+    # test_batch_norm_backward does.
+    reduce_dim = shape[0] * shape[2]
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=reduce_dim)
     if affine:
-        utils.gems_assert_close(res_weight_grad, ref_weight_grad, dtype)
-        utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype)
+        utils.gems_assert_close(
+            res_weight_grad, ref_weight_grad, dtype, reduce_dim=reduce_dim
+        )
+        utils.gems_assert_close(
+            res_bias_grad, ref_bias_grad, dtype, reduce_dim=reduce_dim
+        )
 
 
 @pytest.mark.batch_norm_with_update
