@@ -26,6 +26,7 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Type
 
 import triton
@@ -36,6 +37,7 @@ from flag_gems.flagtune.inference.status import exception_reason, print_status
 _FLAGTUNE_PROPOSER_POOL: Dict[Any, Any] = {}
 _FLAGTUNE_VARIANT_INFO_POOL: Dict[Any, Any] = {}
 _FLAGTUNE_AVAILABILITY: Optional[Tuple[bool, Optional[BaseException]]] = None
+_FLAGTUNE_AVAILABILITY_LOCK = Lock()
 # AUTO failures are scoped to a complete model identity, not an operator.
 _COST_MODEL_DISABLED_OPS: set[Tuple[str, str, str, str]] = set()
 _COST_MODEL_RETRY_AFTER: Dict[Any, float] = {}
@@ -338,18 +340,53 @@ def run_proposer(
     return best_config, timings
 
 
+def _require_predictor_dependencies() -> None:
+    try:
+        from triton.flagtune._dependencies import (
+            FlagTuneDependencyError,
+            require_xgboost,
+        )
+    except ImportError:
+        # Older FlagTree versions still check dependencies during model loading.
+        return
+    try:
+        require_xgboost("FlagTune Cost Model")
+    except (OSError, ValueError) as exc:
+        # Older implementations only wrap ImportError.
+        raise FlagTuneDependencyError(
+            f"FlagTune Cost Model predictor dependencies could not be imported: {exc}"
+        ) from exc
+
+
+def _is_flagtune_dependency_error(exc: Optional[BaseException]) -> bool:
+    try:
+        from triton.flagtune._dependencies import FlagTuneDependencyError
+    except ImportError:
+        return False
+    return isinstance(exc, FlagTuneDependencyError)
+
+
+def _check_availability() -> Tuple[bool, Optional[BaseException]]:
+    try:
+        _require_predictor_dependencies()
+        from triton.flagtune.runtime.proposer import (  # noqa: F401
+            load_model_bundle,
+            make_config_proposer,
+        )
+    except Exception as exc:
+        if _is_flagtune_dependency_error(exc):
+            logger.warning("%s", exc)
+        return False, exc
+    return True, None
+
+
 def available() -> Tuple[bool, Optional[BaseException]]:
+    """Check the FlagTree runtime and predictor dependencies once per process."""
     global _FLAGTUNE_AVAILABILITY
     if _FLAGTUNE_AVAILABILITY is None:
-        try:
-            from triton.flagtune.runtime.proposer import (  # noqa: F401
-                load_model_bundle,
-                make_config_proposer,
-            )
-
-            _FLAGTUNE_AVAILABILITY = (True, None)
-        except Exception as exc:
-            _FLAGTUNE_AVAILABILITY = (False, exc)
+        with _FLAGTUNE_AVAILABILITY_LOCK:
+            if _FLAGTUNE_AVAILABILITY is None:
+                _FLAGTUNE_AVAILABILITY = _check_availability()
     return _FLAGTUNE_AVAILABILITY
 
 
@@ -389,6 +426,13 @@ def load_model(self, identity_key, arguments, infer_tensor_dtypes):
     variant = getattr(self, "_flagtune_variant", None)
     is_available, exc = available()
     if not is_available:
+        if _is_flagtune_dependency_error(exc):
+            if (
+                runtime.resolve_cost_model_intent(supports_cost_model=True)
+                is runtime.CostModelIntent.AUTO
+            ):
+                return None
+            raise type(exc)(str(exc)) from exc.__cause__
         raise RuntimeError(
             "FlagTune is enabled but the FlagTree runtime is unavailable"
         ) from exc

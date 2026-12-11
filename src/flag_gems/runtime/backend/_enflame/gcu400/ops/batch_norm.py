@@ -234,16 +234,26 @@ def batch_norm_backward_kernel(
     input_grad_batch_stride,
     input_grad_feat_stride,
     input_grad_spatial_stride,
+    mean_stride,
+    inv_std_stride,
+    weight_stride,
     input_grad_mask: tl.constexpr,
     weight_grad_mask: tl.constexpr,
     bias_grad_mask: tl.constexpr,
+    compute_inv_std: tl.constexpr,
+    eps,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     feat_pid = tl.program_id(axis=0)
 
-    mean = tl.load(feat_pid + mean_pointer).to(tl.float32)
-    inv_std = tl.load(feat_pid + inv_std_pointer).to(tl.float32)
+    mean = tl.load(mean_pointer + feat_pid * mean_stride).to(tl.float32)
+    if compute_inv_std:
+        inv_std = rsqrt(
+            tl.load(inv_std_pointer + feat_pid * inv_std_stride).to(tl.float32) + eps
+        )
+    else:
+        inv_std = tl.load(inv_std_pointer + feat_pid * inv_std_stride).to(tl.float32)
 
     term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
     term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
@@ -292,7 +302,7 @@ def batch_norm_backward_kernel(
         return
 
     if weight_pointer:
-        weight = tl.load(feat_pid + weight_pointer).to(tl.float32)
+        weight = tl.load(weight_pointer + feat_pid * weight_stride).to(tl.float32)
     else:
         weight = 1.0
 
@@ -666,47 +676,135 @@ def batch_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD")
+    if output_mask is None:
+        output_mask = (True, True, True)
     input_3d = make_3d_for_bn(input)
     output_grad_3d = make_3d_for_bn(grad_out)
 
     batch_dim, feat_dim, spatial_dim = input_3d.shape
 
-    if output_mask[0]:
-        input_grad = torch.empty_like(input_3d)
-    else:
-        input_grad = None
-    if output_mask[1]:
-        weight_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
-    else:
-        weight_grad = None
-    if output_mask[2]:
-        bias_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
-    else:
-        bias_grad = None
+    if batch_dim == 0 or spatial_dim == 0:
+        # The gcu400 tile heuristic derives BLOCK_M from batch_dim, so an empty
+        # batch would yield a zero-width tile; return the reductions directly.
+        input_grad = (
+            torch.empty(input_3d.shape, dtype=input.dtype, device=input.device)
+            if output_mask[0]
+            else None
+        )
+        return (
+            None if input_grad is None else input_grad.view_as(input),
+            (
+                torch.zeros((feat_dim,), dtype=input.dtype, device=input.device)
+                if output_mask[1]
+                else None
+            ),
+            (
+                torch.zeros((feat_dim,), dtype=input.dtype, device=input.device)
+                if output_mask[2]
+                else None
+            ),
+        )
 
-    # Launches 1D grid where each program operates over one feature.
+    if not train:
+        # ATen's inference-mode backward normalises with the running estimates;
+        # the saved batch statistics only matter when no running pair is given.
+        if running_mean is not None and running_var is not None:
+            mean_source = running_mean
+            inv_std_source = running_var
+            saved_inv_std = False
+        else:
+            use_saved_invstd = save_invstd is not None and save_invstd.numel() != 0
+            mean_source = save_mean if save_mean is not None else None
+            inv_std_source = save_invstd if use_saved_invstd else None
+            saved_inv_std = use_saved_invstd
+        if mean_source is None or inv_std_source is None:
+            raise RuntimeError(
+                "batch_norm_backward with train=False requires either saved "
+                "statistics or both running_mean and running_var"
+            )
+        return _batch_norm_backward_eval(
+            input,
+            input_3d,
+            output_grad_3d,
+            weight,
+            mean_source,
+            inv_std_source,
+            saved_inv_std,
+            output_mask,
+            eps,
+        )
+
+    input_grad = (
+        torch.empty(input_3d.shape, dtype=input.dtype, device=input.device)
+        if output_mask[0]
+        else None
+    )
+    weight_grad = (
+        torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        if output_mask[1]
+        else None
+    )
+    bias_grad = (
+        torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        if output_mask[2]
+        else None
+    )
+
+    # Prefer the saved batch statistics; fall back to the running estimates when
+    # none were recorded, in which case the inverse std is derived from the
+    # variance inside the kernel.
+    if (
+        save_mean is not None
+        and save_mean.numel() != 0
+        and save_invstd is not None
+        and save_invstd.numel() != 0
+    ):
+        mean_t = save_mean
+        invstd_t = save_invstd
+        compute_inv_std = False
+    else:
+        mean_t = running_mean
+        invstd_t = running_var
+        compute_inv_std = True
+
+    # Branches masked out by a constexpr still need a valid pointer, so reuse a
+    # live allocation instead of passing None.
+    dummy = input_3d
+    kernel_mean = mean_t if mean_t is not None else dummy
+    kernel_invstd = invstd_t if invstd_t is not None else dummy
+    fallback = input_grad if output_mask[0] else output_grad_3d
+    weight_grad_out = weight_grad if output_mask[1] else fallback
+    bias_grad_out = bias_grad if output_mask[2] else fallback
+
     with torch_device_fn.device(input.device):
         batch_norm_backward_kernel[(feat_dim,)](
             output_grad_3d,
             input_3d,
-            save_mean,
-            save_invstd,
+            kernel_mean,
+            kernel_invstd,
             weight,
-            input_grad,
-            weight_grad,
-            bias_grad,
+            fallback,
+            weight_grad_out,
+            bias_grad_out,
             batch_dim,
             spatial_dim,
             *output_grad_3d.stride(),
             *input_3d.stride(),
-            *input_grad.stride(),
-            *output_mask,
+            *fallback.stride(),
+            kernel_mean.stride(0),
+            kernel_invstd.stride(0),
+            weight.stride(0) if weight is not None else 1,
+            bool(output_mask[0]),
+            bool(output_mask[1]),
+            bool(output_mask[2]),
+            compute_inv_std,
+            eps,
         )
 
     # Pads output with None because a gradient is necessary for
     # all input arguments.
     return (
-        input_grad.view_as(input),
+        None if input_grad is None else input_grad.view_as(input),
         weight_grad,
         bias_grad,
     )
@@ -739,10 +837,14 @@ def batch_norm_backward_eval_kernel(
     input_grad_batch_stride,
     input_grad_feat_stride,
     input_grad_spatial_stride,
+    mean_stride,
+    var_stride,
+    weight_stride,
     eps,
     input_grad_mask: tl.constexpr,
     weight_grad_mask: tl.constexpr,
     bias_grad_mask: tl.constexpr,
+    SAVED_INV_STD: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -761,12 +863,15 @@ def batch_norm_backward_eval_kernel(
     """
     feat_pid = tl.program_id(axis=0)
 
-    mean = tl.load(feat_pid + mean_pointer).to(tl.float32)
-    var = tl.load(feat_pid + var_pointer).to(tl.float32)
-    inv_std = rsqrt(var + eps)
+    mean = tl.load(mean_pointer + feat_pid * mean_stride).to(tl.float32)
+    var_or_inv_std = tl.load(var_pointer + feat_pid * var_stride).to(tl.float32)
+    if SAVED_INV_STD:
+        inv_std = var_or_inv_std
+    else:
+        inv_std = rsqrt(var_or_inv_std + eps)
 
     if weight_pointer:
-        weight = tl.load(feat_pid + weight_pointer).to(tl.float32)
+        weight = tl.load(weight_pointer + feat_pid * weight_stride).to(tl.float32)
     else:
         weight = 1.0
 
@@ -831,24 +936,22 @@ def _batch_norm_backward_eval(
 ):
     """Triton backward of the inference-mode (train=False) batch normalization.
 
-    ``mean`` and ``var`` are the running estimates. ``saved_inv_std`` must stay
-    False: this mode has no saved batch statistics, so the inverse standard
-    deviation is always derived from ``var``. All gradients are accumulated in
-    float32, so wide inputs do not need a float64 partial buffer.
+    ``mean`` and ``var`` are the running estimates. ``saved_inv_std`` says whether
+    ``var`` already holds ``1/sqrt(var + eps)`` (a saved inverse standard
+    deviation) instead of a variance. All gradients are accumulated in float32,
+    so wide inputs do not need a float64 partial buffer.
     """
     logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD_EVAL")
-    assert not saved_inv_std, (
-        "GEMS_ENFLAME inference batch norm has no saved inverse std, "
-        "the running variance must be used instead"
-    )
 
     n_batch, n_chan, spatial = input_3d.shape
     dt = input.dtype
     device = input.device
     has_w = weight is not None
     need_gi = bool(output_mask[0])
-    need_gw = has_w and bool(output_mask[1])
-    need_gb = has_w and bool(output_mask[2])
+    # ATen derives both parameter gradients from grad_output and the normalized
+    # input, so they exist even when weight is None (the kernel then uses 1).
+    need_gw = bool(output_mask[1])
+    need_gb = bool(output_mask[2])
 
     grad_input = (
         torch.empty(input_3d.shape, dtype=dt, device=device) if need_gi else None
@@ -890,10 +993,14 @@ def _batch_norm_backward_eval(
             *output_grad_3d.stride(),
             *input_3d.stride(),
             *fallback.stride(),
+            mean.stride(0),
+            var.stride(0),
+            weight.stride(0) if has_w else 1,
             eps,
             need_gi,
             need_gw,
             need_gb,
+            saved_inv_std,
         )
 
     return (
