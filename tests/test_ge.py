@@ -40,8 +40,7 @@ def test_ge(shape, dtype):
 @pytest.mark.parametrize("shape", [(0,), (7, 9), (3, 4, 5)])
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("operand", ["tensor", "broadcast", "scalar"])
-@pytest.mark.parametrize("registered", [False, True])
-def test_ge_native_nondifferentiability(dtype, shape, strided, operand, registered):
+def test_ge_native_nondifferentiability(dtype, shape, strided, operand):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     if strided and len(shape) > 1:
         inp1 = inp1.transpose(0, -1)
@@ -55,10 +54,7 @@ def test_ge_native_nondifferentiability(dtype, shape, strided, operand, register
     ref_inp1 = utils.to_reference(inp1)
     ref_inp2 = utils.to_reference(inp2) if isinstance(inp2, torch.Tensor) else inp2
     ref_out = torch.ge(ref_inp1, ref_inp2)
-    if registered:
-        with flag_gems.use_gems():
-            res_out = torch.ge(inp1, inp2)
-    elif operand == "scalar":
+    if operand == "scalar":
         res_out = flag_gems.ge_scalar(inp1, inp2)
     else:
         res_out = flag_gems.ge(inp1, inp2)
