@@ -561,7 +561,11 @@ def test_all_global_layout_includes_only_logical_values(dtype, layout, has_zero)
         if layout == "dense_offset":
             return x[1:3].T
         if layout == "channels_last":
-            return x.contiguous(memory_format=torch.channels_last)
+            # Build the same NCHW view with NHWC storage without requiring
+            # the backend to implement contiguous(memory_format=channels_last).
+            result = x.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+            assert result.is_contiguous(memory_format=torch.channels_last)
+            return result
         return x[:, 1::2]
 
     shape = (2, 3, 4, 5) if layout == "channels_last" else (4, 8)
