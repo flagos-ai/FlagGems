@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+from importlib import import_module
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -135,12 +137,23 @@ _C588_ONLY = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def metax_wide_argmax_launcher():
+    module_name = flag_gems.argmax.__module__
+    assert module_name.endswith("_metax.ops.argmax"), module_name
+    backend = import_module(module_name)
+    with patch.object(backend, "_wide_argmax", wraps=backend._wide_argmax) as launcher:
+        yield launcher
+
+
 @pytest.mark.argmax
 @_C588_ONLY
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("width", [128000, 128001, 131072, 151936, 262144])
 @pytest.mark.parametrize("keepdim", [False, True])
-def test_argmax_metax_wide_last_dim(dtype, width, keepdim, caplog):
+def test_argmax_metax_wide_last_dim(
+    dtype, width, keepdim, caplog, metax_wide_argmax_launcher
+):
     # Exercise the public API with two axes outside the reduction.
     cpu = torch.full((2, 3, width), -torch.inf, dtype=dtype)
     cpu[0, 0, -1] = torch.inf
@@ -154,6 +167,7 @@ def test_argmax_metax_wide_last_dim(dtype, width, keepdim, caplog):
     op = flag_gems.argmax
     with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
         actual = op(inp, dim=-1, keepdim=keepdim)
+    metax_wide_argmax_launcher.assert_called_once()
     assert f"{utils.gems_log_prefix(op)} ARGMAX" in caplog.messages
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
@@ -164,13 +178,16 @@ def test_argmax_metax_wide_last_dim(dtype, width, keepdim, caplog):
     "rows,width,stride",
     [(4, 131072, 2), (1, 127999, 1), (1, 262145, 1), (33, 131072, 1)],
 )
-def test_argmax_metax_wide_fallback(rows, width, stride, caplog):
+def test_argmax_metax_wide_fallback(
+    rows, width, stride, caplog, metax_wide_argmax_launcher
+):
     storage = torch.randn((rows, stride * width))
     expected = torch.argmax(storage[:, ::stride], dim=-1)
     inp = storage.to(flag_gems.device)[:, ::stride]
     op = flag_gems.argmax
     with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
         actual = op(inp, dim=-1)
+    metax_wide_argmax_launcher.assert_not_called()
     assert f"{utils.gems_log_prefix(op)} ARGMAX" in caplog.messages
     torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
 
