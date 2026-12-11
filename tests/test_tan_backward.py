@@ -25,19 +25,19 @@ from . import accuracy_utils as utils
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_tan_backward(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = inp.detach().cpu().requires_grad_()
 
     ref_out = torch.tan(ref_inp)
     res_out = flag_gems.tan(inp)
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    torch.testing.assert_close(res_out.cpu(), ref_out)
 
     out_grad = torch.randn_like(res_out)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = out_grad.cpu()
 
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
 
-    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+    torch.testing.assert_close(res_in_grad.cpu(), ref_in_grad)
 
 
 @pytest.mark.tan_backward
@@ -45,18 +45,18 @@ def test_tan_backward(shape, dtype):
 def test_tan_backward_zero(dtype):
     # d/dx tan(x) at x = 0 is exactly 1.
     inp = torch.zeros((4,), dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = inp.detach().cpu().requires_grad_()
 
     ref_out = torch.tan(ref_inp)
     res_out = flag_gems.tan(inp)
 
     out_grad = torch.randn_like(res_out)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = out_grad.cpu()
 
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
 
-    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+    torch.testing.assert_close(res_in_grad.cpu(), ref_in_grad)
 
 
 @pytest.mark.tan_backward
@@ -64,15 +64,15 @@ def test_tan_backward_zero(dtype):
 def test_tan_backward_strided(dtype):
     inp = torch.randn((7, 9), dtype=dtype, device=flag_gems.device).requires_grad_()
     inp = inp.transpose(0, -1)
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = inp.detach().cpu().requires_grad_()
 
     ref_out = torch.tan(ref_inp)
     res_out = flag_gems.tan(inp)
 
     out_grad = torch.randn_like(res_out)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = out_grad.cpu()
 
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
 
-    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+    torch.testing.assert_close(res_in_grad.cpu(), ref_in_grad)

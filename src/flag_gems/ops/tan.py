@@ -34,8 +34,16 @@ def tan_func(x):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def tan_backward_func(out, grad):
-    o = out.to(tl.float32)
-    return grad.to(tl.float32) * (1.0 + o * o)
+    # ATen's tan backward evaluates grad * (1 + out^2) entirely in the output's
+    # own dtype: out^2 is first rounded to fp16/bf16, then 1 + o2 and the final
+    # product round again (overflowing to inf near the poles). Computing in
+    # fp32, or letting the compiler fuse out*out+1 into an FMA, produces
+    # different rounding than ATen on those elements. The intermediate abs()
+    # is a no-op on finite values but stops ptxas from contracting the multiply
+    # and add into an FMA that would skip the intermediate rounding.
+    o2 = tl.abs((out * out).to(tl.float32)).to(out.dtype)
+    one = tl.full(o2.shape, 1.0, o2.dtype)
+    return grad * (o2 + one)
 
 
 class _Tan(torch.autograd.Function):
