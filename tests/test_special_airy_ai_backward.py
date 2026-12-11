@@ -71,7 +71,7 @@ def test_special_airy_ai_backward_non_contiguous(dtype):
     res_out = flag_gems.special_airy_ai(inp)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
-    weights = torch.randn((4, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
+    weights = torch.randn((5, 4), dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_weights = utils.to_reference(weights, True)
 
     ref_out2 = ref_out * ref_weights
