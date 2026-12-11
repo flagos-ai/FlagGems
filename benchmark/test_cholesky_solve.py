@@ -213,6 +213,13 @@ def cholesky_solve_backward_torch_op(B, L, upper):
     return torch.linalg.solve_triangular(L.transpose(-1, -2), y, upper=True)
 
 
+def cholesky_solve_backward_gems_op(B, L, upper):
+    # Same signature as the reference so the harness times the same call. The
+    # kernel takes the upstream gradient, which the reference also fixes to
+    # ones; only the shape of ``B`` matters to either side.
+    return flag_gems.cholesky_solve_backward(torch.ones_like(B), B, L, upper)
+
+
 def cholesky_solve_backward_case_fn(case, dtype):
     yield base.BenchmarkCasePlan(
         shape={"B": list(case[0])},
@@ -247,6 +254,9 @@ def test_cholesky_solve_backward():
         build_inputs_fn=cholesky_solve_backward_build_inputs_fn,
         op_name="cholesky_solve_backward",
         torch_op=cholesky_solve_backward_torch_op,
+        # ``gems_op`` is what the harness times; without it both sides run the
+        # torch reference and the Triton kernel is never measured.
+        gems_op=cholesky_solve_backward_gems_op,
         # CUDA's cholesky only supports fp32/fp64; fp16/bf16 raise
         # "cholesky_cuda_potrs not implemented", so they cannot be benchmarked.
         dtypes=[torch.float32],

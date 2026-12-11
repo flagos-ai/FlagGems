@@ -757,3 +757,113 @@ def test_cholesky_solve_backward(shape, dtype, upper):
     res_rhs_grad = flag_gems.cholesky_solve_backward(out_grad.detach(), rhs, L, upper)
 
     utils.gems_assert_close(res_rhs_grad, ref_rhs_grad, dtype)
+
+
+@pytest.mark.cholesky_solve_backward
+@pytest.mark.parametrize("shape", [(4, 4, 3), (2, 8, 8, 5), (6, 1)])
+@pytest.mark.parametrize("dtype", _REAL_DTYPES)
+@pytest.mark.parametrize("upper", [False, True])
+@pytest.mark.parametrize("grad_rhs", [False, True])
+@pytest.mark.parametrize("grad_factor", [False, True])
+def test_cholesky_solve_function_autograd(shape, dtype, upper, grad_rhs, grad_factor):
+    # ``CholeskySolveFunction`` is the deliverable. Both partials are requested
+    # independently: the factor gradient used to come back silently as ``None``,
+    # and a factor-only request did not even enter the Function.
+    if not (grad_rhs or grad_factor):
+        pytest.skip("at least one input must require grad")
+    _, L, rhs = _make_cholesky_solve_inputs(shape, dtype)
+    factor = L.mH.contiguous() if upper else L
+
+    ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(grad_rhs)
+    ref_factor = utils.to_reference(factor.detach()).requires_grad_(grad_factor)
+    ref_out = _reference_cholesky_solve(ref_rhs, ref_factor, upper=upper)
+    out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+    ref_inputs = tuple(
+        inp for inp, want in ((ref_rhs, grad_rhs), (ref_factor, grad_factor)) if want
+    )
+    ref_grads = torch.autograd.grad(ref_out, ref_inputs, out_grad.to(ref_out.device))
+
+    res_rhs = rhs.detach().requires_grad_(grad_rhs)
+    res_factor = factor.detach().requires_grad_(grad_factor)
+    res_out = _solve_with_gems(res_rhs, res_factor, upper=upper)
+    assert type(res_out.grad_fn).__name__.startswith("CholeskySolveFunction")
+    res_inputs = tuple(
+        inp for inp, want in ((res_rhs, grad_rhs), (res_factor, grad_factor)) if want
+    )
+    res_grads = torch.autograd.grad(res_out, res_inputs, out_grad)
+
+    for res_grad, ref_grad in zip(res_grads, ref_grads):
+        utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.cholesky_solve_backward
+@pytest.mark.parametrize("dtype", _REAL_DTYPES)
+def test_cholesky_solve_function_factor_grad_shares_batch(dtype):
+    # A factor with its own leading batch dims broadcasts against a wider
+    # right-hand side; autograd must reduce the oversized factor grad back.
+    A_shape, rhs_shape = ((2, 1, 4, 4), (2, 3, 4, 5))
+    _, factor, rhs = _make_cholesky_solve_broadcast_inputs(A_shape, rhs_shape, dtype)
+
+    ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(True)
+    ref_factor = utils.to_reference(factor.detach()).requires_grad_(True)
+    ref_out = _reference_cholesky_solve(ref_rhs, ref_factor)
+    out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+    ref_rhs_grad, ref_factor_grad = torch.autograd.grad(
+        ref_out, (ref_rhs, ref_factor), out_grad.to(ref_out.device)
+    )
+
+    res_rhs = rhs.detach().requires_grad_(True)
+    res_factor = factor.detach().requires_grad_(True)
+    res_out = _solve_with_gems(res_rhs, res_factor)
+    res_rhs_grad, res_factor_grad = torch.autograd.grad(
+        res_out, (res_rhs, res_factor), out_grad
+    )
+
+    assert res_factor_grad.shape == ref_factor_grad.shape
+    utils.gems_assert_close(res_rhs_grad, ref_rhs_grad, dtype)
+    utils.gems_assert_close(res_factor_grad, ref_factor_grad, dtype)
+
+
+@pytest.mark.cholesky_solve_backward
+@pytest.mark.parametrize("dtype", _REAL_DTYPES)
+def test_cholesky_solve_backward_alternating_broadcast(dtype):
+    # Alternating broadcast dims (neither operand is contiguous across them)
+    # leave more than four stride groups for the four-index kernel. The kernel
+    # must still match the ATen gradient instead of rejecting the shape.
+    n = 4
+    base = torch.randn(n, n, dtype=dtype, device=flag_gems.device)
+    A = base @ base.mH + torch.eye(n, dtype=dtype, device=flag_gems.device)
+    factor = torch.linalg.cholesky(A)
+    rhs = torch.randn(n, 2, dtype=dtype, device=flag_gems.device)
+    factor = factor.expand(1, 3, 1, 3, 1, n, n).contiguous()
+    rhs = rhs.expand(2, 1, 2, 1, 2, n, 2).contiguous()
+    out_grad = torch.randn(2, 3, 2, 3, 2, n, 2, dtype=dtype, device=flag_gems.device)
+
+    ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(True)
+    ref_factor = utils.to_reference(factor.detach()).requires_grad_(True)
+    ref_out = _reference_cholesky_solve(ref_rhs, ref_factor, upper=False)
+    ref_rhs_grad, ref_factor_grad = torch.autograd.grad(
+        ref_out, (ref_rhs, ref_factor), out_grad.to(ref_out.device)
+    )
+
+    res_rhs = rhs.detach().requires_grad_(True)
+    res_factor = factor.detach().requires_grad_(True)
+    res_out = _solve_with_gems(res_rhs, res_factor, upper=False)
+    res_rhs_grad, res_factor_grad = torch.autograd.grad(
+        res_out, (res_rhs, res_factor), out_grad
+    )
+
+    utils.gems_assert_close(res_rhs_grad, ref_rhs_grad, dtype)
+    utils.gems_assert_close(res_factor_grad, ref_factor_grad, dtype)
+
+
+@pytest.mark.cholesky_solve_backward
+@pytest.mark.parametrize("dtype", _REAL_DTYPES)
+def test_cholesky_solve_backward_invalid_grad_shape(dtype):
+    # A grad whose row count disagrees with the factor would index past the end
+    # of the factor in the kernel, so it must be rejected up front.
+    _, L, _ = _make_cholesky_solve_inputs((4, 3), dtype)
+    bad_grad = torch.randn(2, 5, 1, dtype=dtype, device=flag_gems.device)
+
+    with pytest.raises(ValueError, match="factor order"):
+        flag_gems.cholesky_solve_backward(bad_grad, L, upper=False)
