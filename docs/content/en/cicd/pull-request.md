@@ -129,7 +129,7 @@ whose `vendor/*` label is present on the PR). All other jobs are
 | `build-doc` | `documentation` (and PR merged) | Syncs docs via `sync-docs.yaml` |
 | `cpp-op` | `ops/cpp` | Builds and runs the C++ extension test suite (`cpp-op-test.yaml`) |
 | `triton-test` | `tests` | Runs `tools/test-op.sh` on changed operators on an NVIDIA A100-40G runner with official upstream Triton (not FlagTree), via the shared `triton-test.yaml` |
-| `examples` | `examples` | Runs `tools/test-examples.sh` (end-to-end model tests) |
+| `examples` | `examples` | Runs `tools/test-examples.sh` (end-to-end model tests) on the `nvidia-a100-0` runner, inside the same container image as `triton-test`, after `pip install -e ".[test]"` |
 | `backend-tests` | any `vendor/*` label | Runs `backend-test.yaml` once per matched backend/runner |
 | `alpha-ops` | `ops/alpha` | Runs the experimental-ops test script on NVIDIA |
 
