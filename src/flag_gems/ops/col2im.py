@@ -307,7 +307,10 @@ def _col2im_impl(
 class Col2ImFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, output_size, kernel_size, dilation, padding, stride):
-        ctx.save_for_backward(input)
+        # The VJP never reads the forward input, only its shape and dtype, so a
+        # meta placeholder avoids both saving the tensor and the spurious
+        # in-place-version error that save_for_backward(input) would introduce.
+        ctx.saved_meta = torch.empty(input.shape, dtype=input.dtype, device="meta")
         ctx.bwd_args = (output_size, kernel_size, dilation, padding, stride)
         return _col2im_impl(input, output_size, kernel_size, dilation, padding, stride)
 
@@ -315,10 +318,11 @@ class Col2ImFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         # ``aten::col2im`` has no standalone backward operator, so the gradient
         # runs a Triton kernel from ``flag_gems.ops.col2im_backward``.
-        (input,) = ctx.saved_tensors
         from flag_gems.ops.col2im_backward import col2im_backward
 
-        return (col2im_backward(grad_output, input, *ctx.bwd_args),) + (None,) * 5
+        return (col2im_backward(grad_output, ctx.saved_meta, *ctx.bwd_args),) + (
+            None,
+        ) * 5
 
 
 def col2im(

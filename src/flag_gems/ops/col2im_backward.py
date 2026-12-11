@@ -31,15 +31,19 @@ The host dispatches on two structural properties of the problem -- the output
 element count and whether the gather is unit-stride in memory (`stW * sW == 1`) --
 because those select genuinely different optimal decompositions:
 
-* TILE, for large unit-stride problems. A 3D grid (ow tile, oh tile, kk-row) with
-  the lane axis running along `ow` as a literal tl.arange. Every address
-  coefficient (the grad strides and the whole unfold geometry) is a compile-time
-  constant, so the address is a provably affine ramp and the per-element integer
-  division of the flat form disappears entirely -- measured on this target as a
-  149 -> 50 instruction body. Crucially, OH*OW == L means the (oh, ow) rectangle
+* TILE, for large unit-stride problems. The lane axis runs along `ow` as a literal
+  tl.arange. Every address coefficient (the grad strides and the whole unfold
+  geometry) is a compile-time constant, so the address is a provably affine ramp
+  and the per-element integer division of the flat form disappears entirely --
+  measured on this target as a 149 -> 50 instruction body. Crucially, OH*OW == L
+  means the (oh, ow) rectangle
   for one row is itself a contiguous run of the output, so the store vectorizes
   across the whole tile. Each lane holds TILE/128 contiguous ow elements so that
   store is 8 bytes wide rather than 2.
+
+  The per-row axis (N*C*KK) can exceed the 65535 cap on gridDim.z -- a normal case
+  such as N=32, C=256, 3x3 has 73728 rows -- so that axis is folded into grid x
+  together with the oh tile, and the ow tile stays the fastest-varying axis.
 
   This path is restricted to unit-stride gathers on purpose: for a strided gather
   the loaded tile and the contiguous store tile cannot share one register layout,
@@ -100,10 +104,18 @@ def _tile_kernel(
     BND: tl.constexpr,
     TAILH: tl.constexpr,
     TAILW: tl.constexpr,
+    I64: tl.constexpr,
+    NUM_W: tl.constexpr,  # cdiv(OW, BOW)
+    NUM_H: tl.constexpr,  # cdiv(OH, BOH)
 ):
-    pid_w = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    row = tl.program_id(2)  # (n*C + c)*KK + kk, scalar
+    # Everything is folded into the single grid-x axis, which allows 2**31-1
+    # programs; gridDim.z (and .y) cap at 65535, too small for the row count of an
+    # ordinary large problem (N=32, C=256, 3x3 -> 73728 rows). ow varies fastest so
+    # consecutive programs still share an oh/row and keep the stores coalesced.
+    pid = tl.program_id(0)
+    pid_w = pid % NUM_W  # constexpr divisor -> strength reduced
+    pid_h = (pid // NUM_W) % NUM_H  # constexpr
+    row = pid // (NUM_W * NUM_H)  # (n*C + c)*KK + kk, scalar
 
     ow = pid_w * BOW + tl.arange(0, BOW)
     oh = pid_h * BOH + tl.arange(0, BOH)
@@ -119,7 +131,16 @@ def _tile_kernel(
     ih = (oh * stH - pH + kh * dH)[:, None]
     iw = (ow * stW - pW + kw * dW)[None, :]
 
-    src = n * sN + c * sC + ih * sH + iw * sW
+    if I64:
+        # address arithmetic in int64 so >2**31 elements do not overflow
+        src = (
+            n.to(tl.int64) * sN
+            + c.to(tl.int64) * sC
+            + ih.to(tl.int64) * sH
+            + iw.to(tl.int64) * sW
+        )
+    else:
+        src = n * sN + c * sC + ih * sH + iw * sW
 
     # store mask: which output cells this tile owns. Padded cells ARE owned, so they
     # must be written -- with the zero produced by other=0 below.
@@ -138,7 +159,11 @@ def _tile_kernel(
 
     val = tl.load(grad_ptr + src, mask=load_m, other=0)
 
-    out_off = row * L + oh[:, None] * OW + ow[None, :]
+    if I64:
+        out_off = row.to(tl.int64) * L + oh[:, None].to(tl.int64) * OW
+        out_off = out_off + ow[None, :].to(tl.int64)
+    else:
+        out_off = row * L + oh[:, None] * OW + ow[None, :]
     tl.store(out_ptr + out_off, val, mask=store_m)
 
 
@@ -223,7 +248,6 @@ def _pow2(x):
     return triton.next_power_of_2(max(int(x), 1))
 
 
-_NUM_SM = 78
 # Below this element count the problem is still governed by single-launch latency.
 _LARGE = 8192
 # Tile budget for the unit-stride path: 512 elements over 128 threads gives each
@@ -274,8 +298,15 @@ def col2im_backward(
     OH = (SH + 2 * pH - dH * (KH - 1) - 1) // stH + 1
     OW = (SW + 2 * pW - dW * (KW - 1) - 1) // stW + 1
     if OH * OW != L:
-        # reconcile against the authoritative column length self.shape[-1]
-        if OH > 0 and L % OH == 0:
+        # ``output_size`` is the authoritative (out_h, out_w) of the unfolded image;
+        # when it reconciles to ``L`` prefer it over the shape-derived estimate.
+        out_h, out_w = _pair(output_size)
+        oh = (out_h + 2 * pH - dH * (KH - 1) - 1) // stH + 1
+        ow = (out_w + 2 * pW - dW * (KW - 1) - 1) // stW + 1
+        if oh > 0 and ow > 0 and oh * ow == L:
+            OH, OW = oh, ow
+        # otherwise reconcile against the authoritative column length self.shape[-1]
+        elif OH > 0 and L % OH == 0:
             OW = L // OH
         elif OW > 0 and L % OW == 0:
             OH = L // OW
@@ -298,8 +329,10 @@ def col2im_backward(
     if total >= _LARGE and stW * sW == 1 and OH > 0 and OW > 0 and N * C * KK > 0:
         BOW = min(128, _pow2(OW))
         BOH = min(max(1, _TILE // BOW), _pow2(OH))
+        num_w = triton.cdiv(OW, BOW)
+        num_h = triton.cdiv(OH, BOH)
         with torch_device_fn.device(gd.device):
-            _tile_kernel[(triton.cdiv(OW, BOW), triton.cdiv(OH, BOH), N * C * KK)](
+            _tile_kernel[(num_w * num_h * N * C * KK,)](
                 gd,
                 out,
                 SH,
@@ -325,6 +358,9 @@ def col2im_backward(
                 BND=not safe,
                 TAILH=(OH % BOH) != 0,
                 TAILW=(OW % BOW) != 0,
+                I64=total >= 2**31,
+                NUM_W=num_w,
+                NUM_H=num_h,
                 num_warps=_TILE_WARPS,
                 num_stages=1,
             )
@@ -340,7 +376,9 @@ def col2im_backward(
         BLOCK = 128
         num_warps = 4
     else:
-        BLOCK = min(512, max(32, _pow2(-(-total // _NUM_SM))))
+        # one short CTA per SM: query the real SM count instead of hardcoding it
+        num_sm = torch_device_fn.get_device_properties(gd.device).multi_processor_count
+        BLOCK = min(512, max(32, _pow2(-(-total // max(num_sm, 1)))))
         BLOCK = min(BLOCK, _pow2(total))
         num_warps = max(1, min(4, BLOCK // 128))
 
