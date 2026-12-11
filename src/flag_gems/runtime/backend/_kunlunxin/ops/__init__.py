@@ -752,6 +752,7 @@ from .logsumexp import logsumexp
 from .lstm import lstm
 from .lstm_cell import lstm_cell
 from .lt import less_, less_scalar_, lt, lt_, lt_scalar, lt_scalar_
+from .lu_solve import lu_solve, lu_solve_out
 from .lu_unpack import lu_unpack, lu_unpack_out
 from .make_dual_copy import _make_dual_copy_out  # noqa: F401
 from .margin_ranking_loss import margin_ranking_loss
@@ -1929,6 +1930,8 @@ __all__ = [
     "lt_",
     "lt_scalar",
     "lt_scalar_",
+    "lu_solve",
+    "lu_solve_out",
     "lu_unpack",
     "lu_unpack_out",
     "margin_ranking_loss",

@@ -103,8 +103,16 @@ def _solve_kernel(
     PERM_IN: tl.constexpr,
     PERM_INLINE: tl.constexpr,
     PERM_OUT: tl.constexpr,
+    PHASE: tl.constexpr = 0,
 ):
-    """n <= 128: one program per (batch, RHS column), a single 1-D tile."""
+    """n <= 128: one program per (batch, RHS column), a single 1-D tile.
+
+    ``PHASE`` selects the substitution sweep: 0 runs both (the whole solve),
+    1 only the forward unit-L sweep and 2 only the backward U sweep.  The
+    single-sweep modes turn this kernel into the diagonal-block step of the
+    panel-blocked solver, where the off-diagonal panel updates are hoisted out
+    into matrix products.
+    """
     pid_b = tl.program_id(0)
     pid_k = tl.program_id(1)
 
@@ -130,24 +138,32 @@ def _solve_kernel(
     y = tl.load(
         b_ptr + pid_b * s_b_b + rows_in * sB0 + pid_k * sB1, mask=msn, other=0.0
     )
+    # The backend does not reliably apply ``other`` to masked-off lanes, and
+    # the backward sweep reads the whole tile width (``offs > i`` is true for
+    # every lane past the system); zero those lanes explicitly.
+    y = tl.where(msn, y, 0.0)
 
-    for i in range(0, n):
-        row = tl.load(lu_b + i * sLU0 + offs * sLU1, mask=msn, other=0.0)
-        # y_i - sum_{j<i} LU[i,j] y_j as a single reduction
-        coef = tl.where(offs == i, 1.0, 0.0) - tl.where(offs < i, row, 0.0)
-        new = tl.sum(coef * y)
-        if DIV1:
-            new = new / tl.load(lu_b + i * sLU0 + i * sLU1)
-        y = tl.where(offs == i, new, y)
+    if PHASE != 2:
+        for i in range(0, n):
+            row = tl.load(lu_b + i * sLU0 + offs * sLU1, mask=msn, other=0.0)
+            row = tl.where(msn, row, 0.0)
+            # y_i - sum_{j<i} LU[i,j] y_j as a single reduction
+            coef = tl.where(offs == i, 1.0, 0.0) - tl.where(offs < i, row, 0.0)
+            new = tl.sum(coef * y)
+            if DIV1:
+                new = new / tl.load(lu_b + i * sLU0 + i * sLU1)
+            y = tl.where(offs == i, new, y)
 
-    for ii in range(0, n):
-        i = n - 1 - ii
-        row = tl.load(lu_b + i * sLU0 + offs * sLU1, mask=msn, other=0.0)
-        coef = tl.where(offs == i, 1.0, 0.0) - tl.where(offs > i, row, 0.0)
-        new = tl.sum(coef * y)
-        if DIV2:
-            new = new / tl.load(lu_b + i * sLU0 + i * sLU1)
-        y = tl.where(offs == i, new, y)
+    if PHASE != 1:
+        for ii in range(0, n):
+            i = n - 1 - ii
+            row = tl.load(lu_b + i * sLU0 + offs * sLU1, mask=msn, other=0.0)
+            row = tl.where(msn, row, 0.0)
+            coef = tl.where(offs == i, 1.0, 0.0) - tl.where(offs > i, row, 0.0)
+            new = tl.sum(coef * y)
+            if DIV2:
+                new = new / tl.load(lu_b + i * sLU0 + i * sLU1)
+            y = tl.where(offs == i, new, y)
 
     if PERM_OUT:
         rows_out = tl.load(pout_ptr + pid_b * s_p_b + offs, mask=msn, other=0)
@@ -675,6 +691,17 @@ def _solve2_kernel(
 
 _NW = 1  # warp count for the solve kernels (0 selects the width-based default)
 
+# Above this order the two-tile register kernel no longer covers the system:
+# 128 rows is the widest 1-D tile this backend lowers, so larger systems go
+# through the panel-blocked solver below.
+_PANEL_MIN_N = 128
+# Rows per diagonal panel.  Every serial substitution step runs on a panel, so
+# the width trades the per-step cost of the reduction against the number of
+# matrix-product updates; measured on P800 the 32-row panel wins up to 512
+# (512x64: 6.0 ms vs 7.5 ms at 128) and wider systems prefer the full tile.
+_PANEL_ROWS = 32
+_PANEL_ROWS_WIDE = 128
+
 
 def _next_pow2(x):
     return 1 << (int(x) - 1).bit_length() if x > 1 else 1
@@ -693,7 +720,235 @@ def _batch_stride(t, dims):
     return int(t.stride(dims - 1))
 
 
+@triton.jit
+def _swap_rows_kernel(
+    w_ptr, piv_ptr, n, k, s_w_b, s_piv, s_w0, s_w1, BLOCK_K: tl.constexpr
+):
+    """Apply the factorization's sequential row interchanges to W in place.
+
+    This is the dlaswp step of a getrs: pivot ``i`` swaps rows ``i`` and
+    ``piv[i]-1`` on the live data, in ascending order.  Materializing the
+    composed permutation in an index vector instead needs a standalone integer
+    select chain, which this backend does not lower (TritonXPUUnrollControl
+    rejects the loop); moving the payload through the same scalar loop keeps
+    the tile shape constant and compiles.
+    """
+    pid_b = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    cols = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    mask = cols < k
+    wb = w_ptr + pid_b * s_w_b
+    for i in range(0, n):
+        p = tl.load(piv_ptr + i * s_piv).to(tl.int64) - 1
+        vi = tl.load(wb + i * s_w0 + cols * s_w1, mask=mask, other=0.0)
+        vp = tl.load(wb + p * s_w0 + cols * s_w1, mask=mask, other=0.0)
+        tl.store(wb + i * s_w0 + cols * s_w1, vp, mask=mask)
+        tl.store(wb + p * s_w0 + cols * s_w1, vi, mask=mask)
+
+
+@triton.jit
+def _panel_update_kernel(
+    lu_ptr,
+    w_ptr,
+    rhs_ptr,
+    out_ptr,
+    K,
+    k,
+    sLU0,
+    sLU1,
+    sW0,
+    sW1,
+    sO0,
+    sO1,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """``out -= LU[:, :K] @ W[:K]`` for one diagonal panel.
+
+    Only launched when the panel, the RHS width and K are exact multiples of
+    the tile, so no load or store needs a mask: this backend mis-lowers masked
+    stores of dot results.  Other shapes keep the torch product.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros([BLOCK_M, BLOCK_N], tl.float32)
+    for kk in range(0, K, BLOCK_K):
+        rk = kk + tl.arange(0, BLOCK_K)
+        a = tl.load(lu_ptr + rm[:, None] * sLU0 + rk[None, :] * sLU1)
+        b = tl.load(w_ptr + rk[:, None] * sW0 + rn[None, :] * sW1)
+        acc += tl.dot(a, b, allow_tf32=False)
+    r = tl.load(rhs_ptr + rm[:, None] * sO0 + rn[None, :] * sO1)
+    tl.store(out_ptr + rm[:, None] * sO0 + rn[None, :] * sO1, r - acc)
+
+
+def _panel_update(lu, w, p0, p1, k, col0):
+    """Subtract the finished-panel contribution from W[p0:p1].
+
+    ``col0`` is the first column of the factor that still contributes
+    (``0`` for the forward sweep, ``p1`` for the backward one); K is the
+    number of such columns.  Falls back to the torch product when the exact
+    tile alignment the dot kernel needs does not hold.
+    """
+    rows = p1 - p0
+    K = p0 if col0 == 0 else w.shape[0] - p1
+    if K == 0:
+        return False
+    block_n = 32 if k % 32 == 0 else (16 if k % 16 == 0 else 0)
+    if rows % 32 or not block_n or K % 32:
+        return False
+    lu_blk = lu[p0:p1, col0 : col0 + K]
+    w_blk = w[col0 : col0 + K] if col0 == 0 else w[p1:]
+    _panel_update_kernel[(rows // 32, k // block_n)](
+        lu_blk,
+        w_blk,
+        w[p0:p1],
+        w[p0:p1],
+        K,
+        k,
+        lu_blk.stride(0),
+        lu_blk.stride(1),
+        w_blk.stride(0),
+        w_blk.stride(1),
+        w.stride(0),
+        w.stride(1),
+        BLOCK_M=32,
+        BLOCK_N=block_n,
+        BLOCK_K=32,
+        num_warps=4,
+        num_stages=1,
+    )
+    return True
+
+
+def _panel_solve_one(lu, piv, b, panel):
+    """Solve LU @ x = b for one batch element with blocked substitution.
+
+    The right-hand side is row-permuted once, then every panel runs the 1-D
+    substitution kernel on its diagonal block; the influence of the already
+    solved panels is a matrix product.  This keeps the serial part inside a
+    panel-sized tile and covers systems of any order, unlike the one/two-tile
+    register kernels.
+    """
+    n = int(lu.shape[0])
+    k = int(b.shape[1])
+    width = min(_W, _next_pow2(panel if panel else n))
+    nw = _NW if _NW else (1 if width <= 32 else 2)
+
+    w = b.contiguous().clone()
+    block_k = min(64, _next_pow2(k))
+    _swap_rows_kernel[(1, triton.cdiv(k, block_k))](
+        w,
+        piv,
+        n,
+        k,
+        w.stride(0),
+        piv.stride(0),
+        w.stride(0),
+        w.stride(1),
+        BLOCK_K=block_k,
+        num_warps=1,
+    )
+
+    def diag(p0, p1, rhs, phase):
+        _solve_kernel[(1, k)](
+            lu[p0:p1, p0:p1],
+            piv,
+            lu,
+            lu,
+            rhs,
+            w[p0:p1],
+            0,
+            piv.stride(0),
+            0,
+            rhs.stride(0),
+            w.stride(0),
+            p1 - p0,
+            p1 - p0,
+            k,
+            lu.stride(0),
+            lu.stride(1),
+            rhs.stride(0),
+            rhs.stride(1),
+            w.stride(0),
+            w.stride(1),
+            BLOCK_N=width,
+            DIV1=False,
+            DIV2=True,
+            PERM_IN=False,
+            PERM_INLINE=False,
+            PERM_OUT=False,
+            PHASE=phase,
+            num_warps=nw,
+            num_stages=1,
+        )
+
+    # Forward: L y = P b, panels visited top to bottom.
+    for p0 in range(0, n, panel):
+        p1 = min(p0 + panel, n)
+        if p0:
+            if not _panel_update(lu, w, p0, p1, k, 0):
+                rhs = w[p0:p1] - lu[p0:p1, :p0] @ w[:p0]
+                if not rhs.is_contiguous():
+                    rhs = rhs.contiguous()
+            else:
+                rhs = w[p0:p1]
+        else:
+            rhs = w[p0:p1]
+        diag(p0, p1, rhs, 1)
+
+    # Backward: U x = y, panels visited bottom to top.
+    for p1 in range(n, 0, -panel):
+        p0 = max(p1 - panel, 0)
+        if p1 < n:
+            if not _panel_update(lu, w, p0, p1, k, p1):
+                rhs = w[p0:p1] - lu[p0:p1, p1:] @ w[p1:]
+                if not rhs.is_contiguous():
+                    rhs = rhs.contiguous()
+            else:
+                rhs = w[p0:p1]
+        else:
+            rhs = w[p0:p1]
+        diag(p0, p1, rhs, 2)
+
+    return w
+
+
+def _panel_lu_solve(LU, pivots, B, panel=None):
+    """Panel-blocked left solve used for systems wider than one 1-D tile."""
+    n = int(LU.shape[-1])
+    if panel is None:
+        panel = _PANEL_ROWS if n <= 512 else _PANEL_ROWS_WIDE
+    bdims = LU.dim() - 2
+    batch = _batch_of(LU, bdims)
+    out = torch.empty_like(B)
+    if batch == 0 or n == 0 or int(B.shape[-1]) == 0:
+        return out
+
+    k = int(B.shape[-1])
+    LU3 = LU.reshape(batch, n, n)
+    B3 = B.reshape(batch, n, k)
+    P3 = pivots.reshape(batch, n)
+    if batch == 1:
+        return _panel_solve_one(LU3[0], P3[0], B3[0], panel).reshape(B.shape)
+
+    O3 = out.reshape(batch, n, k)
+    for bi in range(batch):
+        O3[bi].copy_(_panel_solve_one(LU3[bi], P3[bi], B3[bi], panel))
+    return out
+
+
 def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
+    # Forward/backward substitution accumulates error across all n rows, so the
+    # half-precision types are excluded here as well (torch.linalg.lu_solve
+    # rejects them too).
+    if LU.dtype not in (torch.float32, torch.float64):
+        raise ValueError(
+            f"linalg_lu_solve only supports float32/float64, got {LU.dtype}"
+        )
+
     n = int(LU.shape[-1])
     m = int(pivots.shape[-1])
     bdims = LU.dim() - 2
@@ -701,6 +956,20 @@ def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
     pbatch_dims = pivots.dim() - 1
     if pbatch_dims < 0:
         pbatch_dims = 0
+
+    if (
+        left
+        and not adjoint
+        and n > _PANEL_MIN_N
+        and m == n
+        and pivots.shape[:-1] == LU.shape[:-2]
+        and B.dim() >= 2
+        and B.shape[:-2] == LU.shape[:-2]
+    ):
+        # Above one tile the single-tile substitution kernels cannot cover the
+        # system; the panel-blocked solver keeps every serial step inside a
+        # diagonal block and covers any order.
+        return _panel_lu_solve(LU, pivots, B)
 
     if left:
         lu = LU.transpose(-1, -2) if adjoint else LU
@@ -724,6 +993,11 @@ def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
     k = int(b.shape[-1])
     if batch == 0 or n == 0 or k == 0:
         return out
+    if n > 2 * _W:
+        raise NotImplementedError(
+            f"linalg_lu_solve: {n}x{n} left/adjoint/right combination is wider "
+            "than the two-tile register kernel on this backend"
+        )
 
     width = min(_next_pow2(n), _W)
     nw = _NW if _NW else (1 if width <= 32 else 2)
@@ -810,5 +1084,5 @@ def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
         # masked off on this backend)
         _solve4_kernel[(batch, k // 4)](*args, BLOCK_N=width, num_warps=nw, **common)
     else:
-        _solve_kernel[(batch, k)](*args, BLOCK_N=width, num_warps=nw, **common)
+        _solve_kernel[(batch, k)](*args, BLOCK_N=width, PHASE=0, num_warps=nw, **common)
     return out
