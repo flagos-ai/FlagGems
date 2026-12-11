@@ -238,8 +238,58 @@ def _std_dim_kernel_non_inner(
     tl.store(Out + out_offsets, std_dev.to(Out.dtype.element_ty), mask=k_offsets < K)
 
 
+class _Std(torch.autograd.Function):
+    """std backward: d/dx = grad * (x - mean) / ((N - correction) * std),
+    with the gradient broadcast/summed back to the input shape, matching ATen."""
+
+    @staticmethod
+    def forward(ctx, x, dim, correction, keepdim):
+        ctx.dim = dim
+        ctx.correction = correction
+        ctx.keepdim = keepdim
+        ctx.save_for_backward(x)
+        return _std_impl(x, dim=dim, correction=correction, keepdim=keepdim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (x,) = ctx.saved_tensors
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            correction = 1.0 if ctx.correction is None else float(ctx.correction)
+            if ctx.dim is None:
+                n = x.numel()
+                mean = x.mean()
+                std_out = _std_impl(
+                    x, dim=None, correction=ctx.correction, keepdim=False
+                )
+                factor = n - correction
+                grad_x = grad_output * (x - mean) / (factor * std_out)
+            else:
+                dims = ctx.dim if isinstance(ctx.dim, (list, tuple)) else [ctx.dim]
+                dims = [d % x.ndim for d in dims]
+                mean = x.mean(dim=dims, keepdim=True)
+                std_out = _std_impl(
+                    x, dim=dims, correction=ctx.correction, keepdim=True
+                )
+                if not ctx.keepdim:
+                    keep_shape = [1 if i in dims else s for i, s in enumerate(x.shape)]
+                    grad_output = grad_output.reshape(keep_shape)
+                factor = 1
+                for d in dims:
+                    factor *= x.shape[d]
+                factor = factor - correction
+                grad_x = grad_output * (x - mean) / (factor * std_out)
+        return grad_x, None, None, None
+
+
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS STD")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _Std.apply(x, dim, correction, keepdim)
+    return _std_impl(x, dim=dim, correction=correction, keepdim=keepdim)
+
+
+def _std_impl(x, dim=None, *, correction=None, keepdim=False):
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim

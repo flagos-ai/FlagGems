@@ -23036,6 +23036,18 @@ ops:
   - Reduction
   stages:
   - stable: '4.0'
+- id: std_backward
+  description: Backward of std through autograd; d/dx = grad * (x - mean) /
+    ((N - correction) * std), broadcast back to the input shape.
+  for:
+  - std_backward
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.6'
 - id: std_mean
   description: Calculates the standard deviation and mean over all input elements.
   for:
