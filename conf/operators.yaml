@@ -23962,7 +23962,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: trilinear_out
   description: A variant of `_trilinear()` that explicitly assigns the output to the
     `out` parameter.

@@ -51,7 +51,7 @@ def test_trilinear_backward_basic(shape, dtype):
     )
     _, _, res_grads, ref_grads = _run_backward_case(inputs, ([], [], []), [])
     for result, reference in zip(res_grads, ref_grads):
-        utils.gems_assert_close(result, reference, dtype, reduce_dim=4)
+        utils.gems_assert_close(result, reference, dtype, reduce_dim=1)
 
 
 @pytest.mark.trilinear_backward
@@ -81,8 +81,8 @@ def test_trilinear_backward_expand_broadcast(dtype):
         torch.randn((3, 4), dtype=dtype, device=flag_gems.device),
     )
     _, _, res_grads, ref_grads = _run_backward_case(inputs, ([2], [1], [0]), [1])
-    for result, reference in zip(res_grads, ref_grads):
-        utils.gems_assert_close(result, reference, dtype, reduce_dim=4)
+    for result, reference, reduce_dim in zip(res_grads, ref_grads, (4, 3, 2)):
+        utils.gems_assert_close(result, reference, dtype, reduce_dim=reduce_dim)
 
 
 @pytest.mark.trilinear_backward
@@ -105,9 +105,9 @@ def test_trilinear_backward_expand_rounding(seed):
     expected = torch.autograd.grad(ref_out, inputs, grad)
     actual = flag_gems._trilinear_backward(grad, *inputs, *expands, [1])
 
-    for result, reference in zip(actual, expected):
+    for result, reference, reduce_dim in zip(actual, expected, (4, 3, 2)):
         utils.gems_assert_close(
-            result, utils.to_reference(reference), dtype, reduce_dim=4
+            result, utils.to_reference(reference), dtype, reduce_dim=reduce_dim
         )
 
 
@@ -124,7 +124,7 @@ def test_trilinear_backward_noncontiguous_and_selective(dtype):
         inputs, ([], [], []), []
     )
     for result, reference in zip(res_grads, ref_grads):
-        utils.gems_assert_close(result, reference, dtype, reduce_dim=4)
+        utils.gems_assert_close(result, reference, dtype, reduce_dim=1)
 
     direct = flag_gems._trilinear_backward(
         grad,
@@ -136,8 +136,8 @@ def test_trilinear_backward_noncontiguous_and_selective(dtype):
         (True, False, True),
     )
     assert direct[1] is None
-    utils.gems_assert_close(direct[0], ref_grads[0], dtype, reduce_dim=4)
-    utils.gems_assert_close(direct[2], ref_grads[2], dtype, reduce_dim=4)
+    utils.gems_assert_close(direct[0], ref_grads[0], dtype, reduce_dim=1)
+    utils.gems_assert_close(direct[2], ref_grads[2], dtype, reduce_dim=1)
 
 
 @pytest.mark.trilinear_backward
@@ -168,7 +168,7 @@ def test_trilinear_backward_registered_dispatch(dtype):
         grad * inputs[0] * inputs[1],
     )
     for result, reference in zip(grads, expected):
-        utils.gems_assert_close(result, reference, dtype, reduce_dim=4)
+        utils.gems_assert_close(result, reference, dtype, reduce_dim=1)
 
 
 @pytest.mark.trilinear_backward
