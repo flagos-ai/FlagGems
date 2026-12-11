@@ -83,8 +83,8 @@ def _copy_strided_kernel(
         tl.store(Y + i, tl.load(X + offset, mask=mask, other=0), mask=mask)
 
 
-_BLOCK_CONTIG = 8192
-_BLOCK_STRIDED = 2048
+_BLOCK_CONTIG = 32768
+_BLOCK_STRIDED = 4096
 _GRID_CAP = 48
 _NUM_WARPS = 4
 
@@ -187,25 +187,19 @@ class CatFunction(torch.autograd.Function):
                 tensors[0].shape[ctx.dim],
                 tensors[1].shape[ctx.dim],
                 output.dtype,
+                tensors[0].requires_grad,
+                tensors[1].requires_grad,
             )
-            ctx.needs = (tensors[0].requires_grad, tensors[1].requires_grad)
         return output
 
     @staticmethod
     def backward(ctx, grad):
         meta = ctx.fast
-        if meta is not None and grad.dtype == meta[3]:
-            dim, size0, size1, _ = meta
-            needed0, needed1 = ctx.needs
-            if dim == 0:
-                # Dim-0 tensors can be split with plain basic slicing, which
-                # measured faster than two ``Tensor.narrow`` dispatches.
-                grad0 = grad[0:size0] if needed0 else None
-                grad1 = grad[size0 : size0 + size1] if needed1 else None
-            else:
-                grad0 = grad.narrow(dim, 0, size0) if needed0 else None
-                grad1 = grad.narrow(dim, size0, size1) if needed1 else None
-            return (None, grad0, grad1)
+        if meta is not None and grad.dtype is meta[3]:
+            dim, size0, size1, _, needed0, needed1 = meta
+            # split_with_sizes returns both aliasing views in one dispatch; higher-order grad needs the alias.
+            grad0, grad1 = torch.split_with_sizes(grad, (size0, size1), dim)
+            return (None, grad0 if needed0 else None, grad1 if needed1 else None)
         return CatFunction._backward_once(ctx, grad)
 
     @staticmethod

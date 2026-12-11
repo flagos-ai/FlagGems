@@ -37,7 +37,7 @@ def test_scaled_dot_product_fused_attention_overrideable(
         ref_q, ref_k, ref_v = (x.cpu().float() for x in (q, k, v))
     else:
         # Compute the reference above the input dtype. Native BF16 SDPA loses
-        # precision on causal rows (also observed on the Nvidia python-op
+        # precision on causal rows (also observed on the Nvidia triton-test
         # lane), so the reference must not run in BF16 itself.
         ref_q, ref_k, ref_v = (utils.to_reference(x, upcast=True) for x in (q, k, v))
     ref_output = torch.nn.functional.scaled_dot_product_attention(
