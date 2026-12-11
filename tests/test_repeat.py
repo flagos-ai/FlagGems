@@ -42,3 +42,28 @@ def test_repeat(shape, sizes, dtype):
     res_out = flag_gems.repeat(inp, sizes)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.repeat
+def test_scalar_repeat_has_fresh_storage():
+    x = torch.tensor(7.0, device=flag_gems.device)
+    out = flag_gems.repeat(x, ())
+    assert out.shape == ()
+    assert out.data_ptr() != x.data_ptr()
+    torch.testing.assert_close(out.cpu(), torch.tensor(7.0))
+
+
+@pytest.mark.repeat
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THead Python entry")
+def test_thead_scalar_repeat_integer_count():
+    import inspect
+
+    # FlagGems already imports the vendor under its dispatcher alias.
+    # Re-importing the fully qualified package re-runs its ATen registrations.
+    thead_repeat = flag_gems.repeat
+    source = inspect.getsourcefile(thead_repeat)
+    assert source is not None and source.endswith("/_thead/ops/repeat.py")
+
+    x = torch.tensor(7.0, device=flag_gems.device)
+    result = thead_repeat(x, 2)
+    utils.gems_assert_equal(result, torch.full((2,), 7.0))
