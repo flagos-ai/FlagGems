@@ -986,6 +986,44 @@ class TestRegistrarLiveOverrideResolution:
             )
         ]
 
+    def test_exclude_matches_dispatch_name_after_backend_rename(self):
+        tree = ast.parse((ROOT / "src/flag_gems/runtime/op_registrar.py").read_text())
+        cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
+        )
+        scope = {
+            "DeviceDetector": lambda: types.SimpleNamespace(
+                dispatch_key="PrivateUse1", vendor="ascend", vendor_name="ascend"
+            ),
+            "common": types.SimpleNamespace(
+                vendors=types.SimpleNamespace(ASCEND="ascend", CAMBRICON="cambricon")
+            ),
+            "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
+        }
+        exec(
+            compile(
+                ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"
+            ),
+            scope,
+        )
+
+        def _index_copy__generic(inp, dim, index, src):
+            return inp
+
+        registrations = []
+        library = types.SimpleNamespace(
+            impl=lambda *args, **kwargs: registrations.append((args, kwargs))
+        )
+        scope["GeneralOpRegistrar"](
+            (("index_copy_", _index_copy__generic),),
+            user_exclude_ops=["index_copy_"],
+            lib=library,
+        )
+
+        assert registrations == []
+
     @pytest.mark.parametrize("operator", ["softmax", "sparse_csr_tensor", "softamx"])
     def test_unused_candidate_makes_pytest_fail(self, tmp_path, operator):
         """A --override candidate that is never invoked should fail the run."""
