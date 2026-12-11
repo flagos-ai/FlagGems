@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.dot_precision import dot_input_precision
+
 logger = logging.getLogger(__name__)
 
 
@@ -537,7 +539,7 @@ def _forward(
     # throughput while keeping the error at ieee level (measured ~1e-5 vs an
     # fp64 reference, against ~1e-1 for a plain tf32 dot), matching the
     # sibling ops/conv_transpose2d.py.  fp16/bf16 use their native path.
-    prec = "tf32x3" if x.dtype == torch.float32 else "tf32"
+    prec = dot_input_precision("tf32x3" if x.dtype == torch.float32 else "tf32")
     mtotal = hout * wout
     bk = _pow2(min(cin, 64))
     bm, bco, warps, stages = _fwd_tile(x.dtype, cout, mtotal)
