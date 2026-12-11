@@ -98,9 +98,8 @@ def test_true_divide_inplace_strided_storage(
 
     selected = torch.zeros(shape, dtype=torch.bool)
     _strided_division_view(selected, layout).fill_(True)
-    torch.testing.assert_close(
-        actual.cpu()[~selected], original[~selected], rtol=0, atol=0
-    )
+    unchanged = actual.cpu()[~selected] == original[~selected]
+    utils.gems_assert_close(unchanged, torch.ones_like(unchanged), torch.bool, atol=0)
 
 
 # div.Tensor with true_divide
