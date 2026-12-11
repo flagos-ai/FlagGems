@@ -17,7 +17,7 @@ import torch
 
 import flag_gems
 from flag_gems import bmm_w8a8_fp8
-from flag_gems.ops.bmm import bmm_out as triton_bmm_out
+from flag_gems.ops.bmm import bmm_out as triton_bmm_out  # noqa: flag_gems_dispatch
 
 from . import base, consts
 

@@ -16,7 +16,9 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.mse_loss_backward import mse_loss_backward as generic_backward
+from flag_gems.ops.mse_loss_backward import (
+    mse_loss_backward as generic_backward,
+)  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 

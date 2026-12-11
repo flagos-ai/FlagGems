@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.cdist import _cdist_forward
+import flag_gems
 
 from . import base
 
@@ -40,5 +40,5 @@ def test_cdist_forward():
         # torch.cdist doesn't support float16 on CUDA; only float32 is numerically stable
         dtypes=[torch.float32],
     )
-    bench.set_gems(_cdist_forward)
+    bench.set_gems(flag_gems._cdist_forward)
     bench.run()
