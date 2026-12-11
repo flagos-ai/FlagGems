@@ -444,13 +444,36 @@ _index_put_func = IndexPutFunction()
 def index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ENFLAME INDEX_PUT")
 
+    if (
+        torch.is_grad_enabled()
+        and isinstance(inp, torch.Tensor)
+        and (
+            inp.requires_grad
+            or (isinstance(values, torch.Tensor) and values.requires_grad)
+        )
+    ):
+        # No aten backward schema exists, so route differentiable forwards through the FlagGems bridge.
+        from .index_put_impl_backward_ import IndexPutImplBackwardFunction
+
+        out = inp.clone()
+        return IndexPutImplBackwardFunction.apply(
+            out, list(indices), values, accumulate
+        )
+
     out = inp.clone()
     return index_put_(out, indices, values, accumulate)
 
 
-def index_put_(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT_")
+def _prepare_index_put(inp, indices, values):
+    """Normalize ``(indices, values)`` into the layout the kernel expects.
 
+    Returns ``(inp_view, tensor_indices, values, unique_writer, perm_order,
+    values_inv_perm)`` where ``inp_view`` is ``inp`` (or a permuted view of it)
+    with all tensor indices in the leading dims, ``perm_order`` is the
+    permutation applied to ``inp`` (``None`` when no transpose was needed) and
+    ``values_inv_perm`` maps a kernel-orientation ``values`` gradient back to its
+    natural (user-facing) orientation (``None`` when no reorder is required).
+    """
     indices = list(indices)
 
     if not indices:
@@ -514,6 +537,7 @@ def index_put_(inp, indices, values, accumulate=False):
             len(indices) - len(tensor_pos)
         )
     else:
+        perm_order = None
         inp_view = inp
         final_indices = indices
 
@@ -524,6 +548,7 @@ def index_put_(inp, indices, values, accumulate=False):
 
     target_shape = broadcast_shape + slice_shape
     values = values.to(inp.device)
+    values_inv_perm = None
     if need_transpose and is_contiguous:
         num_before = tensor_pos[0]
 
@@ -539,6 +564,9 @@ def index_put_(inp, indices, values, accumulate=False):
             list(range(B, B + T)) + list(range(0, B)) + list(range(B + T, values.ndim))
         )
         values = values.permute(val_perm)
+        values_inv_perm = [0] * len(val_perm)
+        for i, p in enumerate(val_perm):
+            values_inv_perm[p] = i
     else:
         # direct broadcast
         values = values.broadcast_to(target_shape)
@@ -549,6 +577,15 @@ def index_put_(inp, indices, values, accumulate=False):
     # can use plain read-modify-write instead of low-throughput scalar
     # atomics (bool-mask accumulate: 0.96ms -> 0.13ms measured on L600).
     unique_writer = bool_mask_count == 1 and other_tensor_count == 0
+    return inp_view, tensors, values, unique_writer, perm_order, values_inv_perm
+
+
+def index_put_(inp, indices, values, accumulate=False):
+    logger.debug("GEMS_ENFLAME INDEX_PUT_")
+
+    inp_view, tensors, values, unique_writer, _, _ = _prepare_index_put(
+        inp, indices, values
+    )
     _index_put_func(inp_view, tensors, values, accumulate, unique_writer)
 
     return inp

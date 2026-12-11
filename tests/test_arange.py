@@ -48,7 +48,7 @@ def test_arange_default_floating_dtype(args):
         else flag_gems.arange_start(*args, device=flag_gems.device)
     )
     assert result.dtype == expected.dtype
-    torch.testing.assert_close(result.cpu(), expected)
+    utils.gems_assert_equal(result, expected)
 
 
 @pytest.mark.arange
@@ -71,7 +71,7 @@ def test_arange_fp64_scalar_bits(use_default_dtype):
             start, end, step, dtype=dtype, device=flag_gems.device
         )
         assert result.dtype == torch.float64
-        torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+        utils.gems_assert_equal(result, expected)
     finally:
         torch.set_default_dtype(previous_dtype)
 
@@ -95,4 +95,4 @@ def test_arange_scalar_conversion_and_length(start, end, step, dtype):
     actual = flag_gems.arange_start(
         start, end, step, dtype=dtype, device=flag_gems.device
     )
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual, expected)

@@ -1,0 +1,224 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1019 575" width="1019" height="575">
+<rect width="1019" height="575" fill="white"/>
+<text x="509" y="28" text-anchor="middle" font-family="Arial,sans-serif" font-size="15" font-weight="bold" fill="#222222">MACA MMA Thread-Value Mapping — A/B Operand Comparison</text>
+<text x="509" y="46" text-anchor="middle" font-family="Arial,sans-serif" font-size="11" fill="#666666">C/D accumulator TV is identical for all 5 atoms → see metax-mma-tv-mapping.svg</text>
+<text x="176" y="70" text-anchor="middle" font-family="Arial,sans-serif" font-size="13" font-weight="bold" fill="#222222">K=16 atoms</text>
+<text x="176" y="85" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#666666">MACA_16×16×16_F32F16F16F32</text>
+<text x="176" y="97" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#666666">MACA_16×16×16_F32BF16BF16F32</text>
+<text x="176" y="112" text-anchor="middle" font-family="Arial,sans-serif" font-size="10" font-weight="bold" fill="#222222">A: 16(M) × 16(K)  —  4 elements / thread</text>
+<text x="772" y="70" text-anchor="middle" font-family="Arial,sans-serif" font-size="13" font-weight="bold" fill="#222222">K=32 atoms</text>
+<text x="772" y="85" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#666666">MACA_16×16×32_F32F16F16F32  /  F32BF16BF16F32  /  I32I8I8I32</text>
+<text x="772" y="112" text-anchor="middle" font-family="Arial,sans-serif" font-size="10" font-weight="bold" fill="#222222">A: 16(M) × 32(K)  —  8 elements / thread</text>
+<rect x="80" y="170" width="48" height="192" fill="#BDD7EE" stroke="none"/>
+<rect x="128" y="170" width="48" height="192" fill="#C6EFCE" stroke="none"/>
+<rect x="176" y="170" width="48" height="192" fill="#FFEB9C" stroke="none"/>
+<rect x="224" y="170" width="48" height="192" fill="#E2BFFF" stroke="none"/>
+<rect x="80" y="170" width="192" height="192" fill="none" stroke="#444" stroke-width="1.2"/>
+<line x1="92" y1="170" x2="92" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="104" y1="170" x2="104" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="116" y1="170" x2="116" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="128" y1="170" x2="128" y2="362" stroke="#444" stroke-width="1.0"/>
+<line x1="140" y1="170" x2="140" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="152" y1="170" x2="152" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="164" y1="170" x2="164" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="176" y1="170" x2="176" y2="362" stroke="#444" stroke-width="1.0"/>
+<line x1="188" y1="170" x2="188" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="200" y1="170" x2="200" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="212" y1="170" x2="212" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="224" y1="170" x2="224" y2="362" stroke="#444" stroke-width="1.0"/>
+<line x1="236" y1="170" x2="236" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="248" y1="170" x2="248" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="260" y1="170" x2="260" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="182" x2="272" y2="182" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="194" x2="272" y2="194" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="206" x2="272" y2="206" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="218" x2="272" y2="218" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="230" x2="272" y2="230" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="242" x2="272" y2="242" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="254" x2="272" y2="254" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="266" x2="272" y2="266" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="278" x2="272" y2="278" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="290" x2="272" y2="290" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="302" x2="272" y2="302" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="314" x2="272" y2="314" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="326" x2="272" y2="326" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="338" x2="272" y2="338" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="80" y1="350" x2="272" y2="350" stroke="#bbbbbb" stroke-width="0.4"/>
+<text x="104" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#1a5c8a">T0–15</text>
+<text x="152" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#1e6b22">T16–31</text>
+<text x="200" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#7a600e">T32–47</text>
+<text x="248" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#5a2080">T48–63</text>
+<text x="82" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">0</text>
+<text x="130" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">4</text>
+<text x="178" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">8</text>
+<text x="226" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">12</text>
+<text x="270" y="373" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">15</text>
+<text x="74" y="179" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">0</text>
+<text x="74" y="203" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">2</text>
+<text x="74" y="227" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">4</text>
+<text x="74" y="251" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">6</text>
+<text x="74" y="275" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">8</text>
+<text x="74" y="299" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">10</text>
+<text x="74" y="323" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">12</text>
+<text x="74" y="347" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">14</text>
+<text x="176" y="384" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#666666">K (column) →</text>
+<text x="58" y="266" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#666666" transform="rotate(-90 58 266)">M (row) ↓</text>
+<rect x="580" y="170" width="96" height="192" fill="#BDD7EE" stroke="none"/>
+<rect x="676" y="170" width="96" height="192" fill="#C6EFCE" stroke="none"/>
+<rect x="772" y="170" width="96" height="192" fill="#FFEB9C" stroke="none"/>
+<rect x="868" y="170" width="96" height="192" fill="#E2BFFF" stroke="none"/>
+<rect x="580" y="170" width="384" height="192" fill="none" stroke="#444" stroke-width="1.2"/>
+<line x1="592" y1="170" x2="592" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="604" y1="170" x2="604" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="616" y1="170" x2="616" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="628" y1="170" x2="628" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="640" y1="170" x2="640" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="652" y1="170" x2="652" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="664" y1="170" x2="664" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="676" y1="170" x2="676" y2="362" stroke="#444" stroke-width="1.0"/>
+<line x1="688" y1="170" x2="688" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="700" y1="170" x2="700" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="712" y1="170" x2="712" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="724" y1="170" x2="724" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="736" y1="170" x2="736" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="748" y1="170" x2="748" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="760" y1="170" x2="760" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="772" y1="170" x2="772" y2="362" stroke="#444" stroke-width="1.0"/>
+<line x1="784" y1="170" x2="784" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="796" y1="170" x2="796" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="808" y1="170" x2="808" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="820" y1="170" x2="820" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="832" y1="170" x2="832" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="844" y1="170" x2="844" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="856" y1="170" x2="856" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="868" y1="170" x2="868" y2="362" stroke="#444" stroke-width="1.0"/>
+<line x1="880" y1="170" x2="880" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="892" y1="170" x2="892" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="904" y1="170" x2="904" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="916" y1="170" x2="916" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="928" y1="170" x2="928" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="940" y1="170" x2="940" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="952" y1="170" x2="952" y2="362" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="182" x2="964" y2="182" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="194" x2="964" y2="194" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="206" x2="964" y2="206" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="218" x2="964" y2="218" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="230" x2="964" y2="230" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="242" x2="964" y2="242" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="254" x2="964" y2="254" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="266" x2="964" y2="266" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="278" x2="964" y2="278" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="290" x2="964" y2="290" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="302" x2="964" y2="302" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="314" x2="964" y2="314" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="326" x2="964" y2="326" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="338" x2="964" y2="338" stroke="#bbbbbb" stroke-width="0.4"/>
+<line x1="580" y1="350" x2="964" y2="350" stroke="#bbbbbb" stroke-width="0.4"/>
+<text x="628" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#1a5c8a">T0–15</text>
+<text x="724" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#1e6b22">T16–31</text>
+<text x="820" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#7a600e">T32–47</text>
+<text x="916" y="162" text-anchor="middle" font-family="Arial,sans-serif" font-size="8.5" fill="#5a2080">T48–63</text>
+<text x="582" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">0</text>
+<text x="678" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">8</text>
+<text x="774" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">16</text>
+<text x="870" y="373" text-anchor="start" font-family="Arial,sans-serif" font-size="8" fill="#666666">24</text>
+<text x="962" y="373" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">31</text>
+<text x="574" y="179" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">0</text>
+<text x="574" y="203" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">2</text>
+<text x="574" y="227" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">4</text>
+<text x="574" y="251" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">6</text>
+<text x="574" y="275" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">8</text>
+<text x="574" y="299" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">10</text>
+<text x="574" y="323" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">12</text>
+<text x="574" y="347" text-anchor="end" font-family="Arial,sans-serif" font-size="8" fill="#666666">14</text>
+<text x="772" y="384" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#666666">K (column) →</text>
+<text x="558" y="266" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#666666" transform="rotate(-90 558 266)">M (row) ↓</text>
+<line x1="30" y1="400" x2="989" y2="400" stroke="#cccccc" stroke-width="1"/>
+<text x="30" y="424" text-anchor="start" font-family="Arial,sans-serif" font-size="10" font-weight="bold" fill="#222222">Color bands: thread group owning that K-slice of its M-row</text>
+<rect x="40" y="432" width="14" height="14" fill="#BDD7EE" stroke="#999999" stroke-width="0.8"/>
+<text x="60" y="443" text-anchor="start" font-family="Arial,sans-serif" font-size="9" fill="#222222">T0–T15 (k0–3)</text>
+<rect x="190" y="432" width="14" height="14" fill="#C6EFCE" stroke="#999999" stroke-width="0.8"/>
+<text x="210" y="443" text-anchor="start" font-family="Arial,sans-serif" font-size="9" fill="#222222">T16–T31 (k4–7)</text>
+<rect x="340" y="432" width="14" height="14" fill="#FFEB9C" stroke="#999999" stroke-width="0.8"/>
+<text x="360" y="443" text-anchor="start" font-family="Arial,sans-serif" font-size="9" fill="#222222">T32–T47 (k8–11)</text>
+<rect x="490" y="432" width="14" height="14" fill="#E2BFFF" stroke="#999999" stroke-width="0.8"/>
+<text x="510" y="443" text-anchor="start" font-family="Arial,sans-serif" font-size="9" fill="#222222">T48–T63 (k12–15)</text>
+<text x="529" y="443" text-anchor="start" font-family="Arial,sans-serif" font-size="9" fill="#666666">右图: 每组承担 8 个 K 列</text>
+<text x="509" y="474" text-anchor="middle" font-family="Arial,sans-serif" font-size="11" font-weight="bold" fill="#222222">Per-thread register budget per atom (per warp = 64 threads)</text>
+<rect x="50" y="486" width="780" height="20" fill="#f0f0f0" stroke="#999999" stroke-width="0.6"/>
+<text x="54" y="500" text-anchor="start" font-family="Arial,sans-serif" font-size="9" font-weight="bold" fill="#222222">Atom</text>
+<line x1="390" y1="486" x2="390" y2="626" stroke="#999999" stroke-width="0.5"/>
+<text x="394" y="500" text-anchor="start" font-family="Arial,sans-serif" font-size="9" font-weight="bold" fill="#222222">K</text>
+<line x1="430" y1="486" x2="430" y2="626" stroke="#999999" stroke-width="0.5"/>
+<text x="434" y="500" text-anchor="start" font-family="Arial,sans-serif" font-size="9" font-weight="bold" fill="#222222">A elem/thr</text>
+<line x1="530" y1="486" x2="530" y2="626" stroke="#999999" stroke-width="0.5"/>
+<text x="534" y="500" text-anchor="start" font-family="Arial,sans-serif" font-size="9" font-weight="bold" fill="#222222">A B/thr</text>
+<line x1="630" y1="486" x2="630" y2="626" stroke="#999999" stroke-width="0.5"/>
+<text x="634" y="500" text-anchor="start" font-family="Arial,sans-serif" font-size="9" font-weight="bold" fill="#222222">A words</text>
+<line x1="720" y1="486" x2="720" y2="626" stroke="#999999" stroke-width="0.5"/>
+<text x="724" y="500" text-anchor="start" font-family="Arial,sans-serif" font-size="9" font-weight="bold" fill="#222222">C vals/thr</text>
+<rect x="50" y="506" width="780" height="20" fill="none" stroke="#999999" stroke-width="0.6"/>
+<text x="54" y="520" font-family="Consolas,monospace" font-size="9" fill="#222222" text-anchor="start">16x16x16 F32F16F16F32</text>
+<text x="410" y="520" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">16</text>
+<text x="480" y="520" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+<text x="580" y="520" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">8 B</text>
+<text x="675" y="520" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">2</text>
+<text x="775" y="520" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+
+
+
+
+
+<rect x="50" y="526" width="780" height="20" fill="#fafafa" stroke="none"/>
+<rect x="50" y="526" width="780" height="20" fill="none" stroke="#999999" stroke-width="0.6"/>
+<text x="54" y="540" font-family="Consolas,monospace" font-size="9" fill="#222222" text-anchor="start">16x16x16 F32BF16BF16F32</text>
+<text x="410" y="540" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">16</text>
+<text x="480" y="540" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+<text x="580" y="540" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">8 B</text>
+<text x="675" y="540" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">2</text>
+<text x="775" y="540" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+
+
+
+
+
+<rect x="50" y="546" width="780" height="20" fill="none" stroke="#999999" stroke-width="0.6"/>
+<text x="54" y="560" font-family="Consolas,monospace" font-size="9" fill="#222222" text-anchor="start">16x16x32 F32F16F16F32</text>
+<text x="410" y="560" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">32</text>
+<text x="480" y="560" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">8</text>
+<text x="580" y="560" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">16 B</text>
+<text x="675" y="560" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+<text x="775" y="560" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+
+
+
+
+
+<rect x="50" y="566" width="780" height="20" fill="#fafafa" stroke="none"/>
+<rect x="50" y="566" width="780" height="20" fill="none" stroke="#999999" stroke-width="0.6"/>
+<text x="54" y="580" font-family="Consolas,monospace" font-size="9" fill="#222222" text-anchor="start">16x16x32 F32BF16BF16F32</text>
+<text x="410" y="580" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">32</text>
+<text x="480" y="580" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">8</text>
+<text x="580" y="580" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">16 B</text>
+<text x="675" y="580" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+<text x="775" y="580" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+
+
+
+
+
+<rect x="50" y="586" width="780" height="20" fill="none" stroke="#999999" stroke-width="0.6"/>
+<text x="54" y="600" font-family="Consolas,monospace" font-size="9" fill="#222222" text-anchor="start">16x16x32 I32I8I8I32</text>
+<text x="410" y="600" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">32</text>
+<text x="480" y="600" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">8</text>
+<text x="580" y="600" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">8 B</text>
+<text x="675" y="600" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">2</text>
+<text x="775" y="600" text-anchor="middle" font-family="Arial,sans-serif" font-size="9" fill="#222222">4</text>
+
+
+
+
+
+<text x="54" y="612" text-anchor="start" font-family="Arial,sans-serif" font-size="8.5" fill="#666666">A reg-words = 32-bit registers: INT8 packs 4 elem/word; FP16/BF16 pack 2 elem/word. B operand mirrors this layout along N.</text>
+</svg>

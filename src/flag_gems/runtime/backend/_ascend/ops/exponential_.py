@@ -28,7 +28,6 @@ from flag_gems.utils.random_utils import (
 logger = logging.getLogger(__name__)
 
 
-@triton.heuristics(_hcu.HEURISTICS_CONFIGS["exponential_"])
 @triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N"])
 def fused_exponential_kernel(
     out_ptr,
@@ -49,11 +48,10 @@ def fused_exponential_kernel(
     for task_index in range(tasks_per_worker):
         task_id = pid + task_index * n_workers
         philox_seed_64 = philox_seed.to(tl.int64)
-        philox_offset_64 = philox_offset.to(tl.int64)
-        c0 = (philox_offset_64 & 0xFFFFFFFF).to(tl.uint32)
-        c1 = ((philox_offset_64 >> 32) & 0xFFFFFFFF).to(tl.uint32)
-        i4 = task_id * BLOCK + tl.arange(0, BLOCK)
-        c0 += i4
+        tile_offset = task_id.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        counter = philox_offset.to(tl.int64) + tile_offset
+        c0 = (counter & 0xFFFFFFFF).to(tl.uint32)
+        c1 = ((counter >> 32) & 0xFFFFFFFF).to(tl.uint32)
         _O = c0 * 0
         r0, r1, r2, r3 = tl.philox(philox_seed_64, c0, c1, _O, _O)
         if is_double:
@@ -104,7 +102,30 @@ def transform_exponential(u, lambd, eps):
     return v
 
 
-def exponential_(x, lambd: float = 1.0, *, gen=None):
+class _ExponentialInplace(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, lambd, generator):
+        ctx.mark_dirty(x)
+        return _exponential_impl(x, lambd, generator=generator)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return torch.zeros_like(grad_output), None, None
+
+
+def exponential_(x, lambd: float = 1.0, *, generator=None, gen=None):
+    if gen is not None:
+        if generator is not None:
+            raise TypeError("Specify only one of generator and gen")
+        generator = gen
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _ExponentialInplace.apply(x, lambd, generator)
+    result = _exponential_impl(x, lambd, generator=generator)
+    torch.autograd.graph.increment_version(x)
+    return result
+
+
+def _exponential_impl(x, lambd: float, *, generator=None):
     logger.debug("GEMS_ASCEND EXPONENTIAL_")
     dtype = x.dtype
     device = x.device
@@ -113,21 +134,29 @@ def exponential_(x, lambd: float = 1.0, *, gen=None):
     is_double = dtype in (torch.float64,)
     UNROLL = 2 if is_double else 4
     N = x.numel()
+    if N == 0:
+        return x
 
-    def grid_fn(meta):
-        grid = triton.cdiv(N, meta["BLOCK"] * UNROLL)
-        grid = grid if grid < 240 else 240
-        return (grid,)
-
-    # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
-    # hence we cannot obtain the per thread offset as in Pytorch.
-    increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(increment)
+    block = _hcu.exponential_heur_block({"N": N})
+    num_warps = _hcu.exponential_heur_num_warps({"N": N})
+    tile_count = triton.cdiv(N, block * UNROLL)
     eps = torch.finfo(dtype).eps
     x_ = x if inplace else torch.empty(x.size(), dtype=dtype, device=device)
     with torch_device_fn.device(device):
-        fused_exponential_kernel[grid_fn](
-            x_, N, is_double, lambd, eps, philox_seed, philox_offset, UNROLL
+        philox_seed, philox_offset = philox_backend_seed_offset(
+            tile_count * block, generator=generator
+        )
+        fused_exponential_kernel[(min(tile_count, 240),)](
+            x_,
+            N,
+            is_double,
+            lambd,
+            eps,
+            philox_seed,
+            philox_offset,
+            UNROLL,
+            BLOCK=block,
+            num_warps=num_warps,
         )
     if not inplace:
         x.copy_(x_)

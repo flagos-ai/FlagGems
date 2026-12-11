@@ -43,15 +43,15 @@ _FLAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _STRIDED_BLOCK = 1024
 _STRIDED_WARPS = 4
 
-# This op is only reachable from the autograd engine thread, where the gcu400
-# Triton launcher costs far more per warp than on the host thread (a one-warp
-# launch measured ~46us against ~117us for four warps on the same 4K tile), so
-# every band pins one warp and the tile only grows with the element count.
-_TINY_BLOCK = 256
-_MID_LIMIT = 1 << 13
-_MID_BLOCK = 4096
-_MID_LIMIT2 = 1 << 16
-_BIG_BLOCK = 8192
+# Tiles are sized per element width because a 16-bit tile and an fp32 tile
+# fill different DSM fractions at the same count; each BLOCK pins one num_warps.
+_TINY_16BIT_BLOCK = 4096
+_TINY_FP32_BLOCK = 1024
+_TINY_LIMIT = 1 << 13
+_MID_LIMIT = 1 << 16
+_MID_BLOCK = 8192
+_WIDE_16BIT_BLOCK = 16384
+_WIDE_FP32_BLOCK = 32768
 
 
 @libentry()
@@ -103,18 +103,20 @@ def deg2rad_backward_strided_kernel(
     tl.store(out_ptr + offs, grad * 0.017453292519943295, mask=mask)
 
 
-def _flat_launch_config(n_total):
+def _flat_launch_config(n_total, itemsize):
+    if n_total <= _TINY_LIMIT:
+        block = _TINY_FP32_BLOCK if itemsize == 4 else _TINY_16BIT_BLOCK
+        return block, 1
     if n_total <= _MID_LIMIT:
-        return _TINY_BLOCK
-    if n_total <= _MID_LIMIT2:
-        return _MID_BLOCK
-    return _BIG_BLOCK
+        return _MID_BLOCK, 2
+    if itemsize == 4:
+        return _WIDE_FP32_BLOCK, 4
+    return _WIDE_16BIT_BLOCK, 4
 
 
 def _launch_flat(grad, out):
     n_total = grad.numel()
-    block = _flat_launch_config(n_total)
-    num_warps = 1
+    block, num_warps = _flat_launch_config(n_total, grad.element_size())
     grid_size = min(triton.cdiv(n_total, block), NUM_SIPS * 2)
     # The external llvm converter intermittently fails on cold compiles on
     # shared nodes; retrying recompiles and succeeds (deg2rad.py precedent).
