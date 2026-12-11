@@ -35,6 +35,46 @@ def test_gt(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.gt
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(0,), (7, 9), (3, 4, 5)])
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("operand", ["tensor", "broadcast", "scalar"])
+def test_gt_native_nondifferentiability(dtype, shape, strided, operand):
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if strided and len(shape) > 1:
+        inp1 = inp1.transpose(0, -1)
+    inp1.requires_grad_()
+    if operand == "scalar":
+        inp2 = 0.5
+    else:
+        other_shape = inp1.shape if operand == "tensor" else inp1.shape[-1:]
+        inp2 = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
+        inp2.requires_grad_()
+    ref_inp1 = utils.to_reference(inp1)
+    ref_inp2 = utils.to_reference(inp2) if isinstance(inp2, torch.Tensor) else inp2
+    ref_out = torch.gt(ref_inp1, ref_inp2)
+    if operand == "scalar":
+        res_out = flag_gems.gt_scalar(inp1, inp2)
+    else:
+        res_out = flag_gems.gt(inp1, inp2)
+    utils.gems_assert_equal(res_out, ref_out)
+    for out in (ref_out, res_out):
+        assert out.dtype == torch.bool
+        assert not out.requires_grad
+        assert out.grad_fn is None
+    inputs = (inp1,) if operand == "scalar" else (inp1, inp2)
+    for out in (torch.gt(inp1, inp2), res_out):
+        weights = torch.randn(
+            out.shape, dtype=dtype, device=flag_gems.device, requires_grad=True
+        )
+        grads = torch.autograd.grad(
+            (out.to(dtype) * weights).sum(), (*inputs, weights), allow_unused=True
+        )
+        assert all(grad is None for grad in grads[:-1])
+        utils.gems_assert_equal(grads[-1], out.to(dtype))
+
+
 @pytest.mark.gt_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
