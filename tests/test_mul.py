@@ -13,8 +13,13 @@
 # limitations under the License.
 
 import importlib
+import os
 import random
+import subprocess
+import sys
+import textwrap
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -212,6 +217,83 @@ def test_mul_tensor_scalar_inplace_tuning(dtype, scalar, monkeypatch):
         res_out = flag_gems.mul_(inp, scalar)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.mul
+@pytest.mark.mul_
+def test_mul_contiguous_alias_expanded(tmp_path):
+    vendor = flag_gems.vendor_name
+    backend_sources = {
+        "nvidia": "_nvidia/hopper/ops/mul.py",
+        "mthreads": "_mthreads/ops/mul.py",
+        "metax": "_metax/ops/mul.py",
+    }
+    if vendor not in backend_sources or (
+        vendor == "nvidia" and torch.cuda.get_device_capability()[0] != 9
+    ):
+        pytest.skip("Requires the Hopper, Moore Threads, or MetaX mul launcher")
+
+    # A new process and empty caches prevent other mul tests from warming the
+    # contiguous fallback before this call.
+    env = {
+        **os.environ,
+        "FLAGTUNE_INCLUDE": "mul",
+        "USE_FLAGTUNE_COST_MODEL": "0",
+        "FLAGGEMS_DB_URL": f"sqlite:///{tmp_path / 'tuning.db'}",
+        "FLAGGEMS_CACHE_DIR": str(tmp_path / "gems"),
+        "TRITON_CACHE_DIR": str(tmp_path / "triton"),
+    }
+    env.pop("USE_FLAGTUNE", None)
+    package_root = str(Path(flag_gems.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(
+        path for path in (package_root, env.get("PYTHONPATH")) if path
+    )
+    script = textwrap.dedent("""
+        import importlib
+        import sys
+        from pathlib import Path
+
+        import torch
+
+        import flag_gems
+        from flag_gems.runtime.flagtune import TuningMode, resolve_tuning_mode
+
+        assert resolve_tuning_mode("mul") is TuningMode.EXPANDED
+        assert resolve_tuning_mode("mul", supports_cost_model=True) is TuningMode.EXPANDED
+        hopper = flag_gems.vendor_name == "nvidia"
+        entry = flag_gems.mul if hopper else flag_gems.mul_
+        backend = importlib.import_module(entry.__module__)
+        assert Path(backend.__file__).as_posix().endswith(sys.argv[1])
+
+        launch = backend._launch_contiguous_tensor_tensor
+        called = []
+        def profile(frame, event, arg):
+            if event == "call" and frame.f_code is launch.__code__:
+                called.append(frame.f_code)
+
+        expected = torch.arange(1, 258, dtype=torch.float32, device="cpu") * 2
+        x = torch.arange(1, 258, dtype=torch.float32, device=flag_gems.device)
+        y = torch.full_like(x, 2)
+        sys.setprofile(profile)
+        try:
+            out = entry(x, y, out=x) if hopper else entry(x, y)
+        finally:
+            sys.setprofile(None)
+
+        assert called == [launch.__code__]
+        assert out is x
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(y.cpu(), torch.full_like(expected, 2), rtol=0, atol=0)
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, backend_sources[vendor]],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.mul
@@ -827,3 +909,92 @@ def test_mul_backward_fused_kernel_count(dtype):
     backward = [(name, count) for name, count in launches if "mul_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.mul
+def test_mul_noncontiguous_scalar_allocates_one_output():
+    module = importlib.import_module("flag_gems.ops.mul")
+    source = torch.arange(35, dtype=torch.float32).reshape(5, 7).t()
+    x = source.to(flag_gems.device)
+    calls = []
+
+    def allocate(a, b, out=None):
+        calls.append((a.shape, b.shape))
+        return module._real_output(a, b, out=out)
+
+    actual = module.mul_broadcast_func(x, 2.0, real_output=allocate)
+    assert len(calls) == 1
+    torch.testing.assert_close(actual.cpu(), source * 2)
+
+
+@pytest.mark.mul
+def test_mul_runtime_layouts_and_strided_output():
+    module = importlib.import_module("flag_gems.ops.mul")
+    for n in range(17, 49):
+        ref = torch.arange(n * 12, dtype=torch.float32).reshape(n, 3, 4)
+        x = ref.to(flag_gems.device).permute(1, 0, 2)
+        b = torch.ones((3, 1, 4), device=x.device) * 3
+        backing = torch.full((3, n, 8), -777.0, device=x.device)
+        out = backing[..., ::2]
+        actual = module.mul_broadcast_func(x, b, out=out)
+        assert actual is out
+        torch.testing.assert_close(actual.cpu(), ref.permute(1, 0, 2) * 3)
+        torch.testing.assert_close(
+            backing[..., 1::2].cpu(), torch.full((3, n, 4), -777.0)
+        )
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(
+    os.getenv("FLAGGEMS_AUDIT_LARGE_MEMORY") != "1",
+    reason="requires an explicitly provisioned >2 GiB device allocation",
+)
+def test_mul_small_numel_wide_storage_span():
+    # Three elements can overflow a signed int32 element address.
+    x = torch.empty_strided(
+        (3, 1), (2**30, 1), dtype=torch.uint8, device=flag_gems.device
+    )
+    x[0, 0], x[1, 0], x[2, 0] = 3, 5, 7
+    y = torch.full((3, 1), 2, dtype=x.dtype, device=x.device)
+    actual = flag_gems.mul(x, y)
+    torch.testing.assert_close(
+        actual.cpu(), torch.tensor([[6], [10], [14]], dtype=x.dtype)
+    )
+
+
+@pytest.mark.mul
+@pytest.mark.parametrize("shape", [(3, 34), (3, 5, 34)])
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float32, torch.complex64])
+def test_mul_inplace_strided_broadcast_once(shape, dtype):
+    base = (torch.arange(torch.Size(shape).numel()).reshape(shape) % 17 - 8).to(dtype)
+    source = base.to(flag_gems.device)
+    destination = source[..., ::2]
+    weights = torch.full((1,) * (len(shape) - 1) + (17,), 2, dtype=dtype)
+    weights_on_device = weights.to(flag_gems.device)
+    cpu = base.clone()
+    cpu[..., ::2].mul_(weights)
+    result = flag_gems.mul_(destination, weights_on_device)
+    assert result.data_ptr() == destination.data_ptr()
+    torch.testing.assert_close(source.cpu(), cpu, atol=0, rtol=0)
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(
+    os.getenv("FLAGGEMS_AUDIT_LARGE_MEMORY") != "1",
+    reason="requires an explicitly provisioned >2 GiB device allocation",
+)
+def test_mul_wide_nd_stride_after_narrow_layout():
+    shape = (2, 3, 4)
+    weights = torch.full((1, 3, 1), 2, dtype=torch.uint8, device=flag_gems.device)
+    expected = torch.empty(shape, dtype=torch.uint8)
+    expected[0].fill_(6)
+    expected[1].fill_(14)
+
+    for stride in (16, 2**31 + 1):
+        x = torch.empty_strided(
+            shape, (stride, 4, 1), dtype=torch.uint8, device=flag_gems.device
+        )
+        x[0].fill_(3)
+        x[1].fill_(7)
+        actual = flag_gems.mul(x, weights)
+        torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
