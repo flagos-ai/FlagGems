@@ -248,6 +248,9 @@ from ._upsample_nearest_exact3d import _upsample_nearest_exact3d
 from ._upsample_nearest_exact3d_backward import (  # noqa: F401
     _upsample_nearest_exact3d_backward,
 )
+from ._validate_compressed_sparse_indices import (  # noqa: F401
+    _validate_compressed_sparse_indices,
+)
 from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
     _validate_sparse_bsc_tensor_args,
 )
@@ -424,6 +427,7 @@ from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
 from .conj_physical_ import conj_physical_  # noqa: F401
+from .conj_physical_backward_ import conj_physical_backward_
 from .contiguous import contiguous
 from .conv1d import conv1d
 from .conv2d import conv2d
@@ -602,6 +606,7 @@ from .ge import (
 from .gelu import gelu, gelu_, gelu_backward
 from .geometric import geometric, geometric_  # noqa: F401
 from .geqrf import geqrf
+from .ger import ger  # noqa: F401
 from .glu import glu, glu_backward
 from .gradient import gradient
 from .greater import greater, greater_out, greater_scalar, greater_scalar_out
@@ -1420,6 +1425,7 @@ __all__ = [
     "_upsample_nearest_exact3d",
     "_upsample_nearest_exact3d_backward",
     "_upsample_nearest_exact3d_backward_grad_input",
+    "_validate_compressed_sparse_indices",
     "_validate_sparse_bsc_tensor_args",
     "_validate_sparse_compressed_tensor_args",
     "_validate_sparse_csc_tensor_args",
@@ -1584,6 +1590,7 @@ __all__ = [
     "column_stack_out",
     "concatenate",
     "conj_physical",
+    "conj_physical_backward_",
     "constant_pad_nd",
     "contiguous",
     "conv1d",
