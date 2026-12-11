@@ -929,7 +929,7 @@ def test_mul_noncontiguous_scalar_allocates_one_output():
 
     actual = module.mul_broadcast_func(x, 2.0, real_output=allocate)
     assert len(calls) == 1
-    torch.testing.assert_close(actual.cpu(), source * 2)
+    utils.gems_assert_close(actual, source * 2, torch.float32, atol=1e-5)
 
 
 @pytest.mark.mul
