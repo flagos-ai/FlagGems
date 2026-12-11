@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
+
 import pytest
 import torch
 
@@ -52,10 +54,62 @@ def make_input(shape, dtype):
     return torch.randint(-512, 512, shape, device=flag_gems.device).to(dtype)
 
 
-def assert_cast(x, non_blocking=False):
-    expected = torch.ops.aten._cast_Half(x, non_blocking)
+def _cpu_reference():
+    """The native reference only moves to the CPU under ``--ref cpu`` and only
+    on kunlunxin, where the device eager ``aten::_cast_Half`` cannot copy a
+    complex tensor.  The candidate itself always stays on its device."""
+    return utils.TO_CPU and flag_gems.vendor_name == "kunlunxin"
+
+
+def _reference_input(x):
+    """CPU counterpart of ``x`` used by the native reference under ``--ref cpu``.
+
+    ``--ref cpu`` is a test convention, not an automatic device redirect, so the
+    reference input has to be moved explicitly.  A plain ``.cpu()`` may
+    materialize an overlapping view (e.g. ``expand``) and change its strides;
+    that would make the stride/alias checks compare different layouts.  Rebuild
+    the CPU tensor with the exact shape and strides of the device input and copy
+    the values instead, so the layout contract is preserved.
+    """
+    if not _cpu_reference():
+        return x
+    ref = torch.empty_strided(
+        tuple(x.shape), tuple(x.stride()), dtype=x.dtype, device="cpu"
+    )
+    if x.numel():
+        src = x.detach().to("cpu")
+        zero_dims = [d for d in range(x.ndim) if x.shape[d] > 1 and x.stride(d) == 0]
+        if zero_dims:
+            # copy_() rejects an overlapping destination.  Write one slice per
+            # index of each stride-zero dimension: those slices alias the same
+            # storage and, for an expand, carry identical values.
+            for combo in itertools.product(*(range(x.shape[d]) for d in zero_dims)):
+                index = [slice(None)] * x.ndim
+                for dim, i in zip(zero_dims, combo):
+                    index[dim] = i
+                ref[tuple(index)].copy_(src[tuple(index)])
+        else:
+            ref.copy_(src)
+    ref.requires_grad_(x.requires_grad)
+    return ref
+
+
+def assert_cast(x, non_blocking=False, ref_x=None):
+    if ref_x is None:
+        ref_x = _reference_input(x)
+    expected = torch.ops.aten._cast_Half(ref_x, non_blocking)
     actual = flag_gems.cast_Half(x, non_blocking)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    # The original assert_close(actual, expected) implied these contracts.
+    # Under a CPU reference actual is moved to CPU for the value comparison,
+    # so state them explicitly first to keep the device/dtype/shape contract
+    # on the candidate output.
+    assert actual.device == x.device
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    actual_for_compare = actual.to("cpu") if expected.device.type == "cpu" else actual
+    torch.testing.assert_close(
+        actual_for_compare, expected, rtol=0, atol=0, equal_nan=True
+    )
     assert actual.stride() == expected.stride()
     assert actual.requires_grad == expected.requires_grad
     if x.dtype == TARGET:
@@ -134,7 +188,16 @@ def test_cast_Half_special_values(dtype):
         dtype=dtype,
     )
     actual, expected = assert_cast(x)
-    assert torch.equal(torch.signbit(actual[:-1]), torch.signbit(expected[:-1]))
+    if expected.device.type == "cpu":
+        # signbit is auxiliary validation, not the candidate call: under a CPU
+        # reference compute it on the CPU, keeping the original candidate
+        # output (device/dtype/shape) contract intact.
+        actual_sign = actual[:-1].to("cpu")
+        expected_sign = expected[:-1]
+    else:
+        actual_sign = actual[:-1]
+        expected_sign = expected[:-1]
+    assert torch.equal(torch.signbit(actual_sign), torch.signbit(expected_sign))
 
 
 @pytest.mark.cast_Half
@@ -158,11 +221,23 @@ def test_cast_Half_complex_layout(dtype, layout):
 def test_cast_Half_complex_noncontiguous_grad(dtype):
     x = torch.randn((4, 5), device=flag_gems.device, dtype=dtype, requires_grad=True)
     x = x.t()
-    actual, expected = assert_cast(x)
-    grad = torch.randn_like(expected).t().contiguous().t()
+    # Under --ref cpu the reference graph is built on an independent CPU leaf
+    # with the same values/layout; both graphs receive the same upstream
+    # gradient values, one on each device.
+    ref_x = _reference_input(x)
+    actual, expected = assert_cast(x, ref_x=ref_x)
+    grad_ref = torch.randn_like(expected).t().contiguous().t()
+    grad = grad_ref.to(x.device) if grad_ref.device != x.device else grad_ref
+    grad_actual = torch.autograd.grad(actual, x, grad)[0]
+    grad_expected = torch.autograd.grad(expected, ref_x, grad_ref)[0]
+    if _cpu_reference():
+        # Only the KLX CPU-reference graph is on the CPU; other platforms keep
+        # the original on-device comparison.
+        grad_actual = grad_actual.to("cpu")
+        grad_expected = grad_expected.to("cpu")
     torch.testing.assert_close(
-        torch.autograd.grad(actual, x, grad)[0],
-        torch.autograd.grad(expected, x, grad)[0],
+        grad_actual,
+        grad_expected,
         rtol=0,
         atol=0,
     )
@@ -180,13 +255,22 @@ def test_cast_Half_complex_noncontiguous_grad(dtype):
 @pytest.mark.parametrize("non_blocking", [False, True])
 def test_cast_Half_autograd(dtype, non_blocking):
     x = torch.randn(17, device=flag_gems.device, dtype=dtype, requires_grad=True)
-    actual, expected = assert_cast(x, non_blocking)
-    grad = torch.randn_like(expected)
+    ref_x = _reference_input(x)
+    actual, expected = assert_cast(x, non_blocking, ref_x=ref_x)
+    grad_ref = torch.randn_like(expected)
+    grad = grad_ref.to(x.device) if grad_ref.device != x.device else grad_ref
+    grad_actual = torch.autograd.grad(actual, x, grad)[0]
+    grad_expected = torch.autograd.grad(expected, ref_x, grad_ref)[0]
+    if _cpu_reference():
+        # Only the KLX CPU-reference graph is on the CPU; other platforms keep
+        # the original on-device comparison.
+        grad_actual = grad_actual.to("cpu")
+        grad_expected = grad_expected.to("cpu")
     torch.testing.assert_close(
-        torch.autograd.grad(actual, x, grad)[0],
-        torch.autograd.grad(expected, x, grad)[0],
+        grad_actual,
+        grad_expected,
         rtol=0,
         atol=0,
     )
     with torch.no_grad():
-        assert_cast(x, non_blocking)
+        assert_cast(x, non_blocking, ref_x=_reference_input(x))
