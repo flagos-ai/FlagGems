@@ -143,6 +143,7 @@ from .argmax__opt import argmax
 from .argmin import argmin
 from .argsort import argsort
 from .asin import asin_
+from .asin_backward import asin_backward
 from .asinh import asinh, asinh_, asinh_out
 from .atan import atan, atan_
 from .atan2 import atan2, atan2_backward, atan2_out
@@ -350,6 +351,7 @@ from .hypot import hypot, hypot_backward, hypot_out
 from .i0 import i0, i0_, i0_out
 from .index import index
 from .index_add import index_add, index_add_
+from .index_add import index_add_backward
 from .index_copy import index_copy, index_copy_
 from .index_put import _index_put_impl_, index_put, index_put_
 from .index_put_impl_backward_ import index_put_impl_backward_
@@ -478,6 +480,7 @@ from .prelu__opt import prelu
 from .prod import prod, prod_dim
 from .quantile import quantile
 from .rad2deg import rad2deg, rad2deg_
+from .rad2deg import rad2deg_backward
 from .randint import randint
 from .randn import randn
 from .randn_like import randn_like
@@ -489,6 +492,7 @@ from .relu import relu, relu_
 from .relu6 import relu6
 from .remainder import remainder, remainder_
 from .repeat import repeat
+from .repeat import repeat_backward
 from .repeat_interleave import (
     repeat_interleave_self_int,
     repeat_interleave_self_tensor,
@@ -505,6 +509,7 @@ from .rms_norm import rms_norm
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8
 from .round import round, round_, round_out
+from .round import round_backward
 from .rrelu_with_noise_backward__opt import rrelu_with_noise_backward
 from .rsqrt import rsqrt, rsqrt_
 from .rsub import rsub_tensor
@@ -1273,8 +1278,10 @@ from .hypot_ import hypot_
 from .igamma import igamma
 from .igamma_ import igamma_
 from .igammac import igammac, igammac_out
+from .igammac import igammac_backward
 from .igammac_ import igammac_
 from .im2col import im2col
+from .im2col import im2col_backward
 from .index_reduce import (
     index_reduce,
     index_reduce_,
@@ -1486,6 +1493,7 @@ from .reflection_pad3d import reflection_pad3d
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .relu6_ import relu6_
 from .renorm import renorm
+from .renorm import renorm_backward
 from .renorm_ import renorm_
 from .replication_pad1d_backward import replication_pad1d_backward
 from .replication_pad2d import replication_pad2d, replication_pad2d_out
@@ -1522,6 +1530,7 @@ from .select_backward import select_backward
 from .select_copy import select_copy
 from .set_ import set_default, set_source_tensor, set_source_tensor_storage_offset
 from .sgn import sgn, sgn_out
+from .sgn import sgn_backward
 from .shape_as_tensor import shape_as_tensor
 from .sign import sign, sign_, sign_out
 from .signbit import signbit_out
@@ -1543,6 +1552,7 @@ from .sparse_bsr_tensor import sparse_bsr_tensor
 from .sparse_bsr_tensor_unsafe import sparse_bsr_tensor_unsafe
 from .sparse_compressed_tensor import sparse_compressed_tensor
 from .sparse_compressed_tensor_unsafe import sparse_compressed_tensor_unsafe
+from .sparse_compressed_tensor_with_dims import sparse_compressed_tensor_with_dims
 from .sparse_coo_tensor import sparse_coo_tensor
 from .sparse_coo_tensor_with_dims import (
     sparse_coo_tensor_with_dims,
@@ -2259,6 +2269,7 @@ __all__ = [
     "as_strided_scatter_backward",
     "asin",
     "asin_",
+    "asin_backward",
     "asinh",
     "asinh_",
     "asinh_out",
@@ -2737,11 +2748,14 @@ __all__ = [
     "igamma_",
     "igammac",
     "igammac_",
+    "igammac_backward",
     "igammac_out",
     "im2col",
+    "im2col_backward",
     "index",
     "index_add",
     "index_add_",
+    "index_add_backward",
     "index_copy",
     "index_copy_",
     "index_fill",
@@ -3139,6 +3153,7 @@ __all__ = [
     "quantized_max_pool3d_out",
     "rad2deg",
     "rad2deg_",
+    "rad2deg_backward",
     "rand",
     "rand_like",
     "randint",
@@ -3168,7 +3183,9 @@ __all__ = [
     "remainder_",
     "renorm",
     "renorm_",
+    "renorm_backward",
     "repeat",
+    "repeat_backward",
     "repeat_interleave_self_int",
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
@@ -3202,6 +3219,7 @@ __all__ = [
     "rot90",
     "round",
     "round_",
+    "round_backward",
     "round_out",
     "router_gemm",
     "row_indices_copy",
@@ -3258,6 +3276,7 @@ __all__ = [
     "set_source_tensor_storage_offset",
     "sgn",
     "sgn_",
+    "sgn_backward",
     "sgn_out",
     "shape_as_tensor",
     "sigmoid",
@@ -3320,6 +3339,7 @@ __all__ = [
     "sparse_bsr_tensor_unsafe",
     "sparse_compressed_tensor",
     "sparse_compressed_tensor_unsafe",
+    "sparse_compressed_tensor_with_dims",
     "sparse_coo_tensor",
     "sparse_coo_tensor_with_dims",
     "sparse_coo_tensor_with_dims_and_tensors",
