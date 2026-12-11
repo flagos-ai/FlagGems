@@ -1400,7 +1400,7 @@ def layer_norm_backward(
         )
         with torch_device_fn.device(input.device):
             if (
-                N == 16
+                N in (16, 32)
                 and bm == _WB1D_BM
                 and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
             ):
