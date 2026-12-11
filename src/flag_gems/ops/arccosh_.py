@@ -42,9 +42,14 @@ from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
-_BLOCK = 65536
-_BLOCK_WIDE = 131072
-_NUM_WARPS = 1
+# Cold-compile time grows superlinearly with the flat block width: on
+# A100/triton 3.5 a 4K tile compiles in ~3.5 s, 16K in ~51 s, and 64K+ does
+# not finish inside the CI budget (the #9890 job hit the 3600 s timeout at
+# 128K).  Keep the tile small so the first call is cheap; the persistent grid
+# still bounds the launch count.
+_BLOCK = 4096
+_BLOCK_WIDE = 4096
+_NUM_WARPS = 8
 _MAX_GRID = 512
 _MAX_RANK = 8
 
