@@ -93,6 +93,14 @@ if flag_gems.runtime.device.support_fp64:
     MINIMUM_POOL_DTYPES.append(torch.float64)
 
 
+def _assert_exact_pool_output(actual, expected):
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    assert actual.layout == expected.layout
+    matches = actual.cpu() == expected
+    utils.gems_assert_close(matches, torch.ones_like(matches), torch.bool, atol=0)
+
+
 @pytest.mark.max_pool2d_with_indices
 @pytest.mark.skipif(
     flag_gems.max_pool2d_with_indices.__module__
@@ -135,8 +143,8 @@ def test_max_pool2d_minimum_indices(
         f"{utils.gems_log_prefix(flag_gems.max_pool2d_with_indices)} MAX_POOL2D_WITH_INDICES"
         in caplog.text
     )
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(indices.cpu(), expected_indices, rtol=0, atol=0)
+    _assert_exact_pool_output(result, expected)
+    _assert_exact_pool_output(indices, expected_indices)
     assert result.dtype == dtype and result.device == inp.device
     assert indices.dtype == torch.int64 and indices.device == inp.device
     assert bool((indices >= 0).all())
@@ -158,14 +166,14 @@ def test_max_pool2d_minimum_indices_consumers(shape):
     )
     result, indices = flag_gems.max_pool2d_with_indices(inp, 2, 2)
     # Validate before calling native CUDA unpool, which asserts on invalid indices.
-    torch.testing.assert_close(indices.cpu(), expected_indices, rtol=0, atol=0)
+    _assert_exact_pool_output(indices, expected_indices)
     actual_unpool = torch.nn.functional.max_unpool2d(
         result, indices, 2, 2, output_size=shape
     )
     expected_unpool = torch.nn.functional.max_unpool2d(
         expected, expected_indices, 2, 2, output_size=shape
     )
-    torch.testing.assert_close(actual_unpool.cpu(), expected_unpool, rtol=0, atol=0)
+    _assert_exact_pool_output(actual_unpool, expected_unpool)
     grad = torch.ones_like(result)
     expected_grad = torch.ops.aten.max_pool2d_with_indices_backward(
         grad.cpu(), inp_cpu, (2, 2), (2, 2), (0, 0), (1, 1), False, expected_indices
@@ -173,7 +181,7 @@ def test_max_pool2d_minimum_indices_consumers(shape):
     actual_grad = flag_gems.max_pool2d_with_indices_backward(
         grad, inp, (2, 2), (2, 2), (0, 0), (1, 1), False, indices
     )
-    torch.testing.assert_close(actual_grad.cpu(), expected_grad, rtol=0, atol=0)
+    _assert_exact_pool_output(actual_grad, expected_grad)
 
 
 @pytest.mark.max_pool2d_backward
