@@ -155,7 +155,7 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
     assert len(result) == len(ref_result) == 3
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "metax", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     for index, (actual, expected, expected_dtype) in enumerate(
@@ -269,7 +269,7 @@ def test_native_layer_norm_statistics(shape, dtype):
     reduce_dim = math.prod(normalized_shape)
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "metax", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -280,7 +280,7 @@ def test_native_layer_norm_statistics(shape, dtype):
 @pytest.mark.layer_norm
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_layer_norm_statistics_dtype_matches_aten(dtype):
-    if flag_gems.vendor_name not in ("metax", "nvidia"):
+    if flag_gems.vendor_name not in ("metax", "mthreads", "nvidia"):
         pytest.skip("backend follows its own statistics dtype contract")
     inp = torch.randn((64, 32), dtype=dtype, device=flag_gems.device)
     _, mean, rstd = flag_gems.layer_norm(inp, (32,), None, None, 1e-5)
