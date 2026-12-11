@@ -128,15 +128,16 @@ whose `vendor/*` label is present on the PR). All other jobs are
 |---|---|---|
 | `build-doc` | `documentation` (and PR merged) | Syncs docs via `sync-docs.yaml` |
 | `cpp-op` | `ops/cpp` | Builds and runs the C++ extension test suite (`cpp-op-test.yaml`) |
-| `python-op` | `tests` | Runs `tools/test-op.sh` on changed operators on an NVIDIA A100-40G runner with official upstream triton (not flagtree) |
+| `triton-test` | `tests` | Runs `tools/test-op.sh` on changed operators on an NVIDIA A100-40G runner with official upstream Triton (not FlagTree), via the shared `triton-test.yaml` |
 | `examples` | `examples` | Runs `tools/test-examples.sh` (end-to-end model tests) |
 | `backend-tests` | any `vendor/*` label | Runs `backend-test.yaml` once per matched backend/runner |
 | `alpha-ops` | `ops/alpha` | Runs the experimental-ops test script on NVIDIA |
 
-#### `python-op` Execution Environment and Compiler Policy
+#### `triton-test` Execution Environment and Compiler Policy
 
-The `python-op` job is the gatekeeper for generic operator correctness and baseline compatibility:
-- **Hardware Runner**: Deployed on a dedicated self-hosted runner (`runs-on: jiuding`) equipped with **NVIDIA A100-40G** GPUs.
+The `triton-test` job is the gatekeeper for generic operator correctness and baseline compatibility:
+- **Hardware Runner**: Runs on the `nvidia-a100-0` self-hosted runner, a Kubernetes pod with one **NVIDIA A100-40G** GPU. The job runs inside the `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3` container, in the same way as the containerized vendor jobs below. The runner label, image, and `docker run` options come from the `nvidia-a100` entry in `.github/backends.json`. That entry has `"enabled": false`, so it is not a `backend-tests` target and only stores the container configuration.
+- **Shared job**: The job is defined once in the reusable workflow `triton-test.yaml`, which `unittest.yaml` (PR CI, with `--kernel-check`) and `daily.yaml` (full range, sharded) both call. A `resolve` job reads the `nvidia-a100` entry, then the test job checks out the code, runs `tools/gpu_check_nvidia.sh`, runs `pip install -e ".[test]"` and calls `tools/test-op.sh`. The image's PyTorch and Triton are used as they are, because the base and `[test]` extras do not pin them.
 - **Compiler Stack**: The environment installs and uses the **official upstream Triton compiler rather than the FlagTree compiler**. This guarantees that all generic baseline implementations in `src/flag_gems/ops`, `src/flag_gems/deprecated`, and `src/flag_gems/experimental_ops` adhere strictly to standard community Triton semantics and maintain guaranteed compatibility with NVIDIA Ampere architecture.
 
 `backend-test.yaml` (a reusable `workflow_call` workflow) checks out the PR
@@ -158,7 +159,7 @@ keeps the container configuration in a single source of truth
 below.
 
 Because these jobs are skipped when the corresponding label is absent, a
-`unittest-required` gate job aggregates `preprocess`, `cpp-op`, `python-op`,
+`unittest-required` gate job aggregates `preprocess`, `cpp-op`, `triton-test`,
 `examples`, `backend-tests`, and `alpha-ops` with `if: always()`, so branch
 protection can require a single, always-present check instead of the
 individual label-gated jobs.

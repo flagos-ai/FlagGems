@@ -24,6 +24,24 @@ from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
+# fp8 is rejected at the entrypoint instead of reaching the kernel: Triton
+# cannot lower the fp8 load/compare path here, and ATen also raises
+# NotImplementedError for fp8 heaviside, so an explicit gate keeps the failure
+# mode identical to native.
+_SUPPORTED = frozenset(
+    (
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    )
+)
+
 
 @triton.jit
 def _heaviside_inplace_kernel(x_ptr, v_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
@@ -47,6 +65,8 @@ def _heaviside_inplace_kernel(x_ptr, v_ptr, n_elements, BLOCK_SIZE: tl.constexpr
 
 def heaviside_(self: torch.Tensor, values: torch.Tensor):
     logger.debug("GEMS HEAVISIDE_")
+    if self.dtype not in _SUPPORTED:
+        raise RuntimeError(f"heaviside_ not implemented for {self.dtype}")
 
     if not torch.is_tensor(values):
         v_tensor = torch.as_tensor(values, device=self.device, dtype=self.dtype)
