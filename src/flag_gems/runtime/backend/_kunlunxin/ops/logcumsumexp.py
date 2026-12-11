@@ -206,9 +206,13 @@ def logcumsumexp_block_kernel(
     n_offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = n_offsets < N
     base = m * N * K + k
-    values = tl.load(inp + base + n_offsets * K, mask=mask, other=float("-inf")).to(
-        tl.float32
-    )
+    # `other=` is not honoured for predicated-off lanes on this backend: the
+    # masked tail lanes of a non-multiple N carried a stray value (observed
+    # 51968) into `tl.max`, which overflowed the block scan to -inf.  Clamp
+    # the address in range and neutralise masked lanes explicitly.
+    safe = tl.minimum(n_offsets, N - 1)
+    values = tl.load(inp + base + safe * K, mask=mask, other=0.0).to(tl.float32)
+    values = tl.where(mask, values, float("-inf"))
     block_max = tl.max(values, axis=0)
 
     if FIRST_BLOCK:
@@ -223,7 +227,7 @@ def logcumsumexp_block_kernel(
     exp_values = tl.exp(values - new_max)
     block_prefix = scaled_prefix + tl.cumsum(exp_values, axis=0)
     result = new_max + tl.log(block_prefix)
-    tl.store(out + base + n_offsets * K, result, mask=mask)
+    tl.store(out + base + safe * K, result, mask=mask)
     tl.store(state_max + pid, new_max)
     tl.store(state_sum + pid, scaled_prefix + tl.sum(exp_values, axis=0))
 
@@ -348,8 +352,295 @@ def _logcumsumexp_impl(inp, dim, dtype=None, out_buffer=None):
     return out.view(shape)
 
 
+# --------------------------------------------------------------- backward
+#
+# For ``y = logcumsumexp(x)`` the reverse-mode derivative is
+#
+#     gx_i = exp(x_i - y_i) * R_i,   R_i = g_i + exp(y_i - y_{i+1}) * R_{i+1}
+#
+# with ``R_N = 0``.  ``y`` is non-decreasing along the scan axis, so both
+# exponentials have a non-positive argument and every carried factor is <= 1.
+# The generic implementation evaluates this affine recurrence with
+# ``tl.associative_scan``; that lowers to ``tt.scan`` with a tuple-region
+# combine, which this backend's compiler rejects ("tt.scan ... explicitly
+# marked illegal").  The scanned values are therefore evaluated here with
+# ``tl.cumsum`` instead, which this backend does support:
+#
+#   * short-range rows (the normal case, including every benchmark shape) are
+#     processed in reverse order with an intra-chunk ``cumsum``.  The chunk
+#     values are rescaled by the chunk's last ``y`` before summing, so all
+#     exponents stay in ``[0, _LCE_RANGE_LIMIT]``;
+#   * rows whose ``y`` spans more than ``_LCE_RANGE_LIMIT`` would overflow that
+#     intermediate, so they walk the row one element at a time in the same
+#     factored recurrence, which is unconditionally stable.
+#
+# Chunked path derivation, with ``S`` the chunk's last (largest) ``y`` and
+# ``c`` the incoming ``R`` at the first index above the chunk:
+#
+#   t_j = g_j * exp(S - y_j)
+#   D_i = sum_{j >= i, j in chunk} t_j
+#   gx_i = exp(x_i - S) * (D_i + exp(S - y_next) * c)
+#   c'   = exp(y_head - S) * (D_head + exp(S - y_next) * c)
+#
+# where ``y_next`` is the first ``y`` above the chunk (``c = 0`` for the top
+# chunk).  Both correction factors are <= 1 because ``y`` is non-decreasing.
+
+_LCE_RANGE_LIMIT = 30.0
+
+
+@triton.jit
+def _lce_bwd_row_kernel(
+    grad_ptr,
+    inp_ptr,
+    out_ptr,
+    grad_in_ptr,
+    L,
+    NCH,
+    RANGE_LIMIT,
+    BLOCK: tl.constexpr,
+):
+    """Reverse scan of one contiguous row, chunked by ``BLOCK``.
+
+    The chunked scan is unconditional: this backend's compiler fails to
+    legalize ``tt.scan``/``tt.reduce`` when a reduction sits under a
+    data-dependent ``if`` (observed at BLOCK 4096/8192), so the wide-range
+    fallback overwrites the (then non-finite) result afterwards instead of
+    guarding the scan.
+    """
+    pid = ext.program_id(0)
+    base = pid * L
+    y_first = tl.load(out_ptr + base).to(tl.float32)
+    y_last = tl.load(out_ptr + base + L - 1).to(tl.float32)
+    cols = tl.arange(0, BLOCK)
+    carry = 0.0
+    y_next = 0.0
+    for kk in range(0, NCH):
+        head = (NCH - 1 - kk) * BLOCK
+        off = base + head + cols
+        y = tl.load(out_ptr + off).to(tl.float32)
+        g = tl.load(grad_ptr + off).to(tl.float32)
+        # y is non-decreasing, so the chunk's last value is its maximum; a
+        # scalar load avoids the wide-tile fp32 tl.max reduction, which this
+        # backend cannot legalize above BLOCK 4096.
+        shift = tl.load(out_ptr + base + head + BLOCK - 1).to(tl.float32)
+        t = g * tl.exp(shift - y)
+        cs = tl.cumsum(t, axis=0)
+        tot = tl.sum(t, axis=0)
+        suffix = tot - cs + t
+        carry_scaled = tl.where(kk == 0, 0.0, tl.exp(shift - y_next) * carry)
+        x = tl.load(inp_ptr + off).to(tl.float32)
+        tl.store(
+            grad_in_ptr + off,
+            (tl.exp(x - shift) * (suffix + carry_scaled)).to(
+                grad_in_ptr.dtype.element_ty
+            ),
+        )
+        y_head = tl.sum(tl.where(cols == 0, y, 0.0), axis=0)
+        carry = tl.exp(y_head - shift) * (tot + carry_scaled)
+        y_next = y_head
+
+    if y_last - y_first > RANGE_LIMIT:
+        # Wide-range rows: the rescaled intermediates above overflowed, so
+        # redo the row with the unconditionally stable element-wise
+        # recurrence and overwrite the stored values.
+        acc = 0.0
+        y_next = 0.0
+        for kk in range(0, L):
+            idx = L - 1 - kk
+            g = tl.load(grad_ptr + base + idx).to(tl.float32)
+            y = tl.load(out_ptr + base + idx).to(tl.float32)
+            weight = tl.where(kk == 0, 0.0, tl.exp(y - y_next))
+            acc = g + weight * acc
+            x = tl.load(inp_ptr + base + idx).to(tl.float32)
+            tl.store(
+                grad_in_ptr + base + idx,
+                (tl.exp(x - y) * acc).to(grad_in_ptr.dtype.element_ty),
+            )
+            y_next = y
+
+
+@triton.jit
+def _lce_bwd_lines_kernel(
+    grad_ptr,
+    inp_ptr,
+    out_ptr,
+    grad_in_ptr,
+    L,
+    inner,
+    n_ib,
+    go,
+    gl,
+    gi,
+    xo,
+    xl,
+    xi,
+    ro,
+    rl,
+    ri,
+    BLOCK: tl.constexpr,
+):
+    """Stable lane walk for middle-dim scans and non-chunked tails."""
+    pid = ext.program_id(0)
+    o = pid // n_ib
+    ib = pid - o * n_ib
+    ii = ib * BLOCK + tl.arange(0, BLOCK)
+    imask = ii < inner
+    isafe = tl.minimum(ii, inner - 1)
+    gb = o * go + isafe * gi
+    xb = o * xo + isafe * xi
+    rb = o * ro + isafe * ri
+
+    acc = tl.zeros((BLOCK,), tl.float32)
+    y_next = tl.zeros((BLOCK,), tl.float32)
+    for kk in range(0, L):
+        idx = L - 1 - kk
+        g = tl.load(grad_ptr + gb + idx * gl, mask=imask, other=0.0).to(tl.float32)
+        y = tl.load(out_ptr + rb + idx * rl, mask=imask, other=0.0).to(tl.float32)
+        weight = tl.where(kk == 0, 0.0, tl.exp(y - y_next))
+        acc = g + weight * acc
+        x = tl.load(inp_ptr + xb + idx * xl, mask=imask, other=0.0).to(tl.float32)
+        tl.store(
+            grad_in_ptr + xb + idx * xl,
+            (tl.exp(x - y) * acc).to(grad_in_ptr.dtype.element_ty),
+            mask=imask,
+        )
+        y_next = y
+
+
+def _launch_block(n):
+    block = 64
+    while block < n and block < 8192:
+        block <<= 1
+    return block
+
+
+def _logcumsumexp_backward(grad_output, inp, out, dim):
+    """Gradient of ``logcumsumexp`` for a contiguous (outer, L, inner) view."""
+    grad_output = grad_output.contiguous()
+    if inp.numel() == 0 or inp.ndim == 0:
+        return grad_output.clone()
+    inp = inp.contiguous()
+    out = out.contiguous()
+    grad_in = torch.empty_like(inp)
+
+    shape = inp.shape
+    d = dim % inp.ndim
+    outer = 1
+    for size in shape[:d]:
+        outer *= size
+    L = shape[d]
+    inner = 1
+    for size in shape[d + 1 :]:
+        inner *= size
+
+    # Contiguous (outer, L, inner) strides for every operand.
+    stride_o = L * inner
+    stride_l = inner
+
+    if inner == 1:
+        block = _launch_block(L)
+        if L % block == 0:
+            num_warps = 1 if block <= 64 else (2 if block <= 256 else 4)
+            _lce_bwd_row_kernel[(outer,)](
+                grad_output,
+                inp,
+                out,
+                grad_in,
+                L,
+                L // block,
+                _LCE_RANGE_LIMIT,
+                BLOCK=block,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+            return grad_in
+        # Non-chunked length: stable one-lane walk (correctness path).
+        _lce_bwd_lines_kernel[(outer,)](
+            grad_output,
+            inp,
+            out,
+            grad_in,
+            L,
+            1,
+            1,
+            stride_o,
+            stride_l,
+            1,
+            stride_o,
+            stride_l,
+            1,
+            stride_o,
+            stride_l,
+            1,
+            BLOCK=1,
+            num_warps=1,
+            num_stages=1,
+        )
+        return grad_in
+
+    block = min(128, triton.next_power_of_2(inner))
+    n_ib = (inner + block - 1) // block
+    _lce_bwd_lines_kernel[(outer * n_ib,)](
+        grad_output,
+        inp,
+        out,
+        grad_in,
+        L,
+        inner,
+        n_ib,
+        stride_o,
+        stride_l,
+        1,
+        stride_o,
+        stride_l,
+        1,
+        stride_o,
+        stride_l,
+        1,
+        BLOCK=block,
+        num_warps=4 if n_ib > 1 else 1,
+        num_stages=1,
+    )
+    return grad_in
+
+
+def logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
+    """Patchable forward seam, matching ``flag_gems.ops.logcumsumexp``."""
+    return _logcumsumexp_impl(inp, dim, dtype, out_buffer=out)
+
+
+class LogcumsumexpFunction(torch.autograd.Function):
+    """Autograd entry for the Kunlunxin ``logcumsumexp``."""
+
+    @staticmethod
+    def forward(ctx, inp, dim=1, dtype=None):
+        if inp.ndim == 0:
+            # A 0-D scan is the identity; mirror the generic entry's dim check
+            # and reuse the 1-D machinery through a view.
+            if dim not in (0, -1):
+                raise IndexError(
+                    "Dimension out of range (expected to be in range of [-1, 0])"
+                )
+            out = logcumsumexp_wrapper(inp.reshape(1), 0, dtype).reshape(())
+        else:
+            out = logcumsumexp_wrapper(inp, dim, dtype)
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(inp.contiguous(), out)
+            ctx.dim = dim
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        inp, out = ctx.saved_tensors
+        return _logcumsumexp_backward(grad_output, inp, out, ctx.dim), None, None
+
+
 def logcumsumexp(inp, dim=1, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN LOGCUMSUMEXP")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return LogcumsumexpFunction.apply(inp, dim, dtype)
     return _logcumsumexp_impl(inp, dim, dtype, out_buffer=None)
 
 

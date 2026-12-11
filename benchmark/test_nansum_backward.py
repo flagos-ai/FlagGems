@@ -134,6 +134,13 @@ class BackwardBenchmark(base.Benchmark):
         return (args, kwargs)
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::nansum has no usable GCU kernel; the native baseline SIGSEGVs, "
+        "so nansum_backward cannot be timed against it"
+    ),
+)
 @pytest.mark.nansum_backward
 def test_backward():
     BackwardBenchmark("nansum_backward").run()
