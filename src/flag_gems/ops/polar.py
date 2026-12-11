@@ -19,10 +19,9 @@ import math
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.shape_utils import broadcast_shapes
 
 
@@ -111,7 +110,7 @@ def _polar(
     mask = index < N
     a = tl.load(A + linear_offset(index, SH, AS), mask, other=0)
     t = tl.load(T + linear_offset(index, SH, TS), mask, other=0)
-    cosine, sine = (libdevice.cos(t), libdevice.sin(t))
+    cosine, sine = (tl_extra_shim.cos(t), tl_extra_shim.sin(t))
     if BACKWARD:
         gr = tl.load(GR + linear_offset(index, SH, GRS), mask, other=0)
         gi = tl.load(GI + linear_offset(index, SH, GIS), mask, other=0)
@@ -123,6 +122,17 @@ def _polar(
     else:
         tl.store(R + linear_offset(index, SH, RS), a * cosine, mask)
         tl.store(I + linear_offset(index, SH, IS), a * sine, mask)
+
+
+def _validate_polar_inputs(radius, angle):
+    if radius.device != angle.device:
+        raise RuntimeError("polar inputs must be on the same device")
+    if radius.dtype != angle.dtype:
+        raise RuntimeError("polar inputs must have the same dtype")
+    # Native CUDA polar supports Float/Double; Half/BFloat16 are rejected
+    # instead of silently promoting or reaching an opaque Triton compile error.
+    if radius.dtype not in (torch.float32, torch.float64):
+        raise RuntimeError("polar supports only float32 and float64 inputs")
 
 
 def polar_forward(radius, angle, shape):
@@ -159,6 +169,7 @@ def polar_forward(radius, angle, shape):
 
 
 def polar_backward(radius, angle, grad):
+    _validate_polar_inputs(radius, angle)
     shape = tuple(grad.shape)
     a, t = (radius.expand(shape), angle.expand(shape))
     gr, gi = (grad.real, grad.imag)
@@ -208,6 +219,7 @@ def polar_kernel(abs, angle):
 
 
 def polar(abs, angle):
+    _validate_polar_inputs(abs, angle)
     if torch.is_grad_enabled() and (abs.requires_grad or angle.requires_grad):
         return PolarFunction.apply(abs, angle)
     return polar_forward(abs, angle, broadcast_shapes([abs.shape, angle.shape]))

@@ -399,3 +399,25 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.polar
+@pytest.mark.polar_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.int32])
+def test_polar_rejects_unsupported_dtype_before_launch(dtype):
+    a = torch.ones(3, device=flag_gems.device, dtype=dtype)
+    with pytest.raises(RuntimeError):
+        flag_gems.polar(a, a)
+
+
+@pytest.mark.polar
+@pytest.mark.polar_backward
+def test_polar_rejects_mixed_inputs():
+    if not utils.fp64_is_supported:
+        pytest.skip("requires FP64")
+    a = torch.ones(3, device=flag_gems.device, dtype=torch.float32)
+    b = a.double()
+    with pytest.raises(RuntimeError):
+        torch.polar(a, b)
+    with pytest.raises(RuntimeError):
+        flag_gems.polar(a, b)

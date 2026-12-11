@@ -17427,7 +17427,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: polygamma
   description: 'Computes the n-th derivative of the digamma function of the input
     (the polygamma function),
