@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Same shapes as the generic benchmark/core_shapes.yaml entry. The platform
+# file replaces, rather than extends, the generic config, so a missing
+# backward entry would silently fall back to consts.DEFAULT_SHAPES.
+ceil_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
@@ -314,6 +325,17 @@ UnaryPointwiseBenchmark:
     # - [1024, 1024, 1024]
   shape_desc: "(B), M, N"
 
+# Dedicated NLL cases from the generic core_shapes.yaml.  Without this entry
+# the KLX replacement config falls back to the generic `Benchmark` shapes,
+# whose 3-D cases are invalid for aten nll_loss_forward (1-D/2-D only).
+nll_loss_forward_backward:
+  shapes:
+    - [2, 7]
+    - [64, 128]
+    - [512, 1024]
+    - [2048, 1024]
+  shape_desc: "Frozen backward30 nll input shape"
+
 # the default shapes info
 Benchmark:
   shapes:
@@ -396,6 +418,15 @@ IndexPutAccTrueBenchmark:
     - [[1024, 1024], [[64], [64]], [64], False]
     - [[512, 512, 512], [[128], [128], [128]], [128], False]
     - [[512, 512, 512], [[2, 128], [2, 128], [2, 128]], [2, 128], False]
+
+index_select_backward:
+  shapes:
+    - [16, 64]
+    - [32, 128]
+    - [64, 256]
+    - [16, 16, 64]
+    - [32, 32, 128]
+  shape_desc: "N, M"
 
 index:
   shapes:
@@ -525,3 +556,15 @@ conv_depthwise2d:
     - [1, 64, 224, 224, 3, 3, 1, 1, 1]
     - [1, 128, 112, 112, 5, 5, 2, 2, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
+
+# The platform file replaces the whole generic config, so the master
+# benchmark/core_shapes.yaml entry must be repeated here: without it the
+# backward benchmark falls back to DEFAULT_SHAPES and feeds a 2-D tensor to
+# torch.channel_shuffle, which requires >2 dims.  Same shapes/order as master.
+channel_shuffle_backward:
+  shapes:
+    - [2, 6, 8, 8]
+    - [8, 32, 32, 32]
+    - [16, 64, 64, 64]
+    - [4, 96, 128, 128]
+  shape_desc: "backward input shape"
