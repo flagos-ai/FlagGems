@@ -71,6 +71,8 @@ ANGLE_BACKWARD_SHAPES = [(), (1,), (37,), (31, 47), (4, 5, 7)]
 @pytest.mark.parametrize("shape", ANGLE_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_angle_backward_complex(shape, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
+        pytest.skip("enflame torch.angle reference is not implemented for ComplexHalf")
     inp = torch.randn(shape, dtype=dtype, device="cpu").to(flag_gems.device)
     grad = torch.randn(shape, dtype=inp.real.dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
@@ -95,6 +97,8 @@ def test_angle_backward_real(shape, dtype):
 @pytest.mark.angle_backward
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_angle_backward_zero_and_axes(dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
+        pytest.skip("enflame torch.angle reference is not implemented for ComplexHalf")
     inp = torch.tensor(
         [0.0j, 1.0 + 0.0j, 0.0 + 1.0j, -2.0 + 3.0j],
         dtype=dtype,
@@ -154,6 +158,8 @@ def test_angle_backward_noncontiguous():
 
 @pytest.mark.angle_backward
 def test_angle_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((64, 512), dtype=torch.complex64, device=flag_gems.device)
