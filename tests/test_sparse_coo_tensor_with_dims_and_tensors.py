@@ -55,10 +55,17 @@ def _assert_coo_close(res_out, ref_out):
     assert res_out.dtype == ref_out.dtype
     assert res_out._nnz() == ref_out._nnz()
 
-    res_dense = res_out.coalesce().to_dense()
-    ref_dense = ref_out.coalesce().to_dense()
-    if not utils.TO_CPU:
-        ref_dense = ref_dense.to(flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # P800 torch_xmlir has no device kernel for sparse to_dense
+        # (native coalesce() works, to_dense() raises invalid device
+        # function); densify the CPU same-interface reference.
+        res_dense = res_out.cpu().coalesce().to_dense()
+        ref_dense = ref_out.cpu().coalesce().to_dense()
+    else:
+        res_dense = res_out.coalesce().to_dense()
+        ref_dense = ref_out.coalesce().to_dense()
+        if not utils.TO_CPU:
+            ref_dense = ref_dense.to(flag_gems.device)
     utils.gems_assert_close(res_dense, ref_dense, ref_out.dtype)
 
 
@@ -102,9 +109,15 @@ def test_sparse_coo_tensor_redispatches_to_payload_device(on_cpu):
     )
     expected = _native(2, 0, [4, 4], indices, values, values.dtype)
     assert result.device == values.device
-    torch.testing.assert_close(
-        result.coalesce().to_dense(), expected.coalesce().to_dense()
-    )
+    if flag_gems.vendor_name == "kunlunxin":
+        # P800 torch_xmlir has no device kernel for sparse to_dense; compare
+        # the CPU same-interface dense views (device assertion above retained).
+        result_dense = result.cpu().coalesce().to_dense()
+        expected_dense = expected.cpu().coalesce().to_dense()
+    else:
+        result_dense = result.coalesce().to_dense()
+        expected_dense = expected.coalesce().to_dense()
+    torch.testing.assert_close(result_dense, expected_dense)
 
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors
@@ -216,8 +229,21 @@ def _coo_payload(size, sparse_dim, dtype, device, nnz, seed):
 
 def _native_backward(sparse_dim, dense_dim, size, indices, values, dtype, grad):
     """ATen reference: run the same constructor and take the values gradient."""
-    ref_values = utils.to_reference(values.detach()).requires_grad_(True)
-    ref_indices = utils.to_reference(indices)
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and torch.is_tensor(grad)
+        and grad.layout == torch.sparse_coo
+    ):
+        # P800 native sparse autograd with a sparse upstream gradient has no
+        # device kernel (invalid device function); use the CPU same-interface
+        # reference for this case only.
+        ref_values = values.detach().cpu().requires_grad_(True)
+        ref_indices = indices.cpu()
+        ref_grad_in = grad.cpu()
+    else:
+        ref_values = utils.to_reference(values.detach()).requires_grad_(True)
+        ref_indices = utils.to_reference(indices)
+        ref_grad_in = utils.to_reference(grad)
     ref_out = torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors(
         sparse_dim,
         dense_dim,
@@ -228,7 +254,7 @@ def _native_backward(sparse_dim, dense_dim, size, indices, values, dtype, grad):
         layout=torch.sparse_coo,
         device=ref_indices.device,
     )
-    (ref_grad,) = torch.autograd.grad(ref_out, ref_values, utils.to_reference(grad))
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_values, ref_grad_in)
     return ref_grad
 
 
@@ -443,11 +469,12 @@ def test_sparse_coo_tensor_with_dims_and_tensors_backward_matches_aten(dtype):
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
+    flag_gems.vendor_name in ("enflame", "kunlunxin"),
     reason=(
-        "torch.profiler reports GCU kernel launches as topsModuleLaunchKernelEx "
-        "without the Triton kernel name, so the fused-gather attribution "
-        "assertion cannot be satisfied on enflame"
+        "torch.profiler on enflame GCU reports kernel launches as "
+        "topsModuleLaunchKernelEx and on kunlunxin P800 emits no device kernel "
+        "event for the Triton gather; neither exposes the Triton kernel name, "
+        "so the fused-gather attribution assertion cannot be satisfied there"
     ),
 )
 def test_sparse_coo_tensor_with_dims_and_tensors_backward_kernel_attribution():
