@@ -58,24 +58,24 @@ FlagGems 使用 [setuptools-scm](https://github.com/pypa/setuptools-scm)
 所有候选版本（`v5.5.0rc1`、`v5.5.0rc2`……）和最终的 `v5.5.0` 都打在发布分支上，
 因此 `master` 可以立即转入下一个版本。
 
-**dev 标签不能和发布标签（或 rc 标签）打在同一个 commit 上。** 两个标签位于同一
-commit 时，`git describe` 会任意选中其中一个，派生出的版本号不可预测。请用一个
-专门的空提交作为 dev 标签的锚点。
+**dev 标签打在切出分支之后的第一个 `master` 提交上。** 该提交本身就已经不同于
+`v5.5.0rc1` 所在的分支点，两个标签不会落在同一个 commit 上。让 dev 标签避开分支点
+很重要：两个标签位于同一 commit 时，`git describe` 会任意选中其中一个，派生出的
+版本号不可预测。
 
 ```bash
 # 从当前 master 顶端切出发布分支：
 git checkout -b release/v5.5.0 master
 git push origin release/v5.5.0
 
-# 回到 master，启动下一个开发周期（master 受保护，空提交需通过 PR 合入）：
-git commit --allow-empty -m "Start v5.6.0 development cycle"
-git tag v5.6.0.dev0
-git push origin master v5.6.0.dev0
+# 回到 master，给切出分支后的第一个提交打 dev 标签（无需空提交，
+# 直接用切分支之后合入的第一个 PR 的提交）：
+git tag v5.6.0.dev0 <first-commit-after-cut>
+git push origin v5.6.0.dev0
 ```
 
 ```
-master ──●──●──●──●──●── Start v5.6.0 development cycle  ← 空提交
-         │              v5.6.0.dev0                     ← dev 标签
+master ──●──●──●──●──●  ← 切出分支后的第一个提交：v5.6.0.dev0
          │
          └─ release/v5.5.0 ──●──●──●──●
                             │  │  │
@@ -103,11 +103,12 @@ master ──●──●──●──●──●── Start v5.6.0 developm
    git push origin release/v5.5.0
    ```
 
-2. **在 `master` 上用空提交启动下一个开发周期**（`master` 受保护，空提交通过 PR 合入），并打上 dev 标签：
+2. **给切出分支之后的第一个 `master` 提交打 dev 标签。** 该提交与 `v5.5.0rc1`
+   所在的分支点已经不同，因此无需额外的空提交：
    ```bash
-   git commit --allow-empty -m "Start v5.6.0 development cycle"
-   git tag v5.6.0.dev0
-   git push origin master v5.6.0.dev0
+   git fetch origin master
+   git tag v5.6.0.dev0 <first-commit-after-cut>
+   git push origin v5.6.0.dev0
    ```
    此后 `master` 上的所有提交生成 `5.6.0.dev0+gabcdef0` 格式的版本号。
 

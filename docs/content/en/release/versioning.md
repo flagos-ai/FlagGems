@@ -63,26 +63,25 @@ the stable tag is published. All release candidates (`v5.5.0rc1`, `v5.5.0rc2`,
 …) and the final `v5.5.0` are tagged on the release branch, so `master` is free
 to move on to the next version immediately.
 
-**Never place the dev tag on the same commit as a release or rc tag.** When two
-tags share a commit, `git describe` picks one of them arbitrarily, so the
-derived version becomes unpredictable. Use a dedicated empty commit as the
-anchor instead.
+**Place the dev tag on the first commit on `master` after the branch was cut.**
+That commit is already distinct from the branch point, where the `rc` tag sits,
+so the two tags never share a commit. Keeping the dev tag off the branch point
+matters: when two tags share a commit, `git describe` picks one of them
+arbitrarily and the derived version becomes unpredictable.
 
 ```bash
 # Cut the release branch from the current master tip:
 git checkout -b release/v5.5.0 master
 git push origin release/v5.5.0
 
-# Back on master, start the next dev cycle (empty commit via PR, since
-# master is protected):
-git commit --allow-empty -m "Start v5.6.0 development cycle"
-git tag v5.6.0.dev0
-git push origin master v5.6.0.dev0
+# Back on master, tag the first commit after the cut (no empty commit needed —
+# it is the first PR that landed on master after the branch was created):
+git tag v5.6.0.dev0 <first-commit-after-cut>
+git push origin v5.6.0.dev0
 ```
 
 ```
-master ──●──●──●──●──●── Start v5.6.0 development cycle  ← empty commit
-         │              v5.6.0.dev0                     ← dev tag
+master ──●──●──●──●──●  ← first commit after the cut: v5.6.0.dev0
          │
          └─ release/v5.5.0 ──●──●──●──●
                             │  │  │
@@ -113,12 +112,13 @@ If the release branch were merged back, `v5.5.0` would become the nearest tag to
    git push origin release/v5.5.0
    ```
 
-2. **Start the next dev cycle on `master`** with an empty commit (via a PR —
-   `master` is protected) and a dev tag on it:
+2. **Tag the first commit on `master` after the cut** as the dev tag. That
+   commit is already distinct from the branch point where `v5.5.0rc1` sits, so
+   no extra commit is needed:
    ```bash
-   git commit --allow-empty -m "Start v5.6.0 development cycle"
-   git tag v5.6.0.dev0
-   git push origin master v5.6.0.dev0
+   git fetch origin master
+   git tag v5.6.0.dev0 <first-commit-after-cut>
+   git push origin v5.6.0.dev0
    ```
    From this point, all commits on `master` produce versions like
    `5.6.0.dev0+gabcdef0`.
