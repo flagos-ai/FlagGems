@@ -35,7 +35,7 @@ jobs:
     # no self-hosted hardware, and avoids the injected-proxy environment where
     # wait-for-triage's octokit cannot tunnel HTTPS to api.github.com. Downstream
     # jobs are unaffected — needs/runs-on are decoupled, so they still schedule
-    # onto the self-hosted runners (jiuding, h20, cpu-runner).
+    # onto the self-hosted runners (nvidia-a100-0, h20, cpu-runner).
     runs-on: ubuntu-latest
     concurrency:
       group: unit-test-${{ (github.event.pull_request && contains(github.event.pull_request.title, 'KernelGen')) && 'kg' || github.run_id }}
@@ -198,23 +198,11 @@ jobs:
   examples:
     needs: preprocess
     if: contains(needs.preprocess.outputs.labels, 'examples')
-    concurrency:
-      group: examples-test-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
-    runs-on: jiuding
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-
-      - shell: bash
-        env:
-          CHANGED_FILES: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
-        run: |
-          bash tools/test-examples.sh ${{ needs.preprocess.outputs.pr_id }}
+    uses: ./.github/workflows/examples-test.yaml
+    with:
+      run_tag: ${{ needs.preprocess.outputs.pr_id }}
+      changed_files: ${{ join(needs.preprocess.outputs.changed_files, ' ') }}
+      concurrency_group: examples-test-${{ github.event.pull_request.number || github.ref }}
 
   backend-tests:
     needs: preprocess
