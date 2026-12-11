@@ -18353,7 +18353,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: remainder_scalar
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign

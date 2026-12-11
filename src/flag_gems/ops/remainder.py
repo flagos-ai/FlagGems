@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def _remainder(x, y):
     r = x % y
-    if x.dtype.is_floating() or y.dtype.is_floating():
+    if x.dtype.is_floating() | y.dtype.is_floating():
         # Recover fmod(x, +/-inf) before applying the divisor-sign correction.
         finite_x_infinite_y = (tl.abs(y) == float("inf")) & (tl.abs(x) != float("inf"))
         r = tl.where(finite_x_infinite_y, x, r)
@@ -36,7 +36,7 @@ def _remainder(x, y):
     c1 = r != 0
     c2 = (x < 0) ^ (y < 0)
     result = tl.where(c1 & c2, r + y, r)
-    if x.dtype.is_floating() or y.dtype.is_floating():
+    if x.dtype.is_floating() | y.dtype.is_floating():
         # Some low-precision modulo lowerings return infinity for invalid inputs.
         invalid = (x != x) | (y != y) | (tl.abs(x) == float("inf")) | (y == 0)
         result = tl.where(invalid, float("nan"), result)
