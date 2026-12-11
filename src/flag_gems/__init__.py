@@ -2755,9 +2755,6 @@ _FULL_CONFIG = (
     ("take_along_dim.out", take_along_dim_out),
     ("tan", tan),
     ("tan_", tan_),
-    ("tanh", tanh),
-    ("tanh_", tanh_),
-    ("tanh_backward", tanh_backward),
     # Route grad-requiring tanh calls through the FlagGems wrapper; ATen's
     # native Autograd kernel would otherwise bypass the custom Function.
     (
@@ -2766,6 +2763,8 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
+    ("tanh_", tanh_),
+    ("tanh_backward", tanh_backward),
     ("tensordot", tensordot),
     ("tensordot.out", tensordot_out),
     ("thnn_conv2d", thnn_conv2d),
