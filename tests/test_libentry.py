@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import weakref
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -76,6 +77,9 @@ def isolate_cost_model_state(monkeypatch):
 
 
 def test_libentry_uses_platform_appropriate_lock():
+    if flag_gems.vendor_name == "ascend":
+        assert softmax_kernel_inner.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
+        return
     if sys.platform == "darwin":
         expected_lock_type = type(threading.Lock())
     else:
@@ -747,7 +751,7 @@ def test_threadsafety():
             run_two_threads()
 
 
-DESCRIPTOR_KEY = ("TensorDescriptor", (2, 3), (3, 1), (1, 3), "zero")
+DESCRIPTOR_KEY = ("TensorDescriptor", torch.float16, (2, 3), (3, 1), (1, 3), "zero")
 
 
 class ResolvedDescriptor:
@@ -758,6 +762,9 @@ class ResolvedDescriptor:
     strides = (3, 1)
     block_shape = (1, 3)
     padding = "zero"
+
+    def __init__(self, dtype=torch.float16):
+        self.base = SimpleNamespace(dtype=dtype)
 
 
 @pytest.fixture
@@ -866,8 +873,9 @@ def test_libentry_key_normalizes_descriptor_arguments(descriptor_module):
 
 @pytest.mark.parametrize("keyword_first", [False, True])
 @pytest.mark.parametrize("cache_binding", [False, True])
+@pytest.mark.parametrize("has_flagtune_tuner", [False, True])
 def test_libentry_run_normalizes_keyword_descriptors(
-    monkeypatch, descriptor_module, keyword_first, cache_binding
+    monkeypatch, descriptor_module, keyword_first, cache_binding, has_flagtune_tuner
 ):
     """Both calling styles share a cache key and pass real descriptors on launch."""
 
@@ -876,7 +884,7 @@ def test_libentry_run_normalizes_keyword_descriptors(
         pass
 
     entry = libentry_mod.LibEntry(kernel, cache_binding=cache_binding)
-    entry._has_flagtune_tuner = True
+    entry._has_flagtune_tuner = has_flagtune_tuner
     monkeypatch.setattr(entry, "_apply_flagtune", lambda device=None, *args: None)
     monkeypatch.setattr(libentry_mod.torch_device_fn, "current_device", lambda: "cpu")
     launches = []
@@ -903,16 +911,17 @@ def test_libentry_run_normalizes_keyword_descriptors(
     assert len(compiled_calls) == 1
     assert launches == [((1, 1, 1), (descriptor,))]
     assert len(entry._cpu_cache) == 1
-    assert next(iter(entry._cpu_cache))[-1] == (
-        "flagtune_dtypes",
-        "torch.bfloat16",
-    )
+    if has_flagtune_tuner:
+        assert next(iter(entry._cpu_cache))[-1] == (
+            "flagtune_dtypes",
+            "torch.bfloat16",
+        )
 
     # Equal descriptor layouts with different input dtypes must not reuse the
     # compiled kernel, including when the descriptor is passed by keyword.
-    descriptor_fp32 = ResolvedDescriptor()
-    descriptor_fp32.base = torch.empty(1, dtype=torch.float32, device="cpu")
-    entry.run(a_desc=descriptor_fp32, grid=(1,))
+    descriptor_fp16 = ResolvedDescriptor()
+    descriptor_fp16.base = torch.empty(1, dtype=torch.float16, device="cpu")
+    entry.run(a_desc=descriptor_fp16, grid=(1,))
     assert len(compiled_calls) == 2
     assert len(entry._cpu_cache) == 2
 
@@ -1773,6 +1782,232 @@ def test_flagtree_policy_is_bypassed_when_cost_model_is_disabled(monkeypatch):
     assert best_config.kwargs["BLOCK"] == 8
     assert list(timings.values()) == [[8]]
     assert called is False
+
+
+@pytest.mark.parametrize("mode", ["cached", "retry", "empty"])
+def test_strict_prune_rejects_illegal_launches(monkeypatch, mode):
+    illegal = triton.Config({"BLOCK": 32})
+    legal = triton.Config({"BLOCK": 16})
+    retry = triton.Config({"BLOCK": 8})
+    configs = [illegal] if mode == "empty" else [illegal, legal, retry]
+
+    def early_prune(configs, named_args, **kwargs):
+        return [cfg for cfg in configs if cfg.kwargs["BLOCK"] <= named_args["M"]]
+
+    @libtuner(
+        configs,
+        key=["M"],
+        prune_configs_by={"early_config_prune": early_prune, "strict": True},
+    )
+    @triton.jit
+    def kernel(M, BLOCK: tl.constexpr):
+        pass
+
+    key = kernel.get_key({"M": 16})
+    kernel.cache = {key: legal if mode == "retry" else illegal}
+    monkeypatch.setattr(
+        libentry_mod,
+        "libcache",
+        {(kernel.benchmark_table_name, kernel.get_benchmark_key({"M": 16})): {}},
+    )
+
+    def measure(*args, config, **kwargs):
+        assert config is not illegal
+        return [float(-config.kwargs["BLOCK"])] * 3
+
+    launches = []
+
+    def launch(*args, **kwargs):
+        block = kwargs["BLOCK"]
+        launches.append(block)
+        if mode == "retry" and block == 16:
+            raise libentry_mod._TritonOutOfResources(2, 1, "test resource")
+        return block
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+    monkeypatch.setattr(kernel.fn, "run", launch)
+    if mode == "empty":
+        with pytest.raises(cost_model_mod.NoLegalConfigError):
+            kernel.run(16)
+        assert launches == []
+    elif mode == "cached":
+        assert kernel.run(16) == 16
+        assert launches == [16]
+    else:
+        assert kernel.run(16) == 8
+        assert launches == [16, 8]
+    assert kernel.nargs is None
+
+
+@pytest.fixture
+def strict_cost_model_tuner(monkeypatch):
+    monkeypatch.delenv("USE_FLAGTUNE", raising=False)
+    monkeypatch.delenv("USE_FLAGTUNE_COST_MODEL", raising=False)
+    monkeypatch.delenv("FLAGTUNE_INCLUDE", raising=False)
+    monkeypatch.setattr(flagtune_runtime_mod, "_include_ops", None)
+    monkeypatch.setattr(libentry_mod, "_HAS_FLAGTREE_FLAGTUNE", True)
+    monkeypatch.setattr(libentry_mod, "libcache", defaultdict(dict))
+    expanded = [triton.Config({"BLOCK": block}) for block in (16, 32, 64)]
+    monkeypatch.setattr(
+        libentry_mod.runtime,
+        "get_expand_config",
+        lambda *args, **kwargs: {"strategy": "default"},
+    )
+    monkeypatch.setattr(
+        libentry_mod.runtime, "ops_get_configs", lambda *args, **kwargs: expanded
+    )
+
+    def early_prune(configs, named_args, **kwargs):
+        return [cfg for cfg in configs if cfg.kwargs["BLOCK"] <= named_args["M"]]
+
+    @libtuner(
+        [triton.Config({"BLOCK": block}) for block in (4, 8)],
+        key=["M"],
+        policy="flagtune",
+        flagtune_op_name="mm",
+        flagtune_op_id="flaggems/mm",
+        flagtune_variant="strict_prune_test",
+        prune_configs_by={"early_config_prune": early_prune, "strict": True},
+    )
+    @triton.jit
+    def kernel(M, BLOCK: tl.constexpr):
+        pass
+
+    calls = SimpleNamespace(loads=0, proposals=[], benchmarks=[], launches=[])
+
+    def measure(m, *, config, **kwargs):
+        block = config.kwargs["BLOCK"]
+        assert block <= m
+        calls.benchmarks.append(block)
+        return [float(100 - block)] * 3
+
+    def launch(m, **kwargs):
+        block = kwargs["BLOCK"]
+        calls.launches.append(block)
+        return block
+
+    def propose(_bench, _arguments, candidates, _metadata):
+        calls.proposals.append([cfg["BLOCK"] for cfg in candidates])
+        # Model shortlist excludes the smaller, still legal retry candidate.
+        return [candidates[-1]]
+
+    def load(*args):
+        calls.loads += 1
+        identity = SimpleNamespace(
+            artifact_key="test-identity",
+            op_id="flaggems/mm",
+            variant="strict_prune_test",
+            platform_key="test-platform",
+            dtype_key="test-dtype",
+        )
+        variant = SimpleNamespace(
+            param_names=("BLOCK",),
+            param_space=SimpleNamespace(validate=lambda cfg: True),
+            to_config=lambda cfg: triton.Config({"BLOCK": cfg["BLOCK"]}),
+        )
+        return identity, propose, variant
+
+    monkeypatch.setattr(kernel, "_bench", measure)
+    monkeypatch.setattr(kernel.fn, "run", launch)
+    monkeypatch.setattr(cost_model_mod, "load_model", load)
+    return kernel, calls
+
+
+@pytest.mark.parametrize("required", [False, True], ids=["auto", "required"])
+@pytest.mark.parametrize("m", [8, 16, 32], ids=["empty", "single", "multiple"])
+def test_strict_prune_cost_model_policy(
+    monkeypatch, strict_cost_model_tuner, required, m
+):
+    tuner, calls = strict_cost_model_tuner
+    if required:
+        monkeypatch.setenv("USE_FLAGTUNE_COST_MODEL", "1")
+    tuner.apply_flagtune({"M": m})
+    assert tuner._flagtune_mode is flagtune_runtime_mod.TuningMode.COST_MODEL
+
+    if m == 8:
+        with pytest.raises(cost_model_mod.NoLegalConfigError):
+            tuner.run(m)
+        assert calls.benchmarks == calls.launches == []
+    else:
+        assert tuner.run(m) == m
+        assert calls.benchmarks == calls.launches == [m]
+    assert calls.loads == (1 if m == 32 else 0)
+    assert calls.proposals == ([[16, 32]] if m == 32 else [])
+    assert not cost_model_mod._COST_MODEL_DISABLED_OPS
+    assert not cost_model_mod._COST_MODEL_RETRY_AFTER
+    assert tuner.nargs is tuner._flagtune_retry_configs is None
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["ordinary", "strict"])
+@pytest.mark.parametrize("cached", [False, True], ids=["fresh", "cached"])
+def test_cost_model_retries_pruned_expanded_space(
+    monkeypatch, strict_cost_model_tuner, cached, strict
+):
+    tuner, calls = strict_cost_model_tuner
+    tuner.strict_early_config_prune = strict
+    tuner.apply_flagtune({"M": 32})
+    if cached:
+        tuner.cache[tuner.get_key({"M": 32})] = triton.Config({"BLOCK": 32})
+    launch = tuner.fn.run
+
+    def fail_largest(m, **kwargs):
+        block = launch(m, **kwargs)
+        if block == 32:
+            raise libentry_mod._TritonOutOfResources(2, 1, "test resource")
+        return block
+
+    monkeypatch.setattr(tuner.fn, "run", fail_largest)
+    assert tuner.run(32) == 16
+    assert calls.launches == [32, 16]
+    assert calls.loads == (0 if cached else 1)
+    assert calls.proposals == ([] if cached else [[16, 32]])
+    assert tuner.best_config.kwargs["BLOCK"] == 16
+    assert tuner.nargs is tuner._flagtune_retry_configs is None
+
+
+@pytest.mark.parametrize("expanded", [False, True], ids=["default", "expanded"])
+def test_strict_prune_auto_missing_model_retries_legacy_space(
+    monkeypatch, strict_cost_model_tuner, expanded
+):
+    error = pytest.importorskip("triton.flagtune.runtime.errors").ModelUnavailableError
+    tuner, calls = strict_cost_model_tuner
+    mode = flagtune_runtime_mod.TuningMode
+    legacy_mode = mode.EXPANDED if expanded else mode.DEFAULT
+    winner, retry = (32, 16) if expanded else (8, 4)
+    if expanded:
+        monkeypatch.setenv("FLAGTUNE_INCLUDE", "mm")
+
+    # Legacy selection can reuse a single cached winner while retrying the
+    # other legal candidates from the same legacy space.
+    configs, strategy = tuner._flagtune_configs_for_mode("mm", legacy_mode)
+    tuner._set_configs_and_strategy(configs, strategy, mode=legacy_mode)
+    legacy_cache = tuner.cache
+    key = tuner.get_key({"M": 32})
+    legacy_cache[key] = triton.Config({"BLOCK": winner})
+    tuner.apply_flagtune({"M": 32})
+    launch = tuner.fn.run
+
+    def missing_model(*args):
+        calls.loads += 1
+        raise error("missing model artifact")
+
+    def fail_winner(m, **kwargs):
+        block = launch(m, **kwargs)
+        if block == winner:
+            raise libentry_mod._TritonOutOfResources(2, 1, "test resource")
+        return block
+
+    monkeypatch.setattr(cost_model_mod, "load_model", missing_model)
+    monkeypatch.setattr(tuner.fn, "run", fail_winner)
+    assert tuner.run(32) == retry
+    assert calls.loads == 1
+    assert calls.proposals == []
+    assert calls.benchmarks == [winner]
+    assert calls.launches == [winner, retry]
+    assert cost_model_mod._COST_MODEL_DISABLED_OPS
+    assert tuner._flagtune_mode is mode.COST_MODEL
+    assert tuner.cache == {}
+    assert tuner.nargs is tuner._flagtune_retry_configs is None
 
 
 def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):

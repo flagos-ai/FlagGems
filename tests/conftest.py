@@ -348,6 +348,40 @@ def _float64_available():
     )
 
 
+_PROFILER_KERNEL_TIME = None
+
+
+def _profiler_reports_kernel_time():
+    """Whether device profiler events carry a nonzero kernel time.
+
+    Launch-count checks select events with ``device_time_total > 0``.  Some XPU
+    stacks expose the profiler API (so ``_profiler_available`` is true) but
+    never populate CUPTI-equivalent device times, leaving every event at zero
+    even for native aten kernels.  Probe that capability with a native kernel
+    instead of treating the empty event list as a kernel-count failure.
+    """
+    global _PROFILER_KERNEL_TIME
+    if _PROFILER_KERNEL_TIME is None:
+        _PROFILER_KERNEL_TIME = False
+        if _profiler_available():
+            import torch
+
+            try:
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CUDA]
+                ) as prof:
+                    inp = torch.ones(4096, device=flag_gems.device)
+                    (inp * 2).sum().item()
+                    flag_gems.runtime.torch_device_fn.synchronize()
+            except RuntimeError:
+                pass
+            else:
+                _PROFILER_KERNEL_TIME = any(
+                    event.device_time_total > 0 for event in prof.key_averages()
+                )
+    return _PROFILER_KERNEL_TIME
+
+
 def _skip_unmeasurable_launch_count_tests(items):
     """Skip the launch-count cases whose measuring tool is missing here."""
     for item in items:
@@ -362,6 +396,16 @@ def _skip_unmeasurable_launch_count_tests(items):
             if not _float64_available():
                 item.add_marker(
                     pytest.mark.skip(reason="float64 is not supported on this platform")
+                )
+        elif getattr(item, "originalname", item.name) == (
+            "test_abs_backward_fused_kernel_count"
+        ):
+            if not _profiler_reports_kernel_time():
+                item.add_marker(
+                    pytest.mark.skip(
+                        reason="device profiler reports no kernel device time on "
+                        "this platform"
+                    )
                 )
 
 

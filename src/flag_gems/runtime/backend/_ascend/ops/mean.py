@@ -20,11 +20,14 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
+_MAX_REDUCTION_BLOCK = 2048
 
 
 @libentry()
@@ -35,57 +38,41 @@ def mean_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    lanes = tl.arange(0, BLOCK_SIZE)
-    # Grid-stride loop: the launch grid is capped at the device's vector-core
-    # count (CORE_NUM) and each program walks the remaining tiles, so huge
-    # reductions are spread over the physical cores and the flattened grid
-    # stays far below CANN's 65535 coreDim limit.
-    for block in range(tl.program_id(0), tl.cdiv(M, BLOCK_SIZE), tl.num_programs(0)):
-        off = block * BLOCK_SIZE + lanes
-        mask = off < M
-        inp_val = tl.load(inp + off, mask=mask, other=0.0).to(tl.float32)
-        tl.store(mid + block, tl.sum(inp_val, axis=0))
+    for pid in range(ext.program_id(0), tl.cdiv(M, BLOCK_SIZE), ext.num_programs(0)):
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        values = tl.load(inp + offsets, offsets < M, other=0.0).to(tl.float32)
+        tl.store(mid + pid, tl.sum(values, axis=0))
 
 
-def _mean_dtype(inp, dtype):
-    """Match ATen: mean is only defined for floating point / complex dtypes."""
-    if dtype is None:
-        dtype = inp.dtype
-        if not (dtype.is_floating_point or dtype.is_complex):
-            raise RuntimeError(
-                "mean(): could not infer output dtype. Input dtype must be either "
-                f"a floating point or complex dtype. Got: {dtype}"
-            )
-    elif not (dtype.is_floating_point or dtype.is_complex):
-        raise RuntimeError(
-            "mean(): could not infer output dtype. Optional dtype must be either "
-            f"a floating point or complex dtype. Got: {dtype}"
-        )
-    return dtype
+@libentry()
+@triton.jit
+def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK_SIZE)
+    partials = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    for start in range(0, MID_SIZE, BLOCK_SIZE):
+        indices = start + offsets
+        partials += tl.load(mid + indices, indices < MID_SIZE, other=0.0)
+    tl.store(out, tl.sum(partials, axis=0) / M)
 
 
 def mean(inp, *, dtype=None):
     logger.debug("GEMS_ASCEND MEAN")
-    dtype = _mean_dtype(inp, dtype)
     M = inp.numel()
-    out = torch.empty([], dtype=dtype, device=inp.device)
+    dtype = _mean_dtype(inp, dtype)
     if M == 0:
-        # torch.mean over zero elements is NaN, and launching a zero-tile
-        # reduction would abort the device (coreDim == 0).
-        out.fill_(float("nan"))
-        return out
-
-    inp = inp.contiguous()
+        return torch.full([], float("nan"), dtype=dtype, device=inp.device)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
-    block_size = min(block_size, 2048)
+    block_size = min(block_size, _MAX_REDUCTION_BLOCK)
+    inp = inp.contiguous()
+    out = torch.empty([], dtype=dtype, device=inp.device)
     num_ctas = triton.cdiv(M, block_size)
-    grid_size = min(num_ctas, CORE_NUM)
-    mid = torch.empty((num_ctas,), dtype=torch.float32, device=inp.device)
+    mid = torch.empty([num_ctas], dtype=torch.float32, device=inp.device)
+    mid_block = min(triton.next_power_of_2(num_ctas), _MAX_REDUCTION_BLOCK)
 
     with torch_device_fn.device(inp.device):
-        mean_kernel_1[(grid_size,)](inp, mid, M, block_size)
-        out = mid.sum() / M
-    return out.to(dtype)
+        mean_kernel_1[(min(num_ctas, CORE_NUM),)](inp, mid, M, block_size)
+        mean_kernel_2[(1,)](mid, out, M, num_ctas, mid_block)
+    return out
 
 
 @libentry()
@@ -95,65 +82,51 @@ def mean(inp, *, dtype=None):
 )
 @triton.jit
 def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    lanes_m = tl.arange(0, BLOCK_M)[:, None]
-    # Grid-stride loop over row blocks (grid capped at the vector-core count;
-    # see mean_kernel_1).
-    for block in range(tl.program_id(0), tl.cdiv(M, BLOCK_M), tl.num_programs(0)):
-        pid = block * BLOCK_M + lanes_m
-        x_ptr = X + pid * N
-        mean_ptr = Mean + pid
-        row_mask = pid < M
-
-        # Compute mean
-        _mean = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for tile in range(ext.program_id(0), tl.cdiv(M, BLOCK_M), ext.num_programs(0)):
+        rows = tile * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+        row_mask = rows < M
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
         for off in range(0, N, BLOCK_N):
             cols = off + tl.arange(0, BLOCK_N)[None, :]
-            col_mask = cols < N
-            mask = row_mask & col_mask
-
-            a = tl.load(x_ptr + cols, mask, other=0.0).to(tl.float32)
-            _mean += a
-        mean = tl.sum(_mean, axis=1) / N
-        mean = mean[:, None]
-        tl.store(mean_ptr, mean, row_mask)
+            values = tl.load(X + rows * N + cols, row_mask & (cols < N), other=0.0)
+            acc += values.to(tl.float32)
+        result = tl.sum(acc, axis=1) / N
+        tl.store(Mean + rows, result[:, None], row_mask)
 
 
-def mean_dim(x, dim, keepdim=False, *, dtype=None):
+def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ASCEND MEAN_DIM")
 
     dtype = _mean_dtype(x, dtype)
-    if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
-        # Full reduction: keepdim=True must yield shape [1] * ndim.
+    if dim is None or dim == [] or dim == ():
         out = mean(x, dtype=dtype)
-        if keepdim:
-            out = out.reshape([1] * x.ndim)
-        return out
+        return out.reshape([1] * x.ndim) if keepdim else out
 
-    if isinstance(dim, int):
-        dim = [dim]
-    shape = list(x.shape)
-    dim = [d % x.ndim for d in dim]
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    ndim = max(x.ndim, 1)
+    if any(not -ndim <= axis < ndim for axis in dims):
+        raise IndexError(f"mean: dimension out of range for tensor of rank {x.ndim}")
+    dims = [axis % ndim for axis in dims]
+    if len(set(dims)) != len(dims):
+        raise RuntimeError("mean: a dimension appears multiple times")
+    if x.ndim == 0:
+        return mean(x, dtype=dtype)
 
-    out = torch.empty(shape, dtype=dtype, device=x.device)
+    N = math.prod(x.shape[axis] for axis in dims)
+    shape = [
+        1 if axis in dims else size
+        for axis, size in enumerate(x.shape)
+        if keepdim or axis not in dims
+    ]
+    M = math.prod(shape)
     if N == 0:
-        # Mean over an empty axis is NaN (matches ATen); do not divide by zero.
-        out.fill_(float("nan"))
-        return out if keepdim else out.squeeze(dim)
-
-    M = x.numel() // N
+        return torch.full(shape, float("nan"), dtype=dtype, device=x.device)
+    out = torch.empty(shape, dtype=dtype, device=x.device)
     if M == 0:
-        # Empty output: launching a zero-block grid aborts on Ascend.
-        return out if keepdim else out.squeeze(dim)
-
-    x = dim_compress(x, dim)
-    grid = lambda META: (min(triton.cdiv(M, META["BLOCK_M"]), CORE_NUM),)
+        return out
+    x = dim_compress(x, dims)
+    grid = lambda meta: (min(triton.cdiv(M, meta["BLOCK_M"]), CORE_NUM),)
 
     with torch_device_fn.device(x.device):
         mean_dim_kernel[grid](x, out, M, N)
-    if not keepdim:
-        out = out.squeeze(dim)
     return out

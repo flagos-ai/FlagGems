@@ -570,7 +570,7 @@ _WIDE_BLOCK_M_MIN_M = 4096
 _WIDE_BLOCK_K_MAX = 64
 # Problems below this many output rows cannot amortise the widest A tile.
 _SMALL_TILE_M = 32768
-_SMALL_BLOCK_M = 256
+_SMALL_BLOCK_M = 128
 
 
 def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
@@ -618,6 +618,10 @@ def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
         if KDIM <= 64:
             return 128, 64, 32, 1
         if wide_tile:
+            if M < _SMALL_TILE_M and bn >= 32:
+                return 128, bn, 32, 1
+            if KDIM // C_in_pg > 16:
+                return 256, bn, 32, 1
             return _WIDE_BLOCK_M, bn, 32, 1
         return 64, bn, 32, 1
     block_n = _next_pow2(C_out_pg, 16 if block_k >= 16 else 32, 128)
@@ -629,6 +633,20 @@ def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
     if M >= _WIDE_BLOCK_M_MIN_M and block_n <= 64 and block_k <= 32:
         return _MID_BLOCK_M, block_n, 32, 1
     return 128, block_n, 32, 1
+
+
+def _use_row_block_conv_forward(
+    in_n, in_c_pg, out_c_pg, out_height, out_width, stride_w, dilation_w
+):
+    """Pick the row-block transposed-GEMM forward only where its output-width
+    axis stays affine (width stride/dilation 1) and the channel tiles are wide
+    enough to fold several image rows per dot; elsewhere the flat per-tap
+    kernel is faster."""
+    if stride_w != 1 or dilation_w != 1:
+        return False
+    if in_c_pg < 32 or out_c_pg < 16 or out_width < 16:
+        return False
+    return in_n * out_height * out_width >= 8192
 
 
 def _launch_conv2d_implicit_gemm(
@@ -759,17 +777,38 @@ class Conv2d(torch.autograd.Function):
         # _launch_conv2d_implicit_gemm). The K<16 channel-padding dance of the
         # per-tap kernel is not needed here: BLOCK_K stays 32 and masked K
         # lanes contribute zeros to the dot.
-        output = _launch_conv2d_implicit_gemm(
-            input,
-            weight,
-            bias,
-            (stride_height, stride_width),
-            (padding_height, padding_width),
-            (dilation_height, dilation_width),
-            groups,
+        if _use_row_block_conv_forward(
+            in_n,
+            int(input.shape[1]) // groups,
+            out_c // groups,
             out_height,
             out_width,
-        )
+            stride_width,
+            dilation_width,
+        ):
+            from .convolution_overrideable import _conv2d_forward
+
+            output = _conv2d_forward(
+                input,
+                weight,
+                bias,
+                (stride_height, stride_width),
+                (padding_height, padding_width),
+                (dilation_height, dilation_width),
+                groups,
+            )
+        else:
+            output = _launch_conv2d_implicit_gemm(
+                input,
+                weight,
+                bias,
+                (stride_height, stride_width),
+                (padding_height, padding_width),
+                (dilation_height, dilation_width),
+                groups,
+                out_height,
+                out_width,
+            )
 
         # Save ORIGINAL tensors for backward
         ctx.save_for_backward(weight, input, bias)

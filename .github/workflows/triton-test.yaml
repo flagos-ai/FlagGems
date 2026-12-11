@@ -1,0 +1,156 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: triton-test
+
+permissions:
+  contents: read
+
+# Shared triton-test job for unittest.yaml (PR CI) and daily.yaml (daily).
+# Runs in a container on a pod runner (one GPU), the same way as the
+# hygon-bw1000-* runners in backend-test.yaml. The runner label, image and
+# docker options come from the "nvidia-a100" entry in .github/backends.json.
+# The runner is chosen from that entry's "runs_on_pool" (nvidia-a100-0/-1);
+# runs are spread in proportion to each label's runner count (8 and 3).
+# That entry has "enabled": false because it is not a vendor/* backend-tests
+# target; it only holds the container configuration.
+on:
+  workflow_call:
+    inputs:
+      run_tag:
+        description: 'ID passed to tools/test-op.sh (PR id, or date + shard for daily)'
+        type: string
+        required: true
+      changed_files:
+        description: 'Space separated changed files, or __ALL__ for the full range'
+        type: string
+        required: true
+      concurrency_group:
+        type: string
+        required: true
+      kernel_check:
+        description: 'Pass --kernel-check to tools/test-op.sh'
+        type: boolean
+        default: false
+      daily:
+        description: 'Daily mode: quick tests, coverage tracing and coverage upload'
+        type: boolean
+        default: false
+      total_shards:
+        type: string
+        default: ''
+      shard_index:
+        type: string
+        default: ''
+      timeout_minutes:
+        type: number
+        default: 360
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      runs_on: ${{ steps.resolve.outputs.runs_on }}
+      container_image: ${{ steps.resolve.outputs.container_image }}
+      container_options: ${{ steps.resolve.outputs.container_options }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: .github/backends.json
+          sparse-checkout-cone-mode: false
+      - id: resolve
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          SHARD_INDEX: ${{ inputs.shard_index }}
+          RUN_ID: ${{ github.run_id }}
+        with:
+          script: |
+            const fs = require('fs');
+            const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
+            const b = backends.find(x => x.backend === 'nvidia-a100');
+            if (!b?.container) core.setFailed('nvidia-a100 container entry missing in .github/backends.json');
+            // GitHub cannot express "label A or label B" in runs-on, so pick one
+            // label here, in proportion to each label's runner count.
+            // Sharded runs (daily) spread their shards deterministically;
+            // unsharded runs (PR CI) are spread by run id.
+            const pool = b.container.runs_on_pool?.length
+              ? b.container.runs_on_pool
+              : [{ label: b.container.runs_on_default, runners: 1 }];
+            const shard = parseInt(process.env.SHARD_INDEX, 10);
+            let pick = 0;
+            if (Number.isNaN(shard)) {
+              const total = pool.reduce((n, p) => n + p.runners, 0);
+              let slot = Number(BigInt(process.env.RUN_ID) % BigInt(total));
+              while (slot >= pool[pick].runners) slot -= pool[pick++].runners;
+            } else {
+              const assigned = pool.map(() => 0);
+              for (let k = 0; k <= shard; k++) {
+                pick = 0;
+                pool.forEach((p, j) => {
+                  if ((assigned[j] + 1) / p.runners < (assigned[pick] + 1) / pool[pick].runners) pick = j;
+                });
+                assigned[pick]++;
+              }
+            }
+            core.setOutput('runs_on', pool[pick].label);
+            core.setOutput('container_image', b.container.image);
+            core.setOutput('container_options', b.container.options);
+
+  test:
+    needs: resolve
+    concurrency:
+      group: ${{ inputs.concurrency_group }}
+      cancel-in-progress: true
+    runs-on: ${{ needs.resolve.outputs.runs_on }}
+    container:
+      image: ${{ needs.resolve.outputs.container_image }}
+      options: ${{ needs.resolve.outputs.container_options }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        continue-on-error: true
+        timeout-minutes: 20
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+
+      - shell: bash
+        run: tools/gpu_check_nvidia.sh
+
+      - name: Install FlagGems and test dependencies
+        shell: bash
+        # Keep the image's torch/triton; the base and [test] extras do not pin them.
+        run: pip install -e ".[test]"
+
+      - name: Precompile flag_gems Python bytecode
+        if: ${{ inputs.daily }}
+        shell: bash
+        run: python3 -m compileall -q src/flag_gems/
+
+      - shell: bash
+        env:
+          CHANGED_FILES: ${{ inputs.changed_files }}
+          TOTAL_SHARDS: ${{ inputs.total_shards }}
+          SHARD_INDEX: ${{ inputs.shard_index }}
+          QUICK_TESTS: ${{ inputs.daily && '1' || '' }}
+          DAILY_TRITON_TEST: ${{ inputs.daily && '1' || '' }}
+          # sys.monitoring-based tracing (Python >= 3.12) adds far less overhead
+          # than the default C tracer when importing flag_gems under coverage.
+          COVERAGE_CORE: ${{ inputs.daily && 'sysmon' || '' }}
+        run: |
+          bash tools/test-op.sh ${{ inputs.run_tag }} ${{ inputs.kernel_check && '--kernel-check' || '' }}
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        if: ${{ always() && inputs.daily }}
+        with:
+          name: op-ut-coverage-shard${{ inputs.shard_index }}
+          path: coverage/

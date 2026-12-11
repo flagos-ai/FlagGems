@@ -19,16 +19,6 @@ weight: 90
  limitations under the License.
  -->
 
-
-<!--
-# Using C++-Based Operators for Optimal Performance
-
-Another advanced optimization path with *FlagGems* is the use of *C++ wrapped operators*
-for selected operations. While Triton kernels offer reasonably good compute performance,
-Triton itself is a DSL implemented in Python. This means that both the operator definitions and
-the runtime dispatchers are written in Python, which can introduce **non-trivial overhead**
-in latency-sensitive or high-throughput scenarios.
--->
 # 使用 C++ 封装算子获取极致吞吐
 
 针对延迟极其敏感或吞吐要求极高的生产场景，*FlagGems* 提供了 **C++ 封装算子（C++ Wrapped Operators）** 这一深度优化路径。
@@ -278,9 +268,6 @@ at::Tensor y = flag_gems::rms_norm(x, weight, eps);
 | `flag_gems.c_operators` pybind   | `PYBIND11_MODULE(c_operators, …)` | 否            |
 | 原生 C++ API                     | `operators.h` 中的 `flag_gems::*` | 否            |
 
-<!--
-## Reference: Currently supported C++-wrapped operators
--->
 ## 参考：目前支持的 C++ 封装的算子
 
 以下算子目前在 *FlagGems* 中提供了 C++ 封装实现。
@@ -317,7 +304,4 @@ at::Tensor y = flag_gems::rms_norm(x, weight, eps);
 > `-DFLAGGEMS_BUILD_POINTWISE_DYNAMIC_CPP=ON` 时才会被编译；
 > 详情参阅[安装指南](../getting-started/install.md#install-from-source)。
 
-<!--
-We are actively expanding this list as part of our ongoing performance optimization work.
--->
 作为持续性能优化工作的一部分，我们一直在努力扩大这一列表。
