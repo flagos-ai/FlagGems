@@ -18325,6 +18325,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: relu_backward
+  description: Computes the input gradient of ReLU through the forward operator's autograd.
+  for:
+  - relu
+  labels:
+  - aten
+  - Activation
+  - KernelGen
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: remainder
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign
