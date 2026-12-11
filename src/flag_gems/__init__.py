@@ -2002,7 +2002,12 @@ _FULL_CONFIG = (
     ("linalg_pinv.atol_rtol_tensor_out", linalg_pinv_out),
     ("linalg_polar", linalg_polar),
     ("linalg_polar.out", linalg_polar_out),
-    ("linalg_qr", linalg_qr),
+    (
+        "linalg_qr",
+        linalg_qr,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_qr.out", linalg_qr_out),
     ("linalg_slogdet", linalg_slogdet),
     ("linalg_solve", linalg_solve),
