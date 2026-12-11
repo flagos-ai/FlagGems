@@ -88,9 +88,36 @@ def _reference(sparse_a, sparse_b):
     measured against; upcasting also puts the reference on CPU under
     ``--ref cpu`` so its device matches the returned tensor.
     """
+    if flag_gems.vendor_name == "kunlunxin":
+        # Without ``--ref cpu`` this reference would stay on the device, where
+        # the backend has no sparse-COO ``to_dense`` kernel; densify the stored
+        # entries on CPU instead (same helper as ``_compare``) and keep the
+        # reference there, mirroring the ``--ref cpu`` device convention.
+        ref_a = utils.to_reference(_dense_reference(sparse_a), True)
+        ref_b = utils.to_reference(_dense_reference(sparse_b), True)
+        return ref_a @ ref_b
     ref_a = utils.to_reference(sparse_a, True)
     ref_b = utils.to_reference(sparse_b, True)
     return ref_a.to_dense() @ ref_b.to_dense()
+
+
+def _dense_reference(sparse_t):
+    """Densify a possibly device-resident sparse tensor.
+
+    The kunlunxin XPU backend has no ``aten::to_dense`` kernel for sparse COO
+    (raises ``CUDA error: invalid device function``), so on that vendor the
+    densification runs on CPU after moving the stored entries; every other
+    vendor keeps the device path. Same approach as ``_csr_to_cpu`` in
+    ``test_sparse_sampled_addmm.py``.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        return torch.sparse_coo_tensor(
+            sparse_t._indices().cpu(),
+            sparse_t._values().cpu(),
+            sparse_t.shape,
+            dtype=sparse_t.dtype,
+        ).to_dense()
+    return sparse_t.to_dense()
 
 
 def _compare(result, ref, dtype):
@@ -104,7 +131,7 @@ def _compare(result, ref, dtype):
     # ATen returns a coalesced COO; the kernel emits ascending row-major
     # unique coordinates, so the flag must match without a later sort.
     assert result.is_coalesced(), "output must be marked coalesced like aten"
-    got = utils.to_reference(result.to_dense())
+    got = utils.to_reference(_dense_reference(result))
     ref_ref = utils.to_reference(ref, True)
     atol = 6e-2 if dtype in _LOW_PREC_DTYPES else 1e-4
     utils.gems_assert_close(got, ref_ref, dtype, atol=atol)
@@ -154,12 +181,35 @@ def test_sparse_sparse_matmul_structure_and_zeros(dtype):
     ).coalesce()
 
     res = flag_gems._sparse_sparse_matmul(a, b)
-    aten = torch.ops.aten._sparse_sparse_matmul(a, b)
+    if flag_gems.vendor_name == "kunlunxin" and dtype in _LOW_PREC_DTYPES:
+        # aten has no Half/BFloat16 kernel for this operator on any backend
+        # (the CPU kernel is float/double only), and the XPU backend has no
+        # aten kernel at all, so the handcrafted operands' contract is checked
+        # directly: the only stored output entry is (0, 2), and its structural
+        # zero must be preserved.
+        exp_idx = torch.tensor([[0], [2]], dtype=torch.int64)
+        exp_val = torch.tensor([0.0], dtype=dtype)
+    elif flag_gems.vendor_name == "kunlunxin":
+        # The XPU backend has no aten::_sparse_sparse_matmul kernel (the CUDA
+        # path needs cuSPARSE), so run the reference kernel on CPU, where the
+        # same COO contract (structural zeros included) is implemented.
+        aten = torch.ops.aten._sparse_sparse_matmul(
+            torch.sparse_coo_tensor(
+                a._indices().cpu(), a._values().cpu(), a.shape, dtype=dtype
+            ),
+            torch.sparse_coo_tensor(
+                b._indices().cpu(), b._values().cpu(), b.shape, dtype=dtype
+            ),
+        )
+        exp_idx = aten._indices()
+        exp_val = aten._values()
+    else:
+        aten = torch.ops.aten._sparse_sparse_matmul(a, b)
+        exp_idx = aten._indices().cpu()
+        exp_val = aten._values().cpu()
     assert res._nnz() == 1
-    # The aten reference lives on the original device while the FlagGems
-    # result follows the --ref cpu device convention, so move both to CPU.
-    assert torch.equal(res._indices().cpu(), aten._indices().cpu())
-    assert torch.equal(res._values().cpu(), aten._values().cpu())
+    assert torch.equal(res._indices().cpu(), exp_idx)
+    assert torch.equal(res._values().cpu(), exp_val)
 
     # Uncoalesced inputs are accepted and coalesced internally (aten calls
     # coalesce() on both operands).
@@ -184,7 +234,7 @@ def test_sparse_sparse_matmul_out(dtype):
     res = flag_gems._sparse_sparse_matmul(a, b)
     out = torch.empty(res.shape, layout=torch.sparse_coo, dtype=dtype, device=device)
     flag_gems._sparse_sparse_matmul_out(a, b, out=out)
-    got64 = utils.to_reference(out.to_dense(), True).to(torch.float64)
+    got64 = utils.to_reference(_dense_reference(out), True).to(torch.float64)
     torch.testing.assert_close(
         got64,
         ref.to(torch.float64),
@@ -207,7 +257,11 @@ def test_sparse_sparse_matmul_rejects_shape_mismatch():
 def test_sparse_sparse_matmul_rejects_dtype_mismatch():
     device = flag_gems.device
     a = torch.randn(4, 4, device=device).to_sparse().to(torch.float32)
-    b = torch.randn(4, 4, device=device).to_sparse().to(torch.float64)
+    # fp64 is a no-op dtype conversion on backends without fp64 support (the
+    # value stays fp32), so a supported-but-different dtype is used there to
+    # keep the mismatch real instead of silently matching.
+    mismatch_dtype = torch.float64 if utils.fp64_is_supported else torch.float16
+    b = torch.randn(4, 4, device=device).to_sparse().to(mismatch_dtype)
     with pytest.raises(RuntimeError):
         flag_gems._sparse_sparse_matmul(a, b)
 

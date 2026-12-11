@@ -112,40 +112,92 @@ def _pad_enum_kernel(
                 r1 = r0 + RU - 1
                 tile_clean = r1 < n_rows
                 if MODE == 3:
-                    for d in tl.static_range(NDIM - 1):
-                        blk0 = r0 // row_stride[d]
-                        blk1 = r1 // row_stride[d]
-                        c0_d = blk0 % out_shape[d]
-                        tile_clean = tile_clean & (blk0 == blk1)
-                        tile_clean = tile_clean & (c0_d >= pad_left[d])
-                        tile_clean = tile_clean & (c0_d < pad_left[d] + in_shape[d])
+                    if NDIM >= 2:
+                        last = r0 % out_shape[NDIM - 2]
+                        tile_clean = tile_clean & (last >= pad_left[NDIM - 2])
+                        tile_clean = tile_clean & (
+                            last + (RU - 1) < pad_left[NDIM - 2] + in_shape[NDIM - 2]
+                        )
+                        tile_clean = tile_clean & (
+                            last + (RU - 1) < out_shape[NDIM - 2]
+                        )
+                        for d in tl.static_range(NDIM - 2):
+                            blk0 = r0 // row_stride[d]
+                            blk1 = r1 // row_stride[d]
+                            c0_d = blk0 % out_shape[d]
+                            tile_clean = tile_clean & (blk0 == blk1)
+                            tile_clean = tile_clean & (c0_d >= pad_left[d])
+                            tile_clean = tile_clean & (c0_d < pad_left[d] + in_shape[d])
                 if tile_clean:
-                    for r in tl.static_range(RU):
-                        row = r0 + r
-                        in_base = row.to(tl.int64) * 0
+                    if MODE == 3 and NDIM >= 2:
+                        in_base0 = r0.to(tl.int64) * 0
                         for d in tl.static_range(NDIM - 1):
-                            c = (row // row_stride[d]) % out_shape[d]
+                            c = (r0 // row_stride[d]) % out_shape[d]
                             j = c - pad_left[d]
-                            coord = _mode_row_coord(j, in_shape[d], MODE)
-                            in_base = in_base + coord.to(tl.int64) * in_stride[d]
-                        offs = tl.arange(0, BC)
-                        src = x_ptr + in_base + c0
-                        dst = out_ptr + row.to(tl.int64) * W_OUT + PAD_L + c0
-                        tl.store(dst + offs, tl.load(src + offs))
-                        if MODE == 3:
-                            row_base = out_ptr + row.to(tl.int64) * W_OUT
-                            if PAD_L > 0:
-                                eoffs = tl.arange(0, BCE_L)
-                                val = tl.full(
-                                    [1], value, dtype=out_ptr.dtype.element_ty
-                                )
-                                tl.store(row_base + eoffs, val, mask=eoffs < PAD_L)
-                            if W_OUT > W_IN + PAD_L:
-                                roffs = W_IN + PAD_L + tl.arange(0, BCE_R)
-                                val = tl.full(
-                                    [1], value, dtype=out_ptr.dtype.element_ty
-                                )
-                                tl.store(row_base + roffs, val, mask=roffs < W_OUT)
+                            in_base0 = in_base0 + j.to(tl.int64) * in_stride[d]
+                        rr = tl.arange(0, RU)
+                        out_row0 = r0.to(tl.int64) * W_OUT + PAD_L + c0
+                        xb = tl.make_block_ptr(
+                            base=x_ptr + (in_base0 + c0),
+                            shape=(RU, BC),
+                            strides=(in_stride[NDIM - 2], 1),
+                            offsets=(0, 0),
+                            block_shape=(RU, BC),
+                            order=(1, 0),
+                        )
+                        ob = tl.make_block_ptr(
+                            base=out_ptr + out_row0,
+                            shape=(RU, BC),
+                            strides=(W_OUT, 1),
+                            offsets=(0, 0),
+                            block_shape=(RU, BC),
+                            order=(1, 0),
+                        )
+                        tl.store(ob, tl.load(xb))
+                        obase = (r0 + rr).to(tl.int64) * W_OUT
+                        if PAD_L > 0:
+                            eoffs = tl.arange(0, BCE_L)
+                            ebase = obase[:, None] + eoffs[None, :]
+                            tl.store(
+                                out_ptr + ebase,
+                                tl.full([1], value, dtype=out_ptr.dtype.element_ty),
+                                mask=eoffs[None, :] < PAD_L,
+                            )
+                        if W_OUT > W_IN + PAD_L:
+                            roffs = W_IN + PAD_L + tl.arange(0, BCE_R)
+                            rbase = obase[:, None] + roffs[None, :]
+                            tl.store(
+                                out_ptr + rbase,
+                                tl.full([1], value, dtype=out_ptr.dtype.element_ty),
+                                mask=roffs[None, :] < W_OUT,
+                            )
+                    else:
+                        for r in tl.static_range(RU):
+                            row = r0 + r
+                            in_base = row.to(tl.int64) * 0
+                            for d in tl.static_range(NDIM - 1):
+                                c = (row // row_stride[d]) % out_shape[d]
+                                j = c - pad_left[d]
+                                coord = _mode_row_coord(j, in_shape[d], MODE)
+                                in_base = in_base + coord.to(tl.int64) * in_stride[d]
+                            offs = tl.arange(0, BC)
+                            src = x_ptr + in_base + c0
+                            dst = out_ptr + row.to(tl.int64) * W_OUT + PAD_L + c0
+                            tl.store(dst + offs, tl.load(src + offs))
+                            if MODE == 3:
+                                row_base = out_ptr + row.to(tl.int64) * W_OUT
+                                if PAD_L > 0:
+                                    eoffs = tl.arange(0, BCE_L)
+                                    val = tl.full(
+                                        [1], value, dtype=out_ptr.dtype.element_ty
+                                    )
+                                    tl.store(row_base + eoffs, val, mask=eoffs < PAD_L)
+                                if W_OUT > W_IN + PAD_L:
+                                    roffs = W_IN + PAD_L + tl.arange(0, BCE_R)
+                                    val = tl.full(
+                                        [1], value, dtype=out_ptr.dtype.element_ty
+                                    )
+                                    tl.store(row_base + roffs, val, mask=roffs < W_OUT)
                 else:
                     for r in tl.static_range(RU):
                         row = r0 + r
@@ -755,7 +807,7 @@ def _pad_enum(self, pad, mode, value=None):
             r_safe = acc
         wide = numel_out * es > _SAFE_BYTES or inp.numel() * es > _SAFE_BYTES
         if wide and n_rows == 1:
-            block = min(triton.next_power_of_2(w_in), _BC_MAX)
+            block = min(triton.next_power_of_2(w_in), max(8, 131072 // es), 65536)
             while block > w_in:
                 block //= 2
             work = triton.cdiv(w_in, block)
@@ -778,7 +830,12 @@ def _pad_enum(self, pad, mode, value=None):
         bc = min(triton.next_power_of_2(w_in), _BC_MAX)
         while bc > w_in:
             bc //= 2
-        ru = max(8, min(32, 32768 // bc))
+        if n_rows <= 256:
+            ru = max(8, min(32, 32768 // bc))
+            nw = _NUM_WARPS
+        else:
+            ru = max(8, min(64, 131072 // max(1, bc * es)))
+            nw = 2
         p1_row_tiles = triton.cdiv(n_rows, ru)
         e2_row_tiles = triton.cdiv(n_rows, _RU2)
         work = p1_row_tiles * triton.cdiv(w_in, bc)
@@ -813,8 +870,8 @@ def _pad_enum(self, pad, mode, value=None):
             BCE_R=triton.next_power_of_2(max(w_out - w_in - pad_left[-1], 1)),
             RU2=_RU2,
             RU3=_RU3,
-            BC3=min(triton.next_power_of_2(w_out), 8192),
+            BC3=min(triton.next_power_of_2(w_out), 32768),
             GRID=grid[0],
-            num_warps=_NUM_WARPS,
+            num_warps=nw,
         )
     return out
