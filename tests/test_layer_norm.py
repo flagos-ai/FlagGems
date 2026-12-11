@@ -983,9 +983,9 @@ def test_operator_contract_layer_norm_fp64_backward():
         g_ref,
     )
     x, w, b, g = [t.detach().to(flag_gems.device) for t in (x_ref, w_ref, b_ref, g_ref)]
-    assert all(t.dtype == torch.float64 for t in (x, w, b, g)), (
-        "device transfer changed an FP64 fixture"
-    )
+    assert all(
+        t.dtype == torch.float64 for t in (x, w, b, g)
+    ), "device transfer changed an FP64 fixture"
     _, mean, rstd = flag_gems.native_layer_norm(x, (17,), w, b, 1e-5)
     actual = flag_gems.layer_norm_backward(
         g, x, (17,), mean, rstd, w, b, (True, True, True)

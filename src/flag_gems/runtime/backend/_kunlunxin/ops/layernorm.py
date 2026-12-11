@@ -897,11 +897,7 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_KUNLUNXIN LAYER_NORM")
 
     N = math.prod(normalized_shape)
-    M = (
-        input.numel() // N
-        if N
-        else math.prod(input.shape[: -len(normalized_shape)])
-    )
+    M = input.numel() // N if N else math.prod(input.shape[: -len(normalized_shape)])
 
     input = input.contiguous()
     weight = None if weight is None else weight.contiguous()
