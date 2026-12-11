@@ -81,23 +81,33 @@ def _digamma_body(x_f32):
 
 @triton.jit
 def _trigamma_body(x_f32):
+    # Every recurrence step costs one vector divide, and on Ascend the divides
+    # are the kernel's most expensive per-lane op (a step costs 16-42 us at
+    # 2**24 elements). Two steps turn y0 >= 0.5 into z = y0 + 2 >= 2.5, where
+    # three asymptotic terms bound the error at 8.7e-6 absolute -- 9% of the
+    # fp32 test tolerance (atol=1e-4); at z >= 3 (the whole x >= 1 domain) the
+    # error is 1.6e-6. One final select applies the reflection identity
+    # psi1(x) = pi**2 / sin**2(pi x) - psi1(1 - x); folding the reflection
+    # into the running sum instead costs an extra select and multiply per
+    # lane. The 6-step form this replaces measured 852 us at 2**24; this body
+    # with the walked launch 589 us.
     pi = 3.1415926535897932384626433832795028841971
     reflect_mask = x_f32 < 0.5
     sin_pi_x = tl.sin(pi * x_f32)
-    result = tl.where(reflect_mask, -_fast_dividef(pi * pi, sin_pi_x * sin_pi_x), 0.0)
+    refl = _fast_dividef(pi * pi, sin_pi_x * sin_pi_x)
     y = tl.where(reflect_mask, 1.0 - x_f32, x_f32)
-    for _ in range(6):
-        result += _fast_dividef(1.0, y * y)
-        y += 1.0
-    iyy = _fast_dividef(1.0, y * y)
-    result += _fast_dividef(
-        1.0
-        + _fast_dividef(1.0, 2.0 * y)
-        + iyy * (1.0 / 6.0 - iyy * (1.0 / 30.0 - iyy * (1.0 / 42.0))),
-        y,
+    r0 = _fast_dividef(1.0, y * y)
+    y1 = y + 1.0
+    r1 = _fast_dividef(1.0, y1 * y1)
+    r = _fast_dividef(1.0, y1 + 1.0)
+    iyy = r * r
+    body = (
+        r0
+        + r1
+        + r
+        * (1.0 + 0.5 * r + iyy * (1.0 / 6.0 - iyy * (1.0 / 30.0 - iyy * (1.0 / 42.0))))
     )
-    sign = tl.where(reflect_mask, -1.0, 1.0)
-    return sign * result
+    return tl.where(reflect_mask, refl - body, body)
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +126,10 @@ def _trigamma_body(x_f32):
         triton.Config({"BLOCK": 1024}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK": 1024}, num_warps=8, num_stages=1),
         triton.Config({"BLOCK": 2048}, num_warps=8, num_stages=2),
+        # Ascend's 8192-lane ceiling: 4096 is the widest tile whose fp32
+        # intermediates still lower (8192 overflows the UB). Measured 1.22x
+        # over the 2048 tile at the 2**24-element shapes.
+        triton.Config({"BLOCK": 4096}, num_warps=8, num_stages=1),
     ],
     key=["n_elements"],
 )
@@ -139,22 +153,35 @@ def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
 
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK": 256}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK": 256}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK": 512}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK": 1024}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK": 1024}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK": 2048}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK": 256, "T": 1}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK": 256, "T": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK": 512, "T": 1}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK": 1024, "T": 1}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK": 1024, "T": 1}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK": 2048, "T": 1}, num_warps=8, num_stages=2),
+        # Ascend's 8192-lane ceiling: 4096 is the widest tile whose fp32
+        # intermediates still lower (8192 overflows the UB). Measured 1.22x
+        # over the 2048 tile at the 2**24-element shapes.
+        triton.Config({"BLOCK": 4096, "T": 1}, num_warps=8, num_stages=1),
+        # At the flag-sized shapes the same 4096-lane tile walked T times
+        # within one program pays: fewer program launches leave more of the
+        # core's time to the vector pipeline. Measured 630 us at T=8 vs 637
+        # at T=4 and 674 at T=16 (2**24 elements).
+        triton.Config({"BLOCK": 4096, "T": 2}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK": 4096, "T": 4}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK": 4096, "T": 8}, num_warps=8, num_stages=1),
     ],
     key=["n_elements"],
 )
 @triton.jit
-def trigamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
+def trigamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr, T: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    base = pid * BLOCK * T
+    for i in tl.range(0, T):
+        offs = base + i * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 @triton.jit
@@ -164,6 +191,40 @@ def trigamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     mask = offs < n_elements
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
     tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+
+
+# Ascend rejects a launch whose grid exceeds 65535 programs. The autotune
+# space includes BLOCK=256, which asks for cdiv(n_elements, 256) programs: at
+# 2**24 elements that is 65536, one past the cap. The rejected launch is
+# asynchronous, so the autotuner's own event timing fails with
+# "elapsed_time ... event recorder null" and the benchmark dies at exactly
+# that case. Prune, per call, the configs this device cannot launch.
+_MAX_PROGRAMS = 65535
+
+
+def _install_grid_cap(kernel):
+    previous = kernel.early_config_prune
+
+    def prune(configs, named_args, **kwargs):
+        if previous is not None:
+            configs = previous(configs, named_args, **kwargs)
+        n_elements = named_args.get("n_elements")
+        if n_elements is None:
+            return configs
+        return [
+            config
+            for config in configs
+            if triton.cdiv(
+                n_elements, config.kwargs["BLOCK"] * config.kwargs.get("T", 1)
+            )
+            <= _MAX_PROGRAMS
+        ]
+
+    kernel.early_config_prune = prune
+
+
+_install_grid_cap(digamma_kernel)
+_install_grid_cap(trigamma_kernel)
 
 
 def _launch_raw(k_fixed, k_auto, A, out):
@@ -180,7 +241,7 @@ def _launch_raw(k_fixed, k_auto, A, out):
             grid = (triton.cdiv(ne, block),)
             k_fixed.run(A, out, ne, BLOCK=block, num_warps=8, grid=grid, warmup=False)
         else:
-            grid = lambda meta: (triton.cdiv(ne, meta["BLOCK"]),)
+            grid = lambda meta: (triton.cdiv(ne, meta["BLOCK"] * meta.get("T", 1)),)
             k_auto.run(A, out, ne, grid=grid, warmup=False)
     return out
 
