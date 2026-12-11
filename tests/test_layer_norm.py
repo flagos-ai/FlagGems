@@ -935,12 +935,13 @@ def test_layer_norm_empty_rows():
 
 @pytest.mark.native_layer_norm
 @pytest.mark.parametrize("width", [2, 130, 4097])
+@utils._SKIP_FP64
 def test_operator_contract_layer_norm_fp64(width):
     x = ((torch.arange(width, dtype=torch.float64) % 2) + 1e10).reshape(1, width)
     expected = torch.native_layer_norm(x, (width,), None, None, 1e-5)
-    actual = flag_gems.native_layer_norm(
-        x.to(flag_gems.device), (width,), None, None, 1e-5
-    )
+    device_x = x.to(flag_gems.device)
+    assert device_x.dtype == torch.float64, "device transfer changed the FP64 fixture"
+    actual = flag_gems.native_layer_norm(device_x, (width,), None, None, 1e-5)
     for got, ref in zip(actual, expected):
         assert got.dtype == torch.float64
         utils.gems_assert_close(
@@ -970,6 +971,7 @@ def test_operator_contract_layer_norm_empty_statistics(shape, norm):
 
 
 @pytest.mark.layer_norm_backward
+@utils._SKIP_FP64
 def test_operator_contract_layer_norm_fp64_backward():
     x_ref = (torch.randn(2, 17, dtype=torch.float64) + 1e4).requires_grad_()
     w_ref = torch.randn(17, dtype=torch.float64, requires_grad=True)
@@ -981,6 +983,9 @@ def test_operator_contract_layer_norm_fp64_backward():
         g_ref,
     )
     x, w, b, g = [t.detach().to(flag_gems.device) for t in (x_ref, w_ref, b_ref, g_ref)]
+    assert all(t.dtype == torch.float64 for t in (x, w, b, g)), (
+        "device transfer changed an FP64 fixture"
+    )
     _, mean, rstd = flag_gems.native_layer_norm(x, (17,), w, b, 1e-5)
     actual = flag_gems.layer_norm_backward(
         g, x, (17,), mean, rstd, w, b, (True, True, True)
@@ -992,3 +997,29 @@ def test_operator_contract_layer_norm_fp64_backward():
             ref.dtype,
             torch_tolerances=(1e-8, 1e-8),
         )
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.layer_norm_backward
+def test_operator_contract_layer_norm_fp32_forward_backward():
+    generator = torch.Generator().manual_seed(11442)
+    x = torch.randn(2, 17, generator=generator, dtype=torch.float32)
+    grad = torch.randn(2, 17, generator=generator, dtype=x.dtype)
+    w = torch.randn(17, generator=generator, dtype=x.dtype)
+    b = torch.randn(17, generator=generator, dtype=x.dtype)
+    norm = (x.size(-1),)
+    expected = torch.native_layer_norm(x, norm, w, b, 1e-5)
+    xd, wd, bd, gd = [t.to(flag_gems.device) for t in (x, w, b, grad)]
+    assert all(t.dtype == torch.float32 for t in (xd, wd, bd, gd))
+    actual = flag_gems.native_layer_norm(xd, norm, wd, bd, 1e-5)
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_close(got, ref, x.dtype)
+    mask = (True, True, True)
+    expected = torch.ops.aten.native_layer_norm_backward(
+        grad, x, norm, expected[1], expected[2], w, b, mask
+    )
+    actual = flag_gems.layer_norm_backward(
+        gd, xd, norm, actual[1], actual[2], wd, bd, mask
+    )
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_close(got, ref, x.dtype)
