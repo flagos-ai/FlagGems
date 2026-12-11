@@ -154,7 +154,7 @@ def fused_repeat_and_index_select(inp, repeats, dim):
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
-    logger.debug("GEMS SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
+    logger.debug("GEMS_METAX SHARED_REPEAT_INTERLEAVE_SELF_TENSOR")
     from flag_gems.ops.repeat_interleave import (
         repeat_interleave_self_tensor as common_repeat,
     )
