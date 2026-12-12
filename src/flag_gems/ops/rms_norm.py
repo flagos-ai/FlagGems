@@ -299,20 +299,25 @@ def rms_norm_grad_dw_kernel(
     )
 
 
-def rms_norm_out(result, x, normalized_shape, weight, eps=1e-5):
+def rms_norm_out(result, x, normalized_shape, weight=None, eps=1e-5):
     y, _ = rms_norm_forward(x, normalized_shape, weight, eps=eps)
     result.copy_(y)
     return result
 
 
-def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
+def rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     logger.debug("GEMS RMS_NORM_FORWARD")
+    if eps is None:
+        eps = torch.finfo(x.dtype).eps
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
     x = x.contiguous()
-    weight = weight.contiguous()
+    if weight is None:
+        weight = torch.ones(normalized_shape, device=x.device, dtype=x.dtype)
+    else:
+        weight = weight.contiguous()
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
 
@@ -326,28 +331,38 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     return y, inv_rms
 
 
-def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
+def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight=None, eps=1e-5):
     logger.debug("GEMS RMS_NORM_BACKWARD")
+    if eps is None:
+        eps = torch.finfo(x.dtype).eps
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
     x = x.contiguous()
     dy = dy.contiguous()
-    weight = weight.contiguous()
+    has_weight = weight is not None
+    weight_buf = (
+        weight.contiguous()
+        if has_weight
+        else torch.ones(normalized_shape, device=x.device, dtype=x.dtype)
+    )
     dx = torch.empty_like(x)
 
     with torch_device_fn.device(x.device):
         if N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
             rms_norm_grad_dx_kernel[M,](
-                x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+                x, dy, inv_rms, dx, weight_buf, N, 1, N, 1, N, eps, BLOCK_SIZE
             )
         else:
             BLOCK_SIZE = 1024
             rms_norm_grad_dx_loop_kernel[M,](
-                x, dy, inv_rms, dx, weight, N, 1, N, 1, N, eps, BLOCK_SIZE
+                x, dy, inv_rms, dx, weight_buf, N, 1, N, 1, N, eps, BLOCK_SIZE
             )
+
+    if not has_weight:
+        return dx, None
 
     ROW_BLOCK_SIZE = 16
     COL_BLOCK_SIZE = 256
@@ -384,7 +399,7 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
 
 class RmsNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, normalized_shape, weight, eps=1e-5):
+    def forward(ctx, x, normalized_shape, weight=None, eps=1e-5):
         y, inv_rms = rms_norm_forward(x, normalized_shape, weight, eps)
         ctx.save_for_backward(x, inv_rms, weight)
         ctx.normalized_shape = normalized_shape
@@ -401,5 +416,5 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=1e-5):
     return RmsNorm.apply(x, normalized_shape, weight, eps)
