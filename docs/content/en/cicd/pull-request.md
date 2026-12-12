@@ -24,14 +24,23 @@ weight: 10
 All workflows below live under `.github/workflows/`. Unless noted otherwise,
 they target pull requests against the `master` branch.
 
-## 1. `triage.yaml` — PR labeling
+## 1. `triage-collect.yaml` + `triage.yaml` — PR labeling
 
-**Trigger:** `pull_request_target` on `opened`, `synchronize`, `reopened`,
-`ready_for_review`.
+**Trigger:** `triage-collect.yaml` runs on `pull_request` (`opened`,
+`synchronize`, `reopened`, `ready_for_review`) with read-only permissions;
+`triage.yaml` runs on `workflow_run` when `triage-collect` completes.
 
-`pull_request_target` runs in the context of the base repository, so it has
-write access to labels even for PRs from forks. It:
+This two-workflow pattern replaces `pull_request_target` for security: the
+untrusted PR context (which can execute attacker-controlled code from forks)
+runs with read-only permissions and only collects PR metadata, then hands off
+to a trusted `workflow_run` context that has write permissions to apply labels.
 
+**`triage-collect.yaml`** (`pull_request` context):
+- Saves PR number and title as artifacts.
+- Runs on untrusted PR code with `contents: read` only.
+
+**`triage.yaml`** (`workflow_run` context, triggered after `triage-collect`):
+- Downloads PR metadata from the artifact.
 - Applies path-based labels using `actions/labeler` and `.github/labeler.yml`
   (e.g. `vendor/NVIDIA`, `tests`, `ops/cpp`, `documentation`, `examples`,
   `ops/alpha` — the label set that other workflows key off of).
@@ -39,8 +48,10 @@ write access to labels even for PRs from forks. It:
 - Adds a `competition` or `KernelGen` label when the PR title matches those
   programs.
 
-`unittest.yaml` waits for `triage.yaml` to finish before reading labels, so
-labels are always in place before label-gated jobs decide whether to run.
+`unittest.yaml` waits for `triage-collect.yaml` to finish before reading
+labels. Because `triage.yaml` is triggered by `triage-collect`'s completion and
+runs immediately after, labels are always in place before label-gated jobs
+decide whether to run.
 
 ## 2. `rule-check.yaml` — static rule checks
 
@@ -107,25 +118,26 @@ secrets).
 `workflow_dispatch`.
 
 This is the main test entrypoint. A `preprocess` job first waits for
-`triage.yaml`, then computes the PR's changed files, PR number, current
-labels, and a per-backend test matrix (from `.github/backends.json`,
-filtered to backends whose `vendor/*` label is present on the PR). All
-other jobs are **label-gated** — a job only runs if the PR carries the
-matching label:
+`triage-collect.yaml` to finish (which triggers `triage.yaml` to apply labels),
+then computes the PR's changed files, PR number, current labels, and a
+per-backend test matrix (from `.github/backends.json`, filtered to backends
+whose `vendor/*` label is present on the PR). All other jobs are
+**label-gated** — a job only runs if the PR carries the matching label:
 
 | Job | Runs when label is present | What it does |
 |---|---|---|
 | `build-doc` | `documentation` (and PR merged) | Syncs docs via `sync-docs.yaml` |
 | `cpp-op` | `ops/cpp` | Builds and runs the C++ extension test suite (`cpp-op-test.yaml`) |
-| `python-op` | `tests` | Runs `tools/test-op.sh` on changed operators on an NVIDIA A100-40G runner with official upstream triton (not flagtree) |
-| `examples` | `examples` | Runs `tools/test-examples.sh` (end-to-end model tests) |
+| `triton-test` | `tests` | Runs `tools/test-op.sh` on changed operators on an NVIDIA A100-40G runner with official upstream Triton (not FlagTree), via the shared `triton-test.yaml` |
+| `examples` | `examples` | Runs `tools/test-examples.sh` (end-to-end model tests) on the `nvidia-a100-0` runner, inside the same container image as `triton-test`, after `pip install -e ".[test]"` |
 | `backend-tests` | any `vendor/*` label | Runs `backend-test.yaml` once per matched backend/runner |
 | `alpha-ops` | `ops/alpha` | Runs the experimental-ops test script on NVIDIA |
 
-#### `python-op` Execution Environment and Compiler Policy
+#### `triton-test` Execution Environment and Compiler Policy
 
-The `python-op` job is the gatekeeper for generic operator correctness and baseline compatibility:
-- **Hardware Runner**: Deployed on a dedicated self-hosted runner (`runs-on: jiuding`) equipped with **NVIDIA A100-40G** GPUs.
+The `triton-test` job is the gatekeeper for generic operator correctness and baseline compatibility:
+- **Hardware Runner**: Runs on the `nvidia-a100-0` self-hosted runner, a Kubernetes pod with one **NVIDIA A100-40G** GPU. The job runs inside the `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3` container, in the same way as the containerized vendor jobs below. The runner label, image, and `docker run` options come from the `nvidia-a100` entry in `.github/backends.json`. That entry has `"enabled": false`, so it is not a `backend-tests` target and only stores the container configuration.
+- **Shared job**: The job is defined once in the reusable workflow `triton-test.yaml`, which `unittest.yaml` (PR CI, with `--kernel-check`) and `daily.yaml` (full range, sharded) both call. A `resolve` job reads the `nvidia-a100` entry, then the test job checks out the code, runs `tools/gpu_check_nvidia.sh`, runs `pip install -e ".[test]"` and calls `tools/test-op.sh`. The image's PyTorch and Triton are used as they are, because the base and `[test]` extras do not pin them.
 - **Compiler Stack**: The environment installs and uses the **official upstream Triton compiler rather than the FlagTree compiler**. This guarantees that all generic baseline implementations in `src/flag_gems/ops`, `src/flag_gems/deprecated`, and `src/flag_gems/experimental_ops` adhere strictly to standard community Triton semantics and maintain guaranteed compatibility with NVIDIA Ampere architecture.
 
 `backend-test.yaml` (a reusable `workflow_call` workflow) checks out the PR
@@ -147,7 +159,7 @@ keeps the container configuration in a single source of truth
 below.
 
 Because these jobs are skipped when the corresponding label is absent, a
-`unittest-required` gate job aggregates `preprocess`, `cpp-op`, `python-op`,
+`unittest-required` gate job aggregates `preprocess`, `cpp-op`, `triton-test`,
 `examples`, `backend-tests`, and `alpha-ops` with `if: always()`, so branch
 protection can require a single, always-present check instead of the
 individual label-gated jobs.
