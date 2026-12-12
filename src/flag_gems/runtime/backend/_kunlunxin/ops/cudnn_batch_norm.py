@@ -2,8 +2,10 @@ import logging
 
 import torch
 
-from flag_gems.ops.cudnn_batch_norm import _validate
+from flag_gems.ops.cudnn_batch_norm import _cudnn_batch_norm_impl, _validate
 
+from .copy import copy_
+from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .isfinite import isfinite
 from .native_batch_norm import native_batch_norm
 from .where import where_self
@@ -133,6 +135,16 @@ def _cudnn_batch_norm_forward(
     return out, save_mean, save_invstd, reserve
 
 
+def _forward_into(input, weight, bias, mean, var, training, factor, eps, out, saved_mean, saved_inv):
+    y, m, inv, _ = _cudnn_batch_norm_forward(
+        input, weight, bias, mean, var, training, factor, eps
+    )
+    copy_(out, y)
+    if training:
+        copy_(saved_mean, m)
+        copy_(saved_inv, inv)
+
+
 def cudnn_batch_norm(
     input,
     weight,
@@ -171,6 +183,11 @@ def cudnn_batch_norm(
     exponential_average_factor = float(exponential_average_factor)
     _validate(input, weight, bias, running_mean, running_var, training, epsilon)
 
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (input, weight, bias)):
+        return _cudnn_batch_norm_impl(
+            input, weight, bias, running_mean, running_var, training,
+            exponential_average_factor, epsilon, _forward_into, cudnn_batch_norm_backward,
+        )
     return _cudnn_batch_norm_forward(
         input,
         weight,
