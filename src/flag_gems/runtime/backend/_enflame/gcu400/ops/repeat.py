@@ -14,12 +14,18 @@
 
 import importlib
 import logging
+import math
 import os
 import sys
 from typing import Callable, List, Mapping
 
 import torch
+import triton
+import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
+from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -905,8 +911,98 @@ class RepeatFunction:
 _repeat_func = RepeatFunction()
 
 
+@libentry()
+@triton.jit
+def repeat_backward_kernel(
+    grad,
+    grad_input,
+    n_input,
+    INPUT_SHAPE: tl.constexpr,
+    REPEATS: tl.constexpr,
+    GRAD_STRIDES: tl.constexpr,
+    N_REPEATS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    if tl.constexpr(grad.dtype.element_ty == tl.float64):
+        accumulation_dtype = tl.float64
+    else:
+        accumulation_dtype = tl.float32
+    n_blocks = (n_input + BLOCK_SIZE - 1) // BLOCK_SIZE
+    num_progs = tl.num_programs(axis=0)
+    pid = tle.program_id(0)
+    for block_id in range(pid, n_blocks, num_progs):
+        input_index = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        input_mask = input_index < n_input
+        parts = tl.zeros([BLOCK_SIZE], accumulation_dtype)
+
+        for replica in range(0, N_REPEATS.value):
+            replica_remainder = replica
+            input_remainder = input_index
+            grad_offset = tl.zeros([BLOCK_SIZE], tl.int64)
+            for axis in tl.static_range(len(INPUT_SHAPE.value) - 1, -1, -1):
+                input_coordinate = input_remainder % INPUT_SHAPE.value[axis]
+                input_remainder //= INPUT_SHAPE.value[axis]
+                replica_coordinate = replica_remainder % REPEATS.value[axis]
+                replica_remainder //= REPEATS.value[axis]
+                output_coordinate = (
+                    replica_coordinate * INPUT_SHAPE.value[axis] + input_coordinate
+                )
+                grad_offset += output_coordinate * GRAD_STRIDES.value[axis]
+            parts += tl.load(grad + grad_offset, mask=input_mask, other=0.0).to(
+                accumulation_dtype
+            )
+
+        tl.store(grad_input + input_index, parts, mask=input_mask)
+
+
+_MAX_GRID_X = 65535
+
+
+def repeat_backward(grad, repeats, input_shape):
+    """Sum all repeated copies into the input gradient in one Triton launch."""
+    logger.debug("GEMS_ENFLAME REPEAT_BACKWARD")
+    repeats = tuple(repeats)
+    input_shape = tuple(input_shape)
+    assert len(repeats) >= len(input_shape)
+    padded_shape = (1,) * (len(repeats) - len(input_shape)) + input_shape
+    grad_input = torch.empty(input_shape, dtype=grad.dtype, device=grad.device)
+    n_input = math.prod(input_shape)
+    if n_input == 0:
+        return grad_input
+    n_repeats = math.prod(repeats)
+    block = 256
+    grid = (min(triton.cdiv(n_input, block), _MAX_GRID_X),)
+    with torch_device_fn.device(grad.device):
+        repeat_backward_kernel[grid](
+            grad,
+            grad_input,
+            n_input,
+            INPUT_SHAPE=padded_shape,
+            REPEATS=repeats,
+            GRAD_STRIDES=tuple(grad.stride()),
+            N_REPEATS=n_repeats,
+            BLOCK_SIZE=block,
+            num_warps=4,
+        )
+    return grad_input
+
+
+class RepeatAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, sizes):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.sizes = tuple(sizes)
+        return _repeat_func(inp, sizes)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return repeat_backward(grad_output, ctx.sizes, ctx.input_shape), None
+
+
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME REPEAT")
 
-    out = _repeat_func(inp, sizes)
-    return out
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return RepeatAutogradFunction.apply(inp, sizes)
+
+    return _repeat_func(inp, sizes)

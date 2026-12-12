@@ -59,6 +59,14 @@ _MAX_GROUP = 4
 # avoiding 2D gather and constexpr division; measured 4096x4096x3 from 15.09ms down to 0.27ms.
 _STRIDE_BLOCK = 8192
 _STRIDE_GRID_CAP = 512
+# Fused interleave path: all inputs' slot stores issued from one program stream.
+_FUSED_BLOCK = 4096
+_FUSED_GRID_CAP = 256
+_WARPS_FUSED = 4
+# Fused block-copy path: one launch copies a tile of every input.
+_COPY_ROWS_FUSED = 256
+_COPY_ROWS_FUSED_WIDE = 512
+_COPY_SLOTS_FUSED = 512
 # Small-shape single-token interleaving: 1D flat interleaving in one launch, saving multiple launches.
 _FLAT_BLOCK = 512
 _FLAT_GRID_CAP = 512
@@ -214,6 +222,105 @@ def _dstack_strided_copy_kernel(
         tl.store(out_ptr + row * P + SID, value, mask=active)
 
 
+@triton.jit
+def _dstack_interleave_fused_kernel(
+    out_ptr,
+    src0,
+    src1,
+    src2,
+    src3,
+    rows,
+    P: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Large-shape single-token interleaving in one launch for all P inputs.
+
+    Each program streams one contiguous run of rows from every input and writes
+    the P slots of those rows; keeping all slot stores in the same program lets
+    the three strided write streams overlap instead of running as separate
+    launches.
+    """
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    nchunks = tl.cdiv(rows, BLOCK * num_programs)
+    for chunk in range(nchunks):
+        row = (pid + chunk * num_programs) * BLOCK + tl.arange(0, BLOCK)
+        active = row < rows
+        tl.store(out_ptr + row * P, tl.load(src0 + row, mask=active), mask=active)
+        if P > 1:
+            tl.store(
+                out_ptr + row * P + 1, tl.load(src1 + row, mask=active), mask=active
+            )
+        if P > 2:
+            tl.store(
+                out_ptr + row * P + 2, tl.load(src2 + row, mask=active), mask=active
+            )
+        if P > 3:
+            tl.store(
+                out_ptr + row * P + 3, tl.load(src3 + row, mask=active), mask=active
+            )
+
+
+@triton.jit
+def _dstack_copy_fused_kernel(
+    out_ptr,
+    src0,
+    src1,
+    src2,
+    src3,
+    outer,
+    out_row,
+    seg0,
+    seg1,
+    seg2,
+    seg3,
+    off0,
+    off1,
+    off2,
+    off3,
+    BLOCK_T: tl.constexpr,
+    BR: tl.constexpr,
+    P: tl.constexpr,
+):
+    """Block-copy path with every input's tile copied in one launch.
+
+    ``seg`` and ``off`` differ per input (unequal depth or inner extent), so each
+    input uses its own row stride and output slot offset; fusing them keeps the
+    load/store streams of all inputs in flight together.
+    """
+    row_index = (tl.program_id(0) * BR + tl.arange(0, BR)).to(tl.int64)
+    slot_index = (tl.program_id(1) * BLOCK_T + tl.arange(0, BLOCK_T)).to(tl.int64)
+    row_keep = row_index[:, None] < outer
+    dst = out_ptr + row_index[:, None] * out_row
+    m0 = row_keep & (slot_index[None, :] < seg0)
+    tl.store(
+        dst + off0 + slot_index[None, :],
+        tl.load(src0 + row_index[:, None] * seg0 + slot_index[None, :], mask=m0),
+        mask=m0,
+    )
+    if P > 1:
+        m1 = row_keep & (slot_index[None, :] < seg1)
+        tl.store(
+            dst + off1 + slot_index[None, :],
+            tl.load(src1 + row_index[:, None] * seg1 + slot_index[None, :], mask=m1),
+            mask=m1,
+        )
+    if P > 2:
+        m2 = row_keep & (slot_index[None, :] < seg2)
+        tl.store(
+            dst + off2 + slot_index[None, :],
+            tl.load(src2 + row_index[:, None] * seg2 + slot_index[None, :], mask=m2),
+            mask=m2,
+        )
+    if P > 3:
+        m3 = row_keep & (slot_index[None, :] < seg3)
+        tl.store(
+            dst + off3 + slot_index[None, :],
+            tl.load(src3 + row_index[:, None] * seg3 + slot_index[None, :], mask=m3),
+            mask=m3,
+        )
+
+
 def _prod(values) -> int:
     out = 1
     for value in values:
@@ -332,23 +439,22 @@ def _dstack_forward(tensors, out=None, **kwargs):
         and all(item.dtype not in _MULTI_SELECT_UNSUPPORTED for item in items)
     ):
         input_count = len(items)
+        sources = [items[i] if i < input_count else items[0] for i in range(_MAX_GROUP)]
         if outer >= _TOKEN_LARGE_OUTER:
-            grid = (min(triton.cdiv(outer, _STRIDE_BLOCK), _STRIDE_GRID_CAP),)
-            for slot_index, source in enumerate(items):
-                _dstack_strided_copy_kernel[grid](
-                    out_view,
-                    source,
-                    outer,
-                    P=input_count,
-                    SID=slot_index,
-                    BLOCK=_STRIDE_BLOCK,
-                    num_warps=_WARPS,
-                )
+            grid = (min(triton.cdiv(outer, _FUSED_BLOCK), _FUSED_GRID_CAP),)
+            _dstack_interleave_fused_kernel[grid](
+                out_view,
+                sources[0],
+                sources[1],
+                sources[2],
+                sources[3],
+                outer,
+                P=input_count,
+                BLOCK=_FUSED_BLOCK,
+                num_warps=_WARPS,
+            )
         else:
             total_out = outer * input_count
-            sources = [
-                items[i] if i < input_count else items[0] for i in range(_MAX_GROUP)
-            ]
             grid = (min(triton.cdiv(total_out, _FLAT_BLOCK), _FLAT_GRID_CAP),)
             _dstack_interleave_flat_kernel[grid](
                 out_view,
@@ -364,6 +470,64 @@ def _dstack_forward(tensors, out=None, **kwargs):
         return result
 
     out_row = total * inner * unit
+    segs = [depth_i * inner * unit for depth_i in depth]
+    offs = []
+    running = 0
+    for depth_i in depth:
+        offs.append(running * inner * unit)
+        running += depth_i
+    copy_views = [_as_copy_tensor(item, _real_dtype(item.dtype)) for item in items]
+
+    fusable = (
+        len(items) <= _MAX_GROUP
+        and len(set(segs)) == 1
+        and all(view.dtype not in _COPY_2D_EXCLUDED for view in copy_views)
+    )
+    if fusable:
+        count_p = len(items)
+        sources = copy_views + [copy_views[0]] * (_MAX_GROUP - count_p)
+        seg_args = segs + [segs[0]] * (_MAX_GROUP - count_p)
+        off_args = offs + [offs[0]] * (_MAX_GROUP - count_p)
+        max_seg = max(segs)
+        elem = copy_views[0].element_size()
+        rows_cap = _COPY_ROWS_FUSED if elem > 2 else _COPY_ROWS_FUSED_WIDE
+        rows_per_block = min(rows_cap, max(32, _next_pow2(outer)))
+        slots_per_block = min(_COPY_SLOTS_FUSED, max(32, _next_pow2(max_seg)))
+        while (
+            rows_per_block * slots_per_block * elem > _DSM_LIMIT_BYTES
+            and rows_per_block > 32
+        ):
+            rows_per_block //= 2
+        grid_x = triton.cdiv(outer, rows_per_block)
+        grid_y = triton.cdiv(max_seg, slots_per_block)
+        if (
+            grid_x <= 65535
+            and grid_y <= 255
+            and rows_per_block * slots_per_block * elem <= _DSM_LIMIT_BYTES
+        ):
+            _dstack_copy_fused_kernel[(grid_x, grid_y)](
+                out_view,
+                sources[0],
+                sources[1],
+                sources[2],
+                sources[3],
+                outer,
+                out_row,
+                seg_args[0],
+                seg_args[1],
+                seg_args[2],
+                seg_args[3],
+                off_args[0],
+                off_args[1],
+                off_args[2],
+                off_args[3],
+                BLOCK_T=slots_per_block,
+                BR=rows_per_block,
+                P=count_p,
+                num_warps=_WARPS_FUSED,
+            )
+            return result
+
     offset = 0
     for item, depth_i in zip(items, depth):
         if item.numel() > 0:

@@ -19,7 +19,6 @@ import importlib
 import inspect
 import logging
 import math
-import multiprocessing
 import os
 import sys
 import threading
@@ -92,6 +91,28 @@ from flag_gems.utils.code_cache import config_cache_dir
 from flag_gems.utils.models import PersistantModel, SQLPersistantModel
 
 logger = logging.getLogger(__name__)
+
+_PROCESS_INIT_LOCK = threading.Lock()
+_ASCEND_FIRST_RUN_LOCK = threading.RLock()
+
+
+def _reset_process_init_lock():
+    global _PROCESS_INIT_LOCK, _ASCEND_FIRST_RUN_LOCK
+    # The parent may have forked while a different thread owned this lock.
+    _PROCESS_INIT_LOCK = threading.Lock()
+    _ASCEND_FIRST_RUN_LOCK = threading.RLock()
+
+
+def _new_entry_lock():
+    # Ascend first-run compiler state is shared across entries in one process.
+    if device.vendor_name == "ascend":
+        return _ASCEND_FIRST_RUN_LOCK
+    return threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_process_init_lock)
+
 
 DEVICE_COUNT = runtime.device.device_count
 
@@ -1588,9 +1609,6 @@ def libtuner(
     return decorator
 
 
-_ASCEND_FIRST_RUN_LOCK = threading.RLock()
-
-
 class LibEntry(triton.KernelInterface):
     def __init__(
         self,
@@ -1620,15 +1638,9 @@ class LibEntry(triton.KernelInterface):
             for p in self.jit_function.params
             if not p.is_constexpr and p.do_not_specialize
         ]
-        if device.vendor_name == "ascend":
-            self.lock = _ASCEND_FIRST_RUN_LOCK
-        elif sys.platform == "darwin":
-            # A process-shared semaphore consumes one file descriptor per
-            # decorated kernel and can exhaust macOS's low default limit. The
-            # cache is process-local, so only threads need serialization here.
-            self.lock = threading.Lock()
-        else:
-            self.lock = multiprocessing.Lock()
+        # Kernel caches are process-local; no OS semaphore is needed here.
+        self.lock = _new_entry_lock()
+        self._lock_pid = os.getpid()
         self.signature = fn.signature
         self._tensor_spec_fn = self._resolve_tensor_spec_fn()
         self._kernel_params = frozenset(p.name for p in self.jit_function.params)
@@ -1762,6 +1774,14 @@ class LibEntry(triton.KernelInterface):
 
     def key(self, spec_args, dns_args, const_args):
         def spec_arg(arg):
+            arg_type = type(arg)
+            if arg_type is int or arg_type is float or arg_type is bool:
+                return (arg_type, arg)
+            descriptor_key = _descriptor_cache_key(arg)
+            if descriptor_key is not arg:
+                return (type(descriptor_key), descriptor_key)
+            if isinstance(arg, (tuple, list)):
+                return (type(arg), tuple(spec_arg(value) for value in arg))
             if hasattr(arg, "data_ptr"):
                 base = (arg.dtype, arg.data_ptr() % self.divisibility == 0)
                 if self._tensor_spec_fn is not None:
@@ -1770,24 +1790,34 @@ class LibEntry(triton.KernelInterface):
             return (type(arg), arg)
 
         def dns_arg(arg):
-            if hasattr(arg, "data_ptr"):
-                return arg.dtype
-            # bool must be checked before int: isinstance(True, int) is True,
-            # but Triton compiles a bool scalar as "u1" while an int scalar
-            # becomes "i32". Keying both as "i32" lets an int-scalar launch
-            # reuse a bool-compiled kernel and corrupt the scalar value.
-            if isinstance(arg, bool):
-                return "u1"
-            if not isinstance(arg, int):
-                return type(arg)
+            arg_type = type(arg)
+            if arg_type is not int:
+                # Plain scalar inputs cannot be containers, descriptors or
+                # tensor wrappers. Keep subclass handling on the generic path.
+                if arg_type is bool:
+                    return "u1"
+                if arg_type is float:
+                    return arg_type
+                descriptor_key = _descriptor_cache_key(arg)
+                if descriptor_key is not arg:
+                    return type(descriptor_key)
+                if isinstance(arg, (tuple, list)):
+                    # Index metadata can share a structure and use different scalar ABIs.
+                    return (arg_type, tuple(dns_arg(value) for value in arg))
+                if hasattr(arg, "data_ptr"):
+                    return arg.dtype
+                if isinstance(arg, bool):
+                    return "u1"
+                if not isinstance(arg, int):
+                    return arg_type
             if -(2**31) <= arg and arg <= 2**31 - 1:
                 return "i32"
             if 2**63 <= arg and arg <= 2**64 - 1:
                 return "u64"
             return "i64"
 
-        spec_key = [spec_arg(_descriptor_cache_key(arg)) for arg in spec_args]
-        dns_key = [dns_arg(_descriptor_cache_key(arg)) for arg in dns_args]
+        spec_key = [spec_arg(arg) for arg in spec_args]
+        dns_key = [dns_arg(arg) for arg in dns_args]
         # const args passed by position
         const_key = [_descriptor_cache_key(arg) for arg in const_args]
         return tuple(spec_key + dns_key + const_key)
@@ -1859,7 +1889,28 @@ class LibEntry(triton.KernelInterface):
         finally:
             knobs_obj.adjust_block_size = previous
 
+    def _ensure_process_lock(self):
+        """Reset inherited state; forked children do not reuse warm entry caches."""
+        pid = os.getpid()
+        if self._lock_pid == pid:
+            return
+        with _PROCESS_INIT_LOCK:
+            if self._lock_pid == pid:
+                return
+            # A fork can inherit a lock held by a vanished parent thread.
+            # Publish the new PID only after one thread resets all local state.
+            self.lock = _new_entry_lock()
+            for cache in self.kernel_cache:
+                cache.clear()
+            self._cpu_cache.clear()
+            plans = getattr(self, "_launch_plans", None)
+            if plans is not None:
+                plans.clear()
+            self._flagtune_state = None
+            self._lock_pid = pid
+
     def run(self, *args, **kwargs):
+        self._ensure_process_lock()
         if self._cache_binding:
             cached = self._run_cached(args, kwargs)
             if cached is not None:

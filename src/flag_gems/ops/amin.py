@@ -34,9 +34,9 @@ logger = logging.getLogger(__name__)
 def _logical_offset(linear, shapes: tl.constexpr, strides: tl.constexpr):
     offset = linear * 0
     for axis in tl.static_range(len(shapes) - 1, -1, -1):
-        coordinate = linear % shapes.value[axis]
-        linear = linear // shapes.value[axis]
-        offset += coordinate * strides.value[axis]
+        coordinate = linear % shapes[axis]
+        linear = linear // shapes[axis]
+        offset += coordinate * strides[axis]
     return offset
 
 

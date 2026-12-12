@@ -103,6 +103,11 @@ _CAN_CAST = {
     (a, b): ra <= rb for a, ra in _DTYPE_RANK.items() for b, rb in _DTYPE_RANK.items()
 }
 
+# Nested lookup avoids per-call tuple construction on the host dispatch path.
+_CAN_CAST_NESTED = {
+    a: {b: ra <= rb for b, rb in _DTYPE_RANK.items()} for a, ra in _DTYPE_RANK.items()
+}
+
 
 def can_cast(from_, to) -> bool:
     """Return whether a cast from ``from_`` to ``to`` is permitted.
@@ -111,9 +116,8 @@ def can_cast(from_, to) -> bool:
     the module docstring for why this is a category test and why no Triton
     kernel exists.
     """
-    logger.debug("GEMS_ENFLAME CAN_CAST")
     try:
-        return _CAN_CAST[(from_, to)]
+        return _CAN_CAST_NESTED[from_][to]
     except KeyError:
         # dtype pair outside the table built at import: derive both categories.
         return _category(from_) <= _category(to)

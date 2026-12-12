@@ -1010,8 +1010,118 @@ def _launch_igammac(out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
     return out
 
 
+@triton.jit
+def _igammac_backward_kernel(
+    grad_ptr,
+    a_ptr,
+    x_ptr,
+    out_ptr,
+    n_elements,
+    IS_FP64: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # 2D grid keeps large tensors within the GCU 1D grid limit; extra programs are masked out.
+    pid = tl.program_id(axis=0) + tl.program_id(axis=1) * tl.num_programs(axis=0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+
+    grad = tl.load(grad_ptr + offsets, mask=mask, other=0.0)
+    a = tl.load(a_ptr + offsets, mask=mask, other=1.0)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+
+    if IS_FP64:
+        grad_c = grad.to(tl.float64)
+        a_c = a.to(tl.float64)
+        x_c = x.to(tl.float64)
+    else:
+        grad_c = grad.to(tl.float32)
+        a_c = a.to(tl.float32)
+        x_c = x.to(tl.float32)
+
+    # d/dx Q(a, x) = -x^(a-1) e^(-x) / Gamma(a). At x == 0 the power is +inf
+    # for a < 1, 1 for a == 1 and 0 for a > 1, so handle that boundary
+    # explicitly instead of clamping x (which would change the derivative).
+    log_gamma_a = _log_gamma_lanczos(a_c)
+    log_x = tl.log(tl.where(x_c > 0.0, x_c, 1.0))
+    log_pdf = (a_c - 1.0) * log_x - x_c - log_gamma_a
+    dx = -grad_c * tl.exp(log_pdf)
+    at_zero = -grad_c * tl.where(
+        a_c < 1.0, float("inf"), tl.where(a_c == 1.0, 1.0, 0.0)
+    )
+    dx = tl.where(x_c == 0.0, at_zero, dx)
+
+    tl.store(out_ptr + offsets, dx, mask=mask)
+
+
+def igammac_backward(grad_out: torch.Tensor, a: torch.Tensor, x: torch.Tensor):
+    """Backward of ``igammac`` with respect to ``x``.
+
+    ``d/dx Q(a, x) = -x^(a-1) e^(-x) / Gamma(a)``. ``aten`` registers no
+    gradient for ``igammac``, so this is the public backward primitive used by
+    the autograd wrapper. The gradient with respect to ``a`` has no elementary
+    closed form and is not implemented (returns None).
+    """
+    logger.debug("GEMS_ENFLAME IGAMMAC_BACKWARD")
+    if a.device.type != flag_gems.device or x.device.type != flag_gems.device:
+        raise ValueError(
+            f"igammac_backward: inputs must be on {flag_gems.device} device"
+        )
+    if grad_out.device.type != flag_gems.device:
+        raise ValueError(
+            f"igammac_backward: grad_out must be on {flag_gems.device} device"
+        )
+    if a.shape != x.shape:
+        raise ValueError("igammac_backward: a and x must have the same shape")
+    if grad_out.numel() != x.numel():
+        raise ValueError("igammac_backward: grad_out and x must have the same numel")
+
+    a_c = a.contiguous()
+    x_c = x.contiguous()
+    grad_c = grad_out.contiguous()
+    out = torch.empty_like(x_c)
+    n_elements = x_c.numel()
+    if n_elements == 0:
+        return out
+
+    block_size = 512
+    num_blocks = triton.cdiv(n_elements, block_size)
+    grid = (
+        min(num_blocks, _IGAMMAC_MAX_GRID),
+        triton.cdiv(num_blocks, _IGAMMAC_MAX_GRID),
+    )
+    _igammac_backward_kernel[grid](
+        grad_c,
+        a_c,
+        x_c,
+        out,
+        n_elements,
+        IS_FP64=x_c.dtype == torch.float64,
+        BLOCK_SIZE=block_size,
+        num_warps=4,
+    )
+    return out
+
+
+class IgammacFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, x):
+        ctx.save_for_backward(a, x)
+        return _igammac_forward(a, x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        a, x = ctx.saved_tensors
+        return None, igammac_backward(grad_output, a, x)
+
+
 def igammac(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     logger.debug("GEMS_ENFLAME IGAMMAC")
+    if out is not None:
+        return _igammac_forward(a, x, out=out)
+    return IgammacFunction.apply(a, x)
+
+
+def _igammac_forward(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
     if a.device.type != flag_gems.device:
         raise ValueError(
             f"igammac: first input tensor must be on {flag_gems.device} device"

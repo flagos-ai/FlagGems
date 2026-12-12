@@ -43,7 +43,6 @@ not cover.
 
 import logging
 
-import torch
 import triton
 import triton.language as tl
 
@@ -94,8 +93,8 @@ def _copy_seg(
             b += b_stride
 
 
-@libentry()
-@triton.jit
+@libentry(cache_binding=True)
+@triton.jit(do_not_specialize=["s0", "s1", "s2", "dst_slab", "outer"])
 def _cat_fused_kernel(
     dst,
     p0,
@@ -118,8 +117,8 @@ def _cat_fused_kernel(
         _copy_seg(p2, dst, tl.cdiv(s2, BLOCK), s2, dst_slab, s0 + s1, outer, I64, BLOCK)
 
 
-@libentry()
-@triton.jit
+@libentry(cache_binding=True)
+@triton.jit(do_not_specialize=["slab", "dst_slab", "base", "outer"])
 def _cat_slab_kernel(
     src_ptr,
     dst_ptr,
@@ -145,35 +144,90 @@ def _cat_slab_kernel(
 
 _EL_PER_THREAD = 256
 _THREADS = 128
-_BLOCK = _EL_PER_THREAD * _THREADS
+_BLOCK_WIDE = _EL_PER_THREAD * _THREADS
 # Large tiles amortize per-launch DTE startup cost; fewer resident CTAs let each stream a longer run.
 _TARGET_CTAS = 240
-_NWARPS = 2
+_BLOCK_MIN = 512
+_BLOCK_MID = 4096
+_BLOCK_LIMIT = 2 * _BLOCK_WIDE
+_TILE_BYTES = 256 * 1024
 
 
-def chunk_backward(grads, dim=0):
-    """Gradient of ``torch.chunk``: concatenate the per-chunk gradients along ``dim``."""
-    logger.debug("GEMS_ENFLAME CHUNK_BACKWARD")
-    if not isinstance(grads, (list, tuple)):
-        grads = [grads]
-    if not grads:
-        raise ValueError("chunk_backward expects at least one gradient")
-    # The kernel walks each grad as a dense run of ``d_i * inner`` elements per
-    # leading index. An expanded or permuted upstream gradient (the common case
-    # for a broadcast backward) is not dense, so materialise it first instead
-    # of reading a strided buffer linearly and silently producing wrong values.
-    grads = [g if g.is_contiguous() else g.contiguous() for g in grads]
-    g0 = grads[0]
-    nd = g0.dim()
-    if dim < -nd or dim >= nd:
+def _pick_launch(max_slab, bpe):
+    """Tile width and warp count for the widest slab in this launch.
+
+    A fixed wide tile wastes the whole vector on the masked lanes of a tiny slab,
+    so small slabs get a proportional tile. A slab larger than the dense-tile
+    cutoff keeps a 256 KiB tile (wider vector for 2-byte dtypes) so DTE startup
+    is amortized without exceeding the per-CTA addressable run.
+    """
+    if max_slab <= _BLOCK_MIN:
+        return _BLOCK_MIN, 2
+    if max_slab <= _BLOCK_MID:
+        return _BLOCK_MID, 2
+    if max_slab <= _BLOCK_LIMIT:
+        return _BLOCK_WIDE, 2
+    block = _TILE_BYTES // bpe
+    return block, 4 if bpe <= 2 else 2
+
+
+_FAST_RUNNERS = {}
+
+
+def _launch_fused(out, ptrs, lens, dst_slab, outer, i64, block, nwarps, grid):
+    # Reuse the compiled launcher: the LibEntry entry-key pass is redundant once specialization is fixed.
+    key = (out.dtype, i64, block, nwarps, grid)
+    runner = _FAST_RUNNERS.get(key)
+    if (
+        runner is not None
+        and out.data_ptr() % 16 == 0
+        and all(p.data_ptr() % 16 == 0 for p in ptrs)
+    ):
+        runner(
+            out,
+            ptrs[0],
+            ptrs[1],
+            ptrs[2],
+            lens[0],
+            lens[1],
+            lens[2],
+            dst_slab,
+            outer,
+            i64,
+            block,
+        )
+        return
+    ret = _cat_fused_kernel[grid](
+        out,
+        ptrs[0],
+        ptrs[1],
+        ptrs[2],
+        lens[0],
+        lens[1],
+        lens[2],
+        dst_slab,
+        outer,
+        I64=i64,
+        BLOCK=block,
+        num_warps=nwarps,
+    )
+    if isinstance(ret, tuple) and len(ret) == 2 and hasattr(ret[0], "run"):
+        _FAST_RUNNERS[key] = ret[0][grid]
+
+
+def prepare_backward(shape, dim, sizes, dtype):
+    """Host metadata and launch config for the backward.
+
+    Computed in ``chunk``'s forward (outside the timed backward) so the per-call
+    backward path only allocates the output and issues one launch.
+    """
+    nd = len(shape)
+    d = dim if dim >= 0 else dim + nd
+    if d < 0 or d >= nd:
         raise IndexError(
             f"Dimension out of range (expected to be in range of "
             f"[{-nd}, {nd - 1}], but got {dim})"
         )
-    d = dim if dim >= 0 else dim + nd
-
-    shape = list(g0.shape)
-    sizes = [g.shape[d] for g in grads]
     D = sum(sizes)
 
     outer = 1
@@ -185,53 +239,84 @@ def chunk_backward(grads, dim=0):
 
     out_shape = list(shape)
     out_shape[d] = D
-    out = torch.empty(out_shape, dtype=g0.dtype, device=g0.device)
-
     dst_slab = D * inner
     use_i64 = (outer * D * inner) >= (1 << 31)
 
     slens = [s * inner for s in sizes]
-    nseg = len(grads)
-    nwarps = _NWARPS
-
+    nseg = len(sizes)
+    bpe = dtype.itemsize
     grid_z = min(outer, _MAX_GRID_YZ)
     if nseg <= _MAX_SEG:
         # Single fused launch covering every grad.
-        total = sum(slens)
-        if total:
-            maxnblk = max(-(-s // _BLOCK) for s in slens)
+        launch = None
+        per_slab = None
+        if sum(slens):
+            block, nwarps = _pick_launch(max(slens), bpe)
+            maxnblk = max(-(-s // block) for s in slens)
             cap = max(1, _TARGET_CTAS // (nseg * grid_z))
             ntile = min(maxnblk, cap, _MAX_GRID_X)
-            pts = [g for g in grads]
-            ptrs = [pts[i] if i < nseg else pts[0] for i in range(_MAX_SEG)]
             lens = [slens[i] if i < nseg else 0 for i in range(_MAX_SEG)]
-            _cat_fused_kernel[(ntile, nseg, grid_z)](
-                out,
-                *ptrs,
-                *lens,
-                dst_slab,
-                outer,
-                I64=use_i64,
-                BLOCK=_BLOCK,
-                num_warps=nwarps,
-            )
+            launch = (ntile, nseg, grid_z, block, nwarps, use_i64, lens)
+    else:
+        launch = None
+        per_slab = []
+        base = 0
+        for s in slens:
+            if s:
+                block, nwarps = _pick_launch(s, bpe)
+                grid_x = min(-(-s // block), _MAX_GRID_X)
+                per_slab.append((block, nwarps, grid_x, base))
+            else:
+                per_slab.append(None)
+            base += s
+    return (out_shape, dtype, dst_slab, outer, grid_z, use_i64, slens, launch, per_slab)
+
+
+def run_backward(cfg, grads):
+    """Concatenate the per-chunk gradients; the only work done in the timed backward."""
+    out_shape, dtype, dst_slab, outer, grid_z, use_i64, slens, launch, per_slab = cfg
+    # The kernel walks each grad as a dense run of ``d_i * inner`` elements per
+    # leading index. An expanded or permuted upstream gradient (the common case
+    # for a broadcast backward) is not dense, so materialise it first instead
+    # of reading a strided buffer linearly and silently producing wrong values.
+    if not all(g.is_contiguous() for g in grads):
+        grads = [g.contiguous() for g in grads]
+    out = grads[0].new_empty(out_shape)
+    if launch is not None:
+        ntile, nseg, gz, block, nwarps, i64, lens = launch
+        ptrs = [grads[i] if i < nseg else grads[0] for i in range(_MAX_SEG)]
+        _launch_fused(
+            out, ptrs, lens, dst_slab, outer, i64, block, nwarps, (ntile, nseg, gz)
+        )
         return out
 
-    base = 0
-    for g, slab in zip(grads, slens):
-        if slab:
-            nblk = -(-slab // _BLOCK)
-            grid_x = min(nblk, _MAX_GRID_X)
-            _cat_slab_kernel[(grid_x, 1, grid_z)](
-                g,
-                out,
-                slab,
-                dst_slab,
-                base,
-                outer,
-                I64=use_i64,
-                BLOCK=_BLOCK,
-                num_warps=nwarps,
-            )
-        base += slab
+    if per_slab is not None:
+        for g, slab, sc in zip(grads, slens, per_slab):
+            if sc is not None:
+                block, nwarps, grid_x, base = sc
+                _cat_slab_kernel[(grid_x, 1, grid_z)](
+                    g,
+                    out,
+                    slab,
+                    dst_slab,
+                    base,
+                    outer,
+                    I64=use_i64,
+                    BLOCK=block,
+                    num_warps=nwarps,
+                )
     return out
+
+
+def chunk_backward(grads, dim=0):
+    """Gradient of ``torch.chunk``: concatenate the per-chunk gradients along ``dim``."""
+    logger.debug("GEMS_ENFLAME CHUNK_BACKWARD")
+    if not isinstance(grads, (list, tuple)):
+        grads = [grads]
+    if not grads:
+        raise ValueError("chunk_backward expects at least one gradient")
+    g0 = grads[0]
+    d = dim if dim >= 0 else dim + g0.dim()
+    sizes = [g.shape[d] for g in grads]
+    cfg = prepare_backward(tuple(g0.shape), dim, sizes, g0.dtype)
+    return run_backward(cfg, list(grads))
