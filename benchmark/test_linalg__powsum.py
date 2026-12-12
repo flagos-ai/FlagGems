@@ -18,6 +18,25 @@ import torch
 from . import base, consts
 
 
+def _aten_has_linalg_powsum():
+    """Whether the installed ATen really registers aten::linalg__powsum.
+
+    ``torch.ops.aten`` is a lazy namespace, so ``hasattr`` can report an
+    operator the build never registered; ask the dispatcher for the schema.
+    """
+    try:
+        torch._C._dispatch_find_schema_or_throw("aten::linalg__powsum", "")
+        return True
+    except Exception:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _aten_has_linalg_powsum(),
+    reason="the installed PyTorch has no aten.linalg__powsum reference",
+)
+
+
 class LinalgPowsumBenchmark(base.Benchmark):
     CORE_SHAPES = [(1024,), (256, 256), (1024, 1024), (64, 512, 256)]
     COMPREHENSIVE_SHAPES = [(2048, 2048), (128, 1024, 512)]
