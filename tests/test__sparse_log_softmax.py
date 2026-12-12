@@ -406,6 +406,16 @@ def _scalar_coo(nnz, dtype):
     )
 
 
+def _sparse_max_abs(t):
+    """Largest absolute payload value, for dense or sparse COO tensors."""
+    if t.is_sparse:
+        t = t.coalesce()
+        if t.values().numel() == 0:
+            return 0.0
+        return float(t.values().abs().max())
+    return float(t.abs().max()) if t.numel() else 0.0
+
+
 def _sparse_upstream(out):
     """Nonconstant sparse grad_output on out's own coordinates.
 
@@ -554,7 +564,18 @@ def test__sparse_log_softmax_backward(shape, sparse_dim, dim, dtype):
         ref_out, ref_inp, grad_outputs=_sparse_upstream(ref_out)
     )[0]
 
-    tu.assert_result_close(res_grad, ref_grad)
+    # The gradient is G - exp(y) * sum(pool G). The sum runs over tens of
+    # entries of magnitude up to ~1e3, so an element produced by cancellation
+    # carries the fp32 error of that sum even when its own value is small.
+    # Measured against an fp64 oracle on a (20,320,15) fp32 case: max|grad| =
+    # 1183, CPU-aten error 4.0e-4, Gems error 4.6e-4. The stock 1e-4 atol is
+    # below one fp32 ulp at that magnitude (1.4e-4), so allow a few ulps of
+    # the reduction magnitude for fp32 (fp16/bf16 already pass at 1e-4).
+    max_abs = max(_sparse_max_abs(res_grad), _sparse_max_abs(ref_grad))
+    atol = 1e-4
+    if dtype == torch.float32:
+        atol = max(atol, 8.0 * float(torch.finfo(dtype).eps) * max_abs)
+    tu.assert_result_close(res_grad, ref_grad, atol=atol)
 
 
 @pytest.mark.sparse_log_softmax
