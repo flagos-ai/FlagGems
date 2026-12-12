@@ -779,22 +779,28 @@ def test_mul_metax_fp8_broadcast_signed_zero(dtype, monkeypatch):
     )
     f8p1 = 0x38 if dtype is torch.float8_e4m3fn else 0x3C
     special = 0x7F if dtype is torch.float8_e4m3fn else 0x7C
-    left_codes = torch.tensor(
-        [0x00, 0x80, f8p1, f8p1 | 0x80, 0x01, 0x81, special, 0x7F],
-        dtype=torch.uint8,
-    )
-    right_codes = torch.tensor(
-        [f8p1 | 0x80, f8p1, 0x80, 0x00, 0x81, 0x01, 0x00, 0x80],
-        dtype=torch.uint8,
-    )
+    left_pattern = [0x00, 0x80, f8p1, f8p1 | 0x80, 0x01, 0x81, special, 0x7F]
+    right_pattern = [f8p1 | 0x80, f8p1, 0x80, 0x00, 0x81, 0x01, 0x00, 0x80]
+    if dtype is torch.float8_e5m2:
+        # Include both infinite inputs and finite products outside E5M2 range.
+        left_pattern += [0x7C, 0xFC, 0x7B, 0xFB]
+        right_pattern += [0x3C, 0xBC, 0x40, 0xC0]
+    left_codes = torch.tensor(left_pattern, dtype=torch.uint8)
+    right_codes = torch.tensor(right_pattern, dtype=torch.uint8)
     rows, cols = 7, 17
     left_cpu = torch.full((rows, cols * 2), f8p1, dtype=torch.uint8)
     left_cpu[:, ::2] = left_codes[
-        (torch.arange(rows)[:, None] + torch.arange(cols)) % 8
+        (torch.arange(rows)[:, None] + torch.arange(cols)) % left_codes.numel()
     ]
-    right_cpu = right_codes[torch.arange(cols) % 8].view(1, cols).view(dtype)
+    right_cpu = (
+        right_codes[torch.arange(cols) % right_codes.numel()].view(1, cols).view(dtype)
+    )
     lhs32, rhs32 = left_cpu[:, ::2].view(dtype).float(), right_cpu.float()
-    expected = (lhs32 * rhs32).to(dtype)
+    product = lhs32 * rhs32
+    expected = product.to(dtype)
+    if dtype is torch.float8_e5m2:
+        assert (lhs32.isfinite() & rhs32.isfinite() & (product.abs() >= 61440)).any()
+        assert product.isinf().any()
 
     def compare(actual):
         got = actual.cpu()
@@ -838,7 +844,10 @@ def test_mul_metax_fp8_scalar_signed_zero(dtype, n, monkeypatch):
 
     contiguous, _, broadcast = backend._REAL_LAUNCHERS
     monkeypatch.setattr(backend, "_REAL_LAUNCHERS", (contiguous, tracked, broadcast))
-    pattern = torch.tensor([0.0, -0.0, 0.5, -1.0, float("nan")], dtype=torch.float32)
+    values = [0.0, -0.0, 0.5, -1.0, float("nan")]
+    if dtype is torch.float8_e5m2:
+        values += [57344.0, -57344.0, float("inf"), float("-inf")]
+    pattern = torch.tensor(values, dtype=torch.float32)
     physical = ((n + 1023) // 1024) * 1024 + 1
     source = torch.full((physical,), 1.0, dtype=torch.float32)
     source[:n] = pattern[torch.arange(n) % pattern.numel()]
@@ -869,6 +878,54 @@ def test_mul_metax_fp8_scalar_signed_zero(dtype, n, monkeypatch):
         )
 
     assert alias_calls == [False, False, True] * 2
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX E5M2 mul kernels")
+def test_mul_metax_e5m2_overflow_rounding(monkeypatch):
+    backend = importlib.import_module(flag_gems.mul_.__module__)
+    contiguous, scalar, broadcast = backend._REAL_LAUNCHERS
+    calls = []
+
+    def track(kind, launch):
+        def tracked(*args, **kwargs):
+            calls.append(kind)
+            return launch(*args, **kwargs)
+
+        return tracked
+
+    monkeypatch.setattr(
+        backend,
+        "_REAL_LAUNCHERS",
+        (track("contiguous", contiguous), track("scalar", scalar), broadcast),
+    )
+    dtype = torch.float8_e5m2
+
+    # The finite values straddle the exact round-to-nearest-even overflow tie.
+    midpoint = torch.tensor(61440.0, dtype=torch.float32)
+    below = midpoint.nextafter(torch.tensor(0.0)).item()
+    above = midpoint.nextafter(torch.tensor(float("inf"))).item()
+    unit = torch.tensor([1.0, -1.0], dtype=dtype, device="cpu").to(flag_gems.device)
+    for factor, code in ((below, 0x7B), (midpoint.item(), 0x7C), (above, 0x7C)):
+        want = torch.tensor([code, code | 0x80], dtype=torch.uint8)
+        utils.gems_assert_equal(
+            (unit.cpu().float() * factor).to(dtype).view(torch.uint8), want
+        )
+        utils.gems_assert_equal(
+            flag_gems.mul(unit, factor).cpu().view(torch.uint8), want
+        )
+
+    left = torch.tensor([0x7B, 0xFB, 0x7C, 0xFC, 0x00, 0x80, 0x7F], dtype=torch.uint8)
+    right = torch.tensor([0x40, 0x40, 0x3C, 0x3C, 0xBC, 0x3C, 0x3C], dtype=torch.uint8)
+    left, right = left.view(dtype), right.view(dtype)
+    expected = (left.float() * right.float()).to(dtype)
+    want_nan = expected.float().isnan()
+    got = flag_gems.mul(left.to(flag_gems.device), right.to(flag_gems.device)).cpu()
+    utils.gems_assert_equal(got.float().isnan(), want_nan)
+    utils.gems_assert_equal(
+        got.view(torch.uint8)[~want_nan], expected.view(torch.uint8)[~want_nan]
+    )
+    assert calls == ["scalar"] * 3 + ["contiguous"]
 
 
 @pytest.mark.mul

@@ -46,6 +46,22 @@ def _mul_fp8_with_signed_zero(a, b):
     )
 
 
+@triton.jit
+def _store_mul_result(ptr, value, mask=None):
+    if ptr.dtype.element_ty == tl.float8e5:
+        # MetaX FP32 -> E5M2 conversion can saturate infinity. E5M2
+        # has IEEE infinities, and 61440 is the first overflow at RTNE.
+        bits = value.to(tl.uint32, bitcast=True)
+        magnitude = bits & 0x7FFFFFFF
+        overflow = (magnitude >= 0x47700000) & (magnitude <= 0x7F800000)
+        infinity = (((bits >> 24) & 0x80) | 0x7C).to(tl.uint8)
+        rounded = value.to(tl.float8e5).to(tl.uint8, bitcast=True)
+        storage = ptr.to(tl.pointer_type(tl.uint8))
+        tl.store(storage, tl.where(overflow, infinity, rounded), mask=mask)
+    else:
+        tl.store(ptr, value, mask=mask)
+
+
 @libentry()
 @libtuner(
     configs=_contiguous_configs(),
@@ -95,7 +111,7 @@ def mul_contiguous_kernel(
             out = _mul_fp8_with_signed_zero(x, y)
         else:
             out = x * y
-        tl.store(output_ptr + offsets, out, mask=mask)
+        _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
 def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
@@ -364,7 +380,7 @@ def mul_scalar_kernel(
             value = _mul_fp8_with_signed_zero(x, tl.cast(scalar, tl.float32))
         else:
             value = x & scalar if IS_BOOL else x * scalar
-        tl.store(output_ptr + offsets, value)
+        _store_mul_result(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
@@ -373,7 +389,7 @@ def mul_scalar_kernel(
             value = _mul_fp8_with_signed_zero(x, tl.cast(scalar, tl.float32))
         else:
             value = x & scalar if IS_BOOL else x * scalar
-        tl.store(output_ptr + offsets, value, mask=mask)
+        _store_mul_result(output_ptr + offsets, value, mask=mask)
 
 
 @libentry()
@@ -457,7 +473,7 @@ def mul_broadcast_2d_kernel(
         out = _mul_fp8_with_signed_zero(a, b)
     else:
         out = a * b
-    tl.store(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
+    _store_mul_result(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
 
 
 def _launch_scalar(tensor, scalar, output, dtype):
