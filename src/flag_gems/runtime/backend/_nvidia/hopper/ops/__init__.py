@@ -31,6 +31,7 @@ if triton.__version__ >= "3.4":
     from .mm import mm, mm_out, router_gemm  # noqa: F401
     from .mm_w8a8_fp8 import mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
     from .mul import mul  # noqa: F401
+    from .sort import sort, sort_stable  # noqa: F401
     from .sqrt import sqrt, sqrt_  # noqa: F401
 
 # The Gluon FP8 block-wise BMM kernel and fp8_einsum require Triton >= 3.6.0.
