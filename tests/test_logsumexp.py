@@ -274,6 +274,56 @@ def test_accuracy_logsumexp(shape, dtype, dim, keepdim):
     gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim], atol=5e-3)
 
 
+@pytest.mark.logsumexp
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_logsumexp_pos_inf(dtype):
+    """A reduction slice containing +inf must yield +inf, not NaN (#11489).
+
+    All four forward paths are covered: inner one-tile (2x4), inner loop
+    (2x8192), non-inner one-tile (3x3) and non-inner loop (4096x3). A slice
+    holding both +inf and NaN stays NaN and an all -inf slice stays -inf,
+    matching ``torch.logsumexp``.
+    """
+    cases = []
+    x = torch.tensor(
+        [[float("inf"), 1.0, 2.0, 3.0], [1.0, 2.0, 3.0, 4.0]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    cases.append((x, -1))
+    torch.manual_seed(0)
+    x = torch.randn((2, 8192), dtype=dtype, device=flag_gems.device)
+    x[0, 5000] = float("inf")
+    cases.append((x, -1))
+    x = torch.tensor(
+        [[float("inf"), 1.0, 2.0], [1.0, 2.0, 3.0], [0.5, 0.5, 0.5]],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    cases.append((x, 0))
+    x = torch.randn((4096, 3), dtype=dtype, device=flag_gems.device)
+    x[123, 1] = float("inf")
+    cases.append((x, 0))
+    x = torch.tensor(
+        [[float("inf"), float("nan"), 1.0], [float("-inf")] * 3],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    cases.append((x, -1))
+
+    for inp, dim in cases:
+        ref_out = torch.logsumexp(to_reference(inp), dim=dim)
+        res_out = flag_gems.logsumexp(inp, dim=dim)
+        gems_assert_close(
+            res_out,
+            ref_out,
+            dtype,
+            equal_nan=True,
+            reduce_dim=inp.shape[dim],
+            atol=5e-3,
+        )
+
+
 def _skip_if_aten_multidim_logsumexp_aborts():
     # The reference side of this case is a raw aten call on the device
     # (`torch.logsumexp(x, (0, 1))`, 9-D input). On this backend that aten
