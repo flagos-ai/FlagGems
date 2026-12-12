@@ -1079,7 +1079,7 @@ def _as_2d(t, batch, n):
     return t if t.is_contiguous() else t.contiguous()
 
 
-def _eigh_backward_launch(grad_w, grad_v, w, v):
+def _eigh_backward_launch(grad_w, grad_v, w, v, *, allow_fused=True):
     """Launch the backward kernels and return ``grad_A`` in ``v``'s dtype."""
     n = v.shape[-1]
     out_dtype = v.dtype
@@ -1095,7 +1095,7 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
     # guard costs ~0.15us, so the guards pay for themselves at these sizes.
     flat_v = v.reshape(batch, n, n) if v.shape != (batch, n, n) else v
     flat_w = w.reshape(batch, n) if w.shape != (batch, n) else w
-    if n <= _EIGH_BWD_FUSED_MAX_N[work]:
+    if allow_fused and n <= _EIGH_BWD_FUSED_MAX_N[work]:
         grad_a = torch.empty((batch, n, n), dtype=work, device=v.device)
         _eigh_bwd_fused_kernel[(batch,)](
             flat_v,

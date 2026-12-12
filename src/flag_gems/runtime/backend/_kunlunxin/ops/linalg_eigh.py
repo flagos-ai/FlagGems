@@ -549,7 +549,9 @@ class _EighBackward(torch.autograd.Function):
             return None, None, None
         from flag_gems.ops.linalg_eigh import _eigh_backward_launch
 
-        return _eigh_backward_launch(grad_w, grad_v, w, v), None, None
+        # The XPU compiler exceeds its event limit for the full fused backward.
+        grad_a = _eigh_backward_launch(grad_w, grad_v, w, v, allow_fused=False)
+        return grad_a, None, None
 
 
 def _eigh_2x2_fast(A, UPLO, compute_v):
