@@ -36,6 +36,7 @@ from .acosh import acosh
 from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
 from .adaptive_avg_pool3d_out import adaptive_avg_pool3d_out
+from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add_relu_ import add_relu_
 from .addcdiv_ import addcdiv_
@@ -579,6 +580,7 @@ __all__ = [
     "adaptive_avg_pool2d",
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
+    "adaptive_max_pool2d",
     "adaptive_max_pool3d",
     "add_relu_",
     "addcdiv_",
