@@ -420,9 +420,7 @@ def _sum_to_size(inp, shape):
         # backend flat sum for bigger inputs) does the same.
         n = inp.numel()
         if 0 < n <= _MAX_ROW_TILE:
-            return _row_sum(inp.contiguous().view(1, n), 1, n).reshape(
-                target_shape
-            )
+            return _row_sum(inp.contiguous().view(1, n), 1, n).reshape(target_shape)
         return _klx_sum(inp).reshape(target_shape)
     leading_dims = inp.ndim - len(target_shape)
     reduce_dims = list(range(leading_dims))
