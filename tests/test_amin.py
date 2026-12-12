@@ -297,7 +297,7 @@ def test_amin_backward_noncontiguous_and_nan():
     )[0]
     output = flag_gems.amin(inp, dim=(2,))
     result = flag_gems.amin_backward(grad, inp, output, dim=(2,))
-    utils.gems_assert_close(result, expected.to(result.device), dtype, equal_nan=True)
+    utils.gems_assert_close(result, expected, dtype, equal_nan=True)
 
 
 @pytest.mark.amin_backward

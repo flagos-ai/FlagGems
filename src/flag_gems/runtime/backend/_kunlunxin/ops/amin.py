@@ -1401,8 +1401,60 @@ class AminFunction(torch.autograd.Function):
         )
 
 
+@libentry()
+@triton.jit
+def _amin_integer_tile(inp, out, width, partials, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    row = pid // partials
+    col = (pid % partials) * BLOCK + tl.arange(0, BLOCK)
+    # Min is idempotent, so repeating the last real element is a safe tail fill.
+    value = tl.load(inp + row * width + tl.minimum(col, width - 1))
+    if value.dtype == tl.int1:
+        value = value.to(tl.int32)
+    tl.store(out + pid, tl.min(value, 0))
+
+
+def _amin_integer(inp, dim, keepdim):
+    if isinstance(dim, int):
+        dim = (dim,)
+    if inp.ndim == 0:
+        if dim and tuple(dim) not in ((0,), (-1,)):
+            raise IndexError("invalid reduction dimensions for scalar")
+        return inp.clone()
+    if not dim:
+        dim = tuple(range(inp.ndim))
+    if any(d < -inp.ndim or d >= inp.ndim for d in dim):
+        raise IndexError("reduction dimension out of range")
+    dims = tuple(d % inp.ndim for d in dim)
+    if len(set(dims)) != len(dims):
+        raise RuntimeError("dimension appears multiple times in the list of dims")
+    batch = [d for d in range(inp.ndim) if d not in dims]
+    shape = [inp.shape[d] for d in batch]
+    width = 1
+    for d in dims:
+        width *= inp.shape[d]
+    if not width:
+        raise IndexError("amin(): reduction dimension must have non-zero size")
+    rows = inp.numel() // width
+    result_shape = [1 if d in dims else inp.size(d) for d in range(inp.ndim)] if keepdim else shape
+    if not rows:
+        return inp.new_empty(result_shape)
+    values = inp.permute(*batch, *dims).contiguous()
+    with torch_device_fn.device(inp.device):
+        while True:
+            block = min(1024, triton.next_power_of_2(width))
+            partials = triton.cdiv(width, block)
+            result = inp.new_empty((rows, partials))
+            _amin_integer_tile[(rows * partials,)](values, result, width, partials, block)
+            if partials == 1:
+                return result.reshape(result_shape)
+            values, width = result, partials
+
+
 def amin(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN AMIN")
+    if not inp.is_floating_point() and not inp.is_complex():
+        return _amin_integer(inp, dim, keepdim)
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         return AminFunction.apply(inp, dim, keepdim)
     if dim is None or (isinstance(dim, (list, tuple)) and len(dim) == 0):
@@ -1526,6 +1578,8 @@ def amin(inp, dim=None, keepdim=False):
 
 def amin_(inp, dim=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN AMIN_")
+    if not inp.is_floating_point() and not inp.is_complex():
+        return inp.copy_(_amin_integer(inp, dim, True))
     if isinstance(dim, int):
         dim = [dim]
     if dim is None or len(dim) == 0:
