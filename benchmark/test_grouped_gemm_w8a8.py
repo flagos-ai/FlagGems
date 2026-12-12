@@ -40,7 +40,9 @@ tests/test_grouped_gemm_w8a8.py. Historical reference=deep_gemm remains explicit
 
 NVIDIA uses the same shape/input loop with block-scaled FP8 operands. Its
 DeepGEMM baseline receives prepacked, aligned inputs; padding and scale layout
-preparation stay outside timing. The candidate includes its task preparation.
+preparation stay outside timing. MThreads uses the same shape/input loop with
+block-scaled FP8 operands against mate.gemm.ragged_m_moe_gemm_8bit. The
+candidate includes its task preparation.
 """
 
 import json
@@ -351,11 +353,15 @@ class GroupedGemmBenchmark(Benchmark):
                 yield make_grouped_gemm_case(lengths, n, k, self.device)
                 continue
 
-            import deep_gemm
-
             args = make_grouped_gemm_case(
                 lengths, n, k, self.device, seed=42, dtype=cur_dtype, block_scaled=True
             )
+            if flag_gems.vendor_name == "mthreads":
+                yield args
+                continue
+
+            import deep_gemm
+
             # DeepGEMM requires aligned expert segments and column-major A scales.
             # Prepack once outside timing; only the native FP8 GEMM is measured.
             alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
@@ -391,6 +397,19 @@ class GroupedGemmBenchmark(Benchmark):
             *self.native_inputs, recipe=(1, 128, 128), disable_ue8m0_cast=True
         )
         return self.native_inputs[2]
+
+
+def mate_grouped_fp8(a, sa, b, sb, out, m_indices, m_rows):
+    from mate.gemm import ragged_m_moe_gemm_8bit
+
+    ragged_m_moe_gemm_8bit(
+        (a, sa),
+        (b, sb),
+        m_rows,
+        out,
+        gemm_mode="per_expert",
+        backend="mubin",
+    )
 
 
 _EXPERT_SPAN_CACHE = {}
@@ -433,13 +452,21 @@ def aten_int8_grouped_gemm_baseline(A, As, B, Bs, C, m_indices, m_rows):
     not (
         flag_gems.vendor_name in ("ascend", "enflame", "metax", "thead")
         and "grouped_gemm_w8a8" in vars(flag_gems)
-        or flag_gems.vendor_name == "nvidia"
+        or flag_gems.vendor_name in ("mthreads", "nvidia")
         and "grouped_gemm_w8a8_fp8" in vars(flag_gems)
     ),
     reason="requires a registered grouped GEMM implementation",
 )
 def test_grouped_gemm_w8a8():
-    if flag_gems.vendor_name == "metax":
+    if flag_gems.vendor_name == "mthreads":
+        pytest.importorskip("mate.gemm")
+        bench = GroupedGemmBenchmark(
+            op_name="grouped_gemm_w8a8",
+            torch_op=mate_grouped_fp8,
+            gems_op=flag_gems.grouped_gemm_w8a8_fp8,
+            dtypes=[torch.float8_e4m3fn],
+        )
+    elif flag_gems.vendor_name == "metax":
         bench = GroupedGEMMW8A8Benchmark(
             op_name="grouped_gemm_w8a8",
             torch_op=None,
