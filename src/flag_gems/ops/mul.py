@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 # the hardcoded literal "cuda" wrongly excluded backends whose device type is
 # not "cuda" (e.g. mthreads reports "musa") from the shared Triton path.
 _DEVICE_NAME = runtime_device.name
+_MTHREADS_FP8_SATURATING_STORE = tl.constexpr(runtime_device.vendor_name == "mthreads")
 
 # Some integrations expose the accelerator as a *renamed* PrivateUse1 device
 # (e.g. Torch-FL reports "flagos"). There ``device.type`` differs from the
@@ -110,6 +111,28 @@ def _widen_fp8(x, dtype):
     return res
 
 
+@triton.jit
+def _store_mul_result(ptr, value, mask=None):
+    element_type: tl.constexpr = ptr.dtype.element_ty
+    if _MTHREADS_FP8_SATURATING_STORE & (
+        (element_type == tl.float8e4nv) | (element_type == tl.float8e5)
+    ):
+        bits = value.to(tl.uint32, bitcast=True)
+        magnitude = bits & 0x7FFFFFFF
+        sign = ((bits >> 24) & 0x80).to(tl.uint8)
+        rounded = value.to(element_type).to(tl.uint8, bitcast=True)
+        if element_type == tl.float8e4nv:
+            # Finite-only E4M3: 464 ties to 448, larger magnitudes encode NaN.
+            encoded = tl.where(magnitude > 0x43E80000, sign | 0x7F, rounded)
+        else:
+            # IEEE E5M2: 61440 ties to infinity. NaNs have nonzero mantissas.
+            overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7C)
+            encoded = tl.where(magnitude >= 0x47700000, overflow, rounded)
+        tl.store(ptr.to(tl.pointer_type(tl.uint8)), encoded.to(tl.uint8), mask=mask)
+    else:
+        tl.store(ptr, value, mask=mask)
+
+
 def _contiguous_configs():
     return [
         triton.Config({"BLOCK_SIZE": block}, num_warps=warps, num_stages=1)
@@ -163,7 +186,7 @@ def _mul_contiguous_tile(
     compute_dtype: tl.constexpr = (
         tl.float16 if x_ptr.dtype.element_ty == tl.float16 else tl.float32
     )
-    offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = block.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets).to(compute_dtype)
         y = tl.load(y_ptr + offsets).to(compute_dtype)
@@ -195,14 +218,14 @@ def mul_kernel(
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
     y = tl.load(y_ptr + offsets, mask=mask)
     x = _widen_fp8(x, x_ptr.dtype.element_ty)
     y = _widen_fp8(y, x_ptr.dtype.element_ty)
     out = x & y if IS_BOOL else x * y
-    tl.store(output_ptr + offsets, out, mask=mask)
+    _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
 @libentry()
@@ -235,7 +258,7 @@ def mul_scalar_kernel(
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
     x = _widen_fp8(x, x_ptr.dtype.element_ty)
@@ -245,14 +268,14 @@ def mul_scalar_kernel(
     # matches the aten reference bit-for-bit. fp8 is the exception: Triton has
     # no fp8 register arithmetic, so _widen_fp8 computes it in float32.
     out = x & scalar if IS_BOOL else x * scalar
-    tl.store(output_ptr + offsets, out, mask=mask)
+    _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
 @libentry()
 @libtuner(
     configs=mul_broadcast_get_configs(),
     key=["n_elements", "n_cols", "dtype"],
-    strategy=["align32", "default", "default"],
+    strategy=["log", "log", "default"],
     warmup=5,
     rep=5,
     flagtune_op_name="mul",
@@ -261,24 +284,35 @@ def mul_scalar_kernel(
     flagtune_variant="broadcast_2d",
     policy="flagtune",
 )
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "a_s0",
+        "a_s1",
+        "b_s0",
+        "b_s1",
+        "out_s0",
+        "out_s1",
+        "n_elements",
+        "n_cols",
+    ]
+)
 def mul_broadcast_2d_kernel(
     a_ptr,
     b_ptr,
     out_ptr,
     n_elements,
     n_cols,
-    a_s0: tl.constexpr,
-    a_s1: tl.constexpr,
-    b_s0: tl.constexpr,
-    b_s1: tl.constexpr,
-    out_s0: tl.constexpr,
-    out_s1: tl.constexpr,
+    a_s0,
+    a_s1,
+    b_s0,
+    b_s1,
+    out_s0,
+    out_s1,
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     row = offsets // n_cols
     col = offsets - row * n_cols
@@ -287,7 +321,7 @@ def mul_broadcast_2d_kernel(
     a = _widen_fp8(a, a_ptr.dtype.element_ty)
     b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
-    tl.store(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
+    _store_mul_result(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
 
 
 @libentry()
@@ -315,7 +349,7 @@ def mul_generic_nd_kernel(
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     linear = offsets
     a_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
@@ -334,7 +368,7 @@ def mul_generic_nd_kernel(
     a = _widen_fp8(a, a_ptr.dtype.element_ty)
     b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
-    tl.store(out_ptr + out_offsets, out, mask=mask)
+    _store_mul_result(out_ptr + out_offsets, out, mask=mask)
 
 
 @libentry()
@@ -359,7 +393,7 @@ def mul_generic_nd_runtime_meta_kernel(
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     linear = offsets
     a_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
@@ -382,7 +416,7 @@ def mul_generic_nd_runtime_meta_kernel(
     a = _widen_fp8(a, a_ptr.dtype.element_ty)
     b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
-    tl.store(out_ptr + out_offsets, out, mask=mask)
+    _store_mul_result(out_ptr + out_offsets, out, mask=mask)
 
 
 @libentry()
@@ -415,7 +449,7 @@ def mul_complex_generic_nd_kernel(
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     linear = offsets
     ar_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
@@ -470,7 +504,7 @@ def mul_complex_generic_nd_runtime_meta_kernel(
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     linear = offsets
     ar_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
@@ -632,7 +666,7 @@ def _mul_backward_kernel(
     BLOCK_SIZE: tl.constexpr,
     BLOCK_REDUCE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     if TILED:
         logical = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = logical < n_input
@@ -839,19 +873,29 @@ def _can_use_2d_broadcast(out_shape):
     return len(out_shape) == 2
 
 
+def _mul_launch_for_output(kernel, output, *operands):
+    if any(torch._C._is_alias_of(output, operand) for operand in operands):
+        # Tuning executes a candidate repeatedly. An aliased input must be
+        # read and updated exactly once.
+        return kernel.fn.fn, dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
+    return kernel, {}
+
+
 def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    kernel, launch = _mul_launch_for_output(mul_kernel, output, a_t, b_t)
     with torch_device_fn.device(output.device):
-        mul_kernel[grid](
+        kernel[grid](
             a_t,
             b_t,
             output,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -880,8 +924,9 @@ def _launch_2d_broadcast(
     if n_elements == 0:
         return output
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    kernel, launch = _mul_launch_for_output(mul_broadcast_2d_kernel, output, a_t, b_t)
     with torch_device_fn.device(output.device):
-        mul_broadcast_2d_kernel[grid](
+        kernel[grid](
             a_t,
             b_t,
             output,
@@ -895,6 +940,7 @@ def _launch_2d_broadcast(
             out_s1=out_stride[1],
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -915,8 +961,11 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             device=output.device,
             dtype=torch.int64,
         )
+        kernel, launch = _mul_launch_for_output(
+            mul_generic_nd_runtime_meta_kernel, output, a_t, b_t
+        )
         with torch_device_fn.device(output.device):
-            mul_generic_nd_runtime_meta_kernel[grid](
+            kernel[grid](
                 a_t,
                 b_t,
                 output,
@@ -925,11 +974,13 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
                 NDIM=ndim,
                 dtype=_dtype_name(dtype),
                 IS_BOOL=_is_bool_dtype(dtype),
+                **launch,
             )
         return output
 
+    kernel, launch = _mul_launch_for_output(mul_generic_nd_kernel, output, a_t, b_t)
     with torch_device_fn.device(output.device):
-        mul_generic_nd_kernel[grid](
+        kernel[grid](
             a_t,
             b_t,
             output,
@@ -941,6 +992,7 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             NDIM=ndim,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -965,13 +1017,16 @@ def mul_broadcast_func(a, b, out=None, *, launchers=None, real_output=_real_outp
     # Multiplication is commutative; normalize tensor/scalar order once.
     if not isinstance(a, torch.Tensor):
         a, b = b, a
-    if not isinstance(b, (torch.Tensor, complex)):
-        a_t = _as_tensor(a, device=device, dtype=dtype)
-        output = real_output(a_t, a_t, out=out)
-        if _can_use_contiguous_scalar(a_t, output):
-            return launch_scalar(a_t, b, output, dtype)
-
     a_t = _as_tensor(a, device=device, dtype=dtype)
+    if (
+        not isinstance(b, (torch.Tensor, complex))
+        and a_t.is_contiguous()
+        and not a_t.is_complex()
+        and (out is None or out.is_contiguous())
+    ):
+        output = real_output(a_t, a_t, out=out)
+        return launch_scalar(a_t, b, output, dtype)
+
     b_t = _as_tensor(b, device=device, dtype=dtype)
     output = real_output(a_t, b_t, out=out)
 
@@ -1054,6 +1109,11 @@ def _launch_complex_generic(
     out_i_stride = out_i_stride or (0,)
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     if _needs_runtime_meta_for_constexpr_tuple():
+        launch = {}
+        if kernels is None:
+            runtime_meta_kernel, launch = _mul_launch_for_output(
+                runtime_meta_kernel, output, ar, ai, br, bi
+            )
         meta = torch.tensor(
             shape
             + strides[0]
@@ -1077,9 +1137,13 @@ def _launch_complex_generic(
                 n_elements,
                 NDIM=ndim,
                 dtype=_dtype_name(dtype),
+                **launch,
             )
         return output
 
+    launch = {}
+    if kernels is None:
+        kernel, launch = _mul_launch_for_output(kernel, output, ar, ai, br, bi)
     with torch_device_fn.device(output.device):
         kernel[grid](
             ar,
@@ -1098,6 +1162,7 @@ def _launch_complex_generic(
             OUT_I_STRIDE=out_i_stride,
             NDIM=ndim,
             dtype=_dtype_name(dtype),
+            **launch,
         )
     return output
 
