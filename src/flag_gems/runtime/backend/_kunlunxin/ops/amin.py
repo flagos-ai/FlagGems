@@ -948,6 +948,68 @@ _AB_FAST_BN = (512, 1024, 256, 128, 64, 16, 32)
 _AB_FAST_BM = (32, 64, 16, 8, 4, 2, 1, 128)
 
 
+@triton.jit
+def amin_backward_tile_kernel(
+    grad_output,
+    inp,
+    output,
+    grad_input,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    """Single-pass tie-aware amax backward over a contiguous [M, N] view.
+
+    One load and one store of the reduction row: the tie count is reduced
+    in-register from the same tile that is written back. Lanes outside the
+    valid range are excluded from the count (undefined masked values would
+    otherwise inflate it) and their stores are masked off. NEED_MASK=False
+    is used when M and N both divide by the block sizes.
+    """
+    pid = tl.program_id(0)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    base = rows * N
+    # Pack the tie count and a NaN flag into one int32 so a single reduction
+    # serves both. N <= 1024 (the fast-path limit) keeps the fields disjoint.
+    # The NaN flag is needed because this XPU's min ignores NaN: the saved
+    # output may be the finite minimum while PyTorch's amin propagates NaN,
+    # in which case the whole group's gradient must be NaN.
+    if NEED_MASK:
+        row_mask = rows < M
+        minimum = tl.load(output + rows, mask=row_mask)
+        grad = tl.load(grad_output + rows, mask=row_mask).to(tl.float32)
+        mask = row_mask & (cols < N)
+        value = tl.load(inp + base + cols, mask=mask)
+        packed_lane = (value == minimum).to(tl.int32) * 65536 + (value != value).to(
+            tl.int32
+        )
+        packed = tl.sum(tl.where(mask, packed_lane, 0), axis=1)
+    else:
+        minimum = tl.load(output + rows)
+        grad = tl.load(grad_output + rows).to(tl.float32)
+        value = tl.load(inp + base + cols)
+        packed_lane = (value == minimum).to(tl.int32) * 65536 + (value != value).to(
+            tl.int32
+        )
+        packed = tl.sum(packed_lane, axis=1)
+    count = packed >> 16
+    nan_count = packed & 0xFFFF
+    count = tl.where(nan_count > 0, 0, count)
+    # count == 0 covers both the all-NaN group and a NaN minimum, matching
+    # PyTorch's scale_grad_by_count.
+    scaled = grad / count[:, None]
+    result = tl.where(value == minimum, scaled, 0.0)
+    result = tl.where(count[:, None] == 0, float("nan"), result)
+    if NEED_MASK:
+        tl.store(grad_input + base + cols, result, mask=mask)
+    else:
+        tl.store(grad_input + base + cols, result)
+
+
+
 @libentry()
 @triton.jit
 def amin_backward_rows_kernel(
@@ -1140,6 +1202,22 @@ def _amin_backward_row_launch(inp, out, grad_out, grad_in, M, N):
     """Rows [M, N]; returns False when no safe row layout applies."""
     if M < 1 or N < 1:
         return False
+    if N <= 1024:
+        block_n = triton.next_power_of_2(N)
+        block_m = 32
+        amin_backward_tile_kernel[(triton.cdiv(M, block_m),)](
+            grad_out,
+            inp,
+            out,
+            grad_in,
+            M,
+            N=N,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            NEED_MASK=M % block_m != 0 or N != block_n,
+            num_warps=4,
+        )
+        return True
     # Unmasked tile: row pitch 16B-aligned and N split by the tuned BLOCK_N.
     # Anything else uses the per-row 1-D masked kernel (safe for odd N and
     # unaligned pitches; 2-D masked tiles are known to miscompute on XPU).
