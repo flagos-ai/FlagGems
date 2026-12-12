@@ -496,7 +496,7 @@ def _put_sorted_add_kernel(
     lo = tl.zeros((ROWS,), dtype=tl.int32)
     hi = last.to(tl.int32)
     for _ in tl.static_range(STEPS):
-        mid = (lo + hi) // 2
+        mid = (lo + hi) >> 1
         left = tl.load(KEYS + mid) < key
         lo = tl.where(left, mid + 1, lo)
         hi = tl.where(left, hi, mid)
