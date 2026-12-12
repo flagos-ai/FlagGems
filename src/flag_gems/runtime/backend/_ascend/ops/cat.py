@@ -5,8 +5,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.cat import _is_graph_tensor
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.memory_overlap import assert_no_overlap
 
 _ASCEND_MAX_CORE_DIM = 65535
 
@@ -153,6 +155,18 @@ def cat(
     ],
     dim: int = 0,
 ):
+    # Fake, Meta, and functional tensors must use the shared graph registration.
+    if any(
+        _is_graph_tensor(t)
+        or t.ndim == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat as common_cat
+
+        return common_cat(A, dim)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if len(A) == 0:
@@ -182,6 +196,31 @@ def cat_out(
     *,
     out: torch.Tensor,
 ):
+    if (
+        _is_graph_tensor(out)
+        or not out.is_contiguous()
+        or any(
+            _is_graph_tensor(t)
+            or t.ndim == 0
+            or not t.is_contiguous()
+            or t.numel() > 2**31 - 1
+            or t.device != out.device
+            or t.dtype != out.dtype
+            or t.dtype != A[0].dtype
+            for t in A
+        )
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    if any(t.shape != torch.Size([0]) for t in A):
+        output_numel = sum(t.numel() for t in A)
+        for tensor in A:
+            assert_no_overlap(out, tensor)
+            if output_numel != out.numel():
+                assert_no_overlap(out, tensor, destination_numel=output_numel)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if not torch.can_cast(dtype, out.dtype):

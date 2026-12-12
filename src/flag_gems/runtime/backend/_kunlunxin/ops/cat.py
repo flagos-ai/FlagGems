@@ -19,6 +19,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.cat import _is_graph_tensor
+from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -129,15 +131,39 @@ def cat_out_slab_kernel(
     tl.store(out + r * row_stride + y * S + offs, values, mask=mask)
 
 
+def _copy_cat_single_input(tensor, dim):
+    if not -tensor.ndim <= dim < tensor.ndim:
+        raise IndexError("cat dimension out of range")
+    out = torch.empty_strided(
+        tensor.shape, tensor.stride(), dtype=tensor.dtype, device=tensor.device
+    )
+    src = StridedBuffer(tensor, tensor.shape, tensor.stride())
+    dst = StridedBuffer(out, out.shape, out.stride())
+    copy_func.instantiate(tensor.ndim)(src, out0=dst)
+    return out
+
+
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
+    # Fake, Meta, and tracing tensors must not enter the tuned storage path.
+    if any(_is_graph_tensor(t) for t in A) or any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat as common_cat
+
+        return common_cat(A, dim)
     logger.debug("GEMS_KUNLUNXIN CAT")
 
     if len(A) == 0:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")
     if len(A) == 1:
-        return A[0]
+        return _copy_cat_single_input(A[0], dim)
 
     # remove torch.Size([0]) tensors
     empty_template = A[0]
@@ -148,7 +174,7 @@ def cat(
     if len(A) == 0:
         return torch.empty_like(empty_template)
     elif len(A) == 1:
-        return A[0]
+        return _copy_cat_single_input(A[0], dim)
 
     assert dim >= -A[0].ndim and dim < A[0].ndim, f"Invalid dim: {dim}"
     # Convert negative dim to positive
@@ -352,6 +378,31 @@ def cat_out(
     # the exact same tuned StridedBuffer + pointwise_dynamic `copy_func` path
     # that the kunlunxin `cat` override already uses (bounded tiles + autoGrid +
     # libentry cache), just writing into the caller-provided `out`.
+    if (
+        _is_graph_tensor(out)
+        or any(_is_graph_tensor(t) for t in A)
+        or not out.is_contiguous()
+        or any(
+            t.ndim == 0
+            or t.numel() == 0
+            or not t.is_contiguous()
+            or t.numel() > 2**31 - 1
+            or t.device != out.device
+            or t.dtype != out.dtype
+            or t.dtype != A[0].dtype
+            for t in A
+        )
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
+
+    # Vendor kernels must observe the same write contract as the shared path.
+    output_numel = sum(t.numel() for t in A)
+    for tensor in A:
+        assert_no_overlap(out, tensor)
+        if output_numel != out.numel():
+            assert_no_overlap(out, tensor, destination_numel=output_numel)
     logger.debug("GEMS_KUNLUNXIN CAT_OUT")
 
     if len(A) == 0:
