@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.full import full
 from flag_gems.ops.index_select import index_select
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
@@ -370,6 +371,11 @@ def index_fill_backward(grad_output, dim, index, value_is_tensor):
     gradient sums the output gradient over the filled positions.
     """
     logger.debug("GEMS INDEX_FILL_BACKWARD")
+    if index.numel() == 0:
+        grad_value = None
+        if value_is_tensor:
+            grad_value = full((), 0, dtype=grad_output.dtype, device=grad_output.device)
+        return grad_output, grad_value
     grad_input = index_fill(grad_output, dim, index, 0)
     grad_value = None
     if value_is_tensor:
