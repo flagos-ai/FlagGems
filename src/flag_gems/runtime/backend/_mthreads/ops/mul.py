@@ -41,6 +41,7 @@ from flag_gems.ops.mul import (
     _mul,
     _mul_,
     _mul_contiguous_tile,
+    _next_power_of_2,
     _prune_contiguous_configs,
     mul_kernel,
 )
@@ -369,7 +370,7 @@ def _mul_outer_broadcast(
     N_COLS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    BLOCK_N: tl.constexpr = min(BLOCK_SIZE, triton.next_power_of_2(N_COLS))
+    BLOCK_N: tl.constexpr = min(BLOCK_SIZE, _next_power_of_2(N_COLS))
     BLOCK_M: tl.constexpr = max(1, BLOCK_SIZE // BLOCK_N)
     COL_TILES: tl.constexpr = tl.cdiv(N_COLS, BLOCK_N)
     pid = tl.program_id(0)
@@ -546,7 +547,7 @@ def _launch_2d_broadcast(
             outer_cols = cols
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     if outer_cols:
-        padded = triton.next_power_of_2(outer_cols)
+        padded = _next_power_of_2(outer_cols)
         grid = lambda meta: (
             triton.cdiv(out_shape[0], max(1, meta["BLOCK_SIZE"] // padded))
             * triton.cdiv(outer_cols, min(meta["BLOCK_SIZE"], padded)),
