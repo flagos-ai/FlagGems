@@ -38,6 +38,19 @@ if flag_gems.vendor_name == "ascend":
 
     _CANN_VERSION = get_cann_version()
 
+# P800 native aten::upsample_bicubic2d_backward never returns for
+# input_size=(1,3,1,1), output_size=(31,37), align_corners=True: a fresh
+# process that only calls the native op prints its entry and is still inside
+# the launch 90 s later (killed). The batch policy therefore compares this
+# operator on the H800 baseline for every core case.
+_P800_NATIVE_HANG = pytest.mark.skip_native(
+    vendors="kunlunxin",
+    reason=(
+        "P800 native bicubic backward hangs (>90 s) on the core case "
+        "input_size=(1,3,1,1), output_size=(31,37), align_corners=True"
+    ),
+)
+
 pytestmark = pytest.mark.skipif(
     _CANN_VERSION == "8.5.0",
     reason="CANN 8.5.0 is accuracy-only: benchmark execution has not been validated",
@@ -57,6 +70,13 @@ DTYPES = [
                 reason=(
                     "Iluvatar native FP64 bicubic backward returns zeros for "
                     "valid nonzero inputs; no valid native baseline"
+                ),
+            ),
+            pytest.mark.skipif(
+                flag_gems.vendor_name == "kunlunxin",
+                reason=(
+                    "kunlunxin reports fp64_enabled=False and silently stores "
+                    "FP64 tensors as FP32; no FP64 latency can be measured"
                 ),
             ),
         ],
@@ -79,6 +99,10 @@ CASES = [
     ("small_scale", (1, 3, 13, 17), (23, 31), 0.6, 0.8, "contiguous"),
     ("noncontiguous", (2, 3, 13, 17), (23, 31), None, None, "strided"),
 ]
+_CASE_NAMES = {
+    (tuple(shape), tuple(output_size), sh, sw, layout): name
+    for name, shape, output_size, sh, sw, layout in CASES
+}
 
 
 class UpsampleBicubic2dBackwardBenchmark(base.Benchmark):
@@ -86,6 +110,27 @@ class UpsampleBicubic2dBackwardBenchmark(base.Benchmark):
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = CASES
+
+    def record_shapes(self, *args, **kwargs):
+        detail = super().record_shapes(*args, **kwargs)
+        # The H800 baseline rows for this operator are keyed by the semantic
+        # case name (<case>_align<0|1>), and the tensor signature alone cannot
+        # tell `explicit_scales` from `noncontiguous` (same tensor shapes; only
+        # the strides and the optional scales differ). Hand the exact key to
+        # lookup_base_record_ex for kunlunxin; other vendors keep the plain
+        # shape record they had before.
+        if flag_gems.vendor_name == "kunlunxin" and len(args) >= 6:
+            go, output_size, input_size, align_corners, sh, sw = args[:6]
+            layout = "strided" if go.stride(-1) != 1 else "contiguous"
+            name = _CASE_NAMES.get(
+                (tuple(input_size), tuple(output_size), sh, sw, layout)
+            )
+            if name is not None:
+                return {
+                    "baseline_key": f"{name}_align{int(bool(align_corners))}",
+                    "detail": detail,
+                }
+        return detail
 
     def get_input_iter(self, cur_dtype):
         for _, shape, output_size, sh, sw, layout in self.shapes:
@@ -116,6 +161,7 @@ class UpsampleBicubic2dBackwardBenchmark(base.Benchmark):
 
 
 @pytest.mark.upsample_bicubic2d_backward
+@_P800_NATIVE_HANG
 @pytest.mark.parametrize("dtype", DTYPES, ids=["f32", "f64", "f16", "b16"])
 def test_upsample_bicubic2d_backward(dtype):
     bench = UpsampleBicubic2dBackwardBenchmark(
@@ -130,6 +176,7 @@ def test_upsample_bicubic2d_backward(dtype):
 @pytest.mark.upsample_bicubic2d_backward
 @pytest.mark.parametrize("dtype", DTYPES, ids=["f32", "f64", "f16", "b16"])
 @pytest.mark.upsample_bicubic2d_backward_grad_input
+@_P800_NATIVE_HANG
 def test_upsample_bicubic2d_backward_grad_input(dtype):
     bench = UpsampleBicubic2dBackwardBenchmark(
         op_name="upsample_bicubic2d_backward.grad_input",

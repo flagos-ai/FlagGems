@@ -34,6 +34,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
     has_no_duplicates,
+    next_pow2,
     tensorview_call,
     tile_fits_ub,
     tile_rows_for_ub,
@@ -147,7 +148,7 @@ if HAS_TENSORVIEW:
         if block_t is None:
             # Accumulating also keeps the destination tile live.
             block_t = tile_rows_for_ub(
-                triton.next_power_of_2(width) * out.element_size(),
+                next_pow2(width) * out.element_size(),
                 2 if accumulate else 1,
                 TV_BLOCK_T,
             )
@@ -159,7 +160,7 @@ if HAS_TENSORVIEW:
         # num_indices rows would be a PyTorch copy in a host function, and
         # those shapes go to the generic path instead.
         values = values.reshape(num_indices, width).contiguous()
-        grid = (triton.cdiv(num_indices, block_t),)
+        grid = (-(-num_indices // block_t),)
         kernel = index_put_accumulate_tv_kernel if accumulate else index_put_tv_kernel
         with torch_device_fn.device(out.device):
             kernel[grid](
@@ -170,7 +171,7 @@ if HAS_TENSORVIEW:
                 num_rows,
                 WIDTH=width,
                 BLOCK_T=block_t,
-                BLOCK_WIDTH=triton.next_power_of_2(width),
+                BLOCK_WIDTH=next_pow2(width),
             )
         return out
 
@@ -220,7 +221,7 @@ if HAS_TENSORVIEW:
         # A wide collapsed row overflows UB, which is a compile error. Same
         # row_bytes and live_tiles the launch uses.
         if not tile_fits_ub(
-            triton.next_power_of_2(math.prod(row_shape)) * inp.element_size(),
+            next_pow2(math.prod(row_shape)) * inp.element_size(),
             2 if accumulate else 1,
         ):
             return False
