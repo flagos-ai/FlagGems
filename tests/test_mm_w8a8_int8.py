@@ -18,6 +18,7 @@ import torch
 import flag_gems
 from flag_gems.runtime import torch_device_fn
 
+from . import accuracy_utils as utils
 from .accuracy_utils import gems_assert_equal
 
 pytestmark = pytest.mark.mm_w8a8
@@ -25,12 +26,13 @@ pytestmark = pytest.mark.mm_w8a8
 # enflame(GCU) mm_w8a8_int8/gemm uses the same FP32 dequant semantics as the
 # vendor-independent CPU INT64 reference, so all cases run there; only the
 # graph/stream cases need torch.cuda CUDAGraph, which the GCU runtime lacks.
-_GRAPH_CAPABLE = ("thead", "enflame")
-if flag_gems.vendor_name == "enflame":
+_GENERIC_INT8 = ("nvidia", "iluvatar")
+_GRAPH_CAPABLE = ("thead", "enflame", *_GENERIC_INT8)
+if flag_gems.vendor_name in ("enflame", "iluvatar"):
     from flag_gems.runtime import torch_device_fn as _torch_device_fn
 
     if not hasattr(_torch_device_fn, "CUDAGraph"):
-        _GRAPH_CAPABLE = ("thead",)
+        _GRAPH_CAPABLE = tuple(v for v in _GRAPH_CAPABLE if v != flag_gems.vendor_name)
 
 
 SHAPES = [
@@ -63,7 +65,8 @@ SHAPES = [
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+    flag_gems.vendor_name not in ("thead", "enflame", *_GENERIC_INT8),
+    reason="thead/enflame/generic only",
 )
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -84,7 +87,7 @@ def test_mm_w8a8_int8(shape, dtype):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "ascend", "enflame"),
+    flag_gems.vendor_name not in ("thead", "ascend", "enflame", *_GENERIC_INT8),
     reason="INT8 strided matrices",
 )
 @pytest.mark.parametrize("layout", ["row_major", "sliced", "broadcast"])
@@ -162,7 +165,8 @@ def test_mm_w8a8_int8_updates(use_graph, use_out, shape):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+    flag_gems.vendor_name not in ("thead", "enflame", *_GENERIC_INT8),
+    reason="thead/enflame/generic only",
 )
 @pytest.mark.parametrize("shape", [(2, 3, 0), (0, 3, 8), (2, 0, 8), (0, 0, 0)])
 @pytest.mark.mm_w8a8
@@ -177,7 +181,8 @@ def test_mm_w8a8_int8_empty(shape):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+    flag_gems.vendor_name not in ("thead", "enflame", *_GENERIC_INT8),
+    reason="thead/enflame/generic only",
 )
 @pytest.mark.mm_w8a8
 def test_mm_w8a8_int8_reject_float():
@@ -221,7 +226,8 @@ def _assert_reference(a, b, sa, sb, out, bias=None):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+    flag_gems.vendor_name not in ("thead", "enflame", *_GENERIC_INT8),
+    reason="thead/enflame/generic only",
 )
 @pytest.mark.parametrize(
     "shape",
@@ -256,7 +262,7 @@ def test_scaled_bias(shape, out_dtype, scales):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "ascend", "enflame"),
+    flag_gems.vendor_name not in ("thead", "ascend", "enflame", *_GENERIC_INT8),
     reason="INT8 default output dtype",
 )
 @pytest.mark.parametrize("shape", [(2, 3, 0), (0, 3, 8), (2, 0, 8), (0, 0, 0)])
@@ -313,7 +319,8 @@ def test_scaled_graph_bias_updates(shape, scalar):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+    flag_gems.vendor_name not in ("thead", "enflame", *_GENERIC_INT8),
+    reason="thead/enflame/generic only",
 )
 @pytest.mark.parametrize(
     "invalid",
@@ -375,7 +382,7 @@ def test_scaled_validation(invalid):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "ascend", "enflame"),
+    flag_gems.vendor_name not in ("thead", "ascend", "enflame", *_GENERIC_INT8),
     reason="INT8 default output dtype",
 )
 @pytest.mark.parametrize(
@@ -393,7 +400,8 @@ def test_tensor_scales_without_bias(shape):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+    flag_gems.vendor_name not in ("thead", "enflame", *_GENERIC_INT8),
+    reason="thead/enflame/generic only",
 )
 def test_scaled_unaligned_weight():
     m, n, k = 2, 16, 128
@@ -425,7 +433,7 @@ def reference(a, b, sa, sb, bias=None, dtype=torch.float32):
     return value.to(dtype)
 
 
-_PREQUANTIZED = ("hygon", "metax", "ascend", "enflame")
+_PREQUANTIZED = ("hygon", "metax", "ascend", "enflame", *_GENERIC_INT8)
 
 
 @pytest.mark.skipif(
@@ -474,7 +482,7 @@ def test_prequantized(shape, dtype, scalar, bias_on, layout):
 
 
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("hygon", "ascend", "enflame"),
+    flag_gems.vendor_name not in ("hygon", "ascend", "enflame", *_GENERIC_INT8),
     reason="INT8 long-K accumulation",
 )
 @pytest.mark.parametrize("code", [-128, 127])
@@ -591,3 +599,22 @@ def test_invalid(bad):
         sb = out[0]
     with pytest.raises((ValueError, TypeError)):
         flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _GENERIC_INT8, reason="generic INT8 path"
+)
+@pytest.mark.parametrize("k", [131071, 131072, 131073])
+def test_int8_accumulator_boundary(k, caplog):
+    a, b, sa, sb = inputs(1, 2, k)
+    a.fill_(-128)
+    b[:, 0].fill_(-128)
+    b[:, 1].fill_(127)
+    sa.fill_(1)
+    sb.fill_(1)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.mm_w8a8_int8)):
+        y = flag_gems.mm_w8a8_int8(a, b, sa, sb, torch.float32)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.mm_w8a8_int8)} MM_W8A8_INT8" in caplog.text
+    )
+    gems_assert_equal(y.cpu(), reference(a, b, sa, sb))
