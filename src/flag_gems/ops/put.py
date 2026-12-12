@@ -440,6 +440,9 @@ def _flat_copy(dst, src):
         if _VENDOR_NAME == "kunlunxin":
             from flag_gems.runtime.backend._kunlunxin.ops.copy import copy_
 
+            if src.is_complex():
+                copy_(torch.view_as_real(dst), torch.view_as_real(src))
+                return dst
             return copy_(dst, src)
         # Triton has no complex dtype; copying the interleaved real views moves the
         # same bytes because both views are dense with matching strides.
