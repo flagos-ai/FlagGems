@@ -109,8 +109,15 @@ def test_mul_mthreads_fp8_overflow(dtype, layout):
     assert_result(aliased)
     if layout == "contiguous":
         aliased = x.clone()
-        with flag_gems.use_gems(include=["mul_"]):
+        lib = torch.library.Library("aten", "IMPL")
+        previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+        try:
+            flag_gems.only_enable(lib=lib, include=["mul_"])
+            assert "mul_.Tensor" in flag_gems.current_work_registrar.get_all_keys()
             actual = torch.ops.aten.mul_.Tensor(aliased, y)
+        finally:
+            lib._destroy()
+            flag_gems.current_work_registrar = previous_registrar
         assert actual is aliased
         assert_result(actual)
 
