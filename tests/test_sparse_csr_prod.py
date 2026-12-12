@@ -117,13 +117,17 @@ def test_sparse_csr_prod_empty_input(dim):
     res_out = flag_gems.sparse_csr_prod(sp, dim, True)
 
     assert res_out._nnz() == ref_out._nnz() == 0
-    if flag_gems.vendor_name == "enflame" and ref_out.values().dim() == 0:
+    if (
+        flag_gems.vendor_name in ("enflame", "kunlunxin")
+        and ref_out.values().dim() == 0
+    ):
         pytest.skip(
-            "enflame GCU: the fully reduced empty descriptor (crow = [0, 0]) "
-            "carries an uninitialized 0-d value buffer in ATen itself -- the CPU "
-            "reference was observed holding 5.67e-22 -- so this case compares two "
-            "uninitialized buffers and cannot be deterministic. The descriptor "
-            "shape and the zero stored-element count are still asserted above."
+            "the fully reduced empty descriptor (crow = [0, 0]) carries an "
+            "uninitialized 0-d value buffer in ATen itself -- the CPU "
+            "reference was observed holding 5.67e-22 -- so this case compares "
+            "two uninitialized buffers and cannot be deterministic. The "
+            "descriptor shape and the zero stored-element count are still "
+            "asserted above."
         )
     _assert_csr_close(res_out, ref_out, torch.float32)
 
@@ -133,6 +137,10 @@ def test_sparse_csr_prod_empty_input(dim):
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.float16])
 def test_sparse_csr_prod_dtype(dim, dtype):
     """An explicit dtype casts both the payload and the product."""
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        # Kunlunxin XPU (torch_xmlir) silently downgrades float64 tensors to
+        # float32, so the requested dtype cannot be represented on this device.
+        pytest.skip("float64 is not supported by this device")
     sp = _make_csr((32, 32), torch.float32, device=flag_gems.device)
 
     ref_out = torch.ops.aten._sparse_csr_prod.dim_dtype(
