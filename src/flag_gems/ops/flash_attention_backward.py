@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device
+from flag_gems.utils import libtuner
 
 try:
     from triton.knobs import autotuning as _autotuning_knobs
@@ -130,7 +131,7 @@ def _prune_dense_dq_configs(configs, named_args, **kwargs):
     return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG]
 
 
-@triton.autotune(
+@libtuner(
     configs=[*_DQ_CONFIGS, _SINGLE_STAGE_DENSE_CONFIG],
     prune_configs_by={"early_config_prune": _prune_dense_dq_configs},
     # HAS_BIAS/DO_BIAS_GRAD must be part of the key: they change the kernel's
@@ -356,7 +357,7 @@ def _prune_dense_dkv_configs(configs, named_args, **kwargs):
     return [cfg for cfg in configs if cfg != _SINGLE_STAGE_DENSE_CONFIG or split_dv]
 
 
-@triton.autotune(
+@libtuner(
     configs=[*_DKV_CONFIGS, _SINGLE_STAGE_DENSE_CONFIG],
     prune_configs_by={"early_config_prune": _prune_dense_dkv_configs},
     # HAS_BIAS must be part of the key: it changes the kernel's shared-memory
@@ -601,7 +602,7 @@ def _flash_attn_bwd_dkv(
     )
 
 
-@triton.autotune(
+@libtuner(
     configs=_DQ_CONFIGS,
     # HAS_BIAS/DO_BIAS_GRAD must be part of the key: they change the kernel's
     # shared-memory footprint, and a config tuned without an attention bias
@@ -814,7 +815,7 @@ def _flash_attn_bwd_varlen_dq_fused(
     )
 
 
-@triton.autotune(
+@libtuner(
     configs=_DKV_CONFIGS,
     # HAS_BIAS must be part of the key: it changes the kernel's shared-memory
     # footprint, and a config tuned without an attention bias can exceed the
