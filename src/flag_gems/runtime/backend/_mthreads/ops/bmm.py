@@ -872,6 +872,7 @@ def _try_bmm_fast_path(a, b, out=None):
 
 @matrix_contract(3, handle_empty=False)
 def bmm(a, b):
+    logger.debug("GEMS_MTHREADS BMM")
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
         return _MThreadsBmmFunction.apply(a, b)
     return _bmm_forward(a, b)
