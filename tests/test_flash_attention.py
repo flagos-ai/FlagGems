@@ -1167,6 +1167,131 @@ def test_splitkv_mha_output_layout(monkeypatch, layout, dtype):
     assert_no_stray_writes(backing, occupied)
 
 
+@KUNLUNXIN_SPLITKV_SKIP
+@pytest.mark.flash_kernel
+@pytest.mark.flash_attention_forward
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("layout", ["bshd", "gapped"])
+def test_splitkv_combine_all_masked_rows(layout, dtype):
+    """Rows whose KV splits are all empty (LSE == -inf) must emit 0 output and
+    -inf LSE instead of NaN from (-inf) - (-inf) and 0 / 0, while leaving
+    partially-masked and fully-valid peer rows unaffected.
+    """
+    batch, seq, heads, dim, splits, block_m = 2, 17, 3, 64, 4, 8
+    partial_cpu, lse_cpu = make_splits(batch, seq, heads, dim, splits)
+    # Mark batch 0 completely masked (all splits -inf) and batch 1 partially masked
+    # on selected queries so one launch exercises all-masked, partial, and full rows.
+    lse_cpu[:, 0, :, :] = float("-inf")
+    lse_cpu[:, 1, 0, :5] = float("-inf")
+    lse_cpu[1:, 1, 1, 5:10] = float("-inf")
+
+    # Compute exact reference: masked rows have zero output and -inf LSE.
+    all_masked = torch.isneginf(lse_cpu).all(dim=0)
+    safe_lse = lse_cpu.masked_fill(all_masked.unsqueeze(0), 0.0)
+    weights = torch.softmax(safe_lse.double(), dim=0)
+    weights = weights.masked_fill(all_masked.unsqueeze(0), 0.0)
+    expected = (partial_cpu.double() * weights[..., None]).sum(0).permute(0, 2, 1, 3)
+    expected_lse = torch.logsumexp(lse_cpu.double(), dim=0).float()
+
+    out, backing, occupied = make_output(batch, seq, heads, dim, dtype, layout)
+    partial = partial_cpu.to(flag_gems.device)
+    lse = lse_cpu.to(flag_gems.device)
+    final_lse = torch.empty((batch, heads, seq), device=flag_gems.device)
+
+    launch_combine(out, final_lse, partial, lse, block_m)
+
+    out_cpu = out.cpu()
+    lse_out_cpu = final_lse.cpu()
+    assert not torch.isnan(out_cpu).any()
+    assert not torch.isnan(lse_out_cpu).any()
+    torch.testing.assert_close(out_cpu, expected.to(dtype), atol=0.016, rtol=0.016)
+    masked_bshd = all_masked.permute(0, 2, 1).unsqueeze(-1).expand_as(out_cpu)
+    assert torch.all(out_cpu[masked_bshd] == 0)
+    assert torch.all(torch.isneginf(lse_out_cpu[all_masked]))
+    torch.testing.assert_close(
+        lse_out_cpu[~all_masked], expected_lse[~all_masked], atol=1e-5, rtol=1e-5
+    )
+    assert_no_stray_writes(backing, occupied)
+
+
+@KUNLUNXIN_SPLITKV_SKIP
+@pytest.mark.flash_api
+@pytest.mark.flash_attention_forward
+@pytest.mark.skipif(
+    vendor_name == "ascend",
+    reason="Generic mha_fwd requires CUDA device properties and pipeline support",
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_splitkv_mha_causal_all_masked_rows(monkeypatch, dtype):
+    """End-to-end `mha_fwd(..., is_causal=True)` with seqlen_q > seqlen_k:
+    bottom-right causal masking leaves the leading `seqlen_q - seqlen_k` query
+    rows with zero visible keys across every KV split, exercising the all-`-inf`
+    guard inside `flash_fwd_splitkv_combine_kernel`.
+    """
+    batch, seq, heads, dim, kv_seq = 2, 288, 2, 64, 256
+    generator = torch.Generator().manual_seed(31)
+    q_cpu = torch.randn((batch, seq, heads, dim), generator=generator).to(dtype)
+    k_cpu = torch.randn((batch, kv_seq, heads, dim), generator=generator).to(dtype)
+    v_cpu = torch.randn((batch, kv_seq, heads, dim), generator=generator).to(dtype)
+    q, k, v = [x.to(flag_gems.device) for x in (q_cpu, k_cpu, v_cpu)]
+    out, backing, occupied = make_output(batch, seq, heads, dim, dtype, "bshd")
+
+    tasks = batch * heads * triton.cdiv(seq, flash_api.block_m_splitkv_heuristic(dim))
+    get_properties = flash_api.torch_device_fn.get_device_properties
+
+    class DeviceProperties:
+        # Force at least two KV splits deterministically across devices.
+        multi_processor_count = tasks * 2
+
+        def __init__(self, properties):
+            self.properties = properties
+
+        def __getattr__(self, name):
+            return getattr(self.properties, name)
+
+    monkeypatch.setattr(
+        flash_api.torch_device_fn,
+        "get_device_properties",
+        lambda *args, **kwargs: DeviceProperties(get_properties(*args, **kwargs)),
+    )
+
+    observed_splits = []
+    original = flash_api.flash_fwd_splitkv_combine_kernel
+
+    class ObserveCombine:
+        def __getitem__(self, grid):
+            def run(**kwargs):
+                observed_splits.append(kwargs["n_splits"])
+                return original[grid](**kwargs)
+
+            return run
+
+    monkeypatch.setattr(flash_api, "flash_fwd_splitkv_combine_kernel", ObserveCombine())
+
+    result = flash_api.mha_fwd(
+        q, k, v, out, None, 0.0, dim**-0.5, True, -1, -1, 0.0, False
+    )
+    assert observed_splits and all(n > 1 for n in observed_splits)
+
+    expected_out, expected_lse = dense_flash_attention_ref(
+        q_cpu, k_cpu, v_cpu, dim**-0.5, is_causal=True
+    )
+    actual_out = result[0].cpu()
+    actual_lse = result[4].cpu()
+    assert not torch.isnan(actual_out).any()
+    assert not torch.isnan(actual_lse).any()
+    assert torch.all(actual_out[:, : seq - kv_seq] == 0)
+    assert torch.all(torch.isneginf(actual_lse[:, :, : seq - kv_seq]))
+    torch.testing.assert_close(actual_out, expected_out.to(dtype), atol=0.02, rtol=0.02)
+    torch.testing.assert_close(
+        actual_lse[:, :, seq - kv_seq :],
+        expected_lse[:, :, seq - kv_seq :],
+        atol=0.02,
+        rtol=0.02,
+    )
+    assert_no_stray_writes(backing, occupied)
+
+
 # Ascend attention regressions for UB limits, padded heads, and tail handling.
 
 
