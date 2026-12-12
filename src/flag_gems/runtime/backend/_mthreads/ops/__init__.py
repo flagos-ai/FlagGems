@@ -163,6 +163,7 @@ from .atan2 import atan2
 from .atan2_ import atan2_
 from .avg_pool2d import avg_pool2d_backward
 from .batch_norm import batch_norm, batch_norm_backward
+from .bf16_sort import sort_stable
 from .bucketize import bucketize
 from .celu import celu
 from .channel_shuffle import channel_shuffle
@@ -225,7 +226,7 @@ from .isin import isin
 from .kaiser_window import kaiser_window, kaiser_window_beta, kaiser_window_periodic
 from .kl_div import kl_div
 from .kthvalue import kthvalue
-from .layernorm import layer_norm_backward
+from .layernorm import layer_norm, layer_norm_backward, native_layer_norm
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
@@ -295,11 +296,12 @@ from .replication_pad3d_backward import replication_pad3d_backward
 from .resolve_conj import resolve_conj
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from .round_ import round_
+from .router_gemm import router_gemm
 from .scaled_grouped_mm import scaled_grouped_mm
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .silu_backward import silu_backward
 from .softplus_backward import softplus_backward
-from .sort import sort, sort_stable
+from .sort import sort
 from .special_bessel_j0 import special_bessel_j0
 from .special_bessel_j1 import special_bessel_j1
 from .special_bessel_y0 import special_bessel_y0
@@ -570,6 +572,7 @@ __all__ = [
     "kaiser_window_periodic",
     "kl_div",
     "kthvalue",
+    "layer_norm",
     "layer_norm_backward",
     "lcm",
     "lcm_",
@@ -613,6 +616,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "native_layer_norm",
     "new_zeros",
     "nll_loss2d",
     "nonzero_numpy",
@@ -650,6 +654,7 @@ __all__ = [
     "resolve_conj",
     "rms_norm_w8a16_fp8",
     "round_",
+    "router_gemm",
     "scaled_grouped_mm",
     "scatter_reduce",
     "scatter_reduce_",

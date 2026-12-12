@@ -45,6 +45,30 @@ def test_multiply_(shape, dtype):
 
 @pytest.mark.multiply_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_multiply__low_precision_fp8(shape, dtype):
+    # In-place fp8 multiply: the kernel computes in float32 and stores back
+    # into the fp8 self tensor, matching the native CPU reference bitwise.
+    if shape == () or shape == (1,):
+        # Native CPU fp8 multiply has no kernel for 0-dim or 1-element
+        # tensors either; skip the shapes the native reference rejects.
+        pytest.skip("native CPU fp8 mul has no kernel for this shape")
+    inp1 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+    inp2 = (torch.randn(shape, dtype=torch.float32, device="cpu") * 0.3).to(
+        dtype=dtype, device=flag_gems.device
+    )
+
+    ref_out = (inp1.cpu().float() * inp2.cpu().float()).to(inp1.dtype)
+    res_out = flag_gems.multiply_(inp1, inp2)
+
+    assert res_out.dtype == ref_out.dtype == dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.multiply_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_multiply_tensor_scalar_(shape, scalar, dtype):

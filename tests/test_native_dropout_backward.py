@@ -204,8 +204,12 @@ def reference_inputs(op, case, differentiable):
 
 
 def reference_output(op, case, refs):
-    result = case.call(False, *refs, **case.kwargs)
-    return result
+    if flag_gems.vendor_name == "ascend" and refs[0].device.type != "cpu":
+        grad, mask, scale = refs
+        return case.call(False, grad.cpu(), mask.cpu(), scale, **case.kwargs).to(
+            grad.device
+        )
+    return case.call(False, *refs, **case.kwargs)
 
 
 def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False):
@@ -362,6 +366,10 @@ def test_saved_hooks_and_fresh_data(hooks):
 
 @pytest.mark.dropout
 @pytest.mark.native_dropout_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="This test observes CUDA streams and the CUDA Triton launcher ABI",
+)
 def test_nondefault_stream():
     check_stream("native_dropout_backward")
 
