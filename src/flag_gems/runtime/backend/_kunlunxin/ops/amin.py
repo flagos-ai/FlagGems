@@ -960,7 +960,7 @@ def amin_backward_tile_kernel(
     BLOCK_N: tl.constexpr,
     NEED_MASK: tl.constexpr,
 ):
-    """Single-pass tie-aware amax backward over a contiguous [M, N] view.
+    """Single-pass tie-aware amin backward over a contiguous [M, N] view.
 
     One load and one store of the reduction row: the tie count is reduced
     in-register from the same tile that is written back. Lanes outside the
@@ -1007,7 +1007,6 @@ def amin_backward_tile_kernel(
         tl.store(grad_input + base + cols, result, mask=mask)
     else:
         tl.store(grad_input + base + cols, result)
-
 
 
 @libentry()
