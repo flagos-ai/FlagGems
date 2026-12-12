@@ -60,6 +60,11 @@ def _native_input_grad(x, grad, p):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_dropout_backward_flat(dtype, p):
     """The explicit entry matches native autograd bit-exactly for every p."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU has no aten::_fused_dropout / aten::_masked_scale kernel; "
+            "the native backward oracle cannot be constructed"
+        )
     if dtype == torch.float64 and not utils.fp64_is_supported:
         pytest.skip("Device does not support float64")
     x = torch.randn(7777, dtype=dtype, device=flag_gems.device, requires_grad=True)
@@ -78,6 +83,11 @@ def test_fused_dropout_backward_flat(dtype, p):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_dropout_backward_shapes(dtype):
     """Scalars, vectors, multidimensional and empty tensors."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU has no aten::_fused_dropout / aten::_masked_scale kernel; "
+            "the native backward oracle cannot be constructed"
+        )
     if dtype == torch.float64 and not utils.fp64_is_supported:
         pytest.skip("Device does not support float64")
     shapes = [(), (1,), (17,), (2, 19, 7), (1024, 1024), (2, 0, 3)]
@@ -93,6 +103,11 @@ def test_fused_dropout_backward_shapes(dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_fused_dropout_backward_non_contiguous(dtype):
     """A transposed upstream gradient and a transposed forward input."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU has no aten::_fused_dropout / aten::_masked_scale kernel; "
+            "the native backward oracle cannot be constructed"
+        )
     if dtype == torch.float64 and not utils.fp64_is_supported:
         pytest.skip("Device does not support float64")
     base = torch.randn((48, 64), dtype=dtype, device=flag_gems.device)
