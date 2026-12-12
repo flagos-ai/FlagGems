@@ -122,7 +122,9 @@ def _make_inputs(num_tokens, hidden_size, top_k):
 )
 def test_stage_deepseek_v4_mega_moe_inputs_accuracy(num_tokens, hidden_size, top_k):
     hidden_states, topk_weights, topk_ids = _make_inputs(num_tokens, hidden_size, top_k)
-    if utils.TO_CPU:
+    # Native KLX cannot convert the FP8 reference. Keep the staged kernel on device.
+    cpu_reference = utils.TO_CPU or flag_gems.vendor_name == "kunlunxin"
+    if cpu_reference:
         ref_hidden_states = hidden_states.cpu()
         ref_topk_weights = topk_weights.cpu()
         ref_topk_ids = topk_ids.cpu()
@@ -150,8 +152,8 @@ def test_stage_deepseek_v4_mega_moe_inputs_accuracy(num_tokens, hidden_size, top
     )
     torch.cuda.synchronize()
 
-    if utils.TO_CPU:
-        x_fp8 = x_fp8.cpu()
+    if cpu_reference:
+        x_fp8 = x_fp8.view(torch.uint8).cpu()
         x_sf = x_sf.cpu()
         topk_idx_out = topk_idx_out.cpu()
         topk_weights_out = topk_weights_out.cpu()
