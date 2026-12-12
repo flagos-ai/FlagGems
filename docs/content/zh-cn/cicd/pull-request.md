@@ -116,7 +116,7 @@ ID；与算子相关的步骤只有在检测到变更时才会运行：
 | `build-doc` | `documentation`（且 PR 已合并） | 通过 `sync-docs.yaml` 同步文档 |
 | `cpp-op` | `ops/cpp` | 构建并运行 C++ 扩展测试套件（`cpp-op-test.yaml`） |
 | `triton-test` | `tests` | 运行在 NVIDIA A100-40G 服务器上（安装官方 upstream Triton 编译器而非 FlagTree），对变更算子运行 `tools/test-op.sh` 进行单元测试，作业定义在共享的 `triton-test.yaml` 中 |
-| `examples` | `examples` | 运行 `tools/test-examples.sh`（端到端模型测试） |
+| `examples` | `examples` | 在 `nvidia-a100-0` runner 上，与 `triton-test` 相同的容器镜像内，先执行 `pip install -e ".[test]"`，再运行 `tools/test-examples.sh`（端到端模型测试） |
 | `backend-tests` | 任意 `vendor/*` 标签 | 针对每个匹配的后端/runner 运行一次 `backend-test.yaml` |
 | `alpha-ops` | `ops/alpha` | 在 NVIDIA 上运行实验性算子的测试脚本 |
 

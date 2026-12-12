@@ -45,7 +45,8 @@ Runs the entire operator test suite (not just changed operators):
   `op-ut-coverage-shard<N>` artifact.
 - `ascend-op` — the same full suite in 4 shards on the `cann9` runner, run
   through `backend-test.yaml` with the `ascend-cann900` backend.
-- `examples` — `tools/test-examples.sh` against all example/model tests.
+- `examples` — `tools/test-examples.sh` against all example/model tests, on
+  the `nvidia-a100-0` runner inside the same container image as `triton-test`.
 
 ## `coverage.yaml` — publish coverage to the docs site
 

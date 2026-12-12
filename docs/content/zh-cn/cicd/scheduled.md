@@ -41,7 +41,7 @@ weight: 20
   `op-ut-coverage-shard<N>` 构件（artifact）上传。
 - `ascend-op` —— 在 `cann9` runner 上以 4 个分片运行同一套完整测试，通过
   `backend-test.yaml` 使用 `ascend-cann900` 后端。
-- `examples` —— 对所有示例/模型测试运行 `tools/test-examples.sh`。
+- `examples` —— 在 `nvidia-a100-0` runner 上、与 `triton-test` 相同的容器镜像内，对所有示例/模型测试运行 `tools/test-examples.sh`。
 
 ## `coverage.yaml` — 将覆盖率发布到文档站点
 
