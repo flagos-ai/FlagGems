@@ -76,15 +76,116 @@ def isolate_cost_model_state(monkeypatch):
     )
 
 
-def test_libentry_uses_platform_appropriate_lock():
+def test_libentry_uses_process_local_lock():
     if flag_gems.vendor_name == "ascend":
         assert softmax_kernel_inner.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
-        return
-    if sys.platform == "darwin":
-        expected_lock_type = type(threading.Lock())
     else:
-        expected_lock_type = type(multiprocessing.Lock())
-    assert type(softmax_kernel_inner.lock) is expected_lock_type
+        assert type(softmax_kernel_inner.lock) is type(threading.Lock())
+
+
+def test_libentry_replaces_inherited_lock(monkeypatch):
+    monkeypatch.setattr(libentry_mod, "_new_entry_lock", threading.Lock)
+    entry = libentry()(softmax_kernel_inner.jit_function)
+    inherited_lock = entry.lock
+    inherited_lock.acquire()
+    entry._lock_pid = -1
+    entry._cpu_cache["old-process"] = object()
+    entry._ensure_process_lock()
+    assert entry.lock is not inherited_lock
+    assert entry.lock.acquire(blocking=False)
+    entry.lock.release()
+    inherited_lock.release()
+    assert not entry._cpu_cache
+
+
+@pytest.mark.skipif(
+    "fork" not in multiprocessing.get_all_start_methods(), reason="requires fork"
+)
+@pytest.mark.parametrize("vendor", ["nvidia", "ascend"])
+def test_libentry_fork_child_first_calls_share_one_lock(monkeypatch, vendor):
+    monkeypatch.setattr(libentry_mod.device, "vendor_name", vendor)
+    # Exercise the real run/initialization path without touching a device runtime.
+    entry = object.__new__(libentry_mod.LibEntry)
+    entry.lock = libentry_mod._new_entry_lock()
+    entry._lock_pid = os.getpid()
+    entry._cache_binding = True
+    entry._flagtune_state = object()
+    clears = []
+
+    class CountingCache(dict):
+        def clear(self):
+            clears.append(id(self))
+            # Let the other first caller reach the initialization guard.
+            time.sleep(0.01)
+            super().clear()
+
+    entry.kernel_cache = (CountingCache(old=1),)
+    entry._cpu_cache = CountingCache(old=1)
+    entry._launch_plans = CountingCache(old=1)
+    entry._run_cached = lambda args, kwargs: id(entry.lock)
+    inherited_lock = entry.lock
+    inherited_lock.acquire()
+    ctx = multiprocessing.get_context("fork")
+    receiver, sender = ctx.Pipe(duplex=False)
+
+    def child():
+        barrier = threading.Barrier(2)
+        results = []
+
+        def first_call():
+            barrier.wait(timeout=5)
+            results.append(entry.run(grid=(1,)))
+
+        workers = [threading.Thread(target=first_call) for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5)
+        sender.send(
+            (
+                results,
+                clears,
+                entry.lock is not inherited_lock
+                and (
+                    vendor != "ascend"
+                    or entry.lock is libentry_mod._ASCEND_FIRST_RUN_LOCK
+                ),
+                entry._lock_pid == os.getpid(),
+                entry._flagtune_state is None,
+                all(
+                    not cache
+                    for cache in (
+                        *entry.kernel_cache,
+                        entry._cpu_cache,
+                        entry._launch_plans,
+                    )
+                ),
+            )
+        )
+        sender.close()
+
+    process = ctx.Process(target=child)
+    try:
+        # The child must also replace an inherited initialization gate.
+        with libentry_mod._PROCESS_INIT_LOCK:
+            process.start()
+        sender.close()
+        assert receiver.poll(15), "child initialization did not complete"
+        results, clears, fresh_lock, fresh_pid, reset_tune, empty_caches = (
+            receiver.recv()
+        )
+        process.join(timeout=5)
+        assert process.exitcode == 0
+        assert len(results) == 2 and results[0] == results[1]
+        assert len(clears) == 3 and len(set(clears)) == 3
+        assert fresh_lock and fresh_pid and reset_tune and empty_caches
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)
+        receiver.close()
+        sender.close()
+        inherited_lock.release()
 
 
 # not_raises is copied from https://gist.github.com/oisinmulvihill/45c14271fad7794a4a52516ecb784e69
@@ -2909,3 +3010,42 @@ def test_libcache_concurrent_write_on_signal():
                 cache_path.unlink()
             except sqlite3.Error:
                 pass
+
+
+@pytest.mark.parametrize("phase", ["launch", "pre_hook", "policy"])
+def test_tuner_releases_input_after_failure(monkeypatch, phase):
+    """Failed compile/tuning/launch calls cannot retain caller-owned storage."""
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected tuner failure")
+
+    config = triton.Config(
+        {"BLOCK": 16}, pre_hook=fail if phase == "pre_hook" else None
+    )
+
+    class FakeFn:
+        @staticmethod
+        def run(*args, **kwargs):
+            return fail()
+
+    class FakeTuner:
+        arg_names = ["x"]
+        configs = [config]
+        fn = FakeFn()
+        best_config = None
+
+    if phase == "policy":
+        monkeypatch.setattr(
+            libentry_mod, "_supports_flagtune_cost_model", lambda _: True
+        )
+        monkeypatch.setattr(cost_model_mod, "_COST_MODEL_DISABLED_OPS", {"failure"})
+        monkeypatch.setattr(cost_model_mod, "failure_key", fail)
+    tuner = FakeTuner()
+    tensor = torch.ones(16)
+    reference = weakref.ref(tensor)
+    with pytest.raises(RuntimeError, match="injected tuner failure"):
+        LibTuner.run(tuner, tensor)
+    assert tuner.nargs is None
+    del tensor
+    gc.collect()
+    assert reference() is None
