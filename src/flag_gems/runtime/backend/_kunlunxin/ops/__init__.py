@@ -1521,6 +1521,8 @@ __all__ = [
     "binary_cross_entropy_backward",
     "binary_cross_entropy_out",
     "binary_cross_entropy_with_logits",
+    "binomial",
+    "binomial_out",
     "bitwise_and_scalar",
     "bitwise_and_scalar_",
     "bitwise_and_scalar_tensor",
