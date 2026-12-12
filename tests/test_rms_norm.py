@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import math
+import os
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
@@ -27,6 +29,18 @@ if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
 else:
     FLOAT_DTYPES = utils.FLOAT_DTYPES
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.rms_norm
@@ -296,4 +310,115 @@ def test_rms_norm_ascend_review_weight_gradient(dtype, shape, normalized_shape):
     )
     torch.testing.assert_close(
         x.grad.cpu().float(), x_cpu.grad.float(), rtol=1e-2, atol=3e-5
+    )
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("width", [17, 4097])
+def test_operator_contract_rms_norm_forward(width):
+    x = torch.randn((3, width), device=flag_gems.device)
+    w = torch.randn(width, device=flag_gems.device)
+    ref = (
+        x.cpu()
+        * torch.rsqrt(torch.mean(x.cpu() ** 2, dim=-1, keepdim=True) + 1e-5)
+        * w.cpu()
+    )
+    utils.gems_assert_close(
+        flag_gems.rms_norm(x, (width,), w, 1e-5).cpu(),
+        ref,
+        ref.dtype,
+        torch_tolerances=(2e-5, 2e-5),
+    )
+
+
+@pytest.mark.rms_norm
+@pytest.mark.skipif(
+    os.environ.get("FLAGGEMS_LARGE_TENSOR_TESTS") != "1",
+    reason="explicit opt-in: allocates over 8 GiB for the int32 element boundary",
+)
+def test_operator_contract_rms_norm_crosses_int32_element_offset():
+    width = 1024
+    rows = 2**31 // width + 1
+    x = torch.ones((rows, width), dtype=torch.float16, device=flag_gems.device)
+    w = torch.ones(width, dtype=x.dtype, device=x.device)
+    actual = flag_gems.rms_norm(x, (width,), w, 1e-5)
+    # Independent scalar reference; do not allocate a second full-size FP32 tensor.
+    expected = torch.full((3, width), (1 + 1e-5) ** -0.5, dtype=x.dtype)
+    sample = actual[[0, rows // 2, rows - 1]].cpu()
+    utils.gems_assert_close(
+        sample,
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("width", [17, 4097])
+@pytest.mark.parametrize("with_weight", [False, True])
+def test_review_rms_norm_default_eps_public(dtype, width, with_weight, monkeypatch):
+    source = torch.full((2, width), 1e-4, dtype=dtype)
+    cpu_weight = torch.ones(width, dtype=dtype) if with_weight else None
+    expected = torch.ops.aten.rms_norm.default(source, [width], cpu_weight, None)
+    # Independent check for the ATen accumulation-dtype default.
+    explicit = torch.ops.aten.rms_norm.default(
+        source, [width], cpu_weight, torch.finfo(torch.float32).eps
+    )
+    torch.testing.assert_close(expected, explicit, rtol=0, atol=0)
+    x = source.to(flag_gems.device)
+    weight = None if cpu_weight is None else cpu_weight.to(flag_gems.device)
+    original = flag_gems.rms_norm
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, "rms_norm", observed)
+    with _registered_dispatch("rms_norm"):
+        assert "rms_norm" in flag_gems.all_registered_keys()
+        actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
+    assert calls == [True]
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize(
+    "normalized_shape,weight_shape", [([], ()), ([3], (3,)), ([4], (1,))]
+)
+def test_review_rms_norm_prelaunch_shape_guard(normalized_shape, weight_shape):
+    source = torch.ones(2, 4)
+    cpu_weight = torch.ones(weight_shape)
+    with pytest.raises(RuntimeError):
+        torch.ops.aten.rms_norm.default(source, normalized_shape, cpu_weight, None)
+    x = source.to(flag_gems.device)
+    weight = cpu_weight.to(flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.rms_norm(x, normalized_shape, weight)
+
+
+@pytest.mark.rms_norm
+@pytest.mark.parametrize("shape", [(0, 17), (2, 0), (0, 0)])
+@pytest.mark.parametrize("with_weight", [False, True])
+def test_review_rms_norm_empty_public_default(shape, with_weight):
+    source = torch.empty(shape)
+    width = shape[-1]
+    cpu_weight = torch.ones(width) if with_weight else None
+    expected = torch.ops.aten.rms_norm.default(source, [width], cpu_weight, None)
+    x = source.to(flag_gems.device)
+    weight = None if cpu_weight is None else cpu_weight.to(flag_gems.device)
+    with _registered_dispatch("rms_norm"):
+        actual = torch.ops.aten.rms_norm.default(x, [width], weight, None)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
     )

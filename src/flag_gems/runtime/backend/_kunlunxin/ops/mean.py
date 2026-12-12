@@ -19,12 +19,22 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 from ..utils.block_size_utils import get_block_size_1d
-from .sum import _resolve_acc_dtype, _tle_sum_flat
+from .sum import (
+    _TLE_ACC_DTYPE,
+    _TLE_FLAT_COLS,
+    _TLE_FLAT_ONESHOT,
+    _flat_partials_kernel,
+    _npo2,
+    _resolve_acc_dtype,
+    _sum_row_pointer,
+    _tle_sum_flat,
+)
 from .sum import sum_dim as _sum_dim_tle
 
 logger = logging.getLogger(__name__)
@@ -54,11 +64,46 @@ def mean_scalar_kernel(inp, out, M, BLOCK_SIZE: tl.constexpr):
     tl.store(out, result)
 
 
+def _mean_large_ragged_pointer(inp, out, acc_dtype, scale):
+    # Pad only the last tile of each stage. Every pointer kernel then reads a
+    # physically allocated, full tile; no TLE descriptor or masked tail launch.
+    cur = inp.contiguous().view(-1)
+    cols = _TLE_FLAT_COLS
+    # Keep the kernel's 32-bit tile offsets local to each launch.
+    rows_per_launch = (1 << 30) // cols
+    with torch_device_fn.device(inp.device):
+        while cur.numel() > _TLE_FLAT_ONESHOT:
+            rows, tail = divmod(cur.numel(), cols)
+            nxt = torch.empty((rows + bool(tail),), dtype=acc_dtype, device=inp.device)
+            for start in range(0, rows, rows_per_launch):
+                stop = builtins.min(start + rows_per_launch, rows)
+                _flat_partials_kernel[(stop - start,)](
+                    cur[start * cols : stop * cols],
+                    nxt[start:stop],
+                    cols,
+                    _TLE_ACC_DTYPE[cur.dtype],
+                )
+            if tail:
+                tail_tile = torch.zeros((cols,), dtype=cur.dtype, device=inp.device)
+                tail_tile[:tail].copy_(cur[rows * cols :])
+                _flat_partials_kernel[(1,)](
+                    tail_tile, nxt[rows:], cols, _TLE_ACC_DTYPE[cur.dtype]
+                )
+            cur = nxt
+
+        n = cur.numel()
+        padded_n = _npo2(n)
+        if n != padded_n:
+            padded = torch.zeros((padded_n,), dtype=acc_dtype, device=inp.device)
+            padded[:n].copy_(cur)
+            cur = padded
+        _sum_row_pointer(cur, out, 1, padded_n, scale)
+
+
 def mean(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN MEAN")
     M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
+    dtype = _mean_dtype(inp, dtype)
     if M == 0:
         # torch returns NaN for the mean of an empty tensor (verified against
         # CPU torch); `get_block_size_1d(0)` is not a defined launch config on
@@ -72,6 +117,14 @@ def mean(inp, *, dtype=None):
     # scalar kernel below reduces the whole tensor in one program and measured
     # 0.12-0.13x on the 1M-element full-reduction case; the flat pipeline gets
     # ~0.9x because it parallelises over the 64 cores.
+    if (
+        M > _TLE_FLAT_ONESHOT
+        and (M & (M - 1))
+        and inp.dtype in _TLE_FAST_DTYPES
+        and dtype in _TLE_FAST_DTYPES
+    ):
+        _mean_large_ragged_pointer(inp, out, _resolve_acc_dtype(inp.dtype), 1.0 / M)
+        return out
     if _tle_sum_flat(inp, out, _resolve_acc_dtype(inp.dtype), scale=1.0 / M):
         return out
 
@@ -177,8 +230,7 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN MEAN_DIM")
 
-    if dtype is None:
-        dtype = x.dtype
+    dtype = _mean_dtype(x, dtype)
     if dim is None or dim == () or dim == []:
         # `dim == ()` / `dim == []` behave like `dim is None` in torch: a full
         # reduction. keepdim then returns the (1,)*ndim shape, and without it

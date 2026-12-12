@@ -20,9 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import rms_norm_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +218,7 @@ def rms_norm_kerne_tile(
     BLOCK_SIZE: tl.constexpr,
     NEED_MASK: tl.constexpr,  # whether N is not a multiple of BLOCK_SIZE
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     Y += pid * y_stride_r
     X += pid * x_stride_r
 
@@ -380,8 +382,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -433,7 +435,7 @@ def rms_norm_grad_kernel(
     eps: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
 
     cols = tl.arange(0, BLOCK_SIZE)
     mask = cols < N
@@ -695,5 +697,10 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
+    if x.numel() == 0:
+        return default_rms_norm(x, normalized_shape, weight, eps)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)

@@ -8,6 +8,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 logger = logging.getLogger(__name__)
 
@@ -717,6 +718,35 @@ def weight_bias_backward_1d_kernel(
 
 
 @triton.jit
+def weight_bias_backward_partial_small_n_kernel(
+    dY,
+    X,
+    Mean,
+    Rstd,
+    PW,
+    PB,
+    BM: tl.constexpr,
+    N: tl.constexpr,
+):
+    # The launcher admits only a full row tile and all feature columns.
+    # Reduce the rows along the last axis required by the Kunlun compiler.
+    part = tl.program_id(0).to(tl.int64)
+    rows = part * BM + tl.arange(0, BM)
+    cols = tl.arange(0, N)
+    offsets = rows[None, :] * N + cols[:, None]
+    dy = tl.load(dY + offsets).to(tl.float32)
+    if PW is not None:
+        x = tl.load(X + offsets).to(tl.float32)
+        mean = tl.load(Mean + rows).to(tl.float32)
+        rstd = tl.load(Rstd + rows).to(tl.float32)
+        dw = tl.sum(dy * ((x - mean[None, :]) * rstd[None, :]), axis=1)
+        tl.store(PW + part * N + cols, dw)
+    if PB is not None:
+        db = tl.sum(dy, axis=1)
+        tl.store(PB + part * N + cols, db)
+
+
+@triton.jit
 def weight_bias_backward_finish_kernel(
     PW,
     PB,
@@ -867,7 +897,7 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_KUNLUNXIN LAYER_NORM")
 
     N = math.prod(normalized_shape)
-    M = input.numel() // N
+    M = input.numel() // N if N else math.prod(input.shape[: -len(normalized_shape)])
 
     input = input.contiguous()
     weight = None if weight is None else weight.contiguous()
@@ -881,9 +911,19 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     )
     mean = torch.empty_strided((M,), (1,), dtype=stats_dtype, device=input.device)
     rstd = torch.empty_strided((M,), (1,), dtype=stats_dtype, device=input.device)
+    if M == 0 or N == 0:
+        if M:
+            fill_scalar_(mean, 0)
+            fill_scalar_(rstd, float("nan"))
+        return y, mean, rstd
 
+    # Use the explicit row-axis reduction for small, multi-row FP32 inputs.
+    # Bound the row count so the existing padded fallback tile stays small.
+    narrow_fp32_multirow = (
+        input.dtype == torch.float32 and 2 <= M <= 32 and 4 <= N <= 32
+    )
     with torch_device_fn.device(input.device):
-        if N <= ONESHOT_N_MAX and (N & (N - 1)) == 0:
+        if N <= ONESHOT_N_MAX and (N & (N - 1)) == 0 and not narrow_fp32_multirow:
             grid = (M, 1, 1)
             layer_norm_oneshot_kernel[grid](
                 input,
@@ -1370,21 +1410,38 @@ def layer_norm_backward(
             else None
         )
         with torch_device_fn.device(input.device):
-            weight_bias_backward_1d_kernel[(triton.cdiv(N, bc), P, 1)](
-                grad_out,
-                input,
-                mean,
-                rstd,
-                pw,
-                pb,
-                M,
-                N,
-                BM=bm,
-                C=bc,
-                NEED_TAIL=need_tail,
-                DIRECT=False,
-                isCloseUnrollControl=True,
-            )
+            if (
+                N in (16, 32)
+                and bm == _WB1D_BM
+                and input.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                weight_bias_backward_partial_small_n_kernel[(P, 1, 1)](
+                    grad_out,
+                    input,
+                    mean,
+                    rstd,
+                    pw,
+                    pb,
+                    BM=bm,
+                    N=N,
+                    isCloseUnrollControl=True,
+                )
+            else:
+                weight_bias_backward_1d_kernel[(triton.cdiv(N, bc), P, 1)](
+                    grad_out,
+                    input,
+                    mean,
+                    rstd,
+                    pw,
+                    pb,
+                    M,
+                    N,
+                    BM=bm,
+                    C=bc,
+                    NEED_TAIL=need_tail,
+                    DIRECT=False,
+                    isCloseUnrollControl=True,
+                )
             weight_bias_backward_finish_kernel[(triton.cdiv(N, bc), 1, 1)](
                 pw,
                 pb,
